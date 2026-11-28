@@ -37,6 +37,7 @@ from .continuity_evidence_selection import (
     bind_transfer_evidence,
 )
 from .evidence_material import (
+    EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
@@ -1532,7 +1533,7 @@ async def _execute_extended_document_group(
     if set(decision_rule_ids) != set(selected):
         raise ValueError("extended document rules require typed decisions")
 
-    group_source_cache: SourceRowsCache = {}
+    group_source_cache: SourceRowsCache = EvidenceMaterialReadCache(evidence_materials)
     if set(selected).issubset(ANTIMICROBIAL_RULE_IDS):
         antimicrobial_only = await execute_antimicrobial_family(
             rule_ids=selected,
@@ -1783,30 +1784,7 @@ async def _execute_extended_document_group(
         else {}
     )
 
-    postoperative_rules = tuple(
-        rule_id for rule_id in selected if rule_id in POSTOPERATIVE_RULE_IDS
-    )
-    postoperative_family_outcome = (
-        await execute_postoperative_family(
-            rule_ids=postoperative_rules,
-            evidence_snapshot=evidence_snapshot,
-            evidence_materials=evidence_materials,
-            llm_client=llm_client,
-            source_cache=group_source_cache,
-        )
-        if postoperative_rules
-        else None
-    )
-    postoperative_decisions_by_rule = (
-        {item.rule_id: item for item in postoperative_family_outcome.decisions}
-        if postoperative_family_outcome is not None
-        else {}
-    )
-    postoperative_display_by_rule = (
-        dict(postoperative_family_outcome.display_facts)
-        if postoperative_family_outcome is not None
-        else {}
-    )
+    postoperative_outcomes: list[Any] = []
 
     for rule_id in selected:
         if rule_id == "LX0609-08-01-05":
@@ -3099,9 +3077,16 @@ async def _execute_extended_document_group(
             continue
 
         if rule_id in POSTOPERATIVE_RULE_IDS:
-            if rule_id in postoperative_display_by_rule:
-                display.append((rule_id, postoperative_display_by_rule[rule_id]))
-            decisions.append(postoperative_decisions_by_rule[rule_id])
+            postoperative_outcome = await execute_postoperative_family(
+                rule_ids=(rule_id,),
+                evidence_snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+                llm_client=llm_client,
+                source_cache=group_source_cache,
+            )
+            postoperative_outcomes.append(postoperative_outcome)
+            display.extend(postoperative_outcome.display_facts)
+            decisions.extend(postoperative_outcome.decisions)
             continue
 
         if rule_id == "LX0609-08-02-01":
@@ -4199,7 +4184,7 @@ async def _execute_extended_document_group(
             for item in (
                 course_content_extraction,
                 antimicrobial_family_outcome,
-                postoperative_family_outcome,
+                *postoperative_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
                 medication_extraction,
@@ -4218,7 +4203,7 @@ async def _execute_extended_document_group(
             for item in (
                 course_content_extraction,
                 antimicrobial_family_outcome,
-                postoperative_family_outcome,
+                *postoperative_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
                 medication_extraction,
@@ -4237,7 +4222,7 @@ async def _execute_extended_document_group(
             for item in (
                 course_content_extraction,
                 antimicrobial_family_outcome,
-                postoperative_family_outcome,
+                *postoperative_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
                 medication_extraction,
@@ -4256,7 +4241,7 @@ async def _execute_extended_document_group(
             for item in (
                 course_content_extraction,
                 antimicrobial_family_outcome,
-                postoperative_family_outcome,
+                *postoperative_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
                 medication_extraction,
@@ -4275,7 +4260,7 @@ async def _execute_extended_document_group(
             for item in (
                 course_content_extraction,
                 antimicrobial_family_outcome,
-                postoperative_family_outcome,
+                *postoperative_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
                 medication_extraction,

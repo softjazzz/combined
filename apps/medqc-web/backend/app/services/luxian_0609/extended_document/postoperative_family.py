@@ -19,6 +19,7 @@ from ..course_body_fact_extraction import (
 )
 from ..decision_model import RuleDecision
 from ..evidence_material import (
+    EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
@@ -568,7 +569,20 @@ async def execute_postoperative_family(
     if not selected:
         return ExtendedDocumentFamilyOutcome(decisions=())
 
-    cache: SourceRowsCache = source_cache if source_cache is not None else {}
+    if isinstance(source_cache, EvidenceMaterialReadCache):
+        if (
+            source_cache.materials is not evidence_materials
+            or source_cache.snapshot_hash != evidence_snapshot.snapshot_hash
+        ):
+            raise ValueError("postoperative family requires one evidence session")
+        cache: SourceRowsCache = source_cache
+        bound_cache = source_cache
+    elif source_cache is None:
+        bound_cache = EvidenceMaterialReadCache(evidence_materials)
+        cache = bound_cache
+    else:
+        cache = source_cache
+        bound_cache = EvidenceMaterialReadCache(evidence_materials)
     selected_set = set(selected)
 
     surgery_record_rows, surgery_record_error = source_rows(
@@ -577,9 +591,7 @@ async def execute_postoperative_family(
     surgery_applicability = resolve_surgery_applicability(
         snapshot=evidence_snapshot,
         materials=evidence_materials,
-        preloaded_rows={
-            "surgery_record": None if surgery_record_error else surgery_record_rows
-        },
+        material_cache=bound_cache,
     )
 
     postop_first_rows, postop_first_error = (

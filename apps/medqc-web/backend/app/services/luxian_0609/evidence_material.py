@@ -365,7 +365,50 @@ class Luxian0609EvidenceReadSession:
         )
 
 
+class EvidenceMaterialReadCache:
+    """绑定到单个冻结材料仓的只读行缓存，避免同组重复复制且禁止跨快照混用。"""
+
+    __slots__ = ("_materials", "_rows_cache")
+
+    def __init__(self, materials: Luxian0609EvidenceMaterialStore) -> None:
+        if not isinstance(materials, Luxian0609EvidenceMaterialStore):
+            raise TypeError("materials must be Luxian0609EvidenceMaterialStore")
+        self._materials = materials
+        self._rows_cache: dict[str, tuple[tuple[Mapping[str, Any], ...], str]] = {}
+
+    @property
+    def snapshot_hash(self) -> str:
+        return self._materials.snapshot_hash
+
+    @property
+    def materials(self) -> Luxian0609EvidenceMaterialStore:
+        return self._materials
+
+    def rows_with_error(
+        self,
+        source_key: str,
+    ) -> tuple[tuple[Mapping[str, Any], ...], str]:
+        normalized = str(source_key or "").strip().lower()
+        cached = self._rows_cache.get(normalized)
+        if cached is not None:
+            return cached
+        try:
+            raw_rows = self._materials.rows(normalized)
+        except EvidenceMaterialTruncated:
+            result: tuple[tuple[Mapping[str, Any], ...], str] = (
+                (),
+                "source_truncated",
+            )
+        except EvidenceMaterialUnavailable:
+            result = ((), "source_unavailable")
+        else:
+            result = (tuple(dict(row) for row in raw_rows), "")
+        self._rows_cache[normalized] = result
+        return result
+
+
 __all__ = [
+    "EvidenceMaterialReadCache",
     "EvidenceMaterialTruncated",
     "EvidenceMaterialUnavailable",
     "Luxian0609EvidenceMaterialStore",

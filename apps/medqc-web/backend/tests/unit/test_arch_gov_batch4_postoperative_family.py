@@ -4,11 +4,14 @@
 1. 术后 3 条规则（04-05-01 / 04-05-02 / 04-05-03）独立模块与总入口结果一致，
    包含 begin_time 推算、未成熟窗口、非手术目录排除、缺失病程、多台手术、
    以及 04-05-02 病程正文模型抽取用量归集。
-2. 纯术后直通快速路径仅读取所选规则必要来源，不触发死亡/出院/抗菌药/检验等
-   无关来源；且 `surgery_record` 与 `resolve_surgery_applicability` 共享单次读取。
-3. 混合顺序组（术后 + 危急值 / 阶段 / 抗菌药）中 `surgery_record` 仅读取 1 次
-   （关闭 PR #95 复核指出的既有重复读取），并与主入口结果完全一致。
-4. AST 边界门禁：`native_extended_document_execution.py` 不残留术后私有实现
+2. 纯术后直通快速路径在取原始行（`rows()`）时仅读取所选规则必要来源
+   （单跑 04-05-03 仅读 2 类、全跑术后 3 条仅读 5 类），不触发死亡/出院/抗菌药/检验等
+   无关来源；且 `surgery_record` 通过快照绑定缓存 `EvidenceMaterialReadCache` 仅读 1 次。
+3. 混合顺序组（术后 + 出院 / 危急值 / 抗菌药）按原请求规则顺序触发正文抽取
+   （验证 08-02-01 与 04-05-02 首次模型超时落点与基线完全一致），且 `surgery_record` 仅读 1 次。
+4. 快照绑定门禁：`resolve_surgery_applicability` 与 `execute_postoperative_family`
+   拒绝跨快照/跨材料仓缓存或非绑定字典，防止判定与证据引用错位。
+5. AST 边界门禁：`native_extended_document_execution.py` 不残留术后私有实现
    或重复 `_BLOCKING_DISCHARGE_HORIZON_ERRORS` 定义，`postoperative_family.py`
    不反向导入总调度模块。
 """
@@ -16,6 +19,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 from collections import Counter
 from pathlib import Path
 
@@ -24,9 +28,13 @@ import pytest
 from app.services.luxian_0609.decision_binding import (
     bind_and_reduce_luxian_0609_rule_decisions,
 )
-from app.services.luxian_0609.evidence_material import Luxian0609EvidenceMaterialStore
+from app.services.luxian_0609.evidence_material import (
+    EvidenceMaterialReadCache,
+    Luxian0609EvidenceMaterialStore,
+)
 from app.services.luxian_0609.extended_document.family_runtime import (
     BLOCKING_DISCHARGE_HORIZON_ERRORS,
+    source_rows,
 )
 from app.services.luxian_0609.extended_document.postoperative_family import (
     POSTOPERATIVE_RULE_IDS,
@@ -35,6 +43,9 @@ from app.services.luxian_0609.extended_document.postoperative_family import (
 from app.services.luxian_0609.native_extended_document_execution import (
     _execute_extended_document_group,
     execute_luxian_0609_native_extended_document_rules,
+)
+from app.services.luxian_0609.surgery_applicability import (
+    resolve_surgery_applicability,
 )
 from app.services.luxian_0609_result_aggregator import aggregate_luxian_0609_results
 from luxian_0609_course_body_test_facts import FrozenCourseBodyClient
@@ -131,7 +142,7 @@ async def test_pure_postoperative_fast_path_reads_only_needed_sources_once(
 ) -> None:
     snapshot, materials = _session(_base_postop_materials())
 
-    # 单跑 04-05-03 仅需手术记录 + 术后首次病程，共 2 类来源且每类仅读 1 次。
+    # 单跑 04-05-03 在取原始行（rows()）时仅需手术记录 + 术后首次病程，共 2 类来源且每类仅读 1 次。
     counts_03 = _track_material_reads(monkeypatch)
     res_03 = await execute_luxian_0609_native_extended_document_rules(
         rule_ids=("LX0609-04-05-03",),
@@ -354,3 +365,149 @@ def test_postoperative_family_ast_architecture_guards() -> None:
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 assert "native_extended_document_execution" not in alias.name
+
+    # 3) resolve_surgery_applicability 不暴露未绑定快照的 preloaded_rows 参数
+    assert "preloaded_rows" not in inspect.signature(resolve_surgery_applicability).parameters
+
+
+class _FirstCallTimeoutCourseBodyClient(FrozenCourseBodyClient):
+    """首次调用超时、后续调用成功的病程正文抽取替身，用于校验混合组规则调用顺序。"""
+
+    async def generate(self, prompt, **kwargs):
+        if not self.calls:
+            self.calls.append((prompt, kwargs))
+            raise TimeoutError("simulated first-call timeout")
+        return await super().generate(prompt, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ordered_rules,expected_timeout_rule,expected_compliant_rule",
+    [
+        (
+            ("LX0609-08-02-01", "LX0609-04-05-02"),
+            "LX0609-08-02-01",
+            "LX0609-04-05-02",
+        ),
+        (
+            ("LX0609-04-05-02", "LX0609-08-02-01"),
+            "LX0609-04-05-02",
+            "LX0609-08-02-01",
+        ),
+    ],
+)
+async def test_mixed_group_preserves_rule_order_on_first_llm_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    ordered_rules: tuple[str, str],
+    expected_timeout_rule: str,
+    expected_compliant_rule: str,
+) -> None:
+    materials_data = _base_postop_materials()
+    materials_data["inpat_registration"] = (
+        {
+            "admission_datetime": "2026-07-06 08:00:00",
+            "discharge_datetime": "2026-07-15 10:00:00",
+            "patient_status": "好转出院",
+        },
+    )
+    materials_data["discharge_record"] = (
+        {
+            "document_id": "DIS1",
+            "discharge_date": "2026-07-15",
+            "discharge_datetime": "2026-07-15 10:00:00",
+            "discharge_condition": "好转",
+            "record_content": "患者好转出院。",
+        },
+    )
+    materials_data["daily_course_record"] = (
+        *materials_data["daily_course_record"],
+        {
+            "document_id": "D_PREDISCHARGE",
+            "record_time": "2026-07-15 08:00:00",
+            "record_content": "患者病情稳定，今日办理出院。",
+            "author_name": "李明",
+        },
+    )
+    facts = {
+        **COURSE_BODY_FACTS,
+        "患者病情稳定，今日办理出院。": ("present", "患者病情稳定"),
+    }
+    snapshot, materials = _session(materials_data)
+    counts = _track_material_reads(monkeypatch)
+    client = _FirstCallTimeoutCourseBodyClient(facts, max_calls=4)
+
+    result = await execute_luxian_0609_native_extended_document_rules(
+        rule_ids=ordered_rules,
+        evidence_snapshot=snapshot,
+        evidence_materials=materials,
+        decision_rule_ids=ordered_rules,
+        llm_client=client,
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=result.decisions,
+        expected_rule_ids=ordered_rules,
+        snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    reduced_by_rule = {item.rule_id: item for item in reduced}
+
+    assert reduced_by_rule[expected_timeout_rule].final_state.value == "technical_error"
+    assert reduced_by_rule[expected_timeout_rule].reason_code == "model_timeout"
+    assert reduced_by_rule[expected_compliant_rule].final_state.value == "compliant"
+    assert reduced_by_rule[expected_compliant_rule].reason_code == "requirement_satisfied"
+    assert counts["surgery_record"] == 1
+    assert client.fixture_error is None
+
+
+@pytest.mark.asyncio
+async def test_surgery_applicability_and_postop_cache_reject_cross_snapshot_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snap_a, mat_a = _session({"surgery_record": ()})
+    snap_b, mat_b = _session(_base_postop_materials())
+
+    assert snap_a.snapshot_hash != snap_b.snapshot_hash
+
+    cache_a = EvidenceMaterialReadCache(mat_a)
+    cache_b = EvidenceMaterialReadCache(mat_b)
+
+    # 1) 同快照/同材料仓缓存允许复用，且 surgery_record 仅读一次。
+    counts_a = _track_material_reads(monkeypatch)
+    rows_a, err_a = source_rows(mat_a, "surgery_record", cache=cache_a)
+    assert rows_a == () and err_a == ""
+    app_a = resolve_surgery_applicability(
+        snapshot=snap_a,
+        materials=mat_a,
+        material_cache=cache_a,
+    )
+    assert app_a.state == "not_applicable"
+    assert counts_a["surgery_record"] == 1
+
+    # 2) 跨快照/跨材料仓缓存必须立即拒绝，禁止病例 B 手术行混入病例 A 快照判定。
+    with pytest.raises(ValueError, match="one evidence session"):
+        resolve_surgery_applicability(
+            snapshot=snap_a,
+            materials=mat_a,
+            material_cache=cache_b,
+        )
+    with pytest.raises(ValueError, match="one evidence session"):
+        resolve_surgery_applicability(
+            snapshot=snap_a,
+            materials=None,
+            material_cache=cache_b,
+        )
+    with pytest.raises(TypeError, match="EvidenceMaterialReadCache"):
+        resolve_surgery_applicability(
+            snapshot=snap_a,
+            materials=mat_a,
+            material_cache={"surgery_record": (_base_postop_materials()["surgery_record"], "")},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="one evidence session"):
+        await execute_postoperative_family(
+            rule_ids=POSTOPERATIVE_RULE_IDS,
+            evidence_snapshot=snap_a,
+            evidence_materials=mat_a,
+            source_cache=cache_b,
+        )
+    with pytest.raises(ValueError, match="source cache does not match"):
+        source_rows(mat_a, "surgery_record", cache=cache_b)

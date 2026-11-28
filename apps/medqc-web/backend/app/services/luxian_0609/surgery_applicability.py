@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Mapping, Sequence
 
 from .evidence_material import (
+    EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
@@ -119,7 +120,7 @@ def resolve_surgery_applicability(
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore | None = None,
     source_keys: tuple[str, ...] = ("surgery_record",),
-    preloaded_rows: Mapping[str, Sequence[Mapping[str, object]] | None] | None = None,
+    material_cache: EvidenceMaterialReadCache | None = None,
 ) -> SurgeryApplicability:
     """统一判断当前就诊是否存在已实施手术。
 
@@ -131,6 +132,13 @@ def resolve_surgery_applicability(
         raise TypeError("snapshot must be Luxian0609EvidenceSnapshot")
     if materials is not None and materials.snapshot_hash != snapshot.snapshot_hash:
         raise ValueError("surgery applicability requires one evidence session")
+    if material_cache is not None:
+        if not isinstance(material_cache, EvidenceMaterialReadCache):
+            raise TypeError("material_cache must be EvidenceMaterialReadCache")
+        if material_cache.snapshot_hash != snapshot.snapshot_hash:
+            raise ValueError("surgery applicability requires one evidence session")
+        if materials is not None and material_cache.materials is not materials:
+            raise ValueError("surgery applicability requires one evidence session")
 
     if (
         not source_keys
@@ -146,20 +154,14 @@ def resolve_surgery_applicability(
     refs = tuple(
         sorted(item.snapshot_ref.removeprefix("sha256:") for item in observations.values())
     )
-    rows_by_source = {
-        key: (
-            tuple(preloaded_rows[key])
-            if preloaded_rows is not None
-            and key in preloaded_rows
-            and preloaded_rows[key] is not None
-            else (
-                None
-                if preloaded_rows is not None and key in preloaded_rows
-                else _rows(materials, key)
-            )
-        )
-        for key in source_keys
-    }
+
+    def _source_rows_for(key: str) -> tuple[Mapping[str, object], ...] | None:
+        if material_cache is not None:
+            cached_rows, cached_error = material_cache.rows_with_error(key)
+            return None if cached_error else cached_rows
+        return _rows(materials, key)
+
+    rows_by_source = {key: _source_rows_for(key) for key in source_keys}
 
     performed_rows: list[Mapping[str, object]] = []
     for source_key, rows in rows_by_source.items():

@@ -23,6 +23,7 @@ from ..decision_model import (
     RuleDecision,
 )
 from ..evidence_material import (
+    EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
@@ -51,7 +52,10 @@ class ExtendedDocumentFamilyOutcome:
     api_time: float = 0.0
 
 
-SourceRowsCache = dict[str, tuple[tuple[Mapping[str, Any], ...], str]]
+SourceRowsCache = (
+    EvidenceMaterialReadCache
+    | dict[str, tuple[tuple[Mapping[str, Any], ...], str]]
+)
 
 
 def source_rows(
@@ -62,6 +66,10 @@ def source_rows(
 ) -> tuple[tuple[Mapping[str, Any], ...], str]:
     """从不可变材料仓读取指定来源行；截断或不可用时返回标准错误码，并支持组内缓存复用。"""
 
+    if isinstance(cache, EvidenceMaterialReadCache):
+        if cache.materials is not materials or cache.snapshot_hash != materials.snapshot_hash:
+            raise ValueError("source cache does not match evidence materials")
+        return cache.rows_with_error(source_key)
     if cache is not None and source_key in cache:
         return cache[source_key]
     try:
