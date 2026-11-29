@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from collections import Counter
+from collections.abc import Sequence as SequenceABC
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
 from types import MappingProxyType
@@ -365,6 +366,38 @@ class Luxian0609EvidenceReadSession:
         )
 
 
+class _FrozenListView(SequenceABC):
+    """只读列表视图：禁止原地改写，同时与等值 list 保持相等，避免嵌套列表行回定位失配。"""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items: SequenceABC[Any]) -> None:
+        self._items = tuple(items)
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice):
+            return _FrozenListView(self._items[index])
+        return self._items[index]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __repr__(self) -> str:
+        return repr(list(self._items))
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FrozenListView):
+            return self._items == other._items
+        if isinstance(other, list):
+            return len(self._items) == len(other) and all(
+                left == right for left, right in zip(self._items, other)
+            )
+        return NotImplemented
+
+
 def _freeze_cached_value(value: Any) -> Any:
     """将缓存行内的嵌套可变容器冻结为不可变视图，避免调用方原地改写污染同组后续判定。"""
 
@@ -372,7 +405,9 @@ def _freeze_cached_value(value: Any) -> Any:
         return value
     if isinstance(value, Mapping):
         return MappingProxyType({k: _freeze_cached_value(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list):
+        return _FrozenListView(tuple(_freeze_cached_value(item) for item in value))
+    if isinstance(value, tuple):
         return tuple(_freeze_cached_value(item) for item in value)
     if isinstance(value, set):
         return frozenset(_freeze_cached_value(item) for item in value)

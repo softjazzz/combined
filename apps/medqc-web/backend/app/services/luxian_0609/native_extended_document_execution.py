@@ -1298,8 +1298,10 @@ def _structured_discharge_medications(
         if structured is not None:
             selected_indexes.append(index)
             has_discharge_instruction = True
-            if isinstance(structured, (list, tuple)) and all(
-                isinstance(item, Mapping) for item in structured
+            if (
+                isinstance(structured, Sequence)
+                and not isinstance(structured, (str, bytes))
+                and all(isinstance(item, Mapping) for item in structured)
             ):
                 medications.extend(structured)
             else:

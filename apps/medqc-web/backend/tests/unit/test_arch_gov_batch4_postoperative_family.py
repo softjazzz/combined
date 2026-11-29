@@ -558,3 +558,88 @@ def test_bound_cache_returns_immutable_rows_and_preserves_single_read(
     assert applicability.state == "not_applicable"
     assert applicability.procedure_kind == "non_surgical_operation"
     assert counts["surgery_record"] == 1
+
+
+@pytest.mark.asyncio
+async def test_nested_list_in_cached_row_preserves_document_refs_and_immutability(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """复核回归：会诊记录 v2_schema 含嵌套列表时，05-01-06 必须合规并精确定位医嘱与会诊引用。"""
+
+    from test_arch_gov_batch4_antimicrobial_family import (
+        _TargetedSpecialApprovalClient,
+        _order,
+    )
+
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path / "freeze_058_nested"))
+    quote = "同意使用特殊级抗菌药物美罗培南抗感染治疗。"
+    order_row = _order("order-sp-nested", "注射用美罗培南", "2026-01-02 10:00:00")
+    consult_row = {
+        "document_id": "consult-nested",
+        "record_time": "2026-01-02 09:30:00",
+        "document_title": "感染科会诊记录",
+        "record_content": f"感染科李主任医师会诊意见：{quote}",
+        "v2_schema": {
+            "participants": ["李主任医师", "王主治医师"],
+            "nested": [{"tags": ["特殊级", "会诊"]}],
+        },
+    }
+    # 同 document_id 但嵌套列表内容不同的另一份会诊行，验证精确回定位不串行
+    other_consult_row = {
+        "document_id": "consult-nested",
+        "record_time": "2026-01-02 08:00:00",
+        "document_title": "普通科室会诊记录",
+        "record_content": "暂观察，未提及抗菌药物。",
+        "v2_schema": {
+            "participants": ["赵医师"],
+            "nested": [{"tags": ["常规"]}],
+        },
+    }
+    sources = {
+        "inpat_registration": ({"admission_date": "2026-01-01", "discharge_date": "2026-01-05"},),
+        "inpat_drug_order": (order_row,),
+        "consultation_record": (other_consult_row, consult_row),
+        "evaluation_context.horizon": (
+            {"horizon_date": "2026-01-06", "horizon_datetime": "2026-01-06 00:00:00"},
+        ),
+    }
+    snapshot, materials = _session(sources)
+
+    # 1) 缓存返回的嵌套列表视图不可原地改写，但与原材料仓原行比较相等且区分不同列表行。
+    cache = EvidenceMaterialReadCache(materials)
+    cached_consults, err = cache.rows_with_error("consultation_record")
+    assert err == "" and len(cached_consults) == 2
+    with pytest.raises((TypeError, AttributeError)):
+        cached_consults[1]["v2_schema"]["participants"].append("篡改")  # type: ignore[index]
+    with pytest.raises(TypeError):
+        cached_consults[1]["v2_schema"]["participants"][0] = "篡改"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        cached_consults[1]["v2_schema"]["nested"][0]["tags"] = ["篡改"]  # type: ignore[index]
+
+    doc_rows_consult = materials.document_rows("consultation_record", snapshot=snapshot)
+    doc_rows_order = materials.document_rows("inpat_drug_order", snapshot=snapshot)
+    expected_consult_ref = next(ref for ref, row in doc_rows_consult if row == consult_row)
+    expected_order_ref = next(ref for ref, row in doc_rows_order if row == order_row)
+    assert [ref for ref, row in doc_rows_consult if row == cached_consults[1]] == [
+        expected_consult_ref
+    ]
+
+    # 2) 走正常业务入口执行 05-01-06，必须合规并精确引用该医嘱与该会诊（2 条引用）。
+    client = _TargetedSpecialApprovalClient({"美罗培南": quote})
+    result = await execute_luxian_0609_native_extended_document_rules(
+        rule_ids=("LX0609-05-01-06",),
+        decision_rule_ids=("LX0609-05-01-06",),
+        evidence_snapshot=snapshot,
+        evidence_materials=materials,
+        llm_client=client,
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=result.decisions,
+        expected_rule_ids=("LX0609-05-01-06",),
+        snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    assert reduced[0].final_state.value == "compliant"
+    assert reduced[0].reason_code == "requirement_satisfied"
+    assert set(result.decisions[0].fact_refs) == {expected_order_ref, expected_consult_ref}
+    assert len(result.decisions[0].fact_refs) == 2
