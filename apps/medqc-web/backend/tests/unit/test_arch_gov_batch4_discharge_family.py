@@ -315,12 +315,51 @@ async def test_mixed_group_discharge_preserves_rule_order_and_single_read(
 
 @pytest.mark.asyncio
 async def test_discharge_family_cache_rejects_plain_dict_and_cross_snapshot() -> None:
-    snap_a, mat_a = _session({"discharge_record": ()})
-    snap_b, mat_b = _session(_base_discharge_materials())
+    snap_a, mat_a = _session(
+        {
+            "discharge_record": (
+                {
+                    "document_id": "SHELL_A",
+                    "record_time": "2026-07-10 14:00:00",
+                    "record_content": "",
+                    "treatment_course": "",
+                    "discharge_order": "出院医嘱：",
+                },
+            ),
+        }
+    )
+    snap_b, mat_b = _session(
+        {
+            **_base_discharge_materials(),
+            "death_record": (
+                {
+                    "document_id": "DEATH_B",
+                    "death_datetime": "2026-07-05 14:00:00",
+                    "record_time": "2026-07-05 16:00:00",
+                    "record_content": "患者抢救无效临床死亡。",
+                },
+            ),
+        }
+    )
     assert snap_a.snapshot_hash != snap_b.snapshot_hash
 
     cache_b = EvidenceMaterialReadCache(mat_b)
 
+    # 1) 不传缓存时，快照 A + 材料 B 也必须立即拒绝（覆盖 08-01-05 与 08-01-03）。
+    with pytest.raises(ValueError, match="one evidence session"):
+        await execute_discharge_family(
+            rule_ids=("LX0609-08-01-05",),
+            evidence_snapshot=snap_a,
+            evidence_materials=mat_b,
+        )
+    with pytest.raises(ValueError, match="one evidence session"):
+        await execute_discharge_family(
+            rule_ids=("LX0609-08-01-03",),
+            evidence_snapshot=snap_a,
+            evidence_materials=mat_b,
+        )
+
+    # 2) 普通字典与跨快照缓存均拒绝。
     with pytest.raises(TypeError, match="EvidenceMaterialReadCache"):
         await execute_discharge_family(
             rule_ids=("LX0609-08-01-01",),
@@ -337,6 +376,45 @@ async def test_discharge_family_cache_rejects_plain_dict_and_cross_snapshot() ->
         )
     with pytest.raises(ValueError, match="snapshot mismatch"):
         cache_b.document_refs_for_indexes("discharge_record", (0,), snapshot=snap_a)
+
+
+def test_bound_cache_index_refs_stay_pinned_when_raw_nested_lists_are_swapped() -> None:
+    """两份同号出院记录分别带药 A、B：首次冻结后即使原行嵌套列表被交换，下标 0 仍绑定药 A 引用。"""
+
+    meds_a = [{"drug_name": "药A片", "dose": "1片", "route": "口服", "duration": "7天"}]
+    meds_b = [{"drug_name": "药B片", "dose": "2片", "route": "口服", "duration": "14天"}]
+    row_a = {
+        "document_id": "DIS-SAME",
+        "record_time": "2026-07-10 14:00:00",
+        "discharge_medications": meds_a,
+    }
+    row_b = {
+        "document_id": "DIS-SAME",
+        "record_time": "2026-07-10 14:00:00",
+        "discharge_medications": meds_b,
+    }
+    snapshot, materials = _session({"discharge_record": (row_a, row_b)})
+    initial_doc_rows = materials.document_rows("discharge_record", snapshot=snapshot)
+    expected_ref_a = next(ref for ref, row in initial_doc_rows if row is row_a)
+    expected_ref_b = next(ref for ref, row in initial_doc_rows if row is row_b)
+    assert expected_ref_a != expected_ref_b
+
+    cache = EvidenceMaterialReadCache(materials)
+    cached_rows, error = cache.rows_with_error("discharge_record")
+    assert error == ""
+    assert cached_rows[0]["discharge_medications"][0]["drug_name"] == "药A片"
+
+    # 模拟外部在缓存读取后原地交换两份原始行里的带药列表
+    row_a["discharge_medications"], row_b["discharge_medications"] = meds_b, meds_a
+
+    # 缓存第 0 行仍为药 A，按下标取回的文书引用也保持首次冻结时的药 A 引用（不漂移到药 B）
+    assert cached_rows[0]["discharge_medications"][0]["drug_name"] == "药A片"
+    assert cache.document_refs_for_indexes("discharge_record", (0,), snapshot=snapshot) == (
+        expected_ref_a,
+    )
+    assert cache.document_refs_for_indexes("discharge_record", (1,), snapshot=snapshot) == (
+        expected_ref_b,
+    )
 
 
 def test_discharge_family_ast_architecture_guards() -> None:

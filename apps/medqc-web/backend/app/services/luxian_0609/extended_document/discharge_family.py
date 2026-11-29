@@ -750,6 +750,12 @@ async def execute_discharge_family(
     )
     if not selected:
         return ExtendedDocumentFamilyOutcome(decisions=())
+    if (
+        not isinstance(evidence_snapshot, Luxian0609EvidenceSnapshot)
+        or not isinstance(evidence_materials, Luxian0609EvidenceMaterialStore)
+        or evidence_materials.snapshot_hash != evidence_snapshot.snapshot_hash
+    ):
+        raise ValueError("discharge family requires one evidence session")
 
     if source_cache is None:
         cache = EvidenceMaterialReadCache(evidence_materials)
