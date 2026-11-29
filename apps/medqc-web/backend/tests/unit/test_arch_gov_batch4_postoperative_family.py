@@ -511,3 +511,50 @@ async def test_surgery_applicability_and_postop_cache_reject_cross_snapshot_rows
         )
     with pytest.raises(ValueError, match="source cache does not match"):
         source_rows(mat_a, "surgery_record", cache=cache_b)
+
+    # 3) 术后族入口拒绝普通字典作为 source_cache，防止跨病例复用字典污染判定。
+    with pytest.raises(TypeError, match="EvidenceMaterialReadCache"):
+        await execute_postoperative_family(
+            rule_ids=("LX0609-04-05-03",),
+            evidence_snapshot=snap_b,
+            evidence_materials=mat_b,
+            source_cache={},  # type: ignore[arg-type]
+        )
+
+
+def test_bound_cache_returns_immutable_rows_and_preserves_single_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    non_surgical = _base_postop_materials()
+    non_surgical["surgery_record"] = (
+        {
+            "document_id": "NS1",
+            "surgery_code": "96.0400",
+            "surgery_name": "经口气管插管术",
+            "surgery_begin_time": "2026-07-07 16:30:00+08",
+            "surgery_end_time": "2026-07-07 16:45:00+08",
+            "surgeon": "李明",
+        },
+    )
+    snapshot, materials = _session(non_surgical)
+    cache = EvidenceMaterialReadCache(materials)
+    counts = _track_material_reads(monkeypatch)
+
+    rows, err = cache.rows_with_error("surgery_record")
+    assert err == "" and len(rows) == 1
+    assert counts["surgery_record"] == 1
+
+    # 调用方无法原地改写缓存行中的术式，后续手术适用性判定保持“不适用”且仍只读一次。
+    with pytest.raises(TypeError):
+        rows[0]["surgery_code"] = "01.2400X013"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        rows[0]["surgery_name"] = "颅内血肿清除术"  # type: ignore[index]
+
+    applicability = resolve_surgery_applicability(
+        snapshot=snapshot,
+        materials=materials,
+        material_cache=cache,
+    )
+    assert applicability.state == "not_applicable"
+    assert applicability.procedure_kind == "non_surgical_operation"
+    assert counts["surgery_record"] == 1

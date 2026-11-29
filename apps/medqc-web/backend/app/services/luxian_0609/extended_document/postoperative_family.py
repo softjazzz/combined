@@ -33,7 +33,6 @@ from ..surgery_applicability import (
 from ..surgery_procedure_catalog import catalog_surgery_state
 from .family_runtime import (
     ExtendedDocumentFamilyOutcome,
-    SourceRowsCache,
     build_extended_decision,
     course_body_candidate_inputs,
     resolve_horizon_rows,
@@ -557,7 +556,7 @@ async def execute_postoperative_family(
     evidence_snapshot: Luxian0609EvidenceSnapshot,
     evidence_materials: Luxian0609EvidenceMaterialStore,
     llm_client: Any = None,
-    source_cache: SourceRowsCache | None = None,
+    source_cache: EvidenceMaterialReadCache | None = None,
 ) -> ExtendedDocumentFamilyOutcome:
     """执行已选中的术后规则（04-05-01 / 04-05-02 / 04-05-03）。"""
 
@@ -569,20 +568,17 @@ async def execute_postoperative_family(
     if not selected:
         return ExtendedDocumentFamilyOutcome(decisions=())
 
-    if isinstance(source_cache, EvidenceMaterialReadCache):
-        if (
-            source_cache.materials is not evidence_materials
-            or source_cache.snapshot_hash != evidence_snapshot.snapshot_hash
-        ):
-            raise ValueError("postoperative family requires one evidence session")
-        cache: SourceRowsCache = source_cache
-        bound_cache = source_cache
-    elif source_cache is None:
-        bound_cache = EvidenceMaterialReadCache(evidence_materials)
-        cache = bound_cache
+    if source_cache is None:
+        cache = EvidenceMaterialReadCache(evidence_materials)
+    elif not isinstance(source_cache, EvidenceMaterialReadCache):
+        raise TypeError("source_cache must be EvidenceMaterialReadCache")
+    elif (
+        source_cache.materials is not evidence_materials
+        or source_cache.snapshot_hash != evidence_snapshot.snapshot_hash
+    ):
+        raise ValueError("postoperative family requires one evidence session")
     else:
         cache = source_cache
-        bound_cache = EvidenceMaterialReadCache(evidence_materials)
     selected_set = set(selected)
 
     surgery_record_rows, surgery_record_error = source_rows(
@@ -591,7 +587,7 @@ async def execute_postoperative_family(
     surgery_applicability = resolve_surgery_applicability(
         snapshot=evidence_snapshot,
         materials=evidence_materials,
-        material_cache=bound_cache,
+        material_cache=cache,
     )
 
     postop_first_rows, postop_first_error = (

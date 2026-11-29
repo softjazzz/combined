@@ -365,6 +365,20 @@ class Luxian0609EvidenceReadSession:
         )
 
 
+def _freeze_cached_value(value: Any) -> Any:
+    """将缓存行内的嵌套可变容器冻结为不可变视图，避免调用方原地改写污染同组后续判定。"""
+
+    if _is_recursively_cache_safe(value):
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_cached_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_cached_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_cached_value(item) for item in value)
+    return value
+
+
 class EvidenceMaterialReadCache:
     """绑定到单个冻结材料仓的只读行缓存，避免同组重复复制且禁止跨快照混用。"""
 
@@ -402,7 +416,17 @@ class EvidenceMaterialReadCache:
         except EvidenceMaterialUnavailable:
             result = ((), "source_unavailable")
         else:
-            result = (tuple(dict(row) for row in raw_rows), "")
+            result = (
+                tuple(
+                    row
+                    if type(row) is MappingProxyType and _is_recursively_cache_safe(row)
+                    else MappingProxyType(
+                        {k: _freeze_cached_value(v) for k, v in row.items()}
+                    )
+                    for row in raw_rows
+                ),
+                "",
+            )
         self._rows_cache[normalized] = result
         return result
 
