@@ -7,7 +7,7 @@ from app.services.luxian_0609.course_quality.rules_008_009 import _severity_acti
 from app.services.luxian_0609.extended_document.transfer_documentation import evaluate_transfer_documentation
 from app.services.luxian_0609.extended_document.rule_076 import death_time_from_body
 from app.services.luxian_0609.extended_document.physician_handoff import evaluate_physician_handoff
-from app.services.luxian_0609.native_extended_document_execution import _discharge_approval_path
+from app.services.luxian_0609.extended_document.discharge_family import _discharge_approval_path
 
 
 def test_overlapping_severity_stop_does_not_end_other_order():

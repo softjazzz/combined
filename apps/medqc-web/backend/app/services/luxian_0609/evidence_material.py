@@ -417,13 +417,15 @@ def _freeze_cached_value(value: Any) -> Any:
 class EvidenceMaterialReadCache:
     """绑定到单个冻结材料仓的只读行缓存，避免同组重复复制且禁止跨快照混用。"""
 
-    __slots__ = ("_materials", "_rows_cache")
+    __slots__ = ("_materials", "_rows_cache", "_raw_rows_cache", "_frozen_index_refs")
 
     def __init__(self, materials: Luxian0609EvidenceMaterialStore) -> None:
         if not isinstance(materials, Luxian0609EvidenceMaterialStore):
             raise TypeError("materials must be Luxian0609EvidenceMaterialStore")
         self._materials = materials
         self._rows_cache: dict[str, tuple[tuple[Mapping[str, Any], ...], str]] = {}
+        self._raw_rows_cache: dict[str, tuple[Mapping[str, Any], ...]] = {}
+        self._frozen_index_refs: dict[str, tuple[str, ...]] = {}
 
     @property
     def snapshot_hash(self) -> str:
@@ -451,6 +453,22 @@ class EvidenceMaterialReadCache:
         except EvidenceMaterialUnavailable:
             result = ((), "source_unavailable")
         else:
+            self._raw_rows_cache[normalized] = raw_rows
+            if not _source_rows_are_cache_safe(raw_rows):
+                # 原行含可变容器时，在首次冻结瞬间固定下标 -> 文书引用，
+                # 防止后续外部交换原行内嵌列表导致下标引用漂移。
+                initial_doc_rows = _build_material_document_rows(normalized, raw_rows)
+                index_refs: list[str] = []
+                for raw_row in raw_rows:
+                    matched = tuple(
+                        ref for ref, doc_row in initial_doc_rows if doc_row is raw_row
+                    )
+                    if len(matched) != 1:
+                        index_refs = []
+                        break
+                    index_refs.append(matched[0])
+                if len(index_refs) == len(raw_rows):
+                    self._frozen_index_refs[normalized] = tuple(index_refs)
             result = (
                 tuple(
                     row
@@ -464,6 +482,59 @@ class EvidenceMaterialReadCache:
             )
         self._rows_cache[normalized] = result
         return result
+
+    def document_refs_for_indexes(
+        self,
+        source_key: str,
+        indexes: SequenceABC[int],
+        *,
+        snapshot: Luxian0609EvidenceSnapshot,
+    ) -> tuple[str, ...]:
+        """按已缓存的原始行下标精确定位文书引用，保留重复行区分且不额外读取 rows()。"""
+
+        if not isinstance(snapshot, Luxian0609EvidenceSnapshot):
+            raise TypeError("snapshot must be Luxian0609EvidenceSnapshot")
+        if snapshot.snapshot_hash != self._materials.snapshot_hash:
+            raise ValueError("evidence cache snapshot mismatch")
+        normalized = str(source_key or "").strip().lower()
+        cached_rows, error = self.rows_with_error(normalized)
+        if error:
+            return ()
+        original_rows = self._raw_rows_cache.get(normalized, ())
+        try:
+            document_rows = self._materials.document_rows(normalized, snapshot=snapshot)
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            return ()
+        if not (len(original_rows) == len(cached_rows) == len(document_rows)):
+            return ()
+        frozen_refs = self._frozen_index_refs.get(normalized)
+        if frozen_refs is not None and len(frozen_refs) == len(cached_rows):
+            valid_refs = {reference for reference, _row in document_rows}
+            selected_refs: list[str] = []
+            for selected_index in indexes:
+                if not 0 <= selected_index < len(frozen_refs):
+                    return ()
+                frozen_ref = frozen_refs[selected_index]
+                if frozen_ref not in valid_refs:
+                    return ()
+                selected_refs.append(frozen_ref)
+            return tuple(selected_refs)
+        selected_refs = []
+        for selected_index in indexes:
+            if not 0 <= selected_index < len(original_rows):
+                return ()
+            selected_material_row = original_rows[selected_index]
+            selected_cached_row = cached_rows[selected_index]
+            matching_refs = tuple(
+                reference
+                for reference, material_row in document_rows
+                if material_row is selected_material_row
+                and material_row == selected_cached_row
+            )
+            if len(matching_refs) != 1:
+                return ()
+            selected_refs.append(matching_refs[0])
+        return tuple(selected_refs)
 
 
 __all__ = [

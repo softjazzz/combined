@@ -64,18 +64,6 @@ from .extended_document.death_discussion import (
 from .extended_document.consultation_timeliness import (
     evaluate_consultation_timeliness,
 )
-from .extended_document.discharge_documentation import (
-    evaluate_discharge_documentation_timeliness,
-)
-from .extended_document.discharge_course_content import evaluate_discharge_course_content
-from .extended_document.discharge_course import (
-    PredischargeCourseOutcome,
-    evaluate_predischarge_course_presence,
-)
-from .course_body_fact_extraction import (
-    CourseBodyExtraction,
-    extract_course_body_facts,
-)
 from .extended_document.diagnosis_change_extraction import (
     DiagnosisChangeDocumentInput,
     extract_diagnosis_change_documentation,
@@ -86,13 +74,8 @@ from .extended_document.antimicrobial_action_extraction import (
 from .extended_document.transfusion_performance_extraction import extract_transfusion_performance
 from .transfusion_course_presence import classify_transfusion_course_records, select_transfusion_course_candidates
 from .extended_document.physician_handoff import evaluate_physician_handoff
-from .extended_document.rule_076 import death_time_from_body, death_times_from_body, evaluate_rule_076
+from .extended_document.rule_076 import death_time_from_body, evaluate_rule_076
 from .extended_document.shared import _clean, _parse_datetime, _row_time, row_time_upper_bound
-from .extended_document.discharge_medication_extraction import extract_discharge_medications
-from .extended_document.discharge_approval_extraction import (
-    DischargeApprovalInput,
-    extract_discharge_approval,
-)
 from .extended_document.transfer_documentation import (
     evaluate_transfer_documentation,
 )
@@ -104,24 +87,34 @@ from .extended_document.antimicrobial_family import (
 from .extended_document.critical_value_family import (
     execute_critical_value_family,
 )
+from .extended_document.discharge_family import (
+    DISCHARGE_RULE_IDS,
+    execute_discharge_family,
+)
 from .extended_document.postoperative_family import (
     POSTOPERATIVE_RULE_IDS,
     execute_postoperative_family,
 )
 from .extended_document.family_runtime import (
-    BLOCKING_DISCHARGE_HORIZON_ERRORS as _BLOCKING_DISCHARGE_HORIZON_ERRORS,
+    ALIVE_DISCHARGE_MARKERS as _ALIVE_DISCHARGE_MARKERS,
+    DEATH_MARKERS as _DEATH_MARKERS,
+    EXPLICIT_ALIVE_DISCHARGE_MARKERS as _EXPLICIT_ALIVE_DISCHARGE_MARKERS,
+    GHOST_DEATH_RECORD_SUBSTANTIVE_FIELDS as _GHOST_DEATH_RECORD_SUBSTANTIVE_FIELDS,
     SourceRowsCache,
     build_extended_decision as _decision,
-    course_body_candidate_inputs as _course_body_candidate_inputs,
+    death_context as _death_context,
     discharge_time as _discharge_time,
     discharge_time_with_source as _discharge_time_with_source,
     fact_refs as _fact_refs,
     has_any_text as _has_any_text,
+    is_ghost_death_row as _is_ghost_death_row,
     material_text as _material_text,
     parse_hospital_datetime as _parse_lx0609_058_datetime,
     precise_datetime as _precise_datetime,
+    registration_status as _registration_status,
     resolve_evaluation_horizon as _critical_value_evaluation_horizon,
     resolve_horizon_rows,
+    row_text as _row_text,
     source_rows as _source_rows,
 )
 from .source_evidence_reader import (
@@ -198,9 +191,6 @@ EXTENDED_DOCUMENT_SOURCE_KEYS = (
     "bloodtrans_record",
 )
 
-_DEATH_MARKERS = ("死亡", "病故")
-_ALIVE_DISCHARGE_MARKERS = ("出院", "转院", "医嘱离院", "非医嘱离院")
-_EXPLICIT_ALIVE_DISCHARGE_MARKERS = ("存活", "好转", "治愈", "未愈", "转院", "医嘱离院")
 _DISCHARGE_DIAGNOSIS_TYPES = frozenset(("出院诊断", "死亡诊断"))
 _UNCERTAIN_DIAGNOSIS_MARKERS = ("诊断仍不明确", "诊断不明确")
 _LOCAL_DIAGNOSIS_UNCERTAINTY_MARKERS = ("原因待查", "性质待定")
@@ -227,33 +217,6 @@ _ADMISSION_DIAGNOSIS_TIME_PATTERN = re.compile(
 # 074 每次诊断变更最多送检的候选病程数：理由与依据通常记在变更后最先的几份病程里，
 # 限定数量使长住院中反复提及同名诊断的病程不会无界送模。
 _DIAGNOSIS_CHANGE_CANDIDATES_PER_CHANGE = 3
-_DISCHARGE_MEDICATION_SIGNAL_PATTERN = re.compile(
-    r"(?:药品|药物|用药|服药|服用|口服|停药|带药|注射|静滴|静脉滴注|"
-    r"外用|外涂|涂抹|吸入|滴眼|滴耳|滴鼻|含服|舌下|肛塞|"
-    r"(?<![a-z])(?:po|sc|ih|im|iv|ivgtt)(?![a-z])|"
-    r"\d+(?:\.\d+)?\s*(?:mg|μg|ug|ml|g|单位|片|粒|袋|支)(?![a-z]))",
-    re.IGNORECASE,
-)
-_EXPLICIT_NO_DISCHARGE_MEDICATION_PATTERN = re.compile(
-    r"(?:出院带药\s*[:：]\s*(?:无|未开|拒绝)|"
-    r"(?:患者)?(?:未开|无|不需(?:要)?|拒绝)(?:出院)?带药)"
-)
-_EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
-    r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
-)
-_GHOST_DEATH_RECORD_SUBSTANTIVE_FIELDS = (
-    "record_content",
-    "treatment_course",
-    "death_datetime",
-    "death_time",
-    "record_time",
-    "submit_datetime",
-    "document_title",
-    "death_reason",
-    "death_diagnosis",
-    "admission_condition",
-    "rescue_process",
-)
 _DEATH_RECORD_METADATA_FIELDS = (
     "record_time",
     "submit_datetime",
@@ -265,62 +228,6 @@ _DEATH_RECORD_METADATA_FIELDS = (
     "treatment_course",
 )
 _LX0609_HOSPITAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
-_AUTOMATIC_DISCHARGE_PATTERN = re.compile(r"自动出院")
-_SENIOR_PHYSICIAN_CONSULTED_PATTERN = re.compile(
-    r"(?:请示|报请|报告).{0,12}"
-    r"(?:上级医师|上级医生|主治医师|副主任医师|主任医师|[\u4e00-\u9fff]{1,4}(?:主任|主治))"
-)
-_AUTOMATIC_DISCHARGE_SIGNED_PATTERN = re.compile(
-    r"(?:签署|签订|签字|签)[《\"“]?自动出院(?:书|协议|知情同意书|告知书)[》\"”]?"
-)
-_AUTOMATIC_DISCHARGE_UNSIGNED_PATTERN = re.compile(
-    r"(?:未|未予|尚未|拒绝|拒不).{0,8}"
-    r"(?:签署|签订|签字|签)[《\"“]?自动出院(?:书|协议|知情同意书|告知书)"
-)
-
-
-def _discharge_approval_path(
-    row: Mapping[str, Any],
-    *,
-    source_key: str,
-) -> str | None:
-    text = _row_text(row)
-    if not text:
-        return None
-
-    if (
-        _AUTOMATIC_DISCHARGE_PATTERN.search(text)
-        and _affirmative_discharge_clause(text, _SENIOR_PHYSICIAN_CONSULTED_PATTERN)
-        and _affirmative_discharge_clause(text, _AUTOMATIC_DISCHARGE_SIGNED_PATTERN)
-        and not _AUTOMATIC_DISCHARGE_UNSIGNED_PATTERN.search(text)
-    ):
-        return "automatic_discharge"
-
-    # 上级同意出院一律交模型抽取，不再由正则直接认定（用户口径 2026-10-22）。
-    return None
-
-
-def _affirmative_discharge_clause(text: str, pattern: re.Pattern[str]) -> bool:
-    """只接受同分句已发生事实，否定、计划及既往叙述不能证明本次已完成。"""
-    # 比较局部情态的先后，允许“已”后有方式修饰，后续否定/计划仍覆盖肯定。
-    pending_action = re.compile(r"未|无|不|拒绝|拟|计划|准备|待|取消|撤销")
-    # “现”只接受动作前的现行表达，不将发现/出现等复合词尾字视为时态。
-    completed_action = re.compile(r"已经?|(?<![发出体实呈表再显])现(?:行)?\s*$")
-    history = re.compile(r"既往|此前|曾经|曾")
-    current_scope = re.compile(r"本次|此次|今日|目前|现在|现")
-    for clause in re.split(r"[，,。；;\n]|但是|但|然而|不过", text):
-        for match in pattern.finditer(clause):
-            prefix = clause[:match.start()]
-            pending = tuple(pending_action.finditer(prefix))
-            completed = tuple(completed_action.finditer(prefix))
-            if pending and (not completed or pending[-1].start() > completed[-1].start()):
-                continue
-            histories = tuple(history.finditer(prefix))
-            currents = tuple(current_scope.finditer(prefix))
-            if histories and (not currents or currents[-1].start() < histories[-1].start()):
-                continue
-            return True
-    return False
 
 
 def _has_source_observation(
@@ -430,63 +337,6 @@ def _discharge_or_death_diagnosis_rows(
     return ()
 
 
-def _selected_course_document_refs(
-    *,
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore,
-    selected_document_ids: Sequence[tuple[str, str]],
-) -> tuple[str, ...]:
-    """把已参与 067/068 判定的病程行绑定为同快照逐行引用。
-
-    该函数只把执行器已经选择的 ``(source_key, document_id)`` 映射到材料仓的真实
-    document ref；不按日期、标题或正文重新选择文书。无法定位时宁可不投影，
-    不能回退成整个来源 observation 或把内部 document_id 写进展示事实。
-    """
-
-    refs: list[str] = []
-    try:
-        for source_key, document_id in selected_document_ids:
-            if source_key not in {"daily_course_record", "senior_course_record"}:
-                return ()
-            document_id = _clean(document_id)
-            if not document_id:
-                return ()
-            matched = tuple(
-                reference
-                for reference, row in materials.document_rows(
-                    source_key,
-                    snapshot=snapshot,
-                )
-                if _clean(row.get("document_id") or row.get("id")) == document_id
-            )
-            # document_id 在同一来源中必须唯一。多个同名 ID 无法证明哪一行是
-            # 执行器实际选中的病程，不能把它们全部当作客户证据。
-            if len(matched) != 1:
-                return ()
-            refs.append(matched[0])
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return ()
-    return tuple(dict.fromkeys(refs))
-
-
-def _selected_course_or_consumed_source_refs(
-    *,
-    snapshot: Luxian0609EvidenceSnapshot,
-    selected_document_refs: Sequence[str],
-    consumed_source_keys: Sequence[str],
-) -> tuple[str, ...]:
-    """优先精确文书引用；不可定位时只保留已消费的来源快照引用。
-
-    来源快照引用用于 Binding 证明本次判定消费过相应来源，不能被公共文书
-    projector 转换成客户证据。它只用于“文书身份缺失/歧义但业务事实已成立”的
-    受控降级，绝不以来源级引用代替可定位的文书坐标。
-    """
-
-    if selected_document_refs:
-        return tuple(dict.fromkeys(selected_document_refs))
-    return _fact_refs(snapshot, consumed_source_keys)
-
-
 def _070_document_refs(
     *,
     snapshot: Luxian0609EvidenceSnapshot,
@@ -571,140 +421,6 @@ def _death_document_refs(
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
         return ()
     return tuple(dict.fromkeys(refs))
-
-
-def _registration_status(rows: Sequence[Mapping[str, Any]]) -> str:
-    return " ".join(
-        _clean(
-            row.get("patient_status")
-            or row.get("discharge_status")
-            or row.get("discharge_type")
-        )
-        for row in rows
-    )
-
-
-def _death_context(
-    *,
-    registration_rows: Sequence[Mapping[str, Any]],
-    death_rows: Sequence[Mapping[str, Any]],
-    discharge_rows: Sequence[Mapping[str, Any]],
-) -> tuple[str, datetime | None]:
-    from .basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
-
-    raw_death_times = tuple(
-        value for row in (*death_rows, *registration_rows)
-        if (value := row.get("death_datetime") or row.get("death_time")) is not None
-        and str(value).strip()
-    )
-    explicit_death_times = {
-        candidate
-        for value in raw_death_times
-        if (candidate := parse_authoritative_datetime(value)) is not None
-    }
-    if len(explicit_death_times) > 1:
-        return "conflict", None
-    if any(parse_authoritative_datetime(value) is None for value in raw_death_times) and (
-        death_rows or explicit_death_times
-        or any(parse_authoritative_date(value) is not None for value in raw_death_times)
-    ):
-        # 有死亡字段只能证明死亡，纯日期不能升级零点参与精确小时判定。
-        return "present", None
-    if not explicit_death_times:
-        # 正文死亡时间也统一到医院时区，与结构化时间及讨论时间保持一致。
-        explicit_death_times = {
-            candidate
-            for row in death_rows
-            if (candidate := parse_authoritative_datetime(death_time_from_body(row))) is not None
-        }
-    if len(explicit_death_times) > 1:
-        return "conflict", None
-
-    if death_rows:
-        # 文书 record_time/submit_time 只表示记录完成时间，不能替代实际死亡时间。
-        # 死亡记录存在仍足以确认死亡状态；时限规则会因缺少死亡时刻而数据缺口关闭。
-        return "present", next(iter(explicit_death_times), None)
-
-    status = _registration_status(registration_rows)
-    death_time = next(iter(explicit_death_times), None)
-    if death_time is not None or any(marker in status for marker in _DEATH_MARKERS):
-        return "present", death_time
-    if (
-        status and any(marker in status for marker in _ALIVE_DISCHARGE_MARKERS)
-    ) or discharge_rows:
-        return "absent", None
-    return "unknown", None
-
-
-def _affirmative_death_record_refs(
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore,
-    registration_rows: Sequence[Mapping[str, Any]],
-) -> tuple[tuple[str, ...], bool]:
-    """返回明确死亡证据及日期/时刻是否矛盾。"""
-    from .basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
-
-    try:
-        records = materials.document_rows("death_record", snapshot=snapshot)
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return (), False
-    dates: set[date] = set()
-    times: set[datetime] = set()
-    proof: list[str] = []
-    unparseable = False
-    for ref, row in (*records, *(("", row) for row in registration_rows)):
-        row_times: list[datetime] = []
-        row_dates: list[date] = []
-        for field in ("death_datetime", "death_time"):
-            value = row.get(field)
-            if not _clean(value):
-                continue
-            if (moment := parse_authoritative_datetime(value)) is not None:
-                row_times.append(moment)
-            elif (day := parse_authoritative_date(value)) is not None:
-                row_dates.append(day)
-            else:
-                unparseable = True
-        if ref:
-            row_times.extend(
-                moment for value in death_times_from_body(row)
-                if (moment := parse_authoritative_datetime(value)) is not None
-            )
-        times.update(row_times)
-        dates.update((*row_dates, *(moment.date() for moment in row_times)))
-        if ref and (row_times or row_dates):
-            proof.append(ref)
-    conflict = len(dates) > 1 or len(times) > 1
-    return (() if conflict or unparseable or len(proof) > 128 else tuple(proof)), conflict
-
-
-def _registration_discharge_times(
-    registration_rows: Sequence[Mapping[str, Any]],
-) -> tuple[datetime, ...]:
-    """收集登记来源中的唯一权威出院时间，供061冲突关闭使用。"""
-
-    return tuple(
-        sorted(
-            {
-                parsed
-                for row in registration_rows
-                if (
-                    parsed := _parse_datetime(
-                        row.get("discharge_datetime") or row.get("discharge_time")
-                    )
-                )
-                is not None
-            }
-        )
-    )
-
-
-def _row_text(row: Mapping[str, Any]) -> str:
-    return "\n".join(
-        _clean(row.get(key))
-        for key in ("record_content", "discharge_order", "document_title")
-        if _clean(row.get(key))
-    )
 
 
 def _has_explicit_diagnosis_change_event(text: str) -> bool:
@@ -839,12 +555,6 @@ async def _assess_diagnosis_change_documentation(
     }, extraction
 
 
-def _is_ghost_death_row(row: Mapping[str, Any]) -> bool:
-    """过滤全部业务正文与时间字段均为 NULL/空的死亡记录幽灵行。"""
-
-    return not any(_clean(row.get(field)) for field in _GHOST_DEATH_RECORD_SUBSTANTIVE_FIELDS)
-
-
 def _is_metadata_bare_untimed_death_duplicate(row: Mapping[str, Any]) -> bool:
     """识别 PDF 补录的无时间/无状态纯正文重复行（visit_type='I' 或无 document_id 且所有元数据时间与状态列均为空）。"""
 
@@ -887,46 +597,6 @@ def _filter_death_rows_for_timeliness(
                 continue
         kept.append(row)
     return tuple(kept) or tuple(death_rows)
-
-
-def _is_empty_template_discharge_order(value: Any) -> bool:
-    cleaned = _clean(value)
-    if not cleaned:
-        return True
-    stripped = _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN.sub("", cleaned)
-    stripped = re.sub(r"[\s:：。，,;；、\-_/]+", "", stripped)
-    return not stripped
-
-
-def _is_empty_discharge_shell_for_course(row: Mapping[str, Any]) -> bool:
-    """判断出院记录是否为无诊疗正文的空壳行（避免 08-01-05 对空壳误判不合规）。"""
-
-    narrative_fields = (
-        "record_content",
-        "treatment_course",
-        "admission_condition",
-        "discharge_condition",
-        "discharge_sympton_condition",
-        "positive_assist_exam",
-        "condition_transform",
-    )
-    if not any(_clean(row.get(field)) for field in narrative_fields):
-        return _is_empty_template_discharge_order(row.get("discharge_order"))
-    if "record_content" in row and not _clean(row.get("record_content")) and not _clean(row.get("treatment_course")):
-        return True
-    return False
-
-
-def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:
-    """判断出院记录正文是否缺失（用于 08-01-02 防止对空正文壳行误报漏写带药）。"""
-
-    if row.get("discharge_medications") is not None:
-        return False
-    if "record_content" in row and not _clean(row.get("record_content")):
-        return True
-    return not _clean(row.get("record_content")) and _is_empty_template_discharge_order(
-        row.get("discharge_order")
-    )
 
 
 def _resolve_death_discussion_horizon_rows(
@@ -1042,353 +712,6 @@ def _diagnosis_sequence(rows: Sequence[Mapping[str, Any]]) -> tuple[tuple[str, .
     return tuple(name for _, name in sorted(zip(positions, names))), None
 
 
-_DISCHARGE_MEDICATION_REQUIRED_GROUPS = (
-    ("drug_name", "generic_name", "name"),
-    ("dose", "single_dose"),
-    ("route", "drug_apply_method"),
-    ("duration", "usage_time", "frequency"),
-)
-
-
-# 院方口径（2026-10-10）：片剂、胶囊、糖浆（及名称已写明口服的制剂）未写给药途径时按剂型
-# 默认口服；2026-10-20 用户确认口服颗粒剂沿用该口径，外用、冲洗等用途不推定。
-_ORAL_DOSAGE_FORM_PATTERN = re.compile(r"(?:片|胶囊|糖浆|口服液|口服溶液|颗粒)")
-_NON_ORAL_TABLET_PATTERN = re.compile(r"(?:舌下片|含片|阴道片|泡腾片|贴片)")
-_NON_ORAL_GRANULE_PATTERN = re.compile(r"(?:外用|外洗|冲洗|含漱|漱口|灌肠|阴道|直肠|外敷|湿敷)")
-_SAFE_MEDICATION_IDENTITY_SUFFIX = r"(?:钙|钠|镁)?(?:肠溶|缓释|控释|软)?(?:片|胶囊|颗粒|糖浆|口服液)"
-
-
-@dataclass(frozen=True)
-class _FormalDischargeMedication:
-    display_name: str
-    identity_names: tuple[str, ...]
-
-
-def _with_dosage_form_oral_route(
-    medications: Sequence[Mapping[str, Any]],
-    *, oral_prescription_names: Sequence[str] = (), source_text: str = "",
-) -> list[Mapping[str, Any]]:
-    result: list[Mapping[str, Any]] = []
-    for item in medications:
-        if (
-            not any(_clean(item.get(key)) for key in ("route", "drug_apply_method"))
-            and _medication_has_oral_form(item, oral_prescription_names, source_text)
-        ):
-            result.append({**item, "route": "口服（按剂型推定）"})
-        else:
-            result.append(item)
-    return result
-
-
-def _medication_has_oral_form(item: Mapping[str, Any], prescription_names: Sequence[str], source_text: str = "") -> bool:
-    name = _clean(" ".join(_clean(item.get(key)) for key in ("drug_name", "generic_name", "name")))
-    if _NON_ORAL_GRANULE_PATTERN.search(name) or re.search(r"注射|滴眼|滴耳|舌下|含片|贴片|泡腾", name):
-        return False
-    if _oral_dosage_form(name):
-        return True
-    # 最短药名引文可能不带紧随其后的“(5mg/片)”规格，仍以同一药名的唯一原文为准。
-    if name and source_text.count(name) == 1 and re.search(
-        re.escape(name) + r"\s*[（(][^）)；;。\n]{0,35}/片\s*[）)]", source_text,
-    ):
-        return True
-    # 原文计量单位明确为片剂时也可应用默认口服；不覆盖外用或特殊给药剂型。
-    if re.search(r"\d\s*片", _clean(item.get("dose"))) and not re.search(
-        r"外用|外敷|阴道|舌下|含服|含片|贴片|泡腾", name
-    ):
-        return True
-    if len(name) < 3 or re.search(r"注射|外用|滴眼|滴耳|舌下|含片|复方", name):
-        return False
-    # 仅补剂型缩写：品牌/规格括号去掉后，药物名称及已知剂型后缀须完整对应。
-    for prescribed_name in prescription_names:
-        normalized = re.sub(r"[（(][^）)]*[）)]", "", prescribed_name).strip()
-        if re.fullmatch(re.escape(name) + _SAFE_MEDICATION_IDENTITY_SUFFIX, normalized):
-            return True
-    return False
-
-
-def _is_effective_discharge_prescription(row: Mapping[str, Any]) -> bool:
-    return (
-        _clean(row.get("order_type")) == "出院带药"
-        and _clean(row.get("order_status")) in {"新开", "执行", "执行中", "核实", "完成"}
-        and _clean(row.get("is_deleted")).lower() not in {"1", "true"}
-    )
-
-
-def _discharge_oral_prescription_names(materials: Luxian0609EvidenceMaterialStore) -> tuple[str, ...]:
-    """只读同次就诊正式出院处方，仅用于确定口服剂型，不补剂量或频次。"""
-    try:
-        prescriptions = materials.rows("inpat_prescription")
-        items = materials.rows("inpat_prescription_item")
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return ()
-    eligible = {
-        _clean(row.get("prescription_id")) for row in prescriptions
-        if _clean(row.get("prescription_id")) and _is_effective_discharge_prescription(row)
-    }
-    grouped: dict[str, list[Mapping[str, Any]]] = {}
-    for item in items:
-        if _clean(item.get("prescription_id")) not in eligible or _clean(item.get("is_deleted")).lower() in {"1", "true"}:
-            continue
-        name = _clean(item.get("generic_name") or item.get("brand_name"))
-        grouped.setdefault(name, []).append(item)
-    return tuple(name for name, rows in grouped.items() if name and _oral_dosage_form(name)
-                 and all(_clean(row.get("drug_apply_method")).lower() in {"口服", "po"} for row in rows))
-
-
-def _formal_discharge_prescription_medications(
-    materials: Luxian0609EvidenceMaterialStore,
-) -> tuple[tuple[_FormalDischargeMedication, ...], str, int]:
-    """读取同次就诊正式有效出院处方；名称缺失时保守返回资料缺口。"""
-
-    try:
-        prescriptions = materials.rows("inpat_prescription")
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return (), "source_unavailable", 0
-    eligible = {
-        _clean(row.get("prescription_id")) for row in prescriptions
-        if _clean(row.get("prescription_id")) and _is_effective_discharge_prescription(row)
-    }
-    if not eligible:
-        return (), "", 0
-    try:
-        items = materials.rows("inpat_prescription_item")
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return (), "source_unavailable", 0
-    result: list[_FormalDischargeMedication] = []
-    seen_item_ids: set[str] = set()
-    unnamed = 0
-    for item in items:
-        if (
-            _clean(item.get("prescription_id")) not in eligible
-            or _clean(item.get("is_deleted")).lower() in {"1", "true"}
-        ):
-            continue
-        item_id = _clean(item.get("prescription_item_id"))
-        if item_id and item_id in seen_item_ids:
-            continue
-        if item_id:
-            seen_item_ids.add(item_id)
-        names = tuple(dict.fromkeys(
-            name for name in (
-                _clean(item.get("generic_name")), _clean(item.get("brand_name")),
-            ) if name and len(name) <= 160 and "\n" not in name and "\r" not in name
-        ))
-        if not names:
-            unnamed += 1
-            continue
-        existing_index = next((
-            index for index, existing in enumerate(result)
-            if set(existing.identity_names) & set(names)
-        ), None)
-        if existing_index is None:
-            result.append(_FormalDischargeMedication(names[0], names))
-        else:
-            existing = result[existing_index]
-            result[existing_index] = _FormalDischargeMedication(
-                existing.display_name, tuple(dict.fromkeys((*existing.identity_names, *names))),
-            )
-    if unnamed:
-        return tuple(result), "identity_missing", unnamed
-    if len(result) > 20:
-        return (), "too_many_items", len(result)
-    return tuple(result), "", 0
-
-
-def _medication_identity_matches(documented_name: Any, prescription_name: Any) -> bool:
-    """只接受精确药名或现有有限盐型/剂型后缀，不做泛品牌、片段或相似匹配。"""
-
-    # 正文与处方同口径去掉括注（如采购标记“(JC)”、规格），否则正文照抄处方名时
-    # 永远对不上（1022 C17）。
-    documented = re.sub(r"[（(][^）)]*[）)]", "", _clean(documented_name)).strip()
-    prescribed = re.sub(r"[（(][^）)]*[）)]", "", _clean(prescription_name)).strip()
-    if not documented or not prescribed:
-        return False
-    if documented == prescribed:
-        return True
-    # 正文剂型写法与处方不同（“丁苯酞胶囊”对“丁苯酞软胶囊”）时按去剂型后的药名比对。
-    base = re.sub(_SAFE_MEDICATION_IDENTITY_SUFFIX + r"$", "", documented)
-    if len(base) < 3:
-        return False
-    return bool(re.fullmatch(
-        re.escape(base) + _SAFE_MEDICATION_IDENTITY_SUFFIX, prescribed,
-    ))
-
-
-def _unmatched_formal_discharge_medication_names(
-    medications: Sequence[Mapping[str, Any]],
-    prescriptions: Sequence[_FormalDischargeMedication],
-) -> tuple[str, ...]:
-    """一对一绑定正文药物与正式处方，返回处方中未写入正文的受控单药名。"""
-
-    available_documented = set(range(len(medications)))
-    missing: list[str] = []
-    for prescription in prescriptions:
-        matched_index = next((
-            index for index in available_documented
-            if any(
-                _medication_identity_matches(
-                    next((_clean(medications[index].get(key)) for key in ("drug_name", "generic_name", "name")
-                          if _clean(medications[index].get(key))), ""),
-                    identity_name,
-                )
-                for identity_name in prescription.identity_names
-            )
-        ), None)
-        if matched_index is None:
-            if prescription.display_name not in missing:
-                missing.append(prescription.display_name)
-        else:
-            available_documented.remove(matched_index)
-    return tuple(missing)
-
-
-def _oral_dosage_form(name: Any) -> bool:
-    text = _clean(name)
-    return (
-        bool(_ORAL_DOSAGE_FORM_PATTERN.search(text))
-        and not _NON_ORAL_TABLET_PATTERN.search(text)
-        and not ("颗粒" in text and _NON_ORAL_GRANULE_PATTERN.search(text))
-    )
-
-
-def _with_oral_route_uncertainty_resolved(extraction: Any, *, oral_prescription_names: Sequence[str] = (), source_text: str = "") -> Any:
-    """口服剂型未写途径按院方口径推定口服，模型对途径的“不确定”不再阻断判定。
-
-    仅当全部不确定字段都是口服剂型药物的给药途径时升级为 ready；药名、剂量、
-    用药时间不确定或非口服剂型的途径不确定，仍保持 unknown。
-    同时纠正明确口服剂型的 route=missing，避免其他字段不确定时提前报错缺给药途径。
-    """
-
-    if extraction.state not in {"unknown", "ready"} or not extraction.field_assertions:
-        return extraction
-    medications = _with_dosage_form_oral_route(extraction.medications, oral_prescription_names=oral_prescription_names, source_text=source_text)
-    assertions = tuple(
-        {**fields, "route": "present"} if _clean(medication.get("route")) else fields
-        for medication, fields in zip(medications, extraction.field_assertions)
-    )
-    unresolved = any(value == "uncertain" for fields in assertions for value in fields.values())
-    return replace(extraction, medications=tuple(medications), field_assertions=assertions,
-                   state="unknown" if unresolved else "ready",
-                   reason_code=extraction.reason_code if unresolved else "discharge_medications_extracted")
-
-
-def _discharge_medications_complete(medications: Sequence[Mapping[str, Any]]) -> bool:
-    return bool(medications) and all(
-        all(any(_clean(item.get(key)) for key in group) for group in _DISCHARGE_MEDICATION_REQUIRED_GROUPS)
-        for item in medications
-    )
-
-
-def _structured_discharge_medications(
-    rows: Sequence[Mapping[str, Any]],
-) -> tuple[list[Mapping[str, Any]] | None, str, tuple[int, ...]]:
-    labels = {
-        "药品名称": "drug_name",
-        "用药剂量": "dose",
-        "给药途径": "route",
-        "用药时间": "duration",
-    }
-    label_pattern = re.compile(r"(药品名称|用药剂量|给药途径|用药时间)\s*[:：]")
-    medications: list[Mapping[str, Any]] = []
-    selected_indexes: list[int] = []
-    has_discharge_instruction = False
-    has_unresolved_medications = False
-    for index, row in enumerate(rows):
-        structured = row.get("discharge_medications")
-        if structured is not None:
-            selected_indexes.append(index)
-            has_discharge_instruction = True
-            if (
-                isinstance(structured, Sequence)
-                and not isinstance(structured, (str, bytes))
-                and all(isinstance(item, Mapping) for item in structured)
-            ):
-                medications.extend(structured)
-            else:
-                has_unresolved_medications = True
-            continue
-        value = _clean(row.get("discharge_order"))
-        if not value:
-            continue
-        has_discharge_instruction = True
-        if not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(value):
-            continue
-        selected_indexes.append(index)
-        matches = list(label_pattern.finditer(value))
-        if not matches:
-            has_unresolved_medications = True
-            continue
-        # 多药固定标签只接受以药名开头的逐药分组；前置字段归属不明时交给受控抽取。
-        multiple_names = sum(match.group(1) == "药品名称" for match in matches) > 1
-        if multiple_names and matches[0].group(1) != "药品名称":
-            has_unresolved_medications = True
-            continue
-        parsed: dict[str, str] = {}
-        row_medications: list[Mapping[str, Any]] = []
-        for position, match in enumerate(matches):
-            key = labels[match.group(1)]
-            if key == "drug_name" and key in parsed:
-                row_medications.append(parsed)
-                parsed = {}
-            if key in parsed:
-                has_unresolved_medications = True
-                break
-            end = matches[position + 1].start() if position + 1 < len(matches) else len(value)
-            parsed[key] = re.split(r"[；;\n]", value[match.end():end].lstrip(), maxsplit=1)[0].strip()
-        else:
-            row_medications.append(parsed)
-            medications.extend(row_medications)
-    if has_unresolved_medications or not has_discharge_instruction:
-        return None, "required_field_missing", tuple(selected_indexes) or tuple(range(len(rows)))
-    return medications, "", tuple(selected_indexes)
-
-
-async def _resolve_multi_record_discharge_medications(
-    rows: Sequence[Mapping[str, Any]],
-    llm_client: Any,
-    extractions: list[Any],
-) -> tuple[str, str, list[Mapping[str, Any]], tuple[int, ...]] | None:
-    """多份出院记录：以带药明细完整的记录为准，笼统用药叮嘱不再阻断核对。
-
-    业务确认：同次住院一份写有完整带药明细时，其他只写“继续服药”等未指明
-    具体药物的记录不使整体资料不足；但任何记录中出现的具体药物仍须并入核对，
-    不能被完整那份掩盖。返回 None 表示不适用本路径，沿用原资料缺口。
-    返回 (终态, 原因, 药物, 选中行)：终态非空时直接以该状态交付。
-    """
-
-    parsed = [_structured_discharge_medications((row,)) for row in rows]
-    if not any(
-        not error and medications and _discharge_medications_complete(medications)
-        for medications, error, _ in parsed
-    ):
-        return None
-    medications: list[Mapping[str, Any]] = []
-    indexes: list[int] = []
-    for index, (row, (row_medications, error, _)) in enumerate(zip(rows, parsed)):
-        if not error:
-            if row_medications:
-                medications.extend(row_medications)
-                indexes.append(index)
-            continue
-        # 结构化字段格式非法不属于笼统叮嘱，保持原资料缺口。
-        if row.get("discharge_medications") is not None:
-            return None
-        extraction = _with_oral_route_uncertainty_resolved(
-            await extract_discharge_medications(str(row.get("discharge_order") or ""), llm_client)
-        )
-        extractions.append(extraction)
-        if extraction.state in {"technical_error", "data_gap"}:
-            return extraction.state, extraction.reason_code, [], ()
-        if extraction.state == "absent" or not extraction.medications:
-            # 明确无带药或未指明任何具体药物：笼统叮嘱，由完整记录覆盖。
-            continue
-        if extraction.state == "unknown":
-            return "uncertain", extraction.reason_code, [], ()
-        medications.extend(extraction.medications)
-        indexes.append(index)
-    return "", "", medications, tuple(indexes)
-
-
 @dataclass(frozen=True)
 class NativeExtendedDocumentExecutionResult:
     results: tuple[dict[str, Any], ...]
@@ -1502,12 +825,6 @@ async def _execute_extended_document_group(
     llm_client: Any = None,
     **_: Any,
 ) -> NativeExtendedDocumentExecutionResult:
-    course_content_extraction = None
-    medication_extraction = None
-    # 多份出院记录时对无法解析的自由文本逐份抽取，用量一并计入。
-    other_medication_extractions: list[Any] = []
-    discharge_approval_extraction = None
-    course_body_extractions: list[CourseBodyExtraction] = []
     diagnosis_change_extraction = None
     diagnosis_scope_extraction = None
     diagnosis_equivalence_extraction = None
@@ -1573,6 +890,25 @@ async def _execute_extended_document_group(
             completion_tokens=postoperative_only.completion_tokens,
             total_tokens=postoperative_only.total_tokens,
             api_time=postoperative_only.api_time,
+        )
+    if set(selected).issubset(DISCHARGE_RULE_IDS):
+        discharge_only = await execute_discharge_family(
+            rule_ids=selected,
+            evidence_snapshot=evidence_snapshot,
+            evidence_materials=evidence_materials,
+            llm_client=llm_client,
+            source_cache=group_source_cache,
+        )
+        return NativeExtendedDocumentExecutionResult(
+            results=discharge_only.pending_results,
+            planned_rule_ids=selected,
+            decisions=discharge_only.decisions,
+            customer_display_facts=discharge_only.display_facts,
+            llm_call_count=discharge_only.llm_call_count,
+            prompt_tokens=discharge_only.prompt_tokens,
+            completion_tokens=discharge_only.completion_tokens,
+            total_tokens=discharge_only.total_tokens,
+            api_time=discharge_only.api_time,
         )
 
     registration_rows, registration_error = _source_rows(
@@ -1706,25 +1042,6 @@ async def _execute_extended_document_group(
         death_rows=death_rows,
         discharge_rows=discharge_rows,
     )
-    ordinary_discharge_rule_ids = {"LX0609-08-01-01", "LX0609-08-02-01", "LX0609-08-02-02"}
-    death_discharge_exclusion_refs = ()
-    conflicting_death_time = False
-    conflicting_discharge_outcome = False
-    conflicting_discharge_condition = False
-    if ordinary_discharge_rule_ids.intersection(selected) and death_state == "present":
-        death_discharge_exclusion_refs, conflicting_death_time = _affirmative_death_record_refs(
-            evidence_snapshot, evidence_materials, registration_rows,
-        )
-        conflicting_discharge_outcome = bool(death_discharge_exclusion_refs) and any(
-            any(marker in _clean(row.get(field)) for marker in _EXPLICIT_ALIVE_DISCHARGE_MARKERS)
-            and not any(marker in _clean(row.get(field)) for marker in _DEATH_MARKERS)
-            for row in registration_rows
-            for field in ("patient_status", "discharge_status", "discharge_type")
-        )
-        conflicting_discharge_condition = bool(death_discharge_exclusion_refs) and any(
-            _clean(row.get("discharge_condition")) in {"治愈", "好转", "未愈", "存活"}
-            for row in discharge_rows
-        )
     if (
         death_state == "unknown"
         and registration_rows
@@ -1787,48 +1104,21 @@ async def _execute_extended_document_group(
     )
 
     postoperative_outcomes: list[Any] = []
+    discharge_outcomes: list[Any] = []
 
     for rule_id in selected:
-        if rule_id == "LX0609-08-01-05":
-            if death_state == "present" and not (death_error or registration_error):
-                # 死亡病例（含有效死亡记录）不适用出院记录诊疗经过核对，与 08-01-01/02 口径一致。
-                decisions.append(_decision(
-                    rule_id=rule_id, snapshot=evidence_snapshot,
-                    source_keys=("discharge_record",), final_state="not_applicable",
-                    reason_code="eligibility_not_met",
-                ))
-                display.append((rule_id, {
-                    "verification_kind": "discharge_course_pending",
-                    "state": "not_applicable",
-                }))
-                continue
-            if (
-                not discharge_error
-                and discharge_rows
-                and all(_is_empty_discharge_shell_for_course(row) for row in discharge_rows)
-            ):
-                # 空壳出院记录缺少诊疗经过正文，不得判定不合规，应降级 data_gap。
-                decisions.append(_decision(
-                    rule_id=rule_id, snapshot=evidence_snapshot,
-                    source_keys=("discharge_record",), final_state="data_gap",
-                    reason_code="source_readiness_unproven",
-                ))
-                display.append((rule_id, {
-                    "verification_kind": "discharge_course_pending",
-                    "state": "data_gap",
-                }))
-                continue
-            course_content_extraction = await evaluate_discharge_course_content(
-                snapshot=evidence_snapshot, materials=evidence_materials, llm_client=llm_client,
+        if rule_id in DISCHARGE_RULE_IDS:
+            discharge_outcome = await execute_discharge_family(
+                rule_ids=(rule_id,),
+                evidence_snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+                llm_client=llm_client,
+                source_cache=group_source_cache,
             )
-            outcome = course_content_extraction
-            decisions.append(_decision(
-                rule_id=rule_id, snapshot=evidence_snapshot,
-                source_keys=("discharge_record",), final_state=outcome.state,
-                reason_code=outcome.reason, document_refs=outcome.refs,
-                exact_document_refs=bool(outcome.refs),
-            ))
-            display.append((rule_id, outcome.facts))
+            discharge_outcomes.append(discharge_outcome)
+            pending_results.extend(discharge_outcome.pending_results)
+            display.extend(discharge_outcome.display_facts)
+            decisions.extend(discharge_outcome.decisions)
             continue
 
         if rule_id == "LX0609-03-02-01":
@@ -2015,10 +1305,6 @@ async def _execute_extended_document_group(
             if rule_id in antimicrobial_display_by_rule:
                 display.append((rule_id, antimicrobial_display_by_rule[rule_id]))
             decisions.append(antimicrobial_decisions_by_rule[rule_id])
-            continue
-
-        if rule_id == "LX0609-08-01-03":
-            pending_results.append(build_luxian_0609_pending_definition_result(rule_id))
             continue
 
         if rule_id == "LX0609-07-01-03":
@@ -2608,476 +1894,6 @@ async def _execute_extended_document_group(
             )
             continue
 
-        if rule_id in ordinary_discharge_rule_ids:
-            outcome_conflict = conflicting_discharge_outcome or conflicting_discharge_condition
-            if outcome_conflict or conflicting_death_time or death_state == "conflict":
-                decisions.append(_decision(
-                    rule_id=rule_id, snapshot=evidence_snapshot,
-                    source_keys=(
-                        "inpat_registration", "death_record",
-                        *(("discharge_record",) if conflicting_discharge_condition else ()),
-                    ),
-                    final_state="data_gap", reason_code=(
-                        "association_failed" if outcome_conflict else "authoritative_time_conflict"
-                    ),
-                ))
-                continue
-            if (
-                death_discharge_exclusion_refs
-                and not (death_error or registration_error or discharge_error)
-                and (source_scope("inpat_registration") or {}).get("status")
-                not in {"table_missing", "columns_missing"}
-            ):
-                decisions.append(_decision(
-                    rule_id=rule_id, snapshot=evidence_snapshot, source_keys=(),
-                    final_state="not_applicable", reason_code="trigger_absent_complete",
-                    document_refs=death_discharge_exclusion_refs, exact_document_refs=True,
-                    affirmative_applicability=True,
-                ))
-                continue
-
-        if rule_id == "LX0609-08-01-01":
-            discharge_horizon_error = (
-                horizon_error
-                if horizon_error in _BLOCKING_DISCHARGE_HORIZON_ERRORS
-                else ""
-            )
-            registration_discharge_times = _registration_discharge_times(
-                registration_rows
-            )
-            registration_time_conflicts = (
-                registration_discharge_times
-                if len(registration_discharge_times) > 1
-                else ()
-            )
-            discharge_time, discharge_time_source = _discharge_time_with_source(
-                registration_rows,
-                discharge_rows,
-                horizon_rows,
-                discharge_horizon_error,
-            )
-            if discharge_time_source == "evaluation_context.horizon":
-                registration_time_conflicts = ()
-            outcome = evaluate_discharge_documentation_timeliness(
-                death_state=death_state,
-                death_error=death_error,
-                registration_error=(
-                    registration_error or discharge_horizon_error
-                    or ("authoritative_time_missing" if discharge_time_source.endswith(("date_only", "horizon_date_only")) else "")
-                ),
-                discharge_error=discharge_error,
-                discharge_time=(
-                    None
-                    if registration_time_conflicts
-                    else discharge_time
-                ),
-                discharge_time_source=(
-                    "" if registration_time_conflicts else discharge_time_source
-                ),
-                discharge_rows=discharge_rows,
-                registration_time_conflicts=registration_time_conflicts,
-            )
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            source_keys = (
-                ("inpat_registration", "death_record")
-                if death_state == "present" or (death_state == "unknown" and death_error)
-                else ("inpat_registration", "discharge_record")
-            )
-            discharge_document_refs: tuple[str, ...] = ()
-            discharge_rows_were_consumed = (
-                death_state != "present"
-                and not (death_state == "unknown" and death_error)
-                and not registration_error
-                and not discharge_error
-                and not registration_time_conflicts
-                and discharge_time is not None
-            )
-            if discharge_rows_were_consumed:
-                try:
-                    discharge_document_refs = tuple(
-                        reference
-                        for reference, _row in evidence_materials.document_rows(
-                            "discharge_record", snapshot=evidence_snapshot
-                        )
-                    )
-                except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-                    discharge_document_refs = ()
-            has_explicit_late_document = (
-                outcome.reason_code == "threshold_exceeded"
-                and outcome.display_facts is not None
-                and any(
-                    _clean(row.get("record_content") or row.get("content"))
-                    and (completion := _parse_datetime(authoritative_document_time_value(row))) is not None
-                    and completion.isoformat(sep=" ") == outcome.display_facts["record_time"]
-                    for row in discharge_rows
-                )
-            )
-            if (
-                (outcome.final_state == "compliant" or has_explicit_late_document)
-                and discharge_document_refs
-                and discharge_time_source in {
-                    "evaluation_context.horizon", "discharge_record.discharge_datetime",
-                    "discharge_record.discharge_time",
-                }
-                and (source_scope("inpat_registration") or {}).get("status") == "empty_unconfirmed"
-                and any(
-                    item.source_key == "inpat_registration"
-                    and item.query_state.value == "empty"
-                    and item.completeness is SourceCompleteness.COMPLETE
-                    for item in evidence_snapshot.observations
-                )
-            ):
-                # 备用登记正常零行时，采用实际锚点及已核对的出院记录版本。
-                source_keys = ("discharge_record", "evaluation_context.horizon") if (
-                    discharge_time_source == "evaluation_context.horizon"
-                ) else ("discharge_record",)
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=source_keys,
-                    final_state=outcome.final_state,
-                    reason_code=outcome.reason_code,
-                    document_refs=discharge_document_refs,
-                )
-            )
-            continue
-
-        if rule_id == "LX0609-08-01-02":
-            prescription_source_keys = ("inpat_prescription", "inpat_prescription_item")
-            oral_prescription_names = _discharge_oral_prescription_names(evidence_materials)
-            (
-                formal_prescription_medications,
-                formal_prescription_error,
-                affected_prescription_item_count,
-            ) = _formal_discharge_prescription_medications(evidence_materials)
-            if death_state == "present" and not (death_error or registration_error or discharge_error):
-                decisions.append(
-                    _decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=("inpat_registration", "discharge_record"),
-                        final_state="not_applicable",
-                        reason_code="trigger_absent_complete",
-                    )
-                )
-                continue
-            if discharge_error:
-                decisions.append(
-                    _decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=("discharge_record",),
-                        final_state="data_gap",
-                        reason_code=discharge_error,
-                    )
-                )
-                continue
-            if not discharge_rows:
-                decisions.append(
-                    _decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=("discharge_record",),
-                        final_state="not_applicable",
-                        reason_code="trigger_absent_complete",
-                    )
-                )
-                continue
-            body_only_medication_scope = (
-                any(_clean(row.get("discharge_order_source")).startswith("record_content:")
-                    for row in discharge_rows)
-                and not formal_prescription_medications
-                and formal_prescription_error == "source_unavailable"
-                and all(
-                    observation.query_state.value in {"unavailable", "empty"}
-                    for observation in evidence_snapshot.observations
-                    if observation.source_key in prescription_source_keys
-                )
-            )
-            normal_empty_prescriptions = all(
-                (source_scope(source) or {}).get("status") == "empty_unconfirmed"
-                and any(
-                    observation.source_key == source
-                    and observation.query_state.value == "empty"
-                    and observation.completeness is SourceCompleteness.COMPLETE
-                    for observation in evidence_snapshot.observations
-                )
-                for source in prescription_source_keys
-            )
-            body_only_medication_scope = body_only_medication_scope or normal_empty_prescriptions
-            if body_only_medication_scope:
-                # 只核对实际出院文书的带药内容，不把未知处方范围报成“处方0项”。
-                formal_prescription_error = ""
-            (
-                medications,
-                medication_error,
-                selected_discharge_row_indexes,
-            ) = _structured_discharge_medications(
-                discharge_rows
-            )
-            if medication_error and len(discharge_rows) > 1:
-                resolved = await _resolve_multi_record_discharge_medications(
-                    discharge_rows, llm_client, other_medication_extractions,
-                )
-                if resolved is not None:
-                    resolved_state, resolved_reason, resolved_medications, resolved_indexes = resolved
-                    if resolved_state:
-                        decisions.append(_decision(
-                            rule_id=rule_id, snapshot=evidence_snapshot,
-                            source_keys=("discharge_record",), final_state=resolved_state,
-                            reason_code=resolved_reason,
-                        ))
-                        continue
-                    medications, medication_error = resolved_medications, ""
-                    selected_discharge_row_indexes = resolved_indexes
-            use_unstructured_extraction = (
-                medication_error
-                and len(discharge_rows) == 1
-                and discharge_rows[0].get("discharge_medications") is None
-                and bool(_clean(discharge_rows[0].get("discharge_order")))
-            )
-            if use_unstructured_extraction:
-                # 模型输入明确只有这一行；来源选择不依赖模型输出。
-                selected_discharge_row_indexes = (0,)
-            selected_discharge_document_refs: tuple[str, ...] = ()
-            original_discharge_rows = evidence_materials.rows("discharge_record")
-            try:
-                discharge_document_rows = evidence_materials.document_rows(
-                    "discharge_record", snapshot=evidence_snapshot
-                )
-            except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-                discharge_document_rows = ()
-            selected_refs: list[str] = []
-            if (
-                len(original_discharge_rows)
-                == len(discharge_rows)
-                == len(discharge_document_rows)
-            ):
-                for selected_index in selected_discharge_row_indexes:
-                    if not 0 <= selected_index < len(original_discharge_rows):
-                        selected_refs = []
-                        break
-                    selected_material_row = original_discharge_rows[selected_index]
-                    matching_refs = tuple(
-                        reference
-                        for reference, material_row in discharge_document_rows
-                        if material_row is selected_material_row
-                    )
-                    if len(matching_refs) != 1:
-                        selected_refs = []
-                        break
-                    selected_refs.append(matching_refs[0])
-            selected_discharge_document_refs = tuple(selected_refs)
-            # 仅在结构化资料缺失且固定标签无法解析时裁剪出院医嘱。
-            # 多份记录不能猜选一份；不覆盖已提供但格式非法的结构化字段。
-            explicit_no_medications = False
-            grounded_no_medications = False
-            positive_body_defect = False
-            if use_unstructured_extraction:
-                medication_extraction = _with_oral_route_uncertainty_resolved(
-                    await extract_discharge_medications(
-                        str(discharge_rows[0]["discharge_order"]), llm_client
-                    ), oral_prescription_names=oral_prescription_names,
-                    source_text=str(discharge_rows[0]["discharge_order"]),
-                )
-                # 已确认药物的明确缺项足以证明不完整；未知字段不可冒充缺项。
-                if medication_extraction.state == "unknown":
-                    confirmed_missing_fields = sorted({
-                        name
-                        for assertions in medication_extraction.field_assertions
-                        if assertions.get("drug_name") == "present"
-                        for name, assertion in assertions.items()
-                        if assertion == "missing"
-                    })
-                    if confirmed_missing_fields:
-                        display.append((rule_id, {
-                            "verification_kind": "discharge_medication_completeness_check",
-                            "medication_count": sum(
-                                assertions.get("drug_name") == "present"
-                                for assertions in medication_extraction.field_assertions
-                            ),
-                            "required_fields": ["drug_name", "dose", "route", "duration"],
-                            "missing_fields": confirmed_missing_fields,
-                        }))
-                        decisions.append(_decision(
-                            rule_id=rule_id, snapshot=evidence_snapshot,
-                            source_keys=("discharge_record",),
-                            final_state="non_compliant",
-                            reason_code="requirement_violated",
-                            document_refs=selected_discharge_document_refs,
-                            exact_document_refs=bool(selected_discharge_document_refs),
-                            positive_document_refs=selected_discharge_document_refs,
-                        ))
-                        continue
-                if medication_extraction.state in {"ready", "absent"}:
-                    medications = list(medication_extraction.medications)
-                    medication_error = ""
-                    # absent=原文明确写明无出院带药（如拒绝带药），不同于出院记录对带药只字未提。
-                    explicit_no_medications = medication_extraction.state == "absent" and not medications
-                    if explicit_no_medications:
-                        medication_clauses = tuple(
-                            clause.strip()
-                            for clause in re.split(r"[。；;！!\n]", str(discharge_rows[0]["discharge_order"]))
-                            if _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(clause)
-                        )
-                        grounded_no_medications = bool(medication_clauses) and all(
-                            _EXPLICIT_NO_DISCHARGE_MEDICATION_PATTERN.fullmatch(clause)
-                            for clause in medication_clauses
-                        )
-                else:
-                    # 定向补核后仍不确定：按资料不足交付（uncertain 不得交付，2026-10-23 C15）。
-                    final_state = {
-                        "unknown": "data_gap",
-                        "data_gap": "data_gap",
-                        "technical_error": "technical_error",
-                    }[medication_extraction.state]
-                    display.append((rule_id, {
-                        "verification_kind": "discharge_medication_extraction_pending",
-                        "extraction_state": medication_extraction.state,
-                    }))
-                    decisions.append(_decision(
-                        rule_id=rule_id, snapshot=evidence_snapshot,
-                        source_keys=("discharge_record",),
-                        final_state=final_state,
-                        reason_code=(
-                            "semantic_extraction_unresolved" if medication_extraction.state == "unknown"
-                            else medication_extraction.reason_code
-                        ),
-                        document_refs=selected_discharge_document_refs,
-                    ))
-                    continue
-            if medication_error:
-                final_state, reason_code = "data_gap", medication_error
-            elif (
-                not medications
-                and not explicit_no_medications
-                and all(_is_empty_body_discharge_row(row) for row in discharge_rows)
-                and (
-                    bool(formal_prescription_medications)
-                    or all(
-                        _is_empty_template_discharge_order(row.get("discharge_order"))
-                        for row in discharge_rows
-                    )
-                )
-            ):
-                # 出院记录正文为空壳时，不得据正式处方反推“漏写带药”并判不合规，降级为资料不足。
-                final_state, reason_code = "data_gap", "required_field_missing"
-            elif not medications and (
-                explicit_no_medications
-                or (not formal_prescription_medications and not formal_prescription_error)
-            ):
-                # 既有口径：原文明确无带药时，正式处方不能把它改写成漏写（062处方一致性用例）；
-                # 只有出院记录未写任何带药、而正式出院处方存在时，才按整组漏写核对（F5）。
-                final_state, reason_code = "not_applicable", "trigger_absent_complete"
-            else:
-                required_groups = _DISCHARGE_MEDICATION_REQUIRED_GROUPS
-                medications = _with_dosage_form_oral_route(medications, oral_prescription_names=oral_prescription_names)
-                missing_fields = sorted({
-                    group[0]
-                    for item in medications
-                    for group in required_groups
-                    if not any(_clean(item.get(key)) for key in group)
-                })
-                positive_body_defect = any(
-                    _clean(item.get("drug_name"))
-                    and not _discharge_medications_complete((item,))
-                    for item in medications
-                )
-                if not missing_fields and formal_prescription_error:
-                    final_state, reason_code = "data_gap", "required_field_missing"
-                    display.append((rule_id, {
-                        "verification_kind": "discharge_medication_prescription_identity_gap",
-                        "gap_reason": formal_prescription_error,
-                        "affected_prescription_item_count": affected_prescription_item_count,
-                    }))
-                elif formal_prescription_error:
-                    # 正文已有确定缺项即可判不合规；处方范围未知时不发布“处方0项”等伪完整事实。
-                    final_state, reason_code = "non_compliant", "requirement_violated"
-                    display.append((rule_id, {
-                        "verification_kind": "discharge_medication_completeness_check",
-                        "medication_count": len(medications),
-                        "required_fields": ["drug_name", "dose", "route", "duration"],
-                        "missing_fields": missing_fields,
-                    }))
-                else:
-                    missing_drug_names = _unmatched_formal_discharge_medication_names(
-                        medications, formal_prescription_medications,
-                    )
-                    positive_body_defect = positive_body_defect and not missing_drug_names
-                    if missing_drug_names and "drug_name" not in missing_fields:
-                        missing_fields.append("drug_name")
-                        missing_fields.sort()
-                    complete = not missing_fields
-                    final_state = "compliant" if complete else "non_compliant"
-                    reason_code = (
-                        "requirement_satisfied" if complete else "requirement_violated"
-                    )
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                "verification_kind": "discharge_medication_completeness_check",
-                                "medication_count": len(medications),
-                                **({"prescription_medication_count": len(formal_prescription_medications),
-                                    "missing_drug_names": list(missing_drug_names)}
-                                   if not body_only_medication_scope else {}),
-                                "required_fields": [
-                                    "drug_name",
-                                    "dose",
-                                    "route",
-                                    "duration",
-                                ],
-                                "missing_fields": missing_fields,
-                            },
-                        )
-                    )
-            affirmative_no_medications = False
-            if grounded_no_medications and selected_discharge_document_refs:
-                prescription_rows, prescription_read_error = _source_rows(evidence_materials, "inpat_prescription")
-                items, item_read_error = _source_rows(evidence_materials, "inpat_prescription_item")
-                affirmative_no_medications = (
-                    not (prescription_read_error or item_read_error or formal_prescription_error)
-                    and not any(_is_effective_discharge_prescription(row) for row in prescription_rows)
-                    and (bool(prescription_rows) or not items)
-                    and all(
-                        (source_scope(source) or {}).get("status") not in {"table_missing", "columns_missing"}
-                        for source in prescription_source_keys
-                    )
-                )
-            exact_body_evidence = bool(selected_discharge_document_refs) and (
-                affirmative_no_medications
-                or (positive_body_defect and final_state == "non_compliant")
-                or (body_only_medication_scope and final_state == "compliant")
-            )
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=(
-                        ("discharge_record",)
-                        if reason_code == "trigger_absent_complete" or body_only_medication_scope
-                        else ("discharge_record", *prescription_source_keys)
-                    ),
-                    final_state=final_state,
-                    reason_code=reason_code,
-                    document_refs=(
-                        ()
-                        if reason_code == "trigger_absent_complete" and not affirmative_no_medications
-                        else selected_discharge_document_refs
-                    ),
-                    exact_document_refs=exact_body_evidence,
-                    positive_document_refs=(
-                        selected_discharge_document_refs
-                        if positive_body_defect and final_state == "non_compliant"
-                        else ()
-                    ),
-                    affirmative_applicability=affirmative_no_medications,
-                )
-            )
-            continue
-
         if rule_id in POSTOPERATIVE_RULE_IDS:
             postoperative_outcome = await execute_postoperative_family(
                 rule_ids=(rule_id,),
@@ -3089,449 +1905,6 @@ async def _execute_extended_document_group(
             postoperative_outcomes.append(postoperative_outcome)
             display.extend(postoperative_outcome.display_facts)
             decisions.extend(postoperative_outcome.decisions)
-            continue
-
-        if rule_id == "LX0609-08-02-01":
-            discharge_horizon_error = (
-                horizon_error
-                if horizon_error in _BLOCKING_DISCHARGE_HORIZON_ERRORS
-                else ""
-            )
-            course_discharge_time = _discharge_time(
-                registration_rows, discharge_rows, horizon_rows, discharge_horizon_error,
-            )
-            body_states = {}
-            body_issue = ""
-            qualified_body_refs: tuple[str, ...] = ()
-            if (death_state != "present" and not (death_state == "unknown" and death_error)
-                    and not (registration_error or discharge_horizon_error or discharge_error or daily_error or senior_error)
-                    and course_discharge_time is not None):
-                valid_dates = {course_discharge_time.date(), (course_discharge_time - timedelta(days=1)).date()}
-                dated_candidates = tuple(
-                    (source, ordinal, row)
-                    for source, rows in (("daily_course_record", daily_rows), ("senior_course_record", senior_rows))
-                    for ordinal, row in enumerate(rows)
-                    if (value := _row_time(row)) is not None and value.date() in valid_dates
-                )
-                if dated_candidates:
-                    candidates = (*dated_candidates, *(
-                        (source, ordinal, row)
-                        for source, rows in (("daily_course_record", daily_rows), ("senior_course_record", senior_rows))
-                        for ordinal, row in enumerate(rows) if _row_time(row) is None
-                    ))
-                    try:
-                        body_documents, body_refs = _course_body_candidate_inputs(
-                            snapshot=evidence_snapshot, materials=evidence_materials, candidates=candidates,
-                        )
-                    except (ValueError, EvidenceMaterialUnavailable):
-                        extraction = CourseBodyExtraction("data_gap", "source_readiness_unproven")
-                    else:
-                        extraction = await extract_course_body_facts(body_documents, llm_client)
-                        body_states = {key: extraction.states.get(ref, "unknown") for key, ref in body_refs.items()}
-                        qualified_body_refs = tuple(
-                            body_refs[(source, ordinal)]
-                            for source, ordinal, row in dated_candidates
-                            if body_states[(source, ordinal)] == "present"
-                            and not _clean(row.get("document_id") or row.get("id"))
-                        )[:8]
-                    course_body_extractions.append(extraction)
-                    body_issue = extraction.reason_code if extraction.state != "ready" else ""
-            outcome = evaluate_predischarge_course_presence(
-                death_state=death_state,
-                death_error=death_error,
-                registration_error=(
-                    registration_error or discharge_horizon_error
-                ),
-                discharge_error=discharge_error,
-                discharge_time=_discharge_time(
-                    registration_rows,
-                    discharge_rows,
-                    horizon_rows,
-                    discharge_horizon_error,
-                ),
-                daily_error=daily_error,
-                senior_error=senior_error,
-                daily_rows=daily_rows,
-                senior_rows=senior_rows,
-                clinical_body_states=body_states,
-                daily_scope_complete=daily_scope_complete,
-            )
-            if body_issue:
-                outcome = PredischargeCourseOutcome("technical_error" if extraction.state == "technical_error" else "data_gap", body_issue)
-            selected_course_document_ids: tuple[tuple[str, str], ...] = ()
-            if outcome.display_facts is not None:
-                display_facts = dict(outcome.display_facts)
-                raw_selected_refs = display_facts.pop("source_document_refs", ())
-                if isinstance(raw_selected_refs, (list, tuple)):
-                    selected_course_document_ids = tuple(
-                        (
-                            _clean(item.get("source_type")),
-                            _clean(item.get("source_document_id")),
-                        )
-                        for item in raw_selected_refs
-                        if isinstance(item, Mapping)
-                    )
-                display.append((rule_id, display_facts))
-            selected_document_refs = _selected_course_document_refs(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                selected_document_ids=selected_course_document_ids,
-            )
-            if outcome.final_state == "compliant":
-                selected_document_refs = (*selected_document_refs, *qualified_body_refs)[:8]
-                consumed_source_keys = (
-                    "daily_course_record",
-                    "senior_course_record",
-                )
-            elif outcome.final_state == "not_applicable" and death_state == "present":
-                # 067 的已登记可绑定来源是住院登记；死亡记录只用于门控，
-                # 不能作为本规则的客户文书或越过规则资料白名单。
-                consumed_source_keys = ("inpat_registration",)
-            elif outcome.final_state == "not_applicable":
-                consumed_source_keys = ("inpat_registration", "discharge_record")
-            elif outcome.final_state == "non_compliant":
-                consumed_source_keys = ("inpat_registration", "discharge_record", "daily_course_record", "senior_course_record")
-            else:
-                consumed_source_keys = ()
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=(
-                        "inpat_registration",
-                        "discharge_record",
-                        "daily_course_record",
-                        "senior_course_record",
-                    ),
-                    final_state=outcome.final_state,
-                    reason_code=outcome.reason_code,
-                    document_refs=_selected_course_or_consumed_source_refs(
-                        snapshot=evidence_snapshot,
-                        selected_document_refs=selected_document_refs,
-                        consumed_source_keys=consumed_source_keys,
-                    ),
-                    # 无 ID 时可使用已经核对的原行坐标；重复自然 ID 保持既有保守投影。
-                    exact_document_refs=True,
-                )
-            )
-            continue
-
-        if rule_id == "LX0609-08-02-02":
-            if death_state == "present":
-                decisions.append(
-                    _decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=("inpat_registration", "death_record"),
-                        final_state="not_applicable",
-                        reason_code="trigger_absent_complete",
-                        document_refs=_fact_refs(
-                            evidence_snapshot,
-                            ("inpat_registration",),
-                        ),
-                        exact_document_refs=True,
-                    )
-                )
-                continue
-            if (
-                death_state == "unknown" and death_error
-            ):
-                decisions.append(
-                    _decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=("inpat_registration", "death_record"),
-                        final_state="data_gap",
-                        reason_code=death_error,
-                        exact_document_refs=True,
-                    )
-                )
-                continue
-            discharge_horizon_error = (
-                horizon_error
-                if horizon_error in _BLOCKING_DISCHARGE_HORIZON_ERRORS
-                else ""
-            )
-            source_error = (
-                discharge_horizon_error or registration_error or discharge_error
-            )
-            discharge_time = _discharge_time(
-                registration_rows,
-                discharge_rows,
-                horizon_rows,
-                discharge_horizon_error,
-            )
-            approval_match: tuple[str, str, Mapping[str, Any]] | None = None
-            selected_course_document_ids: tuple[tuple[str, str], ...] = ()
-            passage_facts: dict[str, Any] = {}
-            render_display = False
-            if source_error:
-                final_state, reason_code = "data_gap", source_error
-            elif discharge_time is None:
-                final_state, reason_code = "not_applicable", "trigger_absent_complete"
-            else:
-                valid_dates = {
-                    discharge_time.date(),
-                    (discharge_time - timedelta(days=1)).date(),
-                }
-                approval_match = next(
-                    (
-                        (source_key, approval_path, row)
-                        for source_key, rows in (
-                            ("daily_course_record", daily_rows),
-                            ("senior_course_record", senior_rows),
-                        )
-                        for row in rows
-                        if _row_time(row) is not None
-                        and _row_time(row).date() in valid_dates
-                        if (
-                            approval_path := _discharge_approval_path(
-                                row,
-                                source_key=source_key,
-                            )
-                        )
-                    ),
-                    None,
-                )
-                present = approval_match is not None
-                # 已识别的同意出院意见若缺时间，只能说明无法确认窗口，不能说未读到意见。
-                undated_approvals = tuple(
-                    (source_key, row)
-                    for source_key, rows in (
-                        ("daily_course_record", daily_rows),
-                        ("senior_course_record", senior_rows),
-                    )
-                    for row in rows
-                    if _row_time(row) is None
-                    and _discharge_approval_path(row, source_key=source_key)
-                ) if not present else ()
-                approval_resolution_blocked = False
-                if approval_match is None and (daily_error or senior_error):
-                    final_state, reason_code = (
-                        "data_gap",
-                        daily_error or senior_error,
-                    )
-                    approval_resolution_blocked = True
-                elif not present and not undated_approvals and llm_client is not None:
-                    semantic_candidates = tuple(
-                        (source_key, row, _row_time(row), text)
-                        for source_key, rows in (
-                            ("daily_course_record", daily_rows),
-                            ("senior_course_record", senior_rows),
-                        )
-                        for row in rows
-                        if (
-                            _row_time(row) is None
-                            or _row_time(row).date() in valid_dates
-                        )
-                        if isinstance(text := row.get("record_content"), str) and text.strip()
-                    )
-                    if semantic_candidates:
-                        discharge_approval_extraction = (
-                            await extract_discharge_approval(
-                                tuple(
-                                    DischargeApprovalInput(
-                                        f"doc_{index:02d}", source_key, text
-                                    )
-                                    for index, (source_key, _row, _time, text)
-                                    in enumerate(semantic_candidates, start=1)
-                                ),
-                                llm_client, numbered_passages=True,
-                            )
-                        )
-                        if discharge_approval_extraction.state == "ready":
-                            extracted_candidates = tuple(
-                                (source_key, row, row_time, assertion)
-                                for (source_key, row, row_time, _text), assertion
-                                in zip(
-                                    semantic_candidates,
-                                    discharge_approval_extraction.assertions,
-                                )
-                            )
-                            passage_spans = tuple(
-                                (source_key, version, *assertion.source_span)
-                                for source_key, row, _, assertion in extracted_candidates
-                                if assertion.source_span and (version := _clean(
-                                    row.get("source_version_key") or row.get("document_id") or row.get("id")
-                                ))
-                            )
-                            if passage_spans:
-                                passage_facts["_approval_passages"] = passage_spans
-                            semantic_match = next(
-                                (
-                                    (source_key, "senior_approval", row)
-                                    for source_key, row, row_time, assertion
-                                    in extracted_candidates
-                                    if row_time is not None
-                                    and assertion.role == "senior"
-                                    and assertion.opinion == "approved"
-                                ),
-                                None,
-                            )
-                            # 同意与否以模型意见为准，不再用正则复核语义（用户口径 2026-10-22）；
-                            # 引文未写明上级医师称谓的日常病程意见不是上级同意。
-                            semantic_undated = tuple(
-                                (source_key, row)
-                                for source_key, row, row_time, assertion
-                                in extracted_candidates
-                                if row_time is None
-                                and assertion.role == "senior"
-                                and assertion.opinion == "approved"
-                            )
-                            if semantic_match is not None:
-                                approval_match = semantic_match
-                                present = True
-                            elif semantic_undated:
-                                undated_approvals = (
-                                    *undated_approvals,
-                                    *(
-                                        candidate
-                                        for candidate in semantic_undated
-                                        if all(
-                                            candidate[1] is not existing[1]
-                                            for existing in undated_approvals
-                                        )
-                                    ),
-                                )
-                        elif discharge_approval_extraction.state == "technical_error":
-                            final_state = "technical_error"
-                            reason_code = discharge_approval_extraction.reason_code
-                            approval_resolution_blocked = True
-                        else:
-                            final_state = "data_gap"
-                            reason_code = discharge_approval_extraction.reason_code
-                            approval_resolution_blocked = True
-                if approval_resolution_blocked:
-                    pass
-                elif approval_match is None and undated_approvals:
-                    final_state, reason_code = "data_gap", "authoritative_time_missing"
-                    selected_course_document_ids = tuple(
-                        (source_key, document_id)
-                        for source_key, row in undated_approvals
-                        if (document_id := _clean(row.get("document_id") or row.get("id")))
-                    )
-                    display.append((rule_id, {
-                        "failure_kind": "senior_discharge_approval_time_missing",
-                        "discharge_date": discharge_time.date().isoformat(),
-                        "checked_dates": tuple(sorted(item.isoformat() for item in valid_dates)),
-                        "missing_time_count": len(undated_approvals),
-                        **passage_facts,
-                    }))
-                else:
-                    # 院方口径（2026-10-10）：出院当天或前一天已有病程记录却无上级医师
-                    # 同意出院意见判不合规；窗口内无病程时仍资料不足（缺病程由 067 报告）。
-                    window_course_count = sum(
-                        1
-                        for rows in (daily_rows, senior_rows)
-                        for row in rows
-                        if _row_time(row) is not None and _row_time(row).date() in valid_dates
-                    )
-                    if present:
-                        final_state, reason_code = "compliant", "requirement_satisfied"
-                    elif any(not _row_text(row) for rows in (daily_rows, senior_rows) for row in rows
-                             if _row_time(row) is not None and _row_time(row).date() in valid_dates):
-                        final_state, reason_code = "data_gap", "required_field_missing"
-                    elif window_course_count and llm_client is None:
-                        # 上级同意只能由模型抽取确认；无模型时不能据未读到意见判缺。
-                        window_course_count = 0
-                        final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
-                    elif window_course_count and not daily_scope_complete:
-                        final_state, reason_code = "data_gap", "source_unavailable"
-                    elif window_course_count:
-                        final_state, reason_code = "non_compliant", "requirement_violated"
-                        # 证据为窗口内实际核对过的病程文书。
-                        selected_course_document_ids = tuple(
-                            (source_key, document_id)
-                            for source_key, rows in (
-                                ("daily_course_record", daily_rows),
-                                ("senior_course_record", senior_rows),
-                            )
-                            for row in rows
-                            if _row_time(row) is not None
-                            and _row_time(row).date() in valid_dates
-                            and (document_id := _clean(row.get("document_id") or row.get("id")))
-                        )
-                    else:
-                        final_state, reason_code = "data_gap", "source_empty"
-                    render_display = final_state != "data_gap" or reason_code != "source_unavailable"
-                if render_display:
-                    approval_facts: dict[str, Any] = {}
-                    if approval_match is not None:
-                        approval_facts["approval_path"] = approval_match[1]
-                        document_id = _clean(
-                            approval_match[2].get("document_id")
-                            or approval_match[2].get("id")
-                        )
-                        if document_id:
-                            selected_course_document_ids = (
-                                (approval_match[0], document_id),
-                            )
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                (
-                                    "verification_kind"
-                                    if present
-                                    else "failure_kind"
-                                ): (
-                                    "senior_discharge_approval_present"
-                                    if present
-                                    else "senior_discharge_approval_missing"
-                                ),
-                                "discharge_date": discharge_time.date().isoformat(),
-                                "checked_dates": tuple(
-                                    sorted(item.isoformat() for item in valid_dates)
-                                ),
-                                "checked_source": (
-                                    approval_match[0]
-                                    if approval_match is not None
-                                    else "daily_course_record,senior_course_record"
-                                ),
-                                "approval_present": present,
-                                **approval_facts,
-                                **passage_facts,
-                                **(
-                                    {"window_course_count": window_course_count}
-                                    if not present and window_course_count
-                                    else {}
-                                ),
-                            },
-                        )
-                    )
-            selected_document_refs = _selected_course_document_refs(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                selected_document_ids=selected_course_document_ids,
-            )
-            if final_state == "compliant" and approval_match is not None:
-                consumed_source_keys = (approval_match[0],)
-            elif final_state == "not_applicable":
-                consumed_source_keys = ("inpat_registration", "discharge_record")
-            elif final_state == "non_compliant":
-                consumed_source_keys = ("daily_course_record", "senior_course_record")
-            else:
-                consumed_source_keys = ()
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=(
-                        "inpat_registration",
-                        "discharge_record",
-                        "daily_course_record",
-                        "senior_course_record",
-                    ),
-                    final_state=final_state,
-                    reason_code=reason_code,
-                    document_refs=_selected_course_or_consumed_source_refs(
-                        snapshot=evidence_snapshot,
-                        selected_document_refs=selected_document_refs,
-                        consumed_source_keys=consumed_source_keys,
-                    ),
-                    exact_document_refs=True,
-                )
-            )
             continue
 
         if rule_id == "LX0609-04-02-07":
@@ -4184,18 +2557,14 @@ async def _execute_extended_document_group(
         llm_call_count=sum(
             item.llm_call_count
             for item in (
-                course_content_extraction,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
+                *discharge_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
-                medication_extraction,
-                discharge_approval_extraction,
                 diagnosis_change_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
-                *course_body_extractions,
-                *other_medication_extractions,
                 *invasive_extractions,
             )
             if item is not None
@@ -4203,18 +2572,14 @@ async def _execute_extended_document_group(
         prompt_tokens=sum(
             item.prompt_tokens
             for item in (
-                course_content_extraction,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
+                *discharge_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
-                medication_extraction,
-                discharge_approval_extraction,
                 diagnosis_change_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
-                *course_body_extractions,
-                *other_medication_extractions,
                 *invasive_extractions,
             )
             if item is not None
@@ -4222,18 +2587,14 @@ async def _execute_extended_document_group(
         completion_tokens=sum(
             item.completion_tokens
             for item in (
-                course_content_extraction,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
+                *discharge_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
-                medication_extraction,
-                discharge_approval_extraction,
                 diagnosis_change_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
-                *course_body_extractions,
-                *other_medication_extractions,
                 *invasive_extractions,
             )
             if item is not None
@@ -4241,18 +2602,14 @@ async def _execute_extended_document_group(
         total_tokens=sum(
             item.total_tokens
             for item in (
-                course_content_extraction,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
+                *discharge_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
-                medication_extraction,
-                discharge_approval_extraction,
                 diagnosis_change_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
-                *course_body_extractions,
-                *other_medication_extractions,
                 *invasive_extractions,
             )
             if item is not None
@@ -4260,18 +2617,14 @@ async def _execute_extended_document_group(
         api_time=sum(
             item.api_time
             for item in (
-                course_content_extraction,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
+                *discharge_outcomes,
                 diagnosis_scope_extraction,
                 diagnosis_equivalence_extraction,
-                medication_extraction,
-                discharge_approval_extraction,
                 diagnosis_change_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
-                *course_body_extractions,
-                *other_medication_extractions,
                 *invasive_extractions,
             )
             if item is not None
