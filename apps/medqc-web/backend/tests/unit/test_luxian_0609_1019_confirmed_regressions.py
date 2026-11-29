@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from app.services.luxian_0609 import native_consultation_episode_execution as episode
-from app.services.luxian_0609 import native_extended_document_execution as medication_module
+from app.services.luxian_0609.extended_document import discharge_family as medication_module
 from app.services.qc_workspace.canonical_result_store import safe_customer_display_facts
 from tests.unit.test_luxian_0609_consultation_measure_check import _setup
 from tests.unit.test_luxian_0609_discharge_medication_integration import FakeClient, _run, _payload

@@ -2,7 +2,7 @@
 import pytest
 
 from tests.unit.test_luxian_0609_native_extended_document_execution import _evaluate
-from app.services.luxian_0609 import native_extended_document_execution as module
+from app.services.luxian_0609.extended_document import discharge_family as module
 
 RULE = "LX0609-08-01-02"
 COMPLETE = "药品名称：阿莫西林；用药剂量：0.5g；给药途径：口服；用药时间：每日三次7天；"

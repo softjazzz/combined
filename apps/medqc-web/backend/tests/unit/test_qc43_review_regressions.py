@@ -4,7 +4,7 @@ from datetime import datetime
 import pytest
 
 from app.services.luxian_0609.extended_document.physician_handoff import evaluate_physician_handoff
-from app.services.luxian_0609.native_extended_document_execution import _discharge_approval_path
+from app.services.luxian_0609.extended_document.discharge_family import _discharge_approval_path
 from test_luxian_0609_native_extended_document_execution import _evaluate, _DischargeApprovalClient, _approval_item
 from test_round2_tumor_dose_discharge_boundaries import execute
 

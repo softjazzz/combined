@@ -6018,13 +6018,15 @@ async def test_critical_value_rules_are_repeatable_for_one_evidence_session() ->
 
 
 def test_discharge_medication_labels_form_a_structured_contract() -> None:
+    from app.services.luxian_0609.extended_document import discharge_family
+
     row = {
         "discharge_order": (
             "药品名称：阿莫西林胶囊；用药剂量：0.5g；"
             "给药途径：口服；用药时间：每日3次，共5天"
         ),
     }
-    medications, error, selected_indexes = module._structured_discharge_medications((row,))
+    medications, error, selected_indexes = discharge_family._structured_discharge_medications((row,))
 
     assert error == ""
     assert selected_indexes == (0,)
@@ -10860,7 +10862,7 @@ async def test_064_missing_surgery_begin_time_cannot_verify_preoperative_round()
 ])
 def test_062_route_inferred_as_oral_only_for_oral_dosage_forms(drug_name, inferred) -> None:
     """院方口径（2026-10-10）：片剂、胶囊、糖浆未写途径按剂型默认口服。"""
-    from app.services.luxian_0609.native_extended_document_execution import (
+    from app.services.luxian_0609.extended_document.discharge_family import (
         _discharge_medications_complete,
         _with_dosage_form_oral_route,
     )
@@ -10872,7 +10874,7 @@ def test_062_route_inferred_as_oral_only_for_oral_dosage_forms(drug_name, inferr
 
 
 def test_062_written_route_is_never_overridden_by_dosage_form() -> None:
-    from app.services.luxian_0609.native_extended_document_execution import _with_dosage_form_oral_route
+    from app.services.luxian_0609.extended_document.discharge_family import _with_dosage_form_oral_route
 
     medications = _with_dosage_form_oral_route(
         [{"drug_name": "依达拉奉舌下片", "dose": "每次1片", "route": "舌下含服", "duration": "每日2次"}]
@@ -10906,7 +10908,7 @@ def _medication_extraction(*items):
     ((("合成糖浆甲", {"route": "uncertain", "dose": "uncertain"}),), "unknown"),
 ])
 def test_062_oral_dosage_form_route_uncertainty_does_not_block_decision(items, expected) -> None:
-    from app.services.luxian_0609.native_extended_document_execution import (
+    from app.services.luxian_0609.extended_document.discharge_family import (
         _discharge_medications_complete,
         _with_dosage_form_oral_route,
         _with_oral_route_uncertainty_resolved,

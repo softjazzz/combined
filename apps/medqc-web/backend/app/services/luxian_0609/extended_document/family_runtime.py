@@ -29,6 +29,7 @@ from ..evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
+from .rule_076 import death_time_from_body
 from .shared import _clean, _parse_datetime
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,22 @@ BLOCKING_DISCHARGE_HORIZON_ERRORS = frozenset(
     {"authoritative_time_missing", "authoritative_time_conflict"}
 )
 _BLOCKING_DISCHARGE_HORIZON_ERRORS = BLOCKING_DISCHARGE_HORIZON_ERRORS
+DEATH_MARKERS = ("死亡", "病故")
+ALIVE_DISCHARGE_MARKERS = ("出院", "转院", "医嘱离院", "非医嘱离院")
+EXPLICIT_ALIVE_DISCHARGE_MARKERS = ("存活", "好转", "治愈", "未愈", "转院", "医嘱离院")
+GHOST_DEATH_RECORD_SUBSTANTIVE_FIELDS = (
+    "record_content",
+    "treatment_course",
+    "death_datetime",
+    "death_time",
+    "record_time",
+    "submit_datetime",
+    "document_title",
+    "death_reason",
+    "death_diagnosis",
+    "admission_condition",
+    "rescue_process",
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +62,7 @@ class ExtendedDocumentFamilyOutcome:
 
     decisions: tuple[RuleDecision, ...]
     display_facts: tuple[tuple[str, Mapping[str, Any]], ...] = ()
+    pending_results: tuple[Mapping[str, Any], ...] = ()
     llm_call_count: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -111,6 +129,91 @@ def parse_hospital_datetime(value: Any) -> datetime | None:
 
 def has_any_text(row: Mapping[str, Any], fields: Sequence[str]) -> bool:
     return any(_clean(row.get(field)) for field in fields)
+
+
+def row_text(row: Mapping[str, Any]) -> str:
+    return "\n".join(
+        _clean(row.get(key))
+        for key in ("record_content", "discharge_order", "document_title")
+        if _clean(row.get(key))
+    )
+
+
+def is_ghost_death_row(row: Mapping[str, Any]) -> bool:
+    """过滤全部业务正文与时间字段均为 NULL/空的死亡记录幽灵行。"""
+
+    return not any(
+        _clean(row.get(field)) for field in GHOST_DEATH_RECORD_SUBSTANTIVE_FIELDS
+    )
+
+
+def registration_status(rows: Sequence[Mapping[str, Any]]) -> str:
+    return " ".join(
+        _clean(
+            row.get("patient_status")
+            or row.get("discharge_status")
+            or row.get("discharge_type")
+        )
+        for row in rows
+    )
+
+
+def death_context(
+    *,
+    registration_rows: Sequence[Mapping[str, Any]],
+    death_rows: Sequence[Mapping[str, Any]],
+    discharge_rows: Sequence[Mapping[str, Any]],
+) -> tuple[str, datetime | None]:
+    from ..basic_timeliness_facts import (
+        parse_authoritative_date,
+        parse_authoritative_datetime,
+    )
+
+    raw_death_times = tuple(
+        value
+        for row in (*death_rows, *registration_rows)
+        if (value := row.get("death_datetime") or row.get("death_time")) is not None
+        and str(value).strip()
+    )
+    explicit_death_times = {
+        candidate
+        for value in raw_death_times
+        if (candidate := parse_authoritative_datetime(value)) is not None
+    }
+    if len(explicit_death_times) > 1:
+        return "conflict", None
+    if any(parse_authoritative_datetime(value) is None for value in raw_death_times) and (
+        death_rows
+        or explicit_death_times
+        or any(parse_authoritative_date(value) is not None for value in raw_death_times)
+    ):
+        # 有死亡字段只能证明死亡，纯日期不能升级零点参与精确小时判定。
+        return "present", None
+    if not explicit_death_times:
+        # 正文死亡时间也统一到医院时区，与结构化时间及讨论时间保持一致。
+        explicit_death_times = {
+            candidate
+            for row in death_rows
+            if (candidate := parse_authoritative_datetime(death_time_from_body(row)))
+            is not None
+        }
+    if len(explicit_death_times) > 1:
+        return "conflict", None
+
+    if death_rows:
+        # 文书 record_time/submit_time 只表示记录完成时间，不能替代实际死亡时间。
+        # 死亡记录存在仍足以确认死亡状态；时限规则会因缺少死亡时刻而数据缺口关闭。
+        return "present", next(iter(explicit_death_times), None)
+
+    status = registration_status(registration_rows)
+    death_time = next(iter(explicit_death_times), None)
+    if death_time is not None or any(marker in status for marker in DEATH_MARKERS):
+        return "present", death_time
+    if (
+        status and any(marker in status for marker in ALIVE_DISCHARGE_MARKERS)
+    ) or discharge_rows:
+        return "absent", None
+    return "unknown", None
 
 
 def resolve_horizon_rows(
