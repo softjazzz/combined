@@ -1263,6 +1263,52 @@ describe('出院带药处方查看与质控证据对照', () => {
     expect(missingSpecHalfTablet.focusedItemKey).toBe('')
     expect(missingSpecHalfTablet.candidateItems).toHaveLength(1)
     expect(missingSpecHalfTablet.candidateItems[0].itemKey).toBe('RX-HALF-TAB::1')
+
+    // 3. 互补规格：目标“合成药（40mg×200粒）”，药名写“合成药（40mg）”，规格栏完整写“40mg×200粒” -> 唯一命中
+    const complementarySpec = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-COMPLEMENT-1',
+          items: [
+            {
+              item_key: 'RX-COMPLEMENT-1::1',
+              prescription_id: 'RX-COMPLEMENT-1',
+              drug_name: '合成药（40mg）',
+              specification: '40mg×200粒',
+              single_dose_display: '6丸',
+              route: '舌下含服',
+              frequency: '必要时',
+            },
+          ],
+        },
+      ],
+      ['合成药（40mg×200粒）'],
+    )
+    expect(complementarySpec.mode).toBe('unique')
+    expect(complementarySpec.focusedItemKey).toBe('RX-COMPLEMENT-1::1')
+
+    // 4. 包装数量明确冲突（目标 40mg×200粒 vs 规格栏 40mg×60粒）-> 仍然排除
+    const countConflict = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-COUNT-CONFLICT',
+          items: [
+            {
+              item_key: 'RX-COUNT-CONFLICT::1',
+              prescription_id: 'RX-COUNT-CONFLICT',
+              drug_name: '合成药（40mg）',
+              specification: '40mg×60粒',
+              single_dose_display: '6丸',
+              route: '舌下含服',
+              frequency: '必要时',
+            },
+          ],
+        },
+      ],
+      ['合成药（40mg×200粒）'],
+    )
+    expect(countConflict.mode).toBe('none')
+    expect(countConflict.focusedItemKey).toBe('')
   })
 
   it('clears stale dischargeRecordMissingNotice when subsequent evidence navigation succeeds', async () => {

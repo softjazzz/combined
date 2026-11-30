@@ -1331,3 +1331,168 @@ def test_historical_snapshot_verifies_validity_across_all_three_sources_and_pref
     assert res_complete["availability_status"] == "available"
     assert res_complete["total_items"] == 1
     assert res_complete["prescriptions"][0]["items"][0]["drug_name"] == "有效药"
+
+
+def test_historical_native_query_row_list_and_partial_empty_optional_view_fallback(monkeypatch):
+    identity = ("H-LX", "PAT-NAT", "V-NAT")
+    monkeypatch.setattr(case_material, "source_binding", lambda _identity: "synthetic-cdm-binding")
+    rx_native_qkey = case_material.query_key(
+        "read_luxian_0609_native_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    item_native_qkey = case_material.query_key(
+        "read_luxian_0609_native_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription_item",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    full_columns = {
+        "inpat_prescription": ("prescription_id", "order_type", "order_status", "is_deleted"),
+        "inpat_prescription_item": (
+            "prescription_id",
+            "prescription_item_id",
+            "generic_name",
+            "drug_apply_method",
+            "is_deleted",
+        ),
+    }
+
+    # 1. 精确命中的 native 查询以 list[dict] 形式冻结，必须能正常回读并通过有效性检查
+    native_list_snapshot = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "columns": full_columns,
+        "tables": {},
+        "queries": {
+            rx_native_qkey: {
+                "value": case_material.encode(
+                    [
+                        {
+                            "prescription_id": "RX-NAT-1",
+                            "order_type": "出院带药",
+                            "order_status": "完成",
+                            "is_deleted": False,
+                        }
+                    ]
+                )
+            },
+            item_native_qkey: {
+                "value": case_material.encode(
+                    [
+                        {
+                            "prescription_id": "RX-NAT-1",
+                            "prescription_item_id": "NAT-1",
+                            "generic_name": "速效救心丸",
+                            "drug_apply_method": "舌下含服",
+                            "is_deleted": False,
+                        },
+                        {
+                            "prescription_id": "RX-NAT-1",
+                            "prescription_item_id": "NAT-DEL",
+                            "generic_name": "已删药",
+                            "drug_apply_method": "口服",
+                            "is_deleted": True,
+                        },
+                    ]
+                )
+            },
+        },
+    }
+    res_native = discharge_prescriptions.load_frozen_discharge_prescriptions(
+        native_list_snapshot, identity
+    )
+    assert res_native["availability_status"] == "available"
+    assert res_native["total_prescriptions"] == 1
+    assert res_native["total_items"] == 1
+    assert res_native["prescriptions"][0]["items"][0]["drug_name"] == "速效救心丸"
+    assert res_native["prescriptions"][0]["items"][0]["route"] == "舌下含服"
+
+    # 2. native 查询记录了 error 时保留原有失败语义，返回 not_retained（不误当空处方）
+    native_error_snapshot = {
+        **native_list_snapshot,
+        "queries": {
+            rx_native_qkey: {"error": "SourceEvidenceTruncated"},
+            item_native_qkey: native_list_snapshot["queries"][item_native_qkey],
+        },
+    }
+    res_err = discharge_prescriptions.load_frozen_discharge_prescriptions(
+        native_error_snapshot, identity
+    )
+    assert res_err["availability_status"] == "not_retained"
+
+    # 3. 同一快照中 tables 有完整处方，optional_views 标为 partial_columns 且表头为空/明细有一行 ->
+    #    不得过早返回 empty，必须继续核对同快照的完整 tables
+    partial_empty_with_complete_tables = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "read_contract": {"discharge_prescription_retained": True},
+        "columns": full_columns,
+        "optional_views": {
+            "discharge_prescriptions": {
+                "prescriptions": [],
+                "items": [
+                    {
+                        "prescription_id": "RX-TBL-1",
+                        "prescription_item_id": "T-1",
+                        "generic_name": "阿司匹林",
+                        "is_deleted": False,
+                    }
+                ],
+                "partial_columns": True,
+            }
+        },
+        "tables": {
+            "inpat_prescription": [
+                {
+                    "prescription_id": "RX-TBL-1",
+                    "order_type": "出院带药",
+                    "order_status": "完成",
+                    "is_deleted": False,
+                }
+            ],
+            "inpat_prescription_item": [
+                {
+                    "prescription_id": "RX-TBL-1",
+                    "prescription_item_id": "T-1",
+                    "generic_name": "阿司匹林",
+                    "drug_apply_method": "口服",
+                    "is_deleted": False,
+                }
+            ],
+        },
+    }
+    res_fallback = discharge_prescriptions.load_frozen_discharge_prescriptions(
+        partial_empty_with_complete_tables, identity
+    )
+    assert res_fallback["availability_status"] == "available"
+    assert res_fallback["total_prescriptions"] == 1
+    assert res_fallback["total_items"] == 1
+    assert res_fallback["prescriptions"][0]["items"][0]["drug_name"] == "阿司匹林"
+
+    # 4. 仅有 partial_columns 空表头且同快照无其他完整来源 -> 返回 validity_unverifiable，而非 empty
+    only_partial_empty = {
+        **partial_empty_with_complete_tables,
+        "read_contract": {},
+        "tables": {},
+    }
+    res_unverifiable = discharge_prescriptions.load_frozen_discharge_prescriptions(
+        only_partial_empty, identity
+    )
+    assert res_unverifiable["availability_status"] == "validity_unverifiable"
+    assert res_unverifiable["message"] == "无法核实处方有效性"

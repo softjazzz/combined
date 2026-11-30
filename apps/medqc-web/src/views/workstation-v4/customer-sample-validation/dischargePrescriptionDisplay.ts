@@ -50,44 +50,55 @@ function stripDrugBrackets(value?: string): string {
 }
 
 const STRENGTH_TOKEN_RE =
-  /(\d+(?:\.\d+)?)\s*(mg|g|ug|μg|µg|ml|l|iu|万u|u|单位|丸|片|粒|袋|支|滴|喷|贴|%)/giu
+  /(\d+(?:\.\d+)?)\s*(mg|g|ug|μg|µg|ml|l|iu|万u|u|单位|%)/giu
+const COUNT_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(丸|片|粒|袋|支|滴|喷|贴)/giu
 
-function normalizeStrengthToken(numberRaw: string, unitRaw: string): string {
+function normalizeNumericUnitToken(numberRaw: string, unitRaw: string): string {
   const numeric = Number(numberRaw)
   const normalizedNum = Number.isFinite(numeric) ? String(numeric) : numberRaw
   const unit = unitRaw.normalize('NFKC').toLowerCase().replace('µ', 'μ')
   return `${normalizedNum}${unit}`
 }
 
-function extractStrengthTokens(text?: string): string[] {
-  const normalized = String(text || '').normalize('NFKC')
-  if (!normalized) return []
-  const tokens: string[] = []
-  const seen = new Set<string>()
-  for (const match of normalized.matchAll(STRENGTH_TOKEN_RE)) {
-    const token = normalizeStrengthToken(match[1] || '', match[2] || '')
-    if (token && !seen.has(token)) {
-      seen.add(token)
-      tokens.push(token)
-    }
-  }
-  return tokens
+type SplitSpecTokens = {
+  strength: Set<string>
+  count: Set<string>
 }
 
-function extractBracketedStrengthTokens(value?: string): string[] {
+function extractSplitSpecTokens(text?: string): SplitSpecTokens {
+  const normalized = String(text || '').normalize('NFKC')
+  const strength = new Set<string>()
+  const count = new Set<string>()
+  if (!normalized) return { strength, count }
+  for (const match of normalized.matchAll(STRENGTH_TOKEN_RE)) {
+    const token = normalizeNumericUnitToken(match[1] || '', match[2] || '')
+    if (token) strength.add(token)
+  }
+  for (const match of normalized.matchAll(COUNT_TOKEN_RE)) {
+    const token = normalizeNumericUnitToken(match[1] || '', match[2] || '')
+    if (token) count.add(token)
+  }
+  return { strength, count }
+}
+
+function extractBracketedSplitSpecTokens(value?: string): SplitSpecTokens {
   const raw = String(value || '')
   const bracketMatches = raw.match(/[（(][^）)]*[）)]/gu) || []
-  const tokens: string[] = []
-  const seen = new Set<string>()
+  const strength = new Set<string>()
+  const count = new Set<string>()
   for (const segment of bracketMatches) {
-    for (const token of extractStrengthTokens(segment)) {
-      if (!seen.has(token)) {
-        seen.add(token)
-        tokens.push(token)
-      }
-    }
+    const split = extractSplitSpecTokens(segment)
+    split.strength.forEach((token) => strength.add(token))
+    split.count.forEach((token) => count.add(token))
   }
-  return tokens
+  return { strength, count }
+}
+
+function isSubset(required: Set<string>, actual: Set<string>): boolean {
+  for (const token of required) {
+    if (!actual.has(token)) return false
+  }
+  return true
 }
 
 type ItemMatchKind = 'exact' | 'ambiguous' | 'none'
@@ -113,37 +124,44 @@ function classifyItemDrugMatch(target: string, item: DischargePrescriptionItem):
     )
   if (!baseMatched) return 'none'
 
-  const targetStrengthTokens = extractBracketedStrengthTokens(target)
-  if (!targetStrengthTokens.length) {
+  const targetTokens = extractBracketedSplitSpecTokens(target)
+  if (targetTokens.strength.size === 0 && targetTokens.count.size === 0) {
     return 'exact'
   }
 
-  // 即使药名完全相等，也必须先核对结构化规格列，避免“药名写 5mg、规格列写 10mg/片”误判唯一高亮。
-  const structuredSpecTokens = new Set<string>(extractStrengthTokens(item.specification))
-  const nameSpecTokens = new Set<string>()
-  for (const candidate of nameCandidates) {
-    for (const token of extractStrengthTokens(candidate)) {
-      nameSpecTokens.add(token)
+  // 按“含量”和“包装数量”分别比较：
+  // 1) 任一来源在同一维度明确写出且与目标矛盾 -> 冲突排除（含“药名 5mg、规格栏 10mg/片”）；
+  // 2) 允许规格栏补足药名省略的包装数量（如药名“合成药（40mg）” + 规格栏“40mg×200粒”）；
+  // 3) 规格缺失时不以单次剂量排除，保留同名候选供人工核对。
+  const structuredTokens = extractSplitSpecTokens(item.specification)
+  const nameTokens = extractSplitSpecTokens(nameCandidates.join(' '))
+
+  if (targetTokens.strength.size > 0) {
+    if (structuredTokens.strength.size > 0 && !isSubset(targetTokens.strength, structuredTokens.strength)) {
+      return 'none'
+    }
+    if (nameTokens.strength.size > 0 && !isSubset(targetTokens.strength, nameTokens.strength)) {
+      return 'none'
+    }
+  }
+  if (targetTokens.count.size > 0) {
+    if (structuredTokens.count.size > 0 && !isSubset(targetTokens.count, structuredTokens.count)) {
+      return 'none'
+    }
+    if (nameTokens.count.size > 0 && !isSubset(targetTokens.count, nameTokens.count)) {
+      return 'none'
     }
   }
 
-  if (structuredSpecTokens.size > 0) {
-    const structuredMatches = targetStrengthTokens.every((token) => structuredSpecTokens.has(token))
-    if (!structuredMatches) return 'none'
-    if (nameSpecTokens.size > 0) {
-      const nameMatches = targetStrengthTokens.every((token) => nameSpecTokens.has(token))
-      if (!nameMatches) return 'none'
-    }
-    return 'exact'
-  }
+  const combinedStrength = new Set<string>([...structuredTokens.strength, ...nameTokens.strength])
+  const combinedCount = new Set<string>([...structuredTokens.count, ...nameTokens.count])
 
-  if (nameSpecTokens.size > 0) {
-    const nameMatches = targetStrengthTokens.every((token) => nameSpecTokens.has(token))
-    return nameMatches ? 'exact' : 'none'
-  }
+  const strengthSatisfied =
+    targetTokens.strength.size === 0 || isSubset(targetTokens.strength, combinedStrength)
+  const countSatisfied =
+    targetTokens.count.size === 0 || isSubset(targetTokens.count, combinedCount)
 
-  // 规格缺失时单次服用剂量（如服半片 2.5mg）不足以确定每片规格，保留同名候选供人工核对，不自动高亮。
-  return 'ambiguous'
+  return strengthSatisfied && countSatisfied ? 'exact' : 'ambiguous'
 }
 
 export function extractDischarge080102CompareContext(

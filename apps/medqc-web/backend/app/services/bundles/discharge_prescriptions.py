@@ -599,7 +599,7 @@ def build_discharge_prescriptions_payload(
 
 def _extract_optional_view_from_frozen(
     frozen: Mapping[str, Any],
-) -> tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str] | None:
+) -> tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str, bool] | None:
     optional_views = frozen.get("optional_views")
     if not isinstance(optional_views, Mapping):
         return None
@@ -620,11 +620,16 @@ def _extract_optional_view_from_frozen(
         or captured.get("prescription_truncated")
         or captured.get("item_truncated")
     )
-    note = HISTORICAL_PARTIAL_COLUMNS_NOTICE if captured.get("partial_columns") else ""
-    return rx_rows, item_rows, is_truncated, note
+    is_partial = bool(captured.get("partial_columns"))
+    note = HISTORICAL_PARTIAL_COLUMNS_NOTICE if is_partial else ""
+    return rx_rows, item_rows, is_truncated, note, is_partial
 
 
-def _extract_source_rows_payload(entry: Any) -> tuple[list[Mapping[str, Any]], bool] | None:
+def _extract_source_rows_payload(
+    entry: Any,
+    *,
+    allow_row_list: bool = False,
+) -> tuple[list[Mapping[str, Any]], bool] | None:
     if not isinstance(entry, Mapping) or "error" in entry or "value" not in entry:
         return None
     decoded = case_material.decode(entry["value"])
@@ -638,18 +643,26 @@ def _extract_source_rows_payload(entry: Any) -> tuple[list[Mapping[str, Any]], b
         truncated = bool(decoded.get("truncated", False))
         if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)):
             return [row for row in raw_rows if isinstance(row, Mapping)], truncated
+    # 精确命中的 read_luxian_0609_native_source_rows 冻结契约为 list[dict]。
+    if (
+        allow_row_list
+        and isinstance(decoded, Sequence)
+        and not isinstance(decoded, (str, bytes))
+        and all(isinstance(row, Mapping) for row in decoded)
+    ):
+        return [dict(row) for row in decoded], False
     return None
 
 
-def _extract_frozen_queries_from_snapshot(
+def _extract_all_frozen_queries_from_snapshot(
     frozen: Mapping[str, Any],
     identity: tuple[str, str, str],
-) -> tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str] | None:
-    """兼容既有旧快照：从 queries 中读取已冻结的 inpat_prescription / inpat_prescription_item 查询结果。"""
+) -> list[tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str]]:
+    """兼容既有旧快照：从 queries 中读取已冻结的 snapshot 或 native 处方查询结果。"""
     queries = frozen.get("queries")
     schema = str(frozen.get("schema") or "").strip()
     if not isinstance(queries, Mapping) or not schema:
-        return None
+        return []
 
     base_args = {
         "institute_id": identity[0],
@@ -657,7 +670,9 @@ def _extract_frozen_queries_from_snapshot(
         "visit_id": identity[2],
         "source_schema": schema,
     }
+    found: list[tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str]] = []
     for fn_name in _FROZEN_QUERY_NAMES:
+        is_native = fn_name == "read_luxian_0609_native_source_rows"
         rx_key = case_material.query_key(
             fn_name,
             {**base_args, "source_key": "inpat_prescription"},
@@ -668,9 +683,11 @@ def _extract_frozen_queries_from_snapshot(
             {**base_args, "source_key": "inpat_prescription_item"},
             schema,
         )
-        rx_extracted = _extract_source_rows_payload(queries.get(rx_key))
-        item_extracted = _extract_source_rows_payload(queries.get(item_key))
-        if rx_extracted is None or item_extracted is None:
+        rx_extracted = _extract_source_rows_payload(queries.get(rx_key), allow_row_list=is_native)
+        item_extracted = _extract_source_rows_payload(
+            queries.get(item_key), allow_row_list=is_native
+        )
+        if not is_native and (rx_extracted is None or item_extracted is None):
             for q_key, q_entry in queries.items():
                 if not isinstance(q_key, str) or not q_key.startswith(f"{fn_name}:"):
                     continue
@@ -693,8 +710,16 @@ def _extract_frozen_queries_from_snapshot(
             for row in item_rows
         )
         note = "" if (not item_rows or has_rich_cols) else HISTORICAL_PARTIAL_COLUMNS_NOTICE
-        return rx_rows, item_rows, (rx_truncated or item_truncated), note
-    return None
+        found.append((rx_rows, item_rows, (rx_truncated or item_truncated), note))
+    return found
+
+
+def _extract_frozen_queries_from_snapshot(
+    frozen: Mapping[str, Any],
+    identity: tuple[str, str, str],
+) -> tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str] | None:
+    results = _extract_all_frozen_queries_from_snapshot(frozen, identity)
+    return results[0] if results else None
 
 
 def _has_retained_tables_in_frozen(frozen: Mapping[str, Any]) -> bool:
@@ -805,8 +830,9 @@ def _frozen_rows_validity_verifiable(
     rx_meta_cols: set[str],
     item_meta_cols: set[str],
     require_meta_columns_when_empty: bool = False,
+    is_partial_columns: bool = False,
 ) -> bool:
-    """校验历史快照中提取出的处方表头与明细是否具备完整有效性字段（防止缺列误判）。"""
+    """校验历史快照中提取出的处方表头与明细是否具备完整有效性字段（防止缺列或残缺空表头误判）。"""
     header_required = set(_HEADER_REQUIRED_VALIDITY_FIELDS) | (
         set(_HEADER_CONDITIONAL_VALIDITY_FIELDS) & rx_meta_cols
     )
@@ -814,8 +840,11 @@ def _frozen_rows_validity_verifiable(
         set(_ITEM_CONDITIONAL_VALIDITY_FIELDS) & item_meta_cols
     )
 
-    if require_meta_columns_when_empty and not rx_rows:
-        if rx_meta_cols and not header_required.issubset(rx_meta_cols):
+    if not rx_rows:
+        # 标记仅部分列可读、或表头为空却存在孤立明细行时，无法证明“确实无处方”。
+        if is_partial_columns or bool(item_rows):
+            return False
+        if require_meta_columns_when_empty and rx_meta_cols and not header_required.issubset(rx_meta_cols):
             return False
 
     for row in rx_rows:
@@ -843,31 +872,34 @@ def load_frozen_discharge_prescriptions(
     item_meta_cols = set(columns.get("inpat_prescription_item") or ())
 
     candidates: list[
-        tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str, bool]
+        tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str, bool, bool]
     ] = []
 
     optional_view = _extract_optional_view_from_frozen(frozen)
     if optional_view is not None:
-        rx_rows, item_rows, is_truncated, note = optional_view
-        candidates.append((rx_rows, item_rows, is_truncated, note, False))
+        rx_rows, item_rows, is_truncated, note, is_partial = optional_view
+        candidates.append((rx_rows, item_rows, is_truncated, note, False, is_partial))
 
     if _has_retained_tables_in_frozen(frozen):
         tables = frozen["tables"]
-        candidates.append((tables["inpat_prescription"], tables["inpat_prescription_item"], False, "", True))
+        candidates.append(
+            (tables["inpat_prescription"], tables["inpat_prescription_item"], False, "", True, False)
+        )
 
-    frozen_queries = _extract_frozen_queries_from_snapshot(frozen, identity)
-    if frozen_queries is not None:
-        rx_rows, item_rows, is_truncated, note = frozen_queries
-        candidates.append((rx_rows, item_rows, is_truncated, note, False))
+    for rx_rows, item_rows, is_truncated, note in _extract_all_frozen_queries_from_snapshot(
+        frozen, identity
+    ):
+        candidates.append((rx_rows, item_rows, is_truncated, note, False, False))
 
     saw_unverifiable = False
-    for rx_rows, item_rows, is_truncated, note, require_meta_empty in candidates:
+    for rx_rows, item_rows, is_truncated, note, require_meta_empty, is_partial in candidates:
         if not _frozen_rows_validity_verifiable(
             rx_rows=rx_rows,
             item_rows=item_rows,
             rx_meta_cols=rx_meta_cols,
             item_meta_cols=item_meta_cols,
             require_meta_columns_when_empty=require_meta_empty,
+            is_partial_columns=is_partial,
         ):
             saw_unverifiable = True
             continue
