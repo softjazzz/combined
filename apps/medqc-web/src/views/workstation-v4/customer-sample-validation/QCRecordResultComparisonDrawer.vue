@@ -26,6 +26,15 @@
           :qc-time-text="qcTimeText || (latestResult && !historyView && focus?.listQcTime) || ''"
         />
         <div class="customer-record-result-title__actions">
+          <button
+            v-if="showEmrDemoEntry && latestResult && focus?.visitId && !historyView"
+            type="button"
+            class="customer-record-result-title__emr-demo"
+            data-testid="comparison-open-emr-demo"
+            @click="emitOpenEmrDemo"
+          >
+            模拟医生端 EMR
+          </button>
           <QcDiagnosticExport
             v-if="open && latestResult && focus && !confirmedResultsOnly && !historyView"
             :items="latestResult.items"
@@ -212,6 +221,12 @@ export interface QCRecordResultBatchItem {
   resultLabel?: string
 }
 
+export interface QCRecordResultOpenEmrDemoPayload {
+  focus: QCRecordResultFocus
+  preloadedResult: SingleRecordQcResultPayload
+  authorizedRecordRef: string
+}
+
 const { confirmedResultsOnly } = useQcResultVisibility()
 
 const props = withDefaults(
@@ -220,12 +235,14 @@ const props = withDefaults(
     focus: QCRecordResultFocus | null
     presentationMode?: 'flat' | 'grouped'
     loadJobMetadata?: boolean
+    showEmrDemoEntry?: boolean
     batchRecords?: QCRecordResultBatchItem[]
     activeBatchIndex?: number
   }>(),
   {
     presentationMode: 'flat',
     loadJobMetadata: true,
+    showEmrDemoEntry: false,
     batchRecords: () => [],
     activeBatchIndex: -1,
   },
@@ -234,6 +251,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'close'): void
   (event: 'select-batch-index', index: number): void
+  (event: 'open-emr-demo', payload: QCRecordResultOpenEmrDemoPayload): void
 }>()
 
 const hasBatchQueue = computed(
@@ -302,6 +320,15 @@ const debugContext = computed(() => {
     patientName: focus.patientName,
   }
 })
+
+function emitOpenEmrDemo() {
+  if (!props.showEmrDemoEntry || !props.focus || !latestResult.value || historyView.value) return
+  emit('open-emr-demo', {
+    focus: props.focus,
+    preloadedResult: latestResult.value,
+    authorizedRecordRef: authorizedRecordRef.value,
+  })
+}
 
 async function exportCurrentRecord() {
   if (confirmedResultsOnly.value || historyView.value) return
@@ -629,6 +656,28 @@ watch(
   line-height: 21px;
   font-weight: 700;
   white-space: nowrap;
+}
+.customer-record-result-title__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.customer-record-result-title__emr-demo {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--mq-info-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-brand-gradient);
+  color: var(--mq-bg-surface);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 180ms ease;
+}
+.customer-record-result-title__emr-demo:hover {
+  background: var(--mq-brand-hero);
+  box-shadow: var(--mq-workbench-action-shadow-hover);
+  transform: translateY(-1px);
 }
 .customer-record-result-title__export {
   min-height: 36px;
