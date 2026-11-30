@@ -42,6 +42,8 @@ class UserRole:
     ADMIN = "admin"
     QC_MANAGER = "qc_manager"
     QC_STAFF = "qc_staff"
+    DEPT_QC = "dept_qc"
+    DEPT_DIRECTOR = "dept_director"
     DOCTOR = "doctor"
 
 # ============================================================================
@@ -144,6 +146,26 @@ ROLE_PERMISSIONS: Dict[str, Dict[str, List[str]]] = {
         ],
     },
     
+    UserRole.DEPT_QC: {
+        # 科室质控员权限：仅只读本科室病历与质控结果
+        ResourceType.MEDICAL_RECORDS: [
+            PermissionAction.READ,
+        ],
+        ResourceType.QC_RESULTS: [
+            PermissionAction.READ,
+        ],
+    },
+
+    UserRole.DEPT_DIRECTOR: {
+        # 科室主任权限：仅只读本科室病历与质控结果
+        ResourceType.MEDICAL_RECORDS: [
+            PermissionAction.READ,
+        ],
+        ResourceType.QC_RESULTS: [
+            PermissionAction.READ,
+        ],
+    },
+
     UserRole.DOCTOR: {
         # 医生权限
         ResourceType.MEDICAL_RECORDS: [

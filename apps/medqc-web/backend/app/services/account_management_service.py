@@ -16,7 +16,7 @@ from .defect_rectification_service import RectificationError, _persistent_roles,
 from .user_scope_owner import resolve_user_owner_schema
 
 logger = logging.getLogger(__name__)
-ROLES = {"admin", "qc_manager", "qc_staff", "coder", "doctor"}
+ROLES = {"admin", "qc_manager", "qc_staff", "dept_qc", "dept_director", "coder", "doctor"}
 
 
 def _iso(value):

@@ -7,6 +7,7 @@ from ..storage.memory import DEFAULT_DEMO_USER_EMAILS
 
 
 _SUPER_ADMIN_ROLES = ("sync_admin", "super_admin")
+DEPARTMENT_READONLY_ROLES = frozenset({"dept_qc", "dept_director"})
 
 
 def is_demo_account_email(email: Any) -> bool:

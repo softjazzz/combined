@@ -14,6 +14,8 @@ export enum UserRole {
   ADMIN = 'admin',
   QC_MANAGER = 'qc_manager',
   QC_STAFF = 'qc_staff',
+  DEPT_QC = 'dept_qc',
+  DEPT_DIRECTOR = 'dept_director',
   DOCTOR = 'doctor',
 }
 

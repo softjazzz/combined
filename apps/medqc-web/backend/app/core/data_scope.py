@@ -17,7 +17,7 @@ from typing import Any, Literal, Mapping, Optional
 from fastapi import HTTPException, status
 
 FULL_SCOPE_ROLES = frozenset({"admin", "qc_manager", "sync_admin", "super_admin"})
-DEPARTMENT_SCOPE_ROLES = frozenset({"doctor"})
+DEPARTMENT_SCOPE_ROLES = frozenset({"doctor", "dept_qc", "dept_director"})
 
 
 @dataclass(frozen=True)

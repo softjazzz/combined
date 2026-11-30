@@ -325,22 +325,35 @@ def _identity_in_predicate(source, identities, *, batch_size: int = 300):
     return chunks[0] if len(chunks) == 1 else or_(*chunks)
 
 
+def _is_department_scope(case_scope) -> bool:
+    if case_scope is None:
+        return False
+    from .doctor_case_scope import is_department_case_scope
+    return is_department_case_scope(case_scope)
+
+
 def _predicates(source, *, dept=None, doctor=None, keyword=None, start_date=None, end_date=None,
                 date_field="visit", hospital_status="all", case_scope=None, institute_id=None,
                 analytics_identities=None):
     predicates = []
-    if case_scope is not None:
-        case_scope.require_filters(dept, doctor)
-        if _is_institute_only_scope(case_scope):
-            predicates.append(source.c.institute_id == case_scope.institute_id)
-        else:
-            predicates.append(tuple_(*[source.c[k] for k in KEYS]).in_(case_scope.case_refs))
-    if analytics_identities is not None:
-        predicates.append(_identity_in_predicate(source, analytics_identities))
     from .medical_records.query_service import (
         _normalize_department_sql_expr,
         normalize_department_name,
     )
+    if case_scope is not None:
+        case_scope.require_filters(dept, doctor)
+        if _is_institute_only_scope(case_scope):
+            predicates.append(source.c.institute_id == case_scope.institute_id)
+        elif _is_department_scope(case_scope):
+            predicates.append(source.c.institute_id == case_scope.institute_id)
+            predicates.append(
+                _normalize_department_sql_expr(source.c.department)
+                == case_scope.normalized_department()
+            )
+        else:
+            predicates.append(tuple_(*[source.c[k] for k in KEYS]).in_(case_scope.case_refs))
+    if analytics_identities is not None:
+        predicates.append(_identity_in_predicate(source, analytics_identities))
     normalized_dept = normalize_department_name(dept)
     if normalized_dept:
         if normalized_dept == "未分科室":

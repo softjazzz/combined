@@ -714,13 +714,66 @@ def _normalize_final_status(status_value: Optional[str]) -> Optional[str]:
     )
 
 
+def _format_scoped_record_item(row: dict, *, state: str, defects: int, summary: dict) -> dict:
+    return {
+        "id": row["id"], "record_id": row["id"], "task_id": "",
+        "institute_id": row["instituteId"], "patient_id": row["patientId"], "visit_id": row["id"],
+        "patient_name": row["name"], "department": row["department"], "doctor_name": row["doctor"],
+        "admission_date": row["admissionDate"], "discharge_date": row["dischargeDate"],
+        "created_at": row["updateTime"], "status": state, "score": None,
+        "defect_count": defects, "latest_qc_summary": summary,
+    }
+
+
 def _doctor_record_page(scope, *, department=None, keyword=None, qc_status=None, final=False,
                         start_date=None, end_date=None, page=1, page_size=20):
+    from ..services.doctor_case_scope import is_department_case_scope
     from ..services.medical_records.query_service import get_workstation_data
 
+    hospital_status = "discharged" if final else "all"
+    date_field = "discharge" if final else "visit"
+    if is_department_case_scope(scope):
+        effective_dept = department or scope.department
+        if not qc_status:
+            data = get_workstation_data(
+                dept=effective_dept, keyword=keyword, hospital_status=hospital_status,
+                date_field=date_field, start_date=start_date, end_date=end_date,
+                page=page, page_size=page_size, case_scope=scope,
+            )
+            items = []
+            for row in data["records"]:
+                summary = row.get("latest_qc_summary") or {}
+                counts = summary.get("status_counts") or {}
+                defects = int(counts.get("non_compliant") or 0)
+                state = ("failed" if defects else "passed") if summary.get("status") == "ready" else "pending"
+                items.append(_format_scoped_record_item(row, state=state, defects=defects, summary=summary))
+            return items, int(data.get("total") or 0)
+        # 按质控状态筛选时分页扫描本科室病历，避免一次性拉取无界全科集合
+        matched: list[dict] = []
+        scan_page = 1
+        scan_size = 200
+        while True:
+            data = get_workstation_data(
+                dept=effective_dept, keyword=keyword, hospital_status=hospital_status,
+                date_field=date_field, start_date=start_date, end_date=end_date,
+                page=scan_page, page_size=scan_size, case_scope=scope,
+            )
+            batch = data.get("records") or []
+            for row in batch:
+                summary = row.get("latest_qc_summary") or {}
+                counts = summary.get("status_counts") or {}
+                defects = int(counts.get("non_compliant") or 0)
+                state = ("failed" if defects else "passed") if summary.get("status") == "ready" else "pending"
+                if qc_status == state:
+                    matched.append(_format_scoped_record_item(row, state=state, defects=defects, summary=summary))
+            if len(batch) < scan_size or scan_page * scan_size >= int(data.get("total") or 0):
+                break
+            scan_page += 1
+        return matched[(page - 1) * page_size:page * page_size], len(matched)
+
     data = get_workstation_data(
-        dept=department, keyword=keyword, hospital_status="discharged" if final else "all",
-        date_field="discharge" if final else "visit", start_date=start_date, end_date=end_date,
+        dept=department, keyword=keyword, hospital_status=hospital_status,
+        date_field=date_field, start_date=start_date, end_date=end_date,
         page=1, page_size=max(len(scope.case_refs), 1), case_scope=scope,
     )
     items = []
@@ -731,14 +784,7 @@ def _doctor_record_page(scope, *, department=None, keyword=None, qc_status=None,
         state = ("failed" if defects else "passed") if summary.get("status") == "ready" else "pending"
         if qc_status and qc_status != state:
             continue
-        items.append({
-            "id": row["id"], "record_id": row["id"], "task_id": "",
-            "institute_id": row["instituteId"], "patient_id": row["patientId"], "visit_id": row["id"],
-            "patient_name": row["name"], "department": row["department"], "doctor_name": row["doctor"],
-            "admission_date": row["admissionDate"], "discharge_date": row["dischargeDate"],
-            "created_at": row["updateTime"], "status": state, "score": None,
-            "defect_count": defects, "latest_qc_summary": summary,
-        })
+        items.append(_format_scoped_record_item(row, state=state, defects=defects, summary=summary))
     return items[(page - 1) * page_size:page * page_size], len(items)
 
 
@@ -759,10 +805,13 @@ async def get_medical_records(
     """获取病案记录列表（支持分页、筛选、排序）"""
     own_scope = get_doctor_case_scope(request)
     if own_scope is not None:
+        from ..services.doctor_case_scope import is_department_case_scope
+
         items, total = _doctor_record_page(own_scope, department=department, keyword=keyword,
                                           qc_status=_normalize_final_status(status), page=page, page_size=page_size)
+        msg = "获取本科室病历成功" if is_department_case_scope(own_scope) else "获取本人病历成功"
         return paginated_response(items=items, total=total, page=page, page_size=page_size,
-                                  message="获取本人病历成功", trace_id=get_trace_id(request))
+                                  message=msg, trace_id=get_trace_id(request))
     inst_scope = resolve_non_global_institute_scope(current_user)
     supabase = get_supabase()
     settings = get_settings()
@@ -1004,12 +1053,15 @@ async def get_final_records(
         )
 
     if own_scope is not None:
+        from ..services.doctor_case_scope import is_department_case_scope
+
         items, total = _doctor_record_page(
             own_scope, department=department, keyword=keyword, qc_status=normalized_status,
             final=True, start_date=start_dt, end_date=end_dt, page=page, page_size=page_size,
         )
+        msg = "获取本科室终末病历成功" if is_department_case_scope(own_scope) else "获取本人终末病历成功"
         return paginated_response(items=items, total=total, page=page, page_size=page_size,
-                                  message="获取本人终末病历成功", trace_id=get_trace_id(request))
+                                  message=msg, trace_id=get_trace_id(request))
 
     inst_scope = resolve_non_global_institute_scope(current_user)
     if inst_scope is not None and institute_id:

@@ -161,7 +161,15 @@ const routes: RouteRecordRaw[] = [
         redirect: '/workstation-v5/qc-overview',
         meta: {
           title: '质控首页概览',
-          permission: ['admin', 'qc_manager', 'doctor', 'sync_admin', 'super_admin'],
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'doctor',
+            'sync_admin',
+            'super_admin',
+          ],
         },
       },
       {
@@ -810,7 +818,15 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/workstation-v4/WorkstationV4HomeEntry.vue'),
         meta: {
           title: '工作台',
-          permission: ['admin', 'qc_manager', 'doctor', 'sync_admin', 'super_admin'],
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'doctor',
+            'sync_admin',
+            'super_admin',
+          ],
         },
       },
       {
@@ -819,7 +835,15 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/workstation-v4/WorkstationV4View.vue'),
         meta: {
           title: '病历池',
-          permission: ['admin', 'qc_manager', 'doctor', 'sync_admin', 'super_admin'],
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'doctor',
+            'sync_admin',
+            'super_admin',
+          ],
         },
       },
       {
@@ -838,7 +862,14 @@ const routes: RouteRecordRaw[] = [
         props: { carePhase: 'inpatient' },
         meta: {
           title: '运行病历',
-          permission: ['admin', 'qc_manager', 'sync_admin', 'super_admin'],
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'sync_admin',
+            'super_admin',
+          ],
         },
       },
       {
@@ -848,7 +879,14 @@ const routes: RouteRecordRaw[] = [
         props: { carePhase: 'discharged' },
         meta: {
           title: '终末病历质控',
-          permission: ['admin', 'qc_manager', 'sync_admin', 'super_admin'],
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'sync_admin',
+            'super_admin',
+          ],
         },
       },
       {
@@ -1131,7 +1169,15 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/workstation/QCOverviewView.vue'),
         meta: {
           title: '质控首页概览',
-          permission: ['admin', 'qc_manager', 'doctor', 'sync_admin', 'super_admin'],
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'doctor',
+            'sync_admin',
+            'super_admin',
+          ],
         },
       },
       {

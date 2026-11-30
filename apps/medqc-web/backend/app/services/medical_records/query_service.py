@@ -413,6 +413,18 @@ def _workstation_keyword_condition(keyword: Optional[str]):
     )
 
 
+def _apply_frontpage_case_scope(query, case_scope, *, discharge_summary=None):
+    from ..doctor_case_scope import is_department_case_scope
+
+    if case_scope is None:
+        return query
+    if is_department_case_scope(case_scope):
+        return query.filter(
+            case_scope.predicate(MedicalRecordFrontpage, discharge_summary=discharge_summary)
+        )
+    return query.filter(case_scope.predicate(MedicalRecordFrontpage))
+
+
 def _indexed_record_matches_case_scope(record: SimpleNamespace, case_scope) -> bool:
     if case_scope is None:
         return True
@@ -428,6 +440,16 @@ def _indexed_record_matches_case_scope(record: SimpleNamespace, case_scope) -> b
     scope_department = getattr(case_scope, "department", None)
     if scope_institute and scope_doctor is None and scope_department is None:
         return identity[0] == scope_institute
+    if scope_institute and scope_department is not None and scope_doctor is None:
+        expected_department = normalize_department_name(scope_department)
+        if not expected_department:
+            return False
+        rec_dept = normalize_department_name(
+            getattr(record, "discharge_dept_name", None)
+            or getattr(record, "admission_dept_name", None)
+            or ""
+        )
+        return identity[0] == scope_institute and rec_dept == expected_department
     raw_refs = getattr(case_scope, "case_refs", None)
     if raw_refs and identity in raw_refs:
         return True
@@ -1974,15 +1996,17 @@ def get_workstation_data(
         discharge_summary = _workstation_discharge_summary_subquery(session)
 
         base_query = clinical_query(session, MedicalRecordFrontpage)
-        if case_scope is not None:
-            base_query = base_query.filter(case_scope.predicate(MedicalRecordFrontpage))
-        else:
-            base_query = base_query.filter(_exclude_synthetic_institutes_condition())
         if discharge_summary is not None:
             base_query = base_query.outerjoin(
                 discharge_summary,
                 _workstation_discharge_join_condition(discharge_summary),
             )
+        if case_scope is not None:
+            base_query = _apply_frontpage_case_scope(
+                base_query, case_scope, discharge_summary=discharge_summary
+            )
+        else:
+            base_query = base_query.filter(_exclude_synthetic_institutes_condition())
         q = _apply_workstation_filters(
             base_query,
             dept=dept,
@@ -2260,15 +2284,17 @@ def get_workstation_data(
             dept_expr,
             func.count().label("total"),
         ).select_from(MedicalRecordFrontpage)
-        if case_scope is not None:
-            dept_stats_base_query = dept_stats_base_query.filter(case_scope.predicate(MedicalRecordFrontpage))
-        else:
-            dept_stats_base_query = dept_stats_base_query.filter(_exclude_synthetic_institutes_condition())
         if discharge_summary is not None:
             dept_stats_base_query = dept_stats_base_query.outerjoin(
                 discharge_summary,
                 _workstation_discharge_join_condition(discharge_summary),
             )
+        if case_scope is not None:
+            dept_stats_base_query = _apply_frontpage_case_scope(
+                dept_stats_base_query, case_scope, discharge_summary=discharge_summary
+            )
+        else:
+            dept_stats_base_query = dept_stats_base_query.filter(_exclude_synthetic_institutes_condition())
         dept_stats_query = _apply_workstation_filters(
             dept_stats_base_query,
             dept=None,
@@ -2324,15 +2350,17 @@ def get_workstation_data(
             doctor_name_expr,
             func.count().label("total"),
         ).select_from(MedicalRecordFrontpage)
-        if case_scope is not None:
-            doctor_stats_base_query = doctor_stats_base_query.filter(case_scope.predicate(MedicalRecordFrontpage))
-        else:
-            doctor_stats_base_query = doctor_stats_base_query.filter(_exclude_synthetic_institutes_condition())
         if discharge_summary is not None:
             doctor_stats_base_query = doctor_stats_base_query.outerjoin(
                 discharge_summary,
                 _workstation_discharge_join_condition(discharge_summary),
             )
+        if case_scope is not None:
+            doctor_stats_base_query = _apply_frontpage_case_scope(
+                doctor_stats_base_query, case_scope, discharge_summary=discharge_summary
+            )
+        else:
+            doctor_stats_base_query = doctor_stats_base_query.filter(_exclude_synthetic_institutes_condition())
         doctor_stats_query = _apply_workstation_filters(
             doctor_stats_base_query,
             dept=dept,

@@ -262,10 +262,18 @@ def _is_doctor_case_scope(case_scope: Any) -> bool:
     return case_scope is not None and hasattr(case_scope, "doctor_name")
 
 
+def _is_department_case_scope(case_scope: Any) -> bool:
+    from ..doctor_case_scope import is_department_case_scope
+
+    return is_department_case_scope(case_scope)
+
+
 def _is_institute_case_scope(case_scope: Any) -> bool:
     return (
         case_scope is not None
         and not hasattr(case_scope, "doctor_name")
+        and not _is_department_case_scope(case_scope)
+        and not hasattr(case_scope, "department")
         and hasattr(case_scope, "institute_id")
     )
 
@@ -278,6 +286,8 @@ def _resolve_hospital_scope(
     if case_scope is not None:
         if _is_doctor_case_scope(case_scope):
             return "doctor"
+        if _is_department_case_scope(case_scope):
+            return "department"
         if _is_institute_case_scope(case_scope):
             return "institute"
         return "scoped"
@@ -289,12 +299,21 @@ def _resolve_hospital_scope(
 def _matches_case_scope_identity(
     identity: tuple[str, str, str],
     case_scope: Any,
+    *,
+    department: Any = None,
 ) -> bool:
     if case_scope is None:
         return True
     if _is_doctor_case_scope(case_scope):
         case_refs = getattr(case_scope, "case_refs", ())
         return identity in case_refs
+    if _is_department_case_scope(case_scope):
+        scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip()
+        if not scope_inst or identity[0] != scope_inst:
+            return False
+        if department is not None:
+            return case_scope.matches_record(institute_id=identity[0], department=department)
+        return True
     if _is_institute_case_scope(case_scope):
         scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip()
         return bool(scope_inst) and identity[0] == scope_inst
@@ -576,6 +595,16 @@ class WorkstationAggregationService:
                 else:
                     eff_inst = scope_inst or normalized_inst
                     scope_key = ("institute", eff_inst) if eff_inst else ("all",)
+            elif _is_department_case_scope(case_scope):
+                scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
+                if normalized_inst and scope_inst and normalized_inst != scope_inst:
+                    scope_key = ("conflict", normalized_inst, scope_inst)
+                else:
+                    scope_key = (
+                        "department",
+                        scope_inst or normalized_inst,
+                        case_scope.normalized_department(),
+                    )
             elif _is_doctor_case_scope(case_scope):
                 scope_key = (
                     "doctor",
@@ -728,6 +757,12 @@ class WorkstationAggregationService:
                     _safe_text(getattr(case_scope, "department", None)).strip(),
                     _safe_text(getattr(case_scope, "doctor_name", None)).strip(),
                     tuple(sorted(getattr(case_scope, "case_refs", ()))),
+                )
+            elif _is_department_case_scope(case_scope):
+                case_scope_key = (
+                    "department",
+                    _safe_text(getattr(case_scope, "institute_id", None)).strip(),
+                    case_scope.normalized_department(),
                 )
             elif _is_institute_case_scope(case_scope):
                 case_scope_key = (
@@ -1573,6 +1608,7 @@ class WorkstationAggregationService:
                         _safe_text(record.get("visit_id")).strip(),
                     ),
                     case_scope,
+                    department=record.get("department"),
                 )
             ]
         if normalized_institute_id is None and case_scope is None:
@@ -1888,6 +1924,11 @@ class WorkstationAggregationService:
                 return []
             effective_institute_id = scope_inst or effective_institute_id
             effective_case_scope = None
+        elif _is_department_case_scope(case_scope):
+            scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
+            if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
+                return []
+            effective_institute_id = scope_inst or effective_institute_id
         elif _is_doctor_case_scope(case_scope):
             scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
             if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
@@ -2012,8 +2053,20 @@ class WorkstationAggregationService:
             except AttributeError:
                 query = session.query(MedicalRecordFrontpage)
 
+        if discharge_summary is not None:
+            query = query.outerjoin(
+                discharge_summary,
+                _workstation_discharge_join_condition(discharge_summary),
+            )
         if case_scope is not None:
-            query = query.filter(case_scope.predicate(MedicalRecordFrontpage))
+            if _is_department_case_scope(case_scope):
+                query = query.filter(
+                    case_scope.predicate(
+                        MedicalRecordFrontpage, discharge_summary=discharge_summary
+                    )
+                )
+            else:
+                query = query.filter(case_scope.predicate(MedicalRecordFrontpage))
         if normalized_institute_id is not None:
             query = query.filter(MedicalRecordFrontpage.institute_id == normalized_institute_id)
         elif case_scope is None and hasattr(query, "filter"):
@@ -2022,11 +2075,6 @@ class WorkstationAggregationService:
                     MedicalRecordFrontpage.institute_id.is_(None),
                     MedicalRecordFrontpage.institute_id.notin_(SYNTHETIC_TEST_INSTITUTE_IDS),
                 )
-            )
-        if discharge_summary is not None:
-            query = query.outerjoin(
-                discharge_summary,
-                _workstation_discharge_join_condition(discharge_summary),
             )
         is_unassigned_dept = normalized_department == "未分科室"
         query = _apply_workstation_filters(
@@ -2115,7 +2163,11 @@ class WorkstationAggregationService:
                     continue
                 if normalized_institute_id is not None and identity[0] != normalized_institute_id:
                     continue
-                if case_scope is not None and not _matches_case_scope_identity(identity, case_scope):
+                if case_scope is not None and not _matches_case_scope_identity(
+                    identity,
+                    case_scope,
+                    department=record.discharge_dept_name or record.admission_dept_name,
+                ):
                     continue
                 if (
                     case_scope is None
@@ -2166,6 +2218,11 @@ class WorkstationAggregationService:
                     return []
                 effective_institute_id = scope_inst or effective_institute_id
                 effective_case_scope = None
+            elif _is_department_case_scope(case_scope):
+                scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
+                if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
+                    return []
+                effective_institute_id = scope_inst or effective_institute_id
             elif _is_doctor_case_scope(case_scope):
                 scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
                 if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
@@ -2249,8 +2306,20 @@ class WorkstationAggregationService:
             except AttributeError:
                 query = session.query(MedicalRecordFrontpage)
 
+        if discharge_summary is not None:
+            query = query.outerjoin(
+                discharge_summary,
+                _workstation_discharge_join_condition(discharge_summary),
+            )
         if case_scope is not None:
-            query = query.filter(case_scope.predicate(MedicalRecordFrontpage))
+            if _is_department_case_scope(case_scope):
+                query = query.filter(
+                    case_scope.predicate(
+                        MedicalRecordFrontpage, discharge_summary=discharge_summary
+                    )
+                )
+            else:
+                query = query.filter(case_scope.predicate(MedicalRecordFrontpage))
         if normalized_institute_id is not None:
             query = query.filter(MedicalRecordFrontpage.institute_id == normalized_institute_id)
         elif case_scope is None and hasattr(query, "filter"):
@@ -2259,11 +2328,6 @@ class WorkstationAggregationService:
                     MedicalRecordFrontpage.institute_id.is_(None),
                     MedicalRecordFrontpage.institute_id.notin_(SYNTHETIC_TEST_INSTITUTE_IDS),
                 )
-            )
-        if discharge_summary is not None:
-            query = query.outerjoin(
-                discharge_summary,
-                _workstation_discharge_join_condition(discharge_summary),
             )
         query = _apply_workstation_filters(
             query,
@@ -2317,7 +2381,11 @@ class WorkstationAggregationService:
                     continue
                 if normalized_institute_id is not None and identity[0] != normalized_institute_id:
                     continue
-                if case_scope is not None and not _matches_case_scope_identity(identity, case_scope):
+                if case_scope is not None and not _matches_case_scope_identity(
+                    identity,
+                    case_scope,
+                    department=record.discharge_dept_name or record.admission_dept_name,
+                ):
                     continue
                 if (
                     case_scope is None
