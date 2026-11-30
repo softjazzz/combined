@@ -32,7 +32,7 @@ def _mapping(value):
     return value if isinstance(value, Mapping) else {}
 
 
-def _integer(value, *, zero=False):
+def safe_token_count(value: object, *, zero: bool = False) -> int | None:
     return (
         value
         if type(value) is int and (0 if zero else 1) <= value <= 10000000
@@ -58,16 +58,22 @@ def request_parameters(payload):
     ]
     conflict = len(set(values)) > 1
     return RequestParameters(
-        max_tokens=_integer(payload.get("max_tokens")),
-        max_completion_tokens=_integer(payload.get("max_completion_tokens")),
+        max_tokens=safe_token_count(payload.get("max_tokens")),
+        max_completion_tokens=safe_token_count(payload.get("max_completion_tokens")),
         top_level_enable_thinking=top,
         template_enable_thinking=nested,
         thinking_type=kind,
-        top_level_thinking_budget=_integer(payload.get("thinking_budget")),
-        template_thinking_budget=_integer(template.get("thinking_budget")),
+        top_level_thinking_budget=safe_token_count(payload.get("thinking_budget")),
+        template_thinking_budget=safe_token_count(template.get("thinking_budget")),
         effective_enable_thinking=values[0] if values and not conflict else None,
         thinking_parameters_conflict=conflict,
     ).model_dump()
+
+
+def safe_finish_reason(value: object) -> str | None:
+    if type(value) is str and value in {"stop", "length", "tool_calls", "function_call", "content_filter"}:
+        return value
+    return None
 
 
 def response_observation(result):
@@ -78,7 +84,7 @@ def response_observation(result):
     issues = []
 
     def metric(name):
-        sources = [_integer(owner.get(name), zero=True) for owner in (usage, details)]
+        sources = [safe_token_count(owner.get(name), zero=True) for owner in (usage, details)]
         known = [value for value in sources if value is not None]
         if len(set(known)) > 1:
             issues.append(name + "_conflict")
@@ -86,7 +92,7 @@ def response_observation(result):
         return known[0] if known else None
 
     reasoning, answer = metric("reasoning_tokens"), metric("answer_tokens")
-    total = _integer(usage.get("completion_tokens"), zero=True)
+    total = safe_token_count(usage.get("completion_tokens"), zero=True)
     if total is not None and (
         any(value is not None and value > total for value in (reasoning, answer))
         or (reasoning is not None and answer is not None and reasoning + answer > total)
@@ -99,11 +105,7 @@ def response_observation(result):
     content = message.get("content")
     finish = choice.get("finish_reason")
     return {
-        "finish_reason": finish
-        if isinstance(finish, str)
-        and finish
-        in {"stop", "length", "tool_calls", "function_call", "content_filter"}
-        else None,
+        "finish_reason": safe_finish_reason(finish),
         "reasoning_tokens": reasoning,
         "answer_tokens": answer,
         "reasoning_content_present": bool(message.get("reasoning_content"))

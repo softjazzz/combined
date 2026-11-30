@@ -164,7 +164,10 @@ def test_parse_failure_description_never_echoes_model_content():
     for error in (KeyError("患者张三"), ValueError("引文不在原文：患者张三"), ValueError("ref D07 invalid")):
         described = describe_luxian_0609_llm_parse_failure(error, response)
         assert "张三" not in described and "D07" not in described
-    assert "finish_reason=-" in describe_luxian_0609_llm_parse_failure(ValueError("x"), None)
+    assert "finish_reason=unknown" in describe_luxian_0609_llm_parse_failure(ValueError("x"), None)
+    response["usage"]["completion_tokens"] = "987654321012"
+    described = describe_luxian_0609_llm_parse_failure(ValueError("invalid token usage"), response)
+    assert "987654321012" not in described and "completion_tokens=-" in described
 
 
 class _MalignancyClient:
