@@ -153,30 +153,33 @@ def _compile_shanghai_iso_ts_sqlite(element, compiler, **kw):
     trimmed = f"trim(CAST({col_sql} AS TEXT))"
     day_prefix = f"substr({trimmed}, 1, 10)"
     tail = f"substr({trimmed}, 21)"
-    frac_raw = (
-        "(CASE "
-        f"WHEN substr({trimmed}, 20, 1) != '.' THEN '' "
-        f"WHEN instr({tail}, '+') > 0 THEN substr({tail}, 1, instr({tail}, '+') - 1) "
-        f"WHEN instr({tail}, '-') > 0 THEN substr({tail}, 1, instr({tail}, '-') - 1) "
-        f"WHEN instr(upper({tail}), 'Z') > 0 THEN substr({tail}, 1, instr(upper({tail}), 'Z') - 1) "
-        f"ELSE {tail} END)"
+    tz_part = f"ltrim({tail}, '0123456789')"
+    # 剥离小数秒后再交由 SQLite datetime() 做时区转换，避免 .999999 在浮点换算时先进位到下一秒再拼回原微秒。
+    whole = (
+        f"(CASE WHEN substr({trimmed}, 20, 1) = '.' "
+        f"THEN substr({trimmed}, 1, 19) || {tz_part} "
+        f"ELSE {trimmed} END)"
     )
-    frac6 = f"substr({frac_raw} || '000000', 1, 6)"
+    frac6 = (
+        f"(CASE WHEN substr({trimmed}, 20, 1) = '.' "
+        f"THEN substr(substr({tail}, 1, length({tail}) - length({tz_part})) || '000000', 1, 6) "
+        "ELSE '000000' END)"
+    )
     base_dt = (
         "(CASE "
         f"WHEN {col_sql} IS NULL THEN NULL "
         f"WHEN length({trimmed}) < 10 THEN NULL "
         f"WHEN {day_prefix} NOT GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' THEN NULL "
         f"WHEN date({day_prefix}, '+0 days') != {day_prefix} THEN NULL "
+        f"WHEN substr({trimmed}, 20, 1) = '.' AND length({tail}) = length({tz_part}) THEN NULL "
         f"WHEN length({trimmed}) = 10 THEN {day_prefix} || ' 00:00:00' "
         f"WHEN substr({trimmed}, 11, 1) NOT IN (' ', 'T', 't') THEN NULL "
-        f"WHEN upper(substr({trimmed}, -1, 1)) = 'Z' THEN datetime({trimmed}, '+8 hours') "
-        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]:[0-9][0-9]' THEN datetime({trimmed}, '+8 hours') "
-        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]' THEN datetime({trimmed} || ':00', '+8 hours') "
-        f"WHEN datetime({trimmed}) IS NOT NULL THEN datetime({trimmed}) "
-        "ELSE NULL END)"
+        f"WHEN upper(substr({trimmed}, -1, 1)) = 'Z' THEN datetime({whole}, '+8 hours') "
+        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]:[0-9][0-9]' THEN datetime({whole}, '+8 hours') "
+        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]' THEN datetime({whole} || ':00', '+8 hours') "
+        f"ELSE datetime({whole}) END)"
     )
-    return f"(CASE WHEN {base_dt} IS NULL THEN NULL ELSE {base_dt} || '.' || {frac6} END)"
+    return f"({base_dt} || '.' || {frac6})"
 
 
 @compiles(_ShanghaiISOTimestamp)
@@ -325,22 +328,37 @@ def catalog(engine, *, include_frontpage=True):
         dept_norm_expr = _normalize_catalog_dept_expr(dept_raw_expr)
         revision_ts = _first_timestamp_expr(table, _DEPT_REVISION_TIME_COLUMNS, is_pg=is_pg)
         event_ts = _first_timestamp_expr(table, _DEPT_EVENT_TIME_COLUMNS, is_pg=is_pg)
-        primary_ts = func.coalesce(revision_ts, event_ts, literal("", String))
-        secondary_ts = func.coalesce(event_ts, revision_ts, literal("", String))
-        dept_sort_key = primary_ts.op("||")(literal("|", String)).op("||")(secondary_ts)
+        dept_has_ts_expr = case(
+            (or_(revision_ts.is_not(None), event_ts.is_not(None)), literal(1)),
+            else_=literal(0),
+        )
+        primary_ts = func.coalesce(revision_ts, event_ts)
+        secondary_ts = func.coalesce(event_ts, revision_ts)
+        dept_sort_key = case(
+            (
+                dept_has_ts_expr == 1,
+                primary_ts.op("||")(literal("|", String)).op("||")(secondary_ts),
+            ),
+            else_=literal(None, String),
+        )
         columns.append(is_effective_doc_expr.label("is_effective_doc"))
+        columns.append(dept_has_ts_expr.label("dept_has_ts"))
         columns.append(dept_norm_expr.label("dept_norm"))
         columns.append(dept_sort_key.label("dept_sort_key"))
         queries.append(select(*columns))
     rows = union_all(*queries).subquery()
     # 按全部有效文书（含最新更正将科室清空的行）计算最新时点：
+    # - 缺失时间的行不参与 MAX 排序（避免 '|' 排在日期之后），若与不同科室/空科室并存导致先后无法确定则置为归属不明；
     # - 最新有效更正把既有科室清空时，不得继续沿用旧科或回退更低优先级表；
     # - 同一最新时点（精确到微秒）出现多个不同科室或空/非空混杂时，置为冲突并拒绝放行。
     dept_ranked = select(
         rows,
         func.max(
             case(
-                (rows.c.is_effective_doc == 1, rows.c.dept_sort_key),
+                (
+                    and_(rows.c.is_effective_doc == 1, rows.c.dept_has_ts == 1),
+                    rows.c.dept_sort_key,
+                ),
                 else_=literal(None, String),
             )
         )
@@ -367,11 +385,20 @@ def catalog(engine, *, include_frontpage=True):
                     dept_ranked.c.priority == p,
                     dept_ranked.c.is_effective_doc == 1,
                 )
+                is_missing_ts_in_p = and_(
+                    is_effective_in_p,
+                    dept_ranked.c.dept_has_ts == 0,
+                )
                 is_latest_effective = and_(
                     is_effective_in_p,
+                    dept_ranked.c.dept_has_ts == 1,
                     dept_ranked.c.dept_sort_key == dept_ranked.c.max_dept_sort_key,
                 )
+                effective_count = func.count(literal(1)).filter(is_effective_in_p)
                 any_dept_count = func.count(dept_ranked.c.dept_norm).filter(is_effective_in_p)
+                missing_ts_count = func.count(literal(1)).filter(is_missing_ts_in_p)
+                all_min_norm = func.min(dept_ranked.c.dept_norm).filter(is_effective_in_p)
+                all_max_norm = func.max(dept_ranked.c.dept_norm).filter(is_effective_in_p)
                 latest_effective_count = func.count(literal(1)).filter(is_latest_effective)
                 latest_non_null_count = func.count(dept_ranked.c.dept_norm).filter(
                     is_latest_effective
@@ -380,12 +407,22 @@ def catalog(engine, *, include_frontpage=True):
                 max_norm = func.max(dept_ranked.c.dept_norm).filter(is_latest_effective)
                 per_priority_dept.append(
                     case(
-                        (latest_effective_count == 0, literal(None, String)),
+                        (effective_count == 0, literal(None, String)),
+                        (any_dept_count == 0, literal(None, String)),
                         (
-                            and_(latest_non_null_count == 0, any_dept_count > 0),
+                            and_(
+                                missing_ts_count > 0,
+                                any_dept_count == effective_count,
+                                all_min_norm == all_max_norm,
+                            ),
+                            all_min_norm,
+                        ),
+                        (missing_ts_count > 0, literal(_DEPT_CONFLICT_SENTINEL, String)),
+                        (latest_effective_count == 0, literal(_DEPT_CONFLICT_SENTINEL, String)),
+                        (
+                            latest_non_null_count == 0,
                             literal(_DEPT_CONFLICT_SENTINEL, String),
                         ),
-                        (latest_non_null_count == 0, literal(None, String)),
                         (
                             or_(
                                 latest_non_null_count < latest_effective_count,

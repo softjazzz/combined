@@ -147,6 +147,9 @@ def dept_database(monkeypatch):
             ("dept-dir-nk", "内科主任", "H-A", "内科", ["dept_director"]),
             ("dept-qc-wk", "外科质控员", "H-A", "外科", ["dept_qc"]),
             ("doc-plus-qc", "兼任医生质控员", "H-A", "内科", ["doctor", "dept_qc"]),
+            ("qc-staff-plus-dept-qc", "兼任质控员科室质控", "H-A", "内科", ["qc_staff", "dept_qc"]),
+            ("qc-staff-plus-dept-dir", "兼任质控员科室主任", "H-A", "内科", ["qc_staff", "dept_director"]),
+            ("qc-staff-only", "纯质控员", "H-A", "内科", ["qc_staff"]),
             ("admin-plus-qc", "院区管理兼质控", "H-A", "内科", ["admin", "dept_qc"]),
             ("dept-qc-no-dept", "无科室质控员", "H-A", None, ["dept_qc"]),
             ("dept-qc-no-inst", "无机构质控员", None, "内科", ["dept_qc"]),
@@ -619,7 +622,16 @@ def test_account_management_supports_dept_readonly_roles() -> None:
         assert review.roles == [role]
 
 
-@pytest.mark.parametrize("uid", ["dept-qc-nk", "dept-dir-nk", "doc-plus-qc"])
+@pytest.mark.parametrize(
+    "uid",
+    [
+        "dept-qc-nk",
+        "dept-dir-nk",
+        "doc-plus-qc",
+        "qc-staff-plus-dept-qc",
+        "qc-staff-plus-dept-dir",
+    ],
+)
 def test_saved_result_to_frozen_document_and_evidence_e2e_with_real_auth(
     dept_database, client: TestClient, monkeypatch, uid: str
 ) -> None:
@@ -957,6 +969,48 @@ def test_independent_cdm_department_follows_latest_effective_record_and_denies_s
                     "('H-A', 'P-fwspace', 'V-fwspace', 'F-2', '\u3000DeptA\u3000', '2026-02-06 10:00:00', '2026-02-06 10:00:00', 'valid')"
                 )
             )
+            # 6) 跨秒微秒级带时区更正（10:59:59.999999+08:00 -> 11:00:00.000001+08:00）-> 选最新 DeptA，避免 SQLite 浮点进位选旧科
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.inpat_registration VALUES "
+                    "('H-A', 'P-crosssec', 'V-crosssec', '跨秒微秒患者', 'DeptOld', '2026-02-01 08:00:00', NULL, '2026-02-01 08:00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record VALUES "
+                    "('H-A', 'P-crosssec', 'V-crosssec', 'X-1', 'DeptZ', '2026-02-06 10:00:00', '2026-02-06T10:59:59.999999+08:00', 'valid'),"
+                    "('H-A', 'P-crosssec', 'V-crosssec', 'X-2', 'DeptA', '2026-02-06 10:00:00', '2026-02-06T11:00:00.000001+08:00', 'valid')"
+                )
+            )
+            # 7) 缺时间出院文书与有时间不同科并存 -> 先后无法确定，归属不明（绝不因 '|' 排序在日期之后而选中无时间旧/错科）
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.inpat_registration VALUES "
+                    "('H-A', 'P-notime-diff', 'V-notime-diff', '缺时间冲突患者', 'DeptOld', '2026-02-01 08:00:00', NULL, '2026-02-01 08:00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record VALUES "
+                    "('H-A', 'P-notime-diff', 'V-notime-diff', 'N-1', 'DeptA', '2026-02-06 10:00:00', '2026-02-06 10:00:00', 'valid'),"
+                    "('H-A', 'P-notime-diff', 'V-notime-diff', 'N-2', 'DeptB', NULL, NULL, 'valid')"
+                )
+            )
+            # 8) 缺时间出院文书与有时间同科并存 -> 所有有效文书一致指向 DeptA，正常归属 DeptA
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.inpat_registration VALUES "
+                    "('H-A', 'P-notime-same', 'V-notime-same', '缺时间同科患者', 'DeptOld', '2026-02-01 08:00:00', NULL, '2026-02-01 08:00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record VALUES "
+                    "('H-A', 'P-notime-same', 'V-notime-same', 'NS-1', 'DeptA', '2026-02-06 10:00:00', '2026-02-06 10:00:00', 'valid'),"
+                    "('H-A', 'P-notime-same', 'V-notime-same', 'NS-2', 'DeptA', NULL, NULL, 'valid')"
+                )
+            )
 
         catalog_mod.catalog.cache_clear()
         monkeypatch.setattr(clinical_connection, "configured", lambda: True)
@@ -967,10 +1021,17 @@ def test_independent_cdm_department_follows_latest_effective_record_and_denies_s
         scope_b = policy.DepartmentCaseScope(institute_id="H-A", department="DeptB")
         scope_old = policy.DepartmentCaseScope(institute_id="H-A", department="DeptOld")
 
-        # 更正/亚秒更正/全角空格病例均归属 DeptA，DeptZ 与 DeptOld 均不可见/403
+        # 更正/亚秒/全角空格/跨秒微秒/缺时间同科病例均归属 DeptA，DeptZ 与 DeptOld 均不可见/403
         ws_a = catalog_mod.workstation(case_scope=scope_a, qc_projection_loader=lambda _: {})
-        assert {row["patientId"] for row in ws_a["records"]} == {"P-corr", "P-subsec", "P-fwspace"}
-        for pid, vid in (("P-corr", "V-corr"), ("P-subsec", "V-subsec"), ("P-fwspace", "V-fwspace")):
+        expected_a_cases = (
+            ("P-corr", "V-corr"),
+            ("P-subsec", "V-subsec"),
+            ("P-fwspace", "V-fwspace"),
+            ("P-crosssec", "V-crosssec"),
+            ("P-notime-same", "V-notime-same"),
+        )
+        assert {row["patientId"] for row in ws_a["records"]} == {pid for pid, _ in expected_a_cases}
+        for pid, vid in expected_a_cases:
             assert scope_a.require_case("H-A", pid, vid) == {
                 "institute_id": "H-A",
                 "patient_id": pid,
@@ -979,13 +1040,17 @@ def test_independent_cdm_department_follows_latest_effective_record_and_denies_s
         for denied_scope in (scope_z, scope_old):
             ws_denied = catalog_mod.workstation(case_scope=denied_scope, qc_projection_loader=lambda _: {})
             assert ws_denied["records"] == []
-            for pid, vid in (("P-corr", "V-corr"), ("P-subsec", "V-subsec"), ("P-fwspace", "V-fwspace")):
+            for pid, vid in expected_a_cases:
                 with pytest.raises(HTTPException) as exc:
                     denied_scope.require_case("H-A", pid, vid)
                 assert exc.value.status_code == 403
 
-        # 同一时点冲突与有效更正清空科室病例：旧科/各科全部不可见且单病例授权均 403
-        for pid, vid in (("P-tie", "V-tie"), ("P-cleared", "V-cleared")):
+        # 同一时点冲突、有效更正清空科室、缺时间不同科并存病例：各科全部不可见且单病例授权均 403
+        for pid, vid in (
+            ("P-tie", "V-tie"),
+            ("P-cleared", "V-cleared"),
+            ("P-notime-diff", "V-notime-diff"),
+        ):
             for conflict_scope in (scope_a, scope_b, scope_old):
                 ws_conf = catalog_mod.workstation(case_scope=conflict_scope, qc_projection_loader=lambda _: {})
                 assert pid not in {row["patientId"] for row in ws_conf["records"]}

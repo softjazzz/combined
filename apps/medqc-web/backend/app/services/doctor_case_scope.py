@@ -24,6 +24,7 @@ from .user_scope_owner import user_owner_options
 
 
 _MANAGEMENT_ROLES = {"admin", "qc_manager", "qc_staff", "sync_admin", "super_admin"}
+_FULL_SAVED_RESULT_MANAGEMENT_ROLES = {"admin", "qc_manager", "sync_admin", "super_admin"}
 _SCOPED_ACCESS_ROLES = DEPARTMENT_READONLY_ROLES | {"doctor"}
 
 
@@ -316,6 +317,41 @@ def resolve_department_case_scope(
     return scope if isinstance(scope, DepartmentCaseScope) else None
 
 
+def resolve_saved_result_department_scope(
+    actor_id: str,
+    *,
+    session_factory=None,
+) -> DepartmentCaseScope | None:
+    """按“谁授予本次完整结果/冻结材料读取权”判定本科室作用域。
+
+    仅 admin/qc_manager/sync_admin/super_admin 具备非科室受限的完整结果读取权；
+    qc_staff 单独并无该权限，因此 qc_staff + dept_qc / dept_director 兼任时仍须按科室角色执行本科室核验。
+    """
+
+    factory = session_factory or SessionLocal
+    if factory is None:
+        raise HTTPException(503, "账号授权来源暂不可用")
+    try:
+        with factory() as session:
+            person = _person(session, actor_id)
+            roles = set(person["roles"])
+            if roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES:
+                return None
+            if roles & DEPARTMENT_READONLY_ROLES:
+                institute = str(person["institute_id"] or "").strip()
+                department = str(person["department"] or "").strip()
+                if not institute or not department:
+                    raise HTTPException(403, "请联系管理员核定科室质控账号的机构和科室")
+                return DepartmentCaseScope(institute_id=institute, department=department)
+            return None
+    except HTTPException:
+        raise
+    except RectificationError as exc:
+        raise HTTPException(403, str(exc) or "账号权限无效") from exc
+    except Exception as exc:
+        raise HTTPException(503, "科室病历授权来源暂不可用，未开放其他病历") from exc
+
+
 def resolve_record_identity(
     scope: DepartmentCaseScope | DoctorCaseScope,
     record_id: str,
@@ -400,11 +436,34 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     }
     if not (user_roles & _SCOPED_ACCESS_ROLES):
         return
+    path = request.url.path.rstrip("/")
+    is_dept_readonly = bool(user_roles & DEPARTMENT_READONLY_ROLES)
+    is_latest_result_read = (
+        is_dept_readonly
+        and path.startswith("/api/v1/qc/sichuan/workspace/records/")
+        and path.endswith("/latest-result")
+        and request.method == "GET"
+    )
     if user_roles & _MANAGEMENT_ROLES:
+        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result 仍须按本科室核验。
+        if is_latest_result_read and not (user_roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES):
+            scope = await run_in_threadpool(
+                resolve_saved_result_department_scope, str(user.get("id") or "")
+            )
+            request.state.doctor_case_scope = scope
+            request.state.case_access_scope = scope
+            if scope is not None:
+                parts = path.strip("/").split("/")
+                visit_id = parts[-2] if len(parts) >= 2 else ""
+                institute_id = str(request.query_params.get("institute_id") or "").strip()
+                patient_id = str(request.query_params.get("patient_id") or "").strip()
+                if not all((institute_id, patient_id, visit_id)):
+                    raise HTTPException(403, "仅可查看本科室病历")
+                request.state.doctor_case_identity = await run_in_threadpool(
+                    scope.require_case, institute_id, patient_id, visit_id
+                )
         return
 
-    is_dept_readonly = bool(user_roles & DEPARTMENT_READONLY_ROLES)
-    path = request.url.path.rstrip("/")
     if is_dept_readonly:
         # 科室质控员与科室主任纯只读：仅放行认证/健康基础入口，不放行任何写/审批/整改业务前缀。
         if path.startswith("/api/v1/auth/") or path in {
@@ -432,12 +491,6 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         "/api/medical-records/stats",
         "/api/medical-records/departments",
     }
-    is_latest_result_read = (
-        is_dept_readonly
-        and path.startswith("/api/v1/qc/sichuan/workspace/records/")
-        and path.endswith("/latest-result")
-        and request.method == "GET"
-    )
     is_eligible_path = (
         (path in query_paths and request.method == "GET")
         or (path == "/api/medical-records/workstation/qc-summary" and request.method == "POST")

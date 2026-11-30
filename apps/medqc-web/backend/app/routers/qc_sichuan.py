@@ -3163,24 +3163,24 @@ async def get_latest_workspace_record_result(
     from ..services.doctor_case_scope import (
         get_case_access_scope,
         is_department_case_scope,
-        resolve_department_case_scope,
+        resolve_saved_result_department_scope,
     )
     from ..services.saved_result_access import result_view_needs_donghua_proof
 
-    # 纵深防御：无论通过 FastAPI 全局门禁还是直接调用路由函数，科室只读角色均必须按三坐标校验本科室归属。
+    # 纵深防御：按“谁授予本次完整结果读取权”校验本科室归属（含 qc_staff + dept_qc/dept_director 兼任）。
     case_scope = get_case_access_scope(request) if request is not None else None
-    if case_scope is None:
+    if not is_department_case_scope(case_scope):
         user_roles = {
             str(role).strip().lower()
             for role in (current_user.get("roles") or [])
             if str(role).strip()
         }
         if user_roles & {"dept_qc", "dept_director"} and not (
-            user_roles & {"admin", "qc_manager", "qc_staff", "sync_admin", "super_admin"}
+            user_roles & {"admin", "qc_manager", "sync_admin", "super_admin"}
         ):
             case_scope = await run_in_threadpool(
-                resolve_department_case_scope,
-                str(current_user.get("id") or current_user.get("user_id") or ""),
+                resolve_saved_result_department_scope,
+                _current_user_id(current_user),
             )
     if is_department_case_scope(case_scope):
         await run_in_threadpool(case_scope.require_case, institute_id, patient_id, record_id)
