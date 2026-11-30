@@ -904,3 +904,234 @@ def test_deleted_bool_items_missing_and_truncation_are_distinct(monkeypatch):
     assert trunc_data["availability_status"] == "incomplete"
     assert trunc_data["is_truncated"] is True
     assert trunc_data["total_items"] == 2
+
+
+def test_missing_validity_column_privilege_returns_validity_unverifiable(monkeypatch):
+    engine = _create_sqlite_clinical_engine("cdm")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO cdm.inpat_prescription
+                (institute_id, patient_id, visit_id, prescription_id, order_type, order_status, is_deleted)
+                VALUES ('H-LX', 'PAT-VAL', 'V-VAL', 'RX-DEL-1', '出院带药', '完成', '1')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO cdm.inpat_prescription_item
+                (institute_id, patient_id, visit_id, prescription_id, prescription_item_id, generic_name, drug_specification, single_dose, single_dose_unit, drug_apply_method, drug_frequency, is_deleted)
+                VALUES ('H-LX', 'PAT-VAL', 'V-VAL', 'RX-DEL-1', 'V-ITEM-1', '已删处方药', '10mg', '10', 'mg', '口服', 'Qd', '0')
+                """
+            )
+        )
+
+    client = _build_client(monkeypatch, engine)
+
+    # 1. 无权读取 is_deleted 时，不能把已删除处方当成有效展示，必须返回“无法核实处方有效性”
+    monkeypatch.setattr(
+        discharge_prescriptions,
+        "_filter_pg_readable_columns",
+        lambda _conn, *, schema, table, candidate_columns: (
+            [col for col in candidate_columns if col != "is_deleted"],
+            True,
+        ),
+    )
+    resp_no_del = client.get(
+        "/api/v1/emr/V-VAL/discharge-prescriptions",
+        params={
+            "institute_id": "H-LX",
+            "patient_id": "PAT-VAL",
+            "visit_id": "V-VAL",
+            "source_view": "current",
+        },
+    )
+    assert resp_no_del.status_code == 200
+    data_no_del = resp_no_del.json()["data"]
+    assert data_no_del["availability_status"] == "validity_unverifiable"
+    assert data_no_del["message"] == "无法核实处方有效性"
+    assert data_no_del["prescriptions"] == []
+
+    # 2. 无权读取 order_status 时，不能误报“未见出院带药处方”，必须返回“无法核实处方有效性”
+    monkeypatch.setattr(
+        discharge_prescriptions,
+        "_filter_pg_readable_columns",
+        lambda _conn, *, schema, table, candidate_columns: (
+            [col for col in candidate_columns if col != "order_status"],
+            True,
+        ),
+    )
+    resp_no_status = client.get(
+        "/api/v1/emr/V-VAL/discharge-prescriptions",
+        params={
+            "institute_id": "H-LX",
+            "patient_id": "PAT-VAL",
+            "visit_id": "V-VAL",
+            "source_view": "current",
+        },
+    )
+    assert resp_no_status.status_code == 200
+    data_no_status = resp_no_status.json()["data"]
+    assert data_no_status["availability_status"] == "validity_unverifiable"
+    assert data_no_status["message"] == "无法核实处方有效性"
+    assert data_no_status["message"] != "未见出院带药处方"
+
+
+def test_partial_missing_items_keeps_both_valid_headers_and_counts_all_headers():
+    identity = ("H-LX", "PAT-PARTIAL", "V-PARTIAL")
+    payload = discharge_prescriptions.build_discharge_prescriptions_payload(
+        identity=identity,
+        prescription_rows=[
+            {
+                "institute_id": "H-LX",
+                "patient_id": "PAT-PARTIAL",
+                "visit_id": "V-PARTIAL",
+                "prescription_id": "RX-A",
+                "order_type": "出院带药",
+                "order_status": "完成",
+                "is_deleted": "0",
+                "prescribed_datetime": "2026-10-12 09:00:00",
+            },
+            {
+                "institute_id": "H-LX",
+                "patient_id": "PAT-PARTIAL",
+                "visit_id": "V-PARTIAL",
+                "prescription_id": "RX-B",
+                "order_type": "出院带药",
+                "order_status": "完成",
+                "is_deleted": "0",
+                "prescribed_datetime": "2026-10-12 09:10:00",
+            },
+        ],
+        item_rows=[
+            {
+                "institute_id": "H-LX",
+                "patient_id": "PAT-PARTIAL",
+                "visit_id": "V-PARTIAL",
+                "prescription_id": "RX-A",
+                "prescription_item_id": "A-1",
+                "generic_name": "阿司匹林肠溶片",
+                "drug_specification": "100mg×30片",
+                "single_dose": "100",
+                "single_dose_unit": "mg",
+                "drug_apply_method": "口服",
+                "drug_frequency": "Qd",
+                "is_deleted": "0",
+            }
+        ],
+        material_source="current",
+    )
+    assert payload["availability_status"] == "available"
+    assert payload["total_prescriptions"] == 2
+    assert payload["total_items"] == 1
+    by_id = {group["prescription_id"]: group for group in payload["prescriptions"]}
+    assert set(by_id) == {"RX-A", "RX-B"}
+    assert by_id["RX-A"]["items_missing"] is False
+    assert len(by_id["RX-A"]["items"]) == 1
+    assert by_id["RX-B"]["items_missing"] is True
+    assert by_id["RX-B"]["items"] == []
+
+
+def test_snapshot_persist_drops_optional_views_only_when_optional_views_cause_overflow(
+    monkeypatch, tmp_path
+):
+    from app.services.luxian_0609.source_evidence_reader import SnapshotSourceRows
+
+    identity = ("H-LX", "PAT-CAP", "V-CAP")
+    monkeypatch.setenv("QC_CASE_MATERIAL_DIR", str(tmp_path))
+    monkeypatch.setattr(case_material, "source_binding", lambda _identity: "synthetic-cdm-binding")
+    monkeypatch.setattr(case_material, "MAX_BYTES", 4096)
+
+    rx_qkey = case_material.query_key(
+        "read_luxian_0609_snapshot_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    item_qkey = case_material.query_key(
+        "read_luxian_0609_snapshot_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription_item",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    core_snapshot = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "read_contract": {"discharge_prescription_retained": True},
+        "columns": {},
+        "tables": {},
+        "queries": {
+            rx_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription",
+                        rows=[
+                            {
+                                "prescription_id": "RX-CAP-1",
+                                "order_type": "出院带药",
+                                "order_status": "完成",
+                                "is_deleted": False,
+                            }
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+            item_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription_item",
+                        rows=[
+                            {
+                                "prescription_id": "RX-CAP-1",
+                                "prescription_item_id": "CAP-1",
+                                "generic_name": "速效救心丸",
+                                "drug_apply_method": "舌下含服",
+                                "is_deleted": False,
+                            }
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+        },
+        # 追加超大可选浏览材料使其超出 4096 上限
+        "optional_views": {
+            "discharge_prescriptions": {
+                "prescriptions": [{"prescription_id": "RX-CAP-1", "pad": "x" * 5000}],
+                "items": [],
+            }
+        },
+    }
+
+    persisted = case_material.persist("job-cap-optional", core_snapshot)
+    assert "optional_views" not in persisted
+    assert persisted["read_contract"].get("discharge_prescription_retained") is None
+    # 舍弃 optional_views 后，处方浏览仍可复用既有冻结 queries
+    frozen_rx = discharge_prescriptions.load_frozen_discharge_prescriptions(persisted, identity)
+    assert frozen_rx["availability_status"] == "available"
+    assert frozen_rx["prescriptions"][0]["items"][0]["drug_name"] == "速效救心丸"
+
+    # 若原质控核心材料本身超限，仍保持原有 material_snapshot_capacity_exceeded 保护
+    oversized_core = {
+        **core_snapshot,
+        "tables": {"admission_record": [{"record_content": "y" * 5000}]},
+    }
+    with pytest.raises(case_material.MaterialSnapshotError, match="material_snapshot_capacity_exceeded"):
+        case_material.persist("job-cap-core-oversized", oversized_core)

@@ -45,6 +45,16 @@
     </div>
 
     <div
+      v-else-if="result?.availability_status === 'validity_unverifiable'"
+      class="discharge-prescription-state is-warning"
+      data-testid="discharge-prescription-validity-unverifiable"
+      role="status"
+    >
+      <strong>{{ result.message || '无法核实处方有效性' }}</strong>
+      <span>当前只读账号缺少处方状态或删除标记列权限，为避免误展示已删除处方或误报无处方，本次未展示药单。</span>
+    </div>
+
+    <div
       v-else-if="result?.availability_status === 'material_missing'"
       class="discharge-prescription-state is-warning"
       data-testid="discharge-prescription-material-missing"
@@ -210,8 +220,9 @@
         <div
           v-else
           class="discharge-prescription-group-empty"
+          data-testid="discharge-prescription-group-empty"
         >
-          该处方表头下未查到可用药品明细。
+          该处方未查到药品明细
         </div>
       </article>
     </div>

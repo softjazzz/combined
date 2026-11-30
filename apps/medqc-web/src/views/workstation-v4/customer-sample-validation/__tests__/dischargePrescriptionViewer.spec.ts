@@ -1000,4 +1000,218 @@ describe('出院带药处方查看与质控证据对照', () => {
       true,
     )
   })
+
+  it('prevents single dose from masking a specification conflict (spec 10mg vs target 5mg with dose 5mg)', () => {
+    const result = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-DOSE-MASK-1',
+          items: [
+            {
+              item_key: 'RX-DOSE-MASK-1::1',
+              prescription_id: 'RX-DOSE-MASK-1',
+              drug_name: '合成药',
+              specification: '10 mg/片',
+              single_dose_display: '5 mg',
+              route: '口服',
+              frequency: 'Qd',
+            },
+          ],
+        },
+      ],
+      ['合成药（5 mg）'],
+    )
+    expect(result.mode).toBe('none')
+    expect(result.focusedItemKey).toBe('')
+    expect(result.matchedItemKeys).toEqual([])
+  })
+
+  it('never falls back to same-id admission record on discharge source_ref mismatch and clears previous content', async () => {
+    const sameIdDocs: EditableMedicalRecordDocument[] = [
+      {
+        key: 'adm-same-1',
+        source_document_id: 'DOC-SAME-1',
+        source_ref: 'src_adm_same_1',
+        document_type: 'admission_record',
+        source_table: 'admission_record',
+        title: '入院记录',
+        has_content: true,
+        content_loaded: true,
+        content: '入院记录正文：绝不可在出院记录失配时保留或误选。',
+      },
+      {
+        key: 'dis-same-1',
+        source_document_id: 'DOC-SAME-1',
+        source_ref: 'src_dis_same_1',
+        document_type: 'discharge_record',
+        source_table: 'discharge_record',
+        title: '出院记录',
+        has_content: true,
+        content_loaded: true,
+        content: '出院医嘱：1.阿司匹林肠溶片 100mg Qd。',
+        sections: [
+          {
+            key: 'discharge_order',
+            label: '出院医嘱',
+            text: '1.阿司匹林肠溶片 100mg Qd。',
+            source_field: 'discharge_order',
+          },
+        ],
+      },
+    ]
+
+    // 1. 显式 source_ref 失配，即使 source_document_id 与入院/出院同号，也必须停止定位并清空上一份入院记录正文
+    const wrapperRefMismatch = mountWorkbench({
+      sourceView: 'saved',
+      jobId: 'job-same-id-mismatch',
+      providedDocuments: sameIdDocs,
+      issues: [
+        {
+          key: 'issue-ref-mismatch',
+          rule_code: 'LX0609-08-01-02',
+          rule_name: '出院带药不详细',
+          status: 'non_compliant',
+          status_text: '不合规',
+          result_kind_text: '确定问题',
+          conclusion: '漏写速效救心丸',
+          evidences: [
+            {
+              key: 'ev-ref-mismatch',
+              source_ref: 'src_dis_nonexistent',
+              source_document_id: 'DOC-SAME-1',
+              source_document_type: 'discharge_record',
+              source_table: 'discharge_record',
+              quote: '',
+            },
+          ],
+        },
+      ],
+    })
+    await flushPromises()
+    expect(wrapperRefMismatch.find('.record-content-toolbar strong').text()).toBe('入院记录')
+
+    await wrapperRefMismatch.find('button.record-result-item').trigger('click')
+    await flushPromises()
+    await wrapperRefMismatch
+      .find('[data-testid="discharge-080102-view-discharge-record"]')
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapperRefMismatch.find('[data-testid="discharge-record-missing"]').exists()).toBe(true)
+    expect(wrapperRefMismatch.text()).not.toContain('入院记录正文：绝不可在出院记录失配时保留或误选')
+
+    // 2. 仅有文书号 source_document_id 时，必须在出院记录中唯一命中，绝不选同号入院记录
+    const wrapperDocIdOnly = mountWorkbench({
+      sourceView: 'saved',
+      jobId: 'job-same-id-only',
+      providedDocuments: sameIdDocs,
+      issues: [
+        {
+          key: 'issue-docid-only',
+          rule_code: 'LX0609-08-01-02',
+          rule_name: '出院带药不详细',
+          status: 'non_compliant',
+          status_text: '不合规',
+          result_kind_text: '确定问题',
+          conclusion: '漏写速效救心丸',
+          evidences: [
+            {
+              key: 'ev-docid-only',
+              source_document_id: 'DOC-SAME-1',
+              source_document_type: 'discharge_record',
+              source_table: 'discharge_record',
+              quote: '',
+            },
+          ],
+        },
+      ],
+    })
+    await flushPromises()
+    await wrapperDocIdOnly.find('button.record-result-item').trigger('click')
+    await flushPromises()
+    await wrapperDocIdOnly
+      .find('[data-testid="discharge-080102-view-discharge-record"]')
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapperDocIdOnly.find('.record-content-toolbar strong').text()).toBe('出院记录')
+    expect(wrapperDocIdOnly.text()).toContain('阿司匹林肠溶片')
+  })
+
+  it('renders validity_unverifiable state and preserves empty-item prescription header alongside valid prescription', async () => {
+    mockGetDocuments.mockResolvedValue({
+      success: true,
+      data: { documents: makeCase237203Documents() },
+    })
+    mockGetPrescriptions
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          availability_status: 'validity_unverifiable',
+          material_source: 'current',
+          is_truncated: false,
+          message: '无法核实处方有效性',
+          prescriptions: [],
+          total_prescriptions: 0,
+          total_items: 0,
+        },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          availability_status: 'available',
+          material_source: 'current',
+          is_truncated: false,
+          message: '',
+          prescriptions: [
+            {
+              prescription_id: 'RX-A',
+              order_status: '完成',
+              items_missing: false,
+              items: [
+                {
+                  item_key: 'RX-A::1',
+                  prescription_id: 'RX-A',
+                  drug_name: '阿司匹林肠溶片',
+                  specification: '100mg×30片',
+                  single_dose_display: '100 mg',
+                  route: '口服',
+                  frequency: 'Qd',
+                },
+              ],
+            },
+            {
+              prescription_id: 'RX-B',
+              order_status: '完成',
+              items_missing: true,
+              items: [],
+            },
+          ],
+          total_prescriptions: 2,
+          total_items: 1,
+        },
+      })
+
+    const w1 = mountWorkbench({ documentOnly: true, sourceView: 'current' })
+    await flushPromises()
+    await w1.find('[data-testid="record-document-group-toggle-order"]').trigger('click')
+    await w1.find('[data-testid="record-document-discharge-prescription"]').trigger('click')
+    await flushPromises()
+    expect(w1.find('[data-testid="discharge-prescription-validity-unverifiable"]').text()).toContain(
+      '无法核实处方有效性',
+    )
+
+    const w2 = mountWorkbench({ documentOnly: true, sourceView: 'current' })
+    await flushPromises()
+    await w2.find('[data-testid="record-document-group-toggle-order"]').trigger('click')
+    await w2.find('[data-testid="record-document-discharge-prescription"]').trigger('click')
+    await flushPromises()
+    const groups = w2.findAll('[data-testid="discharge-prescription-group"]')
+    expect(groups).toHaveLength(2)
+    expect(groups[0].text()).toContain('RX-A')
+    expect(groups[1].text()).toContain('RX-B')
+    expect(groups[1].find('[data-testid="discharge-prescription-group-empty"]').text()).toContain(
+      '该处方未查到药品明细',
+    )
+  })
 })

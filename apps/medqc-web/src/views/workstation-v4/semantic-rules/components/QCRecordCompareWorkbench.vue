@@ -218,6 +218,15 @@
           <span>为保持历史判定与处方核对同源，未用当前最新病历替代原任务冻结快照。</span>
         </div>
         <div
+          v-else-if="dischargeRecordMissingNotice"
+          class="record-content-empty"
+          data-testid="discharge-record-missing"
+          role="status"
+        >
+          <strong>{{ dischargeRecordMissingNotice }}</strong>
+          <span>为避免误看其他文书或版本，已清空上一份正文，请核对病历目录中的出院记录。</span>
+        </div>
+        <div
           v-else-if="contentLoadError"
           class="record-content-empty"
         >
@@ -661,6 +670,7 @@ let documentSelectionSequence = 0
 const loadError = ref('')
 const contentLoadError = ref('')
 const historicalDischargeRecordNotice = ref('')
+const dischargeRecordMissingNotice = ref('')
 const fallbackToCurrentActive = ref(false)
 const fallbackNotice = ref('')
 const contentLoadingKey = ref('')
@@ -692,7 +702,7 @@ const dischargePrescriptionDirectoryState = computed(() => {
   if (status === 'available' || status === 'incomplete' || status === 'items_missing') return 'loaded'
   if (status === 'empty') return 'empty'
   if (status === 'not_retained') return 'not_retained'
-  if (status === 'material_missing') return 'material_missing'
+  if (status === 'material_missing' || status === 'validity_unverifiable') return 'material_missing'
   return 'idle'
 })
 
@@ -1088,16 +1098,28 @@ function matchDocumentByIdWithOverride(evidence: QCRecordCompareEvidence): Docum
       return null
     }
     if (referencedDocuments.length === 1) return { document: referencedDocuments[0] }
-    if (referencedDocuments.length > 1) return null
+    return null
   }
   const sourceId = normalizeReference(evidence.source_document_id)
   if (!sourceId) return null
-  const sourceDocument = documents.value.find(
+  const sourceTypes = [evidence.source_document_type, evidence.source_table]
+    .map(normalizeReference)
+    .filter(Boolean)
+  const idMatches = documents.value.filter(
     (document) =>
       normalizeReference(document.source_document_id) === sourceId ||
       normalizeReference(document.key) === sourceId,
   )
-  return sourceDocument ? { document: sourceDocument } : null
+  if (sourceTypes.length) {
+    const typedIdMatches = idMatches.filter((document) =>
+      [document.document_type, document.source_table]
+        .map(normalizeReference)
+        .some((type) => type && sourceTypes.includes(type)),
+    )
+    if (typedIdMatches.length === 1) return { document: typedIdMatches[0] }
+    return null
+  }
+  return idMatches.length === 1 ? { document: idMatches[0] } : null
 }
 
 function hasStructuredReportFallback(document: EditableMedicalRecordDocument) {
@@ -1600,6 +1622,7 @@ async function openDischargePrescriptionCompare(
   selectedDocumentKey.value = DISCHARGE_PRESCRIPTION_DOC_KEY
   contentLoadError.value = ''
   historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   matchedRange.value = null
   matchedSectionKey.value = ''
   locationState.value = 'idle'
@@ -1618,6 +1641,60 @@ async function openDischargePrescriptionFromIssue(issue: QCRecordCompareIssue) {
   )
 }
 
+function isDischargeRecordDocument(document: EditableMedicalRecordDocument): boolean {
+  return [document.document_type, document.source_table].some(
+    (type) => normalizeReference(type) === 'discharge_record',
+  )
+}
+
+function matchDischargeRecordDocument(evidence: QCRecordCompareEvidence): DocumentMatch | null {
+  const dischargeDocs = documents.value.filter(isDischargeRecordDocument)
+  const sourceRef = normalizeReference(evidence.source_ref)
+  if (sourceRef) {
+    const directMatches = dischargeDocs.filter(
+      (document) => normalizeReference(document.source_ref) === sourceRef,
+    )
+    const aliasMatches = dischargeDocs.flatMap((document) =>
+      (document.source_document_aliases || [])
+        .filter(
+          (alias) =>
+            normalizeReference(alias.source_ref) === sourceRef &&
+            (!alias.source_document_type ||
+              normalizeReference(alias.source_document_type) === 'discharge_record'),
+        )
+        .map((alias) => ({ document, alias })),
+    )
+    if (directMatches.length > 1 || aliasMatches.length > 1) return null
+    if (aliasMatches.length === 1) {
+      const { document, alias } = aliasMatches[0]
+      const rendersListedDocument = alias.source_document_id === document.source_document_id
+      if (directMatches[0] && (directMatches[0] !== document || !rendersListedDocument)) {
+        return null
+      }
+      if (rendersListedDocument) return { document }
+      return {
+        document,
+        renderSourceDocumentId: alias.source_document_id,
+        renderSourceRef: alias.source_ref,
+      }
+    }
+    if (directMatches.length === 1) return { document: directMatches[0] }
+    // 显式 source_ref 未命中任何出院记录时立即停止，绝不回退按同号匹配入院记录等其他文书。
+    return null
+  }
+
+  const sourceId = normalizeReference(evidence.source_document_id)
+  if (sourceId) {
+    const idMatches = dischargeDocs.filter(
+      (document) =>
+        normalizeReference(document.source_document_id) === sourceId ||
+        normalizeReference(document.key) === sourceId,
+    )
+    return idMatches.length === 1 ? { document: idMatches[0] } : null
+  }
+  return null
+}
+
 async function openDischargeRecordTarget(options: {
   dischargeEvidence?: QCRecordCompareEvidence
   quotes?: string[]
@@ -1625,6 +1702,7 @@ async function openDischargeRecordTarget(options: {
   const sequence = ++documentSelectionSequence
   dischargePrescriptionFocus.value = null
   historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   const isHistoricalMode = Boolean(String(props.jobId || '').trim() && props.sourceView !== 'current')
 
   // 历史结果核对严禁用当前病历替代原任务快照；目录已回退当前资料时直接提示未留存。
@@ -1640,7 +1718,7 @@ async function openDischargeRecordTarget(options: {
   }
 
   const exactMatch = options.dischargeEvidence
-    ? matchDocumentByIdWithOverride(options.dischargeEvidence)
+    ? matchDischargeRecordDocument(options.dischargeEvidence)
     : null
   let summary = exactMatch?.document || null
   let renderOverride = exactMatch?.renderSourceDocumentId
@@ -1657,10 +1735,8 @@ async function openDischargeRecordTarget(options: {
         normalizeReference(options.dischargeEvidence.source_document_id)),
   )
   if (!summary && !hasExplicitDocumentIdentifier) {
-    const dischargeDocs = pdfDocumentDirectory.value.primaryDocuments.filter((document) =>
-      [document.document_type, document.source_table].some(
-        (type) => normalizeReference(type) === 'discharge_record',
-      ),
+    const dischargeDocs = pdfDocumentDirectory.value.primaryDocuments.filter(
+      isDischargeRecordDocument,
     )
     if (dischargeDocs.length === 1) {
       summary = dischargeDocs[0]
@@ -1669,6 +1745,9 @@ async function openDischargeRecordTarget(options: {
   }
 
   if (!summary) {
+    selectedDocumentKey.value = ''
+    contentLoadError.value = ''
+    dischargeRecordMissingNotice.value = '未在病历目录中定位到该次判定引用的出院记录原文'
     locationState.value = 'missing'
     matchedRange.value = null
     matchedSectionKey.value = ''
@@ -1846,6 +1925,7 @@ async function selectDocument(documentKey: string) {
   selectedDocumentKey.value = documentKey
   contentLoadError.value = ''
   historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   matchedRange.value = null
   matchedSectionKey.value = ''
   locationState.value = 'idle'
@@ -1991,6 +2071,7 @@ async function loadDocuments() {
   loadError.value = ''
   contentLoadError.value = ''
   historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   fallbackToCurrentActive.value = false
   fallbackNotice.value = ''
   contentLoadingKey.value = ''

@@ -314,7 +314,18 @@ def _exclusive(path, data):
 def persist(job_id, value):
     identity = tuple(value["identity"])
     identity_check(value, identity)
-    raw = canonical({key: item for key, item in value.items() if key != "fingerprint"})
+    payload = {key: item for key, item in value.items() if key != "fingerprint"}
+    raw = canonical(payload)
+    if len(raw) > MAX_BYTES and "optional_views" in payload:
+        # 仅当追加的可选浏览材料导致超限时，舍弃 optional_views 并优先保存原质控材料，不放宽容量上限。
+        trimmed = {key: item for key, item in payload.items() if key != "optional_views"}
+        if isinstance(trimmed.get("read_contract"), Mapping):
+            trimmed_contract = dict(trimmed["read_contract"])
+            trimmed_contract.pop("discharge_prescription_retained", None)
+            trimmed["read_contract"] = trimmed_contract
+        trimmed_raw = canonical(trimmed)
+        if len(trimmed_raw) <= MAX_BYTES:
+            raw = trimmed_raw
     if len(raw) > MAX_BYTES:
         raise MaterialSnapshotError("material_snapshot_capacity_exceeded")
     digest = hashlib.sha256(raw).hexdigest()

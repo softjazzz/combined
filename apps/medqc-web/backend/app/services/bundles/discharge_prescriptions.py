@@ -29,10 +29,16 @@ HISTORICAL_PRESCRIPTION_NOT_RETAINED_MESSAGE = "本次质控未保存可查看�
 EMPTY_DISCHARGE_PRESCRIPTION_MESSAGE = "未见出院带药处方"
 ITEMS_MISSING_DISCHARGE_PRESCRIPTION_MESSAGE = "存在有效出院带药处方表头，但未查到可用处方明细"
 INCOMPLETE_DISCHARGE_PRESCRIPTION_MESSAGE = "出院带药处方记录超出单次读取上限，当前展示可能不完整"
+VALIDITY_UNVERIFIABLE_DISCHARGE_PRESCRIPTION_MESSAGE = "无法核实处方有效性"
 MISSING_DISCHARGE_PRESCRIPTION_MATERIAL_MESSAGE = "当前病历材料缺少出院带药处方数据"
 HISTORICAL_PARTIAL_COLUMNS_NOTICE = "该历史快照仅保留当时质控采集的处方基础字段（如药名、给药途径），未采集字段显示为“未提供”。"
 
 VIEW_ROW_LIMIT = 5000
+
+_HEADER_REQUIRED_VALIDITY_FIELDS: tuple[str, ...] = ("prescription_id", "order_type", "order_status")
+_HEADER_CONDITIONAL_VALIDITY_FIELDS: tuple[str, ...] = ("is_deleted",)
+_ITEM_REQUIRED_VALIDITY_FIELDS: tuple[str, ...] = ("prescription_id",)
+_ITEM_CONDITIONAL_VALIDITY_FIELDS: tuple[str, ...] = ("is_deleted",)
 
 _ASCII_LETTER_START = re.compile(r"^[A-Za-z%μµ]")
 _DIGIT_END = re.compile(r"\d$")
@@ -276,6 +282,14 @@ def _execute_prescription_select(
     return [dict(row) for row in rows]
 
 
+def _required_validity_columns(
+    available: set[str],
+    required_fields: Sequence[str],
+    conditional_fields: Sequence[str],
+) -> set[str]:
+    return set(required_fields) | (set(conditional_fields) & available)
+
+
 def _select_prescription_view_rows(
     connection: Any,
     *,
@@ -285,20 +299,31 @@ def _select_prescription_view_rows(
     identity: tuple[str, str, str],
     base_fields: Sequence[str],
     optional_fields: Sequence[str],
+    required_validity_fields: Sequence[str],
+    conditional_validity_fields: Sequence[str],
     limit: int = VIEW_ROW_LIMIT,
-) -> tuple[list[dict[str, Any]], bool, bool]:
-    """按浏览字段查询处方表，权限不足时优雅降级到可读列集合，并检测是否超过读取上限。"""
+) -> tuple[list[dict[str, Any]], bool, bool, bool]:
+    """按浏览字段查询处方表，权限不足时区分“有效性不可核验”与“展示列降级”，并检测读取上限。
+
+    返回: (rows, truncated, partial_columns, validity_unverifiable)
+    """
     available = set(available_columns)
     if not available:
-        return [], False, False
+        return [], False, False, False
     if is_material_copy(identity[1], identity[2]):
         case_material.validate_table_identity(table, available, identity, ())
+
+    validity_needed = _required_validity_columns(
+        available, required_validity_fields, conditional_validity_fields
+    )
+    if not validity_needed.issubset(available):
+        return [], False, False, True
 
     desired_base = [col for col in base_fields if col in available]
     desired_optional = [col for col in optional_fields if col in available and col not in desired_base]
     candidate_columns = desired_base + desired_optional
-    if not candidate_columns or "prescription_id" not in candidate_columns:
-        return [], False, False
+    if not candidate_columns or not validity_needed.issubset(candidate_columns):
+        return [], False, False, True
 
     selected_columns, partial_columns = _filter_pg_readable_columns(
         connection,
@@ -306,8 +331,9 @@ def _select_prescription_view_rows(
         table=table,
         candidate_columns=candidate_columns,
     )
-    if not selected_columns or "prescription_id" not in selected_columns:
-        return [], False, True
+    # 若处方状态或删除标记等有效性字段无权读取，严禁把未读字段当“未删除”或“空处方”继续判定。
+    if not validity_needed.issubset(selected_columns):
+        return [], False, True, True
 
     rows: list[dict[str, Any]]
     try:
@@ -320,27 +346,36 @@ def _select_prescription_view_rows(
             identity=identity,
             limit=limit,
         )
-    except Exception:
-        # 若可选浏览列在只读库无列权限（含离线权限模拟），在 savepoint 内降级到基础字段重查。
+    except Exception as first_exc:
+        # 若可选浏览列在只读库无列权限（含离线权限模拟），在 savepoint 内保留全部有效性字段降级重查。
         fallback_columns = [col for col in desired_base if col in selected_columns]
-        if not fallback_columns or fallback_columns == selected_columns:
+        if (
+            not fallback_columns
+            or fallback_columns == selected_columns
+            or not validity_needed.issubset(fallback_columns)
+        ):
+            if isinstance(first_exc, PermissionError):
+                return [], False, True, True
             raise
-        rows = _execute_prescription_select(
-            connection,
-            schema=schema,
-            table=table,
-            selected_columns=fallback_columns,
-            available_columns=available,
-            identity=identity,
-            limit=limit,
-        )
+        try:
+            rows = _execute_prescription_select(
+                connection,
+                schema=schema,
+                table=table,
+                selected_columns=fallback_columns,
+                available_columns=available,
+                identity=identity,
+                limit=limit,
+            )
+        except PermissionError:
+            return [], False, True, True
         partial_columns = True
 
     truncated = len(rows) > limit
     bounded_rows = rows[:limit]
     if is_material_copy(identity[1], identity[2]):
         case_material.validate_table_identity(table, available, identity, bounded_rows)
-    return bounded_rows, truncated, partial_columns
+    return bounded_rows, truncated, partial_columns, False
 
 
 def capture_optional_discharge_prescriptions(
@@ -359,7 +394,7 @@ def capture_optional_discharge_prescriptions(
     if "prescription_id" not in rx_cols or "prescription_id" not in item_cols:
         return None
     try:
-        rx_rows, rx_truncated, rx_partial = _select_prescription_view_rows(
+        rx_rows, rx_truncated, rx_partial, rx_unverifiable = _select_prescription_view_rows(
             connection,
             schema=schema,
             table="inpat_prescription",
@@ -367,9 +402,11 @@ def capture_optional_discharge_prescriptions(
             identity=identity,
             base_fields=_HEADER_BASE_FIELDS,
             optional_fields=_HEADER_OPTIONAL_VIEW_FIELDS,
+            required_validity_fields=_HEADER_REQUIRED_VALIDITY_FIELDS,
+            conditional_validity_fields=_HEADER_CONDITIONAL_VALIDITY_FIELDS,
             limit=limit,
         )
-        item_rows, item_truncated, item_partial = _select_prescription_view_rows(
+        item_rows, item_truncated, item_partial, item_unverifiable = _select_prescription_view_rows(
             connection,
             schema=schema,
             table="inpat_prescription_item",
@@ -377,6 +414,8 @@ def capture_optional_discharge_prescriptions(
             identity=identity,
             base_fields=_ITEM_BASE_FIELDS,
             optional_fields=_ITEM_OPTIONAL_VIEW_FIELDS,
+            required_validity_fields=_ITEM_REQUIRED_VALIDITY_FIELDS,
+            conditional_validity_fields=_ITEM_CONDITIONAL_VALIDITY_FIELDS,
             limit=limit,
         )
     except Exception as exc:
@@ -384,6 +423,9 @@ def capture_optional_discharge_prescriptions(
             "optional_discharge_prescription_capture_skipped error_type=%s",
             type(exc).__name__,
         )
+        return None
+
+    if rx_unverifiable or item_unverifiable:
         return None
 
     return {
@@ -486,7 +528,6 @@ def build_discharge_prescriptions_payload(
             }
         )
 
-    prescriptions_with_items: list[dict[str, Any]] = []
     all_header_groups: list[dict[str, Any]] = []
     for prescription_id, header in eligible_headers.items():
         items = grouped_items.get(prescription_id) or []
@@ -503,19 +544,15 @@ def build_discharge_prescriptions_payload(
                 ("prescribed_doctor", "doctor_name", "submitter", "recorder"),
             ),
             "dept_name": _first_raw(header, ("dept_name", "department_name")),
+            "items_missing": len(items) == 0,
             "items": items,
         }
         all_header_groups.append(group)
-        if items:
-            prescriptions_with_items.append(group)
 
     all_header_groups.sort(
         key=lambda group: (group.get("prescribed_datetime") or "", group["prescription_id"])
     )
-    prescriptions_with_items.sort(
-        key=lambda group: (group.get("prescribed_datetime") or "", group["prescription_id"])
-    )
-    total_items = sum(len(group["items"]) for group in prescriptions_with_items)
+    total_items = sum(len(group["items"]) for group in all_header_groups)
 
     if total_items == 0:
         if is_truncated:
@@ -544,8 +581,8 @@ def build_discharge_prescriptions_payload(
             "material_source": material_source,
             "is_truncated": True,
             "message": INCOMPLETE_DISCHARGE_PRESCRIPTION_MESSAGE,
-            "prescriptions": prescriptions_with_items,
-            "total_prescriptions": len(prescriptions_with_items),
+            "prescriptions": all_header_groups,
+            "total_prescriptions": len(all_header_groups),
             "total_items": total_items,
         }
 
@@ -554,8 +591,8 @@ def build_discharge_prescriptions_payload(
         "material_source": material_source,
         "is_truncated": False,
         "message": partial_columns_note,
-        "prescriptions": prescriptions_with_items,
-        "total_prescriptions": len(prescriptions_with_items),
+        "prescriptions": all_header_groups,
+        "total_prescriptions": len(all_header_groups),
         "total_items": total_items,
     }
 
@@ -838,7 +875,7 @@ def load_current_discharge_prescriptions(
         }
 
     with case_material.source_connection(read_engine) as conn:
-        prescription_rows, rx_truncated, rx_partial = _select_prescription_view_rows(
+        prescription_rows, rx_truncated, rx_partial, rx_unverifiable = _select_prescription_view_rows(
             conn,
             schema=schema,
             table="inpat_prescription",
@@ -846,9 +883,21 @@ def load_current_discharge_prescriptions(
             identity=identity,
             base_fields=_HEADER_BASE_FIELDS,
             optional_fields=_HEADER_OPTIONAL_VIEW_FIELDS,
+            required_validity_fields=_HEADER_REQUIRED_VALIDITY_FIELDS,
+            conditional_validity_fields=_HEADER_CONDITIONAL_VALIDITY_FIELDS,
             limit=VIEW_ROW_LIMIT,
         )
-        item_rows, item_truncated, item_partial = _select_prescription_view_rows(
+        if rx_unverifiable:
+            return {
+                "availability_status": "validity_unverifiable",
+                "material_source": material_source,
+                "is_truncated": False,
+                "message": VALIDITY_UNVERIFIABLE_DISCHARGE_PRESCRIPTION_MESSAGE,
+                "prescriptions": [],
+                "total_prescriptions": 0,
+                "total_items": 0,
+            }
+        item_rows, item_truncated, item_partial, item_unverifiable = _select_prescription_view_rows(
             conn,
             schema=schema,
             table="inpat_prescription_item",
@@ -856,8 +905,20 @@ def load_current_discharge_prescriptions(
             identity=identity,
             base_fields=_ITEM_BASE_FIELDS,
             optional_fields=_ITEM_OPTIONAL_VIEW_FIELDS,
+            required_validity_fields=_ITEM_REQUIRED_VALIDITY_FIELDS,
+            conditional_validity_fields=_ITEM_CONDITIONAL_VALIDITY_FIELDS,
             limit=VIEW_ROW_LIMIT,
         )
+        if item_unverifiable:
+            return {
+                "availability_status": "validity_unverifiable",
+                "material_source": material_source,
+                "is_truncated": False,
+                "message": VALIDITY_UNVERIFIABLE_DISCHARGE_PRESCRIPTION_MESSAGE,
+                "prescriptions": [],
+                "total_prescriptions": 0,
+                "total_items": 0,
+            }
 
     partial_note = (
         "部分处方扩展字段受当前只读账号列权限限制，未读取字段显示为“未提供”。"

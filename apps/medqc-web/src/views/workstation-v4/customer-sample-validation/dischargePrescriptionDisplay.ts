@@ -117,23 +117,33 @@ function classifyItemDrugMatch(target: string, item: DischargePrescriptionItem):
     return 'exact'
   }
 
-  // 目标带显式规格/剂量限定（如“合成药（5mg）”）时，禁止与明确冲突规格（如“100mg”）匹配或高亮。
-  const itemStrengthTokens = new Set<string>()
+  // 目标带显式规格限定（如“合成药（5mg）”）时，规格与单次剂量分开比较：
+  // 处方规格明确冲突（如规格 10mg/片、单次剂量 5mg）时禁止被单次剂量掩盖，直接拒绝自动高亮。
+  const itemSpecTokens = new Set<string>()
+  for (const source of [...nameCandidates, item.specification]) {
+    for (const token of extractStrengthTokens(source)) {
+      itemSpecTokens.add(token)
+    }
+  }
+  if (itemSpecTokens.size > 0) {
+    const allTargetTokensInSpec = targetStrengthTokens.every((token) => itemSpecTokens.has(token))
+    return allTargetTokensInSpec ? 'exact' : 'none'
+  }
+
+  // 处方药名与规格列均无规格数值时，仅参考单次剂量排除明确冲突；不自动唯一高亮。
+  const itemDoseTokens = new Set<string>()
   for (const source of [
-    ...nameCandidates,
-    item.specification,
     item.single_dose_display,
     item.single_dose && item.single_dose_unit ? `${item.single_dose}${item.single_dose_unit}` : '',
   ]) {
     for (const token of extractStrengthTokens(source)) {
-      itemStrengthTokens.add(token)
+      itemDoseTokens.add(token)
     }
   }
-  if (!itemStrengthTokens.size) {
-    return 'ambiguous'
+  if (itemDoseTokens.size > 0 && !targetStrengthTokens.every((token) => itemDoseTokens.has(token))) {
+    return 'none'
   }
-  const allTargetTokensPresent = targetStrengthTokens.every((token) => itemStrengthTokens.has(token))
-  return allTargetTokensPresent ? 'exact' : 'none'
+  return 'ambiguous'
 }
 
 export function extractDischarge080102CompareContext(

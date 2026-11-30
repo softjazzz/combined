@@ -480,6 +480,7 @@ export type DischargePrescriptionAvailabilityStatus =
   | 'empty'
   | 'items_missing'
   | 'incomplete'
+  | 'validity_unverifiable'
   | 'not_retained'
   | 'material_missing'
 
@@ -505,6 +506,7 @@ export type DischargePrescriptionGroup = {
   prescribed_datetime?: string
   prescribed_doctor?: string
   dept_name?: string
+  items_missing?: boolean
   items: DischargePrescriptionItem[]
 }
 
