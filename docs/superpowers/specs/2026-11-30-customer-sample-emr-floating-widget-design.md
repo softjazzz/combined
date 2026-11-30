@@ -154,7 +154,7 @@ apps/medqc-web/src/views/workstation-v4/customer-sample-validation/
 ### 5.3 演示持久化与严格零 PHI 约束
 
 - **存储键**：仅当 `jobId` 与 `authorizedRecordRef`（形如 `rec_[0-9a-f]{24}`）同时非空时，使用 `medqc:emr-demo:v1:${jobId}:${authorizedRecordRef}` 读写 `localStorage`；**绝不回退使用 `visitId` 作键名**。缺失任一标识时自动降级为当前会话内存态（不写 `localStorage`）。
-- **持久化值结构**：仅存 `version: 1`、`updatedAt`、`issues[ruleId]`（`status`、`appealReason`、`appealReviewComment`、`rectifyNote`、`timeline`）以及 `notifications`（`id`、`kind`、`ruleId`、`title`、`body`、`createdAt`、`read`），不写入患者姓名、住院号、性别年龄、诊断或病历原文摘录。
+- **持久化值结构（严格字段白名单，零自由文本落盘）**：仅落盘 `version: 1`、`updatedAt`、`issues[ruleId]`（仅含 `status` 与受控时间线 `{ id, actor, action, createdAt }`）以及 `notifications`（仅含 `{ id, kind, ruleId?, createdAt, read }`）；手填申诉理由、整改说明与审批自由文本仅留在当前会话内存，绝不写入 `localStorage`，回读时使用受控固定动作文案与规则标题重建展示。
 - **容错与清理**：所有 `localStorage` 操作包裹 `try/catch`，损坏数据自动丢弃重置；同前缀条目超过 30 条时按 `updatedAt` 淘汰最旧记录。
 
 ### 5.4 「演示控台（模拟质控端）」行为规则

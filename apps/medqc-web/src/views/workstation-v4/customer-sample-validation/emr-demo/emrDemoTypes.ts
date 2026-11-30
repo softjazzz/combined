@@ -57,11 +57,31 @@ export interface EmrDemoNotification {
   read: boolean
 }
 
+export interface EmrDemoPersistedTimelineEvent {
+  id: string
+  actor: EmrDemoTimelineActor
+  action: EmrDemoTimelineAction
+  createdAt: string
+}
+
+export interface EmrDemoPersistedIssueState {
+  status: EmrDemoIssueStatus
+  timeline: EmrDemoPersistedTimelineEvent[]
+}
+
+export interface EmrDemoPersistedNotification {
+  id: string
+  kind: EmrDemoNotificationKind
+  ruleId?: string
+  createdAt: string
+  read: boolean
+}
+
 export interface EmrDemoPersistedState {
   version: 1
   updatedAt: string
-  issues: Record<string, EmrDemoIssueRecordState>
-  notifications: EmrDemoNotification[]
+  issues: Record<string, EmrDemoPersistedIssueState>
+  notifications: EmrDemoPersistedNotification[]
 }
 
 export interface EmrDemoIssueView {

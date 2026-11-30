@@ -47,6 +47,9 @@ const WorkbenchStub = defineComponent({
     return () =>
       h('div', {
         'data-testid': 'workbench-stub',
+        'data-visit-id': props.visitId || '',
+        'data-job-id': props.jobId || '',
+        'data-record-ref': props.recordRef || '',
         'data-source-view': props.sourceView,
         'data-lazy': String(Boolean(props.lazyResultDocuments)),
         'data-feedback-available': String(Boolean(props.feedbackAvailable)),
@@ -215,7 +218,7 @@ describe('EmrDoctorDemoDrawer', () => {
     wrapper.unmount()
   })
 
-  it('keeps EMR documents readable on technical_error and allows switching to previous_valid', async () => {
+  it('keeps EMR documents readable on technical_error, passes previous as second arg, and validates read_only previous_valid before showing history banner', async () => {
     mockGetLatestRecordResult
       .mockResolvedValueOnce({
         success: true,
@@ -234,7 +237,11 @@ describe('EmrDoctorDemoDrawer', () => {
       })
       .mockResolvedValueOnce({
         success: true,
-        data: makeReadyPayload({ job_id: 'job-prev-valid', result_view: 'previous_valid' }),
+        data: makeReadyPayload({
+          job_id: 'job-prev-valid',
+          result_view: 'previous_valid',
+          read_only: true,
+        }),
       })
 
     const wrapper = mount(EmrDoctorDemoDrawer, {
@@ -255,13 +262,152 @@ describe('EmrDoctorDemoDrawer', () => {
     expect(wb.attributes('data-lazy')).toBe('false')
     expect(wrapper.find('[data-testid="emr-state-technical-error"]').exists()).toBe(true)
 
-    // 点击切换上一次有效结果
+    // 点击切换上一次有效结果 -> 必须通过第二个实参传递 previous_valid 与 anchorJobId
     await wrapper.get('[data-testid="emr-load-previous-valid"]').trigger('click')
     await flushPromises()
 
+    expect(mockGetLatestRecordResult).toHaveBeenNthCalledWith(
+      2,
+      {
+        instituteId: FOCUS.instituteId,
+        patientId: FOCUS.patientId,
+        visitId: FOCUS.visitId,
+      },
+      {
+        resultView: 'previous_valid',
+        anchorJobId: 'job-failed-1',
+      },
+    )
     expect(wrapper.find('[data-testid="emr-previous-valid-banner"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="emr-issue-card"]')).toHaveLength(2)
     expect(wrapper.get('[data-testid="workbench-stub"]').attributes('data-source-view')).toBe('saved')
+    wrapper.unmount()
+  })
+
+  it('refuses to show history banner when previous_valid response fails version/read_only validation', async () => {
+    mockGetLatestRecordResult
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          schema_version: 'lx0609-single-record-result-v1',
+          state: 'technical_error',
+          reason_code: 'capture_failed',
+          failure_stage: 'material_capture',
+          record_ref: 'rec_0123456789abcdef01234567',
+          job_id: 'job-failed-1',
+          expected_rule_count: 33,
+          result_rule_count: 0,
+          is_complete: false,
+          items: [],
+        },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: makeReadyPayload({
+          job_id: 'job-failed-1',
+          result_view: 'latest',
+          read_only: false,
+        }),
+      })
+
+    const wrapper = mount(EmrDoctorDemoDrawer, {
+      props: { open: true, focus: FOCUS },
+      global: {
+        stubs: {
+          'a-drawer': DrawerStub,
+          QCRecordCompareWorkbench: WorkbenchStub,
+          HospitalLoading: true,
+        },
+      },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="emr-load-previous-valid"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="emr-previous-valid-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="emr-state-technical-error"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('历史结果版本无法确认')
+    expect(wrapper.get('[data-testid="workbench-stub"]').attributes('data-source-view')).toBe('current')
+    wrapper.unmount()
+  })
+
+  it('clears Case A jobId and authorizedRecordRef while Case B result is still loading so identities never mix', async () => {
+    let resolveCaseB: ((value: unknown) => void) | undefined
+    mockGetLatestRecordResult.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCaseB = resolve
+        }),
+    )
+
+    const focusA = {
+      ...FOCUS,
+      visitId: 'VISIT-A',
+      patientId: 'PAT-A',
+      recordRef: 'rec_aaaaaaaaaaaaaaaaaaaaaaaa',
+    }
+    const focusB = {
+      ...FOCUS,
+      visitId: 'VISIT-B',
+      patientId: 'PAT-B',
+      recordRef: 'rec_bbbbbbbbbbbbbbbbbbbbbbbb',
+    }
+
+    const wrapper = mount(EmrDoctorDemoDrawer, {
+      props: {
+        open: true,
+        focus: focusA,
+        preloadedResult: makeReadyPayload({
+          job_id: 'job-A',
+          record_ref: 'rec_aaaaaaaaaaaaaaaaaaaaaaaa',
+        }),
+        preloadedRecordRef: 'rec_aaaaaaaaaaaaaaaaaaaaaaaa',
+      },
+      global: {
+        stubs: {
+          'a-drawer': DrawerStub,
+          QCRecordCompareWorkbench: WorkbenchStub,
+          HospitalLoading: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    const wbA = wrapper.get('[data-testid="workbench-stub"]')
+    expect(wbA.attributes('data-visit-id')).toBe('VISIT-A')
+    expect(wbA.attributes('data-job-id')).toBe('job-A')
+    expect(wbA.attributes('data-record-ref')).toBe('rec_aaaaaaaaaaaaaaaaaaaaaaaa')
+
+    // 关闭 A 再打开 B（B 请求保持挂起）
+    await wrapper.setProps({ open: false, preloadedResult: null, preloadedRecordRef: '' })
+    await nextTick()
+    await wrapper.setProps({
+      open: true,
+      focus: focusB,
+      preloadedResult: null,
+      preloadedRecordRef: '',
+    })
+    await nextTick()
+
+    // 等待 B 响应期间绝不可出现“B 的 visitId + A 的 jobId/recordRef”错配下传
+    expect(wrapper.find('[data-testid="workbench-stub"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="emr-state-loading"]').exists()).toBe(true)
+
+    // B 响应返回后，文书组件只收到 B 的完整三键 + B 的任务与授权引用
+    resolveCaseB?.({
+      success: true,
+      data: makeReadyPayload({
+        job_id: 'job-B',
+        record_ref: 'rec_bbbbbbbbbbbbbbbbbbbbbbbb',
+      }),
+    })
+    await flushPromises()
+
+    const wbB = wrapper.get('[data-testid="workbench-stub"]')
+    expect(wbB.attributes('data-visit-id')).toBe('VISIT-B')
+    expect(wbB.attributes('data-job-id')).toBe('job-B')
+    expect(wbB.attributes('data-record-ref')).toBe('rec_bbbbbbbbbbbbbbbbbbbbbbbb')
+    expect(wbB.attributes('data-source-view')).toBe('saved')
     wrapper.unmount()
   })
 

@@ -136,9 +136,9 @@
 
       <!-- 模拟 EMR 病历文书工作区（复用 QCRecordCompareWorkbench 纯文书模式） -->
       <main class="emr-demo-workspace" @click="consoleMenuOpen = false">
-        <HospitalLoading v-if="loading && !focus?.visitId" label="正在准备模拟病历视图" fill />
+        <HospitalLoading v-if="loading || !focus?.visitId" label="正在读取当前病历质控结果" fill />
         <QCRecordCompareWorkbench
-          v-else-if="focus?.visitId"
+          v-else
           ref="workbenchRef"
           :visit-id="focus.visitId"
           :institute-id="focus.instituteId"
@@ -248,6 +248,7 @@ const loading = ref(false)
 const loadError = ref('')
 const latestResult = ref<SingleRecordQcResultPayload | null>(null)
 const authorizedRecordRef = ref('')
+const loadedIdentityKey = ref('')
 const previousRequest = ref<PreviousResultRequest | undefined>()
 const historyView = ref<PreviousResultRequest | undefined>()
 const resultMode = ref<'ready' | 'not_found' | 'technical_error'>('not_found')
@@ -260,8 +261,22 @@ const activeToast = ref<EmrDemoToastPayload | null>(null)
 let requestSequence = 0
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 
+function identityKeyOf(focus: QCRecordResultFocus | null): string {
+  if (!focus?.instituteId || !focus.patientId || !focus.visitId) return ''
+  return `${focus.instituteId}|${focus.patientId}|${focus.visitId}`
+}
+
+const currentIdentityKey = computed(() => identityKeyOf(props.focus))
+
 const savedJobId = computed(() => {
-  if (resultMode.value !== 'ready') return ''
+  if (
+    resultMode.value !== 'ready' ||
+    !currentIdentityKey.value ||
+    loadedIdentityKey.value !== currentIdentityKey.value ||
+    !authorizedRecordRef.value
+  ) {
+    return ''
+  }
   return String(latestResult.value?.job_id || '').trim()
 })
 
@@ -272,8 +287,8 @@ const widgetResultState = computed<'ready' | 'not_found' | 'technical_error' | '
 
 const demoStore = useEmrDemoStore({
   jobId: () => savedJobId.value,
-  authorizedRecordRef: () => authorizedRecordRef.value,
-  items: () => (resultMode.value === 'ready' ? latestResult.value?.items || [] : []),
+  authorizedRecordRef: () => (savedJobId.value ? authorizedRecordRef.value : ''),
+  items: () => (savedJobId.value ? latestResult.value?.items || [] : []),
 })
 
 const patientDemographicText = computed(() => {
@@ -311,86 +326,137 @@ function showToast(payload?: EmrDemoToastPayload) {
   }, 7000)
 }
 
+function resetLoadedState() {
+  latestResult.value = null
+  authorizedRecordRef.value = ''
+  loadedIdentityKey.value = ''
+  resultMode.value = 'not_found'
+  loadError.value = ''
+  previousRequest.value = undefined
+  historyView.value = undefined
+}
+
 function applyPayload(
   payload: SingleRecordQcResultPayload,
+  identityKey: string,
   fallbackRecordRef = '',
   previous?: PreviousResultRequest,
 ) {
-  historyView.value = previous
-  authorizedRecordRef.value = String(payload.record_ref || fallbackRecordRef || '').trim()
-  if (payload.state === 'ready') {
-    latestResult.value = payload
-    resultMode.value = 'ready'
-    loadError.value = ''
-    previousRequest.value = undefined
-    return
-  }
-  latestResult.value = null
   if (payload.state === 'technical_error') {
+    historyView.value = undefined
+    latestResult.value = null
+    authorizedRecordRef.value = ''
+    loadedIdentityKey.value = ''
     resultMode.value = 'technical_error'
     loadError.value =
       payload.failure_stage === 'material_capture' || payload.failure_stage === 'material_preparation'
         ? CAPTURE_FAILED_NOTICE
         : '最近一次质控执行未完成，请核对任务状态。'
-    previousRequest.value = previousResultRequest({ success: true, data: payload })
+    if (!previous) {
+      previousRequest.value = previousResultRequest({ success: true, data: payload })
+    }
     return
   }
-  resultMode.value = 'not_found'
+
+  if (payload.state !== 'ready') {
+    historyView.value = undefined
+    latestResult.value = null
+    authorizedRecordRef.value = ''
+    loadedIdentityKey.value = ''
+    resultMode.value = 'not_found'
+    loadError.value = previous ? '暂无可查看的历史质控结果' : ''
+    previousRequest.value = undefined
+    return
+  }
+
+  // 与 QCRecordResultComparisonDrawer 保持一致的历史版本校验：未确认只读 previous_valid 绝不亮历史横幅。
+  if (
+    previous &&
+    (payload.result_view !== 'previous_valid' ||
+      payload.read_only !== true ||
+      !payload.job_id ||
+      payload.job_id === previous.anchorJobId ||
+      !payload.items?.length)
+  ) {
+    historyView.value = undefined
+    latestResult.value = null
+    authorizedRecordRef.value = ''
+    loadedIdentityKey.value = ''
+    resultMode.value = 'technical_error'
+    loadError.value = '历史结果版本无法确认，请返回最近一次重新查看'
+    previousRequest.value = undefined
+    return
+  }
+
+  const resolvedRecordRef = String(payload.record_ref || fallbackRecordRef || '').trim()
+  if (!resolvedRecordRef) {
+    historyView.value = undefined
+    latestResult.value = null
+    authorizedRecordRef.value = ''
+    loadedIdentityKey.value = ''
+    resultMode.value = 'technical_error'
+    loadError.value = '该质控任务缺少当前病历的服务端授权引用，已停止展示'
+    previousRequest.value = undefined
+    return
+  }
+
+  historyView.value = previous
+  authorizedRecordRef.value = resolvedRecordRef
+  loadedIdentityKey.value = identityKey
+  latestResult.value = payload
+  resultMode.value = 'ready'
   loadError.value = ''
   previousRequest.value = undefined
 }
 
 async function loadLatestResult(previous?: PreviousResultRequest) {
   const focus = props.focus
+  const identityKey = identityKeyOf(focus)
   const sequence = ++requestSequence
   consoleMenuOpen.value = false
   clearToast()
+  // 切换病历或发起新请求前先清空上一病历结果与授权引用，杜绝新旧病例标识混传给文书组件。
+  resetLoadedState()
 
-  if (!focus?.instituteId || !focus.patientId || !focus.visitId) {
-    latestResult.value = null
-    authorizedRecordRef.value = ''
-    resultMode.value = 'not_found'
-    loadError.value = ''
-    previousRequest.value = undefined
+  if (!identityKey || !focus) {
     loading.value = false
     return
   }
 
   if (!previous && props.preloadedResult && props.preloadedResult.state === 'ready') {
     loading.value = false
-    applyPayload(props.preloadedResult, props.preloadedRecordRef || focus.recordRef || '')
+    applyPayload(props.preloadedResult, identityKey, props.preloadedRecordRef || focus.recordRef || '')
     return
   }
 
   loading.value = true
-  loadError.value = ''
-  previousRequest.value = undefined
   try {
-    const response = await getLatestLuxian0609RecordResult({
+    const identity = {
       instituteId: focus.instituteId,
       patientId: focus.patientId,
       visitId: focus.visitId,
-      ...(previous
-        ? {
-            resultView: previous.resultView,
-            ...(previous.anchorJobId ? { anchorJobId: previous.anchorJobId } : {}),
-          }
-        : {}),
-    })
+    }
+    const response = previous
+      ? await getLatestLuxian0609RecordResult(identity, previous)
+      : await getLatestLuxian0609RecordResult(identity)
     if (sequence !== requestSequence) return
+    if (!previous) previousRequest.value = previousResultRequest(response)
     if (!response.success || !response.data) {
+      historyView.value = undefined
       latestResult.value = null
       authorizedRecordRef.value = ''
+      loadedIdentityKey.value = ''
       resultMode.value = response.status === 404 ? 'not_found' : 'technical_error'
-      loadError.value = response.message || '读取质控结果失败'
-      previousRequest.value = previousResultRequest(response)
+      loadError.value =
+        previous && response.status === 404
+          ? '暂无可查看的历史质控结果'
+          : response.message || '读取质控结果失败'
       return
     }
-    applyPayload(response.data, focus.recordRef || '', previous)
+    applyPayload(response.data, identityKey, focus.recordRef || '', previous)
   } catch {
     if (sequence !== requestSequence) return
-    latestResult.value = null
-    authorizedRecordRef.value = ''
+    resetLoadedState()
     resultMode.value = 'technical_error'
     loadError.value = '读取质控结果失败，请稍后重试'
   } finally {
@@ -417,8 +483,10 @@ watch(
   ([isOpen]) => {
     if (!isOpen) {
       requestSequence += 1
+      loading.value = false
       consoleMenuOpen.value = false
       clearToast()
+      resetLoadedState()
       return
     }
     panelOpen.value = true

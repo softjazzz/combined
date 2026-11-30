@@ -133,35 +133,61 @@ describe('useEmrDemoStore', () => {
     expect(store.notifications.value).toHaveLength(1)
   })
 
-  it('persists strictly by jobId + authorizedRecordRef without falling back to visitId or storing PHI', () => {
+  it('persists strictly by allowlisted controlled fields without writing any free-text appeal/rectify input or PHI to localStorage', () => {
     expect(buildEmrDemoStorageKey('job-1', 'ZY20260418001')).toBeNull()
     expect(buildEmrDemoStorageKey('', validRecordRef)).toBeNull()
     expect(buildEmrDemoStorageKey('job-1', validRecordRef)).toBe(
       `${EMR_DEMO_STORAGE_PREFIX}job-1:${validRecordRef}`,
     )
 
+    const appealMarker = 'SYNTH_APPEAL_FREE_TEXT_MARKER_991'
+    const rectifyMarker = 'SYNTH_RECTIFY_FREE_TEXT_MARKER_882'
     const storage = createMemoryStorage()
     const storeA = useEmrDemoStore({
       jobId: 'job-persist',
       authorizedRecordRef: validRecordRef,
-      items: [makeItem()],
+      items: [
+        makeItem({ rule_id: 'LX0609-08-01-02' }),
+        makeItem({ rule_id: 'LX0609-02-01-03', rule_name: '过敏史记录完整', source_document: '入院记录' }),
+      ],
       storage,
     })
-    storeA.submitAppeal('LX0609-08-01-02', '临床特殊情况说明')
+    storeA.submitAppeal('LX0609-08-01-02', appealMarker)
+    storeA.submitRectification('LX0609-02-01-03', rectifyMarker)
 
+    // 当前会话内存仍保留手填文本供即时展示
+    expect(storeA.issues.value[0].appealReason).toBe(appealMarker)
+    expect(storeA.issues.value[1].rectifyNote).toBe(rectifyMarker)
+
+    // localStorage 仅允许落盘受控字段，绝不得包含手填自由文本或患者标识
     const raw = storage.getItem(`${EMR_DEMO_STORAGE_PREFIX}job-persist:${validRecordRef}`)
     expect(raw).toBeTruthy()
+    expect(raw).not.toContain(appealMarker)
+    expect(raw).not.toContain(rectifyMarker)
+    expect(raw).not.toContain('appealReason')
+    expect(raw).not.toContain('rectifyNote')
+    expect(raw).not.toContain('appealReviewComment')
+    expect(raw).not.toContain('"detail"')
+    expect(raw).not.toContain('"title"')
+    expect(raw).not.toContain('"body"')
     expect(raw).not.toContain('patientName')
     expect(raw).not.toContain('visitId')
 
-    // 同 jobId + recordRef 恢复持久化状态
+    // 同 jobId + recordRef 恢复受控状态与固定动作描述
     const storeRehydrated = useEmrDemoStore({
       jobId: 'job-persist',
       authorizedRecordRef: validRecordRef,
-      items: [makeItem()],
+      items: [
+        makeItem({ rule_id: 'LX0609-08-01-02' }),
+        makeItem({ rule_id: 'LX0609-02-01-03', rule_name: '过敏史记录完整', source_document: '入院记录' }),
+      ],
       storage,
     })
     expect(storeRehydrated.issues.value[0].status).toBe('appealing')
+    expect(storeRehydrated.issues.value[0].appealReason).toBe('')
+    expect(storeRehydrated.issues.value[0].timeline[0].action).toBe('appeal_submit')
+    expect(storeRehydrated.issues.value[0].timeline[0].detail).not.toContain(appealMarker)
+    expect(storeRehydrated.issues.value[1].status).toBe('rectified')
 
     // 切换不同 jobId 后完全隔离
     const jobIdRef = ref('job-persist')
@@ -174,6 +200,39 @@ describe('useEmrDemoStore', () => {
     expect(switchedStore.issues.value[0].status).toBe('appealing')
     jobIdRef.value = 'job-next'
     expect(switchedStore.issues.value[0].status).toBe('open')
+  })
+
+  it('does not reopen rectified or appeal_approved issues when simulateQcReject is triggered', () => {
+    const storage = createMemoryStorage()
+    const store = useEmrDemoStore({
+      jobId: 'job-closed-guard',
+      authorizedRecordRef: validRecordRef,
+      items: [makeItem({ rule_id: 'LX0609-08-01-02' })],
+      storage,
+    })
+
+    // 唯一问题已标记整改
+    expect(store.submitRectification('LX0609-08-01-02', '已完成修改').ok).toBe(true)
+    const notifCountBefore = store.notifications.value.length
+
+    const rejectRectified = store.simulateQcReject()
+    expect(rejectRectified.ok).toBe(false)
+    expect(store.issues.value[0].status).toBe('rectified')
+    expect(store.notifications.value).toHaveLength(notifCountBefore)
+
+    // 指定已闭环 ruleId 同样拒绝
+    expect(store.simulateQcReject('LX0609-08-01-02').ok).toBe(false)
+    expect(store.issues.value[0].status).toBe('rectified')
+
+    // 撤回 -> 申诉 -> 通过 -> 再次点击驳回也必须拒绝并保留申诉通过态
+    store.withdrawAction('LX0609-08-01-02')
+    store.submitAppeal('LX0609-08-01-02', '临床确有特殊情况说明')
+    expect(store.simulateQcApprove().ok).toBe(true)
+    expect(store.issues.value[0].status).toBe('appeal_approved')
+
+    const rejectApproved = store.simulateQcReject()
+    expect(rejectApproved.ok).toBe(false)
+    expect(store.issues.value[0].status).toBe('appeal_approved')
   })
 
   it('falls back cleanly to memory when storage throws and prunes beyond 30 entries', () => {
