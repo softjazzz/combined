@@ -48,6 +48,7 @@ const SemanticRulesBatchResultDrawer = deferredComponent(() => import('@/views/w
 import CustomerSampleQcTaskStatusBar from './CustomerSampleQcTaskStatusBar.vue'
 import LuxianRuleScopePanel from './LuxianRuleScopePanel.vue'
 const QCRecordResultComparisonDrawer = deferredComponent(() => import('./QCRecordResultComparisonDrawer.vue'), 'QCRecordResultComparisonDrawer')
+const EmrDoctorDemoDrawer = deferredComponent(() => import('./emr-demo/EmrDoctorDemoDrawer.vue'), 'EmrDoctorDemoDrawer')
 const ReadonlyMedicalDocumentContent = deferredComponent(() => import('./ReadonlyMedicalDocumentContent.vue'), 'ReadonlyMedicalDocumentContent')
 import {
   CUSTOMER_TEST_POOL_ID,
@@ -295,6 +296,10 @@ export function useCustomerSampleValidationController() {
     dischargeTime?: string
     label: string
   } | null>(null)
+  const emrDoctorDemoOpen = ref(false)
+  const emrDoctorDemoFocus = ref<typeof recordResultComparisonFocus.value>(null)
+  const emrDoctorDemoPreloadedResult = ref<import('./single-record-result-model').SingleRecordQcResultPayload | null>(null)
+  const emrDoctorDemoRecordRef = ref('')
   const MAX_SYNC_JOB_POLL_FAILURES = 5
   let batchJobGeneration = 0
   let batchJobPollTimer: ReturnType<typeof setInterval> | null = null
@@ -1257,6 +1262,20 @@ export function useCustomerSampleValidationController() {
             onClick: () => openRecordLatestBatchJob(record),
           },
           '查看结果',
+        ),
+      )
+    }
+    if (record.matched_visit_id) {
+      actions.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'customer-sample-secondary-link',
+            'data-testid': 'customer-sample-open-emr-demo',
+            onClick: () => openRecordEmrDemo(record),
+          },
+          'EMR 演示',
         ),
       )
     }
@@ -2558,6 +2577,34 @@ export function useCustomerSampleValidationController() {
     recordResultComparisonFocus.value = null
   }
 
+  function openRecordEmrDemo(record: ManualSamplePoolRecord) {
+    const focus = resolveRecordResultFocus(record)
+    if (!focus.visitId) {
+      message.warning('这份病历尚未匹配源库，暂无法进入模拟医生端 EMR')
+      return
+    }
+    openEmrDoctorDemo(focus)
+  }
+
+  function openEmrDoctorDemo(
+    focus: NonNullable<typeof recordResultComparisonFocus.value>,
+    preloaded?: {
+      preloadedResult?: import('./single-record-result-model').SingleRecordQcResultPayload | null
+      authorizedRecordRef?: string
+    },
+  ) {
+    emrDoctorDemoFocus.value = focus
+    emrDoctorDemoPreloadedResult.value = preloaded?.preloadedResult || null
+    emrDoctorDemoRecordRef.value = preloaded?.authorizedRecordRef || ''
+    emrDoctorDemoOpen.value = true
+  }
+
+  function closeEmrDoctorDemo() {
+    emrDoctorDemoOpen.value = false
+    emrDoctorDemoPreloadedResult.value = null
+    emrDoctorDemoRecordRef.value = ''
+  }
+
   function isSameLuxianRuleScope(job: SichuanBatchJob, selectedRuleIds: string[]): boolean {
     const expected = normalizeLuxianRuleIds(selectedRuleIds)
     const filters = job.filters && typeof job.filters === 'object' ? job.filters : {}
@@ -3813,6 +3860,13 @@ export function useCustomerSampleValidationController() {
     poolManagementPagination,
     poolManagementQuery,
     poolOptions,
+    closeEmrDoctorDemo,
+    EmrDoctorDemoDrawer,
+    emrDoctorDemoFocus,
+    emrDoctorDemoOpen,
+    emrDoctorDemoPreloadedResult,
+    emrDoctorDemoRecordRef,
+    openEmrDoctorDemo,
     QCRecordResultComparisonDrawer,
     QCReviewDrawer,
     ReadonlyMedicalDocumentContent,

@@ -1742,7 +1742,18 @@
       v-if="mountedDrawers.comparison || recordResultComparisonOpen"
       :open="recordResultComparisonOpen"
       :focus="recordResultComparisonFocus"
+      :show-emr-demo-entry="true"
       @close="closeRecordResultComparison"
+      @open-emr-demo="handleOpenEmrDemoFromComparison"
+    />
+
+    <EmrDoctorDemoDrawer
+      v-if="mountedDrawers.emrDemo || emrDoctorDemoOpen"
+      :open="emrDoctorDemoOpen"
+      :focus="emrDoctorDemoFocus"
+      :preloaded-result="emrDoctorDemoPreloadedResult"
+      :preloaded-record-ref="emrDoctorDemoRecordRef"
+      @close="closeEmrDoctorDemo"
     />
 
     <a-drawer
@@ -1893,6 +1904,7 @@ const {
   closeBatchDrawer,
   closeCustomerSampleGuide,
   closeEditableCopyDrawer,
+  closeEmrDoctorDemo,
   closeLuxianAggregateDrawer,
   closeRecordResultComparison,
   Compass,
@@ -2040,6 +2052,12 @@ const {
   poolManagementPagination,
   poolManagementQuery,
   poolOptions,
+  EmrDoctorDemoDrawer,
+  emrDoctorDemoFocus,
+  emrDoctorDemoOpen,
+  emrDoctorDemoPreloadedResult,
+  emrDoctorDemoRecordRef,
+  openEmrDoctorDemo,
   QCRecordResultComparisonDrawer,
   QCReviewDrawer,
   ReadonlyMedicalDocumentContent,
@@ -2116,12 +2134,24 @@ const showReadonlyRecordLoading = useMinimumLoading(
 )
 
 // 首次打开才挂载；关闭后保留组件，维持原抽屉内的页签和筛选状态。
-const mountedDrawers = reactive({ batch: false, comparison: false, review: false })
+const mountedDrawers = reactive({ batch: false, comparison: false, emrDemo: false, review: false })
 watchEffect(() => {
   if (batchResultOpen.value) mountedDrawers.batch = true
   if (recordResultComparisonOpen.value) mountedDrawers.comparison = true
+  if (emrDoctorDemoOpen.value) mountedDrawers.emrDemo = true
   if (reviewDrawerVisible.value) mountedDrawers.review = true
 })
+
+function handleOpenEmrDemoFromComparison(payload: {
+  focus: NonNullable<typeof recordResultComparisonFocus.value>
+  preloadedResult: NonNullable<typeof emrDoctorDemoPreloadedResult.value>
+  authorizedRecordRef: string
+}) {
+  openEmrDoctorDemo(payload.focus, {
+    preloadedResult: payload.preloadedResult,
+    authorizedRecordRef: payload.authorizedRecordRef,
+  })
+}
 
 const hasWorkDock = computed(
   () =>

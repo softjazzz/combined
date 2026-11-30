@@ -50,7 +50,7 @@
     </header>
 
     <div
-      v-if="fallbackToCurrentActive && fallbackNotice && !documentOnly"
+      v-if="fallbackToCurrentActive && fallbackNotice && (!documentOnly || showLocationFeedback)"
       class="record-compare-fallback-banner"
       data-testid="record-compare-fallback-notice"
       role="status"
@@ -181,7 +181,7 @@
             }}
           </button>
           <span
-            v-if="!documentOnly"
+            v-if="!documentOnly || showLocationFeedback"
             class="record-location-chip"
             :class="`is-${locationState}`"
           >
@@ -614,6 +614,7 @@ const props = withDefaults(
   defineProps<{
     visitId: string
     documentOnly?: boolean
+    showLocationFeedback?: boolean
     fillAvailableHeight?: boolean
     sourceView?: 'saved' | 'current'
     lazyResultDocuments?: boolean
@@ -1509,6 +1510,8 @@ async function tryLocateEvidence(
 
 async function locateEvidence(evidence: QCRecordCompareEvidence) {
   const sequence = ++documentSelectionSequence
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   if (
     ordersLoadState.value &&
     [evidence.source_document_type, evidence.source_table].some((type) =>
@@ -2186,6 +2189,59 @@ watch(
   },
   { immediate: true },
 )
+let documentsLoadPromise: Promise<void> | undefined
+
+function runLoadDocuments() {
+  const pending = loadDocuments()
+  documentsLoadPromise = pending
+  void pending.finally(() => {
+    if (documentsLoadPromise === pending) {
+      documentsLoadPromise = undefined
+    }
+  })
+  return pending
+}
+
+async function waitForDocumentsReady() {
+  if (documentsLoadPromise) {
+    await documentsLoadPromise
+  }
+}
+
+async function exposeLocateRuleItem(item: SingleRecordQcResultItem) {
+  await waitForDocumentsReady()
+  if (isDischarge080102Rule(item.rule_id)) {
+    await openDischargeRecordFromSingleRecord(item)
+    return
+  }
+  const firstEvidence = displayEvidenceForSingleRecord(item)[0]
+  if (!firstEvidence) {
+    ++documentSelectionSequence
+    historicalDischargeRecordNotice.value = ''
+    dischargeRecordMissingNotice.value = ''
+    matchedRange.value = null
+    matchedSectionKey.value = ''
+    locationState.value = 'idle'
+    return
+  }
+  await locateSingleRecordEvidence(firstEvidence)
+}
+
+async function exposeLocateEvidence(evidence: SingleRecordQcEvidence) {
+  await waitForDocumentsReady()
+  await locateSingleRecordEvidence(evidence)
+}
+
+async function exposeOpenDischargePrescription(item: SingleRecordQcResultItem) {
+  await waitForDocumentsReady()
+  await openDischargePrescriptionFromSingleRecord(item)
+}
+
+async function exposeOpenDischargeRecord(item: SingleRecordQcResultItem) {
+  await waitForDocumentsReady()
+  await openDischargeRecordFromSingleRecord(item)
+}
+
 watch(
   () => [
     props.visitId,
@@ -2198,17 +2254,25 @@ watch(
     props.sourceView,
     props.lazyResultDocuments,
   ],
-  () => void loadDocuments(),
+  () => void runLoadDocuments(),
   { immediate: true },
 )
 onBeforeUnmount(() => {
   loadGeneration += 1
   ++documentSelectionSequence
+  documentsLoadPromise = undefined
   prescriptionRequest = undefined
   dischargePrescriptionLoading.value = false
   dischargePrescriptionResult.value = null
   documentRequests.clear()
   documents.value = []
+})
+
+defineExpose({
+  locateRuleItem: exposeLocateRuleItem,
+  locateEvidence: exposeLocateEvidence,
+  openDischargePrescription: exposeOpenDischargePrescription,
+  openDischargeRecord: exposeOpenDischargeRecord,
 })
 </script>
 
