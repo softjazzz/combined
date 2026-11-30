@@ -113,6 +113,14 @@
   min-width: 0;
 }
 
+.record-review__detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--mq-space-3);
+}
+
 .record-review__detail-head h4 {
   margin: 0;
   color: var(--mq-text-primary);
@@ -127,6 +135,24 @@
   color: var(--mq-text-tertiary);
   font-size: var(--mq-font-13);
   font-variant-numeric: tabular-nums;
+}
+
+.record-review__compare-btn {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--mq-info-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-700);
+  font-size: var(--mq-font-13);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.record-review__compare-btn:hover {
+  border-color: var(--mq-brand-600);
+  background: var(--mq-brand-200);
 }
 
 .record-review__status-tabs {

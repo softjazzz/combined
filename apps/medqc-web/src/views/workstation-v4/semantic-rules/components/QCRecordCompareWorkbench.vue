@@ -209,6 +209,15 @@
           />
         </div>
         <div
+          v-else-if="historicalDischargeRecordNotice"
+          class="record-content-empty"
+          data-testid="discharge-record-not-retained"
+          role="status"
+        >
+          <strong>{{ historicalDischargeRecordNotice }}</strong>
+          <span>为保持历史判定与处方核对同源，未用当前最新病历替代原任务冻结快照。</span>
+        </div>
+        <div
           v-else-if="contentLoadError"
           class="record-content-empty"
         >
@@ -651,6 +660,7 @@ let orderRequest: Promise<void> | undefined
 let documentSelectionSequence = 0
 const loadError = ref('')
 const contentLoadError = ref('')
+const historicalDischargeRecordNotice = ref('')
 const fallbackToCurrentActive = ref(false)
 const fallbackNotice = ref('')
 const contentLoadingKey = ref('')
@@ -679,7 +689,7 @@ const dischargePrescriptionDirectoryState = computed(() => {
   if (dischargePrescriptionLoading.value) return 'loading'
   if (dischargePrescriptionError.value) return 'failed'
   const status = dischargePrescriptionResult.value?.availability_status
-  if (status === 'available') return 'loaded'
+  if (status === 'available' || status === 'incomplete' || status === 'items_missing') return 'loaded'
   if (status === 'empty') return 'empty'
   if (status === 'not_retained') return 'not_retained'
   if (status === 'material_missing') return 'material_missing'
@@ -938,8 +948,18 @@ function buildQuoteCandidates(value: string) {
     )
 }
 
-function findQuoteRange(document: EditableMedicalRecordDocument, quote: string) {
-  const normalizedDocument = buildNormalizedText(document.content || '')
+function findQuoteRange(
+  document: EditableMedicalRecordDocument,
+  quote: string,
+  bounds?: { start: number; end: number } | null,
+) {
+  const fullContent = document.content || ''
+  const sliceStart = bounds ? Math.max(0, Math.min(bounds.start, fullContent.length)) : 0
+  const sliceEnd = bounds
+    ? Math.max(sliceStart, Math.min(bounds.end, fullContent.length))
+    : fullContent.length
+  const scopedContent = fullContent.slice(sliceStart, sliceEnd)
+  const normalizedDocument = buildNormalizedText(scopedContent)
   for (const candidate of buildQuoteCandidates(quote)) {
     const normalizedQuote = buildNormalizedText(candidate).normalized
     const index = normalizedDocument.normalized.indexOf(normalizedQuote)
@@ -947,8 +967,11 @@ function findQuoteRange(document: EditableMedicalRecordDocument, quote: string) 
     const start = normalizedDocument.positions[index]
     const lastPosition = normalizedDocument.positions[index + normalizedQuote.length - 1]
     if (start === undefined || lastPosition === undefined) continue
-    const trailingCharacter = Array.from((document.content || '').slice(lastPosition))[0] || ''
-    return { start, end: lastPosition + trailingCharacter.length }
+    const trailingCharacter = Array.from(scopedContent.slice(lastPosition))[0] || ''
+    return {
+      start: sliceStart + start,
+      end: sliceStart + lastPosition + trailingCharacter.length,
+    }
   }
   return null
 }
@@ -1153,14 +1176,19 @@ function applyMaterialFallbackMetadata(data: unknown) {
 async function ensureDocumentLoaded(
   documentKey: string,
   renderOverride?: { sourceDocumentId: string; sourceRef?: string },
+  options?: { strictHistorical?: boolean },
 ) {
+  const strictHistorical = Boolean(options?.strictHistorical)
   const summary = documents.value.find((document) => document.key === documentKey)
   if (!summary) return null
   if (isMedicalOrderDocument(summary)) return summary
   const currentClinicalSurgery = props.sourceView === 'current' && Boolean(summary.clinical_surgery_version)
   if (!currentClinicalSurgery) {
     if (props.providedDocuments !== undefined || props.sourceView === 'current') return summary
-    if (!renderOverride && isDocumentLoaded(summary)) return summary
+    if (!strictHistorical && !renderOverride && isDocumentLoaded(summary)) return summary
+    if (strictHistorical && !fallbackToCurrentActive.value && !renderOverride && isDocumentLoaded(summary)) {
+      return summary
+    }
   }
   if (!summary.execution_domain && !props.lazyResultDocuments) {
     if (selectedDocumentKey.value === documentKey) {
@@ -1173,10 +1201,12 @@ async function ensureDocumentLoaded(
   if (selectedDocumentKey.value === documentKey) {
     contentLoadingKey.value = documentKey
     contentLoadError.value = ''
+    historicalDischargeRecordNotice.value = ''
   }
-  const requestKey = renderOverride?.sourceDocumentId
+  const baseRequestKey = renderOverride?.sourceDocumentId
     ? `${documentKey}::${renderOverride.sourceDocumentId}`
     : documentKey
+  const requestKey = strictHistorical ? `${baseRequestKey}::strict-historical` : baseRequestKey
   let request = documentRequests.get(requestKey)
   try {
     if (!request) {
@@ -1190,7 +1220,7 @@ async function ensureDocumentLoaded(
           ? { ...summary, source_document_id: summary.key }
           : summary
       const useHistoricalFallback = Boolean(
-        props.lazyResultDocuments && props.jobId && props.sourceView !== 'current',
+        !strictHistorical && props.lazyResultDocuments && props.jobId && props.sourceView !== 'current',
       )
       request = (async () => {
         const initialResult = await getEditableMedicalRecordDocument(props.visitId, renderSummary, {
@@ -1203,7 +1233,12 @@ async function ensureDocumentLoaded(
           patient_id: String(props.patientId || '').trim() || undefined,
           visit_id: String(props.visitId || '').trim(),
         })
-        if (!initialResult.success && props.jobId && isHistoricalSnapshotNotRetained(initialResult)) {
+        if (
+          !strictHistorical &&
+          !initialResult.success &&
+          props.jobId &&
+          isHistoricalSnapshotNotRetained(initialResult)
+        ) {
           const fallbackResult = await getEditableMedicalRecordDocument(
             props.visitId,
             renderSummary,
@@ -1228,9 +1263,27 @@ async function ensureDocumentLoaded(
     if (generation !== loadGeneration) return null
     if (!result.success || !result.data) {
       if (selectedDocumentKey.value === documentKey) {
-        contentLoadError.value = localizeDocumentError(result.message, '读取当前文书失败')
+        if (strictHistorical && isHistoricalSnapshotNotRetained(result)) {
+          historicalDischargeRecordNotice.value = '本次质控未保存可查看的出院记录原文'
+          locationState.value = 'missing'
+        } else {
+          contentLoadError.value = localizeDocumentError(result.message, '读取当前文书失败')
+        }
       }
       return null
+    }
+    const returnedFallback = Boolean(
+      (result.data as { material_source_fallback?: unknown }).material_source_fallback === true,
+    )
+    if (returnedFallback) {
+      applyMaterialFallbackMetadata(result.data)
+      if (strictHistorical) {
+        if (selectedDocumentKey.value === documentKey) {
+          historicalDischargeRecordNotice.value = '本次质控未保存可查看的出院记录原文'
+          locationState.value = 'missing'
+        }
+        return null
+      }
     }
     const loadedDocument = {
       ...summary,
@@ -1546,6 +1599,7 @@ async function openDischargePrescriptionCompare(
   }
   selectedDocumentKey.value = DISCHARGE_PRESCRIPTION_DOC_KEY
   contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
   matchedRange.value = null
   matchedSectionKey.value = ''
   locationState.value = 'idle'
@@ -1558,7 +1612,10 @@ async function openDischargePrescriptionFromSingleRecord(item: SingleRecordQcRes
 }
 
 async function openDischargePrescriptionFromIssue(issue: QCRecordCompareIssue) {
-  await openDischargePrescriptionCompare(undefined, issue.summary || issue.conclusion)
+  await openDischargePrescriptionCompare(
+    issue.customer_display_facts,
+    issue.summary || issue.conclusion,
+  )
 }
 
 async function openDischargeRecordTarget(options: {
@@ -1567,6 +1624,21 @@ async function openDischargeRecordTarget(options: {
 }) {
   const sequence = ++documentSelectionSequence
   dischargePrescriptionFocus.value = null
+  historicalDischargeRecordNotice.value = ''
+  const isHistoricalMode = Boolean(String(props.jobId || '').trim() && props.sourceView !== 'current')
+
+  // 历史结果核对严禁用当前病历替代原任务快照；目录已回退当前资料时直接提示未留存。
+  if (isHistoricalMode && fallbackToCurrentActive.value) {
+    selectedDocumentKey.value = ''
+    contentLoadError.value = ''
+    historicalDischargeRecordNotice.value = '本次质控未保存可查看的出院记录原文'
+    matchedRange.value = null
+    matchedSectionKey.value = ''
+    locationState.value = 'missing'
+    mobileTab.value = 'record'
+    return
+  }
+
   const exactMatch = options.dischargeEvidence
     ? matchDocumentByIdWithOverride(options.dischargeEvidence)
     : null
@@ -1578,7 +1650,13 @@ async function openDischargeRecordTarget(options: {
       }
     : undefined
 
-  if (!summary && !(options.dischargeEvidence && normalizeReference(options.dischargeEvidence.source_ref))) {
+  // 证据已指定 source_ref 或 source_document_id 且未命中时，禁止用目录里另一份出院记录代替。
+  const hasExplicitDocumentIdentifier = Boolean(
+    options.dischargeEvidence &&
+      (normalizeReference(options.dischargeEvidence.source_ref) ||
+        normalizeReference(options.dischargeEvidence.source_document_id)),
+  )
+  if (!summary && !hasExplicitDocumentIdentifier) {
     const dischargeDocs = pdfDocumentDirectory.value.primaryDocuments.filter((document) =>
       [document.document_type, document.source_table].some(
         (type) => normalizeReference(type) === 'discharge_record',
@@ -1604,19 +1682,24 @@ async function openDischargeRecordTarget(options: {
   matchedSectionKey.value = ''
   locationState.value = 'idle'
   mobileTab.value = 'record'
-  const loadedDoc = await ensureDocumentLoaded(summary.key, renderOverride)
+  const loadedDoc = await ensureDocumentLoaded(summary.key, renderOverride, {
+    strictHistorical: isHistoricalMode,
+  })
   if (!loadedDoc || sequence !== documentSelectionSequence) return
 
+  // 先锁定出院医嘱/用药指导段，再仅在段内匹配引文，避免先命中前文诊疗经过。
+  const orderLocation = findDischargeOrderSectionLocation(loadedDoc)
   const realQuotes = [
     String(options.dischargeEvidence?.quote || '').trim(),
     ...(options.quotes || []),
   ].filter(Boolean)
   let quoteRange: { start: number; end: number } | null = null
-  for (const quote of realQuotes) {
-    quoteRange = findQuoteRange(loadedDoc, quote)
-    if (quoteRange) break
+  if (orderLocation.sectionRange) {
+    for (const quote of realQuotes) {
+      quoteRange = findQuoteRange(loadedDoc, quote, orderLocation.sectionRange)
+      if (quoteRange) break
+    }
   }
-  const orderLocation = findDischargeOrderSectionLocation(loadedDoc)
   await applyLocatedDocument(
     loadedDoc,
     quoteRange || orderLocation.headingRange,
@@ -1645,8 +1728,13 @@ async function openDischargeRecordFromIssue(issue: QCRecordCompareIssue) {
       (type) => normalizeReference(type) === 'discharge_record',
     ),
   )
+  const context = extractDischarge080102CompareContext(
+    issue.customer_display_facts,
+    issue.summary || issue.conclusion,
+  )
   await openDischargeRecordTarget({
     dischargeEvidence,
+    quotes: context.quotes,
   })
 }
 
@@ -1757,6 +1845,7 @@ async function selectDocument(documentKey: string) {
   ++documentSelectionSequence
   selectedDocumentKey.value = documentKey
   contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
   matchedRange.value = null
   matchedSectionKey.value = ''
   locationState.value = 'idle'
@@ -1901,6 +1990,7 @@ async function loadDocuments() {
   locationState.value = 'idle'
   loadError.value = ''
   contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
   fallbackToCurrentActive.value = false
   fallbackNotice.value = ''
   contentLoadingKey.value = ''

@@ -478,6 +478,8 @@ export type EditableMedicalRecordDocumentsResult = {
 export type DischargePrescriptionAvailabilityStatus =
   | 'available'
   | 'empty'
+  | 'items_missing'
+  | 'incomplete'
   | 'not_retained'
   | 'material_missing'
 
@@ -509,6 +511,7 @@ export type DischargePrescriptionGroup = {
 export type DischargePrescriptionResult = {
   availability_status: DischargePrescriptionAvailabilityStatus
   material_source?: string
+  is_truncated?: boolean
   message?: string
   prescriptions: DischargePrescriptionGroup[]
   total_prescriptions: number

@@ -76,6 +76,15 @@
             </h4>
             <p>{{ recordDetailMeta(selectedRecord) }}</p>
           </div>
+          <button
+            v-if="enableRecordComparison"
+            type="button"
+            class="record-review__compare-btn"
+            data-testid="record-review-open-compare"
+            @click="emit('open-compare', selectedRecord.key)"
+          >
+            病历原文对照
+          </button>
         </div>
 
         <div class="mq-segmented record-review__status-tabs" role="tablist">
@@ -170,6 +179,11 @@ import {
 const props = defineProps<{
   records: ReviewRecord[]
   confirmedOnly?: boolean
+  enableRecordComparison?: boolean
+}>()
+
+const emit = defineEmits<{
+  (event: 'open-compare', recordKey: string): void
 }>()
 
 const STATUS_PILL_LABELS: Record<ReviewStatusKey, string> = {

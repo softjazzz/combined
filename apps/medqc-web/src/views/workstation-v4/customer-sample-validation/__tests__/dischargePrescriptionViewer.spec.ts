@@ -24,6 +24,7 @@ vi.mock('@/services/manual-case-sample-service', async (importOriginal) => {
 })
 
 import QCRecordCompareWorkbench from '@/views/workstation-v4/semantic-rules/components/QCRecordCompareWorkbench.vue'
+import { matchDischargePrescriptionRows } from '../dischargePrescriptionDisplay'
 import type { SingleRecordQcResultItem } from '../single-record-result-model'
 import type { EditableMedicalRecordDocument } from '../types'
 
@@ -673,5 +674,330 @@ describe('出院带药处方查看与质控证据对照', () => {
     await wrapper.find('[data-testid="record-document-discharge-prescription"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="discharge-prescription-empty"]').text()).toContain('未见出院带药处方')
+  })
+
+  it('forbids auto-highlighting when target specification conflicts with prescription row (5mg vs 100mg)', () => {
+    const result = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-SPEC-1',
+          items: [
+            {
+              item_key: 'RX-SPEC-1::1',
+              prescription_id: 'RX-SPEC-1',
+              drug_name: '合成药（100mg）',
+              specification: '100mg×10片',
+              single_dose_display: '100 mg',
+              route: '口服',
+              frequency: 'Qd',
+            },
+          ],
+        },
+      ],
+      ['合成药（5mg）'],
+    )
+    expect(result.mode).toBe('none')
+    expect(result.focusedItemKey).toBe('')
+    expect(result.matchedItemKeys).toEqual([])
+
+    // 同规格（5mg）则正常唯一匹配
+    const exactResult = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-SPEC-2',
+          items: [
+            {
+              item_key: 'RX-SPEC-2::1',
+              prescription_id: 'RX-SPEC-2',
+              drug_name: '合成药',
+              specification: '5mg×14片',
+              single_dose_display: '5 mg',
+              route: '口服',
+              frequency: 'Qd',
+            },
+          ],
+        },
+      ],
+      ['合成药（5mg）'],
+    )
+    expect(exactResult.mode).toBe('unique')
+    expect(exactResult.focusedItemKey).toBe('RX-SPEC-2::1')
+  })
+
+  it('scopes discharge record quote matching strictly to discharge_order section instead of earlier course text', async () => {
+    const courseText = '住院期间曾予瑞巴派特0.1 一天三次治疗，症状好转。'
+    const orderText = '1.瑞巴派特0.1 一天三次；2.螺内酯20mng 一天一次。'
+    const fullContent = `诊疗经过：${courseText}\n出院医嘱：${orderText}`
+    const docWithDuplicateQuote: EditableMedicalRecordDocument = {
+      key: 'dis-scoped-1',
+      source_document_id: 'dis-scoped-1',
+      source_ref: 'src_dis_scoped_1',
+      document_type: 'discharge_record',
+      source_table: 'discharge_record',
+      title: '出院记录',
+      has_content: true,
+      content_loaded: true,
+      content: fullContent,
+      sections: [
+        {
+          key: 'treatment_course',
+          label: '诊疗经过',
+          text: courseText,
+          source_field: 'treatment_course',
+        },
+        {
+          key: 'discharge_order',
+          label: '出院医嘱',
+          text: orderText,
+          source_field: 'discharge_order',
+        },
+      ],
+    }
+
+    mockGetDocuments.mockResolvedValue({
+      success: true,
+      data: { documents: [docWithDuplicateQuote] },
+    })
+
+    const item: SingleRecordQcResultItem = {
+      rule_id: 'LX0609-08-01-02',
+      rule_name: '出院带药不详细',
+      source_document: '出院记录',
+      status: 'non_compliant',
+      conclusion: '剂量单位不规范',
+      customer_display_facts: {
+        verification_kind: 'discharge_medication_completeness_check',
+        medication_count: 2,
+        medication_issues: [
+          {
+            drug_name: '瑞巴派特',
+            quote: '瑞巴派特0.1 一天三次',
+          },
+        ],
+      },
+      evidence: [
+        {
+          source_ref: 'src_dis_scoped_1',
+          source_type: 'discharge_record',
+          source_label: '出院记录',
+          field_path: 'discharge_order',
+        },
+      ],
+    }
+
+    const wrapper = mountWorkbench({
+      sourceView: 'saved',
+      jobId: 'job-scoped-1',
+      singleRecordItems: [item],
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="discharge-080102-view-discharge-record"]').trigger('click')
+    await flushPromises()
+
+    const courseSection = wrapper.find('[data-section-key="treatment_course"]')
+    const orderSection = wrapper.find('[data-section-key="discharge_order"]')
+    expect(courseSection.find('mark').exists()).toBe(false)
+    expect(orderSection.find('mark').exists()).toBe(true)
+    expect(orderSection.find('mark').text()).toContain('瑞巴派特0.1 一天三次')
+  })
+
+  it('refuses current-document fallback and refuses substituting another discharge record in historical mode', async () => {
+    // 场景 A：历史单文书加载返回 historical_material_snapshot_not_retained，禁止回退 source_view=current
+    const summaryOnlyDocs: EditableMedicalRecordDocument[] = [
+      {
+        key: 'dis-hist-1',
+        source_document_id: 'dis-hist-1',
+        source_ref: 'src_dis_hist_1',
+        document_type: 'discharge_record',
+        source_table: 'discharge_record',
+        title: '出院记录',
+        execution_domain: 'discharge',
+        has_content: true,
+        content_loaded: false,
+        content: '',
+      },
+    ]
+    mockGetDocuments.mockResolvedValue({
+      success: true,
+      data: { documents: summaryOnlyDocs },
+    })
+    mockGetDocument.mockResolvedValue({
+      success: false,
+      status: 409,
+      errorCode: 'historical_material_snapshot_not_retained',
+      message: 'historical_material_snapshot_not_retained',
+    })
+
+    const item: SingleRecordQcResultItem = {
+      rule_id: 'LX0609-08-01-02',
+      rule_name: '出院带药不详细',
+      source_document: '出院记录',
+      status: 'non_compliant',
+      conclusion: '处方7种、漏写1种',
+      evidence: [
+        {
+          source_ref: 'src_dis_hist_1',
+          source_type: 'discharge_record',
+          source_label: '出院记录',
+          field_path: 'discharge_order',
+        },
+      ],
+    }
+
+    const wrapper = mountWorkbench({
+      sourceView: 'saved',
+      lazyResultDocuments: true,
+      jobId: 'job-hist-strict',
+      recordRef: 'rec-hist-strict',
+      singleRecordItems: [item],
+    })
+    await flushPromises()
+    mockGetDocument.mockClear()
+
+    await wrapper.find('[data-testid="discharge-080102-view-discharge-record"]').trigger('click')
+    await flushPromises()
+
+    // 严禁发起 source_view='current' 或 fallback_to_current=true 的请求
+    expect(mockGetDocument).toHaveBeenCalledTimes(1)
+    const callOptions = mockGetDocument.mock.calls[0]?.[2] as Record<string, unknown>
+    expect(callOptions?.fallback_to_current).toBeUndefined()
+    expect(callOptions?.source_view).toBeUndefined()
+    expect(wrapper.find('[data-testid="discharge-record-not-retained"]').text()).toContain(
+      '本次质控未保存可查看的出院记录原文',
+    )
+
+    // 场景 B：证据显式指明 source_document_id 但目录中不匹配时，禁止用目录里唯一的另一份出院记录代替
+    mockGetDocument.mockClear()
+    const wrapperMismatch = mountWorkbench({
+      sourceView: 'saved',
+      jobId: 'job-id-mismatch',
+      activeIssueKey: 'issue-080102-mismatch',
+      providedDocuments: [
+        {
+          key: 'dis-other',
+          source_document_id: 'dis-other',
+          source_ref: 'src_dis_other',
+          document_type: 'discharge_record',
+          source_table: 'discharge_record',
+          title: '另一份出院记录',
+          has_content: true,
+          content_loaded: true,
+          content: '出院医嘱：不应被误替展示。',
+        },
+      ],
+      issues: [
+        {
+          key: 'issue-080102-mismatch',
+          rule_code: 'LX0609-08-01-02',
+          rule_name: '出院带药不详细',
+          status: 'non_compliant',
+          status_text: '不合规',
+          result_kind_text: '确定问题',
+          conclusion: '漏写速效救心丸',
+          evidences: [
+            {
+              key: 'ev-missing-id',
+              source_document_id: 'dis-expected-missing',
+              source_document_type: 'discharge_record',
+              source_table: 'discharge_record',
+              quote: '',
+            },
+          ],
+        },
+      ],
+    })
+    await flushPromises()
+
+    await wrapperMismatch.find('button.record-result-item').trigger('click')
+    await flushPromises()
+    await wrapperMismatch
+      .find('[data-testid="discharge-080102-view-discharge-record"]')
+      .trigger('click')
+    await flushPromises()
+    expect(wrapperMismatch.find('.record-location-chip').classes()).toContain('is-missing')
+  })
+
+  it('renders items_missing and incomplete banners distinctly without falling back to empty message', async () => {
+    mockGetDocuments.mockResolvedValue({
+      success: true,
+      data: { documents: makeCase237203Documents() },
+    })
+    mockGetPrescriptions
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          availability_status: 'items_missing',
+          material_source: 'current',
+          is_truncated: false,
+          message: '存在有效出院带药处方表头，但未查到可用处方明细',
+          prescriptions: [
+            {
+              prescription_id: 'RX-HDR-ONLY',
+              order_status: '完成',
+              items: [],
+            },
+          ],
+          total_prescriptions: 1,
+          total_items: 0,
+        },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          availability_status: 'incomplete',
+          material_source: 'current',
+          is_truncated: true,
+          message: '出院带药处方记录超出单次读取上限，当前展示可能不完整',
+          prescriptions: [
+            {
+              prescription_id: 'RX-TRUNC-1',
+              order_status: '完成',
+              items: [
+                {
+                  item_key: 'RX-TRUNC-1::1',
+                  prescription_id: 'RX-TRUNC-1',
+                  drug_name: '速效救心丸',
+                  specification: '40mg×200粒',
+                  single_dose_display: '6丸',
+                  route: '舌下含服',
+                  frequency: '必要时',
+                },
+              ],
+            },
+          ],
+          total_prescriptions: 1,
+          total_items: 1,
+        },
+      })
+
+    const wrapper = mountWorkbench({
+      documentOnly: true,
+      sourceView: 'current',
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="record-document-group-toggle-order"]').trigger('click')
+    await wrapper.find('[data-testid="record-document-discharge-prescription"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="discharge-prescription-items-missing"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="discharge-prescription-empty"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('RX-HDR-ONLY')
+
+    // 重载得到截断态
+    await wrapper.find('[data-testid="record-document-discharge-prescription"]').trigger('click')
+    await flushPromises()
+    // 强制重新打开触发第 2 次响应
+    const wrapper2 = mountWorkbench({
+      documentOnly: true,
+      sourceView: 'current',
+    })
+    await flushPromises()
+    await wrapper2.find('[data-testid="record-document-group-toggle-order"]').trigger('click')
+    await wrapper2.find('[data-testid="record-document-discharge-prescription"]').trigger('click')
+    await flushPromises()
+    expect(wrapper2.find('[data-testid="discharge-prescription-incomplete-banner"]').exists()).toBe(
+      true,
+    )
   })
 })

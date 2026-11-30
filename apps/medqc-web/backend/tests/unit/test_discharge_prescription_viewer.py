@@ -619,16 +619,15 @@ def test_customer_sample_material_copy_reads_bound_schema(monkeypatch):
     assert data["prescriptions"][0]["items"][0]["drug_name"] == "副本降压片"
 
 
-def test_capture_projection_retains_discharge_prescription_columns():
-    cols = {
+def test_qc_preflight_columns_not_expanded_and_restricted_account_falls_back(monkeypatch):
+    from app.services import clinical_source_contract
+
+    full_item_cols = (
         "institute_id",
         "patient_id",
         "visit_id",
         "prescription_id",
         "prescription_item_id",
-        "order_type",
-        "order_status",
-        "is_deleted",
         "generic_name",
         "brand_name",
         "drug_specification",
@@ -636,22 +635,272 @@ def test_capture_projection_retains_discharge_prescription_columns():
         "single_dose_unit",
         "drug_apply_method",
         "drug_frequency",
-        "prescribed_datetime",
-        "prescribed_doctor",
-        "dept_name",
+        "dose_form",
+        "is_deleted",
+    )
+    _required, selected = clinical_source_contract.read_columns(
+        "inpat_prescription_item",
+        full_item_cols,
+        primary_documents_only=False,
+    )
+    # 浏览扩展展示列绝不能进入质控预检必需/读取列，避免扩大现场只读账号权限要求。
+    assert "drug_specification" not in selected
+    assert "single_dose" not in selected
+    assert "single_dose_unit" not in selected
+    assert "drug_frequency" not in selected
+
+    # 模拟现场只读账号仅具备原列权限（访问扩展列报错），验证：
+    # 1) 可选捕获不阻断质控取材；2) 浏览接口自动降级到基础列并正常展示药名与给药途径。
+    engine = _create_sqlite_clinical_engine("cdm")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO cdm.inpat_prescription
+                (institute_id, patient_id, visit_id, prescription_id, order_type, order_status, is_deleted)
+                VALUES ('H-LX', 'PAT-RESTRICT', 'V-RESTRICT', 'RX-RES-1', '出院带药', '完成', '0')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO cdm.inpat_prescription_item
+                (institute_id, patient_id, visit_id, prescription_id, prescription_item_id, generic_name, drug_specification, single_dose, single_dose_unit, drug_apply_method, drug_frequency, is_deleted)
+                VALUES ('H-LX', 'PAT-RESTRICT', 'V-RESTRICT', 'RX-RES-1', 'RES-ITEM-1', '速效救心丸', '40mg×200粒', '6', '丸', '舌下含服', '必要时', '0')
+                """
+            )
+        )
+
+    orig_exec = discharge_prescriptions._execute_prescription_select
+
+    def _deny_extended_columns(connection, *, selected_columns, **kwargs):
+        forbidden = {"drug_specification", "single_dose", "single_dose_unit", "drug_frequency"}
+        if set(selected_columns) & forbidden:
+            raise PermissionError("permission denied for extended display columns")
+        return orig_exec(connection, selected_columns=selected_columns, **kwargs)
+
+    monkeypatch.setattr(discharge_prescriptions, "_execute_prescription_select", _deny_extended_columns)
+    with engine.connect() as conn:
+        with conn.begin():
+            captured = discharge_prescriptions.capture_optional_discharge_prescriptions(
+                connection=conn,
+                schema="cdm",
+                identity=("H-LX", "PAT-RESTRICT", "V-RESTRICT"),
+                table_columns={
+                    "inpat_prescription": assembly._get_table_columns("cdm", "inpat_prescription")
+                    if False
+                    else (
+                        "institute_id",
+                        "patient_id",
+                        "visit_id",
+                        "prescription_id",
+                        "order_type",
+                        "order_status",
+                        "is_deleted",
+                    ),
+                    "inpat_prescription_item": full_item_cols,
+                },
+            )
+    assert captured is not None
+    assert captured["partial_columns"] is True
+    assert len(captured["items"]) == 1
+    assert captured["items"][0]["generic_name"] == "速效救心丸"
+    assert "drug_specification" not in captured["items"][0]
+
+    client = _build_client(monkeypatch, engine)
+    resp = client.get(
+        "/api/v1/emr/V-RESTRICT/discharge-prescriptions",
+        params={
+            "institute_id": "H-LX",
+            "patient_id": "PAT-RESTRICT",
+            "visit_id": "V-RESTRICT",
+            "source_view": "current",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["availability_status"] == "available"
+    assert data["total_items"] == 1
+    row = data["prescriptions"][0]["items"][0]
+    assert row["drug_name"] == "速效救心丸"
+    assert row["route"] == "舌下含服"
+    assert row["specification"] == ""
+    assert row["single_dose_display"] == ""
+    assert row["frequency"] == ""
+
+
+def test_legacy_snapshot_reads_frozen_queries_when_tables_lack_detail_columns(monkeypatch):
+    from app.services.luxian_0609.source_evidence_reader import SnapshotSourceRows
+
+    identity = ("H-LX", "PAT-237203", "237203")
+    monkeypatch.setattr(case_material, "source_binding", lambda _identity: "synthetic-cdm-binding")
+    rx_qkey = case_material.query_key(
+        "read_luxian_0609_snapshot_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    item_qkey = case_material.query_key(
+        "read_luxian_0609_snapshot_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription_item",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    legacy_snapshot = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "read_contract": {},
+        "columns": {
+            "inpat_prescription": ("create_time", "dept_name", "institute_id", "patient_id", "visit_id"),
+            "inpat_prescription_item": ("create_time", "institute_id", "patient_id", "visit_id"),
+        },
+        "tables": {
+            "inpat_prescription": [{"create_time": "2026-10-10", "dept_name": "心内科"}],
+            "inpat_prescription_item": [{"create_time": "2026-10-10"}],
+        },
+        "queries": {
+            rx_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription",
+                        rows=[
+                            {
+                                "prescription_id": "RX-LEGACY-1",
+                                "order_type": "出院带药",
+                                "order_status": "完成",
+                                "is_deleted": False,
+                            }
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+            item_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription_item",
+                        rows=[
+                            {
+                                "prescription_id": "RX-LEGACY-1",
+                                "prescription_item_id": "LEG-1",
+                                "generic_name": "速效救心丸",
+                                "drug_apply_method": "舌下含服",
+                                "is_deleted": False,
+                            },
+                            {
+                                "prescription_id": "RX-LEGACY-1",
+                                "prescription_item_id": "LEG-DEL",
+                                "generic_name": "已删药品",
+                                "drug_apply_method": "口服",
+                                "is_deleted": True,
+                            },
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+        },
     }
-    rx_proj = assembly.source_projection_columns("inpat_prescription", cols)
-    item_proj = assembly.source_projection_columns("inpat_prescription_item", cols)
-    assert {"prescription_id", "order_type", "order_status", "is_deleted", "prescribed_datetime"} <= rx_proj
-    assert {
-        "prescription_id",
-        "prescription_item_id",
-        "generic_name",
-        "brand_name",
-        "drug_specification",
-        "single_dose",
-        "single_dose_unit",
-        "drug_apply_method",
-        "drug_frequency",
-        "is_deleted",
-    } <= item_proj
+
+    payload = discharge_prescriptions.load_frozen_discharge_prescriptions(legacy_snapshot, identity)
+    assert payload["availability_status"] == "available"
+    assert payload["material_source"] == "historical_snapshot"
+    assert payload["total_items"] == 1
+    assert payload["prescriptions"][0]["prescription_id"] == "RX-LEGACY-1"
+    item = payload["prescriptions"][0]["items"][0]
+    assert item["drug_name"] == "速效救心丸"
+    assert item["route"] == "舌下含服"
+    assert item["specification"] == ""
+    assert item["single_dose_display"] == ""
+    assert item["frequency"] == ""
+
+
+def test_deleted_bool_items_missing_and_truncation_are_distinct(monkeypatch):
+    identity = ("H-LX", "PAT-EDGE", "V-EDGE")
+
+    # 1. 明细 is_deleted=True（Python bool）必须被排除；表头有效但明细为空时返回 items_missing，而非“未见出院带药处方”
+    items_missing = discharge_prescriptions.build_discharge_prescriptions_payload(
+        identity=identity,
+        prescription_rows=[
+            {
+                "institute_id": "H-LX",
+                "patient_id": "PAT-EDGE",
+                "visit_id": "V-EDGE",
+                "prescription_id": "RX-ONLY-HEADER",
+                "order_type": "出院带药",
+                "order_status": "完成",
+                "is_deleted": False,
+            }
+        ],
+        item_rows=[
+            {
+                "institute_id": "H-LX",
+                "patient_id": "PAT-EDGE",
+                "visit_id": "V-EDGE",
+                "prescription_id": "RX-ONLY-HEADER",
+                "prescription_item_id": "DEL-BOOL-1",
+                "generic_name": "被逻辑删除的药",
+                "is_deleted": True,
+            }
+        ],
+        material_source="current",
+    )
+    assert items_missing["availability_status"] == "items_missing"
+    assert items_missing["total_prescriptions"] == 1
+    assert items_missing["total_items"] == 0
+    assert items_missing["message"] != "未见出院带药处方"
+
+    # 2. 读取超过上限（limit+1 探测命中）返回 incomplete + is_truncated=True
+    engine = _create_sqlite_clinical_engine("cdm")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO cdm.inpat_prescription
+                (institute_id, patient_id, visit_id, prescription_id, order_type, order_status, is_deleted)
+                VALUES ('H-LX', 'PAT-TRUNC', 'V-TRUNC', 'RX-T1', '出院带药', '完成', '0')
+                """
+            )
+        )
+        for idx in range(3):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO cdm.inpat_prescription_item
+                    (institute_id, patient_id, visit_id, prescription_id, prescription_item_id, generic_name, is_deleted)
+                    VALUES ('H-LX', 'PAT-TRUNC', 'V-TRUNC', 'RX-T1', :iid, :name, '0')
+                    """
+                ),
+                {"iid": f"T-{idx}", "name": f"药{idx}"},
+            )
+    monkeypatch.setattr(discharge_prescriptions, "VIEW_ROW_LIMIT", 2)
+    client = _build_client(monkeypatch, engine)
+    trunc_resp = client.get(
+        "/api/v1/emr/V-TRUNC/discharge-prescriptions",
+        params={
+            "institute_id": "H-LX",
+            "patient_id": "PAT-TRUNC",
+            "visit_id": "V-TRUNC",
+            "source_view": "current",
+        },
+    )
+    assert trunc_resp.status_code == 200
+    trunc_data = trunc_resp.json()["data"]
+    assert trunc_data["availability_status"] == "incomplete"
+    assert trunc_data["is_truncated"] is True
+    assert trunc_data["total_items"] == 2

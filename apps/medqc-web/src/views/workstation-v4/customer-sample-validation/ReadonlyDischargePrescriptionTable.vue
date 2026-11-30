@@ -55,7 +55,17 @@
     </div>
 
     <div
-      v-else-if="!result || result.availability_status === 'empty' || !prescriptions.length"
+      v-else-if="result?.availability_status === 'incomplete' && !prescriptions.length"
+      class="discharge-prescription-state is-warning"
+      data-testid="discharge-prescription-incomplete"
+      role="status"
+    >
+      <strong>{{ result.message || '出院带药处方记录超出单次读取上限，当前展示可能不完整' }}</strong>
+      <span>读取结果已被截断，请结合原始病历或 HIS 系统完整核对。</span>
+    </div>
+
+    <div
+      v-else-if="!result || result.availability_status === 'empty' || (!prescriptions.length && result.availability_status !== 'items_missing')"
       class="discharge-prescription-state"
       data-testid="discharge-prescription-empty"
       role="status"
@@ -74,7 +84,37 @@
       data-testid="discharge-prescription-list"
     >
       <div
-        v-if="focusTarget"
+        v-if="result.availability_status === 'incomplete' || result.is_truncated"
+        class="discharge-prescription-notice is-warning"
+        data-testid="discharge-prescription-incomplete-banner"
+        role="status"
+      >
+        <strong>处方读取不完整</strong>
+        <span>{{ result.message || '出院带药处方记录超出单次读取上限，当前仅展示部分结果，请结合原始处方核对。' }}</span>
+      </div>
+
+      <div
+        v-else-if="result.availability_status === 'items_missing'"
+        class="discharge-prescription-notice is-warning"
+        data-testid="discharge-prescription-items-missing"
+        role="status"
+      >
+        <strong>存在有效处方表头，但缺少可用明细</strong>
+        <span>{{ result.message || '存在有效出院带药处方表头，但未查到可用处方明细' }}</span>
+      </div>
+
+      <div
+        v-else-if="result.availability_status === 'available' && result.message"
+        class="discharge-prescription-notice is-info"
+        data-testid="discharge-prescription-partial-note"
+        role="status"
+      >
+        <strong>字段留存说明</strong>
+        <span>{{ result.message }}</span>
+      </div>
+
+      <div
+        v-if="focusTarget && hasAnyItems"
         class="discharge-prescription-focus-banner"
         :class="`is-${matchResult.mode}`"
         data-testid="discharge-prescription-focus-banner"
@@ -127,7 +167,10 @@
           </div>
         </header>
 
-        <div class="discharge-prescription-table-wrap">
+        <div
+          v-if="group.items.length"
+          class="discharge-prescription-table-wrap"
+        >
           <table class="discharge-prescription-table">
             <thead>
               <tr>
@@ -163,6 +206,12 @@
               </tr>
             </tbody>
           </table>
+        </div>
+        <div
+          v-else
+          class="discharge-prescription-group-empty"
+        >
+          该处方表头下未查到可用药品明细。
         </div>
       </article>
     </div>
@@ -202,6 +251,9 @@ const emit = defineEmits<{
 }>()
 
 const prescriptions = computed(() => props.result?.prescriptions || [])
+const hasAnyItems = computed(() =>
+  prescriptions.value.some((group) => Array.isArray(group.items) && group.items.length > 0),
+)
 const matchResult = computed(() =>
   matchDischargePrescriptionRows(
     prescriptions.value,
@@ -269,58 +321,58 @@ watch(
   justify-content: center;
   gap: 8px;
   padding: 28px 24px;
-  border: 1px dashed rgba(0, 0, 0, 0.14);
-  border-radius: 14px;
-  background: rgba(248, 250, 252, 0.72);
+  border: 1px dashed var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
   text-align: center;
 }
 
 .discharge-prescription-state strong {
-  color: #1d1d1f;
+  color: var(--mq-text-primary);
   font-size: 15px;
   font-weight: 700;
 }
 
 .discharge-prescription-state span {
   max-width: 520px;
-  color: rgba(29, 29, 31, 0.62);
-  font-size: 13px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
   line-height: 20px;
 }
 
 .discharge-prescription-state.is-warning {
-  border-color: rgba(217, 119, 6, 0.28);
-  background: #fffbeb;
+  border-color: var(--mq-warning-border);
+  background: var(--mq-warning-bg);
 }
 
 .discharge-prescription-state.is-warning strong {
-  color: #92400e;
+  color: var(--mq-warning-text);
 }
 
 .discharge-prescription-state.is-error {
-  border-color: rgba(220, 38, 38, 0.25);
-  background: rgba(254, 242, 242, 0.75);
+  border-color: var(--mq-danger-border);
+  background: var(--mq-danger-bg);
 }
 
 .discharge-prescription-state.is-error strong {
-  color: #b91c1c;
+  color: var(--mq-danger-text);
 }
 
 .discharge-prescription-retry-btn {
   margin-top: 4px;
   height: 32px;
   padding: 0 14px;
-  border: 1px solid rgba(10, 108, 255, 0.28);
-  border-radius: 999px;
-  background: #fff;
-  color: #0a6cff;
-  font-size: 13px;
+  border: 1px solid var(--mq-info-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-surface);
+  color: var(--mq-brand-600);
+  font-size: var(--mq-font-13);
   font-weight: 600;
   cursor: pointer;
 }
 
 .discharge-prescription-retry-btn:hover {
-  background: #f0f7ff;
+  background: var(--mq-brand-50);
 }
 
 .discharge-prescription-list {
@@ -329,18 +381,46 @@ watch(
   gap: 16px;
 }
 
+.discharge-prescription-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  font-size: var(--mq-font-13);
+  line-height: 20px;
+}
+
+.discharge-prescription-notice.is-warning {
+  border-color: var(--mq-warning-border);
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.discharge-prescription-notice.is-info {
+  border-color: var(--mq-info-border);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+}
+
+.discharge-prescription-notice strong {
+  font-weight: 700;
+}
+
 .discharge-prescription-focus-banner {
   display: grid;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid rgba(10, 108, 255, 0.22);
-  border-radius: 12px;
-  background: rgba(10, 108, 255, 0.05);
+  border: 1px solid var(--mq-info-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-info-bg);
 }
 
 .discharge-prescription-focus-banner.is-candidates {
-  border-color: rgba(217, 119, 6, 0.3);
-  background: rgba(255, 251, 235, 0.9);
+  border-color: var(--mq-warning-border);
+  background: var(--mq-warning-bg);
 }
 
 .discharge-prescription-focus-summary {
@@ -351,18 +431,18 @@ watch(
 }
 
 .discharge-prescription-focus-summary strong {
-  color: #0052cc;
-  font-size: 13px;
+  color: var(--mq-info-text);
+  font-size: var(--mq-font-13);
   font-weight: 700;
 }
 
 .discharge-prescription-focus-banner.is-candidates .discharge-prescription-focus-summary strong {
-  color: #92400e;
+  color: var(--mq-warning-text);
 }
 
 .discharge-prescription-focus-summary span {
-  color: rgba(29, 29, 31, 0.78);
-  font-size: 13px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
   line-height: 20px;
 }
 
@@ -373,32 +453,30 @@ watch(
 }
 
 .discharge-prescription-candidate-btn {
-  padding: 6px 10px;
-  border: 1px solid rgba(217, 119, 6, 0.35);
-  border-radius: 8px;
-  background: #fff;
-  color: #78350f;
-  font-size: 12px;
+  padding: 6px 12px;
+  border: 1px solid var(--mq-warning-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-surface);
+  color: var(--mq-warning-text);
+  font-size: var(--mq-font-12);
   font-weight: 600;
   cursor: pointer;
-  text-align: left;
-  transition:
-    border-color 150ms ease,
-    background 150ms ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
 .discharge-prescription-candidate-btn:hover,
 .discharge-prescription-candidate-btn.is-selected {
-  border-color: #0a6cff;
-  background: rgba(10, 108, 255, 0.08);
-  color: #0052cc;
+  border-color: var(--mq-brand-600);
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-700);
 }
 
 .discharge-prescription-card {
   overflow: hidden;
-  border: 1px solid rgba(0, 0, 0, 0.09);
-  border-radius: 14px;
-  background: #fff;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  box-shadow: var(--mq-workbench-shadow);
 }
 
 .discharge-prescription-card-head {
@@ -406,30 +484,32 @@ watch(
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 16px;
+  gap: 8px 14px;
   padding: 12px 16px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.07);
-  background: rgba(248, 250, 252, 0.85);
+  border-bottom: 1px solid var(--mq-border);
+  background: var(--mq-table-header-bg);
 }
 
 .discharge-prescription-card-title {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
 }
 
 .discharge-prescription-card-title strong {
-  color: #1d1d1f;
-  font-size: 14px;
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
   font-weight: 700;
 }
 
 .discharge-prescription-status-tag {
+  display: inline-flex;
+  align-items: center;
   padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(10, 108, 255, 0.09);
-  color: #0052cc;
-  font-size: 12px;
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  font-size: var(--mq-font-12);
   font-weight: 600;
 }
 
@@ -437,56 +517,70 @@ watch(
   display: flex;
   flex-wrap: wrap;
   gap: 6px 14px;
-  color: rgba(29, 29, 31, 0.6);
-  font-size: 12px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
 }
 
 .discharge-prescription-table-wrap {
-  overflow: auto;
+  width: 100%;
+  overflow-x: auto;
 }
 
 .discharge-prescription-table {
   width: 100%;
-  min-width: 680px;
   border-collapse: collapse;
+  font-size: var(--mq-font-13);
 }
 
-.discharge-prescription-table th {
+.discharge-prescription-table thead th {
   padding: 10px 14px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-  background: #f5f5f7;
-  color: rgba(29, 29, 31, 0.6);
-  font-size: 12px;
-  font-weight: 700;
+  border-bottom: 1px solid var(--mq-border);
+  background: var(--mq-table-header-bg);
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
   text-align: left;
   white-space: nowrap;
 }
 
-.discharge-prescription-table td {
-  padding: 11px 14px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
-  color: rgba(29, 29, 31, 0.86);
-  font-size: 13px;
+.discharge-prescription-table tbody td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--mq-border);
+  color: var(--mq-text-primary);
   line-height: 20px;
   vertical-align: top;
 }
 
-.discharge-prescription-table td.is-drug-name {
-  font-weight: 600;
-  color: #1d1d1f;
+.discharge-prescription-table tbody tr:last-child td {
+  border-bottom: none;
 }
 
-.discharge-prescription-table tbody tr:last-child td {
-  border-bottom: 0;
+.discharge-prescription-table tbody tr:hover {
+  background: var(--mq-table-row-hover-bg);
 }
 
 .discharge-prescription-table tbody tr.is-focused-target {
-  background: rgba(10, 108, 255, 0.11);
-  outline: 2px solid rgba(10, 108, 255, 0.45);
-  outline-offset: -2px;
+  background: var(--mq-brand-50);
+  box-shadow: inset 3px 0 0 var(--mq-brand-600);
+}
+
+.discharge-prescription-table tbody tr.is-focused-target td.is-drug-name {
+  color: var(--mq-brand-700);
+  font-weight: 700;
 }
 
 .discharge-prescription-table tbody tr.is-candidate-row {
-  background: rgba(245, 158, 11, 0.12);
+  background: var(--mq-warning-bg);
+  box-shadow: inset 3px 0 0 var(--mq-warning-icon);
+}
+
+.discharge-prescription-table td.is-drug-name {
+  font-weight: 600;
+}
+
+.discharge-prescription-group-empty {
+  padding: 16px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-13);
 }
 </style>

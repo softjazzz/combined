@@ -1236,8 +1236,32 @@ export function useSemanticRulesBatchResultDrawerController(
     () => issueViewMode.value === 'business' && issueRecordGroups.value.length <= 1,
   )
   const isFocusedSingleRecordScope = computed(
-    () => isFocusedRecordMode.value && issueRecordGroups.value.length <= 1,
+    () =>
+      (isFocusedRecordMode.value && issueRecordGroups.value.length <= 1) ||
+      issueRecordGroups.value.length === 1 ||
+      (issueRecordGroups.value.length > 1 && selectedIssueRecordKey.value !== ALL_RECORDS_KEY),
   )
+
+  function openRecordCompareFromReview(recordKey: string) {
+    const normalizedKey = String(recordKey || '').trim()
+    if (!normalizedKey) return
+    const matchedGroup =
+      issueRecordGroups.value.find((group) => group.key === normalizedKey) ||
+      issueRecordGroups.value.find((group) =>
+        displayIssueItemsBeforeRecordFilter.value.some(
+          (item) =>
+            resolveIssueRecordKey(item) === group.key &&
+            (String(item.record_ref || '').trim() === normalizedKey ||
+              String(item.visit_id || '').trim() === normalizedKey),
+        ),
+      )
+    if (matchedGroup) {
+      selectedIssueRecordKey.value = matchedGroup.key
+    } else {
+      selectedIssueRecordKey.value = normalizedKey
+    }
+    issueViewMode.value = 'compare'
+  }
 
   const displayIssueItems = computed<SichuanBatchIssueItem[]>(() => {
     let items = displayIssueItemsBeforeRecordFilter.value
@@ -1406,7 +1430,7 @@ export function useSemanticRulesBatchResultDrawerController(
       candidates.map((item) => String(item?.patient_id || '').trim()).find(Boolean) ||
       String(matchedIdentity?.patient_id || '').trim() ||
       ''
-    return { visitId, instituteId, patientId }
+    return { visitId, instituteId, patientId, recordRef: matchedRecordRef }
   })
 
   function buildRecordCompareEvidence(
@@ -1423,10 +1447,11 @@ export function useSemanticRulesBatchResultDrawerController(
         .filter((evidence) => !recommendationRefs.has(evidence.source_ref.trim()))
         .map((evidence, index) => ({
           key: `${itemKey}-evidence-${index}`,
+          source_ref: evidence.source_ref.trim(),
           source_document_type: evidence.source_type,
           source_table: evidence.source_type,
           source_document_name: resolveLuxianEvidenceSourceLabel(evidence.source_type),
-          quote: evidence.source_ref.trim(),
+          quote: '',
         }))
       return [...recommendationEvidence, ...regularEvidence].slice(0, 6)
     }
@@ -1469,6 +1494,7 @@ export function useSemanticRulesBatchResultDrawerController(
         actual_value: normalized.display.actualValue,
         suggestion: normalized.display.suggestion,
         target_document_type: String(item.target_document_type || item.document_type || ''),
+        customer_display_facts: item.customer_display_facts,
         evidences: existingEvidences.length ? existingEvidences : controlledEvidences,
       }
     }),
@@ -3414,6 +3440,7 @@ export function useSemanticRulesBatchResultDrawerController(
     selectedIssuePatientContext,
     selectedIssueRecordKey,
     selectRecordCompareIssue,
+    openRecordCompareFromReview,
     shouldShowIssueRecordGroupHeader,
     showAllStatuses,
     showResultReviewOverview,

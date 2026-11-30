@@ -171,6 +171,7 @@
       :get-batch-job-status-tag-class="getBatchJobStatusClass"
       :get-batch-job-status-text="getBatchJobStatusText"
       :format-date-time="formatBatchJobDateTime"
+      :enable-record-comparison="true"
     />
   </div>
 </template>

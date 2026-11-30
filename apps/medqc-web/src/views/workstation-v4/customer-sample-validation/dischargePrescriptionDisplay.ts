@@ -3,6 +3,10 @@ import type {
   DischargePrescriptionItem,
   EditableMedicalRecordDocument,
 } from './types'
+import {
+  deduplicateMedicalDocumentSections,
+  displayMedicalDocumentSectionText,
+} from './medicalDocumentDisplay'
 
 export const DISCHARGE_PRESCRIPTION_DOC_KEY = '__discharge_prescription__'
 
@@ -45,14 +49,91 @@ function stripDrugBrackets(value?: string): string {
   return normalizeDrugIdentity(String(value || '').replace(/[（(][^）)]*[）)]/gu, ''))
 }
 
-function drugNamesMatch(target: string, candidate?: string): boolean {
+const STRENGTH_TOKEN_RE =
+  /(\d+(?:\.\d+)?)\s*(mg|g|ug|μg|µg|ml|l|iu|万u|u|单位|丸|片|粒|袋|支|滴|喷|贴|%)/giu
+
+function normalizeStrengthToken(numberRaw: string, unitRaw: string): string {
+  const numeric = Number(numberRaw)
+  const normalizedNum = Number.isFinite(numeric) ? String(numeric) : numberRaw
+  const unit = unitRaw.normalize('NFKC').toLowerCase().replace('µ', 'μ')
+  return `${normalizedNum}${unit}`
+}
+
+function extractStrengthTokens(text?: string): string[] {
+  const normalized = String(text || '').normalize('NFKC')
+  if (!normalized) return []
+  const tokens: string[] = []
+  const seen = new Set<string>()
+  for (const match of normalized.matchAll(STRENGTH_TOKEN_RE)) {
+    const token = normalizeStrengthToken(match[1] || '', match[2] || '')
+    if (token && !seen.has(token)) {
+      seen.add(token)
+      tokens.push(token)
+    }
+  }
+  return tokens
+}
+
+function extractBracketedStrengthTokens(value?: string): string[] {
+  const raw = String(value || '')
+  const bracketMatches = raw.match(/[（(][^）)]*[）)]/gu) || []
+  const tokens: string[] = []
+  const seen = new Set<string>()
+  for (const segment of bracketMatches) {
+    for (const token of extractStrengthTokens(segment)) {
+      if (!seen.has(token)) {
+        seen.add(token)
+        tokens.push(token)
+      }
+    }
+  }
+  return tokens
+}
+
+type ItemMatchKind = 'exact' | 'ambiguous' | 'none'
+
+function classifyItemDrugMatch(target: string, item: DischargePrescriptionItem): ItemMatchKind {
   const normalizedTarget = normalizeDrugIdentity(target)
-  const normalizedCandidate = normalizeDrugIdentity(candidate)
-  if (!normalizedTarget || !normalizedCandidate) return false
-  if (normalizedTarget === normalizedCandidate) return true
+  if (!normalizedTarget) return 'none'
+
+  const nameCandidates = [item.drug_name, item.generic_name, item.brand_name].filter(
+    (name): name is string => Boolean(name && name.trim()),
+  )
+  if (!nameCandidates.length) return 'none'
+
+  if (nameCandidates.some((candidate) => normalizeDrugIdentity(candidate) === normalizedTarget)) {
+    return 'exact'
+  }
+
   const strippedTarget = stripDrugBrackets(target)
-  const strippedCandidate = stripDrugBrackets(candidate)
-  return Boolean(strippedTarget && strippedCandidate && strippedTarget === strippedCandidate)
+  if (!strippedTarget) return 'none'
+  const baseMatched = nameCandidates.some(
+    (candidate) => stripDrugBrackets(candidate) === strippedTarget,
+  )
+  if (!baseMatched) return 'none'
+
+  const targetStrengthTokens = extractBracketedStrengthTokens(target)
+  if (!targetStrengthTokens.length) {
+    return 'exact'
+  }
+
+  // 目标带显式规格/剂量限定（如“合成药（5mg）”）时，禁止与明确冲突规格（如“100mg”）匹配或高亮。
+  const itemStrengthTokens = new Set<string>()
+  for (const source of [
+    ...nameCandidates,
+    item.specification,
+    item.single_dose_display,
+    item.single_dose && item.single_dose_unit ? `${item.single_dose}${item.single_dose_unit}` : '',
+  ]) {
+    for (const token of extractStrengthTokens(source)) {
+      itemStrengthTokens.add(token)
+    }
+  }
+  if (!itemStrengthTokens.size) {
+    return 'ambiguous'
+  }
+  const allTargetTokensPresent = targetStrengthTokens.every((token) => itemStrengthTokens.has(token))
+  return allTargetTokensPresent ? 'exact' : 'none'
 }
 
 export function extractDischarge080102CompareContext(
@@ -103,6 +184,21 @@ export function extractDischarge080102CompareContext(
   }
 }
 
+function toCandidateItem(
+  group: DischargePrescriptionGroup,
+  item: DischargePrescriptionItem,
+): DischargePrescriptionCandidateItem {
+  return {
+    itemKey: item.item_key,
+    prescriptionId: group.prescription_id,
+    drugName: item.drug_name || '未提供',
+    specification: item.specification || '未提供',
+    singleDoseDisplay: item.single_dose_display || '未提供',
+    route: item.route || '未提供',
+    frequency: item.frequency || '未提供',
+  }
+}
+
 export function matchDischargePrescriptionRows(
   prescriptions: DischargePrescriptionGroup[],
   targetDrugNames: string[],
@@ -118,52 +214,51 @@ export function matchDischargePrescriptionRows(
     }
   }
 
-  const matches: Array<{ group: DischargePrescriptionGroup; item: DischargePrescriptionItem }> = []
+  const exactMatches: Array<{ group: DischargePrescriptionGroup; item: DischargePrescriptionItem }> = []
+  const ambiguousMatches: Array<{ group: DischargePrescriptionGroup; item: DischargePrescriptionItem }> = []
   for (const group of prescriptions) {
     for (const item of group.items) {
-      const candidates = [item.drug_name, item.generic_name, item.brand_name]
-      if (cleanTargets.some((target) => candidates.some((candidate) => drugNamesMatch(target, candidate)))) {
-        matches.push({ group, item })
+      let best: ItemMatchKind = 'none'
+      for (const target of cleanTargets) {
+        const kind = classifyItemDrugMatch(target, item)
+        if (kind === 'exact') {
+          best = 'exact'
+          break
+        }
+        if (kind === 'ambiguous') {
+          best = 'ambiguous'
+        }
+      }
+      if (best === 'exact') {
+        exactMatches.push({ group, item })
+      } else if (best === 'ambiguous') {
+        ambiguousMatches.push({ group, item })
       }
     }
   }
 
-  if (matches.length === 1 && cleanTargets.length === 1) {
-    const only = matches[0]
+  if (exactMatches.length === 1 && ambiguousMatches.length === 0 && cleanTargets.length === 1) {
+    const only = exactMatches[0]
     return {
       mode: 'unique',
       focusedItemKey: only.item.item_key,
       matchedItemKeys: [only.item.item_key],
-      candidateItems: [
-        {
-          itemKey: only.item.item_key,
-          prescriptionId: only.group.prescription_id,
-          drugName: only.item.drug_name || '未提供',
-          specification: only.item.specification || '未提供',
-          singleDoseDisplay: only.item.single_dose_display || '未提供',
-          route: only.item.route || '未提供',
-          frequency: only.item.frequency || '未提供',
-        },
-      ],
+      candidateItems: [toCandidateItem(only.group, only.item)],
       reasonText: `已定位到「${only.item.drug_name || cleanTargets[0]}」所在处方明细，下方保留完整药单。`,
     }
   }
 
-  if (matches.length >= 2) {
+  const combined = [...exactMatches, ...ambiguousMatches]
+  if (combined.length >= 1) {
     return {
       mode: 'candidates',
       focusedItemKey: '',
-      matchedItemKeys: matches.map(({ item }) => item.item_key),
-      candidateItems: matches.map(({ group, item }) => ({
-        itemKey: item.item_key,
-        prescriptionId: group.prescription_id,
-        drugName: item.drug_name || '未提供',
-        specification: item.specification || '未提供',
-        singleDoseDisplay: item.single_dose_display || '未提供',
-        route: item.route || '未提供',
-        frequency: item.frequency || '未提供',
-      })),
-      reasonText: `匹配到 ${matches.length} 条候选处方明细（存在同名多条或多项结果），未自动选定首条，请选择候选项核对。`,
+      matchedItemKeys: combined.map(({ item }) => item.item_key),
+      candidateItems: combined.map(({ group, item }) => toCandidateItem(group, item)),
+      reasonText:
+        combined.length === 1
+          ? '目标药品含规格限定而处方明细未标注规格，未自动高亮，请核对下方候选项。'
+          : `匹配到 ${combined.length} 条候选处方明细（存在同名多条或多项结果），未自动选定首条，请选择候选项核对。`,
     }
   }
 
@@ -172,16 +267,23 @@ export function matchDischargePrescriptionRows(
     focusedItemKey: '',
     matchedItemKeys: [],
     candidateItems: [],
-    reasonText: '未在有效出院带药处方中唯一匹配到指定药品，已展示完整处方药单供核对。',
+    reasonText: '未在有效出院带药处方中唯一匹配到指定药品（或规格不一致），已展示完整处方药单供核对。',
   }
 }
 
-export function findDischargeOrderSectionLocation(document: EditableMedicalRecordDocument): {
+export type DischargeOrderSectionLocation = {
   sectionKey: string
   headingRange: { start: number; end: number } | null
-} {
-  const sections = document.sections || []
-  const byField = sections.find((section) => {
+  sectionRange: { start: number; end: number } | null
+}
+
+export function findDischargeOrderSectionLocation(
+  document: EditableMedicalRecordDocument,
+): DischargeOrderSectionLocation {
+  const content = String(document.content || '')
+  const sections = deduplicateMedicalDocumentSections(document.sections || [])
+
+  const matchedSectionIndex = sections.findIndex((section) => {
     const key = normalizeDrugIdentity(section.key)
     const field = normalizeDrugIdentity(section.source_field)
     return (
@@ -191,26 +293,51 @@ export function findDischargeOrderSectionLocation(document: EditableMedicalRecor
       field === 'discharge_medications'
     )
   })
-  if (byField) {
-    return { sectionKey: byField.key, headingRange: null }
+  const resolvedIndex =
+    matchedSectionIndex >= 0
+      ? matchedSectionIndex
+      : sections.findIndex((section) => /出院医嘱|出院带药|用药指导/u.test(String(section.label || '')))
+
+  if (resolvedIndex >= 0) {
+    let cursor = 0
+    let sectionRange: { start: number; end: number } | null = null
+    for (let idx = 0; idx < sections.length; idx += 1) {
+      const text = displayMedicalDocumentSectionText(sections[idx])
+      const start = text ? content.indexOf(text, cursor) : -1
+      if (start >= 0) {
+        cursor = start + text.length
+        if (idx === resolvedIndex) {
+          sectionRange = { start, end: start + text.length }
+          break
+        }
+      }
+    }
+    return {
+      sectionKey: sections[resolvedIndex].key,
+      headingRange: null,
+      sectionRange,
+    }
   }
 
-  const byLabel = sections.find((section) =>
-    /出院医嘱|出院带药|用药指导/u.test(String(section.label || '')),
-  )
-  if (byLabel) {
-    return { sectionKey: byLabel.key, headingRange: null }
+  const headingMatch =
+    /(?:^|\n)([ \t]*(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:出院医嘱|出院带药|用药指导)[^\n]{0,20})/u.exec(
+      content,
+    )
+  if (headingMatch && headingMatch[1]) {
+    const start = headingMatch.index + (headingMatch[0].startsWith('\n') ? 1 : 0)
+    const end = start + headingMatch[1].length
+    const remainder = content.slice(end)
+    const nextHeading =
+      /\n[ \t]*(?:[一二三四五六七八九十]+[、.．]|主诉|现病史|入院情况|诊疗经过|出院诊断|出院情况|随访计划|医师签名)[^\n]{0,20}(?:\n|[：:])/u.exec(
+        remainder,
+      )
+    const sectionEnd = nextHeading ? end + nextHeading.index : content.length
+    return {
+      sectionKey: '',
+      headingRange: { start, end },
+      sectionRange: { start, end: sectionEnd },
+    }
   }
 
-  const content = String(document.content || '')
-  const match = /(?:^|\n)([ \t]*(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:出院医嘱|出院带药|用药指导)[^\n]{0,20})/u.exec(
-    content,
-  )
-  if (match && match[1]) {
-    const start = match.index + (match[0].startsWith('\n') ? 1 : 0)
-    const end = start + match[1].length
-    return { sectionKey: '', headingRange: { start, end } }
-  }
-
-  return { sectionKey: '', headingRange: null }
+  return { sectionKey: '', headingRange: null, sectionRange: null }
 }

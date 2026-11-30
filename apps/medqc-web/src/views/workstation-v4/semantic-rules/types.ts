@@ -422,6 +422,7 @@ export interface QCRecordCompareIssue {
   /** 已通过客户展示白名单的实际值摘要。 */
   actual_value?: string
   target_document_type?: string
+  customer_display_facts?: Record<string, unknown>
   evidences: QCRecordCompareEvidence[]
 }
 
