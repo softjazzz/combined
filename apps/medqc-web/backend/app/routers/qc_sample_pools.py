@@ -63,6 +63,10 @@ from ..services.luxian_0609.rule_decision_settings import (
     capture_luxian_0609_task_runtime,
     resolve_mainline_rule_decision_settings,
 )
+from ..services.qc_reference_catalog_service import (
+    LX0609_REFERENCE_CATALOGS_FILTER_KEY,
+    capture_catalog_snapshots_for_institutes,
+)
 from ..services.sample_validation_rule_sets import (
     FORMAL_FAST_SCREEN_FULL_MODE,
     FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY,
@@ -1646,6 +1650,11 @@ async def run_sample_pool_intrinsic_validation(
         if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
         else None
     )
+    reference_catalogs_snapshot = (
+        capture_catalog_snapshots_for_institutes(ref.institute_id for ref in record_refs)
+        if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+        else None
+    )
     task_runtime_snapshot = None
     if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY:
         try:
@@ -1690,6 +1699,7 @@ async def run_sample_pool_intrinsic_validation(
     job_filters = {
         **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
         **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
+        **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
         "rule_ids": rule_ids,
         "rule_set_key": rule_set_key,
         "rule_set_name": rule_set_name,
@@ -1812,6 +1822,7 @@ async def run_sample_pool_intrinsic_validation(
         execution_options={
             **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
             **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
+            **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
             "model_code": payload.model_code,
             "temperature": payload.temperature,
             "top_p": payload.top_p,

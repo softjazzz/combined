@@ -31,6 +31,8 @@ from .antimicrobial_action_extraction import (
     antimicrobial_names_in as _antimicrobial_names_in,
     antimicrobial_names_in_rows as _antimicrobial_names_in_rows,
     linked_order_id as _linked_order_id,
+    special_antimicrobial_mentioned_in_text as _special_antimicrobial_mentioned_in_text,
+    special_antimicrobial_names_in as _special_antimicrobial_names_in,
 )
 from .antimicrobial_effect_extraction import (
     extract_antimicrobial_effect_pairs,
@@ -845,7 +847,7 @@ async def execute_antimicrobial_family(
         nonlocal special_approval_extraction
         resolution = derive_antimicrobial_use_events(
             _exclude_unperformed_antimicrobial_orders(_antimicrobial_orders(drug_order_rows), (*daily_rows, *senior_rows, *consultation_rows))[0],
-            lambda row: _antimicrobial_names_in(row, _SPECIAL_ANTIMICROBIALS),
+            _special_antimicrobial_names_in,
             exclusions_checked=True,
         )
         if resolution.time_missing_names:
@@ -883,7 +885,7 @@ async def execute_antimicrobial_family(
             )
             timely_named_docs = tuple(
                 doc for doc in eligible_docs
-                if event.antimicrobial in doc.text
+                if _special_antimicrobial_mentioned_in_text(event.antimicrobial, doc.text)
                 and (doc.time is None or doc.time <= event.time + _LX0609_058_SUPPORT_WINDOW)
             )
             chosen_docs = timely_named_docs or eligible_docs

@@ -48,22 +48,38 @@ _NAME_FIELDS = ("generic_name", "brand_name", "order_name", "drug_name")
 _CANCELLED_STATUS = re.compile(r"取消|作废|撤销")
 
 
+def _active_key_antimicrobial_matchers():
+    from ..qc_reference_catalog_service import current_qc_reference_catalog_bundle
+
+    bundle = current_qc_reference_catalog_bundle()
+    return bundle.key_antimicrobial.matchers if bundle is not None else None
+
+
 def key_antimicrobials_in_order(row: Mapping[str, Any]) -> tuple[str, ...]:
     """返回一条药品医嘱中的重点抗菌药物（已取消/作废医嘱不计）。"""
 
     if _CANCELLED_STATUS.search(str(row.get("order_status") or "")):
         return ()
     text = " ".join(str(row.get(field) or "") for field in _NAME_FIELDS)
+    active_matchers = _active_key_antimicrobial_matchers()
+    if active_matchers is not None:
+        return tuple(matcher.name for matcher in active_matchers if matcher.matches(text))
     return tuple(name for name, _category, pattern in KEY_ANTIMICROBIALS if pattern.search(text))
 
 
 def safe_specimen_display_facts(raw: Any) -> dict[str, Any] | None:
     """重点药物送检检查的受控计数和时间关系，不接受自由文本。"""
+    active_matchers = _active_key_antimicrobial_matchers()
+    max_drug_count = (
+        max(len(active_matchers), len(KEY_ANTIMICROBIALS))
+        if active_matchers is not None
+        else len(KEY_ANTIMICROBIALS)
+    )
     if (not isinstance(raw, Mapping)
         or set(raw) != {"verification_kind", "key_drug_count", "specimen_before_first_order"}
         or raw.get("verification_kind") != "key_antimicrobial_specimen_check"
         or type(raw.get("key_drug_count")) is not int
-        or not 2 <= raw["key_drug_count"] <= len(KEY_ANTIMICROBIALS)
+        or not 2 <= raw["key_drug_count"] <= max_drug_count
         or type(raw.get("specimen_before_first_order")) is not bool):
         return None
     return dict(raw)

@@ -92,7 +92,7 @@
                       </a-menu-item>
                       <a-menu-divider />
                       <a-menu-item @click="handleMoreActionKey('surgery-catalog')">
-                        手术分级目录
+                        质控资料目录
                       </a-menu-item>
                       <a-menu-divider />
                       <a-sub-menu key="luxian-report" title="导出报告">

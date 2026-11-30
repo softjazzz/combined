@@ -145,7 +145,7 @@ def _normalize(value: Any) -> str:
 
 
 @lru_cache(maxsize=1)
-def load_invasive_procedure_catalog() -> tuple[InvasiveProcedure, ...]:
+def _baseline_invasive_procedure_catalog() -> tuple[InvasiveProcedure, ...]:
     with _DATA_PATH.open("r", encoding="utf-8", newline="") as file:
         rows = tuple(csv.DictReader(file))
     catalog = tuple(
@@ -158,8 +158,22 @@ def load_invasive_procedure_catalog() -> tuple[InvasiveProcedure, ...]:
     return catalog
 
 
+def load_invasive_procedure_catalog() -> tuple[InvasiveProcedure, ...]:
+    from ...qc_reference_catalog_service import current_qc_reference_catalog_bundle
+
+    bundle = current_qc_reference_catalog_bundle()
+    if bundle is not None:
+        return bundle.invasive.items
+    return _baseline_invasive_procedure_catalog()
+
+
 def invasive_procedure_names() -> frozenset[str]:
-    return frozenset(item.name for item in load_invasive_procedure_catalog())
+    from ...qc_reference_catalog_service import current_qc_reference_catalog_bundle
+
+    bundle = current_qc_reference_catalog_bundle()
+    if bundle is not None:
+        return bundle.invasive.names
+    return frozenset(item.name for item in _baseline_invasive_procedure_catalog())
 
 
 def _parse_time(value: Any) -> datetime | None:

@@ -119,6 +119,8 @@ __all__ = (
     "build_antimicrobial_order_events",
     "extract_confirmed_antimicrobial_actions",
     "linked_order_id",
+    "special_antimicrobial_mentioned_in_text",
+    "special_antimicrobial_names_in",
 )
 
 
@@ -136,18 +138,74 @@ def _row_text(row: Mapping[str, Any]) -> str:
     )
 
 
+def _active_special_antimicrobial_catalog():
+    from ...qc_reference_catalog_service import current_qc_reference_catalog_bundle
+
+    bundle = current_qc_reference_catalog_bundle()
+    return bundle.special_antimicrobial if bundle is not None else None
+
+
+def _special_row_text(row: Mapping[str, Any]) -> str:
+    base = _row_text(row)
+    brand = _clean(row.get("brand_name"))
+    return f"{base}\n{brand}" if brand else base
+
+
 def antimicrobial_names_in(
     row: Mapping[str, Any], catalog: Sequence[str] = ANTIMICROBIALS,
 ) -> tuple[str, ...]:
     text = _row_text(row)
-    return tuple(name for name in catalog if name in text)
+    found = [name for name in catalog if name in text]
+    if catalog is ANTIMICROBIALS:
+        active_special = _active_special_antimicrobial_catalog()
+        if active_special is not None:
+            special_text = _special_row_text(row)
+            seen = set(found)
+            for matcher in active_special.matchers:
+                if matcher.name not in seen and matcher.matches(special_text):
+                    found.append(matcher.name)
+                    seen.add(matcher.name)
+    return tuple(found)
+
+
+def special_antimicrobial_names_in(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """按当前生效的特殊使用级抗菌药物目录（含别名与排除词）识别医嘱中的特殊级药物。"""
+    active_special = _active_special_antimicrobial_catalog()
+    if active_special is None:
+        return antimicrobial_names_in(row, SPECIAL_ANTIMICROBIALS)
+    text = _special_row_text(row)
+    return tuple(
+        matcher.name for matcher in active_special.matchers if matcher.matches(text)
+    )
+
+
+def special_antimicrobial_mentioned_in_text(canonical_name: str, doc_text: str) -> bool:
+    """判断会诊/查房文书正文是否提及目标特殊级药物（支持院区配置的别名与排除词）。"""
+    if not doc_text or not canonical_name:
+        return False
+    active_special = _active_special_antimicrobial_catalog()
+    if active_special is not None:
+        matcher = active_special.by_name.get(canonical_name)
+        if matcher is not None:
+            return matcher.matches(doc_text)
+    return canonical_name in doc_text
 
 
 def antimicrobial_names_in_rows(
     rows: Sequence[Mapping[str, Any]], catalog: Sequence[str] = ANTIMICROBIALS,
 ) -> tuple[str, ...]:
     texts = tuple(_row_text(row) for row in rows)
-    return tuple(name for name in catalog if any(name in text for text in texts))
+    found = [name for name in catalog if any(name in text for text in texts)]
+    if catalog is ANTIMICROBIALS:
+        active_special = _active_special_antimicrobial_catalog()
+        if active_special is not None:
+            special_texts = tuple(_special_row_text(row) for row in rows)
+            seen = set(found)
+            for matcher in active_special.matchers:
+                if matcher.name not in seen and any(matcher.matches(t) for t in special_texts):
+                    found.append(matcher.name)
+                    seen.add(matcher.name)
+    return tuple(found)
 
 
 def linked_order_id(row: Mapping[str, Any]) -> str:

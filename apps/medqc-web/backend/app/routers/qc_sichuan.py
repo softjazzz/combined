@@ -92,6 +92,11 @@ from ..services.luxian_0609.surgery_procedure_catalog import (
     SURGERY_CATEGORY,
     load_surgery_procedure_catalog,
 )
+from ..services.qc_reference_catalog_service import (
+    LX0609_REFERENCE_CATALOGS_FILTER_KEY,
+    activate_live_institute_catalogs,
+    capture_catalog_snapshots_for_institutes,
+)
 from ..services.luxian_0609.rule_decision_settings import (
     assert_luxian_0609_customer_native_delivery_ready,
     capture_luxian_0609_task_settings,
@@ -145,13 +150,24 @@ async def surgery_procedure_catalog(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     current_user: Dict[str, Any] = Depends(
-        require_roles("admin", "qc_manager", "qc_staff", "super_admin")
+        require_roles("admin", "qc_manager", "qc_staff", "sync_admin", "super_admin")
     ),
 ):
-    del current_user
-    """分页查询质控引擎正在使用的手术/操作分级目录。"""
+    """分页查询质控引擎正在使用的手术/操作分级目录（兼容入口，自动叠加当前院区有效覆盖）。"""
 
-    catalog = load_surgery_procedure_catalog()
+    institute_id = ""
+    try:
+        from ..services.saved_result_access import saved_result_institute_scope
+
+        scoped = await run_in_threadpool(
+            saved_result_institute_scope, _current_user_id(current_user)
+        )
+        institute_id = str(scoped or "").strip()
+    except Exception:
+        institute_id = ""
+
+    with activate_live_institute_catalogs(institute_id):
+        catalog = load_surgery_procedure_catalog()
     normalized_keyword = str(keyword or "").strip().casefold()
     normalized_category = str(category or "").strip()
     normalized_level = str(effective_level or "").strip()
@@ -193,6 +209,8 @@ async def surgery_procedure_catalog(
         for item in catalog
     )
     source_labels = {
+        "hospital_override": "本院覆盖",
+        "hospital_custom": "本院新增",
         "hospital_performance": "院内绩效分配",
         "national_catalog": "2025年国家临床版目录",
     }
@@ -1792,11 +1810,13 @@ async def evaluate(
         )
         # running/final bundle 直入旧规则链入口（不依赖独立 runtime）
         if isinstance(req.bundle_input, dict) and req.bundle_input:
-            bundle_result = await evaluate_running_final_bundle(
-                qc_service=scoped_qc_service,
-                bundle_input=req.bundle_input,
-                rule_ids=req.rule_ids,
-            )
+            bundle_institute = _extract_bundle_institute_id(req.bundle_input)
+            with activate_live_institute_catalogs(bundle_institute):
+                bundle_result = await evaluate_running_final_bundle(
+                    qc_service=scoped_qc_service,
+                    bundle_input=req.bundle_input,
+                    rule_ids=req.rule_ids,
+                )
             if req.persist:
                 _persist_evaluation_to_db(req.document_id, bundle_result)
             return bundle_result
@@ -1995,16 +2015,22 @@ async def evaluate_bundle(
             rule_ids=req.rule_ids,
             block_batch=False,
         )
-        result = await evaluate_running_final_bundle(
-            qc_service=scoped_qc_service,
-            scene=req.scene,
-            institute_id=req.institute_id,
-            patient_id=req.patient_id,
-            visit_id=req.visit_id,
-            bundle_input=req.bundle_input,
-            rule_ids=list(req.rule_ids or []),
-            schema=str(req.schema or "public").strip() or "public",
+        target_catalog_institute = (
+            str(req.institute_id or "").strip()
+            or str(bundle_institute or "").strip()
+            or str(institute_scope or "").strip()
         )
+        with activate_live_institute_catalogs(target_catalog_institute):
+            result = await evaluate_running_final_bundle(
+                qc_service=scoped_qc_service,
+                scene=req.scene,
+                institute_id=req.institute_id,
+                patient_id=req.patient_id,
+                visit_id=req.visit_id,
+                bundle_input=req.bundle_input,
+                rule_ids=list(req.rule_ids or []),
+                schema=str(req.schema or "public").strip() or "public",
+            )
         return success_response(
             data=result,
             message="bundle 质控评估完成",
@@ -2052,15 +2078,16 @@ async def evaluate_rule_for_visit(
             rule_ids=[req.rule_id],
             block_batch=False,
         )
-        result = await scoped_qc_service.evaluate_rule_for_visit(
-            rule_id=req.rule_id,
-            institute_id=req.institute_id,
-            patient_id=req.patient_id,
-            visit_id=req.visit_id,
-            source_schema=req.source_schema,
-            bundle_schema=str(req.bundle_schema or "public").strip() or "public",
-            force_refresh_bundle=bool(req.force_refresh_bundle),
-        )
+        with activate_live_institute_catalogs(req.institute_id):
+            result = await scoped_qc_service.evaluate_rule_for_visit(
+                rule_id=req.rule_id,
+                institute_id=req.institute_id,
+                patient_id=req.patient_id,
+                visit_id=req.visit_id,
+                source_schema=req.source_schema,
+                bundle_schema=str(req.bundle_schema or "public").strip() or "public",
+                force_refresh_bundle=bool(req.force_refresh_bundle),
+            )
         return success_response(
             data=result,
             message="规则级 visit 质控评估完成",
@@ -2682,10 +2709,18 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         if task_frozen_date
         else []
     )
+    reference_catalogs_snapshot = (
+        capture_catalog_snapshots_for_institutes(
+            ref.institute_id for ref in effective_record_refs
+        )
+        if is_direct_native_selection
+        else None
+    )
     idempotency_payload = {
         **({"daily_schedule": scheduled_origin} if scheduled_origin is not None else {}),
         **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
         **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
+        **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
         **({"diagnostic_capture": True} if payload.diagnostic_capture else {}),
         "scope": normalized_scope,
         "query_scope": normalized_scope,
@@ -2806,6 +2841,7 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                 "rule_set_key": rule_set_key,
                 **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
                 **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
+                **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
                 "rule_set_name": rule_set_name,
                 "rule_set_version": rule_set_version,
                 "execution_strategy": execution_strategy,

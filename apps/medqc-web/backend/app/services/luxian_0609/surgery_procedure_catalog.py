@@ -86,7 +86,7 @@ def _normalize_name(value: Any) -> str:
 
 
 @lru_cache(maxsize=1)
-def _catalog_indexes() -> tuple[
+def _baseline_catalog_indexes() -> tuple[
     dict[str, SurgeryProcedureClassification],
     dict[str, SurgeryProcedureClassification],
 ]:
@@ -117,11 +117,42 @@ def _catalog_indexes() -> tuple[
     return by_code, by_name
 
 
+def _active_surgery_overlay():
+    from ..qc_reference_catalog_service import current_qc_reference_catalog_bundle
+
+    bundle = current_qc_reference_catalog_bundle()
+    return bundle.surgery if bundle is not None else None
+
+
+def _catalog_indexes() -> tuple[
+    Mapping[str, SurgeryProcedureClassification],
+    Mapping[str, SurgeryProcedureClassification],
+]:
+    active = _active_surgery_overlay()
+    if active is not None:
+        return active.by_code, active.by_name
+    return _baseline_catalog_indexes()
+
+
 def load_surgery_procedure_catalog() -> tuple[SurgeryProcedureClassification, ...]:
     """返回与质控引擎共用的只读目录，供配置查询和审计展示使用。"""
 
     by_code, _ = _catalog_indexes()
     return tuple(by_code.values())
+
+
+def _disabled_override(code: str, name: str) -> SurgeryProcedureClassification:
+    from ..qc_reference_catalog_service import DISABLED_SURGERY_CATEGORY
+
+    return SurgeryProcedureClassification(
+        code=code,
+        name=name,
+        category=DISABLED_SURGERY_CATEGORY,
+        effective_level="",
+        raw_level="",
+        source="hospital_disabled",
+        match_mode="disabled_override",
+    )
 
 
 def _matched(
@@ -141,24 +172,50 @@ def _matched(
 def classify_surgery_procedure(
     *, code: Any = None, name: Any = None
 ) -> SurgeryProcedureClassification | None:
-    by_code, by_name = _catalog_indexes()
+    active = _active_surgery_overlay()
+    by_code, by_name = (
+        (active.by_code, active.by_name)
+        if active is not None
+        else _baseline_catalog_indexes()
+    )
     normalized_code = _normalize_code(code)
+    normalized_name = _normalize_name(name)
+    if active is not None:
+        # 院区显式停用或显式覆盖优先于皮肤缝合默认排除及全部兜底。
+        if normalized_code and normalized_code in active.disabled_codes:
+            return _disabled_override(normalized_code, normalized_name)
+        if normalized_code and normalized_code in active.explicit_override_codes:
+            return _matched(by_code[normalized_code], "code")
+        if (
+            not normalized_code
+            and normalized_name
+            and normalized_name in active.disabled_names
+            and normalized_name not in by_name
+        ):
+            return _disabled_override("", normalized_name)
     if _subcategory(normalized_code) in _SKIN_SUTURE_OPERATION_SUBCATEGORIES:
-        return _operation(normalized_code, _normalize_name(name), "治疗性操作", "skin_suture_operation")
+        return _operation(normalized_code, normalized_name, "治疗性操作", "skin_suture_operation")
     if normalized_code and (item := by_code.get(normalized_code)) is not None:
         return _matched(item, "code")
-    normalized_name = _normalize_name(name)
     if normalized_name and (item := by_name.get(normalized_name)) is not None:
         return _matched(item, "name")
 
     candidates: list[SurgeryProcedureClassification] = []
     for token in _COMPOSITE_SEPARATOR.split(normalized_code):
-        if token and (item := by_code.get(token)) is not None:
+        if not token:
+            continue
+        if active is not None and token in active.disabled_codes:
+            candidates.append(_disabled_override(token, ""))
+        elif (item := by_code.get(token)) is not None:
             candidates.append(_matched(item, "composite_code"))
     if not candidates:
         for token in _COMPOSITE_SEPARATOR.split(normalized_name):
-            if token and (item := by_name.get(token)) is not None:
+            if not token:
+                continue
+            if (item := by_name.get(token)) is not None:
                 candidates.append(_matched(item, "composite_name"))
+            elif active is not None and token in active.disabled_names:
+                candidates.append(_disabled_override("", token))
     if not candidates:
         return _subcategory_operation(normalized_code) or _supplement_operation(
             normalized_code, normalized_name

@@ -74,6 +74,7 @@ from .luxian_0609.runtime_shadow_hook import run_luxian_0609_runtime_shadow
 from .luxian_0609.shadow_audit_summary import (
     merge_luxian_0609_shadow_summaries,
 )
+from .qc_reference_catalog_service import activate_task_reference_catalogs
 from .qc_cancellation import QCJobCancelled, cancellation_scope, raise_if_cancelled
 from .task_execution_contract import TaskExecutionContractError
 from .qc_execution_errors import SafeExecutionError, safe_exception_failure, safe_failure_projection
@@ -3580,7 +3581,9 @@ async def run_sichuan_workspace_batch_job(
                 )
                 if identity_collector is not None else nullcontext()
             )
-            with cancellation_scope(_is_cancelled), identity_scope:
+            with cancellation_scope(_is_cancelled), identity_scope, activate_task_reference_catalogs(
+                filters, institute_id
+            ):
                 with llm_observation_context(
                     business_scene="luxian_0609_qc",
                     root_job_id=root_job_id,
