@@ -18,6 +18,7 @@ const mockAuthStore = {
   },
   user: {
     is_demo_account: false,
+    institute_id: '' as string | undefined,
   },
 }
 
@@ -92,6 +93,7 @@ describe('DataSyncConfigPage', () => {
     mockLlmHasUnsavedChanges.value = false
     mockUserRoles = ['admin', 'qc_manager']
     mockAuthStore.user.is_demo_account = false
+    mockAuthStore.user.institute_id = ''
     mockRoute.query = {}
   })
 
@@ -102,6 +104,20 @@ describe('DataSyncConfigPage', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="qc-runtime-tab"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="qc-runtime-panel"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('绑定院区的 admin 仅展示首页抽取设置与账号管理，不加载全局管理员专属页签', async () => {
+    mockUserRoles = ['admin', 'qc_manager']
+    mockAuthStore.user.institute_id = 'HOSP-A'
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const tabs = wrapper.findAll('[role="tab"]')
+    expect(tabs.map((tab) => tab.text())).toEqual(['首页抽取设置', '账号管理'])
+    expect(wrapper.find('[data-testid="llm-config-tab"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="qc-runtime-tab"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="daily-qc-config-tab"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

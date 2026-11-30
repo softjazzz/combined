@@ -33,6 +33,9 @@ import {
   syncManualSamplePoolRecords,
 } from '@/services/manual-case-sample-service'
 import { llmConfigService } from '@/services/llmConfigService'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
+import { isGlobalSystemAdminUser } from '@/utils/globalAdminScope'
 import { syntheticCaseRuleFamilies } from './syntheticCaseTemplates'
 import { testRecordDocumentTypeOptions } from './syntheticCaseBuilder'
 import { downloadBlob, normalizeBatchExportBlob } from './batchExport'
@@ -417,8 +420,15 @@ export function useCustomerSampleValidationController() {
   })
 
   async function loadExecutionConcurrencyDefault() {
+    const authStore = getActivePinia() ? useAuthStore() : null
+    if (
+      authStore?.user &&
+      !isGlobalSystemAdminUser(authStore.userRoles, authStore.user.institute_id)
+    ) {
+      return
+    }
     try {
-      const summary = await llmConfigService.getDefaultSummary()
+      const summary = await llmConfigService.getDefaultSummary({ skipErrorToast: true })
       const configured = Number(summary.execution_concurrency?.max_parallel_records ?? 16)
       const normalized = Math.min(32, Math.max(1, Math.trunc(configured) || 16))
       configuredRecordConcurrency.value = normalized
