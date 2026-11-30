@@ -333,30 +333,38 @@ def resolve_record_identity(
             raise RuntimeError("missing_case_source")
         with factory() as session:
             mr = MedicalRecordFrontpage
-            rows = clinical_query(session, mr.institute_id, mr.patient_id, mr.visit_id).filter(
-                or_(mr.visit_id == record_id, mr.mr_no == record_id, mr.inpat_no == record_id)
-            ).distinct().limit(2).all()
-            if not rows and is_department_case_scope(scope):
+            candidates: set[tuple[str, str, str]] = {
+                (
+                    str(row[0] or "").strip(),
+                    str(row[1] or "").strip(),
+                    str(row[2] or "").strip(),
+                )
+                for row in clinical_query(session, mr.institute_id, mr.patient_id, mr.visit_id)
+                .filter(or_(mr.visit_id == record_id, mr.mr_no == record_id, mr.inpat_no == record_id))
+                .distinct()
+                .limit(2)
+                .all()
+                if all(str(part or "").strip() for part in row)
+            }
+            if is_department_case_scope(scope):
                 from .medical_records.query_service import _load_indexed_registration_records
 
-                indexed_matches = {
-                    (
-                        str(item.institute_id or "").strip(),
-                        str(item.patient_id or "").strip(),
-                        str(item.visit_id or "").strip(),
-                    )
-                    for item in _load_indexed_registration_records(session)
+                for item in _load_indexed_registration_records(session):
                     if record_id in {
                         str(getattr(item, "visit_id", None) or "").strip(),
                         str(getattr(item, "mr_no", None) or "").strip(),
                         str(getattr(item, "inpat_no", None) or "").strip(),
-                    }
-                    and all(
-                        str(getattr(item, key, None) or "").strip()
-                        for key in ("institute_id", "patient_id", "visit_id")
-                    )
-                }
-                rows = sorted(indexed_matches)[:2]
+                    }:
+                        identity = (
+                            str(getattr(item, "institute_id", None) or "").strip(),
+                            str(getattr(item, "patient_id", None) or "").strip(),
+                            str(getattr(item, "visit_id", None) or "").strip(),
+                        )
+                        if all(identity):
+                            candidates.add(identity)
+                            if len(candidates) > 1:
+                                break
+            rows = sorted(candidates)[:2]
     except Exception as exc:
         raise HTTPException(503, "病历身份来源暂不可用") from exc
     if len(rows) != 1:
@@ -424,6 +432,12 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         "/api/medical-records/stats",
         "/api/medical-records/departments",
     }
+    is_latest_result_read = (
+        is_dept_readonly
+        and path.startswith("/api/v1/qc/sichuan/workspace/records/")
+        and path.endswith("/latest-result")
+        and request.method == "GET"
+    )
     is_eligible_path = (
         (path in query_paths and request.method == "GET")
         or (path == "/api/medical-records/workstation/qc-summary" and request.method == "POST")
@@ -431,6 +445,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or (path.startswith("/api/v1/records/") and path.endswith("/qc-detail") and request.method == "GET")
         or (path.startswith("/api/medical-records/") and request.method == "GET")
         or (path.startswith("/api/v1/emr/") and request.method == "GET")
+        or is_latest_result_read
     )
     if not is_eligible_path:
         if is_dept_readonly:
@@ -453,6 +468,14 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         return
     if path in {"/api/v1/workstation/qc-home", "/api/v1/records", "/api/v1/records/final"} and request.method == "GET":
         scope.require_filters(request.query_params.get("department"))
+        return
+    if is_latest_result_read:
+        request.state.doctor_case_identity = await run_in_threadpool(
+            scope.require_case,
+            request.query_params.get("institute_id"),
+            request.query_params.get("patient_id"),
+            request.path_params.get("record_id"),
+        )
         return
     if path.startswith("/api/v1/records/") and path.endswith("/qc-detail") and request.method == "GET":
         request.state.doctor_case_identity = await run_in_threadpool(

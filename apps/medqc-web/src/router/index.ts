@@ -4,6 +4,7 @@ import {
   resolveDefaultWorkstationPath,
 } from '@/components/layout/workstationNav'
 import { effectiveRoles } from '@/utils/effectiveRoles'
+import { DEPARTMENT_READONLY_ROLES, isDepartmentReadonlyRoles } from '@/utils/departmentScope'
 import { canUseMessageCenter, MESSAGE_CENTER_PATH, MESSAGE_CENTER_ROLES } from '@/views/workstation/notificationNavigation'
 import type { RouteRecordRaw } from 'vue-router'
 
@@ -1350,11 +1351,17 @@ router.beforeEach(async (to, from, next) => {
     if (to.meta.permission) {
       const userRoles = effectiveRoles(authStore.userRoles)
       const requiredPermissions = to.meta.permission as string[]
+      const deptReadonly = isDepartmentReadonlyRoles(userRoles)
+      const scopedRoles = deptReadonly
+        ? userRoles.filter((role) =>
+            (DEPARTMENT_READONLY_ROLES as readonly string[]).includes(role),
+          )
+        : userRoles
 
       const hasPermission =
         userRoles.includes('sync_admin') ||
         userRoles.includes('super_admin') ||
-        requiredPermissions.some((permission) => userRoles.includes(permission))
+        requiredPermissions.some((permission) => scopedRoles.includes(permission))
 
       if (!hasPermission) {
         const fallbackWorkstationPath = resolveAuthorizedWorkstationPath(userRoles)

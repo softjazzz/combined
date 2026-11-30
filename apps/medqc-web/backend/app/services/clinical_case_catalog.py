@@ -194,6 +194,45 @@ FIELDS = {
     "admission": ("admission_datetime", "admission_date"), "discharge": ("discharge_datetime", "discharge_time", "discharge_date"),
     "updated": ("last_modified_datetime", "last_modified_time", "record_datetime", "record_time"),
 }
+_DEPT_REVISION_TIME_COLUMNS = (
+    "last_modified_datetime",
+    "last_modified_time",
+    "update_time",
+    "record_datetime",
+    "record_time",
+)
+_DEPT_EVENT_TIME_COLUMNS = (
+    "discharge_datetime",
+    "discharge_time",
+    "discharge_date",
+    "admission_datetime",
+    "admission_date",
+)
+_DEPT_CONFLICT_SENTINEL = "__MEDQC_DEPT_CONFLICT__"
+
+
+def _normalize_catalog_dept_expr(expr):
+    return func.nullif(
+        func.replace(
+            func.replace(func.trim(cast(expr, String)), "(", "（"),
+            ")",
+            "）",
+        ),
+        "",
+    )
+
+
+def _first_timestamp_expr(table: Table, aliases: tuple[str, ...], *, is_pg: bool):
+    candidates = [
+        _ShanghaiISOTimestamp(
+            _normalize_catalog_field(table.c[key], field="updated", is_pg=is_pg)
+        )
+        for key in aliases
+        if key in table.c
+    ]
+    if not candidates:
+        return literal(None, String)
+    return func.coalesce(*candidates) if len(candidates) > 1 else candidates[0]
 
 
 @lru_cache(maxsize=8)
@@ -210,8 +249,19 @@ def catalog(engine, *, include_frontpage=True):
         table = Table(name, metadata, schema="cdm", autoload_with=engine)
         if not set(KEYS) <= set(table.c.keys()):
             raise PipelineError("clinical_source_contract_incomplete", 503)
+        status_col_name = material_document_status_column(
+            source_table=name, source_columns=set(table.c.keys())
+        )
+        is_invalid_doc = (
+            func.trim(cast(table.c[status_col_name], String)).in_(
+                EXPLICITLY_INVALID_DOCUMENT_STATUSES
+            )
+            if status_col_name is not None
+            else None
+        )
         columns = [cast(table.c[key], String).label(key) for key in KEYS]
         columns.append(literal(priority).label("priority"))
+        dept_raw_expr = literal(None, String)
         for field, aliases in FIELDS.items():
             candidates = [
                 _normalize_catalog_field(table.c[key], field=field, is_pg=is_pg)
@@ -222,27 +272,94 @@ def catalog(engine, *, include_frontpage=True):
             if field == "doctor" and name != "mr" and (include_frontpage or name != "admission_record"):
                 candidates = []
             value = func.coalesce(*candidates) if len(candidates) > 1 else candidates[0] if candidates else literal(None, String)
-            if field == "discharge" and name == "discharge_record":
-                status = material_document_status_column(source_table=name, source_columns=set(table.c.keys()))
-                if status is not None:
-                    value = case((func.trim(cast(table.c[status], String)).in_(EXPLICITLY_INVALID_DOCUMENT_STATUSES),
-                                  literal(None, String)), else_=value)
+            if is_invalid_doc is not None and (
+                (field == "discharge" and name == "discharge_record")
+                or field == "department"
+            ):
+                value = case((is_invalid_doc, literal(None, String)), else_=value)
+            if field == "department":
+                dept_raw_expr = value
             columns.append(value.label(field))
+        dept_norm_expr = _normalize_catalog_dept_expr(dept_raw_expr)
+        revision_ts = _first_timestamp_expr(table, _DEPT_REVISION_TIME_COLUMNS, is_pg=is_pg)
+        event_ts = _first_timestamp_expr(table, _DEPT_EVENT_TIME_COLUMNS, is_pg=is_pg)
+        primary_ts = func.coalesce(revision_ts, event_ts, literal("", String))
+        secondary_ts = func.coalesce(event_ts, revision_ts, literal("", String))
+        dept_sort_key = primary_ts.op("||")(literal("|", String)).op("||")(secondary_ts)
+        columns.append(dept_norm_expr.label("dept_norm"))
+        columns.append(dept_sort_key.label("dept_sort_key"))
         queries.append(select(*columns))
     rows = union_all(*queries).subquery()
+    # 按有效文书及最新时间判定单表唯一科室；同一最新时点出现多个不同科室时置为冲突并拒绝回退旧科室。
+    dept_ranked = select(
+        rows,
+        func.max(
+            case(
+                (rows.c.dept_norm.is_not(None), rows.c.dept_sort_key),
+                else_=literal(None, String),
+            )
+        )
+        .over(
+            partition_by=(
+                rows.c.institute_id,
+                rows.c.patient_id,
+                rows.c.visit_id,
+                rows.c.priority,
+            )
+        )
+        .label("max_dept_sort_key"),
+    ).subquery()
+
     fields = []
     for field in FIELDS:
         # 按来源优先级而非跨源SQL JOIN，保证整个查询只读CDM。
         # 候选日期筛选必须与正式取材一致，否则被提前筛掉的病例无法在冻结阶段补回。
+        if field == "department":
+            dept_order = (3, 0, 1, 2) if include_frontpage else (3, 1, 2)
+            per_priority_dept = []
+            for p in dept_order:
+                is_latest = and_(
+                    dept_ranked.c.priority == p,
+                    dept_ranked.c.dept_norm.is_not(None),
+                    dept_ranked.c.dept_sort_key == dept_ranked.c.max_dept_sort_key,
+                )
+                min_norm = func.min(dept_ranked.c.dept_norm).filter(is_latest)
+                max_norm = func.max(dept_ranked.c.dept_norm).filter(is_latest)
+                winner_raw = func.min(func.trim(dept_ranked.c.department)).filter(is_latest)
+                per_priority_dept.append(
+                    case(
+                        (min_norm.is_(None), literal(None, String)),
+                        (min_norm != max_norm, literal(_DEPT_CONFLICT_SENTINEL, String)),
+                        else_=winner_raw,
+                    )
+                )
+            resolved_dept = func.coalesce(*per_priority_dept)
+            fields.append(
+                case(
+                    (
+                        resolved_dept == literal(_DEPT_CONFLICT_SENTINEL, String),
+                        literal(None, String),
+                    ),
+                    else_=resolved_dept,
+                ).label("department")
+            )
+            continue
         order = ((1, 0, 3) if field == "discharge" else (0, 1, 2, 3)) if include_frontpage else (
-            (1, 3) if field == "discharge" else (2, 1) if field == "admission" else
-            (3, 1, 2) if field == "department" else (1, 2, 3))
-        fields.append(func.coalesce(*[func.max(rows.c[field]).filter(rows.c.priority == p) for p in order]).label(field))
-    result = select(*[rows.c[key] for key in KEYS], *fields, func.max(case((rows.c.priority == 0, 1), else_=0)).label("has_frontpage")).where(
-        *[rows.c[key].is_not(None) & (rows.c[key] != "") for key in KEYS]
-    ).group_by(*[rows.c[key] for key in KEYS])
+            (1, 3) if field == "discharge" else (2, 1) if field == "admission" else (1, 2, 3))
+        fields.append(
+            func.coalesce(
+                *[func.max(dept_ranked.c[field]).filter(dept_ranked.c.priority == p) for p in order]
+            ).label(field)
+        )
+    result = select(
+        *[dept_ranked.c[key] for key in KEYS],
+        *fields,
+        func.max(case((dept_ranked.c.priority == 0, 1), else_=0)).label("has_frontpage"),
+    ).where(
+        *[dept_ranked.c[key].is_not(None) & (dept_ranked.c[key] != "") for key in KEYS]
+    ).group_by(*[dept_ranked.c[key] for key in KEYS])
     if not include_frontpage:
-        result = result.having(func.max(case((rows.c.priority.in_((1, 2)), 1), else_=0)) == 1)
+        result = result.having(func.max(case((dept_ranked.c.priority.in_((1, 2)), 1), else_=0)) == 1)
     return result.subquery()
 
 

@@ -35,7 +35,7 @@
           </span>
           <label class="qc-home-pulldown qc-home-pulldown--bordered">
             <select
-              v-model="departmentFilter"
+              v-model="displayedDepartmentFilter"
               class="qc-home-department"
               aria-label="统计科室"
               :title="scopeDepartmentText"
@@ -852,6 +852,16 @@ const lockedDepartment = computed(() =>
     ? String(authStore.user?.department || clinicalQc.value?.scope.department || '').trim()
     : '',
 )
+const displayedDepartmentFilter = computed({
+  get: () =>
+    isDepartmentReadonly.value && lockedDepartment.value
+      ? lockedDepartment.value
+      : departmentFilter.value,
+  set: (value: string) => {
+    if (isDepartmentReadonly.value) return
+    departmentFilter.value = value
+  },
+})
 const departmentOptions = computed(() => {
   if (isDepartmentReadonly.value && lockedDepartment.value) {
     return [lockedDepartment.value]

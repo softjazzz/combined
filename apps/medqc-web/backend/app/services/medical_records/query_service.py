@@ -472,6 +472,76 @@ def _indexed_record_matches_case_scope(record: SimpleNamespace, case_scope) -> b
     return False
 
 
+def _indexed_record_matches_list_filters(
+    record: SimpleNamespace,
+    *,
+    dept: Optional[str] = None,
+    keyword: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> bool:
+    if dept:
+        expected_dept = normalize_department_name(dept)
+        rec_dept = normalize_department_name(
+            getattr(record, "discharge_dept_name", None)
+            or getattr(record, "admission_dept_name", None)
+            or ""
+        )
+        if expected_dept == "未分科室":
+            if rec_dept and rec_dept != "未分科室":
+                return False
+        elif rec_dept != expected_dept:
+            return False
+    normalized_keyword = str(keyword or "").strip().lower()
+    if normalized_keyword:
+        haystacks = (
+            str(getattr(record, "name", None) or "").lower(),
+            str(getattr(record, "mr_no", None) or "").lower(),
+            str(getattr(record, "inpat_no", None) or "").lower(),
+            str(getattr(record, "visit_id", None) or "").lower(),
+        )
+        if not any(normalized_keyword in field for field in haystacks):
+            return False
+    if start_date:
+        adm_dt = _parse_datetime_value(getattr(record, "admission_datetime", None))
+        if adm_dt is None or adm_dt < datetime.combine(start_date, datetime.min.time()):
+            return False
+    if end_date:
+        dis_dt = _parse_datetime_value(getattr(record, "discharge_datetime", None))
+        if dis_dt is None or dis_dt > datetime.combine(end_date, datetime.max.time()):
+            return False
+    return True
+
+
+def _serialize_scoped_list_record(
+    row: Any,
+    *,
+    effective_discharge_dept: Any = None,
+) -> dict[str, Any]:
+    if isinstance(row, MedicalRecordFrontpage):
+        payload = {column.name: getattr(row, column.name) for column in MedicalRecordFrontpage.__table__.columns}
+        if effective_discharge_dept not in (None, ""):
+            payload["discharge_dept_name"] = effective_discharge_dept
+        return payload
+    return {
+        "institute_id": getattr(row, "institute_id", None),
+        "patient_id": getattr(row, "patient_id", None),
+        "visit_id": getattr(row, "visit_id", None),
+        "name": getattr(row, "name", None),
+        "sex": getattr(row, "sex", None),
+        "age_year": getattr(row, "age_year", None),
+        "insurance_type": getattr(row, "insurance_type", None),
+        "mr_no": getattr(row, "mr_no", None),
+        "inpat_no": getattr(row, "inpat_no", None),
+        "admission_dept_name": getattr(row, "admission_dept_name", None),
+        "discharge_dept_name": getattr(row, "discharge_dept_name", None),
+        "admission_datetime": getattr(row, "admission_datetime", None),
+        "discharge_datetime": getattr(row, "discharge_datetime", None),
+        "attending_physician_sign": getattr(row, "attending_physician_sign", None),
+        "update_time": getattr(row, "update_time", None),
+    }
+
+
 def list_medical_records(
     dept: Optional[str] = None,
     keyword: Optional[str] = None,
@@ -490,9 +560,19 @@ def list_medical_records(
     if case_scope is not None:
         with _session_factory() as session:
             mr = MedicalRecordFrontpage
-            query = clinical_query(session, mr).filter(case_scope.predicate(mr))
+            discharge_summary = _workstation_discharge_summary_subquery(session)
+            if discharge_summary is not None:
+                query = clinical_query(session, mr, discharge_summary.c.dept_name.label("_discharge_dept")).outerjoin(
+                    discharge_summary,
+                    _workstation_discharge_join_condition(discharge_summary),
+                )
+            else:
+                query = clinical_query(session, mr)
+            query = _apply_frontpage_case_scope(query, case_scope, discharge_summary=discharge_summary)
             if dept:
-                query = query.filter(_department_filter_condition(_workstation_department_expr(None), dept))
+                query = query.filter(
+                    _department_filter_condition(_workstation_department_expr(discharge_summary), dept)
+                )
             keyword_condition = _workstation_keyword_condition(keyword)
             if keyword_condition is not None:
                 query = query.filter(keyword_condition)
@@ -500,10 +580,51 @@ def list_medical_records(
                 query = query.filter(mr.admission_datetime >= datetime.combine(start_date, datetime.min.time()))
             if end_date:
                 query = query.filter(mr.discharge_datetime <= datetime.combine(end_date, datetime.max.time()))
-            total = query.count()
-            rows = query.order_by(mr.admission_datetime.desc()).offset((page - 1) * page_size).limit(page_size).all()
-            return {"items": [{column.name: getattr(row, column.name) for column in mr.__table__.columns} for row in rows],
-                    "total": total, "page": page, "page_size": page_size}
+            indexed_rows = [
+                record
+                for record in _load_indexed_registration_records(session, case_scope=case_scope)
+                if _indexed_record_matches_list_filters(
+                    record,
+                    dept=dept,
+                    keyword=keyword,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            ]
+            if not indexed_rows:
+                total = query.count()
+                rows = query.order_by(mr.admission_datetime.desc()).offset((page - 1) * page_size).limit(page_size).all()
+                items = [
+                    _serialize_scoped_list_record(
+                        row[0] if discharge_summary is not None else row,
+                        effective_discharge_dept=(row[1] if discharge_summary is not None else None),
+                    )
+                    for row in rows
+                ]
+                return {"items": items, "total": total, "page": page, "page_size": page_size}
+            frontpage_rows = query.all()
+            combined: list[dict[str, Any]] = [
+                _serialize_scoped_list_record(
+                    row[0] if discharge_summary is not None else row,
+                    effective_discharge_dept=(row[1] if discharge_summary is not None else None),
+                )
+                for row in frontpage_rows
+            ]
+            combined.extend(_serialize_scoped_list_record(record) for record in indexed_rows)
+            combined.sort(
+                key=lambda item: (
+                    _parse_datetime_value(item.get("admission_datetime")) or datetime.min,
+                    str(item.get("visit_id") or ""),
+                ),
+                reverse=True,
+            )
+            offset = (page - 1) * page_size
+            return {
+                "items": combined[offset : offset + page_size],
+                "total": len(combined),
+                "page": page,
+                "page_size": page_size,
+            }
     repo = get_repository()
     return repo.list_patients(
         dept=dept,
@@ -535,14 +656,41 @@ def get_stats(
     if case_scope is not None:
         with _session_factory() as session:
             mr = MedicalRecordFrontpage
-            query = clinical_query(session, mr).filter(case_scope.predicate(mr))
+            discharge_summary = _workstation_discharge_summary_subquery(session)
+            query = clinical_query(session, mr)
+            if discharge_summary is not None:
+                query = query.outerjoin(
+                    discharge_summary,
+                    _workstation_discharge_join_condition(discharge_summary),
+                )
+            query = _apply_frontpage_case_scope(query, case_scope, discharge_summary=discharge_summary)
             if dept:
-                query = query.filter(_department_filter_condition(_workstation_department_expr(None), dept))
+                query = query.filter(
+                    _department_filter_condition(_workstation_department_expr(discharge_summary), dept)
+                )
             if start_date:
                 query = query.filter(mr.admission_datetime >= datetime.combine(start_date, datetime.min.time()))
             if end_date:
                 query = query.filter(mr.discharge_datetime <= datetime.combine(end_date, datetime.max.time()))
-            refs = tuple(tuple(row) for row in query.with_entities(mr.institute_id, mr.patient_id, mr.visit_id).all())
+            refs_set = {
+                tuple(str(part or "").strip() for part in row)
+                for row in query.with_entities(mr.institute_id, mr.patient_id, mr.visit_id).all()
+            }
+            for record in _load_indexed_registration_records(session, case_scope=case_scope):
+                if _indexed_record_matches_list_filters(
+                    record,
+                    dept=dept,
+                    start_date=start_date,
+                    end_date=end_date,
+                ):
+                    identity = (
+                        str(getattr(record, "institute_id", None) or "").strip(),
+                        str(getattr(record, "patient_id", None) or "").strip(),
+                        str(getattr(record, "visit_id", None) or "").strip(),
+                    )
+                    if all(identity):
+                        refs_set.add(identity)
+            refs = tuple(sorted(refs_set))
             count = len(refs)
             if not refs:
                 return {"total_records": 0, "total_qc_issues": 0, "open_qc_issues": 0, "resolved_qc_issues": 0}
