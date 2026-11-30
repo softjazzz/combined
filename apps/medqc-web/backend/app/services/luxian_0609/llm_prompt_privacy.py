@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+from ..llm_request_observation import safe_finish_reason, safe_token_count
+
 
 logger = logging.getLogger(__name__)
 
@@ -605,14 +607,17 @@ def describe_luxian_0609_llm_parse_failure(error: BaseException, response: Any) 
         message = str(error)
         if message.isascii() and len(message) <= 80 and not any(ch.isdigit() for ch in message):
             detail = message
-    finish_reason = completion_tokens = "-"
+    finish_reason = "unknown"
+    completion_tokens = "-"
     try:
         choice = response["choices"][0]
-        finish_reason = str(choice.get("finish_reason") or "-")[:20]
+        finish_reason = safe_finish_reason(choice.get("finish_reason")) or "unknown"
     except Exception:
         pass
     try:
-        completion_tokens = str(int(response["usage"]["completion_tokens"]))
+        count = safe_token_count(response["usage"]["completion_tokens"], zero=True)
+        if count is not None:
+            completion_tokens = str(count)
     except Exception:
         pass
     return (

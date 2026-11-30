@@ -217,6 +217,20 @@ class _ReviewViolation(ValueError):
         self.issues = tuple(issues)
         self.fallback = fallback
 
+    def safe_log_codes(self) -> str:
+        # ref、引文和补核提示都可能含原文，日志只使用解析器原因对应的固定代码。
+        codes = {
+            "invalid opinion identity": "unexpected_or_duplicate_document_ref",
+            "incomplete opinion document coverage": "missing_document_ref",
+            "missing opinion text": "missing_opinion_quote",
+            "role quotes not grounded": "ungrounded_role_quote",
+            "incomplete document coverage": "invalid_document_coverage",
+            "incomplete action coverage": "incomplete_action_coverage",
+            "merged followup action": "merged_followup_action",
+            "generic feedback hint": "generic_feedback_hint",
+        }
+        return ",".join(sorted({codes.get(issue.reason, "other_review_issue") for issue in self.issues}))
+
 
 def _review_response_parts(response: Any) -> tuple[Any, Any]:
     if not isinstance(response, Mapping):
@@ -777,11 +791,12 @@ async def check_disposition_record(
             )
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
             logger.warning(
-                "LX0609 会诊处置记录抽取输出无效: stage=%s call=%s document_count=%s %s",
+                "LX0609 会诊处置记录抽取输出无效: stage=%s call=%s document_count=%s %s review_codes=%s",
                 stage,
                 calls,
                 len(documents),
                 describe_luxian_0609_llm_parse_failure(error, response),
+                error.safe_log_codes() if isinstance(error, _ReviewViolation) else "-",
             )
             if stage == "opinion" and calls < _OPINION_ATTEMPTS and follow_up_fits(llm_client):
                 prompt = _review_retry_prompt(stage_prompt, error, response, "\nDOCUMENTS_JSON=")

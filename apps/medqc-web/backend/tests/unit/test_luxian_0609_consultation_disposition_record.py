@@ -79,6 +79,51 @@ class Client:
         return answer
 
 
+@pytest.mark.asyncio
+async def test_opinion_retry_logs_only_safe_validation_categories(caplog):
+    docs = documents("合成原文，仅用于离线测试。")
+    docs.append({"ref": "PRIVATE-MISSING-REF", "text": "PRIVATE-SOURCE-TEXT"})
+    answer = opinions("PRIVATE-UNSUPPORTED-QUOTE")
+    client = Client(answer, answer)
+
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason, len(client.prompts)) == (
+        "technical_error", "model_invalid_output", 2,
+    )
+    messages = [r.getMessage() for r in caplog.records if r.name == record.__name__]
+    assert len(messages) == 2
+    for attempt, message in enumerate(messages, 1):
+        assert f"stage=opinion call={attempt}" in message
+        assert "review_codes=missing_document_ref,ungrounded_role_quote" in message
+        assert "PRIVATE-" not in message and "合成原文" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_count", [7, "987654321012", 987654321012])
+async def test_untrusted_response_metadata_never_reaches_failure_logs(caplog, token_count):
+    answer = {
+        "choices": [{"finish_reason": "PRIVATE-ID\n合成病历原文",
+                     "message": {"content": "PRIVATE-MODEL-OUTPUT"}}],
+        "usage": {"completion_tokens": token_count},
+    }
+    client = Client(answer, answer)
+    outcome = await record.check_disposition_record(
+        documents=documents("合成病历原文"), llm_client=client,
+    )
+    assert (outcome.status, outcome.reason, len(client.prompts)) == (
+        "technical_error", "model_invalid_output", 2,
+    )
+    messages = [r.getMessage() for r in caplog.records if r.name == record.__name__]
+    assert len(messages) == 2
+    for attempt, message in enumerate(messages, 1):
+        assert f"stage=opinion call={attempt}" in message
+        assert "finish_reason=unknown" in message
+        assert ("completion_tokens=7" if token_count == 7 else "completion_tokens=-") in message
+        assert "987654321012" not in message
+        assert "PRIVATE-" not in message and "合成病历原文" not in message
+
+
 @pytest.fixture
 def no_response_freeze(monkeypatch):
     def wrap(client, *, visit_id):
