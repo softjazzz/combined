@@ -101,15 +101,16 @@ function classifyItemDrugMatch(target: string, item: DischargePrescriptionItem):
   )
   if (!nameCandidates.length) return 'none'
 
-  if (nameCandidates.some((candidate) => normalizeDrugIdentity(candidate) === normalizedTarget)) {
-    return 'exact'
-  }
-
-  const strippedTarget = stripDrugBrackets(target)
-  if (!strippedTarget) return 'none'
-  const baseMatched = nameCandidates.some(
-    (candidate) => stripDrugBrackets(candidate) === strippedTarget,
+  const exactNameMatched = nameCandidates.some(
+    (candidate) => normalizeDrugIdentity(candidate) === normalizedTarget,
   )
+  const strippedTarget = stripDrugBrackets(target)
+  const baseMatched =
+    exactNameMatched ||
+    Boolean(
+      strippedTarget &&
+        nameCandidates.some((candidate) => stripDrugBrackets(candidate) === strippedTarget),
+    )
   if (!baseMatched) return 'none'
 
   const targetStrengthTokens = extractBracketedStrengthTokens(target)
@@ -117,32 +118,31 @@ function classifyItemDrugMatch(target: string, item: DischargePrescriptionItem):
     return 'exact'
   }
 
-  // 目标带显式规格限定（如“合成药（5mg）”）时，规格与单次剂量分开比较：
-  // 处方规格明确冲突（如规格 10mg/片、单次剂量 5mg）时禁止被单次剂量掩盖，直接拒绝自动高亮。
-  const itemSpecTokens = new Set<string>()
-  for (const source of [...nameCandidates, item.specification]) {
-    for (const token of extractStrengthTokens(source)) {
-      itemSpecTokens.add(token)
+  // 即使药名完全相等，也必须先核对结构化规格列，避免“药名写 5mg、规格列写 10mg/片”误判唯一高亮。
+  const structuredSpecTokens = new Set<string>(extractStrengthTokens(item.specification))
+  const nameSpecTokens = new Set<string>()
+  for (const candidate of nameCandidates) {
+    for (const token of extractStrengthTokens(candidate)) {
+      nameSpecTokens.add(token)
     }
-  }
-  if (itemSpecTokens.size > 0) {
-    const allTargetTokensInSpec = targetStrengthTokens.every((token) => itemSpecTokens.has(token))
-    return allTargetTokensInSpec ? 'exact' : 'none'
   }
 
-  // 处方药名与规格列均无规格数值时，仅参考单次剂量排除明确冲突；不自动唯一高亮。
-  const itemDoseTokens = new Set<string>()
-  for (const source of [
-    item.single_dose_display,
-    item.single_dose && item.single_dose_unit ? `${item.single_dose}${item.single_dose_unit}` : '',
-  ]) {
-    for (const token of extractStrengthTokens(source)) {
-      itemDoseTokens.add(token)
+  if (structuredSpecTokens.size > 0) {
+    const structuredMatches = targetStrengthTokens.every((token) => structuredSpecTokens.has(token))
+    if (!structuredMatches) return 'none'
+    if (nameSpecTokens.size > 0) {
+      const nameMatches = targetStrengthTokens.every((token) => nameSpecTokens.has(token))
+      if (!nameMatches) return 'none'
     }
+    return 'exact'
   }
-  if (itemDoseTokens.size > 0 && !targetStrengthTokens.every((token) => itemDoseTokens.has(token))) {
-    return 'none'
+
+  if (nameSpecTokens.size > 0) {
+    const nameMatches = targetStrengthTokens.every((token) => nameSpecTokens.has(token))
+    return nameMatches ? 'exact' : 'none'
   }
+
+  // 规格缺失时单次服用剂量（如服半片 2.5mg）不足以确定每片规格，保留同名候选供人工核对，不自动高亮。
   return 'ambiguous'
 }
 

@@ -1383,6 +1383,9 @@ async function applyLocatedDocument(
   sequence?: number,
 ) {
   selectedDocumentKey.value = document.key
+  contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   const isOrderDoc = isMedicalOrderDocument(document)
   const isFrontpageDoc = document.document_type === 'mr' && Boolean(document.frontpage_display)
   const isStructuredReportDoc = hasStructuredReportFallback(document)

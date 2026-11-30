@@ -1135,3 +1135,199 @@ def test_snapshot_persist_drops_optional_views_only_when_optional_views_cause_ov
     }
     with pytest.raises(case_material.MaterialSnapshotError, match="material_snapshot_capacity_exceeded"):
         case_material.persist("job-cap-core-oversized", oversized_core)
+
+
+def test_historical_snapshot_verifies_validity_across_all_three_sources_and_prefers_complete_source(
+    monkeypatch,
+):
+    from app.services.luxian_0609.source_evidence_reader import SnapshotSourceRows
+
+    identity = ("H-LX", "PAT-HVAL", "V-HVAL")
+    monkeypatch.setattr(case_material, "source_binding", lambda _identity: "synthetic-cdm-binding")
+    rx_qkey = case_material.query_key(
+        "read_luxian_0609_snapshot_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    item_qkey = case_material.query_key(
+        "read_luxian_0609_snapshot_source_rows",
+        {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "source_key": "inpat_prescription_item",
+            "source_schema": "cdm",
+        },
+        "cdm",
+    )
+    full_columns = {
+        "inpat_prescription": ("prescription_id", "order_type", "order_status", "is_deleted"),
+        "inpat_prescription_item": ("prescription_id", "prescription_item_id", "generic_name", "is_deleted"),
+    }
+
+    # 1. optional_views 缺少 item.is_deleted（但元数据存在 is_deleted）且无其他完整来源 -> validity_unverifiable
+    snap_opt_missing_del = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "columns": full_columns,
+        "tables": {},
+        "optional_views": {
+            "discharge_prescriptions": {
+                "prescriptions": [
+                    {
+                        "prescription_id": "RX-1",
+                        "order_type": "出院带药",
+                        "order_status": "完成",
+                        "is_deleted": False,
+                    }
+                ],
+                "items": [
+                    {
+                        "prescription_id": "RX-1",
+                        "prescription_item_id": "I-1",
+                        "generic_name": "未核实删除状态的药",
+                    }
+                ],
+            }
+        },
+    }
+    res_opt = discharge_prescriptions.load_frozen_discharge_prescriptions(snap_opt_missing_del, identity)
+    assert res_opt["availability_status"] == "validity_unverifiable"
+    assert res_opt["message"] == "无法核实处方有效性"
+    assert res_opt["prescriptions"] == []
+
+    # 2. tables 缺少 header.order_status -> 不能误报“未见出院带药处方”，必须返回 validity_unverifiable
+    snap_tbl_missing_status = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "read_contract": {"discharge_prescription_retained": True},
+        "columns": full_columns,
+        "tables": {
+            "inpat_prescription": [
+                {"prescription_id": "RX-1", "order_type": "出院带药", "is_deleted": False}
+            ],
+            "inpat_prescription_item": [
+                {
+                    "prescription_id": "RX-1",
+                    "prescription_item_id": "I-1",
+                    "generic_name": "某药",
+                    "is_deleted": False,
+                }
+            ],
+        },
+    }
+    res_tbl = discharge_prescriptions.load_frozen_discharge_prescriptions(snap_tbl_missing_status, identity)
+    assert res_tbl["availability_status"] == "validity_unverifiable"
+    assert res_tbl["message"] == "无法核实处方有效性"
+
+    # 3. queries 缺少 item.is_deleted -> validity_unverifiable
+    snap_q_missing_del = {
+        "protocol": case_material.PROTOCOL,
+        "identity": list(identity),
+        "binding": "synthetic-cdm-binding",
+        "schema": "cdm",
+        "columns": full_columns,
+        "tables": {},
+        "queries": {
+            rx_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription",
+                        rows=[
+                            {
+                                "prescription_id": "RX-1",
+                                "order_type": "出院带药",
+                                "order_status": "完成",
+                                "is_deleted": False,
+                            }
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+            item_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription_item",
+                        rows=[
+                            {
+                                "prescription_id": "RX-1",
+                                "prescription_item_id": "I-1",
+                                "generic_name": "漏存删除标记的药",
+                            }
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+        },
+    }
+    res_q = discharge_prescriptions.load_frozen_discharge_prescriptions(snap_q_missing_del, identity)
+    assert res_q["availability_status"] == "validity_unverifiable"
+    assert res_q["message"] == "无法核实处方有效性"
+
+    # 4. 同一快照内 optional_views 缺字段但 queries 具备完整有效性字段 -> 优先使用同一快照内完整来源
+    snap_fallback_within_same_snapshot = {
+        **snap_opt_missing_del,
+        "queries": {
+            rx_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription",
+                        rows=[
+                            {
+                                "prescription_id": "RX-1",
+                                "order_type": "出院带药",
+                                "order_status": "完成",
+                                "is_deleted": False,
+                            }
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+            item_qkey: {
+                "value": case_material.encode(
+                    SnapshotSourceRows.create(
+                        source_key="inpat_prescription_item",
+                        rows=[
+                            {
+                                "prescription_id": "RX-1",
+                                "prescription_item_id": "I-DEL",
+                                "generic_name": "已删药",
+                                "is_deleted": True,
+                            },
+                            {
+                                "prescription_id": "RX-1",
+                                "prescription_item_id": "I-OK",
+                                "generic_name": "有效药",
+                                "drug_apply_method": "口服",
+                                "is_deleted": False,
+                            },
+                        ],
+                        truncated=False,
+                        limit_rows=200,
+                    )
+                )
+            },
+        },
+    }
+    res_complete = discharge_prescriptions.load_frozen_discharge_prescriptions(
+        snap_fallback_within_same_snapshot, identity
+    )
+    assert res_complete["availability_status"] == "available"
+    assert res_complete["total_items"] == 1
+    assert res_complete["prescriptions"][0]["items"][0]["drug_name"] == "有效药"

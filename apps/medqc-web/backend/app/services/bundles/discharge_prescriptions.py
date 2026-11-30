@@ -784,6 +784,53 @@ def not_retained_discharge_prescriptions_payload() -> dict[str, Any]:
     }
 
 
+def validity_unverifiable_discharge_prescriptions_payload(
+    material_source: str,
+) -> dict[str, Any]:
+    return {
+        "availability_status": "validity_unverifiable",
+        "material_source": material_source,
+        "is_truncated": False,
+        "message": VALIDITY_UNVERIFIABLE_DISCHARGE_PRESCRIPTION_MESSAGE,
+        "prescriptions": [],
+        "total_prescriptions": 0,
+        "total_items": 0,
+    }
+
+
+def _frozen_rows_validity_verifiable(
+    *,
+    rx_rows: Sequence[Mapping[str, Any]],
+    item_rows: Sequence[Mapping[str, Any]],
+    rx_meta_cols: set[str],
+    item_meta_cols: set[str],
+    require_meta_columns_when_empty: bool = False,
+) -> bool:
+    """校验历史快照中提取出的处方表头与明细是否具备完整有效性字段（防止缺列误判）。"""
+    header_required = set(_HEADER_REQUIRED_VALIDITY_FIELDS) | (
+        set(_HEADER_CONDITIONAL_VALIDITY_FIELDS) & rx_meta_cols
+    )
+    item_required = set(_ITEM_REQUIRED_VALIDITY_FIELDS) | (
+        set(_ITEM_CONDITIONAL_VALIDITY_FIELDS) & item_meta_cols
+    )
+
+    if require_meta_columns_when_empty and not rx_rows:
+        if rx_meta_cols and not header_required.issubset(rx_meta_cols):
+            return False
+
+    for row in rx_rows:
+        if not isinstance(row, Mapping):
+            continue
+        if not header_required.issubset(row.keys()):
+            return False
+    for row in item_rows:
+        if not isinstance(row, Mapping):
+            continue
+        if not item_required.issubset(row.keys()):
+            return False
+    return True
+
+
 def load_frozen_discharge_prescriptions(
     frozen: Mapping[str, Any],
     identity: tuple[str, str, str],
@@ -791,30 +838,39 @@ def load_frozen_discharge_prescriptions(
     """仅从已冻结的任务快照读取历史出院带药处方；绝不回查当前库。"""
     case_material.identity_check(frozen, identity)
 
+    columns = frozen.get("columns") if isinstance(frozen.get("columns"), Mapping) else {}
+    rx_meta_cols = set(columns.get("inpat_prescription") or ())
+    item_meta_cols = set(columns.get("inpat_prescription_item") or ())
+
+    candidates: list[
+        tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, str, bool]
+    ] = []
+
     optional_view = _extract_optional_view_from_frozen(frozen)
     if optional_view is not None:
         rx_rows, item_rows, is_truncated, note = optional_view
-        return build_discharge_prescriptions_payload(
-            identity=identity,
-            prescription_rows=rx_rows,
-            item_rows=item_rows,
-            material_source="historical_snapshot",
-            is_truncated=is_truncated,
-            partial_columns_note=note,
-        )
+        candidates.append((rx_rows, item_rows, is_truncated, note, False))
 
     if _has_retained_tables_in_frozen(frozen):
         tables = frozen["tables"]
-        return build_discharge_prescriptions_payload(
-            identity=identity,
-            prescription_rows=tables["inpat_prescription"],
-            item_rows=tables["inpat_prescription_item"],
-            material_source="historical_snapshot",
-        )
+        candidates.append((tables["inpat_prescription"], tables["inpat_prescription_item"], False, "", True))
 
     frozen_queries = _extract_frozen_queries_from_snapshot(frozen, identity)
     if frozen_queries is not None:
         rx_rows, item_rows, is_truncated, note = frozen_queries
+        candidates.append((rx_rows, item_rows, is_truncated, note, False))
+
+    saw_unverifiable = False
+    for rx_rows, item_rows, is_truncated, note, require_meta_empty in candidates:
+        if not _frozen_rows_validity_verifiable(
+            rx_rows=rx_rows,
+            item_rows=item_rows,
+            rx_meta_cols=rx_meta_cols,
+            item_meta_cols=item_meta_cols,
+            require_meta_columns_when_empty=require_meta_empty,
+        ):
+            saw_unverifiable = True
+            continue
         return build_discharge_prescriptions_payload(
             identity=identity,
             prescription_rows=rx_rows,
@@ -823,6 +879,9 @@ def load_frozen_discharge_prescriptions(
             is_truncated=is_truncated,
             partial_columns_note=note,
         )
+
+    if saw_unverifiable:
+        return validity_unverifiable_discharge_prescriptions_payload("historical_snapshot")
 
     return not_retained_discharge_prescriptions_payload()
 

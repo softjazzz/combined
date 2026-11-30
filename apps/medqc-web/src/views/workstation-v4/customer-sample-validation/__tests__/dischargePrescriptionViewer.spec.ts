@@ -1214,4 +1214,135 @@ describe('出院带药处方查看与质控证据对照', () => {
       '该处方未查到药品明细',
     )
   })
+
+  it('rejects structured spec conflict even when drug names are identical, and keeps spec-missing drug as manual candidate despite differing single dose', () => {
+    // 1. 目标与药名均写“合成药（5 mg）”，但结构化规格栏写“10 mg/片” -> 严禁判唯一匹配或高亮
+    const conflictEvenSameName = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-CONFLICT-SAME-NAME',
+          items: [
+            {
+              item_key: 'RX-CONFLICT-SAME-NAME::1',
+              prescription_id: 'RX-CONFLICT-SAME-NAME',
+              drug_name: '合成药（5 mg）',
+              specification: '10 mg/片',
+              single_dose_display: '5 mg',
+              route: '口服',
+              frequency: 'Qd',
+            },
+          ],
+        },
+      ],
+      ['合成药（5 mg）'],
+    )
+    expect(conflictEvenSameName.mode).toBe('none')
+    expect(conflictEvenSameName.focusedItemKey).toBe('')
+
+    // 2. 规格未提供、单次剂量 2.5 mg（如服半片）-> 保留同名候选供人工核对，不因单次剂量排除，也不自动高亮
+    const missingSpecHalfTablet = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-HALF-TAB',
+          items: [
+            {
+              item_key: 'RX-HALF-TAB::1',
+              prescription_id: 'RX-HALF-TAB',
+              drug_name: '合成药',
+              specification: '',
+              single_dose_display: '2.5 mg',
+              route: '口服',
+              frequency: 'Qd',
+            },
+          ],
+        },
+      ],
+      ['合成药（5 mg）'],
+    )
+    expect(missingSpecHalfTablet.mode).toBe('candidates')
+    expect(missingSpecHalfTablet.focusedItemKey).toBe('')
+    expect(missingSpecHalfTablet.candidateItems).toHaveLength(1)
+    expect(missingSpecHalfTablet.candidateItems[0].itemKey).toBe('RX-HALF-TAB::1')
+  })
+
+  it('clears stale dischargeRecordMissingNotice when subsequent evidence navigation succeeds', async () => {
+    const docs: EditableMedicalRecordDocument[] = [
+      {
+        key: 'adm-seq-1',
+        source_document_id: 'adm-seq-1',
+        source_ref: 'src_adm_seq_1',
+        document_type: 'admission_record',
+        source_table: 'admission_record',
+        title: '入院记录',
+        has_content: true,
+        content_loaded: true,
+        content: '入院记录关键正文：胸闷胸痛三天。',
+      },
+      {
+        key: 'dis-seq-1',
+        source_document_id: 'dis-seq-1',
+        source_ref: 'src_dis_seq_1',
+        document_type: 'discharge_record',
+        source_table: 'discharge_record',
+        title: '出院记录',
+        has_content: true,
+        content_loaded: true,
+        content: '出院医嘱：1.阿司匹林肠溶片 100mg Qd。',
+      },
+    ]
+
+    const wrapper = mountWorkbench({
+      sourceView: 'saved',
+      jobId: 'job-seq-clear',
+      providedDocuments: docs,
+      issues: [
+        {
+          key: 'issue-080102-missing',
+          rule_code: 'LX0609-08-01-02',
+          rule_name: '出院带药不详细',
+          status: 'non_compliant',
+          status_text: '不合规',
+          result_kind_text: '确定问题',
+          conclusion: '漏写速效救心丸',
+          evidences: [
+            {
+              key: 'ev-dis-missing',
+              source_ref: 'src_dis_not_found',
+              source_document_type: 'discharge_record',
+              source_table: 'discharge_record',
+              quote: '',
+            },
+            {
+              key: 'ev-adm-valid',
+              source_ref: 'src_adm_seq_1',
+              source_document_type: 'admission_record',
+              source_table: 'admission_record',
+              quote: '胸闷胸痛三天',
+            },
+          ],
+        },
+      ],
+    })
+    await flushPromises()
+
+    await wrapper.find('button.record-result-item').trigger('click')
+    await flushPromises()
+
+    // 第一步：点失配的「查看出院记录原文」-> 出现缺失提示
+    await wrapper.find('[data-testid="discharge-080102-view-discharge-record"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="discharge-record-missing"]').exists()).toBe(true)
+
+    // 第二步：再点另一条有明确原文的通用证据 -> 必须清除缺失提示并展示对应正文
+    const admEvidenceBtn = wrapper
+      .findAll('.record-evidence-button')
+      .find((btn) => btn.text().includes('入院记录'))
+    expect(admEvidenceBtn).toBeTruthy()
+    await admEvidenceBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="discharge-record-missing"]').exists()).toBe(false)
+    expect(wrapper.find('.record-content-toolbar strong').text()).toBe('入院记录')
+    expect(wrapper.text()).toContain('胸闷胸痛三天')
+  })
 })
