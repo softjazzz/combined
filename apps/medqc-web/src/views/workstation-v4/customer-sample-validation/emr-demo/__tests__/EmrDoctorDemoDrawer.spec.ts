@@ -331,6 +331,109 @@ describe('EmrDoctorDemoDrawer', () => {
     wrapper.unmount()
   })
 
+  it('rejects previous_valid response with invalid or missing record_ref without falling back to focus.recordRef', async () => {
+    for (const badRef of ['invalid-ref-format', '']) {
+      vi.clearAllMocks()
+      mockGetLatestRecordResult
+        .mockResolvedValueOnce({
+          success: true,
+          data: {
+            schema_version: 'lx0609-single-record-result-v1',
+            state: 'technical_error',
+            reason_code: 'capture_failed',
+            failure_stage: 'material_capture',
+            record_ref: 'rec_0123456789abcdef01234567',
+            job_id: 'job-failed-1',
+            expected_rule_count: 33,
+            result_rule_count: 0,
+            is_complete: false,
+            items: [],
+          },
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          data: makeReadyPayload({
+            job_id: 'job-prev-valid',
+            result_view: 'previous_valid',
+            read_only: true,
+            record_ref: badRef,
+          }),
+        })
+
+      const wrapper = mount(EmrDoctorDemoDrawer, {
+        props: { open: true, focus: FOCUS },
+        global: {
+          stubs: {
+            'a-drawer': DrawerStub,
+            QCRecordCompareWorkbench: WorkbenchStub,
+            HospitalLoading: true,
+          },
+        },
+      })
+      await flushPromises()
+      await wrapper.get('[data-testid="emr-load-previous-valid"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="emr-previous-valid-banner"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="emr-state-technical-error"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="emr-previous-lookup-notice"]').text()).toContain(
+        '缺少有效的服务端授权引用',
+      )
+      const wb = wrapper.get('[data-testid="workbench-stub"]')
+      expect(wb.attributes('data-source-view')).toBe('current')
+      expect(wb.attributes('data-job-id')).toBe('')
+      expect(wb.attributes('data-record-ref')).toBe('')
+      wrapper.unmount()
+    }
+  })
+
+  it('preserves latest technical_error status when previous_valid lookup returns 404', async () => {
+    mockGetLatestRecordResult
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          schema_version: 'lx0609-single-record-result-v1',
+          state: 'technical_error',
+          reason_code: 'capture_failed',
+          failure_stage: 'material_capture',
+          record_ref: 'rec_0123456789abcdef01234567',
+          job_id: 'job-failed-1',
+          expected_rule_count: 33,
+          result_rule_count: 0,
+          is_complete: false,
+          items: [],
+        },
+      })
+      .mockResolvedValueOnce({
+        success: false,
+        status: 404,
+        message: 'Not Found',
+      })
+
+    const wrapper = mount(EmrDoctorDemoDrawer, {
+      props: { open: true, focus: FOCUS },
+      global: {
+        stubs: {
+          'a-drawer': DrawerStub,
+          QCRecordCompareWorkbench: WorkbenchStub,
+          HospitalLoading: true,
+        },
+      },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="emr-load-previous-valid"]').trigger('click')
+    await flushPromises()
+
+    // 不可把已知的最近取材失败覆盖成“尚未执行质控”
+    expect(wrapper.find('[data-testid="emr-state-not-found"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="emr-state-technical-error"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('病历资料准备失败')
+    expect(wrapper.get('[data-testid="emr-previous-lookup-notice"]').text()).toContain(
+      '暂无可查看的历史结果',
+    )
+    wrapper.unmount()
+  })
+
   it('clears Case A jobId and authorizedRecordRef while Case B result is still loading so identities never mix', async () => {
     let resolveCaseB: ((value: unknown) => void) | undefined
     mockGetLatestRecordResult.mockImplementationOnce(

@@ -175,6 +175,14 @@
         >
           <strong>最近一次质控资料准备未完成</strong>
           <p>{{ errorMessage || '左侧仍可浏览当前病历文书；可切换查看上一次有效质控结果。' }}</p>
+          <p
+            v-if="previousLookupNotice"
+            class="emr-inline-form__error"
+            data-testid="emr-previous-lookup-notice"
+            role="status"
+          >
+            {{ previousLookupNotice }}
+          </p>
           <button
             v-if="hasPreviousValid"
             type="button"
@@ -593,6 +601,7 @@ const props = withDefaults(
     toast?: EmrDemoToastPayload | null
     resultState: 'ready' | 'not_found' | 'technical_error' | 'loading'
     errorMessage?: string
+    previousLookupNotice?: string
     hasPreviousValid?: boolean
     isPreviousValidView?: boolean
     expectedRuleCount?: number
@@ -600,6 +609,7 @@ const props = withDefaults(
   {
     toast: null,
     errorMessage: '',
+    previousLookupNotice: '',
     hasPreviousValid: false,
     isPreviousValidView: false,
     expectedRuleCount: 0,

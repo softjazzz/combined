@@ -121,24 +121,52 @@ function buildControlledNotificationCopy(
   }
 }
 
-function sanitizePersistedState(raw: unknown): EmrDemoPersistedState | null {
+const ALLOWED_ISSUE_PERSIST_KEYS = new Set(['status', 'timeline'])
+const ALLOWED_TIMELINE_PERSIST_KEYS = new Set(['id', 'actor', 'action', 'createdAt'])
+const ALLOWED_NOTIFICATION_PERSIST_KEYS = new Set(['id', 'kind', 'ruleId', 'createdAt', 'read'])
+
+function hasExtraKeys(obj: Record<string, unknown>, allowed: Set<string>): boolean {
+  return Object.keys(obj).some((key) => !allowed.has(key))
+}
+
+function sanitizePersistedState(
+  raw: unknown,
+): { state: EmrDemoPersistedState; hadLegacyFields: boolean } | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const record = raw as Record<string, unknown>
   if (record.version !== 1) return null
 
-  // 严格白名单反序列化：绝不信任或恢复落盘的自由文本字段。
+  let hadLegacyFields = false
+
+  // 严格白名单反序列化：绝不信任或恢复落盘的自由文本字段；发现旧版多余字段时标记写回清理。
   const issues: Record<string, EmrDemoPersistedIssueState> = {}
   const rawIssues = record.issues
   if (rawIssues && typeof rawIssues === 'object' && !Array.isArray(rawIssues)) {
     for (const [ruleId, entry] of Object.entries(rawIssues as Record<string, unknown>)) {
-      if (!ruleId.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      if (!ruleId.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        hadLegacyFields = true
+        continue
+      }
       const item = entry as Record<string, unknown>
+      if (hasExtraKeys(item, ALLOWED_ISSUE_PERSIST_KEYS)) {
+        hadLegacyFields = true
+      }
       const status = String(item.status || 'open') as EmrDemoIssueStatus
-      if (!VALID_STATUSES.has(status)) continue
+      if (!VALID_STATUSES.has(status)) {
+        hadLegacyFields = true
+        continue
+      }
       const timeline = Array.isArray(item.timeline)
         ? item.timeline
-            .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === 'object'))
+            .filter((ev): ev is Record<string, unknown> => {
+              const validObj = Boolean(ev && typeof ev === 'object' && !Array.isArray(ev))
+              if (!validObj) hadLegacyFields = true
+              return validObj
+            })
             .map((ev) => {
+              if (hasExtraKeys(ev, ALLOWED_TIMELINE_PERSIST_KEYS)) {
+                hadLegacyFields = true
+              }
               const action = String(ev.action || '') as EmrDemoTimelineAction
               return {
                 id: String(ev.id || '').trim(),
@@ -147,7 +175,11 @@ function sanitizePersistedState(raw: unknown): EmrDemoPersistedState | null {
                 createdAt: String(ev.createdAt || ''),
               }
             })
-            .filter((ev) => Boolean(ev.id) && VALID_TIMELINE_ACTIONS.has(ev.action))
+            .filter((ev) => {
+              const keep = Boolean(ev.id) && VALID_TIMELINE_ACTIONS.has(ev.action)
+              if (!keep) hadLegacyFields = true
+              return keep
+            })
         : []
       issues[ruleId] = {
         status,
@@ -159,12 +191,24 @@ function sanitizePersistedState(raw: unknown): EmrDemoPersistedState | null {
   const notifications: EmrDemoPersistedNotification[] = []
   if (Array.isArray(record.notifications)) {
     for (const entry of record.notifications) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        hadLegacyFields = true
+        continue
+      }
       const item = entry as Record<string, unknown>
+      if (hasExtraKeys(item, ALLOWED_NOTIFICATION_PERSIST_KEYS)) {
+        hadLegacyFields = true
+      }
       const kind = String(item.kind || '')
-      if (!VALID_NOTIFICATION_KINDS.has(kind)) continue
+      if (!VALID_NOTIFICATION_KINDS.has(kind)) {
+        hadLegacyFields = true
+        continue
+      }
       const id = String(item.id || '').trim()
-      if (!id) continue
+      if (!id) {
+        hadLegacyFields = true
+        continue
+      }
       notifications.push({
         id,
         kind: kind as EmrDemoNotificationKind,
@@ -178,10 +222,13 @@ function sanitizePersistedState(raw: unknown): EmrDemoPersistedState | null {
   }
 
   return {
-    version: 1,
-    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : new Date().toISOString(),
-    issues,
-    notifications,
+    hadLegacyFields,
+    state: {
+      version: 1,
+      updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : new Date().toISOString(),
+      issues,
+      notifications,
+    },
   }
 }
 
@@ -303,8 +350,9 @@ export function useEmrDemoStore(options: UseEmrDemoStoreOptions) {
       try {
         const raw = storage.getItem(key)
         if (raw) {
-          const parsed = sanitizePersistedState(JSON.parse(raw))
-          if (parsed) {
+          const sanitized = sanitizePersistedState(JSON.parse(raw))
+          if (sanitized) {
+            const { state: parsed, hadLegacyFields } = sanitized
             const restoredIssues: Record<string, EmrDemoIssueRecordState> = {}
             for (const [ruleId, entry] of Object.entries(parsed.issues)) {
               restoredIssues[ruleId] = {
@@ -332,6 +380,14 @@ export function useEmrDemoStore(options: UseEmrDemoStoreOptions) {
                 read: n.read,
               }
             })
+            if (hadLegacyFields) {
+              // 检测到旧版自由文本字段时，立即用白名单过滤后的安全结构写回原键，清除残留自由文本。
+              try {
+                storage.setItem(key, JSON.stringify(parsed))
+              } catch {
+                // ignore quota/privacy errors
+              }
+            }
             return
           }
           storage.removeItem(key)

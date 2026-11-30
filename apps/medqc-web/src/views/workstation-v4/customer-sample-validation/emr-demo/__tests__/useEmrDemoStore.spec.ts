@@ -235,6 +235,72 @@ describe('useEmrDemoStore', () => {
     expect(store.issues.value[0].status).toBe('appeal_approved')
   })
 
+  it('scrubs legacy free-text fields from localStorage on hydration while keeping status and timeline', () => {
+    const storage = createMemoryStorage()
+    const key = `${EMR_DEMO_STORAGE_PREFIX}job-legacy:${validRecordRef}`
+    const legacyAppealText = 'LEGACY_FREE_TEXT_PATIENT_HINT_777'
+    const legacyNotifBody = 'LEGACY_NOTIF_BODY_888'
+    storage.setItem(
+      key,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-11-29T10:00:00.000Z',
+        issues: {
+          'LX0609-08-01-02': {
+            status: 'appealing',
+            appealReason: legacyAppealText,
+            rectifyNote: 'LEGACY_RECTIFY_NOTE',
+            timeline: [
+              {
+                id: 'ev-legacy-1',
+                actor: 'doctor',
+                action: 'appeal_submit',
+                detail: legacyAppealText,
+                createdAt: '2026-11-29T10:00:00.000Z',
+              },
+            ],
+          },
+        },
+        notifications: [
+          {
+            id: 'ntf-legacy-1',
+            kind: 'appeal_rejected',
+            ruleId: 'LX0609-08-01-02',
+            title: 'LEGACY_TITLE',
+            body: legacyNotifBody,
+            createdAt: '2026-11-29T10:01:00.000Z',
+            read: false,
+          },
+        ],
+      }),
+    )
+
+    const store = useEmrDemoStore({
+      jobId: 'job-legacy',
+      authorizedRecordRef: validRecordRef,
+      items: [makeItem({ rule_id: 'LX0609-08-01-02' })],
+      storage,
+    })
+
+    // 状态与受控时间线完整保留
+    expect(store.issues.value[0].status).toBe('appealing')
+    expect(store.issues.value[0].timeline).toHaveLength(1)
+    expect(store.issues.value[0].timeline[0].action).toBe('appeal_submit')
+    expect(store.notifications.value).toHaveLength(1)
+    expect(store.notifications.value[0].kind).toBe('appeal_rejected')
+
+    // 原 localStorage 项已被白名单结构覆盖写回，不再残留旧自由文本
+    const rewritten = storage.getItem(key)
+    expect(rewritten).toBeTruthy()
+    expect(rewritten).not.toContain(legacyAppealText)
+    expect(rewritten).not.toContain(legacyNotifBody)
+    expect(rewritten).not.toContain('appealReason')
+    expect(rewritten).not.toContain('rectifyNote')
+    expect(rewritten).not.toContain('"detail"')
+    expect(rewritten).not.toContain('"title"')
+    expect(rewritten).not.toContain('"body"')
+  })
+
   it('falls back cleanly to memory when storage throws and prunes beyond 30 entries', () => {
     const brokenStorage = {
       get length() {

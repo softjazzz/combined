@@ -168,6 +168,7 @@
         :toast="activeToast"
         :result-state="widgetResultState"
         :error-message="loadError"
+        :previous-lookup-notice="previousLookupNotice"
         :has-previous-valid="Boolean(previousRequest)"
         :is-previous-valid-view="Boolean(historyView)"
         :expected-rule-count="latestResult?.expected_rule_count || 0"
@@ -246,12 +247,15 @@ const floatingWidgetRef = ref<{ resetBallPosition: () => void } | null>(null)
 
 const loading = ref(false)
 const loadError = ref('')
+const previousLookupNotice = ref('')
 const latestResult = ref<SingleRecordQcResultPayload | null>(null)
 const authorizedRecordRef = ref('')
 const loadedIdentityKey = ref('')
 const previousRequest = ref<PreviousResultRequest | undefined>()
 const historyView = ref<PreviousResultRequest | undefined>()
 const resultMode = ref<'ready' | 'not_found' | 'technical_error'>('not_found')
+
+const SAFE_RECORD_REF_RE = /^rec_[0-9a-f]{24}$/i
 
 const panelOpen = ref(true)
 const activeTab = ref<EmrDemoTabKey>('issues')
@@ -332,17 +336,44 @@ function resetLoadedState() {
   loadedIdentityKey.value = ''
   resultMode.value = 'not_found'
   loadError.value = ''
+  previousLookupNotice.value = ''
   previousRequest.value = undefined
   historyView.value = undefined
+}
+
+function preserveLatestFailureWithHistoryNotice(
+  notice: string,
+  keepFallbackButton: boolean,
+  fallbackBaseError: string,
+) {
+  historyView.value = undefined
+  latestResult.value = null
+  authorizedRecordRef.value = ''
+  loadedIdentityKey.value = ''
+  resultMode.value = 'technical_error'
+  loadError.value = fallbackBaseError || CAPTURE_FAILED_NOTICE
+  previousLookupNotice.value = notice
+  if (!keepFallbackButton) {
+    previousRequest.value = undefined
+  }
 }
 
 function applyPayload(
   payload: SingleRecordQcResultPayload,
   identityKey: string,
-  fallbackRecordRef = '',
-  previous?: PreviousResultRequest,
+  options: { preloadedRecordRef?: string; previous?: PreviousResultRequest; baseError?: string } = {},
 ) {
+  const { preloadedRecordRef = '', previous, baseError = '' } = options
+
   if (payload.state === 'technical_error') {
+    if (previous) {
+      preserveLatestFailureWithHistoryNotice(
+        '历史结果版本无法确认，未进入历史文书模式',
+        false,
+        baseError,
+      )
+      return
+    }
     historyView.value = undefined
     latestResult.value = null
     authorizedRecordRef.value = ''
@@ -352,19 +383,23 @@ function applyPayload(
       payload.failure_stage === 'material_capture' || payload.failure_stage === 'material_preparation'
         ? CAPTURE_FAILED_NOTICE
         : '最近一次质控执行未完成，请核对任务状态。'
-    if (!previous) {
-      previousRequest.value = previousResultRequest({ success: true, data: payload })
-    }
+    previousLookupNotice.value = ''
+    previousRequest.value = previousResultRequest({ success: true, data: payload })
     return
   }
 
   if (payload.state !== 'ready') {
+    if (previous) {
+      preserveLatestFailureWithHistoryNotice('暂无可查看的历史结果', false, baseError)
+      return
+    }
     historyView.value = undefined
     latestResult.value = null
     authorizedRecordRef.value = ''
     loadedIdentityKey.value = ''
     resultMode.value = 'not_found'
-    loadError.value = previous ? '暂无可查看的历史质控结果' : ''
+    loadError.value = ''
+    previousLookupNotice.value = ''
     previousRequest.value = undefined
     return
   }
@@ -378,34 +413,45 @@ function applyPayload(
       payload.job_id === previous.anchorJobId ||
       !payload.items?.length)
   ) {
-    historyView.value = undefined
-    latestResult.value = null
-    authorizedRecordRef.value = ''
-    loadedIdentityKey.value = ''
-    resultMode.value = 'technical_error'
-    loadError.value = '历史结果版本无法确认，请返回最近一次重新查看'
-    previousRequest.value = undefined
+    preserveLatestFailureWithHistoryNotice(
+      '历史结果版本无法确认，请返回最近一次重新查看',
+      false,
+      baseError,
+    )
     return
   }
 
-  const resolvedRecordRef = String(payload.record_ref || fallbackRecordRef || '').trim()
-  if (!resolvedRecordRef) {
+  // 历史结果只接受本次响应返回的合法 rec_<24位十六进制> 引用，绝不回退采用 focus.recordRef。
+  const candidateRecordRef = previous
+    ? String(payload.record_ref || '').trim()
+    : String(payload.record_ref || preloadedRecordRef || '').trim()
+  if (!SAFE_RECORD_REF_RE.test(candidateRecordRef)) {
+    if (previous) {
+      preserveLatestFailureWithHistoryNotice(
+        '历史结果缺少有效的服务端授权引用，已停止进入历史文书模式',
+        false,
+        baseError,
+      )
+      return
+    }
     historyView.value = undefined
     latestResult.value = null
     authorizedRecordRef.value = ''
     loadedIdentityKey.value = ''
     resultMode.value = 'technical_error'
-    loadError.value = '该质控任务缺少当前病历的服务端授权引用，已停止展示'
+    loadError.value = '该质控任务缺少有效的服务端授权引用，已停止展示'
+    previousLookupNotice.value = ''
     previousRequest.value = undefined
     return
   }
 
   historyView.value = previous
-  authorizedRecordRef.value = resolvedRecordRef
+  authorizedRecordRef.value = candidateRecordRef
   loadedIdentityKey.value = identityKey
   latestResult.value = payload
   resultMode.value = 'ready'
   loadError.value = ''
+  previousLookupNotice.value = ''
   previousRequest.value = undefined
 }
 
@@ -415,8 +461,19 @@ async function loadLatestResult(previous?: PreviousResultRequest) {
   const sequence = ++requestSequence
   consoleMenuOpen.value = false
   clearToast()
-  // 切换病历或发起新请求前先清空上一病历结果与授权引用，杜绝新旧病例标识混传给文书组件。
-  resetLoadedState()
+
+  const preservedBaseError = previous ? loadError.value : ''
+  if (!previous) {
+    // 切换病历或加载最新结果前先清空上一病历结果与授权引用，杜绝新旧病例标识混传给文书组件。
+    resetLoadedState()
+  } else {
+    // 查询历史结果时仅清理临时历史状态，保留已知的最新失败说明用于 404/校验失败时回显。
+    historyView.value = undefined
+    previousLookupNotice.value = ''
+    latestResult.value = null
+    authorizedRecordRef.value = ''
+    loadedIdentityKey.value = ''
+  }
 
   if (!identityKey || !focus) {
     loading.value = false
@@ -425,7 +482,9 @@ async function loadLatestResult(previous?: PreviousResultRequest) {
 
   if (!previous && props.preloadedResult && props.preloadedResult.state === 'ready') {
     loading.value = false
-    applyPayload(props.preloadedResult, identityKey, props.preloadedRecordRef || focus.recordRef || '')
+    applyPayload(props.preloadedResult, identityKey, {
+      preloadedRecordRef: props.preloadedRecordRef,
+    })
     return
   }
 
@@ -442,20 +501,39 @@ async function loadLatestResult(previous?: PreviousResultRequest) {
     if (sequence !== requestSequence) return
     if (!previous) previousRequest.value = previousResultRequest(response)
     if (!response.success || !response.data) {
+      if (previous) {
+        preserveLatestFailureWithHistoryNotice(
+          response.status === 404
+            ? '暂无可查看的历史结果'
+            : response.message || '历史质控结果读取失败，请稍后重试',
+          response.status !== 404,
+          preservedBaseError,
+        )
+        return
+      }
       historyView.value = undefined
       latestResult.value = null
       authorizedRecordRef.value = ''
       loadedIdentityKey.value = ''
       resultMode.value = response.status === 404 ? 'not_found' : 'technical_error'
-      loadError.value =
-        previous && response.status === 404
-          ? '暂无可查看的历史质控结果'
-          : response.message || '读取质控结果失败'
+      loadError.value = response.message || '读取质控结果失败'
+      previousLookupNotice.value = ''
       return
     }
-    applyPayload(response.data, identityKey, focus.recordRef || '', previous)
+    applyPayload(response.data, identityKey, {
+      previous,
+      baseError: preservedBaseError,
+    })
   } catch {
     if (sequence !== requestSequence) return
+    if (previous) {
+      preserveLatestFailureWithHistoryNotice(
+        '历史质控结果读取失败，请稍后重试',
+        true,
+        preservedBaseError,
+      )
+      return
+    }
     resetLoadedState()
     resultMode.value = 'technical_error'
     loadError.value = '读取质控结果失败，请稍后重试'
