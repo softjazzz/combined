@@ -368,13 +368,22 @@
             </Button>
           </template>
         </Alert>
+        <div
+          v-if="listBusy && !rows.length"
+          class="fpqc-list__initial-loading"
+        >
+          <HospitalLoading
+            v-if="showInitialListLoading"
+            label="正在读取首页质控病历"
+          />
+        </div>
         <Spin
-          v-if="rows.length || listBusy || !loadError"
+          v-else-if="rows.length || !loadError"
           :spinning="listBusy"
           tip="正在加载病历列表…"
         >
           <FrontpageQcRecordTable
-            v-if="rows.length || listBusy"
+            v-if="rows.length"
             :rows="rows"
             :selected="selectedKeys"
             :active-key="activeKey"
@@ -498,6 +507,8 @@ import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { useAuthStore } from '@/stores/auth'
 
 import MqIconTile from '@/components/icons/MqIconTile.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import type { MqIconName, MqIconTone } from '@/components/icons/mqIcons'
 import {
   exportFrontpageQcRecords,
@@ -626,6 +637,7 @@ const lastRequestedPage = ref(1)
 const pageSize = ref(WORKSTATION_LIST_PAGE_SIZE)
 const loading = ref(false)
 const listBusy = computed(() => loading.value || scopeChanging.value)
+const showInitialListLoading = useDelayedLoading(() => listBusy.value && rows.value.length === 0)
 const loadError = ref('')
 const notice = ref('')
 const noticeError = ref('')

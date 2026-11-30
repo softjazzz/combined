@@ -142,7 +142,16 @@
           class="rv-search"
         />
       </div>
-      <a-spin :spinning="loading">
+      <div
+        v-if="loading && !rows.length"
+        class="rv-initial-loading"
+      >
+        <HospitalLoading
+          v-if="showInitialLoading"
+          label="正在读取规则验收数据"
+        />
+      </div>
+      <a-spin v-else :spinning="loading">
         <div class="rv-scroll">
           <table class="mq-table rv-table">
             <thead>
@@ -228,6 +237,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { listValidationRules } from '@/services/rule-validation-service'
 import type { ExpectedStatus, RuleListItem, ValidationStage } from '@/services/rule-validation-service'
 import { expectedStatuses, STAGES, STATUS, buildLabel, formatTime, statusClass } from './presentation'
@@ -243,6 +254,7 @@ const scopeTabs: { key: Scope; label: string }[] = [
 const { confirmedResultsOnly } = useQcResultVisibility()
 const rows = ref<RuleListItem[]>([])
 const loading = ref(false)
+const showInitialLoading = useDelayedLoading(() => loading.value && rows.value.length === 0)
 const error = ref('')
 const route = useRoute()
 const router = useRouter()

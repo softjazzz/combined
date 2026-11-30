@@ -108,7 +108,7 @@
     <p v-if="filterError" role="alert" class="status error">
       <MqIcon name="issue" :size="18" />{{ filterError }}
     </p>
-    <div v-if="loading" role="status" class="status">正在读取特殊病历报表…</div>
+    <HospitalLoading v-if="loading" label="正在读取特殊病历报表" delayed />
     <div v-else-if="error" role="alert" class="status error">
       <MqIcon name="issue" :size="18" />{{ error }}
     </div>
@@ -453,6 +453,7 @@ import { DatePicker as ADatePicker } from 'ant-design-vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { useAuthStore } from '@/stores/auth'
 import { extractApiErrorMessageFromError } from '@/utils/api-envelope'

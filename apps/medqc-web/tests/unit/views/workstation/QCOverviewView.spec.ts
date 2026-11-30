@@ -176,6 +176,7 @@ function mountView() {
       stubs: {
         HomeHeroBar: HomeHeroBarStub,
         QcMetricCardStrip: false,
+        HospitalLoading: false,
         'a-empty': true,
         'a-button': true,
         'a-tag': true,

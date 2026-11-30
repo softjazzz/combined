@@ -53,7 +53,16 @@
     <p v-if="error" class="state-error" role="alert">
       <MqIcon name="issue" :size="16" />{{ error }}
     </p>
-    <a-spin :spinning="loading">
+    <div
+      v-if="!scope && loading && !items.length"
+      class="rectification-initial-loading"
+    >
+      <HospitalLoading
+        v-if="showInitialLoading"
+        label="正在读取整改待办"
+      />
+    </div>
+    <a-spin v-else :spinning="loading">
       <ul class="rectification-task-list" :class="{ 'mq-card': !scope && items.length > 0 }">
         <li v-for="item in items" :key="item.id">
           <button type="button" @click="show(item.id)">
@@ -269,6 +278,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import * as vueRouter from 'vue-router'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import ManualDefectWorkflowDrawer from '@/components/qc/ManualDefectWorkflowDrawer.vue'
 import ModernAppealWorkflowDrawer from '@/components/qc/ModernAppealWorkflowDrawer.vue'
 import RecordReviewWorkflowDrawer from '@/components/qc/RecordReviewWorkflowDrawer.vue'
@@ -431,6 +442,7 @@ const loading = ref(false),
   open = ref(false),
   saving = ref(false),
   uncertain = ref(false)
+const showInitialLoading = useDelayedLoading(() => !props.scope && loading.value && items.value.length === 0)
 const error = ref(''),
   detailError = ref(''),
   comment = ref('')

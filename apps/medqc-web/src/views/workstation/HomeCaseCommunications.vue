@@ -53,7 +53,16 @@
         </h2>
         <span v-if="loading">正在读取</span><span v-else-if="error">数据未核实</span><span v-else>共 {{ total }} 条记录</span>
       </div>
-      <a-spin :spinning="loading">
+      <div
+        v-if="loading && !items.length"
+        class="case-inbox__initial-loading"
+      >
+        <HospitalLoading
+          v-if="showInitialLoading"
+          label="正在读取病历沟通记录"
+        />
+      </div>
+      <a-spin v-else :spinning="loading">
         <ul class="case-inbox__list">
           <li
             v-for="item in items"
@@ -253,6 +262,8 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import CaseCommunicationHistory from '@/components/qc/CaseCommunicationHistory.vue'
 import {
   communicationLabels as labels,
@@ -292,6 +303,7 @@ const loading = ref(false),
   detailError = ref(''),
   detailOpen = ref(false),
   detailLoading = ref(false)
+const showInitialLoading = useDelayedLoading(() => loading.value && items.value.length === 0)
 const page = ref(1),
   total = ref(0)
 let generation = 0,

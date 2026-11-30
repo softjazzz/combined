@@ -120,11 +120,10 @@
         aria-live="polite"
         aria-busy="true"
       >
-        <a-spin />
-        <div>
-          <strong>正在加载全院质控概览</strong>
-          <span>正在汇总当前范围内的病历与最新质控结果。</span>
-        </div>
+        <HospitalLoading
+          label="正在加载全院质控概览"
+          delayed
+        />
       </section>
 
       <div
@@ -716,6 +715,7 @@ import { useRoute, useRouter } from 'vue-router'
 import dayjs from 'dayjs'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { type MqIconName, type MqIconTone } from '@/components/icons/mqIcons'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { ApiService } from '@/services/apiService'

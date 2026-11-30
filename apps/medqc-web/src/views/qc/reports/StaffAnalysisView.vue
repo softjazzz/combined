@@ -189,7 +189,7 @@
       </section>
 
       <div v-if="!authKey" class="state-message">请先登录后查看质控员工作分析</div>
-      <div v-else-if="loading" class="state-message" role="status">正在读取质控员工作数据…</div>
+      <HospitalLoading v-else-if="loading" label="正在读取质控员工作分析" delayed />
       <div
         v-else-if="errorMessage"
         class="state-message error"
@@ -471,6 +471,7 @@ import { DatePicker as ADatePicker } from 'ant-design-vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { useAuthStore } from '@/stores/auth'
 import ManualQualityReportPanel from './ManualQualityReportPanel.vue'

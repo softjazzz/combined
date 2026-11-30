@@ -165,6 +165,13 @@
         </nav>
 
         <main class="ws-content">
+          <div
+            v-if="showRouteLoading"
+            class="ws-route-loading"
+            data-testid="ws-route-loading"
+          >
+            <HospitalLoading :label="routeLoadingLabel" fill />
+          </div>
           <router-view v-slot="{ Component, route: currentRoute }">
             <div :key="currentRoute.path" class="workstation-route-view">
               <component :is="Component" v-if="Component" />
@@ -193,6 +200,8 @@ import {
 } from 'lucide-vue-next'
 import RuntimeBuildStatus from '@/components/layout/RuntimeBuildStatus.vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import GlobalAssistantHost from '@/views/workstation-v4/components/GlobalAssistantHost.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
 import { ApiService } from '@/services/apiService'
@@ -227,6 +236,48 @@ onBeforeUnmount(workstationConfirmation.dispose)
 
 const router = useRouter()
 const route = useRoute()
+const routePending = ref(false)
+const routeTargetTitle = ref('')
+const showRouteLoading = useDelayedLoading(() => routePending.value, {
+  delayMs: 280,
+  minDurationMs: 300,
+})
+const routeLoadingLabel = computed(() =>
+  routeTargetTitle.value ? `正在打开${routeTargetTitle.value}` : '正在打开页面',
+)
+
+const routeGuardDisposers: Array<() => void> = []
+if (router && typeof router.beforeEach === 'function') {
+  routeGuardDisposers.push(
+    router.beforeEach((to, from) => {
+      if (to.path !== from.path) {
+        const metaTitle = typeof to.meta?.title === 'string' ? to.meta.title.trim() : ''
+        routeTargetTitle.value = metaTitle
+        routePending.value = true
+      }
+    }),
+  )
+}
+if (router && typeof router.afterEach === 'function') {
+  routeGuardDisposers.push(
+    router.afterEach(() => {
+      routePending.value = false
+    }),
+  )
+}
+if (router && typeof router.onError === 'function') {
+  routeGuardDisposers.push(
+    router.onError(() => {
+      routePending.value = false
+    }),
+  )
+}
+onBeforeUnmount(() => {
+  routePending.value = false
+  for (const dispose of routeGuardDisposers) {
+    dispose()
+  }
+})
 const authStore = useAuthStore()
 const homePath = computed(() => resolveDefaultWorkstationPath(authStore.userRoles ?? []))
 const useFullMessageCenter = computed(() => canUseMessageCenter(authStore.userRoles))
@@ -1010,11 +1061,22 @@ const handleLogout = async () => {
 }
 
 .ws-content {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   padding-top: 18px;
   overflow-x: clip;
   background: transparent;
+}
+
+.ws-route-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  background: rgba(247, 250, 255, 0.8);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
 }
 
 /*

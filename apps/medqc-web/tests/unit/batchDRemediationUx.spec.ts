@@ -250,7 +250,7 @@ describe('Batch D - 1. 消除嵌套 <main> 地标与加载态居中提示', () =
     expect(wrapper.find('main').exists()).toBe(false)
     const loadingBox = wrapper.get('.notification-qc-result__loading')
     expect(loadingBox.attributes('role')).toBe('status')
-    expect(loadingBox.find('[data-testid="spin-stub"]').exists()).toBe(true)
+    expect(loadingBox.find('.hospital-loading').exists()).toBe(true)
     expect(loadingBox.text()).toContain('正在加载质控结果…')
 
     pending.resolve({ success: true, data: { id: 'job-1' } })

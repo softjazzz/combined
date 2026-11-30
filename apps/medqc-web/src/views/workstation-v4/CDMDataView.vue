@@ -336,7 +336,10 @@
           class="data-loading"
           data-testid="cdm-page-loading"
         >
-          <a-spin /> 正在加载病例数据...
+          <HospitalLoading
+            label="正在读取临床数据"
+            delayed
+          />
         </div>
 
         <div
@@ -583,6 +586,7 @@
 import { serializeCaseRecordKey } from './utils/caseRecordKey'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { clinicalSourcesApi } from '@/api/clinicalSources'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useAuthStore } from '@/stores/auth'
 import { getAccessToken } from '@/utils/auth-token'
 import {
