@@ -79,6 +79,26 @@ class Client:
         return answer
 
 
+@pytest.mark.asyncio
+async def test_opinion_retry_logs_only_safe_validation_categories(caplog):
+    docs = documents("合成原文，仅用于离线测试。")
+    docs.append({"ref": "PRIVATE-MISSING-REF", "text": "PRIVATE-SOURCE-TEXT"})
+    answer = opinions("PRIVATE-UNSUPPORTED-QUOTE")
+    client = Client(answer, answer)
+
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason, len(client.prompts)) == (
+        "technical_error", "model_invalid_output", 2,
+    )
+    messages = [r.getMessage() for r in caplog.records if r.name == record.__name__]
+    assert len(messages) == 2
+    for attempt, message in enumerate(messages, 1):
+        assert f"stage=opinion call={attempt}" in message
+        assert "review_codes=missing_document_ref,ungrounded_role_quote" in message
+        assert "PRIVATE-" not in message and "合成原文" not in message
+
+
 @pytest.fixture
 def no_response_freeze(monkeypatch):
     def wrap(client, *, visit_id):
