@@ -167,6 +167,8 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
                             status if state["columns"][table] else "table_missing")
                     if after_table_read:
                         after_table_read(table)
+                if "inpat_prescription" in state["tables"] and "inpat_prescription_item" in state["tables"]:
+                    state["read_contract"]["discharge_prescription_retained"] = True
                 if "automatic_material" in state:
                     from .cdm_publication_evidence import read_publication
                     publication = read_publication(connection, state["tables"])

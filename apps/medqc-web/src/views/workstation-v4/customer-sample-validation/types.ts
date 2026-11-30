@@ -475,6 +475,46 @@ export type EditableMedicalRecordDocumentsResult = {
   raw?: unknown
 }
 
+export type DischargePrescriptionAvailabilityStatus =
+  | 'available'
+  | 'empty'
+  | 'not_retained'
+  | 'material_missing'
+
+export type DischargePrescriptionItem = {
+  item_key: string
+  prescription_id: string
+  prescription_item_id?: string
+  drug_name: string
+  generic_name?: string
+  brand_name?: string
+  specification?: string
+  single_dose?: string
+  single_dose_unit?: string
+  single_dose_display?: string
+  route?: string
+  frequency?: string
+}
+
+export type DischargePrescriptionGroup = {
+  prescription_id: string
+  order_type?: string
+  order_status?: string
+  prescribed_datetime?: string
+  prescribed_doctor?: string
+  dept_name?: string
+  items: DischargePrescriptionItem[]
+}
+
+export type DischargePrescriptionResult = {
+  availability_status: DischargePrescriptionAvailabilityStatus
+  material_source?: string
+  message?: string
+  prescriptions: DischargePrescriptionGroup[]
+  total_prescriptions: number
+  total_items: number
+}
+
 export type SyntheticCaseExpectedStatus =
   | 'non_compliant'
   | 'compliant'

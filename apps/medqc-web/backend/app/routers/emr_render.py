@@ -750,6 +750,112 @@ async def render_document(
     )
 
 
+@router.get("/{record_id}/discharge-prescriptions")
+async def get_discharge_prescriptions(
+    request: Request,
+    record_id: str,
+    patient_id: Optional[str] = Query(None, description="患者号（兼容工作台）"),
+    visit_id: Optional[str] = Query(None, description="就诊号（兼容工作台）"),
+    institute_id: Optional[str] = Query(None, description="机构号（兼容工作台）"),
+    source_view: str = Query("saved", pattern="^(saved|current)$", description="当前病历或历史冻结快照"),
+    job_id: Optional[str] = Query(None, description="历史质控任务 ID"),
+    record_ref: Optional[str] = Query(None, description="历史结果病历引用"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """只读获取正式出院带药处方明细（按正式处方分组）。"""
+    from ..services.bundles.discharge_prescriptions import (
+        load_current_discharge_prescriptions,
+        load_frozen_discharge_prescriptions,
+        not_retained_discharge_prescriptions_payload,
+    )
+
+    _ = record_ref
+    own_identity = getattr(request.state, "doctor_case_identity", None)
+    verified_history_material: Optional[Dict[str, Any]] = None
+    if own_identity:
+        institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
+    else:
+        inst_scope = resolve_non_global_institute_scope(current_user)
+        if inst_scope is not None:
+            verified_history_material = _resolve_verified_donghua_history_material(
+                request,
+                inst_scope=inst_scope,
+                record_id=record_id,
+                institute_id=institute_id,
+                patient_id=patient_id,
+                visit_id=visit_id,
+                source_view=source_view,
+            )
+            if verified_history_material is not None:
+                institute_id = str(institute_id or "").strip()
+            else:
+                if institute_id is not None and str(institute_id).strip():
+                    enforce_institute_access(inst_scope, institute_id)
+                institute_id = inst_scope
+
+    normalized_job_id = str(job_id or "").strip()
+    if source_view == "current" and normalized_job_id:
+        raise HTTPException(409, "historical_and_current_material_views_conflict")
+
+    identity = (
+        str(institute_id or "").strip(),
+        str(patient_id or "").strip(),
+        _resolve_bundle_visit_id(record_id, visit_id),
+    )
+    if not all(identity):
+        raise HTTPException(422, "clinical_material_identity_unavailable")
+
+    active_material = case_material.current() or verified_history_material
+    material_root_job_id = str(getattr(request.state, "material_root_job_id", "") or "").strip()
+    is_historical = bool(
+        source_view == "saved"
+        and (normalized_job_id or material_root_job_id or active_material is not None)
+    )
+
+    if is_historical:
+        def _read_frozen() -> Dict[str, Any]:
+            frozen = case_material.current()
+            if frozen is None:
+                return not_retained_discharge_prescriptions_payload()
+            return load_frozen_discharge_prescriptions(frozen, identity)
+
+        try:
+            payload = await run_in_threadpool(
+                _run_with_verified_history_context,
+                request,
+                verified_history_material,
+                _read_frozen,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("读取历史冻结出院带药处方失败: error_type=%s", type(exc).__name__)
+            raise HTTPException(409, "historical_material_snapshot_unavailable") from None
+        return success_response(
+            data=payload,
+            message=payload.get("message") or "获取出院带药处方成功",
+            trace_id=get_trace_id(request),
+        )
+
+    try:
+        payload = await run_in_threadpool(
+            load_current_discharge_prescriptions,
+            institute_id=identity[0],
+            patient_id=identity[1],
+            visit_id=identity[2],
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("读取出院带药处方失败: error_type=%s", type(exc).__name__)
+        raise HTTPException(503, "clinical_source_read_unavailable") from None
+    return success_response(
+        data=payload,
+        message=payload.get("message") or "获取出院带药处方成功",
+        trace_id=get_trace_id(request),
+    )
+
+
 def _decode_json_list(value: Any) -> List[Dict[str, Any]]:
     if isinstance(value, str) and value.strip():
         try:

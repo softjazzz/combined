@@ -27,7 +27,7 @@
       </button>
     </div>
     <div
-      v-else-if="!documents.length && !ordersLoadState"
+      v-else-if="!documents.length && !ordersLoadState && !dischargePrescriptionEnabled"
       class="readonly-medical-document-state"
     >
       当前未返回可查看的病历原文
@@ -89,7 +89,7 @@
         <button type="button" @click="emit('load-orders')">重新读取</button>
       </div>
       <div
-        v-else-if="filteredDocuments.length"
+        v-else-if="documentGroups.length"
         class="readonly-medical-document-groups record-document-groups is-tree editable-copy-document-directory-list"
       >
         <section
@@ -114,7 +114,11 @@
               }}</b>
               {{ group.label }}
             </span>
-            <em>{{ group.items.length }}</em>
+            <em>{{
+              group.key === 'orders' && dischargePrescriptionEnabled
+                ? group.items.length + 1
+                : group.items.length
+            }}</em>
           </button>
           <template v-if="isGroupExpanded(group.key) && group.subgroups?.length">
             <section
@@ -184,6 +188,7 @@
           </template>
           <template v-else-if="isGroupExpanded(group.key) && group.key === 'orders'">
             <button
+              v-if="group.items.length"
               type="button"
               data-testid="record-document-order-group"
               class="readonly-medical-document-item record-document-item"
@@ -193,6 +198,19 @@
               <strong>医嘱（{{ group.items.length }}条）</strong>
               <small class="readonly-medical-document-meta record-document-time">
                 点击查看长期/临时医嘱
+              </small>
+            </button>
+            <button
+              v-if="dischargePrescriptionEnabled"
+              type="button"
+              data-testid="record-document-discharge-prescription"
+              class="readonly-medical-document-item record-document-item"
+              :class="{ 'is-active': selectedKey === DISCHARGE_PRESCRIPTION_DOC_KEY }"
+              @click="emit('select', DISCHARGE_PRESCRIPTION_DOC_KEY)"
+            >
+              <strong>出院带药处方</strong>
+              <small class="readonly-medical-document-meta record-document-time">
+                {{ dischargePrescriptionMetaText }}
               </small>
             </button>
           </template>
@@ -263,6 +281,7 @@ import {
   resolveMedicalDocumentTime,
   resolveMedicalDocumentTitle,
 } from './medicalDocumentDisplay'
+import { DISCHARGE_PRESCRIPTION_DOC_KEY } from './dischargePrescriptionDisplay'
 
 const props = withDefaults(
   defineProps<{
@@ -272,13 +291,38 @@ const props = withDefaults(
     error?: string
     summaryOnly?: boolean
     ordersLoadState?: 'deferred' | 'loading' | 'failed'
+    dischargePrescriptionState?:
+      | 'idle'
+      | 'loading'
+      | 'loaded'
+      | 'empty'
+      | 'not_retained'
+      | 'material_missing'
+      | 'failed'
+    dischargePrescriptionItemCount?: number
+    dischargePrescriptionEnabled?: boolean
   }>(),
   {
     selectedKey: '',
     loading: false,
     error: '',
+    dischargePrescriptionState: 'idle',
+    dischargePrescriptionItemCount: 0,
+    dischargePrescriptionEnabled: true,
   },
 )
+
+const dischargePrescriptionMetaText = computed(() => {
+  if (props.dischargePrescriptionState === 'loading') return '正在读取处方明细…'
+  if (props.dischargePrescriptionState === 'loaded') {
+    return `正式处方 · 共 ${props.dischargePrescriptionItemCount} 条明细`
+  }
+  if (props.dischargePrescriptionState === 'empty') return '未见出院带药处方'
+  if (props.dischargePrescriptionState === 'not_retained') return '本次质控未保存处方明细'
+  if (props.dischargePrescriptionState === 'material_missing') return '缺少出院带药处方材料'
+  if (props.dischargePrescriptionState === 'failed') return '处方读取失败，点击重试'
+  return '点击查看正式出院处方'
+})
 
 const emit = defineEmits<{
   (event: 'select', key: string): void
@@ -414,6 +458,16 @@ const documentGroups = computed(() => {
     'other',
     'orders',
   ]
+  const keyword = query.value.trim().toLowerCase()
+  const prescriptionMatchesFilter =
+    props.dischargePrescriptionEnabled &&
+    (filter.value === 'all' || filter.value === 'orders') &&
+    (!keyword ||
+      '出院带药处方'.includes(keyword) ||
+      '医嘱与用药'.includes(keyword))
+  if (prescriptionMatchesFilter && !groups.has('orders')) {
+    groups.set('orders', { key: 'orders', label: '医嘱与用药', items: [] })
+  }
   return order
     .map((key) => groups.get(key))
     .filter((group): group is DirectoryGroup => Boolean(group))
@@ -437,6 +491,7 @@ function toggleGroup(groupKey: string) {
 }
 
 function syncExpandedGroups() {
+  if (props.loading) return
   const groupKeys = documentGroups.value.flatMap((group) => [
     group.key,
     ...(group.subgroups || []).map((subgroup) => subgroup.key),
@@ -448,7 +503,12 @@ function syncExpandedGroups() {
   }
 
   const selectedDocument = props.documents.find((document) => document.key === props.selectedKey)
-  const selectedGroupKey = selectedDocument ? resolveGroupKey(selectedDocument) : ''
+  const selectedGroupKey =
+    props.selectedKey === DISCHARGE_PRESCRIPTION_DOC_KEY
+      ? 'orders'
+      : selectedDocument
+        ? resolveGroupKey(selectedDocument)
+        : ''
   if (selectedGroupKey && groupKeys.includes(selectedGroupKey)) {
     const selectedParent = documentGroups.value.find((group) =>
       (group.subgroups || []).some((subgroup) => subgroup.key === selectedGroupKey),
@@ -471,6 +531,7 @@ function syncExpandedGroups() {
 
 watch(
   [
+    () => props.loading,
     () => props.selectedKey,
     query,
     filter,
