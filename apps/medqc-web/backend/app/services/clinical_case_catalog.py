@@ -130,13 +130,13 @@ def _compile_shanghai_iso_ts_pg(element, compiler, **kw):
     col_sql = compiler.process(list(element.clauses)[0], **kw)
     trimmed = f"btrim(CAST({col_sql} AS TEXT))"
     naive_ts = (
-        f"CASE WHEN length({trimmed}) = 10 THEN {trimmed} || ' 00:00:00' "
-        f"ELSE replace(substr({trimmed}, 1, 19), 'T', ' ') END"
+        f"CASE WHEN length({trimmed}) = 10 THEN {trimmed} || ' 00:00:00.000000' "
+        f"ELSE to_char(CAST(replace({trimmed}, 'T', ' ') AS TIMESTAMP), 'YYYY-MM-DD HH24:MI:SS.US') END"
     )
     naive_guard = _pg_calendar_guard(trimmed, naive_ts)
     tz_guard = _pg_calendar_guard(
         trimmed,
-        f"to_char(CAST({trimmed} AS TIMESTAMP WITH TIME ZONE) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS')",
+        f"to_char(CAST({trimmed} AS TIMESTAMP WITH TIME ZONE) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS.US')",
     )
     return (
         "(CASE "
@@ -152,7 +152,17 @@ def _compile_shanghai_iso_ts_sqlite(element, compiler, **kw):
     col_sql = compiler.process(list(element.clauses)[0], **kw)
     trimmed = f"trim(CAST({col_sql} AS TEXT))"
     day_prefix = f"substr({trimmed}, 1, 10)"
-    return (
+    tail = f"substr({trimmed}, 21)"
+    frac_raw = (
+        "(CASE "
+        f"WHEN substr({trimmed}, 20, 1) != '.' THEN '' "
+        f"WHEN instr({tail}, '+') > 0 THEN substr({tail}, 1, instr({tail}, '+') - 1) "
+        f"WHEN instr({tail}, '-') > 0 THEN substr({tail}, 1, instr({tail}, '-') - 1) "
+        f"WHEN instr(upper({tail}), 'Z') > 0 THEN substr({tail}, 1, instr(upper({tail}), 'Z') - 1) "
+        f"ELSE {tail} END)"
+    )
+    frac6 = f"substr({frac_raw} || '000000', 1, 6)"
+    base_dt = (
         "(CASE "
         f"WHEN {col_sql} IS NULL THEN NULL "
         f"WHEN length({trimmed}) < 10 THEN NULL "
@@ -166,6 +176,7 @@ def _compile_shanghai_iso_ts_sqlite(element, compiler, **kw):
         f"WHEN datetime({trimmed}) IS NOT NULL THEN datetime({trimmed}) "
         "ELSE NULL END)"
     )
+    return f"(CASE WHEN {base_dt} IS NULL THEN NULL ELSE {base_dt} || '.' || {frac6} END)"
 
 
 @compiles(_ShanghaiISOTimestamp)
@@ -212,9 +223,22 @@ _DEPT_CONFLICT_SENTINEL = "__MEDQC_DEPT_CONFLICT__"
 
 
 def _normalize_catalog_dept_expr(expr):
+    cleaned = func.replace(
+        func.replace(
+            func.replace(
+                func.replace(cast(expr, String), "\u3000", " "),
+                "\t",
+                " ",
+            ),
+            "\r",
+            " ",
+        ),
+        "\n",
+        " ",
+    )
     return func.nullif(
         func.replace(
-            func.replace(func.trim(cast(expr, String)), "(", "（"),
+            func.replace(func.trim(cleaned), "(", "（"),
             ")",
             "）",
         ),
@@ -222,10 +246,23 @@ def _normalize_catalog_dept_expr(expr):
     )
 
 
+def _normalize_timestamp_col(col, *, is_pg: bool):
+    if is_pg and isinstance(col.type, DateTime):
+        if getattr(col.type, "timezone", False):
+            return func.to_char(
+                col.op("AT TIME ZONE")("Asia/Shanghai"),
+                "YYYY-MM-DD HH24:MI:SS.US",
+            )
+        return func.to_char(col, "YYYY-MM-DD HH24:MI:SS.US")
+    if is_pg and isinstance(col.type, Date):
+        return func.to_char(col, "YYYY-MM-DD").op("||")(literal(" 00:00:00.000000", String))
+    return func.nullif(func.trim(cast(col, String)), "")
+
+
 def _first_timestamp_expr(table: Table, aliases: tuple[str, ...], *, is_pg: bool):
     candidates = [
         _ShanghaiISOTimestamp(
-            _normalize_catalog_field(table.c[key], field="updated", is_pg=is_pg)
+            _normalize_timestamp_col(table.c[key], is_pg=is_pg)
         )
         for key in aliases
         if key in table.c
@@ -280,22 +317,30 @@ def catalog(engine, *, include_frontpage=True):
             if field == "department":
                 dept_raw_expr = value
             columns.append(value.label(field))
+        is_effective_doc_expr = (
+            case((is_invalid_doc, literal(0)), else_=literal(1))
+            if is_invalid_doc is not None
+            else literal(1)
+        )
         dept_norm_expr = _normalize_catalog_dept_expr(dept_raw_expr)
         revision_ts = _first_timestamp_expr(table, _DEPT_REVISION_TIME_COLUMNS, is_pg=is_pg)
         event_ts = _first_timestamp_expr(table, _DEPT_EVENT_TIME_COLUMNS, is_pg=is_pg)
         primary_ts = func.coalesce(revision_ts, event_ts, literal("", String))
         secondary_ts = func.coalesce(event_ts, revision_ts, literal("", String))
         dept_sort_key = primary_ts.op("||")(literal("|", String)).op("||")(secondary_ts)
+        columns.append(is_effective_doc_expr.label("is_effective_doc"))
         columns.append(dept_norm_expr.label("dept_norm"))
         columns.append(dept_sort_key.label("dept_sort_key"))
         queries.append(select(*columns))
     rows = union_all(*queries).subquery()
-    # 按有效文书及最新时间判定单表唯一科室；同一最新时点出现多个不同科室时置为冲突并拒绝回退旧科室。
+    # 按全部有效文书（含最新更正将科室清空的行）计算最新时点：
+    # - 最新有效更正把既有科室清空时，不得继续沿用旧科或回退更低优先级表；
+    # - 同一最新时点（精确到微秒）出现多个不同科室或空/非空混杂时，置为冲突并拒绝放行。
     dept_ranked = select(
         rows,
         func.max(
             case(
-                (rows.c.dept_norm.is_not(None), rows.c.dept_sort_key),
+                (rows.c.is_effective_doc == 1, rows.c.dept_sort_key),
                 else_=literal(None, String),
             )
         )
@@ -318,19 +363,37 @@ def catalog(engine, *, include_frontpage=True):
             dept_order = (3, 0, 1, 2) if include_frontpage else (3, 1, 2)
             per_priority_dept = []
             for p in dept_order:
-                is_latest = and_(
+                is_effective_in_p = and_(
                     dept_ranked.c.priority == p,
-                    dept_ranked.c.dept_norm.is_not(None),
+                    dept_ranked.c.is_effective_doc == 1,
+                )
+                is_latest_effective = and_(
+                    is_effective_in_p,
                     dept_ranked.c.dept_sort_key == dept_ranked.c.max_dept_sort_key,
                 )
-                min_norm = func.min(dept_ranked.c.dept_norm).filter(is_latest)
-                max_norm = func.max(dept_ranked.c.dept_norm).filter(is_latest)
-                winner_raw = func.min(func.trim(dept_ranked.c.department)).filter(is_latest)
+                any_dept_count = func.count(dept_ranked.c.dept_norm).filter(is_effective_in_p)
+                latest_effective_count = func.count(literal(1)).filter(is_latest_effective)
+                latest_non_null_count = func.count(dept_ranked.c.dept_norm).filter(
+                    is_latest_effective
+                )
+                min_norm = func.min(dept_ranked.c.dept_norm).filter(is_latest_effective)
+                max_norm = func.max(dept_ranked.c.dept_norm).filter(is_latest_effective)
                 per_priority_dept.append(
                     case(
-                        (min_norm.is_(None), literal(None, String)),
-                        (min_norm != max_norm, literal(_DEPT_CONFLICT_SENTINEL, String)),
-                        else_=winner_raw,
+                        (latest_effective_count == 0, literal(None, String)),
+                        (
+                            and_(latest_non_null_count == 0, any_dept_count > 0),
+                            literal(_DEPT_CONFLICT_SENTINEL, String),
+                        ),
+                        (latest_non_null_count == 0, literal(None, String)),
+                        (
+                            or_(
+                                latest_non_null_count < latest_effective_count,
+                                min_norm != max_norm,
+                            ),
+                            literal(_DEPT_CONFLICT_SENTINEL, String),
+                        ),
+                        else_=min_norm,
                     )
                 )
             resolved_dept = func.coalesce(*per_priority_dept)

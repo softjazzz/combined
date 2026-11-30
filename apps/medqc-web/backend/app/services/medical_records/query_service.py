@@ -383,7 +383,11 @@ def normalize_department_name(value: Any) -> str:
 
 def _normalize_department_sql_expr(expr):
     return func.replace(
-        func.replace(func.trim(expr), "(", "（"),
+        func.replace(
+            func.trim(func.replace(expr, "\u3000", " ")),
+            "(",
+            "（",
+        ),
         ")",
         "）",
     )
@@ -451,24 +455,10 @@ def _indexed_record_matches_case_scope(record: SimpleNamespace, case_scope) -> b
         )
         return identity[0] == scope_institute and rec_dept == expected_department
     raw_refs = getattr(case_scope, "case_refs", None)
-    if raw_refs and identity in raw_refs:
-        return True
-    if scope_institute and scope_doctor is not None and scope_department is not None:
-        expected_doctor = str(scope_doctor).strip()
-        expected_department = normalize_department_name(scope_department)
-        if not expected_doctor or not expected_department:
-            return False
-        rec_dept = normalize_department_name(
-            getattr(record, "discharge_dept_name", None)
-            or getattr(record, "admission_dept_name", None)
-            or ""
-        )
-        rec_doctor = str(getattr(record, "attending_physician_sign", None) or "").strip()
-        return (
-            identity[0] == scope_institute
-            and rec_dept == expected_department
-            and rec_doctor == expected_doctor
-        )
+    if raw_refs is not None:
+        return identity in raw_refs
+    if scope_doctor is not None:
+        return False
     return False
 
 
@@ -580,17 +570,25 @@ def list_medical_records(
                 query = query.filter(mr.admission_datetime >= datetime.combine(start_date, datetime.min.time()))
             if end_date:
                 query = query.filter(mr.discharge_datetime <= datetime.combine(end_date, datetime.max.time()))
-            indexed_rows = [
-                record
-                for record in _load_indexed_registration_records(session, case_scope=case_scope)
-                if _indexed_record_matches_list_filters(
-                    record,
-                    dept=dept,
-                    keyword=keyword,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-            ]
+            include_indexed_registrations = (
+                getattr(case_scope, "case_refs", None) is None
+                and getattr(case_scope, "doctor_name", None) is None
+            )
+            indexed_rows = (
+                [
+                    record
+                    for record in _load_indexed_registration_records(session, case_scope=case_scope)
+                    if _indexed_record_matches_list_filters(
+                        record,
+                        dept=dept,
+                        keyword=keyword,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                ]
+                if include_indexed_registrations
+                else []
+            )
             if not indexed_rows:
                 total = query.count()
                 rows = query.order_by(mr.admission_datetime.desc()).offset((page - 1) * page_size).limit(page_size).all()
@@ -676,20 +674,25 @@ def get_stats(
                 tuple(str(part or "").strip() for part in row)
                 for row in query.with_entities(mr.institute_id, mr.patient_id, mr.visit_id).all()
             }
-            for record in _load_indexed_registration_records(session, case_scope=case_scope):
-                if _indexed_record_matches_list_filters(
-                    record,
-                    dept=dept,
-                    start_date=start_date,
-                    end_date=end_date,
-                ):
-                    identity = (
-                        str(getattr(record, "institute_id", None) or "").strip(),
-                        str(getattr(record, "patient_id", None) or "").strip(),
-                        str(getattr(record, "visit_id", None) or "").strip(),
-                    )
-                    if all(identity):
-                        refs_set.add(identity)
+            include_indexed_registrations = (
+                getattr(case_scope, "case_refs", None) is None
+                and getattr(case_scope, "doctor_name", None) is None
+            )
+            if include_indexed_registrations:
+                for record in _load_indexed_registration_records(session, case_scope=case_scope):
+                    if _indexed_record_matches_list_filters(
+                        record,
+                        dept=dept,
+                        start_date=start_date,
+                        end_date=end_date,
+                    ):
+                        identity = (
+                            str(getattr(record, "institute_id", None) or "").strip(),
+                            str(getattr(record, "patient_id", None) or "").strip(),
+                            str(getattr(record, "visit_id", None) or "").strip(),
+                        )
+                        if all(identity):
+                            refs_set.add(identity)
             refs = tuple(sorted(refs_set))
             count = len(refs)
             if not refs:
@@ -1665,6 +1668,11 @@ def _workstation_discharge_time_expr(columns: dict[str, dict[str, Any]]):
 
 
 def _workstation_discharge_summary_subquery(session):
+    from ..validation_material_source import (
+        EXPLICITLY_INVALID_DOCUMENT_STATUSES,
+        material_document_status_column,
+    )
+
     columns = _workstation_discharge_record_columns(session)
     if columns is None:
         return None
@@ -1674,31 +1682,46 @@ def _workstation_discharge_summary_subquery(session):
         func.trim(cast(DischargeRecord.document_id, String)),
         "",
     )
-    ranked_discharge_records = (
-        clinical_query(
-            session,
-            DischargeRecord.institute_id.label("institute_id"),
-            DischargeRecord.patient_id.label("patient_id"),
-            DischargeRecord.visit_id.label("visit_id"),
-            discharge_time_expr.label("discharge_time"),
-            DischargeRecord.dept_name.label("dept_name"),
-            normalized_document_id.label("document_id"),
-            func.row_number().over(
-                partition_by=(
-                    DischargeRecord.institute_id,
-                    DischargeRecord.patient_id,
-                    DischargeRecord.visit_id,
-                ),
-                order_by=(
-                    discharge_time_expr.desc(),
-                    DischargeRecord.update_time.desc(),
-                    DischargeRecord.document_id.desc(),
-                ),
-            ).label("row_number"),
-        )
-        .filter(normalized_document_id.is_not(None))
-        .subquery("ranked_discharge_records")
+    status_col_name = material_document_status_column(
+        source_table=DischargeRecord.__table__.name,
+        source_columns=set(columns.keys()),
     )
+    base_discharge_query = clinical_query(
+        session,
+        DischargeRecord.institute_id.label("institute_id"),
+        DischargeRecord.patient_id.label("patient_id"),
+        DischargeRecord.visit_id.label("visit_id"),
+        discharge_time_expr.label("discharge_time"),
+        DischargeRecord.dept_name.label("dept_name"),
+        normalized_document_id.label("document_id"),
+        func.row_number().over(
+            partition_by=(
+                DischargeRecord.institute_id,
+                DischargeRecord.patient_id,
+                DischargeRecord.visit_id,
+            ),
+            order_by=(
+                discharge_time_expr.desc(),
+                DischargeRecord.update_time.desc(),
+                DischargeRecord.document_id.desc(),
+            ),
+        ).label("row_number"),
+    ).filter(normalized_document_id.is_not(None))
+    if status_col_name is not None:
+        status_col = (
+            DischargeRecord.document_status
+            if status_col_name == "document_status"
+            else column(status_col_name)
+        )
+        base_discharge_query = base_discharge_query.filter(
+            or_(
+                status_col.is_(None),
+                func.trim(cast(status_col, String)).notin_(
+                    EXPLICITLY_INVALID_DOCUMENT_STATUSES
+                ),
+            )
+        )
+    ranked_discharge_records = base_discharge_query.subquery("ranked_discharge_records")
     return (
         clinical_query(
             session,

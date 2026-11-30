@@ -14,7 +14,11 @@ _DONGHUA_TABLES = ("admission_record", "discharge_record")
 _COORDINATES = ("institute_id", "patient_id", "visit_id")
 
 
-def saved_result_institute_scope(actor_id: str) -> str | None:
+def _resolve_saved_result_institute_scope(
+    actor_id: str,
+    *,
+    allow_department_readonly: bool = False,
+) -> str | None:
     """None 仅表示持久账号具有全局角色，不以请求中的角色或机构兜底。"""
     from ..database.connection import SessionLocal
 
@@ -37,10 +41,20 @@ def saved_result_institute_scope(actor_id: str) -> str | None:
             bool(roles & {"admin", "super_admin"}) and not actor_institute_id
         ):
             return None
-        if not (roles & {"admin", "super_admin", "qc_manager"}):
+        management_roles = {"admin", "super_admin", "qc_manager"}
+        allowed_roles = (
+            management_roles | {"dept_qc", "dept_director"}
+            if allow_department_readonly
+            else management_roles
+        )
+        if not (roles & allowed_roles):
             raise HTTPException(403, "无权读取质控结果")
         if not isinstance(raw_inst, str) or not raw_inst.strip() or raw_inst != raw_inst.strip():
             raise HTTPException(403, "账号缺少可信机构范围")
+        if not (roles & management_roles):
+            raw_dept = actor.get("department")
+            if not isinstance(raw_dept, str) or not raw_dept.strip():
+                raise HTTPException(403, "账号缺少可信科室范围")
         return raw_inst
     except RectificationError:
         raise HTTPException(403, "账号或机构权限无效") from None
@@ -49,6 +63,11 @@ def saved_result_institute_scope(actor_id: str) -> str | None:
     except Exception:
         # 数据库异常不回显连接串、SQL或账号内部信息，也不按请求角色兜底。
         raise HTTPException(503, "账号机构权限来源暂不可用") from None
+
+
+def saved_result_institute_scope(actor_id: str) -> str | None:
+    """None 仅表示持久账号具有全局角色，不以请求中的角色或机构兜底。"""
+    return _resolve_saved_result_institute_scope(actor_id, allow_department_readonly=False)
 
 
 def check_saved_result_institute(scope: str | None, institute_id: str) -> None:
@@ -63,8 +82,16 @@ def require_saved_result_institute(actor_id: str, institute_id: str) -> None:
 
 
 def result_view_needs_donghua_proof(actor_id: str, institute_id: str) -> bool:
-    """只有查看结果可以使用已确认的东华单院来源，其他操作沿用各自的权限。"""
-    return scope_needs_donghua_result_proof(saved_result_institute_scope(actor_id), institute_id)
+    """只有查看结果可以使用已确认的东华单院来源，并允许科室只读角色查看本科室结果；其他操作沿用各自的权限。"""
+    try:
+        scope = saved_result_institute_scope(actor_id)
+    except HTTPException as exc:
+        if exc.status_code != 403 or exc.detail != "无权读取质控结果":
+            raise
+        scope = _resolve_saved_result_institute_scope(
+            actor_id, allow_department_readonly=True
+        )
+    return scope_needs_donghua_result_proof(scope, institute_id)
 
 
 def scope_needs_donghua_result_proof(scope: str | None, institute_id: str) -> bool:

@@ -89,7 +89,8 @@ def dept_database(monkeypatch):
         connection.execute(
             text(
                 "CREATE TABLE custom_qc_batch_jobs ("
-                "id TEXT PRIMARY KEY, parent_job_id TEXT, status TEXT, "
+                "id TEXT PRIMARY KEY, created_by TEXT, parent_job_id TEXT, "
+                "job_kind TEXT, child_job_ids_json TEXT, status TEXT, "
                 "created_at TEXT, updated_at TEXT, finished_at TEXT, "
                 "filters_json TEXT, record_ids_json TEXT, summary_json TEXT)"
             )
@@ -241,7 +242,9 @@ def client(dept_database, monkeypatch):
         WorkstationAggregationService(session_factory=dept_database),
     )
 
-    app = FastAPI(dependencies=[Depends(access_control.enforce_default_auth)])
+    from app.services.clinical_sources import bind_request
+
+    app = FastAPI(dependencies=[Depends(access_control.enforce_default_auth), Depends(bind_request)])
     app.include_router(auth.router)
     app.include_router(medical_records.router)
     app.include_router(medical_records_alias.router)
@@ -616,12 +619,40 @@ def test_account_management_supports_dept_readonly_roles() -> None:
         assert review.roles == [role]
 
 
-@pytest.mark.parametrize("uid", ["dept-qc-nk", "dept-dir-nk"])
-def test_latest_workspace_record_result_allows_own_department_and_blocks_foreign_and_writes(
-    client: TestClient, monkeypatch, uid: str
+@pytest.mark.parametrize("uid", ["dept-qc-nk", "dept-dir-nk", "doc-plus-qc"])
+def test_saved_result_to_frozen_document_and_evidence_e2e_with_real_auth(
+    dept_database, client: TestClient, monkeypatch, uid: str
 ) -> None:
-    """运行/终末质控预览与完整结果抽屉使用的 latest-result 对本科室放行、跨科/跨院 403、写/导出 403。"""
-    from app.services import saved_result_access
+    """真实鉴权链端到端验收：查看结果(latest/previous_valid) -> 打开冻结文书 -> 定位证据，同时跨科/写/导出 403。"""
+    from app.services import case_material_snapshot, clinical_sources, saved_result_access
+
+    # 仅替换存储层（工作台结果与冻结快照内容），完整保留真实账号/角色/机构/科室/历史任务鉴权链。
+    job_id = "job-e2e-nk-1"
+    with dept_database() as session:
+        session.execute(
+            text(
+                "INSERT INTO custom_qc_batch_jobs "
+                "(id, created_by, parent_job_id, job_kind, child_job_ids_json, status, "
+                "created_at, updated_at, finished_at, filters_json, record_ids_json, summary_json) "
+                "VALUES (:id, :created_by, NULL, 'batch', '[]', 'completed', "
+                "'2026-02-06T10:00:00', '2026-02-06T10:01:00', '2026-02-06T10:01:00', "
+                ":filters_json, '[\"V-nk-1\",\"V-wk-1\"]', '{}')"
+            ),
+            {
+                "id": job_id,
+                "created_by": "admin-plus-qc",
+                "filters_json": json.dumps(
+                    {
+                        "clinical_source": clinical_sources.legacy_snapshot(),
+                        "record_refs": [
+                            {"institute_id": "H-A", "patient_id": "P-nk-1", "visit_id": "V-nk-1"},
+                            {"institute_id": "H-A", "patient_id": "P-wk-1", "visit_id": "V-wk-1"},
+                        ],
+                    }
+                ),
+            },
+        )
+        session.commit()
 
     captured_calls: list[dict] = []
 
@@ -630,19 +661,57 @@ def test_latest_workspace_record_result_allows_own_department_and_blocks_foreign
             captured_calls.append(kwargs)
             return {
                 "state": "ready",
-                "job_id": "job-1",
+                "job_id": job_id,
                 "record_ref": kwargs["visit_id"],
-                "results": [{"rule_id": "LX0609-01-02-02", "status": "compliant"}],
+                "results": [
+                    {
+                        "rule_id": "LX0609-01-02-02",
+                        "status": "non_compliant",
+                        "evidence": [{"doc_id": "doc-adm-1", "quote": "主诉：胸闷气促3天"}],
+                    }
+                ],
             }
 
         def get_previous_valid_luxian_0609_record_result(self, **kwargs):
             captured_calls.append({"previous": True, **kwargs})
-            return {"state": "ready", "job_id": "job-prev", "results": []}
+            return {"state": "ready", "job_id": job_id, "results": []}
+
+    frozen_snapshot = {
+        "schema": "cdm",
+        "job_id": job_id,
+        "identity": ["H-A", "P-nk-1", "V-nk-1"],
+        "binding": case_material_snapshot.source_binding(("H-A", "P-nk-1", "V-nk-1")),
+        "documents": {
+            "documents": [
+                {
+                    "id": "doc-adm-1",
+                    "doc_id": "doc-adm-1",
+                    "document_id": "doc-adm-1",
+                    "doc_type": "admission_record",
+                    "title": "入院记录",
+                    "content": "主诉：胸闷气促3天。\n现病史：患者3天前无明显诱因出现胸闷，入院查体平稳。",
+                    "institute_id": "H-A",
+                    "patient_id": "P-nk-1",
+                    "visit_id": "V-nk-1",
+                    "execution_domain": "clinical",
+                }
+            ],
+            "documents_tree": [],
+        },
+    }
 
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: _WorkspaceStub())
-    monkeypatch.setattr(saved_result_access, "result_view_needs_donghua_proof", lambda *_a: True)
+    monkeypatch.setattr(
+        case_material_snapshot,
+        "load",
+        lambda req_job_id, identity: (
+            frozen_snapshot
+            if req_job_id == job_id and tuple(identity) == ("H-A", "P-nk-1", "V-nk-1")
+            else None
+        ),
+    )
 
-    # 本科室病例可读取 latest-result，且保留 donghua/历史证据校验参数
+    # 1) 查看最新结果与历史有效结果（经过真实 saved_result_access.result_view_needs_donghua_proof）
     ok_resp = client.get(
         "/api/v1/qc/sichuan/workspace/records/V-nk-1/latest-result",
         params={"institute_id": "H-A", "patient_id": "P-nk-1"},
@@ -650,14 +719,13 @@ def test_latest_workspace_record_result_allows_own_department_and_blocks_foreign
     )
     assert ok_resp.status_code == 200, ok_resp.text
     assert ok_resp.json()["data"]["state"] == "ready"
+    assert ok_resp.json()["data"]["job_id"] == job_id
     assert captured_calls[-1] == {
         "institute_id": "H-A",
         "patient_id": "P-nk-1",
         "visit_id": "V-nk-1",
-        "require_donghua_proof": True,
     }
 
-    # 本科室病例可显式读取 previous_valid
     prev_resp = client.get(
         "/api/v1/qc/sichuan/workspace/records/V-nk-1/latest-result",
         params={
@@ -670,27 +738,79 @@ def test_latest_workspace_record_result_allows_own_department_and_blocks_foreign
     )
     assert prev_resp.status_code == 200, prev_resp.text
 
-    # 跨科室 / 跨院区病例被 403 拒绝，不触发结果查询
+    # 2) 按原任务打开冻结文书目录（经过真实 clinical_sources.source_for_saved_job + _saved_history_needs_source_proof）
+    docs_resp = client.get(
+        "/api/v1/emr/V-nk-1/documents",
+        params={
+            "institute_id": "H-A",
+            "patient_id": "P-nk-1",
+            "visit_id": "V-nk-1",
+            "job_id": job_id,
+            "source_view": "saved",
+            "view": "full",
+        },
+        headers=_headers(uid),
+    )
+    assert docs_resp.status_code == 200, docs_resp.text
+    docs_data = docs_resp.json()["data"]
+    assert any(doc.get("doc_id") == "doc-adm-1" for doc in docs_data["documents"])
+
+    # 3) 定位证据原文渲染（同一原任务冻结文书）
+    render_resp = client.get(
+        "/api/v1/emr/V-nk-1/render",
+        params={
+            "institute_id": "H-A",
+            "patient_id": "P-nk-1",
+            "visit_id": "V-nk-1",
+            "job_id": job_id,
+            "doc_id": "doc-adm-1",
+            "doc_type": "admission_record",
+            "source_view": "saved",
+        },
+        headers=_headers(uid),
+    )
+    assert render_resp.status_code == 200, render_resp.text
+    render_data = render_resp.json()["data"]
+    assert "胸闷气促3天" in render_data["content"]
+    assert isinstance(render_data.get("render_blocks"), list)
+
+    # 4) 跨科室病例（即便在同一历史任务的 record_refs 内）与跨院区病例全链路 403
     before_len = len(captured_calls)
-    assert (
-        client.get(
+    for url, params in (
+        (
             "/api/v1/qc/sichuan/workspace/records/V-wk-1/latest-result",
-            params={"institute_id": "H-A", "patient_id": "P-wk-1"},
-            headers=_headers(uid),
-        ).status_code
-        == 403
-    )
-    assert (
-        client.get(
+            {"institute_id": "H-A", "patient_id": "P-wk-1"},
+        ),
+        (
             "/api/v1/qc/sichuan/workspace/records/V-hb-2/latest-result",
-            params={"institute_id": "H-B", "patient_id": "P-hb-2"},
-            headers=_headers(uid),
-        ).status_code
-        == 403
-    )
+            {"institute_id": "H-B", "patient_id": "P-hb-2"},
+        ),
+        (
+            "/api/v1/emr/V-wk-1/documents",
+            {
+                "institute_id": "H-A",
+                "patient_id": "P-wk-1",
+                "visit_id": "V-wk-1",
+                "job_id": job_id,
+                "source_view": "saved",
+            },
+        ),
+        (
+            "/api/v1/emr/V-wk-1/render",
+            {
+                "institute_id": "H-A",
+                "patient_id": "P-wk-1",
+                "visit_id": "V-wk-1",
+                "job_id": job_id,
+                "doc_id": "doc-adm-1",
+                "source_view": "saved",
+            },
+        ),
+    ):
+        assert client.get(url, params=params, headers=_headers(uid)).status_code == 403
     assert len(captured_calls) == before_len
 
-    # 同前缀的整改草稿写入与结果导出保持 403
+    # 5) 写/导出/重试等非只读保存结果鉴权保持严格 403，未扩大权限
     assert (
         client.post(
             "/api/v1/qc/sichuan/workspace/records/V-nk-1/latest-result/remediation-draft",
@@ -708,6 +828,23 @@ def test_latest_workspace_record_result_allows_own_department_and_blocks_foreign
         ).status_code
         == 403
     )
+    with pytest.raises(HTTPException) as non_readonly_exc:
+        saved_result_access.require_saved_result_institute(uid, "H-A")
+    assert non_readonly_exc.value.status_code == 403
+
+    # 6) 独立核验 _saved_history_needs_source_proof：本科室放行、跨科拒绝
+    with dept_database() as session:
+        assert (
+            clinical_sources._saved_history_needs_source_proof(
+                session, uid, ("H-A", "P-nk-1", "V-nk-1"), clinical_sources.legacy_snapshot()
+            )
+            is False
+        )
+        with pytest.raises(HTTPException) as history_exc:
+            clinical_sources._saved_history_needs_source_proof(
+                session, uid, ("H-A", "P-wk-1", "V-wk-1"), clinical_sources.legacy_snapshot()
+            )
+        assert history_exc.value.status_code == 403
 
 
 def test_independent_cdm_department_follows_latest_effective_record_and_denies_same_timestamp_conflict(
@@ -778,6 +915,48 @@ def test_independent_cdm_department_follows_latest_effective_record_and_denies_s
                     "('H-A', 'P-tie', 'V-tie', 'T-2', 'DeptB', '2026-02-06 09:00:00', '2026-02-06 09:00:00', 'valid')"
                 )
             )
+            # 3) 10:00 有效文书记 DeptOld，11:00 有效更正清空科室 -> 不得继续授权给 DeptOld（也不回退旧登记）
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.inpat_registration VALUES "
+                    "('H-A', 'P-cleared', 'V-cleared', '清空科室患者', 'DeptOld', '2026-02-01 08:00:00', NULL, '2026-02-01 08:00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record VALUES "
+                    "('H-A', 'P-cleared', 'V-cleared', 'C-1', 'DeptOld', '2026-02-06 10:00:00', '2026-02-06 10:00:00', 'valid'),"
+                    "('H-A', 'P-cleared', 'V-cleared', 'C-2', '', '2026-02-06 10:00:00', '2026-02-06 11:00:00', 'valid')"
+                )
+            )
+            # 4) 同一秒内先后两次更正（毫秒/微秒可区分）-> 选最新亚秒级更正 DeptA，不误判同时冲突
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.inpat_registration VALUES "
+                    "('H-A', 'P-subsec', 'V-subsec', '亚秒更正患者', 'DeptOld', '2026-02-01 08:00:00', NULL, '2026-02-01 08:00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record VALUES "
+                    "('H-A', 'P-subsec', 'V-subsec', 'S-1', 'DeptZ', '2026-02-06 10:00:00', '2026-02-06 10:00:00.100', 'valid'),"
+                    "('H-A', 'P-subsec', 'V-subsec', 'S-2', 'DeptA', '2026-02-06 10:00:00', '2026-02-06 10:00:00.500', 'valid')"
+                )
+            )
+            # 5) 同一时点仅相差全角空格的同科名称 -> 归一化为同一科室 DeptA，不误判冲突
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.inpat_registration VALUES "
+                    "('H-A', 'P-fwspace', 'V-fwspace', '全角空格患者', 'DeptOld', '2026-02-01 08:00:00', NULL, '2026-02-01 08:00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record VALUES "
+                    "('H-A', 'P-fwspace', 'V-fwspace', 'F-1', 'DeptA', '2026-02-06 10:00:00', '2026-02-06 10:00:00', 'valid'),"
+                    "('H-A', 'P-fwspace', 'V-fwspace', 'F-2', '\u3000DeptA\u3000', '2026-02-06 10:00:00', '2026-02-06 10:00:00', 'valid')"
+                )
+            )
 
         catalog_mod.catalog.cache_clear()
         monkeypatch.setattr(clinical_connection, "configured", lambda: True)
@@ -788,28 +967,31 @@ def test_independent_cdm_department_follows_latest_effective_record_and_denies_s
         scope_b = policy.DepartmentCaseScope(institute_id="H-A", department="DeptB")
         scope_old = policy.DepartmentCaseScope(institute_id="H-A", department="DeptOld")
 
-        # 更正病例：仅 DeptA 在列表与单病例授权中可见，DeptZ 与 DeptOld 均不可见/403
+        # 更正/亚秒更正/全角空格病例均归属 DeptA，DeptZ 与 DeptOld 均不可见/403
         ws_a = catalog_mod.workstation(case_scope=scope_a, qc_projection_loader=lambda _: {})
-        assert [row["patientId"] for row in ws_a["records"]] == ["P-corr"]
-        assert scope_a.require_case("H-A", "P-corr", "V-corr") == {
-            "institute_id": "H-A",
-            "patient_id": "P-corr",
-            "visit_id": "V-corr",
-        }
+        assert {row["patientId"] for row in ws_a["records"]} == {"P-corr", "P-subsec", "P-fwspace"}
+        for pid, vid in (("P-corr", "V-corr"), ("P-subsec", "V-subsec"), ("P-fwspace", "V-fwspace")):
+            assert scope_a.require_case("H-A", pid, vid) == {
+                "institute_id": "H-A",
+                "patient_id": pid,
+                "visit_id": vid,
+            }
         for denied_scope in (scope_z, scope_old):
             ws_denied = catalog_mod.workstation(case_scope=denied_scope, qc_projection_loader=lambda _: {})
             assert ws_denied["records"] == []
-            with pytest.raises(HTTPException) as exc:
-                denied_scope.require_case("H-A", "P-corr", "V-corr")
-            assert exc.value.status_code == 403
+            for pid, vid in (("P-corr", "V-corr"), ("P-subsec", "V-subsec"), ("P-fwspace", "V-fwspace")):
+                with pytest.raises(HTTPException) as exc:
+                    denied_scope.require_case("H-A", pid, vid)
+                assert exc.value.status_code == 403
 
-        # 同一时点冲突病例：DeptA / DeptB / DeptOld 全部不可见且单病例授权均 403
-        for conflict_scope in (scope_a, scope_b, scope_old):
-            ws_conf = catalog_mod.workstation(case_scope=conflict_scope, qc_projection_loader=lambda _: {})
-            assert "P-tie" not in {row["patientId"] for row in ws_conf["records"]}
-            with pytest.raises(HTTPException) as exc:
-                conflict_scope.require_case("H-A", "P-tie", "V-tie")
-            assert exc.value.status_code == 403
+        # 同一时点冲突与有效更正清空科室病例：旧科/各科全部不可见且单病例授权均 403
+        for pid, vid in (("P-tie", "V-tie"), ("P-cleared", "V-cleared")):
+            for conflict_scope in (scope_a, scope_b, scope_old):
+                ws_conf = catalog_mod.workstation(case_scope=conflict_scope, qc_projection_loader=lambda _: {})
+                assert pid not in {row["patientId"] for row in ws_conf["records"]}
+                with pytest.raises(HTTPException) as exc:
+                    conflict_scope.require_case("H-A", pid, vid)
+                assert exc.value.status_code == 403
     finally:
         catalog_mod.catalog.cache_clear()
         cdm_engine.dispose()
@@ -954,3 +1136,135 @@ def test_legacy_record_id_collision_between_frontpage_and_registration_fails_clo
     with pytest.raises(HTTPException) as exc:
         policy.resolve_record_identity(scope, "V-nk-2", session_factory=dept_database)
     assert exc.value.status_code == 403
+
+
+def test_single_db_invalidated_discharge_record_is_ignored_across_all_surfaces(
+    dept_database, client: TestClient
+) -> None:
+    """单库模式不得采信已作废的出院文书；列表、统计、工作台与详情均按有效首页科室归属。"""
+    with dept_database() as session:
+        cdm_conn = session.connection().execution_options(schema_translate_map={None: "cdm"})
+        # 首页属内科，已作废出院文书写外科 -> 仍属内科，不得归入外科
+        cdm_conn.execute(
+            MR.__table__.insert().values(
+                institute_id="H-A",
+                patient_id="P-void-dis",
+                visit_id="V-void-dis",
+                mr_no="MR-P-void-dis",
+                inpat_no="IN-P-void-dis",
+                name="作废出院文书患者",
+                admission_dept_name="内科",
+                discharge_dept_name="内科",
+                attending_physician_sign="张医生",
+                admission_datetime=datetime(2026, 2, 2, 8, 0),
+                discharge_datetime=datetime(2026, 2, 7, 10, 0),
+            )
+        )
+        cdm_conn.execute(
+            DischargeRecord.__table__.insert().values(
+                institute_id="H-A",
+                patient_id="P-void-dis",
+                visit_id="V-void-dis",
+                document_id="DOC-void-1",
+                dept_name="外科",
+                document_status="已作废",
+                discharge_time=datetime(2026, 2, 7, 10, 0),
+                update_time=datetime(2026, 2, 7, 11, 0),
+            )
+        )
+        session.commit()
+
+    nk_ws = client.get("/api/medical-records/workstation", headers=_headers("dept-qc-nk"))
+    nk_list = client.get("/api/medical-records/list", headers=_headers("dept-qc-nk"))
+    nk_stats = client.get("/api/medical-records/stats", headers=_headers("dept-qc-nk"))
+    assert "P-void-dis" in {r["patientId"] for r in nk_ws.json()["records"]}
+    assert "P-void-dis" in {r["patient_id"] for r in nk_list.json()["items"]}
+    assert nk_stats.json()["total_records"] == 4
+    assert (
+        client.get(
+            "/api/medical-records/frontpage/H-A/P-void-dis/V-void-dis",
+            headers=_headers("dept-qc-nk"),
+        ).status_code
+        == 200
+    )
+
+    wk_ws = client.get("/api/medical-records/workstation", headers=_headers("dept-qc-wk"))
+    wk_list = client.get("/api/medical-records/list", headers=_headers("dept-qc-wk"))
+    wk_stats = client.get("/api/medical-records/stats", headers=_headers("dept-qc-wk"))
+    assert "P-void-dis" not in {r["patientId"] for r in wk_ws.json()["records"]}
+    assert "P-void-dis" not in {r["patient_id"] for r in wk_list.json()["items"]}
+    assert wk_stats.json()["total_records"] == 1
+    assert (
+        client.get(
+            "/api/medical-records/frontpage/H-A/P-void-dis/V-void-dis",
+            headers=_headers("dept-qc-wk"),
+        ).status_code
+        == 403
+    )
+
+
+def test_pure_doctor_list_and_stats_never_widen_to_frontpageless_registration(
+    dept_database, client: TestClient
+) -> None:
+    """纯医生 /list、/stats、/workstation 严格按 case_refs 过滤，不得因姓名回退混入无首页登记病例。"""
+    with dept_database() as session:
+        session.execute(
+            text(
+                "INSERT INTO visit_index (institute_id, patient_id, visit_id) "
+                "VALUES ('H-A', 'P-doc-nofp', 'V-doc-nofp')"
+            )
+        )
+        cdm_conn = session.connection().execution_options(schema_translate_map={None: "cdm"})
+        cdm_conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H-A",
+                patient_id="P-doc-nofp",
+                visit_id="V-doc-nofp",
+                mr_no="MR-doc-nofp",
+                inpat_no="IN-doc-nofp",
+                name="同名无首页患者",
+                admission_dept_name="内科",
+                admission_datetime=datetime(2026, 2, 8, 9, 0),
+            )
+        )
+        cdm_conn.execute(
+            AdmissionRecord.__table__.insert().values(
+                institute_id="H-A",
+                patient_id="P-doc-nofp",
+                visit_id="V-doc-nofp",
+                document_id="ADM-doc-nofp",
+                dept_name="内科",
+                attending_physician_sign="张医生",
+            )
+        )
+        cdm_conn.execute(
+            HospitalizationStatusProjection.__table__.insert().values(
+                institute_id="H-A",
+                patient_id="P-doc-nofp",
+                visit_id="V-doc-nofp",
+                status="inpatient",
+                source="test",
+                verified_at=datetime(2026, 2, 8, 9, 0),
+            )
+        )
+        session.commit()
+
+    # 纯医生 doctor-a（张医生/内科）在 /list、/stats、/workstation 均仅看到本人获准的首页病例 P-nk-1
+    doc_ws = client.get("/api/medical-records/workstation", headers=_headers("doctor-a"))
+    doc_list = client.get("/api/medical-records/list", headers=_headers("doctor-a"))
+    doc_stats = client.get("/api/medical-records/stats", headers=_headers("doctor-a"))
+    assert [r["patientId"] for r in doc_ws.json()["records"]] == ["P-nk-1"]
+    assert [r["patient_id"] for r in doc_list.json()["items"]] == ["P-nk-1"]
+    assert doc_list.json()["total"] == 1
+    assert doc_stats.json()["total_records"] == 1
+    assert (
+        client.get(
+            "/api/medical-records/frontpage/H-A/P-doc-nofp/V-doc-nofp",
+            headers=_headers("doctor-a"),
+        ).status_code
+        == 403
+    )
+
+    # 本科室质控员仍可见该无首页本科室病例
+    nk_list = client.get("/api/medical-records/list", headers=_headers("dept-qc-nk"))
+    assert "P-doc-nofp" in {r["patient_id"] for r in nk_list.json()["items"]}

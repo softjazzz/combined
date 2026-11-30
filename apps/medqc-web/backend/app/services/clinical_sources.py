@@ -398,6 +398,20 @@ def _saved_history_needs_source_proof(session, actor_id: str, identity: tuple[st
     check_saved_result_institute(institute_id, identity[0])
     if roles & {"qc_manager", "qc_staff"}:
         return False
+    if roles & {"dept_qc", "dept_director"}:
+        from sqlalchemy.orm import Session as OrmSession
+
+        from ..database.connection import SessionLocal
+        from .doctor_case_scope import resolve_department_case_scope
+
+        bind = session.get_bind() if hasattr(session, "get_bind") else None
+        scoped_factory = (lambda: OrmSession(bind)) if bind is not None else SessionLocal
+        # prepare_request 先于外层科室门禁；按已保存来源执行同一个本科室归属 owner。
+        with clinical.selected(selection):
+            scope = resolve_department_case_scope(actor_id, session_factory=scoped_factory)
+            if scope is not None:
+                scope.require_case(*identity, session_factory=scoped_factory)
+                return False
     if "doctor" in roles:
         from ..database.connection import SessionLocal
         from .doctor_case_scope import resolve_doctor_case_scope
