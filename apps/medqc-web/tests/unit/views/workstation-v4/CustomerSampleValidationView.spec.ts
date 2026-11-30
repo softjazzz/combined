@@ -3579,6 +3579,7 @@ describe('CustomerSampleValidationView', () => {
     expect(wrapper.findAll('.customer-sample-secondary-link').map((node) => node.text())).toEqual([
       '查看病历',
       '查看结果',
+      'EMR 演示',
       '创建副本',
     ])
   })
