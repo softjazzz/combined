@@ -445,7 +445,9 @@ def source_for_saved_job(request: Request, job_id: str) -> dict:
                 raise PipelineError("clinical_source_job_lineage_invalid", 409) from None
         if needs_proof:
             if request.method != "GET" or request.url.path not in {
-                f"/api/v1/emr/{identity[2]}/documents", f"/api/v1/emr/{identity[2]}/render",
+                f"/api/v1/emr/{identity[2]}/documents",
+                f"/api/v1/emr/{identity[2]}/render",
+                f"/api/v1/emr/{identity[2]}/discharge-prescriptions",
             }:
                 raise HTTPException(403, "无权读取该任务病历材料")
             from .saved_result_access import require_donghua_frozen_result

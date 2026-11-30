@@ -107,6 +107,7 @@
     :get-batch-job-status-tag-class="getBatchJobStatusTagClass"
     :get-batch-job-status-text="getBatchJobStatusText"
     :format-date-time="formatPaddedQcTaskDateTime"
+    :enable-record-comparison="true"
     back-label="返回病历池"
   />
 </template>

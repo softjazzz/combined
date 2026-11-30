@@ -15,6 +15,9 @@ import type {
   ManualTestRecordCreateResult,
   EditableMedicalRecordDocumentsResult,
   EditableMedicalRecordDocument,
+  DischargePrescriptionResult,
+  DischargePrescriptionGroup,
+  DischargePrescriptionItem,
   ManualLuxian0609RuleCatalogResult,
   ManualSampleValidationRuleSetListResult,
   Sheet2ExactReviewAcceptancePackage,
@@ -736,6 +739,146 @@ export async function getEditableMedicalRecordDocument(
       status: extractHttpStatus(error),
       errorType: classifyRequestError(error),
     } satisfies ServiceResult<EditableMedicalRecordDocument>
+  }
+}
+
+export type DischargePrescriptionRequestParams = {
+  institute_id?: string
+  patient_id?: string
+  visit_id?: string
+  job_id?: string
+  record_ref?: string
+  source_view?: 'saved' | 'current'
+}
+
+export const HISTORICAL_PRESCRIPTION_NOT_RETAINED_MESSAGE = '本次质控未保存可查看的处方明细'
+
+function normalizeDischargePrescriptionResponse(value: unknown): DischargePrescriptionResult {
+  const payload =
+    value && typeof value === 'object' && 'data' in value
+      ? (value as { data?: unknown }).data
+      : value
+  const record =
+    payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
+  const statusRaw = readStringField(record, ['availability_status'], 'empty')
+  const availabilityStatus: DischargePrescriptionResult['availability_status'] =
+    statusRaw === 'available' ||
+    statusRaw === 'empty' ||
+    statusRaw === 'not_retained' ||
+    statusRaw === 'material_missing'
+      ? statusRaw
+      : 'empty'
+  const rawGroups = Array.isArray(record.prescriptions) ? record.prescriptions : []
+  const prescriptions: DischargePrescriptionGroup[] = rawGroups
+    .filter((group): group is Record<string, unknown> => Boolean(group && typeof group === 'object'))
+    .map((group, groupIndex) => {
+      const prescriptionId = readStringField(group, ['prescription_id'], `rx-${groupIndex + 1}`)
+      const rawItems = Array.isArray(group.items) ? group.items : []
+      const items: DischargePrescriptionItem[] = rawItems
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item, itemIndex) => {
+          const prescriptionItemId = readStringField(item, ['prescription_item_id', 'item_id'])
+          const genericName = readStringField(item, ['generic_name'])
+          const brandName = readStringField(item, ['brand_name'])
+          const singleDose = readStringField(item, ['single_dose'])
+          const singleDoseUnit = readStringField(item, ['single_dose_unit'])
+          const singleDoseDisplay = readStringField(item, ['single_dose_display'])
+          return {
+            item_key: readStringField(
+              item,
+              ['item_key'],
+              `${prescriptionId}::${prescriptionItemId || `row-${itemIndex + 1}`}`,
+            ),
+            prescription_id: readStringField(item, ['prescription_id'], prescriptionId),
+            ...(prescriptionItemId ? { prescription_item_id: prescriptionItemId } : {}),
+            drug_name: readStringField(item, ['drug_name']) || genericName || brandName,
+            ...(genericName ? { generic_name: genericName } : {}),
+            ...(brandName ? { brand_name: brandName } : {}),
+            specification: readStringField(item, ['specification', 'drug_specification', 'spec']),
+            ...(singleDose ? { single_dose: singleDose } : {}),
+            ...(singleDoseUnit ? { single_dose_unit: singleDoseUnit } : {}),
+            single_dose_display:
+              singleDoseDisplay || (singleDose && singleDoseUnit ? `${singleDose}${singleDoseUnit}` : singleDose),
+            route: readStringField(item, ['route', 'drug_apply_method']),
+            frequency: readStringField(item, ['frequency', 'drug_frequency']),
+          }
+        })
+      return {
+        prescription_id: prescriptionId,
+        order_type: readStringField(group, ['order_type']),
+        order_status: readStringField(group, ['order_status']),
+        prescribed_datetime: readStringField(group, ['prescribed_datetime']),
+        prescribed_doctor: readStringField(group, ['prescribed_doctor']),
+        dept_name: readStringField(group, ['dept_name']),
+        items,
+      }
+    })
+  const totalItems =
+    typeof record.total_items === 'number' && Number.isFinite(record.total_items)
+      ? record.total_items
+      : prescriptions.reduce((sum, group) => sum + group.items.length, 0)
+  const totalPrescriptions =
+    typeof record.total_prescriptions === 'number' && Number.isFinite(record.total_prescriptions)
+      ? record.total_prescriptions
+      : prescriptions.length
+  return {
+    availability_status: availabilityStatus,
+    material_source: readStringField(record, ['material_source']),
+    message: readStringField(record, ['message']),
+    prescriptions,
+    total_prescriptions: totalPrescriptions,
+    total_items: totalItems,
+  }
+}
+
+export async function getDischargePrescriptions(
+  visitId: string,
+  params?: DischargePrescriptionRequestParams,
+): Promise<ServiceResult<DischargePrescriptionResult>> {
+  const queryParams = params || {}
+  try {
+    const response = await ApiService.requestRaw<unknown>({
+      method: 'GET',
+      url: `/api/v1/emr/${encodeURIComponent(visitId)}/discharge-prescriptions`,
+      timeout: EDITABLE_MEDICAL_RECORD_DOCUMENTS_TIMEOUT_MS,
+      skipErrorToast: true,
+      params: {
+        ...queryParams,
+        visit_id: queryParams.visit_id || visitId,
+      },
+    })
+    return {
+      success: true,
+      data: normalizeDischargePrescriptionResponse(response.data),
+    } satisfies ServiceResult<DischargePrescriptionResult>
+  } catch (error) {
+    const rawMessage = toErrorMessage(error, '读取出院带药处方失败')
+    const errorCode = extractRawErrorCode(error)
+    const status = extractHttpStatus(error)
+    if (
+      queryParams.source_view !== 'current' &&
+      (errorCode === 'historical_material_snapshot_not_retained' ||
+        rawMessage.includes('historical_material_snapshot_not_retained'))
+    ) {
+      return {
+        success: true,
+        data: {
+          availability_status: 'not_retained',
+          material_source: 'historical_snapshot',
+          message: HISTORICAL_PRESCRIPTION_NOT_RETAINED_MESSAGE,
+          prescriptions: [],
+          total_prescriptions: 0,
+          total_items: 0,
+        },
+      }
+    }
+    return {
+      success: false,
+      message: localizeEditableDocumentErrorMessage(rawMessage, '读取出院带药处方失败'),
+      ...(errorCode ? { errorCode } : {}),
+      status,
+      errorType: classifyRequestError(error),
+    } satisfies ServiceResult<DischargePrescriptionResult>
   }
 }
 

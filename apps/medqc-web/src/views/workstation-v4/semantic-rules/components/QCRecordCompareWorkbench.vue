@@ -67,6 +67,9 @@
         :error="loadError"
         :summary-only="lazyResultDocuments"
         :orders-load-state="ordersLoadState"
+        :discharge-prescription-state="dischargePrescriptionDirectoryState"
+        :discharge-prescription-item-count="dischargePrescriptionResult?.total_items || 0"
+        :discharge-prescription-enabled="dischargePrescriptionEnabled"
         @select="selectDocument"
         @retry="loadDocuments"
         @load-orders="loadOrders"
@@ -79,7 +82,13 @@
         <div class="record-content-toolbar">
           <div>
             <strong>
-              {{ selectedDocument ? resolveDocumentDisplayTitle(selectedDocument) : '病历原文' }}
+              {{
+                isDischargePrescriptionSelected
+                  ? '出院带药处方'
+                  : selectedDocument
+                    ? resolveDocumentDisplayTitle(selectedDocument)
+                    : '病历原文'
+              }}
             </strong>
             <time
               v-if="selectedDocument"
@@ -113,7 +122,7 @@
             </time>
           </div>
           <label
-            v-if="documents.length"
+            v-if="documents.length || dischargePrescriptionEnabled"
             class="record-document-select"
           >
             <span>选择文书</span>
@@ -146,6 +155,12 @@
                   </option>
                 </optgroup>
               </template>
+              <option
+                v-if="dischargePrescriptionEnabled"
+                :value="DISCHARGE_PRESCRIPTION_DOC_KEY"
+              >
+                出院带药处方
+              </option>
             </select>
           </label>
           <button
@@ -179,6 +194,38 @@
           :label="loading ? '正在读取文书目录' : '正在读取文书正文'"
           fill
         />
+        <div
+          v-else-if="isDischargePrescriptionSelected"
+          ref="recordScroller"
+          class="record-content-scroll"
+          tabindex="0"
+        >
+          <ReadonlyDischargePrescriptionTable
+            :loading="dischargePrescriptionLoading"
+            :error="dischargePrescriptionError"
+            :result="dischargePrescriptionResult"
+            :focus-target="dischargePrescriptionFocus"
+            @retry="loadDischargePrescriptions({ force: true })"
+          />
+        </div>
+        <div
+          v-else-if="historicalDischargeRecordNotice"
+          class="record-content-empty"
+          data-testid="discharge-record-not-retained"
+          role="status"
+        >
+          <strong>{{ historicalDischargeRecordNotice }}</strong>
+          <span>为保持历史判定与处方核对同源，未用当前最新病历替代原任务冻结快照。</span>
+        </div>
+        <div
+          v-else-if="dischargeRecordMissingNotice"
+          class="record-content-empty"
+          data-testid="discharge-record-missing"
+          role="status"
+        >
+          <strong>{{ dischargeRecordMissingNotice }}</strong>
+          <span>为避免误看其他文书或版本，已清空上一份正文，请核对病历目录中的出院记录。</span>
+        </div>
         <div
           v-else-if="contentLoadError"
           class="record-content-empty"
@@ -301,6 +348,8 @@
           :feedback-saving-rule-id="feedbackSavingRuleId"
           @select="selectSingleRecordResult"
           @locate-evidence="locateSingleRecordEvidence"
+          @open-discharge-prescription="openDischargePrescriptionFromSingleRecord"
+          @open-discharge-record="openDischargeRecordFromSingleRecord"
           @submit-feedback="handleSubmitFeedback"
         />
         <template v-else>
@@ -418,6 +467,38 @@
                   </section>
                 </div>
                 <section
+                  v-if="isDischarge080102Rule(issue.rule_code)"
+                  class="record-result-evidence"
+                >
+                  <div class="record-result-section-heading">
+                    <FileSearch
+                      :size="15"
+                      aria-hidden="true"
+                    />
+                    <span>对照核对</span>
+                  </div>
+                  <div class="record-compare-080102-actions">
+                    <button
+                      type="button"
+                      class="record-evidence-button"
+                      data-testid="discharge-080102-view-prescription"
+                      @click="openDischargePrescriptionFromIssue(issue)"
+                    >
+                      <strong>查看处方明细</strong>
+                      <small>核对正式出院带药处方并定位对照药品</small>
+                    </button>
+                    <button
+                      type="button"
+                      class="record-evidence-button"
+                      data-testid="discharge-080102-view-discharge-record"
+                      @click="openDischargeRecordFromIssue(issue)"
+                    >
+                      <strong>查看出院记录原文</strong>
+                      <small>定位《出院记录》出院医嘱／用药指导段</small>
+                    </button>
+                  </div>
+                </section>
+                <section
                   v-if="issue.evidences.length"
                   class="record-result-evidence"
                 >
@@ -475,6 +556,7 @@ import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { ChevronDown, ClipboardCheck, FileSearch, Lightbulb, Scale, Target } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  getDischargePrescriptions,
   getEditableMedicalRecordDocument,
   getEditableMedicalRecordDocuments,
 } from '@/services/manual-case-sample-service'
@@ -482,8 +564,17 @@ import ReadonlyMedicalDocumentDirectory from '@/views/workstation-v4/customer-sa
 import ReadonlyMedicalDocumentContent from '@/views/workstation-v4/customer-sample-validation/ReadonlyMedicalDocumentContent.vue'
 import ReadonlyFrontpageContent from '@/views/workstation-v4/customer-sample-validation/ReadonlyFrontpageContent.vue'
 import ReadonlyMedicalOrderTable from '@/views/workstation-v4/customer-sample-validation/ReadonlyMedicalOrderTable.vue'
+import ReadonlyDischargePrescriptionTable, {
+  type DischargePrescriptionFocusTarget,
+} from '@/views/workstation-v4/customer-sample-validation/ReadonlyDischargePrescriptionTable.vue'
 import SingleRecordQcResultPanel from '@/views/workstation-v4/customer-sample-validation/SingleRecordQcResultPanel.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import {
+  DISCHARGE_PRESCRIPTION_DOC_KEY,
+  extractDischarge080102CompareContext,
+  findDischargeOrderSectionLocation,
+  isDischarge080102Rule,
+} from '@/views/workstation-v4/customer-sample-validation/dischargePrescriptionDisplay'
 import {
   deduplicateMedicalDocumentSections,
   displayMedicalDocumentSectionText,
@@ -497,7 +588,10 @@ import {
   resolveMedicalDocumentTypeLabel,
 } from '@/views/workstation-v4/customer-sample-validation/medicalDocumentDisplay'
 import { resolveSafeMedicalSectionLabel } from '@/utils/medicalFieldLabels'
-import type { EditableMedicalRecordDocument } from '@/views/workstation-v4/customer-sample-validation/types'
+import type {
+  DischargePrescriptionResult,
+  EditableMedicalRecordDocument,
+} from '@/views/workstation-v4/customer-sample-validation/types'
 import { groupPdfDocumentVersions } from '@/views/workstation-v4/customer-sample-validation/pdfDocumentVersions'
 import {
   buildSingleRecordQcResultItems,
@@ -575,6 +669,8 @@ let orderRequest: Promise<void> | undefined
 let documentSelectionSequence = 0
 const loadError = ref('')
 const contentLoadError = ref('')
+const historicalDischargeRecordNotice = ref('')
+const dischargeRecordMissingNotice = ref('')
 const fallbackToCurrentActive = ref(false)
 const fallbackNotice = ref('')
 const contentLoadingKey = ref('')
@@ -589,6 +685,26 @@ const recordScroller = ref<HTMLElement | null>(null)
 const highlightElement = ref<HTMLElement | null>(null)
 let loadGeneration = 0
 const documentRequests = new Map<string, ReturnType<typeof getEditableMedicalRecordDocument>>()
+const dischargePrescriptionResult = ref<DischargePrescriptionResult | null>(null)
+const dischargePrescriptionLoading = ref(false)
+const dischargePrescriptionError = ref('')
+const dischargePrescriptionFocus = ref<DischargePrescriptionFocusTarget | null>(null)
+let prescriptionRequest: Promise<void> | undefined
+let prescriptionFocusNonce = 0
+const dischargePrescriptionEnabled = computed(() => Boolean(String(props.visitId || '').trim()))
+const isDischargePrescriptionSelected = computed(
+  () => selectedDocumentKey.value === DISCHARGE_PRESCRIPTION_DOC_KEY,
+)
+const dischargePrescriptionDirectoryState = computed(() => {
+  if (dischargePrescriptionLoading.value) return 'loading'
+  if (dischargePrescriptionError.value) return 'failed'
+  const status = dischargePrescriptionResult.value?.availability_status
+  if (status === 'available' || status === 'incomplete' || status === 'items_missing') return 'loaded'
+  if (status === 'empty') return 'empty'
+  if (status === 'not_retained') return 'not_retained'
+  if (status === 'material_missing' || status === 'validity_unverifiable') return 'material_missing'
+  return 'idle'
+})
 
 const STATUS_PRIORITY: Record<string, number> = {
   non_compliant: 0,
@@ -692,6 +808,14 @@ const contentLoading = computed(
 )
 const locationMessage = computed(() => {
   if (loading.value) return '正在读取文书目录'
+  if (isDischargePrescriptionSelected.value) {
+    if (dischargePrescriptionLoading.value) return '正在读取出院带药处方'
+    if (dischargePrescriptionError.value) return '处方读取失败'
+    if (dischargePrescriptionResult.value?.availability_status === 'not_retained') {
+      return '历史快照未保存处方明细'
+    }
+    return '查看出院带药处方'
+  }
   if (contentLoading.value) return '正在读取当前文书'
   if (contentLoadError.value) return '当前文书读取失败'
   if (loadError.value) return '原文读取失败'
@@ -834,8 +958,18 @@ function buildQuoteCandidates(value: string) {
     )
 }
 
-function findQuoteRange(document: EditableMedicalRecordDocument, quote: string) {
-  const normalizedDocument = buildNormalizedText(document.content || '')
+function findQuoteRange(
+  document: EditableMedicalRecordDocument,
+  quote: string,
+  bounds?: { start: number; end: number } | null,
+) {
+  const fullContent = document.content || ''
+  const sliceStart = bounds ? Math.max(0, Math.min(bounds.start, fullContent.length)) : 0
+  const sliceEnd = bounds
+    ? Math.max(sliceStart, Math.min(bounds.end, fullContent.length))
+    : fullContent.length
+  const scopedContent = fullContent.slice(sliceStart, sliceEnd)
+  const normalizedDocument = buildNormalizedText(scopedContent)
   for (const candidate of buildQuoteCandidates(quote)) {
     const normalizedQuote = buildNormalizedText(candidate).normalized
     const index = normalizedDocument.normalized.indexOf(normalizedQuote)
@@ -843,8 +977,11 @@ function findQuoteRange(document: EditableMedicalRecordDocument, quote: string) 
     const start = normalizedDocument.positions[index]
     const lastPosition = normalizedDocument.positions[index + normalizedQuote.length - 1]
     if (start === undefined || lastPosition === undefined) continue
-    const trailingCharacter = Array.from((document.content || '').slice(lastPosition))[0] || ''
-    return { start, end: lastPosition + trailingCharacter.length }
+    const trailingCharacter = Array.from(scopedContent.slice(lastPosition))[0] || ''
+    return {
+      start: sliceStart + start,
+      end: sliceStart + lastPosition + trailingCharacter.length,
+    }
   }
   return null
 }
@@ -961,16 +1098,28 @@ function matchDocumentByIdWithOverride(evidence: QCRecordCompareEvidence): Docum
       return null
     }
     if (referencedDocuments.length === 1) return { document: referencedDocuments[0] }
-    if (referencedDocuments.length > 1) return null
+    return null
   }
   const sourceId = normalizeReference(evidence.source_document_id)
   if (!sourceId) return null
-  const sourceDocument = documents.value.find(
+  const sourceTypes = [evidence.source_document_type, evidence.source_table]
+    .map(normalizeReference)
+    .filter(Boolean)
+  const idMatches = documents.value.filter(
     (document) =>
       normalizeReference(document.source_document_id) === sourceId ||
       normalizeReference(document.key) === sourceId,
   )
-  return sourceDocument ? { document: sourceDocument } : null
+  if (sourceTypes.length) {
+    const typedIdMatches = idMatches.filter((document) =>
+      [document.document_type, document.source_table]
+        .map(normalizeReference)
+        .some((type) => type && sourceTypes.includes(type)),
+    )
+    if (typedIdMatches.length === 1) return { document: typedIdMatches[0] }
+    return null
+  }
+  return idMatches.length === 1 ? { document: idMatches[0] } : null
 }
 
 function hasStructuredReportFallback(document: EditableMedicalRecordDocument) {
@@ -1049,14 +1198,19 @@ function applyMaterialFallbackMetadata(data: unknown) {
 async function ensureDocumentLoaded(
   documentKey: string,
   renderOverride?: { sourceDocumentId: string; sourceRef?: string },
+  options?: { strictHistorical?: boolean },
 ) {
+  const strictHistorical = Boolean(options?.strictHistorical)
   const summary = documents.value.find((document) => document.key === documentKey)
   if (!summary) return null
   if (isMedicalOrderDocument(summary)) return summary
   const currentClinicalSurgery = props.sourceView === 'current' && Boolean(summary.clinical_surgery_version)
   if (!currentClinicalSurgery) {
     if (props.providedDocuments !== undefined || props.sourceView === 'current') return summary
-    if (!renderOverride && isDocumentLoaded(summary)) return summary
+    if (!strictHistorical && !renderOverride && isDocumentLoaded(summary)) return summary
+    if (strictHistorical && !fallbackToCurrentActive.value && !renderOverride && isDocumentLoaded(summary)) {
+      return summary
+    }
   }
   if (!summary.execution_domain && !props.lazyResultDocuments) {
     if (selectedDocumentKey.value === documentKey) {
@@ -1069,10 +1223,12 @@ async function ensureDocumentLoaded(
   if (selectedDocumentKey.value === documentKey) {
     contentLoadingKey.value = documentKey
     contentLoadError.value = ''
+    historicalDischargeRecordNotice.value = ''
   }
-  const requestKey = renderOverride?.sourceDocumentId
+  const baseRequestKey = renderOverride?.sourceDocumentId
     ? `${documentKey}::${renderOverride.sourceDocumentId}`
     : documentKey
+  const requestKey = strictHistorical ? `${baseRequestKey}::strict-historical` : baseRequestKey
   let request = documentRequests.get(requestKey)
   try {
     if (!request) {
@@ -1086,7 +1242,7 @@ async function ensureDocumentLoaded(
           ? { ...summary, source_document_id: summary.key }
           : summary
       const useHistoricalFallback = Boolean(
-        props.lazyResultDocuments && props.jobId && props.sourceView !== 'current',
+        !strictHistorical && props.lazyResultDocuments && props.jobId && props.sourceView !== 'current',
       )
       request = (async () => {
         const initialResult = await getEditableMedicalRecordDocument(props.visitId, renderSummary, {
@@ -1099,7 +1255,12 @@ async function ensureDocumentLoaded(
           patient_id: String(props.patientId || '').trim() || undefined,
           visit_id: String(props.visitId || '').trim(),
         })
-        if (!initialResult.success && props.jobId && isHistoricalSnapshotNotRetained(initialResult)) {
+        if (
+          !strictHistorical &&
+          !initialResult.success &&
+          props.jobId &&
+          isHistoricalSnapshotNotRetained(initialResult)
+        ) {
           const fallbackResult = await getEditableMedicalRecordDocument(
             props.visitId,
             renderSummary,
@@ -1124,9 +1285,27 @@ async function ensureDocumentLoaded(
     if (generation !== loadGeneration) return null
     if (!result.success || !result.data) {
       if (selectedDocumentKey.value === documentKey) {
-        contentLoadError.value = localizeDocumentError(result.message, '读取当前文书失败')
+        if (strictHistorical && isHistoricalSnapshotNotRetained(result)) {
+          historicalDischargeRecordNotice.value = '本次质控未保存可查看的出院记录原文'
+          locationState.value = 'missing'
+        } else {
+          contentLoadError.value = localizeDocumentError(result.message, '读取当前文书失败')
+        }
       }
       return null
+    }
+    const returnedFallback = Boolean(
+      (result.data as { material_source_fallback?: unknown }).material_source_fallback === true,
+    )
+    if (returnedFallback) {
+      applyMaterialFallbackMetadata(result.data)
+      if (strictHistorical) {
+        if (selectedDocumentKey.value === documentKey) {
+          historicalDischargeRecordNotice.value = '本次质控未保存可查看的出院记录原文'
+          locationState.value = 'missing'
+        }
+        return null
+      }
     }
     const loadedDocument = {
       ...summary,
@@ -1204,6 +1383,9 @@ async function applyLocatedDocument(
   sequence?: number,
 ) {
   selectedDocumentKey.value = document.key
+  contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   const isOrderDoc = isMedicalOrderDocument(document)
   const isFrontpageDoc = document.document_type === 'mr' && Boolean(document.frontpage_display)
   const isStructuredReportDoc = hasStructuredReportFallback(document)
@@ -1381,6 +1563,263 @@ async function locateSingleRecordEvidence(evidence: SingleRecordQcEvidence) {
   await locateEvidence(toCompareEvidence(evidence))
 }
 
+function loadDischargePrescriptions(options: { force?: boolean } = {}) {
+  if (dischargePrescriptionLoading.value && prescriptionRequest) {
+    return prescriptionRequest
+  }
+  if (!options.force && dischargePrescriptionResult.value && !dischargePrescriptionError.value) {
+    return Promise.resolve()
+  }
+  const visitId = String(props.visitId || '').trim()
+  if (!visitId) {
+    dischargePrescriptionError.value = '缺少可读取处方的住院就诊标识'
+    return Promise.resolve()
+  }
+  const generation = loadGeneration
+  const jobId = String(props.jobId || '').trim()
+  const recordRef = String(props.recordRef || '').trim()
+  const useHistoricalSnapshot = Boolean(jobId && props.sourceView !== 'current')
+  dischargePrescriptionLoading.value = true
+  dischargePrescriptionError.value = ''
+  prescriptionRequest = (async () => {
+    try {
+      const result = await getDischargePrescriptions(visitId, {
+        institute_id: String(props.instituteId || '').trim() || undefined,
+        patient_id: String(props.patientId || '').trim() || undefined,
+        visit_id: visitId,
+        source_view: useHistoricalSnapshot ? 'saved' : 'current',
+        ...(useHistoricalSnapshot ? { job_id: jobId } : {}),
+        ...(useHistoricalSnapshot && recordRef ? { record_ref: recordRef } : {}),
+      })
+      if (generation !== loadGeneration) return
+      if (!result.success || !result.data) {
+        dischargePrescriptionError.value = result.message || '读取出院带药处方失败'
+        return
+      }
+      dischargePrescriptionResult.value = result.data
+    } catch {
+      if (generation === loadGeneration) {
+        dischargePrescriptionError.value = '读取出院带药处方失败'
+      }
+    } finally {
+      if (generation === loadGeneration) {
+        dischargePrescriptionLoading.value = false
+        prescriptionRequest = undefined
+      }
+    }
+  })()
+  return prescriptionRequest
+}
+
+async function openDischargePrescriptionCompare(
+  facts?: Record<string, unknown>,
+  conclusion?: string,
+) {
+  ++documentSelectionSequence
+  const context = extractDischarge080102CompareContext(facts, conclusion)
+  dischargePrescriptionFocus.value = {
+    targetDrugNames: context.targetDrugNames,
+    summaryText: context.summaryText,
+    requestNonce: ++prescriptionFocusNonce,
+  }
+  selectedDocumentKey.value = DISCHARGE_PRESCRIPTION_DOC_KEY
+  contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
+  matchedRange.value = null
+  matchedSectionKey.value = ''
+  locationState.value = 'idle'
+  mobileTab.value = 'record'
+  await loadDischargePrescriptions()
+}
+
+async function openDischargePrescriptionFromSingleRecord(item: SingleRecordQcResultItem) {
+  await openDischargePrescriptionCompare(item.customer_display_facts, item.conclusion)
+}
+
+async function openDischargePrescriptionFromIssue(issue: QCRecordCompareIssue) {
+  await openDischargePrescriptionCompare(
+    issue.customer_display_facts,
+    issue.summary || issue.conclusion,
+  )
+}
+
+function isDischargeRecordDocument(document: EditableMedicalRecordDocument): boolean {
+  return [document.document_type, document.source_table].some(
+    (type) => normalizeReference(type) === 'discharge_record',
+  )
+}
+
+function matchDischargeRecordDocument(evidence: QCRecordCompareEvidence): DocumentMatch | null {
+  const dischargeDocs = documents.value.filter(isDischargeRecordDocument)
+  const sourceRef = normalizeReference(evidence.source_ref)
+  if (sourceRef) {
+    const directMatches = dischargeDocs.filter(
+      (document) => normalizeReference(document.source_ref) === sourceRef,
+    )
+    const aliasMatches = dischargeDocs.flatMap((document) =>
+      (document.source_document_aliases || [])
+        .filter(
+          (alias) =>
+            normalizeReference(alias.source_ref) === sourceRef &&
+            (!alias.source_document_type ||
+              normalizeReference(alias.source_document_type) === 'discharge_record'),
+        )
+        .map((alias) => ({ document, alias })),
+    )
+    if (directMatches.length > 1 || aliasMatches.length > 1) return null
+    if (aliasMatches.length === 1) {
+      const { document, alias } = aliasMatches[0]
+      const rendersListedDocument = alias.source_document_id === document.source_document_id
+      if (directMatches[0] && (directMatches[0] !== document || !rendersListedDocument)) {
+        return null
+      }
+      if (rendersListedDocument) return { document }
+      return {
+        document,
+        renderSourceDocumentId: alias.source_document_id,
+        renderSourceRef: alias.source_ref,
+      }
+    }
+    if (directMatches.length === 1) return { document: directMatches[0] }
+    // 显式 source_ref 未命中任何出院记录时立即停止，绝不回退按同号匹配入院记录等其他文书。
+    return null
+  }
+
+  const sourceId = normalizeReference(evidence.source_document_id)
+  if (sourceId) {
+    const idMatches = dischargeDocs.filter(
+      (document) =>
+        normalizeReference(document.source_document_id) === sourceId ||
+        normalizeReference(document.key) === sourceId,
+    )
+    return idMatches.length === 1 ? { document: idMatches[0] } : null
+  }
+  return null
+}
+
+async function openDischargeRecordTarget(options: {
+  dischargeEvidence?: QCRecordCompareEvidence
+  quotes?: string[]
+}) {
+  const sequence = ++documentSelectionSequence
+  dischargePrescriptionFocus.value = null
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
+  const isHistoricalMode = Boolean(String(props.jobId || '').trim() && props.sourceView !== 'current')
+
+  // 历史结果核对严禁用当前病历替代原任务快照；目录已回退当前资料时直接提示未留存。
+  if (isHistoricalMode && fallbackToCurrentActive.value) {
+    selectedDocumentKey.value = ''
+    contentLoadError.value = ''
+    historicalDischargeRecordNotice.value = '本次质控未保存可查看的出院记录原文'
+    matchedRange.value = null
+    matchedSectionKey.value = ''
+    locationState.value = 'missing'
+    mobileTab.value = 'record'
+    return
+  }
+
+  const exactMatch = options.dischargeEvidence
+    ? matchDischargeRecordDocument(options.dischargeEvidence)
+    : null
+  let summary = exactMatch?.document || null
+  let renderOverride = exactMatch?.renderSourceDocumentId
+    ? {
+        sourceDocumentId: exactMatch.renderSourceDocumentId,
+        sourceRef: exactMatch.renderSourceRef,
+      }
+    : undefined
+
+  // 证据已指定 source_ref 或 source_document_id 且未命中时，禁止用目录里另一份出院记录代替。
+  const hasExplicitDocumentIdentifier = Boolean(
+    options.dischargeEvidence &&
+      (normalizeReference(options.dischargeEvidence.source_ref) ||
+        normalizeReference(options.dischargeEvidence.source_document_id)),
+  )
+  if (!summary && !hasExplicitDocumentIdentifier) {
+    const dischargeDocs = pdfDocumentDirectory.value.primaryDocuments.filter(
+      isDischargeRecordDocument,
+    )
+    if (dischargeDocs.length === 1) {
+      summary = dischargeDocs[0]
+      renderOverride = undefined
+    }
+  }
+
+  if (!summary) {
+    selectedDocumentKey.value = ''
+    contentLoadError.value = ''
+    dischargeRecordMissingNotice.value = '未在病历目录中定位到该次判定引用的出院记录原文'
+    locationState.value = 'missing'
+    matchedRange.value = null
+    matchedSectionKey.value = ''
+    mobileTab.value = 'record'
+    return
+  }
+
+  selectedDocumentKey.value = summary.key
+  contentLoadError.value = ''
+  matchedRange.value = null
+  matchedSectionKey.value = ''
+  locationState.value = 'idle'
+  mobileTab.value = 'record'
+  const loadedDoc = await ensureDocumentLoaded(summary.key, renderOverride, {
+    strictHistorical: isHistoricalMode,
+  })
+  if (!loadedDoc || sequence !== documentSelectionSequence) return
+
+  // 先锁定出院医嘱/用药指导段，再仅在段内匹配引文，避免先命中前文诊疗经过。
+  const orderLocation = findDischargeOrderSectionLocation(loadedDoc)
+  const realQuotes = [
+    String(options.dischargeEvidence?.quote || '').trim(),
+    ...(options.quotes || []),
+  ].filter(Boolean)
+  let quoteRange: { start: number; end: number } | null = null
+  if (orderLocation.sectionRange) {
+    for (const quote of realQuotes) {
+      quoteRange = findQuoteRange(loadedDoc, quote, orderLocation.sectionRange)
+      if (quoteRange) break
+    }
+  }
+  await applyLocatedDocument(
+    loadedDoc,
+    quoteRange || orderLocation.headingRange,
+    orderLocation.sectionKey,
+    sequence,
+  )
+}
+
+async function openDischargeRecordFromSingleRecord(item: SingleRecordQcResultItem) {
+  const dischargeEvidenceRaw = displayEvidenceForSingleRecord(item).find(
+    (entry) => normalizeReference(entry.source_type) === 'discharge_record',
+  )
+  const context = extractDischarge080102CompareContext(
+    item.customer_display_facts,
+    item.conclusion,
+  )
+  await openDischargeRecordTarget({
+    dischargeEvidence: dischargeEvidenceRaw ? toCompareEvidence(dischargeEvidenceRaw) : undefined,
+    quotes: context.quotes,
+  })
+}
+
+async function openDischargeRecordFromIssue(issue: QCRecordCompareIssue) {
+  const dischargeEvidence = issue.evidences.find((entry) =>
+    [entry.source_document_type, entry.source_table].some(
+      (type) => normalizeReference(type) === 'discharge_record',
+    ),
+  )
+  const context = extractDischarge080102CompareContext(
+    issue.customer_display_facts,
+    issue.summary || issue.conclusion,
+  )
+  await openDischargeRecordTarget({
+    dischargeEvidence,
+    quotes: context.quotes,
+  })
+}
+
 async function selectSingleRecordResult(key: string) {
   const result = singleRecordViewItems.value.find((item) => item.key === key)
   const evidence = result ? displayEvidenceForSingleRecord(result)[0] : undefined
@@ -1488,9 +1927,17 @@ async function selectDocument(documentKey: string) {
   ++documentSelectionSequence
   selectedDocumentKey.value = documentKey
   contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   matchedRange.value = null
   matchedSectionKey.value = ''
   locationState.value = 'idle'
+  if (documentKey === DISCHARGE_PRESCRIPTION_DOC_KEY) {
+    dischargePrescriptionFocus.value = null
+    mobileTab.value = 'record'
+    await loadDischargePrescriptions()
+    return
+  }
   const summary = documents.value.find((document) => document.key === documentKey)
   if (summary && isMedicalOrderDocument(summary)) return
   await ensureDocumentLoaded(documentKey)
@@ -1614,6 +2061,11 @@ async function loadDocuments() {
   ++documentSelectionSequence
   ordersLoadState.value = undefined
   orderRequest = undefined
+  dischargePrescriptionResult.value = null
+  dischargePrescriptionLoading.value = false
+  dischargePrescriptionError.value = ''
+  dischargePrescriptionFocus.value = null
+  prescriptionRequest = undefined
   documents.value = []
   selectedDocumentKey.value = ''
   matchedRange.value = null
@@ -1621,6 +2073,8 @@ async function loadDocuments() {
   locationState.value = 'idle'
   loadError.value = ''
   contentLoadError.value = ''
+  historicalDischargeRecordNotice.value = ''
+  dischargeRecordMissingNotice.value = ''
   fallbackToCurrentActive.value = false
   fallbackNotice.value = ''
   contentLoadingKey.value = ''
@@ -1750,6 +2204,9 @@ watch(
 onBeforeUnmount(() => {
   loadGeneration += 1
   ++documentSelectionSequence
+  prescriptionRequest = undefined
+  dischargePrescriptionLoading.value = false
+  dischargePrescriptionResult.value = null
   documentRequests.clear()
   documents.value = []
 })
@@ -2501,5 +2958,9 @@ onBeforeUnmount(() => {
 .record-result-entry.is-active {
   border-color: var(--mq-brand-600);
   box-shadow: 0 0 0 3px rgba(10, 108, 255, 0.1);
+}
+.record-compare-080102-actions {
+  display: grid;
+  gap: 8px;
 }
 </style>

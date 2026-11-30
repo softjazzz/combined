@@ -231,8 +231,32 @@
           v-if="isDocumentGroupExpandedForItem(item.key)"
           class="result-footer"
         >
+          <div
+            v-if="isDischarge080102Rule(item.rule_id)"
+            class="result-footer-actions"
+            data-testid="discharge-080102-actions"
+          >
+            <button
+              type="button"
+              class="result-locate-btn"
+              data-testid="discharge-080102-view-prescription"
+              @click="openDischargePrescription(item)"
+            >
+              <FileText :size="13" aria-hidden="true" />
+              <span>查看处方明细</span>
+            </button>
+            <button
+              type="button"
+              class="result-locate-btn"
+              data-testid="discharge-080102-view-discharge-record"
+              @click="openDischargeRecord(item)"
+            >
+              <FileText :size="13" aria-hidden="true" />
+              <span>查看出院记录原文</span>
+            </button>
+          </div>
           <button
-            v-if="primaryEvidence(item)"
+            v-else-if="primaryEvidence(item)"
             type="button"
             class="result-locate-btn"
             data-testid="single-record-quick-locate"
@@ -598,6 +622,7 @@ import {
   copyQcResultDebugText,
   type QcResultDebugContext,
 } from './qcResultDebugExport'
+import { isDischarge080102Rule } from './dischargePrescriptionDisplay'
 
 const props = withDefaults(
   defineProps<{
@@ -626,6 +651,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'select', key: string): void
   (event: 'locate-evidence', evidence: SingleRecordQcEvidence): void
+  (event: 'open-discharge-prescription', item: SingleRecordQcResultItem): void
+  (event: 'open-discharge-record', item: SingleRecordQcResultItem): void
   (event: 'submit-feedback', ruleId: string, input: SaveQcResultFeedbackInput): void
 }>()
 
@@ -1156,6 +1183,25 @@ function locatePrimaryEvidence(item: SingleRecordQcResultViewItem) {
   const target = primaryEvidence(item)
   if (!target) return
   locateEvidenceItem(item, target)
+}
+
+function openDischargePrescription(item: SingleRecordQcResultViewItem) {
+  activeItemKey.value = item.key
+  activeEvidenceKey.value = ''
+  markReviewed(item.key)
+  emit('open-discharge-prescription', item)
+}
+
+function openDischargeRecord(item: SingleRecordQcResultViewItem) {
+  activeItemKey.value = item.key
+  const dischargeEvidence =
+    displayEvidence(item).find((entry) => entry.source_type === 'discharge_record') ||
+    primaryEvidence(item)
+  activeEvidenceKey.value = dischargeEvidence
+    ? evidenceIdentity(item.key, dischargeEvidence)
+    : ''
+  markReviewed(item.key)
+  emit('open-discharge-record', item)
 }
 
 function documentGroupForItem(itemKey: string) {
@@ -2375,6 +2421,15 @@ watch(
   background: rgba(10, 108, 255, 0.14);
   color: var(--mq-brand-700, #0052cc);
   box-shadow: 0 0 0 2px rgba(10, 108, 255, 0.12);
+}
+
+.result-footer-actions {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 </style>
 

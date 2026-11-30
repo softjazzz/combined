@@ -267,7 +267,12 @@
             :rules="customerTopIssueRules"
             :total-records="customerReviewRecords.length"
           />
-          <BatchRecordReviewPanel :records="customerReviewRecords" :confirmed-only="confirmedResultsOnly" />
+          <BatchRecordReviewPanel
+            :records="customerReviewRecords"
+            :confirmed-only="confirmedResultsOnly"
+            :enable-record-comparison="enableRecordComparison"
+            @open-compare="openRecordCompareFromReview"
+          />
         </template>
         <div
           v-else
@@ -287,6 +292,14 @@
               </span>
             </div>
             <div class="drawer-section-actions">
+              <a-button
+                v-if="confirmedResultsOnly && issueViewMode === 'compare'"
+                size="small"
+                data-testid="batch-compare-back-to-records"
+                @click="issueViewMode = 'business'"
+              >
+                返回病历列表
+              </a-button>
               <a-radio-group v-if="!confirmedResultsOnly" v-model:value="issueViewMode" size="small">
                 <a-radio-button value="business"> 业务视图 </a-radio-button>
                 <a-radio-button
@@ -416,6 +429,9 @@
               :visit-id="recordCompareCoordinates.visitId"
               :institute-id="recordCompareCoordinates.instituteId"
               :patient-id="recordCompareCoordinates.patientId"
+              :job-id="batchJobDetail?.id || ''"
+              :record-ref="recordCompareCoordinates.recordRef"
+              source-view="saved"
               :issues="recordCompareIssues"
               :active-issue-key="selectedBusinessIssueKey"
               @select-issue="selectRecordCompareIssue"
@@ -2183,6 +2199,7 @@ const {
   selectedIssuePatientContext,
   selectedIssueRecordKey,
   selectRecordCompareIssue,
+  openRecordCompareFromReview,
   shouldShowIssueRecordGroupHeader,
   showAllStatuses,
   showResultReviewOverview,
