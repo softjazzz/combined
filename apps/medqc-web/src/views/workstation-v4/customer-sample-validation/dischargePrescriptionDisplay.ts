@@ -129,32 +129,68 @@ function classifyItemDrugMatch(target: string, item: DischargePrescriptionItem):
     return 'exact'
   }
 
-  // 按“含量”和“包装数量”分别比较：
-  // 1) 任一来源在同一维度明确写出且与目标矛盾 -> 冲突排除（含“药名 5mg、规格栏 10mg/片”）；
-  // 2) 允许规格栏补足药名省略的包装数量（如药名“合成药（40mg）” + 规格栏“40mg×200粒”）；
-  // 3) 规格缺失时不以单次剂量排除，保留同名候选供人工核对。
+  // 按“含量”和“包装数量”逐字段比较（严禁合并 generic_name / brand_name 掩盖字段间矛盾）：
+  // 1) 结构化规格列明确与目标矛盾，或全部带该维度的名称字段均与目标矛盾 -> 排除（'none'）；
+  // 2) 不同名称字段在同一维度互相矛盾（如通用名 40mg、商品名 80mg）-> 保留人工候选（'ambiguous'），取消自动高亮；
+  // 3) 各字段互补且无矛盾、共同满足目标全部维度 -> 唯一命中（'exact'）；缺维度时保留人工候选。
   const structuredTokens = extractSplitSpecTokens(item.specification)
-  const nameTokens = extractSplitSpecTokens(nameCandidates.join(' '))
+  const uniqueNameCandidates = Array.from(new Set(nameCandidates.map((name) => name.trim())))
+  const perNameTokens = uniqueNameCandidates.map((candidate) => extractSplitSpecTokens(candidate))
 
-  if (targetTokens.strength.size > 0) {
-    if (structuredTokens.strength.size > 0 && !isSubset(targetTokens.strength, structuredTokens.strength)) {
+  let hasInternalFieldConflict = false
+
+  const evaluateDimension = (
+    targetSet: Set<string>,
+    structuredSet: Set<string>,
+    nameSets: Set<string>[],
+  ): 'none' | 'conflict_candidate' | 'ok' => {
+    if (targetSet.size === 0) return 'ok'
+    if (structuredSet.size > 0 && !isSubset(targetSet, structuredSet)) {
       return 'none'
     }
-    if (nameTokens.strength.size > 0 && !isSubset(targetTokens.strength, nameTokens.strength)) {
-      return 'none'
+    const nonEmptyNameSets = nameSets.filter((set) => set.size > 0)
+    if (nonEmptyNameSets.length > 0) {
+      let matched = 0
+      let conflicted = 0
+      for (const set of nonEmptyNameSets) {
+        if (isSubset(targetSet, set)) matched += 1
+        else conflicted += 1
+      }
+      if (conflicted > 0) {
+        return matched > 0 || (structuredSet.size > 0 && isSubset(targetSet, structuredSet))
+          ? 'conflict_candidate'
+          : 'none'
+      }
     }
-  }
-  if (targetTokens.count.size > 0) {
-    if (structuredTokens.count.size > 0 && !isSubset(targetTokens.count, structuredTokens.count)) {
-      return 'none'
-    }
-    if (nameTokens.count.size > 0 && !isSubset(targetTokens.count, nameTokens.count)) {
-      return 'none'
-    }
+    return 'ok'
   }
 
-  const combinedStrength = new Set<string>([...structuredTokens.strength, ...nameTokens.strength])
-  const combinedCount = new Set<string>([...structuredTokens.count, ...nameTokens.count])
+  const strengthCheck = evaluateDimension(
+    targetTokens.strength,
+    structuredTokens.strength,
+    perNameTokens.map((tokens) => tokens.strength),
+  )
+  if (strengthCheck === 'none') return 'none'
+  if (strengthCheck === 'conflict_candidate') hasInternalFieldConflict = true
+
+  const countCheck = evaluateDimension(
+    targetTokens.count,
+    structuredTokens.count,
+    perNameTokens.map((tokens) => tokens.count),
+  )
+  if (countCheck === 'none') return 'none'
+  if (countCheck === 'conflict_candidate') hasInternalFieldConflict = true
+
+  if (hasInternalFieldConflict) {
+    return 'ambiguous'
+  }
+
+  const combinedStrength = new Set<string>(structuredTokens.strength)
+  const combinedCount = new Set<string>(structuredTokens.count)
+  for (const tokens of perNameTokens) {
+    tokens.strength.forEach((token) => combinedStrength.add(token))
+    tokens.count.forEach((token) => combinedCount.add(token))
+  }
 
   const strengthSatisfied =
     targetTokens.strength.size === 0 || isSubset(targetTokens.strength, combinedStrength)
@@ -285,7 +321,7 @@ export function matchDischargePrescriptionRows(
       candidateItems: combined.map(({ group, item }) => toCandidateItem(group, item)),
       reasonText:
         combined.length === 1
-          ? '目标药品含规格限定而处方明细未标注规格，未自动高亮，请核对下方候选项。'
+          ? '目标药品存在规格未标注或字段规格不一致，未自动高亮，请核对下方候选项。'
           : `匹配到 ${combined.length} 条候选处方明细（存在同名多条或多项结果），未自动选定首条，请选择候选项核对。`,
     }
   }

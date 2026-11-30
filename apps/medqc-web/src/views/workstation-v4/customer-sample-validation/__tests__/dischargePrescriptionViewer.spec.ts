@@ -1309,6 +1309,33 @@ describe('出院带药处方查看与质控证据对照', () => {
     )
     expect(countConflict.mode).toBe('none')
     expect(countConflict.focusedItemKey).toBe('')
+
+    // 5. 通用名写 40mg、商品名写 80mg、规格栏写 200粒 -> 名称字段间规格矛盾，保留候选供人工核对并取消自动高亮
+    const genericVsBrandConflict = matchDischargePrescriptionRows(
+      [
+        {
+          prescription_id: 'RX-NAME-CONFLICT',
+          items: [
+            {
+              item_key: 'RX-NAME-CONFLICT::1',
+              prescription_id: 'RX-NAME-CONFLICT',
+              drug_name: '合成药（40mg）',
+              generic_name: '合成药（40mg）',
+              brand_name: '合成药（80mg）',
+              specification: '200粒',
+              single_dose_display: '6丸',
+              route: '舌下含服',
+              frequency: '必要时',
+            },
+          ],
+        },
+      ],
+      ['合成药（40mg×200粒）'],
+    )
+    expect(genericVsBrandConflict.mode).toBe('candidates')
+    expect(genericVsBrandConflict.focusedItemKey).toBe('')
+    expect(genericVsBrandConflict.candidateItems).toHaveLength(1)
+    expect(genericVsBrandConflict.candidateItems[0].itemKey).toBe('RX-NAME-CONFLICT::1')
   })
 
   it('clears stale dischargeRecordMissingNotice when subsequent evidence navigation succeeds', async () => {
