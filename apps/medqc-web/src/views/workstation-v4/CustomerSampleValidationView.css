@@ -75,18 +75,18 @@
 
 .customer-sample-console {
   border: 1px solid var(--customer-sample-border);
-  border-radius: 20px;
+  border-radius: 18px;
   background: var(--customer-sample-surface);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.04),
     0 8px 22px rgba(0, 0, 0, 0.045);
-  padding: 20px;
+  padding: 0;
+  overflow: hidden;
   -webkit-backdrop-filter: blur(18px);
   backdrop-filter: blur(18px);
   transition:
     border-color 0.25s cubic-bezier(0.25, 0.1, 0.25, 1),
-    box-shadow 0.25s cubic-bezier(0.25, 0.1, 0.25, 1),
-    transform 0.25s cubic-bezier(0.25, 0.1, 0.25, 1);
+    box-shadow 0.25s cubic-bezier(0.25, 0.1, 0.25, 1);
 }
 
 .customer-sample-console:hover,
@@ -275,28 +275,43 @@
 
 .customer-sample-command-bar {
   display: grid;
-  grid-template-columns: minmax(240px, 320px) minmax(0, 544px);
+  grid-template-columns: minmax(220px, 290px) minmax(300px, 470px) minmax(0, 1fr);
   gap: 12px 20px;
   align-items: end;
+  padding: 14px 18px 13px;
+}
+
+.customer-sample-metrics-inline {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0;
+  min-height: 36px;
 }
 
 .customer-sample-scope-disclosure {
-  margin-top: 14px;
+  margin-top: 0;
   overflow: hidden;
-  border: 1px solid var(--customer-sample-border);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.68);
+  border: 0;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 0;
+  background: transparent;
 }
 
 .customer-sample-scope-summary {
   display: flex;
-  min-height: 46px;
+  min-height: 40px;
   align-items: center;
   gap: 10px;
-  padding: 0 14px;
+  padding: 0 18px;
   color: var(--customer-sample-text);
   cursor: pointer;
   list-style: none;
+  transition: background-color 150ms ease;
+}
+
+.customer-sample-scope-summary:hover {
+  background: rgba(15, 23, 42, 0.02);
 }
 
 .customer-sample-scope-summary::-webkit-details-marker {
@@ -508,15 +523,27 @@
 .customer-sample-rule-switcher {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px;
-  border: 1px solid var(--customer-sample-border);
-  border-radius: 12px;
-  background: rgba(0, 0, 0, 0.035);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.76);
-  padding: 2px;
+  gap: 3px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  border-radius: 11px;
+  background: rgba(15, 23, 42, 0.045);
+  padding: 3px;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1100px) {
+  .customer-sample-command-bar {
+    grid-template-columns: minmax(220px, 290px) minmax(0, 1fr);
+  }
+
+  .customer-sample-metrics-inline {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    min-height: auto;
+    padding-top: 2px;
+  }
+}
+
+@media (max-width: 760px) {
   .customer-sample-command-bar {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -529,22 +556,44 @@
 }
 
 .customer-sample-step {
+  position: relative;
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--customer-sample-muted);
+  align-items: baseline;
+  gap: 6px;
+  padding: 0 14px;
+  color: #64748b;
   font-size: 12px;
+  font-weight: 500;
   line-height: 18px;
+  white-space: nowrap;
+}
+
+.customer-sample-step:first-child {
+  padding-left: 0;
+}
+
+.customer-sample-step:last-child {
+  padding-right: 0;
+}
+
+.customer-sample-step + .customer-sample-step::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 20%;
+  bottom: 20%;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.09);
 }
 
 .customer-sample-step strong {
-  color: var(--customer-sample-text);
+  color: #0f172a;
   font-size: 15px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
-.customer-sample-step.is-ready,
-.customer-sample-step.is-active {
+.customer-sample-step.is-active strong {
   color: var(--customer-sample-primary);
 }
 
@@ -633,16 +682,41 @@
 }
 
 .customer-sample-status-strip {
-  margin-top: 16px;
+  margin-top: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
-  border: 1px solid rgba(0, 0, 0, 0.06);
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.68);
-  padding: 10px 12px;
+  gap: 8px 16px;
+  border: 0;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 0;
+  background: rgba(248, 250, 252, 0.52);
+  padding: 8px 18px;
+}
+
+.customer-sample-meta-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.customer-sample-meta-text {
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.customer-sample-meta-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.22);
+  flex: none;
 }
 
 .customer-sample-coverage-chip {
@@ -652,21 +726,21 @@
 .customer-sample-subtle-notice-badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
+  gap: 5px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 999px;
-  background: rgba(248, 250, 252, 0.92);
-  padding: 4px 10px;
-  color: #334155;
-  font-size: 12px;
-  font-weight: 600;
+  background: rgba(255, 255, 255, 0.85);
+  padding: 2px 8px;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 550;
   line-height: 18px;
   white-space: nowrap;
 }
 
 .customer-sample-subtle-notice-badge::before {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   flex: none;
   border-radius: 999px;
   background: #d97706;
@@ -677,24 +751,28 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
 }
 
 .customer-sample-internal-toggle {
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.72);
-  padding: 4px 10px;
-  color: rgba(29, 29, 31, 0.58);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  padding: 3px 9px;
+  color: #475569;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 550;
   line-height: 18px;
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
 }
 
 .customer-sample-internal-toggle:hover {
   border-color: rgba(10, 108, 255, 0.16);
-  background: rgba(234, 242, 255, 0.72);
+  background: rgba(10, 108, 255, 0.07);
   color: var(--mq-brand-600);
 }
 
