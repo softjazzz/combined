@@ -10514,7 +10514,11 @@ async def test_074_no_declaration_produces_no_display_facts_or_evidence():
 def test_074_structured_declaration_strips_signature_and_record_time() -> None:
     """入院记录诊断名尾部的签名与记录时间必须剥离；列表中的每项是独立的变更诊断。"""
 
-    assert module._diagnosis_change_declarations((
+    from app.services.luxian_0609.extended_document.diagnosis_change_family import (
+        diagnosis_change_declarations,
+    )
+
+    assert diagnosis_change_declarations((
         {
             "diagnosis_type": "补充诊断",
             "diagnosis_name": (
