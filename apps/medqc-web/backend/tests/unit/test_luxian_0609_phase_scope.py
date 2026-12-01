@@ -31,6 +31,7 @@ _CUSTOMER_EXCLUDED_IDS = frozenset(
 )
 _ACCEPTANCE_ONLY_IDS = frozenset(
     {
+        "LX0609-04-01-02", "LX0609-04-03-01", "LX0609-04-04-03",
         "LX0609-04-02-09",
         "LX0609-10-04-01",
         "LX0609-06-03-05", "LX0609-06-03-06",
