@@ -1,7 +1,14 @@
 import { ApiService } from '@/services/apiService'
 import { extractApiErrorMessageFromError, unwrapApiEnvelope } from '@/utils/api-envelope'
 
-export type AccountRole = 'admin' | 'qc_manager' | 'qc_staff' | 'coder' | 'doctor'
+export type AccountRole =
+  | 'admin'
+  | 'qc_manager'
+  | 'qc_staff'
+  | 'dept_qc'
+  | 'dept_director'
+  | 'coder'
+  | 'doctor'
 export interface ManagedAccount {
   id: string
   username: string

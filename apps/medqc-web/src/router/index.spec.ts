@@ -462,4 +462,20 @@ describe('旧设置页下线、调试路由收敛与 V5 super_admin/sync_admin �
       }
     }
   })
+
+  it('兼任 doctor + dept_qc 的科室只读账号直访医生沟通/反馈页时被守卫拦回首页，允许访问运行/终末结果页', async () => {
+    auth.roles.splice(0, auth.roles.length, 'doctor', 'dept_qc')
+    try {
+      for (const blocked of ['/workstation-v5/feedback', '/workstation-v5/case-communications']) {
+        await router.push(blocked)
+        expect(router.currentRoute.value.path).toBe('/workstation-v5')
+      }
+      for (const allowed of ['/workstation-v5/records/running', '/workstation-v5/records/final']) {
+        await router.push(allowed)
+        expect(router.currentRoute.value.path).toBe(allowed)
+      }
+    } finally {
+      auth.roles.splice(0, auth.roles.length, 'admin')
+    }
+  })
 })

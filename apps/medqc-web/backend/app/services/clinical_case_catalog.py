@@ -130,13 +130,13 @@ def _compile_shanghai_iso_ts_pg(element, compiler, **kw):
     col_sql = compiler.process(list(element.clauses)[0], **kw)
     trimmed = f"btrim(CAST({col_sql} AS TEXT))"
     naive_ts = (
-        f"CASE WHEN length({trimmed}) = 10 THEN {trimmed} || ' 00:00:00' "
-        f"ELSE replace(substr({trimmed}, 1, 19), 'T', ' ') END"
+        f"CASE WHEN length({trimmed}) = 10 THEN {trimmed} || ' 00:00:00.000000' "
+        f"ELSE to_char(CAST(replace({trimmed}, 'T', ' ') AS TIMESTAMP), 'YYYY-MM-DD HH24:MI:SS.US') END"
     )
     naive_guard = _pg_calendar_guard(trimmed, naive_ts)
     tz_guard = _pg_calendar_guard(
         trimmed,
-        f"to_char(CAST({trimmed} AS TIMESTAMP WITH TIME ZONE) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS')",
+        f"to_char(CAST({trimmed} AS TIMESTAMP WITH TIME ZONE) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS.US')",
     )
     return (
         "(CASE "
@@ -152,20 +152,34 @@ def _compile_shanghai_iso_ts_sqlite(element, compiler, **kw):
     col_sql = compiler.process(list(element.clauses)[0], **kw)
     trimmed = f"trim(CAST({col_sql} AS TEXT))"
     day_prefix = f"substr({trimmed}, 1, 10)"
-    return (
+    tail = f"substr({trimmed}, 21)"
+    tz_part = f"ltrim({tail}, '0123456789')"
+    # 剥离小数秒后再交由 SQLite datetime() 做时区转换，避免 .999999 在浮点换算时先进位到下一秒再拼回原微秒。
+    whole = (
+        f"(CASE WHEN substr({trimmed}, 20, 1) = '.' "
+        f"THEN substr({trimmed}, 1, 19) || {tz_part} "
+        f"ELSE {trimmed} END)"
+    )
+    frac6 = (
+        f"(CASE WHEN substr({trimmed}, 20, 1) = '.' "
+        f"THEN substr(substr({tail}, 1, length({tail}) - length({tz_part})) || '000000', 1, 6) "
+        "ELSE '000000' END)"
+    )
+    base_dt = (
         "(CASE "
         f"WHEN {col_sql} IS NULL THEN NULL "
         f"WHEN length({trimmed}) < 10 THEN NULL "
         f"WHEN {day_prefix} NOT GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' THEN NULL "
         f"WHEN date({day_prefix}, '+0 days') != {day_prefix} THEN NULL "
+        f"WHEN substr({trimmed}, 20, 1) = '.' AND length({tail}) = length({tz_part}) THEN NULL "
         f"WHEN length({trimmed}) = 10 THEN {day_prefix} || ' 00:00:00' "
         f"WHEN substr({trimmed}, 11, 1) NOT IN (' ', 'T', 't') THEN NULL "
-        f"WHEN upper(substr({trimmed}, -1, 1)) = 'Z' THEN datetime({trimmed}, '+8 hours') "
-        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]:[0-9][0-9]' THEN datetime({trimmed}, '+8 hours') "
-        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]' THEN datetime({trimmed} || ':00', '+8 hours') "
-        f"WHEN datetime({trimmed}) IS NOT NULL THEN datetime({trimmed}) "
-        "ELSE NULL END)"
+        f"WHEN upper(substr({trimmed}, -1, 1)) = 'Z' THEN datetime({whole}, '+8 hours') "
+        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]:[0-9][0-9]' THEN datetime({whole}, '+8 hours') "
+        f"WHEN substr({trimmed}, 12) GLOB '*[+-][0-9][0-9]' THEN datetime({whole} || ':00', '+8 hours') "
+        f"ELSE datetime({whole}) END)"
     )
+    return f"({base_dt} || '.' || {frac6})"
 
 
 @compiles(_ShanghaiISOTimestamp)
@@ -194,6 +208,71 @@ FIELDS = {
     "admission": ("admission_datetime", "admission_date"), "discharge": ("discharge_datetime", "discharge_time", "discharge_date"),
     "updated": ("last_modified_datetime", "last_modified_time", "record_datetime", "record_time"),
 }
+_DEPT_REVISION_TIME_COLUMNS = (
+    "last_modified_datetime",
+    "last_modified_time",
+    "update_time",
+    "record_datetime",
+    "record_time",
+)
+_DEPT_EVENT_TIME_COLUMNS = (
+    "discharge_datetime",
+    "discharge_time",
+    "discharge_date",
+    "admission_datetime",
+    "admission_date",
+)
+_DEPT_CONFLICT_SENTINEL = "__MEDQC_DEPT_CONFLICT__"
+
+
+def _normalize_catalog_dept_expr(expr):
+    cleaned = func.replace(
+        func.replace(
+            func.replace(
+                func.replace(cast(expr, String), "\u3000", " "),
+                "\t",
+                " ",
+            ),
+            "\r",
+            " ",
+        ),
+        "\n",
+        " ",
+    )
+    return func.nullif(
+        func.replace(
+            func.replace(func.trim(cleaned), "(", "（"),
+            ")",
+            "）",
+        ),
+        "",
+    )
+
+
+def _normalize_timestamp_col(col, *, is_pg: bool):
+    if is_pg and isinstance(col.type, DateTime):
+        if getattr(col.type, "timezone", False):
+            return func.to_char(
+                col.op("AT TIME ZONE")("Asia/Shanghai"),
+                "YYYY-MM-DD HH24:MI:SS.US",
+            )
+        return func.to_char(col, "YYYY-MM-DD HH24:MI:SS.US")
+    if is_pg and isinstance(col.type, Date):
+        return func.to_char(col, "YYYY-MM-DD").op("||")(literal(" 00:00:00.000000", String))
+    return func.nullif(func.trim(cast(col, String)), "")
+
+
+def _first_timestamp_expr(table: Table, aliases: tuple[str, ...], *, is_pg: bool):
+    candidates = [
+        _ShanghaiISOTimestamp(
+            _normalize_timestamp_col(table.c[key], is_pg=is_pg)
+        )
+        for key in aliases
+        if key in table.c
+    ]
+    if not candidates:
+        return literal(None, String)
+    return func.coalesce(*candidates) if len(candidates) > 1 else candidates[0]
 
 
 @lru_cache(maxsize=8)
@@ -210,8 +289,19 @@ def catalog(engine, *, include_frontpage=True):
         table = Table(name, metadata, schema="cdm", autoload_with=engine)
         if not set(KEYS) <= set(table.c.keys()):
             raise PipelineError("clinical_source_contract_incomplete", 503)
+        status_col_name = material_document_status_column(
+            source_table=name, source_columns=set(table.c.keys())
+        )
+        is_invalid_doc = (
+            func.trim(cast(table.c[status_col_name], String)).in_(
+                EXPLICITLY_INVALID_DOCUMENT_STATUSES
+            )
+            if status_col_name is not None
+            else None
+        )
         columns = [cast(table.c[key], String).label(key) for key in KEYS]
         columns.append(literal(priority).label("priority"))
+        dept_raw_expr = literal(None, String)
         for field, aliases in FIELDS.items():
             candidates = [
                 _normalize_catalog_field(table.c[key], field=field, is_pg=is_pg)
@@ -222,27 +312,154 @@ def catalog(engine, *, include_frontpage=True):
             if field == "doctor" and name != "mr" and (include_frontpage or name != "admission_record"):
                 candidates = []
             value = func.coalesce(*candidates) if len(candidates) > 1 else candidates[0] if candidates else literal(None, String)
-            if field == "discharge" and name == "discharge_record":
-                status = material_document_status_column(source_table=name, source_columns=set(table.c.keys()))
-                if status is not None:
-                    value = case((func.trim(cast(table.c[status], String)).in_(EXPLICITLY_INVALID_DOCUMENT_STATUSES),
-                                  literal(None, String)), else_=value)
+            if is_invalid_doc is not None and (
+                (field == "discharge" and name == "discharge_record")
+                or field == "department"
+            ):
+                value = case((is_invalid_doc, literal(None, String)), else_=value)
+            if field == "department":
+                dept_raw_expr = value
             columns.append(value.label(field))
+        is_effective_doc_expr = (
+            case((is_invalid_doc, literal(0)), else_=literal(1))
+            if is_invalid_doc is not None
+            else literal(1)
+        )
+        dept_norm_expr = _normalize_catalog_dept_expr(dept_raw_expr)
+        revision_ts = _first_timestamp_expr(table, _DEPT_REVISION_TIME_COLUMNS, is_pg=is_pg)
+        event_ts = _first_timestamp_expr(table, _DEPT_EVENT_TIME_COLUMNS, is_pg=is_pg)
+        dept_has_ts_expr = case(
+            (or_(revision_ts.is_not(None), event_ts.is_not(None)), literal(1)),
+            else_=literal(0),
+        )
+        primary_ts = func.coalesce(revision_ts, event_ts)
+        secondary_ts = func.coalesce(event_ts, revision_ts)
+        dept_sort_key = case(
+            (
+                dept_has_ts_expr == 1,
+                primary_ts.op("||")(literal("|", String)).op("||")(secondary_ts),
+            ),
+            else_=literal(None, String),
+        )
+        columns.append(is_effective_doc_expr.label("is_effective_doc"))
+        columns.append(dept_has_ts_expr.label("dept_has_ts"))
+        columns.append(dept_norm_expr.label("dept_norm"))
+        columns.append(dept_sort_key.label("dept_sort_key"))
         queries.append(select(*columns))
     rows = union_all(*queries).subquery()
+    # 按全部有效文书（含最新更正将科室清空的行）计算最新时点：
+    # - 缺失时间的行不参与 MAX 排序（避免 '|' 排在日期之后），若与不同科室/空科室并存导致先后无法确定则置为归属不明；
+    # - 最新有效更正把既有科室清空时，不得继续沿用旧科或回退更低优先级表；
+    # - 同一最新时点（精确到微秒）出现多个不同科室或空/非空混杂时，置为冲突并拒绝放行。
+    dept_ranked = select(
+        rows,
+        func.max(
+            case(
+                (
+                    and_(rows.c.is_effective_doc == 1, rows.c.dept_has_ts == 1),
+                    rows.c.dept_sort_key,
+                ),
+                else_=literal(None, String),
+            )
+        )
+        .over(
+            partition_by=(
+                rows.c.institute_id,
+                rows.c.patient_id,
+                rows.c.visit_id,
+                rows.c.priority,
+            )
+        )
+        .label("max_dept_sort_key"),
+    ).subquery()
+
     fields = []
     for field in FIELDS:
         # 按来源优先级而非跨源SQL JOIN，保证整个查询只读CDM。
         # 候选日期筛选必须与正式取材一致，否则被提前筛掉的病例无法在冻结阶段补回。
+        if field == "department":
+            dept_order = (3, 0, 1, 2) if include_frontpage else (3, 1, 2)
+            per_priority_dept = []
+            for p in dept_order:
+                is_effective_in_p = and_(
+                    dept_ranked.c.priority == p,
+                    dept_ranked.c.is_effective_doc == 1,
+                )
+                is_missing_ts_in_p = and_(
+                    is_effective_in_p,
+                    dept_ranked.c.dept_has_ts == 0,
+                )
+                is_latest_effective = and_(
+                    is_effective_in_p,
+                    dept_ranked.c.dept_has_ts == 1,
+                    dept_ranked.c.dept_sort_key == dept_ranked.c.max_dept_sort_key,
+                )
+                effective_count = func.count(literal(1)).filter(is_effective_in_p)
+                any_dept_count = func.count(dept_ranked.c.dept_norm).filter(is_effective_in_p)
+                missing_ts_count = func.count(literal(1)).filter(is_missing_ts_in_p)
+                all_min_norm = func.min(dept_ranked.c.dept_norm).filter(is_effective_in_p)
+                all_max_norm = func.max(dept_ranked.c.dept_norm).filter(is_effective_in_p)
+                latest_effective_count = func.count(literal(1)).filter(is_latest_effective)
+                latest_non_null_count = func.count(dept_ranked.c.dept_norm).filter(
+                    is_latest_effective
+                )
+                min_norm = func.min(dept_ranked.c.dept_norm).filter(is_latest_effective)
+                max_norm = func.max(dept_ranked.c.dept_norm).filter(is_latest_effective)
+                per_priority_dept.append(
+                    case(
+                        (effective_count == 0, literal(None, String)),
+                        (any_dept_count == 0, literal(None, String)),
+                        (
+                            and_(
+                                missing_ts_count > 0,
+                                any_dept_count == effective_count,
+                                all_min_norm == all_max_norm,
+                            ),
+                            all_min_norm,
+                        ),
+                        (missing_ts_count > 0, literal(_DEPT_CONFLICT_SENTINEL, String)),
+                        (latest_effective_count == 0, literal(_DEPT_CONFLICT_SENTINEL, String)),
+                        (
+                            latest_non_null_count == 0,
+                            literal(_DEPT_CONFLICT_SENTINEL, String),
+                        ),
+                        (
+                            or_(
+                                latest_non_null_count < latest_effective_count,
+                                min_norm != max_norm,
+                            ),
+                            literal(_DEPT_CONFLICT_SENTINEL, String),
+                        ),
+                        else_=min_norm,
+                    )
+                )
+            resolved_dept = func.coalesce(*per_priority_dept)
+            fields.append(
+                case(
+                    (
+                        resolved_dept == literal(_DEPT_CONFLICT_SENTINEL, String),
+                        literal(None, String),
+                    ),
+                    else_=resolved_dept,
+                ).label("department")
+            )
+            continue
         order = ((1, 0, 3) if field == "discharge" else (0, 1, 2, 3)) if include_frontpage else (
-            (1, 3) if field == "discharge" else (2, 1) if field == "admission" else
-            (3, 1, 2) if field == "department" else (1, 2, 3))
-        fields.append(func.coalesce(*[func.max(rows.c[field]).filter(rows.c.priority == p) for p in order]).label(field))
-    result = select(*[rows.c[key] for key in KEYS], *fields, func.max(case((rows.c.priority == 0, 1), else_=0)).label("has_frontpage")).where(
-        *[rows.c[key].is_not(None) & (rows.c[key] != "") for key in KEYS]
-    ).group_by(*[rows.c[key] for key in KEYS])
+            (1, 3) if field == "discharge" else (2, 1) if field == "admission" else (1, 2, 3))
+        fields.append(
+            func.coalesce(
+                *[func.max(dept_ranked.c[field]).filter(dept_ranked.c.priority == p) for p in order]
+            ).label(field)
+        )
+    result = select(
+        *[dept_ranked.c[key] for key in KEYS],
+        *fields,
+        func.max(case((dept_ranked.c.priority == 0, 1), else_=0)).label("has_frontpage"),
+    ).where(
+        *[dept_ranked.c[key].is_not(None) & (dept_ranked.c[key] != "") for key in KEYS]
+    ).group_by(*[dept_ranked.c[key] for key in KEYS])
     if not include_frontpage:
-        result = result.having(func.max(case((rows.c.priority.in_((1, 2)), 1), else_=0)) == 1)
+        result = result.having(func.max(case((dept_ranked.c.priority.in_((1, 2)), 1), else_=0)) == 1)
     return result.subquery()
 
 
@@ -325,22 +542,35 @@ def _identity_in_predicate(source, identities, *, batch_size: int = 300):
     return chunks[0] if len(chunks) == 1 else or_(*chunks)
 
 
+def _is_department_scope(case_scope) -> bool:
+    if case_scope is None:
+        return False
+    from .doctor_case_scope import is_department_case_scope
+    return is_department_case_scope(case_scope)
+
+
 def _predicates(source, *, dept=None, doctor=None, keyword=None, start_date=None, end_date=None,
                 date_field="visit", hospital_status="all", case_scope=None, institute_id=None,
                 analytics_identities=None):
     predicates = []
-    if case_scope is not None:
-        case_scope.require_filters(dept, doctor)
-        if _is_institute_only_scope(case_scope):
-            predicates.append(source.c.institute_id == case_scope.institute_id)
-        else:
-            predicates.append(tuple_(*[source.c[k] for k in KEYS]).in_(case_scope.case_refs))
-    if analytics_identities is not None:
-        predicates.append(_identity_in_predicate(source, analytics_identities))
     from .medical_records.query_service import (
         _normalize_department_sql_expr,
         normalize_department_name,
     )
+    if case_scope is not None:
+        case_scope.require_filters(dept, doctor)
+        if _is_institute_only_scope(case_scope):
+            predicates.append(source.c.institute_id == case_scope.institute_id)
+        elif _is_department_scope(case_scope):
+            predicates.append(source.c.institute_id == case_scope.institute_id)
+            predicates.append(
+                _normalize_department_sql_expr(source.c.department)
+                == case_scope.normalized_department()
+            )
+        else:
+            predicates.append(tuple_(*[source.c[k] for k in KEYS]).in_(case_scope.case_refs))
+    if analytics_identities is not None:
+        predicates.append(_identity_in_predicate(source, analytics_identities))
     normalized_dept = normalize_department_name(dept)
     if normalized_dept:
         if normalized_dept == "未分科室":

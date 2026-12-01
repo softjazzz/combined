@@ -38,6 +38,8 @@ _WORKSTATION_HOME_ROLES = (
     "super_admin",
     "qc_manager",
     "qc_staff",
+    "dept_qc",
+    "dept_director",
     "sync_admin",
     "doctor",
 )

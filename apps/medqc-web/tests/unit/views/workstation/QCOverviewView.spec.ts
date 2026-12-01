@@ -775,6 +775,46 @@ describe('QCOverviewView', () => {
     },
   )
 
+  it.each([['dept_qc'], ['dept_director']])(
+    '科室只读角色 %s 首次进入即锁定并正确显示本科室下拉值与「本科室病历」口径',
+    async (role) => {
+      authState.roles = [role]
+      apiGet.mockResolvedValueOnce({
+        success: true,
+        data: {
+          ...clinicalQcPayload,
+          department_options: ['心内科'],
+          scope: {
+            ...clinicalQcPayload.scope,
+            hospital_scope: 'department',
+            department: '心内科',
+          },
+          clinical_qc: {
+            ...clinicalQcPayload.clinical_qc,
+            department_options: ['心内科'],
+            scope: {
+              ...clinicalQcPayload.clinical_qc.scope,
+              hospital_scope: 'department',
+              department: '心内科',
+            },
+          },
+        },
+      })
+      const wrapper = mountView()
+      await flushHomeLoad()
+
+      const select = wrapper.get('select[aria-label="统计科室"]')
+      expect((select.element as HTMLSelectElement).disabled).toBe(true)
+      expect((select.element as HTMLSelectElement).value).toBe('心内科')
+      expect(wrapper.get('[data-testid="home-scope"]').text()).toContain('本科室病历')
+      expect(wrapper.findAll('.qc-home-shortcuts button').map((b) => b.text())).toEqual([
+        '选择病历质控',
+        '运行病历质控',
+        '终末病历质控',
+      ])
+    },
+  )
+
   it('演示账号通过 confirmedResultsOnly 统一隐藏技术异常、未全部完成、非确定结论及待核实维度', async () => {
     authState.isDemoAccount = true
     authState.roles = ['admin']

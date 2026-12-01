@@ -16,6 +16,7 @@
       </div>
       <div class="mq-page-head__actions">
         <nav
+          v-if="!readonlyDepartmentMode"
           class="qc-record-result-list-view__view-switch mq-segmented"
           aria-label="质控结果视图"
         >
@@ -42,7 +43,10 @@
             结果分析
           </button>
         </nav>
-        <div class="review-workbench-primary">
+        <div
+          v-if="!readonlyDepartmentMode"
+          class="review-workbench-primary"
+        >
           <QcRunSelectedControl
             :key="`${sourceId || 'pending'}:${carePhase}`"
             :source-id="sourceId"
@@ -140,13 +144,15 @@
           <div class="qc-record-result-list-view__filter-field">
             <span class="qc-record-result-list-view__field-label">科室</span>
             <Select
-              v-model:value="activeDept"
+              :value="readonlyDepartmentMode && lockedDepartment ? lockedDepartment : activeDept"
               class="qc-record-result-list-view__department"
               aria-label="科室筛选"
               size="large"
               show-search
+              :disabled="readonlyDepartmentMode"
               :options="departmentOptions"
               :filter-option="filterDepartmentOption"
+              @update:value="(val) => { if (!readonlyDepartmentMode) activeDept = String(val ?? '') }"
               @change="applyFilters"
             />
           </div>
@@ -184,6 +190,7 @@
         </div>
         <div class="qc-record-result-list-view__toolbar-actions">
           <div
+            v-if="!readonlyDepartmentMode"
             class="qc-record-result-list-view__export-menu"
             @focusout="handleExportMenuFocusOut"
             @keydown.esc="closeExportMenu"
@@ -439,12 +446,22 @@ import {
   resolveResultPresentation,
   statusCount,
 } from './components/qc/latestQcSummaryPresentation'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
+import { isDepartmentReadonlyRoles } from '@/utils/departmentScope'
 
 const props = defineProps<{
   carePhase: QcRecordCarePhase
 }>()
 
 const route = useRoute()
+const authStore = getActivePinia() ? useAuthStore() : null
+const readonlyDepartmentMode = computed(() =>
+  isDepartmentReadonlyRoles(authStore?.userRoles ?? []),
+)
+const lockedDepartment = computed(() =>
+  readonlyDepartmentMode.value ? String(authStore?.user?.department || '').trim() : '',
+)
 const instance = getCurrentInstance()
 const { confirmedResultsOnly } = useQcResultVisibility()
 const detailNotice = ref('')

@@ -37,7 +37,17 @@ router = APIRouter(
     prefix="/api/v1/emr",
     tags=["emr"],
     dependencies=[
-        Depends(require_roles("admin", "qc_manager", "sync_admin", "super_admin", "doctor"))
+        Depends(
+            require_roles(
+                "admin",
+                "qc_manager",
+                "sync_admin",
+                "super_admin",
+                "doctor",
+                "dept_qc",
+                "dept_director",
+            )
+        )
     ],
 )
 logger = logging.getLogger(__name__)

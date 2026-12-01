@@ -4,6 +4,7 @@
  * 选中项、面包屑与可见性都由本模块的纯函数计算，布局组件只负责渲染。
  */
 import type { MqIconName } from '@/components/icons/mqIcons'
+import { isDepartmentReadonlyRoles } from '@/utils/departmentScope'
 import { effectiveRoles } from '@/utils/effectiveRoles'
 import { readAnalyticsDrilldown } from '@/views/workstation-v4/utils/analyticsDrilldown'
 
@@ -11,10 +12,19 @@ export const WORKSTATION_BASE = '/workstation-v5'
 export const WORKSTATION_HOME_ROLES = [
   'admin',
   'qc_manager',
+  'dept_qc',
+  'dept_director',
   'doctor',
   'sync_admin',
   'super_admin',
 ] as const
+
+const DEPARTMENT_READONLY_NAV_KEYS = new Set([
+  'home',
+  'worklist',
+  'records-running',
+  'records-final',
+])
 
 /**
  * 仅返回角色明确拥有访问权的工作台默认着陆页；
@@ -392,10 +402,14 @@ export interface NavVisibilityContext {
 /** 按现有路由权限与演示账号条件过滤入口；与路由守卫口径一致，不新增权限规则 */
 export function filterVisibleNav(groups: NavGroup[], ctx: NavVisibilityContext): NavGroup[] {
   const roles = effectiveRoles(ctx.userRoles)
+  const deptReadonly = isDepartmentReadonlyRoles(roles)
   return groups
     .map((group) => ({
       ...group,
       items: group.items.filter((item) => {
+        if (deptReadonly && !DEPARTMENT_READONLY_NAV_KEYS.has(item.key)) {
+          return false
+        }
         if (item.demoFeedbackOnly && !ctx.isDemoFeedbackAccount && !roles.includes('sync_admin'))
           return false
         const required = ctx.resolvePermission(item.to)

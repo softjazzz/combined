@@ -24,7 +24,7 @@ router = APIRouter(prefix="/api/v1/account-management", tags=["account-managemen
 service = AccountManagementService()
 registration_service = AccountRegistrationService()
 logger = logging.getLogger(__name__)
-Role = Literal["admin", "qc_manager", "qc_staff", "coder", "doctor"]
+Role = Literal["admin", "qc_manager", "qc_staff", "dept_qc", "dept_director", "coder", "doctor"]
 
 
 class Binding(BaseModel):

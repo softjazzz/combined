@@ -286,6 +286,8 @@ const decision = ref<'approve' | 'reject'>('approve'),
 const binding = reactive({ institute_id: '', department: '', roles: ['doctor'] as AccountRole[] })
 const roles: Array<{ value: AccountRole; label: string }> = [
   { value: 'doctor', label: '医生' },
+  { value: 'dept_qc', label: '科室质控员' },
+  { value: 'dept_director', label: '科室主任' },
   { value: 'qc_staff', label: '质控员' },
   { value: 'qc_manager', label: '质控主管' },
   { value: 'admin', label: '系统管理员' },

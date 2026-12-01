@@ -3144,7 +3144,14 @@ async def get_latest_workspace_record_result(
     result_view: str = Query("latest", max_length=32, description="latest 或用户显式请求的 previous_valid"),
     anchor_job_id: Optional[str] = Query(None, min_length=1, max_length=128, description="已查看的最近一次取材失败任务"),
     current_user: Dict[str, Any] = Depends(
-        require_roles("admin", "qc_manager", "sync_admin", "super_admin")
+        require_roles(
+            "admin",
+            "qc_manager",
+            "sync_admin",
+            "super_admin",
+            "dept_qc",
+            "dept_director",
+        )
     ),
 ):
     """返回全院范围内、同一三坐标病历的最新 LX0609 保存结果。
@@ -3153,7 +3160,30 @@ async def get_latest_workspace_record_result(
     每一轮按自身归属与冻结材料核验，返回只读结果及原轮 job_id、record_ref、完成时间。
     """
 
+    from ..services.doctor_case_scope import (
+        get_case_access_scope,
+        is_department_case_scope,
+        resolve_saved_result_department_scope,
+    )
     from ..services.saved_result_access import result_view_needs_donghua_proof
+
+    # 纵深防御：按“谁授予本次完整结果读取权”校验本科室归属（含 qc_staff + dept_qc/dept_director 兼任）。
+    case_scope = get_case_access_scope(request) if request is not None else None
+    if not is_department_case_scope(case_scope):
+        user_roles = {
+            str(role).strip().lower()
+            for role in (current_user.get("roles") or [])
+            if str(role).strip()
+        }
+        if user_roles & {"dept_qc", "dept_director"} and not (
+            user_roles & {"admin", "qc_manager", "sync_admin", "super_admin"}
+        ):
+            case_scope = await run_in_threadpool(
+                resolve_saved_result_department_scope,
+                _current_user_id(current_user),
+            )
+    if is_department_case_scope(case_scope):
+        await run_in_threadpool(case_scope.require_case, institute_id, patient_id, record_id)
     # 直接调用路由函数时未经 FastAPI 解析，默认值仍是 Query 对象：按默认视图处理。
     result_view = result_view if isinstance(result_view, str) else "latest"
     anchor_job_id = anchor_job_id if isinstance(anchor_job_id, str) else None

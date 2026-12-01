@@ -82,6 +82,7 @@
           查看病历
         </button>
         <button
+          v-if="allowRunQc !== false"
           type="button"
           class="mq-btn mq-btn--primary"
           data-testid="record-pool-preview-qc"
@@ -115,11 +116,17 @@ import {
   resolvedHospitalizationStatus,
 } from './hospitalizationPresentation'
 
-const props = defineProps<{
-  row: WorkbenchRow | null
-  qcLoading?: boolean
-  qcSummaryState?: QcSummaryLoadState
-}>()
+const props = withDefaults(
+  defineProps<{
+    row: WorkbenchRow | null
+    qcLoading?: boolean
+    qcSummaryState?: QcSummaryLoadState
+    allowRunQc?: boolean
+  }>(),
+  {
+    allowRunQc: true,
+  },
+)
 
 const emit = defineEmits<{
   'open-record': [recordKey: string]

@@ -47,6 +47,8 @@ _MEDICAL_RECORDS_READ_ROLES = (
     "super_admin",
     "qc_manager",
     "qc_staff",
+    "dept_qc",
+    "dept_director",
     "sync_admin",
     "doctor",
     "coder",

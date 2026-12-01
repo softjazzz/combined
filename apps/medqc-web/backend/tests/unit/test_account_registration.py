@@ -636,3 +636,28 @@ def test_pending_registration_cannot_reset_password(registration):
         json={"password": "synthetic-new-password!"},
     )
     assert res.status_code == 409
+
+
+@pytest.mark.parametrize("role", ["dept_qc", "dept_director"])
+def test_admin_can_approve_registration_with_dept_readonly_roles(registration, role: str):
+    client, _, _, _, _ = registration
+    row = submit(
+        client,
+        username=f"reg_{role}_user",
+        email=f"reg-{role}@example.com",
+    )
+    approved = review(client, row, roles=[role], comment=f"核准为 {role}")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["data"]["status"] == "approved"
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"account": f"reg_{role}_user", "password": application()["password"]},
+    )
+    assert login.status_code == 200, login.text
+    token = login.json()["access_token"]
+    me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.json()["data"]["roles"] == [role]
+    own = client.get("/api/v1/auth/registration", headers={"Authorization": f"Bearer {token}"})
+    assert own.status_code == 200
+    assert own.json()["data"]["roles"] == [role]

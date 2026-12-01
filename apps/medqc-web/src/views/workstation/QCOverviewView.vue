@@ -35,12 +35,13 @@
           </span>
           <label class="qc-home-pulldown qc-home-pulldown--bordered">
             <select
-              v-model="departmentFilter"
+              v-model="displayedDepartmentFilter"
               class="qc-home-department"
               aria-label="统计科室"
               :title="scopeDepartmentText"
+              :disabled="isDepartmentReadonly"
             >
-              <option value="all">全部科室</option>
+              <option v-if="!isDepartmentReadonly" value="all">全部科室</option>
               <option
                 v-for="department in departmentOptions"
                 :key="department"
@@ -720,6 +721,7 @@ import { type MqIconName, type MqIconTone } from '@/components/icons/mqIcons'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { ApiService } from '@/services/apiService'
 import { useAuthStore } from '@/stores/auth'
+import { isDepartmentReadonlyRoles } from '@/utils/departmentScope'
 import { QC_RESULT_STATUS_LABELS } from '../workstation-v4/utils/qcResultStatusLabels'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../workstation-v4/utils/qcTaskTime'
 import type {
@@ -788,7 +790,13 @@ const CONCLUSION_STATUS_META = [
   { status: 'not_executed', label: '未执行', color: '#cbd5e1' },
 ] as const
 
-const QC_STAGE_RECORD_LIST_ROLES = new Set(['admin', 'qc_manager', 'sync_admin'])
+const QC_STAGE_RECORD_LIST_ROLES = new Set([
+  'admin',
+  'qc_manager',
+  'dept_qc',
+  'dept_director',
+  'sync_admin',
+])
 const CONFIRMED_CONCLUSION_STATUSES = new Set(['non_compliant', 'compliant'])
 const SOURCE_SYNC_STATUS_LABELS: Record<string, string> = {
   synced: '已同步',
@@ -838,7 +846,26 @@ const currentUserRoles = computed<string[]>(() => {
 const canAccessStageRecordLists = computed(() =>
   currentUserRoles.value.some((role) => QC_STAGE_RECORD_LIST_ROLES.has(role)),
 )
+const isDepartmentReadonly = computed(() => isDepartmentReadonlyRoles(currentUserRoles.value))
+const lockedDepartment = computed(() =>
+  isDepartmentReadonly.value
+    ? String(authStore.user?.department || clinicalQc.value?.scope.department || '').trim()
+    : '',
+)
+const displayedDepartmentFilter = computed({
+  get: () =>
+    isDepartmentReadonly.value && lockedDepartment.value
+      ? lockedDepartment.value
+      : departmentFilter.value,
+  set: (value: string) => {
+    if (isDepartmentReadonly.value) return
+    departmentFilter.value = value
+  },
+})
 const departmentOptions = computed(() => {
+  if (isDepartmentReadonly.value && lockedDepartment.value) {
+    return [lockedDepartment.value]
+  }
   const merged = new Set<string>()
   for (const dept of cachedDepartmentOptions.value) {
     const normalized = dept.trim()
@@ -857,11 +884,15 @@ const departmentOptions = computed(() => {
 const scopeHospitalText = computed(() => {
   const scope = String(clinicalQc.value?.scope.hospital_scope || '').trim().toLowerCase()
   if (scope === 'doctor') return '本人负责病历'
+  if (scope === 'department') return '本科室病历'
   if (scope === 'institute') return '本院区'
   if (scope === 'all') return '全院'
   return '当前范围'
 })
 const activeDepartmentLabel = computed(() => {
+  if (isDepartmentReadonly.value && lockedDepartment.value) {
+    return lockedDepartment.value
+  }
   const active = departmentFilter.value.trim()
   if (active && active !== 'all') return active
   return clinicalQc.value?.scope.department?.trim() || ''

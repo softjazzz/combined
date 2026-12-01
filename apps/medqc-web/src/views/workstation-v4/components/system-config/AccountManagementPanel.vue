@@ -465,6 +465,8 @@ watch(
 )
 const roleOptions: Array<{ value: AccountRole; label: string }> = [
   { value: 'doctor', label: '医生' },
+  { value: 'dept_qc', label: '科室质控员' },
+  { value: 'dept_director', label: '科室主任' },
   { value: 'coder', label: '编码员' },
   { value: 'qc_staff', label: '质控员' },
   { value: 'qc_manager', label: '质控主管' },

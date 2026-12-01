@@ -64,9 +64,17 @@ class RegistrationReview(BaseModel):
     comment: str = Field(min_length=1, max_length=1000)
     institute_id: str | None = Field(None, min_length=1, max_length=128)
     department: str | None = Field(None, min_length=1, max_length=100)
-    roles: list[Literal["admin", "qc_manager", "qc_staff", "doctor"]] | None = Field(
-        None, min_length=1, max_length=4
-    )
+    roles: list[
+        Literal[
+            "admin",
+            "qc_manager",
+            "qc_staff",
+            "dept_qc",
+            "dept_director",
+            "coder",
+            "doctor",
+        ]
+    ] | None = Field(None, min_length=1, max_length=5)
 
     @model_validator(mode="after")
     def require_binding(self):

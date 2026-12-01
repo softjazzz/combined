@@ -173,9 +173,26 @@ describe('workstationNav 可见性', () => {
     expect(resolveDefaultWorkstationPath(['coder'])).toBe(`${B}/frontpage-qc`)
     expect(resolveDefaultWorkstationPath(['coder', 'doctor'])).toBe(B)
     expect(resolveDefaultWorkstationPath(['qc_staff'])).toBe(`${B}/feedback`)
+    expect(resolveDefaultWorkstationPath(['dept_qc'])).toBe(B)
+    expect(resolveDefaultWorkstationPath(['dept_director'])).toBe(B)
     expect(resolveDefaultWorkstationPath(['super_admin'])).toBe(B)
     expect(resolveDefaultWorkstationPath(['sync_admin'])).toBe(B)
     expect(resolveAuthorizedWorkstationPath(['nurse'])).toBeNull()
     expect(resolveDefaultWorkstationPath(['nurse'])).toBe(B)
+  })
+
+  it.each([
+    [['dept_qc']],
+    [['dept_director']],
+    [['doctor', 'dept_qc']],
+    [['doctor', 'dept_director']],
+  ])('科室只读角色 %j 仅展示质控首页、病历池、运行病历质控、终末病历质控四个入口', (roles) => {
+    const visible = filterVisibleNav(WORKSTATION_NAV, {
+      isDemoFeedbackAccount: false,
+      userRoles: roles,
+      resolvePermission: () => undefined,
+    })
+    expect(keys(visible)).toEqual(['home', 'worklist', 'records-running', 'records-final'])
+    expect(resolveAuthorizedWorkstationPath(roles)).toBe(B)
   })
 })

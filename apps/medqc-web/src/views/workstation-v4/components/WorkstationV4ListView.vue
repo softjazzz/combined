@@ -171,7 +171,8 @@
                   <a-select
                     :aria-labelledby="!isStageQueueMode ? 'record-pool-dept-label' : undefined"
                     aria-label="科室筛选"
-                    :value="activeDept"
+                    :value="readonlyDepartmentMode && lockedDepartment ? lockedDepartment : activeDept"
+                    :disabled="readonlyDepartmentMode"
                     class="workbench-dept-select"
                     size="large"
                     show-search
@@ -381,12 +382,12 @@
                     : `质控所选（${selectedWorkbenchKeys.length}）`
                 "
                 :primary-action-loading="batchActionLoading"
-                :show-filter-qc-action="!isStageQueueMode && !filterQcBlockedReason"
+                :show-filter-qc-action="!readonlyDepartmentMode && !isStageQueueMode && !filterQcBlockedReason"
                 :filter-qc-count="qcScopeTotal"
                 :filter-qc-loading="batchActionLoading"
                 :row-action-label="stageMeta.singleActionText"
-                :show-primary-action="true"
-                :show-selection="true"
+                :show-primary-action="!readonlyDepartmentMode"
+                :show-selection="!readonlyDepartmentMode"
                 :record-pool-mode="!isStageQueueMode"
                 :show-defer-action="false"
                 :show-assign-action="false"
@@ -402,7 +403,7 @@
                 @page-change="handleBatchPageChange"
               >
                 <template
-                  v-if="!isStageQueueMode"
+                  v-if="!isStageQueueMode && !readonlyDepartmentMode"
                   #toolbar-actions
                 >
                   <RecordPoolQcTaskHistory />
@@ -428,6 +429,7 @@
               :row="previewRow"
               :qc-loading="batchActionLoading"
               :qc-summary-state="qcSummaryState"
+              :allow-run-qc="!readonlyDepartmentMode"
               @open-record="emit('open-record', $event)"
               @run-qc="emit('preview-run-qc', $event)"
             />
@@ -480,6 +482,17 @@ import {
   formatWorkstationDateFieldLabel,
   normalizeWorkstationDateRange,
 } from '../utils/workstationFilterPresentation'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
+import { isDepartmentReadonlyRoles } from '@/utils/departmentScope'
+
+const authStore = getActivePinia() ? useAuthStore() : null
+const readonlyDepartmentMode = computed(() =>
+  isDepartmentReadonlyRoles(authStore?.userRoles ?? []),
+)
+const lockedDepartment = computed(() =>
+  readonlyDepartmentMode.value ? String(authStore?.user?.department || '').trim() : '',
+)
 
 interface StageMetaLike {
   pageTitle?: string
