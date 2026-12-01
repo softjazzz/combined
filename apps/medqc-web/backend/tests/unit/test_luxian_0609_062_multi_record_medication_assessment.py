@@ -26,6 +26,60 @@ def _dose_response(name, dose, judgement, quote):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_item", [True, False])
+async def test_parenthesized_name_shares_dose_only_for_formal_alias(same_item):
+    generic, brand = "阿托伐他汀钙片", "立普妥"
+    phrase = f"{generic}（{brand}）每次20mg"
+    order = phrase + "，口服，每日一次。"
+    rx = _prescription_rows(generic) if same_item else _prescription_rows(generic, brand)
+    if same_item:
+        rx["inpat_prescription_item"][0]["brand_name"] = brand
+    response = _dose_response(generic, "每次20mg", "complete", phrase)
+    client = _TextKeyedMedicationClient({order: response})
+    _, _, run, _, final = await _evaluate_062({
+        "discharge_record": ({"document_id": "d1", "discharge_order": order},), **rx,
+    }, llm_client=client)
+    assert final["status"] == ("compliant" if same_item else "data_gap")
+    assert run.llm_call_count == len(client.calls) == (1 if same_item else 2)
+
+
+@pytest.mark.asyncio
+async def test_two_documents_reserve_first_reads_and_keep_confirmed_defect():
+    documents, labels = [], {}
+    for name in ("甲药", "乙药"):
+        order = f"{name}每次1片，口服，每日一次。"
+        documents.append({"document_id": name, "discharge_order": order})
+        labels[order] = _dose_response(name, None, "missing", name)
+    documents.append({"document_id": "结构化", "discharge_medications": [{**_medication("丙药"), "dose": ""}]})
+    client = _TextKeyedMedicationClient(labels)
+    _, _, run, _, final = await _evaluate_062({
+        "discharge_record": documents, **_prescription_rows("甲药", "乙药", "丙药"),
+    }, llm_client=client)
+    assert run.llm_call_count == len(client.calls) == 2
+    facts = final["customer_display_facts"]
+    assert final["status"] == "non_compliant"
+    assert {item["drug_name"] for item in facts["medication_issues"]} == {"丙药"}
+    assert {item["drug_name"] for item in facts["pending_medications"]} == {"甲药", "乙药"}
+
+
+@pytest.mark.asyncio
+async def test_unread_third_document_cannot_be_reported_as_complete():
+    documents, labels = [], {}
+    for name in ("甲药", "乙药", "丙药"):
+        phrase = name + "每次1片"
+        order = phrase + "，口服，每日一次。"
+        documents.append({"document_id": name, "discharge_order": order})
+        labels[order] = _dose_response(name, "每次1片", "complete", phrase)
+    client = _TextKeyedMedicationClient(labels)
+    _, _, run, _, final = await _evaluate_062({
+        "discharge_record": documents, **_prescription_rows("甲药", "乙药", "丙药"),
+    }, llm_client=client)
+    assert run.llm_call_count == len(client.calls) == 2
+    assert final["status"] == "data_gap"
+    assert not final["customer_display_facts"].get("missing_drug_names")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_covers_dose,expected", [(True, "compliant"), (False, "data_gap")])
 async def test_short_proportional_quote_requires_targeted_recheck(retry_covers_dose, expected):
     instruction = "甲药按每500ml排出液体口服1g"

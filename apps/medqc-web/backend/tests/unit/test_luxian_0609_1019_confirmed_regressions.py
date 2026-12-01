@@ -46,6 +46,7 @@ async def test_tablet_dose_unit_resolves_route_before_reporting_other_missing_fi
     text = "院外继续服用合成药甲，每次1片。"
     payload = _payload(missing_route=True)
     payload["items"][0]["dose"]["quote"] = "每次1片"
+    payload["items"][0]["dose"]["evidence_quote"] = "合成药甲，每次1片"
     payload["items"][0]["medication_time"] = {"state": "missing", "quote": None}
     _, final = await _run(FakeClient(payload), text=text)
     assert final["status"] == "non_compliant"
@@ -58,6 +59,7 @@ async def test_local_tablet_specification_survives_short_drug_name_quote():
     text = "合成药甲（5mg/片），每次1.25mg，每日一次。"
     payload = _payload(missing_route=True)
     payload["items"][0]["dose"]["quote"] = "每次1.25mg"
+    payload["items"][0]["dose"]["evidence_quote"] = "合成药甲（5mg/片），每次1.25mg"
     payload["items"][0]["medication_time"]["quote"] = "每日一次"
     _, final = await _run(FakeClient(payload), text=text)
     assert final["status"] == "compliant"

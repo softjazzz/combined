@@ -40,7 +40,7 @@ from .discharge_medication_details import (
     REQUIRED_GROUPS as _DISCHARGE_MEDICATION_REQUIRED_GROUPS,
     medication_assessment,
 )
-from .discharge_medication_extraction import Extraction, extract_discharge_medications, medication_name_mentions
+from .discharge_medication_extraction import PROTOCOL_ATTEMPTS, Extraction, extract_discharge_medications, medication_name_mentions
 from .discharge_medication_identity import (
     SAFE_MEDICATION_IDENTITY_SUFFIX,
     medication_identity_matches,
@@ -356,6 +356,7 @@ def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:
 class _FormalDischargeMedication:
     display_name: str
     identity_names: tuple[str, ...]
+    alias_pairs: tuple[tuple[str, str], ...] = ()
 
 
 def _oral_dosage_form(name: Any) -> bool:
@@ -520,6 +521,8 @@ def _formal_discharge_prescription_medications(
         if not names:
             unnamed += 1
             continue
+        # 只保留同一有效处方明细直接证明的通用名、商品名关系。
+        pairs = ((names[0], names[1]),) if len(names) == 2 else ()
         existing_index = next(
             (
                 index
@@ -529,12 +532,13 @@ def _formal_discharge_prescription_medications(
             None,
         )
         if existing_index is None:
-            result.append(_FormalDischargeMedication(names[0], names))
+            result.append(_FormalDischargeMedication(names[0], names, pairs))
         else:
             existing = result[existing_index]
             result[existing_index] = _FormalDischargeMedication(
                 existing.display_name,
                 tuple(dict.fromkeys((*existing.identity_names, *names))),
+                tuple(dict.fromkeys((*existing.alias_pairs, *pairs))),
             )
     if unnamed:
         return tuple(result), "identity_missing", unnamed
@@ -797,14 +801,28 @@ async def _resolve_discharge_medication_documents(
         for name in spellings
     ))
     extracted_by_text: dict[str, Extraction] = {}
+    generics_by_brand: dict[str, set[str]] = {}
+    for prescription in prescriptions:
+        for generic, brand in prescription.alias_pairs:
+            generics_by_brand.setdefault(brand, set()).add(generic)
+    alias_pairs = {(next(iter(generics)), brand) for brand, generics in generics_by_brand.items() if len(generics) == 1}
+    remaining_calls = PROTOCOL_ATTEMPTS
+    distinct_texts = len(set(raw_texts.values()))
     for index, text in raw_texts.items():
         if text not in extracted_by_text:
-            extraction = _with_oral_route_uncertainty_resolved(
-                await extract_discharge_medications(
-                    text, llm_client, prescription_names=prescription_names,
-                ),
-                oral_prescription_names=oral_prescription_names, source_text=text,
-            )
+            if remaining_calls:
+                # 给其他不同正文预留首读机会；相同正文沿用已有抽取。
+                unread_after = distinct_texts - len(extracted_by_text) - 1
+                extraction = _with_oral_route_uncertainty_resolved(
+                    await extract_discharge_medications(
+                        text, llm_client, prescription_names=prescription_names, alias_pairs=alias_pairs,
+                        attempt_limit=max(1, remaining_calls - unread_after),
+                    ),
+                    oral_prescription_names=oral_prescription_names, source_text=text,
+                )
+                remaining_calls -= extraction.llm_call_count
+            else:
+                extraction = Extraction("unknown", "semantic_extraction_unresolved")
             extracted_by_text[text] = extraction
             extractions.append(extraction)
         extraction = extracted_by_text[text]
@@ -816,6 +834,7 @@ async def _resolve_discharge_medication_documents(
             doc for doc in documents
             if doc.extraction is None or doc.medications
             or doc.extraction.state not in {"absent", "unknown"}
+            or doc.extraction.reason_code == "semantic_extraction_unresolved"
             or _reconcile_formal_discharge_medications(
                 (), prescriptions, (raw_texts[doc.index],)
             )[1]

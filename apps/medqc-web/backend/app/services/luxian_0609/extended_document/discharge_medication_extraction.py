@@ -9,7 +9,7 @@ import logging
 import math
 import re
 from time import perf_counter
-from typing import Any, Literal, Mapping, Protocol, Sequence
+from typing import AbstractSet, Any, Literal, Mapping, Protocol, Sequence
 
 from ..llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..judgement_examples import DISCHARGE_MEDICATION_DOSE_EXAMPLES
@@ -564,7 +564,10 @@ def _clue_only_in_neighbor_clause(
     return found
 
 
-def _parse(content: str, text: str, prescription_names: Sequence[str] = ()) -> _ParsedPayload:
+def _parse(
+    content: str, text: str, prescription_names: Sequence[str] = (),
+    alias_pairs: AbstractSet[tuple[str, str]] = frozenset(),
+) -> _ParsedPayload:
     payload = json.loads(content, object_pairs_hook=_unique_object)
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "state", "items"}:
         raise ValueError("invalid extraction fields")
@@ -696,6 +699,19 @@ def _parse(content: str, text: str, prescription_names: Sequence[str] = ()) -> _
         and not any(rx.startswith(name) and medication_identity_matches(name, rx) for name in drug_names)
     }
     mentions = medication_name_mentions(text, boundary_names)
+    if alias_pairs:
+        # 仅在紧邻的同药括注处合并这次提及，文书其他位置的同名仍是独立边界。
+        ignored = set()
+        for (at, outer), (inner_at, inner) in zip(mentions, mentions[1:]):
+            opening = text[at + len(outer):inner_at].strip()
+            closing = {"（": "）", "(": ")"}.get(opening)
+            if not closing or not text[inner_at + len(inner):].lstrip().startswith(closing):
+                continue
+            if (outer, inner) not in alias_pairs and (inner, outer) not in alias_pairs:
+                continue
+            if (outer in drug_names) != (inner in drug_names):
+                ignored.add(inner_at if outer in drug_names else at)
+        mentions = [(at, name) for at, name in mentions if at not in ignored]
     packs = [match.span() for match in _PACK_STRENGTH.finditer(text)]
     unverified_doses: dict[int, str] = {}
     binding_issue = "需提供该药独立剂量引文或明确的共同用量"
@@ -966,7 +982,10 @@ def _to_extraction(
 
 async def extract_discharge_medications(
     text: str, llm_client: MedicationLLMClient | None, *, prescription_names: Sequence[str] = (),
+    alias_pairs: AbstractSet[tuple[str, str]] = frozenset(), attempt_limit: int = PROTOCOL_ATTEMPTS,
 ) -> Extraction:
+    if not 1 <= attempt_limit <= PROTOCOL_ATTEMPTS:
+        raise ValueError("invalid discharge medication attempt limit")
     if not isinstance(text, str) or not text.strip():
         return Extraction("data_gap", "required_field_missing")
     if len(text) > MAX_TEXT_CHARS:
@@ -982,7 +1001,7 @@ async def extract_discharge_medications(
     prompt = _prompt(safe_text)
     pending_recheck: tuple[_ParsedPayload, tuple[tuple[int, str], ...]] | None = None
     # 引文失败和字段不确定补核共用两次协议调用总预算；结构与枚举错误不补核。
-    for attempt in range(PROTOCOL_ATTEMPTS):
+    for attempt in range(attempt_limit):
         started = perf_counter()
         calls += 1
         try:
@@ -1021,7 +1040,7 @@ async def extract_discharge_medications(
             content = choice["message"]["content"]
             if not isinstance(content, str):
                 raise ValueError("invalid extraction content")
-            parsed = _parse(content, safe_text, prescription_names)
+            parsed = _parse(content, safe_text, prescription_names, alias_pairs)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as error:
             api_time += call_time
             logger.warning("LX0609 出院带药抽取输出无效: %s", describe_luxian_0609_llm_parse_failure(error, response))
@@ -1032,7 +1051,7 @@ async def extract_discharge_medications(
                 return _to_extraction(initial, calls=calls, totals=totals, api_time=api_time)
             if isinstance(error, _QuoteViolation):
                 degraded = _with_explicit_list_course(error.degraded, safe_text)
-                if isinstance(content, str) and attempt + 1 < PROTOCOL_ATTEMPTS:
+                if isinstance(content, str) and attempt + 1 < attempt_limit:
                     if all(item.get("drug_name") == "present" for item in degraded.field_assertions):
                         slots = tuple(
                             (index, name) for index, fields in enumerate(degraded.pending_reasons)
@@ -1051,7 +1070,7 @@ async def extract_discharge_medications(
             initial, slots = pending_recheck
             merged = _merge_uncertain_recheck(initial, parsed, slots)
             parsed = initial if merged is None else merged
-        elif parsed.state == "unknown" and attempt + 1 < PROTOCOL_ATTEMPTS:
+        elif parsed.state == "unknown" and attempt + 1 < attempt_limit:
             slots = _targeted_uncertain_slots(parsed.field_assertions, parsed.dose_details)
             if slots:
                 pending_recheck = (parsed, slots)
