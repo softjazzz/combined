@@ -52,17 +52,26 @@
     <section
       v-if="open"
       class="emr-floating-panel"
+      :class="{ 'is-dragging': panelDragging }"
       :style="{
-        left: `${drag.panelPosition.value.left}px`,
-        top: `${drag.panelPosition.value.top}px`,
-        width: `${drag.panelPosition.value.width}px`,
-        height: `${drag.panelPosition.value.height}px`,
+        left: `${resolvedPanelPosition.left}px`,
+        top: `${resolvedPanelPosition.top}px`,
+        width: `${resolvedPanelPosition.width}px`,
+        height: `${resolvedPanelPosition.height}px`,
       }"
       data-testid="emr-floating-panel"
       aria-label="EMR 质控助手悬浮窗"
       @click="emit('close-console-menu')"
     >
-      <header class="emr-floating-panel__head">
+      <header
+        class="emr-floating-panel__head"
+        title="按住标题栏可自由拖动悬浮窗"
+        @pointerdown="handlePanelDragStart"
+        @pointermove="handlePanelDragMove"
+        @pointerup="handlePanelDragEnd"
+        @pointercancel="handlePanelDragEnd"
+      >
+        <span class="emr-floating-panel__grabber" aria-hidden="true" />
         <div class="emr-floating-panel__brand">
           <span class="emr-floating-panel__icon" aria-hidden="true">
             <ShieldCheck :size="18" />
@@ -81,6 +90,7 @@
           data-testid="emr-floating-collapse"
           aria-label="收起为悬浮球"
           title="收起为悬浮球"
+          @pointerdown.stop
           @click="emit('update:open', false)"
         >
           <Minus :size="15" />
@@ -718,6 +728,79 @@ const drag = useFloatingBallDrag({
   onToggleClick: () => emit('update:open', !props.open),
 })
 
+const customPanelCoords = ref<{ left: number; top: number } | null>(null)
+const panelDragging = ref(false)
+let panelDragSession: {
+  pointerId: number
+  startX: number
+  startY: number
+  originLeft: number
+  originTop: number
+} | null = null
+
+const resolvedPanelPosition = computed(() => {
+  const base = drag.panelPosition.value
+  if (!customPanelCoords.value) return base
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1440
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+  const maxLeft = Math.max(16, vw - base.width - 16)
+  const maxTop = Math.max(56, vh - base.height - 16)
+  return {
+    ...base,
+    left: Math.max(16, Math.min(maxLeft, customPanelCoords.value.left)),
+    top: Math.max(56, Math.min(maxTop, customPanelCoords.value.top)),
+  }
+})
+
+function handlePanelDragStart(event: PointerEvent) {
+  if (event.button !== 0) return
+  const target = event.currentTarget as HTMLElement | null
+  if (target && typeof target.setPointerCapture === 'function') {
+    try {
+      target.setPointerCapture(event.pointerId)
+    } catch {
+      // ignore synthetic events
+    }
+  }
+  const current = resolvedPanelPosition.value
+  panelDragging.value = true
+  panelDragSession = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    originLeft: current.left,
+    originTop: current.top,
+  }
+}
+
+function handlePanelDragMove(event: PointerEvent) {
+  if (!panelDragSession || event.pointerId !== panelDragSession.pointerId) return
+  const base = drag.panelPosition.value
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1440
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+  const maxLeft = Math.max(16, vw - base.width - 16)
+  const maxTop = Math.max(56, vh - base.height - 16)
+  customPanelCoords.value = {
+    left: Math.max(16, Math.min(maxLeft, panelDragSession.originLeft + (event.clientX - panelDragSession.startX))),
+    top: Math.max(56, Math.min(maxTop, panelDragSession.originTop + (event.clientY - panelDragSession.startY))),
+  }
+}
+
+function handlePanelDragEnd(event: PointerEvent) {
+  if (!panelDragSession || event.pointerId !== panelDragSession.pointerId) return
+  panelDragSession = null
+  panelDragging.value = false
+}
+
+watch(
+  () => drag.dragging.value,
+  (isBallDragging) => {
+    if (isBallDragging) {
+      customPanelCoords.value = null
+    }
+  },
+)
+
 const issueFilter = ref<EmrDemoIssueFilter>('all')
 const activeForm = ref<{ ruleId: string; mode: 'appeal' | 'rectify' } | null>(null)
 const formText = ref('')
@@ -880,6 +963,9 @@ function handleNotificationClick(notif: EmrDemoNotification) {
 }
 
 defineExpose({
-  resetBallPosition: drag.resetPosition,
+  resetBallPosition: () => {
+    customPanelCoords.value = null
+    drag.resetPosition()
+  },
 })
 </script>
