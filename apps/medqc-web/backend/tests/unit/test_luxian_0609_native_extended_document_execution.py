@@ -7923,7 +7923,11 @@ async def test_062_partial_uncertainty_only_reports_confirmed_missing_fields(mis
                     "state": "medications_present",
                     "items": [{
                         "drug_name": {"state": "present", "quote": "合成药甲"} if known_drug_name else {"state": "uncertain", "quote": None},
-                        "dose": {"state": "present", "quote": "每次一片"},
+                        "dose": {
+                            "judgement": "complete",
+                            "quote": "每次一片",
+                            "evidence_quote": "合成药甲，每次一片" if known_drug_name else "每次一片",
+                        },
                         "route": {"state": "missing", "quote": None} if missing_route else {"state": "present", "quote": "口服"},
                         "medication_time": {"state": "uncertain", "quote": None},
                     }],
@@ -7970,13 +7974,13 @@ async def test_062_multiple_medications_keep_confirmed_gap_despite_other_uncerta
                     "items": [
                         {
                             "drug_name": {"state": "present", "quote": "合成药甲"},
-                            "dose": {"state": "present", "quote": "每次一片"},
+                            "dose": {"judgement": "complete", "quote": "每次一片", "evidence_quote": "合成药甲，每次一片"},
                             "route": {"state": "present", "quote": "口服"},
                             "medication_time": {"state": "uncertain", "quote": None},
                         },
                         {
                             "drug_name": {"state": "present", "quote": "合成药乙"},
-                            "dose": {"state": "present", "quote": "每次两片"},
+                            "dose": {"judgement": "complete", "quote": "每次两片", "evidence_quote": "合成药乙，每次两片"},
                             "route": {"state": "missing", "quote": None},
                             "medication_time": {"state": "present", "quote": "连续七天"},
                         },
@@ -8001,8 +8005,12 @@ async def test_062_multiple_medications_keep_confirmed_gap_despite_other_uncerta
     assert dict(result.customer_display_facts)["LX0609-08-01-02"] == {
         "verification_kind": "discharge_medication_completeness_check",
         "medication_count": 2,
+        "prescription_medication_count": 0,
+        "missing_drug_names": [],
         "required_fields": ["drug_name", "dose", "route", "duration"],
         "missing_fields": ["route"],
+        "medication_issues": [{"drug_name": "合成药乙", "field": "route", "reason": "missing", "quote": "合成药乙，每次两片"}],
+        "pending_medications": [{"drug_name": "合成药甲", "field": "duration", "reason": "ambiguous", "quote": "合成药甲，每次一片"}],
     }
     assert result.llm_call_count == 2
     assert len(client.calls) == 2

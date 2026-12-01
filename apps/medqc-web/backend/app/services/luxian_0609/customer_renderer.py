@@ -2031,6 +2031,24 @@ def _format_exact_elapsed_duration(
     return duration
 
 
+def _pending_discharge_medication_text(facts: Mapping[str, Any]) -> str:
+    pending_parts = []
+    for item in facts.get("pending_medications", ()):
+        field = item["field"]
+        field_label = _DISCHARGE_MEDICATION_FIELD_LABELS[field]
+        if item["reason"] == "unverified":
+            detail = f"{field_label}原文依据无法核实，待人工核对"
+        elif field == "dose" and item.get("dose_clue"):
+            detail = f"原文提及「{item['dose_clue']}」，但剂量归属不清，无法确定属于哪种药，待人工核对"
+        else:
+            detail = f"{field_label}归属不清，待人工核对"
+        pending_parts.append(f"{item['drug_name']}（原文「{item['quote']}」）：{detail}。")
+    names = facts.get("unassessed_drug_names")
+    if names:
+        pending_parts.append("出院医嘱提到" + "、".join(names) + "，用药详情待核对。")
+    return "".join(pending_parts)
+
+
 def customer_finding_from_controlled_facts(
     *, rule_id: str, facts: Mapping[str, Any] | None, status: str | None = None
 ) -> str:
@@ -3910,6 +3928,9 @@ def customer_finding_from_controlled_facts(
         )
 
     if rule_id == "LX0609-08-01-02" and kind == "discharge_medication_extraction_pending":
+        pending_text = _pending_discharge_medication_text(facts)
+        if pending_text:
+            return pending_text
         return {
             "unknown": "已读取出院医嘱，但带药信息的语义仍无法可靠确认，请复核原文中的药名、剂量、途径及用药时间。",
             "data_gap": "出院医嘱超出当前单次核对范围，尚未完成带药信息提取，请核对该份出院记录。",
@@ -3929,14 +3950,34 @@ def customer_finding_from_controlled_facts(
     if rule_id == "LX0609-08-01-02" and kind == "discharge_medication_completeness_check":
         missing = labels("missing_fields", _DISCHARGE_MEDICATION_FIELD_LABELS)
         missing_drug_names = facts.get("missing_drug_names") or []
+        parts = []
+        explained = set()
         if missing_drug_names:
-            details = "出院记录漏写正式出院处方药物：" + "、".join(missing_drug_names) + "。"
-            other_missing = [
-                _DISCHARGE_MEDICATION_FIELD_LABELS[item]
-                for item in (facts.get("missing_fields") or [])
-                if item != "drug_name"
+            parts.append("出院记录漏写正式出院处方药物：" + "、".join(missing_drug_names) + "。")
+            explained.add("drug_name")
+        for issue in facts.get("medication_issues", ()):
+            field = issue["field"]
+            dose_quote = issue.get("dose_quote")
+            if issue["reason"] == "unit_missing":
+                reason = f"写了剂量「{dose_quote}」，未写单位" if dose_quote else "写了剂量数值，未写单位"
+            elif issue["reason"] == "unit_suspect":
+                reason = f"剂量「{dose_quote}」单位疑似写错，请核对" if dose_quote else "剂量单位疑似写错，请核对"
+            else:
+                reason = "未写单次剂量" if field == "dose" else "未写" + _DISCHARGE_MEDICATION_FIELD_LABELS[field]
+            parts.append(f"{issue['drug_name']}（原文「{issue['quote']}」）：{reason}。")
+            explained.add(field)
+        pending_text = _pending_discharge_medication_text(facts)
+        if pending_text:
+            parts.append("另有待核对项：" + pending_text)
+        if parts:
+            remaining = [
+                _DISCHARGE_MEDICATION_FIELD_LABELS[field]
+                for field in (facts.get("missing_fields") or [])
+                if field not in explained
             ]
-            return details + ("另缺少字段：" + "、".join(other_missing) + "。" if other_missing else "")
+            if remaining:
+                parts.append("另缺少字段：" + "、".join(remaining) + "。")
+            return "".join(parts)
         return (
             f"共核对 {facts.get('medication_count')} 项出院带药，药名、剂量、途径及用药时间均完整。"
             if not missing

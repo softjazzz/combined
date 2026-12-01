@@ -53,14 +53,20 @@ ANTIMICROBIAL_SELECTION_REASON_EXAMPLES = (
     "对照“前期头孢哌酮舒巴坦治疗3天体温仍高，升级为美罗培南”→摘录：原方案无效。"
 )
 
-# 08-01-02：出院带药剂量（Claude 定口径 2026-10-23，C15“瑞巴派特0.1 一天三次”逐次判不确定/已写）。
-# 只有数字没有单位无法确定一次用量（0.1g 还是 0.1mg），按剂量记录不全处理。
+# 08-01-02：出院带药剂量（单次抽取逐药判定口径：区分完整、缺失、缺单位、错拼单位与归属不清）。
+# 严禁拿包装规格或相邻药物单位补全出院记录；归属不清的跨句线索须保留线索并标 ambiguous，不得判缺失或强行分配。
 DISCHARGE_MEDICATION_DOSE_EXAMPLES = (
     "判定例子（合成文本，只说明口径）："
-    "①“药物甲0.1 一天三次”→dose=missing：只有数字没有单位，无法确定一次用量，按剂量未写全；"
-    "对照“药物甲0.1g 一天三次”→dose=present，quote为“0.1g”。"
-    "②“药物乙 每次1片 每日一次”→dose=present，quote为“每次1片”（片、粒、袋等计数单位也算）；"
-    "对照“药物乙 每日一次”→dose=missing。"
+    "①“药物甲0.1 一天三次”→dose.judgement=unit_missing，quote=“0.1”，evidence_quote=“药物甲0.1 一天三次”；"
+    "对照“药物甲0.1g 一天三次”→dose.judgement=complete，quote=“0.1g”，evidence_quote=“药物甲0.1g 一天三次”。"
+    "②“药物乙（规格10mg/粒），每次1粒，每日一次”→dose.judgement=complete，quote=“每次1粒”（计数单位也算完整）；"
+    "对照“药物乙（规格10mg/粒），每日一次”→dose.judgement=missing，quote=null（只有包装规格和频次，未写用量）；"
+    "对照“药物乙（规格0.1g/粒），每次0.1”→dose.judgement=unit_missing，quote=“每次0.1”（不得借用包装规格的g）。"
+    "③“药物丙 25 mmg，每日一次”→dose.judgement=unit_suspect，quote=“25 mmg”（原样保留，不得改写为mg）；"
+    "对照“药物丙 25 mg，每日一次”→dose.judgement=complete，quote=“25 mg”。"
+    "④“药物丁和药物戊均口服，各每次1袋”→两药均dose.judgement=complete，quote=“每次1袋”，evidence_quote覆盖共同说明；"
+    "对照“出院继续服用药物丁、药物戊。其中一种睡前服2粒，未写明药名。”→两药均dose.judgement=ambiguous，"
+    "quote=“2粒”，evidence_quote连续覆盖两句（含药名及后句“2粒”），既不得判missing，也不得把“2粒”分配给其中某一药。"
 )
 
 # 03-01-04：会诊建议的执行范围（第一阶段建议抽取）。

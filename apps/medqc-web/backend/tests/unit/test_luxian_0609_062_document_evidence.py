@@ -32,13 +32,15 @@ class _TextKeyedMedicationClient:
 
 def _generic_instruction():
     # 未指明任何具体药物的笼统用药叮嘱。
-    return {"schema_version": "lx0609_discharge_medications_v2", "state": "uncertain", "items": []}
+    return {"schema_version": "lx0609_discharge_medications_v3", "state": "uncertain", "items": []}
 
 
 def _drug_only(name):
     missing = {"state": "missing", "quote": None}
-    return {"schema_version": "lx0609_discharge_medications_v2", "state": "medications_present", "items": [{
-        "drug_name": {"state": "present", "quote": name}, "dose": missing, "route": missing,
+    return {"schema_version": "lx0609_discharge_medications_v3", "state": "medications_present", "items": [{
+        "drug_name": {"state": "present", "quote": name},
+        "dose": {"judgement": "missing", "quote": None, "evidence_quote": name},
+        "route": missing,
         "medication_time": missing}]}
 
 

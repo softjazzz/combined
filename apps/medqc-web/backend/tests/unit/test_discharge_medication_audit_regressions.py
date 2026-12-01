@@ -83,7 +83,7 @@ async def test_administration_reaches_canonical_result_with_one_controlled_extra
         "state": "medications_present",
         "items": [{
             "drug_name": {"state": "present", "quote": "合成药甲"},
-            "dose": {"state": "present", "quote": "每次6单位"},
+            "dose": {"judgement": "complete", "quote": "每次6单位", "evidence_quote": "合成药甲每次6单位"},
             "route": {"state": "present", "quote": route},
             "medication_time": {"state": "present", "quote": "每晚一次"},
         }],

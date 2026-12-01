@@ -14,10 +14,18 @@ def _field(quote):
     return {"state": "present" if quote else "missing", "quote": quote}
 
 
+def _dose(quote, evidence_quote, *, judgement=None):
+    if judgement is None:
+        judgement = "complete" if quote else "missing"
+    return {"judgement": judgement, "quote": quote, "evidence_quote": evidence_quote}
+
+
 def _payload():
     return {"schema_version": SCHEMA_VERSION, "state": "medications_present", "items": [{
-        "drug_name": _field("合成药甲"), "dose": _field("每次一片"),
-        "route": _field("口服"), "medication_time": _field("连续七天"),
+        "drug_name": _field("合成药甲"),
+        "dose": _dose("每次一片", "合成药甲，每次一片"),
+        "route": _field("口服"),
+        "medication_time": _field("连续七天"),
     }]}
 
 
@@ -36,6 +44,21 @@ class Client:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clipped", [False, True])
+async def test_written_daily_amount_keeps_denominator_without_converting_to_single_dose(clipped):
+    text = "合成药甲1g／天，规格0.1g/片，分三次口服。"
+    payload = _payload()
+    payload["items"][0]["dose"] = _dose("1g", "合成药甲1g" if clipped else text)
+    payload["items"][0]["medication_time"] = _field("分三次")
+    result = await extract_discharge_medications(text, Client(payload))
+    assert result.state == "ready"
+    assert result.medications[0]["dose"] == "1g／天"
+    assert result.medications[0]["duration"] == "分三次"
+    assert result.dose_details[0].evidence_quote == ("合成药甲1g／天" if clipped else text)
+    assert result.llm_call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_prompt_defines_count_units_and_bedtime_count_as_explicit_dose():
     text = "出院带药：合成药甲每次1片；合成药乙每次2粒；合成药丙每次1袋；合成药丁睡前1支。"
     payload = {
@@ -44,7 +67,7 @@ async def test_prompt_defines_count_units_and_bedtime_count_as_explicit_dose():
         "items": [
             {
                 "drug_name": _field(name),
-                "dose": _field(dose),
+                "dose": _dose(dose, f"{name}{dose}"),
                 "route": _field(None),
                 "medication_time": _field(None),
             }
@@ -81,7 +104,7 @@ async def test_prompt_forbids_inferring_dose_from_frequency_alone():
     payload = _payload()
     payload["items"][0] = {
         "drug_name": _field("合成药甲"),
-        "dose": _field(None),
+        "dose": _dose(None, "合成药甲，每日三次，口服"),
         "route": _field("口服"),
         "medication_time": _field("每日三次"),
     }
@@ -111,7 +134,7 @@ async def test_group_route_applies_to_each_medication_without_cross_section_spre
         "items": [
             {
                 "drug_name": _field(name),
-                "dose": _field(dose),
+                "dose": _dose(dose, f"{name}{dose}"),
                 "route": _field("口服"),
                 "medication_time": _field(None),
             }
@@ -148,7 +171,7 @@ async def test_prompt_forbids_stitching_noncontiguous_medication_quotes():
 
     prompt, _kwargs = client.calls[0]
     assert "单个、连续的最短片段" in prompt
-    assert "禁止把相隔的文字删除后拼接成新句" in prompt
+    assert "禁止把相隔文字删除后拼接成新句" in prompt
     assert "每项只引用该药附近对应的原文片段" in prompt
 
 
@@ -164,7 +187,7 @@ async def test_known_medications_without_route_are_missing_not_uncertain():
         "items": [
             {
                 "drug_name": _field(name),
-                "dose": _field(dose),
+                "dose": _dose(dose, f"{name}{frequency}{dose}"),
                 "route": _field(None),
                 "medication_time": _field(frequency),
             }
@@ -194,8 +217,10 @@ async def test_partial_uncertainty_preserves_verified_medications_and_field_stat
     payload = _payload()
     payload["items"][0]["medication_time"] = {"state": "uncertain", "quote": None}
     payload["items"].append({
-        "drug_name": _field("合成药乙"), "dose": _field("每次两片"),
-        "route": _field(None), "medication_time": _field("连续七天"),
+        "drug_name": _field("合成药乙"),
+        "dose": _dose("每次两片", "合成药乙，每次两片"),
+        "route": _field(None),
+        "medication_time": _field("连续七天"),
     })
     # 同一合法应答在定向补核时仍保持 uncertain，验证两次协议预算和首轮事实稳定性。
     client = Client(payload)
@@ -212,11 +237,13 @@ async def test_partial_uncertainty_preserves_verified_medications_and_field_stat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_kind", ["v1", "duration", "mixed"])
-async def test_v2_wire_rejects_legacy_or_mixed_duration_contract(legacy_kind):
+@pytest.mark.parametrize("legacy_kind", ["v1", "v2", "duration", "mixed"])
+async def test_v3_wire_rejects_legacy_or_mixed_duration_contract(legacy_kind):
     payload = _payload()
     if legacy_kind == "v1":
         payload["schema_version"] = "lx0609_discharge_medications_v1"
+    elif legacy_kind == "v2":
+        payload["schema_version"] = "lx0609_discharge_medications_v2"
     elif legacy_kind == "duration":
         payload["items"][0]["duration"] = payload["items"][0].pop("medication_time")
     else:
@@ -243,7 +270,7 @@ async def test_extract_exact_quotes_with_one_bounded_call_and_no_patient_id():
         "allow_length_retry": False,
         "enable_thinking": False,
     }
-    assert SCHEMA_VERSION == "lx0609_discharge_medications_v2"
+    assert SCHEMA_VERSION == "lx0609_discharge_medications_v3"
     assert "medication_time" in prompt
     assert "报medication_time缺失" in prompt
     assert "报duration缺失" not in prompt
@@ -253,9 +280,10 @@ async def test_extract_exact_quotes_with_one_bounded_call_and_no_patient_id():
 @pytest.mark.asyncio
 async def test_missing_fields_remain_none_for_python_judgement():
     payload = _payload()
-    payload["items"][0]["dose"] = _field(None)
+    payload["items"][0]["dose"] = _dose(None, "合成药甲，每次一片")
     result = await extract_discharge_medications(TEXT, Client(payload))
     assert result.state == "ready" and result.medications[0]["dose"] is None
+    assert result.dose_details[0].judgement == "missing"
 
 
 @pytest.mark.asyncio
@@ -272,7 +300,7 @@ async def test_missing_medication_time_maps_to_internal_duration_missing():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["json", "extra", "missing_key", "missing_name", "bad_quote_state", "overflow", "wrong_schema"])
+@pytest.mark.parametrize("case", ["json", "extra", "missing_key", "missing_name", "bad_quote_state", "overflow", "wrong_schema", "bad_dose_judgement"])
 async def test_invalid_model_contract_fails_closed(case):
     payload = _payload()
     if case == "json":
@@ -284,9 +312,11 @@ async def test_invalid_model_contract_fails_closed(case):
     elif case == "missing_name":
         payload["items"][0]["drug_name"] = _field(None)
     elif case == "bad_quote_state":
-        payload["items"][0]["dose"] = {"state": "missing", "quote": "每次一片"}
+        payload["items"][0]["dose"] = {"judgement": "missing", "quote": "每次一片", "evidence_quote": "合成药甲"}
     elif case == "overflow":
         payload["items"] *= 21
+    elif case == "bad_dose_judgement":
+        payload["items"][0]["dose"] = {"judgement": "unknown", "quote": None, "evidence_quote": "合成药甲"}
     else:
         payload["schema_version"] = "wrong"
     result = await extract_discharge_medications(TEXT, Client(payload))
@@ -308,7 +338,11 @@ async def test_absent_and_unknown_have_no_medications(state, expected):
 @pytest.mark.parametrize("field", ["drug_name", "dose"])
 async def test_uncertain_field_makes_whole_extraction_unknown(field):
     payload = _payload()
-    payload["items"][0][field] = {"state": "uncertain", "quote": None}
+    if field == "drug_name":
+        payload["items"][0]["drug_name"] = {"state": "uncertain", "quote": None}
+        payload["items"][0]["dose"] = {"judgement": "complete", "quote": "每次一片", "evidence_quote": "每次一片"}
+    else:
+        payload["items"][0]["dose"] = {"judgement": "ambiguous", "quote": None, "evidence_quote": "合成药甲，每次一片"}
     result = await extract_discharge_medications(TEXT, Client(payload))
     assert result.state == "unknown"
     assert len(result.medications) == 1
@@ -388,10 +422,18 @@ SPLICE_TEXT = "出院带药：合成药甲(0.1g*60片) 饭后服用,1次4片,1�
 
 def _splice_payload(medication_time):
     return {"schema_version": SCHEMA_VERSION, "state": "medications_present", "items": [
-        {"drug_name": _field("合成药甲"), "dose": _field("1次4片"),
-         "route": _field(None), "medication_time": _field(medication_time)},
-        {"drug_name": _field("合成药乙"), "dose": _field("每次一支"),
-         "route": _field(None), "medication_time": _field("每天两次")},
+        {
+            "drug_name": _field("合成药甲"),
+            "dose": _dose("1次4片", "合成药甲(0.1g*60片) 饭后服用,1次4片"),
+            "route": _field(None),
+            "medication_time": _field(medication_time),
+        },
+        {
+            "drug_name": _field("合成药乙"),
+            "dose": _dose("每次一支", "合成药乙 每次一支"),
+            "route": _field(None),
+            "medication_time": _field("每天两次"),
+        },
     ]}
 
 
@@ -408,19 +450,22 @@ async def test_quote_spliced_around_same_item_field_restores_contiguous_source()
 
 @pytest.mark.asyncio
 async def test_splice_restore_requires_deleted_text_to_be_same_item_field():
-    # 删去的“1次4片,”不是该药其他字段引文时不得还原。
+    # 删去的“1次4片,”不是该药其他字段引文时不得还原，补核后仍无法核实则将该字段标为受控待核（unverified）。
     payload = _splice_payload("饭后服用,1天3次")
-    payload["items"][0]["dose"] = _field(None)
+    payload["items"][0]["dose"] = _dose(None, "合成药甲(0.1g*60片)")
 
     result = await extract_discharge_medications(SPLICE_TEXT, Client(payload))
 
-    assert (result.state, result.reason_code) == ("technical_error", "model_invalid_output")
+    assert (result.state, result.reason_code) == ("unknown", "semantic_low_confidence")
+    assert result.field_assertions[0]["duration"] == "uncertain"
+    assert result.pending_reasons[0]["duration"] == "unverified"
+    assert result.medications[0]["duration"] is None
 
 
 @pytest.mark.asyncio
 async def test_unverified_quote_retries_once_with_location_and_previous_output():
     bad = _payload()
-    bad["items"][0]["dose"] = _field("每次两片")
+    bad["items"][0]["dose"] = _dose("每次两片", "合成药甲，每次两片")
     client = SequenceClient([bad, _payload()])
 
     result = await extract_discharge_medications(TEXT, client)
@@ -438,17 +483,21 @@ async def test_unverified_quote_retries_once_with_location_and_previous_output()
 
 
 @pytest.mark.asyncio
-async def test_retry_collects_all_quote_failures_and_redacts_echo():
+async def test_retry_collects_all_quote_failures_and_redacts_echo_then_marks_unverified_pending():
     bad = _payload()
-    bad["items"][0]["dose"] = _field("每次两片")
+    bad["items"][0]["dose"] = _dose("每次两片", "合成药甲，每次两片")
     bad["items"][0]["medication_time"] = _field("住院号：ZY123456")
     client = Client(bad)
 
     result = await extract_discharge_medications(TEXT, client)
 
-    assert (result.state, result.reason_code) == ("technical_error", "model_invalid_output")
-    assert result.medications == () and result.llm_call_count == len(client.calls) == 2
+    assert (result.state, result.reason_code) == ("unknown", "semantic_low_confidence")
+    assert result.llm_call_count == len(client.calls) == 2
     assert result.total_tokens == 300
+    assert result.dose_details[0].judgement == "unverified"
+    assert result.dose_details[0].quote is None
+    assert result.dose_details[0].evidence_quote == "合成药甲"
+    assert result.pending_reasons[0] == {"dose": "unverified", "duration": "unverified"}
     retry_prompt, _ = client.calls[1]
     assert "items第1项dose" in retry_prompt and "items第1项medication_time" in retry_prompt
     assert "ZY123456" not in retry_prompt
@@ -457,7 +506,7 @@ async def test_retry_collects_all_quote_failures_and_redacts_echo():
 @pytest.mark.asyncio
 async def test_structural_error_does_not_retry():
     payload = _payload()
-    payload["items"][0]["dose"] = {"state": "present"}
+    payload["items"][0]["dose"] = {"judgement": "complete"}
     client = Client(payload)
 
     result = await extract_discharge_medications(TEXT, client)
