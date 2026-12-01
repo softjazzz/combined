@@ -119,6 +119,7 @@ import QcRuntimeSettingsPanel from './components/system-config/QcRuntimeSettings
 import ClinicalSourceSettingsPanel from './components/system-config/ClinicalSourceSettingsPanel.vue'
 import DataPipelineSettingsPanel from './components/system-config/DataPipelineSettingsPanel.vue'
 import { useAuthStore } from '@/stores/auth'
+import { isGlobalSystemAdminUser } from '@/utils/globalAdminScope'
 
 const llmConfigRef = ref<{
   hasUnsavedChanges?: boolean
@@ -154,7 +155,7 @@ const canManageFrontpageConfig = computed(() =>
   ),
 )
 const canManageLlmConfig = computed(() =>
-  authStore.userRoles.some((role) => ['admin', 'sync_admin', 'super_admin'].includes(role)),
+  isGlobalSystemAdminUser(authStore.userRoles, authStore.user?.institute_id),
 )
 const canManageAccounts = computed(() =>
   authStore.userRoles.some((role) => role === 'admin' || role === 'super_admin'),

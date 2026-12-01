@@ -126,6 +126,7 @@ export interface LLMConfigSummary {
 
 export interface LLMRequestOptions {
   signal?: AbortSignal
+  skipErrorToast?: boolean
 }
 
 class LLMConfigService {
@@ -204,9 +205,17 @@ class LLMConfigService {
   }
 
   async getDefaultSummary(options?: LLMRequestOptions): Promise<LLMConfigSummary> {
-    const response = options?.signal
-      ? await apiClient.get(`${LLM_API_PREFIX}/configs/default/summary`, { signal: options.signal })
-      : await apiClient.get(`${LLM_API_PREFIX}/configs/default/summary`)
+    const requestConfig: { signal?: AbortSignal; skipErrorToast?: boolean } = {}
+    if (options?.signal) {
+      requestConfig.signal = options.signal
+    }
+    if (options?.skipErrorToast) {
+      requestConfig.skipErrorToast = true
+    }
+    const response =
+      Object.keys(requestConfig).length > 0
+        ? await apiClient.get(`${LLM_API_PREFIX}/configs/default/summary`, requestConfig)
+        : await apiClient.get(`${LLM_API_PREFIX}/configs/default/summary`)
     return response.data?.data as LLMConfigSummary
   }
 
