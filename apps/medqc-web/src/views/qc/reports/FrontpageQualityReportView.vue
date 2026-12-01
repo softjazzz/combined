@@ -56,7 +56,7 @@
       </div>
     </section>
 
-    <div v-if="loading" class="status" role="status">正在读取病案首页统计…</div>
+    <HospitalLoading v-if="loading" label="正在读取病案首页统计" delayed />
     <div v-else-if="loadError" class="status error" role="alert" data-testid="report-error">
       <MqIcon name="issue" :size="18" />{{ loadError }}
     </div>
@@ -334,6 +334,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { useAuthStore } from '@/stores/auth'
 import {

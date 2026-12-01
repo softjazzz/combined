@@ -91,9 +91,12 @@
       <div
         v-if="loading"
         class="preview-state"
-        role="status"
       >
-        正在读取质控结果…
+        <HospitalLoading
+          compact
+          delayed
+          label="正在读取质控结果"
+        />
       </div>
       <div
         v-else-if="loadError"
@@ -261,6 +264,7 @@ import { Select } from 'ant-design-vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import QcDiagnosticExport from '@/components/qc/QcDiagnosticExport.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import CaseCommunicationPanel from '@/components/qc/CaseCommunicationPanel.vue'
 import { getLatestLuxian0609RecordResult } from '@/services/sichuan-rule-workspace-service'
 import {

@@ -72,7 +72,16 @@
             :disabled="!!busy"
           />
         </div>
-        <a-spin :spinning="loading">
+        <div
+          v-if="loading && !items.length"
+          class="message-center__initial-loading"
+        >
+          <HospitalLoading
+            v-if="showInitialLoading"
+            label="正在读取消息列表"
+          />
+        </div>
+        <a-spin v-else :spinning="loading">
           <ul v-if="items.length" class="message-center__list" aria-label="消息列表">
             <li
               v-for="item in items"
@@ -195,6 +204,8 @@ import { computed } from 'vue'
 import { ChevronRight } from 'lucide-vue-next'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import type { MqIconName } from '@/components/icons/mqIcons'
 import type { NotificationVM } from '@/views/workstation-v4/types'
 import {
@@ -228,6 +239,7 @@ const {
   markAllRead,
   open,
 } = useMessageCenter()
+const showInitialLoading = useDelayedLoading(() => loading.value && items.value.length === 0)
 const statuses = [
   { value: 'unread' as const, label: '未读' },
   { value: 'all' as const, label: '全部' },

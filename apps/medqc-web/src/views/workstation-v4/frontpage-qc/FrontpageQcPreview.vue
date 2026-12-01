@@ -60,9 +60,12 @@
       <div
         v-if="loading && !activeDetail"
         class="fpqc-preview__state"
-        role="status"
       >
-        正在读取质控结果…
+        <HospitalLoading
+          compact
+          delayed
+          label="正在读取质控结果"
+        />
       </div>
       <div
         v-else-if="loadError && !activeDetail"
@@ -323,6 +326,7 @@ import { message } from 'ant-design-vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import {
   getFrontpageQcRecord,
   isFrontpageQcAbortError,

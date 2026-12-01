@@ -310,6 +310,15 @@
               </Button>
             </template>
           </Alert>
+          <div
+            v-else-if="loading && !rows.length"
+            class="qc-record-result-list-view__loading-space"
+          >
+            <HospitalLoading
+              v-if="showInitialListLoading"
+              :label="carePhase === 'discharged' ? '正在读取终末病历' : '正在读取运行病历'"
+            />
+          </div>
           <Spin
             v-else
             :spinning="loading"
@@ -326,10 +335,6 @@
               @open-full="handleOpenResult"
               @open-record="handleOpenMedicalRecord"
               @update:selected-record-keys="updateSelectedRecordKeys"
-            />
-            <div
-              v-else-if="loading"
-              class="qc-record-result-list-view__loading-space"
             />
             <Empty
               v-else
@@ -399,6 +404,8 @@ import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } 
 import { useRoute } from 'vue-router'
 import { ChevronDown, Download } from 'lucide-vue-next'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import type { MqIconName, MqIconTone } from '@/components/icons/mqIcons'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 
@@ -590,6 +597,7 @@ const metricItems = computed<QcRecordMetricItem[]>(() => [
 const rows = computed<QcRecordResultRow[]>(() =>
   allRecords.value.filter(hasCompleteRecordIdentity).map(toResultRow),
 )
+const showInitialListLoading = useDelayedLoading(() => loading.value && rows.value.length === 0)
 const selectedCount = computed(() => selectedRecordKeys.value.length)
 const activePreviewKey = ref('')
 const previewRefreshKey = ref(0)

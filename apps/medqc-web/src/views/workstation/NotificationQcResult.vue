@@ -1,8 +1,7 @@
 <template>
   <section class="mq-page notification-qc-result" aria-label="质控结果详情">
     <div v-if="loading" class="notification-qc-result__loading" role="status" aria-live="polite">
-      <a-spin size="large" />
-      <p class="notification-qc-result__loading-text">正在加载质控结果…</p>
+      <HospitalLoading label="正在加载质控结果…" delayed />
     </div>
     <a-result v-else-if="error" status="warning" title="结果暂不可用" :sub-title="error">
       <template #extra
@@ -50,6 +49,7 @@ import {
   reviewSichuanWorkspaceBatchJob,
 } from '@/services/sichuan-rule-workspace-service'
 import SemanticRulesBatchResultDrawer from '@/views/workstation-v4/semantic-rules/components/SemanticRulesBatchResultDrawer.vue'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import type {
   SichuanBatchJob,
   SichuanBatchJobDebugSnapshot,

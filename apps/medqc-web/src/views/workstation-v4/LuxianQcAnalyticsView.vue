@@ -127,15 +127,10 @@
         data-testid="analytics-loading"
         aria-live="polite"
       >
-        <a-spin size="large" />
-        <div>
-          <strong>正在汇总统计范围</strong>
-          <span>{{
-            confirmedResultsOnly
-              ? '正在汇总已完成任务的质控统计结果。'
-              : '正在核对已完成任务与 Canonical 结果。'
-          }}</span>
-        </div>
+        <HospitalLoading
+          label="正在读取质控统计分析"
+          delayed
+        />
       </section>
 
       <template v-else-if="payload">
@@ -452,6 +447,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import dayjs from 'dayjs'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { ApiService } from '@/services/apiService'
 import {
   ANALYTICS_PROBLEM_RESULT_STATUS_PARAM,

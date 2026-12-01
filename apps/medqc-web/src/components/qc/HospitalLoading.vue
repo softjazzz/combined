@@ -1,22 +1,72 @@
 <template>
-  <div class="hospital-loading" :class="{ 'is-compact': compact, 'fills-reading-area': fill }" role="status">
+  <div
+    class="hospital-loading"
+    :class="{
+      'is-compact': compact,
+      'fills-reading-area': fill,
+      'is-delayed': delayed,
+    }"
+    role="status"
+    aria-live="polite"
+  >
     <div class="hospital-loading__mark">
       <div class="hospital-loading__logo">
         <img :src="hospitalLogo" alt="泸县人民医院" width="270" height="68" />
       </div>
     </div>
-    <p class="hospital-loading__status">{{ label }}</p>
+    <div class="hospital-loading__copy">
+      <p class="hospital-loading__status">{{ label }}</p>
+      <p
+        v-if="showSlowHint && effectiveSlowHint"
+        class="hospital-loading__slow-hint"
+        data-testid="hospital-loading-slow-hint"
+      >
+        {{ effectiveSlowHint }}
+      </p>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import hospitalLogo from '@/assets/images/lx-logo.png'
 
-defineProps<{
+const DEFAULT_SLOW_HINT = '数据量较大，正在汇总计算，请稍候…'
+const DEFAULT_SLOW_HINT_DELAY_MS = 5000
+
+const props = defineProps<{
   label: string
   compact?: boolean
   fill?: boolean
+  /** 开启后首 150ms 保持透明，避免快接口闪屏 */
+  delayed?: boolean
+  /** 连续等待超过阈值后淡入的安抚文案；传空字符串可关闭 */
+  slowHint?: string
+  /** 触发长等待安抚提示的毫秒数，默认 5000ms */
+  slowHintDelayMs?: number
 }>()
+
+const showSlowHint = ref(false)
+let slowHintTimer: ReturnType<typeof setTimeout> | undefined
+
+const effectiveSlowHint = computed(() =>
+  props.slowHint === undefined ? DEFAULT_SLOW_HINT : props.slowHint,
+)
+
+onMounted(() => {
+  if (!effectiveSlowHint.value) return
+  const delay = Math.max(0, props.slowHintDelayMs ?? DEFAULT_SLOW_HINT_DELAY_MS)
+  slowHintTimer = setTimeout(() => {
+    showSlowHint.value = true
+  }, delay)
+})
+
+onBeforeUnmount(() => {
+  if (slowHintTimer !== undefined) {
+    clearTimeout(slowHintTimer)
+    slowHintTimer = undefined
+  }
+})
 </script>
 
 <style scoped>
@@ -87,6 +137,13 @@ defineProps<{
   }
 }
 
+.hospital-loading__copy {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  max-inline-size: 100%;
+}
+
 .hospital-loading__status {
   max-inline-size: 100%;
   margin: 0;
@@ -96,6 +153,21 @@ defineProps<{
   line-height: 1.4;
   letter-spacing: 0.04em;
   overflow-wrap: anywhere;
+}
+
+.hospital-loading__slow-hint {
+  max-inline-size: 320px;
+  margin: 0;
+  color: var(--mq-text-tertiary, #6b7280);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  animation: hospital-hint-fade-in 260ms ease-out both;
+}
+
+.hospital-loading.is-delayed {
+  opacity: 0;
+  animation: hospital-loading-reveal 160ms ease-out 150ms forwards;
 }
 
 .hospital-loading.fills-reading-area {
@@ -112,7 +184,7 @@ defineProps<{
   grid-row: 2;
 }
 
-.fills-reading-area .hospital-loading__status {
+.fills-reading-area .hospital-loading__copy {
   grid-row: 3;
   align-self: start;
   margin-block-start: 14px;
@@ -186,6 +258,39 @@ defineProps<{
 
   78% {
     opacity: 0.42;
+  }
+}
+
+@keyframes hospital-loading-reveal {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes hospital-hint-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hospital-loading.is-delayed {
+    opacity: 1;
+    animation: none;
+  }
+
+  .hospital-loading__slow-hint {
+    animation: none;
   }
 }
 </style>

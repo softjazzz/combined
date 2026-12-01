@@ -111,7 +111,18 @@
       <slot name="task-status" />
     </div>
 
+    <div
+      v-if="isInitialEmptyLoading"
+      class="batch-table-panel__initial-loading"
+      data-testid="batch-table-initial-loading"
+    >
+      <HospitalLoading
+        v-if="showInitialLoading"
+        label="正在读取病历列表"
+      />
+    </div>
     <a-table
+      v-else
       class="batch-table-panel__table"
       :columns="columns"
       :data-source="displayRows"
@@ -258,6 +269,8 @@
 import { Empty } from 'ant-design-vue'
 import { computed } from 'vue'
 import { Eye, ListChecks } from 'lucide-vue-next'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import type { RecordLatestQcSummary, RecordSourceState } from '../../types'
 import {
   WORKSTATION_LIST_PAGE_SIZE,
@@ -391,6 +404,8 @@ const displayRows = computed(() => {
   if (!Number.isFinite(currentPageSize) || currentPageSize <= 0) return props.rows
   return props.rows.slice(0, currentPageSize)
 })
+const isInitialEmptyLoading = computed(() => props.loading === true && displayRows.value.length === 0)
+const showInitialLoading = useDelayedLoading(() => isInitialEmptyLoading.value)
 
 const tablePagination = computed(() => {
   const pageSize = Number(props.pageSize || WORKSTATION_LIST_PAGE_SIZE)

@@ -45,7 +45,13 @@
       show-icon
     />
 
+    <HospitalLoading
+      v-if="loading && !detail"
+      label="正在读取规则验收详情"
+      delayed
+    />
     <a-spin
+      v-else
       :spinning="loading && !detail"
       class="rule-validation-page"
     >
@@ -674,6 +680,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
+import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import {
   concludeRule,
   getValidationRule,
