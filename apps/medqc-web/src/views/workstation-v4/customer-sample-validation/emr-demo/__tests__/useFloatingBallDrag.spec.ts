@@ -23,6 +23,8 @@ describe('useFloatingBallDrag', () => {
     })
 
     const initialX = drag.x.value
+    expect(drag.side.value).toBe('right')
+    expect(drag.y.value).toBe(76)
     drag.handlePointerDown(makePointerEvent(1220, 400))
     drag.handlePointerMove(makePointerEvent(1223, 402))
     drag.handlePointerUp(makePointerEvent(1223, 402))
