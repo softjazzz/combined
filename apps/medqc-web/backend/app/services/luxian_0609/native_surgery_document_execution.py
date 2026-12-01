@@ -40,6 +40,7 @@ from .source_manifest import QueryStatus
 from .source_evidence_reader import (
     authoritative_document_time_value,
     has_qualified_traditional_surgery_row,
+    parse_strict_performed_time,
 )
 from .surgery_event_association import (
     SurgeryEvent,
@@ -287,6 +288,7 @@ def _typed_decision_from_outcome(
             })
             # 029 仅医嘱触发、实施情况待确认（用户口径 2026-11-08），保留专用原因与文案。
             or (outcome.rule_id == "LX0609-04-01-01" and outcome.reason_code == "source_readiness_unproven")
+            or (outcome.rule_id == "LX0609-04-01-02" and outcome.reason_code == "positive_assertion_not_explicit")
             or outcome.reason_code
             in {
                 "source_unavailable",
@@ -907,7 +909,8 @@ def _039_linked_event(
         for field in ("surgery_id", "application_id")
     ):
         return None
-    recorded = _visit_datetime(authoritative_document_time_value(row))
+    raw_time = authoritative_document_time_value(row)
+    recorded = parse_strict_performed_time(raw_time) or _visit_datetime(raw_time)
     if discussion:
         association = associate_preop_document_to_surgery_event(
             events=events, procedure_name=summary_surgery_name_from_row(row),
@@ -931,6 +934,41 @@ def _039_linked_event(
             return None
         return next(iter(identities))
     return next(iter(timed)) if len(timed) == 1 else None
+
+
+def _039_review_before_defect(
+    snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore | None,
+    events: Sequence[SurgeryEvent] | None = None, event_index: int | None = None,
+) -> _SurgeryDocumentOutcome | None:
+    """只把同台术前小结明确记载的急诊指征作为待核线索。"""
+    if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or not isinstance(materials, Luxian0609EvidenceMaterialStore):
+        return None
+    rule_id = "LX0609-04-01-02"
+    blocker = _typed_source_gate(rule_id=rule_id, source_key="presurg_summary", snapshot=snapshot)
+    if blocker is not None:
+        return blocker
+    try:
+        rows = materials.document_rows("presurg_summary", snapshot=snapshot)
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return _SurgeryDocumentOutcome(rule_id, "data_gap", "required_source_unavailable", "program")
+    refs: list[str] = []
+    for ref, row in rows:
+        content = re.sub(r"\s+", "", str(row.get("record_content") or ""))
+        if not any(
+            re.search(r"(?:有|具备|符合)急诊手术(?:指征|适应[证症])", clause)
+            and not re.search(r"否认|既往|若|如果|如有|不具备|不符合|没有|无急诊|未见", clause)
+            for clause in re.split(r"[，,。；;！？!?]", content)
+        ):
+            continue
+        if events is None:
+            events, _ = build_surgery_document_events(materials)
+        index = _039_linked_event(row, events or (), discussion=True)
+        if index is not None and (event_index is None or event_index == index):
+            refs.append(ref)
+    if refs:
+        return _SurgeryDocumentOutcome(rule_id, "data_gap", "positive_assertion_not_explicit",
+                                      "program", fact_refs=tuple(refs))
+    return None
 
 
 def _typed_039_multiple_events_outcome(
@@ -999,9 +1037,15 @@ def _typed_039_multiple_events_outcome(
             ref for ref, row in materials.document_rows("presurg_discussion", snapshot=snapshot)
             if any(row in discussions[event.event_index] for event in required)
         )
+    pending_review = None
     for event in required:
         rows = discussions[event.event_index]
         if not rows:
+            if not emergency_states[event.event_index]:
+                review = _039_review_before_defect(snapshot, materials, events, event.event_index)
+                if review is not None:
+                    pending_review = review
+                    continue
             return _SurgeryDocumentOutcome(rule_id, "non_compliant", "preop_discussion_missing", "program", {
                 "failure_kind": "preop_discussion_missing", "performed_surgery_confirmed": True,
                 "emergency_rescue_exception_absent": True, "checked_sources": ["presurg_discussion"],
@@ -1012,12 +1056,19 @@ def _typed_039_multiple_events_outcome(
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "surgeon_participation_unresolved", "program")
         surgeons = set().union(*names_by_row)
         if not surgeons.issubset(participants):
+            if not emergency_states[event.event_index]:
+                review = _039_review_before_defect(snapshot, materials, events, event.event_index)
+                if review is not None:
+                    pending_review = review
+                    continue
             return _SurgeryDocumentOutcome(rule_id, "non_compliant", "surgeon_not_in_preop_discussion", "program", {
                 "failure_kind": "surgeon_not_in_preop_discussion", "performed_surgery_confirmed": True,
                 "emergency_rescue_exception_absent": True, "discussion_state": "present",
                 "surgeon_participation_state": "absent", "surgeons": sorted(surgeons),
                 "discussion_participants": sorted(participants), "matched_surgeons": sorted(surgeons & participants),
             }, fact_refs=required_refs)
+    if pending_review is not None:
+        return pending_review
     return _SurgeryDocumentOutcome(rule_id, "compliant", "surgeon_participation_confirmed", "program", {
         "verification_kind": "preop_discussion_surgeon_participation_confirmed",
         "performed_surgery_confirmed": True, "emergency_rescue_exception_absent": True,
@@ -1612,6 +1663,7 @@ def _typed_terminal_outcome(
         event_outcome = _typed_039_multiple_events_outcome(snapshot, materials)
         if event_outcome is not None:
             return event_outcome
+        explicit_non_emergency = False
         if isinstance(snapshot, Luxian0609EvidenceSnapshot):
             emergency_states = {
                 state
@@ -1626,6 +1678,7 @@ def _typed_terminal_outcome(
                 != "unknown"
             }
             # 院方口径（2026-10-10）：文书未写急诊即视为非急诊；仅来源间明确冲突时未知。
+            explicit_non_emergency = emergency_states == {"absent"}
             emergency_state = (
                 next(iter(emergency_states))
                 if len(emergency_states) == 1
@@ -1659,6 +1712,10 @@ def _typed_terminal_outcome(
         if blocker is not None:
             return blocker
         if _typed_observation_state(snapshot, "presurg_discussion") == "empty":
+            if not explicit_non_emergency:
+                review = _039_review_before_defect(snapshot, materials)
+                if review is not None:
+                    return review
             if emergency_exception_unknown:
                 return _SurgeryDocumentOutcome(
                     rule_id,
@@ -1701,6 +1758,10 @@ def _typed_terminal_outcome(
         all_surgeons_matched = bool(surgeons) and surgeons.issubset(
             discussion_participants
         )
+        if not all_surgeons_matched and not explicit_non_emergency:
+            review = _039_review_before_defect(snapshot, materials)
+            if review is not None:
+                return review
         if emergency_exception_unknown and not all_surgeons_matched:
             return _SurgeryDocumentOutcome(
                 rule_id, "data_gap", "surgeon_participation_unresolved", "program"

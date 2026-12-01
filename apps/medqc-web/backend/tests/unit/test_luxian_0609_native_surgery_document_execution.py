@@ -2993,6 +2993,39 @@ async def test_typed_039_empty_discussion_without_emergency_mention_is_defect(
     assert result.llm_call_count == 0
 
 
+@pytest.mark.parametrize(
+    ("text", "record_time", "surgery_mode", "reason"),
+    [
+        ("评估：有急\n诊手术指征。", "07:00", "exact", "positive_assertion_not_explicit"),
+        ("若有急诊手术指征再评估。", "07:00", "exact", "required_document_missing"),
+        ("目前没有急诊手术指征。", "07:00", "exact", "required_document_missing"),
+        ("既往有急诊手术指征。", "07:00", "exact", "required_document_missing"),
+        ("本次由急诊科收入。", "07:00", "exact", "required_document_missing"),
+        ("有急诊手术指征。", "09:00", "exact", "required_document_missing"),
+        # 小结能关联第一台；第二台独立报缺，不能被第一台线索遮住。
+        ("有急诊手术指征。", "07:00", "multi_named", "required_document_missing"),
+    ],
+)
+def test_039_preop_summary_indication_requires_review_for_its_own_surgery(
+    text, record_time, surgery_mode, reason,
+):
+    rule = "LX0609-04-01-02"
+    session = _typed_029_session(
+        summary_rows=({"document_id": "SYN-SUMMARY", "record_content": text,
+                       "record_time": f"2026-01-01 {record_time}:00+08"},),
+        selected_rule_ids=(rule,), surgery_mode=surgery_mode,
+    )
+    outcome = surgery_doc._typed_terminal_outcome(
+        rule_id=rule, snapshot=session.snapshot, materials=session.materials,
+    )
+    decision = surgery_doc._typed_decision_from_outcome(outcome=outcome, snapshot=session.snapshot)
+    assert decision.reason_code == reason
+    if reason == "positive_assertion_not_explicit":
+        assert decision.evidence_state.value == "data_gap"
+        ((ref, _),) = session.materials.document_rows("presurg_summary", snapshot=session.snapshot)
+        assert ref in decision.fact_refs
+
+
 @pytest.mark.asyncio
 async def test_typed_039_multiple_surgeries_with_complete_empty_discussion_is_non_compliant(
     monkeypatch,

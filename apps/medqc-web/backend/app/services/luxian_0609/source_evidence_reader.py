@@ -669,6 +669,7 @@ _NATIVE_SOURCE_FIELDS = {
         "second_assistant",
         "anesthesiologist",
         "anesthesiologist_code",
+        "anesthesia_method",
         "surgery_begin_time",
         "surgery_end_time",
         "surgery_name",

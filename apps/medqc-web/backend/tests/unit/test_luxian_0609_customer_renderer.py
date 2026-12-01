@@ -747,6 +747,18 @@ def test_071_reason_specific_data_gap_copy_is_factual(
     assert "当前未读取到经治医师变更事件" not in rendered["evidence"]
 
 
+def test_preop_discussion_emergency_indication_explains_pending_review() -> None:
+    decision = reduce_luxian_0609_rule_decision(RuleDecision(
+        rule_id="LX0609-04-01-02", snapshot_hash=SNAPSHOT_HASH,
+        applicability=ApplicabilityState.UNKNOWN, evidence_state=EvidenceState.DATA_GAP,
+        qc_direction=QcDirection.UNKNOWN, reason_code="positive_assertion_not_explicit",
+        fact_refs=(FACT_REF,), evaluator_version="synthetic",
+    ))
+    rendered = render_luxian_0609_customer_result(decision=decision)
+    assert rendered["findings"] == "术前讨论豁免待核"
+    assert "急诊手术指征" in rendered["evidence"]
+
+
 def test_069_source_unavailable_copy_identifies_institution_source_gap() -> None:
     decision = reduce_luxian_0609_rule_decision(
         RuleDecision(

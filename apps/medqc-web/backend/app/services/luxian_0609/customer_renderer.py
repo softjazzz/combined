@@ -132,6 +132,7 @@ _FINALIZER_DATA_GAP_CUSTOMER_MESSAGES = {
     "applicability_source_gap": "缺少判断本质控点是否适用的关键资料，暂时无法继续判定。",
 }
 _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
+    ("LX0609-04-01-02", "positive_assertion_not_explicit"): "同台术前小结记有急诊手术指征，现有材料尚不能确认本次手术符合术前讨论豁免条件。",
     ("LX0609-07-02-02", "semantic_extraction_unresolved"): "现有输血记录的实际成分尚无法可靠确认，暂时无法完成记录完整性核对。",
     ("LX0609-06-03-04", "semantic_extraction_unresolved"): "现有培养报告尚无法明确是否为阳性菌结果，暂时无法完成阳性结果分析核对。",
     ("LX0609-04-05-02", "semantic_extraction_unresolved"): "现有上级医师查房正文尚未形成可靠抽取结果，暂时无法确认病程内容是否完整。",
@@ -703,6 +704,10 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
         "请复核现有材料或联系质控系统支持；不要据此补写或改写记录。",
     ),
     ("LX0609-07-01-03", "semantic_extraction_unresolved"): ('输血实施事实暂无法确认', '现有输血记录正文尚未形成可靠的实施事实抽取结果，暂时无法核对输血前九项。', '请复核现有输血正文或重试质控；不要据此补写或改写记录。'),
+    ("LX0609-04-01-02", "positive_assertion_not_explicit"): (
+        "术前讨论豁免待核", _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-02", "positive_assertion_not_explicit")],
+        "请核对同台手术记录或抢救记录中关于实际实施经过的记载。",
+    ),
     ("LX0609-07-01-03", "positive_assertion_not_explicit"): ('输血实施事实暂无法确认', '现有输血记录未能可靠确认实际实施事件，暂时无法核对输血前九项。', '请复核现有记录及实际输血事件；不要据此补写输血或检验记录。'),
     ("LX0609-07-01-03", "source_readiness_unproven"): ('输血记录正文暂不可读取', '已定位输血记录，但现有材料缺少可读取的正文，暂时无法确认是否实施输血。', '请核对源记录正文及同步映射后重新质控；不要据此补写或改写记录。'),
     ("LX0609-04-01-01", "source_readiness_unproven"): ('手术实施情况暂无法确认', _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-01", "source_readiness_unproven")], '请核对手术是否实际实施及手术记录同步情况后重新质控；不要据此补写或改写记录。'),
@@ -5286,6 +5291,7 @@ def render_luxian_0609_customer_result(
                 ("LX0609-04-01-03", "semantic_extraction_unresolved"),
                 ("LX0609-07-03-01", "candidate_scope_incomplete"),
                 ("LX0609-07-01-03", "positive_assertion_not_explicit"),
+                ("LX0609-04-01-02", "positive_assertion_not_explicit"),
                 ("LX0609-07-01-03", "source_readiness_unproven"),
                 ("LX0609-04-01-01", "source_readiness_unproven"),
                 ("LX0609-07-01-03", "candidate_scope_incomplete"),
