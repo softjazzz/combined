@@ -1,202 +1,19 @@
-/* 模拟医生端 EMR 全屏抽屉与可拖拽贴边悬浮球样式（遵循 --mq-* 设计变量） */
-.emr-demo-drawer .ant-drawer-content {
-  border-radius: 0;
-  background: var(--mq-bg-page);
-}
+/* 病历质控结果页内嵌可拖拽贴边悬浮球与紧凑悬浮窗样式（遵循 --mq-* 设计变量） */
 
-.emr-demo-drawer .ant-drawer-body {
-  padding: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-}
-
-.emr-demo-shell {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  height: 100%;
-  background: var(--mq-bg-page);
-  color: var(--mq-text-primary);
-  overflow: hidden;
-}
-
-/* 1. 模拟 HIS/EMR 顶部工具栏（深蓝宿主色，清晰区分宿主 EMR 与嵌入式质控插件） */
-.emr-demo-topbar {
-  min-height: 54px;
-  flex-shrink: 0;
-  padding: 8px 18px;
-  background: color-mix(in srgb, var(--mq-text-primary) 82%, var(--mq-brand-700));
-  color: var(--mq-bg-surface);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  position: relative;
-  z-index: 1180;
-}
-
-.emr-demo-topbar__left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  min-width: 0;
-  flex: 1 1 260px;
-}
-
-.emr-demo-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.emr-demo-brand__icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--mq-brand-400) 24%, transparent);
-  border: 1px solid color-mix(in srgb, var(--mq-brand-200) 40%, transparent);
-  color: var(--mq-brand-200);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.emr-demo-brand__title {
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.emr-demo-brand__badge {
-  font-size: 10.5px;
-  font-weight: 500;
-  padding: 1px 7px;
-  border-radius: var(--mq-radius-tag);
-  background: color-mix(in srgb, var(--mq-brand-400) 22%, transparent);
-  border: 1px solid color-mix(in srgb, var(--mq-brand-200) 34%, transparent);
-  color: var(--mq-brand-50);
-}
-
-.emr-demo-divider {
-  width: 1px;
-  height: 20px;
-  background: rgba(255, 255, 255, 0.18);
-  flex-shrink: 0;
-}
-
-.emr-demo-patient {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  font-size: var(--mq-font-12);
-  color: rgba(255, 255, 255, 0.78);
-  overflow: hidden;
-}
-
-.emr-demo-patient__name {
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--mq-bg-surface);
-  white-space: nowrap;
-}
-
-.emr-demo-patient__chip {
-  padding: 2px 9px;
-  border-radius: var(--mq-radius-tag);
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--mq-brand-50);
-  font-size: 11px;
-  font-family: var(--mq-font-mono);
-  white-space: nowrap;
-}
-
-.emr-demo-patient__meta {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.emr-demo-topbar__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  position: relative;
-}
-
-.emr-demo-console-btn {
-  height: 32px;
-  padding: 0 13px;
-  border-radius: var(--mq-radius-tag);
-  background: color-mix(in srgb, var(--mq-warning-icon) 22%, transparent);
-  border: 1px solid color-mix(in srgb, var(--mq-warning-icon) 44%, transparent);
-  color: var(--mq-bg-surface);
-  font-size: var(--mq-font-12);
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  transition: background-color 0.18s ease;
-}
-
-.emr-demo-console-btn:hover {
-  background: color-mix(in srgb, var(--mq-warning-icon) 32%, transparent);
-}
-
-.emr-demo-exit-btn {
-  height: 32px;
-  padding: 0 13px;
-  border-radius: var(--mq-radius-tag);
-  background: rgba(255, 255, 255, 0.12);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: var(--mq-bg-surface);
-  font-size: var(--mq-font-12);
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-  transition: background-color 0.18s ease;
-}
-
-.emr-demo-exit-btn:hover {
-  background: rgba(255, 255, 255, 0.22);
-}
-
+/* 1. 悬浮窗内「模拟质控端反馈」弹出菜单 */
 .emr-demo-console-menu {
   position: absolute;
-  right: 0;
-  top: calc(100% + 8px);
-  width: min(304px, calc(100vw - 24px));
+  right: 12px;
+  bottom: 42px;
+  width: min(312px, calc(100% - 24px));
+  max-height: calc(100% - 56px);
+  overflow-y: auto;
   border-radius: var(--mq-workbench-radius-card);
   background: var(--mq-bg-surface);
   color: var(--mq-text-primary);
   border: 1px solid var(--mq-border-strong);
   box-shadow: var(--mq-shadow-md);
-  overflow: hidden;
-  z-index: 1190;
-}
-
-@media (max-width: 720px) {
-  .emr-demo-divider {
-    display: none;
-  }
-
-  .emr-demo-brand__badge {
-    display: none;
-  }
+  z-index: 30;
 }
 
 .emr-demo-console-menu__head {
@@ -315,26 +132,7 @@
   color: var(--mq-text-primary);
 }
 
-/* 2. 主病历内容区 */
-.emr-demo-workspace {
-  flex: 1;
-  min-height: 0;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  padding: 12px 14px;
-  overflow: hidden;
-}
-
-.emr-demo-workspace :deep(.record-compare-shell) {
-  flex: 1;
-  min-height: 0;
-  height: 100%;
-  border-radius: var(--mq-workbench-radius-card);
-  box-shadow: var(--mq-workbench-shadow);
-}
-
-/* 3. 可拖拽贴边悬浮球 */
+/* 2. 可拖拽贴边悬浮球 */
 .emr-floating-ball {
   position: fixed;
   width: 58px;

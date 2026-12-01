@@ -50,7 +50,7 @@
 
     <!-- 紧凑悬浮窗 -->
     <section
-      v-show="open"
+      v-if="open"
       class="emr-floating-panel"
       :style="{
         left: `${drag.panelPosition.value.left}px`,
@@ -60,6 +60,7 @@
       }"
       data-testid="emr-floating-panel"
       aria-label="EMR 质控助手悬浮窗"
+      @click="emit('close-console-menu')"
     >
       <header class="emr-floating-panel__head">
         <div class="emr-floating-panel__brand">
@@ -496,7 +497,7 @@
 
           <div v-if="!notifications.length" class="emr-empty-card">
             <strong>暂无质控通知</strong>
-            <p>可通过顶栏「演示控台」模拟下发质控催办或驳回提醒。</p>
+            <p>可通过底部「模拟质控端反馈」模拟下发质控催办或驳回提醒。</p>
           </div>
 
           <button
@@ -523,10 +524,87 @@
         </template>
       </div>
 
-      <footer class="emr-floating-panel__foot">
+      <div
+        v-if="consoleMenuOpen"
+        class="emr-demo-console-menu"
+        data-testid="emr-demo-console-menu"
+        @click.stop
+      >
+        <div class="emr-demo-console-menu__head">
+          <strong>单屏演示 · 模拟质控端反馈</strong>
+          <span>无需切账号，一键触发红点提醒与闭环流转</span>
+        </div>
+        <div class="emr-demo-console-menu__list">
+          <button
+            type="button"
+            class="emr-demo-console-item"
+            data-testid="emr-demo-action-reject"
+            @click="emit('console-action', 'reject')"
+          >
+            <span class="emr-demo-console-item__dot is-rose">驳</span>
+            <span class="emr-demo-console-item__copy">
+              <strong>模拟质控端：驳回申诉</strong>
+              <small>发送驳回通知，悬浮球红点跳动并弹气泡</small>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="emr-demo-console-item"
+            data-testid="emr-demo-action-approve"
+            @click="emit('console-action', 'approve')"
+          >
+            <span class="emr-demo-console-item__dot is-emerald">通</span>
+            <span class="emr-demo-console-item__copy">
+              <strong>模拟质控端：审批通过申诉</strong>
+              <small>通过待审申诉并将该问题转为“申诉通过”</small>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="emr-demo-console-item"
+            data-testid="emr-demo-action-urge"
+            @click="emit('console-action', 'urge')"
+          >
+            <span class="emr-demo-console-item__dot is-amber">催</span>
+            <span class="emr-demo-console-item__copy">
+              <strong>模拟质控端：下发限期催办</strong>
+              <small>推送未读整改催办提醒到悬浮球</small>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="emr-demo-console-item"
+            data-testid="emr-demo-action-collapse-ping"
+            @click="emit('console-action', 'collapse-ping')"
+          >
+            <span class="emr-demo-console-item__dot is-blue">球</span>
+            <span class="emr-demo-console-item__copy">
+              <strong>收起悬浮窗并触发圆球提醒</strong>
+              <small>展示医生查看病历时的非打扰提醒形态</small>
+            </span>
+          </button>
+          <div class="emr-demo-console-divider" />
+          <button
+            type="button"
+            class="emr-demo-console-reset"
+            data-testid="emr-demo-action-reset"
+            @click="emit('console-action', 'reset')"
+          >
+            <RotateCcw :size="13" aria-hidden="true" />
+            <span>重置本病历演示状态</span>
+          </button>
+        </div>
+      </div>
+
+      <footer class="emr-floating-panel__foot" @click.stop>
         <span>演示态独立闭环 · 不写入正式库</span>
-        <button type="button" class="emr-link-btn" @click="emit('open-demo-console')">
-          模拟质控端反馈 ▾
+        <button
+          type="button"
+          class="emr-link-btn"
+          data-testid="emr-demo-console-toggle"
+          @click="emit('toggle-console-menu')"
+        >
+          模拟质控端反馈 {{ consoleMenuOpen ? '▴' : '▾' }}
         </button>
       </footer>
     </section>
@@ -570,7 +648,8 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { BellRing, CheckCircle2, Crosshair, Minus, ShieldCheck } from 'lucide-vue-next'
+import { BellRing, CheckCircle2, Crosshair, Minus, RotateCcw, ShieldCheck } from 'lucide-vue-next'
+import './emr-demo.css'
 import type {
   SingleRecordQcEvidence,
   SingleRecordQcResultItem,
@@ -595,6 +674,7 @@ const props = withDefaults(
   defineProps<{
     open: boolean
     activeTab: EmrDemoTabKey
+    consoleMenuOpen?: boolean
     issues: EmrDemoIssueView[]
     metrics: EmrDemoMetrics
     notifications: EmrDemoNotification[]
@@ -607,6 +687,7 @@ const props = withDefaults(
     expectedRuleCount?: number
   }>(),
   {
+    consoleMenuOpen: false,
     toast: null,
     errorMessage: '',
     previousLookupNotice: '',
@@ -619,6 +700,9 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'update:open', value: boolean): void
   (event: 'update:activeTab', value: EmrDemoTabKey): void
+  (event: 'toggle-console-menu'): void
+  (event: 'close-console-menu'): void
+  (event: 'console-action', action: 'reject' | 'approve' | 'urge' | 'collapse-ping' | 'reset'): void
   (event: 'locate-rule', item: SingleRecordQcResultItem): void
   (event: 'locate-evidence', evidence: SingleRecordQcEvidence): void
   (event: 'open-discharge-prescription', item: SingleRecordQcResultItem): void
@@ -632,7 +716,6 @@ const emit = defineEmits<{
   (event: 'mark-all-notifications-read'): void
   (event: 'dismiss-toast'): void
   (event: 'open-toast', toast: EmrDemoToastPayload): void
-  (event: 'open-demo-console'): void
   (event: 'load-previous-valid'): void
   (event: 'return-latest'): void
 }>()
