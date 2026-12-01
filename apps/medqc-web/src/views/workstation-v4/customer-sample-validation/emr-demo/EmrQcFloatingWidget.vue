@@ -108,70 +108,72 @@
 
       <div class="emr-floating-panel__overview">
         <div class="emr-overview-cell">
-          <span>待处理</span>
           <strong class="is-danger" data-testid="emr-metric-open">{{ metrics.openCount }}</strong>
+          <span>待处理</span>
         </div>
         <div class="emr-overview-cell">
-          <span>申诉中</span>
           <strong class="is-warning" data-testid="emr-metric-appealing">{{ metrics.appealingCount }}</strong>
+          <span>申诉中</span>
         </div>
         <div class="emr-overview-cell">
-          <span>已闭环</span>
           <strong class="is-success" data-testid="emr-metric-closed">{{ metrics.closedCount }}</strong>
+          <span>已闭环</span>
         </div>
         <div class="emr-overview-cell">
-          <span>未读提醒</span>
           <strong class="is-primary" data-testid="emr-metric-unread">{{ metrics.unreadCount }}</strong>
+          <span>未读</span>
         </div>
       </div>
 
-      <nav class="emr-floating-panel__tabs" role="tablist" aria-label="质控悬浮窗页签">
-        <button
-          type="button"
-          role="tab"
-          class="emr-tab-btn"
-          :class="{ 'is-active': activeTab === 'issues' }"
-          :aria-selected="activeTab === 'issues'"
-          data-testid="emr-tab-issues"
-          @click="emit('update:activeTab', 'issues')"
-        >
-          <span>质控问题</span>
-          <span
-            class="emr-tab-badge"
-            :class="{ 'is-danger-soft': metrics.openCount > 0 }"
-          >{{ metrics.totalIssues }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="emr-tab-btn"
-          :class="{ 'is-active': activeTab === 'progress' }"
-          :aria-selected="activeTab === 'progress'"
-          data-testid="emr-tab-progress"
-          @click="emit('update:activeTab', 'progress')"
-        >
-          <span>申诉与整改</span>
-          <span
-            class="emr-tab-badge"
-            :class="{ 'is-amber-soft': handledIssues.length > 0 }"
-          >{{ handledIssues.length }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="emr-tab-btn"
-          :class="{ 'is-active': activeTab === 'notifications' }"
-          :aria-selected="activeTab === 'notifications'"
-          data-testid="emr-tab-notifications"
-          @click="emit('update:activeTab', 'notifications')"
-        >
-          <span>消息提醒</span>
-          <span
-            class="emr-tab-badge"
-            :class="{ 'is-alert': metrics.unreadCount > 0 }"
-          >{{ metrics.unreadCount }}</span>
-        </button>
-      </nav>
+      <div class="emr-floating-panel__tabs-wrap">
+        <nav class="emr-floating-panel__tabs" role="tablist" aria-label="质控悬浮窗页签">
+          <button
+            type="button"
+            role="tab"
+            class="emr-tab-btn"
+            :class="{ 'is-active': activeTab === 'issues' }"
+            :aria-selected="activeTab === 'issues'"
+            data-testid="emr-tab-issues"
+            @click="emit('update:activeTab', 'issues')"
+          >
+            <span>问题</span>
+            <span
+              class="emr-tab-badge"
+              :class="{ 'is-danger-soft': metrics.openCount > 0 }"
+            >{{ metrics.totalIssues }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="emr-tab-btn"
+            :class="{ 'is-active': activeTab === 'progress' }"
+            :aria-selected="activeTab === 'progress'"
+            data-testid="emr-tab-progress"
+            @click="emit('update:activeTab', 'progress')"
+          >
+            <span>申诉整改</span>
+            <span
+              class="emr-tab-badge"
+              :class="{ 'is-amber-soft': handledIssues.length > 0 }"
+            >{{ handledIssues.length }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="emr-tab-btn"
+            :class="{ 'is-active': activeTab === 'notifications' }"
+            :aria-selected="activeTab === 'notifications'"
+            data-testid="emr-tab-notifications"
+            @click="emit('update:activeTab', 'notifications')"
+          >
+            <span>提醒</span>
+            <span
+              class="emr-tab-badge"
+              :class="{ 'is-alert': metrics.unreadCount > 0 }"
+            >{{ metrics.unreadCount }}</span>
+          </button>
+        </nav>
+      </div>
 
       <div class="emr-floating-panel__body">
         <div v-if="resultState === 'loading'" class="emr-empty-card" data-testid="emr-state-loading">
@@ -289,9 +291,11 @@
                 <button
                   type="button"
                   class="emr-detail-toggle"
+                  :class="{ 'is-open': expandedDetails.has(issue.ruleId) }"
                   @click="toggleDetail(issue.ruleId)"
                 >
-                  {{ expandedDetails.has(issue.ruleId) ? '收起建议与依据' : '查看建议与依据' }}
+                  <ChevronRight :size="12" class="emr-detail-toggle__chevron" aria-hidden="true" />
+                  <span>{{ expandedDetails.has(issue.ruleId) ? '收起建议与依据' : '查看建议与依据' }}</span>
                 </button>
                 <div v-if="expandedDetails.has(issue.ruleId)" class="emr-detail-box">
                   <div v-if="issue.suggestion">
@@ -313,63 +317,78 @@
               </template>
 
               <div class="emr-card__actions">
-                <template v-if="issue.isDischargeMedicationRule">
-                  <button
-                    type="button"
-                    class="emr-pill-btn is-locate"
-                    data-testid="emr-locate-discharge-record"
-                    @click="emit('open-discharge-record', issue.rawItem)"
-                  >
-                    <Crosshair :size="12" />
-                    <span>定位出院原文</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="emr-pill-btn is-rx"
-                    data-testid="emr-open-discharge-prescription"
-                    @click="emit('open-discharge-prescription', issue.rawItem)"
-                  >
-                    <span>查带药处方</span>
-                  </button>
-                </template>
-                <button
-                  v-else-if="issue.evidences.length > 0"
-                  type="button"
-                  class="emr-pill-btn is-locate"
-                  data-testid="emr-locate-rule"
-                  @click="emit('locate-rule', issue.rawItem)"
+                <div
+                  v-if="issue.isDischargeMedicationRule || issue.evidences.length > 0"
+                  class="emr-card__locate-row"
+                  :class="{ 'is-dual': issue.isDischargeMedicationRule }"
                 >
-                  <Crosshair :size="12" />
-                  <span>定位原文</span>
-                </button>
-
-                <div class="emr-card__actions-right">
-                  <template v-if="issue.status === 'open' || issue.status === 'appeal_rejected'">
+                  <template v-if="issue.isDischargeMedicationRule">
                     <button
                       type="button"
-                      class="emr-pill-btn is-success"
-                      data-testid="emr-open-rectify"
-                      @click="openInlineForm(issue, 'rectify')"
+                      class="emr-action-btn is-locate"
+                      data-testid="emr-locate-discharge-record"
+                      @click="emit('open-discharge-record', issue.rawItem)"
                     >
-                      标记已整改
+                      <Crosshair :size="12" aria-hidden="true" />
+                      <span>出院原文</span>
                     </button>
                     <button
                       type="button"
-                      class="emr-pill-btn"
-                      data-testid="emr-open-appeal"
-                      @click="openInlineForm(issue, 'appeal')"
+                      class="emr-action-btn is-rx"
+                      data-testid="emr-open-discharge-prescription"
+                      @click="emit('open-discharge-prescription', issue.rawItem)"
                     >
-                      {{ issue.status === 'appeal_rejected' ? '再次申诉' : '发起申诉' }}
+                      <FileText :size="12" aria-hidden="true" />
+                      <span>带药处方</span>
                     </button>
                   </template>
                   <button
                     v-else
                     type="button"
-                    class="emr-pill-btn"
+                    class="emr-action-btn is-locate"
+                    data-testid="emr-locate-rule"
+                    @click="emit('locate-rule', issue.rawItem)"
+                  >
+                    <Crosshair :size="12" aria-hidden="true" />
+                    <span>定位原文</span>
+                  </button>
+                </div>
+
+                <div
+                  class="emr-card__decision-row"
+                  :class="{
+                    'is-single': !(issue.status === 'open' || issue.status === 'appeal_rejected'),
+                  }"
+                >
+                  <template v-if="issue.status === 'open' || issue.status === 'appeal_rejected'">
+                    <button
+                      type="button"
+                      class="emr-action-btn is-success"
+                      data-testid="emr-open-rectify"
+                      @click="openInlineForm(issue, 'rectify')"
+                    >
+                      <Check :size="12" aria-hidden="true" />
+                      <span>标记已整改</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="emr-action-btn is-neutral"
+                      data-testid="emr-open-appeal"
+                      @click="openInlineForm(issue, 'appeal')"
+                    >
+                      <MessageSquareText :size="12" aria-hidden="true" />
+                      <span>{{ issue.status === 'appeal_rejected' ? '再次申诉' : '发起申诉' }}</span>
+                    </button>
+                  </template>
+                  <button
+                    v-else
+                    type="button"
+                    class="emr-action-btn is-neutral"
                     data-testid="emr-withdraw-action"
                     @click="emit('withdraw-action', issue.ruleId)"
                   >
-                    撤回操作
+                    <Undo2 :size="12" aria-hidden="true" />
+                    <span>撤回操作</span>
                   </button>
                 </div>
               </div>
@@ -465,11 +484,10 @@
             </ol>
 
             <div v-if="issue.status === 'appealing'" class="emr-card__actions">
-              <span class="emr-muted-caption">演示快捷审批：</span>
-              <div class="emr-card__actions-right">
+              <div class="emr-card__decision-row">
                 <button
                   type="button"
-                  class="emr-pill-btn is-success"
+                  class="emr-action-btn is-success"
                   data-testid="emr-quick-approve"
                   @click="emit('simulate-approve', issue.ruleId)"
                 >
@@ -477,7 +495,7 @@
                 </button>
                 <button
                   type="button"
-                  class="emr-pill-btn is-danger"
+                  class="emr-action-btn is-danger"
                   data-testid="emr-quick-reject"
                   @click="emit('simulate-reject', issue.ruleId)"
                 >
@@ -652,7 +670,19 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { BellRing, CheckCircle2, Crosshair, Minus, RotateCcw, ShieldCheck } from 'lucide-vue-next'
+import {
+  BellRing,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Crosshair,
+  FileText,
+  MessageSquareText,
+  Minus,
+  RotateCcw,
+  ShieldCheck,
+  Undo2,
+} from 'lucide-vue-next'
 import './emr-demo.css'
 import type {
   SingleRecordQcEvidence,
