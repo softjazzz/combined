@@ -333,7 +333,8 @@ def test_clone_and_remap_rows_remaps_ids_json_v2_schema_and_masks_pii():
     assert "张伟明" not in extra[order["order_id"]]["patient_desc"]
 
     # Consistent PII desensitization + varchar length respect
-    assert pat["name"] == "脱敏患者_A1B2"
+    assert pat["name"] == "脱敏患者"
+    assert pat["contact_name"] == "脱敏患者家属"
     assert len(pat["contact_name"]) <= 12  # truncated to column length
     assert pat["id_card_no"] == "******************"
     assert pat["contact_number"] == "***********"
@@ -341,6 +342,32 @@ def test_clone_and_remap_rows_remaps_ids_json_v2_schema_and_masks_pii():
     for secret in ("张伟明", "ZY20268888", "510521197805123456", "13812345678", "四川省泸州市泸县玉蟾街道12号"):
         assert secret not in pat["record_content"]
         assert secret not in adm["record_content"]
+    # Free-text uses LX0609 canonical redaction placeholders orthogonal to direct PII columns
+    assert "[患者姓名已脱敏]" in adm["record_content"]
+    assert "脱敏患者" not in adm["record_content"]
+    assert tgt.visit_id not in adm["record_content"]
+
+    # Verify LX0609 outbound LLM privacy guard passes cleanly with zero self-collision
+    from app.services.luxian_0609.llm_prompt_privacy import (
+        assert_no_known_identity_in_model_request,
+        redact_luxian_0609_patient_privacy,
+    )
+
+    identities = (
+        pat["name"],
+        pat["contact_name"],
+        tgt.visit_id,
+        tgt.patient_id,
+        pat["id_card_no"],
+        pat["contact_number"],
+        pat["currentaddress"],
+    )
+    prompt = f"{adm['record_content']}\n患者高热，因咳嗽加重入院。"
+    redacted_prompt = redact_luxian_0609_patient_privacy(prompt, identity_values=identities)
+    assert_no_known_identity_in_model_request(
+        {"messages": [{"role": "user", "content": redacted_prompt}]},
+        identities,
+    )
 
     validate_column_lengths(cloned, catalog)
 

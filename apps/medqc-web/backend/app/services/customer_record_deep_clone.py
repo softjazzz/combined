@@ -420,8 +420,8 @@ def _apply_text_desensitization(
         if raw and len(raw) >= 2 and raw != masked:
             out = out.replace(raw, masked)
     if scrub_patterns:
-        out = _ID_CARD_NO_REGEX.sub("[脱敏身份证]", out)
-        out = _MOBILE_PHONE_REGEX.sub("[脱敏电话]", out)
+        out = _ID_CARD_NO_REGEX.sub("[身份证号已脱敏]", out)
+        out = _MOBILE_PHONE_REGEX.sub("[电话号码已脱敏]", out)
     return out
 
 
@@ -431,24 +431,30 @@ def _build_desensitization_plan(
     mapping: Mapping[str, Any],
     pii_values: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, str], list[tuple[str, str]]]:
-    """合并源表直接提取的 PII 与调用方传入的 PII，生成一致的脱敏映射与正文替换表。"""
-    suffix = str(mapping["visit_id"])[-4:]
-    masked_patient_name = f"脱敏患者_{suffix}"
+    """合并源表直接提取的 PII 与调用方传入的 PII，生成一致的脱敏映射与正文替换表。
+
+    注意：
+    - 身份主表直接列使用纯汉字 ``脱敏患者`` / ``脱敏患者家属``（匹配 LX0609 隐私守卫的
+      ``_KNOWN_CJK_NAME``，避免触发 ``reject_ambiguous_cause_intro`` 误拦正常病程）。
+    - 自由文本正文统一替换为 LX0609 规范占位符（``[患者姓名已脱敏]`` 等），与身份主表
+      直接列完全正交，确保发送前隐私护栏 ``_check_identity_residue`` 零自撞拦截。
+    """
+    masked_patient_name = "脱敏患者"
     pii_masked: dict[str, str] = {
         "patient_name": masked_patient_name,
-        "contact_name": f"{masked_patient_name}家属",
+        "contact_name": "脱敏患者家属",
         "mr_no": str(mapping["visit_id"]),
         "id_card_no": "******************",
         "contact_number": "***********",
         "address": "[脱敏住址]",
     }
     text_mask_for_kind: dict[str, str] = {
-        "patient_name": masked_patient_name,
-        "contact_name": f"{masked_patient_name}家属",
-        "mr_no": str(mapping["visit_id"]),
-        "id_card_no": "[脱敏身份证]",
-        "contact_number": "[脱敏电话]",
-        "address": "[脱敏住址]",
+        "patient_name": "[患者姓名已脱敏]",
+        "contact_name": "[联系人姓名已脱敏]",
+        "mr_no": "[就诊标识已脱敏]",
+        "id_card_no": "[身份证号已脱敏]",
+        "contact_number": "[电话号码已脱敏]",
+        "address": "[地址已脱敏]",
     }
 
     raw_pairs: list[tuple[str, str]] = []
