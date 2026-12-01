@@ -980,13 +980,23 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        path: 'qc-reference-catalogs',
+        name: 'WorkstationV5QcReferenceCatalogs',
+        component: () =>
+          import('@/views/workstation-v4/qc-reference-catalogs/QcReferenceCatalogsView.vue'),
+        meta: {
+          title: '质控资料目录配置',
+          permission: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
+        },
+      },
+      {
         path: 'customer-sample-validation/surgery-catalog',
         name: 'WorkstationV4SurgeryProcedureCatalog',
         component: () =>
-          import('@/views/workstation-v4/components/SurgeryProcedureCatalogView.vue'),
+          import('@/views/workstation-v4/qc-reference-catalogs/QcReferenceCatalogsView.vue'),
         meta: {
-          title: '手术分级目录',
-          permission: ['admin', 'qc_manager', 'sync_admin', 'super_admin'],
+          title: '质控资料目录配置',
+          permission: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
         },
       },
       {

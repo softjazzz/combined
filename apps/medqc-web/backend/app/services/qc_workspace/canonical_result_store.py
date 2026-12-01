@@ -33,6 +33,7 @@ from ..luxian_0609_rule_catalog import (
     LUXIAN_0609_RULE_SET_KEY,
     get_luxian_0609_rule,
 )
+from ..qc_reference_catalog_service import activate_task_reference_catalogs
 
 
 RECORD_RESULT_ENVELOPE_SCHEMA = "lx0609-record-result-envelope-v1"
@@ -667,7 +668,7 @@ class CanonicalResultStore:
             ]
             if _safe_text(rule_id)
         }
-        for record_items in grouped.values():
+        for record_ref, record_items in grouped.items():
             delivered_rule_ids = [
                 _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
                 for item in record_items
@@ -684,18 +685,19 @@ class CanonicalResultStore:
                 raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
             if not canonical_envelope_items_are_consistent(record_items):
                 raise ValueError("Canonical Envelope 状态字段不一致，拒绝完成质控任务")
-            for record_item in record_items:
-                rule_id = _safe_text(
-                    record_item.get("customer_rule_id")
-                    or record_item.get("qc_point_id")
-                    or record_item.get("rule_id")
-                    or record_item.get("rule_code")
-                ).upper()
-                validated_customer_explanation(
-                    record_item,
-                    rule_id=rule_id,
-                    status=canonical_customer_status(record_item),
-                )
+            with activate_task_reference_catalogs(filters, record_ref.institute_id):
+                for record_item in record_items:
+                    rule_id = _safe_text(
+                        record_item.get("customer_rule_id")
+                        or record_item.get("qc_point_id")
+                        or record_item.get("rule_id")
+                        or record_item.get("rule_code")
+                    ).upper()
+                    validated_customer_explanation(
+                        record_item,
+                        rule_id=rule_id,
+                        status=canonical_customer_status(record_item),
+                    )
 
         prepared_envelopes: List[tuple[CaseRef, Dict[str, Any]]] = []
         for record_ref, record_items in grouped.items():
@@ -710,11 +712,12 @@ class CanonicalResultStore:
                 ),
             )
             projected_items = []
-            for item in record_items:
-                projected_item = dict(projector(item))
-                # 病历引用由 Envelope 的三坐标身份统一生成，不能由规则项只按 visit_id 另算。
-                projected_item["record_ref"] = envelope_record_ref
-                projected_items.append(projected_item)
+            with activate_task_reference_catalogs(filters, record_ref.institute_id):
+                for item in record_items:
+                    projected_item = dict(projector(item))
+                    # 病历引用由 Envelope 的三坐标身份统一生成，不能由规则项只按 visit_id 另算。
+                    projected_item["record_ref"] = envelope_record_ref
+                    projected_items.append(projected_item)
             envelope = {
                 "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
                 "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
@@ -884,13 +887,14 @@ class CanonicalResultStore:
             raise ValueError("saved_partial_failure_invalid")
         partial_items: List[Dict[str, Any]] = []
         for ref in pending_refs:
-            partial = read_saved_partial_record(
-                summary=summary, items=items, failures=failures, ref=ref,
-                expected_rules=saved_record_rule_scope(filters, ref),
-                projection_key=projection_key,
-                # 与写入 Envelope 及单病历部分读取使用同一投影。
-                projector=lambda item: envelope_item_from_rule_result(item, hmac_key=projection_key),
-            )
+            with activate_task_reference_catalogs(filters, ref.institute_id):
+                partial = read_saved_partial_record(
+                    summary=summary, items=items, failures=failures, ref=ref,
+                    expected_rules=saved_record_rule_scope(filters, ref),
+                    projection_key=projection_key,
+                    # 与写入 Envelope 及单病历部分读取使用同一投影。
+                    projector=lambda item: envelope_item_from_rule_result(item, hmac_key=projection_key),
+                )
             for raw_item in partial["items"]:
                 partial_items.append(
                     _normalize_read_item(raw_item, record_ref=partial["record_ref"], case_ref=ref)

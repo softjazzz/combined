@@ -1809,11 +1809,11 @@ describe('CustomerSampleValidationView', () => {
     expect(wrapper.find('.customer-sample-task-center').exists()).toBe(false)
   })
 
-  it('从更多操作菜单进入手术分级目录', async () => {
+  it('从更多操作菜单进入质控资料目录', async () => {
     const wrapper = await mountView()
     const catalogEntry = wrapper
       .findAll('button')
-      .find((item) => item.text().trim() === '手术分级目录')
+      .find((item) => item.text().trim() === '质控资料目录')
 
     expect(catalogEntry).toBeTruthy()
     await catalogEntry!.trigger('click')

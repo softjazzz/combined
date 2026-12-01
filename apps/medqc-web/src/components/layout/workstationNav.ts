@@ -287,10 +287,12 @@ export const WORKSTATION_NAV: NavGroup[] = [
       },
       {
         key: 'surgery-catalog',
-        label: '手术分级目录',
-        to: { path: p('/customer-sample-validation/surgery-catalog') },
+        label: '质控资料目录',
+        to: { path: p('/qc-reference-catalogs') },
         iconName: 'surgery_catalog',
-        match: matchPrefix(p('/customer-sample-validation/surgery-catalog')),
+        match: (route) =>
+          matchPrefix(p('/qc-reference-catalogs'))(route) ||
+          matchPrefix(p('/customer-sample-validation/surgery-catalog'))(route),
       },
       {
         key: 'rule-validation',

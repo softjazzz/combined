@@ -39,6 +39,7 @@ describe('workstationNav 选中项', () => {
     [route(`${B}/rules/validation/LX0609-06-01-01`), 'rule-validation'],
     [route(`${B}/customer-sample-validation/tasks`), 'customer-sample-validation'],
     [route(`${B}/customer-sample-validation/surgery-catalog`), 'surgery-catalog'],
+    [route(`${B}/qc-reference-catalogs`), 'surgery-catalog'],
     [route(`${B}/drg/payment`), 'drg'],
     [route(`${B}/grouper`), 'drg'],
     [route(`${B}/data`), 'data'],
@@ -106,7 +107,8 @@ describe('workstationNav 可见性', () => {
   const permissions: Record<string, string[]> = {
     [`${B}/messages`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/records/running`]: ['admin', 'qc_manager'],
-    [`${B}/customer-sample-validation/surgery-catalog`]: ['admin', 'qc_manager', 'sync_admin'],
+    [`${B}/qc-reference-catalogs`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
+    [`${B}/customer-sample-validation/surgery-catalog`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/rules/validation`]: ['admin', 'qc_manager'],
   }
   const resolvePermission = (to: { path: string }) => permissions[to.path]

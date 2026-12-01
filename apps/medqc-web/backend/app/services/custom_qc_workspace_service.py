@@ -117,6 +117,7 @@ from .qc_workspace.failed_rule_retry import (
     build_failed_rule_retry_scope,
 )
 from .sample_validation_rule_sets import LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+from .qc_reference_catalog_service import activate_task_reference_catalogs
 from .bundles.emr_view import load_bundle_documents
 from .case_identity import CaseRef, CaseRefInput, normalize_case_refs
 from .luxian_0609.decision_model import _MAX_FACT_REFS
@@ -4508,45 +4509,53 @@ class CustomQCWorkspaceService:
                 if rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
         partial_details: Dict[str, Any] = {}
+        selected_job_filters = (
+            selected_job.get("filters")
+            if isinstance(selected_job.get("filters"), Mapping)
+            else _safe_json_loads(selected_job.get("saved_filters_json"), {})
+        )
         try:
-            envelope = self._load_record_result_envelope_items(
-                session,
-                root_job_id=_safe_text(selected_job.get("id")),
-                institute_id=normalized_institute_id,
-                patient_id=normalized_patient_id,
-                visit_id=normalized_visit_id,
-                rule_set_key=normalized_rule_set_key,
-                rule_set_version=normalized_rule_set_version,
-            )
-            if not envelope and selected_job.get("saved_partial_attempt"):
-                saved = session.execute(select(
-                    self._batch_job_table.c.items_json,
-                    self._batch_job_table.c.summary_json,
-                    self._batch_job_table.c.failed_records_json,
-                ).where(and_(
-                    self._batch_job_table.c.id == selected_job["id"],
-                    self._batch_job_table.c.status == "failed",
-                    self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
-                ))).mappings().one_or_none()
-                if saved is None:
-                    raise ValueError("saved_partial_task_changed")
-                projection_key = customer_safe_projection_key()
-                partial_details = read_saved_partial_record_row(
-                    saved, ref=case_ref, expected_rules=selected_job["result_rule_scope"],
-                    projection_key=projection_key,
-                    projector=lambda item: self._envelope_item_from_rule_result(item, hmac_key=projection_key),
+            with activate_task_reference_catalogs(
+                selected_job_filters, normalized_institute_id
+            ):
+                envelope = self._load_record_result_envelope_items(
+                    session,
+                    root_job_id=_safe_text(selected_job.get("id")),
+                    institute_id=normalized_institute_id,
+                    patient_id=normalized_patient_id,
+                    visit_id=normalized_visit_id,
+                    rule_set_key=normalized_rule_set_key,
+                    rule_set_version=normalized_rule_set_version,
                 )
-                if partial_details.get("failure_stage"):
-                    return {
-                        **_record_result_unselected(
-                            "technical_error", partial_details["reason_code"], expected_rule_ids_for_count,
-                        ),
-                        "failure_stage": partial_details["failure_stage"],
-                        "data_origin": "saved_partial_task",
-                        "job_id": _safe_text(selected_job.get("id")),
-                        "completed_at": _record_result_completed_at(selected_job),
-                    }
-                envelope = partial_details
+                if not envelope and selected_job.get("saved_partial_attempt"):
+                    saved = session.execute(select(
+                        self._batch_job_table.c.items_json,
+                        self._batch_job_table.c.summary_json,
+                        self._batch_job_table.c.failed_records_json,
+                    ).where(and_(
+                        self._batch_job_table.c.id == selected_job["id"],
+                        self._batch_job_table.c.status == "failed",
+                        self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
+                    ))).mappings().one_or_none()
+                    if saved is None:
+                        raise ValueError("saved_partial_task_changed")
+                    projection_key = customer_safe_projection_key()
+                    partial_details = read_saved_partial_record_row(
+                        saved, ref=case_ref, expected_rules=selected_job["result_rule_scope"],
+                        projection_key=projection_key,
+                        projector=lambda item: self._envelope_item_from_rule_result(item, hmac_key=projection_key),
+                    )
+                    if partial_details.get("failure_stage"):
+                        return {
+                            **_record_result_unselected(
+                                "technical_error", partial_details["reason_code"], expected_rule_ids_for_count,
+                            ),
+                            "failure_stage": partial_details["failure_stage"],
+                            "data_origin": "saved_partial_task",
+                            "job_id": _safe_text(selected_job.get("id")),
+                            "completed_at": _record_result_completed_at(selected_job),
+                        }
+                    envelope = partial_details
         except ValueError as exc:
             # 已发布合同损坏沿用既有结构化失败，不变成未找到，也不吞其他错误。
             if str(exc) != LX0609_CUSTOMER_RESULT_CONTRACT_ERROR and not str(exc).startswith("saved_partial_"):
@@ -5360,17 +5369,25 @@ class CustomQCWorkspaceService:
                             }
                             continue
                         projection_key = customer_safe_projection_key()
+                        selected_job_filters = (
+                            selected_job.get("filters")
+                            if isinstance(selected_job.get("filters"), Mapping)
+                            else _safe_json_loads(selected_job.get("saved_filters_json"), {})
+                        )
                         parse_started = monotonic()
                         try:
-                            partial = saved.read(
-                                ref=CaseRef(*identity),
-                                expected_rules=selected_job["result_rule_scope"],
-                                projection_key=projection_key,
-                                projector=lambda item: self._envelope_item_from_rule_result(
-                                    item,
-                                    hmac_key=projection_key,
-                                ),
-                            )
+                            with activate_task_reference_catalogs(
+                                selected_job_filters, identity[0]
+                            ):
+                                partial = saved.read(
+                                    ref=CaseRef(*identity),
+                                    expected_rules=selected_job["result_rule_scope"],
+                                    projection_key=projection_key,
+                                    projector=lambda item: self._envelope_item_from_rule_result(
+                                        item,
+                                        hmac_key=projection_key,
+                                    ),
+                                )
                         except ValueError as exc:
                             if not str(exc).startswith("saved_partial_"):
                                 raise
