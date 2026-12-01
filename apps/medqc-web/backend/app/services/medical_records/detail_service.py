@@ -27,6 +27,8 @@ from .shared import DOC_TYPES, build_concat_text
 from ...core.roles import effective_roles
 
 _GLOBAL_INSTITUTE_ROLES = frozenset({"admin", "super_admin", "sync_admin"})
+_CUSTOMER_TEST_INSTITUTE_ID = "CUSTOMER_TEST"
+_CUSTOMER_TEST_POOL_ID = "customer-created-test-records-v1"
 
 
 def _normalize_user_roles(current_user: Optional[dict[str, Any]]) -> set[str]:
@@ -115,12 +117,127 @@ def resolve_non_global_institute_scope(current_user: Optional[dict[str, Any]]) -
     raise HTTPException(status_code=403, detail="账号缺少可信机构范围")
 
 
+def _extract_owner_institute_from_payload(raw_payload: Any) -> Optional[str]:
+    import json
+
+    payload = raw_payload
+    if isinstance(payload, str):
+        text_val = payload.strip()
+        if not text_val:
+            return None
+        try:
+            payload = json.loads(text_val)
+        except Exception:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("owner_institute_id", "source_institute_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip() and val.strip() != _CUSTOMER_TEST_INSTITUTE_ID:
+            return val.strip()
+    source_record = payload.get("source_record")
+    if isinstance(source_record, dict):
+        for key in ("source_institute_id", "institute_id", "owner_institute_id"):
+            val = source_record.get(key)
+            if isinstance(val, str) and val.strip() and val.strip() != _CUSTOMER_TEST_INSTITUTE_ID:
+                return val.strip()
+        raw_rec_id = source_record.get("source_record_id")
+        if isinstance(raw_rec_id, str) and raw_rec_id.strip().startswith("["):
+            try:
+                parsed_ref = json.loads(raw_rec_id)
+                if (
+                    isinstance(parsed_ref, list)
+                    and parsed_ref
+                    and isinstance(parsed_ref[0], str)
+                    and parsed_ref[0].strip()
+                    and parsed_ref[0].strip() != _CUSTOMER_TEST_INSTITUTE_ID
+                ):
+                    return parsed_ref[0].strip()
+            except Exception:
+                pass
+    return None
+
+
+def resolve_customer_test_owner_institute(
+    *,
+    visit_id: Optional[str] = None,
+    patient_id: Optional[str] = None,
+    raw_payload: Any = None,
+    qc_user: Optional[str] = None,
+) -> Optional[str]:
+    """解析 CUSTOMER_TEST 测试副本所属的真实机构；仅基于可信源载荷或创建人持久化机构。"""
+    from ...database import connection as db_connection
+    from ..defect_rectification_service import RectificationError, _person
+
+    direct = _extract_owner_institute_from_payload(raw_payload)
+    if direct:
+        return direct
+
+    resolved_qc_user = str(qc_user or "").strip()
+    session_factory = getattr(db_connection, "SessionLocal", None)
+    if session_factory is None:
+        return None
+
+    clean_visit = str(visit_id or "").strip()
+    clean_patient = str(patient_id or "").strip()
+    if (clean_visit or clean_patient) and (raw_payload is None or not resolved_qc_user):
+        try:
+            with session_factory() as session:
+                clauses = ["pool_id = :pool_id"]
+                params: dict[str, Any] = {"pool_id": _CUSTOMER_TEST_POOL_ID}
+                if clean_visit:
+                    clauses.append("matched_visit_id = :visit_id")
+                    params["visit_id"] = clean_visit
+                if clean_patient:
+                    clauses.append("matched_patient_id = :patient_id")
+                    params["patient_id"] = clean_patient
+                row = session.execute(
+                    sql_text(
+                        "SELECT raw_payload_json, qc_user "
+                        "FROM qc.manual_problem_sample_pool_items "
+                        f"WHERE {' AND '.join(clauses)} "
+                        "ORDER BY created_at DESC LIMIT 1"
+                    ),
+                    params,
+                ).mappings().first()
+                if row is not None:
+                    from_db = _extract_owner_institute_from_payload(row.get("raw_payload_json"))
+                    if from_db:
+                        return from_db
+                    if not resolved_qc_user:
+                        resolved_qc_user = str(row.get("qc_user") or "").strip()
+        except Exception:
+            pass
+
+    if resolved_qc_user:
+        try:
+            with session_factory() as session:
+                person = _person(session, resolved_qc_user)
+            inst = person.get("institute_id")
+            if isinstance(inst, str) and inst.strip() and inst.strip() != _CUSTOMER_TEST_INSTITUTE_ID:
+                return inst.strip()
+        except (RectificationError, Exception):
+            pass
+    return None
+
+
 def enforce_institute_access(
     institute_scope: Optional[str],
     target_institute_id: Optional[str],
+    *,
+    visit_id: Optional[str] = None,
+    patient_id: Optional[str] = None,
 ) -> None:
     if institute_scope is None:
         return
+    if isinstance(target_institute_id, str) and target_institute_id.strip() == _CUSTOMER_TEST_INSTITUTE_ID:
+        if visit_id or patient_id:
+            owner_inst = resolve_customer_test_owner_institute(
+                visit_id=visit_id,
+                patient_id=patient_id,
+            )
+            if owner_inst == institute_scope:
+                return
     if (
         not isinstance(target_institute_id, str)
         or not target_institute_id.strip()

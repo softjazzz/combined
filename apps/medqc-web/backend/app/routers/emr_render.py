@@ -502,8 +502,16 @@ async def get_record_documents(
                 institute_id = str(institute_id or "").strip()
             else:
                 if institute_id is not None and str(institute_id).strip():
-                    enforce_institute_access(inst_scope, institute_id)
-                institute_id = inst_scope
+                    normalized_inst = str(institute_id).strip()
+                    enforce_institute_access(
+                        inst_scope,
+                        normalized_inst,
+                        visit_id=_resolve_bundle_visit_id(record_id, visit_id),
+                        patient_id=patient_id,
+                    )
+                    institute_id = normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
+                else:
+                    institute_id = inst_scope
     if document_scope is not None and (source_view != "saved" or view != "summary"):
         raise HTTPException(422, "document_scope_requires_saved_summary")
     if source_view == "current":
@@ -619,8 +627,16 @@ async def render_document(
                 institute_id = str(institute_id or "").strip()
             else:
                 if institute_id is not None and str(institute_id).strip():
-                    enforce_institute_access(inst_scope, institute_id)
-                institute_id = inst_scope
+                    normalized_inst = str(institute_id).strip()
+                    enforce_institute_access(
+                        inst_scope,
+                        normalized_inst,
+                        visit_id=_resolve_bundle_visit_id(record_id, visit_id),
+                        patient_id=patient_id,
+                    )
+                    institute_id = normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
+                else:
+                    institute_id = inst_scope
     if clinical_surgery_version is not None:
         identity = tuple(str(value or "").strip() for value in (institute_id, patient_id, visit_id))
         if (
@@ -818,8 +834,16 @@ async def get_discharge_prescriptions(
                 institute_id = str(institute_id or "").strip()
             else:
                 if institute_id is not None and str(institute_id).strip():
-                    enforce_institute_access(inst_scope, institute_id)
-                institute_id = inst_scope
+                    normalized_inst = str(institute_id).strip()
+                    enforce_institute_access(
+                        inst_scope,
+                        normalized_inst,
+                        visit_id=_resolve_bundle_visit_id(record_id, visit_id),
+                        patient_id=patient_id,
+                    )
+                    institute_id = normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
+                else:
+                    institute_id = inst_scope
 
     normalized_job_id = str(job_id or "").strip()
     if source_view == "current" and normalized_job_id:

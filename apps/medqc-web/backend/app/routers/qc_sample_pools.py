@@ -18,6 +18,7 @@ from ..core.settings import get_settings
 from ..core.security import get_current_user, require_roles
 from ..services.medical_records.detail_service import (
     enforce_institute_access,
+    resolve_customer_test_owner_institute,
     resolve_non_global_institute_scope,
 )
 from ..services.product_activation import require_product_activation
@@ -197,6 +198,57 @@ def _lookup_creator_institute(actor_id: Optional[str]) -> Optional[str]:
     return None
 
 
+def _pool_item_accessible_for_institute(
+    item: Any,
+    inst_scope: Optional[str],
+) -> bool:
+    if inst_scope is None:
+        return True
+    if not isinstance(item, dict):
+        return False
+    item_inst = str(item.get("matched_institute_id") or item.get("institute_id") or "").strip()
+    if not item_inst:
+        return True
+    if item_inst == inst_scope:
+        return True
+    if item_inst == "CUSTOMER_TEST":
+        candidate_payloads: list[Any] = []
+        if item.get("raw_payload") is not None:
+            candidate_payloads.append(item.get("raw_payload"))
+        if item.get("raw_payload_json") is not None:
+            candidate_payloads.append(item.get("raw_payload_json"))
+        sample_items = item.get("sample_items")
+        if isinstance(sample_items, list):
+            for sub in sample_items:
+                if isinstance(sub, dict):
+                    if sub.get("raw_payload") is not None:
+                        candidate_payloads.append(sub.get("raw_payload"))
+                    elif sub.get("raw_payload_json") is not None:
+                        candidate_payloads.append(sub.get("raw_payload_json"))
+        qc_user = str(item.get("qc_user") or "").strip()
+        if not qc_user and isinstance(sample_items, list):
+            for sub in sample_items:
+                if isinstance(sub, dict) and str(sub.get("qc_user") or "").strip():
+                    qc_user = str(sub.get("qc_user") or "").strip()
+                    break
+        visit_id = str(item.get("matched_visit_id") or item.get("visit_id") or "").strip()
+        patient_id = str(item.get("matched_patient_id") or item.get("patient_id") or "").strip()
+        for raw_payload in candidate_payloads:
+            owner_inst = resolve_customer_test_owner_institute(
+                raw_payload=raw_payload,
+                qc_user=qc_user or None,
+            )
+            if owner_inst is not None:
+                return owner_inst == inst_scope
+        owner_inst = resolve_customer_test_owner_institute(
+            visit_id=visit_id or None,
+            patient_id=patient_id or None,
+            qc_user=qc_user or None,
+        )
+        return owner_inst == inst_scope
+    return False
+
+
 def _pool_accessible_for_institute(
     service: Any,
     pool: Optional[Dict[str, Any]],
@@ -209,13 +261,16 @@ def _pool_accessible_for_institute(
         return True
     if not isinstance(pool, dict):
         return False
+    pool_id = str(pool.get("id") or "").strip()
+    # 客户自建测试病历池为多机构共享沙箱容器，列表与执行层按副本归属机构严格过滤隔离。
+    if pool_id == CUSTOMER_TEST_POOL_ID:
+        return True
     explicit_inst = pool.get("institute_id")
     if isinstance(explicit_inst, str) and explicit_inst.strip():
         if explicit_inst != inst_scope:
             return False
     has_own_items = False
     if check_items and callable(getattr(service, "list_pool_items", None)):
-        pool_id = str(pool.get("id") or "").strip()
         if pool_id:
             try:
                 items_result = service.list_pool_items(pool_id=pool_id, page=1, page_size=200)
@@ -969,8 +1024,7 @@ async def list_sample_pool_items(
         items = [
             item
             for item in items
-            if not (item.get("matched_institute_id") or item.get("institute_id"))
-            or str(item.get("matched_institute_id") or item.get("institute_id")) == inst_scope
+            if _pool_item_accessible_for_institute(item, inst_scope)
         ]
         total = len(items) if len(items) != len(result.items) else result.total
     return success_response(
@@ -1018,8 +1072,7 @@ async def list_sample_pool_records(
         items = [
             item
             for item in items
-            if not (item.get("matched_institute_id") or item.get("institute_id"))
-            or str(item.get("matched_institute_id") or item.get("institute_id")) == inst_scope
+            if _pool_item_accessible_for_institute(item, inst_scope)
         ]
         total = len(items) if len(items) != len(result.items) else result.total
     return success_response(
@@ -1315,7 +1368,12 @@ async def run_sample_pool_intrinsic_validation(
     if len(requested_record_refs) != len(requested_record_ref_values):
         raise HTTPException(status_code=422, detail="所选病历三坐标存在重复")
     for ref in requested_record_refs:
-        enforce_institute_access(inst_scope, ref.institute_id)
+        enforce_institute_access(
+            inst_scope,
+            ref.institute_id,
+            visit_id=ref.visit_id,
+            patient_id=ref.patient_id,
+        )
     requested_sample_item_ids = [
         str(item_id or "").strip()
         for item_id in list(payload.sample_item_ids or [])
@@ -1406,7 +1464,12 @@ async def run_sample_pool_intrinsic_validation(
         raise HTTPException(status_code=422, detail="样本病历缺少完整三坐标，无法创建质控任务")
     record_refs = normalize_case_refs(candidate_record_refs)
     for ref in record_refs:
-        enforce_institute_access(inst_scope, ref.institute_id)
+        enforce_institute_access(
+            inst_scope,
+            ref.institute_id,
+            visit_id=ref.visit_id,
+            patient_id=ref.patient_id,
+        )
     if requested_record_refs and set(record_refs) != set(requested_record_refs):
         raise HTTPException(status_code=422, detail="所选样本与病历三坐标范围不一致，请刷新后重试")
     record_ids = sorted({record_ref.visit_id for record_ref in record_refs})

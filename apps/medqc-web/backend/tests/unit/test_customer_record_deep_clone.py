@@ -1249,3 +1249,83 @@ async def test_router_deep_clone_diff_blocks_cross_institute_and_allows_same_or_
     assert clone_calls[-1].institute_id == "HOSP_B"
 
 
+@pytest.mark.asyncio
+async def test_customer_test_pool_scoped_access_filters_by_owner_institute(monkeypatch):
+    """单机构账号可访问 CUSTOMER_TEST 共享沙箱池，但仅可见并仅能操作本机构归属的副本。"""
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.routers import qc_sample_pools
+    from app.services.medical_records import detail_service
+
+    pool = {"id": qc_sample_pools.CUSTOMER_TEST_POOL_ID, "name": "客户自建测试病历", "created_by": "system"}
+    own_copy = {
+        "matched_institute_id": "CUSTOMER_TEST",
+        "matched_patient_id": "CUSTOMER_PATIENT_A",
+        "matched_visit_id": "CUSTOMER_VISIT_A",
+        "sample_items": [
+            {
+                "id": "ct-a",
+                "qc_user": "user-a",
+                "raw_payload": {
+                    "owner_institute_id": "HOSP_01",
+                    "source_record": {"source_institute_id": "HOSP_01"},
+                },
+            }
+        ],
+    }
+    other_copy = {
+        "matched_institute_id": "CUSTOMER_TEST",
+        "matched_patient_id": "CUSTOMER_PATIENT_B",
+        "matched_visit_id": "CUSTOMER_VISIT_B",
+        "sample_items": [
+            {
+                "id": "ct-b",
+                "qc_user": "user-b",
+                "raw_payload": {
+                    "owner_institute_id": "HOSP_02",
+                    "source_record": {"source_institute_id": "HOSP_02"},
+                },
+            }
+        ],
+    }
+
+    class _FakeService:
+        def get_pool(self, *, pool_id: str):
+            return pool if pool_id == qc_sample_pools.CUSTOMER_TEST_POOL_ID else None
+
+        def list_pool_items(self, *, pool_id: str, **kwargs):
+            return SimpleNamespace(items=[own_copy, other_copy], total=2, page=1, page_size=20)
+
+        def list_pool_records(self, *, pool_id: str, **kwargs):
+            return SimpleNamespace(items=[own_copy, other_copy], total=2, page=1, page_size=20)
+
+    monkeypatch.setattr(qc_sample_pools, "_service", lambda: _FakeService())
+    monkeypatch.setattr(qc_sample_pools, "resolve_non_global_institute_scope", lambda user: "HOSP_01")
+
+    req_ctx = SimpleNamespace(state=SimpleNamespace(trace_id="trace-ct-scope"))
+    resp = await qc_sample_pools.list_sample_pool_records(
+        request=req_ctx,
+        pool_id=qc_sample_pools.CUSTOMER_TEST_POOL_ID,
+        include_in_batch_1=True,
+        page=1,
+        page_size=20,
+        current_user={"id": "user-a", "role": "admin", "institute_id": "HOSP_01"},
+    )
+    assert resp["success"] is True
+    returned_visits = [r["matched_visit_id"] for r in resp["data"]["items"]]
+    assert returned_visits == ["CUSTOMER_VISIT_A"]
+    assert resp["data"]["total"] == 1
+
+    # Direct enforce_institute_access check on CUSTOMER_TEST visit_id
+    monkeypatch.setattr(
+        detail_service,
+        "resolve_customer_test_owner_institute",
+        lambda **kw: "HOSP_01" if kw.get("visit_id") == "CUSTOMER_VISIT_A" else "HOSP_02",
+    )
+    detail_service.enforce_institute_access("HOSP_01", "CUSTOMER_TEST", visit_id="CUSTOMER_VISIT_A")
+    with pytest.raises(HTTPException) as exc:
+        detail_service.enforce_institute_access("HOSP_01", "CUSTOMER_TEST", visit_id="CUSTOMER_VISIT_B")
+    assert exc.value.status_code == 403
+
+
+
