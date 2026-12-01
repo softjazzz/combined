@@ -607,7 +607,7 @@
       </div>
 
       <footer class="emr-floating-panel__foot" @click.stop>
-        <span>演示态独立闭环 · 不写入正式库</span>
+        <span>演示态 · 不入库</span>
         <button
           type="button"
           class="emr-link-btn"
@@ -637,7 +637,7 @@
       @pointerup="drag.handlePointerUp"
       @pointercancel="drag.handlePointerCancel"
     >
-      <ShieldCheck :size="21" class="emr-floating-ball__icon" aria-hidden="true" />
+      <ShieldCheck :size="30" class="emr-floating-ball__icon" aria-hidden="true" />
       <span class="emr-floating-ball__label">质控</span>
       <span
         v-if="metrics.attentionCount > 0"
