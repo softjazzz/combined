@@ -26,15 +26,6 @@
           :qc-time-text="qcTimeText || (latestResult && !historyView && focus?.listQcTime) || ''"
         />
         <div class="customer-record-result-title__actions">
-          <button
-            v-if="showEmrDemoEntry && latestResult && focus?.visitId && !historyView"
-            type="button"
-            class="customer-record-result-title__emr-demo"
-            data-testid="comparison-open-emr-demo"
-            @click="emitOpenEmrDemo"
-          >
-            模拟医生端 EMR
-          </button>
           <QcDiagnosticExport
             v-if="open && latestResult && focus && !confirmedResultsOnly && !historyView"
             :items="latestResult.items"
@@ -132,6 +123,7 @@
       <QCRecordCompareWorkbench
         v-if="latestResult && focus?.visitId"
         v-show="!showLoading"
+        ref="workbenchRef"
         :visit-id="focus.visitId"
         source-view="saved"
         lazy-result-documents
@@ -146,6 +138,19 @@
         :single-record-items="latestResult.items"
         :debug-context="historyView ? undefined : debugContext"
         :presentation-mode="presentationMode"
+      />
+      <EmrQcFloatingOverlay
+        v-if="showEmrFloatingOverlay && latestResult"
+        v-show="!showLoading"
+        :open="showEmrFloatingOverlay"
+        :job-id="latestResult.job_id || ''"
+        :record-ref="authorizedRecordRef"
+        :items="latestResult.items || []"
+        :expected-rule-count="latestResult.expected_rule_count || 0"
+        @locate-rule="handleFloatingLocateRule"
+        @locate-evidence="handleFloatingLocateEvidence"
+        @open-discharge-prescription="handleFloatingOpenDischargePrescription"
+        @open-discharge-record="handleFloatingOpenDischargeRecord"
       />
       <a-result
         v-else-if="loadError"
@@ -190,8 +195,11 @@ import {
   CAPTURE_FAILED_NOTICE,
   previousResultRequest,
   type PreviousResultRequest,
+  type SingleRecordQcEvidence,
+  type SingleRecordQcResultItem,
   type SingleRecordQcResultPayload,
 } from './single-record-result-model'
+import EmrQcFloatingOverlay from './emr-demo/EmrQcFloatingOverlay.vue'
 import { formatQcCompletedAt } from '../components/qc/latestQcSummaryPresentation'
 import { formatQcTaskDateTime, parseQcTaskTime } from '../utils/qcTaskTime'
 import { downloadBlob, normalizeBatchExportBlob } from './batchExport'
@@ -221,10 +229,11 @@ export interface QCRecordResultBatchItem {
   resultLabel?: string
 }
 
-export interface QCRecordResultOpenEmrDemoPayload {
-  focus: QCRecordResultFocus
-  preloadedResult: SingleRecordQcResultPayload
-  authorizedRecordRef: string
+interface WorkbenchExposeHandle {
+  locateRuleItem: (item: SingleRecordQcResultItem) => Promise<void>
+  locateEvidence: (evidence: SingleRecordQcEvidence) => Promise<void>
+  openDischargePrescription: (item: SingleRecordQcResultItem) => Promise<void>
+  openDischargeRecord: (item: SingleRecordQcResultItem) => Promise<void>
 }
 
 const { confirmedResultsOnly } = useQcResultVisibility()
@@ -235,14 +244,14 @@ const props = withDefaults(
     focus: QCRecordResultFocus | null
     presentationMode?: 'flat' | 'grouped'
     loadJobMetadata?: boolean
-    showEmrDemoEntry?: boolean
+    showEmrFloatingWidget?: boolean
     batchRecords?: QCRecordResultBatchItem[]
     activeBatchIndex?: number
   }>(),
   {
     presentationMode: 'flat',
     loadJobMetadata: true,
-    showEmrDemoEntry: false,
+    showEmrFloatingWidget: false,
     batchRecords: () => [],
     activeBatchIndex: -1,
   },
@@ -251,7 +260,6 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'close'): void
   (event: 'select-batch-index', index: number): void
-  (event: 'open-emr-demo', payload: QCRecordResultOpenEmrDemoPayload): void
 }>()
 
 const hasBatchQueue = computed(
@@ -287,6 +295,7 @@ function formatBatchOptionLabel(item: QCRecordResultBatchItem, index: number): s
   return `${index + 1}/${props.batchRecords.length} · ${name}${visit ? ` (${visit})` : ''} · ${issueText}`
 }
 
+const workbenchRef = ref<WorkbenchExposeHandle | null>(null)
 const loading = ref(false)
 const showLoading = useMinimumLoading(() => loading.value, () => props.open)
 const exporting = ref(false)
@@ -321,13 +330,31 @@ const debugContext = computed(() => {
   }
 })
 
-function emitOpenEmrDemo() {
-  if (!props.showEmrDemoEntry || !props.focus || !latestResult.value || historyView.value) return
-  emit('open-emr-demo', {
-    focus: props.focus,
-    preloadedResult: latestResult.value,
-    authorizedRecordRef: authorizedRecordRef.value,
-  })
+const showEmrFloatingOverlay = computed(() =>
+  Boolean(
+    props.open &&
+      props.showEmrFloatingWidget &&
+      !loading.value &&
+      latestResult.value &&
+      props.focus?.visitId &&
+      !historyView.value,
+  ),
+)
+
+function handleFloatingLocateRule(item: SingleRecordQcResultItem) {
+  void workbenchRef.value?.locateRuleItem(item)
+}
+
+function handleFloatingLocateEvidence(evidence: SingleRecordQcEvidence) {
+  void workbenchRef.value?.locateEvidence(evidence)
+}
+
+function handleFloatingOpenDischargePrescription(item: SingleRecordQcResultItem) {
+  void workbenchRef.value?.openDischargePrescription(item)
+}
+
+function handleFloatingOpenDischargeRecord(item: SingleRecordQcResultItem) {
+  void workbenchRef.value?.openDischargeRecord(item)
 }
 
 async function exportCurrentRecord() {
@@ -661,23 +688,6 @@ watch(
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.customer-record-result-title__emr-demo {
-  min-height: 36px;
-  padding: 0 14px;
-  border: 1px solid var(--mq-info-border);
-  border-radius: var(--mq-radius-tag);
-  background: var(--mq-brand-gradient);
-  color: var(--mq-bg-surface);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: 180ms ease;
-}
-.customer-record-result-title__emr-demo:hover {
-  background: var(--mq-brand-hero);
-  box-shadow: var(--mq-workbench-action-shadow-hover);
-  transform: translateY(-1px);
 }
 .customer-record-result-title__export {
   min-height: 36px;
