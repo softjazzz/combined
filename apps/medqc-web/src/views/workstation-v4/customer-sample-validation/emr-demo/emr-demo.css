@@ -132,16 +132,30 @@
   color: var(--mq-text-primary);
 }
 
-/* 2. 可拖拽贴边悬浮球 */
+/* 2. 可拖拽贴边 3D 立体悬浮球（静谧悬浮感，无脉冲波纹动效） */
 .emr-floating-ball {
   position: fixed;
   width: 58px;
   height: 58px;
-  border-radius: var(--mq-radius-tag);
-  border: 2px solid var(--mq-glass-border);
-  background: var(--mq-brand-hero);
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.58);
+  background: radial-gradient(
+    circle at 32% 24%,
+    #86c8ff 0%,
+    #3b8dff 26%,
+    #0a6cff 58%,
+    #0046bf 86%,
+    #002d86 100%
+  );
   color: var(--mq-bg-surface);
-  box-shadow: var(--mq-brand-shadow);
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.68),
+    inset 3px 4px 8px rgba(255, 255, 255, 0.22),
+    inset 0 -8px 14px rgba(0, 24, 78, 0.44),
+    inset 0 -2px 5px rgba(134, 204, 255, 0.42),
+    0 14px 26px -4px rgba(10, 108, 255, 0.34),
+    0 9px 16px -4px rgba(15, 23, 42, 0.26),
+    0 2px 5px rgba(15, 23, 42, 0.14);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -150,42 +164,158 @@
   cursor: grab;
   user-select: none;
   touch-action: none;
+  overflow: visible;
   z-index: 1170;
 }
 
+/* 3D 球体顶部弧形镜面高光 */
+.emr-floating-ball::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: 16%;
+  width: 68%;
+  height: 38%;
+  border-radius: 50%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.56) 0%,
+    rgba(255, 255, 255, 0.14) 60%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  pointer-events: none;
+}
+
+/* 离地悬浮投影，强化 3D 悬浮层次感 */
+.emr-floating-ball::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -12px;
+  width: 42px;
+  height: 9px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(15, 23, 42, 0.24) 0%,
+    rgba(10, 108, 255, 0.14) 48%,
+    rgba(15, 23, 42, 0) 76%
+  );
+  filter: blur(2px);
+  pointer-events: none;
+  transition:
+    transform 0.2s ease,
+    opacity 0.2s ease;
+}
+
 .emr-floating-ball.is-clean {
-  background: linear-gradient(145deg, var(--mq-success-icon), var(--mq-success-text));
-  box-shadow: 0 10px 24px color-mix(in srgb, var(--mq-success-icon) 32%, transparent);
+  background: radial-gradient(
+    circle at 32% 24%,
+    #86efac 0%,
+    #34d399 28%,
+    #10b981 58%,
+    #047857 88%,
+    #065f46 100%
+  );
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.66),
+    inset 3px 4px 8px rgba(255, 255, 255, 0.2),
+    inset 0 -8px 14px rgba(4, 64, 46, 0.42),
+    inset 0 -2px 5px rgba(134, 239, 172, 0.4),
+    0 14px 26px -4px rgba(16, 185, 129, 0.34),
+    0 9px 16px -4px rgba(15, 23, 42, 0.24),
+    0 2px 5px rgba(15, 23, 42, 0.14);
+}
+
+.emr-floating-ball.is-clean::after {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(15, 23, 42, 0.22) 0%,
+    rgba(16, 185, 129, 0.14) 48%,
+    rgba(15, 23, 42, 0) 76%
+  );
+}
+
+.emr-floating-ball:hover:not(.is-dragging) {
+  transform: translateY(-3px) scale(1.03);
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.74),
+    inset 3px 4px 8px rgba(255, 255, 255, 0.26),
+    inset 0 -8px 14px rgba(0, 24, 78, 0.42),
+    inset 0 -2px 5px rgba(134, 204, 255, 0.48),
+    0 18px 32px -4px rgba(10, 108, 255, 0.4),
+    0 12px 20px -4px rgba(15, 23, 42, 0.28),
+    0 3px 6px rgba(15, 23, 42, 0.14);
+}
+
+.emr-floating-ball.is-clean:hover:not(.is-dragging) {
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.72),
+    inset 3px 4px 8px rgba(255, 255, 255, 0.24),
+    inset 0 -8px 14px rgba(4, 64, 46, 0.4),
+    inset 0 -2px 5px rgba(134, 239, 172, 0.46),
+    0 18px 32px -4px rgba(16, 185, 129, 0.4),
+    0 12px 20px -4px rgba(15, 23, 42, 0.26),
+    0 3px 6px rgba(15, 23, 42, 0.14);
+}
+
+.emr-floating-ball:hover:not(.is-dragging)::after {
+  transform: translateX(-50%) scale(0.92);
+  opacity: 0.76;
 }
 
 .emr-floating-ball:active,
 .emr-floating-ball.is-dragging {
   cursor: grabbing;
-  transform: scale(0.96);
+  transform: translateY(1px) scale(0.96);
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.56),
+    inset 0 -6px 12px rgba(0, 24, 78, 0.46),
+    0 8px 16px -3px rgba(10, 108, 255, 0.28),
+    0 5px 10px -2px rgba(15, 23, 42, 0.24);
+}
+
+.emr-floating-ball:active::after,
+.emr-floating-ball.is-dragging::after {
+  transform: translateX(-50%) scale(1.06);
+  opacity: 0.92;
 }
 
 .emr-floating-ball.is-snapping {
   transition:
     left 0.32s cubic-bezier(0.22, 1, 0.36, 1),
     top 0.32s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.18s ease;
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.2s ease;
+}
+
+.emr-floating-ball__icon {
+  position: relative;
+  z-index: 1;
+  filter: drop-shadow(0 1px 2px rgba(0, 32, 96, 0.38));
 }
 
 .emr-floating-ball__label {
+  position: relative;
+  z-index: 1;
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 650;
   line-height: 1;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 2px rgba(0, 32, 96, 0.42);
 }
 
 .emr-floating-ball__badge {
   position: absolute;
-  top: -5px;
+  top: -4px;
   right: -4px;
-  min-width: 20px;
-  height: 20px;
+  z-index: 2;
+  min-width: 21px;
+  height: 21px;
   padding: 0 5px;
-  border-radius: var(--mq-radius-tag);
-  background: var(--mq-danger-icon);
+  border-radius: 999px;
+  background: radial-gradient(circle at 34% 26%, #ff8585 0%, #ef4444 48%, #c81e1e 100%);
   color: var(--mq-bg-surface);
   font-size: 11px;
   font-weight: 700;
@@ -193,27 +323,11 @@
   align-items: center;
   justify-content: center;
   border: 2px solid var(--mq-bg-surface);
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--mq-danger-icon) 35%, transparent);
-}
-
-@keyframes emrBallPulse {
-  0% {
-    transform: scale(1);
-    opacity: 0.72;
-  }
-  100% {
-    transform: scale(1.62);
-    opacity: 0;
-  }
-}
-
-.emr-floating-ball__pulse {
-  position: absolute;
-  inset: -4px;
-  border-radius: var(--mq-radius-tag);
-  border: 2.5px solid var(--mq-danger-icon);
-  animation: emrBallPulse 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
-  pointer-events: none;
+  box-shadow:
+    inset 0 1.5px 2px rgba(255, 255, 255, 0.52),
+    inset 0 -2px 3px rgba(127, 29, 29, 0.35),
+    0 4px 8px rgba(220, 38, 38, 0.42),
+    0 1px 3px rgba(15, 23, 42, 0.22);
 }
 
 /* 4. 悬浮球旁侧非打扰气泡 */

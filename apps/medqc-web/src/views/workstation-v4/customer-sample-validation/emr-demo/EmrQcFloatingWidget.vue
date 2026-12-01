@@ -544,7 +544,7 @@
             <span class="emr-demo-console-item__dot is-rose">驳</span>
             <span class="emr-demo-console-item__copy">
               <strong>模拟质控端：驳回申诉</strong>
-              <small>发送驳回通知，悬浮球红点跳动并弹气泡</small>
+              <small>发送驳回通知，更新角标并弹出旁侧气泡</small>
             </span>
           </button>
           <button
@@ -609,7 +609,7 @@
       </footer>
     </section>
 
-    <!-- 可拖拽贴边吸附圆球 -->
+    <!-- 可拖拽贴边吸附 3D 悬浮球 -->
     <button
       type="button"
       class="emr-floating-ball"
@@ -627,13 +627,7 @@
       @pointerup="drag.handlePointerUp"
       @pointercancel="drag.handlePointerCancel"
     >
-      <span
-        v-if="metrics.unreadCount > 0"
-        class="emr-floating-ball__pulse"
-        data-testid="emr-floating-ball-pulse"
-        aria-hidden="true"
-      />
-      <ShieldCheck :size="22" aria-hidden="true" />
+      <ShieldCheck :size="21" class="emr-floating-ball__icon" aria-hidden="true" />
       <span class="emr-floating-ball__label">质控</span>
       <span
         v-if="metrics.attentionCount > 0"
