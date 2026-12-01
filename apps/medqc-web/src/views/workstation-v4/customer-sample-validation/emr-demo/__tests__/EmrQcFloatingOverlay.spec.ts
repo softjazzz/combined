@@ -217,6 +217,7 @@ describe('QCRecordResultComparisonDrawer inline EMR floating widget', () => {
     expect(wrapper.find('[data-testid="comparison-open-emr-demo"]').exists()).toBe(false)
     expect(hasLocalAssistant.value).toBe(true)
     expect(wrapper.find('[data-testid="emr-floating-ball"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="emr-floating-ball-pulse"]').exists()).toBe(false)
     // attentionCount = 待处理 2 + 初始未读质控通知 1 = 3
     expect(wrapper.get('[data-testid="emr-floating-ball-badge"]').text()).toBe('3')
 

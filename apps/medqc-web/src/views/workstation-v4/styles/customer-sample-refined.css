@@ -140,26 +140,28 @@
   font-weight: 600;
 }
 
-/* 规则集卡片：选中态为品牌蓝描边 */
+/* 规则集分段切换：精简苹果分段卡片态 */
 .customer-sample-page .customer-sample-rule-card {
-  border: 1.5px solid rgba(255, 255, 255, 0.9);
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.6);
-  box-shadow: 0 1px 3px rgba(10, 55, 115, 0.05);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
   transform: none;
 }
 
 .customer-sample-page .customer-sample-rule-card.is-selected {
-  border-color: var(--mq-brand-600);
-  background: rgba(255, 255, 255, 0.95);
-  box-shadow: 0 0 0 4px rgba(10, 108, 255, 0.1);
+  border-color: rgba(15, 23, 42, 0.06);
+  background: #ffffff;
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.09),
+    0 0 0 0.5px rgba(15, 23, 42, 0.04);
   color: var(--mq-brand-600);
 }
 
 .customer-sample-page .customer-sample-status-strip {
-  border-color: var(--mq-border);
-  border-radius: 16px;
-  background: rgba(255, 255, 255, 0.55);
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 0;
+  background: rgba(248, 250, 252, 0.52);
   box-shadow: none;
   font-weight: 400;
 }

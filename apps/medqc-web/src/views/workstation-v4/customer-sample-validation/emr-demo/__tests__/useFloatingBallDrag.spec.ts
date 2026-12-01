@@ -23,6 +23,8 @@ describe('useFloatingBallDrag', () => {
     })
 
     const initialX = drag.x.value
+    expect(drag.side.value).toBe('right')
+    expect(drag.y.value).toBe(76)
     drag.handlePointerDown(makePointerEvent(1220, 400))
     drag.handlePointerMove(makePointerEvent(1223, 402))
     drag.handlePointerUp(makePointerEvent(1223, 402))
@@ -72,8 +74,9 @@ describe('useFloatingBallDrag', () => {
     vh = 600
     drag.syncViewport()
 
-    expect(drag.x.value).toBe(1024 - 58 - 18)
-    expect(drag.y.value).toBeLessThanOrEqual(600 - 58 - 22)
+    expect(drag.x.value).toBe(1024 - 88 - 18)
+    expect(drag.y.value).toBeLessThanOrEqual(600 - 88 - 22)
+    expect(drag.panelPosition.value.width).toBe(272)
     expect(drag.panelPosition.value.left).toBeGreaterThanOrEqual(16)
     expect(drag.panelPosition.value.top + drag.panelPosition.value.height).toBeLessThanOrEqual(
       600 - 16,

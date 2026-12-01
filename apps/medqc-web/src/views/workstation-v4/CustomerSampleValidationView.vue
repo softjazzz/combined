@@ -195,30 +195,27 @@
                     </button>
                   </div>
                 </div>
+
+                <div class="customer-sample-metrics-inline" aria-label="当前样本池统计">
+                  <div
+                    v-for="step in workflowSteps"
+                    :key="step.label"
+                    class="customer-sample-step"
+                    :class="step.className"
+                  >
+                    <span>{{ step.label }}</span>
+                    <strong>{{ step.value }}</strong>
+                  </div>
+                </div>
               </div>
 
               <div class="customer-sample-status-strip">
-                <div
-                  v-for="step in workflowSteps"
-                  :key="step.label"
-                  class="customer-sample-step"
-                  :class="step.className"
-                >
-                  <span>{{ step.label }}</span>
-                  <strong>{{ step.value }}</strong>
-                </div>
-                <div class="min-w-0">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-[14px] font-semibold text-slate-900">
-                      {{ selectedRuleSet?.rule_set_name || '泸县0609质控点验证 v1' }}
-                    </span>
-                    <span class="customer-sample-meta-chip"
-                      >场景 {{ ruleSetScopeLabel(selectedRuleSet?.scope) }}</span
-                    >
-                  </div>
-                </div>
-                <div class="customer-sample-rule-summary">
-                  <span class="customer-sample-coverage-chip border-sky-200 bg-sky-50 text-sky-700">
+                <div class="customer-sample-meta-inline">
+                  <span class="customer-sample-meta-text"
+                    >场景 {{ ruleSetScopeLabel(selectedRuleSet?.scope) }}</span
+                  >
+                  <span class="customer-sample-meta-dot" aria-hidden="true" />
+                  <span class="customer-sample-meta-text">
                     规则数 {{ selectedRuleSetRuleCountText }}
                   </span>
                   <span
@@ -226,10 +223,12 @@
                       selectedRuleSet?.artifact_freshness?.status &&
                       selectedRuleSet.artifact_freshness.status !== 'fresh'
                     "
-                    class="customer-sample-coverage-chip customer-sample-subtle-notice-badge"
+                    class="customer-sample-subtle-notice-badge"
                   >
                     验收工件需刷新
                   </span>
+                </div>
+                <div class="customer-sample-rule-summary">
                   <button
                     type="button"
                     class="customer-sample-internal-toggle"
@@ -250,7 +249,7 @@
 
               <section
                 v-if="importWorkflow"
-                class="rounded-[22px] border border-slate-200/80 bg-white px-5 py-4 shadow-[0_12px_28px_rgba(148,163,184,0.12)]"
+                class="mx-[18px] my-3 rounded-[16px] border border-slate-200/80 bg-white px-5 py-4 shadow-[0_8px_20px_rgba(148,163,184,0.10)]"
               >
                 <div class="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
                   <div class="min-w-0">

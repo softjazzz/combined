@@ -18,13 +18,13 @@ export interface UseFloatingBallDragOptions {
 }
 
 export function useFloatingBallDrag(options: UseFloatingBallDragOptions = {}) {
-  const ballSize = options.ballSize ?? 58
+  const ballSize = options.ballSize ?? 88
   const edgeMargin = options.edgeMargin ?? 18
-  const topOffset = options.topOffset ?? 70
+  const topOffset = options.topOffset ?? 76
   const bottomMargin = options.bottomMargin ?? 22
-  const panelWidth = options.panelWidth ?? 404
+  const panelWidth = options.panelWidth ?? 272
   const panelHeight = options.panelHeight ?? 610
-  const toastWidth = options.toastWidth ?? 288
+  const toastWidth = options.toastWidth ?? 272
   const toastHeight = options.toastHeight ?? 140
   const gap = options.gap ?? 14
   const dragThresholdPx = options.dragThresholdPx ?? 5
@@ -51,7 +51,7 @@ export function useFloatingBallDrag(options: UseFloatingBallDragOptions = {}) {
   }
 
   const x = ref(edgeXForSide('right', viewport.value.width))
-  const y = ref(clampY(Math.round(viewport.value.height * 0.56), viewport.value.height))
+  const y = ref(clampY(topOffset, viewport.value.height))
 
   let pointerSession: {
     pointerId: number
@@ -75,7 +75,7 @@ export function useFloatingBallDrag(options: UseFloatingBallDragOptions = {}) {
     side.value = 'right'
     snapping.value = true
     x.value = edgeXForSide('right', next.width)
-    y.value = clampY(Math.round(next.height * 0.56), next.height)
+    y.value = clampY(topOffset, next.height)
   }
 
   function snapToNearestEdge() {
@@ -148,7 +148,7 @@ export function useFloatingBallDrag(options: UseFloatingBallDragOptions = {}) {
   const panelPosition = computed(() => {
     const vw = viewport.value.width
     const vh = viewport.value.height
-    const resolvedWidth = Math.min(panelWidth, Math.max(300, vw - 32))
+    const resolvedWidth = Math.min(panelWidth, Math.max(248, vw - 32))
     const resolvedHeight = Math.min(panelHeight, Math.max(320, vh - topOffset - 18))
     const rawLeft =
       side.value === 'right' ? x.value - resolvedWidth - gap : x.value + ballSize + gap
