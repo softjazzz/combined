@@ -36,7 +36,16 @@ from .discharge_course import (
 )
 from .discharge_course_content import evaluate_discharge_course_content
 from .discharge_documentation import evaluate_discharge_documentation_timeliness
-from .discharge_medication_extraction import extract_discharge_medications
+from .discharge_medication_details import (
+    REQUIRED_GROUPS as _DISCHARGE_MEDICATION_REQUIRED_GROUPS,
+    medication_assessment,
+)
+from .discharge_medication_extraction import PROTOCOL_ATTEMPTS, Extraction, extract_discharge_medications, medication_name_mentions
+from .discharge_medication_identity import (
+    SAFE_MEDICATION_IDENTITY_SUFFIX,
+    medication_identity_matches,
+    medication_name_without_annotation,
+)
 from .family_runtime import (
     BLOCKING_DISCHARGE_HORIZON_ERRORS,
     DEATH_MARKERS,
@@ -73,13 +82,45 @@ _DISCHARGE_MEDICATION_SIGNAL_PATTERN = re.compile(
     r"(?:药品|药物|用药|服药|服用|口服|停药|带药|注射|静滴|静脉滴注|"
     r"外用|外涂|涂抹|吸入|滴眼|滴耳|滴鼻|含服|舌下|肛塞|"
     r"(?<![a-z])(?:po|sc|ih|im|iv|ivgtt)(?![a-z])|"
-    r"\d+(?:\.\d+)?\s*(?:mg|μg|ug|ml|g|单位|片|粒|袋|支)(?![a-z]))",
+    r"(?:\d+(?:\.\d+)?|[半一二两三四五六七八九十]+)\s*(?:mg|μg|ug|ml|g|单位|片|粒|袋|支|丸|滴)(?![a-z]))",
     re.IGNORECASE,
 )
-_EXPLICIT_NO_DISCHARGE_MEDICATION_PATTERN = re.compile(
-    r"(?:出院带药\s*[:：]\s*(?:无|未开|拒绝)|"
-    r"(?:患者)?(?:未开|无|不需(?:要)?|拒绝)(?:出院)?带药)"
+_DISCHARGE_MEDICATION_HEADING_PREFIX_PATTERN = re.compile(
+    r"^(?:\d+[、.．]\s*)?(?:出院(?:带药|用药|医嘱|指导|处方)|带药情况)\s*[:：]\s*"
 )
+_EXPLICIT_NO_DISCHARGE_MEDICATION_BODY_PATTERN = re.compile(
+    r"^(?:\d+[、.．]\s*)?"
+    r"(?:患者|家属)?(?:明确|已|暂)?(?:未开(?:具)?|无|不用|无需|不需(?:要)?|拒绝)(?:出院)?(?:带药|用药)$"
+)
+_EXPLICIT_NO_DISCHARGE_MEDICATION_SHORT_AFTER_HEADING_PATTERN = re.compile(
+    r"^(?:无|未开(?:具)?|拒绝|暂无需)$"
+)
+
+
+def _is_explicit_no_discharge_medication_text(text: str) -> bool:
+    """识别整句明确的“无出院带药/患者拒绝出院带药”表述；支持段落标题前缀并拒绝双重否定或注意事项句。"""
+    clauses = tuple(
+        stripped
+        for raw in re.split(r"[。；;！!\n，,]", text)
+        if (stripped := raw.strip())
+    )
+    meaningful_clauses: list[tuple[str, bool]] = []
+    for clause in clauses:
+        heading_match = _DISCHARGE_MEDICATION_HEADING_PREFIX_PATTERN.match(clause)
+        if heading_match:
+            body = clause[heading_match.end() :].strip()
+            if not body:
+                continue
+            meaningful_clauses.append((body, True))
+        elif _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(clause):
+            meaningful_clauses.append((clause, False))
+    if not meaningful_clauses:
+        return False
+    return all(
+        bool(_EXPLICIT_NO_DISCHARGE_MEDICATION_BODY_PATTERN.fullmatch(body))
+        or (has_heading and bool(_EXPLICIT_NO_DISCHARGE_MEDICATION_SHORT_AFTER_HEADING_PATTERN.fullmatch(body)))
+        for body, has_heading in meaningful_clauses
+    )
 _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
     r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
 )
@@ -95,21 +136,12 @@ _AUTOMATIC_DISCHARGE_UNSIGNED_PATTERN = re.compile(
     r"(?:未|未予|尚未|拒绝|拒不).{0,8}"
     r"(?:签署|签订|签字|签)[《\"“]?自动出院(?:书|协议|知情同意书|告知书)"
 )
-_DISCHARGE_MEDICATION_REQUIRED_GROUPS = (
-    ("drug_name", "generic_name", "name"),
-    ("dose", "single_dose"),
-    ("route", "drug_apply_method"),
-    ("duration", "usage_time", "frequency"),
-)
 # 院方口径（2026-10-10）：片剂、胶囊、糖浆（及名称已写明口服的制剂）未写给药途径时按剂型
 # 默认口服；2026-10-20 用户确认口服颗粒剂沿用该口径，外用、冲洗等用途不推定。
 _ORAL_DOSAGE_FORM_PATTERN = re.compile(r"(?:片|胶囊|糖浆|口服液|口服溶液|颗粒)")
 _NON_ORAL_TABLET_PATTERN = re.compile(r"(?:舌下片|含片|阴道片|泡腾片|贴片)")
 _NON_ORAL_GRANULE_PATTERN = re.compile(
     r"(?:外用|外洗|冲洗|含漱|漱口|灌肠|阴道|直肠|外敷|湿敷)"
-)
-_SAFE_MEDICATION_IDENTITY_SUFFIX = (
-    r"(?:钙|钠|镁)?(?:肠溶|缓释|控释|软)?(?:片|胶囊|颗粒|糖浆|口服液)"
 )
 
 
@@ -324,6 +356,7 @@ def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:
 class _FormalDischargeMedication:
     display_name: str
     identity_names: tuple[str, ...]
+    alias_pairs: tuple[tuple[str, str], ...] = ()
 
 
 def _oral_dosage_form(name: Any) -> bool:
@@ -365,7 +398,7 @@ def _medication_has_oral_form(
     # 仅补剂型缩写：品牌/规格括号去掉后，药物名称及已知剂型后缀须完整对应。
     for prescribed_name in prescription_names:
         normalized = re.sub(r"[（(][^）)]*[）)]", "", prescribed_name).strip()
-        if re.fullmatch(re.escape(name) + _SAFE_MEDICATION_IDENTITY_SUFFIX, normalized):
+        if re.fullmatch(re.escape(name) + SAFE_MEDICATION_IDENTITY_SUFFIX, normalized):
             return True
     return False
 
@@ -488,6 +521,8 @@ def _formal_discharge_prescription_medications(
         if not names:
             unnamed += 1
             continue
+        # 只保留同一有效处方明细直接证明的通用名、商品名关系。
+        pairs = ((names[0], names[1]),) if len(names) == 2 else ()
         existing_index = next(
             (
                 index
@@ -497,12 +532,13 @@ def _formal_discharge_prescription_medications(
             None,
         )
         if existing_index is None:
-            result.append(_FormalDischargeMedication(names[0], names))
+            result.append(_FormalDischargeMedication(names[0], names, pairs))
         else:
             existing = result[existing_index]
             result[existing_index] = _FormalDischargeMedication(
                 existing.display_name,
                 tuple(dict.fromkeys((*existing.identity_names, *names))),
+                tuple(dict.fromkeys((*existing.alias_pairs, *pairs))),
             )
     if unnamed:
         return tuple(result), "identity_missing", unnamed
@@ -511,65 +547,72 @@ def _formal_discharge_prescription_medications(
     return tuple(result), "", 0
 
 
-def _medication_identity_matches(documented_name: Any, prescription_name: Any) -> bool:
-    """只接受精确药名或现有有限盐型/剂型后缀，不做泛品牌、片段或相似匹配。"""
-
-    # 正文与处方同口径去掉括注（如采购标记“(JC)”、规格），否则正文照抄处方名时
-    # 永远对不上（1022 C17）。
-    documented = re.sub(r"[（(][^）)]*[）)]", "", _clean(documented_name)).strip()
-    prescribed = re.sub(r"[（(][^）)]*[）)]", "", _clean(prescription_name)).strip()
-    if not documented or not prescribed:
-        return False
-    if documented == prescribed:
-        return True
-    # 正文剂型写法与处方不同（“丁苯酞胶囊”对“丁苯酞软胶囊”）时按去剂型后的药名比对。
-    base = re.sub(_SAFE_MEDICATION_IDENTITY_SUFFIX + r"$", "", documented)
-    if len(base) < 3:
-        return False
-    return bool(
-        re.fullmatch(
-            re.escape(base) + _SAFE_MEDICATION_IDENTITY_SUFFIX,
-            prescribed,
-        )
-    )
+def _prescribed_medication_spellings(prescriptions: Sequence[_FormalDischargeMedication]) -> dict[str, list[str]]:
+    spellings: dict[str, list[str]] = {}
+    for rx in prescriptions:
+        alternatives = []
+        for alias in rx.identity_names:
+            name = medication_name_without_annotation(alias)
+            if name:
+                alternatives.append(name)
+                stem = re.sub(SAFE_MEDICATION_IDENTITY_SUFFIX + r"$", "", name)
+                if len(stem) >= 3 and stem != name:
+                    alternatives.append(stem)
+        spellings[rx.display_name] = alternatives
+    return spellings
 
 
-def _unmatched_formal_discharge_medication_names(
+def _reconcile_formal_discharge_medications(
     medications: Sequence[Mapping[str, Any]],
     prescriptions: Sequence[_FormalDischargeMedication],
-) -> tuple[str, ...]:
-    """一对一绑定正文药物与正式处方，返回处方中未写入正文的受控单药名。"""
+    advice_texts: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """逐项核对正式处方。原文出现药名只阻止报漏，不据此推断剂量或是否继续用药。"""
 
-    available_documented = set(range(len(medications)))
-    missing: list[str] = []
+    documented = [
+        next((_clean(item.get(key)) for key in ("drug_name", "generic_name", "name") if _clean(item.get(key))), "")
+        for item in medications
+    ]
+    available_documented = set(range(len(documented)))
+    unmatched: list[_FormalDischargeMedication] = []
     for prescription in prescriptions:
         matched_index = next(
             (
                 index
                 for index in available_documented
                 if any(
-                    _medication_identity_matches(
-                        next(
-                            (
-                                _clean(medications[index].get(key))
-                                for key in ("drug_name", "generic_name", "name")
-                                if _clean(medications[index].get(key))
-                            ),
-                            "",
-                        ),
-                        identity_name,
-                    )
+                    medication_identity_matches(documented[index], identity_name)
                     for identity_name in prescription.identity_names
                 )
             ),
             None,
         )
         if matched_index is None:
-            if prescription.display_name not in missing:
-                missing.append(prescription.display_name)
+            unmatched.append(prescription)
         else:
             available_documented.remove(matched_index)
-    return tuple(missing)
+    if not unmatched or not any(advice_texts):
+        return [rx.display_name for rx in unmatched], []
+
+    # 同一处原文优先匹配最长的已知药名，避免把复方药名内的一段计作另一个药。
+    # 仅在已选出院医嘱中找名称；不搜索药量、单位、病程或处方用法。
+    spellings = _prescribed_medication_spellings(prescriptions)
+    vocabulary = {medication_name_without_annotation(name) for name in documented}
+    for alternatives in spellings.values():
+        vocabulary.update(alternatives)
+    vocabulary.discard("")
+    mentioned = {
+        name for text in advice_texts for _, name in medication_name_mentions(text, vocabulary)
+    }
+
+    missing, unassessed = [], []
+    for rx in unmatched:
+        written = next((name for name in spellings[rx.display_name] if name in mentioned), None)
+        if written is None:
+            missing.append(rx.display_name)
+        elif written not in unassessed:
+            unassessed.append(written)
+    return missing, unassessed
 
 
 def _with_oral_route_uncertainty_resolved(
@@ -591,6 +634,13 @@ def _with_oral_route_uncertainty_resolved(
         {**fields, "route": "present"} if _clean(medication.get("route")) else fields
         for medication, fields in zip(medications, extraction.field_assertions)
     )
+    pending_reasons = tuple(
+        {k: v for k, v in reasons.items() if not (k == "route" and _clean(medication.get("route")))}
+        for medication, reasons in zip(
+            medications,
+            extraction.pending_reasons or tuple({} for _ in medications),
+        )
+    )
     unresolved = any(
         value == "uncertain" for fields in assertions for value in fields.values()
     )
@@ -598,6 +648,7 @@ def _with_oral_route_uncertainty_resolved(
         extraction,
         medications=tuple(medications),
         field_assertions=assertions,
+        pending_reasons=pending_reasons,
         state="unknown" if unresolved else "ready",
         reason_code=(
             extraction.reason_code
@@ -649,7 +700,7 @@ def _structured_discharge_medications(
         if not value:
             continue
         has_discharge_instruction = True
-        if not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(value):
+        if _is_empty_template_discharge_order(value) or not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(value):
             continue
         selected_indexes.append(index)
         matches = list(label_pattern.finditer(value))
@@ -691,46 +742,105 @@ def _structured_discharge_medications(
     return medications, "", tuple(selected_indexes)
 
 
-async def _resolve_multi_record_discharge_medications(
+@dataclass(frozen=True)
+class _DischargeMedicationDocument:
+    index: int
+    medications: Sequence[Mapping[str, Any]]
+    extraction: Extraction | None = None
+
+
+async def _resolve_discharge_medication_documents(
     rows: Sequence[Mapping[str, Any]],
     llm_client: Any,
     extractions: list[Any],
-) -> tuple[str, str, list[Mapping[str, Any]], tuple[int, ...]] | None:
-    """多份出院记录：以带药明细完整的记录为准，笼统用药叮嘱不再阻断核对。"""
-
-    parsed = [_structured_discharge_medications((row,)) for row in rows]
-    if not any(
-        not error and medications and _discharge_medications_complete(medications)
-        for medications, error, _ in parsed
-    ):
-        return None
-    medications: list[Mapping[str, Any]] = []
-    indexes: list[int] = []
-    for index, (row, (row_medications, error, _)) in enumerate(zip(rows, parsed)):
-        if not error:
-            if row_medications:
-                medications.extend(row_medications)
-                indexes.append(index)
+    oral_prescription_names: Sequence[str],
+    prescriptions: Sequence[_FormalDischargeMedication],
+) -> tuple[list[_DischargeMedicationDocument], str, tuple[int, ...]]:
+    """同一文书先取结构化明细；不同文书各自保留逐药核验和原文范围。"""
+    documents: list[_DischargeMedicationDocument] = []
+    raw_texts: dict[int, str] = {}
+    selected: list[int] = []
+    has_advice = False
+    invalid_structured = False
+    for index, row in enumerate(rows):
+        items, error, indexes = _structured_discharge_medications((row,))
+        text = _clean(row.get("discharge_order"))
+        has_structure = row.get("discharge_medications") is not None
+        if not (text or has_structure):
             continue
-        # 结构化字段格式非法不属于笼统叮嘱，保持原资料缺口。
-        if row.get("discharge_medications") is not None:
-            return None
-        extraction = _with_oral_route_uncertainty_resolved(
-            await extract_discharge_medications(
-                str(row.get("discharge_order") or ""), llm_client
-            )
+        has_advice = True
+        # 正式药名也可单独出现在医嘱中，这份医嘱须进入逐药核对范围。
+        named_in_text = not indexes and bool(prescriptions) and bool(
+            _reconcile_formal_discharge_medications((), prescriptions, (text,))[1]
         )
-        extractions.append(extraction)
-        if extraction.state in {"technical_error", "data_gap"}:
-            return extraction.state, extraction.reason_code, [], ()
-        if extraction.state == "absent" or not extraction.medications:
-            # 明确无带药或未指明任何具体药物：笼统叮嘱，由完整记录覆盖。
+        if not (indexes or named_in_text):
             continue
-        if extraction.state == "unknown":
-            return "uncertain", extraction.reason_code, [], ()
-        medications.extend(extraction.medications)
-        indexes.append(index)
-    return "", "", medications, tuple(indexes)
+        selected.append(index)
+        if has_structure and error:
+            invalid_structured = True
+        elif error or named_in_text:
+            raw_texts[index] = text
+        else:
+            documents.append(_DischargeMedicationDocument(
+                index, _with_dosage_form_oral_route(
+                    items or (), oral_prescription_names=oral_prescription_names,
+                ),
+            ))
+
+    # 只有重复的正文而没有独立明细时，沿用原有的资料不足保护。
+    repeated_only = len(raw_texts) > 1 and len(set(raw_texts.values())) == 1
+    if (
+        invalid_structured or not has_advice
+        or (repeated_only and not any(doc.medications for doc in documents))
+        or (llm_client is None and len(raw_texts) > 1 and not documents)
+    ):
+        return [], "required_field_missing", tuple(selected or range(len(rows)))
+    # 仅传处方药名供抽取层在本地核验引文，不传处方剂量或用法。
+    prescription_names = tuple(dict.fromkeys(
+        name for spellings in _prescribed_medication_spellings(prescriptions).values()
+        for name in spellings
+    ))
+    extracted_by_text: dict[str, Extraction] = {}
+    generics_by_brand: dict[str, set[str]] = {}
+    for prescription in prescriptions:
+        for generic, brand in prescription.alias_pairs:
+            generics_by_brand.setdefault(brand, set()).add(generic)
+    alias_pairs = {(next(iter(generics)), brand) for brand, generics in generics_by_brand.items() if len(generics) == 1}
+    remaining_calls = PROTOCOL_ATTEMPTS
+    distinct_texts = len(set(raw_texts.values()))
+    for index, text in raw_texts.items():
+        if text not in extracted_by_text:
+            if remaining_calls:
+                # 给其他不同正文预留首读机会；相同正文沿用已有抽取。
+                unread_after = distinct_texts - len(extracted_by_text) - 1
+                extraction = _with_oral_route_uncertainty_resolved(
+                    await extract_discharge_medications(
+                        text, llm_client, prescription_names=prescription_names, alias_pairs=alias_pairs,
+                        attempt_limit=max(1, remaining_calls - unread_after),
+                    ),
+                    oral_prescription_names=oral_prescription_names, source_text=text,
+                )
+                remaining_calls -= extraction.llm_call_count
+            else:
+                extraction = Extraction("unknown", "semantic_extraction_unresolved")
+            extracted_by_text[text] = extraction
+            extractions.append(extraction)
+        extraction = extracted_by_text[text]
+        documents.append(_DischargeMedicationDocument(index, extraction.medications, extraction))
+
+    if any(doc.medications for doc in documents):
+        # 已有具体带药明细时，模型确认没有具体药物的笼统医嘱不参与证据绑定。
+        documents = [
+            doc for doc in documents
+            if doc.extraction is None or doc.medications
+            or doc.extraction.state not in {"absent", "unknown"}
+            or doc.extraction.reason_code == "semantic_extraction_unresolved"
+            or _reconcile_formal_discharge_medications(
+                (), prescriptions, (raw_texts[doc.index],)
+            )[1]
+        ]
+    documents.sort(key=lambda doc: doc.index)
+    return documents, "", tuple(doc.index for doc in documents)
 
 
 async def execute_discharge_family(
@@ -1182,163 +1292,98 @@ async def execute_discharge_family(
             if body_only_medication_scope:
                 # 只核对实际出院文书的带药内容，不把未知处方范围报成“处方0项”。
                 formal_prescription_error = ""
-            (
-                medications,
-                medication_error,
-                selected_discharge_row_indexes,
-            ) = _structured_discharge_medications(discharge_rows)
-            if medication_error and len(discharge_rows) > 1:
-                resolved = await _resolve_multi_record_discharge_medications(
-                    discharge_rows, llm_client, extractions
+            documents, medication_error, selected_discharge_row_indexes = (
+                await _resolve_discharge_medication_documents(
+                    discharge_rows, llm_client, extractions, oral_prescription_names,
+                    formal_prescription_medications,
                 )
-                if resolved is not None:
-                    (
-                        resolved_state,
-                        resolved_reason,
-                        resolved_medications,
-                        resolved_indexes,
-                    ) = resolved
-                    if resolved_state:
-                        decisions.append(
-                            build_extended_decision(
-                                rule_id=rule_id,
-                                snapshot=evidence_snapshot,
-                                source_keys=("discharge_record",),
-                                final_state=resolved_state,
-                                reason_code=resolved_reason,
-                            )
-                        )
-                        continue
-                    medications, medication_error = resolved_medications, ""
-                    selected_discharge_row_indexes = resolved_indexes
-            use_unstructured_extraction = (
-                medication_error
-                and len(discharge_rows) == 1
-                and discharge_rows[0].get("discharge_medications") is None
-                and bool(_clean(discharge_rows[0].get("discharge_order")))
             )
-            if use_unstructured_extraction:
-                # 模型输入明确只有这一行；来源选择不依赖模型输出。
-                selected_discharge_row_indexes = (0,)
             selected_discharge_document_refs = cache.document_refs_for_indexes(
-                "discharge_record",
-                selected_discharge_row_indexes,
-                snapshot=evidence_snapshot,
+                "discharge_record", selected_discharge_row_indexes, snapshot=evidence_snapshot,
             )
-            explicit_no_medications = False
-            grounded_no_medications = False
-            positive_body_defect = False
-            if use_unstructured_extraction:
-                medication_extraction = _with_oral_route_uncertainty_resolved(
-                    await extract_discharge_medications(
-                        str(discharge_rows[0]["discharge_order"]), llm_client
-                    ),
-                    oral_prescription_names=oral_prescription_names,
-                    source_text=str(discharge_rows[0]["discharge_order"]),
+            failed_extraction = next((
+                doc.extraction for doc in documents if doc.extraction is not None
+                and doc.extraction.state in {"technical_error", "data_gap"}
+            ), None)
+            if failed_extraction is not None:
+                display.append((rule_id, {
+                    "verification_kind": "discharge_medication_extraction_pending",
+                    "extraction_state": failed_extraction.state,
+                }))
+                decisions.append(build_extended_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot, source_keys=("discharge_record",),
+                    final_state=failed_extraction.state, reason_code=failed_extraction.reason_code,
+                    document_refs=selected_discharge_document_refs,
+                ))
+                continue
+
+            medications = [item for doc in documents for item in doc.medications]
+            advice_texts = tuple(
+                _clean(discharge_rows[index].get("discharge_order"))
+                for index in selected_discharge_row_indexes
+            )
+            # 拒药仅覆盖本份医嘱；其他选入文书也须明确无带药，才能整例豁免。
+            grounded_no_medications = bool(documents) and not medications and all(
+                doc.extraction is not None and doc.extraction.state == "absent"
+                and _is_explicit_no_discharge_medication_text(
+                    _clean(discharge_rows[doc.index].get("discharge_order"))
                 )
-                extractions.append(medication_extraction)
-                # 已确认药物的明确缺项足以证明不完整；未知字段不可冒充缺项。
-                if medication_extraction.state == "unknown":
-                    confirmed_missing_fields = sorted(
-                        {
-                            name
-                            for assertions in medication_extraction.field_assertions
-                            if assertions.get("drug_name") == "present"
-                            for name, assertion in assertions.items()
-                            if assertion == "missing"
-                        }
+                for doc in documents
+            )
+            missing_fields: set[str] = set()
+            issues: list[dict[str, str]] = []
+            pending: list[dict[str, str]] = []
+            medication_count = 0
+            unknown = False
+            all_names_assessed = True
+            defective_document_indexes: set[int] = set()
+            for doc in documents:
+                extraction = doc.extraction
+                fields, doc_issues, doc_pending = medication_assessment(
+                    doc.medications,
+                    assertions=extraction.field_assertions if extraction else (),
+                    dose_details=extraction.dose_details if extraction else (),
+                    pending_reasons=extraction.pending_reasons if extraction else (),
+                )
+                missing_fields.update(fields)
+                issues.extend(doc_issues)
+                pending.extend(doc_pending)
+                if fields and (doc_issues or any(
+                    _clean(item.get("drug_name")) and not _discharge_medications_complete((item,))
+                    for item in doc.medications
+                )):
+                    defective_document_indexes.add(doc.index)
+                if extraction and extraction.state == "unknown":
+                    unknown = True
+                    verified = sum(
+                        item.get("drug_name") == "present" for item in extraction.field_assertions
                     )
-                    if confirmed_missing_fields:
-                        display.append(
-                            (
-                                rule_id,
-                                {
-                                    "verification_kind": "discharge_medication_completeness_check",
-                                    "medication_count": sum(
-                                        assertions.get("drug_name") == "present"
-                                        for assertions in medication_extraction.field_assertions
-                                    ),
-                                    "required_fields": [
-                                        "drug_name",
-                                        "dose",
-                                        "route",
-                                        "duration",
-                                    ],
-                                    "missing_fields": confirmed_missing_fields,
-                                },
-                            )
-                        )
-                        decisions.append(
-                            build_extended_decision(
-                                rule_id=rule_id,
-                                snapshot=evidence_snapshot,
-                                source_keys=("discharge_record",),
-                                final_state="non_compliant",
-                                reason_code="requirement_violated",
-                                document_refs=selected_discharge_document_refs,
-                                exact_document_refs=bool(
-                                    selected_discharge_document_refs
-                                ),
-                                positive_document_refs=selected_discharge_document_refs,
-                            )
-                        )
-                        continue
-                if medication_extraction.state in {"ready", "absent"}:
-                    medications = list(medication_extraction.medications)
-                    medication_error = ""
-                    # absent=原文明确写明无出院带药（如拒绝带药），不同于出院记录对带药只字未提。
-                    explicit_no_medications = (
-                        medication_extraction.state == "absent" and not medications
-                    )
-                    if explicit_no_medications:
-                        medication_clauses = tuple(
-                            clause.strip()
-                            for clause in re.split(
-                                r"[。；;！!\n]",
-                                str(discharge_rows[0]["discharge_order"]),
-                            )
-                            if _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(clause)
-                        )
-                        grounded_no_medications = bool(medication_clauses) and all(
-                            _EXPLICIT_NO_DISCHARGE_MEDICATION_PATTERN.fullmatch(clause)
-                            for clause in medication_clauses
-                        )
+                    if not verified or verified < len(doc.medications):
+                        all_names_assessed = False
+                    medication_count += verified
                 else:
-                    # 定向补核后仍不确定：按资料不足交付（uncertain 不得交付，2026-10-23 C15）。
-                    final_state = {
-                        "unknown": "data_gap",
-                        "data_gap": "data_gap",
-                        "technical_error": "technical_error",
-                    }[medication_extraction.state]
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                "verification_kind": "discharge_medication_extraction_pending",
-                                "extraction_state": medication_extraction.state,
-                            },
-                        )
-                    )
-                    decisions.append(
-                        build_extended_decision(
-                            rule_id=rule_id,
-                            snapshot=evidence_snapshot,
-                            source_keys=("discharge_record",),
-                            final_state=final_state,
-                            reason_code=(
-                                "semantic_extraction_unresolved"
-                                if medication_extraction.state == "unknown"
-                                else medication_extraction.reason_code
-                            ),
-                            document_refs=selected_discharge_document_refs,
-                        )
-                    )
-                    continue
+                    medication_count += len(doc.medications)
+
+            positive_body_defect = bool(defective_document_indexes)
+            missing_drug_names: list[str] = []
+            unassessed_names: list[str] = []
+            if not medication_error and not formal_prescription_error:
+                missing_drug_names, unassessed_names = _reconcile_formal_discharge_medications(
+                    medications, formal_prescription_medications, advice_texts,
+                )
+                if not all_names_assessed:
+                    missing_drug_names = []
+                if missing_drug_names:
+                    missing_fields.add("drug_name")
+                    positive_body_defect = False
+            pending_facts = {
+                **({"pending_medications": pending} if pending else {}),
+                **({"unassessed_drug_names": unassessed_names} if unassessed_names else {}),
+            }
             if medication_error:
                 final_state, reason_code = "data_gap", medication_error
             elif (
-                not medications
-                and not explicit_no_medications
+                not medications and not grounded_no_medications
                 and all(_is_empty_body_discharge_row(row) for row in discharge_rows)
                 and (
                     bool(formal_prescription_medications)
@@ -1348,107 +1393,43 @@ async def execute_discharge_family(
                     )
                 )
             ):
-                # 出院记录正文为空壳时，不得据正式处方反推“漏写带药”并判不合规，降级为资料不足。
                 final_state, reason_code = "data_gap", "required_field_missing"
+            elif (unknown or unassessed_names) and not missing_fields:
+                final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
+                display.append((rule_id, {
+                    "verification_kind": "discharge_medication_extraction_pending",
+                    "extraction_state": "unknown",
+                    **({"medication_count": medication_count} if len(pending) > 60 else {}),
+                    **pending_facts,
+                }))
             elif not medications and (
-                explicit_no_medications
-                or (
-                    not formal_prescription_medications
-                    and not formal_prescription_error
-                )
+                grounded_no_medications
+                or (not formal_prescription_medications and not formal_prescription_error)
             ):
                 final_state, reason_code = "not_applicable", "trigger_absent_complete"
+            elif not missing_fields and formal_prescription_error:
+                final_state, reason_code = "data_gap", "required_field_missing"
+                display.append((rule_id, {
+                    "verification_kind": "discharge_medication_prescription_identity_gap",
+                    "gap_reason": formal_prescription_error,
+                    "affected_prescription_item_count": affected_prescription_item_count,
+                }))
             else:
-                required_groups = _DISCHARGE_MEDICATION_REQUIRED_GROUPS
-                medications = _with_dosage_form_oral_route(
-                    medications, oral_prescription_names=oral_prescription_names
-                )
-                missing_fields = sorted(
-                    {
-                        group[0]
-                        for item in medications
-                        for group in required_groups
-                        if not any(_clean(item.get(key)) for key in group)
-                    }
-                )
-                positive_body_defect = any(
-                    _clean(item.get("drug_name"))
-                    and not _discharge_medications_complete((item,))
-                    for item in medications
-                )
-                if not missing_fields and formal_prescription_error:
-                    final_state, reason_code = "data_gap", "required_field_missing"
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                "verification_kind": "discharge_medication_prescription_identity_gap",
-                                "gap_reason": formal_prescription_error,
-                                "affected_prescription_item_count": affected_prescription_item_count,
-                            },
-                        )
-                    )
-                elif formal_prescription_error:
-                    # 正文已有确定缺项即可判不合规；处方范围未知时不发布“处方0项”等伪完整事实。
-                    final_state, reason_code = "non_compliant", "requirement_violated"
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                "verification_kind": "discharge_medication_completeness_check",
-                                "medication_count": len(medications),
-                                "required_fields": [
-                                    "drug_name",
-                                    "dose",
-                                    "route",
-                                    "duration",
-                                ],
-                                "missing_fields": missing_fields,
-                            },
-                        )
-                    )
-                else:
-                    missing_drug_names = _unmatched_formal_discharge_medication_names(
-                        medications,
-                        formal_prescription_medications,
-                    )
-                    positive_body_defect = (
-                        positive_body_defect and not missing_drug_names
-                    )
-                    if missing_drug_names and "drug_name" not in missing_fields:
-                        missing_fields.append("drug_name")
-                        missing_fields.sort()
-                    complete = not missing_fields
-                    final_state = "compliant" if complete else "non_compliant"
-                    reason_code = (
-                        "requirement_satisfied" if complete else "requirement_violated"
-                    )
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                "verification_kind": "discharge_medication_completeness_check",
-                                "medication_count": len(medications),
-                                **(
-                                    {
-                                        "prescription_medication_count": len(
-                                            formal_prescription_medications
-                                        ),
-                                        "missing_drug_names": list(missing_drug_names),
-                                    }
-                                    if not body_only_medication_scope
-                                    else {}
-                                ),
-                                "required_fields": [
-                                    "drug_name",
-                                    "dose",
-                                    "route",
-                                    "duration",
-                                ],
-                                "missing_fields": missing_fields,
-                            },
-                        )
-                    )
+                final_state = "non_compliant" if missing_fields else "compliant"
+                reason_code = "requirement_violated" if missing_fields else "requirement_satisfied"
+                display.append((rule_id, {
+                    "verification_kind": "discharge_medication_completeness_check",
+                    "medication_count": medication_count,
+                    **({
+                        "prescription_medication_count": len(formal_prescription_medications),
+                        "missing_drug_names": list(missing_drug_names),
+                    } if (all_names_assessed or unassessed_names) and not formal_prescription_error
+                    and not body_only_medication_scope else {}),
+                    "required_fields": ["drug_name", "dose", "route", "duration"],
+                    "missing_fields": sorted(missing_fields),
+                    **({"medication_issues": issues} if issues else {}),
+                    **pending_facts,
+                }))
             affirmative_no_medications = False
             if grounded_no_medications and selected_discharge_document_refs:
                 prescription_rows, prescription_read_error = source_rows(
@@ -1487,6 +1468,7 @@ async def execute_discharge_family(
                         ("discharge_record",)
                         if reason_code == "trigger_absent_complete"
                         or body_only_medication_scope
+                        or (reason_code == "semantic_extraction_unresolved" and not unassessed_names)
                         else ("discharge_record", *prescription_source_keys)
                     ),
                     final_state=final_state,
@@ -1499,7 +1481,11 @@ async def execute_discharge_family(
                     ),
                     exact_document_refs=exact_body_evidence,
                     positive_document_refs=(
-                        selected_discharge_document_refs
+                        tuple(
+                            ref for index, ref in zip(
+                                selected_discharge_row_indexes, selected_discharge_document_refs
+                            ) if index in defective_document_indexes
+                        )
                         if positive_body_defect and final_state == "non_compliant"
                         else ()
                     ),

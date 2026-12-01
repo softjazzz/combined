@@ -290,12 +290,110 @@ def _proven_prescription_omission(raw: Mapping[str, Any]) -> bool:
             and missing == ["drug_name"])
 
 
+def _valid_medication_issues(issues: Any, missing: list[str], count: int) -> bool:
+    if not isinstance(issues, list) or not 1 <= len(issues) <= 3 * count:
+        return False
+    base_keys = {"drug_name", "field", "reason", "quote"}
+    for issue in issues:
+        if not isinstance(issue, dict):
+            return False
+        keys = set(issue)
+        if keys not in (base_keys, base_keys | {"dose_quote"}):
+            return False
+        field = issue["field"]
+        reason = issue["reason"]
+        if (
+            field not in ("dose", "route", "duration")
+            or field not in missing
+            or _safe_text_list([issue["drug_name"]], item_maximum=160) is None
+            or _safe_text_list([issue["quote"]], item_maximum=240) is None
+            or reason
+            not in (
+                ("missing", "unit_missing", "unit_suspect")
+                if field == "dose"
+                else ("missing",)
+            )
+        ):
+            return False
+        if "dose_quote" in issue:
+            if (
+                field != "dose"
+                or reason not in ("unit_missing", "unit_suspect")
+                or _safe_text_list([issue["dose_quote"]], item_maximum=80) is None
+            ):
+                return False
+    return True
+
+
+def _valid_pending_medications(pending: Any, *, max_items: int = 60) -> bool:
+    if not isinstance(pending, list) or not 1 <= len(pending) <= max_items:
+        return False
+    base_keys = {"drug_name", "field", "reason", "quote"}
+    for item in pending:
+        if not isinstance(item, dict):
+            return False
+        keys = set(item)
+        if keys not in (base_keys, base_keys | {"dose_clue"}):
+            return False
+        field = item["field"]
+        reason = item["reason"]
+        if (
+            field not in ("dose", "route", "duration")
+            or reason not in ("ambiguous", "unverified")
+            or _safe_text_list([item["drug_name"]], item_maximum=160) is None
+            or _safe_text_list([item["quote"]], item_maximum=240) is None
+        ):
+            return False
+        if "dose_clue" in item:
+            if (
+                field != "dose"
+                or reason != "ambiguous"
+                or _safe_text_list([item["dose_clue"]], item_maximum=80) is None
+            ):
+                return False
+    return True
+
+
+def _valid_unassessed_drug_names(raw: Mapping[str, Any]) -> bool:
+    if "unassessed_drug_names" not in raw:
+        return True
+    names = _safe_text_list(raw["unassessed_drug_names"], minimum=1, maximum=20)
+    if names is None or len(names) != len(set(names)):
+        return False
+    if raw.get("verification_kind") == "discharge_medication_extraction_pending":
+        return raw.get("extraction_state") == "unknown"
+    count = raw.get("prescription_medication_count")
+    missing = _safe_text_list(raw.get("missing_drug_names"), maximum=20)
+    return bool(
+        raw.get("missing_fields") and type(count) is int and missing is not None
+        and len(names) + len(missing) <= count and not set(names).intersection(missing)
+    )
+
+
+def _valid_062_extraction_pending(raw: Mapping[str, Any]) -> bool:
+    state = raw.get("extraction_state")
+    keys = set(raw)
+    base = {"verification_kind", "extraction_state"}
+    if keys == base:
+        return state in ("unknown", "data_gap", "technical_error")
+    pending = raw.get("pending_medications")
+    limit = 60
+    if "medication_count" in raw:
+        count = raw["medication_count"]
+        if type(count) is not int or count <= 20 or not isinstance(pending, list) or len(pending) <= limit:
+            return False
+        limit = 3 * count
+    return (
+        state == "unknown"
+        and base <= keys <= base | {"pending_medications", "unassessed_drug_names", "medication_count"}
+        and ("pending_medications" not in raw or _valid_pending_medications(pending, max_items=limit))
+        and _valid_unassessed_drug_names(raw)
+    )
+
+
 def _safe_062(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if raw.get("verification_kind") == "discharge_medication_extraction_pending":
-        if (set(raw) != {"verification_kind", "extraction_state"}
-                or raw.get("extraction_state") not in ("unknown", "data_gap", "technical_error")):
-            return _reject_062("pending_contract")
-        return dict(raw)
+        return dict(raw) if _valid_062_extraction_pending(raw) else _reject_062("pending_contract")
     if raw.get("verification_kind") == "discharge_medication_prescription_identity_gap":
         if (
             set(raw) != {"verification_kind", "gap_reason", "affected_prescription_item_count"}
@@ -317,6 +415,9 @@ def _safe_062(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             "missing_fields",
             "prescription_medication_count",
             "missing_drug_names",
+            "medication_issues",
+            "pending_medications",
+            "unassessed_drug_names",
             }
             | _LEGACY_INTERNAL_KEYS
         )
@@ -352,6 +453,24 @@ def _safe_062(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             return _reject_062("prescription_consistency")
         safe["prescription_medication_count"] = count
         safe["missing_drug_names"] = names
+    if "medication_issues" in raw:
+        if not _valid_medication_issues(raw["medication_issues"], missing, raw["medication_count"]):
+            return _reject_062("medication_issues")
+        safe["medication_issues"] = raw["medication_issues"]
+    if "pending_medications" in raw:
+        if (
+            not missing
+            or not _valid_pending_medications(
+                raw["pending_medications"], max_items=max(3 * raw["medication_count"], 1)
+            )
+            or raw["medication_count"] == 0
+        ):
+            return _reject_062("pending_medications")
+        safe["pending_medications"] = raw["pending_medications"]
+    if "unassessed_drug_names" in raw:
+        if not _valid_unassessed_drug_names(raw):
+            return _reject_062("unassessed_drug_names")
+        safe["unassessed_drug_names"] = list(raw["unassessed_drug_names"])
     return safe
 
 
@@ -701,9 +820,7 @@ def validate_published_discharge_facts(
             return None
     elif rid == "LX0609-08-01-02":
         if raw.get("verification_kind") == "discharge_medication_extraction_pending":
-            if (keys != {"verification_kind", "extraction_state"}
-                    or type(raw.get("extraction_state")) is not str
-                    or raw["extraction_state"] not in {"unknown", "data_gap", "technical_error"}):
+            if not _valid_062_extraction_pending(raw):
                 return None
         elif raw.get("verification_kind") == "discharge_medication_prescription_identity_gap":
             if (keys != {"verification_kind", "gap_reason", "affected_prescription_item_count"}
@@ -723,11 +840,25 @@ def validate_published_discharge_facts(
             names = (_safe_text_list(raw.get("missing_drug_names"), maximum=20)
                      if prescription_keys <= keys else None)
             count = raw.get("prescription_medication_count")
-            if (keys not in (legacy_keys, legacy_keys | prescription_keys)
+            detail_keys = (
+                ({"medication_issues"} if "medication_issues" in raw else set())
+                | ({"pending_medications"} if "pending_medications" in raw else set())
+                | ({"unassessed_drug_names"} if "unassessed_drug_names" in raw else set())
+            )
+            if (keys - detail_keys not in (legacy_keys, legacy_keys | prescription_keys)
+                    or not _valid_unassessed_drug_names(raw)
                     or raw.get("verification_kind") != "discharge_medication_completeness_check"
                     or type(raw.get("medication_count")) is not int or raw["medication_count"] < 0
                     or (raw["medication_count"] == 0 and not _proven_prescription_omission(raw))
                     or raw.get("required_fields") != required or missing is None
+                    or ("medication_issues" in raw and not _valid_medication_issues(raw["medication_issues"], missing, raw["medication_count"]))
+                    or ("pending_medications" in raw and (
+                        not missing
+                        or raw["medication_count"] == 0
+                        or not _valid_pending_medications(
+                            raw["pending_medications"], max_items=max(3 * raw["medication_count"], 1)
+                        )
+                    ))
                     or any(item not in required for item in missing)
                     or (prescription_keys <= keys and (
                         type(count) is not int or not 0 <= count <= 20 or names is None

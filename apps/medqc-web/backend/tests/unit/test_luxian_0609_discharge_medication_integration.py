@@ -19,7 +19,7 @@ def _payload(*, missing_route=False, uncertain=False):
         "state": "uncertain" if uncertain else "medications_present",
         "items": [] if uncertain else [{
             "drug_name": {"state": "present", "quote": "合成药甲"},
-            "dose": {"state": "present", "quote": "每次5毫克"},
+            "dose": {"judgement": "complete", "quote": "每次5毫克", "evidence_quote": "合成药甲，每次5毫克"},
             "route": {"state": "missing" if missing_route else "present", "quote": None if missing_route else "口服"},
             "medication_time": {"state": "present", "quote": "连续7天"},
         }],
@@ -140,7 +140,7 @@ async def test_granule_route_policy_reaches_canonical_result(name, expected, rou
         "state": "medications_present",
         "items": [{
             "drug_name": {"state": "present", "quote": name},
-            "dose": {"state": "present", "quote": "每次2袋"},
+            "dose": {"judgement": "complete", "quote": "每次2袋", "evidence_quote": f"{name}（每袋装4g），每次2袋"},
             "route": {"state": route_state, "quote": None},
             "medication_time": {"state": "present", "quote": "每天3次"},
         }],

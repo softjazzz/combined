@@ -374,11 +374,19 @@ class _MedicationClient:
 
     async def generate(self, prompt, **kwargs):
         content = json.dumps({
-            "schema_version": "lx0609_discharge_medications_v2",
+            "schema_version": "lx0609_discharge_medications_v3",
             "state": "medications_present",
             "items": [
-                {"drug_name": _medication_field(name), "dose": _medication_field(dose),
-                 "route": _medication_field(route), "medication_time": _medication_field(time)}
+                {
+                    "drug_name": _medication_field(name),
+                    "dose": (
+                        {"judgement": "complete", "quote": dose, "evidence_quote": f"{name}{dose}"}
+                        if dose is not None
+                        else {"judgement": "missing", "quote": None, "evidence_quote": name}
+                    ),
+                    "route": _medication_field(route),
+                    "medication_time": _medication_field(time),
+                }
                 for name, dose, route, time in self.items
             ],
         }, ensure_ascii=False)
@@ -411,7 +419,7 @@ async def test_discharge_medication_spliced_time_quote_restores_contiguous_sourc
     "一日三次,长期服用",  # 间隔跨过分号
     "一日三次,每日7天",  # 有原文不存在的文字
 ])
-async def test_discharge_medication_unrestorable_spliced_quote_still_fails(time_quote):
+async def test_discharge_medication_unrestorable_spliced_quote_marks_item_pending(time_quote):
     from app.services.luxian_0609.extended_document.discharge_medication_extraction import (
         extract_discharge_medications,
     )
@@ -420,4 +428,7 @@ async def test_discharge_medication_unrestorable_spliced_quote_still_fails(time_
         ("药物甲片", "每次2片", "口服", time_quote),
     ]))
 
-    assert (result.state, result.reason_code) == ("technical_error", "model_invalid_output")
+    assert (result.state, result.reason_code) == ("unknown", "semantic_low_confidence")
+    assert result.medications[0]["duration"] is None
+    assert result.field_assertions[0]["duration"] == "uncertain"
+    assert result.pending_reasons[0]["duration"] == "unverified"
