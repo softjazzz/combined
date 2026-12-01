@@ -1424,36 +1424,44 @@
 :deep(.customer-sample-primary-action) {
   display: inline-flex;
   width: fit-content;
-  min-height: 30px;
+  height: 28px;
   align-items: center;
   justify-content: center;
-  border: 1px solid rgba(10, 108, 255, 0.38);
-  border-radius: 8px;
-  background: var(--mq-brand-50);
-  box-shadow: 0 1px 2px rgba(10, 108, 255, 0.08);
-  padding: 5px 11px;
-  color: var(--mq-brand-700);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 7px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  padding: 0 10px;
+  color: #0f172a;
   font-size: 12px;
-  font-weight: 700;
-  line-height: 18px;
+  font-weight: 550;
+  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
   transition:
-    border-color 0.16s ease,
-    background-color 0.16s ease,
-    box-shadow 0.16s ease;
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.12s ease;
 }
 
 :deep(.customer-sample-primary-action:hover) {
-  border-color: rgba(10, 108, 255, 0.52);
-  background: color-mix(in srgb, var(--mq-brand-600) 14%, var(--mq-bg-surface));
-  box-shadow: 0 2px 6px rgba(10, 108, 255, 0.14);
+  border-color: rgba(10, 108, 255, 0.28);
+  background: rgba(10, 108, 255, 0.05);
+  color: var(--mq-brand-600);
+  box-shadow: 0 2px 6px rgba(10, 108, 255, 0.08);
+}
+
+:deep(.customer-sample-primary-action:active) {
+  transform: scale(0.97);
 }
 
 :deep(.customer-sample-secondary-actions) {
-  display: flex;
+  display: inline-flex;
   flex-wrap: nowrap;
-  gap: 6px;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   line-height: 18px;
   white-space: nowrap;
@@ -1461,32 +1469,50 @@
 
 :deep(.customer-sample-secondary-link) {
   display: inline-flex;
-  min-height: 30px;
+  height: 28px;
   align-items: center;
   justify-content: center;
-  border: 1px solid rgba(10, 108, 255, 0.24);
-  border-radius: 8px;
-  background: rgba(234, 242, 255, 0.72);
-  box-shadow: 0 1px 2px rgba(10, 108, 255, 0.06);
-  padding: 5px 10px;
-  color: var(--mq-brand-700);
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 18px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  padding: 0 9px;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
   transition:
-    border-color 0.16s ease,
-    background 0.16s ease,
-    color 0.16s ease,
-    box-shadow 0.16s ease;
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.12s ease;
 }
 
 :deep(.customer-sample-secondary-link:hover) {
-  border-color: rgba(10, 108, 255, 0.42);
-  background: color-mix(in srgb, var(--mq-brand-600) 14%, var(--mq-bg-surface));
-  color: color-mix(in srgb, var(--mq-brand-700) 78%, var(--mq-text-primary));
-  box-shadow: 0 2px 6px rgba(10, 108, 255, 0.12);
+  background: rgba(15, 23, 42, 0.055);
+  color: #0f172a;
+}
+
+:deep(.customer-sample-secondary-link:active) {
+  transform: scale(0.97);
+}
+
+:deep(.customer-sample-secondary-link.is-primary) {
+  background: rgba(10, 108, 255, 0.07);
+  color: #0a6cff;
+  font-weight: 600;
+}
+
+:deep(.customer-sample-secondary-link.is-primary:hover) {
+  background: rgba(10, 108, 255, 0.13);
+  color: #0052d4;
+}
+
+:deep(.customer-sample-secondary-link:focus-visible),
+:deep(.customer-sample-primary-action:focus-visible) {
+  outline: 2px solid rgba(10, 108, 255, 0.35);
+  outline-offset: 1px;
 }
 
 .customer-sample-page :deep(.editable-copy-workstation-modal .ant-modal-content) {

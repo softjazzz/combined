@@ -1263,7 +1263,7 @@ export function useCustomerSampleValidationController() {
           'button',
           {
             type: 'button',
-            class: 'customer-sample-secondary-link',
+            class: 'customer-sample-secondary-link is-primary',
             onClick: () => openRecordLatestBatchJob(record),
           },
           '查看结果',
