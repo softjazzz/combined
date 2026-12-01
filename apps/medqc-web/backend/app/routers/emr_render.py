@@ -143,6 +143,24 @@ def _project_customer_safe_source_refs(payload: Dict[str, Any]) -> Dict[str, Any
     for document in list(payload.get("documents") or []):
         if not isinstance(document, dict):
             continue
+        if not str(document.get("source_table") or "").strip():
+            inferred_table = str(
+                document.get("table_name")
+                or document.get("doc_type")
+                or document.get("document_type")
+                or ""
+            ).strip()
+            if inferred_table:
+                document["source_table"] = inferred_table
+        if not str(document.get("source_document_id") or "").strip():
+            raw_doc_id = str(
+                document.get("document_id")
+                or document.get("doc_id")
+                or document.get("id")
+                or ""
+            ).strip()
+            if raw_doc_id:
+                document["source_document_id"] = raw_doc_id
         source_document_id = str((document.get("doc_key") if document.get("version_id") else document.get("document_id")) or "").strip()
         if source_document_id:
             document["source_ref"] = source_ref(source_document_id)

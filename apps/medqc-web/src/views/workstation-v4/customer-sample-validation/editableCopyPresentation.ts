@@ -1,7 +1,382 @@
-import type { EditableMedicalRecordDocument } from './types'
+import type {
+  EditableMedicalRecordDocument,
+  ManualSamplePoolRecord,
+  TestRecordDiffOp,
+  TestRecordDiffPatch,
+  TestRecordDiffReceiptEntry,
+} from './types'
+import type { CopyDiffReceiptEntry } from './copyQcDiff'
 import { testRecordDocumentTypeOptions } from './syntheticCaseBuilder'
 import { formatPlannedOrderEndTime } from './medicalOrderDisplay'
 import { formatDocSortTime } from '../utils/documentDisplay'
+
+const BEIJING_OFFSET = '+08:00'
+
+function isValidCalendarDateParts(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+): boolean {
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return false
+  }
+  const utcCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
+  return (
+    utcCheck.getUTCFullYear() === year &&
+    utcCheck.getUTCMonth() === month - 1 &&
+    utcCheck.getUTCDate() === day &&
+    utcCheck.getUTCHours() === hour &&
+    utcCheck.getUTCMinutes() === minute &&
+    utcCheck.getUTCSeconds() === second
+  )
+}
+
+export function formatDateInBeijingIso(date: Date): string {
+  const parts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date)
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value || ''
+  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${BEIJING_OFFSET}`
+}
+
+export function isEditableCopyBlankDateTime(value?: string): boolean {
+  const text = String(value || '').trim()
+  return !text || text === '-' || text === '未返回'
+}
+
+export function normalizeEditableCopyDateTime(value?: string): string | undefined {
+  const text = String(value || '').trim()
+  if (!text || text === '-' || text === '未返回') return undefined
+  const normalized = text.includes('T') ? text : text.replace(' ', 'T')
+  const tzMatch = normalized.match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$/iu,
+  )
+  if (tzMatch) {
+    const year = Number(tzMatch[1])
+    const month = Number(tzMatch[2])
+    const day = Number(tzMatch[3])
+    const hour = Number(tzMatch[4])
+    const minute = Number(tzMatch[5])
+    const second = tzMatch[6] ? Number(tzMatch[6]) : 0
+    const msRaw = tzMatch[7] || ''
+    const offsetRaw = tzMatch[8] || ''
+    if (!isValidCalendarDateParts(year, month, day, hour, minute, second)) {
+      return undefined
+    }
+    const pad = (input: number) => String(input).padStart(2, '0')
+    const msSuffix = msRaw ? `.${msRaw.slice(0, 3)}` : ''
+    if (!offsetRaw) {
+      return `${tzMatch[1]}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${msSuffix}${BEIJING_OFFSET}`
+    }
+    const normalizedOffset =
+      offsetRaw.toUpperCase() === 'Z'
+        ? 'Z'
+        : offsetRaw.includes(':')
+          ? offsetRaw
+          : `${offsetRaw.slice(0, 3)}:${offsetRaw.slice(3)}`
+    const candidate = `${tzMatch[1]}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${msSuffix}${normalizedOffset}`
+    const parsed = new Date(candidate)
+    if (Number.isNaN(parsed.getTime())) return undefined
+    return normalizedOffset === 'Z' ? formatDateInBeijingIso(parsed) : candidate
+  }
+  const dateOnlyMatch = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/u)
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1])
+    const month = Number(dateOnlyMatch[2])
+    const day = Number(dateOnlyMatch[3])
+    if (!isValidCalendarDateParts(year, month, day, 0, 0, 0)) return undefined
+    return `${dateOnlyMatch[1]}-${dateOnlyMatch[2]}-${dateOnlyMatch[3]}T00:00:00${BEIJING_OFFSET}`
+  }
+  return undefined
+}
+
+export const EDITABLE_COPY_DOCUMENT_TYPE_TO_TABLE: Record<string, string> = {
+  admission_record: 'admission_record',
+  first_course_record: 'first_course_record',
+  daily_course_record: 'daily_course_record',
+  senior_course_record: 'senior_course_record',
+  rescue_record: 'rescue_record',
+  consultation_record: 'consultation_record',
+  discharge_record: 'discharge_record',
+  surgery_record: 'surgery_record',
+  presurg_summary: 'presurg_summary',
+  presurg_discussion: 'presurg_discussion',
+  surgery_safecheck_record: 'surgery_safecheck_record',
+  surgery_inform_consent: 'surgery_inform_consent',
+  anesthesia_record: 'anesthesia_record',
+  exam_report: 'exam_item_report',
+  lab_report: 'labtest_item_report',
+  medical_order: 'inpat_nondrug_order',
+  blood_application: 'blood_application',
+  bloodtrans_record: 'bloodtrans_record',
+  other: 'daily_course_record',
+}
+
+export type PristineEditableDocumentSnapshot = {
+  key: string
+  table: string
+  sourceDocumentId: string
+  compositeKey: string
+  title: string
+  content: string
+  recordTime: string
+  normalizedRecordTime: string | null
+}
+
+export type PristineEditableDocumentIndex = {
+  snapshots: PristineEditableDocumentSnapshot[]
+  initialDocKeys: Set<string>
+}
+
+export type EditableCopyDiffSummary = {
+  deletedCount: number
+  updatedCount: number
+  insertedCount: number
+  totalChanges: number
+  modifiedKeys: Set<string>
+}
+
+export type EditableCopyDiffBuildResult = {
+  ops: TestRecordDiffOp[]
+  summary: EditableCopyDiffSummary
+  invalidRecordTimeDoc?: EditableMedicalRecordDocument
+}
+
+const VALID_CDM_TABLE_NAME_PATTERN = /^[a-z][a-z0-9_]*$/u
+
+export function resolveEditableDocumentSourceTable(
+  document?: Partial<EditableMedicalRecordDocument> | null,
+): string {
+  const direct = String(document?.source_table || '').trim()
+  if (direct) return direct
+  const docType = String(document?.document_type || '').trim()
+  if (!docType) return ''
+  if (docType in EDITABLE_COPY_DOCUMENT_TYPE_TO_TABLE) {
+    return EDITABLE_COPY_DOCUMENT_TYPE_TO_TABLE[docType]
+  }
+  if (VALID_CDM_TABLE_NAME_PATTERN.test(docType)) {
+    return docType
+  }
+  return ''
+}
+
+export function resolveEditableDocumentSourceId(
+  document?: Partial<EditableMedicalRecordDocument> | null,
+): string {
+  return String(document?.source_document_id || document?.document_id || '').trim()
+}
+
+export function resolveEditableDocumentInsertTable(
+  document?: Partial<EditableMedicalRecordDocument> | null,
+): string {
+  const resolved = resolveEditableDocumentSourceTable(document)
+  return resolved || 'daily_course_record'
+}
+
+export function buildPristineDocumentCompositeKey(
+  table: string,
+  sourceDocumentId: string,
+): string {
+  return `${table}::${sourceDocumentId}`
+}
+
+export function buildPristineEditableDocumentIndex(
+  documents: EditableMedicalRecordDocument[],
+): PristineEditableDocumentIndex {
+  const snapshots: PristineEditableDocumentSnapshot[] = []
+  const initialDocKeys = new Set<string>()
+  const seenCompositeKeys = new Set<string>()
+
+  documents.forEach((document) => {
+    if (document.key) initialDocKeys.add(document.key)
+    const table = resolveEditableDocumentSourceTable(document)
+    const sourceDocumentId = resolveEditableDocumentSourceId(document)
+    if (!table || !sourceDocumentId) return
+    const compositeKey = buildPristineDocumentCompositeKey(table, sourceDocumentId)
+    if (seenCompositeKeys.has(compositeKey)) return
+    seenCompositeKeys.add(compositeKey)
+    const recordTime = String(document.record_time || '')
+    snapshots.push({
+      key: document.key,
+      table,
+      sourceDocumentId,
+      compositeKey,
+      title: String(document.title || ''),
+      content: String(document.content || ''),
+      recordTime,
+      normalizedRecordTime: isEditableCopyBlankDateTime(recordTime)
+        ? null
+        : (normalizeEditableCopyDateTime(recordTime) ?? null),
+    })
+  })
+
+  return { snapshots, initialDocKeys }
+}
+
+export function buildEditableCopyDiffOps(
+  pristine: PristineEditableDocumentIndex | PristineEditableDocumentSnapshot[],
+  draftDocuments: EditableMedicalRecordDocument[],
+): EditableCopyDiffBuildResult {
+  const snapshots = Array.isArray(pristine) ? pristine : pristine.snapshots
+  const initialDocKeys = Array.isArray(pristine)
+    ? new Set(pristine.map((item) => item.key).filter(Boolean))
+    : pristine.initialDocKeys
+
+  const draftByKey = new Map<string, EditableMedicalRecordDocument>()
+  const draftByCompositeKey = new Map<string, EditableMedicalRecordDocument>()
+  draftDocuments.forEach((document) => {
+    if (document.key && !draftByKey.has(document.key)) {
+      draftByKey.set(document.key, document)
+    }
+    const table = resolveEditableDocumentSourceTable(document)
+    const sourceDocumentId = resolveEditableDocumentSourceId(document)
+    if (table && sourceDocumentId) {
+      const compositeKey = buildPristineDocumentCompositeKey(table, sourceDocumentId)
+      if (!draftByCompositeKey.has(compositeKey)) {
+        draftByCompositeKey.set(compositeKey, document)
+      }
+    }
+  })
+
+  const deleteOps: TestRecordDiffOp[] = []
+  const updateOps: TestRecordDiffOp[] = []
+  const insertOps: TestRecordDiffOp[] = []
+  const modifiedKeys = new Set<string>()
+  const seenCompositeKeys = new Set<string>()
+  let invalidRecordTimeDoc: EditableMedicalRecordDocument | undefined
+
+  for (const snapshot of snapshots) {
+    if (seenCompositeKeys.has(snapshot.compositeKey)) continue
+    seenCompositeKeys.add(snapshot.compositeKey)
+
+    const matchedDoc =
+      (snapshot.key ? draftByKey.get(snapshot.key) : undefined) ||
+      draftByCompositeKey.get(snapshot.compositeKey)
+
+    if (!matchedDoc || matchedDoc.enabled === false) {
+      deleteOps.push({
+        op: 'delete',
+        table: snapshot.table,
+        source_document_id: snapshot.sourceDocumentId,
+        ...(snapshot.title.trim() ? { document_title: snapshot.title.trim() } : {}),
+      })
+      continue
+    }
+
+    const patch: TestRecordDiffPatch = {}
+    const currentTitle = String(matchedDoc.title ?? '').trim()
+    const pristineTitle = String(snapshot.title ?? '').trim()
+    if (currentTitle !== pristineTitle) {
+      patch.document_title = currentTitle
+    }
+
+    const currentContent = String(matchedDoc.content ?? '')
+    if (currentContent !== snapshot.content) {
+      patch.record_content = currentContent
+    }
+
+    const rawCurrentTime = String(matchedDoc.record_time ?? '')
+    if (rawCurrentTime.trim() !== snapshot.recordTime.trim()) {
+      if (isEditableCopyBlankDateTime(rawCurrentTime)) {
+        if (snapshot.normalizedRecordTime !== null || snapshot.recordTime.trim() !== '') {
+          patch.record_time = null
+        }
+      } else {
+        const normalizedCurrent = normalizeEditableCopyDateTime(rawCurrentTime)
+        if (!normalizedCurrent) {
+          if (!invalidRecordTimeDoc) invalidRecordTimeDoc = matchedDoc
+          patch.record_time = rawCurrentTime.trim()
+        } else if (normalizedCurrent !== snapshot.normalizedRecordTime) {
+          patch.record_time = normalizedCurrent
+        }
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      const effectiveTitle = currentTitle || pristineTitle
+      updateOps.push({
+        op: 'update',
+        table: snapshot.table,
+        source_document_id: snapshot.sourceDocumentId,
+        ...(effectiveTitle ? { document_title: effectiveTitle } : {}),
+        patch,
+      })
+      if (matchedDoc.key) {
+        modifiedKeys.add(matchedDoc.key)
+      }
+    }
+  }
+
+  for (const document of draftDocuments) {
+    const isAdded =
+      document.is_new === true ||
+      (!resolveEditableDocumentSourceId(document) && !initialDocKeys.has(document.key))
+    if (!isAdded) continue
+    if (document.enabled === false) continue
+    if (!String(document.content || '').trim()) continue
+
+    let normalizedRecordTime: string | null = null
+    if (!isEditableCopyBlankDateTime(document.record_time)) {
+      const normalized = normalizeEditableCopyDateTime(document.record_time)
+      if (!normalized) {
+        if (!invalidRecordTimeDoc) invalidRecordTimeDoc = document
+        normalizedRecordTime = String(document.record_time || '').trim()
+      } else {
+        normalizedRecordTime = normalized
+      }
+    }
+
+    const table = resolveEditableDocumentInsertTable(document)
+    const documentTitle =
+      String(document.title || '').trim() || editableDocumentTypeLabel(document.document_type)
+    const submitter = String(document.doctor_name || '').trim()
+    insertOps.push({
+      op: 'insert',
+      table,
+      row: {
+        document_title: documentTitle,
+        record_content: String(document.content || ''),
+        record_time: normalizedRecordTime,
+        ...(submitter ? { submitter } : {}),
+      },
+    })
+  }
+
+  const ops: TestRecordDiffOp[] = [...deleteOps, ...updateOps, ...insertOps]
+  return {
+    ops,
+    summary: {
+      deletedCount: deleteOps.length,
+      updatedCount: updateOps.length,
+      insertedCount: insertOps.length,
+      totalChanges: ops.length,
+      modifiedKeys,
+    },
+    ...(invalidRecordTimeDoc ? { invalidRecordTimeDoc } : {}),
+  }
+}
 
 export type EditableCopyOrderTypeFilter = 'long' | 'temporary'
 
@@ -272,11 +647,20 @@ export function editableCopyDocumentGroupLabel(key: string): string {
   return labels[key] || '其他文书'
 }
 
-export function formatEditableCopyDocumentMeta(document: EditableMedicalRecordDocument): string {
+export function formatEditableCopyDocumentMeta(
+  document: EditableMedicalRecordDocument,
+  options?: { modified?: boolean },
+): string {
   const timeText = document.record_time || '未返回时间'
   const lengthText = `${String(document.content || '').trim().length}字`
   const stateText =
-    document.enabled === false ? '已从副本删除' : document.is_new ? '新增' : '源文书'
+    document.enabled === false
+      ? '已从副本删除'
+      : document.is_new
+        ? '新增'
+        : options?.modified
+          ? '已修改'
+          : '源文书'
   return `${timeText} · ${lengthText} · ${stateText}`
 }
 
@@ -290,4 +674,183 @@ export function formatEditableCopyOrderGroupMeta(
     (document) => resolveEditableOrderTypeKey(document) === 'temporary',
   ).length
   return `长期 ${longCount} 条 · 临时 ${temporaryCount} 条`
+}
+
+export type ExtractedDeepCloneCopyMeta = {
+  cloneMode: 'deep_clone_diff'
+  tablesCopiedCount: number | null
+  rowsCopiedCount: number | null
+  diffReceipt: CopyDiffReceiptEntry[]
+  sourcePoolId: string
+  sourcePoolName: string
+  sourceRecordId: string
+  sourceVisitId: string
+  sourceInstituteId: string
+  sourcePatientId: string
+  sourceRecordLabel: string
+}
+
+function toFiniteNumberOrNull(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value.trim())
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function normalizeDiffReceiptEntries(raw: unknown): CopyDiffReceiptEntry[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      op: String(entry.op || '').trim(),
+      table: String(entry.table || '').trim(),
+      affected_rows: toFiniteNumberOrNull(entry.affected_rows),
+      source_document_id:
+        typeof entry.source_document_id === 'string' ? entry.source_document_id : null,
+      target_document_id:
+        typeof entry.target_document_id === 'string' ? entry.target_document_id : null,
+      document_title: typeof entry.document_title === 'string' ? entry.document_title : null,
+      title: typeof entry.title === 'string' ? entry.title : null,
+      patched_fields: Array.isArray(entry.patched_fields)
+        ? entry.patched_fields.filter((field): field is string => typeof field === 'string')
+        : null,
+      patch:
+        entry.patch && typeof entry.patch === 'object' && !Array.isArray(entry.patch)
+          ? (entry.patch as Record<string, unknown>)
+          : null,
+      row:
+        entry.row && typeof entry.row === 'object' && !Array.isArray(entry.row)
+          ? (entry.row as Record<string, unknown>)
+          : null,
+    }))
+    .filter((entry) => Boolean(entry.op || entry.table))
+}
+
+function sanitizeSourceLabelSegment(value: unknown): string {
+  const text = String(value || '').trim()
+  if (!text || text === '-' || text === '[已脱敏]') return ''
+  return text
+}
+
+export function extractDeepCloneCopyMeta(
+  record?: ManualSamplePoolRecord | null,
+  cachedMeta?: ExtractedDeepCloneCopyMeta | null,
+): ExtractedDeepCloneCopyMeta | null {
+  const payloads: Array<Record<string, unknown>> = []
+  if (record) {
+    const directPayload = (record as ManualSamplePoolRecord & { raw_payload?: unknown }).raw_payload
+    if (directPayload && typeof directPayload === 'object' && !Array.isArray(directPayload)) {
+      payloads.push(directPayload as Record<string, unknown>)
+    }
+    for (const item of record.sample_items || []) {
+      if (item?.raw_payload && typeof item.raw_payload === 'object' && !Array.isArray(item.raw_payload)) {
+        payloads.push(item.raw_payload as Record<string, unknown>)
+      }
+    }
+  }
+
+  const deepClonePayload = payloads.find(
+    (payload) => String(payload.clone_mode || '').trim() === 'deep_clone_diff',
+  )
+  if (!deepClonePayload && !cachedMeta) {
+    return null
+  }
+
+  const rawSourceRecord =
+    deepClonePayload?.source_record &&
+    typeof deepClonePayload.source_record === 'object' &&
+    !Array.isArray(deepClonePayload.source_record)
+      ? (deepClonePayload.source_record as Record<string, unknown>)
+      : null
+
+  const tablesCopiedCount =
+    toFiniteNumberOrNull(deepClonePayload?.tables_copied_count) ??
+    cachedMeta?.tablesCopiedCount ??
+    null
+  const rowsCopiedCount =
+    toFiniteNumberOrNull(deepClonePayload?.rows_copied_count) ??
+    cachedMeta?.rowsCopiedCount ??
+    null
+  const parsedReceipt = deepClonePayload
+    ? normalizeDiffReceiptEntries(deepClonePayload.diff_receipt)
+    : []
+  const diffReceipt =
+    parsedReceipt.length > 0 || !cachedMeta?.diffReceipt?.length
+      ? parsedReceipt
+      : cachedMeta.diffReceipt
+
+  const sourcePoolId =
+    String(rawSourceRecord?.source_pool_id || '').trim() || cachedMeta?.sourcePoolId || ''
+  const sourcePoolName =
+    String(rawSourceRecord?.source_pool_name || '').trim() || cachedMeta?.sourcePoolName || ''
+  const sourceRecordId =
+    String(rawSourceRecord?.source_record_id || '').trim() || cachedMeta?.sourceRecordId || ''
+  const sourceVisitId =
+    String(rawSourceRecord?.source_visit_id || '').trim() || cachedMeta?.sourceVisitId || ''
+  const sourceInstituteId =
+    String(rawSourceRecord?.source_institute_id || '').trim() ||
+    cachedMeta?.sourceInstituteId ||
+    ''
+  const sourcePatientId =
+    String(rawSourceRecord?.source_patient_id || '').trim() || cachedMeta?.sourcePatientId || ''
+
+  const labelFromPayload = [
+    sanitizeSourceLabelSegment(rawSourceRecord?.source_patient_name),
+    sanitizeSourceLabelSegment(rawSourceRecord?.source_department),
+    sanitizeSourceLabelSegment(sourcePoolName),
+    sanitizeSourceLabelSegment(sourceVisitId),
+  ]
+    .filter(Boolean)
+    .filter((value, index, all) => all.indexOf(value) === index)
+    .join(' · ')
+
+  const sourceRecordLabel =
+    cachedMeta?.sourceRecordLabel || labelFromPayload || sourceVisitId || ''
+
+  return {
+    cloneMode: 'deep_clone_diff',
+    tablesCopiedCount,
+    rowsCopiedCount,
+    diffReceipt,
+    sourcePoolId,
+    sourcePoolName,
+    sourceRecordId,
+    sourceVisitId,
+    sourceInstituteId,
+    sourcePatientId,
+    sourceRecordLabel,
+  }
+}
+
+export function buildCachedDeepCloneCopyMeta(input: {
+  tablesCopiedCount: number | null
+  rowsCopiedCount: number | null
+  diffReceipt: TestRecordDiffReceiptEntry[]
+  sourcePoolId: string
+  sourcePoolName: string
+  sourceRecord: ManualSamplePoolRecord
+}): ExtractedDeepCloneCopyMeta {
+  const sourceVisitId = String(input.sourceRecord.matched_visit_id || '').trim()
+  const sourceRecordLabel = [
+    sanitizeSourceLabelSegment(input.sourceRecord.patient_name),
+    sanitizeSourceLabelSegment(input.sourceRecord.department),
+    sanitizeSourceLabelSegment(sourceVisitId),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return {
+    cloneMode: 'deep_clone_diff',
+    tablesCopiedCount: input.tablesCopiedCount,
+    rowsCopiedCount: input.rowsCopiedCount,
+    diffReceipt: normalizeDiffReceiptEntries(input.diffReceipt),
+    sourcePoolId: String(input.sourcePoolId || '').trim(),
+    sourcePoolName: String(input.sourcePoolName || '').trim(),
+    sourceRecordId: String(input.sourceRecord.id || '').trim(),
+    sourceVisitId,
+    sourceInstituteId: String(input.sourceRecord.matched_institute_id || '').trim(),
+    sourcePatientId: String(input.sourceRecord.matched_patient_id || '').trim(),
+    sourceRecordLabel: sourceRecordLabel || sourceVisitId,
+  }
 }

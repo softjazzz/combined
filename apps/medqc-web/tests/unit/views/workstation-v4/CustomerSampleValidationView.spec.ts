@@ -31,6 +31,7 @@ const {
   runManualSamplePool,
   syncManualSamplePoolRecords,
   syncManualSamplePoolRecordsByHospitalization,
+  getLatestLuxian0609RecordResult,
   getSichuanWorkspaceBatchJob,
   getSichuanWorkspaceBatchJobDebugSnapshot,
   listSichuanWorkspaceBatchJobs,
@@ -76,6 +77,7 @@ const {
   runManualSamplePool: vi.fn(),
   syncManualSamplePoolRecords: vi.fn(),
   syncManualSamplePoolRecordsByHospitalization: vi.fn(),
+  getLatestLuxian0609RecordResult: vi.fn(),
   getSichuanWorkspaceBatchJob: vi.fn(),
   getSichuanWorkspaceBatchJobDebugSnapshot: vi.fn(),
   listSichuanWorkspaceBatchJobs: vi.fn(),
@@ -139,6 +141,7 @@ vi.mock('@/services/manual-case-sample-service', () => ({
 }))
 
 vi.mock('@/services/sichuan-rule-workspace-service', () => ({
+  getLatestLuxian0609RecordResult,
   getSichuanWorkspaceBatchJob,
   getSichuanWorkspaceBatchJobDebugSnapshot,
   listSichuanWorkspaceBatchJobs,
@@ -745,6 +748,10 @@ const QCRecordResultComparisonDrawerStub = defineComponent({
   props: {
     open: Boolean,
     focus: {
+      type: Object,
+      default: null,
+    },
+    copyDiffContext: {
       type: Object,
       default: null,
     },
@@ -1602,6 +1609,10 @@ describe('CustomerSampleValidationView', () => {
         ambiguous: 0,
         unmatched: 0,
       },
+    })
+    getLatestLuxian0609RecordResult.mockResolvedValue({
+      success: true,
+      data: { state: 'empty', items: [] },
     })
     getSichuanWorkspaceBatchJob.mockResolvedValue({
       success: true,
@@ -3988,6 +3999,305 @@ describe('CustomerSampleValidationView', () => {
       },
       { timeout: 90000 },
     )
+  })
+
+  it('源文书携带 source_table 与 source_document_id 时启用整表深拷贝模式并实时展示差量计数', async () => {
+    getEditableMedicalRecordDocuments.mockResolvedValueOnce({
+      success: true,
+      data: {
+        visit_id: 'V001',
+        documents: [
+          {
+            key: 'admission-real-1',
+            source_table: 'admission_record',
+            source_document_id: 'DOC-ADM-REAL-1',
+            document_type: 'admission_record',
+            title: '入院记录',
+            record_time: '2026-06-01T09:00:00',
+            submit_time: '2026-06-01T09:10:00',
+            content: '患者因腹痛入院，完善相关检查后收入普通外科。',
+            doctor_name: '陈医师',
+            enabled: true,
+          },
+          {
+            key: 'surgery-real-1',
+            source_table: 'surgery_record',
+            source_document_id: 'DOC-SURG-REAL-1',
+            document_type: 'surgery_record',
+            title: '手术记录',
+            record_time: '2026-06-02T14:00:00',
+            submit_time: '2026-06-02T15:00:00',
+            content: '行腹腔镜胆囊切除术，过程顺利。',
+            doctor_name: '李医师',
+            enabled: true,
+          },
+        ],
+      },
+    })
+
+    const wrapper = await mountView()
+    const copyAction = wrapper
+      .findAll('.customer-sample-secondary-link')
+      .find((node) => node.text() === '创建副本')
+    expect(copyAction).toBeTruthy()
+    await copyAction!.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const diffStrip = wrapper.find('[data-testid="editable-copy-diff-strip"]')
+    expect(diffStrip.exists()).toBe(true)
+    expect(diffStrip.text()).toContain('整表深拷贝模式')
+    expect(diffStrip.text()).toContain('未改动表自动完整保留')
+    expect(diffStrip.text()).toContain('删除 0')
+    expect(diffStrip.text()).toContain('修改 0')
+    expect(diffStrip.text()).toContain('新增 0')
+
+    // 修改入院记录正文
+    const admissionTextarea = wrapper
+      .findAll('textarea')
+      .find((node) => node.element.value.includes('患者因腹痛入院'))
+    expect(admissionTextarea).toBeTruthy()
+    await admissionTextarea!.setValue('患者因腹痛入院（差量修改后正文）。')
+    await nextTick()
+    expect(diffStrip.text()).toContain('修改 1')
+
+    // 切换到手术记录并从副本删除
+    const surgeryNav = wrapper
+      .findAll('.editable-copy-document-nav-item')
+      .find((node) => node.text().includes('手术记录'))
+    expect(surgeryNav).toBeTruthy()
+    await surgeryNav!.trigger('click')
+    await nextTick()
+    const removeButton = wrapper
+      .find('.editable-copy-document-editor')
+      .findAll('button')
+      .find((node) => node.text() === '从副本删除')
+    expect(removeButton).toBeTruthy()
+    await removeButton!.trigger('click')
+    await nextTick()
+    expect(diffStrip.text()).toContain('删除 1')
+
+    // 新增一份日常病程记录
+    const addButton = wrapper.findAll('button').find((node) => node.text() === '新增文书')
+    expect(addButton).toBeTruthy()
+    await addButton!.trigger('click')
+    await nextTick()
+    expect(diffStrip.text()).toContain('新增 1')
+
+    const saveButton = wrapper.findAll('button').find((node) => node.text() === '保存为测试病历')
+    expect(saveButton).toBeTruthy()
+    await saveButton!.trigger('click')
+    await flushPromises()
+
+    expect(createManualTestMedicalRecord).toHaveBeenCalledTimes(1)
+    const payload = createManualTestMedicalRecord.mock.calls[0][0]
+    expect(payload.clone_mode).toBe('deep_clone_diff')
+    expect(payload.diff_ops).toEqual([
+      {
+        op: 'delete',
+        table: 'surgery_record',
+        source_document_id: 'DOC-SURG-REAL-1',
+        document_title: '手术记录',
+      },
+      {
+        op: 'update',
+        table: 'admission_record',
+        source_document_id: 'DOC-ADM-REAL-1',
+        document_title: '入院记录',
+        patch: {
+          record_content: '患者因腹痛入院（差量修改后正文）。',
+        },
+      },
+      expect.objectContaining({
+        op: 'insert',
+        table: 'daily_course_record',
+        row: expect.objectContaining({
+          document_title: '日常病程记录',
+        }),
+      }),
+    ])
+  })
+
+  it('打开 deep_clone_diff 派生副本的结果抽屉时构建并传入 copyDiffContext（含源病历基线与降级容错）', async () => {
+    const deepCloneCopyRecord = buildRecord({
+      id: 'CUSTOMER_TEST_COPY_01',
+      matched_institute_id: 'CUSTOMER_TEST',
+      matched_patient_id: 'PAT_COPY_01',
+      matched_visit_id: 'CUSTOMER_TEST_COPY_01',
+      patient_name: '脱敏患者_01',
+      mr_no: 'CUSTOMER_TEST_COPY_01',
+      department: '普通外科',
+      sample_items: [
+        {
+          id: 'ct-copy-item-1',
+          pool_id: 'customer-created-test-records-v1',
+          row_no: 1,
+          department: '普通外科',
+          patient_name: '脱敏患者_01',
+          mr_no: 'CUSTOMER_TEST_COPY_01',
+          visit_id: 'CUSTOMER_TEST_COPY_01',
+          manual_issue_text: '整表深拷贝副本',
+          normalized_issue_text: '整表深拷贝副本',
+          doctor_name: '测试医师',
+          qc_user: 'tester',
+          coverage_type: 'llm_intrinsic',
+          issue_category: '客户自建测试病历',
+          expected_scene: 'running',
+          candidate_rule_ids: ['LX0609-04-02-01'],
+          include_in_batch_1: true,
+          matched_institute_id: 'CUSTOMER_TEST',
+          matched_patient_id: 'PAT_COPY_01',
+          matched_visit_id: 'CUSTOMER_TEST_COPY_01',
+          match_status: 'matched',
+          sync_status: 'synced',
+          bundle_status: 'ready',
+          raw_payload: {
+            clone_mode: 'deep_clone_diff',
+            tables_copied_count: 22,
+            rows_copied_count: 412,
+            diff_receipt: [
+              {
+                op: 'delete',
+                table: 'surgery_record',
+                affected_rows: 1,
+                source_document_id: 'DOC-SURG-1',
+                document_title: '手术记录',
+              },
+            ],
+            source_record: {
+              type: 'customer_source_editable_copy',
+              source_pool_id: 'pool-1',
+              source_pool_name: '手工问题样本池-首轮验证',
+              source_record_id: 'V001',
+              source_visit_id: 'V001',
+              source_department: '普外科',
+            },
+          },
+        },
+      ],
+    })
+    const normalRecord = buildRecord({
+      id: 'V002',
+      matched_institute_id: 'H1',
+      matched_patient_id: 'P002',
+      matched_visit_id: 'V002',
+      patient_name: '李四',
+      mr_no: '2248249',
+    })
+
+    getManualSamplePoolRecords.mockImplementation(async (poolId: string, params?: { q?: string }) => {
+      if (poolId === 'pool-1' && params?.q === 'V001') {
+        return {
+          success: true,
+          data: {
+            pool: buildPool({ id: 'pool-1' }),
+            items: [
+              buildRecord({
+                id: 'V001',
+                matched_institute_id: 'H1',
+                matched_patient_id: 'P001',
+                matched_visit_id: 'V001',
+                patient_name: '张三',
+                department: '普外科',
+              }),
+            ],
+            total: 1,
+            page: 1,
+            page_size: 20,
+          },
+        }
+      }
+      return {
+        success: true,
+        data: {
+          pool: buildPool({ id: poolId }),
+          items: [deepCloneCopyRecord, normalRecord],
+          total: 2,
+          page: 1,
+          page_size: 20,
+        },
+      }
+    })
+    getLatestLuxian0609RecordResult.mockResolvedValueOnce({
+      success: true,
+      data: {
+        state: 'ready',
+        job_id: 'job-source-baseline',
+        record_ref: 'ref-source-1',
+        items: [
+          {
+            rule_id: 'LX0609-04-02-01',
+            rule_name: '手术记录24小时完成',
+            status: 'compliant',
+            conclusion: '原病历手术记录完整。',
+          },
+        ],
+      },
+    })
+
+    const wrapper = await mountView()
+    const rows = wrapper.findAll('.record-row')
+    const copyResultButton = rows[0]
+      .findAll('.customer-sample-secondary-link')
+      .find((node) => node.text() === '查看结果')
+    expect(copyResultButton).toBeTruthy()
+    await copyResultButton!.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(latestRecordResultComparisonDrawerProps?.open).toBe(true)
+    expect(getLatestLuxian0609RecordResult).toHaveBeenCalledWith({
+      instituteId: 'H1',
+      patientId: 'P001',
+      visitId: 'V001',
+    })
+    expect(latestRecordResultComparisonDrawerProps?.copyDiffContext).toMatchObject({
+      cloneMode: 'deep_clone_diff',
+      sourceVisitId: 'V001',
+      tablesCopiedCount: 22,
+      rowsCopiedCount: 412,
+      sourceBaselineLoading: false,
+      sourceBaselineError: null,
+      diffReceipt: [
+        expect.objectContaining({
+          op: 'delete',
+          table: 'surgery_record',
+          document_title: '手术记录',
+        }),
+      ],
+      sourceResults: [
+        expect.objectContaining({
+          rule_id: 'LX0609-04-02-01',
+          status: 'compliant',
+        }),
+      ],
+    })
+
+    // 源病历基线读取失败时优雅降级，不阻塞抽屉且保留深拷贝元信息
+    getLatestLuxian0609RecordResult.mockRejectedValueOnce(new Error('network down'))
+    await copyResultButton!.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(latestRecordResultComparisonDrawerProps?.open).toBe(true)
+    expect(latestRecordResultComparisonDrawerProps?.copyDiffContext).toMatchObject({
+      cloneMode: 'deep_clone_diff',
+      tablesCopiedCount: 22,
+      rowsCopiedCount: 412,
+      sourceResults: null,
+      sourceBaselineLoading: false,
+      sourceBaselineError: expect.stringContaining('基线'),
+    })
+
+    // 普通非副本病历打开结果抽屉时传 null
+    const normalResultButton = rows[1]
+      .findAll('.customer-sample-secondary-link')
+      .find((node) => node.text() === '查看结果')
+    expect(normalResultButton).toBeTruthy()
+    await normalResultButton!.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(latestRecordResultComparisonDrawerProps?.open).toBe(true)
+    expect(latestRecordResultComparisonDrawerProps?.copyDiffContext).toBeNull()
   })
 
   it('0426真实样本池已关联但未同步时明确阻断而不静默发起验证', async () => {

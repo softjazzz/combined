@@ -10,7 +10,7 @@ from typing import Annotated, Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ..services.luxian_0609.phase_scope import get_luxian_0609_acceptance_only_rule_ids
 from ..core.response import get_trace_id, success_response
@@ -31,6 +31,7 @@ from ..routers.qc_sichuan import (
 from ..services.custom_qc_sample_pool_service import (
     CUSTOMER_TEST_POOL_ID,
     CustomQCSamplePoolService,
+    SamplePoolInstituteAccessError,
     SampleSyncJobConflictError,
     build_sample_validation_execution_scope_hash,
     load_manual_case_rows_from_excel,
@@ -493,10 +494,25 @@ class TestRecordSourceMeta(BaseModel):
     created_from: Optional[str] = Field(default=None, description="创建来源入口")
 
 
+class TestRecordDiffOp(BaseModel):
+    op: Literal["delete", "update", "insert"] = Field(..., description="差量操作类型：delete/update/insert")
+    table: str = Field(..., min_length=1, description="目标 CDM 表名")
+    source_document_id: Optional[str] = Field(default=None, description="源文书 document_id（delete/update 必填）")
+    document_title: Optional[str] = Field(default=None, description="文书标题（用于回执展示）")
+    patch: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="update 补丁字段（record_content / document_title / record_time）",
+    )
+    row: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="insert 新增文书行（document_title / record_content / record_time / submitter）",
+    )
+
+
 class TestRecordCreateRequest(BaseModel):
     case_title: str = Field(..., description="测试病历名称")
     basic_info: TestRecordBasicInfo
-    documents: list[TestRecordDocument] = Field(..., min_length=1, description="文书列表")
+    documents: list[TestRecordDocument] = Field(default_factory=list, description="文书列表")
     selected_rule_ids: list[str] = Field(default_factory=list, description="重点验证规则")
     manual_issue_text: Optional[str] = Field(default=None, description="样本说明")
     template_key: Optional[str] = Field(default=None, description="使用的测试病历模板 key")
@@ -506,6 +522,20 @@ class TestRecordCreateRequest(BaseModel):
         default=None,
         description="评价时间点：运行病历时限类规则的评价终点，创建后固定；为空取创建当天",
     )
+    clone_mode: Optional[Literal["deep_clone_diff", "legacy_flat"]] = Field(
+        default=None,
+        description="创建模式：deep_clone_diff（整表深拷贝+差量覆盖）或 legacy_flat（平面自建/旧版派生）",
+    )
+    diff_ops: Optional[list[TestRecordDiffOp]] = Field(
+        default=None,
+        description="deep_clone_diff 模式下的精准差量变更列表",
+    )
+
+    @model_validator(mode="after")
+    def _validate_documents_by_clone_mode(self) -> "TestRecordCreateRequest":
+        if self.clone_mode != "deep_clone_diff" and not self.documents:
+            raise ValueError("至少需要填写一份病历文书")
+        return self
 
 
 def _run_sample_pool_sync_job(job_id: str) -> None:
@@ -700,10 +730,15 @@ async def create_test_record(
             if isinstance(val, str) and val.strip():
                 enforce_institute_access(inst_scope, val)
     try:
-        result = _service().create_customer_test_record(
-            payload=payload.model_dump(mode="json"),
-            created_by=_current_user_id(current_user),
-        )
+        create_kwargs: Dict[str, Any] = {
+            "payload": payload.model_dump(mode="json"),
+            "created_by": _current_user_id(current_user),
+        }
+        if inst_scope is not None:
+            create_kwargs["allowed_institute_id"] = inst_scope
+        result = _service().create_customer_test_record(**create_kwargs)
+    except SamplePoolInstituteAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     except CustomerTestStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     except ValueError as exc:

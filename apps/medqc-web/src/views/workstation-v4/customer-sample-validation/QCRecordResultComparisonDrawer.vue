@@ -120,6 +120,13 @@
       >
         当前为定向质控结果，仅覆盖本次选择的 {{ latestResult.expected_rule_count }} 项。
       </section>
+      <CopyQcDiffSummaryCard
+        v-if="showCopyDiffCard && copyDiffContext"
+        v-show="!showLoading"
+        :context="copyDiffContext"
+        :copy-results="latestResult?.items ?? null"
+        @select-rule="handleCopyDiffSelectRule"
+      />
       <QCRecordCompareWorkbench
         v-if="latestResult && focus?.visitId"
         v-show="!showLoading"
@@ -200,9 +207,13 @@ import {
   type SingleRecordQcResultPayload,
 } from './single-record-result-model'
 import EmrQcFloatingOverlay from './emr-demo/EmrQcFloatingOverlay.vue'
+import CopyQcDiffSummaryCard from './CopyQcDiffSummaryCard.vue'
+import type { CopyDiffContext } from './copyQcDiff'
 import { formatQcCompletedAt } from '../components/qc/latestQcSummaryPresentation'
 import { formatQcTaskDateTime, parseQcTaskTime } from '../utils/qcTaskTime'
 import { downloadBlob, normalizeBatchExportBlob } from './batchExport'
+
+export type { CopyDiffContext } from './copyQcDiff'
 
 export interface QCRecordResultFocus {
   visitId: string
@@ -247,6 +258,7 @@ const props = withDefaults(
     showEmrFloatingWidget?: boolean
     batchRecords?: QCRecordResultBatchItem[]
     activeBatchIndex?: number
+    copyDiffContext?: CopyDiffContext | null
   }>(),
   {
     presentationMode: 'flat',
@@ -254,12 +266,14 @@ const props = withDefaults(
     showEmrFloatingWidget: false,
     batchRecords: () => [],
     activeBatchIndex: -1,
+    copyDiffContext: null,
   },
 )
 
 const emit = defineEmits<{
   (event: 'close'): void
   (event: 'select-batch-index', index: number): void
+  (event: 'select-rule', ruleId: string): void
 }>()
 
 const hasBatchQueue = computed(
@@ -330,6 +344,10 @@ const debugContext = computed(() => {
   }
 })
 
+const showCopyDiffCard = computed(() =>
+  Boolean(props.copyDiffContext && !historyView.value),
+)
+
 const showEmrFloatingOverlay = computed(() =>
   Boolean(
     props.open &&
@@ -340,6 +358,18 @@ const showEmrFloatingOverlay = computed(() =>
       !historyView.value,
   ),
 )
+
+function handleCopyDiffSelectRule(ruleId: string) {
+  const normalized = String(ruleId || '').trim()
+  if (!normalized) return
+  emit('select-rule', normalized)
+  const matched = latestResult.value?.items?.find(
+    (item) => String(item.rule_id || '').trim().toUpperCase() === normalized.toUpperCase(),
+  )
+  if (matched) {
+    void workbenchRef.value?.locateRuleItem(matched)
+  }
+}
 
 function handleFloatingLocateRule(item: SingleRecordQcResultItem) {
   void workbenchRef.value?.locateRuleItem(item)
