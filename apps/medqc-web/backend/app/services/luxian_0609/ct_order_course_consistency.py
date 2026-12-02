@@ -37,8 +37,9 @@ COURSE_SOURCES = (
     "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
 )
 # 长住院的多份正常病程须完整核对；累计预算与异常长单分句的保护分开。
+# 中文病程平均每分句约 30-45 字，2048 句上限与 64,000 字上下文预算相匹配。
 MAX_CONTEXT_CHARS = 64000
-MAX_CLAUSES = 1024
+MAX_CLAUSES = 2048
 MAX_CLAUSE_CHARS = 32000
 MAX_EVENTS = 128
 SCHEMA_VERSION = "ct-order-course-facts-v3"

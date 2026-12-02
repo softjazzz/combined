@@ -1293,3 +1293,147 @@ def test_codex_req4_060303_and_060304_association_failed_clears_blank_missing_fi
     assert preserved_known["missing_fields"] == ["培养报告时间"]
     assert preserved_known["data_gap_details"]["missing_fields"] == ["培养报告时间"]
 
+
+# ---------------------------------------------------------------------------
+# 1026-PDF27 Convergence Regressions (empty child diagnosis & CT clause cap)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_pdf27_existing_empty_discharge_diagnosis_with_empty_parent_is_not_unavailable(
+    monkeypatch,
+):
+    from app.services.luxian_0609 import source_evidence_reader as reader
+
+    def _fake_read(*, source_key, **kwargs):
+        assert source_key == "discharge_record"
+        return SnapshotSourceRows.create(
+            source_key="discharge_record", rows=[], truncated=False, limit_rows=50,
+        )
+
+    monkeypatch.setattr(reader, "read_luxian_0609_snapshot_source_rows", _fake_read)
+    result = reader._read_cache_diagnosis_source(
+        source_key="discharge_record_diagnosis",
+        institute_id="I",
+        patient_id="P",
+        visit_id="V",
+        source_schema=None,
+        allow_empty_parent=True,
+    )
+    assert result.source_key == "discharge_record_diagnosis"
+    assert result.rows == ()
+    assert result.truncated is False
+
+    with pytest.raises(SourceEvidenceUnavailable):
+        reader._read_cache_diagnosis_source(
+            source_key="discharge_record_diagnosis",
+            institute_id="I",
+            patient_id="P",
+            visit_id="V",
+            source_schema=None,
+            allow_empty_parent=False,
+        )
+
+    def _fake_truncated(*, source_key, **kwargs):
+        return SnapshotSourceRows.create(
+            source_key="discharge_record", rows=[{"document_id": "D1"}], truncated=True, limit_rows=50,
+        )
+
+    monkeypatch.setattr(reader, "read_luxian_0609_snapshot_source_rows", _fake_truncated)
+    with pytest.raises(SourceEvidenceUnavailable):
+        reader._read_cache_diagnosis_source(
+            source_key="discharge_record_diagnosis",
+            institute_id="I",
+            patient_id="P",
+            visit_id="V",
+            source_schema=None,
+            allow_empty_parent=True,
+        )
+
+
+@pytest.mark.unit
+def test_pdf27_ct_consistency_allows_long_stay_over_1024_clauses_within_char_budget():
+    from app.services.luxian_0609.ct_order_course_consistency import (
+        MAX_CLAUSES,
+        REPORT_RULE_ID,
+        build_ct_review_input,
+    )
+    from app.services.luxian_0609.handbook_exam_lab import build_handbook_ledger
+
+    assert MAX_CLAUSES == 2048
+    # 1100 short clauses (~13.2k chars, well inside 64k char budget) should NOT truncate.
+    body_1100 = "。".join(f"查房记录第{i}条平稳" for i in range(1, 1101)) + "。"
+    rows = {
+        "inpat_nondrug_order.exam_lab_order": [],
+        "exam_master": [],
+        "exam_item_report": [],
+        "first_course_record": [],
+        "daily_course_record": [
+            {
+                "document_id": "LONG-STAY-1",
+                "record_time": "2026-10-01 09:00:00",
+                "record_content": body_1100,
+            }
+        ],
+        "senior_course_record": [],
+        "rescue_record": [],
+    }
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=("LX0609-06-01-01", "LX0609-06-01-03"),
+        institute_id="I",
+        patient_id="P",
+        visit_id="V",
+        source_schema=None,
+        created_at="2026-10-20T08:00:00+08:00",
+        evaluation_as_of_date="2026-10-20",
+        row_reader=_make_reader(rows),
+    )
+    ledger = build_handbook_ledger(
+        rule_ids=(REPORT_RULE_ID,),
+        snapshot=session.snapshot,
+        materials=session.materials,
+    )
+    review = build_ct_review_input(
+        ledger=ledger,
+        snapshot=session.snapshot,
+        materials=session.materials,
+    )
+    assert review.complete is True
+    assert review.truncated_source_refs == ()
+    assert len(review.clauses) == 1100
+
+    # Exceeding MAX_CLAUSES still triggers genuine truncation protection.
+    body_over = "。".join(f"句{i}" for i in range(1, MAX_CLAUSES + 15)) + "。"
+    rows_over = {
+        **rows,
+        "daily_course_record": [
+            {
+                "document_id": "LONG-STAY-OVER",
+                "record_time": "2026-10-01 09:00:00",
+                "record_content": body_over,
+            }
+        ],
+    }
+    session_over = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=("LX0609-06-01-01", "LX0609-06-01-03"),
+        institute_id="I",
+        patient_id="P",
+        visit_id="V",
+        source_schema=None,
+        created_at="2026-10-20T08:00:00+08:00",
+        evaluation_as_of_date="2026-10-20",
+        row_reader=_make_reader(rows_over),
+    )
+    ledger_over = build_handbook_ledger(
+        rule_ids=(REPORT_RULE_ID,),
+        snapshot=session_over.snapshot,
+        materials=session_over.materials,
+    )
+    review_over = build_ct_review_input(
+        ledger=ledger_over,
+        snapshot=session_over.snapshot,
+        materials=session_over.materials,
+    )
+    assert review_over.complete is False
+    assert len(review_over.truncated_source_refs) == 1
+
