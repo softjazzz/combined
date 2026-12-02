@@ -1914,13 +1914,52 @@ def _workstation_default_order_by(discharge_summary=None):
     )
 
 
-def _workstation_order_by(inpatient_sort: str, discharge_summary=None):
+def _resolve_workstation_sort(
+    *,
+    sort_by: str = "default",
+    sort_order: str = "desc",
+    inpatient_sort: str = "default",
+) -> tuple[str, str]:
+    if sort_by in {"discharge", "admission"}:
+        return sort_by, sort_order
     if inpatient_sort == "longest":
-        return (
-            MedicalRecordFrontpage.admission_datetime.asc().nullslast(),
-            MedicalRecordFrontpage.visit_id.asc(),
-        )
+        return "admission", "asc"
     if inpatient_sort == "recent":
+        return "admission", "desc"
+    return "default", "desc"
+
+
+def _workstation_order_by(
+    inpatient_sort: str,
+    discharge_summary=None,
+    *,
+    sort_by: str = "default",
+    sort_order: str = "desc",
+):
+    resolved_by, resolved_order = _resolve_workstation_sort(
+        sort_by=sort_by,
+        sort_order=sort_order,
+        inpatient_sort=inpatient_sort,
+    )
+    if resolved_by == "discharge":
+        resolved_discharge = _workstation_resolved_discharge_expr(discharge_summary)
+        if resolved_order == "asc":
+            return (
+                resolved_discharge.asc().nullslast(),
+                MedicalRecordFrontpage.admission_datetime.asc().nullslast(),
+                MedicalRecordFrontpage.visit_id.asc(),
+            )
+        return (
+            resolved_discharge.desc().nullslast(),
+            MedicalRecordFrontpage.admission_datetime.desc().nullslast(),
+            MedicalRecordFrontpage.visit_id.desc(),
+        )
+    if resolved_by == "admission":
+        if resolved_order == "asc":
+            return (
+                MedicalRecordFrontpage.admission_datetime.asc().nullslast(),
+                MedicalRecordFrontpage.visit_id.asc(),
+            )
         return (
             MedicalRecordFrontpage.admission_datetime.desc().nullslast(),
             MedicalRecordFrontpage.visit_id.desc(),
@@ -1933,20 +1972,58 @@ def _workstation_sorted_records(
     inpatient_sort: str,
     *,
     resolved_discharge_by_record: dict[int, Any] | None = None,
+    sort_by: str = "default",
+    sort_order: str = "desc",
 ):
+    discharge_lookup = resolved_discharge_by_record or {}
+    resolved_by, resolved_order = _resolve_workstation_sort(
+        sort_by=sort_by,
+        sort_order=sort_order,
+        inpatient_sort=inpatient_sort,
+    )
+
     def admission_datetime(record) -> datetime | None:
         return _workstation_comparable_datetime(record.admission_datetime)
 
-    if inpatient_sort == "longest":
+    def discharge_datetime(record) -> datetime | None:
+        resolved = discharge_lookup.get(id(record))
+        return _workstation_comparable_datetime(
+            resolved if resolved is not None else record.discharge_datetime
+        )
+
+    if resolved_by == "discharge":
+        if resolved_order == "asc":
+            return sorted(
+                records,
+                key=lambda record: (
+                    discharge_datetime(record) is None,
+                    discharge_datetime(record) or datetime.max,
+                    admission_datetime(record) is None,
+                    admission_datetime(record) or datetime.max,
+                    str(record.visit_id or ""),
+                ),
+            )
         return sorted(
             records,
             key=lambda record: (
-                admission_datetime(record) is None,
-                admission_datetime(record) or datetime.max,
+                discharge_datetime(record) is not None,
+                discharge_datetime(record) or datetime.min,
+                admission_datetime(record) is not None,
+                admission_datetime(record) or datetime.min,
                 str(record.visit_id or ""),
             ),
+            reverse=True,
         )
-    if inpatient_sort == "recent":
+    if resolved_by == "admission":
+        if resolved_order == "asc":
+            return sorted(
+                records,
+                key=lambda record: (
+                    admission_datetime(record) is None,
+                    admission_datetime(record) or datetime.max,
+                    str(record.visit_id or ""),
+                ),
+            )
         return sorted(
             records,
             key=lambda record: (
@@ -1956,7 +2033,6 @@ def _workstation_sorted_records(
             ),
             reverse=True,
         )
-    discharge_lookup = resolved_discharge_by_record or {}
     return sorted(
         records,
         key=lambda record: _workstation_python_sort_key(
@@ -1977,6 +2053,8 @@ def get_workstation_data(
     hospital_status: Optional[str] = "all",
     sync_scope: Optional[str] = "all",
     inpatient_sort: Optional[str] = "default",
+    sort_by: Optional[str] = "default",
+    sort_order: Optional[str] = "desc",
     page: int = 1,
     page_size: int = 50,
     session_factory: Callable[[], Any] | None = None,
@@ -2046,6 +2124,7 @@ def get_workstation_data(
                 )
         return workstation(dept=dept, doctor=doctor, keyword=keyword, start_date=start_date, end_date=end_date,
             date_field=date_field, hospital_status=hospital_status, sync_scope=sync_scope, inpatient_sort=inpatient_sort,
+            sort_by=sort_by, sort_order=sort_order,
             page=page, page_size=page_size, case_scope=case_scope, qc_projection_loader=qc_projection_loader,
             qc_summary_mode=qc_summary_mode, qc_summary_identities=qc_summary_identities,
             qc_summary_include_totals=qc_summary_include_totals,
@@ -2061,6 +2140,12 @@ def get_workstation_data(
     normalized_inpatient_sort = str(inpatient_sort or "default").strip().lower()
     if normalized_inpatient_sort not in {"default", "longest", "recent"}:
         raise ValueError("inpatient_sort must be one of: default, longest, recent")
+    normalized_sort_by = str(sort_by or "default").strip().lower()
+    if normalized_sort_by not in {"default", "discharge", "admission"}:
+        raise ValueError("sort_by must be one of: default, discharge, admission")
+    normalized_sort_order = str(sort_order or "desc").strip().lower()
+    if normalized_sort_order not in {"desc", "asc"}:
+        raise ValueError("sort_order must be one of: desc, asc")
     is_inpatient_scope = (
         normalized_hospital_status == "inpatient"
         or normalized_sync_scope == "today_inpatient"
@@ -2327,7 +2412,14 @@ def get_workstation_data(
             if real_limit > 0:
                 if not indexed_filtered_records:
                     records = (
-                        q.order_by(*_workstation_order_by(effective_inpatient_sort, discharge_summary))
+                        q.order_by(
+                            *_workstation_order_by(
+                                effective_inpatient_sort,
+                                discharge_summary,
+                                sort_by=normalized_sort_by,
+                                sort_order=normalized_sort_order,
+                            )
+                        )
                         .offset(real_offset)
                         .limit(real_limit)
                         .all()
@@ -2340,7 +2432,14 @@ def get_workstation_data(
                             q.add_columns(
                                 discharge_summary.c.discharge_time.label("_ws_discharge_time")
                             )
-                            .order_by(*_workstation_order_by(effective_inpatient_sort, discharge_summary))
+                            .order_by(
+                                *_workstation_order_by(
+                                    effective_inpatient_sort,
+                                    discharge_summary,
+                                    sort_by=normalized_sort_by,
+                                    sort_order=normalized_sort_order,
+                                )
+                            )
                             .limit(candidate_limit)
                             .all()
                         )
@@ -2352,18 +2451,29 @@ def get_workstation_data(
                                 resolved_discharge_by_record[id(rec)] = row[1]
                     else:
                         frontpage_candidates = (
-                            q.order_by(*_workstation_order_by(effective_inpatient_sort, discharge_summary))
+                            q.order_by(
+                                *_workstation_order_by(
+                                    effective_inpatient_sort,
+                                    discharge_summary,
+                                    sort_by=normalized_sort_by,
+                                    sort_order=normalized_sort_order,
+                                )
+                            )
                             .limit(candidate_limit)
                             .all()
                         )
                     indexed_candidates = _workstation_sorted_records(
                         indexed_filtered_records,
                         effective_inpatient_sort,
+                        sort_by=normalized_sort_by,
+                        sort_order=normalized_sort_order,
                     )[:candidate_limit]
                     records = _workstation_sorted_records(
                         [*frontpage_candidates, *indexed_candidates],
                         effective_inpatient_sort,
                         resolved_discharge_by_record=resolved_discharge_by_record,
+                        sort_by=normalized_sort_by,
+                        sort_order=normalized_sort_order,
                     )[real_offset : real_offset + real_limit]
 
         full_record_refs: list[dict[str, str]] = []

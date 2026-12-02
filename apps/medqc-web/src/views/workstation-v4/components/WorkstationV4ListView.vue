@@ -82,19 +82,34 @@
                   v-if="!isStageQueueMode"
                   class="record-pool-date-field"
                   role="group"
-                  aria-labelledby="record-pool-date-label"
+                  aria-label="日期筛选"
                 >
-                  <span
-                    id="record-pool-date-label"
-                    class="record-pool-field-label"
-                  ><CalendarDays
-                    :size="15"
-                    aria-hidden="true"
-                  />{{
-                    formatWorkstationDateFieldLabel(dateField)
-                  }}</span>
+                  <span class="record-pool-field-label">
+                    <CalendarDays
+                      :size="15"
+                      aria-hidden="true"
+                    />
+                  </span>
+                  <a-select
+                    :value="normalizedDateField"
+                    class="record-pool-date-field__select"
+                    size="large"
+                    popup-class-name="wv4-record-pool-select-popup"
+                    aria-label="日期筛选口径"
+                    data-testid="record-pool-date-field-select"
+                    @update:value="handleDateFieldChange"
+                  >
+                    <a-select-option
+                      v-for="option in WORKSTATION_DATE_FIELD_OPTIONS"
+                      :key="option.value"
+                      :value="option.value"
+                    >
+                      {{ option.label }}
+                    </a-select-option>
+                  </a-select>
                   <a-range-picker
                     :value="dateRange || undefined"
+                    :presets="dateRangePresets"
                     class="workbench-date-row__range"
                     :aria-label="`${formatWorkstationDateFieldLabel(dateField)}范围`"
                     size="large"
@@ -103,7 +118,7 @@
                     value-format="YYYY-MM-DD"
                     format="YYYY-MM-DD"
                     :placeholder="['开始日期', '结束日期']"
-                    @update:value="emit('update:dateRange', normalizeWorkstationDateRange($event))"
+                    @update:value="handleDateRangeChange"
                   />
                 </div>
 
@@ -140,25 +155,6 @@
                   </a-button>
                 </div>
 
-                <a-select
-                  v-if="!isStageQueueMode && showInpatientSort"
-                  :value="inpatientSort"
-                  class="wv4-record-pool-filter__inpatient-sort"
-                  size="large"
-                  popup-class-name="wv4-record-pool-select-popup"
-                  aria-label="在院病历排序"
-                  @update:value="emit('selectInpatientSort', normalizeInpatientSort($event))"
-                >
-                  <a-select-option value="default">
-                    默认排序
-                  </a-select-option>
-                  <a-select-option value="longest">
-                    住院最久优先
-                  </a-select-option>
-                  <a-select-option value="recent">
-                    最近入院优先
-                  </a-select-option>
-                </a-select>
                 <div class="workbench-dept-filter">
                   <span
                     v-if="!isStageQueueMode"
@@ -260,7 +256,32 @@
                 </div>
               </div>
               <div class="workbench-filter-summary wv4-record-pool-filter__summary">
-                {{ tableSummaryText }}
+                <span class="wv4-record-pool-filter__summary-text">{{ tableSummaryText }}</span>
+                <div
+                  v-if="!isStageQueueMode && activeFilterChips.length > 0"
+                  class="wv4-filter-chips"
+                  aria-label="已生效筛选条件"
+                  data-testid="record-pool-filter-chips"
+                >
+                  <span
+                    v-for="chip in activeFilterChips"
+                    :key="chip.key"
+                    class="wv4-filter-chip"
+                    :data-testid="`filter-chip-${chip.key}`"
+                  >
+                    <span class="wv4-filter-chip__label">{{ chip.label }}</span>
+                    <button
+                      v-if="chip.removable"
+                      type="button"
+                      class="wv4-filter-chip__close"
+                      :aria-label="`清除${chip.label}`"
+                      :data-testid="`filter-chip-remove-${chip.key}`"
+                      @click="emit('remove-filter-chip', chip.key)"
+                    >
+                      ×
+                    </button>
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -389,6 +410,8 @@
                 :show-primary-action="!readonlyDepartmentMode"
                 :show-selection="!readonlyDepartmentMode"
                 :record-pool-mode="!isStageQueueMode"
+                :sort-by="sortBy"
+                :sort-order="sortOrder"
                 :show-defer-action="false"
                 :show-assign-action="false"
                 :active-row-key="!isStageQueueMode ? activePreviewKey : undefined"
@@ -401,6 +424,7 @@
                 @batch-assign="emit('batch-assign', $event)"
                 @clear-filters="emit('clear-filters')"
                 @page-change="handleBatchPageChange"
+                @sort-change="(by, order) => emit('select-sort', by, order)"
               >
                 <template
                   v-if="!isStageQueueMode && !readonlyDepartmentMode"
@@ -476,11 +500,17 @@ import type {
   InpatientSort,
   WorkstationDateField,
   WorkstationDateRange,
+  WorkstationSortBy,
+  WorkstationSortOrder,
 } from '../composables/usePatientRecords'
 import {
+  WORKSTATION_DATE_FIELD_OPTIONS,
+  buildActiveFilterChips,
+  buildWorkstationDatePresets,
   filterDepartmentOption,
   formatWorkstationDateFieldLabel,
   normalizeWorkstationDateRange,
+  type ActiveFilterChipKey,
 } from '../utils/workstationFilterPresentation'
 import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
@@ -515,7 +545,9 @@ const props = defineProps<{
   priorityCardsFiltered: PriorityCard[]
   isStageQueueMode: boolean
   searchText: string
+  committedSearchText?: string
   dateRange: WorkstationDateRange
+  committedDateRange?: WorkstationDateRange
   dateField: WorkstationDateField
   departmentSelectOptions: DeptInfo[]
   doctorSelectOptions: DoctorInfo[]
@@ -526,6 +558,8 @@ const props = defineProps<{
   hospOptions: HospFilterOption[]
   syncScope: 'all' | 'today_inpatient'
   inpatientSort: InpatientSort
+  sortBy?: WorkstationSortBy
+  sortOrder?: WorkstationSortOrder
   hospitalizationStatusVerifying: boolean
   workbenchRows: WorkbenchRow[]
   selectedWorkbenchKeys: string[]
@@ -565,6 +599,10 @@ const emit = defineEmits<{
   selectDoctor: [doctorName: string]
   selectHospFilter: [value: HospFilterValue]
   selectInpatientSort: [value: InpatientSort]
+  'select-sort': [sortBy: WorkstationSortBy, sortOrder: WorkstationSortOrder]
+  'select-date-field': [value: WorkstationDateField]
+  'select-date-range': [value: WorkstationDateRange]
+  'remove-filter-chip': [key: ActiveFilterChipKey]
   toggleTodayInpatient: []
   'open-record': [recordId: string]
   'batch-extract': [keys: string[]]
@@ -602,10 +640,42 @@ function normalizeHospFilterValue(value: unknown): HospFilterValue {
   return normalized === 'inpatient' || normalized === 'discharged' || normalized === 'unknown' ? normalized : 'all'
 }
 
-function normalizeInpatientSort(value: unknown): InpatientSort {
-  const normalized = String(value || 'default').trim()
-  return normalized === 'longest' || normalized === 'recent' ? normalized : 'default'
+const normalizedDateField = computed<Extract<WorkstationDateField, 'visit' | 'discharge' | 'admission'>>(
+  () =>
+    props.dateField === 'discharge' || props.dateField === 'admission' ? props.dateField : 'visit',
+)
+
+const dateRangePresets = computed(() => buildWorkstationDatePresets())
+
+function handleDateFieldChange(value: unknown) {
+  const normalized: WorkstationDateField =
+    value === 'discharge' || value === 'admission' ? value : 'visit'
+  emit('update:dateField', normalized)
+  emit('select-date-field', normalized)
 }
+
+function handleDateRangeChange(value: unknown) {
+  const normalized = normalizeWorkstationDateRange(value)
+  emit('update:dateRange', normalized)
+  emit('select-date-range', normalized)
+}
+
+const activeFilterChips = computed(() =>
+  buildActiveFilterChips({
+    activeDept:
+      readonlyDepartmentMode.value && lockedDepartment.value
+        ? lockedDepartment.value
+        : props.activeDept,
+    activeDoctor: props.activeDoctor,
+    keyword: props.committedSearchText ?? props.searchText,
+    hospFilter: props.hospFilter,
+    dateField: props.dateField,
+    dateRange: props.committedDateRange !== undefined ? props.committedDateRange : props.dateRange,
+    sortBy: props.sortBy || 'default',
+    sortOrder: props.sortOrder || 'desc',
+    readonlyDepartmentMode: readonlyDepartmentMode.value,
+  }),
+)
 
 function filterDepartmentSelectOption(
   input: string,
@@ -633,9 +703,6 @@ const previewRow = computed(
 )
 
 const isFrontpageGenerateStage = computed(() => props.currentStageFilter === 'frontpage_generate')
-const showInpatientSort = computed(
-  () => props.hospFilter === 'inpatient' || props.syncScope === 'today_inpatient',
-)
 
 const isAnalyticsDrilldown = computed(() => Boolean(props.analyticsDrilldown) && !props.isStageQueueMode)
 const filterQcBlockedReason = computed(() => {

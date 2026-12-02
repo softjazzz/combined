@@ -172,7 +172,15 @@ def _workstation_filters(
     ),
     inpatient_sort: Literal["default", "longest", "recent"] = Query(
         "default",
-        description="在院病历排序：default/longest/recent",
+        description="在院病历排序（兼容参数）：default/longest/recent",
+    ),
+    sort_by: Literal["default", "discharge", "admission"] = Query(
+        "default",
+        description="排序字段：default/discharge/admission",
+    ),
+    sort_order: Literal["desc", "asc"] = Query(
+        "desc",
+        description="排序方向：desc/asc；sort_by=default 时忽略",
     ),
     analytics_job_id: Optional[UUID] = Query(None, description="统计下钻的已完成根任务 ID"),
     analytics_completed_from: Optional[datetime] = Query(None, description="统计下钻完成时间起点"),
@@ -201,6 +209,8 @@ def _workstation_filters(
         hospital_status=hospital_status,
         sync_scope=sync_scope,
         inpatient_sort=inpatient_sort,
+        sort_by=sort_by,
+        sort_order=sort_order,
         analytics_job_id=str(analytics_job_id) if analytics_job_id else None,
         analytics_completed_from=analytics_completed_from,
         analytics_completed_to=analytics_completed_to,

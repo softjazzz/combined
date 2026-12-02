@@ -687,14 +687,58 @@ def _frontpage_refs(connection, refs):
         return None
 
 
+def _workstation_order_clauses(
+    source,
+    *,
+    sort_by: str,
+    sort_order: str,
+    inpatient_sort: str,
+):
+    resolved_by = sort_by
+    resolved_order = sort_order
+    if resolved_by == "default" and inpatient_sort in {"longest", "recent"}:
+        resolved_by = "admission"
+        resolved_order = "asc" if inpatient_sort == "longest" else "desc"
+
+    def _ordered(col_expr):
+        ts = _ShanghaiISOTimestamp(col_expr)
+        return ts.asc().nulls_last() if resolved_order == "asc" else ts.desc().nulls_last()
+
+    if resolved_by == "discharge":
+        return (
+            _ordered(source.c.discharge),
+            _ordered(source.c.admission),
+            *[source.c[k] for k in KEYS],
+        )
+    if resolved_by == "admission":
+        return (
+            _ordered(source.c.admission),
+            *[source.c[k] for k in KEYS],
+        )
+    return (
+        _ShanghaiISOTimestamp(func.coalesce(source.c.updated, source.c.admission))
+        .desc()
+        .nulls_last(),
+        *[source.c[k] for k in KEYS],
+    )
+
+
 def workstation(*, dept=None, doctor=None, keyword=None, start_date=None, end_date=None,
                 date_field="visit", hospital_status="all", sync_scope="all", inpatient_sort="default",
+                sort_by="default", sort_order="desc",
                 page=1, page_size=50, case_scope=None, qc_projection_loader=None,
                 qc_summary_mode="inline", qc_summary_identities: tuple[CaseRef, ...] | None = None,
                 qc_summary_include_totals: bool = True,
                 analytics_identities=None, business_session_factory=None, **analytics):
     if inpatient_sort not in (None, "default", "longest", "recent"):
         raise PipelineError("invalid_clinical_catalog_filter", 422)
+    normalized_sort_by = str(sort_by or "default").strip().lower()
+    if normalized_sort_by not in {"default", "discharge", "admission"}:
+        raise PipelineError("invalid_clinical_catalog_filter", 422)
+    normalized_sort_order = str(sort_order or "desc").strip().lower()
+    if normalized_sort_order not in {"desc", "asc"}:
+        raise PipelineError("invalid_clinical_catalog_filter", 422)
+    normalized_inpatient_sort = str(inpatient_sort or "default").strip().lower()
     if sync_scope not in (None, "all"):
         # CDM发布不是HIS实时在院核验；不能冒充“今日核验”。
         raise PipelineError("clinical_source_live_status_not_supported", 422)
@@ -850,12 +894,14 @@ def workstation(*, dept=None, doctor=None, keyword=None, start_date=None, end_da
                             if doc_name:
                                 doctor_counts[doc_name] += int(row["cnt"])
                 if total > 0 and qc_summary_identities is None and not page_only:
-                    order = _ShanghaiISOTimestamp(
-                        source.c.admission if inpatient_sort in {"longest", "recent"} else func.coalesce(source.c.updated, source.c.admission)
+                    order_clauses = _workstation_order_clauses(
+                        source,
+                        sort_by=normalized_sort_by,
+                        sort_order=normalized_sort_order,
+                        inpatient_sort=normalized_inpatient_sort,
                     )
-                    order = order.asc().nulls_last() if inpatient_sort == "longest" else order.desc().nulls_last()
                     page_query = select(source).where(*predicates).order_by(
-                        order, *[source.c[k] for k in KEYS]
+                        *order_clauses
                     ).offset((page-1)*page_size).limit(page_size)
                     rows = connection.execute(page_query).mappings().all()
                 frontpage_refs = _frontpage_refs(
@@ -863,13 +909,15 @@ def workstation(*, dept=None, doctor=None, keyword=None, start_date=None, end_da
                 )
             else:
                 if qc_summary_identities is None and not page_only:
-                    order = _ShanghaiISOTimestamp(
-                        source.c.admission if inpatient_sort in {"longest", "recent"} else func.coalesce(source.c.updated, source.c.admission)
+                    order_clauses = _workstation_order_clauses(
+                        source,
+                        sort_by=normalized_sort_by,
+                        sort_order=normalized_sort_order,
+                        inpatient_sort=normalized_inpatient_sort,
                     )
-                    order = order.asc().nulls_last() if inpatient_sort == "longest" else order.desc().nulls_last()
                     page_columns = filter_columns if qc_summary_mode == "only" else [source]
                     page_query = select(*page_columns).where(*predicates).order_by(
-                        order, *[source.c[k] for k in KEYS]
+                        *order_clauses
                     ).offset((page-1)*page_size).limit(page_size)
                     rows = connection.execute(page_query).mappings().all()
                 # 需要总统计时保留筛选全集的三键。单页摘要仅查询当前授权筛选内的请求三键。
