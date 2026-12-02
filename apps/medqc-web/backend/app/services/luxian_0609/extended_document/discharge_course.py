@@ -149,7 +149,7 @@ def evaluate_predischarge_course_presence(
         )
 
     if not present and not daily_scope_complete:
-        return PredischargeCourseOutcome("data_gap", "source_unavailable")
+        return PredischargeCourseOutcome("data_gap", "source_readiness_unproven")
 
     source_document_refs: list[dict[str, str]] = []
     seen_document_refs: set[tuple[str, str]] = set()

@@ -86,10 +86,15 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
     if reason is None:
         return decision
     technical = reason == "source_query_error"
+    origin_reason = (
+        decision.guard_origin_reason_code
+        or (decision.reason_code if reason == "source_readiness_unproven" and decision.reason_code != "source_readiness_unproven" else "")
+    )
     return replace(decision, applicability=ApplicabilityState.ERROR if technical else ApplicabilityState.UNKNOWN,
                    evidence_state=EvidenceState.TECHNICAL_ERROR if technical else EvidenceState.DATA_GAP,
                    qc_direction=QcDirection.UNKNOWN, reason_code=reason, criterion_results=(),
-                   positive_document_refs=(), affirmative_applicability=False, confidence=None,
+                   positive_document_refs=(), affirmative_applicability=False,
+                   guard_origin_reason_code=origin_reason, confidence=None,
                    evaluator_version="applicability-source-guard-v1")
 
 

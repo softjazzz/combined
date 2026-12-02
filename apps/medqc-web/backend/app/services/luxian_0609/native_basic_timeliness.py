@@ -1571,7 +1571,7 @@ def _typed_basic_decisions(
         source_keys = ("daily_course_record", "senior_course_record")
         course_issue = source_issue(source_keys)
         if course_issue is None and not materials.permits_absence("daily_course_record"):
-            course_issue = ("source_unavailable", False)
+            course_issue = ("source_readiness_unproven", False)
         try:
             course_events = tuple(
                 (source_key, event)

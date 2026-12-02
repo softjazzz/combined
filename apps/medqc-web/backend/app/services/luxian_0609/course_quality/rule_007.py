@@ -457,6 +457,25 @@ def evaluate_rule_007_typed(
             refs=refs,
             confidence=None,
         )
+    from ...automatic_material_scope import source_scope as automatic_source_scope
+
+    unstable_scope = (
+        materials.scope(unstable_source)
+        or materials.scope("inpat_nondrug_order")
+        or automatic_source_scope(unstable_source)
+    )
+    if (
+        unstable_scope is not None
+        and unstable_scope.get("can_judge_clinical_absence") is not True
+    ):
+        return decision(
+            applicability=ApplicabilityState.UNKNOWN,
+            evidence_state=EvidenceState.DATA_GAP,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="source_readiness_unproven",
+            refs=refs,
+            confidence=None,
+        )
 
     for source_key in (_RULE_007_ADMISSION_SOURCE, EVALUATION_HORIZON_SOURCE_KEY):
         observation = observations[source_key]
@@ -676,7 +695,7 @@ def evaluate_rule_007_typed(
     def missing_scope_decision():
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                        reason_code="source_unavailable", refs=refs, confidence=None)
+                        reason_code="source_readiness_unproven", refs=refs, confidence=None)
 
     capacity_facts = _missing_time_capacity_exceeded(
         admission_time=admission_time, record_times=ordered_times,
@@ -803,6 +822,8 @@ def evaluate_rule_007_typed(
             refs=refs,
             confidence=None,
         )
+    if interval_over_72h and not materials.permits_absence("daily_course_record"):
+        return missing_scope_decision()
     return decision(
         applicability=ApplicabilityState.APPLICABLE,
         evidence_state=EvidenceState.SUFFICIENT,
@@ -838,6 +859,16 @@ def rule_007_customer_display_facts(
         }
     if decision.reason_code == "evaluation_window_not_mature":
         return None
+    if (
+        decision.applicability is ApplicabilityState.UNKNOWN
+        and decision.evidence_state is EvidenceState.DATA_GAP
+        and decision.reason_code == "source_readiness_unproven"
+    ):
+        return {
+            "failure_kind": "course_interval_source_gap",
+            "gap_source": "inpat_nondrug_order.unstable_order",
+            "gap_kind": "coverage_unproven",
+        }
     if decision.evidence_state is EvidenceState.DATA_GAP and decision.reason_code in {
         "source_unavailable", "authoritative_time_missing", "source_truncated"
     }:

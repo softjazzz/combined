@@ -1373,7 +1373,7 @@ async def execute_antimicrobial_family(
                     elif has_untimed_match:
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
                     elif not daily_scope_complete:
-                        final_state, reason_code = "data_gap", "source_unavailable"
+                        final_state, reason_code = "data_gap", "source_readiness_unproven"
                         evaluation_resolution = "unknown"
                     else:
                         final_state, reason_code = "non_compliant", "threshold_exceeded"

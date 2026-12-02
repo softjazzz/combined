@@ -142,7 +142,7 @@ async def test_critical_unfinished_current_day_is_not_missing():
         ("2026-01-02 08:00:00", "2026-01-02", [], None, "not_applicable", "evaluation_window_not_mature"),
         ("2026-01-01 08:00:00", "2026-01-02", [note("2026-01-01 12:00:00")], None,
          "not_applicable", "evaluation_window_not_mature"),
-        ("2026-01-01 08:00:00", "2026-01-02", [], None, "data_gap", "source_unavailable"),
+        ("2026-01-01 08:00:00", "2026-01-02", [], None, "data_gap", "source_readiness_unproven"),
         ("2026-01-01 08:00:00", "2026-01-03",
          [note("2026-01-01 12:00:00", "C1"), note("2026-01-02 12:00:00", "C2")], None,
          "data_gap", "source_readiness_unproven"),
