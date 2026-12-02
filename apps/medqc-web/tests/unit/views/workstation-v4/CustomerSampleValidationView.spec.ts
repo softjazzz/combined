@@ -19,6 +19,7 @@ const {
   getSheet2ExactReviewAcceptancePackage,
   getLatestManualSamplePoolSyncJob,
   getManualSamplePoolSyncJob,
+  getManualSamplePoolItems,
   getManualSamplePoolRecords,
   getEditableMedicalRecordDocuments,
   importManualSamplePoolByUpload,
@@ -65,6 +66,7 @@ const {
   getSheet2ExactReviewAcceptancePackage: vi.fn(),
   getLatestManualSamplePoolSyncJob: vi.fn(),
   getManualSamplePoolSyncJob: vi.fn(),
+  getManualSamplePoolItems: vi.fn(),
   getManualSamplePoolRecords: vi.fn(),
   getEditableMedicalRecordDocuments: vi.fn(),
   importManualSamplePoolByUpload: vi.fn(),
@@ -126,6 +128,7 @@ vi.mock('@/services/manual-case-sample-service', () => ({
   getSheet2ExactReviewAcceptancePackage,
   getLatestManualSamplePoolSyncJob,
   getManualSamplePoolSyncJob,
+  getManualSamplePoolItems,
   getManualSamplePoolRecords,
   getEditableMedicalRecordDocuments,
   importManualSamplePoolByUpload,
@@ -1440,6 +1443,16 @@ describe('CustomerSampleValidationView', () => {
           },
         ],
         total: 1,
+        page: 1,
+        page_size: 20,
+      },
+    })
+    getManualSamplePoolItems.mockResolvedValue({
+      success: true,
+      data: {
+        pool: buildPool(),
+        items: [],
+        total: 0,
         page: 1,
         page_size: 20,
       },
@@ -4170,6 +4183,56 @@ describe('CustomerSampleValidationView', () => {
               source_pool_name: '手工问题样本池-首轮验证',
               source_record_id: 'V001',
               source_visit_id: 'V001',
+              source_item_ids: ['src-item-1'],
+              source_department: '普外科',
+            },
+          },
+        },
+      ],
+    })
+    const ambiguousCopyRecord = buildRecord({
+      id: 'CUSTOMER_TEST_COPY_02',
+      matched_institute_id: 'CUSTOMER_TEST',
+      matched_patient_id: 'PAT_COPY_02',
+      matched_visit_id: 'CUSTOMER_TEST_COPY_02',
+      patient_name: '脱敏患者_02',
+      mr_no: 'CUSTOMER_TEST_COPY_02',
+      department: '普通外科',
+      sample_items: [
+        {
+          id: 'ct-copy-item-2',
+          pool_id: 'customer-created-test-records-v1',
+          row_no: 2,
+          department: '普通外科',
+          patient_name: '脱敏患者_02',
+          mr_no: 'CUSTOMER_TEST_COPY_02',
+          visit_id: 'CUSTOMER_TEST_COPY_02',
+          manual_issue_text: '缺少源样本行 ID 的旧副本',
+          normalized_issue_text: '缺少源样本行 ID 的旧副本',
+          doctor_name: '测试医师',
+          qc_user: 'tester',
+          coverage_type: 'llm_intrinsic',
+          issue_category: '客户自建测试病历',
+          expected_scene: 'running',
+          candidate_rule_ids: ['LX0609-04-02-01'],
+          include_in_batch_1: true,
+          matched_institute_id: 'CUSTOMER_TEST',
+          matched_patient_id: 'PAT_COPY_02',
+          matched_visit_id: 'CUSTOMER_TEST_COPY_02',
+          match_status: 'matched',
+          sync_status: 'synced',
+          bundle_status: 'ready',
+          raw_payload: {
+            clone_mode: 'deep_clone_diff',
+            tables_copied_count: 10,
+            rows_copied_count: 120,
+            diff_receipt: [],
+            source_record: {
+              type: 'customer_source_editable_copy',
+              source_pool_id: 'pool-1',
+              source_pool_name: '手工问题样本池-首轮验证',
+              source_record_id: 'V001',
+              source_visit_id: 'V001',
               source_department: '普外科',
             },
           },
@@ -4185,25 +4248,41 @@ describe('CustomerSampleValidationView', () => {
       mr_no: '2248249',
     })
 
-    getManualSamplePoolRecords.mockImplementation(async (poolId: string, params?: { q?: string }) => {
-      if (poolId === 'pool-1' && params?.q === 'V001') {
+    getManualSamplePoolItems.mockImplementation(async (poolId: string, params?: { item_id?: string }) => {
+      if (poolId === 'pool-1' && params?.item_id === 'src-item-1') {
         return {
           success: true,
           data: {
             pool: buildPool({ id: 'pool-1' }),
             items: [
-              buildRecord({
-                id: 'V001',
+              {
+                id: 'src-item-1',
+                pool_id: 'pool-1',
+                row_no: 1,
+                department: '普外科',
+                patient_name: '张三',
+                mr_no: '2248248',
+                visit_id: 'V001',
+                manual_issue_text: '手术记录缺失',
+                normalized_issue_text: '手术记录缺失',
+                doctor_name: '主刀医师',
+                qc_user: 'tester',
+                coverage_type: 'llm_intrinsic',
+                issue_category: '手术相关',
+                expected_scene: 'running',
+                candidate_rule_ids: ['LX0609-04-02-01'],
+                include_in_batch_1: true,
                 matched_institute_id: 'H1',
                 matched_patient_id: 'P001',
                 matched_visit_id: 'V001',
-                patient_name: '张三',
-                department: '普外科',
-              }),
+                match_status: 'matched',
+                sync_status: 'synced',
+                bundle_status: 'ready',
+              },
             ],
             total: 1,
             page: 1,
-            page_size: 20,
+            page_size: 2,
           },
         }
       }
@@ -4211,13 +4290,23 @@ describe('CustomerSampleValidationView', () => {
         success: true,
         data: {
           pool: buildPool({ id: poolId }),
-          items: [deepCloneCopyRecord, normalRecord],
-          total: 2,
+          items: [],
+          total: 0,
           page: 1,
-          page_size: 20,
+          page_size: 2,
         },
       }
     })
+    getManualSamplePoolRecords.mockImplementation(async (poolId: string) => ({
+      success: true,
+      data: {
+        pool: buildPool({ id: poolId }),
+        items: [deepCloneCopyRecord, ambiguousCopyRecord, normalRecord],
+        total: 3,
+        page: 1,
+        page_size: 20,
+      },
+    }))
     getLatestLuxian0609RecordResult.mockResolvedValueOnce({
       success: true,
       data: {
@@ -4246,6 +4335,16 @@ describe('CustomerSampleValidationView', () => {
     await nextTick()
 
     expect(latestRecordResultComparisonDrawerProps?.open).toBe(true)
+    expect(getManualSamplePoolItems).toHaveBeenCalledWith('pool-1', {
+      item_id: 'src-item-1',
+      page: 1,
+      page_size: 2,
+    })
+    expect(
+      getManualSamplePoolRecords.mock.calls.some(
+        ([poolId, params]) => poolId === 'pool-1' && Boolean((params as { q?: string } | undefined)?.q),
+      ),
+    ).toBe(false)
     expect(getLatestLuxian0609RecordResult).toHaveBeenCalledWith({
       instituteId: 'H1',
       patientId: 'P001',
@@ -4273,6 +4372,25 @@ describe('CustomerSampleValidationView', () => {
       ],
     })
 
+    // 缺少来源样本行 ID 时禁止按住院号模糊查找，仅展示复制回执
+    const baselineCallsBeforeAmbiguous = getLatestLuxian0609RecordResult.mock.calls.length
+    const ambiguousResultButton = rows[1]
+      .findAll('.customer-sample-secondary-link')
+      .find((node) => node.text() === '查看结果')
+    expect(ambiguousResultButton).toBeTruthy()
+    await ambiguousResultButton!.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(getLatestLuxian0609RecordResult.mock.calls.length).toBe(baselineCallsBeforeAmbiguous)
+    expect(latestRecordResultComparisonDrawerProps?.copyDiffContext).toMatchObject({
+      cloneMode: 'deep_clone_diff',
+      tablesCopiedCount: 10,
+      rowsCopiedCount: 120,
+      sourceResults: null,
+      sourceBaselineLoading: false,
+      sourceBaselineError: expect.stringContaining('唯一确认'),
+    })
+
     // 源病历基线读取失败时优雅降级，不阻塞抽屉且保留深拷贝元信息
     getLatestLuxian0609RecordResult.mockRejectedValueOnce(new Error('network down'))
     await copyResultButton!.trigger('click')
@@ -4289,7 +4407,7 @@ describe('CustomerSampleValidationView', () => {
     })
 
     // 普通非副本病历打开结果抽屉时传 null
-    const normalResultButton = rows[1]
+    const normalResultButton = rows[2]
       .findAll('.customer-sample-secondary-link')
       .find((node) => node.text() === '查看结果')
     expect(normalResultButton).toBeTruthy()

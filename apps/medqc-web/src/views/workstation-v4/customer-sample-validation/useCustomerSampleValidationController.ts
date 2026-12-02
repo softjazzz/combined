@@ -2748,7 +2748,10 @@ export function useCustomerSampleValidationController() {
 
     activeCopyDiffContext.value = canFetchBaseline
       ? { ...baseContext, sourceBaselineLoading: true }
-      : baseContext
+      : {
+          ...baseContext,
+          sourceBaselineError: '未能按原样本行唯一确认原病历坐标，仅展示深拷贝与差量回执',
+        }
     recordResultComparisonFocus.value = focus
     recordResultComparisonOpen.value = true
 
