@@ -11,7 +11,9 @@
         :priority-cards-filtered="priorityCardsFiltered"
         :is-stage-queue-mode="isStageQueueMode"
         :search-text="searchText"
+        :committed-search-text="committedSearchText"
         :date-range="dateRange"
+        :committed-date-range="committedDateRange"
         :date-field="dateField"
         :department-select-options="departmentSelectOptions"
         :doctor-select-options="doctors"
@@ -22,6 +24,8 @@
         :hosp-options="hospOptions"
         :sync-scope="syncScope"
         :inpatient-sort="inpatientSort"
+        :sort-by="sortBy"
+        :sort-order="sortOrder"
         :hospitalization-status-verifying="hospitalizationStatusVerifying"
         :workbench-rows="workbenchRows"
         :selected-workbench-keys="selectedWorkbenchKeys"
@@ -53,6 +57,10 @@
         @select-doctor="handleSelectDoctor"
         @select-hosp-filter="handleHospFilter"
         @select-inpatient-sort="handleSelectInpatientSort"
+        @select-sort="handleSelectSort"
+        @select-date-field="handleSelectDateField"
+        @select-date-range="handleSelectDateRange"
+        @remove-filter-chip="handleRemoveFilterChip"
         @toggle-today-inpatient="toggleTodaySyncedInpatient"
         @open-record="handleRowOpen"
         @batch-extract="handleBatchExtract"
@@ -419,9 +427,12 @@ import {
   workflowLabelMap,
 } from './workstationStageController'
 import {
+  ALL_DEPARTMENTS,
+  ALL_DOCTORS,
   buildDepartmentSelectOptions,
   buildQuickDepartments,
   buildWorkstationFilterSummary,
+  type ActiveFilterChipKey,
 } from './utils/workstationFilterPresentation'
 import { useDRGGrouping } from './composables/useDRGGrouping'
 import type { ICDCodeDetail } from './components/ICDDetailPanel.vue'
@@ -443,6 +454,10 @@ import {
   usePatientRecords,
   type HospitalStatusScope,
   type InpatientSort,
+  type WorkstationDateField,
+  type WorkstationDateRange,
+  type WorkstationSortBy,
+  type WorkstationSortOrder,
 } from './composables/usePatientRecords'
 import { useNotifications } from './composables/useNotifications'
 import { useLocalAssistantRegistration } from './composables/useAssistantRegistry'
@@ -527,6 +542,8 @@ const {
   hospFilter,
   syncScope,
   inpatientSort,
+  sortBy,
+  sortOrder,
   hospOptions,
   filteredRecords,
   fetchData,
@@ -536,6 +553,8 @@ const {
   selectDoctor,
   selectHospFilter,
   selectInpatientSort,
+  selectSort,
+  selectDateField,
   resetFilters,
 } = usePatientRecords()
 const departmentSelectOptions = computed(() =>
@@ -2676,6 +2695,60 @@ function handlePageChange(page: number, nextPageSize?: number) {
   handleBasePageChange(page, resolvedPageSize)
 }
 
+const POOL_URL_FILTER_KEYS = [
+  'department',
+  'doctor',
+  'keyword',
+  'hospital_status',
+  'date_field',
+  'start_date',
+  'end_date',
+  'sort_by',
+  'sort_order',
+] as const
+
+function syncPoolQueryToUrl() {
+  if (isStageQueueMode.value || route.path !== mountedRoutePath) return
+  const nextQuery: LocationQueryRaw = { ...route.query }
+  for (const key of POOL_URL_FILTER_KEYS) {
+    delete nextQuery[key]
+  }
+  if (activeDept.value && activeDept.value !== ALL_DEPARTMENTS) {
+    nextQuery.department = activeDept.value
+  }
+  if (activeDoctor.value && activeDoctor.value !== ALL_DOCTORS) {
+    nextQuery.doctor = activeDoctor.value
+  }
+  const kw = searchText.value.trim()
+  if (kw) {
+    nextQuery.keyword = kw
+  }
+  if (hospFilter.value && hospFilter.value !== 'all') {
+    nextQuery.hospital_status = hospFilter.value
+  }
+  if (dateField.value && dateField.value !== 'visit') {
+    nextQuery.date_field = dateField.value
+  }
+  const [startDate, endDate] = dateRange.value || []
+  if (startDate) {
+    nextQuery.start_date = startDate
+  }
+  if (endDate) {
+    nextQuery.end_date = endDate
+  }
+  if (sortBy.value !== 'default') {
+    nextQuery.sort_by = sortBy.value
+    nextQuery.sort_order = sortOrder.value
+  }
+  const currentKeys = Object.keys(route.query).sort()
+  const nextKeys = Object.keys(nextQuery).sort()
+  const unchanged =
+    currentKeys.length === nextKeys.length &&
+    currentKeys.every((key, idx) => key === nextKeys[idx] && String(route.query[key] ?? '') === String(nextQuery[key] ?? ''))
+  if (unchanged) return
+  void router.replace({ path: route.path, query: nextQuery })
+}
+
 function handleSearch() {
   clearSelectedRecords()
   const pageChanged = currentPage.value !== 1
@@ -2686,6 +2759,7 @@ function handleSearch() {
     }
     return
   }
+  syncPoolQueryToUrl()
   void fetchData(1)
 }
 
@@ -2714,9 +2788,7 @@ function stripWorklistFilterQuery(query: LocationQuery): {
   let changed = Object.keys(nextQuery).length !== Object.keys(query).length
   for (const key of Object.keys(nextQuery)) {
     if (
-      key === 'department' ||
-      key === 'doctor' ||
-      key === 'keyword' ||
+      (POOL_URL_FILTER_KEYS as readonly string[]).includes(key) ||
       key === 'source' ||
       key.startsWith('analytics_')
     ) {
@@ -2750,16 +2822,64 @@ async function handleClearFilters() {
 function handleSelectDept(deptName: string) {
   clearSelectedRecords()
   selectDept(deptName)
+  syncPoolQueryToUrl()
 }
 
 function handleSelectDoctor(doctorName: string) {
   clearSelectedRecords()
   selectDoctor(doctorName)
+  syncPoolQueryToUrl()
 }
 
 function handleSelectInpatientSort(value: InpatientSort) {
   clearSelectedRecords()
   selectInpatientSort(value)
+}
+
+function handleSelectSort(nextSortBy: WorkstationSortBy, nextSortOrder: WorkstationSortOrder) {
+  clearSelectedRecords()
+  selectSort(nextSortBy, nextSortOrder)
+  syncPoolQueryToUrl()
+}
+
+function handleSelectDateField(nextField: WorkstationDateField) {
+  const hasDate = Boolean(dateRange.value && (dateRange.value[0] || dateRange.value[1]))
+  if (hasDate) {
+    clearSelectedRecords()
+  }
+  selectDateField(nextField)
+  syncPoolQueryToUrl()
+}
+
+function handleSelectDateRange(nextRange: WorkstationDateRange) {
+  dateRange.value = nextRange
+  clearSelectedRecords()
+  currentPage.value = 1
+  syncPoolQueryToUrl()
+  void fetchData(1)
+}
+
+function handleRemoveFilterChip(key: ActiveFilterChipKey) {
+  clearSelectedRecords()
+  if (key === 'dept') {
+    selectDept(ALL_DEPARTMENTS)
+  } else if (key === 'doctor') {
+    selectDoctor(ALL_DOCTORS)
+  } else if (key === 'keyword') {
+    searchText.value = ''
+    currentPage.value = 1
+    void fetchData(1)
+  } else if (key === 'hosp') {
+    handleHospFilter('all')
+    return
+  } else if (key === 'date') {
+    dateRange.value = null
+    currentPage.value = 1
+    void fetchData(1)
+  } else if (key === 'sort') {
+    selectSort('default', 'desc')
+  }
+  syncPoolQueryToUrl()
 }
 
 function handleHospFilter(value: HospitalStatusScope) {
@@ -2768,17 +2888,21 @@ function handleHospFilter(value: HospitalStatusScope) {
   const wasTodayInpatient = syncScope.value === 'today_inpatient'
   const prevHospFilter = hospFilter.value
   syncScope.value = 'all'
-  dateField.value = 'visit'
+  if (wasTodayInpatient) {
+    dateField.value = 'visit'
+  }
   if (value !== 'inpatient') {
     inpatientSort.value = 'default'
   }
   clearSelectedRecords()
   if (wasTodayInpatient && prevHospFilter === value) {
     currentPage.value = 1
+    syncPoolQueryToUrl()
     void fetchData(1)
     return
   }
   selectHospFilter(value)
+  syncPoolQueryToUrl()
 }
 
 async function toggleTodaySyncedInpatient() {

@@ -32,6 +32,47 @@ export type WorkstationDateRange = [string, string] | null
 export type HospitalStatusScope = 'all' | 'inpatient' | 'discharged' | 'unknown'
 export type RecordPoolSyncScope = 'all' | 'today_inpatient'
 export type InpatientSort = 'default' | 'longest' | 'recent'
+export type WorkstationSortBy = 'default' | 'discharge' | 'admission'
+export type WorkstationSortOrder = 'desc' | 'asc'
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function parseInitialDateField(raw: string | null): WorkstationDateField {
+  const value = String(raw || '').trim().toLowerCase()
+  if (value === 'admission' || value === 'discharge' || value === 'visit') {
+    return value
+  }
+  return 'visit'
+}
+
+function parseInitialHospitalStatus(
+  raw: string | null,
+  fallback: HospitalStatusScope,
+): HospitalStatusScope {
+  const value = String(raw || '').trim().toLowerCase()
+  if (value === 'all' || value === 'inpatient' || value === 'discharged' || value === 'unknown') {
+    return value
+  }
+  return fallback
+}
+
+function parseInitialDateRange(startRaw: string | null, endRaw: string | null): WorkstationDateRange {
+  const start = String(startRaw || '').trim()
+  const end = String(endRaw || '').trim()
+  const validStart = ISO_DATE_RE.test(start) ? start : ''
+  const validEnd = ISO_DATE_RE.test(end) ? end : ''
+  return validStart || validEnd ? [validStart, validEnd] : null
+}
+
+function parseInitialSortBy(raw: string | null): WorkstationSortBy {
+  const value = String(raw || '').trim().toLowerCase()
+  if (value === 'discharge' || value === 'admission') return value
+  return 'default'
+}
+
+function parseInitialSortOrder(raw: string | null): WorkstationSortOrder {
+  return String(raw || '').trim().toLowerCase() === 'asc' ? 'asc' : 'desc'
+}
 
 type ClinicalSourceOptionsResult = Awaited<ReturnType<typeof clinicalSourcesApi.options>>
 type ClinicalSourceOptionsLoader = typeof clinicalSourcesApi.options
@@ -216,6 +257,17 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
   const initialDepartment = initialRouteQuery.get('department')?.trim()
   const initialDoctor = initialRouteQuery.get('doctor')?.trim()
   const initialKeyword = initialRouteQuery.get('keyword')?.trim() || ''
+  const initialDateField = parseInitialDateField(initialRouteQuery.get('date_field'))
+  const initialDateRange = parseInitialDateRange(
+    initialRouteQuery.get('start_date'),
+    initialRouteQuery.get('end_date'),
+  )
+  const initialHosp = parseInitialHospitalStatus(
+    initialRouteQuery.get('hospital_status'),
+    initialHospitalStatus,
+  )
+  const initialSortBy = parseInitialSortBy(initialRouteQuery.get('sort_by'))
+  const initialSortOrder = parseInitialSortOrder(initialRouteQuery.get('sort_order'))
   const sourceId = ref<ClinicalSourceId | ''>('')
   const sourceMode = ref<ClinicalSourceMode>('fixed_donghua_cdm')
   const sourceOptions = ref<ClinicalSourceOption[]>([])
@@ -255,13 +307,15 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
   const activeDept = ref(initialDepartment || ALL_DEPARTMENTS)
   const activeDoctor = ref(initialDoctor || ALL_DOCTORS)
   const searchText = ref(initialKeyword)
-  const dateRange = ref<WorkstationDateRange>(null)
+  const dateRange = ref<WorkstationDateRange>(initialDateRange)
   const committedSearchText = ref(initialKeyword)
-  const committedDateRange = ref<WorkstationDateRange>(null)
-  const dateField = ref<WorkstationDateField>('visit')
-  const hospFilter = ref<HospitalStatusScope>(initialHospitalStatus)
+  const committedDateRange = ref<WorkstationDateRange>(initialDateRange)
+  const dateField = ref<WorkstationDateField>(initialDateField)
+  const hospFilter = ref<HospitalStatusScope>(initialHosp)
   const syncScope = ref<RecordPoolSyncScope>('all')
   const inpatientSort = ref<InpatientSort>('default')
+  const sortBy = ref<WorkstationSortBy>(initialSortBy)
+  const sortOrder = ref<WorkstationSortOrder>(initialSortOrder)
   let activeRequestSequence = 0
   let listRequest: AbortController | undefined
   let summaryRequest: AbortController | undefined
@@ -364,39 +418,33 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
         Number.isFinite(Number(targetPageSize)) && Number(targetPageSize) > 0
           ? Number(targetPageSize)
           : WORKSTATION_LIST_PAGE_SIZE
-      const params: Record<string, string> = {
+      const summaryParams: Record<string, string> = {
         source_id: sourceId.value,
         date_field: dateField.value,
       }
       if (activeDept.value !== ALL_DEPARTMENTS) {
-        params.dept = activeDept.value
+        summaryParams.dept = activeDept.value
       }
       if (activeDoctor.value !== ALL_DOCTORS) {
-        params.doctor = activeDoctor.value
+        summaryParams.doctor = activeDoctor.value
       }
       const keyword = searchText.value.trim()
       const nextDateRange: WorkstationDateRange =
         startDate || endDate ? [startDate || '', endDate || ''] : null
       if (keyword) {
-        params.keyword = keyword
+        summaryParams.keyword = keyword
       }
       if (startDate) {
-        params.start_date = startDate
+        summaryParams.start_date = startDate
       }
       if (endDate) {
-        params.end_date = endDate
+        summaryParams.end_date = endDate
       }
       if (hospFilter.value !== 'all') {
-        params.hospital_status = hospFilter.value
+        summaryParams.hospital_status = hospFilter.value
       }
       if (syncScope.value !== 'all') {
-        params.sync_scope = syncScope.value
-      }
-      if (
-        inpatientSort.value !== 'default' &&
-        (hospFilter.value === 'inpatient' || syncScope.value === 'today_inpatient')
-      ) {
-        params.inpatient_sort = inpatientSort.value
+        summaryParams.sync_scope = syncScope.value
       }
       const analyticsKeys = [
         'analytics_job_id',
@@ -411,9 +459,19 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
         for (const key of analyticsKeys) {
           const value = analyticsQuery.get(key)
           if (value?.trim()) {
-            params[key] = value.trim()
+            summaryParams[key] = value.trim()
           }
         }
+      }
+      const listParams: Record<string, string> = { ...summaryParams }
+      if (sortBy.value !== 'default') {
+        listParams.sort_by = sortBy.value
+        listParams.sort_order = sortOrder.value
+      } else if (
+        inpatientSort.value !== 'default' &&
+        (hospFilter.value === 'inpatient' || syncScope.value === 'today_inpatient')
+      ) {
+        listParams.inpatient_sort = inpatientSort.value
       }
 
       listController = new AbortController()
@@ -421,7 +479,7 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
       const response = await ApiService.getRaw(
         WORKSTATION_URL,
         {
-          ...params, page, page_size: requestedPageSize, qc_summary_mode: 'deferred',
+          ...listParams, page, page_size: requestedPageSize, qc_summary_mode: 'deferred',
         },
         { signal: listController.signal },
       )
@@ -468,7 +526,7 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
           ? data.doctors.map((doctor: unknown) => normalizeDoctor(doctor))
           : [{ name: ALL_DOCTORS, total: 0 }]
 
-      const scope = JSON.stringify(params)
+      const scope = JSON.stringify(summaryParams)
       const reuseTotals = isPagination && loadedTotals.value?.scope === scope && loadedTotals.value.total === total
       if (!reuseTotals) {
         loadedTotals.value = undefined
@@ -480,7 +538,7 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
       currentPage.value = resolvedPage
       pageSize.value = requestedPageSize
       if (total > 0) {
-        void loadQcSummary(params, normalizedRecords, requestSequence, !reuseTotals, scope, total)
+        void loadQcSummary(summaryParams, normalizedRecords, requestSequence, !reuseTotals, scope, total)
       } else {
         loadedTotals.value = { scope, total }
         qcSummaryState.value = 'ready'
@@ -583,6 +641,33 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
     fetchData(1)
   }
 
+  function selectSort(nextSortBy: WorkstationSortBy, nextSortOrder: WorkstationSortOrder = 'desc') {
+    const normalizedBy: WorkstationSortBy =
+      nextSortBy === 'discharge' || nextSortBy === 'admission' ? nextSortBy : 'default'
+    const normalizedOrder: WorkstationSortOrder =
+      normalizedBy === 'default' ? 'desc' : nextSortOrder === 'asc' ? 'asc' : 'desc'
+    if (sortBy.value === normalizedBy && sortOrder.value === normalizedOrder) return
+    sortBy.value = normalizedBy
+    sortOrder.value = normalizedOrder
+    inpatientSort.value = 'default'
+    currentPage.value = 1
+    // 排序不改变筛选全集，复用已加载的质控统计总数（仅刷新本页行摘要）
+    void fetchData(1, pageSize.value, true)
+  }
+
+  function selectDateField(nextField: WorkstationDateField) {
+    const normalizedField: WorkstationDateField =
+      nextField === 'admission' || nextField === 'discharge' || nextField === 'updated'
+        ? nextField
+        : 'visit'
+    if (dateField.value === normalizedField) return
+    dateField.value = normalizedField
+    if (dateRange.value && (dateRange.value[0] || dateRange.value[1])) {
+      currentPage.value = 1
+      void fetchData(1)
+    }
+  }
+
   function resetFilters() {
     activeDept.value = ALL_DEPARTMENTS
     activeDoctor.value = ALL_DOCTORS
@@ -592,6 +677,8 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
     hospFilter.value = initialHospitalStatus
     syncScope.value = 'all'
     inpatientSort.value = 'default'
+    sortBy.value = 'default'
+    sortOrder.value = 'desc'
     currentPage.value = 1
   }
 
@@ -622,6 +709,8 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
     hospFilter,
     syncScope,
     inpatientSort,
+    sortBy,
+    sortOrder,
     hospOptions,
     filteredRecords,
     fetchData,
@@ -631,6 +720,8 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
     selectDoctor,
     selectHospFilter,
     selectInpatientSort,
+    selectSort,
+    selectDateField,
     resetFilters,
   }
 }

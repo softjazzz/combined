@@ -144,6 +144,29 @@
   width: 260px;
 }
 
+.wv4-list .record-pool-date-field__select {
+  width: 112px;
+}
+
+.wv4-list :deep(.batch-table-panel__sort-select) {
+  width: 164px;
+}
+
+.wv4-list :deep(.batch-table-panel__sort-select .ant-select-selector) {
+  min-height: 36px;
+  height: 36px !important;
+  border-radius: 10px !important;
+  border: 1px solid rgba(20, 40, 80, 0.12) !important;
+  background: rgba(255, 255, 255, 0.88) !important;
+  font-size: var(--mq-font-12);
+}
+
+.wv4-list :deep(.batch-table-panel__sort-select .ant-select-selection-item) {
+  line-height: 34px !important;
+  color: var(--mq-text-primary);
+  font-weight: 500;
+}
+
 .wv4-list .wv4-record-pool-filter__inpatient-sort {
   width: 140px;
 }
@@ -170,7 +193,10 @@
 }
 
 .wv4-list .wv4-record-pool-filter__summary {
-  display: block;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
   width: 100%;
   margin: 0;
   padding: 2px 2px 0;
@@ -181,6 +207,47 @@
   font-size: var(--mq-font-12);
   line-height: 1.5;
   white-space: normal;
+}
+
+.wv4-list .wv4-filter-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.wv4-list .wv4-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid rgba(47, 111, 237, 0.18);
+  border-radius: 999px;
+  background: rgba(47, 111, 237, 0.06);
+  color: var(--mq-brand-700);
+  font-size: var(--mq-font-12);
+  line-height: 1;
+}
+
+.wv4-list .wv4-filter-chip__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--mq-brand-700);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.wv4-list .wv4-filter-chip__close:hover {
+  background: rgba(47, 111, 237, 0.14);
 }
 
 /* antd 控件：与 .mq-input 同外观，统一 36px 高度与 10px 圆角 */

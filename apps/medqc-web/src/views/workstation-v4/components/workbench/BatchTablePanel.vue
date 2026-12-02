@@ -40,9 +40,27 @@
         </div>
 
         <div
-          v-if="showBatchActions"
+          v-if="showBatchActions || recordPoolMode"
           class="batch-table-panel__actions flex flex-wrap items-center gap-2"
         >
+          <a-select
+            v-if="recordPoolMode"
+            :value="currentSortValue"
+            size="small"
+            class="batch-table-panel__sort-select"
+            popup-class-name="wv4-record-pool-select-popup"
+            aria-label="病历列表排序方式"
+            data-testid="record-pool-sort-select"
+            @update:value="handleSortSelectChange"
+          >
+            <a-select-option
+              v-for="option in WORKSTATION_SORT_OPTIONS"
+              :key="option.value"
+              :value="option.value"
+            >
+              {{ option.label }}
+            </a-select-option>
+          </a-select>
           <slot name="toolbar-actions" />
           <a-button
             v-if="showPrimaryAction"
@@ -272,6 +290,12 @@ import { Eye, ListChecks } from 'lucide-vue-next'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import type { RecordLatestQcSummary, RecordSourceState } from '../../types'
+import type { WorkstationSortBy, WorkstationSortOrder } from '../../composables/usePatientRecords'
+import {
+  WORKSTATION_SORT_OPTIONS,
+  decodeWorkstationSortValue,
+  encodeWorkstationSortValue,
+} from '../../utils/workstationFilterPresentation'
 import {
   WORKSTATION_LIST_PAGE_SIZE,
   WORKSTATION_LIST_PAGE_SIZE_OPTIONS,
@@ -342,6 +366,8 @@ const props = defineProps<{
   /** 病历池预览：当前预览的病历，点击行时切换 */
   activeRowKey?: string
   recordPoolMode?: boolean
+  sortBy?: WorkstationSortBy
+  sortOrder?: WorkstationSortOrder
 }>()
 
 const emit = defineEmits<{
@@ -354,6 +380,7 @@ const emit = defineEmits<{
   'batch-assign': [keys: string[]]
   'clear-filters': []
   'page-change': [page: number, pageSize?: number]
+  'sort-change': [sortBy: WorkstationSortBy, sortOrder: WorkstationSortOrder]
 }>()
 
 const showSelection = computed(() => props.showSelection !== false)
@@ -427,7 +454,55 @@ const tablePagination = computed(() => {
   }
 })
 
-function handleTableChange(pagination: { current?: number; pageSize?: number }) {
+const currentSortBy = computed<WorkstationSortBy>(() => props.sortBy || 'default')
+const currentSortOrder = computed<WorkstationSortOrder>(() => props.sortOrder || 'desc')
+const currentSortValue = computed(() =>
+  encodeWorkstationSortValue(currentSortBy.value, currentSortOrder.value),
+)
+
+function handleSortSelectChange(value: unknown) {
+  const { sortBy, sortOrder } = decodeWorkstationSortValue(value)
+  if (sortBy === currentSortBy.value && sortOrder === currentSortOrder.value) return
+  emit('sort-change', sortBy, sortOrder)
+}
+
+interface TableSorterLike {
+  columnKey?: string | number
+  field?: string | string[]
+  order?: 'ascend' | 'descend' | null
+}
+
+function resolveSorterTarget(
+  rawSorter: TableSorterLike | TableSorterLike[] | undefined,
+): { sortBy: WorkstationSortBy; sortOrder: WorkstationSortOrder } | null {
+  const sorter = Array.isArray(rawSorter) ? rawSorter[0] : rawSorter
+  if (!sorter || typeof sorter !== 'object') return null
+  const key = String(sorter.columnKey ?? sorter.field ?? '').trim()
+  if (key !== 'admissionDate' && key !== 'dischargeDate') return null
+  if (sorter.order === 'ascend') {
+    return { sortBy: key === 'dischargeDate' ? 'discharge' : 'admission', sortOrder: 'asc' }
+  }
+  if (sorter.order === 'descend') {
+    return { sortBy: key === 'dischargeDate' ? 'discharge' : 'admission', sortOrder: 'desc' }
+  }
+  return { sortBy: 'default', sortOrder: 'desc' }
+}
+
+function handleTableChange(
+  pagination: { current?: number; pageSize?: number },
+  _filters?: unknown,
+  sorter?: TableSorterLike | TableSorterLike[],
+) {
+  if (recordPoolMode.value) {
+    const nextSort = resolveSorterTarget(sorter)
+    if (
+      nextSort &&
+      (nextSort.sortBy !== currentSortBy.value || nextSort.sortOrder !== currentSortOrder.value)
+    ) {
+      emit('sort-change', nextSort.sortBy, nextSort.sortOrder)
+      return
+    }
+  }
   const nextPage = Number(pagination.current || 1)
   const nextPageSize = Number(pagination.pageSize || props.pageSize || WORKSTATION_LIST_PAGE_SIZE)
   const currentPage = Number(props.currentPage || 1)
@@ -484,8 +559,8 @@ function tableHospitalDate(value?: string) {
   return displayHospitalDate(value).replace(/^(\d{4}-\d{2}-\d{2}) (?=\d{2}:\d{2})/, '$1\n')
 }
 
-// 患者列不再独占剩余空间，日期列保留完整日期与时间的两行宽度。
-const recordPoolColumns = [
+// 患者列不再独占剩余空间，日期列保留完整日期与时间的两行宽度，支持服务端点击排序。
+const recordPoolColumns = computed(() => [
   { title: '患者 / 住院号', key: 'patient', dataIndex: 'patient', width: '24%' },
   { title: '科室', key: 'department', dataIndex: 'department', width: '21%', ellipsis: true },
   {
@@ -494,12 +569,38 @@ const recordPoolColumns = [
     dataIndex: 'hospitalizationStatus',
     width: '13%',
   },
-  { title: '入院日期', key: 'admissionDate', dataIndex: 'admissionDate', width: '16%' },
-  { title: '出院日期', key: 'dischargeDate', dataIndex: 'dischargeDate', width: '16%' },
+  {
+    title: '入院日期',
+    key: 'admissionDate',
+    dataIndex: 'admissionDate',
+    width: '16%',
+    sorter: true,
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    sortOrder:
+      currentSortBy.value === 'admission'
+        ? currentSortOrder.value === 'asc'
+          ? ('ascend' as const)
+          : ('descend' as const)
+        : null,
+  },
+  {
+    title: '出院日期',
+    key: 'dischargeDate',
+    dataIndex: 'dischargeDate',
+    width: '16%',
+    sorter: true,
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    sortOrder:
+      currentSortBy.value === 'discharge'
+        ? currentSortOrder.value === 'asc'
+          ? ('ascend' as const)
+          : ('descend' as const)
+        : null,
+  },
   { title: '操作', key: 'action', dataIndex: 'action', width: '10%' },
-]
+])
 
-const columns = computed(() => (recordPoolMode.value ? recordPoolColumns : stageColumns))
+const columns = computed(() => (recordPoolMode.value ? recordPoolColumns.value : stageColumns))
 
 // 病历池模式：点击或键盘 Enter/Space 选中行（非按钮/勾选框）只切换右侧预览，查看详情仍走“查看”按钮
 const INTERACTIVE_SELECTOR = 'button, a, input, label, .ant-checkbox-wrapper, [role="button"]'
