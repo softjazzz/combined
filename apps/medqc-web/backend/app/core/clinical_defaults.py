@@ -64,3 +64,15 @@ def get_clinical_defaults() -> ClinicalDefaults:
         saved_result_binding_override=binding,
         saved_result_receipt_binding=binding or (_LEGACY_RESULT_BINDING if legacy_institute_pair else ""),
     )
+
+
+def ordinary_donghua_owner() -> tuple[str, str, str, str] | None:
+    """仅绑定已确认的单院普通 CDM。历史结果的自定义配置不授予新来源浏览权。"""
+    defaults = get_clinical_defaults()
+    if (defaults.source_mode == FIXED_CDM_MODE
+            and defaults.hospital_name == _LEGACY_HOSPITAL_NAME
+            and defaults.saved_result_case_institute == _LEGACY_CASE_INSTITUTE
+            and defaults.saved_result_epoch == _LEGACY_RESULT_EPOCH
+            and defaults.saved_result_receipt_binding == _LEGACY_RESULT_BINDING):
+        return (_LEGACY_HOSPITAL_NAME, _LEGACY_CASE_INSTITUTE, _LEGACY_RESULT_BINDING, _LEGACY_RESULT_EPOCH)
+    return None

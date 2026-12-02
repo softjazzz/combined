@@ -5,10 +5,11 @@ import os
 from uuid import uuid4
 
 import pytest
+from tests.unit.test_latest_full_record_result import RULES, saved_jobs
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, literal, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 
 from app.core.security import get_current_user
 from app.database import clinical_connection as clinical
@@ -247,3 +248,143 @@ def test_postgres_catalog_calendar_with_bound_dates(cdm):
             )).one()
             assert day == expected
             assert (timestamp[:10] if timestamp is not None else None) == expected
+
+
+@pytest.fixture
+def ordinary_owner_app(cdm, monkeypatch, saved_jobs):
+    """仅用一次性库与受限 CDM 角色，登录、机构解析、目录和正文走真实业务路径。"""
+    from datetime import date
+    from sqlalchemy.orm import sessionmaker
+    from app.core import access_control, clinical_defaults
+    from app.core.security import get_password_hash
+    from app.database import connection
+    from app.database.models.v36_reports import SysUser
+    from app.routers import auth, medical_records
+    from app.services import auth_store, clinical_sources
+    from app.services.cdm_publication_evidence import target_hash
+    from app.services import custom_qc_workspace_service as workspace
+
+    service, save_result, business, jobs = saved_jobs
+    SysUser.__table__.create(business)
+    factory = sessionmaker(bind=business)
+    key = ("机构号", "SYN-P", "SYN-V")
+    other = ("SYN-FOREIGN", key[1], key[2])
+    unknown = ("机构号", "SYN-UNKNOWN", key[2])
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "fixed_donghua_cdm")
+    for name in ("MEDQC_HOSPITAL_NAME","MEDQC_SAVED_RESULT_CASE_INSTITUTE","MEDQC_SAVED_RESULT_SOURCE_EPOCH","MEDQC_SAVED_RESULT_SOURCE_BINDING"):
+        monkeypatch.delenv(name, raising=False)
+    hospital = clinical_defaults.get_clinical_defaults().hospital_name
+    with factory.begin() as session:
+        session.add(SysUser(id="synthetic-owner", username="synthetic-owner", email="owner@example.com",
+                            password_hash=get_password_hash("synthetic-owner-password"), display_name="合成质控员",
+                            institute_id=hospital, role="qc_manager", is_active=True))
+        session.add(SysUser(id="synthetic-foreign", username="synthetic-foreign", email="foreign@example.com",
+                            password_hash=get_password_hash("synthetic-foreign-password"), display_name="合成外院账号",
+                            institute_id=other[0], role="qc_manager", is_active=True))
+    monkeypatch.setattr(connection, "SessionLocal", factory)
+    monkeypatch.setattr(auth_store, "SessionLocal", factory)
+    owner = create_engine(os.environ["PR8_DISPOSABLE_PG_URL"])
+    url = clinical.get_engine().url
+    binding = clinical.build_source_binding(url.host, url.port, url.database, url.username)
+    monkeypatch.setattr(clinical_defaults, "_LEGACY_RESULT_BINDING", binding)
+    assert clinical_defaults.ordinary_donghua_owner() is not None, clinical_defaults.get_clinical_defaults()
+    epoch = clinical_defaults.get_clinical_defaults().saved_result_epoch
+    monkeypatch.setattr(clinical_sources, "configuration", lambda: clinical_sources.SourceSettings())
+    source = {"id": "independent_cdm", "binding": binding, "version": 1, "name": "合成来源",
+              "url": URL.create(url.drivername, username=url.username, host=url.host, port=url.port, database=url.database).render_as_string()}
+    monkeypatch.setattr(clinical_sources, "snapshot", lambda *_args, **_kwargs: source)
+    with clinical.get_engine().connect() as reader:
+        role = reader.exec_driver_sql("select current_user").scalar_one()
+    assert role.startswith("workspace_frontpage_") and role.isidentifier()
+    with owner.begin() as db:
+        db.exec_driver_sql("CREATE SCHEMA sync_delivery")
+        db.exec_driver_sql("CREATE TABLE sync_delivery.receipt(interface_name text, target_key_hash text, source_epoch uuid, activation int, mapping_hash text, generation bigint)")
+        db.exec_driver_sql("CREATE TABLE sync_delivery.contract(interface_name text, source_epoch uuid, activation int, mapping_hash text)")
+        db.exec_driver_sql(f"GRANT USAGE ON SCHEMA sync_delivery TO {role}")
+        db.exec_driver_sql(f"GRANT SELECT ON ALL TABLES IN SCHEMA sync_delivery TO {role}")
+        for table in ("admission_record", "discharge_record", "inpat_registration"):
+            db.execute(text(f"UPDATE cdm.{table} SET institute_id=:inst"), {"inst": key[0]})
+        for table, field in (("admission_record","admission_datetime"), ("discharge_record","discharge_time"),
+                             ("inpat_registration","admission_datetime")):
+            db.execute(text(f"UPDATE cdm.{table} SET {field}=:today"), {"today": date.today()})
+        for inst, patient, visit in (other, unknown):
+            db.execute(text("INSERT INTO cdm.admission_record(institute_id,patient_id,visit_id,admission_datetime,document_id,record_content) VALUES (:i,:p,:v,CURRENT_DATE,'ADM','不可展示')"),
+                       {"i": inst, "p": patient, "v": visit})
+        db.execute(text("INSERT INTO sync_delivery.contract VALUES ('web.admission_record',:epoch,1,'mapping')"), {"epoch": epoch})
+        for identity in (key, other):
+            db.execute(text("INSERT INTO sync_delivery.receipt VALUES ('web.admission_record',:digest,:epoch,1,'mapping',1)"),
+                       {"epoch": epoch, "digest": target_hash(dict(zip(catalog.KEYS, identity)))})
+    # 用真实合成任务和信封验证摘要投影，外院病例刻意与本院使用同一就诊号。
+    for hour, identity in enumerate((key, other, unknown), start=1):
+        row = save_result(f"synthetic-owner-{hour}", hour, RULES, identity=dict(zip(catalog.KEYS, identity)))
+        filters = json.loads(row["filters_json"])
+        filters[clinical_sources.TASK_KEY] = source
+        with business.begin() as db:
+            db.execute(jobs.update().where(jobs.c.id == row["id"]).values(filters_json=json.dumps(filters, ensure_ascii=False)))
+    monkeypatch.setattr(workspace, "_batch_jobs_table", lambda **_: jobs)
+    monkeypatch.setattr(workspace, "_record_result_envelopes_table", lambda: service._record_result_envelope_table)
+    app = FastAPI(dependencies=[Depends(access_control.enforce_default_auth), Depends(clinical_sources.bind_request)])
+    for router in (auth.router, medical_records.router, emr_render.router):
+        app.include_router(router)
+    try:
+        yield app, key, other, unknown, owner, source
+    finally:
+        with owner.begin() as db:
+            db.exec_driver_sql("DROP SCHEMA sync_delivery CASCADE")
+        owner.dispose()
+
+
+@pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
+def test_ordinary_workstation_and_documents_prove_owner(ordinary_owner_app):
+    from app.services.case_identity import CaseRef
+    app, home, foreign, unknown, owner, source = ordinary_owner_app
+    with TestClient(app) as client:
+        login = client.post("/api/v1/auth/login", json={"account":"synthetic-owner", "password":"synthetic-owner-password"})
+        assert login.status_code == 200, login.text
+        client.headers["Authorization"] = "Bearer " + login.json()["data"]["access_token"]
+        url = "/api/medical-records/workstation"
+        keys = [CaseRef(*identity).as_key() for identity in (home, foreign, unknown)]
+        def visible(field="visit", status="all"):
+            page = client.get(url, params={"date_field":field,"hospital_status":status,"qc_summary_mode":"deferred"})
+            assert page.status_code == 200, page.text
+            return [r["recordKey"] for r in page.json()["records"]]
+        assert visible() == visible("discharge","discharged") == keys[:1]
+        assert visible("admission","inpatient") == []
+        summary = client.post(url + "/qc-summary", json={"record_keys":keys, "include_totals": False})
+        assert summary.status_code == 200, summary.text
+        assert [r["recordKey"] for r in summary.json()["records"]] == keys[:1]
+        projection = summary.json()["records"][0]["latest_qc_summary"]
+        assert projection["status"] == "ready", projection
+        def emr(identity, route, source_view="current"):
+            params = dict(zip(catalog.KEYS, identity), source_view=source_view, doc_type="admission_record", doc_id="ADM")
+            return client.get(f"/api/v1/emr/{identity[2]}/{route}", params=params)
+        directory = emr(home, "documents")
+        assert directory.status_code == 200, directory.text
+        assert any(doc.get("doc_type") == "admission_record" for doc in directory.json()["data"]["documents"])
+        body = emr(home, "render")
+        assert body.status_code == 200, body.text
+        assert "合成入院正文" in body.json()["data"]["content"]
+        for identity in (foreign, unknown):
+            assert emr(identity, "documents").status_code == emr(identity,"render").status_code == 403
+        assert emr(home,"documents","saved").status_code == 403
+        home_token = client.headers["Authorization"]
+        foreign_login = client.post("/api/v1/auth/login", json={"account":"synthetic-foreign","password":"synthetic-foreign-password"})
+        assert foreign_login.status_code == 200
+        client.headers["Authorization"] = "Bearer " + foreign_login.json()["data"]["access_token"]
+        assert visible() == [keys[1]]
+        assert emr(foreign, "render").status_code == 200
+        assert emr(home, "render").status_code == emr(unknown, "documents").status_code == 403
+        client.headers["Authorization"] = home_token
+        # 同一可核验住院移去出院事实后仍可浏览，但未知状态不进入运行列表。
+        with owner.begin() as db:
+            db.execute(text("DELETE FROM cdm.discharge_record WHERE institute_id=:i AND patient_id=:p AND visit_id=:v"),
+                       dict(zip(("i", "p", "v"), home)))
+        assert visible("admission", "unknown") == keys[:1]
+        assert visible("admission", "inpatient") == []
+        original_binding = source["binding"]
+        source["binding"] = "other-source"
+        assert visible() == [] and emr(home,"render").status_code == 403
+        with owner.begin() as db:
+            db.exec_driver_sql("UPDATE sync_delivery.contract SET activation=2")
+        source["binding"] = original_binding
+        assert visible() == [] and emr(home,"render").status_code == 403

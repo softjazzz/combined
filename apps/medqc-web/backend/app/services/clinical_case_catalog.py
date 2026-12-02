@@ -560,7 +560,11 @@ def _predicates(source, *, dept=None, doctor=None, keyword=None, start_date=None
     if case_scope is not None:
         case_scope.require_filters(dept, doctor)
         if _is_institute_only_scope(case_scope):
-            predicates.append(source.c.institute_id == case_scope.institute_id)
+            from .ordinary_case_owner import OrdinaryBrowseScope
+            allowed = source.c.institute_id == case_scope.institute_id
+            if isinstance(case_scope, OrdinaryBrowseScope):
+                allowed |= tuple_(*[source.c[k] for k in KEYS]).in_(case_scope.receipt_keys())
+            predicates.append(allowed)
         elif _is_department_scope(case_scope):
             predicates.append(source.c.institute_id == case_scope.institute_id)
             predicates.append(

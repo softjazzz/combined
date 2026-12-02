@@ -394,6 +394,19 @@ def _pick_live_document(documents, domain, doc_type, doc_id):
     return pick_document(documents=candidates, doc_type=doc_type, doc_id=doc_id)
 
 
+async def _current_or_scoped_institute(request, actor, scope, institute, patient, visit, record_id, source_view):
+    if not str(institute or "").strip() or institute == scope:
+        return scope
+    if (source_view == "current" and visit == record_id and patient and visit
+            and not request.query_params.get("job_id") and case_material.current() is None
+            and not getattr(request.state, "material_root_job_id", None)
+            and not getattr(request.state, "material_source_fallback", False)):
+        from ..services.ordinary_case_owner import verified_current_institute
+        return await run_in_threadpool(verified_current_institute, actor, scope, institute, patient, visit)
+    enforce_institute_access(scope, institute)
+    return scope
+
+
 def _resolve_verified_donghua_history_material(
     request: Request,
     *,
@@ -461,7 +474,7 @@ def _run_with_verified_history_context(
         return fn(**kwargs)
 
 
-def _resolve_authorized_emr_institute(
+async def _resolve_authorized_emr_institute(
     request: Request,
     *,
     current_user: Dict[str, Any],
@@ -488,15 +501,27 @@ def _resolve_authorized_emr_institute(
         return str(institute_id or "").strip(), verified_history_material
     if institute_id is not None and str(institute_id).strip():
         normalized_inst = str(institute_id).strip()
-        enforce_institute_access(
+        if normalized_inst == inst_scope:
+            return inst_scope, None
+        if normalized_inst == "CUSTOMER_TEST":
+            enforce_institute_access(
+                inst_scope,
+                normalized_inst,
+                visit_id=_resolve_bundle_visit_id(record_id, visit_id),
+                patient_id=patient_id,
+            )
+            return normalized_inst, None
+        resolved_inst = await _current_or_scoped_institute(
+            request,
+            current_user,
             inst_scope,
-            normalized_inst,
-            visit_id=_resolve_bundle_visit_id(record_id, visit_id),
-            patient_id=patient_id,
+            institute_id,
+            patient_id,
+            visit_id,
+            record_id,
+            source_view,
         )
-        return (
-            normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
-        ), None
+        return resolved_inst, None
     return inst_scope, None
 
 
@@ -526,7 +551,7 @@ async def get_record_documents(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+        institute_id, verified_history_material = await _resolve_authorized_emr_institute(
             request,
             current_user=current_user,
             record_id=record_id,
@@ -635,7 +660,7 @@ async def render_document(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+        institute_id, verified_history_material = await _resolve_authorized_emr_institute(
             request,
             current_user=current_user,
             record_id=record_id,
@@ -826,7 +851,7 @@ async def get_discharge_prescriptions(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+        institute_id, verified_history_material = await _resolve_authorized_emr_institute(
             request,
             current_user=current_user,
             record_id=record_id,
