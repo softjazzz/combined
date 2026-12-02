@@ -15,6 +15,12 @@ from .anesthesia_visit_fact_extraction import (
     extract_anesthesia_visit_facts,
     visit_document_scope_issue,
 )
+from .preop_discussion_rescue_verification import (
+    RescueCandidateDocument,
+    SurgeryRescueCandidate,
+    has_rescue_candidate_signal,
+    verify_surgeries_lifesaving_purpose,
+)
 from .surgery_document_result_mapping import _VISIT_FIELDS
 from .decision_model import (
     ApplicabilityState,
@@ -109,6 +115,8 @@ _TYPED_RULE_SOURCE_KEYS = {
 # 技术错误原因码原样保留；其余（快照或绑定异常）归为 snapshot_mismatch。
 _PASSTHROUGH_TECHNICAL_REASONS = frozenset({
     "source_query_error", "model_transport_error", "model_timeout", "model_invalid_output",
+    "model_rate_limited", "model_upstream_error", "model_http_error",
+    "model_configuration_error", "model_retry_stopped",
     "privacy_guard_blocked", "execution_program_error",
 })
 _ANESTHESIA_CONSENT_RULE_IDS = frozenset({"LX0609-11-02-01", "LX0609-11-02-02"})
@@ -288,7 +296,10 @@ def _typed_decision_from_outcome(
             })
             # 029 仅医嘱触发、实施情况待确认（用户口径 2026-11-08），保留专用原因与文案。
             or (outcome.rule_id == "LX0609-04-01-01" and outcome.reason_code == "source_readiness_unproven")
-            or (outcome.rule_id == "LX0609-04-01-02" and outcome.reason_code == "positive_assertion_not_explicit")
+            or (outcome.rule_id == "LX0609-04-01-02" and outcome.reason_code in {
+                "semantic_extraction_unresolved", "candidate_scope_incomplete", "source_readiness_unproven",
+                "positive_assertion_not_explicit",
+            })
             or outcome.reason_code
             in {
                 "source_unavailable",
@@ -910,7 +921,7 @@ def _039_linked_event(
     ):
         return None
     raw_time = authoritative_document_time_value(row)
-    recorded = parse_strict_performed_time(raw_time) or _visit_datetime(raw_time)
+    recorded = _039_local_datetime(raw_time)
     if discussion:
         association = associate_preop_document_to_surgery_event(
             events=events, procedure_name=summary_surgery_name_from_row(row),
@@ -922,7 +933,7 @@ def _039_linked_event(
         # 抢救/急诊介入病程须属于唯一同日事件；同日多台时只能凭业务键。
         timed = {
             event.event_index for event in events
-            if recorded is not None and (begin := _visit_datetime(
+            if recorded is not None and (begin := _039_local_datetime(
                 event.row.get("surgery_begin_time") or event.row.get("surgery_begin_datetime")
             )) is not None and begin.date() == recorded.date()
         }
@@ -936,235 +947,966 @@ def _039_linked_event(
     return next(iter(timed)) if len(timed) == 1 else None
 
 
-# 用户口径（2026-12-01）：LX0609-04-01-02 明确急诊手术即豁免术前讨论。
-# 仅识别当前手术台次的肯定急诊手术/急诊手术指征表述；排除否定、条件、既往史、择期/限期与泛化“急诊科收入”。
-_EXPLICIT_EMERGENCY_SURGERY_POSITIVE_PATTERN = re.compile(
-    r"(?:有|具备|符合)急诊手术(?:指征|适应[证症])"
-    r"|手术(?:性质|类型|类别|时机)[：:]急诊"
-    r"|(?:拟|计划|准备|决定|需|需要|行|实施|施行|予|予以|今|立即|即刻|遂|在.{0,14}麻(?:醉)?下)?急诊(?:行|在.{0,14}麻(?:醉)?下行).{0,18}(?:手术|术|剖腹探查|清创|止血|复位|内固定|开颅|切开引流|血肿清除|修补|切除|造瘘|介入)"
-    r"|急诊(?:剖腹探查|清创|止血|复位|内固定|开颅|切开引流|血肿清除|介入)"
-    r"|急诊手术"
-)
-_EXPLICIT_EMERGENCY_SURGERY_EXCLUDE_PATTERN = re.compile(
-    r"否认|既往|曾|年前|月前|若|如果|如有|必要时|不具备|不符合|没有|无急诊|非急诊|非紧急|不是急诊|不属于急诊|排除急诊|择期|限期|未见|暂缓|暂不行"
-)
+@dataclass(frozen=True)
+class _039EventCheck:
+    """039 单台已实施手术的讨论核对结果（先查讨论，仅必要时再核抢救例外）。"""
+
+    event: SurgeryEvent
+    state: str  # compliant | needs_exemption | data_gap
+    defect_kind: str = ""  # preop_discussion_missing | surgeon_not_in_preop_discussion
+    reason_code: str = ""
+    fact_refs: tuple[str, ...] = ()
+    defect_facts: Mapping[str, Any] = ()  # type: ignore[assignment]
 
 
-def _row_explicit_emergency_surgery(row: Mapping[str, Any]) -> bool:
-    text = " ".join(
-        str(row.get(key) or "").strip()
-        for key in ("record_content", "document_title", "surgery_name")
-        if str(row.get(key) or "").strip()
-    )
-    if not text:
-        return False
-    compact = re.sub(r"\s+", "", text)
-    return any(
-        _EXPLICIT_EMERGENCY_SURGERY_POSITIVE_PATTERN.search(clause)
-        and not _EXPLICIT_EMERGENCY_SURGERY_EXCLUDE_PATTERN.search(clause)
-        for clause in re.split(r"[，,。；;！？!?]", compact)
-        if clause
-    )
+@dataclass(frozen=True)
+class _039PreparedPlan:
+    """039 讨论优先前置结果：可直接终结（0 次模型调用）或产出同台候选交由单次受控模型核实。"""
+
+    immediate_outcome: _SurgeryDocumentOutcome | None = None
+    event_checks: tuple[_039EventCheck, ...] = ()
+    llm_candidates: tuple[SurgeryRescueCandidate, ...] = ()
+    no_signal_event_indices: frozenset[int] = frozenset()
+    performed_sources: tuple[str, ...] = ("surgery_record",)
 
 
-def _039_explicit_emergency_surgery_refs(
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore | None,
-    events: Sequence[SurgeryEvent] | None = None,
-    event_index: int | None = None,
+def _039_doc_body(row: Mapping[str, Any]) -> str:
+    """提取用于 039 实施目的核实的完整文书文本（含标题、诊断及手术/抢救经过字段）。"""
+    parts: list[str] = []
+    for key in (
+        "document_title",
+        "surgery_name",
+        "operation_name",
+        "procedure_name",
+        "preop_diagnosis",
+        "postop_diagnosis",
+        "surgery_process",
+        "operation_process",
+        "rescue_process",
+        "record_content",
+        "content",
+    ):
+        val = str(row.get(key) or "").strip()
+        if val and val not in parts:
+            parts.append(val)
+    return "\n".join(parts)
+
+
+def _039_local_datetime(value: Any) -> datetime | None:
+    """将带时区（含 +00/+08 两位偏移）或本地朴素时间统一换算为东八区朴素时间，便于同日/24h 排序。"""
+    from datetime import timedelta, timezone
+
+    dt = parse_strict_performed_time(value) or _visit_datetime(value)
+    if dt is None and isinstance(value, str):
+        text = value.strip()
+        if re.search(r"[+-]\d{2}$", text):
+            try:
+                dt = datetime.fromisoformat(f"{text}:00")
+            except ValueError:
+                dt = None
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+    return dt
+
+
+def _039_doc_scope_error(row: Mapping[str, Any]) -> str:
+    if any(
+        row.get(key) is True
+        for key in ("truncated", "content_truncated", "record_content_truncated")
+    ):
+        return "source_truncated"
+    if any(
+        row.get(key) is False
+        for key in ("content_complete", "record_content_complete")
+    ):
+        return "source_readiness_unproven"
+    return ""
+
+
+def _039_row_time_text(row: Mapping[str, Any]) -> str:
+    for key in (
+        "surgery_begin_time",
+        "surgery_begin_datetime",
+        "record_time",
+        "record_datetime",
+        "create_time",
+        "submit_time",
+    ):
+        val = _clean(row.get(key))
+        if val:
+            return val
+    return ""
+
+
+def _039_collect_event_rescue_documents(
     *,
-    require_summary_gate: bool = False,
-) -> tuple[tuple[str, ...], _SurgeryDocumentOutcome | None]:
-    """按用户口径识别明确急诊手术（同台手术记录或关联术前小结），返回证据引用或阻断结论。"""
+    event: SurgeryEvent,
+    events: Sequence[SurgeryEvent],
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+    surgery_doc_rows: Sequence[tuple[str, Mapping[str, Any]]],
+    rescue_doc_rows: Sequence[tuple[str, Mapping[str, Any]]],
+    course_doc_rows: Sequence[tuple[str, Mapping[str, Any]]],
+    summary_doc_rows: Sequence[tuple[str, Mapping[str, Any]]],
+    discharge_doc_rows: Sequence[tuple[str, Mapping[str, Any]]],
+) -> tuple[tuple[RescueCandidateDocument, ...], str | None]:
+    """严格按同台归属收集 039 例外核实候选文书；严禁把不同台次材料拼成一次抢救。"""
+    multi_event = len(events) > 1
+    event_begin = _039_local_datetime(
+        event.row.get("surgery_begin_time") or event.row.get("surgery_begin_datetime")
+    )
+    event_name = _clean(
+        event.row.get("surgery_name")
+        or event.row.get("operation_name")
+        or event.row.get("procedure_name")
+    )
+    component_ids = {id(row) for row in event.component_rows}
+
+    docs: list[RescueCandidateDocument] = []
+    seen_refs: set[str] = set()
+
+    def _add(source_key: str, ref: str, row: Mapping[str, Any], default_title: str = "") -> None:
+        if not ref or ref in seen_refs:
+            return
+        body = _039_doc_body(row)
+        if not body:
+            return
+        seen_refs.add(ref)
+        title = _clean(row.get("document_title") or row.get("surgery_name") or default_title)
+        docs.append(
+            RescueCandidateDocument(
+                document_ref=ref,
+                source_key=source_key,
+                document_title=title,
+                record_time=_039_row_time_text(row),
+                body=body,
+                scope_error=_039_doc_scope_error(row),
+            )
+        )
+
+    # 1. 同台手术记录（仅本台 component_rows）
+    for ref, row in surgery_doc_rows:
+        if id(row) in component_ids or row in event.component_rows:
+            _add("surgery_record", ref, row, default_title="手术记录")
+
+    # 2. 同台抢救记录
+    for ref, row in rescue_doc_rows:
+        if multi_event:
+            linked = _039_linked_event(row, events, discussion=False)
+            if linked is None:
+                return (), "association_failed"
+            if linked != event.event_index:
+                continue
+        _add("rescue_record", ref, row, default_title="抢救记录")
+
+    # 3. 同台相关病程记录（单台/多台统一优先手术当日、24 小时内，再按线索与时间排序）
+    course_candidates: list[tuple[int, int, str, Mapping[str, Any]]] = []
+    for ref, row in course_doc_rows:
+        raw_time = authoritative_document_time_value(row)
+        recorded = _039_local_datetime(raw_time)
+        near_rank = 2
+        if event_begin is not None and recorded is not None:
+            delta_hours = abs((recorded - event_begin).total_seconds()) / 3600.0
+            if recorded.date() == event_begin.date():
+                near_rank = 0
+            elif delta_hours <= 24.0:
+                near_rank = 1
+        body = _039_doc_body(row)
+        signal_rank = (
+            0
+            if has_rescue_candidate_signal(
+                (RescueCandidateDocument(ref, "daily_course_record", _clean(row.get("document_title")), "", body),)
+            )
+            else 1
+        )
+        if multi_event:
+            linked = _039_linked_event(row, events, discussion=False)
+            if linked != event.event_index:
+                continue
+            course_candidates.append((near_rank, signal_rank, ref, row))
+        else:
+            if near_rank <= 1 or signal_rank == 0:
+                course_candidates.append((near_rank, signal_rank, ref, row))
+    course_candidates.sort(key=lambda item: (item[0], item[1], _039_row_time_text(item[3])))
+    if any(item[0] == 0 and item[1] == 0 for item in course_candidates[6:]):
+        return (), "candidate_scope_incomplete"
+    for _, _, ref, row in course_candidates[:6]:
+        _add("daily_course_record", ref, row, default_title="日常病程记录")
+
+    # 4. 同台术前小结（提供指征与计划；不得采纳明确晚于手术开始的术后文书；去重并限最多 2 份避免挤占出院/病程预算）
+    summary_candidates: list[tuple[int, str, str, Mapping[str, Any]]] = []
+    seen_summary_bodies: set[str] = set()
+    for ref, row in summary_doc_rows:
+        raw_time = authoritative_document_time_value(row)
+        recorded = _039_local_datetime(raw_time)
+        if multi_event:
+            linked = _039_linked_event(row, events, discussion=True)
+            if linked != event.event_index:
+                continue
+        else:
+            if event_begin is not None and recorded is not None:
+                linked = _039_linked_event(row, events, discussion=True)
+                if linked is None:
+                    continue
+        body = _039_doc_body(row)
+        norm_body = re.sub(r"\s+", "", body)
+        if not norm_body or norm_body in seen_summary_bodies:
+            continue
+        seen_summary_bodies.add(norm_body)
+        summary_candidates.append((-len(body), _039_row_time_text(row), ref, row))
+    summary_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    for _, _, ref, row in summary_candidates[:2]:
+        _add("presurg_summary", ref, row, default_title="术前小结")
+
+    # 5. 出院记录（仅单台住院时佐证手术已实施及经过；多台住院出院记录整院共享，严禁并入单台白名单防跨台放行）
+    if not multi_event:
+        discharge_candidates: list[tuple[int, str, str, Mapping[str, Any]]] = []
+        seen_discharge_bodies: set[str] = set()
+        for ref, row in discharge_doc_rows:
+            body = _039_doc_body(row)
+            norm_body = re.sub(r"\s+", "", body)
+            if not norm_body or norm_body in seen_discharge_bodies:
+                continue
+            seen_discharge_bodies.add(norm_body)
+            discharge_candidates.append((-len(body), _039_row_time_text(row), ref, row))
+        discharge_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, ref, row in discharge_candidates[:2]:
+            _add("discharge_record", ref, row, default_title="出院记录")
+
+    return tuple(docs), None
+
+
+def _039_read_optional_document_rows(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+    source_key: str,
+) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], _SurgeryDocumentOutcome | None]:
+    """读取快照中可选佐证来源；明确查询错误转 technical_error，不可用时不静默掩盖。"""
+    rule_id = "LX0609-04-01-02"
+    obs_state = _typed_observation_state(snapshot, source_key)
+    if obs_state == "error":
+        return (), _SurgeryDocumentOutcome(rule_id, "technical_error", "source_query_error", "program")
+    if obs_state != "available":
+        return (), None
+    try:
+        return tuple(materials.document_rows(source_key, snapshot=snapshot)), None
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return (), None
+
+
+def _typed_039_prepare(
+    *,
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore | None = None,
+) -> _039PreparedPlan:
+    """LX0609-04-01-02 讨论优先前置判定：
+
+    1. 定位本次住院已实施的具体手术。
+    2. 先核对同台术前讨论与术者参加：讨论齐且术者参加直接判符合（0 次模型调用）；
+       讨论表读取异常、人员字段缺失或归属不明，直接按资料完整性归 data_gap（0 次模型调用）。
+    3. 仅在存在「同台讨论确实缺失」或「人员可核实且术者未参加」的台次时，才收集同台
+       手术记录、抢救记录、相关病程、术前小结及出院记录；无任何急诊/危重线索时直接报缺陷
+       （0 次模型调用），有线索时交由单次受控模型核实是否以紧急抢救生命为目的。
+    """
+    rule_id = "LX0609-04-01-02"
+    performed_sources = ("surgery_record",)
+    binding_source_keys = _typed_binding_source_keys(rule_id)
+    if not set(performed_sources).issubset(binding_source_keys):
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "performed_surgery_source_unavailable", "program"
+            )
+        )
+
+    source_state_by_key: dict[str, str] = {}
+    for source_key in performed_sources:
+        fact_state, _ = _typed_fact_state(
+            snapshot,
+            fact_types=_SURGERY_FACT_TYPES,
+            source_key=source_key,
+        )
+        source_state_by_key[source_key] = fact_state
+
+    if "present" not in source_state_by_key.values():
+        if isinstance(snapshot, Luxian0609EvidenceSnapshot):
+            applicability = resolve_surgery_applicability(
+                snapshot=snapshot,
+                materials=(
+                    materials
+                    if isinstance(materials, Luxian0609EvidenceMaterialStore)
+                    else None
+                ),
+            )
+            if applicability.state == "technical_error":
+                return _039PreparedPlan(
+                    immediate_outcome=_SurgeryDocumentOutcome(
+                        rule_id, "technical_error", "source_query_error", "program"
+                    )
+                )
+            if applicability.state == "not_applicable":
+                return _039PreparedPlan(
+                    immediate_outcome=_SurgeryDocumentOutcome(
+                        rule_id, "not_applicable", "performed_surgery_absent", "program"
+                    )
+                )
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id, "data_gap", applicability.reason_code, "program"
+                )
+            )
+        if set(source_state_by_key.values()) == {"absent"}:
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id, "not_applicable", "performed_surgery_absent", "program"
+                )
+            )
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "performed_surgery_fact_unavailable", "program"
+            )
+        )
+
+    # 兼容轻量 FakeSnapshot / _RowsOnlyMaterials 纯同步单测桩（无真实 EvidenceSession 时）
     if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or not isinstance(
         materials, Luxian0609EvidenceMaterialStore
     ):
-        return (), None
-    rule_id = "LX0609-04-01-02"
-    refs: list[str] = []
+        return _typed_039_prepare_stub_compat(
+            snapshot=snapshot,
+            materials=materials,
+            performed_sources=performed_sources,
+            source_state_by_key=source_state_by_key,
+        )
 
-    # 1) 同台手术记录明确记载急诊手术
+    # 1. 构建已实施手术事件列表
     try:
-        surgery_doc_rows = materials.document_rows("surgery_record", snapshot=snapshot)
+        surgery_doc_rows = tuple(materials.document_rows("surgery_record", snapshot=snapshot))
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        surgery_doc_rows = ()
-    for ref, row in surgery_doc_rows:
-        if not _row_explicit_emergency_surgery(row):
-            continue
-        if events is not None and event_index is not None:
-            target_event = next((e for e in events if e.event_index == event_index), None)
-            if target_event is None or row not in target_event.component_rows:
-                continue
-        refs.append(ref)
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "required_source_unavailable", "program"
+            )
+        )
+    if not surgery_doc_rows:
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "not_applicable", "performed_surgery_absent", "program"
+            )
+        )
 
-    # 2) 同台术前小结明确记载急诊手术/急诊手术指征
-    summary_obs_state = _typed_observation_state(snapshot, "presurg_summary")
-    if require_summary_gate:
-        blocker = _typed_source_gate(rule_id=rule_id, source_key="presurg_summary", snapshot=snapshot)
-        if blocker is not None:
-            return (), blocker
-    if summary_obs_state == "available":
-        try:
-            summary_rows = materials.document_rows("presurg_summary", snapshot=snapshot)
-        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-            if require_summary_gate:
-                return (), _SurgeryDocumentOutcome(
-                    rule_id, "data_gap", "required_source_unavailable", "program"
+    events, event_reason = build_surgery_document_events(materials)
+    if events is None:
+        if len(surgery_doc_rows) == 1:
+            only_row = surgery_doc_rows[0][1]
+            events = (
+                SurgeryEvent(
+                    event_index=1,
+                    source_key="surgery_record",
+                    row=only_row,
+                    component_rows=(only_row,),
+                ),
+            )
+        else:
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id, "data_gap", event_reason or "association_failed", "program"
                 )
-            summary_rows = ()
-        for ref, row in summary_rows:
-            if not _row_explicit_emergency_surgery(row):
-                continue
-            if events is None:
-                events, _ = build_surgery_document_events(materials)
-            index = _039_linked_event(row, events or (), discussion=True)
-            if index is not None and (event_index is None or event_index == index):
-                refs.append(ref)
+            )
 
-    return tuple(dict.fromkeys(refs)), None
-
-
-def _039_explicit_emergency_exemption(
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore | None,
-    events: Sequence[SurgeryEvent] | None = None,
-    event_index: int | None = None,
-    *,
-    require_summary_gate: bool = False,
-) -> _SurgeryDocumentOutcome | None:
-    refs, blocker = _039_explicit_emergency_surgery_refs(
-        snapshot,
-        materials,
-        events=events,
-        event_index=event_index,
-        require_summary_gate=require_summary_gate,
+    # 2. 先查同台术前讨论及术者参加（合格或讨论源异常时零模型调用、不读抢救/病程正文）
+    blocker = _typed_source_gate(
+        rule_id=rule_id,
+        source_key="presurg_discussion",
+        snapshot=snapshot,
     )
     if blocker is not None:
-        return blocker
-    if refs:
-        return _SurgeryDocumentOutcome(
-            "LX0609-04-01-02",
-            "not_applicable",
-            "emergency_rescue_exception",
-            "program",
-            fact_refs=refs,
+        return _039PreparedPlan(immediate_outcome=blocker)
+
+    try:
+        discussion_doc_rows = tuple(
+            materials.document_rows("presurg_discussion", snapshot=snapshot)
         )
-    return None
-
-
-def _typed_039_multiple_events_outcome(
-    snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore | None,
-) -> _SurgeryDocumentOutcome | None:
-    """多台039在执行器逐事件判定；单台保留既有受控事实和客户投影合同。"""
-    if not isinstance(materials, Luxian0609EvidenceMaterialStore):
-        return None
-    rule_id = "LX0609-04-01-02"
-    # 单来源肯定事实的既有单台路径不因另一个可选手术来源不可读而改变。
-    row_count = 0
-    for source in ("surgery_record",):
-        try:
-            row_count += len(materials.rows(source))
-        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
-            continue
-    if row_count <= 1:
-        return None
-    events, reason = build_surgery_document_events(materials)
-    if events is None:
-        return _SurgeryDocumentOutcome(rule_id, "data_gap", reason, "program")
-    if len(events) <= 1:
-        return None
-    emergency_states = {
-        event.event_index: {
-            state for row in event.component_rows
-            if (state := _explicit_emergency_rescue_state((row,))) is not None
-        } for event in events
-    }
-    for source in ("rescue_record", "daily_course_record"):
-        rows = _anesthesia_visit_rows(materials, source) or ()
-        for row in rows:
-            state = _explicit_emergency_rescue_state((row,)) if source == "rescue_record" else (
-                True if _row_emergency_intervention(row) else None
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "required_source_unavailable", "program"
             )
-            if state is None:
-                continue
-            index = _039_linked_event(row, events, discussion=False)
+        )
+
+    discussions_by_event: dict[int, list[tuple[str, Mapping[str, Any]]]] = {
+        event.event_index: [] for event in events
+    }
+    if len(events) > 1:
+        for ref, row in discussion_doc_rows:
+            index = _039_linked_event(row, events, discussion=True)
             if index is None:
-                return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
-            emergency_states[index].add(state)
-    if any(len(states) > 1 for states in emergency_states.values()):
-        return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
-    # 逐台识别明确急诊手术豁免（仅对未明确否定急诊的台次生效，绝不跨台掩盖择期台次缺项）。
+                return _039PreparedPlan(
+                    immediate_outcome=_SurgeryDocumentOutcome(
+                        rule_id, "data_gap", "association_failed", "program"
+                    )
+                )
+            discussions_by_event[index].append((ref, row))
+    else:
+        only_event = events[0]
+        only_begin = _039_local_datetime(
+            only_event.row.get("surgery_begin_time")
+            or only_event.row.get("surgery_begin_datetime")
+        )
+        for ref, row in discussion_doc_rows:
+            raw_time = authoritative_document_time_value(row)
+            recorded = _039_local_datetime(raw_time)
+            # 术后补写的讨论记录不能算作术前讨论。
+            if only_begin is not None and recorded is not None and recorded > only_begin:
+                continue
+            discussions_by_event[only_event.event_index].append((ref, row))
+
+    surgery_refs_by_event: dict[int, tuple[str, ...]] = {}
     for event in events:
-        if emergency_states[event.event_index]:
+        comp_ids = {id(row) for row in event.component_rows}
+        surgery_refs_by_event[event.event_index] = tuple(
+            ref
+            for ref, row in surgery_doc_rows
+            if id(row) in comp_ids or row in event.component_rows
+        )
+
+    event_checks: list[_039EventCheck] = []
+    for event in events:
+        ev_refs = surgery_refs_by_event[event.event_index]
+        disc_pairs = discussions_by_event[event.event_index]
+        disc_refs = tuple(ref for ref, _ in disc_pairs)
+        disc_rows = [row for _, row in disc_pairs]
+        if not disc_rows:
+            event_checks.append(
+                _039EventCheck(
+                    event=event,
+                    state="needs_exemption",
+                    defect_kind="preop_discussion_missing",
+                    fact_refs=ev_refs,
+                    defect_facts={
+                        "failure_kind": "preop_discussion_missing",
+                        "performed_surgery_confirmed": True,
+                        "emergency_rescue_exception_absent": True,
+                        "checked_sources": ["presurg_discussion"],
+                    },
+                )
+            )
             continue
-        event_refs, event_blocker = _039_explicit_emergency_surgery_refs(
-            snapshot, materials, events=events, event_index=event.event_index
-        )
-        if event_blocker is not None:
-            return event_blocker
-        if event_refs:
-            emergency_states[event.event_index].add(True)
-    required = [event for event in events if emergency_states[event.event_index] != {True}]
-    if not required:
-        return _SurgeryDocumentOutcome(rule_id, "not_applicable", "emergency_rescue_exception", "program")
-    required_refs = ()
-    if len(required) != len(events):
-        # 混合急诊/择期时，既有“例外已排除”事实仅描述实际核对的非豁免台次。
-        required_refs = tuple(
-            ref for source in sorted({event.source_key for event in required})
-            for ref, row in materials.document_rows(source, snapshot=snapshot)
-            if any(row in event.component_rows for event in required if event.source_key == source)
-        )
-    blocker = _typed_source_gate(rule_id=rule_id, source_key="presurg_discussion", snapshot=snapshot)
-    if blocker is not None:
-        return blocker
-    discussions = {event.event_index: [] for event in events}
-    for row in materials.rows("presurg_discussion"):
-        index = _039_linked_event(row, events, discussion=True)
-        if index is None:
-            return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
-        discussions[index].append(row)
-    if required_refs:
-        required_refs += tuple(
-            ref for ref, row in materials.document_rows("presurg_discussion", snapshot=snapshot)
-            if any(row in discussions[event.event_index] for event in required)
-        )
-    for event in required:
-        rows = discussions[event.event_index]
-        if not rows:
-            if not emergency_states[event.event_index]:
-                exemption = _039_explicit_emergency_exemption(
-                    snapshot, materials, events, event.event_index, require_summary_gate=True
-                )
-                if exemption is not None:
-                    return exemption
-            return _SurgeryDocumentOutcome(rule_id, "non_compliant", "preop_discussion_missing", "program", {
-                "failure_kind": "preop_discussion_missing", "performed_surgery_confirmed": True,
-                "emergency_rescue_exception_absent": True, "checked_sources": ["presurg_discussion"],
-            }, fact_refs=required_refs)
+
         names_by_row = [_person_names(row.get("surgeon")) for row in event.component_rows]
-        participants = _discussion_participants(rows)
+        participants = _discussion_participants(disc_rows)
         if not names_by_row or any(not names for names in names_by_row) or not participants:
-            return _SurgeryDocumentOutcome(rule_id, "data_gap", "surgeon_participation_unresolved", "program")
-        surgeons = set().union(*names_by_row)
-        if not surgeons.issubset(participants):
-            if not emergency_states[event.event_index]:
-                exemption = _039_explicit_emergency_exemption(
-                    snapshot, materials, events, event.event_index, require_summary_gate=True
+            event_checks.append(
+                _039EventCheck(
+                    event=event,
+                    state="data_gap",
+                    reason_code="surgeon_participation_unresolved",
+                    fact_refs=tuple(dict.fromkeys((*ev_refs, *disc_refs))),
                 )
-                if exemption is not None:
-                    return exemption
-            return _SurgeryDocumentOutcome(rule_id, "non_compliant", "surgeon_not_in_preop_discussion", "program", {
-                "failure_kind": "surgeon_not_in_preop_discussion", "performed_surgery_confirmed": True,
-                "emergency_rescue_exception_absent": True, "discussion_state": "present",
-                "surgeon_participation_state": "absent", "surgeons": sorted(surgeons),
-                "discussion_participants": sorted(participants), "matched_surgeons": sorted(surgeons & participants),
-            }, fact_refs=required_refs)
-    return _SurgeryDocumentOutcome(rule_id, "compliant", "surgeon_participation_confirmed", "program", {
-        "verification_kind": "preop_discussion_surgeon_participation_confirmed",
-        "performed_surgery_confirmed": True, "emergency_rescue_exception_absent": True,
-        "discussion_state": "present", "surgeon_participation_state": "confirmed",
-    }, fact_refs=required_refs)
+            )
+            continue
+
+        surgeons = set().union(*names_by_row)
+        matched_surgeons = surgeons & participants
+        if surgeons.issubset(participants):
+            event_checks.append(
+                _039EventCheck(
+                    event=event,
+                    state="compliant",
+                    reason_code="surgeon_participation_confirmed",
+                    fact_refs=tuple(dict.fromkeys((*ev_refs, *disc_refs))),
+                    defect_facts={
+                        "verification_kind": "preop_discussion_surgeon_participation_confirmed",
+                        "surgeons": sorted(surgeons),
+                        "discussion_participants": sorted(participants),
+                        "matched_surgeons": sorted(matched_surgeons),
+                        "performed_surgery_confirmed": True,
+                        "emergency_rescue_exception_absent": True,
+                        "discussion_state": "present",
+                        "surgeon_participation_state": "confirmed",
+                    },
+                )
+            )
+        else:
+            event_checks.append(
+                _039EventCheck(
+                    event=event,
+                    state="needs_exemption",
+                    defect_kind="surgeon_not_in_preop_discussion",
+                    fact_refs=tuple(dict.fromkeys((*ev_refs, *disc_refs))),
+                    defect_facts={
+                        "failure_kind": "surgeon_not_in_preop_discussion",
+                        "surgeons": sorted(surgeons),
+                        "discussion_participants": sorted(participants),
+                        "matched_surgeons": sorted(matched_surgeons),
+                        "performed_surgery_confirmed": True,
+                        "emergency_rescue_exception_absent": True,
+                        "discussion_state": "present",
+                        "surgeon_participation_state": "absent",
+                    },
+                )
+            )
+
+    needs_exemption = [chk for chk in event_checks if chk.state == "needs_exemption"]
+    if not needs_exemption:
+        # 结论不取决于抢救例外：全部合格或仅有讨论人员资料缺口，模型调用 0 次！
+        gap_check = next((chk for chk in event_checks if chk.state == "data_gap"), None)
+        if gap_check is not None:
+            if _typed_observation_state(snapshot, "rescue_record") == "error":
+                return _039PreparedPlan(
+                    immediate_outcome=_SurgeryDocumentOutcome(
+                        rule_id, "technical_error", "source_query_error", "program"
+                    )
+                )
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id,
+                    "data_gap",
+                    gap_check.reason_code or "surgeon_participation_unresolved",
+                    "program",
+                    fact_refs=gap_check.fact_refs,
+                )
+            )
+        all_refs = tuple(
+            dict.fromkeys(ref for chk in event_checks for ref in chk.fact_refs)
+        )
+        first_facts = dict(event_checks[0].defect_facts) if event_checks else None
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id,
+                "compliant",
+                "surgeon_participation_confirmed",
+                "program",
+                first_facts,
+                fact_refs=all_refs,
+            )
+        )
+
+    # 3. 只有结论取决于抢救例外时，才检查例外来源门控并收集同台文书
+    if "rescue_record" not in binding_source_keys:
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "emergency_exception_source_unavailable", "program"
+            )
+        )
+    rescue_blocker = _typed_source_gate(
+        rule_id=rule_id,
+        source_key="rescue_record",
+        snapshot=snapshot,
+    )
+    if rescue_blocker is not None:
+        return _039PreparedPlan(immediate_outcome=rescue_blocker)
+
+    try:
+        rescue_doc_rows = tuple(materials.document_rows("rescue_record", snapshot=snapshot))
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "required_source_unavailable", "program"
+            )
+        )
+
+    course_doc_rows, err = _039_read_optional_document_rows(snapshot, materials, "daily_course_record")
+    if err is not None:
+        return _039PreparedPlan(immediate_outcome=err)
+    summary_doc_rows, err = _039_read_optional_document_rows(snapshot, materials, "presurg_summary")
+    if err is not None:
+        return _039PreparedPlan(immediate_outcome=err)
+    discharge_doc_rows, err = _039_read_optional_document_rows(snapshot, materials, "discharge_record")
+    if err is not None:
+        return _039PreparedPlan(immediate_outcome=err)
+
+    llm_candidates: list[SurgeryRescueCandidate] = []
+    no_signal_indices: set[int] = set()
+
+    for chk in needs_exemption:
+        docs, assoc_error = _039_collect_event_rescue_documents(
+            event=chk.event,
+            events=events,
+            snapshot=snapshot,
+            materials=materials,
+            surgery_doc_rows=surgery_doc_rows,
+            rescue_doc_rows=rescue_doc_rows,
+            course_doc_rows=course_doc_rows,
+            summary_doc_rows=summary_doc_rows,
+            discharge_doc_rows=discharge_doc_rows,
+        )
+        if assoc_error is not None:
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id, "data_gap", assoc_error, "program", fact_refs=chk.fact_refs
+                )
+            )
+        other_docs = tuple(doc for doc in docs if doc.source_key != "surgery_record")
+        process_docs = tuple(
+            RescueCandidateDocument("", "surgery_record", "", "", str(row.get(k) or ""))
+            for row in chk.event.component_rows
+            for k in ("surgery_process", "operation_process", "rescue_process")
+            if str(row.get(k) or "").strip()
+        )
+        explicit_surgery_rescue = _explicit_emergency_rescue_state(chk.event.component_rows)
+        if not has_rescue_candidate_signal(docs) or (
+            explicit_surgery_rescue is False
+            and not has_rescue_candidate_signal(other_docs)
+            and not has_rescue_candidate_signal(process_docs)
+        ):
+            no_signal_indices.add(chk.event.event_index)
+            continue
+        surgery_name = _clean(
+            chk.event.row.get("surgery_name")
+            or chk.event.row.get("operation_name")
+            or chk.event.row.get("procedure_name")
+            or f"第{chk.event.event_index}台手术"
+        )
+        llm_candidates.append(
+            SurgeryRescueCandidate(
+                event_index=chk.event.event_index,
+                surgery_key=f"S{chk.event.event_index}",
+                surgery_name=surgery_name,
+                surgery_begin_time=_039_row_time_text(chk.event.row),
+                documents=docs,
+            )
+        )
+
+    if not llm_candidates:
+        # 没有任何台次存在急诊/危重/抢救线索：无需调用模型，直接报已证实的具体缺陷。
+        first_defect = needs_exemption[0]
+        defect_facts = _with_trigger_document_id(
+            dict(first_defect.defect_facts),
+            materials=materials,
+            source_keys=performed_sources,
+        )
+        all_defect_refs = tuple(
+            dict.fromkeys(
+                ref
+                for chk in needs_exemption
+                if chk.defect_kind == first_defect.defect_kind
+                for ref in chk.fact_refs
+            )
+        )
+        all_events_defective = len(needs_exemption) == len(events)
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id,
+                "non_compliant",
+                first_defect.defect_kind,
+                "program",
+                defect_facts,
+                fact_refs=() if all_events_defective else all_defect_refs,
+                exact_fact_refs=not all_events_defective,
+            )
+        )
+
+    return _039PreparedPlan(
+        event_checks=tuple(event_checks),
+        llm_candidates=tuple(llm_candidates),
+        no_signal_event_indices=frozenset(no_signal_indices),
+        performed_sources=performed_sources,
+    )
+
+
+def _typed_039_prepare_stub_compat(
+    *,
+    snapshot: Any,
+    materials: Any,
+    performed_sources: tuple[str, ...],
+    source_state_by_key: Mapping[str, str],
+) -> _039PreparedPlan:
+    """仅服务非 Luxian0609EvidenceSnapshot 的纯函数单测桩；保持讨论优先且绝不靠正则放行。"""
+    rule_id = "LX0609-04-01-02"
+    if "rescue_record" not in _typed_binding_source_keys(rule_id):
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "emergency_exception_source_unavailable", "program"
+            )
+        )
+    blocker = _typed_source_gate(rule_id=rule_id, source_key="rescue_record", snapshot=snapshot)
+    if blocker is not None:
+        return _039PreparedPlan(immediate_outcome=blocker)
+    emergency_state, _ = _typed_fact_state(
+        snapshot,
+        fact_types=_EMERGENCY_FACT_TYPES,
+        source_key="rescue_record",
+    )
+    emergency_exception_unknown = emergency_state != "absent"
+    blocker = _typed_source_gate(
+        rule_id=rule_id,
+        source_key="presurg_discussion",
+        snapshot=snapshot,
+    )
+    if blocker is not None:
+        return _039PreparedPlan(immediate_outcome=blocker)
+    if _typed_observation_state(snapshot, "presurg_discussion") == "empty":
+        if emergency_state == "present":
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id, "not_applicable", "emergency_rescue_exception", "program"
+                )
+            )
+        if emergency_exception_unknown:
+            return _039PreparedPlan(
+                immediate_outcome=_SurgeryDocumentOutcome(
+                    rule_id, "data_gap", "surgeon_participation_unresolved", "program"
+                )
+            )
+        facts = _with_trigger_document_id(
+            {
+                "failure_kind": "preop_discussion_missing",
+                "performed_surgery_confirmed": True,
+                "emergency_rescue_exception_absent": True,
+                "checked_sources": ["presurg_discussion"],
+            },
+            materials=materials,
+            source_keys=tuple(
+                sk for sk in performed_sources if source_state_by_key.get(sk) == "present"
+            ),
+        )
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "non_compliant", "preop_discussion_missing", "program", facts
+            )
+        )
+    people = _surgery_and_discussion_people(materials)
+    if people is None:
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "surgeon_participation_unresolved", "program"
+            )
+        )
+    surgeons, discussion_participants = people
+    if not surgeons or not discussion_participants:
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "surgeon_participation_unresolved", "program"
+            )
+        )
+    matched_surgeons = surgeons & discussion_participants
+    all_surgeons_matched = bool(surgeons) and surgeons.issubset(discussion_participants)
+    if all_surgeons_matched:
+        identity_facts = {
+            "verification_kind": "preop_discussion_surgeon_participation_confirmed",
+            "surgeons": sorted(surgeons),
+            "discussion_participants": sorted(discussion_participants),
+            "matched_surgeons": sorted(matched_surgeons),
+            "performed_surgery_confirmed": True,
+            "discussion_state": "present",
+            "surgeon_participation_state": "confirmed",
+            "emergency_rescue_exception_absent": True,
+        }
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id,
+                "compliant",
+                "surgeon_participation_confirmed",
+                "program",
+                identity_facts if not emergency_exception_unknown else None,
+            )
+        )
+    if emergency_state == "present":
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "not_applicable", "emergency_rescue_exception", "program"
+            )
+        )
+    if emergency_exception_unknown:
+        return _039PreparedPlan(
+            immediate_outcome=_SurgeryDocumentOutcome(
+                rule_id, "data_gap", "surgeon_participation_unresolved", "program"
+            )
+        )
+    return _039PreparedPlan(
+        immediate_outcome=_SurgeryDocumentOutcome(
+            rule_id,
+            "non_compliant",
+            "surgeon_not_in_preop_discussion",
+            "program",
+            _with_trigger_document_id(
+                {
+                    "failure_kind": "surgeon_not_in_preop_discussion",
+                    "surgeons": sorted(surgeons),
+                    "discussion_participants": sorted(discussion_participants),
+                    "matched_surgeons": sorted(matched_surgeons),
+                    "performed_surgery_confirmed": True,
+                    "emergency_rescue_exception_absent": True,
+                    "discussion_state": "present",
+                    "surgeon_participation_state": "absent",
+                },
+                materials=materials,
+                source_keys=tuple(
+                    sk for sk in performed_sources if source_state_by_key.get(sk) == "present"
+                ),
+            ),
+        )
+    )
+
+
+async def _typed_039_controlled_outcome(
+    *,
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+    llm_client: SurgeryDocumentLLMClient | None,
+) -> tuple[_SurgeryDocumentOutcome, int, int, int, int, float]:
+    """LX0609-04-01-02 受控异步执行：先查讨论，仅在结论取决于抢救例外时发起至多 1 次模型核实。"""
+    rule_id = "LX0609-04-01-02"
+    plan = _typed_039_prepare(snapshot=snapshot, materials=materials)
+    if plan.immediate_outcome is not None:
+        return plan.immediate_outcome, 0, 0, 0, 0, 0.0
+
+    verification = await verify_surgeries_lifesaving_purpose(plan.llm_candidates, llm_client)
+    metrics = (
+        verification.llm_call_count,
+        verification.prompt_tokens,
+        verification.completion_tokens,
+        verification.total_tokens,
+        verification.api_time,
+    )
+    if verification.state == "technical_error":
+        return (
+            _SurgeryDocumentOutcome(
+                rule_id,
+                "technical_error",
+                verification.reason_code or "model_invalid_output",
+                "llm" if verification.llm_call_count else "program",
+            ),
+            *metrics,
+        )
+    if verification.state != "ready":
+        return (
+            _SurgeryDocumentOutcome(
+                rule_id,
+                "data_gap",
+                verification.reason_code or "semantic_extraction_unresolved",
+                "llm" if verification.llm_call_count else "program",
+            ),
+            *metrics,
+        )
+
+    # 逐台汇总：一台符合抢救例外绝不能遮盖另一台已经证实的缺陷。
+    defects: list[tuple[_039EventCheck, tuple[str, ...], str]] = []
+    gaps: list[tuple[_039EventCheck, str, Mapping[str, Any], tuple[str, ...]]] = []
+    exempts: list[tuple[_039EventCheck, tuple[str, ...], str, tuple[str, ...]]] = []
+    compliants: list[_039EventCheck] = []
+
+    for chk in plan.event_checks:
+        ev_idx = chk.event.event_index
+        if chk.state == "compliant":
+            compliants.append(chk)
+            continue
+        if chk.state == "data_gap":
+            gaps.append((chk, chk.reason_code or "surgeon_participation_unresolved", {}, chk.fact_refs))
+            continue
+        if ev_idx in plan.no_signal_event_indices:
+            defects.append((chk, chk.fact_refs, ""))
+            continue
+
+        verdict = verification.verdicts.get(ev_idx)
+        if verdict is None:
+            return (
+                _SurgeryDocumentOutcome(
+                    rule_id, "technical_error", "model_invalid_output", "llm"
+                ),
+                *metrics,
+            )
+        citation_refs = tuple(dict.fromkeys(c.document_ref for c in verdict.citations))
+        quotes = tuple(dict.fromkeys(c.quote for c in verdict.citations))
+        if verdict.verdict == "lifesaving_confirmed":
+            combined_refs = tuple(dict.fromkeys((*chk.fact_refs, *citation_refs)))
+            exempts.append((chk, combined_refs, verdict.summary, quotes))
+        elif verdict.verdict == "not_lifesaving":
+            combined_refs = tuple(dict.fromkeys((*chk.fact_refs, *citation_refs)))
+            defects.append((chk, combined_refs, verdict.summary))
+        elif verdict.verdict == "conflict":
+            combined_refs = tuple(dict.fromkeys((*chk.fact_refs, *citation_refs)))
+            gap_facts = {
+                "failure_kind": "rescue_evidence_conflict",
+                "conflict_sources": list(verdict.conflict_sources),
+            }
+            gaps.append((chk, "semantic_extraction_unresolved", gap_facts, combined_refs))
+        else:
+            # insufficient
+            combined_refs = tuple(dict.fromkeys((*chk.fact_refs, *citation_refs)))
+            gap_facts = {
+                "failure_kind": "rescue_evidence_insufficient",
+            }
+            gaps.append((chk, "semantic_extraction_unresolved", gap_facts, combined_refs))
+
+    executor_type = "llm" if verification.llm_call_count else "program"
+
+    # 1) 任一台次已证实缺陷 → 报具体缺陷（一台豁免不能盖掉另一台缺陷）
+    if defects:
+        first_chk, defect_refs, _ = defects[0]
+        facts = _with_trigger_document_id(
+            dict(first_chk.defect_facts),
+            materials=materials,
+            source_keys=plan.performed_sources,
+        )
+        return (
+            _SurgeryDocumentOutcome(
+                rule_id,
+                "non_compliant",
+                first_chk.defect_kind,
+                executor_type,
+                facts,
+                fact_refs=defect_refs,
+                exact_fact_refs=True,
+            ),
+            *metrics,
+        )
+
+    # 2) 无缺陷但存在资料不足/冲突 → 直接归 data_gap（说明缺哪类证据或哪两份冲突，不生成人工核实任务）
+    if gaps:
+        first_chk, gap_reason, gap_facts, gap_refs = gaps[0]
+        return (
+            _SurgeryDocumentOutcome(
+                rule_id,
+                "data_gap",
+                gap_reason,
+                executor_type,
+                gap_facts or None,
+                fact_refs=gap_refs,
+                exact_fact_refs=bool(gap_refs),
+            ),
+            *metrics,
+        )
+
+    # 3) 全部台次均经原文核实为紧急抢救生命手术 → 判不适用，展示具体依据及原文入口
+    if exempts and not compliants:
+        all_refs = tuple(dict.fromkeys(ref for _, refs, _, _ in exempts for ref in refs))
+        exempt_facts = {
+            "verification_kind": "emergency_lifesaving_surgery_verified",
+            "performed_surgery_confirmed": True,
+            "rescue_purpose_verified": True,
+        }
+        return (
+            _SurgeryDocumentOutcome(
+                rule_id,
+                "not_applicable",
+                "emergency_rescue_exception",
+                executor_type,
+                exempt_facts,
+                fact_refs=all_refs,
+                exact_fact_refs=True,
+            ),
+            *metrics,
+        )
+
+    # 4) 其余情况：合格台次与豁免台次共同通过，无缺陷无缺口；主证据仅保留合规台次以与既有合同一致
+    all_refs = tuple(
+        dict.fromkeys(ref for chk in compliants for ref in chk.fact_refs)
+    )
+    first_facts = dict(compliants[0].defect_facts) if compliants else None
+    return (
+        _SurgeryDocumentOutcome(
+            rule_id,
+            "compliant",
+            "surgeon_participation_confirmed",
+            executor_type,
+            first_facts,
+            fact_refs=all_refs,
+            exact_fact_refs=bool(all_refs),
+        ),
+        *metrics,
+    )
 
 
 def _anesthesia_visit_rows(
@@ -1698,213 +2440,24 @@ def _typed_terminal_outcome(
     """typed 迁移首版只做受控事实/来源四态判定，绝不回读旧 payload。"""
 
     if rule_id == "LX0609-04-01-02":
-        performed_sources = ("surgery_record",)
-        binding_source_keys = _typed_binding_source_keys(rule_id)
-        if not set(performed_sources).issubset(binding_source_keys):
-            return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "performed_surgery_source_unavailable", "program"
+        plan = _typed_039_prepare(snapshot=snapshot, materials=materials)
+        if plan.immediate_outcome is not None:
+            return plan.immediate_outcome
+        # 同步入口无模型客户端时，不得仅凭关键词放行豁免；返回资料不足待受控模型核实。
+        first_refs = tuple(
+            dict.fromkeys(
+                doc.document_ref
+                for candidate in plan.llm_candidates
+                for doc in candidate.documents
             )
-        source_state_by_key: dict[str, str] = {}
-        for source_key in performed_sources:
-            fact_state, _ = _typed_fact_state(
-                snapshot,
-                fact_types=_SURGERY_FACT_TYPES,
-                source_key=source_key,
-            )
-            source_state_by_key[source_key] = fact_state
-        if "present" not in source_state_by_key.values():
-            if isinstance(snapshot, Luxian0609EvidenceSnapshot):
-                applicability = resolve_surgery_applicability(
-                    snapshot=snapshot,
-                    materials=(
-                        materials
-                        if isinstance(materials, Luxian0609EvidenceMaterialStore)
-                        else None
-                    ),
-                )
-                if applicability.state == "technical_error":
-                    return _SurgeryDocumentOutcome(
-                        rule_id, "technical_error", "source_query_error", "program"
-                    )
-                if applicability.state == "not_applicable":
-                    return _SurgeryDocumentOutcome(
-                        rule_id, "not_applicable", "performed_surgery_absent", "program"
-                    )
-                return _SurgeryDocumentOutcome(
-                    rule_id, "data_gap", applicability.reason_code, "program"
-                )
-            if set(source_state_by_key.values()) == {"absent"}:
-                return _SurgeryDocumentOutcome(
-                    rule_id, "not_applicable", "performed_surgery_absent", "program"
-                )
-            return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "performed_surgery_fact_unavailable", "program"
-            )
-        if "rescue_record" not in _typed_binding_source_keys(rule_id):
-            return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "emergency_exception_source_unavailable", "program"
-            )
-        blocker = _typed_source_gate(
-            rule_id=rule_id,
-            source_key="rescue_record",
-            snapshot=snapshot,
         )
-        if blocker is not None:
-            return blocker
-        event_outcome = _typed_039_multiple_events_outcome(snapshot, materials)
-        if event_outcome is not None:
-            return event_outcome
-        explicit_non_emergency = False
-        if isinstance(snapshot, Luxian0609EvidenceSnapshot):
-            emergency_states = {
-                state
-                for source_key in ("surgery_record", "rescue_record")
-                if (
-                    state := _typed_fact_state(
-                        snapshot,
-                        fact_types=_EMERGENCY_FACT_TYPES,
-                        source_key=source_key,
-                    )[0]
-                )
-                != "unknown"
-            }
-            # 院方口径（2026-10-10）：文书未写急诊即视为非急诊；仅来源间明确冲突时未知。
-            explicit_non_emergency = emergency_states == {"absent"}
-            emergency_state = (
-                next(iter(emergency_states))
-                if len(emergency_states) == 1
-                else "absent"
-                if not emergency_states
-                else "unknown"
-            )
-        else:
-            # 保留纯函数单测/旧调用桩的既有边界；正式运行只走上面的同快照聚合。
-            emergency_state, _ = _typed_fact_state(
-                snapshot,
-                fact_types=_EMERGENCY_FACT_TYPES,
-                source_key="rescue_record",
-            )
-        if emergency_state == "absent":
-            course_emergency = _course_records_emergency_intervention(materials)
-            if course_emergency is True:
-                emergency_state = "present"
-            elif course_emergency is None:
-                emergency_state = "unknown"
-        if emergency_state == "present":
-            return _SurgeryDocumentOutcome(
-                rule_id, "not_applicable", "emergency_rescue_exception", "program"
-            )
-        if emergency_state == "absent" and not explicit_non_emergency:
-            exemption = _039_explicit_emergency_exemption(snapshot, materials)
-            if exemption is not None:
-                return exemption
-        emergency_exception_unknown = emergency_state != "absent"
-        blocker = _typed_source_gate(
-            rule_id=rule_id,
-            source_key="presurg_discussion",
-            snapshot=snapshot,
-        )
-        if blocker is not None:
-            return blocker
-        if _typed_observation_state(snapshot, "presurg_discussion") == "empty":
-            if not explicit_non_emergency:
-                exemption = _039_explicit_emergency_exemption(
-                    snapshot, materials, require_summary_gate=True
-                )
-                if exemption is not None:
-                    return exemption
-            if emergency_exception_unknown:
-                return _SurgeryDocumentOutcome(
-                    rule_id,
-                    "data_gap",
-                    "surgeon_participation_unresolved",
-                    "program",
-                )
-            facts = _with_trigger_document_id(
-                {
-                    "failure_kind": "preop_discussion_missing",
-                    "performed_surgery_confirmed": True,
-                    "emergency_rescue_exception_absent": True,
-                    "checked_sources": ["presurg_discussion"],
-                },
-                materials=materials,
-                source_keys=tuple(
-                    source_key
-                    for source_key in performed_sources
-                    if source_state_by_key.get(source_key) == "present"
-                ),
-            )
-            return _SurgeryDocumentOutcome(
-                rule_id,
-                "non_compliant",
-                "preop_discussion_missing",
-                "program",
-                facts,
-            )
-        people = _surgery_and_discussion_people(materials)
-        if people is None:
-            return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "surgeon_participation_unresolved", "program"
-            )
-        surgeons, discussion_participants = people
-        if not surgeons or not discussion_participants:
-            return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "surgeon_participation_unresolved", "program"
-            )
-        matched_surgeons = surgeons & discussion_participants
-        all_surgeons_matched = bool(surgeons) and surgeons.issubset(
-            discussion_participants
-        )
-        if not all_surgeons_matched and not explicit_non_emergency:
-            exemption = _039_explicit_emergency_exemption(
-                snapshot, materials, require_summary_gate=True
-            )
-            if exemption is not None:
-                return exemption
-        if emergency_exception_unknown and not all_surgeons_matched:
-            return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "surgeon_participation_unresolved", "program"
-            )
-        identity_facts = {
-            "surgeons": sorted(surgeons),
-            "discussion_participants": sorted(discussion_participants),
-            "matched_surgeons": sorted(matched_surgeons),
-            "performed_surgery_confirmed": True,
-            "discussion_state": "present",
-            "surgeon_participation_state": (
-                "confirmed" if all_surgeons_matched else "absent"
-            ),
-        }
-        if not emergency_exception_unknown:
-            identity_facts["emergency_rescue_exception_absent"] = True
-        if all_surgeons_matched:
-            identity_facts["verification_kind"] = (
-                "preop_discussion_surgeon_participation_confirmed"
-            )
-            return _SurgeryDocumentOutcome(
-                rule_id,
-                "compliant",
-                "surgeon_participation_confirmed",
-                "program",
-                identity_facts if not emergency_exception_unknown else None,
-            )
         return _SurgeryDocumentOutcome(
             rule_id,
-            "non_compliant",
-            "surgeon_not_in_preop_discussion",
+            "data_gap",
+            "semantic_extraction_unresolved",
             "program",
-            _with_trigger_document_id(
-                {
-                    "failure_kind": "surgeon_not_in_preop_discussion",
-                    **identity_facts,
-                },
-                materials=materials,
-                source_keys=tuple(
-                    source_key
-                    for source_key in performed_sources
-                    if source_state_by_key.get(source_key) == "present"
-                ),
-            ),
+            fact_refs=first_refs,
+            exact_fact_refs=bool(first_refs),
         )
 
     # 034/035只核对麻醉知情同意书，不依赖麻醉方式；保持它们既有的
@@ -3082,6 +3635,29 @@ async def execute_luxian_0609_native_surgery_document_rules(
                 ) = await _typed_029_outcome(
                     snapshot=evidence_snapshot,
                     materials=evidence_materials,
+                )
+                llm_call_count += calls
+                prompt_tokens += prompt
+                completion_tokens += completion
+                total_tokens += total
+                api_time += elapsed
+                if outcome.customer_display_facts is not None:
+                    customer_display_facts.append(
+                        (rule_id, outcome.customer_display_facts)
+                    )
+            elif rule_id == "LX0609-04-01-02":
+                assert evidence_materials is not None
+                (
+                    outcome,
+                    calls,
+                    prompt,
+                    completion,
+                    total,
+                    elapsed,
+                ) = await _typed_039_controlled_outcome(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    llm_client=llm_client,
                 )
                 llm_call_count += calls
                 prompt_tokens += prompt

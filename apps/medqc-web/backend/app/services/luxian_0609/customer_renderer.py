@@ -132,7 +132,10 @@ _FINALIZER_DATA_GAP_CUSTOMER_MESSAGES = {
     "applicability_source_gap": "缺少判断本质控点是否适用的关键资料，暂时无法继续判定。",
 }
 _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
-    ("LX0609-04-01-02", "positive_assertion_not_explicit"): "同台术前小结记有急诊手术指征，现有材料尚不能确认本次手术符合术前讨论豁免条件。",
+    ("LX0609-04-01-02", "positive_assertion_not_explicit"): "现有同台手术及相关文书材料不足以确认本次手术是否以紧急抢救生命为目的，暂时无法完成术前讨论核对。",
+    ("LX0609-04-01-02", "semantic_extraction_unresolved"): "现有同台手术、抢救及病程等材料不足以确认本次手术是否以紧急抢救生命为目的，或存在实施记录冲突，暂时无法完成判定。",
+    ("LX0609-04-01-02", "candidate_scope_incomplete"): "同台手术及相关病程材料超出本次受控核实范围，暂时无法确认是否以紧急抢救生命为目的。",
+    ("LX0609-04-01-02", "source_readiness_unproven"): "同台手术或关联临床文书正文不完整，暂时无法确认本次手术是否以紧急抢救生命为目的。",
     ("LX0609-07-02-02", "semantic_extraction_unresolved"): "现有输血记录的实际成分尚无法可靠确认，暂时无法完成记录完整性核对。",
     ("LX0609-06-03-04", "semantic_extraction_unresolved"): "现有培养报告尚无法明确是否为阳性菌结果，暂时无法完成阳性结果分析核对。",
     ("LX0609-04-05-02", "semantic_extraction_unresolved"): "现有上级医师查房正文尚未形成可靠抽取结果，暂时无法确认病程内容是否完整。",
@@ -705,8 +708,24 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
     ),
     ("LX0609-07-01-03", "semantic_extraction_unresolved"): ('输血实施事实暂无法确认', '现有输血记录正文尚未形成可靠的实施事实抽取结果，暂时无法核对输血前九项。', '请复核现有输血正文或重试质控；不要据此补写或改写记录。'),
     ("LX0609-04-01-02", "positive_assertion_not_explicit"): (
-        "术前讨论豁免待核", _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-02", "positive_assertion_not_explicit")],
-        "请核对同台手术记录或抢救记录中关于实际实施经过的记载。",
+        "手术实施目的资料不足",
+        _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-02", "positive_assertion_not_explicit")],
+        "当前资料不足以完成判定，待相关临床实施记录同步完整后重新质控；不要据此补写或改写记录。",
+    ),
+    ("LX0609-04-01-02", "semantic_extraction_unresolved"): (
+        "手术实施目的资料不足",
+        _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-02", "semantic_extraction_unresolved")],
+        "当前资料不足以完成判定，待缺失或冲突的临床实施记录核清并同步完整后重新质控；不要据此补写或改写记录。",
+    ),
+    ("LX0609-04-01-02", "candidate_scope_incomplete"): (
+        "手术实施目的材料超出可核范围",
+        _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-02", "candidate_scope_incomplete")],
+        "当前资料超出本次受控核实范围，暂不判定临床缺陷或豁免；不要据此补写或改写记录。",
+    ),
+    ("LX0609-04-01-02", "source_readiness_unproven"): (
+        "手术相关文书正文不完整",
+        _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-01-02", "source_readiness_unproven")],
+        "当前资料不完整，待源文书正文同步完整后重新质控；不要据此补写或改写记录。",
     ),
     ("LX0609-07-01-03", "positive_assertion_not_explicit"): ('输血实施事实暂无法确认', '现有输血记录未能可靠确认实际实施事件，暂时无法核对输血前九项。', '请复核现有记录及实际输血事件；不要据此补写输血或检验记录。'),
     ("LX0609-07-01-03", "source_readiness_unproven"): ('输血记录正文暂不可读取', '已定位输血记录，但现有材料缺少可读取的正文，暂时无法确认是否实施输血。', '请核对源记录正文及同步映射后重新质控；不要据此补写或改写记录。'),
@@ -1389,8 +1408,8 @@ _RULE_NOT_APPLICABLE_MESSAGES = {
         "无需按本质控点处理。",
     ),
     ("LX0609-04-01-02", "eligibility_not_met"): (
-        "本次为明确急诊/急诊抢救手术，不适用术前讨论记录核对",
-        "已确认本次属于明确急诊或急诊抢救手术；按规则口径不要求形成术前讨论记录。",
+        "本次为以紧急抢救生命为目的的急诊抢救手术，不适用术前讨论记录核对",
+        "已结合同台临床文书核实本次手术系以紧急抢救生命为目的实施；按规则口径不要求形成术前讨论记录。",
         "无需按本质控点处理。",
     ),
     ("LX0609-04-01-03", "performed_event_absent"): (
@@ -2333,12 +2352,33 @@ def customer_finding_from_controlled_facts(
                 f"超过病重患者每 {threshold_days} 天至少记录一次的要求。"
             )
 
-    if rule_id == "LX0609-04-01-02" and facts.get("emergency_rescue_exception_absent") is True:
-        # 院方口径（2026-10-10）：文书未写急诊即视为非急诊手术。
-        if kind == "preop_discussion_missing":
-            return "已确认实施手术，文书未记载为紧急抢救手术，但未找到术前讨论记录。"
-        if kind == "surgeon_not_in_preop_discussion":
-            return "已确认实施手术并找到术前讨论记录，文书未记载为紧急抢救手术，但术者未在讨论参加人员中。"
+    if rule_id == "LX0609-04-01-02":
+        if (
+            kind == "emergency_lifesaving_surgery_verified"
+            and facts.get("performed_surgery_confirmed") is True
+            and facts.get("rescue_purpose_verified") is True
+        ):
+            return "已结合同台临床文书核实本次手术系以紧急抢救生命为目的实施，不适用术前讨论记录核对。"
+        if kind == "rescue_evidence_conflict":
+            sources = [
+                str(s).strip()
+                for s in (facts.get("conflict_sources") or ())
+                if str(s).strip()
+            ]
+            source_desc = (
+                "与".join(sources[:2])
+                if len(sources) >= 2
+                else (sources[0] if sources else "相关实施记录")
+            )
+            return f"同台{source_desc}对本次手术实施目的的记载存在冲突，资料不足以定性。"
+        if kind == "rescue_evidence_insufficient":
+            return "现有同台手术及相关临床文书缺少足以确认紧急抢救生命目的的实施经过记载，资料不足以定性。"
+        if facts.get("emergency_rescue_exception_absent") is True:
+            # 院方口径（2026-10-10）：文书未写急诊即视为非急诊手术。
+            if kind == "preop_discussion_missing":
+                return "已确认实施手术，文书未记载为紧急抢救手术，但未找到术前讨论记录。"
+            if kind == "surgeon_not_in_preop_discussion":
+                return "已确认实施手术并找到术前讨论记录，文书未记载为紧急抢救手术，但术者未在讨论参加人员中。"
 
     if rule_id == "LX0609-04-02-01" and kind == "surgery_record_missing":
         surgery_time = facts.get("surgery_time")
@@ -5130,6 +5170,33 @@ def render_luxian_0609_customer_result(
                 "无法确认是否在诊断修改后完成。"
             )
             suggestion = "请补充或核对该病程记录的权威记录时间后重新评估。"
+        elif (
+            decision.rule_id == "LX0609-04-01-02"
+            and isinstance(safe_customer_display_facts, Mapping)
+            and safe_customer_display_facts.get("failure_kind")
+            in {"rescue_evidence_conflict", "rescue_evidence_insufficient"}
+        ):
+            findings = customer_finding_from_controlled_facts(
+                rule_id=decision.rule_id, facts=safe_customer_display_facts
+            )
+            if safe_customer_display_facts.get("failure_kind") == "rescue_evidence_conflict":
+                evidence = (
+                    findings
+                    or _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[
+                        ("LX0609-04-01-02", "semantic_extraction_unresolved")
+                    ]
+                )
+            else:
+                evidence = (
+                    findings
+                    or _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[
+                        ("LX0609-04-01-02", "positive_assertion_not_explicit")
+                    ]
+                )
+            suggestion = (
+                "当前资料不足以完成判定，待缺失或冲突的临床实施记录核清并同步完整后重新质控；"
+                "不要据此补写或改写记录。"
+            )
         elif reason_specific_gap is not None:
             findings, evidence, suggestion = reason_specific_gap
         elif exam_lab_gap is not None:
@@ -5195,6 +5262,18 @@ def render_luxian_0609_customer_result(
             elif failure_kind == "surgery_document_blank":
                 findings = "已有手术记录，但手术安全核查表正文为空"
                 evidence = "已核对手术安全核查表，正文未填写有效核查内容。"
+        if (
+            decision.rule_id == "LX0609-04-01-02"
+            and isinstance(safe_customer_display_facts, Mapping)
+            and safe_customer_display_facts.get("performed_surgery_confirmed") is True
+        ):
+            failure_kind = safe_customer_display_facts.get("failure_kind")
+            if failure_kind == "preop_discussion_missing":
+                findings = "已确认实施手术，未见同台术前讨论记录"
+                evidence = "已确认实施手术，核实同台文书未见以紧急抢救生命为目的的依据，且未见同台术前讨论记录。"
+            elif failure_kind == "surgeon_not_in_preop_discussion":
+                findings = "已找到同台术前讨论记录，但术者未参加"
+                evidence = "已确认实施手术并找到同台术前讨论记录，核实同台文书未见以紧急抢救生命为目的的依据，但术者未在讨论参加人员中。"
         if decision.rule_id == "LX0609-01-01-02":
             findings = _lx018_criterion_finding(decision.criterion_results) or findings
             evidence = "已分别核对主诉字数及主诉与入院第一诊断的诊断指向。"
@@ -5292,6 +5371,9 @@ def render_luxian_0609_customer_result(
                 ("LX0609-07-03-01", "candidate_scope_incomplete"),
                 ("LX0609-07-01-03", "positive_assertion_not_explicit"),
                 ("LX0609-04-01-02", "positive_assertion_not_explicit"),
+                ("LX0609-04-01-02", "semantic_extraction_unresolved"),
+                ("LX0609-04-01-02", "candidate_scope_incomplete"),
+                ("LX0609-04-01-02", "source_readiness_unproven"),
                 ("LX0609-07-01-03", "source_readiness_unproven"),
                 ("LX0609-04-01-01", "source_readiness_unproven"),
                 ("LX0609-07-01-03", "candidate_scope_incomplete"),

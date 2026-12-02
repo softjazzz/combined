@@ -105,6 +105,10 @@ _RULE_DATA_GAP_EXPLANATIONS = {
     ("LX0609-08-02-01", "semantic_extraction_unresolved"): {"reason_label": "病程正文抽取待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-08-02-01", "candidate_scope_incomplete"): {"reason_label": "病程正文核对范围不足", "missing_sources": [], "missing_fields": []},
     ("LX0609-07-01-03", "semantic_extraction_unresolved"): {"reason_label": '实施事实抽取待确认', "missing_sources": [], "missing_fields": []},
+    ("LX0609-04-01-02", "semantic_extraction_unresolved"): {"reason_label": "手术实施目的资料不足或记录冲突", "missing_sources": [], "missing_fields": []},
+    ("LX0609-04-01-02", "candidate_scope_incomplete"): {"reason_label": "手术实施目的核对范围不足", "missing_sources": [], "missing_fields": []},
+    ("LX0609-04-01-02", "source_readiness_unproven"): {"reason_label": "手术相关文书正文不完整", "missing_sources": [], "missing_fields": []},
+    ("LX0609-04-01-02", "positive_assertion_not_explicit"): {"reason_label": "手术实施目的资料不足", "missing_sources": [], "missing_fields": []},
     ("LX0609-04-01-03", "semantic_extraction_unresolved"): {"reason_label": "急诊手术判定待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-07-03-01", "semantic_extraction_unresolved"): {"reason_label": "输血效果评价抽取待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-07-03-01", "candidate_scope_incomplete"): {"reason_label": "输血后病程核对范围不足", "missing_sources": [], "missing_fields": []},
@@ -752,9 +756,13 @@ def validate_luxian_0609_published_customer_display_facts(
             rule_id=normalized_rule_id, status=status, safe_facts=validated,
         ):
             raise ValueError("LX0609 客户结果解释合同不完整，拒绝交付确定问题")
-    if validated.get("verification_kind") in {"preop_discussion_content_uncertain", "preop_summary_content_uncertain"} or (
-        normalized_rule_id == "LX0609-04-01-04" and validated.get("verification_kind") == "preop_content_incomplete"
-        and ("uncertain_fields" in validated or any("uncertain_fields" in doc for doc in validated.get("documents", [])))
+    if (
+        validated.get("verification_kind") in {"preop_discussion_content_uncertain", "preop_summary_content_uncertain"}
+        or (
+            normalized_rule_id == "LX0609-04-01-04" and validated.get("verification_kind") == "preop_content_incomplete"
+            and ("uncertain_fields" in validated or any("uncertain_fields" in doc for doc in validated.get("documents", [])))
+        )
+        or (normalized_rule_id == "LX0609-04-01-02" and status)
     ):
         from .surgery_document_result_mapping import surgery_document_customer_fact_status_is_valid
 
@@ -1561,6 +1569,21 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         default_customer_message = discharge_time_gap[1]
     if discharge_body_gap is not None:
         default_customer_message = discharge_body_gap[1]
+    if (
+        rule_id == "LX0609-04-01-02"
+        and isinstance(result.get("customer_display_facts"), Mapping)
+        and result["customer_display_facts"].get("failure_kind")
+        in {"rescue_evidence_conflict", "rescue_evidence_insufficient"}
+    ):
+        controlled_039_gap = customer_finding_from_controlled_facts(
+            rule_id=rule_id, facts=result.get("customer_display_facts")
+        )
+        if controlled_039_gap:
+            default_customer_message = controlled_039_gap
+        if result["customer_display_facts"].get("failure_kind") == "rescue_evidence_conflict":
+            defaults = {**defaults, "reason_label": "手术实施目的记录冲突"}
+        else:
+            defaults = {**defaults, "reason_label": "手术实施目的资料不足"}
     customer_message = str(
         consistent_value("customer_message", default_customer_message)
     ).strip()

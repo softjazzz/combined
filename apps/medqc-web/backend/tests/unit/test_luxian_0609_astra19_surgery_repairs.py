@@ -1,4 +1,6 @@
 """Astra19 六项手术反例：真实取材、执行、绑定及内存保存链。"""
+import json
+
 import pytest
 
 from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_reduced_customer_result
@@ -14,7 +16,56 @@ CONSENT = "LX0609-11-02-01"
 SIGNATURE = "LX0609-11-02-02"
 
 
-async def run(rule, rows):
+class _Controlled039StubClient:
+    """仅用于 04-01-02 抢救生命例外核实的受控模型替身，按同台入参返回逐字引文。"""
+
+    def __init__(self, verdict_by_quote: dict[str, str]) -> None:
+        self._verdict_by_quote = verdict_by_quote
+
+    async def generate(self, prompt: str, **_kwargs):
+        marker = "SURGERIES_JSON="
+        payload = json.loads(prompt.split(marker, 1)[1])
+        surgeries_out = []
+        for item in payload["surgeries"]:
+            matched_verdict = "not_lifesaving"
+            matched_citations = []
+            for doc in item["documents"]:
+                for quote, verdict in self._verdict_by_quote.items():
+                    if quote in doc["body"]:
+                        matched_verdict = verdict
+                        matched_citations = [{"document_ref": doc["document_ref"], "quote": quote}]
+                        break
+                if matched_citations:
+                    break
+            surgeries_out.append(
+                {
+                    "surgery_key": item["surgery_key"],
+                    "verdict": matched_verdict,
+                    "summary": "受控替身按原文核实",
+                    "citations": matched_citations,
+                    "missing_evidence": [],
+                }
+            )
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "schema_version": "lx0609-04-01-02-lifesaving-purpose-v1",
+                                "surgeries": surgeries_out,
+                            },
+                            ensure_ascii=False,
+                        )
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80},
+        }
+
+
+async def run(rule, rows, *, llm_client=None, expected_llm_calls=0):
     def reader(**kw):
         source = kw["source_key"]
         return SnapshotSourceRows.create(source_key=source, rows=tuple(rows.get(source, ())),
@@ -23,7 +74,7 @@ async def run(rule, rows):
         selected_rule_ids=(rule,), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, created_at="2026-06-20T12:00:00+08:00", row_reader=reader,
         additional_source_keys=tuple(rows))
-    kwargs = dict(rule_ids=(rule,), wrapper_rules=[], evidence_payload=None, llm_client=None,
+    kwargs = dict(rule_ids=(rule,), wrapper_rules=[], evidence_payload=None, llm_client=llm_client,
                   evidence_snapshot=session.snapshot, evidence_materials=session.materials,
                   decision_rule_ids=(rule,))
     if rule == LYMPH:
@@ -31,7 +82,7 @@ async def run(rule, rows):
             institute_id="I", patient_id="P", visit_id="V", source_schema=None, **kwargs)
     else:
         execution = await execute_luxian_0609_native_surgery_document_rules(**kwargs)
-    assert execution.llm_call_count == 0
+    assert execution.llm_call_count == expected_llm_calls
     reduced = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=execution.decisions, expected_rule_ids=(rule,), snapshot=session.snapshot,
         evidence_materials=session.materials)[0]
@@ -80,17 +131,20 @@ async def test_emergency_exception_does_not_cover_elective_surgery(mixed, revers
                        record_content="6月2日已实施急诊冠脉介入治疗。")]
     if mixed:
         records.append(surgery(8, record_content="6月8日择期实施腹腔镜胆囊切除术。"))
+    stub = _Controlled039StubClient({"本日因急性心梗行急诊冠脉介入治疗。": "lifesaving_confirmed"})
     result = await run(DISCUSSION, {"surgery_record":records[::-1] if reverse else records,
         "daily_course_record":[{"document_id":"C2", "record_time":"2026-06-02 08:00:00",
-                                "record_content":"本日因急性心梗行急诊冠脉介入治疗。"}]})
+                                "record_content":"本日因急性心梗行急诊冠脉介入治疗。"}]},
+        llm_client=stub, expected_llm_calls=1)
     assert result["status"] == ("non_compliant" if mixed else "not_applicable")
 
 
 async def test_mixed_emergency_and_complete_elective_discussion_keeps_selected_evidence():
+    stub = _Controlled039StubClient({"本次为紧急抢救生命手术。": "lifesaving_confirmed"})
     result = await run(DISCUSSION, {
         "surgery_record":[surgery(record_content="本次为紧急抢救生命手术。"), surgery(8)],
         "presurg_discussion":[discussion(7, record_content="择期胆囊手术讨论：张三、李四参加。")],
-    })
+    }, llm_client=stub, expected_llm_calls=1)
     assert result["status"] == "compliant"
     excerpts = [item.get("evidence_excerpt", "") for item in result["evidence"]]
     assert "择期胆囊手术讨论：张三、李四参加。" in excerpts
