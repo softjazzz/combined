@@ -2993,6 +2993,387 @@ async def test_typed_039_empty_discussion_without_emergency_mention_is_defect(
     assert result.llm_call_count == 0
 
 
+def _039_rescue_llm_response(surgeries: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "schema_version": "lx0609-04-01-02-lifesaving-purpose-v1",
+        "surgeries": surgeries,
+    }
+
+
+def _039_build_session(rows_by_source: dict[str, tuple[dict[str, object], ...]]):
+    rule = "LX0609-04-01-02"
+
+    def reader(**kwargs):
+        source_key = kwargs["source_key"]
+        return SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=rows_by_source.get(source_key, ()),
+            truncated=False,
+            limit_rows=50,
+        )
+
+    return build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(rule,),
+        institute_id="INST-01",
+        patient_id="PAT-01",
+        visit_id="VIS-01",
+        source_schema="cdm",
+        created_at="2026-01-05T00:00:00+08:00",
+        row_reader=reader,
+    )
+
+
+async def _039_run_end_to_end(
+    rows_by_source: dict[str, tuple[dict[str, object], ...]],
+    llm_client: object | None,
+):
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        finalize_luxian_0609_reduced_customer_result,
+    )
+    from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
+
+    rule = "LX0609-04-01-02"
+    session = _039_build_session(rows_by_source)
+    execution = await surgery_doc.execute_luxian_0609_native_surgery_document_rules(
+        rule_ids=(rule,),
+        wrapper_rules=[_wrapper(rule)],
+        evidence_payload=None,
+        llm_client=llm_client,
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+        decision_rule_ids=(rule,),
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=execution.decisions,
+        expected_rule_ids=(rule,),
+        snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )[0]
+    facts = dict(execution.customer_display_facts).get(rule)
+    finalized = finalize_luxian_0609_reduced_customer_result(
+        decision=reduced,
+        raw_customer_display_facts=facts,
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )
+    return session, execution, reduced, finalized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("summary_text", "model_verdict", "expected_status", "expected_reason"),
+    [
+        # 复审复现反例 1：“有急诊手术指征。”仅记术前指征，无实施抢救证据，不得直接豁免。
+        ("有急诊手术指征。", "insufficient", "data_gap", "semantic_extraction_unresolved"),
+        # 复审复现反例 2：“急诊手术：否。”明确填否，核实后应报缺术前讨论。
+        ("急诊手术：否。", "not_lifesaving", "non_compliant", "required_document_missing"),
+        # 复审复现反例 3：“如病情加重，可考虑急诊手术。”条件备选方案，不得豁免。
+        ("如病情加重，可考虑急诊手术。", "not_lifesaving", "non_compliant", "required_document_missing"),
+    ],
+)
+async def test_039_counterexamples_never_exempt_by_emergency_keyword(
+    summary_text: str,
+    model_verdict: str,
+    expected_status: str,
+    expected_reason: str,
+):
+    surgery_row = {
+        "document_id": "SYN-SURG-1",
+        "surgery_name": "腹腔镜胆囊切除术",
+        "surgeon": "张医生",
+        "surgery_begin_time": "2026-01-01 08:00:00+08",
+        "record_content": "本次行腹腔镜胆囊切除术，术程顺利。",
+    }
+    summary_row = {
+        "document_id": "SYN-SUM-1",
+        "record_time": "2026-01-01 07:00:00+08",
+        "record_content": summary_text,
+    }
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": model_verdict,
+                        "summary": f"术前小结仅写：{summary_text}",
+                        "citations": [{"document_ref": "d2", "quote": summary_text}],
+                        "missing_evidence": (
+                            ["危及生命的实际紧急抢救实施经过"] if model_verdict == "insufficient" else []
+                        ),
+                    }
+                ]
+            )
+        ]
+    )
+    session, execution, reduced, rendered = await _039_run_end_to_end(
+        {"surgery_record": (surgery_row,), "presurg_summary": (summary_row,)},
+        client,
+    )
+    assert reduced.final_state.value == expected_status
+    assert reduced.reason_code == expected_reason
+    assert rendered["status"] == expected_status
+    assert execution.llm_call_count == 1
+    assert reduced.final_state.value != "not_applicable"
+    assert "豁免待核" not in rendered["findings"]
+    assert "人工核实豁免" not in rendered["suggestion"]
+    ((surg_ref, _),) = session.materials.document_rows("surgery_record", snapshot=session.snapshot)
+    assert surg_ref in reduced.fact_refs
+
+
+@pytest.mark.asyncio
+async def test_039_lifesaving_narrative_without_literal_keyword_is_exempt_with_verified_quote():
+    """抢救经过明确但未出现“抢救生命”四字，受控模型核实并校验原句后豁免。"""
+    surgery_quote = "术中见升结肠穿孔伴大量粪便外漏，血压72/44mmHg，持续去甲肾上腺素升压维持循环，立即完成造瘘"
+    surgery_row = {
+        "document_id": "SYN-SURG-LIFE",
+        "surgery_name": "剖腹探查+升结肠造瘘术",
+        "surgeon": "李医生",
+        "surgery_begin_time": "2026-01-01 14:00:00+08",
+        "record_content": f"患者突发弥漫性腹膜炎。{surgery_quote}。",
+    }
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "肠穿孔伴低血压休克、持续升压下立即剖腹探查造瘘",
+                        "citations": [{"document_ref": "d1", "quote": surgery_quote}],
+                        "missing_evidence": [],
+                    }
+                ]
+            )
+        ]
+    )
+    session, execution, reduced, rendered = await _039_run_end_to_end(
+        {"surgery_record": (surgery_row,)},
+        client,
+    )
+    assert reduced.final_state.value == "not_applicable"
+    assert reduced.reason_code == "eligibility_not_met"
+    assert rendered["status"] == "not_applicable"
+    assert execution.llm_call_count == 1
+    assert execution.total_tokens == 88
+    ((surg_ref, _),) = session.materials.document_rows("surgery_record", snapshot=session.snapshot)
+    assert surg_ref in reduced.fact_refs
+    assert "以紧急抢救生命为目的" in rendered["findings"] or "急诊抢救手术" in rendered["findings"]
+
+
+@pytest.mark.asyncio
+async def test_039_planned_elective_turning_acute_lifesaving_rescue_is_exempt():
+    """术前原计划择期、后来病情突变并实际抢救，按实际实施目的豁免。"""
+    course_quote = "术前夜间患者病情突变，突发腹腔大出血伴血压测不出，立即送手术室紧急开腹止血"
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-ACUTE",
+                "surgery_name": "剖腹探查止血术",
+                "surgeon": "王医生",
+                "surgery_begin_time": "2026-01-02 02:30:00+08",
+                "record_content": "术中见腹腔积血2500ml，紧急结扎出血血管并大量输血升压。",
+            },
+        ),
+        "presurg_summary": (
+            {
+                "document_id": "SYN-SUM-ELECTIVE",
+                "record_time": "2026-01-01 16:00:00+08",
+                "record_content": "原拟择期行腹腔镜手术。",
+            },
+        ),
+        "daily_course_record": (
+            {
+                "document_id": "SYN-COURSE-ACUTE",
+                "record_time": "2026-01-02 02:10:00+08",
+                "record_content": f"{course_quote}。",
+            },
+        ),
+    }
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "原计划择期，术前突发大出血休克遂紧急开腹止血",
+                        "citations": [{"document_ref": "d2", "quote": course_quote}],
+                        "missing_evidence": [],
+                    }
+                ]
+            )
+        ]
+    )
+    session, execution, reduced, _rendered = await _039_run_end_to_end(rows, client)
+    assert reduced.final_state.value == "not_applicable"
+    assert reduced.reason_code == "eligibility_not_met"
+    assert execution.llm_call_count == 1
+    ((course_ref, _),) = session.materials.document_rows("daily_course_record", snapshot=session.snapshot)
+    assert course_ref in reduced.fact_refs
+
+
+@pytest.mark.asyncio
+async def test_039_complete_discussion_with_surgeon_makes_zero_llm_calls_even_with_rescue_docs():
+    """讨论齐且术者参加时，即使存在抢救记录与急诊字样也直接判符合且模型调用 0 次。"""
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-OK",
+                "surgery_name": "急诊剖腹探查术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 10:00:00+08",
+                "record_content": "患者休克危重，立即急诊手术。",
+            },
+        ),
+        "rescue_record": (
+            {
+                "document_id": "SYN-RESCUE-OK",
+                "record_time": "2026-01-01 09:30:00+08",
+                "record_content": "休克抢救记录。",
+            },
+        ),
+        "presurg_discussion": (
+            {
+                "document_id": "SYN-DISC-OK",
+                "record_time": "2026-01-01 09:00:00+08",
+                "discuss_staff": "张医生、刘主任医师",
+                "record_content": "术前讨论记录，术者张医生参加。",
+            },
+        ),
+    }
+
+    class _ForbiddenClient:
+        async def generate(self, *_args, **_kwargs):
+            raise AssertionError("讨论齐且术者参加时不得调用模型")
+
+    session, execution, reduced, rendered = await _039_run_end_to_end(rows, _ForbiddenClient())
+    assert reduced.final_state.value == "compliant"
+    assert reduced.reason_code == "requirement_satisfied"
+    assert rendered["status"] == "compliant"
+    assert execution.llm_call_count == 0
+    ((disc_ref, _),) = session.materials.document_rows("presurg_discussion", snapshot=session.snapshot)
+    assert disc_ref in reduced.fact_refs
+
+
+@pytest.mark.asyncio
+async def test_039_two_surgeries_one_lifesaving_cannot_hide_second_surgery_defect():
+    """同次住院两台手术只有一台符合抢救例外：仍报第二台已证实的缺陷，且遵守单次调用上限。"""
+    s1_quote = "突发消化道穿孔伴休克，持续升压下紧急剖腹探查修补"
+    s2_quote = "本次择期行胆囊切除术，急诊手术：否"
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-E1",
+                "surgery_id": "OP-1",
+                "surgery_name": "胃穿孔修补术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 08:00:00+08",
+                "record_content": f"{s1_quote}。",
+            },
+            {
+                "document_id": "SYN-SURG-E2",
+                "surgery_id": "OP-2",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgeon": "李医生",
+                "surgery_begin_time": "2026-01-04 09:00:00+08",
+                "record_content": f"{s2_quote}。",
+            },
+        ),
+    }
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "穿孔休克紧急修补",
+                        "citations": [{"document_ref": "d1", "quote": s1_quote}],
+                        "missing_evidence": [],
+                    },
+                    {
+                        "surgery_key": "S2",
+                        "verdict": "not_lifesaving",
+                        "summary": "择期胆囊切除术",
+                        "citations": [{"document_ref": "d2", "quote": s2_quote}],
+                        "missing_evidence": [],
+                    },
+                ]
+            )
+        ]
+    )
+    session, execution, reduced, rendered = await _039_run_end_to_end(rows, client)
+    assert reduced.final_state.value == "non_compliant"
+    assert reduced.reason_code == "required_document_missing"
+    assert rendered["status"] == "non_compliant"
+    assert execution.llm_call_count == 1
+    surg_refs = {row["document_id"]: ref for ref, row in session.materials.document_rows("surgery_record", snapshot=session.snapshot)}
+    assert surg_refs["SYN-SURG-E2"] in reduced.fact_refs
+    assert surg_refs["SYN-SURG-E1"] not in reduced.fact_refs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper_kind", ["hallucinated_quote", "cross_surgery_ref"])
+async def test_039_invalid_or_cross_surgery_citation_returns_technical_error(tamper_kind: str):
+    """模型引文不存在或来自另一台手术时，必须判引文校验失败，不得判临床缺陷或豁免。"""
+    s1_quote = "突发消化道穿孔伴休克，持续升压下紧急剖腹探查"
+    s2_quote = "本次择期行胆囊切除术，急诊手术：否"
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-C1",
+                "surgery_id": "OP-C1",
+                "surgery_name": "胃穿孔修补术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 08:00:00+08",
+                "record_content": f"{s1_quote}。",
+            },
+            {
+                "document_id": "SYN-SURG-C2",
+                "surgery_id": "OP-C2",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgeon": "李医生",
+                "surgery_begin_time": "2026-01-04 09:00:00+08",
+                "record_content": f"{s2_quote}。",
+            },
+        ),
+    }
+    if tamper_kind == "hallucinated_quote":
+        s2_citations = [{"document_ref": "d2", "quote": "原文中根本不存在的捏造抢救经过句子"}]
+    else:
+        # 把第一台手术 d1 的引文借用给第二台手术 S2（跨台引文）
+        s2_citations = [{"document_ref": "d1", "quote": s1_quote}]
+
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "第一台穿孔休克抢救",
+                        "citations": [{"document_ref": "d1", "quote": s1_quote}],
+                        "missing_evidence": [],
+                    },
+                    {
+                        "surgery_key": "S2",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "试图用无效或跨台引文豁免第二台",
+                        "citations": s2_citations,
+                        "missing_evidence": [],
+                    },
+                ]
+            )
+        ]
+    )
+    _session, execution, reduced, rendered = await _039_run_end_to_end(rows, client)
+    assert reduced.final_state.value == "technical_error"
+    assert reduced.reason_code == "model_invalid_output"
+    assert rendered["status"] == "technical_error"
+    assert execution.llm_call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_typed_039_multiple_surgeries_with_complete_empty_discussion_is_non_compliant(
     monkeypatch,
@@ -3428,27 +3809,42 @@ def test_029_endoscopic_only_procedures_need_no_preop_summary(record_names, exem
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("daily_text", "expected_reason"),
+    ("daily_text", "model_verdict", "expected_reason"),
     [
-        # 用户口径（2026-10-20，1019 C15）：病程写明急诊介入，属于039急诊抢救例外。
-        ("于11:00送患者到导管室急诊行冠脉造影＋必要时支架置入。", "emergency_rescue_exception"),
-        ("患者既往于外院急诊行PCI术，现病情平稳。", "preop_discussion_missing"),
-        ("患者由急诊科收入，完善检查后择期手术。", "preop_discussion_missing"),
+        # 关键词仅用于定位候选材料，不能直接豁免；经受控模型核实与引文校验后按原文结果判定。
+        ("于11:00送患者到导管室急诊行冠脉造影＋必要时支架置入。", "lifesaving_confirmed", "eligibility_not_met"),
+        ("患者既往于外院急诊行PCI术，现病情平稳。", "not_lifesaving", "preop_discussion_missing"),
+        ("患者由急诊科收入，完善检查后择期手术。", "not_lifesaving", "preop_discussion_missing"),
     ],
 )
-async def test_typed_039_course_emergency_intervention_is_rescue_exception(
-    daily_text, expected_reason
+async def test_typed_039_course_emergency_intervention_requires_controlled_llm_verification(
+    daily_text, model_verdict, expected_reason
 ):
     session = _typed_session(
         discussion_mode="empty",
         selected_rule_ids=("LX0609-04-01-02",),
         daily_text=daily_text,
     )
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": model_verdict,
+                        "summary": daily_text,
+                        "citations": [{"document_ref": "d1", "quote": daily_text}],
+                        "missing_evidence": [],
+                    }
+                ]
+            )
+        ]
+    )
     result = await surgery_doc.execute_luxian_0609_native_surgery_document_rules(
         rule_ids=("LX0609-04-01-02",),
         wrapper_rules=[_wrapper("LX0609-04-01-02")],
         evidence_payload=None,
-        llm_client=_Client([]),
+        llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
         decision_rule_ids=("LX0609-04-01-02",),
@@ -3457,6 +3853,501 @@ async def test_typed_039_course_emergency_intervention_is_rescue_exception(
     outcome_reason = dict(result.customer_display_facts).get("LX0609-04-01-02", {}).get(
         "failure_kind", result.decisions[0].reason_code
     )
-    expected = "eligibility_not_met" if expected_reason == "emergency_rescue_exception" else expected_reason
-    assert outcome_reason == expected
+    assert outcome_reason == expected_reason
+    assert result.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_039_timeout_and_conflict_and_missing_staff_and_surgeon_absent():
+    """补齐模型超时、记录冲突、讨论人员缺失（0调用）与术者未参加（非抢救）端到端断言。"""
+    # 1) 讨论存在但参与人员字段缺失：保持资料不足，0 次模型调用，不得报“术者未参加”。
+    class _ForbiddenClient:
+        async def generate(self, *_args, **_kwargs):
+            raise AssertionError("讨论人员字段缺失时不得调用模型")
+
+    _s1, exec_missing_staff, red_missing_staff, _ren = await _039_run_end_to_end(
+        {
+            "surgery_record": (
+                {
+                    "document_id": "SYN-SURG-MS",
+                    "surgery_name": "急诊剖腹探查术",
+                    "surgeon": "张医生",
+                    "surgery_begin_time": "2026-01-01 10:00:00+08",
+                    "record_content": "患者休克危重，立即急诊手术。",
+                },
+            ),
+            "presurg_discussion": (
+                {
+                    "document_id": "SYN-DISC-MS",
+                    "record_time": "2026-01-01 09:00:00+08",
+                    "discuss_staff": "",
+                    "record_content": "术前讨论记录。",
+                },
+            ),
+        },
+        _ForbiddenClient(),
+    )
+    assert red_missing_staff.final_state.value == "data_gap"
+    assert exec_missing_staff.llm_call_count == 0
+
+    # 2) 术者未参加 + 急诊手术：否 → 报 surgeon_not_in_preop_discussion
+    not_emerg_quote = "急诊手术：否，本次择期行胆囊切除术"
+    _s2, exec_absent, red_absent, ren_absent = await _039_run_end_to_end(
+        {
+            "surgery_record": (
+                {
+                    "document_id": "SYN-SURG-SA",
+                    "surgery_name": "腹腔镜胆囊切除术",
+                    "surgeon": "张医生",
+                    "surgery_begin_time": "2026-01-01 10:00:00+08",
+                    "record_content": f"{not_emerg_quote}。",
+                },
+            ),
+            "presurg_discussion": (
+                {
+                    "document_id": "SYN-DISC-SA",
+                    "record_time": "2026-01-01 09:00:00+08",
+                    "discuss_staff": "李主任医师、王主治医师",
+                    "record_content": "术前讨论记录。",
+                },
+            ),
+        },
+        _Client(
+            [
+                _039_rescue_llm_response(
+                    [
+                        {
+                            "surgery_key": "S1",
+                            "verdict": "not_lifesaving",
+                            "summary": "明确非急诊择期手术",
+                            "citations": [{"document_ref": "d1", "quote": not_emerg_quote}],
+                            "missing_evidence": [],
+                        }
+                    ]
+                )
+            ]
+        ),
+    )
+    assert red_absent.final_state.value == "non_compliant"
+    assert red_absent.reason_code == "requirement_violated"
+    assert ren_absent["status"] == "non_compliant"
+    assert "术者未在讨论参加人员中" in ren_absent["findings"]
+    assert "术者未在讨论参加人员中" in ren_absent["evidence"]
+    assert exec_absent.llm_call_count == 1
+
+    # 3) 两份同台记录冲突 → data_gap，说明哪两类记录冲突，不生成人工核实豁免任务
+    q_surg = "本次为择期胆囊切除术，非急诊手术"
+    q_course = "患者突发休克伴消化道大出血，立即紧急手术抢救"
+    _s3, exec_conflict, red_conflict, ren_conflict = await _039_run_end_to_end(
+        {
+            "surgery_record": (
+                {
+                    "document_id": "SYN-SURG-CF",
+                    "surgery_name": "胆囊切除术",
+                    "surgeon": "张医生",
+                    "surgery_begin_time": "2026-01-01 10:00:00+08",
+                    "record_content": f"{q_surg}。",
+                },
+            ),
+            "daily_course_record": (
+                {
+                    "document_id": "SYN-COURSE-CF",
+                    "record_time": "2026-01-01 09:30:00+08",
+                    "record_content": f"{q_course}。",
+                },
+            ),
+        },
+        _Client(
+            [
+                _039_rescue_llm_response(
+                    [
+                        {
+                            "surgery_key": "S1",
+                            "verdict": "conflict",
+                            "summary": "手术记录称择期非急诊，日常病程称休克紧急手术抢救",
+                            "citations": [
+                                {"document_ref": "d1", "quote": q_surg},
+                                {"document_ref": "d2", "quote": q_course},
+                            ],
+                            "missing_evidence": [],
+                        }
+                    ]
+                )
+            ]
+        ),
+    )
+    assert red_conflict.final_state.value == "data_gap"
+    assert red_conflict.reason_code == "semantic_extraction_unresolved"
+    assert ren_conflict["status"] == "data_gap"
+    assert "手术记录与日常病程记录" in ren_conflict["findings"]
+    assert "手术记录与日常病程记录" in ren_conflict["customer_message"]
+    assert ren_conflict["data_gap_details"]["reason_label"] == "手术实施目的记录冲突"
+    assert "人工核实豁免" not in ren_conflict["suggestion"]
+    assert exec_conflict.llm_call_count == 1
+
+    # 4) 模型超时 → technical_error / model_timeout，不判临床缺陷或豁免
+    class _TimeoutClient:
+        async def generate(self, *_args, **_kwargs):
+            raise TimeoutError("llm timed out")
+
+    _s4, exec_timeout, red_timeout, ren_timeout = await _039_run_end_to_end(
+        {
+            "surgery_record": (
+                {
+                    "document_id": "SYN-SURG-TO",
+                    "surgery_name": "急诊剖腹探查术",
+                    "surgeon": "张医生",
+                    "surgery_begin_time": "2026-01-01 10:00:00+08",
+                    "record_content": "患者休克危重，立即急诊手术。",
+                },
+            ),
+        },
+        _TimeoutClient(),
+    )
+    assert red_timeout.final_state.value == "technical_error"
+    assert red_timeout.reason_code == "model_timeout"
+    assert ren_timeout["status"] == "technical_error"
+    assert exec_timeout.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_039_redacted_placeholder_quote_grounds_via_official_locator():
+    """脱敏后含 [患者姓名已脱敏] 占位的真实原句必须通过官方定位器回映校验，不得误报 model_invalid_output。"""
+    from app.services.luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
+
+    raw_text = "入ICU记录 欧阳建国，男，68岁，因升结肠穿孔感染性休克，持续去甲肾上腺素升压下急行剖腹探查造瘘。"
+    redacted_quote = "入ICU记录 [患者姓名已脱敏]，男，68岁，因升结肠穿孔感染性休克，持续去甲肾上腺素升压下急行剖腹探查造瘘"
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-REDACT",
+                "surgery_name": "升结肠造瘘术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 15:00:00+08",
+                "record_content": "完成升结肠造瘘术。",
+            },
+        ),
+        "daily_course_record": (
+            {
+                "document_id": "SYN-COURSE-REDACT",
+                "record_time": "2026-01-01 18:00:00+08",
+                "record_content": raw_text,
+            },
+        ),
+    }
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "肠穿孔休克持续升压紧急造瘘",
+                        "citations": [{"document_ref": "d2", "quote": redacted_quote}],
+                        "missing_evidence": [],
+                    }
+                ]
+            )
+        ]
+    )
+    with luxian_0609_case_identity_scope(
+        case_coordinates=("INST-01", "PAT-01", "VIS-01"),
+        identity_provider=lambda: ("欧阳建国",),
+    ):
+        _session, execution, reduced, finalized = await _039_run_end_to_end(rows, client)
+
+    assert "欧阳建国" not in client.prompts[0]
+    assert "[患者姓名已脱敏]" in client.prompts[0]
+    assert reduced.final_state.value == "not_applicable"
+    assert finalized["status"] == "not_applicable"
+    assert finalized["customer_display_facts"]["verification_kind"] == (
+        "emergency_lifesaving_surgery_verified"
+    )
+    assert execution.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_039_multi_surgery_excludes_shared_discharge_record_from_per_event_whitelist():
+    """多台住院场景不得把全院共享出院记录塞进第二台择期手术白名单，防止跨台豁免绕过。"""
+    s1_quote = "1月1日因胃穿孔休克持续升压行紧急胃穿孔修补术"
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-M1",
+                "surgery_id": "OP-M1",
+                "surgery_name": "胃穿孔修补术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 08:00:00+08",
+                "record_content": f"{s1_quote}。",
+            },
+            {
+                "document_id": "SYN-SURG-M2",
+                "surgery_id": "OP-M2",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgeon": "李医生",
+                "surgery_begin_time": "2026-01-05 09:00:00+08",
+                "record_content": "本次行腹腔镜胆囊切除术，术程顺利。",
+            },
+        ),
+        "discharge_record": (
+            {
+                "document_id": "SYN-DISCH-SHARED",
+                "record_time": "2026-01-10 10:00:00+08",
+                "record_content": (
+                    f"{s1_quote}；另于2026-01-05行腹腔镜胆囊切除术，术后恢复出院。"
+                ),
+            },
+        ),
+    }
+    # 只有 S1 有急诊信号，S2 无急诊信号（共享出院记录已排除），模型仅收到 S1，且 S2 仍判缺术前讨论。
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "第一台胃穿孔休克紧急抢救",
+                        "citations": [{"document_ref": "d1", "quote": s1_quote}],
+                        "missing_evidence": [],
+                    }
+                ]
+            )
+        ]
+    )
+    _session, execution, reduced, finalized = await _039_run_end_to_end(rows, client)
+    assert "SYN-DISCH-SHARED" not in client.prompts[0]
+    assert "腹腔镜胆囊切除术" not in client.prompts[0]
+    assert reduced.final_state.value == "non_compliant"
+    assert finalized["status"] == "non_compliant"
+    assert execution.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_039_privacy_context_error_returns_privacy_guard_blocked_without_calling_llm():
+    """隐私身份上下文异常时必须在送模前拦截并收敛为 technical_error / privacy_guard_blocked。"""
+    from app.services.luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
+
+    def broken_provider():
+        raise RuntimeError("identity lookup failed")
+
+    class _ForbiddenClient:
+        async def generate(self, *_args, **_kwargs):
+            raise AssertionError("隐私上下文异常时绝不能发起模型调用")
+
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-PRIV",
+                "surgery_name": "急诊剖腹探查术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 10:00:00+08",
+                "record_content": "患者休克危重，立即急诊手术。",
+            },
+        ),
+    }
+    with luxian_0609_case_identity_scope(
+        case_coordinates=("INST-01", "PAT-01", "VIS-01"),
+        identity_provider=broken_provider,
+    ):
+        _session, execution, reduced, finalized = await _039_run_end_to_end(
+            rows, _ForbiddenClient()
+        )
+
+    assert reduced.final_state.value == "technical_error"
+    assert reduced.reason_code == "privacy_guard_blocked"
+    assert finalized["status"] == "technical_error"
+    assert execution.llm_call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_039_conflict_single_citation_and_non_adjacent_quote_rejected():
+    """单文档 conflict 与跨句拼接引文均须被程序判 model_invalid_output。"""
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-SURG-VAL",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-01-01 10:00:00+08",
+                "record_content": "第一句写急诊手术指征。中间隔着无关常规描述内容。末尾写术后安返病房。",
+            },
+        ),
+    }
+    # 1) conflict 仅有 1 条引文（不足 2 份独立文书）
+    _s1, exec1, red1, fin1 = await _039_run_end_to_end(
+        rows,
+        _Client(
+            [
+                _039_rescue_llm_response(
+                    [
+                        {
+                            "surgery_key": "S1",
+                            "verdict": "conflict",
+                            "summary": "仅引用单份文书宣称冲突",
+                            "citations": [{"document_ref": "d1", "quote": "第一句写急诊手术指征"}],
+                            "missing_evidence": [],
+                        }
+                    ]
+                )
+            ]
+        ),
+    )
+    assert red1.final_state.value == "technical_error"
+    assert red1.reason_code == "model_invalid_output"
+    assert fin1["status"] == "technical_error"
+    assert exec1.llm_call_count == 1
+
+    # 2) 非相邻两句拼接成一条引文
+    _s2, exec2, red2, fin2 = await _039_run_end_to_end(
+        rows,
+        _Client(
+            [
+                _039_rescue_llm_response(
+                    [
+                        {
+                            "surgery_key": "S1",
+                            "verdict": "lifesaving_confirmed",
+                            "summary": "拼接非相邻句子",
+                            "citations": [
+                                {
+                                    "document_ref": "d1",
+                                    "quote": "第一句写急诊手术指征。末尾写术后安返病房",
+                                }
+                            ],
+                            "missing_evidence": [],
+                        }
+                    ]
+                )
+            ]
+        ),
+    )
+    assert red2.final_state.value == "technical_error"
+    assert red2.reason_code == "model_invalid_output"
+    assert fin2["status"] == "technical_error"
+    assert exec2.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_039_budget_overflow_dropping_key_rescue_doc_returns_candidate_scope_incomplete():
+    """送模预算超限导致关键抢救/线索文书被丢弃时，须 fail-closed 返回 candidate_scope_incomplete。"""
+    from app.services.luxian_0609.preop_discussion_rescue_verification import (
+        RescueCandidateDocument,
+        SurgeryRescueCandidate,
+        verify_surgeries_lifesaving_purpose,
+    )
+
+    docs = tuple(
+        RescueCandidateDocument(
+            document_ref=f"ref-{idx}",
+            source_key="daily_course_record",
+            document_title=f"病程-{idx}",
+            record_time=f"2026-01-01 10:{idx:02d}:00",
+            body=("患者休克危重需立即抢救手术。" + "临床观察记录。" * 400),
+        )
+        for idx in range(14)
+    )
+    candidate = SurgeryRescueCandidate(
+        event_index=1,
+        surgery_key="S1",
+        surgery_name="急诊剖腹探查术",
+        surgery_begin_time="2026-01-01 10:00:00",
+        documents=docs,
+    )
+
+    class _ForbiddenClient:
+        async def generate(self, *_args, **_kwargs):
+            raise AssertionError("预算丢弃关键文书时不得继续送模")
+
+    result = await verify_surgeries_lifesaving_purpose((candidate,), _ForbiddenClient())
+    assert result.state == "data_gap"
+    assert result.reason_code == "candidate_scope_incomplete"
     assert result.llm_call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_039_reads_cdm_surgery_process_and_ranks_same_day_course_above_older_courses():
+    """真实 CDM 手术经过存放在 surgery_process 且开始时间带 +00 偏移时，须读取完整经过并优先手术当日病程。"""
+    proc_quote = "术中使用去甲肾上腺素等药物维持患者生命体征"
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-CDM-SURG",
+                "surgery_name": "升结肠造瘘术+剖腹探查术",
+                "surgeon": "张医生",
+                "surgery_begin_time": "2026-07-01 07:25:00+00",
+                "record_content": "手术记录标题",
+                "surgery_process": f"术中见升结肠穿孔，{proc_quote}。",
+            },
+        ),
+        "daily_course_record": (
+            {
+                "document_id": "SYN-OLD-COURSE",
+                "record_time": "2026-06-28 19:35:00",
+                "document_title": "危急值处理记录",
+                "record_content": "三日前低钾危急值急诊处理。",
+            },
+            {
+                "document_id": "SYN-DAY-ICU",
+                "record_time": "2026-07-01 20:12:00",
+                "document_title": "入ICU记录",
+                "record_content": "术后因感染性休克、生命体征极不稳定转入ICU持续升压抢救。",
+            },
+        ),
+    }
+    client = _Client(
+        [
+            _039_rescue_llm_response(
+                [
+                    {
+                        "surgery_key": "S1",
+                        "verdict": "lifesaving_confirmed",
+                        "summary": "肠穿孔伴休克，术中持续升压维持生命体征",
+                        "citations": [{"document_ref": "d1", "quote": proc_quote}],
+                        "missing_evidence": [],
+                    }
+                ]
+            )
+        ]
+    )
+    _session, execution, reduced, finalized = await _039_run_end_to_end(rows, client)
+    assert proc_quote in client.prompts[0]
+    assert client.prompts[0].index("入ICU记录") < client.prompts[0].index("三日前低钾危急值")
+    assert reduced.final_state.value == "not_applicable"
+    assert finalized["status"] == "not_applicable"
+    assert execution.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_039_postop_discussion_rejected_with_two_digit_utc_offset_surgery_time():
+    """真实 CDM 两位时区偏移 (+00) 的手术开始时间仍须拦截术后补写讨论记录，不得误判合规。"""
+    rows = {
+        "surgery_record": (
+            {
+                "document_id": "SYN-POSTOP-SURG",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgeon": "张医生",
+                # 07:25+00 == 15:25+08；术后 18:00 补写的讨论不得算作术前讨论。
+                "surgery_begin_time": "2026-07-01 07:25:00+00",
+                "record_content": "本次行腹腔镜胆囊切除术，术程顺利。",
+            },
+        ),
+        "presurg_discussion": (
+            {
+                "document_id": "SYN-POSTOP-DISC",
+                "record_time": "2026-07-01 18:00:00",
+                "discuss_staff": "张医生、李主任",
+                "record_content": "术后补写讨论记录。",
+            },
+        ),
+    }
+
+    class _ForbiddenClient:
+        async def generate(self, *_args, **_kwargs):
+            raise AssertionError("无急诊线索的择期手术不应调用模型")
+
+    _session, execution, reduced, finalized = await _039_run_end_to_end(rows, _ForbiddenClient())
+    assert reduced.final_state.value == "non_compliant"
+    assert reduced.reason_code == "required_document_missing"
+    assert finalized["status"] == "non_compliant"
+    assert execution.llm_call_count == 0

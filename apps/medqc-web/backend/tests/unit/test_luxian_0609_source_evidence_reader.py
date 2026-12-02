@@ -165,6 +165,10 @@ def test_063_snapshot_reader_projects_mr_diagnosis_identity_order_and_type(
         assert f'"{field}"' in sql
 
 
+def test_anesthesia_method_is_available_from_performed_surgery_projection() -> None:
+    assert "anesthesia_method" in source_evidence_reader._SNAPSHOT_SOURCE_FIELDS["surgery_record"]
+
+
 def test_063_discharge_diagnosis_snapshot_projection_keeps_type_field() -> None:
     assert "diagnosis_type" in source_evidence_reader._NATIVE_SOURCE_FIELDS[
         "discharge_record_diagnosis"

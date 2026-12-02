@@ -2725,7 +2725,7 @@
     "execution_domain": "luxian_0609",
     "doc_scope": "跨文书加语义判断",
     "rule_version": "2026-06-09",
-    "prompt_version": "luxian-0609-synthetic-v1",
+    "prompt_version": "lx0609-04-01-02-lifesaving-purpose-v1",
     "mapped_rule_ids": ["LX-019", "SC-082"],
     "primary_execution_rule_id": "LX-019",
     "implementation_status": "needs_cross_document",

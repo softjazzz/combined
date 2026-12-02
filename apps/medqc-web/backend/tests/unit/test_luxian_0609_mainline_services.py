@@ -2686,7 +2686,7 @@ async def test_paused_040_flag_off_does_not_restore_legacy_rules(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_restored_029_dispatch_keeps_other_paused_surgery_rules_out(monkeypatch):
-    await _assert_restored_surgery_public_entry(monkeypatch, ("LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-03-01"), settings_overrides={})
+    await _assert_restored_surgery_public_entry(monkeypatch, ("LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-01-04"), settings_overrides={})
 
 
 @pytest.mark.asyncio
@@ -3192,6 +3192,7 @@ async def test_remaining_native_families_bypass_all_legacy_rules_and_keep_custom
     assert calls == [
         ("course_quality", ("LX0609-02-01-03", "LX0609-02-01-04", "LX0609-02-01-05", "LX0609-12-01-01", "LX0609-12-01-02", "LX0609-01-01-02")),
         ("surgery_gate", ("LX0609-04-02-01",)),
+        ("surgery_document", ("LX0609-04-04-03", "LX0609-04-01-02")),
     ]
     assert [item["rule_id"] for item in result["evaluation_results"]] == selected
     assert [

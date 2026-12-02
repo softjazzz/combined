@@ -2547,8 +2547,33 @@
         "presurg_discussion"
       ],
       "expected_executor": "surgery_document",
-      "decision_authority": "program_only",
-      "max_llm_calls_per_rule": 0
+      "decision_authority": "program_then_optional_llm",
+      "max_llm_calls_per_rule": 1,
+      "semantic_contract": {
+        "minimal_input": {
+          "documents": [
+            "surgery_record",
+            "rescue_record",
+            "daily_course_record",
+            "presurg_summary",
+            "discharge_record"
+          ],
+          "facts": [
+            "急诊抢救标志",
+            "术者"
+          ]
+        },
+        "controlled_status_enum": [
+          "compliant",
+          "non_compliant",
+          "not_applicable",
+          "data_gap",
+          "technical_error",
+          "evaluation_unknown",
+          "not_executed"
+        ],
+        "max_llm_calls_per_rule": 1
+      }
     },
     {
       "rule_id": "LX0609-04-01-03",

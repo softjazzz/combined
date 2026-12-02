@@ -254,7 +254,35 @@ def _safe_038(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_039_CONFLICT_SOURCE_LABELS = frozenset(
+    {"手术记录", "抢救记录", "日常病程记录", "术前小结", "出院记录"}
+)
+
+
 def _safe_039(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    if (
+        raw.get("verification_kind") == "emergency_lifesaving_surgery_verified"
+        and raw.get("performed_surgery_confirmed") is True
+        and raw.get("rescue_purpose_verified") is True
+    ):
+        return {
+            "verification_kind": "emergency_lifesaving_surgery_verified",
+            "performed_surgery_confirmed": True,
+            "rescue_purpose_verified": True,
+        }
+    if raw.get("failure_kind") == "rescue_evidence_conflict":
+        sources = raw.get("conflict_sources")
+        safe_sources = (
+            list(dict.fromkeys(s for s in sources if isinstance(s, str) and s in _039_CONFLICT_SOURCE_LABELS))
+            if isinstance(sources, list)
+            else []
+        )
+        return {
+            "failure_kind": "rescue_evidence_conflict",
+            "conflict_sources": safe_sources,
+        }
+    if raw.get("failure_kind") == "rescue_evidence_insufficient":
+        return {"failure_kind": "rescue_evidence_insufficient"}
     common = {
         "performed_surgery_confirmed": True,
         "emergency_rescue_exception_absent": True,
@@ -605,6 +633,9 @@ def surgery_document_customer_fact_status_is_valid(
         "preop_discussion_surgeon_participation_confirmed": "compliant",
         "surgeon_not_in_preop_discussion": "non_compliant",
         "preop_discussion_missing": "non_compliant",
+        "emergency_lifesaving_surgery_verified": "not_applicable",
+        "rescue_evidence_conflict": "data_gap",
+        "rescue_evidence_insufficient": "data_gap",
         "preop_content_complete": "compliant",
         "preop_content_incomplete": "non_compliant",
         "preop_surgery_association_ambiguous": "data_gap",

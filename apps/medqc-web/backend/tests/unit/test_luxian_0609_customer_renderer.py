@@ -747,6 +747,42 @@ def test_071_reason_specific_data_gap_copy_is_factual(
     assert "当前未读取到经治医师变更事件" not in rendered["evidence"]
 
 
+def test_preop_discussion_emergency_indication_explains_data_gap_without_manual_review_task() -> None:
+    decision = reduce_luxian_0609_rule_decision(RuleDecision(
+        rule_id="LX0609-04-01-02", snapshot_hash=SNAPSHOT_HASH,
+        applicability=ApplicabilityState.UNKNOWN, evidence_state=EvidenceState.DATA_GAP,
+        qc_direction=QcDirection.UNKNOWN, reason_code="semantic_extraction_unresolved",
+        fact_refs=(FACT_REF,), evaluator_version="synthetic",
+    ))
+    rendered = render_luxian_0609_customer_result(decision=decision)
+    assert rendered["status"] == "data_gap"
+    assert rendered["findings"] == "手术实施目的资料不足"
+    assert "紧急抢救生命" in rendered["evidence"]
+    assert "豁免待核" not in rendered["findings"]
+    assert "人工核实豁免" not in rendered["suggestion"]
+
+    conflict_finding = customer_finding_from_controlled_facts(
+        rule_id="LX0609-04-01-02",
+        facts={
+            "failure_kind": "rescue_evidence_conflict",
+            "conflict_sources": ["手术记录", "日常病程记录"],
+        },
+    )
+    assert "手术记录与日常病程记录" in conflict_finding
+    assert "冲突" in conflict_finding
+
+    exempt_finding = customer_finding_from_controlled_facts(
+        rule_id="LX0609-04-01-02",
+        facts={
+            "verification_kind": "emergency_lifesaving_surgery_verified",
+            "performed_surgery_confirmed": True,
+            "rescue_purpose_verified": True,
+        },
+    )
+    assert "以紧急抢救生命为目的" in exempt_finding
+    assert "不适用术前讨论记录核对" in exempt_finding
+
+
 def test_069_source_unavailable_copy_identifies_institution_source_gap() -> None:
     decision = reduce_luxian_0609_rule_decision(
         RuleDecision(
@@ -3427,6 +3463,54 @@ def test_008_severity_course_gap_renders_specific_finding() -> None:
 ])
 def test_039_defects_render_specific_findings(facts, expected) -> None:
     assert customer_finding_from_controlled_facts(rule_id="LX0609-04-01-02", facts=facts) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_facts", "status", "expected_substring"),
+    [
+        (
+            {
+                "verification_kind": "emergency_lifesaving_surgery_verified",
+                "performed_surgery_confirmed": True,
+                "rescue_purpose_verified": True,
+            },
+            "not_applicable",
+            "以紧急抢救生命为目的",
+        ),
+        (
+            {
+                "failure_kind": "rescue_evidence_conflict",
+                "conflict_sources": ["手术记录", "日常病程记录"],
+            },
+            "data_gap",
+            "手术记录与日常病程记录",
+        ),
+        (
+            {"failure_kind": "rescue_evidence_insufficient"},
+            "data_gap",
+            "资料不足以定性",
+        ),
+    ],
+)
+def test_039_controlled_lifesaving_facts_pass_mapping_and_renderer(
+    raw_facts, status, expected_substring
+) -> None:
+    from app.services.luxian_0609.surgery_document_result_mapping import (
+        safe_surgery_document_customer_display_facts,
+        surgery_document_customer_fact_status_is_valid,
+    )
+
+    safe = safe_surgery_document_customer_display_facts(
+        rule_id="LX0609-04-01-02", raw=raw_facts
+    )
+    assert safe is not None
+    assert surgery_document_customer_fact_status_is_valid(
+        rule_id="LX0609-04-01-02", status=status, safe_facts=safe
+    )
+    finding = customer_finding_from_controlled_facts(
+        rule_id="LX0609-04-01-02", facts=safe
+    )
+    assert expected_substring in finding
 
 
 def test_011_result_recorded_after_24_hours_is_described_as_late_not_missing() -> None:
