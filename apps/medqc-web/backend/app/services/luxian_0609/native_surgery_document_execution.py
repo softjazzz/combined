@@ -936,38 +936,119 @@ def _039_linked_event(
     return next(iter(timed)) if len(timed) == 1 else None
 
 
-def _039_review_before_defect(
-    snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore | None,
-    events: Sequence[SurgeryEvent] | None = None, event_index: int | None = None,
-) -> _SurgeryDocumentOutcome | None:
-    """只把同台术前小结明确记载的急诊指征作为待核线索。"""
-    if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or not isinstance(materials, Luxian0609EvidenceMaterialStore):
-        return None
+# 用户口径（2026-12-01）：LX0609-04-01-02 明确急诊手术即豁免术前讨论。
+# 仅识别当前手术台次的肯定急诊手术/急诊手术指征表述；排除否定、条件、既往史、择期/限期与泛化“急诊科收入”。
+_EXPLICIT_EMERGENCY_SURGERY_POSITIVE_PATTERN = re.compile(
+    r"(?:有|具备|符合)急诊手术(?:指征|适应[证症])"
+    r"|手术(?:性质|类型|类别|时机)[：:]急诊"
+    r"|(?:拟|计划|准备|决定|需|需要|行|实施|施行|予|予以|今|立即|即刻|遂|在.{0,14}麻(?:醉)?下)?急诊(?:行|在.{0,14}麻(?:醉)?下行).{0,18}(?:手术|术|剖腹探查|清创|止血|复位|内固定|开颅|切开引流|血肿清除|修补|切除|造瘘|介入)"
+    r"|急诊(?:剖腹探查|清创|止血|复位|内固定|开颅|切开引流|血肿清除|介入)"
+    r"|急诊手术"
+)
+_EXPLICIT_EMERGENCY_SURGERY_EXCLUDE_PATTERN = re.compile(
+    r"否认|既往|曾|年前|月前|若|如果|如有|必要时|不具备|不符合|没有|无急诊|非急诊|非紧急|不是急诊|不属于急诊|排除急诊|择期|限期|未见|暂缓|暂不行"
+)
+
+
+def _row_explicit_emergency_surgery(row: Mapping[str, Any]) -> bool:
+    text = " ".join(
+        str(row.get(key) or "").strip()
+        for key in ("record_content", "document_title", "surgery_name")
+        if str(row.get(key) or "").strip()
+    )
+    if not text:
+        return False
+    compact = re.sub(r"\s+", "", text)
+    return any(
+        _EXPLICIT_EMERGENCY_SURGERY_POSITIVE_PATTERN.search(clause)
+        and not _EXPLICIT_EMERGENCY_SURGERY_EXCLUDE_PATTERN.search(clause)
+        for clause in re.split(r"[，,。；;！？!?]", compact)
+        if clause
+    )
+
+
+def _039_explicit_emergency_surgery_refs(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore | None,
+    events: Sequence[SurgeryEvent] | None = None,
+    event_index: int | None = None,
+    *,
+    require_summary_gate: bool = False,
+) -> tuple[tuple[str, ...], _SurgeryDocumentOutcome | None]:
+    """按用户口径识别明确急诊手术（同台手术记录或关联术前小结），返回证据引用或阻断结论。"""
+    if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or not isinstance(
+        materials, Luxian0609EvidenceMaterialStore
+    ):
+        return (), None
     rule_id = "LX0609-04-01-02"
-    blocker = _typed_source_gate(rule_id=rule_id, source_key="presurg_summary", snapshot=snapshot)
+    refs: list[str] = []
+
+    # 1) 同台手术记录明确记载急诊手术
+    try:
+        surgery_doc_rows = materials.document_rows("surgery_record", snapshot=snapshot)
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        surgery_doc_rows = ()
+    for ref, row in surgery_doc_rows:
+        if not _row_explicit_emergency_surgery(row):
+            continue
+        if events is not None and event_index is not None:
+            target_event = next((e for e in events if e.event_index == event_index), None)
+            if target_event is None or row not in target_event.component_rows:
+                continue
+        refs.append(ref)
+
+    # 2) 同台术前小结明确记载急诊手术/急诊手术指征
+    summary_obs_state = _typed_observation_state(snapshot, "presurg_summary")
+    if require_summary_gate:
+        blocker = _typed_source_gate(rule_id=rule_id, source_key="presurg_summary", snapshot=snapshot)
+        if blocker is not None:
+            return (), blocker
+    if summary_obs_state == "available":
+        try:
+            summary_rows = materials.document_rows("presurg_summary", snapshot=snapshot)
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            if require_summary_gate:
+                return (), _SurgeryDocumentOutcome(
+                    rule_id, "data_gap", "required_source_unavailable", "program"
+                )
+            summary_rows = ()
+        for ref, row in summary_rows:
+            if not _row_explicit_emergency_surgery(row):
+                continue
+            if events is None:
+                events, _ = build_surgery_document_events(materials)
+            index = _039_linked_event(row, events or (), discussion=True)
+            if index is not None and (event_index is None or event_index == index):
+                refs.append(ref)
+
+    return tuple(dict.fromkeys(refs)), None
+
+
+def _039_explicit_emergency_exemption(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore | None,
+    events: Sequence[SurgeryEvent] | None = None,
+    event_index: int | None = None,
+    *,
+    require_summary_gate: bool = False,
+) -> _SurgeryDocumentOutcome | None:
+    refs, blocker = _039_explicit_emergency_surgery_refs(
+        snapshot,
+        materials,
+        events=events,
+        event_index=event_index,
+        require_summary_gate=require_summary_gate,
+    )
     if blocker is not None:
         return blocker
-    try:
-        rows = materials.document_rows("presurg_summary", snapshot=snapshot)
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return _SurgeryDocumentOutcome(rule_id, "data_gap", "required_source_unavailable", "program")
-    refs: list[str] = []
-    for ref, row in rows:
-        content = re.sub(r"\s+", "", str(row.get("record_content") or ""))
-        if not any(
-            re.search(r"(?:有|具备|符合)急诊手术(?:指征|适应[证症])", clause)
-            and not re.search(r"否认|既往|若|如果|如有|不具备|不符合|没有|无急诊|未见", clause)
-            for clause in re.split(r"[，,。；;！？!?]", content)
-        ):
-            continue
-        if events is None:
-            events, _ = build_surgery_document_events(materials)
-        index = _039_linked_event(row, events or (), discussion=True)
-        if index is not None and (event_index is None or event_index == index):
-            refs.append(ref)
     if refs:
-        return _SurgeryDocumentOutcome(rule_id, "data_gap", "positive_assertion_not_explicit",
-                                      "program", fact_refs=tuple(refs))
+        return _SurgeryDocumentOutcome(
+            "LX0609-04-01-02",
+            "not_applicable",
+            "emergency_rescue_exception",
+            "program",
+            fact_refs=refs,
+        )
     return None
 
 
@@ -1012,6 +1093,17 @@ def _typed_039_multiple_events_outcome(
             emergency_states[index].add(state)
     if any(len(states) > 1 for states in emergency_states.values()):
         return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+    # 逐台识别明确急诊手术豁免（仅对未明确否定急诊的台次生效，绝不跨台掩盖择期台次缺项）。
+    for event in events:
+        if emergency_states[event.event_index]:
+            continue
+        event_refs, event_blocker = _039_explicit_emergency_surgery_refs(
+            snapshot, materials, events=events, event_index=event.event_index
+        )
+        if event_blocker is not None:
+            return event_blocker
+        if event_refs:
+            emergency_states[event.event_index].add(True)
     required = [event for event in events if emergency_states[event.event_index] != {True}]
     if not required:
         return _SurgeryDocumentOutcome(rule_id, "not_applicable", "emergency_rescue_exception", "program")
@@ -1037,15 +1129,15 @@ def _typed_039_multiple_events_outcome(
             ref for ref, row in materials.document_rows("presurg_discussion", snapshot=snapshot)
             if any(row in discussions[event.event_index] for event in required)
         )
-    pending_review = None
     for event in required:
         rows = discussions[event.event_index]
         if not rows:
             if not emergency_states[event.event_index]:
-                review = _039_review_before_defect(snapshot, materials, events, event.event_index)
-                if review is not None:
-                    pending_review = review
-                    continue
+                exemption = _039_explicit_emergency_exemption(
+                    snapshot, materials, events, event.event_index, require_summary_gate=True
+                )
+                if exemption is not None:
+                    return exemption
             return _SurgeryDocumentOutcome(rule_id, "non_compliant", "preop_discussion_missing", "program", {
                 "failure_kind": "preop_discussion_missing", "performed_surgery_confirmed": True,
                 "emergency_rescue_exception_absent": True, "checked_sources": ["presurg_discussion"],
@@ -1057,18 +1149,17 @@ def _typed_039_multiple_events_outcome(
         surgeons = set().union(*names_by_row)
         if not surgeons.issubset(participants):
             if not emergency_states[event.event_index]:
-                review = _039_review_before_defect(snapshot, materials, events, event.event_index)
-                if review is not None:
-                    pending_review = review
-                    continue
+                exemption = _039_explicit_emergency_exemption(
+                    snapshot, materials, events, event.event_index, require_summary_gate=True
+                )
+                if exemption is not None:
+                    return exemption
             return _SurgeryDocumentOutcome(rule_id, "non_compliant", "surgeon_not_in_preop_discussion", "program", {
                 "failure_kind": "surgeon_not_in_preop_discussion", "performed_surgery_confirmed": True,
                 "emergency_rescue_exception_absent": True, "discussion_state": "present",
                 "surgeon_participation_state": "absent", "surgeons": sorted(surgeons),
                 "discussion_participants": sorted(participants), "matched_surgeons": sorted(surgeons & participants),
             }, fact_refs=required_refs)
-    if pending_review is not None:
-        return pending_review
     return _SurgeryDocumentOutcome(rule_id, "compliant", "surgeon_participation_confirmed", "program", {
         "verification_kind": "preop_discussion_surgeon_participation_confirmed",
         "performed_surgery_confirmed": True, "emergency_rescue_exception_absent": True,
@@ -1703,6 +1794,10 @@ def _typed_terminal_outcome(
             return _SurgeryDocumentOutcome(
                 rule_id, "not_applicable", "emergency_rescue_exception", "program"
             )
+        if emergency_state == "absent" and not explicit_non_emergency:
+            exemption = _039_explicit_emergency_exemption(snapshot, materials)
+            if exemption is not None:
+                return exemption
         emergency_exception_unknown = emergency_state != "absent"
         blocker = _typed_source_gate(
             rule_id=rule_id,
@@ -1713,9 +1808,11 @@ def _typed_terminal_outcome(
             return blocker
         if _typed_observation_state(snapshot, "presurg_discussion") == "empty":
             if not explicit_non_emergency:
-                review = _039_review_before_defect(snapshot, materials)
-                if review is not None:
-                    return review
+                exemption = _039_explicit_emergency_exemption(
+                    snapshot, materials, require_summary_gate=True
+                )
+                if exemption is not None:
+                    return exemption
             if emergency_exception_unknown:
                 return _SurgeryDocumentOutcome(
                     rule_id,
@@ -1759,9 +1856,11 @@ def _typed_terminal_outcome(
             discussion_participants
         )
         if not all_surgeons_matched and not explicit_non_emergency:
-            review = _039_review_before_defect(snapshot, materials)
-            if review is not None:
-                return review
+            exemption = _039_explicit_emergency_exemption(
+                snapshot, materials, require_summary_gate=True
+            )
+            if exemption is not None:
+                return exemption
         if emergency_exception_unknown and not all_surgeons_matched:
             return _SurgeryDocumentOutcome(
                 rule_id, "data_gap", "surgeon_participation_unresolved", "program"

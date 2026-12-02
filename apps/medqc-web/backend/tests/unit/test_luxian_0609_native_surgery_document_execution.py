@@ -2996,17 +2996,21 @@ async def test_typed_039_empty_discussion_without_emergency_mention_is_defect(
 @pytest.mark.parametrize(
     ("text", "record_time", "surgery_mode", "reason"),
     [
-        ("评估：有急\n诊手术指征。", "07:00", "exact", "positive_assertion_not_explicit"),
+        # 用户口径（2026-12-01）：明确急诊手术（含急诊手术指征/拟急诊行手术/手术性质：急诊）即豁免术前讨论。
+        ("评估：有急\n诊手术指征。", "07:00", "exact", "eligibility_not_met"),
+        ("患者拟急诊在全麻下行腹腔镜肠穿孔修补术。", "07:00", "exact", "eligibility_not_met"),
+        ("手术性质：急诊。", "07:00", "exact", "eligibility_not_met"),
         ("若有急诊手术指征再评估。", "07:00", "exact", "required_document_missing"),
         ("目前没有急诊手术指征。", "07:00", "exact", "required_document_missing"),
         ("既往有急诊手术指征。", "07:00", "exact", "required_document_missing"),
         ("本次由急诊科收入。", "07:00", "exact", "required_document_missing"),
+        ("非急诊手术，择期行腹腔镜手术。", "07:00", "exact", "required_document_missing"),
         ("有急诊手术指征。", "09:00", "exact", "required_document_missing"),
-        # 小结能关联第一台；第二台独立报缺，不能被第一台线索遮住。
+        # 小结能关联第一台（豁免）；第二台为择期缺讨论，独立报缺，不能被第一台急诊豁免遮住。
         ("有急诊手术指征。", "07:00", "multi_named", "required_document_missing"),
     ],
 )
-def test_039_preop_summary_indication_requires_review_for_its_own_surgery(
+def test_039_preop_summary_explicit_emergency_exempts_only_its_own_surgery(
     text, record_time, surgery_mode, reason,
 ):
     rule = "LX0609-04-01-02"
@@ -3020,10 +3024,59 @@ def test_039_preop_summary_indication_requires_review_for_its_own_surgery(
     )
     decision = surgery_doc._typed_decision_from_outcome(outcome=outcome, snapshot=session.snapshot)
     assert decision.reason_code == reason
-    if reason == "positive_assertion_not_explicit":
-        assert decision.evidence_state.value == "data_gap"
+    if reason == "eligibility_not_met":
+        assert decision.applicability.value == "not_applicable"
         ((ref, _),) = session.materials.document_rows("presurg_summary", snapshot=session.snapshot)
         assert ref in decision.fact_refs
+
+
+@pytest.mark.parametrize(
+    ("surgery_text", "expected_reason"),
+    [
+        ("患者急诊在全麻下行腹腔镜阑尾切除术，过程顺利。", "eligibility_not_met"),
+        ("手术性质：急诊；术中见化脓性阑尾炎。", "eligibility_not_met"),
+        ("患者择期行腹腔镜胆囊切除术，非急诊手术。", "required_document_missing"),
+        ("患者既往曾行急诊手术，本次择期行胆囊切除术。", "required_document_missing"),
+    ],
+)
+def test_039_surgery_record_explicit_emergency_exempts_preop_discussion(
+    surgery_text, expected_reason,
+):
+    rule = "LX0609-04-01-02"
+    surgery_row = {
+        "document_id": "SYN-SURG-EMERG",
+        "surgery_name": "腹腔镜手术",
+        "surgeon": "张医生",
+        "surgery_begin_time": "2026-01-01 08:00:00+08",
+        "record_content": surgery_text,
+    }
+
+    def reader(**kwargs):
+        source_key = kwargs["source_key"]
+        rows = (surgery_row,) if source_key == "surgery_record" else ()
+        return SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=rows,
+            truncated=False,
+            limit_rows=50,
+        )
+
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(rule,),
+        institute_id="INST-01",
+        patient_id="PAT-01",
+        visit_id="VIS-01",
+        source_schema="cdm",
+        created_at="2026-01-02T00:00:00+08:00",
+        row_reader=reader,
+    )
+    outcome = surgery_doc._typed_terminal_outcome(
+        rule_id=rule, snapshot=session.snapshot, materials=session.materials,
+    )
+    decision = surgery_doc._typed_decision_from_outcome(outcome=outcome, snapshot=session.snapshot)
+    assert decision.reason_code == expected_reason
+    if expected_reason == "eligibility_not_met":
+        assert decision.applicability.value == "not_applicable"
 
 
 @pytest.mark.asyncio
