@@ -402,6 +402,8 @@ def _normalize_source_document(
 ) -> dict[str, Any]:
     doc_type = _safe_text(raw_doc.get("document_type") or raw_doc.get("source_table"))
     doc_id = _safe_text(raw_doc.get("document_id"))
+    source_table = _safe_text(raw_doc.get("source_table") or raw_doc.get("table_name") or doc_type)
+    source_document_id = _safe_text(raw_doc.get("source_document_id") or doc_id)
     doc_title = _safe_text(raw_doc.get("document_title"))
     content = _safe_text(raw_doc.get("content"))
     sort_time = _safe_text(raw_doc.get("display_time") or raw_doc.get("record_time"))
@@ -433,6 +435,8 @@ def _normalize_source_document(
         "type": doc_type,
         "label": label,
         "document_id": doc_id,
+        "source_table": source_table,
+        "source_document_id": source_document_id,
         "document_title": doc_title or label,
         "sort_time": sort_time,
         "record_time": record_time,
@@ -929,6 +933,8 @@ def _normalize_source_document_summary(
 ) -> dict[str, Any]:
     doc_type = _safe_text(raw_doc.get("document_type") or raw_doc.get("source_table"))
     doc_id = _safe_text(raw_doc.get("document_id"))
+    source_table = _safe_text(raw_doc.get("source_table") or raw_doc.get("table_name") or doc_type)
+    source_document_id = _safe_text(raw_doc.get("source_document_id") or doc_id)
     title = _friendly_doc_label(doc_type, _safe_text(raw_doc.get("document_title")))
     sort_time = _safe_text(raw_doc.get("display_time") or raw_doc.get("record_time"))
     submit_time = _safe_text(raw_doc.get("submit_time") or raw_doc.get("submit_datetime"))
@@ -945,6 +951,8 @@ def _normalize_source_document_summary(
         "type": doc_type,
         "label": title,
         "document_id": doc_id,
+        "source_table": source_table,
+        "source_document_id": source_document_id,
         "document_title": title,
         "sort_time": sort_time,
         "record_time": record_time,
@@ -1086,7 +1094,7 @@ def summarize_frozen_documents(*, documents: list[dict[str, Any]], execution_dom
                "document_id": document.get("document_id") or document.get("id"),
                "display_time": document.get("sort_time"), "length": len(str(document.get("content") or ""))}
         summary = _normalize_source_document_summary(raw_doc=raw, index=index, execution_domain=domain)
-        for key in ("id", "doc_id", "doc_key", "document_id", "source_ref", "source_document_id", "source_document_aliases"):
+        for key in ("id", "doc_id", "doc_key", "document_id", "source_ref", "source_table", "source_document_id", "source_document_aliases"):
             if document.get(key) is not None:
                 summary[key] = document[key]
         summaries.append(summary)
@@ -1694,6 +1702,8 @@ def build_render_view(document: dict[str, Any] | None) -> dict[str, Any]:
             "doc_name": doc_name or _DOC_TYPE_LABELS.get(doc_type, "病历文书"),
             "doc_id": doc_id,
             "document_id": _safe_text(document.get("document_id")),
+            "source_table": _safe_text(document.get("source_table") or doc_type),
+            "source_document_id": _safe_text(document.get("source_document_id") or document.get("document_id")),
             "doc_key": doc_key,
             "group_key": group_key,
             "record_time": _safe_text(document.get("sort_time") or document.get("record_time")),

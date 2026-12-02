@@ -10,14 +10,17 @@ from typing import Annotated, Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from ..database.clinical_connection import ClinicalSourceConfigurationError
+from ..services.data_pipeline_settings import PipelineError
 from ..services.luxian_0609.phase_scope import get_luxian_0609_acceptance_only_rule_ids
 from ..core.response import get_trace_id, success_response
 from ..core.settings import get_settings
 from ..core.security import get_current_user, require_roles
 from ..services.medical_records.detail_service import (
     enforce_institute_access,
+    resolve_customer_test_owner_institute,
     resolve_non_global_institute_scope,
 )
 from ..services.product_activation import require_product_activation
@@ -31,6 +34,7 @@ from ..routers.qc_sichuan import (
 from ..services.custom_qc_sample_pool_service import (
     CUSTOMER_TEST_POOL_ID,
     CustomQCSamplePoolService,
+    SamplePoolInstituteAccessError,
     SampleSyncJobConflictError,
     build_sample_validation_execution_scope_hash,
     load_manual_case_rows_from_excel,
@@ -196,6 +200,57 @@ def _lookup_creator_institute(actor_id: Optional[str]) -> Optional[str]:
     return None
 
 
+def _pool_item_accessible_for_institute(
+    item: Any,
+    inst_scope: Optional[str],
+) -> bool:
+    if inst_scope is None:
+        return True
+    if not isinstance(item, dict):
+        return False
+    item_inst = str(item.get("matched_institute_id") or item.get("institute_id") or "").strip()
+    if not item_inst:
+        return True
+    if item_inst == inst_scope:
+        return True
+    if item_inst == "CUSTOMER_TEST":
+        candidate_payloads: list[Any] = []
+        if item.get("raw_payload") is not None:
+            candidate_payloads.append(item.get("raw_payload"))
+        if item.get("raw_payload_json") is not None:
+            candidate_payloads.append(item.get("raw_payload_json"))
+        sample_items = item.get("sample_items")
+        if isinstance(sample_items, list):
+            for sub in sample_items:
+                if isinstance(sub, dict):
+                    if sub.get("raw_payload") is not None:
+                        candidate_payloads.append(sub.get("raw_payload"))
+                    elif sub.get("raw_payload_json") is not None:
+                        candidate_payloads.append(sub.get("raw_payload_json"))
+        qc_user = str(item.get("qc_user") or "").strip()
+        if not qc_user and isinstance(sample_items, list):
+            for sub in sample_items:
+                if isinstance(sub, dict) and str(sub.get("qc_user") or "").strip():
+                    qc_user = str(sub.get("qc_user") or "").strip()
+                    break
+        visit_id = str(item.get("matched_visit_id") or item.get("visit_id") or "").strip()
+        patient_id = str(item.get("matched_patient_id") or item.get("patient_id") or "").strip()
+        for raw_payload in candidate_payloads:
+            owner_inst = resolve_customer_test_owner_institute(
+                raw_payload=raw_payload,
+                qc_user=qc_user or None,
+            )
+            if owner_inst is not None:
+                return owner_inst == inst_scope
+        owner_inst = resolve_customer_test_owner_institute(
+            visit_id=visit_id or None,
+            patient_id=patient_id or None,
+            qc_user=qc_user or None,
+        )
+        return owner_inst == inst_scope
+    return False
+
+
 def _pool_accessible_for_institute(
     service: Any,
     pool: Optional[Dict[str, Any]],
@@ -208,13 +263,16 @@ def _pool_accessible_for_institute(
         return True
     if not isinstance(pool, dict):
         return False
+    pool_id = str(pool.get("id") or "").strip()
+    # 客户自建测试病历池为多机构共享沙箱容器，列表与执行层按副本归属机构严格过滤隔离。
+    if pool_id == CUSTOMER_TEST_POOL_ID:
+        return True
     explicit_inst = pool.get("institute_id")
     if isinstance(explicit_inst, str) and explicit_inst.strip():
         if explicit_inst != inst_scope:
             return False
     has_own_items = False
     if check_items and callable(getattr(service, "list_pool_items", None)):
-        pool_id = str(pool.get("id") or "").strip()
         if pool_id:
             try:
                 items_result = service.list_pool_items(pool_id=pool_id, page=1, page_size=200)
@@ -493,10 +551,25 @@ class TestRecordSourceMeta(BaseModel):
     created_from: Optional[str] = Field(default=None, description="创建来源入口")
 
 
+class TestRecordDiffOp(BaseModel):
+    op: Literal["delete", "update", "insert"] = Field(..., description="差量操作类型：delete/update/insert")
+    table: str = Field(..., min_length=1, description="目标 CDM 表名")
+    source_document_id: Optional[str] = Field(default=None, description="源文书 document_id（delete/update 必填）")
+    document_title: Optional[str] = Field(default=None, description="文书标题（用于回执展示）")
+    patch: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="update 补丁字段（record_content / document_title / record_time）",
+    )
+    row: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="insert 新增文书行（document_title / record_content / record_time / submitter）",
+    )
+
+
 class TestRecordCreateRequest(BaseModel):
     case_title: str = Field(..., description="测试病历名称")
     basic_info: TestRecordBasicInfo
-    documents: list[TestRecordDocument] = Field(..., min_length=1, description="文书列表")
+    documents: list[TestRecordDocument] = Field(default_factory=list, description="文书列表")
     selected_rule_ids: list[str] = Field(default_factory=list, description="重点验证规则")
     manual_issue_text: Optional[str] = Field(default=None, description="样本说明")
     template_key: Optional[str] = Field(default=None, description="使用的测试病历模板 key")
@@ -506,6 +579,20 @@ class TestRecordCreateRequest(BaseModel):
         default=None,
         description="评价时间点：运行病历时限类规则的评价终点，创建后固定；为空取创建当天",
     )
+    clone_mode: Optional[Literal["deep_clone_diff", "legacy_flat"]] = Field(
+        default=None,
+        description="创建模式：deep_clone_diff（整表深拷贝+差量覆盖）或 legacy_flat（平面自建/旧版派生）",
+    )
+    diff_ops: Optional[list[TestRecordDiffOp]] = Field(
+        default=None,
+        description="deep_clone_diff 模式下的精准差量变更列表",
+    )
+
+    @model_validator(mode="after")
+    def _validate_documents_by_clone_mode(self) -> "TestRecordCreateRequest":
+        if self.clone_mode != "deep_clone_diff" and not self.documents:
+            raise ValueError("至少需要填写一份病历文书")
+        return self
 
 
 def _run_sample_pool_sync_job(job_id: str) -> None:
@@ -700,12 +787,21 @@ async def create_test_record(
             if isinstance(val, str) and val.strip():
                 enforce_institute_access(inst_scope, val)
     try:
-        result = _service().create_customer_test_record(
-            payload=payload.model_dump(mode="json"),
-            created_by=_current_user_id(current_user),
-        )
+        create_kwargs: Dict[str, Any] = {
+            "payload": payload.model_dump(mode="json"),
+            "created_by": _current_user_id(current_user),
+        }
+        if inst_scope is not None:
+            create_kwargs["allowed_institute_id"] = inst_scope
+        result = _service().create_customer_test_record(**create_kwargs)
+    except SamplePoolInstituteAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     except CustomerTestStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    except PipelineError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from None
+    except ClinicalSourceConfigurationError:
+        raise HTTPException(status_code=503, detail="clinical_source_configuration_invalid") from None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return success_response(
@@ -906,6 +1002,7 @@ async def delete_sample_pool(
 async def list_sample_pool_items(
     request: Request,
     pool_id: str,
+    item_id: Optional[str] = Query(default=None),
     coverage_type: Optional[str] = Query(default=None),
     match_status: Optional[str] = Query(default=None),
     include_in_batch_1: Optional[bool] = Query(default=None),
@@ -919,23 +1016,30 @@ async def list_sample_pool_items(
     if not pool:
         raise HTTPException(status_code=404, detail="样本池不存在")
     inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
-    result = service.list_pool_items(
-        pool_id=pool_id,
-        coverage_type=coverage_type,
-        match_status=match_status,
-        include_in_batch_1=include_in_batch_1,
-        query=q,
-        page=page,
-        page_size=page_size,
-    )
+    list_kwargs: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "item_id": item_id,
+        "coverage_type": coverage_type,
+        "match_status": match_status,
+        "include_in_batch_1": include_in_batch_1,
+        "query": q,
+        "page": page,
+        "page_size": page_size,
+    }
+    if inst_scope is not None:
+        try:
+            result = service.list_pool_items(**list_kwargs, allowed_institute_id=inst_scope)
+        except TypeError:
+            result = service.list_pool_items(**list_kwargs)
+    else:
+        result = service.list_pool_items(**list_kwargs)
     items = result.items
     total = result.total
     if inst_scope is not None:
         items = [
             item
             for item in items
-            if not (item.get("matched_institute_id") or item.get("institute_id"))
-            or str(item.get("matched_institute_id") or item.get("institute_id")) == inst_scope
+            if _pool_item_accessible_for_institute(item, inst_scope)
         ]
         total = len(items) if len(items) != len(result.items) else result.total
     return success_response(
@@ -968,23 +1072,29 @@ async def list_sample_pool_records(
     if not pool:
         raise HTTPException(status_code=404, detail="样本池不存在")
     inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
-    result = service.list_pool_records(
-        pool_id=pool_id,
-        coverage_type=coverage_type,
-        match_status=match_status,
-        include_in_batch_1=include_in_batch_1,
-        query=q,
-        page=page,
-        page_size=page_size,
-    )
+    record_list_kwargs: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "coverage_type": coverage_type,
+        "match_status": match_status,
+        "include_in_batch_1": include_in_batch_1,
+        "query": q,
+        "page": page,
+        "page_size": page_size,
+    }
+    if inst_scope is not None:
+        try:
+            result = service.list_pool_records(**record_list_kwargs, allowed_institute_id=inst_scope)
+        except TypeError:
+            result = service.list_pool_records(**record_list_kwargs)
+    else:
+        result = service.list_pool_records(**record_list_kwargs)
     items = result.items
     total = result.total
     if inst_scope is not None:
         items = [
             item
             for item in items
-            if not (item.get("matched_institute_id") or item.get("institute_id"))
-            or str(item.get("matched_institute_id") or item.get("institute_id")) == inst_scope
+            if _pool_item_accessible_for_institute(item, inst_scope)
         ]
         total = len(items) if len(items) != len(result.items) else result.total
     return success_response(
@@ -1280,7 +1390,12 @@ async def run_sample_pool_intrinsic_validation(
     if len(requested_record_refs) != len(requested_record_ref_values):
         raise HTTPException(status_code=422, detail="所选病历三坐标存在重复")
     for ref in requested_record_refs:
-        enforce_institute_access(inst_scope, ref.institute_id)
+        enforce_institute_access(
+            inst_scope,
+            ref.institute_id,
+            visit_id=ref.visit_id,
+            patient_id=ref.patient_id,
+        )
     requested_sample_item_ids = [
         str(item_id or "").strip()
         for item_id in list(payload.sample_item_ids or [])
@@ -1338,12 +1453,26 @@ async def run_sample_pool_intrinsic_validation(
                 detail=readiness_messages.get(reason_code, "所选样本当前不可执行"),
             )
 
-    runnable_items = service.get_runnable_items(
-        pool_id=pool_id,
-        validation_mode=validation_mode,
-        item_ids=requested_sample_item_ids,
-        record_ids=[],
-    )
+    runnable_kwargs: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "validation_mode": validation_mode,
+        "item_ids": requested_sample_item_ids,
+        "record_ids": [],
+    }
+    if inst_scope is not None and not requested_sample_item_ids and not requested_record_refs:
+        try:
+            runnable_items = service.get_runnable_items(
+                **runnable_kwargs,
+                allowed_institute_id=inst_scope,
+            )
+        except TypeError:
+            runnable_items = [
+                item
+                for item in service.get_runnable_items(**runnable_kwargs)
+                if _pool_item_accessible_for_institute(item, inst_scope)
+            ]
+    else:
+        runnable_items = service.get_runnable_items(**runnable_kwargs)
     if requested_sample_item_ids:
         runnable_item_ids = {
             str(item.get("id") or "").strip()
@@ -1371,7 +1500,12 @@ async def run_sample_pool_intrinsic_validation(
         raise HTTPException(status_code=422, detail="样本病历缺少完整三坐标，无法创建质控任务")
     record_refs = normalize_case_refs(candidate_record_refs)
     for ref in record_refs:
-        enforce_institute_access(inst_scope, ref.institute_id)
+        enforce_institute_access(
+            inst_scope,
+            ref.institute_id,
+            visit_id=ref.visit_id,
+            patient_id=ref.patient_id,
+        )
     if requested_record_refs and set(record_refs) != set(requested_record_refs):
         raise HTTPException(status_code=422, detail="所选样本与病历三坐标范围不一致，请刷新后重试")
     record_ids = sorted({record_ref.visit_id for record_ref in record_refs})

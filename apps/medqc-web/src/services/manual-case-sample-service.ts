@@ -200,6 +200,9 @@ export async function createManualTestMedicalRecord(payload: ManualTestRecordCre
       method: 'POST',
       url: '/api/v1/qc/sample-pools/test-records',
       data: payload,
+      ...(payload.clone_mode === 'deep_clone_diff'
+        ? { timeout: EDITABLE_MEDICAL_RECORD_DOCUMENTS_TIMEOUT_MS }
+        : {}),
     },
     '创建测试病历失败',
   )
@@ -369,7 +372,12 @@ function normalizeEditableDocumentsResponse(
           ['key', 'doc_key', 'document_id', 'id'],
           `${documentType}-${index + 1}`,
         ),
-        source_document_id: readStringField(row, ['document_id', 'doc_id', 'id']),
+        source_document_id: readStringField(row, [
+          'source_document_id',
+          'document_id',
+          'doc_id',
+          'id',
+        ]),
         ...(options.includeClinicalSurgery && documentType === 'surgery_record' &&
         row.source_namespace === 'clinical' && typeof clinicalSurgeryVersion === 'string' &&
         /^[a-f0-9]{64}$/.test(clinicalSurgeryVersion)
@@ -599,10 +607,12 @@ function normalizeEditableDocumentRender(
     key: readStringField(metadata, ['doc_key'], summary.key),
     source_document_id: readStringField(
       metadata,
-      ['document_id', 'doc_id'],
+      ['source_document_id', 'document_id', 'doc_id'],
       summary.source_document_id,
     ),
-    source_table: summary.source_table || readStringField(metadata, ['doc_type']),
+    source_table:
+      summary.source_table ||
+      readStringField(metadata, ['source_table', 'table_name', 'doc_type']),
     document_type: readStringField(metadata, ['doc_type'], summary.document_type),
     frontpage_display: normalizeFrontpageDisplay(metadata.frontpage_display) || summary.frontpage_display,
     title: readStringField(metadata, ['doc_name'], summary.title),
@@ -885,6 +895,7 @@ export async function getDischargePrescriptions(
 export async function getManualSamplePoolItems(
   poolId: string,
   params: {
+    item_id?: string
     coverage_type?: string
     match_status?: string
     include_in_batch_1?: boolean

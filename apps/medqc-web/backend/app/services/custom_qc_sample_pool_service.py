@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import re
 import time
@@ -25,7 +26,15 @@ from sqlalchemy.orm import Session
 
 
 from .clinical_read import clinical_query
+from .clinical_sources import legacy_snapshot
+from .customer_record_deep_clone import (
+    ALLOWED_CLONE_MODES,
+    CaseIdentity,
+    cleanup_cloned_case,
+    deep_clone_case_with_diff,
+)
 from .customer_test_storage import business_material_operation, reflect_materials, CustomerTestStorageError, local_schema
+from ..database import clinical_connection
 from ..database.connection import DB_SCHEMA_MODE, SessionLocal, engine
 from ..database.models.cdm import (
     AdmissionRecord,
@@ -35,6 +44,8 @@ from ..database.models.cdm import (
     PatientInformation,
 )
 from ..core.clinical_defaults import get_clinical_defaults
+
+logger = logging.getLogger(__name__)
 from ..core.settings import get_settings
 from .bundles.assembly import (
     refresh_all_bundle_variants_for_rows,
@@ -123,6 +134,10 @@ def _matched_case_ref(item: Dict[str, Any]) -> CaseRef:
 
 class SampleSyncJobConflictError(RuntimeError):
     """同一样本池已有排队中或执行中的同步任务。"""
+
+
+class SamplePoolInstituteAccessError(PermissionError):
+    """跨机构访问或派生样本池病历越权。"""
 
 
 def _lock_sample_sync_pool_transaction(session: Session, pool_id: str) -> None:
@@ -4124,6 +4139,8 @@ class CustomQCSamplePoolService:
         self,
         session: Session,
         source_meta: Dict[str, Any],
+        *,
+        allowed_institute_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """服务端校验派生副本声明的真实源样本是否真实存在且非 CUSTOMER_TEST 测试病历。"""
         source_pool_id = _safe_text(source_meta.get("source_pool_id"))
@@ -4142,6 +4159,7 @@ class CustomQCSamplePoolService:
         if not source_item_ids and not source_visit_id:
             return None
 
+        normalized_allowed_inst = _safe_text(allowed_institute_id)
         clauses = [
             self._item_table.c.pool_id != CUSTOMER_TEST_POOL_ID,
             self._item_table.c.match_status == "matched",
@@ -4162,9 +4180,34 @@ class CustomQCSamplePoolService:
             rows = session.execute(select(self._item_table).where(and_(*clauses))).mappings().all()
             if len(rows) != len(source_item_ids):
                 return None
+            if normalized_allowed_inst and any(
+                _safe_text(r.get("matched_institute_id")) != normalized_allowed_inst for r in rows
+            ):
+                raise SamplePoolInstituteAccessError("无权访问或派生其他机构的真实病历样本")
             return dict(rows[0])
 
         clauses.append(self._item_table.c.matched_visit_id == source_visit_id)
+        if normalized_allowed_inst:
+            scoped_row = (
+                session.execute(
+                    select(self._item_table)
+                    .where(and_(*clauses, self._item_table.c.matched_institute_id == normalized_allowed_inst))
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+            if scoped_row:
+                return dict(scoped_row)
+            other_row = (
+                session.execute(select(self._item_table).where(and_(*clauses)).limit(1))
+                .mappings()
+                .first()
+            )
+            if other_row:
+                raise SamplePoolInstituteAccessError("无权访问或派生其他机构的真实病历样本")
+            return None
+
         row = session.execute(select(self._item_table).where(and_(*clauses)).limit(1)).mappings().first()
         return dict(row) if row else None
 
@@ -4231,12 +4274,445 @@ class CustomQCSamplePoolService:
             return {"application_id": f"{visit_id}-BLOOD-APP-{index:03d}"}
         return {}
 
-    @business_material_operation
     def create_customer_test_record(
         self,
         *,
         payload: Dict[str, Any],
         created_by: str,
+        allowed_institute_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw_clone_mode = _safe_text(payload.get("clone_mode")).lower()
+        if raw_clone_mode and raw_clone_mode not in ALLOWED_CLONE_MODES:
+            raise ValueError(f"不支持的 clone_mode: {raw_clone_mode}")
+        if raw_clone_mode == "deep_clone_diff":
+            return self._create_customer_test_record_deep_clone_diff(
+                payload=payload,
+                created_by=created_by,
+                allowed_institute_id=allowed_institute_id,
+            )
+        return self._create_customer_test_record_legacy(
+            payload=payload,
+            created_by=created_by,
+            allowed_institute_id=allowed_institute_id,
+        )
+
+    def _create_customer_test_record_deep_clone_diff(
+        self,
+        *,
+        payload: Dict[str, Any],
+        created_by: str,
+        allowed_institute_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if engine is None:
+            raise RuntimeError("DATABASE_URL is not configured; sample pool unavailable")
+
+        basic = payload.get("basic_info") if isinstance(payload.get("basic_info"), dict) else {}
+        source_meta = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+        if not source_meta:
+            raise ValueError("深拷贝差量模式必须提供真实病历来源信息")
+
+        raw_diff_ops = payload.get("diff_ops")
+        if raw_diff_ops is None:
+            diff_ops: List[Dict[str, Any]] = []
+        elif isinstance(raw_diff_ops, list):
+            diff_ops = [dict(op) for op in raw_diff_ops if isinstance(op, dict)]
+            if len(diff_ops) != len(raw_diff_ops):
+                raise ValueError("diff_ops 每一项必须为对象")
+        else:
+            raise ValueError("diff_ops 必须为数组")
+
+        now_value = _now_utc()
+        admission_time = self._parse_test_record_datetime(basic.get("admission_time")) or now_value
+        evaluation_as_of = self._parse_test_record_datetime(payload.get("evaluation_as_of_date"))
+        evaluation_as_of_date = (
+            evaluation_as_of.date() if evaluation_as_of else datetime.now().astimezone().date()
+        )
+        if evaluation_as_of_date < admission_time.date():
+            raise ValueError("评价时间点不能早于入院日期")
+
+        session = _session()
+        try:
+            verified_source = self._verify_real_source_sample(
+                session,
+                source_meta,
+                allowed_institute_id=allowed_institute_id,
+            )
+        finally:
+            session.close()
+        if verified_source is None:
+            raise ValueError("深拷贝差量模式仅支持服务端已核验的真实来源样本")
+
+        normalized_allowed_inst = _safe_text(allowed_institute_id)
+        if normalized_allowed_inst and _safe_text(verified_source.get("matched_institute_id")) != normalized_allowed_inst:
+            raise SamplePoolInstituteAccessError("无权访问或派生其他机构的真实病历样本")
+
+        source_identity = CaseIdentity(
+            institute_id=_safe_text(verified_source.get("matched_institute_id")),
+            patient_id=_safe_text(verified_source.get("matched_patient_id")),
+            visit_id=_safe_text(verified_source.get("matched_visit_id")),
+        )
+        if not all(source_identity.as_dict().values()):
+            raise ValueError("真实来源样本缺少完整的住院三坐标")
+
+        sequence = now_value.strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:6].upper()
+        visit_id = f"{CUSTOMER_TEST_VISIT_PREFIX}{sequence}"
+        patient_id = f"CUSTOMER_PATIENT_{sequence}"
+        target_identity = CaseIdentity(
+            institute_id=CUSTOMER_TEST_INSTITUTE_ID,
+            patient_id=patient_id,
+            visit_id=visit_id,
+        )
+
+        patient_name = f"脱敏患者_{sequence[-4:]}"
+        mr_no = visit_id
+        raw_patient_name = _safe_text(basic.get("patient_name"))
+        raw_source_patient_name = _safe_text(source_meta.get("source_patient_name"))
+        raw_verified_patient_name = _safe_text(verified_source.get("patient_name"))
+        raw_mr_no = _safe_text(basic.get("mr_no"))
+        raw_source_mr_no = _safe_text(source_meta.get("source_mr_no"))
+        raw_verified_mr_no = _safe_text(verified_source.get("mr_no"))
+        raw_id_card_no = _safe_text(basic.get("id_card_no"))
+        raw_contact_number = _safe_text(basic.get("contact_number") or basic.get("phone"))
+        raw_address = _safe_text(basic.get("address") or basic.get("currentaddress"))
+        raw_contact_address = _safe_text(basic.get("contact_address"))
+        raw_household_address = _safe_text(basic.get("household_address"))
+        raw_work_unit = _safe_text(basic.get("work_unit"))
+        raw_work_unit_phone = _safe_text(basic.get("work_unit_phone") or basic.get("work_telephone"))
+
+        pii_values: Dict[str, Any] = {
+            "patient_name": [raw_patient_name, raw_source_patient_name, raw_verified_patient_name],
+            "mr_no": [raw_mr_no, raw_source_mr_no, raw_verified_mr_no],
+            "id_card_no": [raw_id_card_no],
+            "contact_number": [raw_contact_number, raw_work_unit_phone],
+            "address": [raw_address, raw_contact_address, raw_household_address],
+            "work_unit": [raw_work_unit],
+        }
+        pii_replacements: List[tuple[str, str]] = [
+            (raw_patient_name, patient_name),
+            (raw_source_patient_name, patient_name),
+            (raw_verified_patient_name, patient_name),
+            (raw_mr_no, mr_no),
+            (raw_source_mr_no, mr_no),
+            (raw_verified_mr_no, mr_no),
+            (raw_id_card_no, "[脱敏身份证]"),
+            (raw_contact_number, "[脱敏电话]"),
+            (raw_work_unit_phone, "[脱敏电话]"),
+            (raw_address, "[脱敏住址]"),
+            (raw_contact_address, "[脱敏住址]"),
+            (raw_household_address, "[脱敏住址]"),
+            (raw_work_unit, "[脱敏单位]"),
+        ]
+        department = (
+            _safe_text(basic.get("department"))
+            or _safe_text(source_meta.get("source_department"))
+            or _safe_text(verified_source.get("department"))
+            or "测试科室"
+        )
+        raw_case_title = _safe_text(payload.get("case_title"), f"{patient_name}测试病历")
+
+        # 在进入 legacy_snapshot 前读取源病历（支持独立只读 CDM 与业务库 pdfmat_*），并单事务写入业务库 CUSTOMER_TEST
+        clone_result, cloned_catalog, cloned_rows = deep_clone_case_with_diff(
+            source_identity=source_identity,
+            target_identity=target_identity,
+            diff_ops=diff_ops,
+            desensitize=True,
+            pii_values=pii_values,
+        )
+
+        # 使用深拷贝从真实源表提取出的完整 PII 映射（含 contact_name / id_card_no / currentaddress 等）清洗标题与备注
+        from .customer_record_deep_clone import _apply_text_desensitization
+
+        case_title = _apply_text_desensitization(
+            _desensitize_derived_copy_text(raw_case_title, replacements=pii_replacements),
+            clone_result.text_replacements,
+        )
+
+        tables_copied_count = len(clone_result.tables_copied)
+        rows_copied_count = clone_result.total_rows_copied
+        diff_receipt = list(clone_result.diff_receipt)
+        document_count = sum(
+            len(rows)
+            for table_name, rows in cloned_rows.items()
+            if table_name not in {"patient_information", "inpat_registration", "mr", "diagnosis"}
+        )
+
+        item_id = f"ct-{sequence.lower()}"
+        golden_answers = [
+            item
+            for item in (payload.get("golden_answers") or [])
+            if isinstance(item, dict) and _safe_text(item.get("qc_point_id"))
+        ]
+        verified_pool_id = _safe_text(verified_source.get("pool_id"))
+        requested_type = _safe_text(source_meta.get("type"))
+        resolved_type = (
+            AUTHORIZED_PDF_MATERIAL_COPY_TYPE
+            if requested_type == AUTHORIZED_PDF_MATERIAL_COPY_TYPE and verified_pool_id.startswith("pdfset-")
+            else VERIFIED_REAL_SOURCE_COPY_TYPE
+        )
+        item_payload: Dict[str, Any] = {
+            "builder_version": "v3-deep-clone-diff",
+            "source": "customer_deep_clone_diff_builder",
+            "source_kind": "real_copy",
+            "clone_mode": "deep_clone_diff",
+            "owner_institute_id": source_identity.institute_id,
+            "tables_copied_count": tables_copied_count,
+            "rows_copied_count": rows_copied_count,
+            "tables_copied": dict(clone_result.tables_copied),
+            "diff_receipt": diff_receipt,
+            "desensitized": True,
+            "template_key": _safe_text(payload.get("template_key")),
+            "case_title": case_title,
+            "visit_id": visit_id,
+            "mr_no": mr_no,
+            "patient_name": patient_name,
+            "department": department,
+            "document_count": document_count,
+            "selected_rule_ids": payload.get("selected_rule_ids") or [],
+            "golden_answers": golden_answers,
+            "evaluation_as_of_date": evaluation_as_of_date.isoformat(),
+            "source_record": {
+                "type": resolved_type,
+                "source_kind": "real_copy",
+                "server_verified": True,
+                "source_institute_id": source_identity.institute_id,
+                "source_pool_id": verified_pool_id,
+                "source_pool_name": _safe_text(source_meta.get("source_pool_name")),
+                "source_record_id": _safe_text(source_meta.get("source_record_id")),
+                "source_item_ids": list(
+                    dict.fromkeys(
+                        src_id
+                        for src_id in (
+                            _safe_text(verified_source.get("id")),
+                            *(_safe_text(x) for x in (source_meta.get("source_item_ids") or [])),
+                        )
+                        if src_id
+                    )
+                ),
+                "source_visit_id": source_identity.visit_id,
+                "source_mr_no": "[已脱敏]" if (raw_source_mr_no or raw_verified_mr_no) else "",
+                "source_patient_name": "[已脱敏]" if (raw_source_patient_name or raw_verified_patient_name) else "",
+                "source_department": _safe_text(
+                    source_meta.get("source_department") or verified_source.get("department")
+                ),
+                "created_from": _safe_text(source_meta.get("created_from"), "customer_sample_validation"),
+            },
+        }
+        candidate_rule_ids = [
+            _safe_text(rule_id).upper()
+            for rule_id in (payload.get("selected_rule_ids") or [])
+            if _safe_text(rule_id)
+        ]
+        default_issue_text = (
+            f"整表深拷贝副本：{case_title}；完整保留 {tables_copied_count} 张表共 {rows_copied_count} 行，"
+            f"差量变更 {len(diff_receipt)} 项。"
+        )
+        manual_issue_text = _apply_text_desensitization(
+            _desensitize_derived_copy_text(
+                _safe_text(payload.get("manual_issue_text"), default_issue_text),
+                replacements=pii_replacements,
+            ),
+            clone_result.text_replacements,
+        )
+
+        session = _session()
+        try:
+            existing_pool = session.execute(
+                select(self._pool_table.c.id).where(self._pool_table.c.id == CUSTOMER_TEST_POOL_ID)
+            ).first()
+            if existing_pool:
+                session.execute(
+                    update(self._pool_table)
+                    .where(self._pool_table.c.id == CUSTOMER_TEST_POOL_ID)
+                    .values(updated_at=now_value)
+                )
+            else:
+                session.execute(
+                    self._pool_table.insert().values(
+                        id=CUSTOMER_TEST_POOL_ID,
+                        name=CUSTOMER_TEST_POOL_NAME,
+                        source_file="online-builder",
+                        source_sheet="手工创建",
+                        scene="running",
+                        description="客户通过页面复制粘贴创建的质控测试病历。",
+                        created_by=_safe_text(created_by, "system"),
+                        created_at=now_value,
+                        updated_at=now_value,
+                        total_items=0,
+                        llm_intrinsic_items=0,
+                        programmatic_items=0,
+                        unsupported_items=0,
+                        matched_items=0,
+                        ambiguous_items=0,
+                        unmatched_items=0,
+                        ready_items=0,
+                    )
+                )
+
+            item_values = {
+                "id": item_id,
+                "pool_id": CUSTOMER_TEST_POOL_ID,
+                "row_no": int(now_value.timestamp()),
+                "department": department,
+                "patient_name": patient_name,
+                "mr_no": mr_no,
+                "manual_issue_text": manual_issue_text,
+                "normalized_issue_text": _normalize_issue_text(manual_issue_text),
+                "doctor_name": _safe_text(basic.get("doctor_name") or verified_source.get("doctor_name"), "测试医师"),
+                "qc_date": now_value.date(),
+                "qc_user": _safe_text(created_by, "system"),
+                "coverage_type": "llm_intrinsic",
+                "issue_category": "客户自建测试病历",
+                "expected_scene": "running",
+                "candidate_rule_ids_json": _safe_json_dumps(candidate_rule_ids),
+                "include_in_batch_1": True,
+                "exclude_reason": "",
+                "matched_institute_id": CUSTOMER_TEST_INSTITUTE_ID,
+                "matched_patient_id": patient_id,
+                "matched_visit_id": visit_id,
+                "match_status": "matched",
+                "sync_status": "synced",
+                "bundle_status": "pending",
+                "latest_job_id": "",
+                "latest_match_status": "matched",
+                "raw_payload_json": _safe_json_dumps(item_payload),
+                "created_at": now_value,
+                "updated_at": now_value,
+            }
+            statement = _dialect_upsert(session, self._item_table).values(item_values)
+            update_columns = [key for key in item_values if key != "id"]
+            statement = statement.on_conflict_do_update(
+                index_elements=["id"],
+                set_={column: getattr(statement.excluded, column) for column in update_columns},
+            )
+            session.execute(statement)
+            self._update_pool_counters(session, CUSTOMER_TEST_POOL_ID)
+            session.commit()
+        except Exception as error:
+            session.rollback()
+            cleanup_failed = False
+            try:
+                cleanup_cloned_case(
+                    identity=target_identity,
+                    target_schema=clone_result.target_schema,
+                    catalog=cloned_catalog,
+                )
+            except Exception:
+                cleanup_failed = True
+                logger.exception(
+                    "deep_clone_cleanup_failed target_visit_id=%s target_schema=%s",
+                    target_identity.visit_id,
+                    clone_result.target_schema,
+                )
+            if cleanup_failed:
+                raise CustomerTestStorageError("customer_material_transaction_and_cleanup_failed") from None
+            if isinstance(error, CustomerTestStorageError):
+                raise
+            raise CustomerTestStorageError("customer_material_transaction_failed") from None
+        finally:
+            session.close()
+
+        bundle_rows = [target_identity.as_dict()]
+        bundle_error = ""
+        bundle_status = "pending"
+        with clinical_connection.selected(legacy_snapshot()):
+            try:
+                ingest_sync_rows(
+                    table_name="mr",
+                    rows=cloned_rows.get("mr") or bundle_rows,
+                    policy_version="customer_test_deep_clone_diff",
+                    ensure_existing_only=True,
+                    sync_scene="running",
+                    allow_frontpage_only=False,
+                    latest_mirror_success_time=datetime.now(),
+                    mirror_delay_base_minutes=30,
+                    sync_interval_minutes=30,
+                )
+                refresh_scene_bundles_for_rows(
+                    scene="running",
+                    rows=bundle_rows,
+                    policy_version="customer_test_deep_clone_diff",
+                    source_schema=local_schema(),
+                    continue_on_error=False,
+                )
+                refresh_scene_bundles_for_rows(
+                    scene="final",
+                    rows=bundle_rows,
+                    policy_version="customer_test_deep_clone_diff",
+                    source_schema=local_schema(),
+                    continue_on_error=False,
+                )
+                refresh_domain_bundles_for_rows(
+                    rows=bundle_rows,
+                    policy_version="customer_test_deep_clone_diff",
+                    source_schema=local_schema(),
+                    continue_on_error=False,
+                )
+            except Exception as exc:
+                bundle_error = "customer_bundle_refresh_failed:" + type(exc).__name__
+
+            session = _session()
+            try:
+                if not bundle_error:
+                    bundle_status = self._wait_running_bundle_ready(
+                        institute_id=CUSTOMER_TEST_INSTITUTE_ID,
+                        patient_id=patient_id,
+                        visit_id=visit_id,
+                        attempts=5,
+                        sleep_seconds=0.4,
+                    )
+                    if bundle_status != "ready":
+                        try:
+                            refresh_scene_bundles_for_rows(
+                                scene="running",
+                                rows=bundle_rows,
+                                policy_version="customer_test_deep_clone_diff",
+                                source_schema=local_schema(),
+                                continue_on_error=False,
+                            )
+                            bundle_status = self._wait_running_bundle_ready(
+                                institute_id=CUSTOMER_TEST_INSTITUTE_ID,
+                                patient_id=patient_id,
+                                visit_id=visit_id,
+                                attempts=3,
+                                sleep_seconds=0.4,
+                            )
+                        except Exception:
+                            bundle_status = "pending"
+                session.execute(
+                    update(self._item_table)
+                    .where(self._item_table.c.id == item_id)
+                    .values(bundle_status=bundle_status, updated_at=_now_utc())
+                )
+                self._update_pool_counters(session, CUSTOMER_TEST_POOL_ID)
+                session.commit()
+            finally:
+                session.close()
+
+            pool_data = self.get_pool(pool_id=CUSTOMER_TEST_POOL_ID)
+            item_data = self.get_item(item_id=item_id)
+
+        return {
+            "pool": pool_data,
+            "item": item_data,
+            "visit_id": visit_id,
+            "mr_no": mr_no,
+            "patient_id": patient_id,
+            "inserted_tables": dict(clone_result.tables_copied),
+            "bundle_status": bundle_status,
+            "bundle_error": bundle_error,
+            "clone_mode": "deep_clone_diff",
+            "tables_copied_count": tables_copied_count,
+            "rows_copied_count": rows_copied_count,
+            "diff_receipt": diff_receipt,
+        }
+
+    @business_material_operation
+    def _create_customer_test_record_legacy(
+        self,
+        *,
+        payload: Dict[str, Any],
+        created_by: str,
+        allowed_institute_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if engine is None:
             raise RuntimeError("DATABASE_URL is not configured; sample pool unavailable")
@@ -4462,7 +4938,11 @@ class CustomQCSamplePoolService:
         try:
             verified_source: Optional[Dict[str, Any]] = None
             if is_derived_copy:
-                verified_source = self._verify_real_source_sample(session, source_meta)
+                verified_source = self._verify_real_source_sample(
+                    session,
+                    source_meta,
+                    allowed_institute_id=allowed_institute_id,
+                )
                 if verified_source is not None:
                     extra_replacements = [
                         (_safe_text(verified_source.get("patient_name")), patient_name),
@@ -4526,10 +5006,20 @@ class CustomQCSamplePoolService:
                 for item in (payload.get("golden_answers") or [])
                 if isinstance(item, dict) and _safe_text(item.get("qc_point_id"))
             ]
+            resolved_owner_institute = ""
+            if verified_source is not None:
+                src_inst = _safe_text(verified_source.get("matched_institute_id"))
+                if src_inst and src_inst != CUSTOMER_TEST_INSTITUTE_ID:
+                    resolved_owner_institute = src_inst
+            if not resolved_owner_institute and allowed_institute_id:
+                clean_allowed = _safe_text(allowed_institute_id)
+                if clean_allowed and clean_allowed != CUSTOMER_TEST_INSTITUTE_ID:
+                    resolved_owner_institute = clean_allowed
             item_payload: Dict[str, Any] = {
                 "builder_version": "v1",
                 "source": "customer_synthetic_case_builder",
                 "source_kind": "synthetic",
+                **({"owner_institute_id": resolved_owner_institute} if resolved_owner_institute else {}),
                 "template_key": _safe_text(payload.get("template_key")),
                 "case_title": case_title,
                 "visit_id": visit_id,
@@ -4570,6 +5060,11 @@ class CustomQCSamplePoolService:
                     "type": resolved_type,
                     "source_kind": resolved_source_kind,
                     "server_verified": server_verified,
+                    **(
+                        {"source_institute_id": resolved_owner_institute}
+                        if server_verified and resolved_owner_institute
+                        else {}
+                    ),
                     "source_pool_id": (
                         _safe_text((verified_source or {}).get("pool_id"))
                         if server_verified
@@ -4655,7 +5150,7 @@ class CustomQCSamplePoolService:
             session.commit()
         except Exception as error:
             session.rollback()
-            if isinstance(error, CustomerTestStorageError):
+            if isinstance(error, (CustomerTestStorageError, SamplePoolInstituteAccessError)):
                 raise
             raise CustomerTestStorageError("customer_material_transaction_failed") from None
         finally:
@@ -4752,6 +5247,10 @@ class CustomQCSamplePoolService:
             "inserted_tables": inserted_summary,
             "bundle_status": bundle_status,
             "bundle_error": bundle_error,
+            "clone_mode": "legacy_flat",
+            "tables_copied_count": len(inserted_summary),
+            "rows_copied_count": sum(inserted_summary.values()),
+            "diff_receipt": [],
         }
 
     def refresh_pool_item_classifications(
@@ -4837,20 +5336,64 @@ class CustomQCSamplePoolService:
         finally:
             session.close()
 
+    def _item_accessible_for_institute(
+        self,
+        item: Mapping[str, Any],
+        allowed_institute_id: Optional[str],
+        *,
+        creator_inst_cache: Optional[Dict[str, Optional[str]]] = None,
+    ) -> bool:
+        if not allowed_institute_id:
+            return True
+        item_inst = _safe_text(item.get("matched_institute_id") or item.get("institute_id"))
+        if not item_inst:
+            return True
+        if item_inst == allowed_institute_id:
+            return True
+        if item_inst != CUSTOMER_TEST_INSTITUTE_ID:
+            return False
+
+        from .medical_records.detail_service import (
+            _extract_owner_institute_from_payload,
+            resolve_customer_test_owner_institute,
+        )
+
+        raw_payload = item.get("raw_payload")
+        if raw_payload is None:
+            raw_payload = item.get("raw_payload_json")
+        direct_owner = _extract_owner_institute_from_payload(raw_payload)
+        if direct_owner is not None:
+            return direct_owner == allowed_institute_id
+
+        qc_user = _safe_text(item.get("qc_user"))
+        if qc_user:
+            cache = creator_inst_cache if creator_inst_cache is not None else {}
+            if qc_user not in cache:
+                cache[qc_user] = resolve_customer_test_owner_institute(
+                    raw_payload=raw_payload,
+                    qc_user=qc_user,
+                )
+            return cache[qc_user] == allowed_institute_id
+        return False
+
     def list_pool_items(
         self,
         *,
         pool_id: str,
+        item_id: Optional[str] = None,
         coverage_type: Optional[str] = None,
         match_status: Optional[str] = None,
         include_in_batch_1: Optional[bool] = None,
         query: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        allowed_institute_id: Optional[str] = None,
     ) -> SamplePoolListResult:
         session = _session()
         try:
             clauses = [self._item_table.c.pool_id == pool_id]
+            if item_id and item_id.strip():
+                clauses.append(self._item_table.c.id == item_id.strip())
             if coverage_type:
                 clauses.append(self._item_table.c.coverage_type == coverage_type)
             if match_status:
@@ -4868,6 +5411,33 @@ class CustomQCSamplePoolService:
                     )
                 )
             where_clause = and_(*clauses)
+            if allowed_institute_id:
+                stmt = (
+                    select(self._item_table)
+                    .where(where_clause)
+                    .order_by(self._item_table.c.row_no.asc())
+                )
+                all_rows = [dict(row) for row in session.execute(stmt).mappings().all()]
+                creator_cache: Dict[str, Optional[str]] = {}
+                filtered_rows = [
+                    row
+                    for row in all_rows
+                    if self._item_accessible_for_institute(
+                        row,
+                        allowed_institute_id,
+                        creator_inst_cache=creator_cache,
+                    )
+                ]
+                total = len(filtered_rows)
+                start = max(page - 1, 0) * page_size
+                paged_rows = filtered_rows[start : start + page_size]
+                healed_rows = self._heal_customer_test_bundle_statuses(session=session, rows=paged_rows)
+                return SamplePoolListResult(
+                    items=[self._row_to_item(row) for row in healed_rows],
+                    total=total,
+                    page=page,
+                    page_size=page_size,
+                )
             total_stmt = select(func.count()).select_from(self._item_table).where(where_clause)
             total = int(session.execute(total_stmt).scalar() or 0)
             stmt = (
@@ -4898,6 +5468,7 @@ class CustomQCSamplePoolService:
         query: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        allowed_institute_id: Optional[str] = None,
     ) -> SamplePoolListResult:
         session = _session()
         try:
@@ -4920,8 +5491,19 @@ class CustomQCSamplePoolService:
                 )
             where_clause = and_(*clauses)
             stmt = select(self._item_table).where(where_clause).order_by(self._item_table.c.row_no.asc())
-            rows = session.execute(stmt).mappings().all()
-            healed_rows = self._heal_customer_test_bundle_statuses(session=session, rows=[dict(row) for row in rows])
+            rows = [dict(row) for row in session.execute(stmt).mappings().all()]
+            if allowed_institute_id:
+                creator_cache: Dict[str, Optional[str]] = {}
+                rows = [
+                    row
+                    for row in rows
+                    if self._item_accessible_for_institute(
+                        row,
+                        allowed_institute_id,
+                        creator_inst_cache=creator_cache,
+                    )
+                ]
+            healed_rows = self._heal_customer_test_bundle_statuses(session=session, rows=rows)
             # 兼容状态修复可能提交会话，在其后绑定本次临床回查连接。
             _use_clinical_read_schema(session)
             items = [self._row_to_item(row) for row in healed_rows]
@@ -5550,6 +6132,7 @@ class CustomQCSamplePoolService:
         validation_mode: str,
         item_ids: Optional[Sequence[str]] = None,
         record_ids: Optional[Sequence[str]] = None,
+        allowed_institute_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         session = _session()
         try:
@@ -5598,8 +6181,19 @@ class CustomQCSamplePoolService:
                 normalized_record_ids = [str(record_id).strip() for record_id in record_ids if str(record_id).strip()]
                 if normalized_record_ids:
                     stmt = stmt.where(self._item_table.c.matched_visit_id.in_(normalized_record_ids))
-            rows = session.execute(stmt).mappings().all()
-            items = [self._row_to_item(dict(row)) for row in rows]
+            rows = [dict(row) for row in session.execute(stmt).mappings().all()]
+            if allowed_institute_id:
+                creator_cache: Dict[str, Optional[str]] = {}
+                rows = [
+                    row
+                    for row in rows
+                    if self._item_accessible_for_institute(
+                        row,
+                        allowed_institute_id,
+                        creator_inst_cache=creator_cache,
+                    )
+                ]
+            items = [self._row_to_item(row) for row in rows]
             if normalized_mode == "sc":
                 items = self._apply_dynamic_candidate_rule_ids(items=items)
                 return _apply_sample_sc_rule_whitelist(items)

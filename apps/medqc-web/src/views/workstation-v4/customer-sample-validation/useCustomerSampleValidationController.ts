@@ -22,6 +22,7 @@ import type {
 import {
   exportLuxian0609EvaluationReport,
   getLatestManualSamplePoolSyncJob,
+  getManualSamplePoolItems,
   getManualSamplePoolSyncJob,
   getManualSamplePoolRecords,
   importManualSamplePoolByUpload,
@@ -42,10 +43,12 @@ import { downloadBlob, normalizeBatchExportBlob } from './batchExport'
 import {
   cancelSichuanWorkspaceBatchJob,
   exportSichuanWorkspaceBatchJob,
+  getLatestLuxian0609RecordResult,
   getSichuanWorkspaceBatchJob,
   getSichuanWorkspaceBatchJobDebugSnapshot,
   reviewSichuanWorkspaceBatchJob,
 } from '@/services/sichuan-rule-workspace-service'
+import type { CopyDiffContext } from './copyQcDiff'
 const QCReviewDrawer = deferredComponent(() => import('@/components/qc/QCReviewDrawer.vue'), 'QCReviewDrawer')
 const SemanticRulesBatchResultDrawer = deferredComponent(() => import('@/views/workstation-v4/semantic-rules/components/SemanticRulesBatchResultDrawer.vue'), 'SemanticRulesBatchResultDrawer')
 import CustomerSampleQcTaskStatusBar from './CustomerSampleQcTaskStatusBar.vue'
@@ -65,10 +68,15 @@ import {
   sortManualSampleRecordsForDisplay,
 } from './recordPresentation'
 import {
+  buildCachedDeepCloneCopyMeta,
+  extractDeepCloneCopyMeta,
   formatEditableCopyDocumentMeta,
   formatEditableCopyOrderGroupMeta,
   isEditableOrderDocument,
   resolveEditableOrderTypeLabel,
+  resolveSourceSampleRowIdForLookup,
+  verifyUniqueSourceBaselineItem,
+  type ExtractedDeepCloneCopyMeta,
 } from './editableCopyPresentation'
 import { buildBatchJobPresentation } from './batchJobPresentation'
 import {
@@ -298,6 +306,9 @@ export function useCustomerSampleValidationController() {
     dischargeTime?: string
     label: string
   } | null>(null)
+  const activeCopyDiffContext = ref<CopyDiffContext | null>(null)
+  const recentDeepCloneMetaByVisitId = new Map<string, ExtractedDeepCloneCopyMeta>()
+  let copyDiffBaselineGeneration = 0
   const MAX_SYNC_JOB_POLL_FAILURES = 5
   let batchJobGeneration = 0
   let batchJobPollTimer: ReturnType<typeof setInterval> | null = null
@@ -1165,6 +1176,10 @@ export function useCustomerSampleValidationController() {
     editableCopyReadonly,
     editableCopySourceRecord,
     editableCopyDraft,
+    editableCopyIsDeepCloneMode,
+    editableCopyDiffSummary,
+    editableCopySavingMessage,
+    isEditableCopyDocumentModified,
     editableCopyNewDocumentType,
     editableCopyDocumentQuery,
     editableCopyDocumentFilter,
@@ -1200,6 +1215,19 @@ export function useCustomerSampleValidationController() {
     loadPools,
     loadRecords,
     openBatchJob,
+    onDeepCloneCopyCreated(meta) {
+      recentDeepCloneMetaByVisitId.set(
+        meta.visitId,
+        buildCachedDeepCloneCopyMeta({
+          tablesCopiedCount: meta.tablesCopiedCount,
+          rowsCopiedCount: meta.rowsCopiedCount,
+          diffReceipt: meta.diffReceipt,
+          sourcePoolId: meta.sourcePoolId,
+          sourcePoolName: meta.sourcePoolName,
+          sourceRecord: meta.sourceRecord,
+        }),
+      )
+    },
   })
 
   function ruleSetCardClass(ruleSet: ManualSampleValidationRuleSet): string {
@@ -2553,19 +2581,190 @@ export function useCustomerSampleValidationController() {
       message.warning('这份病历尚未匹配源库，暂无可查看的质控结果')
       return
     }
-    openRecordResultComparison(focus)
+    openRecordResultComparison(focus, record)
+  }
+
+  async function loadSourceBaselineForCopyDiff(
+    generation: number,
+    meta: ExtractedDeepCloneCopyMeta,
+    baseContext: CopyDiffContext,
+  ) {
+    try {
+      let instituteId = meta.sourceInstituteId
+      let patientId = meta.sourcePatientId
+      let visitId = meta.sourceVisitId
+      let sourceRecordLabel = meta.sourceRecordLabel
+
+      if (!instituteId || !patientId || !visitId) {
+        const sourceRowId = resolveSourceSampleRowIdForLookup(meta)
+        if (meta.sourcePoolId && sourceRowId) {
+          // 严格按已保存的来源样本行 ID 唯一定位（不排除首批样本，不使用住院号模糊搜索或首条兜底）
+          const lookup = await getManualSamplePoolItems(meta.sourcePoolId, {
+            item_id: sourceRowId,
+            page: 1,
+            page_size: 2,
+          })
+          if (
+            pageDisposed ||
+            generation !== copyDiffBaselineGeneration ||
+            !recordResultComparisonOpen.value
+          ) {
+            return
+          }
+          const verified = lookup.success
+            ? verifyUniqueSourceBaselineItem(meta, sourceRowId, lookup.data?.items)
+            : null
+          if (verified) {
+            instituteId = verified.instituteId
+            patientId = verified.patientId
+            visitId = verified.visitId
+            sourceRecordLabel = verified.sourceRecordLabel
+          } else {
+            instituteId = ''
+            patientId = ''
+            visitId = ''
+          }
+        } else {
+          instituteId = ''
+          patientId = ''
+          visitId = ''
+        }
+      }
+
+      if (!instituteId || !patientId || !visitId) {
+        if (
+          pageDisposed ||
+          generation !== copyDiffBaselineGeneration ||
+          !recordResultComparisonOpen.value
+        ) {
+          return
+        }
+        activeCopyDiffContext.value = {
+          ...baseContext,
+          sourceRecordLabel,
+          sourceResults: null,
+          sourceBaselineLoading: false,
+          sourceBaselineError: '未能按原样本行唯一确认原病历坐标，仅展示深拷贝与差量回执',
+        }
+        return
+      }
+
+      const baseline = await getLatestLuxian0609RecordResult({
+        instituteId,
+        patientId,
+        visitId,
+      })
+      if (
+        pageDisposed ||
+        generation !== copyDiffBaselineGeneration ||
+        !recordResultComparisonOpen.value
+      ) {
+        return
+      }
+      if (!baseline.success || !baseline.data) {
+        activeCopyDiffContext.value = {
+          ...baseContext,
+          sourceRecordLabel,
+          sourceResults: null,
+          sourceBaselineLoading: false,
+          sourceBaselineError: baseline.message || '原病历质控基线读取失败，仅展示深拷贝与差量回执',
+        }
+        return
+      }
+      if (baseline.data.state !== 'ready') {
+        activeCopyDiffContext.value = {
+          ...baseContext,
+          sourceRecordLabel,
+          sourceResults: null,
+          sourceBaselineLoading: false,
+          sourceBaselineError: '原病历暂无已保存的质控基线结果，仅展示深拷贝与差量回执',
+        }
+        return
+      }
+      activeCopyDiffContext.value = {
+        ...baseContext,
+        sourceRecordLabel,
+        sourceResults: baseline.data.items || [],
+        sourceBaselineLoading: false,
+        sourceBaselineError: null,
+      }
+    } catch {
+      if (
+        pageDisposed ||
+        generation !== copyDiffBaselineGeneration ||
+        !recordResultComparisonOpen.value
+      ) {
+        return
+      }
+      activeCopyDiffContext.value = {
+        ...baseContext,
+        sourceResults: null,
+        sourceBaselineLoading: false,
+        sourceBaselineError: '原病历质控基线读取异常，仅展示深拷贝与差量回执',
+      }
+    }
   }
 
   function openRecordResultComparison(
     focus: NonNullable<typeof recordResultComparisonFocus.value>,
+    sourceRecordCandidate?: ManualSamplePoolRecord | null,
   ) {
+    const generation = ++copyDiffBaselineGeneration
+    const matchedRecord =
+      sourceRecordCandidate ||
+      records.value.find(
+        (item) =>
+          item.matched_visit_id === focus.visitId &&
+          (!focus.instituteId || item.matched_institute_id === focus.instituteId),
+      ) ||
+      null
+    const copyMeta = extractDeepCloneCopyMeta(
+      matchedRecord,
+      recentDeepCloneMetaByVisitId.get(focus.visitId) || null,
+    )
+
+    if (!copyMeta) {
+      activeCopyDiffContext.value = null
+      recordResultComparisonFocus.value = focus
+      recordResultComparisonOpen.value = true
+      return
+    }
+
+    const baseContext: CopyDiffContext = {
+      cloneMode: copyMeta.cloneMode,
+      sourceRecordLabel: copyMeta.sourceRecordLabel || undefined,
+      sourceVisitId: copyMeta.sourceVisitId || undefined,
+      tablesCopiedCount: copyMeta.tablesCopiedCount,
+      rowsCopiedCount: copyMeta.rowsCopiedCount,
+      diffReceipt: copyMeta.diffReceipt,
+      sourceResults: null,
+      sourceBaselineLoading: false,
+      sourceBaselineError: null,
+    }
+    const canFetchBaseline = Boolean(
+      (copyMeta.sourceInstituteId && copyMeta.sourcePatientId && copyMeta.sourceVisitId) ||
+        (copyMeta.sourcePoolId && Boolean(resolveSourceSampleRowIdForLookup(copyMeta))),
+    )
+
+    activeCopyDiffContext.value = canFetchBaseline
+      ? { ...baseContext, sourceBaselineLoading: true }
+      : {
+          ...baseContext,
+          sourceBaselineError: '未能按原样本行唯一确认原病历坐标，仅展示深拷贝与差量回执',
+        }
     recordResultComparisonFocus.value = focus
     recordResultComparisonOpen.value = true
+
+    if (canFetchBaseline) {
+      void loadSourceBaselineForCopyDiff(generation, copyMeta, baseContext)
+    }
   }
 
   function closeRecordResultComparison() {
+    copyDiffBaselineGeneration += 1
     recordResultComparisonOpen.value = false
     recordResultComparisonFocus.value = null
+    activeCopyDiffContext.value = null
   }
 
   function isSameLuxianRuleScope(job: SichuanBatchJob, selectedRuleIds: string[]): boolean {
@@ -3160,6 +3359,7 @@ export function useCustomerSampleValidationController() {
                 dischargeTime: '',
                 label: `住院号 ${visitId}`,
               },
+          record,
         )
         return
       }
@@ -3640,6 +3840,7 @@ export function useCustomerSampleValidationController() {
     syncJobGeneration += 1
     luxianAggregateGeneration += 1
     batchJobDebugRequestId += 1
+    copyDiffBaselineGeneration += 1
     window.removeEventListener('resize', updateCustomerSampleTourCardPosition)
     window.removeEventListener('scroll', updateCustomerSampleTourCardPosition, true)
     stopCustomerSampleGuidePositionTimer()
@@ -3655,6 +3856,7 @@ export function useCustomerSampleValidationController() {
 
   return {
     initialConfigLoading,
+    activeCopyDiffContext,
     activeRecord,
     addEditableCopyDocument,
     addEditableCopyOrderDocument,
@@ -3696,12 +3898,14 @@ export function useCustomerSampleValidationController() {
     detailOpen,
     dismissSyncStatusBar,
     editableCopyActiveDocument,
+    editableCopyDiffSummary,
     editableCopyDocumentFilter,
     editableCopyDocumentGroups,
     editableCopyDocumentQuery,
     editableCopyDraft,
     editableCopyEnabledDocumentCount,
     editableCopyFilteredDocuments,
+    editableCopyIsDeepCloneMode,
     editableCopyLoading,
     editableCopyNewDocumentType,
     editableCopyOpen,
@@ -3712,6 +3916,7 @@ export function useCustomerSampleValidationController() {
     editableCopyReadonly,
     editableCopySaveAndRunLoading,
     editableCopySaving,
+    editableCopySavingMessage,
     editableCopySourceRecord,
     editableCopyVisibleOrderRows,
     exactReviewAcceptance,
@@ -3776,6 +3981,7 @@ export function useCustomerSampleValidationController() {
     internalDiagnosticKeys,
     isAllLuxianRulesSelected,
     isEditableCopyDocumentGroupExpanded,
+    isEditableCopyDocumentModified,
     isEditableOrderDocument,
     isLastCustomerSampleGuideStep,
     isLuxian0609Mode,

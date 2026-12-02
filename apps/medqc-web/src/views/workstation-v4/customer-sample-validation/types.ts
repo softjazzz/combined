@@ -415,6 +415,7 @@ export type ManualTestRecordSourceMeta = {
 
 export type EditableMedicalRecordDocument = ManualTestRecordDocument & {
   key: string
+  document_id?: string
   clinical_surgery_version?: string
   pdf_review_parent_key?: string
   pdf_review_relation?: 'same_content' | 'version_difference' | 'unmatched'
@@ -581,6 +582,53 @@ export type TestRecordForm = {
   documents: TestRecordDocumentForm[]
 }
 
+export type TestRecordCloneMode = 'deep_clone_diff' | 'legacy_flat'
+
+export type TestRecordDiffPatch = {
+  record_content?: string
+  document_title?: string
+  record_time?: string | null
+  submit_time?: string | null
+}
+
+export type TestRecordDiffInsertRow = {
+  document_title: string
+  record_content: string
+  record_time?: string | null
+  submit_time?: string | null
+  submitter?: string
+}
+
+export type TestRecordDiffOp =
+  | {
+      op: 'delete'
+      table: string
+      source_document_id: string
+      document_title?: string
+    }
+  | {
+      op: 'update'
+      table: string
+      source_document_id: string
+      document_title?: string
+      patch: TestRecordDiffPatch
+    }
+  | {
+      op: 'insert'
+      table: string
+      row: TestRecordDiffInsertRow
+    }
+
+export type TestRecordDiffReceiptEntry = {
+  op: 'delete' | 'update' | 'insert' | string
+  table: string
+  affected_rows?: number
+  source_document_id?: string
+  target_document_id?: string
+  document_title?: string
+  patched_fields?: string[]
+}
+
 export type ManualTestRecordCreateRequest = {
   case_title: string
   basic_info: {
@@ -604,6 +652,8 @@ export type ManualTestRecordCreateRequest = {
   golden_answers?: SyntheticCaseGoldenAnswer[]
   source?: ManualTestRecordSourceMeta
   evaluation_as_of_date?: string
+  clone_mode?: TestRecordCloneMode
+  diff_ops?: TestRecordDiffOp[]
 }
 
 export type ManualTestRecordCreateResult = {
@@ -615,6 +665,10 @@ export type ManualTestRecordCreateResult = {
   inserted_tables: Record<string, number>
   bundle_status: string
   bundle_error?: string
+  clone_mode?: TestRecordCloneMode | string
+  tables_copied_count?: number
+  rows_copied_count?: number
+  diff_receipt?: TestRecordDiffReceiptEntry[]
 }
 
 export type Sheet2ExactReviewBlockedRow = {

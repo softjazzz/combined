@@ -1326,15 +1326,58 @@
           </div>
         </div>
 
+        <div
+          v-if="!editableCopyReadonly && editableCopyDraft && editableCopyIsDeepCloneMode"
+          class="editable-copy-diff-strip"
+          data-testid="editable-copy-diff-strip"
+        >
+          <div class="editable-copy-diff-strip__mode">
+            <span class="editable-copy-diff-strip__dot" aria-hidden="true" />
+            <strong>整表深拷贝模式</strong>
+            <span class="editable-copy-diff-strip__hint">未改动表自动完整保留</span>
+          </div>
+          <div class="editable-copy-diff-strip__counters" aria-live="polite">
+            <span
+              class="editable-copy-diff-counter"
+              :class="{ 'is-delete': editableCopyDiffSummary.deletedCount > 0 }"
+            >
+              删除 <strong>{{ editableCopyDiffSummary.deletedCount }}</strong>
+            </span>
+            <span
+              class="editable-copy-diff-counter"
+              :class="{ 'is-update': editableCopyDiffSummary.updatedCount > 0 }"
+            >
+              修改 <strong>{{ editableCopyDiffSummary.updatedCount }}</strong>
+            </span>
+            <span
+              class="editable-copy-diff-counter"
+              :class="{ 'is-insert': editableCopyDiffSummary.insertedCount > 0 }"
+            >
+              新增 <strong>{{ editableCopyDiffSummary.insertedCount }}</strong>
+            </span>
+          </div>
+        </div>
+
         <HospitalLoading
           v-if="showReadonlyRecordLoading"
           label="正在读取病历文书"
           fill
         />
-        <a-spin v-else :spinning="editableCopyLoading">
+        <a-spin
+          v-else
+          :spinning="editableCopyLoading || editableCopySaving || editableCopySaveAndRunLoading"
+          :tip="editableCopySavingMessage || undefined"
+        >
           <div v-if="editableCopyDraft" class="editable-copy-content">
             <section v-if="!editableCopyReadonly" class="editable-copy-section">
               <h3>副本信息</h3>
+              <p
+                v-if="editableCopyIsDeepCloneMode"
+                class="editable-copy-deep-clone-basic-note"
+                data-testid="editable-copy-deep-clone-basic-note"
+              >
+                整表深拷贝模式下，患者、科室、入出院时间与主要诊断随源病历整表完整保留并自动脱敏，仅支持修改副本名称与下方文书内容/时间。
+              </p>
               <div class="editable-copy-form-grid">
                 <label>
                   <span>病历名称</span>
@@ -1347,35 +1390,35 @@
                   <span>患者</span>
                   <a-input
                     v-model:value="editableCopyDraft.patientName"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label>
                   <span>科室</span>
                   <a-input
                     v-model:value="editableCopyDraft.department"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label>
                   <span>入院时间</span>
                   <a-input
                     v-model:value="editableCopyDraft.admissionTime"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label v-if="!editableCopyReadonly || editableCopyDraft.dischargeTime">
                   <span>出院时间</span>
                   <a-input
                     v-model:value="editableCopyDraft.dischargeTime"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label class="editable-copy-form-wide">
                   <span>主要诊断</span>
                   <a-input
                     v-model:value="editableCopyDraft.mainDiagnosis"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
               </div>
@@ -1522,11 +1565,18 @@
                           :class="{
                             'is-active': editableCopyActiveDocument?.key === document.key,
                             'is-disabled': document.enabled === false,
+                            'is-modified':
+                              !editableCopyReadonly && isEditableCopyDocumentModified(document),
                           }"
                           @click="selectEditableCopyDocument(document.key)"
                         >
                           <span>{{ document.title || document.document_type }}</span>
-                          <small>{{ formatEditableCopyDocumentMeta(document) }}</small>
+                          <small>{{
+                            formatEditableCopyDocumentMeta(document, {
+                              modified:
+                                !editableCopyReadonly && isEditableCopyDocumentModified(document),
+                            })
+                          }}</small>
                         </button>
                       </template>
                     </template>
@@ -1694,25 +1744,36 @@
         </a-spin>
 
         <div class="editable-copy-footer">
-          <a-button @click="closeEditableCopyDrawer">
-            {{ editableCopyReadonly ? '关闭' : '取消' }}
-          </a-button>
-          <a-button
-            v-if="!editableCopyReadonly"
-            :loading="editableCopySaving"
-            @click="saveEditableCopy({ runAfterSave: false })"
+          <div
+            v-if="!editableCopyReadonly && editableCopySavingMessage"
+            class="editable-copy-saving-status"
+            data-testid="editable-copy-saving-status"
+            role="status"
+            aria-live="polite"
           >
-            保存为测试病历
-          </a-button>
-          <a-button
-            v-if="!editableCopyReadonly"
-            type="primary"
-            :loading="editableCopySaveAndRunLoading"
-            :disabled="initialConfigLoading"
-            @click="saveEditableCopy({ runAfterSave: true })"
-          >
-            保存并验证
-          </a-button>
+            {{ editableCopySavingMessage }}
+          </div>
+          <div class="editable-copy-footer-actions">
+            <a-button @click="closeEditableCopyDrawer">
+              {{ editableCopyReadonly ? '关闭' : '取消' }}
+            </a-button>
+            <a-button
+              v-if="!editableCopyReadonly"
+              :loading="editableCopySaving"
+              @click="saveEditableCopy({ runAfterSave: false })"
+            >
+              保存为测试病历
+            </a-button>
+            <a-button
+              v-if="!editableCopyReadonly"
+              type="primary"
+              :loading="editableCopySaveAndRunLoading"
+              :disabled="initialConfigLoading"
+              @click="saveEditableCopy({ runAfterSave: true })"
+            >
+              保存并验证
+            </a-button>
+          </div>
         </div>
       </div>
     </a-modal>
@@ -1741,6 +1802,7 @@
       v-if="mountedDrawers.comparison || recordResultComparisonOpen"
       :open="recordResultComparisonOpen"
       :focus="recordResultComparisonFocus"
+      :copy-diff-context="activeCopyDiffContext"
       :show-emr-floating-widget="true"
       @close="closeRecordResultComparison"
     />
@@ -1874,6 +1936,7 @@ const { confirmedResultsOnly } = useQcResultVisibility()
 
 const {
   initialConfigLoading,
+  activeCopyDiffContext,
   activeRecord,
   addEditableCopyDocument,
   addEditableCopyOrderDocument,
@@ -1915,12 +1978,14 @@ const {
   detailOpen,
   dismissSyncStatusBar,
   editableCopyActiveDocument,
+  editableCopyDiffSummary,
   editableCopyDocumentFilter,
   editableCopyDocumentGroups,
   editableCopyDocumentQuery,
   editableCopyDraft,
   editableCopyEnabledDocumentCount,
   editableCopyFilteredDocuments,
+  editableCopyIsDeepCloneMode,
   editableCopyLoading,
   editableCopyNewDocumentType,
   editableCopyOpen,
@@ -1931,6 +1996,7 @@ const {
   editableCopyReadonly,
   editableCopySaveAndRunLoading,
   editableCopySaving,
+  editableCopySavingMessage,
   editableCopySourceRecord,
   editableCopyVisibleOrderRows,
   exactReviewAcceptance,
@@ -1994,6 +2060,7 @@ const {
   internalDiagnosticKeys,
   isAllLuxianRulesSelected,
   isEditableCopyDocumentGroupExpanded,
+  isEditableCopyDocumentModified,
   isEditableOrderDocument,
   isLastCustomerSampleGuideStep,
   isLuxian0609Mode,

@@ -10,6 +10,9 @@ import type {
   ManualSamplePoolRecord,
   ManualSampleValidationMode,
   ManualTestRecordCreateRequest,
+  TestRecordCloneMode,
+  TestRecordDiffOp,
+  TestRecordDiffReceiptEntry,
 } from './types'
 import {
   createManualTestMedicalRecord,
@@ -31,123 +34,34 @@ import {
   resolveRecordPatientName,
 } from './recordPresentation'
 import {
+  buildEditableCopyDiffOps,
+  buildPristineEditableDocumentIndex,
   compareEditableOrderDocumentByTimeDesc,
   editableCopyDocumentGroupKey,
   editableCopyDocumentGroupLabel,
   editableDocumentTypeLabel,
+  formatDateInBeijingIso,
+  isEditableCopyBlankDateTime,
   isEditableOrderDocument,
+  normalizeEditableCopyDateTime,
   parseEditableOrderRow,
   resolveEditableOrderTypeKey,
   resolveEditableOrderTypeLabel,
+  type EditableCopyDiffSummary,
   type EditableCopyOrderRow,
   type EditableCopyOrderTypeFilter,
+  type PristineEditableDocumentIndex,
 } from './editableCopyPresentation'
 
-const BEIJING_OFFSET = '+08:00'
-
-function isValidCalendarDateParts(
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  second: number,
-): boolean {
-  if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
-    hour < 0 ||
-    hour > 23 ||
-    minute < 0 ||
-    minute > 59 ||
-    second < 0 ||
-    second > 59
-  ) {
-    return false
-  }
-  const utcCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
-  return (
-    utcCheck.getUTCFullYear() === year &&
-    utcCheck.getUTCMonth() === month - 1 &&
-    utcCheck.getUTCDate() === day &&
-    utcCheck.getUTCHours() === hour &&
-    utcCheck.getUTCMinutes() === minute &&
-    utcCheck.getUTCSeconds() === second
-  )
-}
-
-function formatDateInBeijingIso(date: Date): string {
-  const parts = new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date)
-  const get = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((part) => part.type === type)?.value || ''
-  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${BEIJING_OFFSET}`
+export {
+  buildEditableCopyDiffOps,
+  buildPristineEditableDocumentIndex,
+  normalizeEditableCopyDateTime,
 }
 
 export function formatLocalDateTimeInput(date = new Date()): string {
   const pad = (input: number) => String(input).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-export function normalizeEditableCopyDateTime(value?: string): string | undefined {
-  const text = String(value || '').trim()
-  if (!text || text === '-' || text === '未返回') return undefined
-  const normalized = text.includes('T') ? text : text.replace(' ', 'T')
-  const tzMatch = normalized.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$/iu,
-  )
-  if (tzMatch) {
-    const year = Number(tzMatch[1])
-    const month = Number(tzMatch[2])
-    const day = Number(tzMatch[3])
-    const hour = Number(tzMatch[4])
-    const minute = Number(tzMatch[5])
-    const second = tzMatch[6] ? Number(tzMatch[6]) : 0
-    const msRaw = tzMatch[7] || ''
-    const offsetRaw = tzMatch[8] || ''
-    if (!isValidCalendarDateParts(year, month, day, hour, minute, second)) {
-      return undefined
-    }
-    const pad = (input: number) => String(input).padStart(2, '0')
-    const msSuffix = msRaw ? `.${msRaw.slice(0, 3)}` : ''
-    if (!offsetRaw) {
-      return `${tzMatch[1]}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${msSuffix}${BEIJING_OFFSET}`
-    }
-    const normalizedOffset =
-      offsetRaw.toUpperCase() === 'Z'
-        ? 'Z'
-        : offsetRaw.includes(':')
-          ? offsetRaw
-          : `${offsetRaw.slice(0, 3)}:${offsetRaw.slice(3)}`
-    const candidate = `${tzMatch[1]}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${msSuffix}${normalizedOffset}`
-    const parsed = new Date(candidate)
-    if (Number.isNaN(parsed.getTime())) return undefined
-    return normalizedOffset === 'Z' ? formatDateInBeijingIso(parsed) : candidate
-  }
-  const dateOnlyMatch = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/u)
-  if (dateOnlyMatch) {
-    const year = Number(dateOnlyMatch[1])
-    const month = Number(dateOnlyMatch[2])
-    const day = Number(dateOnlyMatch[3])
-    if (!isValidCalendarDateParts(year, month, day, 0, 0, 0)) return undefined
-    return `${dateOnlyMatch[1]}-${dateOnlyMatch[2]}-${dateOnlyMatch[3]}T00:00:00${BEIJING_OFFSET}`
-  }
-  return undefined
-}
-
-function isBlankDateTimeInput(value?: string): boolean {
-  const text = String(value || '').trim()
-  return !text || text === '-' || text === '未返回'
 }
 
 function parseValidAge(value: unknown): number | null {
@@ -252,6 +166,15 @@ export interface CustomerSampleEditableCopyDependencies {
   loadLatestSyncJob?: () => Promise<void>
   restoreCurrentQcTaskForSelectedPool?: () => Promise<void>
   onPoolSwitched?: (poolId: string) => Promise<void> | void
+  onDeepCloneCopyCreated?: (meta: {
+    visitId: string
+    tablesCopiedCount: number | null
+    rowsCopiedCount: number | null
+    diffReceipt: TestRecordDiffReceiptEntry[]
+    sourcePoolId: string
+    sourcePoolName: string
+    sourceRecord: ManualSamplePoolRecord
+  }) => void
 }
 
 export function useCustomerSampleEditableCopyController(
@@ -272,6 +195,7 @@ export function useCustomerSampleEditableCopyController(
     loadLatestSyncJob,
     restoreCurrentQcTaskForSelectedPool,
     onPoolSwitched,
+    onDeepCloneCopyCreated,
   } = dependencies
 
   const editableCopyOpen = ref(false)
@@ -281,6 +205,10 @@ export function useCustomerSampleEditableCopyController(
   const editableCopyReadonly = ref(false)
   const editableCopySourceRecord = ref<ManualSamplePoolRecord | null>(null)
   const editableCopyDraft = ref<EditableCopyDraft | null>(null)
+  const editableCopyPristineIndex = ref<PristineEditableDocumentIndex>({
+    snapshots: [],
+    initialDocKeys: new Set(),
+  })
   const editableCopyInitialSnapshot = ref('')
   const isEditableCopyDirty = computed(
     () =>
@@ -288,6 +216,62 @@ export function useCustomerSampleEditableCopyController(
       Boolean(editableCopyDraft.value) &&
       serializeEditableCopyDraft(editableCopyDraft.value) !== editableCopyInitialSnapshot.value,
   )
+  const editableCopyCloneMode = computed<TestRecordCloneMode>(() => {
+    if (editableCopyReadonly.value) return 'legacy_flat'
+    const sourceRecord = editableCopySourceRecord.value
+    if (!sourceRecord || !String(sourceRecord.matched_visit_id || '').trim()) {
+      return 'legacy_flat'
+    }
+    const currentPoolId = String(selectedPool.value?.id || selectedPoolId.value || '').trim()
+    if (currentPoolId === CUSTOMER_TEST_POOL_ID) {
+      return 'legacy_flat'
+    }
+    if (String(sourceRecord.matched_institute_id || '').trim() === 'CUSTOMER_TEST') {
+      return 'legacy_flat'
+    }
+    return editableCopyPristineIndex.value.snapshots.length > 0
+      ? 'deep_clone_diff'
+      : 'legacy_flat'
+  })
+  const editableCopyIsDeepCloneMode = computed(
+    () => editableCopyCloneMode.value === 'deep_clone_diff',
+  )
+  const editableCopyDiffResult = computed(() => {
+    if (!editableCopyDraft.value || editableCopyReadonly.value) {
+      return {
+        ops: [] as TestRecordDiffOp[],
+        summary: {
+          deletedCount: 0,
+          updatedCount: 0,
+          insertedCount: 0,
+          totalChanges: 0,
+          modifiedKeys: new Set<string>(),
+        } as EditableCopyDiffSummary,
+      }
+    }
+    return buildEditableCopyDiffOps(
+      editableCopyPristineIndex.value,
+      editableCopyDraft.value.documents,
+    )
+  })
+  const editableCopyDiffOps = computed(() => editableCopyDiffResult.value.ops)
+  const editableCopyDiffSummary = computed(() => editableCopyDiffResult.value.summary)
+  function isEditableCopyDocumentModified(document: EditableMedicalRecordDocument): boolean {
+    return Boolean(document.key && editableCopyDiffSummary.value.modifiedKeys.has(document.key))
+  }
+  const editableCopySavingMessage = computed(() => {
+    if (editableCopySaveAndRunLoading.value) {
+      return editableCopyIsDeepCloneMode.value
+        ? '正在整表深拷贝源病历、应用差量并重建质控 Bundle，完成后将自动发起验证…'
+        : '正在保存测试病历并构建质控 Bundle，完成后将自动发起验证…'
+    }
+    if (editableCopySaving.value) {
+      return editableCopyIsDeepCloneMode.value
+        ? '正在整表深拷贝源病历、应用差量并重建质控 Bundle，请稍候…'
+        : '正在保存测试病历并构建质控 Bundle，请稍候…'
+    }
+    return ''
+  })
   const editableCopyNewDocumentType = ref('daily_course_record')
   const editableCopyDocumentQuery = ref('')
   const editableCopyDocumentFilter = ref<EditableCopyDocumentFilter>('all')
@@ -390,6 +374,7 @@ export function useCustomerSampleEditableCopyController(
     editableCopyOrderFilters.value = emptyMedicalOrderFilters()
     editableCopySourceRecord.value = record
     editableCopyDraft.value = null
+    editableCopyPristineIndex.value = { snapshots: [], initialDocKeys: new Set() }
     editableCopyInitialSnapshot.value = ''
     editableCopyOpen.value = true
     editableCopyLoading.value = true
@@ -441,6 +426,9 @@ export function useCustomerSampleEditableCopyController(
     editableCopyDraft.value = buildEditableCopyDraft(currentRecord, result.data.documents, {
       readonly: targetReadonly,
     })
+    editableCopyPristineIndex.value = targetReadonly
+      ? { snapshots: [], initialDocKeys: new Set() }
+      : buildPristineEditableDocumentIndex(editableCopyDraft.value.documents)
     editableCopyInitialSnapshot.value = targetReadonly
       ? ''
       : serializeEditableCopyDraft(editableCopyDraft.value)
@@ -659,6 +647,7 @@ export function useCustomerSampleEditableCopyController(
     editableCopyReadonly.value = false
     editableCopySourceRecord.value = null
     editableCopyDraft.value = null
+    editableCopyPristineIndex.value = { snapshots: [], initialDocKeys: new Set() }
     editableCopyInitialSnapshot.value = ''
     editableCopyActiveDocumentKey.value = ''
     editableCopyDocumentQuery.value = ''
@@ -709,7 +698,7 @@ export function useCustomerSampleEditableCopyController(
   ): { payload: ManualTestRecordCreateRequest | null; error?: string } {
     const draft = editableCopyDraft.value
     if (!draft) return { payload: null, error: '请先读取源病历文书' }
-    if (isBlankDateTimeInput(draft.admissionTime)) {
+    if (isEditableCopyBlankDateTime(draft.admissionTime)) {
       return { payload: null, error: '请填写有效的入院时间' }
     }
     const normalizedAdmissionTime = normalizeEditableCopyDateTime(draft.admissionTime)
@@ -717,46 +706,67 @@ export function useCustomerSampleEditableCopyController(
       return { payload: null, error: '入院时间格式无效，请检查后重试' }
     }
     let normalizedDischargeTime: string | undefined
-    if (!isBlankDateTimeInput(draft.dischargeTime)) {
+    if (!isEditableCopyBlankDateTime(draft.dischargeTime)) {
       normalizedDischargeTime = normalizeEditableCopyDateTime(draft.dischargeTime)
       if (!normalizedDischargeTime) {
         return { payload: null, error: '出院时间格式无效，请检查后重试' }
       }
     }
+    const useDeepCloneDiff = editableCopyIsDeepCloneMode.value
+    let diffOps: TestRecordDiffOp[] | undefined
     const enabledDocuments: ManualTestRecordCreateRequest['documents'] = []
-    for (const document of draft.documents) {
-      if (document.enabled === false) continue
-      if (!String(document.content || '').trim()) continue
-      let normalizedRecordTime: string | undefined
-      if (!isBlankDateTimeInput(document.record_time)) {
-        normalizedRecordTime = normalizeEditableCopyDateTime(document.record_time)
-        if (!normalizedRecordTime) {
-          return {
-            payload: null,
-            error: `文书「${document.title || document.document_type}」的记录时间格式无效`,
-          }
+    if (useDeepCloneDiff) {
+      const diffResult = buildEditableCopyDiffOps(editableCopyPristineIndex.value, draft.documents)
+      if (diffResult.invalidRecordTimeDoc) {
+        const doc = diffResult.invalidRecordTimeDoc
+        return {
+          payload: null,
+          error: `文书「${doc.title || doc.document_type}」的记录时间格式无效`,
         }
       }
-      let normalizedSubmitTime: string | undefined
-      if (!isBlankDateTimeInput(document.submit_time)) {
-        normalizedSubmitTime = normalizeEditableCopyDateTime(document.submit_time)
-        if (!normalizedSubmitTime) {
-          return {
-            payload: null,
-            error: `文书「${document.title || document.document_type}」的提交时间格式无效`,
-          }
+      if (diffResult.invalidSubmitTimeDoc) {
+        const doc = diffResult.invalidSubmitTimeDoc
+        return {
+          payload: null,
+          error: `文书「${doc.title || doc.document_type}」的提交时间格式无效`,
         }
       }
-      enabledDocuments.push({
-        document_type: document.document_type,
-        title: document.title,
-        record_time: normalizedRecordTime,
-        submit_time: normalizedSubmitTime,
-        content: document.content,
-        doctor_name: document.doctor_name,
-        doctor_code: document.doctor_code,
-        enabled: true,
-      })
+      diffOps = diffResult.ops
+    } else {
+      for (const document of draft.documents) {
+        if (document.enabled === false) continue
+        if (!String(document.content || '').trim()) continue
+        let normalizedRecordTime: string | undefined
+        if (!isEditableCopyBlankDateTime(document.record_time)) {
+          normalizedRecordTime = normalizeEditableCopyDateTime(document.record_time)
+          if (!normalizedRecordTime) {
+            return {
+              payload: null,
+              error: `文书「${document.title || document.document_type}」的记录时间格式无效`,
+            }
+          }
+        }
+        let normalizedSubmitTime: string | undefined
+        if (!isEditableCopyBlankDateTime(document.submit_time)) {
+          normalizedSubmitTime = normalizeEditableCopyDateTime(document.submit_time)
+          if (!normalizedSubmitTime) {
+            return {
+              payload: null,
+              error: `文书「${document.title || document.document_type}」的提交时间格式无效`,
+            }
+          }
+        }
+        enabledDocuments.push({
+          document_type: document.document_type,
+          title: document.title,
+          record_time: normalizedRecordTime,
+          submit_time: normalizedSubmitTime,
+          content: document.content,
+          doctor_name: document.doctor_name,
+          doctor_code: document.doctor_code,
+          enabled: true,
+        })
+      }
     }
     const payload: ManualTestRecordCreateRequest = {
       case_title: draft.caseTitle.trim() || resolveEditableCopyTitle(record),
@@ -777,6 +787,7 @@ export function useCustomerSampleEditableCopyController(
       manual_issue_text: draft.manualIssueText.trim(),
       template_key: 'customer_source_editable_copy',
       source: buildEditableCopySourceMeta(record),
+      ...(useDeepCloneDiff ? { clone_mode: 'deep_clone_diff' as const, diff_ops: diffOps || [] } : {}),
     }
     return { payload }
   }
@@ -797,7 +808,7 @@ export function useCustomerSampleEditableCopyController(
       message.warning(payloadError || '请先读取源病历文书')
       return
     }
-    if (!payload.documents.length) {
+    if (payload.clone_mode !== 'deep_clone_diff' && !payload.documents.length) {
       message.warning('至少保留一份有正文的文书后再保存')
       return
     }
@@ -816,7 +827,34 @@ export function useCustomerSampleEditableCopyController(
         message.error(createResult.message || '保存编辑副本失败')
         return
       }
-      message.success('编辑副本已保存为自建测试病历')
+      const copiedTables = createResult.data.tables_copied_count
+      const copiedRows = createResult.data.rows_copied_count
+      const createdVisitIdForMeta = String(
+        createResult.data.item?.matched_visit_id || createResult.data.visit_id || '',
+      ).trim()
+      if (createResult.data.clone_mode === 'deep_clone_diff' && createdVisitIdForMeta) {
+        onDeepCloneCopyCreated?.({
+          visitId: createdVisitIdForMeta,
+          tablesCopiedCount: typeof copiedTables === 'number' ? copiedTables : null,
+          rowsCopiedCount: typeof copiedRows === 'number' ? copiedRows : null,
+          diffReceipt: Array.isArray(createResult.data.diff_receipt)
+            ? createResult.data.diff_receipt
+            : [],
+          sourcePoolId: String(selectedPool.value?.id || selectedPoolId.value || '').trim(),
+          sourcePoolName: String(selectedPool.value?.name || '').trim(),
+          sourceRecord,
+        })
+      }
+      if (
+        createResult.data.clone_mode === 'deep_clone_diff' &&
+        typeof copiedTables === 'number'
+      ) {
+        message.success(
+          `编辑副本已保存（整表深拷贝 ${copiedTables} 张表${typeof copiedRows === 'number' ? ` / ${copiedRows} 行` : ''}）`,
+        )
+      } else {
+        message.success('编辑副本已保存为自建测试病历')
+      }
       closeEditableCopyDrawer(true)
       await loadPools()
       const switchedPool = selectedPoolId.value !== CUSTOMER_TEST_POOL_ID
@@ -886,7 +924,13 @@ export function useCustomerSampleEditableCopyController(
     editableCopyReadonly,
     editableCopySourceRecord,
     editableCopyDraft,
+    editableCopyCloneMode,
+    editableCopyIsDeepCloneMode,
+    editableCopyDiffOps,
+    editableCopyDiffSummary,
+    editableCopySavingMessage,
     isEditableCopyDirty,
+    isEditableCopyDocumentModified,
     editableCopyNewDocumentType,
     editableCopyDocumentQuery,
     editableCopyDocumentFilter,
