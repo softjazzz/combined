@@ -457,6 +457,38 @@ def evaluate_rule_007_typed(
             refs=refs,
             confidence=None,
         )
+    # 必需来源的真实查询异常必须优先保留，不得被非药医嘱覆盖未确认遮蔽。
+    for source_key in (
+        _RULE_007_ADMISSION_SOURCE,
+        EVALUATION_HORIZON_SOURCE_KEY,
+        *RULE_007_RECORD_SOURCES,
+    ):
+        observation = observations[source_key]
+        assert observation is not None
+        if observation.query_state.value == "error":
+            return decision(
+                applicability=ApplicabilityState.ERROR,
+                evidence_state=EvidenceState.TECHNICAL_ERROR,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="source_query_error",
+                refs=refs,
+                confidence=None,
+            )
+    if observations[_RULE_007_ADMISSION_SOURCE].query_state.value == "empty":
+        fallback_observation = observation_by_source.get("admission_record")
+        if (
+            fallback_observation is not None
+            and fallback_observation.query_state.value == "error"
+        ):
+            return decision(
+                applicability=ApplicabilityState.ERROR,
+                evidence_state=EvidenceState.TECHNICAL_ERROR,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="source_query_error",
+                refs=refs,
+                confidence=None,
+            )
+
     from ...automatic_material_scope import source_scope as automatic_source_scope
 
     unstable_scope = (

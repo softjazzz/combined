@@ -151,16 +151,6 @@ _RULE_DATA_GAP_EXPLANATIONS = {
         "missing_sources": ["需要相互核对的报告与病程"],
         "missing_fields": ["相互一致的报告时间与病程记录时间"],
     },
-    ("LX0609-06-03-03", "association_failed"): {
-        "reason_label": "培养报告与病程关联失败",
-        "missing_sources": ["细菌培养报告与病程记录"],
-        "missing_fields": ["相互一致的培养报告时间与病程关联信息"],
-    },
-    ("LX0609-06-03-04", "association_failed"): {
-        "reason_label": "阳性菌报告与病程关联失败",
-        "missing_sources": ["细菌培养阳性报告与病程记录"],
-        "missing_fields": ["相互一致的培养报告时间与病程关联信息"],
-    },
     ("LX0609-04-01-04", "required_field_missing"): {
         "reason_label": "自动抽取未通过原文核验",
         "missing_sources": [],
@@ -1705,13 +1695,15 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
             return detail_value
         return default
 
-    missing_sources = list(
-        consistent_value(
+    missing_sources = [
+        item.strip()
+        for item in consistent_value(
             "missing_sources",
             _missing_sources_from_customer_facts(result)
             or defaults["missing_sources"],
         )
-    )
+        if isinstance(item, str) and item.strip()
+    ]
     missing_fields = [
         item.strip()
         for item in consistent_value("missing_fields", defaults["missing_fields"])
@@ -1772,8 +1764,8 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         raise ValueError("conflicting data gap explanation field: reason_code")
     completed_details.setdefault("reason_code", reason_code)
     completed_details.setdefault("reason_label", defaults["reason_label"])
-    completed_details.setdefault("missing_sources", missing_sources)
-    completed_details.setdefault("missing_fields", missing_fields)
+    completed_details["missing_sources"] = missing_sources
+    completed_details["missing_fields"] = missing_fields
     completed_details.setdefault("customer_message", customer_message)
     result["data_gap_details"] = completed_details
 

@@ -103,8 +103,12 @@ class _MockApprovalLLM:
         self.opinion = opinion
         self.role = role
         self.passage_id = passage_id if passage_id is not None else ("doc_01:1" if opinion != "unknown" else "")
+        self.call_count = 0
+        self.prompts: list[str] = []
 
     async def generate(self, prompt: str, **kwargs):
+        self.call_count += 1
+        self.prompts.append(prompt)
         payload = {
             "schema_version": "lx0609_discharge_approval_passages_v1",
             "items": [
@@ -811,6 +815,7 @@ async def test_review_p1_080202_window_note_with_title_only_or_signature_only_bo
         ],
         "senior_course_record": [],
     }
+    llm = _MockApprovalLLM(opinion="unknown", role="unknown", passage_id="")
     with material.activate(_auto_sources(rows)):
         session = build_luxian_0609_evidence_read_session(
             selected_rule_ids=("LX0609-08-02-02",),
@@ -828,7 +833,7 @@ async def test_review_p1_080202_window_note_with_title_only_or_signature_only_bo
             evidence_payload=None,
             evidence_snapshot=session.snapshot,
             evidence_materials=session.materials,
-            llm_client=_MockApprovalLLM(opinion="unknown", role="unknown", passage_id=""),
+            llm_client=llm,
         )
         reduced = bind_and_reduce_luxian_0609_rule_decisions(
             decisions=execution.decisions,
@@ -843,12 +848,138 @@ async def test_review_p1_080202_window_note_with_title_only_or_signature_only_bo
             evidence_materials=session.materials,
         )
 
+    assert llm.call_count == 0
+    assert execution.llm_call_count == 0
     assert final["status"] == "data_gap"
     assert final["reason_code"] == "source_readiness_unproven"
     assert "正文为空" in final["customer_message"]
     assert final["data_gap_details"]["trigger_reason_code"] == "required_field_missing"
     assert final["data_gap_details"]["window_available_count"] == 1
     assert luxian_0609_customer_result_contract_holds(final)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_codex_req2_080202_same_window_with_signature_only_and_valid_body_evaluates_normally():
+    valid_row = {
+        "document_id": "COURSE-VALID-1",
+        "document_title": "日常病程记录",
+        "record_time": "2026-11-23 07:00:00",
+        "record_content": "今日主任医师查房，患者恢复良好，同意办理出院。",
+    }
+    rows = {
+        "inpat_registration": [{"discharge_datetime": "2026-11-23 07:58:18"}],
+        "discharge_record": [],
+        "death_record": [],
+        "death_discussion_record": [],
+        "daily_course_record": [
+            {
+                "document_id": "COURSE-SIG-ONLY",
+                "document_title": "日常病程记录",
+                "record_time": "2026-11-22 10:00:00",
+                "record_content": "医师签名：张某",
+            },
+            valid_row,
+        ],
+        "senior_course_record": [],
+    }
+    llm = _MockApprovalLLM(opinion="approved", role="senior", passage_id="doc_01:1")
+    with material.activate(_auto_sources(rows)):
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=("LX0609-08-02-02",),
+            institute_id="I",
+            patient_id="P",
+            visit_id="V",
+            source_schema=None,
+            created_at="2026-11-24T08:00:00+08:00",
+            evaluation_as_of_date="2026-11-24",
+            row_reader=_make_reader(rows),
+        )
+        execution = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=("LX0609-08-02-02",),
+            decision_rule_ids=("LX0609-08-02-02",),
+            evidence_payload=None,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            llm_client=llm,
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=execution.decisions,
+            expected_rule_ids=("LX0609-08-02-02",),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )[0]
+        final = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced,
+            raw_customer_display_facts=dict(execution.customer_display_facts).get("LX0609-08-02-02"),
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+
+    assert llm.call_count == 1
+    assert execution.llm_call_count == 1
+    assert "医师签名：张某" not in llm.prompts[0]
+    assert final["status"] == "compliant"
+    assert final["reason_code"] == "requirement_satisfied"
+    assert luxian_0609_customer_result_contract_holds(final)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing_source", ("daily_course_record", "inpat_registration"))
+def test_codex_req1_020103_preserves_required_source_query_error_over_unproven_nondrug_scope(
+    failing_source,
+):
+    rows = {
+        "inpat_registration": [{"admission_datetime": "2026-07-15 08:00:00"}],
+        "admission_record": [],
+        "daily_course_record": [
+            {
+                "document_id": "ROUND-1",
+                "document_title": "查房记录",
+                "record_time": "2026-07-17 08:00:00",
+                "record_content": "今日查房：患者病情平稳。",
+            }
+        ],
+        "senior_course_record": [],
+        "inpat_nondrug_order": [],
+        CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY: [],
+    }
+    horizon = {"horizon_date": "2026-07-18", "horizon_datetime": "2026-07-18 08:00:00", "basis": "discharge_datetime"}
+    with material.activate(_auto_sources(rows)):
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=("LX0609-02-01-03",),
+            institute_id="I",
+            patient_id="P",
+            visit_id="V",
+            source_schema=None,
+            created_at="2026-07-18T08:00:00+08:00",
+            evaluation_as_of_date="2026-07-18",
+            row_reader=_make_reader(
+                rows,
+                horizon=horizon,
+                failures={failing_source: SourceEvidenceQueryError("db query failed")},
+            ),
+        )
+        decision = evaluate_rule_007_typed(snapshot=session.snapshot, materials=session.materials)
+        raw_facts = rule_007_customer_display_facts(materials=session.materials, decision=decision)
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=(decision,),
+            expected_rule_ids=("LX0609-02-01-03",),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )[0]
+        final = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced,
+            raw_customer_display_facts=raw_facts,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+
+    assert decision.evidence_state == EvidenceState.TECHNICAL_ERROR
+    assert decision.reason_code == "source_query_error"
+    assert raw_facts is None
+    assert final["status"] == "technical_error"
+    assert final["reason_code"] == "source_query_error"
 
 
 @pytest.mark.unit
@@ -964,82 +1095,139 @@ def test_review_p2_decision_model_rejects_self_referential_guard_origin():
 
 
 # ---------------------------------------------------------------------------
-# DSH a591c959 Site-Evidence Regressions (06-01-02 pseudo-truncation & 06-03-03/04 missing_fields)
+# DSH a591c959 Site-Evidence Regressions (06-01-02 three-way toggle & 06-03-03/04 missing_fields)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "rule_id",
-    (
-        "LX0609-06-01-02",
-        "LX0609-06-01-04",
-        "LX0609-06-01-05",
-        "LX0609-06-03-03",
-        "LX0609-06-03-04",
-    ),
+    ("truncated", "time_incomplete", "scope_complete", "expected_final_reason"),
+    [
+        (True, False, True, "source_truncated"),
+        (False, True, True, "document_completion_time_missing"),
+        (False, False, False, "source_readiness_unproven"),
+    ],
+    ids=("true_projection_truncation", "course_time_incomplete", "course_scope_unproven"),
 )
-def test_site_exam_lab_incomplete_course_reason_separates_truncation_from_unproven_scope(
-    rule_id,
+def test_codex_req3_060102_incomplete_course_reason_end_to_end_final_display_reason(
+    truncated, time_incomplete, scope_complete, expected_final_reason
 ):
-    from types import SimpleNamespace
+    from datetime import datetime
 
+    from app.services.luxian_0609.exam_lab_fact_extraction import (
+        ExamLabEventFact,
+        ExamLabSingleEvent,
+        ExamLabTextProjection,
+    )
     from app.services.luxian_0609.exam_lab_result_mapping import (
-        ExamLabOutcome,
         build_exam_lab_rule_decision,
     )
-    from app.services.luxian_0609.native_exam_lab_execution import _incomplete_course_reason
+    from app.services.luxian_0609.native_exam_lab_execution import _single_text_fact_outcome
 
-    unproven_scope = SimpleNamespace(
-        course_projection_truncated=False,
-        course_time_incomplete=False,
-        course_scope_complete=False,
-    )
-    time_incomplete = SimpleNamespace(
-        course_projection_truncated=False,
-        course_time_incomplete=True,
-        course_scope_complete=True,
-    )
-    truly_truncated = SimpleNamespace(
-        course_projection_truncated=True,
-        course_time_incomplete=False,
-        course_scope_complete=True,
-    )
+    rule_id = "LX0609-06-01-02"
+    rows = {
+        "exam_item_report": [
+            {
+                "document_id": "EXAM-CT-1",
+                "item_name": "胸部CT平扫",
+                "exam_time": "2026-11-20 10:00:00",
+                "report_time": "2026-11-20 12:00:00",
+                "report_conclusion": "双肺未见明显异常。",
+            }
+        ],
+        "daily_course_record": [
+            {
+                "document_id": "COURSE-1",
+                "record_time": "2026-11-19 09:00:00",
+                "record_content": "患者一般情况可，继续观察。",
+            }
+        ],
+    }
+    complete = ("exam_item_report", "exam_master", "inpat_nondrug_order", "daily_course_record", "first_course_record", "senior_course_record", "rescue_record") if scope_complete else ()
+    with material.activate(_auto_sources(rows, complete_sources=complete)):
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=(rule_id,),
+            institute_id="I",
+            patient_id="P",
+            visit_id="V",
+            source_schema=None,
+            created_at="2026-11-22T08:00:00+08:00",
+            evaluation_as_of_date="2026-11-22",
+            row_reader=_make_reader(rows),
+        )
+        exam_ref = build_material_document_refs("exam_item_report", rows["exam_item_report"])[0]
+        course_ref = build_material_document_refs("daily_course_record", rows["daily_course_record"])[0]
+        event = ExamLabSingleEvent(
+            family="exam",
+            document_refs=(exam_ref,),
+            exam_time=datetime(2026, 11, 20, 10, 0, 0),
+            report_time=datetime(2026, 11, 20, 12, 0, 0),
+            conflict_roles=frozenset(),
+            target_confirmed=True,
+            readable_text=True,
+            result_text_available=True,
+            order_time=datetime(2026, 11, 20, 9, 0, 0),
+            within_admission_window=False,
+        )
+        projection = ExamLabTextProjection(
+            context="胸部CT平扫",
+            document_refs=frozenset({exam_ref, course_ref}),
+            course_times={course_ref: datetime(2026, 11, 19, 9, 0, 0)},
+            imaging_event=event,
+            imaging_events=(event,),
+            course_time_incomplete=time_incomplete,
+            course_projection_truncated=truncated,
+            course_scope_complete=scope_complete,
+        )
+        fact = ExamLabEventFact(
+            rule_id=rule_id,
+            event_position=1,
+            applicability="applicable",
+            positive_state="unknown",
+            semantic_state="absent",
+            evidence_refs=(exam_ref,),
+            course_doc_refs=(),
+        )
+        outcome = _single_text_fact_outcome(
+            rule_id=rule_id,
+            fact=fact,
+            projection=projection,
+        )
+        allowed_keys = tuple(obs.source_key for obs in session.snapshot.observations)
+        decision = build_exam_lab_rule_decision(
+            outcome=outcome,
+            snapshot=session.snapshot,
+            allowed_source_keys=allowed_keys,
+            evaluator_version="exam-lab-authoritative-v1",
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=(decision,),
+            expected_rule_ids=(rule_id,),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )[0]
+        final = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced,
+            raw_customer_display_facts=None,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
 
-    assert _incomplete_course_reason(rule_id, unproven_scope) == "source_readiness_unproven"
-    assert _incomplete_course_reason(rule_id, time_incomplete) == "document_completion_time_missing"
-    assert _incomplete_course_reason(rule_id, truly_truncated) == "course_projection_incomplete"
-
-    session = build_luxian_0609_evidence_read_session(
-        selected_rule_ids=(rule_id,),
-        institute_id="I",
-        patient_id="P",
-        visit_id="V",
-        source_schema=None,
-        created_at="2026-12-02T08:00:00+08:00",
-        evaluation_as_of_date="2026-12-02",
-        row_reader=_make_reader({}),
-    )
-    allowed_keys = tuple(obs.source_key for obs in session.snapshot.observations)
-    unproven_decision = build_exam_lab_rule_decision(
-        outcome=ExamLabOutcome(rule_id, "data_gap", "source_readiness_unproven", ()),
-        snapshot=session.snapshot,
-        allowed_source_keys=allowed_keys,
-        evaluator_version="exam-lab-authoritative-v1",
-    )
-    truncated_decision = build_exam_lab_rule_decision(
-        outcome=ExamLabOutcome(rule_id, "data_gap", "course_projection_incomplete", ()),
-        snapshot=session.snapshot,
-        allowed_source_keys=allowed_keys,
-        evaluator_version="exam-lab-authoritative-v1",
-    )
-    assert unproven_decision.reason_code == "source_readiness_unproven"
-    assert truncated_decision.reason_code == "source_truncated"
+    assert final["status"] == "data_gap"
+    assert final["reason_code"] == expected_final_reason
+    assert final["data_gap_details"]["reason_code"] == expected_final_reason
+    assert luxian_0609_customer_result_contract_holds(final)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("rule_id", ("LX0609-06-03-03", "LX0609-06-03-04"))
-def test_site_060303_and_060304_association_failed_have_non_empty_missing_fields(rule_id):
+def test_codex_req4_060303_and_060304_association_failed_clears_blank_missing_fields_without_fabricating(
+    rule_id,
+):
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        finalize_luxian_0609_canonical_result,
+    )
+
     session = build_luxian_0609_evidence_read_session(
         selected_rule_ids=(rule_id,),
         institute_id="I",
@@ -1076,8 +1264,32 @@ def test_site_060303_and_060304_association_failed_have_non_empty_missing_fields
 
     assert final["status"] == "data_gap"
     assert final["reason_code"] == "association_failed"
-    missing_fields = final["data_gap_details"]["missing_fields"]
-    assert missing_fields
-    assert all(isinstance(item, str) and item.strip() for item in missing_fields)
+    assert final["missing_fields"] == []
+    assert final["data_gap_details"]["missing_fields"] == []
     assert luxian_0609_customer_result_contract_holds(final)
+
+    # 上游若误带 [""] 占位串，定型后必须清空为 []；有真实缺项时原样保留。
+    cleaned_blank = finalize_luxian_0609_canonical_result(
+        {
+            "rule_id": rule_id,
+            "status": "data_gap",
+            "reason_code": "association_failed",
+            "missing_fields": [""],
+            "data_gap_details": {"missing_fields": [""]},
+        }
+    )
+    assert cleaned_blank["reason_code"] == "association_failed"
+    assert cleaned_blank["missing_fields"] == []
+    assert cleaned_blank["data_gap_details"]["missing_fields"] == []
+
+    preserved_known = finalize_luxian_0609_canonical_result(
+        {
+            "rule_id": rule_id,
+            "status": "data_gap",
+            "reason_code": "association_failed",
+            "missing_fields": ["", "培养报告时间"],
+        }
+    )
+    assert preserved_known["missing_fields"] == ["培养报告时间"]
+    assert preserved_known["data_gap_details"]["missing_fields"] == ["培养报告时间"]
 

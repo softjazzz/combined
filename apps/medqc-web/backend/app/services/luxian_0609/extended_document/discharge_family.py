@@ -1779,6 +1779,7 @@ async def execute_discharge_family(
                         )
                         if isinstance(text := row.get("record_content"), str)
                         and text.strip()
+                        and _has_course_body(row)
                     )
                     if semantic_candidates:
                         discharge_approval_extraction = (
