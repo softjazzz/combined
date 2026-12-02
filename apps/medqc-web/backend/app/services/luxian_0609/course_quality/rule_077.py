@@ -697,6 +697,14 @@ async def evaluate_rule_077(
                 validation_errors.append(f"{field}_type_invalid")
     if isinstance(evidence_id, str) and evidence_id and selected_passage is None:
         validation_errors.append("evidence_id_unknown")
+        parts = evidence_id.replace("，", ",").split(",")
+        if evidence_id.strip() in evidence_passages:
+            detail = "id_whitespace"
+        elif len(parts) > 1 and all(part.strip() in evidence_passages for part in parts):
+            detail = "multiple_candidate_ids"
+        else:
+            detail = "id_outside_catalog"
+        logger.warning("rule_077_evidence_rejected kind=%s candidates=%d", detail, len(evidence_passages))
     if state not in _RELATION_STATES:
         validation_errors.append("relation_state_invalid")
     if rationale not in _RATIONALE_CODES:

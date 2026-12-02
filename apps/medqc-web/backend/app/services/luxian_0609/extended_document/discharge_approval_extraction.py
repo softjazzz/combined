@@ -530,7 +530,13 @@ def _parse(
                 raise ValueError("invalid assertion value")
             selected = next((part for part in passages[local_doc_id] if part.reference == ref), None)
             if selected is None and (ref or opinion != "unknown" or role != "unknown"):
-                _reject_output("invalid passage reference", "passage_reference_invalid", local_doc_id)
+                if not ref:
+                    detail = "reference_missing"
+                elif any(part.reference == ref for parts in passages.values() for part in parts):
+                    detail = "other_document"
+                else:
+                    detail = "reference_outside_catalog"
+                _reject_output("invalid passage reference", "passage_reference_invalid", boundary="kind=" + detail)
             quote = selected.safe_text if selected else ""
             if (role == "senior" and document.source_type == "daily_course_record"
                     and ("出院" not in quote or not _SENIOR_ROLE_PATTERN.search(quote))):

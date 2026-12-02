@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import hashlib
 import json
+import logging
 import re
 from typing import Any, Callable, Mapping, Sequence
 
@@ -370,6 +371,18 @@ def _is_exact_report_restatement(text: str, report_texts: Sequence[str]) -> bool
 
     normalized = normalize(text)
     return bool(normalized) and any(normalized == normalize(value) for value in report_texts)
+
+
+def _log_invalid_fact_key(rule_id, event_position, expected, expected_pairs, covered):
+    if rule_id not in expected:
+        kind = "rule_outside_catalog"
+    elif type(event_position) is not int or (rule_id, event_position) not in expected_pairs:
+        kind = "event_outside_catalog"
+    else:
+        kind = "duplicate_rule_event"
+    logging.getLogger(__name__).warning(
+        "exam_lab_scope_rejected kind=%s expected=%d covered=%d", kind, len(expected_pairs), len(covered)
+    )
 
 
 class ExamLabFactParseError(ValueError):
@@ -1762,6 +1775,7 @@ def parse_exam_lab_fact_response(
             or fact_key not in expected_pairs
             or fact_key in covered
         ):
+            _log_invalid_fact_key(rule_id, event_position, expected, expected_pairs, covered)
             problems.append(("scope", f"{location}：规则与事件须来自本次目录且每对只输出一次"
                              + ("（重复）" if fact_key in covered else "（不在本次目录中）")))
             continue
@@ -2055,6 +2069,10 @@ def parse_exam_lab_fact_response(
                        for rule_id, position in missing)
         raise ExamLabFactParseError(problems[0][0], details=details)
     if covered != expected_pairs or len(facts) != len(expected_pairs):
+        logging.getLogger(__name__).warning(
+            "exam_lab_scope_rejected kind=missing_rule_event expected=%d covered=%d",
+            len(expected_pairs), len(covered),
+        )
         raise ExamLabFactParseError("scope", details=[
             f"遗漏 rule_id={rule_id} event_position={position}：须补齐该条事实"
             for rule_id, position in missing
@@ -2120,6 +2138,7 @@ def parse_exam_lab_fact_response_isolated(
             raise ExamLabFactParseError("value", details=(f"facts第{index}项：须为对象",))
         rule_id = str(raw.get("rule_id") or "").strip().upper()
         if rule_id not in ALLOWED_RULE_IDS:
+            _log_invalid_fact_key(rule_id, None, expected, expected_pairs, covered)
             # 已知但未请求的同族规则仍沿用公开解析器的冗余忽略；未知 ID
             # 不能被归并到任何重试请求。
             raise ExamLabFactParseError("scope", details=(
@@ -2134,6 +2153,7 @@ def parse_exam_lab_fact_response_isolated(
             or fact_key not in expected_pairs
             or fact_key in covered
         ):
+            _log_invalid_fact_key(rule_id, event_position, expected, expected_pairs, covered)
             # 事件身份错误/重复不能安全分配给单条 value 重试。
             raise ExamLabFactParseError("scope", details=(
                 f"facts第{index}项 rule_id={rule_id} event_position={event_position}："
@@ -2186,6 +2206,10 @@ def parse_exam_lab_fact_response_isolated(
                 )
 
     if covered != expected_pairs:
+        logging.getLogger(__name__).warning(
+            "exam_lab_scope_rejected kind=missing_rule_event expected=%d covered=%d",
+            len(expected_pairs), len(covered),
+        )
         raise ExamLabFactParseError("scope", details=tuple(
             f"遗漏 rule_id={rule_id} event_position={position}：须补齐该条事实"
             for rule_id, position in sorted(expected_pairs - covered)

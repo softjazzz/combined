@@ -7333,3 +7333,28 @@ async def test_unrelated_reports_cannot_prove_absence_of_ordered_ct_report(monke
         ("data_gap", "target_report_missing"), ("data_gap", "target_report_missing"),
     ]
     assert client.prompts == []
+
+
+@pytest.mark.parametrize("kind", ["missing_rule_event", "duplicate_rule_event", "rule_outside_catalog", "event_outside_catalog"])
+def test_exam_scope_diagnostics_preserve_failure_and_hide_response(kind, caplog):
+    from dataclasses import replace
+    from app.services.luxian_0609.exam_lab_fact_extraction import (
+        ExamLabFactParseError, parse_exam_lab_fact_response_isolated,
+    )
+
+    projection = _ambiguous_exam_projection()
+    projection = replace(projection, imaging_events=(projection.imaging_event, projection.imaging_event))
+    args = dict(selected_rule_ids=("LX0609-06-01-04",), projection=projection)
+    payload = json.loads(build_exam_lab_fact_prompt(**args).splitlines()[-1])
+    first, second = payload["facts"]
+    payload["facts"] = {
+        "missing_rule_event": [first],
+        "duplicate_rule_event": [first, first],
+        "rule_outside_catalog": [{**first, "rule_id": "synthetic-private-field"}, second],
+        "event_outside_catalog": [{**first, "event_position": 99}, second],
+    }[kind]
+    with pytest.raises(ExamLabFactParseError) as exc:
+        parse_exam_lab_fact_response_isolated(response={"content": json.dumps(payload)}, **args)
+    assert exc.value.failure_kind == "scope"
+    assert f"kind={kind}" in caplog.text
+    assert "synthetic-private-field" not in caplog.text
