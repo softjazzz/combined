@@ -178,4 +178,10 @@ async def test_passage_schema_and_parser_bind_evidence_to_document(fields, accep
         assert (result.assertions[0].source_span is None) is (fields["passage_id"] == "")
     else:
         assert result.reason_code == "model_invalid_output" and not result.assertions
+    if not accepted and "passage_id" in fields:
+        ref = fields["passage_id"]
+        detail = {"": "reference_missing", "doc_02:1": "other_document", "doc_01:99": "reference_outside_catalog"}[ref]
+        assert f"kind={detail}" in caplog.text
+        if ref:
+            assert ref not in caplog.text
     assert "张测试" not in caplog.text

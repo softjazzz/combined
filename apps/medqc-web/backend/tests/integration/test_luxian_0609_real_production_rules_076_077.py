@@ -372,7 +372,7 @@ async def test_077_unrelated_without_concrete_grounded_explanation_is_not_a_defe
     (" p02", "technical_error"),
     ("p99", "technical_error"),
 ])
-async def test_077_selects_one_contiguous_source_passage(evidence_id, expected) -> None:
+async def test_077_selects_one_contiguous_source_passage(evidence_id, expected, caplog) -> None:
     import json
 
     class Client:
@@ -397,6 +397,10 @@ async def test_077_selects_one_contiguous_source_passage(evidence_id, expected) 
     )
     _reduced, result = _canonical("LX0609-01-02-02", session, execution)
     assert result["status"] == expected
+    detail = {"p02,p03": "multiple_candidate_ids", " p02": "id_whitespace", "p99": "id_outside_catalog"}.get(evidence_id)
+    if detail:
+        assert f"kind={detail}" in caplog.text
+        assert evidence_id not in caplog.text
     if expected == "non_compliant":
         assert "原文依据" in result["criterion_results"][0]["medical_analysis"]
 
