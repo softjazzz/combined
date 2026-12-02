@@ -64,7 +64,7 @@ def _pg_calendar_guard(trimmed_sql: str, valid_expr: str) -> str:
         f"WHEN {month_sql} IN ('04', '06', '09', '11') AND {day_sql} > '30' THEN NULL "
         f"WHEN {month_sql} = '02' AND {day_sql} > '29' THEN NULL "
         f"WHEN {month_sql} = '02' AND {day_sql} = '29' "
-        f"AND NOT (({year_int} % 4 = 0 AND {year_int} % 100 != 0) OR {year_int} % 400 = 0) THEN NULL "
+        f"AND NOT ((mod({year_int}, 4) = 0 AND mod({year_int}, 100) != 0) OR mod({year_int}, 400) = 0) THEN NULL "
         f"ELSE {valid_expr} "
         "END"
     )

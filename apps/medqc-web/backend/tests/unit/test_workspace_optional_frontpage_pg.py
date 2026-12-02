@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, literal, select, text
 from sqlalchemy.engine import make_url
 
 from app.core.security import get_current_user
@@ -216,3 +216,34 @@ def test_current_documents_open_with_optional_frontpage(cdm):
     assert ("mr" in docs) is (cdm == "available")
     if cdm == "available":
         assert "合成首页" in docs["mr"]["content"]
+
+
+@pytest.mark.parametrize("cdm", ["available"], indirect=True)
+@pytest.mark.parametrize(("date_field", "hospital_status", "expected_total"), [
+    ("visit", "all", 2),
+    ("admission", "inpatient", 0),
+    ("discharge", "discharged", 1),
+])
+def test_postgres_workstation_list_with_date_range(cdm, date_field, hospital_status, expected_total):
+    result = catalog.workstation(
+        date_field=date_field, hospital_status=hospital_status,
+        start_date="2026-11-01", end_date="2026-11-30", page_size=15,
+        qc_summary_mode="deferred",
+    )
+    assert result["total"] == len(result["records"]) == expected_total
+
+
+@pytest.mark.parametrize("cdm", ["available"], indirect=True)
+def test_postgres_catalog_calendar_with_bound_dates(cdm):
+    with clinical.get_engine().connect() as connection:
+        for raw, expected in (
+            ("1900-02-29", None), ("2000-02-29", "2000-02-29"),
+            ("2024-02-29", "2024-02-29"), ("2026-02-29", None),
+            ("2024-02-29T18:00:00Z", "2024-03-01"),
+        ):
+            day, timestamp = connection.execute(select(
+                catalog._ShanghaiISODate(literal(raw)),
+                catalog._ShanghaiISOTimestamp(literal(raw)),
+            )).one()
+            assert day == expected
+            assert (timestamp[:10] if timestamp is not None else None) == expected
