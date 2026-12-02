@@ -4371,13 +4371,18 @@ class CustomQCSamplePoolService:
         raw_id_card_no = _safe_text(basic.get("id_card_no"))
         raw_contact_number = _safe_text(basic.get("contact_number") or basic.get("phone"))
         raw_address = _safe_text(basic.get("address") or basic.get("currentaddress"))
+        raw_contact_address = _safe_text(basic.get("contact_address"))
+        raw_household_address = _safe_text(basic.get("household_address"))
+        raw_work_unit = _safe_text(basic.get("work_unit"))
+        raw_work_unit_phone = _safe_text(basic.get("work_unit_phone") or basic.get("work_telephone"))
 
         pii_values: Dict[str, Any] = {
             "patient_name": [raw_patient_name, raw_source_patient_name, raw_verified_patient_name],
             "mr_no": [raw_mr_no, raw_source_mr_no, raw_verified_mr_no],
             "id_card_no": [raw_id_card_no],
-            "contact_number": [raw_contact_number],
-            "address": [raw_address],
+            "contact_number": [raw_contact_number, raw_work_unit_phone],
+            "address": [raw_address, raw_contact_address, raw_household_address],
+            "work_unit": [raw_work_unit],
         }
         pii_replacements: List[tuple[str, str]] = [
             (raw_patient_name, patient_name),
@@ -4388,7 +4393,11 @@ class CustomQCSamplePoolService:
             (raw_verified_mr_no, mr_no),
             (raw_id_card_no, "[脱敏身份证]"),
             (raw_contact_number, "[脱敏电话]"),
+            (raw_work_unit_phone, "[脱敏电话]"),
             (raw_address, "[脱敏住址]"),
+            (raw_contact_address, "[脱敏住址]"),
+            (raw_household_address, "[脱敏住址]"),
+            (raw_work_unit, "[脱敏单位]"),
         ]
         department = (
             _safe_text(basic.get("department"))
@@ -4460,11 +4469,16 @@ class CustomQCSamplePoolService:
                 "source_pool_id": verified_pool_id,
                 "source_pool_name": _safe_text(source_meta.get("source_pool_name")),
                 "source_record_id": _safe_text(source_meta.get("source_record_id")),
-                "source_item_ids": [
-                    _safe_text(src_id)
-                    for src_id in (source_meta.get("source_item_ids") or [])
-                    if _safe_text(src_id)
-                ],
+                "source_item_ids": list(
+                    dict.fromkeys(
+                        src_id
+                        for src_id in (
+                            _safe_text(verified_source.get("id")),
+                            *(_safe_text(x) for x in (source_meta.get("source_item_ids") or [])),
+                        )
+                        if src_id
+                    )
+                ),
                 "source_visit_id": source_identity.visit_id,
                 "source_mr_no": "[已脱敏]" if (raw_source_mr_no or raw_verified_mr_no) else "",
                 "source_patient_name": "[已脱敏]" if (raw_source_patient_name or raw_verified_patient_name) else "",
@@ -5291,6 +5305,7 @@ class CustomQCSamplePoolService:
         self,
         *,
         pool_id: str,
+        item_id: Optional[str] = None,
         coverage_type: Optional[str] = None,
         match_status: Optional[str] = None,
         include_in_batch_1: Optional[bool] = None,
@@ -5301,6 +5316,8 @@ class CustomQCSamplePoolService:
         session = _session()
         try:
             clauses = [self._item_table.c.pool_id == pool_id]
+            if item_id and item_id.strip():
+                clauses.append(self._item_table.c.id == item_id.strip())
             if coverage_type:
                 clauses.append(self._item_table.c.coverage_type == coverage_type)
             if match_status:

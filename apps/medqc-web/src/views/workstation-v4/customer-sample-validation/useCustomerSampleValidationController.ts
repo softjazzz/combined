@@ -22,6 +22,7 @@ import type {
 import {
   exportLuxian0609EvaluationReport,
   getLatestManualSamplePoolSyncJob,
+  getManualSamplePoolItems,
   getManualSamplePoolSyncJob,
   getManualSamplePoolRecords,
   importManualSamplePoolByUpload,
@@ -73,6 +74,8 @@ import {
   formatEditableCopyOrderGroupMeta,
   isEditableOrderDocument,
   resolveEditableOrderTypeLabel,
+  resolveSourceSampleRowIdForLookup,
+  verifyUniqueSourceBaselineItem,
   type ExtractedDeepCloneCopyMeta,
 } from './editableCopyPresentation'
 import { buildBatchJobPresentation } from './batchJobPresentation'
@@ -2592,41 +2595,39 @@ export function useCustomerSampleValidationController() {
       let visitId = meta.sourceVisitId
       let sourceRecordLabel = meta.sourceRecordLabel
 
-      if ((!instituteId || !patientId) && meta.sourcePoolId && visitId) {
-        const lookup = await getManualSamplePoolRecords(meta.sourcePoolId, {
-          q: visitId,
-          page: 1,
-          page_size: 20,
-          include_in_batch_1: false,
-        })
-        if (
-          pageDisposed ||
-          generation !== copyDiffBaselineGeneration ||
-          !recordResultComparisonOpen.value
-        ) {
-          return
-        }
-        if (lookup.success && lookup.data?.items?.length) {
-          const matched =
-            lookup.data.items.find(
-              (item) =>
-                String(item.matched_visit_id || '').trim() === visitId ||
-                (meta.sourceRecordId && String(item.id || '').trim() === meta.sourceRecordId),
-            ) || lookup.data.items[0]
-          if (matched) {
-            instituteId = String(matched.matched_institute_id || '').trim() || instituteId
-            patientId = String(matched.matched_patient_id || '').trim() || patientId
-            visitId = String(matched.matched_visit_id || '').trim() || visitId
-            const matchedName = resolveRecordPatientName(matched)
-            const labelParts = [
-              matchedName && matchedName !== '-' ? matchedName : '',
-              matched.department || '',
-              visitId,
-            ].filter(Boolean)
-            if (labelParts.length) {
-              sourceRecordLabel = labelParts.join(' · ')
-            }
+      if (!instituteId || !patientId || !visitId) {
+        const sourceRowId = resolveSourceSampleRowIdForLookup(meta)
+        if (meta.sourcePoolId && sourceRowId) {
+          // 严格按已保存的来源样本行 ID 唯一定位（不排除首批样本，不使用住院号模糊搜索或首条兜底）
+          const lookup = await getManualSamplePoolItems(meta.sourcePoolId, {
+            item_id: sourceRowId,
+            page: 1,
+            page_size: 2,
+          })
+          if (
+            pageDisposed ||
+            generation !== copyDiffBaselineGeneration ||
+            !recordResultComparisonOpen.value
+          ) {
+            return
           }
+          const verified = lookup.success
+            ? verifyUniqueSourceBaselineItem(meta, sourceRowId, lookup.data?.items)
+            : null
+          if (verified) {
+            instituteId = verified.instituteId
+            patientId = verified.patientId
+            visitId = verified.visitId
+            sourceRecordLabel = verified.sourceRecordLabel
+          } else {
+            instituteId = ''
+            patientId = ''
+            visitId = ''
+          }
+        } else {
+          instituteId = ''
+          patientId = ''
+          visitId = ''
         }
       }
 
@@ -2643,7 +2644,7 @@ export function useCustomerSampleValidationController() {
           sourceRecordLabel,
           sourceResults: null,
           sourceBaselineLoading: false,
-          sourceBaselineError: '未定位到原病历完整三坐标，仅展示深拷贝与差量回执',
+          sourceBaselineError: '未能按原样本行唯一确认原病历坐标，仅展示深拷贝与差量回执',
         }
         return
       }
@@ -2742,7 +2743,7 @@ export function useCustomerSampleValidationController() {
     }
     const canFetchBaseline = Boolean(
       (copyMeta.sourceInstituteId && copyMeta.sourcePatientId && copyMeta.sourceVisitId) ||
-        (copyMeta.sourcePoolId && copyMeta.sourceVisitId),
+        (copyMeta.sourcePoolId && Boolean(resolveSourceSampleRowIdForLookup(copyMeta))),
     )
 
     activeCopyDiffContext.value = canFetchBaseline

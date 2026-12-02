@@ -796,8 +796,17 @@ async def create_test_record(
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except CustomerTestStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        from ..database.clinical_connection import ClinicalSourceConfigurationError
+        from ..services.data_pipeline_settings import PipelineError
+
+        if isinstance(exc, PipelineError):
+            raise HTTPException(status_code=exc.status, detail=exc.code) from None
+        if isinstance(exc, ClinicalSourceConfigurationError):
+            raise HTTPException(status_code=503, detail="clinical_source_configuration_invalid") from None
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise
     return success_response(
         data=result,
         message="客户自建测试病历已创建",
@@ -996,6 +1005,7 @@ async def delete_sample_pool(
 async def list_sample_pool_items(
     request: Request,
     pool_id: str,
+    item_id: Optional[str] = Query(default=None),
     coverage_type: Optional[str] = Query(default=None),
     match_status: Optional[str] = Query(default=None),
     include_in_batch_1: Optional[bool] = Query(default=None),
@@ -1011,6 +1021,7 @@ async def list_sample_pool_items(
     inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
     result = service.list_pool_items(
         pool_id=pool_id,
+        item_id=item_id,
         coverage_type=coverage_type,
         match_status=match_status,
         include_in_batch_1=include_in_batch_1,

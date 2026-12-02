@@ -1,5 +1,6 @@
 import type {
   EditableMedicalRecordDocument,
+  ManualSamplePoolItem,
   ManualSamplePoolRecord,
   TestRecordDiffOp,
   TestRecordDiffPatch,
@@ -684,6 +685,7 @@ export type ExtractedDeepCloneCopyMeta = {
   sourcePoolId: string
   sourcePoolName: string
   sourceRecordId: string
+  sourceItemIds: string[]
   sourceVisitId: string
   sourceInstituteId: string
   sourcePatientId: string
@@ -787,6 +789,17 @@ export function extractDeepCloneCopyMeta(
     String(rawSourceRecord?.source_pool_name || '').trim() || cachedMeta?.sourcePoolName || ''
   const sourceRecordId =
     String(rawSourceRecord?.source_record_id || '').trim() || cachedMeta?.sourceRecordId || ''
+  const payloadItemIds = Array.isArray(rawSourceRecord?.source_item_ids)
+    ? Array.from(
+        new Set(
+          rawSourceRecord.source_item_ids
+            .map((itemId) => String(itemId || '').trim())
+            .filter(Boolean),
+        ),
+      )
+    : []
+  const sourceItemIds =
+    payloadItemIds.length > 0 ? payloadItemIds : [...(cachedMeta?.sourceItemIds || [])]
   const sourceVisitId =
     String(rawSourceRecord?.source_visit_id || '').trim() || cachedMeta?.sourceVisitId || ''
   const sourceInstituteId =
@@ -817,6 +830,7 @@ export function extractDeepCloneCopyMeta(
     sourcePoolId,
     sourcePoolName,
     sourceRecordId,
+    sourceItemIds,
     sourceVisitId,
     sourceInstituteId,
     sourcePatientId,
@@ -833,6 +847,13 @@ export function buildCachedDeepCloneCopyMeta(input: {
   sourceRecord: ManualSamplePoolRecord
 }): ExtractedDeepCloneCopyMeta {
   const sourceVisitId = String(input.sourceRecord.matched_visit_id || '').trim()
+  const sourceItemIds = Array.from(
+    new Set(
+      (input.sourceRecord.sample_item_ids || [])
+        .map((itemId) => String(itemId || '').trim())
+        .filter(Boolean),
+    ),
+  )
   const sourceRecordLabel = [
     sanitizeSourceLabelSegment(input.sourceRecord.patient_name),
     sanitizeSourceLabelSegment(input.sourceRecord.department),
@@ -848,9 +869,113 @@ export function buildCachedDeepCloneCopyMeta(input: {
     sourcePoolId: String(input.sourcePoolId || '').trim(),
     sourcePoolName: String(input.sourcePoolName || '').trim(),
     sourceRecordId: String(input.sourceRecord.id || '').trim(),
+    sourceItemIds,
     sourceVisitId,
     sourceInstituteId: String(input.sourceRecord.matched_institute_id || '').trim(),
     sourcePatientId: String(input.sourceRecord.matched_patient_id || '').trim(),
     sourceRecordLabel: sourceRecordLabel || sourceVisitId,
+  }
+}
+
+/**
+ * 提取可用于后端精确 `item_id` 查询的来源样本行 ID。
+ * 严禁把住院号或三坐标拼接键当作样本行 ID 进行模糊搜索。
+ */
+export function resolveSourceSampleRowIdForLookup(meta: ExtractedDeepCloneCopyMeta): string {
+  const firstSavedItemId = (meta.sourceItemIds || [])
+    .map((value) => String(value || '').trim())
+    .find(Boolean)
+  if (firstSavedItemId) {
+    return firstSavedItemId
+  }
+  const recordId = String(meta.sourceRecordId || '').trim()
+  if (recordId.startsWith('id:')) {
+    return recordId.slice(3).trim()
+  }
+  return ''
+}
+
+export type VerifiedSourceBaselineTarget = {
+  instituteId: string
+  patientId: string
+  visitId: string
+  sourceRecordLabel: string
+}
+
+/**
+ * 严格校验按样本行 ID 查回的原卷行：
+ * 1. 返回列表必须唯一命中目标行 ID（拒绝 0 条、多条或首个兜底）；
+ * 2. 必须具备完整三坐标且非 CUSTOMER_TEST；
+ * 3. 若副本元数据已保存机构号、患者号、住院号或三坐标键，逐项核对必须完全一致。
+ */
+export function verifyUniqueSourceBaselineItem(
+  meta: ExtractedDeepCloneCopyMeta,
+  expectedRowId: string,
+  items: readonly ManualSamplePoolItem[] | null | undefined,
+): VerifiedSourceBaselineTarget | null {
+  const normalizedRowId = String(expectedRowId || '').trim()
+  if (!normalizedRowId || !Array.isArray(items) || items.length !== 1) {
+    return null
+  }
+  const matched = items[0]
+  if (!matched || String(matched.id || '').trim() !== normalizedRowId) {
+    return null
+  }
+  const expectedPoolId = String(meta.sourcePoolId || '').trim()
+  const matchedPoolId = String(matched.pool_id || '').trim()
+  if (expectedPoolId && matchedPoolId && matchedPoolId !== expectedPoolId) {
+    return null
+  }
+
+  const instituteId = String(matched.matched_institute_id || '').trim()
+  const patientId = String(matched.matched_patient_id || '').trim()
+  const visitId = String(matched.matched_visit_id || '').trim()
+  if (!instituteId || !patientId || !visitId || instituteId === 'CUSTOMER_TEST') {
+    return null
+  }
+
+  if (meta.sourceInstituteId && instituteId !== meta.sourceInstituteId) {
+    return null
+  }
+  if (meta.sourcePatientId && patientId !== meta.sourcePatientId) {
+    return null
+  }
+  if (meta.sourceVisitId && visitId !== meta.sourceVisitId) {
+    return null
+  }
+
+  const recordId = String(meta.sourceRecordId || '').trim()
+  if (recordId && !recordId.startsWith('id:')) {
+    const parts = recordId.includes('::')
+      ? recordId.split('::')
+      : recordId.includes('|')
+        ? recordId.split('|')
+        : []
+    if (parts.length === 3) {
+      const [recInst, recPat, recVisit] = parts.map((part) => part.trim())
+      if (
+        (recInst && recInst !== instituteId) ||
+        (recPat && recPat !== patientId) ||
+        (recVisit && recVisit !== visitId)
+      ) {
+        return null
+      }
+    }
+  }
+
+  const labelParts = [
+    sanitizeSourceLabelSegment(matched.patient_name),
+    sanitizeSourceLabelSegment(matched.department),
+    visitId,
+  ].filter(Boolean)
+  const sourceRecordLabel = labelParts.length
+    ? labelParts.join(' · ')
+    : meta.sourceRecordLabel || visitId
+
+  return {
+    instituteId,
+    patientId,
+    visitId,
+    sourceRecordLabel,
   }
 }

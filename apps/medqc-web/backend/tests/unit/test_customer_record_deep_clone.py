@@ -638,7 +638,8 @@ def test_resolve_source_schema_and_engine_routing(monkeypatch):
     with pytest.raises(ValueError, match="PDF material copy not registered"):
         resolve_source_schema(_FakeConn(None), pdf_id)
 
-    # Disabled independent CDM when no explicit selection -> falls back cleanly to business_engine
+    # Fixed / configured independent CDM failure MUST abort (never silently fall back to business_engine)
+    from app.database.clinical_connection import ClinicalSourceConfigurationError
     from app.services.data_pipeline_settings import PipelineError
 
     monkeypatch.setattr(
@@ -646,10 +647,23 @@ def test_resolve_source_schema_and_engine_routing(monkeypatch):
         "resolve_source_engine",
         lambda _schema: (_ for _ in ()).throw(PipelineError("clinical_source_disabled", 409)),
     )
-    assert resolve_source_engine("cdm") is fake_business
-    # But if caller explicitly selected independent_cdm, error must NOT be swallowed
+    with pytest.raises(PipelineError, match="clinical_source_disabled"):
+        resolve_source_engine("cdm")
+
+    monkeypatch.setattr(
+        deep_clone.bundle_assembly,
+        "resolve_source_engine",
+        lambda _schema: (_ for _ in ()).throw(ClinicalSourceConfigurationError()),
+    )
+    with pytest.raises(ClinicalSourceConfigurationError):
+        resolve_source_engine("cdm")
+
+    # Even when independent CDM resolution fails, registered PDF material schema still uses business_engine
+    assert resolve_source_engine("pdfmat_abcdef012345") is fake_business
+
+    # Explicit independent_cdm selection failure also aborts
     with clinical_connection.selected({"id": "independent_cdm", "binding": "b"}):
-        with pytest.raises(PipelineError):
+        with pytest.raises(ClinicalSourceConfigurationError):
             resolve_source_engine("cdm")
 
 
@@ -1353,6 +1367,499 @@ async def test_customer_test_pool_scoped_access_filters_by_owner_institute(monke
     with pytest.raises(HTTPException) as exc:
         detail_service.enforce_institute_access("HOSP_01", "CUSTOMER_TEST", visit_id="CUSTOMER_VISIT_B")
     assert exc.value.status_code == 403
+
+
+def test_clone_and_remap_rows_desensitizes_contact_address_household_work_unit_in_columns_and_text():
+    """官方 CDM 联系地址、户籍地址、工作单位与单位电话须在结构化字段与正文/JSON 中全部一致脱敏。"""
+    catalog = _sample_catalog()
+    pi_cols = catalog["patient_information"]["columns"]
+    pi_cols["contact_address"] = {"type": "character varying", "nullable": True, "length": 100, "generated": False, "default": None}
+    pi_cols["household_address"] = {"type": "text", "nullable": True, "length": None, "generated": False, "default": None}
+    pi_cols["work_unit"] = {"type": "character varying", "nullable": True, "length": 100, "generated": False, "default": None}
+    pi_cols["work_unit_phone"] = {"type": "character varying", "nullable": True, "length": 50, "generated": False, "default": None}
+    pi_cols["nativeplace"] = {"type": "text", "nullable": True, "length": None, "generated": False, "default": None}
+    pi_cols["currentaddress_zip"] = {"type": "character varying", "nullable": True, "length": 20, "generated": False, "default": None}
+
+    fake_contact_addr = "测试省安康市幸福路88号3栋2单元"
+    fake_household_addr = "测试省安康市和平镇东风村5组"
+    fake_work_unit = "安康市宏远机械制造有限公司"
+    fake_work_phone = "0830-8877665"
+
+    source_identity = CaseIdentity(institute_id="H1", patient_id="P-ADDR", visit_id="V-ADDR")
+    target_identity = CaseIdentity(
+        institute_id=CUSTOMER_TEST_INSTITUTE_ID,
+        patient_id="CUSTOMER_PATIENT_ADDR",
+        visit_id="CUSTOMER_TEST_ADDR",
+    )
+    source_rows = {
+        "patient_information": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P-ADDR",
+                "name": "赵测试",
+                "contact_name": "赵家属",
+                "id_card_no": "510521198001011234",
+                "contact_number": "13800138000",
+                "currentaddress": "测试省安康市城南街道12号",
+                "contact_address": fake_contact_addr,
+                "household_address": fake_household_addr,
+                "work_unit": fake_work_unit,
+                "work_unit_phone": fake_work_phone,
+                "nativeplace": "四川",
+                "currentaddress_zip": "646100",
+                "record_content": f"联系地址：{fake_contact_addr}；工作单位：{fake_work_unit}",
+            }
+        ],
+        "admission_record": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P-ADDR",
+                "visit_id": "V-ADDR",
+                "document_id": "DOC-ADDR-1",
+                "document_title": "入院记录",
+                "document_status": "已提交",
+                "name": "赵测试",
+                "mr_no": "MR-ADDR-01",
+                "record_content": (
+                    f"患者赵测试系{fake_work_unit}员工，居住于{fake_contact_addr}，"
+                    f"户籍地{fake_household_addr}，单位电话{fake_work_phone}。"
+                    "曾于四川省人民医院就诊。"
+                ),
+                "v2_schema": json.dumps(
+                    {"contact_note": f"家属住址{fake_contact_addr}", "document_id": "DOC-ADDR-1"},
+                    ensure_ascii=False,
+                ),
+                "extra_json": {"note": f"寄送地址：{fake_contact_addr}"},
+            }
+        ],
+    }
+
+    mapping = build_clone_identity_map(
+        clone_uuid=uuid.uuid4(),
+        source_identity=source_identity,
+        target_identity=target_identity,
+        source_rows=source_rows,
+        catalog=catalog,
+    )
+    cloned = clone_and_remap_rows(
+        source_rows,
+        source_identity=source_identity,
+        mapping=mapping,
+        catalog=catalog,
+        desensitize=True,
+    )
+
+    pi_row = cloned["patient_information"][0]
+    assert pi_row["contact_address"] == "[脱敏住址]"
+    assert pi_row["household_address"] == "[脱敏住址]"
+    assert pi_row["work_unit"] == "[脱敏单位]"
+    assert pi_row["work_unit_phone"] == "***********"
+    assert pi_row["nativeplace"] == "[脱敏住址]"
+    assert pi_row["currentaddress_zip"] == "******"
+
+    adm_row = cloned["admission_record"][0]
+    serialized_all = json.dumps(cloned, ensure_ascii=False)
+    for raw_pii in (fake_contact_addr, fake_household_addr, fake_work_unit, fake_work_phone, "赵测试"):
+        assert raw_pii not in serialized_all
+    assert "[地址已脱敏]" in adm_row["record_content"]
+    assert "[工作单位已脱敏]" in adm_row["record_content"]
+    assert "[电话号码已脱敏]" in adm_row["record_content"]
+    # 2 字籍贯“四川”仅脱敏结构化列，不得破坏正文医院名称“四川省人民医院”
+    assert "四川省人民医院" in adm_row["record_content"]
+
+
+@pytest.mark.parametrize("same_engine", [True, False])
+def test_deep_clone_source_reads_use_repeatable_read_read_only_snapshot(monkeypatch, same_engine: bool):
+    """整表读取必须在显式 REPEATABLE READ READ ONLY 事务快照内执行，且在任何 SELECT 之前声明。"""
+    source_statements: list[str] = []
+    target_statements: list[str] = []
+    source_rollbacks = 0
+    target_commits = 0
+
+    class _FakeCursor:
+        def __init__(self, log: list[str], role: str):
+            self._log = log
+            self._role = role
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql_obj, _params=None):
+            text_sql = str(sql_obj)
+            self._last_sql = text_sql
+            self._log.append(text_sql)
+
+        def fetchall(self):
+            if "information_schema.columns" in self._last_sql:
+                return [
+                    ("patient_information", "institute_id", "character varying", "NO", 100, "NEVER", None),
+                    ("patient_information", "patient_id", "character varying", "NO", 100, "NEVER", None),
+                    ("patient_information", "name", "character varying", "YES", 50, "NEVER", None),
+                ]
+            if "pg_index" in self._last_sql:
+                return [
+                    ("patient_information", "institute_id"),
+                    ("patient_information", "patient_id"),
+                ]
+            if "SELECT to_jsonb" in self._last_sql:
+                return [({"institute_id": "H1", "patient_id": "P1", "name": "王测试"},)]
+            return []
+
+    class _FakeRawConn:
+        def __init__(self, log: list[str], role: str):
+            self._log = log
+            self._role = role
+
+        def cursor(self):
+            return _FakeCursor(self._log, self._role)
+
+        def commit(self):
+            nonlocal target_commits
+            if self._role == "target":
+                target_commits += 1
+
+        def rollback(self):
+            nonlocal source_rollbacks
+            if self._role == "source":
+                source_rollbacks += 1
+
+        def close(self):
+            return None
+
+    class _FakeConnectCtx:
+        def __enter__(self):
+            return SimpleNamespace(execute=lambda *_a, **_kw: SimpleNamespace(first=lambda: None))
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeEngine:
+        def __init__(self, role: str):
+            self._role = role
+            self._calls = 0
+
+        def connect(self):
+            return _FakeConnectCtx()
+
+        def raw_connection(self):
+            self._calls += 1
+            if self._role == "shared":
+                # call 1 = target meta, call 2 = repeatable-read source snapshot, call 3 = target write
+                if self._calls == 2:
+                    return _FakeRawConn(source_statements, "source")
+                return _FakeRawConn(target_statements, "target")
+            if self._role == "source":
+                return _FakeRawConn(source_statements, "source")
+            return _FakeRawConn(target_statements, "target")
+
+    if same_engine:
+        shared = _FakeEngine("shared")
+        src_eng = shared
+        biz_eng = shared
+    else:
+        src_eng = _FakeEngine("source")
+        biz_eng = _FakeEngine("target")
+
+    monkeypatch.setattr(deep_clone, "business_engine", biz_eng)
+    monkeypatch.setattr(deep_clone, "resolve_source_schema", lambda _conn, _id: "cdm")
+    monkeypatch.setattr(deep_clone, "resolve_source_engine", lambda _schema: src_eng)
+    monkeypatch.setattr(deep_clone, "local_schema", lambda: "cdm")
+
+    result, _cat, _rows = deep_clone.deep_clone_case_with_diff(
+        source_identity=CaseIdentity(institute_id="H1", patient_id="P1", visit_id="V1"),
+        desensitize=True,
+        rebuild_bundles=False,
+    )
+
+    assert result.total_rows_copied == 1
+    assert source_statements, "expected source read statements"
+    assert source_statements[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    assert any("SELECT to_jsonb" in s for s in source_statements[1:])
+    assert source_rollbacks >= 1
+    assert target_commits == 1
+
+
+def test_list_pool_items_exact_item_id_lookup_includes_batch_1_and_isolates_duplicate_visit_ids(monkeypatch):
+    """按保存的来源样本行 ID 精确查找时，包含首批样本且在同住院号多患者场景下唯一命中原样本行。"""
+    sqlite_engine = create_engine("sqlite:///:memory:")
+    metadata = MetaData()
+    pool_table = Table(
+        "manual_problem_sample_pools",
+        metadata,
+        Column("id", String(64), primary_key=True),
+        Column("name", String(128)),
+    )
+    item_table = Table(
+        "manual_problem_sample_pool_items",
+        metadata,
+        Column("id", String(64), primary_key=True),
+        Column("pool_id", String(64), nullable=False),
+        Column("row_no", Integer, default=1),
+        Column("department", String(64), default="普外科"),
+        Column("patient_name", String(64), default=""),
+        Column("mr_no", String(64), default=""),
+        Column("manual_issue_text", Text, default=""),
+        Column("normalized_issue_text", Text, default=""),
+        Column("doctor_name", String(64), default=""),
+        Column("qc_date", Date, nullable=True),
+        Column("qc_user", String(64), default=""),
+        Column("coverage_type", String(32), default="llm_intrinsic"),
+        Column("issue_category", String(64), default=""),
+        Column("expected_scene", String(32), default="running"),
+        Column("candidate_rule_ids_json", Text, default="[]"),
+        Column("include_in_batch_1", Boolean, default=True),
+        Column("exclude_reason", Text, default=""),
+        Column("matched_institute_id", String(64), default=""),
+        Column("matched_patient_id", String(64), default=""),
+        Column("matched_visit_id", String(64), default=""),
+        Column("match_status", String(32), default="matched"),
+        Column("sync_status", String(32), default="synced"),
+        Column("bundle_status", String(32), default="ready"),
+        Column("latest_job_id", String(64), default=""),
+        Column("latest_match_status", String(32), default="matched"),
+        Column("raw_payload_json", Text, default="{}"),
+        Column("created_at", DateTime, nullable=True),
+        Column("updated_at", DateTime, nullable=True),
+    )
+    metadata.create_all(sqlite_engine)
+    SessionMaker = sessionmaker(bind=sqlite_engine)
+    with SessionMaker() as sess:
+        sess.execute(pool_table.insert().values(id="pool-dup", name="同住院号验证池"))
+        # 两名不同患者恰好拥有相同住院号 V-DUP-001，且目标行属于首批样本 include_in_batch_1=True
+        sess.execute(
+            item_table.insert().values(
+                id="row-patient-a",
+                pool_id="pool-dup",
+                row_no=1,
+                patient_name="患者甲",
+                mr_no="V-DUP-001",
+                include_in_batch_1=False,
+                matched_institute_id="H1",
+                matched_patient_id="PAT-A",
+                matched_visit_id="V-DUP-001",
+            )
+        )
+        sess.execute(
+            item_table.insert().values(
+                id="row-patient-b",
+                pool_id="pool-dup",
+                row_no=2,
+                patient_name="患者乙",
+                mr_no="V-DUP-001",
+                include_in_batch_1=True,
+                matched_institute_id="H1",
+                matched_patient_id="PAT-B",
+                matched_visit_id="V-DUP-001",
+            )
+        )
+        sess.commit()
+
+    monkeypatch.setattr(pool_service_mod, "_session", SessionMaker)
+    svc = object.__new__(pool_service_mod.CustomQCSamplePoolService)
+    svc._pool_table = pool_table
+    svc._item_table = item_table
+    svc._heal_customer_test_bundle_statuses = lambda *, session, rows: rows
+
+    res = svc.list_pool_items(pool_id="pool-dup", item_id="row-patient-b", page=1, page_size=2)
+    assert res.total == 1
+    assert len(res.items) == 1
+    assert res.items[0]["id"] == "row-patient-b"
+    assert res.items[0]["matched_patient_id"] == "PAT-B"
+    assert res.items[0]["include_in_batch_1"] is True
+
+
+@pytest.mark.asyncio
+async def test_fixed_cdm_overrides_route_legacy_snapshot_and_aborts_on_failure(monkeypatch):
+    """生产 HTTP 路由全局绑定 legacy_snapshot() 时，fixed_cdm 模式仍须走独立 CDM 且失败即中止。"""
+    from app.database.clinical_connection import ClinicalSourceConfigurationError
+    from app.services.data_pipeline_settings import PipelineError
+
+    fake_business = object()
+    fake_readonly_cdm = object()
+    monkeypatch.setattr(deep_clone, "business_engine", fake_business)
+    monkeypatch.setattr(deep_clone, "fixed_cdm", lambda: True)
+
+    seen_selections: list[dict | None] = []
+
+    def fake_bundle_resolve(schema: str):
+        sel = clinical_connection.current_selection()
+        seen_selections.append(sel)
+        if sel is not None and sel.get("id") == "independent_cdm":
+            return fake_readonly_cdm
+        return fake_business
+
+    monkeypatch.setattr(deep_clone.bundle_assembly, "resolve_source_engine", fake_bundle_resolve)
+
+    # 1) 在 bind_request 绑定的 legacy_snapshot() 上下文中，fixed_cdm 必须切入 ordinary_snapshot() 拿到独立 CDM
+    monkeypatch.setattr(
+        deep_clone,
+        "ordinary_snapshot",
+        lambda: {"id": "independent_cdm", "binding": "b-fixed", "url": "postgresql+psycopg2://u@h/d"},
+    )
+    with clinical_connection.selected(legacy_snapshot()):
+        assert resolve_source_schema(SimpleNamespace(), CaseIdentity("H1", "P1", "V1")) == "cdm"
+        assert resolve_source_engine("cdm") is fake_readonly_cdm
+        assert seen_selections[-1]["id"] == "independent_cdm"
+        # 已登记 PDF 材料副本始终走业务库
+        assert resolve_source_engine("pdfmat_abcdef012345") is fake_business
+
+    # 2) fixed_cdm 下独立 CDM 解析失败时，即使处于 legacy_snapshot() 路由上下文也必须中止，绝不回退业务库
+    monkeypatch.setattr(
+        deep_clone,
+        "ordinary_snapshot",
+        lambda: (_ for _ in ()).throw(PipelineError("clinical_source_disabled", 409)),
+    )
+    with clinical_connection.selected(legacy_snapshot()):
+        with pytest.raises(PipelineError, match="clinical_source_disabled"):
+            resolve_source_engine("cdm")
+        # PDF 材料副本仍不受影响
+        assert resolve_source_engine("pdfmat_abcdef012345") is fake_business
+
+    # 3) 路由层将 PipelineError -> 409、ClinicalSourceConfigurationError -> 503
+    class _FailingService:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def create_customer_test_record(self, **_kwargs):
+            raise self._exc
+
+    req_ctx = SimpleNamespace(state=SimpleNamespace(trace_id="trace-cdm-fail"))
+    payload = qc_sample_pools.TestRecordCreateRequest(
+        case_title="测试副本",
+        basic_info=qc_sample_pools.TestRecordBasicInfo(
+            patient_name="测试患者", department="普外科", admission_time="2026-06-01 08:00:00"
+        ),
+        clone_mode="deep_clone_diff",
+        source=qc_sample_pools.TestRecordSourceMeta(
+            source_pool_id="pool-1",
+            source_visit_id="V1",
+            source_item_ids=["item-1"],
+        ),
+        diff_ops=[],
+    )
+    monkeypatch.setattr(
+        qc_sample_pools, "_service", lambda: _FailingService(PipelineError("clinical_source_disabled", 409))
+    )
+    with pytest.raises(HTTPException) as exc409:
+        await qc_sample_pools.create_test_record(
+            request=req_ctx,
+            payload=payload,
+            current_user={"id": "u1", "role": "super_admin"},
+        )
+    assert exc409.value.status_code == 409
+
+    monkeypatch.setattr(
+        qc_sample_pools, "_service", lambda: _FailingService(ClinicalSourceConfigurationError())
+    )
+    with pytest.raises(HTTPException) as exc503:
+        await qc_sample_pools.create_test_record(
+            request=req_ctx,
+            payload=payload,
+            current_user={"id": "u1", "role": "super_admin"},
+        )
+    assert exc503.value.status_code == 503
+
+
+def test_insurance_no_registeredaddress_and_diff_ops_json_truncation_desensitization():
+    """补充校验医保号、registeredaddress、省市简称不破坏医院名，以及 apply_diff_ops 截断与 JSONB 脱敏。"""
+    catalog = _sample_catalog()
+    pi_cols = catalog["patient_information"]["columns"]
+    pi_cols["insurance_no"] = {"type": "character varying", "nullable": True, "length": 50, "generated": False, "default": None}
+    pi_cols["registeredaddress"] = {"type": "text", "nullable": True, "length": None, "generated": False, "default": None}
+    pi_cols["currentaddress_postcode"] = {"type": "character varying", "nullable": True, "length": 20, "generated": False, "default": None}
+
+    source_identity = CaseIdentity(institute_id="H1", patient_id="P-INS", visit_id="V-INS")
+    target_identity = CaseIdentity(
+        institute_id=CUSTOMER_TEST_INSTITUTE_ID,
+        patient_id="CUSTOMER_PATIENT_INS",
+        visit_id="CUSTOMER_TEST_INS",
+    )
+    source_rows = {
+        "patient_information": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P-INS",
+                "name": "李明",
+                "insurance_no": "YB510521998877",
+                "currentaddress": "四川省泸县",
+                "registeredaddress": "四川省泸州市泸县福集镇花园街99号",
+                "currentaddress_postcode": "646100",
+                "record_content": "医保号YB510521998877，户籍四川省泸州市泸县福集镇花园街99号",
+            }
+        ],
+        "admission_record": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P-INS",
+                "visit_id": "V-INS",
+                "document_id": "DOC-INS-1",
+                "document_title": "入院记录",
+                "document_status": "已提交",
+                "name": "李明",
+                "mr_no": "MR-INS-1",
+                "record_content": "曾于四川省泸县人民医院就诊，持医保YB510521998877，家住四川省泸州市泸县福集镇花园街99号。",
+                "extra_json": {"note": "原始备注"},
+            }
+        ],
+    }
+    mapping = build_clone_identity_map(
+        clone_uuid=uuid.uuid4(),
+        source_identity=source_identity,
+        target_identity=target_identity,
+        source_rows=source_rows,
+        catalog=catalog,
+    )
+    pii_masked, text_replacements = deep_clone._build_desensitization_plan(
+        source_rows=source_rows, mapping=mapping
+    )
+    cloned = clone_and_remap_rows(
+        source_rows,
+        source_identity=source_identity,
+        mapping=mapping,
+        catalog=catalog,
+        desensitize=True,
+        _desensitization_plan=(pii_masked, text_replacements),
+    )
+
+    assert cloned["patient_information"][0]["insurance_no"] == "************"
+    assert cloned["patient_information"][0]["registeredaddress"] == "[脱敏住址]"
+    assert cloned["patient_information"][0]["currentaddress_postcode"] == "******"
+    assert "YB510521998877" not in json.dumps(cloned, ensure_ascii=False)
+    assert "福集镇花园街99号" not in json.dumps(cloned, ensure_ascii=False)
+    # 仅省市县简称“四川省泸县”不得破坏医院名称“四川省泸县人民医院”
+    assert "四川省泸县人民医院" in cloned["admission_record"][0]["record_content"]
+
+    # apply_diff_ops：扩展占位后不超过 varchar(100) 上限，且递归脱敏 JSONB 字典
+    long_title_with_name = "李明" * 40  # 80 chars -> expanded to 320 chars without truncation!
+    apply_diff_ops(
+        cloned,
+        catalog=catalog,
+        mapping=mapping,
+        diff_ops=[
+            {
+                "op": "update",
+                "table": "admission_record",
+                "source_document_id": "DOC-INS-1",
+                "patch": {
+                    "document_title": long_title_with_name,
+                    "extra_json": {"nested": "李明住福集镇花园街99号 YB510521998877"},
+                },
+            }
+        ],
+        text_replacements=text_replacements,
+        desensitize=True,
+        pii_masked=pii_masked,
+    )
+    validate_column_lengths(cloned, catalog)
+    assert len(cloned["admission_record"][0]["document_title"]) <= 100
+    assert "李明" not in cloned["admission_record"][0]["extra_json"]["nested"]
+    assert "YB510521998877" not in cloned["admission_record"][0]["extra_json"]["nested"]
+
+
 
 
 

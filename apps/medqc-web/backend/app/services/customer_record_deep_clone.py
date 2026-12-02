@@ -36,7 +36,8 @@ from .bundles.assembly import (
     refresh_domain_bundles_for_rows,
     refresh_scene_bundles_for_rows,
 )
-from .clinical_sources import legacy_snapshot
+from .clinical_source_policy import fixed_cdm
+from .clinical_sources import legacy_snapshot, ordinary_snapshot
 from .customer_test_storage import CustomerTestStorageError, local_schema
 from .validation_material_source import MATERIAL_SCHEMA, is_material_copy
 
@@ -81,18 +82,66 @@ PII_DIRECT_FIELDS: dict[str, str] = {
     "inpat_no": "mr_no",
     "id_card_no": "id_card_no",
     "identity_no": "id_card_no",
+    "insurance_no": "insurance_no",
+    "patient_insurance_no": "insurance_no",
     "contact_number": "contact_number",
     "contact_telephone": "contact_number",
+    "contact_phone": "contact_number",
+    "currentaddress_phone": "contact_number",
+    "work_unit_phone": "contact_number",
+    "work_telephone": "contact_number",
+    "telephone": "contact_number",
+    "mobile": "contact_number",
     "phone": "contact_number",
     "currentaddress": "address",
-    "address": "address",
+    "currentaddress_detail": "address",
+    "currentaddress_town": "address",
+    "currentaddress_village": "address",
+    "contact_address": "address",
+    "household_address": "address",
+    "home_address": "address",
+    "registered_address": "address",
+    "registeredaddress": "address",
+    "registeredaddress_detail": "address",
+    "registeredaddress_town": "address",
+    "registeredaddress_village": "address",
     "present_address": "address",
+    "workplace": "address",
+    "workplace_detail": "address",
+    "workplace_town": "address",
+    "workplace_village": "address",
+    "address": "address",
+    "birthplace": "region_address",
+    "birthplace_detail": "address",
+    "nativeplace": "region_address",
+    "nativeplace_detail": "address",
+    "work_unit": "work_unit",
+    "currentaddress_zip": "zip_code",
+    "currentaddress_postcode": "zip_code",
+    "household_address_zip": "zip_code",
+    "registeredaddress_postcode": "zip_code",
+    "work_unit_zip": "zip_code",
+    "workplace_postcode": "zip_code",
+    "nativeplace_postcode": "zip_code",
+    "birthplace_postcode": "zip_code",
 }
 
 _ID_CARD_NO_REGEX = re.compile(
     r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
 )
 _MOBILE_PHONE_REGEX = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_LANDLINE_PHONE_REGEX = re.compile(r"(?<!\d)0\d{2,3}[\-－]\d{7,8}(?!\d)")
+_ALREADY_MASKED_PREFIX = r"(?!\[(?:脱敏|[^\]\n]{1,16}已脱敏)\])"
+_FREE_TEXT_VALUE_CHAR = r'(?:(?!\\[\\"/bfnrtu])[^\n\r；;"])'
+_LABELLED_ADDRESS_REGEX = re.compile(
+    r"(?P<label>(?:现住址|家庭住址|户籍地址|通讯地址|联系地址|联系人地址|"
+    r"工作单位地址|详细地址|住址|地址)\s*[:：]\s*)"
+    rf"(?P<value>{_ALREADY_MASKED_PREFIX}{_FREE_TEXT_VALUE_CHAR}{{2,160}})"
+)
+_LABELLED_WORK_UNIT_REGEX = re.compile(
+    r"(?P<label>(?:工作单位|单位名称)\s*[:：]\s*)"
+    rf"(?P<value>{_ALREADY_MASKED_PREFIX}{_FREE_TEXT_VALUE_CHAR}{{2,120}})"
+)
 
 _NUMERIC_DATA_TYPES = frozenset(
     {
@@ -227,29 +276,26 @@ def resolve_source_schema(conn, identity: CaseIdentity) -> str:
         if not MATERIAL_SCHEMA.fullmatch(schema):
             raise ValueError(f"Invalid PDF material schema: {schema!r}")
         return schema
+    if fixed_cdm():
+        return "cdm"
     return default_source_schema()
 
 
 def resolve_source_engine(source_schema: str):
     """
     解析源病历读取引擎：
-    - pdfmat_* 材料副本始终存储在业务库（business_engine）。
-    - 普通 cdm 病历在 clinical_connection.configured() 时优先走独立只读 CDM 引擎；
-      若未显式选中 independent_cdm 且独立 CDM 处于禁用/未配置状态，则回退至业务库。
+    - pdfmat_* 已登记 PDF 材料副本始终存储在业务库（business_engine）。
+    - 普通 cdm 病历在 fixed_cdm() 模式下显式切入 ordinary_snapshot() 解析独立只读 CDM，
+      不受管理路由全局绑定的 legacy_snapshot() 影响；任何来源配置解析失败直接中止复制，
+      严禁静默回退业务库（防止误复制业务库同三键旧数据）。
     """
     if MATERIAL_SCHEMA.fullmatch(source_schema):
         resolved = business_engine
-    else:
-        try:
+    elif fixed_cdm():
+        with clinical_connection.selected(ordinary_snapshot()):
             resolved = bundle_assembly.resolve_source_engine(source_schema)
-        except Exception as exc:
-            selection = clinical_connection.current_selection()
-            if selection is not None and selection.get("id") == "independent_cdm":
-                raise
-            if type(exc).__name__ in {"PipelineError", "ClinicalSourceConfigurationError"}:
-                resolved = business_engine
-            else:
-                raise
+    else:
+        resolved = bundle_assembly.resolve_source_engine(source_schema)
     if resolved is None:
         raise CustomerTestStorageError("deep_clone_source_engine_unavailable")
     return resolved
@@ -422,7 +468,65 @@ def _apply_text_desensitization(
     if scrub_patterns:
         out = _ID_CARD_NO_REGEX.sub("[身份证号已脱敏]", out)
         out = _MOBILE_PHONE_REGEX.sub("[电话号码已脱敏]", out)
+        out = _LANDLINE_PHONE_REGEX.sub("[电话号码已脱敏]", out)
+        out = _LABELLED_ADDRESS_REGEX.sub(lambda m: f"{m.group('label')}[地址已脱敏]", out)
+        out = _LABELLED_WORK_UNIT_REGEX.sub(lambda m: f"{m.group('label')}[工作单位已脱敏]", out)
     return out
+
+
+_PII_TEXT_MIN_LEN: dict[str, int] = {
+    "patient_name": 2,
+    "contact_name": 2,
+    "mr_no": 2,
+    "id_card_no": 4,
+    "insurance_no": 4,
+    "contact_number": 4,
+    "address": 3,
+    "region_address": 4,
+    "work_unit": 3,
+}
+
+# 仅含省/自治区/市/区/县简称（不含具体路、街、镇、村、号、栋、室等定位词）时不加入全文替换，
+# 防止把“四川省”“泸州市”“四川省泸县”误替换为占位符破坏“四川省人民医院”等机构名称。
+_GENERIC_ADMIN_REGION_ONLY_REGEX = re.compile(
+    r"^(?:[\u4e00-\u9fff]{2,6}(?:省|自治区|市|州|盟|地区|县|区)){1,3}$"
+)
+
+_ALL_TABLE_EXTRA_PII_COLS = frozenset(
+    {
+        "contact_name",
+        "insurance_no",
+        "patient_insurance_no",
+        "contact_address",
+        "currentaddress",
+        "currentaddress_detail",
+        "currentaddress_town",
+        "currentaddress_village",
+        "household_address",
+        "home_address",
+        "registered_address",
+        "registeredaddress",
+        "registeredaddress_detail",
+        "registeredaddress_town",
+        "registeredaddress_village",
+        "present_address",
+        "workplace",
+        "workplace_detail",
+        "workplace_town",
+        "workplace_village",
+        "birthplace_detail",
+        "nativeplace_detail",
+        "work_unit",
+        "work_unit_phone",
+        "work_telephone",
+        "currentaddress_phone",
+        "contact_telephone",
+        "contact_phone",
+        "contact_number",
+        "id_card_no",
+        "identity_no",
+    }
+)
 
 
 def _build_desensitization_plan(
@@ -436,8 +540,8 @@ def _build_desensitization_plan(
     注意：
     - 身份主表直接列使用纯汉字 ``脱敏患者`` / ``脱敏患者家属``（匹配 LX0609 隐私守卫的
       ``_KNOWN_CJK_NAME``，避免触发 ``reject_ambiguous_cause_intro`` 误拦正常病程）。
-    - 自由文本正文统一替换为 LX0609 规范占位符（``[患者姓名已脱敏]`` 等），与身份主表
-      直接列完全正交，确保发送前隐私护栏 ``_check_identity_residue`` 零自撞拦截。
+    - 自由文本正文统一替换为 LX0609 规范占位符（``[患者姓名已脱敏]``、``[地址已脱敏]``、
+      ``[工作单位已脱敏]`` 等），与身份主表直接列完全正交，确保发送前隐私护栏零自撞拦截。
     """
     masked_patient_name = "脱敏患者"
     pii_masked: dict[str, str] = {
@@ -445,16 +549,23 @@ def _build_desensitization_plan(
         "contact_name": "脱敏患者家属",
         "mr_no": str(mapping["visit_id"]),
         "id_card_no": "******************",
+        "insurance_no": "************",
         "contact_number": "***********",
         "address": "[脱敏住址]",
+        "region_address": "[脱敏住址]",
+        "work_unit": "[脱敏单位]",
+        "zip_code": "******",
     }
     text_mask_for_kind: dict[str, str] = {
         "patient_name": "[患者姓名已脱敏]",
         "contact_name": "[联系人姓名已脱敏]",
         "mr_no": "[就诊标识已脱敏]",
         "id_card_no": "[身份证号已脱敏]",
+        "insurance_no": "[就诊标识已脱敏]",
         "contact_number": "[电话号码已脱敏]",
         "address": "[地址已脱敏]",
+        "region_address": "[地址已脱敏]",
+        "work_unit": "[工作单位已脱敏]",
     }
 
     raw_pairs: list[tuple[str, str]] = []
@@ -466,10 +577,13 @@ def _build_desensitization_plan(
                 _add_raw(kind, item)
             return
         cleaned = str(raw_val or "").strip()
-        if len(cleaned) < 2 or cleaned in seen_raw:
+        min_len = _PII_TEXT_MIN_LEN.get(kind, 2)
+        if len(cleaned) < min_len or cleaned in seen_raw:
+            return
+        if kind in {"address", "region_address"} and _GENERIC_ADMIN_REGION_ONLY_REGEX.fullmatch(cleaned):
             return
         masked = text_mask_for_kind.get(kind)
-        if not masked or cleaned == masked:
+        if not masked or cleaned == masked or cleaned == pii_masked.get(kind):
             return
         seen_raw.add(cleaned)
         raw_pairs.append((cleaned, masked))
@@ -480,10 +594,18 @@ def _build_desensitization_plan(
             if canonical_kind in text_mask_for_kind:
                 _add_raw(canonical_kind, val)
 
-    # 自动从源表身份主表提取真实 PII，避免前端未携带身份证/电话/住址时发生漏脱敏
-    for table_name in ("patient_information", "mr", "inpat_registration"):
-        for row in source_rows.get(table_name) or ():
+    # 自动从源表身份主表及各类文书的联系地址/单位/电话列提取真实 PII，避免漏脱敏
+    identity_tables = {"patient_information", "mr", "inpat_registration", "admission_record"}
+    for table_name, rows in source_rows.items():
+        if not rows:
+            continue
+        is_identity_table = table_name in identity_tables
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
             for col_name, kind in PII_DIRECT_FIELDS.items():
+                if not is_identity_table and col_name not in _ALL_TABLE_EXTRA_PII_COLS:
+                    continue
                 if col_name in row and row[col_name] is not None:
                     _add_raw(kind, row[col_name])
 
@@ -559,6 +681,7 @@ def clone_and_remap_rows(
     catalog: Mapping[str, Mapping[str, Any]],
     desensitize: bool = True,
     pii_values: Mapping[str, Any] | None = None,
+    _desensitization_plan: tuple[dict[str, str], list[tuple[str, str]]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """执行整表深拷贝、坐标与跨表外键重映射，以及可选的一致性脱敏。"""
     src_map = source_identity.as_dict()
@@ -568,11 +691,14 @@ def clone_and_remap_rows(
     pii_masked: dict[str, str] = {}
     text_replacements: list[tuple[str, str]] = []
     if desensitize:
-        pii_masked, text_replacements = _build_desensitization_plan(
-            source_rows=source_rows,
-            mapping=mapping,
-            pii_values=pii_values,
-        )
+        if _desensitization_plan is not None:
+            pii_masked, text_replacements = _desensitization_plan
+        else:
+            pii_masked, text_replacements = _build_desensitization_plan(
+                source_rows=source_rows,
+                mapping=mapping,
+                pii_values=pii_values,
+            )
 
     cloned: dict[str, list[dict[str, Any]]] = {}
     for table, records in source_rows.items():
@@ -776,6 +902,48 @@ def _default_for_required_column(col_name: str, col_info: Mapping[str, Any], now
     return ""
 
 
+def _scrub_diff_value(
+    value: Any,
+    *,
+    col_name: str,
+    col_info: Mapping[str, Any],
+    pii_masked: Mapping[str, str],
+    text_replacements: Sequence[tuple[str, str]],
+) -> Any:
+    col_type = str(col_info.get("type") or "").lower()
+    max_len = col_info.get("length")
+    if col_name in PII_DIRECT_FIELDS and pii_masked and value is not None and str(value).strip():
+        pii_kind = PII_DIRECT_FIELDS[col_name]
+        if pii_kind in pii_masked:
+            return _truncate_to_max_len(pii_masked[pii_kind], max_len)
+    if isinstance(value, dict):
+        return {
+            k: _scrub_diff_value(
+                v,
+                col_name=str(k),
+                col_info={"type": "text", "length": None},
+                pii_masked=pii_masked,
+                text_replacements=text_replacements,
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _scrub_diff_value(
+                item,
+                col_name="",
+                col_info={"type": "text", "length": None},
+                pii_masked=pii_masked,
+                text_replacements=text_replacements,
+            )
+            for item in value
+        ]
+    if isinstance(value, str) and col_type not in _TEXT_SCRUB_SKIP_TYPES:
+        scrubbed = _apply_text_desensitization(value, text_replacements)
+        return _truncate_to_max_len(scrubbed, max_len)
+    return value
+
+
 def apply_diff_ops(
     cloned_rows: dict[str, list[dict[str, Any]]],
     *,
@@ -784,6 +952,7 @@ def apply_diff_ops(
     diff_ops: Sequence[Mapping[str, Any]],
     text_replacements: Sequence[tuple[str, str]] = (),
     desensitize: bool = False,
+    pii_masked: Mapping[str, str] = (),  # type: ignore[assignment]
 ) -> list[dict[str, Any]]:
     """
     在深拷贝结果上执行精准差量变更（delete / update / insert）。
@@ -880,8 +1049,14 @@ def apply_diff_ops(
                         col_type = str(col_info.get("type") or "").lower()
                         if "timestamp" in col_type or col_type == "date":
                             resolved_patch[col] = _coerce_time_value_for_column(raw_val, col_info)
-                        elif desensitize and isinstance(raw_val, str) and col_type not in _TEXT_SCRUB_SKIP_TYPES:
-                            resolved_patch[col] = _apply_text_desensitization(raw_val, text_replacements)
+                        elif desensitize:
+                            resolved_patch[col] = _scrub_diff_value(
+                                raw_val,
+                                col_name=col,
+                                col_info=col_info,
+                                pii_masked=pii_masked or {},
+                                text_replacements=text_replacements,
+                            )
                         else:
                             resolved_patch[col] = raw_val
 
@@ -940,8 +1115,14 @@ def apply_diff_ops(
                 col_type = str(col_info.get("type") or "").lower()
                 if "timestamp" in col_type or col_type == "date":
                     new_row[col] = _coerce_time_value_for_column(raw_val, col_info)
-                elif desensitize and isinstance(raw_val, str) and col_type not in _TEXT_SCRUB_SKIP_TYPES:
-                    new_row[col] = _apply_text_desensitization(raw_val, text_replacements)
+                elif desensitize:
+                    new_row[col] = _scrub_diff_value(
+                        raw_val,
+                        col_name=col,
+                        col_info=col_info,
+                        pii_masked=pii_masked or {},
+                        text_replacements=text_replacements,
+                    )
                 else:
                     new_row[col] = raw_val
 
@@ -1172,6 +1353,66 @@ def rebuild_cloned_case_bundles(
         )
 
 
+def _intersect_schema_catalogs(
+    src_cat: Mapping[str, Mapping[str, Any]],
+    tgt_cat: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    common: dict[str, dict[str, Any]] = {}
+    for table, tgt_info in tgt_cat.items():
+        if table not in src_cat:
+            continue
+        shared_cols = {
+            col: tgt_info["columns"][col]
+            for col in tgt_info["columns"]
+            if col in src_cat[table]["columns"]
+        }
+        if {"institute_id", "patient_id"} <= shared_cols.keys():
+            common[table] = {
+                "columns": shared_cols,
+                "target_columns": tgt_info["columns"],
+                "primary_key": list(tgt_info["primary_key"]),
+            }
+    return common
+
+
+def _read_source_case_in_repeatable_read_snapshot(
+    *,
+    source_engine,
+    source_schema: str,
+    target_catalog: Mapping[str, Mapping[str, Any]],
+    source_identity: CaseIdentity,
+    timings: dict[str, float],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """在显式 REPEATABLE READ READ ONLY 事务快照内完成整表读取，确保多表头/明细来自同一时点。"""
+    src_conn = source_engine.raw_connection()
+    try:
+        if getattr(src_conn, "autocommit", False):
+            raise CustomerTestStorageError("deep_clone_source_autocommit_unsupported")
+        with src_conn.cursor() as src_cur:
+            # 必须在任何 SELECT 之前执行，确保 PostgreSQL 将所有逐表查询固定在同一 MVCC 快照。
+            src_cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            t_cat = time.perf_counter()
+            src_cat = load_schema_catalog(src_cur, source_schema)
+            catalog = _intersect_schema_catalogs(src_cat, target_catalog)
+            timings["catalog_ms"] = round((time.perf_counter() - t_cat) * 1000, 1)
+
+            t_read = time.perf_counter()
+            source_rows = read_source_case_rows(
+                src_cur, source_schema=source_schema, catalog=catalog, identity=source_identity
+            )
+            timings["read_source_ms"] = round((time.perf_counter() - t_read) * 1000, 1)
+        src_conn.rollback()
+        return catalog, source_rows
+    except Exception:
+        try:
+            src_conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        src_conn.close()
+
+
 def deep_clone_case_with_diff(
     *,
     source_identity: CaseIdentity,
@@ -1184,7 +1425,7 @@ def deep_clone_case_with_diff(
 ) -> tuple[CloneResult, dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """
     执行端到端深拷贝 + 差量覆盖：
-    - 从真实源引擎（支持独立只读 CDM 或业务库 pdfmat_*）整表读取。
+    - 从真实源引擎（支持独立只读 CDM 或业务库 pdfmat_*）在 REPEATABLE READ READ ONLY 快照内整表读取。
     - 执行 20 类业务主键 + JSON/v2_schema 重映射与一致性脱敏。
     - 执行严格校验的 surgical apply_diff_ops。
     - 在单一事务内通过 jsonb_populate_recordset 写入业务库 local_schema() 下的 CUSTOMER_TEST。
@@ -1212,143 +1453,83 @@ def deep_clone_case_with_diff(
     elif target_identity.institute_id != CUSTOMER_TEST_INSTITUTE_ID:
         raise ValueError("Target identity must belong to CUSTOMER_TEST")
 
-    same_engine = source_engine is business_engine
-    if same_engine:
-        raw_conn = business_engine.raw_connection()
+    # 1. 先读取业务库目标 schema 元数据并立即结束短事务，避免与源库只读快照互相阻塞
+    meta_conn = business_engine.raw_connection()
+    try:
+        with meta_conn.cursor() as meta_cur:
+            target_catalog = load_schema_catalog(meta_cur, target_schema)
+        meta_conn.rollback()
+    except Exception:
         try:
-            with raw_conn.cursor() as cur:
-                t_cat = time.perf_counter()
-                catalog = fetch_common_cdm_catalog(
-                    cur, source_schema=source_schema, target_schema=target_schema
-                )
-                timings["catalog_ms"] = round((time.perf_counter() - t_cat) * 1000, 1)
-
-                t_read = time.perf_counter()
-                source_rows = read_source_case_rows(
-                    cur, source_schema=source_schema, catalog=catalog, identity=source_identity
-                )
-                timings["read_source_ms"] = round((time.perf_counter() - t_read) * 1000, 1)
-                if not source_rows:
-                    raise ValueError(f"Source case has no rows in {source_schema}: {source_identity}")
-
-                t_map = time.perf_counter()
-                id_map = build_clone_identity_map(
-                    clone_uuid=clone_uuid,
-                    source_identity=source_identity,
-                    target_identity=target_identity,
-                    source_rows=source_rows,
-                    catalog=catalog,
-                )
-                _, text_replacements = (
-                    _build_desensitization_plan(
-                        source_rows=source_rows, mapping=id_map, pii_values=pii_values
-                    )
-                    if desensitize
-                    else ({}, [])
-                )
-                cloned_rows = clone_and_remap_rows(
-                    source_rows,
-                    source_identity=source_identity,
-                    mapping=id_map,
-                    catalog=catalog,
-                    desensitize=desensitize,
-                    pii_values=pii_values,
-                )
-                diff_receipt = apply_diff_ops(
-                    cloned_rows,
-                    catalog=catalog,
-                    mapping=id_map,
-                    diff_ops=diff_ops,
-                    text_replacements=text_replacements,
-                    desensitize=desensitize,
-                )
-                timings["remap_and_diff_ms"] = round((time.perf_counter() - t_map) * 1000, 1)
-
-                t_write = time.perf_counter()
-                inserted = write_cloned_case_rows(
-                    cur, target_schema=target_schema, catalog=catalog, rows_by_table=cloned_rows
-                )
-                raw_conn.commit()
-                timings["write_db_ms"] = round((time.perf_counter() - t_write) * 1000, 1)
+            meta_conn.rollback()
         except Exception:
-            raw_conn.rollback()
-            raise
-        finally:
-            raw_conn.close()
-    else:
-        # 独立只读 CDM -> 业务库：先从只读源引擎读取，再在业务库单事务写入
-        src_conn = source_engine.raw_connection()
-        tgt_conn = business_engine.raw_connection()
-        try:
-            with src_conn.cursor() as src_cur, tgt_conn.cursor() as tgt_cur:
-                t_cat = time.perf_counter()
-                catalog = fetch_common_cdm_catalog(
-                    src_cur,
-                    source_schema=source_schema,
-                    target_schema=target_schema,
-                    target_cur=tgt_cur,
-                )
-                timings["catalog_ms"] = round((time.perf_counter() - t_cat) * 1000, 1)
+            pass
+        raise
+    finally:
+        meta_conn.close()
 
-                t_read = time.perf_counter()
-                source_rows = read_source_case_rows(
-                    src_cur, source_schema=source_schema, catalog=catalog, identity=source_identity
-                )
-                timings["read_source_ms"] = round((time.perf_counter() - t_read) * 1000, 1)
-            # 读完立即释放只读连接
-            src_conn.close()
-            src_conn = None
+    # 2. 无论源/目标是否同引擎，均在独立的 REPEATABLE READ READ ONLY 快照事务内完成整表读取
+    catalog, source_rows = _read_source_case_in_repeatable_read_snapshot(
+        source_engine=source_engine,
+        source_schema=source_schema,
+        target_catalog=target_catalog,
+        source_identity=source_identity,
+        timings=timings,
+    )
+    if not source_rows:
+        raise ValueError(f"Source case has no rows in {source_schema}: {source_identity}")
 
-            if not source_rows:
-                raise ValueError(f"Source case has no rows in {source_schema}: {source_identity}")
+    # 3. 内存内完成跨表主键重映射、一致性脱敏与差量变更（不占用数据库连接/事务锁）
+    t_map = time.perf_counter()
+    id_map = build_clone_identity_map(
+        clone_uuid=clone_uuid,
+        source_identity=source_identity,
+        target_identity=target_identity,
+        source_rows=source_rows,
+        catalog=catalog,
+    )
+    pii_masked, text_replacements = (
+        _build_desensitization_plan(
+            source_rows=source_rows, mapping=id_map, pii_values=pii_values
+        )
+        if desensitize
+        else ({}, [])
+    )
+    cloned_rows = clone_and_remap_rows(
+        source_rows,
+        source_identity=source_identity,
+        mapping=id_map,
+        catalog=catalog,
+        desensitize=desensitize,
+        pii_values=pii_values,
+        _desensitization_plan=(pii_masked, text_replacements) if desensitize else None,
+    )
+    diff_receipt = apply_diff_ops(
+        cloned_rows,
+        catalog=catalog,
+        mapping=id_map,
+        diff_ops=diff_ops,
+        text_replacements=text_replacements,
+        desensitize=desensitize,
+        pii_masked=pii_masked,
+    )
+    timings["remap_and_diff_ms"] = round((time.perf_counter() - t_map) * 1000, 1)
 
-            t_map = time.perf_counter()
-            id_map = build_clone_identity_map(
-                clone_uuid=clone_uuid,
-                source_identity=source_identity,
-                target_identity=target_identity,
-                source_rows=source_rows,
-                catalog=catalog,
+    # 4. 在业务库单事务内原子写入 CUSTOMER_TEST 隔离副本
+    tgt_conn = business_engine.raw_connection()
+    try:
+        with tgt_conn.cursor() as tgt_cur:
+            t_write = time.perf_counter()
+            inserted = write_cloned_case_rows(
+                tgt_cur, target_schema=target_schema, catalog=catalog, rows_by_table=cloned_rows
             )
-            _, text_replacements = (
-                _build_desensitization_plan(
-                    source_rows=source_rows, mapping=id_map, pii_values=pii_values
-                )
-                if desensitize
-                else ({}, [])
-            )
-            cloned_rows = clone_and_remap_rows(
-                source_rows,
-                source_identity=source_identity,
-                mapping=id_map,
-                catalog=catalog,
-                desensitize=desensitize,
-                pii_values=pii_values,
-            )
-            diff_receipt = apply_diff_ops(
-                cloned_rows,
-                catalog=catalog,
-                mapping=id_map,
-                diff_ops=diff_ops,
-                text_replacements=text_replacements,
-                desensitize=desensitize,
-            )
-            timings["remap_and_diff_ms"] = round((time.perf_counter() - t_map) * 1000, 1)
-
-            with tgt_conn.cursor() as tgt_cur:
-                t_write = time.perf_counter()
-                inserted = write_cloned_case_rows(
-                    tgt_cur, target_schema=target_schema, catalog=catalog, rows_by_table=cloned_rows
-                )
-                tgt_conn.commit()
-                timings["write_db_ms"] = round((time.perf_counter() - t_write) * 1000, 1)
-        except Exception:
-            tgt_conn.rollback()
-            raise
-        finally:
-            if src_conn is not None:
-                src_conn.close()
-            tgt_conn.close()
+            tgt_conn.commit()
+            timings["write_db_ms"] = round((time.perf_counter() - t_write) * 1000, 1)
+    except Exception:
+        tgt_conn.rollback()
+        raise
+    finally:
+        tgt_conn.close()
 
     if rebuild_bundles:
         t_bundle = time.perf_counter()

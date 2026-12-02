@@ -895,6 +895,7 @@ export async function getDischargePrescriptions(
 export async function getManualSamplePoolItems(
   poolId: string,
   params: {
+    item_id?: string
     coverage_type?: string
     match_status?: string
     include_in_batch_1?: boolean
