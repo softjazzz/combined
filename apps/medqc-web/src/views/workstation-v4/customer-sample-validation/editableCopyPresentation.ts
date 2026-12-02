@@ -144,6 +144,8 @@ export type PristineEditableDocumentSnapshot = {
   content: string
   recordTime: string
   normalizedRecordTime: string | null
+  submitTime?: string
+  normalizedSubmitTime?: string | null
 }
 
 export type PristineEditableDocumentIndex = {
@@ -163,6 +165,7 @@ export type EditableCopyDiffBuildResult = {
   ops: TestRecordDiffOp[]
   summary: EditableCopyDiffSummary
   invalidRecordTimeDoc?: EditableMedicalRecordDocument
+  invalidSubmitTimeDoc?: EditableMedicalRecordDocument
 }
 
 const VALID_CDM_TABLE_NAME_PATTERN = /^[a-z][a-z0-9_]*$/u
@@ -219,6 +222,7 @@ export function buildPristineEditableDocumentIndex(
     if (seenCompositeKeys.has(compositeKey)) return
     seenCompositeKeys.add(compositeKey)
     const recordTime = String(document.record_time || '')
+    const submitTime = String(document.submit_time || '')
     snapshots.push({
       key: document.key,
       table,
@@ -230,6 +234,10 @@ export function buildPristineEditableDocumentIndex(
       normalizedRecordTime: isEditableCopyBlankDateTime(recordTime)
         ? null
         : (normalizeEditableCopyDateTime(recordTime) ?? null),
+      submitTime,
+      normalizedSubmitTime: isEditableCopyBlankDateTime(submitTime)
+        ? null
+        : (normalizeEditableCopyDateTime(submitTime) ?? null),
     })
   })
 
@@ -267,6 +275,7 @@ export function buildEditableCopyDiffOps(
   const modifiedKeys = new Set<string>()
   const seenCompositeKeys = new Set<string>()
   let invalidRecordTimeDoc: EditableMedicalRecordDocument | undefined
+  let invalidSubmitTimeDoc: EditableMedicalRecordDocument | undefined
 
   for (const snapshot of snapshots) {
     if (seenCompositeKeys.has(snapshot.compositeKey)) continue
@@ -315,6 +324,25 @@ export function buildEditableCopyDiffOps(
       }
     }
 
+    const rawCurrentSubmitTime = String(matchedDoc.submit_time ?? '')
+    const pristineSubmitTime = String(snapshot.submitTime ?? '')
+    const pristineNormalizedSubmitTime = snapshot.normalizedSubmitTime ?? null
+    if (rawCurrentSubmitTime.trim() !== pristineSubmitTime.trim()) {
+      if (isEditableCopyBlankDateTime(rawCurrentSubmitTime)) {
+        if (pristineNormalizedSubmitTime !== null || pristineSubmitTime.trim() !== '') {
+          patch.submit_time = null
+        }
+      } else {
+        const normalizedCurrentSubmit = normalizeEditableCopyDateTime(rawCurrentSubmitTime)
+        if (!normalizedCurrentSubmit) {
+          if (!invalidSubmitTimeDoc) invalidSubmitTimeDoc = matchedDoc
+          patch.submit_time = rawCurrentSubmitTime.trim()
+        } else if (normalizedCurrentSubmit !== pristineNormalizedSubmitTime) {
+          patch.submit_time = normalizedCurrentSubmit
+        }
+      }
+    }
+
     if (Object.keys(patch).length > 0) {
       const effectiveTitle = currentTitle || pristineTitle
       updateOps.push({
@@ -349,6 +377,17 @@ export function buildEditableCopyDiffOps(
       }
     }
 
+    let normalizedSubmitTime: string | undefined
+    if (!isEditableCopyBlankDateTime(document.submit_time)) {
+      const normalized = normalizeEditableCopyDateTime(document.submit_time)
+      if (!normalized) {
+        if (!invalidSubmitTimeDoc) invalidSubmitTimeDoc = document
+        normalizedSubmitTime = String(document.submit_time || '').trim()
+      } else {
+        normalizedSubmitTime = normalized
+      }
+    }
+
     const table = resolveEditableDocumentInsertTable(document)
     const documentTitle =
       String(document.title || '').trim() || editableDocumentTypeLabel(document.document_type)
@@ -360,6 +399,7 @@ export function buildEditableCopyDiffOps(
         document_title: documentTitle,
         record_content: String(document.content || ''),
         record_time: normalizedRecordTime,
+        ...(normalizedSubmitTime !== undefined ? { submit_time: normalizedSubmitTime } : {}),
         ...(submitter ? { submitter } : {}),
       },
     })
@@ -376,6 +416,7 @@ export function buildEditableCopyDiffOps(
       modifiedKeys,
     },
     ...(invalidRecordTimeDoc ? { invalidRecordTimeDoc } : {}),
+    ...(invalidSubmitTimeDoc ? { invalidSubmitTimeDoc } : {}),
   }
 }
 

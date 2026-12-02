@@ -136,25 +136,11 @@ def _extract_owner_institute_from_payload(raw_payload: Any) -> Optional[str]:
         if isinstance(val, str) and val.strip() and val.strip() != _CUSTOMER_TEST_INSTITUTE_ID:
             return val.strip()
     source_record = payload.get("source_record")
-    if isinstance(source_record, dict):
+    if isinstance(source_record, dict) and source_record.get("server_verified") is True:
         for key in ("source_institute_id", "institute_id", "owner_institute_id"):
             val = source_record.get(key)
             if isinstance(val, str) and val.strip() and val.strip() != _CUSTOMER_TEST_INSTITUTE_ID:
                 return val.strip()
-        raw_rec_id = source_record.get("source_record_id")
-        if isinstance(raw_rec_id, str) and raw_rec_id.strip().startswith("["):
-            try:
-                parsed_ref = json.loads(raw_rec_id)
-                if (
-                    isinstance(parsed_ref, list)
-                    and parsed_ref
-                    and isinstance(parsed_ref[0], str)
-                    and parsed_ref[0].strip()
-                    and parsed_ref[0].strip() != _CUSTOMER_TEST_INSTITUTE_ID
-                ):
-                    return parsed_ref[0].strip()
-            except Exception:
-                pass
     return None
 
 
@@ -183,6 +169,14 @@ def resolve_customer_test_owner_institute(
     if (clean_visit or clean_patient) and (raw_payload is None or not resolved_qc_user):
         try:
             with session_factory() as session:
+                dialect_name = getattr(getattr(session, "bind", None), "dialect", None)
+                is_sqlite = getattr(dialect_name, "name", "") == "sqlite"
+                schema_mode = str(getattr(db_connection, "DB_SCHEMA_MODE", "single") or "single").strip().lower()
+                table_name = (
+                    "qc.manual_problem_sample_pool_items"
+                    if schema_mode == "split" and not is_sqlite
+                    else "manual_problem_sample_pool_items"
+                )
                 clauses = ["pool_id = :pool_id"]
                 params: dict[str, Any] = {"pool_id": _CUSTOMER_TEST_POOL_ID}
                 if clean_visit:
@@ -194,7 +188,7 @@ def resolve_customer_test_owner_institute(
                 row = session.execute(
                     sql_text(
                         "SELECT raw_payload_json, qc_user "
-                        "FROM qc.manual_problem_sample_pool_items "
+                        f"FROM {table_name} "
                         f"WHERE {' AND '.join(clauses)} "
                         "ORDER BY created_at DESC LIMIT 1"
                     ),

@@ -510,4 +510,30 @@ describe('useCustomerSampleEditableCopyController deep_clone_diff integration', 
     expect(legacyPayload.clone_mode).toBeUndefined()
     expect(legacyPayload.diff_ops).toBeUndefined()
   })
+
+  it('sends documents: [] in deep_clone_diff mode and tracks submit_time patches', async () => {
+    const { controller } = createController()
+    await controller.openEditableCopyDrawer(buildRecord())
+    expect(controller.editableCopyIsDeepCloneMode.value).toBe(true)
+
+    const admDoc = controller.editableCopyDraft.value!.documents[0]
+    admDoc.submit_time = '2026-06-19 10:30:00'
+
+    await controller.saveEditableCopy({ runAfterSave: false })
+    expect(createManualTestMedicalRecord).toHaveBeenCalledTimes(1)
+    const payload = createManualTestMedicalRecord.mock.calls[0][0]
+    expect(payload.clone_mode).toBe('deep_clone_diff')
+    expect(payload.documents).toEqual([])
+    expect(payload.diff_ops).toEqual([
+      {
+        op: 'update',
+        table: 'admission_record',
+        source_document_id: 'DOC-ADM-1',
+        document_title: '入院记录',
+        patch: {
+          submit_time: '2026-06-19T10:30:00+08:00',
+        },
+      },
+    ])
+  })
 })

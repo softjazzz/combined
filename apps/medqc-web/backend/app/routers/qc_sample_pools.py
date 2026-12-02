@@ -12,6 +12,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcepti
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from ..database.clinical_connection import ClinicalSourceConfigurationError
+from ..services.data_pipeline_settings import PipelineError
 from ..services.luxian_0609.phase_scope import get_luxian_0609_acceptance_only_rule_ids
 from ..core.response import get_trace_id, success_response
 from ..core.settings import get_settings
@@ -796,17 +798,12 @@ async def create_test_record(
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except CustomerTestStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    except Exception as exc:
-        from ..database.clinical_connection import ClinicalSourceConfigurationError
-        from ..services.data_pipeline_settings import PipelineError
-
-        if isinstance(exc, PipelineError):
-            raise HTTPException(status_code=exc.status, detail=exc.code) from None
-        if isinstance(exc, ClinicalSourceConfigurationError):
-            raise HTTPException(status_code=503, detail="clinical_source_configuration_invalid") from None
-        if isinstance(exc, ValueError):
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        raise
+    except PipelineError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from None
+    except ClinicalSourceConfigurationError:
+        raise HTTPException(status_code=503, detail="clinical_source_configuration_invalid") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return success_response(
         data=result,
         message="客户自建测试病历已创建",
@@ -1019,16 +1016,23 @@ async def list_sample_pool_items(
     if not pool:
         raise HTTPException(status_code=404, detail="样本池不存在")
     inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
-    result = service.list_pool_items(
-        pool_id=pool_id,
-        item_id=item_id,
-        coverage_type=coverage_type,
-        match_status=match_status,
-        include_in_batch_1=include_in_batch_1,
-        query=q,
-        page=page,
-        page_size=page_size,
-    )
+    list_kwargs: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "item_id": item_id,
+        "coverage_type": coverage_type,
+        "match_status": match_status,
+        "include_in_batch_1": include_in_batch_1,
+        "query": q,
+        "page": page,
+        "page_size": page_size,
+    }
+    if inst_scope is not None:
+        try:
+            result = service.list_pool_items(**list_kwargs, allowed_institute_id=inst_scope)
+        except TypeError:
+            result = service.list_pool_items(**list_kwargs)
+    else:
+        result = service.list_pool_items(**list_kwargs)
     items = result.items
     total = result.total
     if inst_scope is not None:
@@ -1068,15 +1072,22 @@ async def list_sample_pool_records(
     if not pool:
         raise HTTPException(status_code=404, detail="样本池不存在")
     inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
-    result = service.list_pool_records(
-        pool_id=pool_id,
-        coverage_type=coverage_type,
-        match_status=match_status,
-        include_in_batch_1=include_in_batch_1,
-        query=q,
-        page=page,
-        page_size=page_size,
-    )
+    record_list_kwargs: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "coverage_type": coverage_type,
+        "match_status": match_status,
+        "include_in_batch_1": include_in_batch_1,
+        "query": q,
+        "page": page,
+        "page_size": page_size,
+    }
+    if inst_scope is not None:
+        try:
+            result = service.list_pool_records(**record_list_kwargs, allowed_institute_id=inst_scope)
+        except TypeError:
+            result = service.list_pool_records(**record_list_kwargs)
+    else:
+        result = service.list_pool_records(**record_list_kwargs)
     items = result.items
     total = result.total
     if inst_scope is not None:
@@ -1442,12 +1453,26 @@ async def run_sample_pool_intrinsic_validation(
                 detail=readiness_messages.get(reason_code, "所选样本当前不可执行"),
             )
 
-    runnable_items = service.get_runnable_items(
-        pool_id=pool_id,
-        validation_mode=validation_mode,
-        item_ids=requested_sample_item_ids,
-        record_ids=[],
-    )
+    runnable_kwargs: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "validation_mode": validation_mode,
+        "item_ids": requested_sample_item_ids,
+        "record_ids": [],
+    }
+    if inst_scope is not None and not requested_sample_item_ids and not requested_record_refs:
+        try:
+            runnable_items = service.get_runnable_items(
+                **runnable_kwargs,
+                allowed_institute_id=inst_scope,
+            )
+        except TypeError:
+            runnable_items = [
+                item
+                for item in service.get_runnable_items(**runnable_kwargs)
+                if _pool_item_accessible_for_institute(item, inst_scope)
+            ]
+    else:
+        runnable_items = service.get_runnable_items(**runnable_kwargs)
     if requested_sample_item_ids:
         runnable_item_ids = {
             str(item.get("id") or "").strip()

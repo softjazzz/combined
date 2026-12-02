@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import re
 import time
@@ -43,6 +44,8 @@ from ..database.models.cdm import (
     PatientInformation,
 )
 from ..core.clinical_defaults import get_clinical_defaults
+
+logger = logging.getLogger(__name__)
 from ..core.settings import get_settings
 from .bundles.assembly import (
     refresh_all_bundle_variants_for_rows,
@@ -4406,7 +4409,6 @@ class CustomQCSamplePoolService:
             or "测试科室"
         )
         raw_case_title = _safe_text(payload.get("case_title"), f"{patient_name}测试病历")
-        case_title = _desensitize_derived_copy_text(raw_case_title, replacements=pii_replacements)
 
         # 在进入 legacy_snapshot 前读取源病历（支持独立只读 CDM 与业务库 pdfmat_*），并单事务写入业务库 CUSTOMER_TEST
         clone_result, cloned_catalog, cloned_rows = deep_clone_case_with_diff(
@@ -4415,7 +4417,14 @@ class CustomQCSamplePoolService:
             diff_ops=diff_ops,
             desensitize=True,
             pii_values=pii_values,
-            rebuild_bundles=False,
+        )
+
+        # 使用深拷贝从真实源表提取出的完整 PII 映射（含 contact_name / id_card_no / currentaddress 等）清洗标题与备注
+        from .customer_record_deep_clone import _apply_text_desensitization
+
+        case_title = _apply_text_desensitization(
+            _desensitize_derived_copy_text(raw_case_title, replacements=pii_replacements),
+            clone_result.text_replacements,
         )
 
         tables_copied_count = len(clone_result.tables_copied)
@@ -4497,9 +4506,12 @@ class CustomQCSamplePoolService:
             f"整表深拷贝副本：{case_title}；完整保留 {tables_copied_count} 张表共 {rows_copied_count} 行，"
             f"差量变更 {len(diff_receipt)} 项。"
         )
-        manual_issue_text = _desensitize_derived_copy_text(
-            _safe_text(payload.get("manual_issue_text"), default_issue_text),
-            replacements=pii_replacements,
+        manual_issue_text = _apply_text_desensitization(
+            _desensitize_derived_copy_text(
+                _safe_text(payload.get("manual_issue_text"), default_issue_text),
+                replacements=pii_replacements,
+            ),
+            clone_result.text_replacements,
         )
 
         session = _session()
@@ -4577,6 +4589,7 @@ class CustomQCSamplePoolService:
             session.commit()
         except Exception as error:
             session.rollback()
+            cleanup_failed = False
             try:
                 cleanup_cloned_case(
                     identity=target_identity,
@@ -4584,7 +4597,14 @@ class CustomQCSamplePoolService:
                     catalog=cloned_catalog,
                 )
             except Exception:
-                pass
+                cleanup_failed = True
+                logger.exception(
+                    "deep_clone_cleanup_failed target_visit_id=%s target_schema=%s",
+                    target_identity.visit_id,
+                    clone_result.target_schema,
+                )
+            if cleanup_failed:
+                raise CustomerTestStorageError("customer_material_transaction_and_cleanup_failed") from None
             if isinstance(error, CustomerTestStorageError):
                 raise
             raise CustomerTestStorageError("customer_material_transaction_failed") from None
@@ -4986,10 +5006,20 @@ class CustomQCSamplePoolService:
                 for item in (payload.get("golden_answers") or [])
                 if isinstance(item, dict) and _safe_text(item.get("qc_point_id"))
             ]
+            resolved_owner_institute = ""
+            if verified_source is not None:
+                src_inst = _safe_text(verified_source.get("matched_institute_id"))
+                if src_inst and src_inst != CUSTOMER_TEST_INSTITUTE_ID:
+                    resolved_owner_institute = src_inst
+            if not resolved_owner_institute and allowed_institute_id:
+                clean_allowed = _safe_text(allowed_institute_id)
+                if clean_allowed and clean_allowed != CUSTOMER_TEST_INSTITUTE_ID:
+                    resolved_owner_institute = clean_allowed
             item_payload: Dict[str, Any] = {
                 "builder_version": "v1",
                 "source": "customer_synthetic_case_builder",
                 "source_kind": "synthetic",
+                **({"owner_institute_id": resolved_owner_institute} if resolved_owner_institute else {}),
                 "template_key": _safe_text(payload.get("template_key")),
                 "case_title": case_title,
                 "visit_id": visit_id,
@@ -5030,6 +5060,11 @@ class CustomQCSamplePoolService:
                     "type": resolved_type,
                     "source_kind": resolved_source_kind,
                     "server_verified": server_verified,
+                    **(
+                        {"source_institute_id": resolved_owner_institute}
+                        if server_verified and resolved_owner_institute
+                        else {}
+                    ),
                     "source_pool_id": (
                         _safe_text((verified_source or {}).get("pool_id"))
                         if server_verified
@@ -5301,6 +5336,46 @@ class CustomQCSamplePoolService:
         finally:
             session.close()
 
+    def _item_accessible_for_institute(
+        self,
+        item: Mapping[str, Any],
+        allowed_institute_id: Optional[str],
+        *,
+        creator_inst_cache: Optional[Dict[str, Optional[str]]] = None,
+    ) -> bool:
+        if not allowed_institute_id:
+            return True
+        item_inst = _safe_text(item.get("matched_institute_id") or item.get("institute_id"))
+        if not item_inst:
+            return True
+        if item_inst == allowed_institute_id:
+            return True
+        if item_inst != CUSTOMER_TEST_INSTITUTE_ID:
+            return False
+
+        from .medical_records.detail_service import (
+            _extract_owner_institute_from_payload,
+            resolve_customer_test_owner_institute,
+        )
+
+        raw_payload = item.get("raw_payload")
+        if raw_payload is None:
+            raw_payload = item.get("raw_payload_json")
+        direct_owner = _extract_owner_institute_from_payload(raw_payload)
+        if direct_owner is not None:
+            return direct_owner == allowed_institute_id
+
+        qc_user = _safe_text(item.get("qc_user"))
+        if qc_user:
+            cache = creator_inst_cache if creator_inst_cache is not None else {}
+            if qc_user not in cache:
+                cache[qc_user] = resolve_customer_test_owner_institute(
+                    raw_payload=raw_payload,
+                    qc_user=qc_user,
+                )
+            return cache[qc_user] == allowed_institute_id
+        return False
+
     def list_pool_items(
         self,
         *,
@@ -5312,6 +5387,7 @@ class CustomQCSamplePoolService:
         query: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        allowed_institute_id: Optional[str] = None,
     ) -> SamplePoolListResult:
         session = _session()
         try:
@@ -5335,6 +5411,33 @@ class CustomQCSamplePoolService:
                     )
                 )
             where_clause = and_(*clauses)
+            if allowed_institute_id:
+                stmt = (
+                    select(self._item_table)
+                    .where(where_clause)
+                    .order_by(self._item_table.c.row_no.asc())
+                )
+                all_rows = [dict(row) for row in session.execute(stmt).mappings().all()]
+                creator_cache: Dict[str, Optional[str]] = {}
+                filtered_rows = [
+                    row
+                    for row in all_rows
+                    if self._item_accessible_for_institute(
+                        row,
+                        allowed_institute_id,
+                        creator_inst_cache=creator_cache,
+                    )
+                ]
+                total = len(filtered_rows)
+                start = max(page - 1, 0) * page_size
+                paged_rows = filtered_rows[start : start + page_size]
+                healed_rows = self._heal_customer_test_bundle_statuses(session=session, rows=paged_rows)
+                return SamplePoolListResult(
+                    items=[self._row_to_item(row) for row in healed_rows],
+                    total=total,
+                    page=page,
+                    page_size=page_size,
+                )
             total_stmt = select(func.count()).select_from(self._item_table).where(where_clause)
             total = int(session.execute(total_stmt).scalar() or 0)
             stmt = (
@@ -5365,6 +5468,7 @@ class CustomQCSamplePoolService:
         query: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        allowed_institute_id: Optional[str] = None,
     ) -> SamplePoolListResult:
         session = _session()
         try:
@@ -5387,8 +5491,19 @@ class CustomQCSamplePoolService:
                 )
             where_clause = and_(*clauses)
             stmt = select(self._item_table).where(where_clause).order_by(self._item_table.c.row_no.asc())
-            rows = session.execute(stmt).mappings().all()
-            healed_rows = self._heal_customer_test_bundle_statuses(session=session, rows=[dict(row) for row in rows])
+            rows = [dict(row) for row in session.execute(stmt).mappings().all()]
+            if allowed_institute_id:
+                creator_cache: Dict[str, Optional[str]] = {}
+                rows = [
+                    row
+                    for row in rows
+                    if self._item_accessible_for_institute(
+                        row,
+                        allowed_institute_id,
+                        creator_inst_cache=creator_cache,
+                    )
+                ]
+            healed_rows = self._heal_customer_test_bundle_statuses(session=session, rows=rows)
             # 兼容状态修复可能提交会话，在其后绑定本次临床回查连接。
             _use_clinical_read_schema(session)
             items = [self._row_to_item(row) for row in healed_rows]
@@ -6017,6 +6132,7 @@ class CustomQCSamplePoolService:
         validation_mode: str,
         item_ids: Optional[Sequence[str]] = None,
         record_ids: Optional[Sequence[str]] = None,
+        allowed_institute_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         session = _session()
         try:
@@ -6065,8 +6181,19 @@ class CustomQCSamplePoolService:
                 normalized_record_ids = [str(record_id).strip() for record_id in record_ids if str(record_id).strip()]
                 if normalized_record_ids:
                     stmt = stmt.where(self._item_table.c.matched_visit_id.in_(normalized_record_ids))
-            rows = session.execute(stmt).mappings().all()
-            items = [self._row_to_item(dict(row)) for row in rows]
+            rows = [dict(row) for row in session.execute(stmt).mappings().all()]
+            if allowed_institute_id:
+                creator_cache: Dict[str, Optional[str]] = {}
+                rows = [
+                    row
+                    for row in rows
+                    if self._item_accessible_for_institute(
+                        row,
+                        allowed_institute_id,
+                        creator_inst_cache=creator_cache,
+                    )
+                ]
+            items = [self._row_to_item(row) for row in rows]
             if normalized_mode == "sc":
                 items = self._apply_dynamic_candidate_rule_ids(items=items)
                 return _apply_sample_sc_rule_whitelist(items)

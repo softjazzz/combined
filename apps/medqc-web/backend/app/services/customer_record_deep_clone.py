@@ -27,17 +27,15 @@ from psycopg2.extras import Json as PgJson
 from sqlalchemy import text
 
 from ..database import clinical_connection
-from ..database.connection import engine as business_engine
+from ..database.connection import DB_SCHEMA_MODE, engine as business_engine
 from .bundles import assembly as bundle_assembly
 from .bundles.assembly import (
     _DOMAIN_BUNDLE_TABLE,
     _SCENE_BUNDLE_TABLE,
     default_source_schema,
-    refresh_domain_bundles_for_rows,
-    refresh_scene_bundles_for_rows,
 )
 from .clinical_source_policy import fixed_cdm
-from .clinical_sources import legacy_snapshot, ordinary_snapshot
+from .clinical_sources import ordinary_snapshot
 from .customer_test_storage import CustomerTestStorageError, local_schema
 from .validation_material_source import MATERIAL_SCHEMA, is_material_copy
 
@@ -169,9 +167,190 @@ _TIME_COLUMN_PRECEDENCE = (
     "record_time",
     "record_datetime",
     "report_time",
+    "report_datetime",
+    "request_datetime",
     "order_datetime",
     "prescribed_datetime",
     "submit_datetime",
+)
+
+_SUBMIT_TIME_COLUMN_PRECEDENCE = (
+    "submit_datetime",
+    "submit_time",
+)
+
+_TITLE_COLUMN_FALLBACKS = (
+    "document_title",
+    "order_name",
+    "generic_name",
+    "labtest_subject",
+    "exam_type",
+    "surgery_name",
+)
+
+_SUBMITTER_COLUMN_FALLBACKS = (
+    "submitter",
+    "prescribed_doctor",
+    "request_physician",
+    "recorder_sign",
+    "doctor_name",
+)
+
+_LOGICAL_OPTIONAL_INSERT_KEYS = frozenset(
+    {"document_title", "submitter", "record_time", "submit_time"}
+)
+
+# 与 assembler.py _MULTI_FIELD_RULES / surgery_record / presurg_discussion 对齐：
+# 当用户通过 record_content 覆盖正文时，必须清除冲突的结构化正文列及 v2_schema，
+# 防止重建 Bundle 时 assemble_document 优先拼装旧结构化列而静默覆盖用户修改。
+_STRUCTURED_TEXT_FIELDS_TO_CLEAR_ON_CONTENT_UPDATE: dict[str, tuple[str, ...]] = {
+    "admission_record": (
+        "chief_complaint",
+        "history_of_present_illness",
+        "past_history",
+        "personal_history",
+        "marital_delivery_history",
+        "menstrual_history",
+        "family_history",
+        "checkup",
+        "checkup_special",
+        "assist_exam",
+    ),
+    "first_course_record": (
+        "case_characteristic",
+        "diagnose_based_on",
+        "differential_diagnosis",
+        "treatment_plan",
+    ),
+    "discharge_record": (
+        "admission_condition",
+        "positive_assist_exam",
+        "treatment_course",
+        "discharge_condition",
+        "discharge_order",
+    ),
+    "death_record": (
+        "admission_condition",
+        "treatment_course",
+        "death_diagnosis",
+        "death_reason",
+        "rescue_course",
+    ),
+    "transfer_in_record": (
+        "transfer_purpose",
+        "admission_condition",
+        "chief_complaint",
+        "treatment_course",
+        "transfer_treatment_plan",
+        "current_situation",
+        "note",
+    ),
+    "transfer_out_record": (
+        "transfer_purpose",
+        "admission_condition",
+        "chief_complaint",
+        "treatment_course",
+        "current_situation",
+        "note",
+    ),
+    "surgery_record": (
+        "surgery_process",
+        "presurg_summary",
+        "other_content",
+    ),
+    "presurg_discussion": (
+        "host_summary",
+    ),
+}
+
+_NON_CLONABLE_TABLES = frozenset(
+    {
+        "ai_frontpage_draft",
+        "qc_result",
+        "hospitalization_status_projection",
+        "visit_index",
+    }
+)
+
+_NON_CLONABLE_TABLE_PREFIXES = (
+    "qc_",
+    "sync_",
+    "manual_problem_",
+    "validation_material_",
+    "defect_rectification",
+    "alembic_",
+)
+
+_CLONABLE_CDM_TABLES = frozenset(
+    {
+        "patient_information",
+        "inpat_registration",
+        "mr",
+        "mr_surgery",
+        "mr_cost",
+        "diagnosis",
+        "admission_record",
+        "discharge_record",
+        "first_course_record",
+        "daily_course_record",
+        "senior_course_record",
+        "postsurg_firstcourse_record",
+        "consultation_record",
+        "rescue_record",
+        "transfer_in_record",
+        "transfer_out_record",
+        "surgery_record",
+        "labtest_item_report",
+        "exam_master",
+        "exam_item_report",
+        "diffcase_discussion_record",
+        "death_discussion",
+        "death_record",
+        "handoff_record",
+        "handover_record",
+        "summary_record",
+        "presurg_summary",
+        "presurg_discussion",
+        "surgery_safecheck_record",
+        "surgery_risk_assessment",
+        "anesthesia_record",
+        "newborn_record",
+        "bloodtrans_record",
+        "nursing_record",
+        "medical_insurance_settlement",
+        "medical_insurance_settlement_cost",
+        "inpat_drug_order",
+        "inpat_nondrug_order",
+        "inpat_bill_item",
+        "labtest_master",
+        "labtest_item",
+        "mr_bloodtrans",
+        "mr_icu",
+        "mr_customize",
+        "medinsur_receipt",
+        "pathology_exam_master",
+        "pathology_exam_report",
+        "epidemic_record",
+        "outpat_record",
+        "surgery_application",
+        "docpat_commu_record",
+        "daily_admission_record",
+        "daily_death_record",
+        "preane_surveil_record",
+        "postane_surveil_record",
+        "surgery_inform_consent",
+        "crisis_value_record",
+        "blood_application",
+        "surgery_inventory_record",
+        "inpat_prescription",
+        "inpat_prescription_item",
+        "discharge_prescription",
+        "vital_signs",
+        "nursing_assessment",
+        "allergy_record",
+        "stage_summary",
+        "postsurg_record",
+    }
 )
 
 _TABLE_SPECIFIC_ID_COLUMNS: dict[str, str] = {
@@ -195,6 +374,7 @@ _DOC_ID_MATCH_CANDIDATES = (
     "report_id",
     "exam_id",
     "test_id",
+    "test_no",
     "diagnosis_id",
     "surgery_id",
     "prescription_id",
@@ -242,6 +422,7 @@ class CloneResult:
     entity_map_count: int
     diff_receipt: list[dict[str, Any]]
     timings_ms: dict[str, float]
+    text_replacements: tuple[tuple[str, str], ...] = ()
 
 
 def _normalized_key(key: str) -> str:
@@ -250,6 +431,61 @@ def _normalized_key(key: str) -> str:
 
 def _new_uuid5(namespace: uuid.UUID, kind: str, value: str) -> str:
     return str(uuid.uuid5(namespace, f"{kind}:{value}"))
+
+
+def _new_uuid5_for_length(
+    namespace: uuid.UUID,
+    kind: str,
+    value: str,
+    *,
+    max_len: int | None,
+    used: set[str],
+) -> str:
+    if max_len is None or max_len >= 36:
+        candidate = str(uuid.uuid5(namespace, f"{kind}:{value}"))
+        used.add(candidate)
+        return candidate
+    if max_len <= 0:
+        raise ValueError(f"Invalid target ID column length: {max_len}")
+    salt = 0
+    while True:
+        seed = f"{kind}:{value}" if salt == 0 else f"{kind}:{value}#{salt}"
+        raw_hex = uuid.uuid5(namespace, seed).hex
+        candidate = raw_hex if max_len >= 32 else raw_hex[:max_len]
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        salt += 1
+
+
+def _new_uuid4_for_column(col_info: Mapping[str, Any] | None) -> str:
+    max_len = (col_info or {}).get("length")
+    if max_len is None or max_len >= 36:
+        return str(uuid.uuid4())
+    raw_hex = uuid.uuid4().hex
+    return raw_hex if max_len >= 32 else raw_hex[:max_len]
+
+
+def _is_clonable_cdm_table(table_name: str, schema_name: str) -> bool:
+    normalized = str(table_name or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized in _NON_CLONABLE_TABLES:
+        return False
+    if any(normalized.startswith(prefix) for prefix in _NON_CLONABLE_TABLE_PREFIXES):
+        return False
+    if str(schema_name or "").strip().lower() == "public":
+        return normalized in _CLONABLE_CDM_TABLES
+    return True
+
+
+def _is_auto_increment_column(col_info: Mapping[str, Any] | None) -> bool:
+    if not col_info:
+        return False
+    if col_info.get("generated", False):
+        return True
+    default_expr = str(col_info.get("default") or "").strip().lower()
+    return "nextval(" in default_expr
 
 
 def _truncate_to_max_len(value: str, max_len: int | None) -> str:
@@ -261,10 +497,14 @@ def _truncate_to_max_len(value: str, max_len: int | None) -> str:
 def resolve_source_schema(conn, identity: CaseIdentity) -> str:
     """解析源病历所在的真实 schema（pdfmat_* 授权材料副本或 cdm / 本地 schema）。"""
     if is_material_copy(identity.patient_id, identity.visit_id):
+        dialect_name = getattr(getattr(conn, "dialect", None), "name", "")
+        use_qc_prefix = DB_SCHEMA_MODE == "split" and dialect_name != "sqlite"
+        copies_table = "qc.validation_material_copies" if use_qc_prefix else "validation_material_copies"
+        batches_table = "qc.validation_material_batches" if use_qc_prefix else "validation_material_batches"
         row = conn.execute(
             text(
-                "SELECT b.storage_schema FROM qc.validation_material_copies c "
-                "JOIN qc.validation_material_batches b ON b.id = c.batch_id "
+                f"SELECT b.storage_schema FROM {copies_table} c "
+                f"JOIN {batches_table} b ON b.id = c.batch_id "
                 "WHERE c.institute_id = :i AND c.patient_id = :p AND c.visit_id = :v "
                 "AND b.state IN ('material_ready', 'ready') LIMIT 1"
             ),
@@ -326,6 +566,7 @@ def load_schema_catalog(raw_cur, schema_name: str) -> dict[str, dict[str, Any]]:
         t: info
         for t, info in cat.items()
         if {"institute_id", "patient_id"} <= info["columns"].keys()
+        and _is_clonable_cdm_table(t, schema_name)
     }
     raw_cur.execute(
         """
@@ -357,22 +598,7 @@ def fetch_common_cdm_catalog(
     """
     src_cat = load_schema_catalog(source_cur, source_schema)
     tgt_cat = load_schema_catalog(target_cur if target_cur is not None else source_cur, target_schema)
-    common: dict[str, dict[str, Any]] = {}
-    for table, tgt_info in tgt_cat.items():
-        if table not in src_cat:
-            continue
-        shared_cols = {
-            col: tgt_info["columns"][col]
-            for col in tgt_info["columns"]
-            if col in src_cat[table]["columns"]
-        }
-        if {"institute_id", "patient_id"} <= shared_cols.keys():
-            common[table] = {
-                "columns": shared_cols,
-                "target_columns": tgt_info["columns"],
-                "primary_key": list(tgt_info["primary_key"]),
-            }
-    return common
+    return _intersect_schema_catalogs(src_cat, tgt_cat)
 
 
 def read_source_case_rows(
@@ -429,21 +655,36 @@ def build_clone_identity_map(
                     id_fields.add(pk_col)
 
     entity_values: set[str] = set()
+    min_len_by_val: dict[str, int] = {}
     for table, records in source_rows.items():
         cols = (catalog.get(table) or {}).get("columns") or {}
         for row in records:
             for k, v in row.items():
+                col_info = cols.get(k)
                 if (
                     k in id_fields
-                    and _is_remappable_id_column(cols.get(k))
+                    and _is_remappable_id_column(col_info)
                     and v is not None
                     and str(v).strip()
                 ):
-                    entity_values.add(str(v))
+                    raw_val = str(v)
+                    entity_values.add(raw_val)
+                    col_len = (col_info or {}).get("length")
+                    if isinstance(col_len, int) and col_len > 0:
+                        prev = min_len_by_val.get(raw_val)
+                        if prev is None or col_len < prev:
+                            min_len_by_val[raw_val] = col_len
 
     scope_prefix = f"{source_identity.institute_id}:{source_identity.patient_id}:{source_identity.visit_id}"
+    used_mapped_ids: set[str] = set()
     entities = {
-        val: _new_uuid5(clone_uuid, "entity", f"{scope_prefix}:{val}")
+        val: _new_uuid5_for_length(
+            clone_uuid,
+            "entity",
+            f"{scope_prefix}:{val}",
+            max_len=min_len_by_val.get(val),
+            used=used_mapped_ids,
+        )
         for val in sorted(entity_values)
     }
     return {
@@ -741,8 +982,12 @@ def clone_and_remap_rows(
                         text_replacements=text_replacements,
                         desensitize=desensitize,
                     )
-                    serialized = json.dumps(remapped, ensure_ascii=False)
-                    row[k] = _truncate_to_max_len(serialized, max_len)
+                    serialized = json.dumps(remapped, ensure_ascii=False, separators=(",", ":"))
+                    if max_len is not None and len(serialized) > max_len:
+                        raise ValueError(
+                            f"v2_schema length overflow in {table}.{k}: {len(serialized)} > {max_len}"
+                        )
+                    row[k] = serialized
                 else:
                     row[k] = v
 
@@ -944,6 +1189,115 @@ def _scrub_diff_value(
     return value
 
 
+def _resolve_submit_time_columns(allowed_cols: Mapping[str, Any]) -> list[str]:
+    return [col for col in _SUBMIT_TIME_COLUMN_PRECEDENCE if col in allowed_cols]
+
+
+def _resolve_logical_target_columns(col: str, allowed_cols: Mapping[str, Any]) -> list[str]:
+    if col == "record_time":
+        return _resolve_time_columns(allowed_cols)
+    if col == "submit_time":
+        return _resolve_submit_time_columns(allowed_cols)
+    if col == "document_title":
+        for candidate in _TITLE_COLUMN_FALLBACKS:
+            if candidate in allowed_cols:
+                return [candidate]
+        return []
+    if col == "submitter":
+        for candidate in _SUBMITTER_COLUMN_FALLBACKS:
+            if candidate in allowed_cols:
+                return [candidate]
+        return []
+    return [col] if col in allowed_cols else []
+
+
+def _coerce_diff_field_value(
+    raw_val: Any,
+    *,
+    col_name: str,
+    col_info: Mapping[str, Any],
+    desensitize: bool,
+    pii_masked: Mapping[str, str],
+    text_replacements: Sequence[tuple[str, str]],
+    is_logical_time: bool = False,
+) -> Any:
+    col_type = str(col_info.get("type") or "").lower()
+    if is_logical_time or "timestamp" in col_type or col_type == "date":
+        return _coerce_time_value_for_column(raw_val, col_info)
+    if desensitize:
+        return _scrub_diff_value(
+            raw_val,
+            col_name=col_name,
+            col_info=col_info,
+            pii_masked=pii_masked,
+            text_replacements=text_replacements,
+        )
+    return raw_val
+
+
+def _cascade_delete_orphan_masters(
+    cloned_rows: dict[str, list[dict[str, Any]]],
+    *,
+    deleted_table: str,
+    deleted_rows: Sequence[Mapping[str, Any]],
+) -> int:
+    """删除检验/检查明细报告后，同步清理已无关联明细的 labtest_master / exam_master 孤儿头表行。"""
+    cascade_specs: dict[str, tuple[str, tuple[str, ...]]] = {
+        "labtest_item_report": ("labtest_master", ("test_id", "test_no")),
+        "exam_item_report": ("exam_master", ("exam_id", "exam_no")),
+    }
+    spec = cascade_specs.get(deleted_table)
+    if not spec or not deleted_rows:
+        return 0
+    master_table, join_cols = spec
+    master_rows = cloned_rows.get(master_table)
+    if not master_rows:
+        return 0
+
+    remaining_detail_rows = cloned_rows.get(deleted_table) or ()
+    orphan_values_by_col: dict[str, set[str]] = {}
+    for join_col in join_cols:
+        deleted_vals = {
+            str(row.get(join_col)).strip()
+            for row in deleted_rows
+            if row.get(join_col) is not None and str(row.get(join_col)).strip()
+        }
+        if not deleted_vals:
+            continue
+        remaining_vals = {
+            str(row.get(join_col)).strip()
+            for row in remaining_detail_rows
+            if row.get(join_col) is not None and str(row.get(join_col)).strip()
+        }
+        orphans = deleted_vals - remaining_vals
+        if orphans:
+            orphan_values_by_col[join_col] = orphans
+
+    if not orphan_values_by_col:
+        return 0
+
+    kept_masters: list[dict[str, Any]] = []
+    removed_count = 0
+    for mrow in master_rows:
+        matched_orphan = False
+        for join_col, orphans in orphan_values_by_col.items():
+            raw_val = mrow.get(join_col)
+            if raw_val is not None and str(raw_val).strip() in orphans:
+                matched_orphan = True
+                break
+        if matched_orphan:
+            removed_count += 1
+        else:
+            kept_masters.append(mrow)
+
+    if removed_count:
+        if kept_masters:
+            cloned_rows[master_table] = kept_masters
+        else:
+            del cloned_rows[master_table]
+    return removed_count
+
+
 def apply_diff_ops(
     cloned_rows: dict[str, list[dict[str, Any]]],
     *,
@@ -952,16 +1306,23 @@ def apply_diff_ops(
     diff_ops: Sequence[Mapping[str, Any]],
     text_replacements: Sequence[tuple[str, str]] = (),
     desensitize: bool = False,
-    pii_masked: Mapping[str, str] = (),  # type: ignore[assignment]
+    pii_masked: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     在深拷贝结果上执行精准差量变更（delete / update / insert）。
     严格校验：未知表、非法操作、越权坐标修改、未命中 source_document_id 一律抛出 ValueError。
     """
     entities = mapping["entities"]
+    effective_pii_masked = pii_masked or {}
     receipt: list[dict[str, Any]] = []
     now_iso = datetime.now(_BEIJING_TZ).strftime("%Y-%m-%dT%H:%M:%S+08:00")
     common_defaults = _extract_common_defaults_from_cloned(cloned_rows)
+
+    def _scrub_receipt_title(raw_title: str) -> str:
+        clean = str(raw_title or "").strip()
+        if desensitize and clean:
+            return _apply_text_desensitization(clean, text_replacements).strip()
+        return clean
 
     for idx, op_spec in enumerate(diff_ops):
         if not isinstance(op_spec, Mapping):
@@ -1002,17 +1363,25 @@ def apply_diff_ops(
                     f"diff[{idx}]: no row matched in {table} (source_document_id={src_doc_id!r}, target_doc_id={target_doc_id!r})"
                 )
 
-            resolved_title = str(
-                op_spec.get("document_title")
-                or table_rows[matched_indices[0]].get("document_title")
-                or ""
-            ).strip()
+            resolved_title = _scrub_receipt_title(
+                str(
+                    op_spec.get("document_title")
+                    or table_rows[matched_indices[0]].get("document_title")
+                    or ""
+                )
+            )
 
             if op == "delete":
+                deleted_rows: list[dict[str, Any]] = []
                 for mi in reversed(matched_indices):
-                    table_rows.pop(mi)
+                    deleted_rows.append(table_rows.pop(mi))
                 if not table_rows and table in cloned_rows:
                     del cloned_rows[table]
+                _cascade_delete_orphan_masters(
+                    cloned_rows,
+                    deleted_table=table,
+                    deleted_rows=deleted_rows,
+                )
                 receipt.append(
                     {
                         "op": "delete",
@@ -1032,44 +1401,59 @@ def apply_diff_ops(
                 for col, raw_val in patch.items():
                     if col in COORDINATES:
                         raise ValueError(f"diff[{idx}]: patching coordinate '{col}' is forbidden")
-                    if col == "record_time":
-                        time_cols = _resolve_time_columns(allowed_cols)
-                        if not time_cols:
+                    target_cols = _resolve_logical_target_columns(col, allowed_cols)
+                    if not target_cols:
+                        if col == "record_time":
                             raise ValueError(
                                 f"diff[{idx}]: table '{table}' has no time column for 'record_time'"
                             )
-                        for tcol in time_cols:
-                            resolved_patch[tcol] = _coerce_time_value_for_column(
-                                raw_val, allowed_cols[tcol]
+                        if col == "submit_time":
+                            raise ValueError(
+                                f"diff[{idx}]: table '{table}' has no submit time column for 'submit_time'"
                             )
-                    else:
-                        if col not in allowed_cols:
-                            raise ValueError(f"diff[{idx}]: unknown column {table}.{col}")
-                        col_info = allowed_cols[col]
-                        col_type = str(col_info.get("type") or "").lower()
-                        if "timestamp" in col_type or col_type == "date":
-                            resolved_patch[col] = _coerce_time_value_for_column(raw_val, col_info)
-                        elif desensitize:
-                            resolved_patch[col] = _scrub_diff_value(
-                                raw_val,
-                                col_name=col,
-                                col_info=col_info,
-                                pii_masked=pii_masked or {},
-                                text_replacements=text_replacements,
-                            )
-                        else:
-                            resolved_patch[col] = raw_val
+                        raise ValueError(f"diff[{idx}]: unknown column {table}.{col}")
+                    for tcol in target_cols:
+                        resolved_patch[tcol] = _coerce_diff_field_value(
+                            raw_val,
+                            col_name=tcol,
+                            col_info=allowed_cols[tcol],
+                            desensitize=desensitize,
+                            pii_masked=effective_pii_masked,
+                            text_replacements=text_replacements,
+                            is_logical_time=(col in ("record_time", "submit_time")),
+                        )
+
+                # 当更新 record_content 覆盖正文时，清除冲突的结构化正文列及 v2_schema，
+                # 确保 assemble_document 重建 Bundle 时严格使用修改后的正文（不混入用户回执 patched_fields）。
+                cleared_cols: list[str] = []
+                if "record_content" in resolved_patch:
+                    cols_to_clear = list(
+                        _STRUCTURED_TEXT_FIELDS_TO_CLEAR_ON_CONTENT_UPDATE.get(table, ())
+                    )
+                    if "v2_schema" in allowed_cols:
+                        cols_to_clear.append("v2_schema")
+                    for clear_col in cols_to_clear:
+                        if (
+                            clear_col in allowed_cols
+                            and clear_col not in resolved_patch
+                            and allowed_cols[clear_col].get("nullable", True)
+                        ):
+                            cleared_cols.append(clear_col)
 
                 for mi in matched_indices:
                     for col, new_val in resolved_patch.items():
                         table_rows[mi][col] = new_val
+                    for clear_col in cleared_cols:
+                        table_rows[mi][clear_col] = None
                     if "update_time" in allowed_cols:
                         table_rows[mi]["update_time"] = _coerce_time_value_for_column(
                             now_iso, allowed_cols["update_time"]
                         )
 
-                if "document_title" in resolved_patch and resolved_patch["document_title"]:
-                    resolved_title = str(resolved_patch["document_title"]).strip()
+                for title_col in _TITLE_COLUMN_FALLBACKS:
+                    if title_col in resolved_patch and resolved_patch[title_col]:
+                        resolved_title = _scrub_receipt_title(str(resolved_patch[title_col]))
+                        break
 
                 receipt.append(
                     {
@@ -1100,39 +1484,34 @@ def apply_diff_ops(
                 if field in allowed_cols:
                     new_row[field] = val
 
-            # 复制用户传入的合法字段
+            # 复制用户传入的合法字段（支持逻辑别名映射，非逻辑未知列严格报错）
             for col, raw_val in raw_row.items():
                 if col in COORDINATES:
                     continue
-                if col == "record_time":
-                    time_cols = _resolve_time_columns(allowed_cols)
-                    for tcol in time_cols:
-                        new_row[tcol] = _coerce_time_value_for_column(raw_val, allowed_cols[tcol])
-                    continue
-                if col not in allowed_cols:
-                    continue
-                col_info = allowed_cols[col]
-                col_type = str(col_info.get("type") or "").lower()
-                if "timestamp" in col_type or col_type == "date":
-                    new_row[col] = _coerce_time_value_for_column(raw_val, col_info)
-                elif desensitize:
-                    new_row[col] = _scrub_diff_value(
+                target_cols = _resolve_logical_target_columns(col, allowed_cols)
+                if not target_cols:
+                    if col in _LOGICAL_OPTIONAL_INSERT_KEYS:
+                        continue
+                    raise ValueError(f"diff[{idx}]: unknown column {table}.{col}")
+                for tcol in target_cols:
+                    new_row[tcol] = _coerce_diff_field_value(
                         raw_val,
-                        col_name=col,
-                        col_info=col_info,
-                        pii_masked=pii_masked or {},
+                        col_name=tcol,
+                        col_info=allowed_cols[tcol],
+                        desensitize=desensitize,
+                        pii_masked=effective_pii_masked,
                         text_replacements=text_replacements,
+                        is_logical_time=(col in ("record_time", "submit_time")),
                     )
-                else:
-                    new_row[col] = raw_val
 
             # 强制写入目标隔离坐标
             for coord in COORDINATES:
                 if coord in allowed_cols:
                     new_row[coord] = mapping[coord]
 
-            # 自动生成文档 ID / 表特有 ID / 非坐标主键
-            generated_id = str(uuid.uuid4())
+            # 自动生成文档 ID / 表特有 ID / 非坐标主键（按目标列长度自适应）
+            doc_id_col_info = allowed_cols.get("document_id")
+            generated_id = _new_uuid4_for_column(doc_id_col_info)
             if "document_id" in allowed_cols and not str(new_row.get("document_id") or "").strip():
                 new_row["document_id"] = generated_id
 
@@ -1142,14 +1521,16 @@ def apply_diff_ops(
                 and specific_id_col in allowed_cols
                 and not str(new_row.get(specific_id_col) or "").strip()
             ):
-                new_row[specific_id_col] = generated_id
+                new_row[specific_id_col] = _new_uuid4_for_column(allowed_cols[specific_id_col])
 
             for pk_col in table_info.get("primary_key") or ():
                 if pk_col in COORDINATES or pk_col not in allowed_cols:
                     continue
+                if _is_auto_increment_column(allowed_cols[pk_col]):
+                    continue
                 if new_row.get(pk_col) is None or (isinstance(new_row.get(pk_col), str) and not new_row[pk_col].strip()):
                     if _is_remappable_id_column(allowed_cols[pk_col]):
-                        new_row[pk_col] = str(uuid.uuid4())
+                        new_row[pk_col] = _new_uuid4_for_column(allowed_cols[pk_col])
                     else:
                         new_row[pk_col] = _default_for_required_column(pk_col, allowed_cols[pk_col], now_iso)
 
@@ -1157,7 +1538,7 @@ def apply_diff_ops(
             if "document_status" in allowed_cols and not str(new_row.get("document_status") or "").strip():
                 new_row["document_status"] = "已提交"
             if "submit_datetime" in allowed_cols and new_row.get("submit_datetime") is None:
-                fallback_time = raw_row.get("record_time") or now_iso
+                fallback_time = raw_row.get("submit_time") or raw_row.get("record_time") or now_iso
                 new_row["submit_datetime"] = _coerce_time_value_for_column(
                     fallback_time, allowed_cols["submit_datetime"]
                 )
@@ -1166,12 +1547,12 @@ def apply_diff_ops(
                     new_row[audit_col] = _coerce_time_value_for_column(now_iso, allowed_cols[audit_col])
 
             # 补齐目标表所有非空、非生成、无默认值的必选字段
-            target_cols = table_info.get("target_columns") or allowed_cols
-            for col_name, col_info in target_cols.items():
+            target_cols_map = table_info.get("target_columns") or allowed_cols
+            for col_name, col_info in target_cols_map.items():
                 if (
                     col_name in allowed_cols
                     and not col_info.get("nullable", True)
-                    and not col_info.get("generated", False)
+                    and not _is_auto_increment_column(col_info)
                     and col_info.get("default") is None
                     and new_row.get(col_name) is None
                 ):
@@ -1183,15 +1564,20 @@ def apply_diff_ops(
                 or (new_row.get(specific_id_col) if specific_id_col else "")
                 or generated_id
             )
+            insert_title = ""
+            for title_col in _TITLE_COLUMN_FALLBACKS:
+                if new_row.get(title_col):
+                    insert_title = str(new_row[title_col])
+                    break
+            if not insert_title:
+                insert_title = str(raw_row.get("document_title") or "")
             receipt.append(
                 {
                     "op": "insert",
                     "table": table,
                     "affected_rows": 1,
                     "target_document_id": target_doc_id,
-                    "document_title": str(
-                        new_row.get("document_title") or raw_row.get("document_title") or ""
-                    ).strip(),
+                    "document_title": _scrub_receipt_title(insert_title),
                 }
             )
         else:
@@ -1237,7 +1623,7 @@ def write_cloned_case_rows(
         cols = [
             col
             for col, info in catalog[table]["columns"].items()
-            if not info.get("generated", False)
+            if not _is_auto_increment_column(info)
         ]
         if not cols:
             continue
@@ -1321,38 +1707,6 @@ def cleanup_cloned_case(
     return deleted_counts
 
 
-def rebuild_cloned_case_bundles(
-    *,
-    identity: CaseIdentity,
-    target_schema: str | None = None,
-    policy_version: str = "customer_test_deep_clone_diff",
-) -> None:
-    """在 legacy_snapshot() 业务上下文下重建 running/final scene bundles 与 6 个 domain bundles。"""
-    resolved_schema = target_schema or local_schema()
-    bundle_rows = [identity.as_dict()]
-    with clinical_connection.selected(legacy_snapshot()):
-        refresh_scene_bundles_for_rows(
-            scene="running",
-            rows=bundle_rows,
-            policy_version=policy_version,
-            source_schema=resolved_schema,
-            continue_on_error=False,
-        )
-        refresh_scene_bundles_for_rows(
-            scene="final",
-            rows=bundle_rows,
-            policy_version=policy_version,
-            source_schema=resolved_schema,
-            continue_on_error=False,
-        )
-        refresh_domain_bundles_for_rows(
-            rows=bundle_rows,
-            policy_version=policy_version,
-            source_schema=resolved_schema,
-            continue_on_error=False,
-        )
-
-
 def _intersect_schema_catalogs(
     src_cat: Mapping[str, Mapping[str, Any]],
     tgt_cat: Mapping[str, Mapping[str, Any]],
@@ -1420,16 +1774,13 @@ def deep_clone_case_with_diff(
     diff_ops: Sequence[Mapping[str, Any]] = (),
     desensitize: bool = True,
     pii_values: Mapping[str, Any] | None = None,
-    rebuild_bundles: bool = False,
-    policy_version: str = "customer_test_deep_clone_diff",
 ) -> tuple[CloneResult, dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """
     执行端到端深拷贝 + 差量覆盖：
     - 从真实源引擎（支持独立只读 CDM 或业务库 pdfmat_*）在 REPEATABLE READ READ ONLY 快照内整表读取。
     - 执行 20 类业务主键 + JSON/v2_schema 重映射与一致性脱敏。
     - 执行严格校验的 surgical apply_diff_ops。
-    - 在单一事务内通过 jsonb_populate_recordset 写入业务库 local_schema() 下的 CUSTOMER_TEST。
-    - 可选重建 running/final scene bundles 与 6 个 domain bundles。
+    - 在单一事务内通过 jsonb_populate_recordset 写入业务库 local_schema() 下的 CUSTOMER_TEST 隔离区。
     """
     if business_engine is None:
         raise CustomerTestStorageError("deep_clone_target_engine_unavailable")
@@ -1531,15 +1882,6 @@ def deep_clone_case_with_diff(
     finally:
         tgt_conn.close()
 
-    if rebuild_bundles:
-        t_bundle = time.perf_counter()
-        rebuild_cloned_case_bundles(
-            identity=target_identity,
-            target_schema=target_schema,
-            policy_version=policy_version,
-        )
-        timings["rebuild_bundles_ms"] = round((time.perf_counter() - t_bundle) * 1000, 1)
-
     timings["total_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     result = CloneResult(
         target_identity=target_identity,
@@ -1550,5 +1892,6 @@ def deep_clone_case_with_diff(
         entity_map_count=len(id_map["entities"]),
         diff_receipt=diff_receipt,
         timings_ms=timings,
+        text_replacements=tuple(text_replacements),
     )
     return result, catalog, cloned_rows

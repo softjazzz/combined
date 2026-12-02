@@ -461,6 +461,45 @@ def _run_with_verified_history_context(
         return fn(**kwargs)
 
 
+def _resolve_authorized_emr_institute(
+    request: Request,
+    *,
+    current_user: Dict[str, Any],
+    record_id: str,
+    institute_id: Optional[str],
+    patient_id: Optional[str],
+    visit_id: Optional[str],
+    source_view: str,
+) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """统一校验非全局院区账号的 EMR 访问权限，返回 (归一化机构号, 已核验东华历史材料)。"""
+    inst_scope = resolve_non_global_institute_scope(current_user)
+    if inst_scope is None:
+        return institute_id, None
+    verified_history_material = _resolve_verified_donghua_history_material(
+        request,
+        inst_scope=inst_scope,
+        record_id=record_id,
+        institute_id=institute_id,
+        patient_id=patient_id,
+        visit_id=visit_id,
+        source_view=source_view,
+    )
+    if verified_history_material is not None:
+        return str(institute_id or "").strip(), verified_history_material
+    if institute_id is not None and str(institute_id).strip():
+        normalized_inst = str(institute_id).strip()
+        enforce_institute_access(
+            inst_scope,
+            normalized_inst,
+            visit_id=_resolve_bundle_visit_id(record_id, visit_id),
+            patient_id=patient_id,
+        )
+        return (
+            normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
+        ), None
+    return inst_scope, None
+
+
 @router.get("/{record_id}/documents")
 async def get_record_documents(
     request: Request,
@@ -487,31 +526,15 @@ async def get_record_documents(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        inst_scope = resolve_non_global_institute_scope(current_user)
-        if inst_scope is not None:
-            verified_history_material = _resolve_verified_donghua_history_material(
-                request,
-                inst_scope=inst_scope,
-                record_id=record_id,
-                institute_id=institute_id,
-                patient_id=patient_id,
-                visit_id=visit_id,
-                source_view=source_view,
-            )
-            if verified_history_material is not None:
-                institute_id = str(institute_id or "").strip()
-            else:
-                if institute_id is not None and str(institute_id).strip():
-                    normalized_inst = str(institute_id).strip()
-                    enforce_institute_access(
-                        inst_scope,
-                        normalized_inst,
-                        visit_id=_resolve_bundle_visit_id(record_id, visit_id),
-                        patient_id=patient_id,
-                    )
-                    institute_id = normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
-                else:
-                    institute_id = inst_scope
+        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+            request,
+            current_user=current_user,
+            record_id=record_id,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            source_view=source_view,
+        )
     if document_scope is not None and (source_view != "saved" or view != "summary"):
         raise HTTPException(422, "document_scope_requires_saved_summary")
     if source_view == "current":
@@ -612,31 +635,15 @@ async def render_document(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        inst_scope = resolve_non_global_institute_scope(current_user)
-        if inst_scope is not None:
-            verified_history_material = _resolve_verified_donghua_history_material(
-                request,
-                inst_scope=inst_scope,
-                record_id=record_id,
-                institute_id=institute_id,
-                patient_id=patient_id,
-                visit_id=visit_id,
-                source_view=source_view,
-            )
-            if verified_history_material is not None:
-                institute_id = str(institute_id or "").strip()
-            else:
-                if institute_id is not None and str(institute_id).strip():
-                    normalized_inst = str(institute_id).strip()
-                    enforce_institute_access(
-                        inst_scope,
-                        normalized_inst,
-                        visit_id=_resolve_bundle_visit_id(record_id, visit_id),
-                        patient_id=patient_id,
-                    )
-                    institute_id = normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
-                else:
-                    institute_id = inst_scope
+        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+            request,
+            current_user=current_user,
+            record_id=record_id,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            source_view=source_view,
+        )
     if clinical_surgery_version is not None:
         identity = tuple(str(value or "").strip() for value in (institute_id, patient_id, visit_id))
         if (
@@ -819,31 +826,15 @@ async def get_discharge_prescriptions(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        inst_scope = resolve_non_global_institute_scope(current_user)
-        if inst_scope is not None:
-            verified_history_material = _resolve_verified_donghua_history_material(
-                request,
-                inst_scope=inst_scope,
-                record_id=record_id,
-                institute_id=institute_id,
-                patient_id=patient_id,
-                visit_id=visit_id,
-                source_view=source_view,
-            )
-            if verified_history_material is not None:
-                institute_id = str(institute_id or "").strip()
-            else:
-                if institute_id is not None and str(institute_id).strip():
-                    normalized_inst = str(institute_id).strip()
-                    enforce_institute_access(
-                        inst_scope,
-                        normalized_inst,
-                        visit_id=_resolve_bundle_visit_id(record_id, visit_id),
-                        patient_id=patient_id,
-                    )
-                    institute_id = normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
-                else:
-                    institute_id = inst_scope
+        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+            request,
+            current_user=current_user,
+            record_id=record_id,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            source_view=source_view,
+        )
 
     normalized_job_id = str(job_id or "").strip()
     if source_view == "current" and normalized_job_id:

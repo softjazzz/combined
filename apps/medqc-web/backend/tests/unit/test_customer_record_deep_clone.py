@@ -921,7 +921,6 @@ def test_service_deep_clone_diff_end_to_end_metadata_and_source_context(monkeypa
         diff_ops,
         desensitize,
         pii_values,
-        rebuild_bundles,
     ):
         # Must NOT have switched into legacy_snapshot yet when reading source!
         observed_contexts["clone_selection"] = clinical_connection.current_selection()
@@ -1098,7 +1097,7 @@ def test_service_deep_clone_diff_rolls_back_cloned_rows_on_item_persist_failure(
     service, _sf, _item_table = _make_sqlite_sample_pool_service(monkeypatch)
     cleaned: list[CaseIdentity] = []
 
-    def fake_deep_clone(*, source_identity, target_identity, diff_ops, desensitize, pii_values, rebuild_bundles):
+    def fake_deep_clone(*, source_identity, target_identity, diff_ops, desensitize, pii_values):
         return (
             CloneResult(
                 target_identity=target_identity,
@@ -1191,7 +1190,7 @@ async def test_router_deep_clone_diff_blocks_cross_institute_and_allows_same_or_
 
     clone_calls: list[CaseIdentity] = []
 
-    def fake_deep_clone(*, source_identity, target_identity, diff_ops, desensitize, pii_values, rebuild_bundles):
+    def fake_deep_clone(*, source_identity, target_identity, diff_ops, desensitize, pii_values):
         clone_calls.append(source_identity)
         return (
             CloneResult(
@@ -1572,7 +1571,6 @@ def test_deep_clone_source_reads_use_repeatable_read_read_only_snapshot(monkeypa
     result, _cat, _rows = deep_clone.deep_clone_case_with_diff(
         source_identity=CaseIdentity(institute_id="H1", patient_id="P1", visit_id="V1"),
         desensitize=True,
-        rebuild_bundles=False,
     )
 
     assert result.total_rows_copied == 1
@@ -1858,6 +1856,617 @@ def test_insurance_no_registeredaddress_and_diff_ops_json_truncation_desensitiza
     assert len(cloned["admission_record"][0]["document_title"]) <= 100
     assert "李明" not in cloned["admission_record"][0]["extra_json"]["nested"]
     assert "YB510521998877" not in cloned["admission_record"][0]["extra_json"]["nested"]
+
+
+def _catalog_from_real_cdm_models(table_names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """从真实 SQLAlchemy models/cdm.py 导出表目录，避免手写假列掩盖真实表结构失配。"""
+    from app.database.models import cdm as cdm_models
+
+    sa_tables = cdm_models.Base.metadata.tables
+    catalog: dict[str, dict[str, Any]] = {}
+    for tbl_name in table_names:
+        sa_table = sa_tables.get(tbl_name)
+        if sa_table is None:
+            sa_table = sa_tables.get(f"cdm.{tbl_name}")
+        assert sa_table is not None, f"CDM model table not found: {tbl_name}"
+        columns: dict[str, dict[str, Any]] = {}
+        pk_cols: list[str] = []
+        for col in sa_table.columns:
+            col_type_str = str(col.type).lower()
+            if "timestamp" in col_type_str:
+                dtype = "timestamp with time zone" if "timezone" in col_type_str else "timestamp without time zone"
+            elif col_type_str.startswith("date"):
+                dtype = "date"
+            elif "jsonb" in col_type_str:
+                dtype = "jsonb"
+            elif "json" in col_type_str:
+                dtype = "json"
+            elif "int" in col_type_str:
+                dtype = "integer"
+            elif "numeric" in col_type_str or "decimal" in col_type_str or "float" in col_type_str:
+                dtype = "numeric"
+            elif "bool" in col_type_str:
+                dtype = "boolean"
+            elif "varchar" in col_type_str or "character varying" in col_type_str:
+                dtype = "character varying"
+            else:
+                dtype = "text"
+            max_len = getattr(col.type, "length", None)
+            default_expr = None
+            if col.primary_key and dtype == "integer":
+                default_expr = f"nextval('{tbl_name}_{col.name}_seq'::regclass)"
+            columns[col.name] = {
+                "type": dtype,
+                "nullable": bool(col.nullable),
+                "length": max_len,
+                "generated": False,
+                "default": default_expr,
+            }
+            if col.primary_key:
+                pk_cols.append(col.name)
+        catalog[tbl_name] = {
+            "columns": columns,
+            "target_columns": columns,
+            "primary_key": pk_cols,
+        }
+    return catalog
+
+
+def test_real_cdm_grouped_lab_test_no_delete_cascades_orphan_master_and_keeps_other_master():
+    """真实 CDM 目录：按 test_no 删除分组血常规检验报告，联动清理孤儿 labtest_master 并保留其他报告。"""
+    catalog = _catalog_from_real_cdm_models(("labtest_master", "labtest_item_report"))
+    src = CaseIdentity("H1", "P1", "V1")
+    tgt = CaseIdentity(CUSTOMER_TEST_INSTITUTE_ID, "CP1", "CUSTOMER_TEST_V1")
+    source_rows = {
+        "labtest_master": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "test_id": "TID-CBC",
+                "test_no": "TNO-CBC",
+                "labtest_subject": "血常规五分类",
+            },
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "test_id": "TID-CHEM",
+                "test_no": "TNO-CHEM",
+                "labtest_subject": "肝功生化",
+            },
+        ],
+        "labtest_item_report": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "DOC-CBC-1",
+                "test_id": "TID-CBC",
+                "test_no": "TNO-CBC",
+                "item_name": "白细胞计数",
+            },
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "DOC-CBC-2",
+                "test_id": "TID-CBC",
+                "test_no": "TNO-CBC",
+                "item_name": "血红蛋白",
+            },
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "DOC-CHEM-1",
+                "test_id": "TID-CHEM",
+                "test_no": "TNO-CHEM",
+                "item_name": "丙氨酸氨基转移酶",
+            },
+        ],
+    }
+    mapping = build_clone_identity_map(
+        clone_uuid=uuid.uuid4(),
+        source_identity=src,
+        target_identity=tgt,
+        source_rows=source_rows,
+        catalog=catalog,
+    )
+    cloned = clone_and_remap_rows(
+        source_rows, source_identity=src, mapping=mapping, catalog=catalog, desensitize=True
+    )
+    receipt = apply_diff_ops(
+        cloned,
+        catalog=catalog,
+        mapping=mapping,
+        diff_ops=[
+            {
+                "op": "delete",
+                "table": "labtest_item_report",
+                "source_document_id": "TNO-CBC",
+                "document_title": "血常规五分类",
+            }
+        ],
+        desensitize=True,
+    )
+    assert receipt[0]["affected_rows"] == 2
+    assert len(cloned["labtest_item_report"]) == 1
+    assert cloned["labtest_item_report"][0]["item_name"] == "丙氨酸氨基转移酶"
+    assert len(cloned["labtest_master"]) == 1
+    assert cloned["labtest_master"][0]["labtest_subject"] == "肝功生化"
+
+
+def test_real_cdm_structured_doc_update_clears_conflicting_fields_and_assembler_uses_new_content():
+    """真实 CDM 目录：更新 admission_record / surgery_record 正文时清除旧结构化正文列与 v2_schema，重建 Bundle 严格渲染新正文。"""
+    from app.services.document_assembly.assembler import assemble_document
+
+    catalog = _catalog_from_real_cdm_models(("admission_record", "surgery_record"))
+    # 模拟线上独立 CDM 表额外具备 v2_schema 列
+    for tbl in ("admission_record", "surgery_record"):
+        catalog[tbl]["columns"]["v2_schema"] = {
+            "type": "text",
+            "nullable": True,
+            "length": None,
+            "generated": False,
+            "default": None,
+        }
+    src = CaseIdentity("H1", "P1", "V1")
+    tgt = CaseIdentity(CUSTOMER_TEST_INSTITUTE_ID, "CP1", "CUSTOMER_TEST_V1")
+    source_rows = {
+        "admission_record": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "ADM-1",
+                "document_title": "入院记录",
+                "chief_complaint": "旧主诉：反复腹痛3天",
+                "history_of_present_illness": "旧现病史：餐后加重",
+                "checkup": "旧体格检查：腹软",
+                "record_content": "旧全文",
+                "v2_schema": json.dumps({"chief_complaint": "旧v2主诉"}, ensure_ascii=False),
+            }
+        ],
+        "surgery_record": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "SURG-1",
+                "document_title": "手术记录",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "anesthesia_method": "气管插管全麻",
+                "surgery_process": "旧手术经过：顺利切除胆囊。",
+                "presurg_summary": "旧术前小结",
+                "record_content": "旧手术正文",
+                "v2_schema": json.dumps({"surgery_process": "旧v2手术经过"}, ensure_ascii=False),
+            }
+        ],
+    }
+    mapping = build_clone_identity_map(
+        clone_uuid=uuid.uuid4(),
+        source_identity=src,
+        target_identity=tgt,
+        source_rows=source_rows,
+        catalog=catalog,
+    )
+    cloned = clone_and_remap_rows(
+        source_rows, source_identity=src, mapping=mapping, catalog=catalog, desensitize=True
+    )
+    apply_diff_ops(
+        cloned,
+        catalog=catalog,
+        mapping=mapping,
+        diff_ops=[
+            {
+                "op": "update",
+                "table": "admission_record",
+                "source_document_id": "ADM-1",
+                "patch": {
+                    "record_content": "新入院正文：咳嗽咳痰5天。",
+                    "submit_time": "2026-07-02T10:30:00+08:00",
+                },
+            },
+            {
+                "op": "update",
+                "table": "surgery_record",
+                "source_document_id": "SURG-1",
+                "patch": {"record_content": "新手术正文：仅记录切口缝合。"},
+            },
+        ],
+        desensitize=True,
+    )
+    adm_row = cloned["admission_record"][0]
+    assert adm_row["chief_complaint"] is None
+    assert adm_row["history_of_present_illness"] is None
+    assert adm_row["checkup"] is None
+    assert adm_row["v2_schema"] is None
+    assert adm_row["submit_datetime"] is not None
+    assembled_adm = assemble_document("admission_record", adm_row)
+    assert "新入院正文：咳嗽咳痰5天。" in assembled_adm.assembled_text
+    assert "旧主诉" not in assembled_adm.assembled_text
+
+    surg_row = cloned["surgery_record"][0]
+    assert surg_row["surgery_process"] is None
+    assert surg_row["presurg_summary"] is None
+    assert surg_row["v2_schema"] is None
+    # 保留非叙事结构化元数据（术式/麻醉方式）
+    assert surg_row["surgery_name"] == "腹腔镜胆囊切除术"
+    assert surg_row["anesthesia_method"] == "气管插管全麻"
+    assembled_surg = assemble_document("surgery_record", surg_row)
+    assert "新手术正文：仅记录切口缝合。" in assembled_surg.assembled_text
+    assert "旧手术经过" not in assembled_surg.assembled_text
+
+
+def test_real_cdm_blood_application_and_order_alias_mapping_and_strict_insert():
+    """真实 CDM 目录：blood_application.request_datetime 与 inpat_nondrug_order.order_name/prescribed_doctor 正确映射，非法列严格报错。"""
+    catalog = _catalog_from_real_cdm_models(("blood_application", "inpat_nondrug_order"))
+    src = CaseIdentity("H1", "P1", "V1")
+    tgt = CaseIdentity(CUSTOMER_TEST_INSTITUTE_ID, "CP1", "CUSTOMER_TEST_V1")
+    source_rows = {
+        "blood_application": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "application_id": "BLOOD-1",
+                "request_datetime": datetime(2026, 7, 1, 9, 0, 0),
+            }
+        ],
+        "inpat_nondrug_order": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "order_id": "ORD-1",
+                "order_name": "吸氧",
+                "prescribed_doctor": "王医生",
+                "prescribed_datetime": datetime(2026, 7, 1, 10, 0, 0),
+            }
+        ],
+    }
+    mapping = build_clone_identity_map(
+        clone_uuid=uuid.uuid4(),
+        source_identity=src,
+        target_identity=tgt,
+        source_rows=source_rows,
+        catalog=catalog,
+    )
+    cloned = clone_and_remap_rows(
+        source_rows, source_identity=src, mapping=mapping, catalog=catalog, desensitize=True
+    )
+    apply_diff_ops(
+        cloned,
+        catalog=catalog,
+        mapping=mapping,
+        diff_ops=[
+            {
+                "op": "update",
+                "table": "blood_application",
+                "source_document_id": "BLOOD-1",
+                "patch": {"record_time": "2026-07-02T11:00:00+08:00"},
+            },
+            {
+                "op": "update",
+                "table": "inpat_nondrug_order",
+                "source_document_id": "ORD-1",
+                "patch": {"document_title": "心电监护", "submitter": "陈医生"},
+            },
+            {
+                "op": "insert",
+                "table": "inpat_nondrug_order",
+                "row": {
+                    "document_title": "雾化吸入",
+                    "submitter": "赵医生",
+                    "record_time": "2026-07-02T14:00:00+08:00",
+                },
+            },
+        ],
+        desensitize=True,
+    )
+    assert "2026-07-02" in str(cloned["blood_application"][0]["request_datetime"])
+    assert cloned["inpat_nondrug_order"][0]["order_name"] == "心电监护"
+    assert cloned["inpat_nondrug_order"][0]["prescribed_doctor"] == "陈医生"
+    assert cloned["inpat_nondrug_order"][1]["order_name"] == "雾化吸入"
+    assert cloned["inpat_nondrug_order"][1]["prescribed_doctor"] == "赵医生"
+
+    with pytest.raises(ValueError, match="unknown column"):
+        apply_diff_ops(
+            cloned,
+            catalog=catalog,
+            mapping=mapping,
+            diff_ops=[
+                {
+                    "op": "insert",
+                    "table": "inpat_nondrug_order",
+                    "row": {"bogus_nonexistent_col": "x"},
+                }
+            ],
+            desensitize=True,
+        )
+
+
+def test_load_schema_catalog_excludes_non_cdm_tables_and_write_skips_serial_pk():
+    """split 模式下排除 cdm.ai_frontpage_draft / qc_result，single(public) 模式下排除业务表；写入跳过 nextval 自增主键。"""
+    fake_cols = [
+        ("admission_record", "institute_id", "character varying", "NO", 64, "NEVER", None),
+        ("admission_record", "patient_id", "character varying", "NO", 64, "NEVER", None),
+        ("admission_record", "visit_id", "character varying", "NO", 64, "NEVER", None),
+        ("admission_record", "serial_id", "integer", "NO", None, "NEVER", "nextval('admission_serial_seq'::regclass)"),
+        ("ai_frontpage_draft", "id", "integer", "NO", None, "NEVER", "nextval('ai_frontpage_draft_id_seq'::regclass)"),
+        ("ai_frontpage_draft", "institute_id", "character varying", "NO", 64, "NEVER", None),
+        ("ai_frontpage_draft", "patient_id", "character varying", "NO", 64, "NEVER", None),
+        ("qc_result", "institute_id", "character varying", "NO", 64, "NEVER", None),
+        ("qc_result", "patient_id", "character varying", "NO", 64, "NEVER", None),
+        ("visit_index", "institute_id", "character varying", "NO", 64, "NEVER", None),
+        ("visit_index", "patient_id", "character varying", "NO", 64, "NEVER", None),
+        ("custom_unknown_biz_table", "institute_id", "character varying", "NO", 64, "NEVER", None),
+        ("custom_unknown_biz_table", "patient_id", "character varying", "NO", 64, "NEVER", None),
+    ]
+
+    class _FakeCur:
+        def __init__(self):
+            self.executed: list[tuple[Any, Any]] = []
+            self._call = 0
+
+        def execute(self, sql_stmt, params=None):
+            self.executed.append((sql_stmt, params))
+            self._call += 1
+
+        def fetchall(self):
+            return fake_cols if self._call == 1 else [("admission_record", "serial_id")]
+
+    cur_cdm = _FakeCur()
+    cat_cdm = deep_clone.load_schema_catalog(cur_cdm, "cdm")
+    assert "admission_record" in cat_cdm
+    assert "ai_frontpage_draft" not in cat_cdm
+    assert "qc_result" not in cat_cdm
+    assert "visit_index" not in cat_cdm
+
+    cur_public = _FakeCur()
+    cat_public = deep_clone.load_schema_catalog(cur_public, "public")
+    assert set(cat_public.keys()) == {"admission_record"}
+
+    # write_cloned_case_rows 必须跳过 nextval(...) 自增主键列
+    cur_write = _FakeCur()
+    deep_clone.write_cloned_case_rows(
+        cur_write,
+        target_schema="cdm",
+        catalog=cat_cdm,
+        rows_by_table={
+            "admission_record": [
+                {"institute_id": CUSTOMER_TEST_INSTITUTE_ID, "patient_id": "P1", "visit_id": "V1", "serial_id": 99}
+            ]
+        },
+    )
+    assert cur_write.executed
+    rendered_sql = str(cur_write.executed[0][0])
+    assert "serial_id" not in rendered_sql
+
+
+def test_short_varchar_id_remapping_and_v2_schema_overflow_and_receipt_title_desensitization():
+    """varchar(32) 业务 ID 自适应 32 位 hex；v2_schema 超长显式报错不破坏 JSON；diff_receipt.document_title 强制脱敏。"""
+    catalog = {
+        "admission_record": {
+            "columns": {
+                "institute_id": {"type": "character varying", "nullable": False, "length": 64, "generated": False, "default": None},
+                "patient_id": {"type": "character varying", "nullable": False, "length": 64, "generated": False, "default": None},
+                "visit_id": {"type": "character varying", "nullable": False, "length": 64, "generated": False, "default": None},
+                "document_id": {"type": "character varying", "nullable": False, "length": 32, "generated": False, "default": None},
+                "document_title": {"type": "character varying", "nullable": True, "length": 120, "generated": False, "default": None},
+                "record_content": {"type": "text", "nullable": True, "length": None, "generated": False, "default": None},
+                "v2_schema": {"type": "character varying", "nullable": True, "length": 30, "generated": False, "default": None},
+            },
+            "primary_key": ["institute_id", "patient_id", "visit_id", "document_id"],
+        },
+    }
+    src = CaseIdentity("H1", "P1", "V1")
+    tgt = CaseIdentity(CUSTOMER_TEST_INSTITUTE_ID, "CP1", "CUSTOMER_TEST_V1")
+    rows_ok = {
+        "admission_record": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "SHORT-ID-1",
+                "document_title": "张三丰的入院记录 13800138000",
+                "record_content": "患者张三丰",
+                "v2_schema": json.dumps({"a": 1}),
+            }
+        ]
+    }
+    mapping = build_clone_identity_map(
+        clone_uuid=uuid.uuid4(),
+        source_identity=src,
+        target_identity=tgt,
+        source_rows=rows_ok,
+        catalog=catalog,
+    )
+    assert len(mapping["entities"]["SHORT-ID-1"]) == 32
+    pii_masked, text_repl = deep_clone._build_desensitization_plan(
+        source_rows=rows_ok, mapping=mapping, pii_values={"patient_name": ["张三丰"]}
+    )
+    cloned = clone_and_remap_rows(
+        rows_ok,
+        source_identity=src,
+        mapping=mapping,
+        catalog=catalog,
+        desensitize=True,
+        _desensitization_plan=(pii_masked, text_repl),
+    )
+    validate_column_lengths(cloned, catalog)
+
+    receipt = apply_diff_ops(
+        cloned,
+        catalog=catalog,
+        mapping=mapping,
+        diff_ops=[
+            {
+                "op": "delete",
+                "table": "admission_record",
+                "source_document_id": "SHORT-ID-1",
+                "document_title": "张三丰入院记录 13800138000",
+            }
+        ],
+        text_replacements=text_repl,
+        desensitize=True,
+        pii_masked=pii_masked,
+    )
+    assert "张三丰" not in receipt[0]["document_title"]
+    assert "13800138000" not in receipt[0]["document_title"]
+
+    # v2_schema 序列化超长时必须显式报错，而不是截断破坏 JSON
+    rows_overflow = {
+        "admission_record": [
+            {
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "document_id": "SHORT-ID-1",
+                "v2_schema": json.dumps({"note": "张三丰" * 5}, ensure_ascii=False),
+            }
+        ]
+    }
+    with pytest.raises(ValueError, match="v2_schema length overflow"):
+        clone_and_remap_rows(
+            rows_overflow,
+            source_identity=src,
+            mapping=mapping,
+            catalog=catalog,
+            desensitize=True,
+            _desensitization_plan=(pii_masked, text_repl),
+        )
+
+
+def test_security_spoofed_source_record_id_cannot_inject_owner_and_multitenant_pagination_and_results(monkeypatch):
+    """P0 安全与多机构闭环：禁止伪造 source_record_id 注入他院沙箱、分页过滤下推准确、saved_result_access/qc_sichuan 放行本院 CUSTOMER_TEST 且拦截他院。"""
+    from fastapi import HTTPException
+    from app.routers import qc_sichuan
+    from app.services import saved_result_access
+    from app.services.medical_records import detail_service
+
+    # 1. 客户端伪造 source_record_id（server_verified=False）不得被识别为 INST_B 归属
+    spoofed_payload = {
+        "builder_version": "v2-derived",
+        "source_record": {
+            "type": "synthetic",
+            "server_verified": False,
+            "source_record_id": '["INST_B", "PAT_1", "VIS_1"]',
+        },
+    }
+    assert detail_service._extract_owner_institute_from_payload(spoofed_payload) is None
+
+    verified_payload = {
+        "builder_version": "v3-deep-clone-diff",
+        "owner_institute_id": "INST_A",
+        "source_record": {
+            "server_verified": True,
+            "source_institute_id": "INST_A",
+        },
+    }
+    assert detail_service._extract_owner_institute_from_payload(verified_payload) == "INST_A"
+
+    # 2. 多机构共享 CUSTOMER_TEST_POOL_ID 时：INST_B 占满前 2 条，INST_A 在第 1 页仍能看到自己的副本且 total 准确
+    service, session_factory, item_table = _make_sqlite_sample_pool_service(monkeypatch)
+    now = datetime(2026, 7, 1, 9, 0, 0)
+    with session_factory() as session:
+        for idx, (inst_owner, visit_id) in enumerate(
+            [
+                ("INST_B", "CUSTOMER_TEST_B1"),
+                ("INST_B", "CUSTOMER_TEST_B2"),
+                ("INST_A", "CUSTOMER_TEST_A1"),
+            ],
+            start=1,
+        ):
+            session.execute(
+                item_table.insert().values(
+                    id=f"ct-iso-{idx}",
+                    pool_id=pool_service_mod.CUSTOMER_TEST_POOL_ID,
+                    row_no=idx,
+                    department="普外科",
+                    patient_name=f"脱敏患者_{idx}",
+                    mr_no=visit_id,
+                    manual_issue_text="隔离测试",
+                    normalized_issue_text="隔离测试",
+                    doctor_name="测试医师",
+                    qc_date=now.date(),
+                    qc_user=f"user_{inst_owner.lower()}",
+                    coverage_type="llm_intrinsic",
+                    issue_category="客户自建测试病历",
+                    expected_scene="running",
+                    candidate_rule_ids_json="[]",
+                    include_in_batch_1=True,
+                    exclude_reason="",
+                    matched_institute_id=CUSTOMER_TEST_INSTITUTE_ID,
+                    matched_patient_id=f"CP_{idx}",
+                    matched_visit_id=visit_id,
+                    match_status="matched",
+                    sync_status="synced",
+                    bundle_status="ready",
+                    latest_job_id="",
+                    latest_match_status="matched",
+                    raw_payload_json=json.dumps({"owner_institute_id": inst_owner}),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        session.commit()
+
+    page1_items = service.list_pool_items(
+        pool_id=pool_service_mod.CUSTOMER_TEST_POOL_ID,
+        page=1,
+        page_size=2,
+        allowed_institute_id="INST_A",
+    )
+    assert page1_items.total == 1
+    assert [it["matched_visit_id"] for it in page1_items.items] == ["CUSTOMER_TEST_A1"]
+
+    runnable_a = service.get_runnable_items(
+        pool_id=pool_service_mod.CUSTOMER_TEST_POOL_ID,
+        validation_mode="customer",
+        allowed_institute_id="INST_A",
+    )
+    assert [it["matched_visit_id"] for it in runnable_a] == ["CUSTOMER_TEST_A1"]
+
+    # 3. saved_result_access 与 qc_sichuan._job_belongs_to_institute_scope 放行本院 CUSTOMER_TEST 副本、拦截他院副本
+    monkeypatch.setattr(
+        detail_service,
+        "resolve_customer_test_owner_institute",
+        lambda *, visit_id=None, patient_id=None, raw_payload=None, qc_user=None: (
+            "INST_A" if visit_id == "CUSTOMER_TEST_A1" else ("INST_B" if visit_id == "CUSTOMER_TEST_B1" else None)
+        ),
+    )
+    saved_result_access.check_saved_result_institute(
+        "INST_A", CUSTOMER_TEST_INSTITUTE_ID, visit_id="CUSTOMER_TEST_A1", patient_id="CP_3"
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        saved_result_access.check_saved_result_institute(
+            "INST_A", CUSTOMER_TEST_INSTITUTE_ID, visit_id="CUSTOMER_TEST_B1", patient_id="CP_1"
+        )
+    assert exc_info.value.status_code == 403
+
+    job_a = {
+        "filters": {
+            "record_refs": [
+                {"institute_id": CUSTOMER_TEST_INSTITUTE_ID, "patient_id": "CP_3", "visit_id": "CUSTOMER_TEST_A1"}
+            ]
+        },
+        "items": [
+            {"institute_id": CUSTOMER_TEST_INSTITUTE_ID, "patient_id": "CP_3", "visit_id": "CUSTOMER_TEST_A1"}
+        ],
+    }
+    job_b = {
+        "filters": {
+            "record_refs": [
+                {"institute_id": CUSTOMER_TEST_INSTITUTE_ID, "patient_id": "CP_1", "visit_id": "CUSTOMER_TEST_B1"}
+            ]
+        },
+        "items": [],
+    }
+    assert qc_sichuan._job_belongs_to_institute_scope(job_a, "INST_A") is True
+    assert qc_sichuan._job_belongs_to_institute_scope(job_b, "INST_A") is False
+
 
 
 

@@ -90,6 +90,9 @@ export interface CopyQcDiffResult {
   flippedRules: FlippedQcRuleItem[]
   unchangedCount: number
   totalCompared: number
+  uncomparedCount: number
+  uncomparedSourceOnlyCount: number
+  uncomparedCopyOnlyCount: number
   newlyFailedCount: number
   newlyPassedCount: number
   scopeChangedCount: number
@@ -426,6 +429,8 @@ export function computeCopyQcDiff(params: {
 
   const flippedRules: FlippedQcRuleItem[] = []
   let unchangedCount = 0
+  let uncomparedSourceOnlyCount = 0
+  let uncomparedCopyOnlyCount = 0
   let newlyFailedCount = 0
   let newlyPassedCount = 0
   let scopeChangedCount = 0
@@ -433,9 +438,15 @@ export function computeCopyQcDiff(params: {
   for (const key of orderedIds) {
     const beforeItem = sourceMap.get(key)
     const afterItem = copyMap.get(key)
+    // 定向质控（仅跑部分规则）对比全量原病历基线时，单侧未执行的规则不计入“翻转”，单独计入未纳入本次对比数。
+    if (!beforeItem || !afterItem) {
+      if (beforeItem && !afterItem) uncomparedSourceOnlyCount += 1
+      else if (!beforeItem && afterItem) uncomparedCopyOnlyCount += 1
+      continue
+    }
     const ruleId = resolveDiffRuleId(afterItem) || resolveDiffRuleId(beforeItem) || key
-    const beforeStatus = beforeItem ? normalizeQcDiffStatus(beforeItem.status) : 'missing'
-    const afterStatus = afterItem ? normalizeQcDiffStatus(afterItem.status) : 'missing'
+    const beforeStatus = normalizeQcDiffStatus(beforeItem.status)
+    const afterStatus = normalizeQcDiffStatus(afterItem.status)
 
     if (beforeStatus === afterStatus) {
       unchangedCount += 1
@@ -450,11 +461,11 @@ export function computeCopyQcDiff(params: {
     flippedRules.push({
       ruleId,
       ruleName: resolveRuleName(afterItem, beforeItem, ruleId),
-      sourceDocument: cleanText(afterItem?.source_document || beforeItem?.source_document),
+      sourceDocument: cleanText(afterItem.source_document || beforeItem.source_document),
       beforeStatus,
       afterStatus,
-      beforeStatusLabel: formatQcDiffStatusLabel(beforeStatus, beforeItem?.display_status),
-      afterStatusLabel: formatQcDiffStatusLabel(afterStatus, afterItem?.display_status),
+      beforeStatusLabel: formatQcDiffStatusLabel(beforeStatus, beforeItem.display_status),
+      afterStatusLabel: formatQcDiffStatusLabel(afterStatus, afterItem.display_status),
       beforeTone: getQcDiffStatusTone(beforeStatus),
       afterTone: getQcDiffStatusTone(afterStatus),
       beforeReason: resolveRuleReason(beforeItem),
@@ -470,10 +481,16 @@ export function computeCopyQcDiff(params: {
     return left.ruleId.localeCompare(right.ruleId)
   })
 
+  const totalCompared = unchangedCount + flippedRules.length
+  const uncomparedCount = uncomparedSourceOnlyCount + uncomparedCopyOnlyCount
+
   return {
     flippedRules,
     unchangedCount,
-    totalCompared: orderedIds.length,
+    totalCompared,
+    uncomparedCount,
+    uncomparedSourceOnlyCount,
+    uncomparedCopyOnlyCount,
     newlyFailedCount,
     newlyPassedCount,
     scopeChangedCount,

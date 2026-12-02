@@ -64,10 +64,6 @@ export function formatLocalDateTimeInput(date = new Date()): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-function isBlankDateTimeInput(value?: string): boolean {
-  return isEditableCopyBlankDateTime(value)
-}
-
 function parseValidAge(value: unknown): number | null {
   if (typeof value === 'number') {
     return Number.isFinite(value) && value >= 0 && value <= 150 ? Math.round(value) : null
@@ -702,7 +698,7 @@ export function useCustomerSampleEditableCopyController(
   ): { payload: ManualTestRecordCreateRequest | null; error?: string } {
     const draft = editableCopyDraft.value
     if (!draft) return { payload: null, error: '请先读取源病历文书' }
-    if (isBlankDateTimeInput(draft.admissionTime)) {
+    if (isEditableCopyBlankDateTime(draft.admissionTime)) {
       return { payload: null, error: '请填写有效的入院时间' }
     }
     const normalizedAdmissionTime = normalizeEditableCopyDateTime(draft.admissionTime)
@@ -710,7 +706,7 @@ export function useCustomerSampleEditableCopyController(
       return { payload: null, error: '入院时间格式无效，请检查后重试' }
     }
     let normalizedDischargeTime: string | undefined
-    if (!isBlankDateTimeInput(draft.dischargeTime)) {
+    if (!isEditableCopyBlankDateTime(draft.dischargeTime)) {
       normalizedDischargeTime = normalizeEditableCopyDateTime(draft.dischargeTime)
       if (!normalizedDischargeTime) {
         return { payload: null, error: '出院时间格式无效，请检查后重试' }
@@ -718,6 +714,7 @@ export function useCustomerSampleEditableCopyController(
     }
     const useDeepCloneDiff = editableCopyIsDeepCloneMode.value
     let diffOps: TestRecordDiffOp[] | undefined
+    const enabledDocuments: ManualTestRecordCreateRequest['documents'] = []
     if (useDeepCloneDiff) {
       const diffResult = buildEditableCopyDiffOps(editableCopyPristineIndex.value, draft.documents)
       if (diffResult.invalidRecordTimeDoc) {
@@ -727,42 +724,49 @@ export function useCustomerSampleEditableCopyController(
           error: `文书「${doc.title || doc.document_type}」的记录时间格式无效`,
         }
       }
+      if (diffResult.invalidSubmitTimeDoc) {
+        const doc = diffResult.invalidSubmitTimeDoc
+        return {
+          payload: null,
+          error: `文书「${doc.title || doc.document_type}」的提交时间格式无效`,
+        }
+      }
       diffOps = diffResult.ops
-    }
-    const enabledDocuments: ManualTestRecordCreateRequest['documents'] = []
-    for (const document of draft.documents) {
-      if (document.enabled === false) continue
-      if (!String(document.content || '').trim()) continue
-      let normalizedRecordTime: string | undefined
-      if (!isBlankDateTimeInput(document.record_time)) {
-        normalizedRecordTime = normalizeEditableCopyDateTime(document.record_time)
-        if (!normalizedRecordTime && !useDeepCloneDiff) {
-          return {
-            payload: null,
-            error: `文书「${document.title || document.document_type}」的记录时间格式无效`,
+    } else {
+      for (const document of draft.documents) {
+        if (document.enabled === false) continue
+        if (!String(document.content || '').trim()) continue
+        let normalizedRecordTime: string | undefined
+        if (!isEditableCopyBlankDateTime(document.record_time)) {
+          normalizedRecordTime = normalizeEditableCopyDateTime(document.record_time)
+          if (!normalizedRecordTime) {
+            return {
+              payload: null,
+              error: `文书「${document.title || document.document_type}」的记录时间格式无效`,
+            }
           }
         }
-      }
-      let normalizedSubmitTime: string | undefined
-      if (!isBlankDateTimeInput(document.submit_time)) {
-        normalizedSubmitTime = normalizeEditableCopyDateTime(document.submit_time)
-        if (!normalizedSubmitTime && !useDeepCloneDiff) {
-          return {
-            payload: null,
-            error: `文书「${document.title || document.document_type}」的提交时间格式无效`,
+        let normalizedSubmitTime: string | undefined
+        if (!isEditableCopyBlankDateTime(document.submit_time)) {
+          normalizedSubmitTime = normalizeEditableCopyDateTime(document.submit_time)
+          if (!normalizedSubmitTime) {
+            return {
+              payload: null,
+              error: `文书「${document.title || document.document_type}」的提交时间格式无效`,
+            }
           }
         }
+        enabledDocuments.push({
+          document_type: document.document_type,
+          title: document.title,
+          record_time: normalizedRecordTime,
+          submit_time: normalizedSubmitTime,
+          content: document.content,
+          doctor_name: document.doctor_name,
+          doctor_code: document.doctor_code,
+          enabled: true,
+        })
       }
-      enabledDocuments.push({
-        document_type: document.document_type,
-        title: document.title,
-        record_time: normalizedRecordTime,
-        submit_time: normalizedSubmitTime,
-        content: document.content,
-        doctor_name: document.doctor_name,
-        doctor_code: document.doctor_code,
-        enabled: true,
-      })
     }
     const payload: ManualTestRecordCreateRequest = {
       case_title: draft.caseTitle.trim() || resolveEditableCopyTitle(record),

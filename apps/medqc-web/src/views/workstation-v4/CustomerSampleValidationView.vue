@@ -1371,6 +1371,13 @@
           <div v-if="editableCopyDraft" class="editable-copy-content">
             <section v-if="!editableCopyReadonly" class="editable-copy-section">
               <h3>副本信息</h3>
+              <p
+                v-if="editableCopyIsDeepCloneMode"
+                class="editable-copy-deep-clone-basic-note"
+                data-testid="editable-copy-deep-clone-basic-note"
+              >
+                整表深拷贝模式下，患者、科室、入出院时间与主要诊断随源病历整表完整保留并自动脱敏，仅支持修改副本名称与下方文书内容/时间。
+              </p>
               <div class="editable-copy-form-grid">
                 <label>
                   <span>病历名称</span>
@@ -1383,35 +1390,35 @@
                   <span>患者</span>
                   <a-input
                     v-model:value="editableCopyDraft.patientName"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label>
                   <span>科室</span>
                   <a-input
                     v-model:value="editableCopyDraft.department"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label>
                   <span>入院时间</span>
                   <a-input
                     v-model:value="editableCopyDraft.admissionTime"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label v-if="!editableCopyReadonly || editableCopyDraft.dischargeTime">
                   <span>出院时间</span>
                   <a-input
                     v-model:value="editableCopyDraft.dischargeTime"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
                 <label class="editable-copy-form-wide">
                   <span>主要诊断</span>
                   <a-input
                     v-model:value="editableCopyDraft.mainDiagnosis"
-                    :readonly="editableCopyReadonly"
+                    :readonly="editableCopyReadonly || editableCopyIsDeepCloneMode"
                   />
                 </label>
               </div>

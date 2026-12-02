@@ -1450,6 +1450,30 @@ def _job_belongs_to_institute_scope(job: Dict[str, Any], institute_scope: Option
         return True
     if not isinstance(job, dict):
         return False
+    from ..services.medical_records.detail_service import resolve_customer_test_owner_institute
+
+    owner_cache: Dict[tuple[str, str], Optional[str]] = {}
+
+    def _matches_scope(raw_inst: Any, *, visit_id: Any = None, patient_id: Any = None) -> bool:
+        if not isinstance(raw_inst, str) or not raw_inst.strip():
+            return False
+        clean_inst = raw_inst.strip()
+        if clean_inst == institute_scope:
+            return True
+        if clean_inst == "CUSTOMER_TEST":
+            v = str(visit_id or "").strip()
+            p = str(patient_id or "").strip()
+            if not (v or p):
+                return False
+            cache_key = (v, p)
+            if cache_key not in owner_cache:
+                owner_cache[cache_key] = resolve_customer_test_owner_institute(
+                    visit_id=v or None,
+                    patient_id=p or None,
+                )
+            return owner_cache[cache_key] == institute_scope
+        return False
+
     filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
     record_refs = filters.get("record_refs")
     items = job.get("items")
@@ -1458,8 +1482,11 @@ def _job_belongs_to_institute_scope(job: Dict[str, Any], institute_scope: Option
         for ref in record_refs:
             if not isinstance(ref, dict):
                 return False
-            ref_inst = ref.get("institute_id")
-            if not isinstance(ref_inst, str) or not ref_inst.strip() or ref_inst != institute_scope:
+            if not _matches_scope(
+                ref.get("institute_id"),
+                visit_id=ref.get("visit_id"),
+                patient_id=ref.get("patient_id"),
+            ):
                 return False
         checked = True
     if isinstance(items, list) and items:
@@ -1468,7 +1495,11 @@ def _job_belongs_to_institute_scope(job: Dict[str, Any], institute_scope: Option
                 return False
             item_inst = item.get("institute_id")
             if item_inst is not None:
-                if not isinstance(item_inst, str) or not item_inst.strip() or item_inst != institute_scope:
+                if not _matches_scope(
+                    item_inst,
+                    visit_id=item.get("visit_id") or item.get("record_id"),
+                    patient_id=item.get("patient_id"),
+                ):
                     return False
                 checked = True
             elif not checked:
@@ -2629,7 +2660,12 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         from ..services.saved_result_access import check_saved_result_institute
 
         for case_ref in requested_record_refs:
-            check_saved_result_institute(institute_scope, case_ref.institute_id)
+            check_saved_result_institute(
+                institute_scope,
+                case_ref.institute_id,
+                visit_id=case_ref.visit_id,
+                patient_id=case_ref.patient_id,
+            )
     collect_kwargs: Dict[str, Any] = dict(
         scope=normalized_scope,
         department=payload.department,
@@ -3225,7 +3261,13 @@ async def get_latest_workspace_record_result(
     anchor_job_id = anchor_job_id if isinstance(anchor_job_id, str) else None
     if result_view not in {"latest", "previous_valid"} or (anchor_job_id and result_view != "previous_valid"):
         raise HTTPException(status_code=422, detail="结果视图参数无效")
-    needs_proof = await run_in_threadpool(result_view_needs_donghua_proof, _current_user_id(current_user), institute_id)
+    needs_proof = await run_in_threadpool(
+        result_view_needs_donghua_proof,
+        _current_user_id(current_user),
+        institute_id,
+        visit_id=record_id,
+        patient_id=patient_id,
+    )
     workspace = _sichuan_workspace_service()
     if result_view == "previous_valid":
         from ..services.custom_qc_workspace_service import (
@@ -3293,7 +3335,13 @@ async def create_latest_workspace_record_remediation_draft(
         raise HTTPException(status_code=400, detail="缺少规则编号")
 
     from ..services.saved_result_access import require_saved_result_institute
-    await run_in_threadpool(require_saved_result_institute, _current_user_id(current_user), institute_id)
+    await run_in_threadpool(
+        require_saved_result_institute,
+        _current_user_id(current_user),
+        institute_id,
+        visit_id=record_id,
+        patient_id=patient_id,
+    )
     workspace = _sichuan_workspace_service()
     result = await run_in_threadpool(
         workspace.get_latest_luxian_0609_record_result,
@@ -3423,7 +3471,13 @@ async def export_latest_workspace_record_result_html(
     if not _can_export_record_results(current_user):
         raise HTTPException(status_code=403, detail="当前账号无权导出质控结果")
     from ..services.saved_result_access import require_saved_result_institute
-    await run_in_threadpool(require_saved_result_institute, _current_user_id(current_user), institute_id)
+    await run_in_threadpool(
+        require_saved_result_institute,
+        _current_user_id(current_user),
+        institute_id,
+        visit_id=record_id,
+        patient_id=patient_id,
+    )
     workspace = _sichuan_workspace_service()
     result = workspace.get_latest_luxian_0609_record_result(
         institute_id=institute_id,
@@ -3517,7 +3571,12 @@ async def export_filtered_workspace_record_results(
         if len(requested_record_refs) > 1000:
             raise HTTPException(status_code=422, detail="所选病历超过1000份，请缩小范围后导出")
         for case_ref in requested_record_refs:
-            check_saved_result_institute(institute_scope, case_ref.institute_id)
+            check_saved_result_institute(
+                institute_scope,
+                case_ref.institute_id,
+                visit_id=case_ref.visit_id,
+                patient_id=case_ref.patient_id,
+            )
 
     if requested_record_refs:
         record_refs = [case_ref.as_dict() for case_ref in requested_record_refs]
@@ -3563,7 +3622,12 @@ async def export_filtered_workspace_record_results(
     canonical_record_refs: List[Dict[str, str]] = []
     for record in records:
         # 批量入口同样先授权再读取结果，不能用导出绕过单份结果的机构保护。
-        check_saved_result_institute(institute_scope, record.get("institute_id"))
+        check_saved_result_institute(
+            institute_scope,
+            record.get("institute_id"),
+            visit_id=record.get("visit_id"),
+            patient_id=record.get("patient_id"),
+        )
         identity = (
             str(record.get("institute_id") or "").strip(),
             str(record.get("patient_id") or "").strip(),

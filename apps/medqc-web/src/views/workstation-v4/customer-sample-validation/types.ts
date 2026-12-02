@@ -588,12 +588,14 @@ export type TestRecordDiffPatch = {
   record_content?: string
   document_title?: string
   record_time?: string | null
+  submit_time?: string | null
 }
 
 export type TestRecordDiffInsertRow = {
   document_title: string
   record_content: string
   record_time?: string | null
+  submit_time?: string | null
   submitter?: string
 }
 

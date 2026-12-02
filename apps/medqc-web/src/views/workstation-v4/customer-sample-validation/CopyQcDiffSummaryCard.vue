@@ -115,7 +115,16 @@
           >
             {{ diff.totalCompared }}
           </strong>
-          <span class="copy-qc-diff-kpi__sub">原病历 vs 副本</span>
+          <span
+            class="copy-qc-diff-kpi__sub"
+            data-testid="copy-qc-diff-total-sub"
+          >
+            {{
+              diff.uncomparedCount > 0
+                ? `共同核对 · 未纳入本次对比 ${diff.uncomparedCount}`
+                : '原病历 vs 副本'
+            }}
+          </span>
         </div>
       </div>
     </div>

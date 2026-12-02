@@ -476,4 +476,42 @@ describe('QCRecordResultComparisonDrawer opt-in copyDiffContext integration', ()
     expect(mockLocateRuleItem).toHaveBeenCalledTimes(1)
     expect(mockLocateRuleItem).toHaveBeenCalledWith(latestPayload.items[0])
   })
+
+  it('targeted QC copy against full baseline only compares intersecting rules and surfaces uncompared count', () => {
+    const sourceResults = [
+      { rule_id: 'LX0609-04-02-01', rule_name: '手术记录24h', status: 'compliant' },
+      { rule_id: 'LX0609-01-01-01', rule_name: '入院记录24h', status: 'compliant' },
+      { rule_id: 'LX0609-02-01-01', rule_name: '首次病程8h', status: 'compliant' },
+      { rule_id: 'LX0609-06-01-02', rule_name: 'CT/MRI检查前病程', status: 'not_applicable' },
+      { rule_id: 'LX0609-08-01-02', rule_name: '出院带药核对', status: 'non_compliant' },
+    ]
+    const copyResults = [
+      { rule_id: 'LX0609-04-02-01', rule_name: '手术记录24h', status: 'non_compliant' },
+      { rule_id: 'LX0609-01-01-01', rule_name: '入院记录24h', status: 'compliant' },
+    ]
+    const diff = computeCopyQcDiff({ sourceResults, copyResults })
+    expect(diff.totalCompared).toBe(2)
+    expect(diff.unchangedCount).toBe(1)
+    expect(diff.flippedRules).toHaveLength(1)
+    expect(diff.flippedRules[0].ruleId).toBe('LX0609-04-02-01')
+    expect(diff.uncomparedCount).toBe(3)
+    expect(diff.uncomparedSourceOnlyCount).toBe(3)
+    expect(diff.uncomparedCopyOnlyCount).toBe(0)
+
+    const wrapper = mount(CopyQcDiffSummaryCard, {
+      props: {
+        context: {
+          cloneMode: 'deep_clone_diff',
+          tablesCopiedCount: 20,
+          rowsCopiedCount: 300,
+          diffReceipt: [],
+          sourceResults,
+          copyResults,
+        },
+      },
+    })
+    expect(wrapper.find('[data-testid="copy-qc-diff-flipped-count"]').text()).toBe('1')
+    expect(wrapper.find('[data-testid="copy-qc-diff-total-count"]').text()).toBe('2')
+    expect(wrapper.find('[data-testid="copy-qc-diff-total-sub"]').text()).toContain('未纳入本次对比 3')
+  })
 })

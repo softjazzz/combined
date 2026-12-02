@@ -70,18 +70,50 @@ def saved_result_institute_scope(actor_id: str) -> str | None:
     return _resolve_saved_result_institute_scope(actor_id, allow_department_readonly=False)
 
 
-def check_saved_result_institute(scope: str | None, institute_id: str) -> None:
+def check_saved_result_institute(
+    scope: str | None,
+    institute_id: str,
+    *,
+    visit_id: str | None = None,
+    patient_id: str | None = None,
+) -> None:
     if not isinstance(institute_id, str) or not institute_id.strip() or institute_id != institute_id.strip():
         raise HTTPException(403, "缺少可信病历机构范围")
     if scope is not None and scope != institute_id:
+        if institute_id == "CUSTOMER_TEST":
+            from .medical_records.detail_service import resolve_customer_test_owner_institute
+
+            owner_inst = resolve_customer_test_owner_institute(
+                visit_id=visit_id,
+                patient_id=patient_id,
+            )
+            if owner_inst is not None and owner_inst == scope:
+                return
         raise HTTPException(403, "无权读取其他机构质控结果")
 
 
-def require_saved_result_institute(actor_id: str, institute_id: str) -> None:
-    check_saved_result_institute(saved_result_institute_scope(actor_id), institute_id)
+def require_saved_result_institute(
+    actor_id: str,
+    institute_id: str,
+    *,
+    visit_id: str | None = None,
+    patient_id: str | None = None,
+) -> None:
+    check_saved_result_institute(
+        saved_result_institute_scope(actor_id),
+        institute_id,
+        visit_id=visit_id,
+        patient_id=patient_id,
+    )
 
 
-def result_view_needs_donghua_proof(actor_id: str, institute_id: str) -> bool:
+def result_view_needs_donghua_proof(
+    actor_id: str,
+    institute_id: str,
+    *,
+    visit_id: str | None = None,
+    patient_id: str | None = None,
+) -> bool:
     """只有查看结果可以使用已确认的东华单院来源，并允许科室只读角色查看本科室结果；其他操作沿用各自的权限。"""
     try:
         scope = saved_result_institute_scope(actor_id)
@@ -91,15 +123,31 @@ def result_view_needs_donghua_proof(actor_id: str, institute_id: str) -> bool:
         scope = _resolve_saved_result_institute_scope(
             actor_id, allow_department_readonly=True
         )
-    return scope_needs_donghua_result_proof(scope, institute_id)
+    return scope_needs_donghua_result_proof(
+        scope,
+        institute_id,
+        visit_id=visit_id,
+        patient_id=patient_id,
+    )
 
 
-def scope_needs_donghua_result_proof(scope: str | None, institute_id: str) -> bool:
+def scope_needs_donghua_result_proof(
+    scope: str | None,
+    institute_id: str,
+    *,
+    visit_id: str | None = None,
+    patient_id: str | None = None,
+) -> bool:
     defaults = get_clinical_defaults()
     if (scope != institute_id and scope == defaults.hospital_name
             and institute_id == defaults.saved_result_case_institute):
         return True
-    check_saved_result_institute(scope, institute_id)
+    check_saved_result_institute(
+        scope,
+        institute_id,
+        visit_id=visit_id,
+        patient_id=patient_id,
+    )
     return False
 
 
