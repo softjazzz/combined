@@ -388,3 +388,54 @@ def test_ordinary_workstation_and_documents_prove_owner(ordinary_owner_app):
             db.exec_driver_sql("UPDATE sync_delivery.contract SET activation=2")
         source["binding"] = original_binding
         assert visible() == [] and emr(home,"render").status_code == 403
+
+@pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
+def test_ordinary_batch_creation_with_receipt_and_authenticated_account(ordinary_owner_app, monkeypatch):
+    from sqlalchemy import inspect
+    from app.routers import qc_sichuan
+    from app.services.case_identity import CaseRef
+    from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
+    from app.services.qc_workspace import record_repository as repo
+    from tests.unit.test_qc_sichuan_batch_throughput import _ServiceStub, _WorkspaceStub, _luxian_native_settings
+
+    app, home, foreign, unknown, owner, source = ordinary_owner_app
+    # 普通浏览夹具仅含目录字段；这里补任务仓库实际读取的 ORM 列，仍使用原只读角色。
+    with owner.begin() as db:
+        for model in (repo.InpatRegistration, repo.AdmissionRecord, repo.DischargeRecord):
+            table = model.__table__
+            existing = {c["name"] for c in inspect(db).get_columns(table.name, schema="cdm")}
+            for column in table.c:
+                if column.name not in existing:
+                    db.exec_driver_sql(f'ALTER TABLE cdm."{table.name}" ADD COLUMN "{column.name}" '
+                                       + column.type.compile(dialect=db.dialect))
+    workspace = _WorkspaceStub()
+    workspace.collect_records_for_admission = object.__new__(CustomQCWorkspaceService).collect_records_for_admission
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
+    monkeypatch.setattr(qc_sichuan, "get_settings", _luxian_native_settings)
+    monkeypatch.setattr(qc_sichuan, "submit_detached_task", lambda *args: None)
+    # 隔离许可与执行替身，保留真实登录、创建角色、持久账号、回执、候选 SQL 和场景判断。
+    app.include_router(qc_sichuan.router)
+    app.dependency_overrides[qc_sichuan.require_product_activation] = get_current_user
+    app.dependency_overrides[qc_sichuan.get_qc_service] = lambda: _ServiceStub()
+    with TestClient(app) as client:
+        login = client.post("/api/v1/auth/login", json={"account":"synthetic-owner", "password":"synthetic-owner-password"})
+        client.headers["Authorization"] = "Bearer " + login.json()["data"]["access_token"]
+        def submit(*identities):
+            workspace.created_job = None
+            return client.post("/api/v1/qc/sichuan/workspace/batch-jobs", json={
+                "rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY, "scope": "final",
+                "record_refs": [dict(zip(catalog.KEYS, key)) for key in identities]})
+        for targets in ((home,), ()):
+            result = submit(*targets)
+            assert result.status_code == 200, result.text
+            assert list(workspace.created_job["record_refs"]) == [CaseRef(*home)]
+        for invalid in (foreign, unknown):
+            assert submit(home, invalid).status_code == 403
+            assert workspace.created_job is None
+        bound = source["binding"]
+        source["binding"] = "synthetic-other-source"
+        assert submit(home).status_code == 403 and workspace.created_job is None
+        source["binding"] = bound
+        with owner.begin() as db:
+            db.exec_driver_sql("UPDATE sync_delivery.contract SET activation=2")
+        assert submit(home).status_code == 403 and workspace.created_job is None

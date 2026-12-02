@@ -273,3 +273,57 @@ def test_valid_death_record_recovers_empty_discharge_record(source):
     assert row["qc_scope"] == "final"
     assert row["qc_scene_source"] == "death_record.death_datetime"
     assert row["qc_discharge_datetime"] == "2026-01-01 17:16:00"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["single", "multiple", "filter", "foreign", "unproven", "mixed", "substituted"])
+async def test_manual_batch_verifies_raw_case_ownership(source, monkeypatch, selection):
+    from fastapi import HTTPException
+    from app.routers import qc_sichuan
+    from app.services import ordinary_case_owner, saved_result_access
+    from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
+    from tests.unit.test_qc_sichuan_batch_throughput import _WorkspaceStub, _ServiceStub, _luxian_native_settings
+
+    engine, repository = source
+    hospital = "SYNTHETIC_HOME"
+    one = CaseRef("机构号", "P-ONE", "V-SHARED")
+    two = CaseRef("机构号", "P-TWO", "V-TWO")
+    direct = CaseRef(hospital, "P-DIRECT", "V-DIRECT")
+    foreign = CaseRef("SYNTHETIC_FOREIGN", one.patient_id, one.visit_id)
+    unknown = CaseRef(one.institute_id, "P-UNKNOWN", one.visit_id)
+    with Session(engine) as session:
+        for ref in (one, two, direct, foreign, unknown):
+            session.add(repo_module.InpatRegistration(**ref.as_dict(), admission_datetime=datetime(2026, 1, 1),
+                        discharge_datetime=datetime(2026, 1, 3)))
+        session.commit()
+    # 本套验证任务接纳和真实候选仓库。回执、连接绑定与账号由隔离 PG 用例覆盖。
+    def synthetic_proof(actor, scope, requested):
+        assert scope == hospital
+        return frozenset((one, two))
+    monkeypatch.setattr(ordinary_case_owner, "verified_batch_aliases", synthetic_proof, raising=False)
+    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: hospital)
+    owner = object.__new__(CustomQCWorkspaceService)
+    monkeypatch.setattr(owner, "_record_repository", lambda: repository)
+    workspace = _WorkspaceStub()
+    workspace.collect_records_for_admission = owner.collect_records_for_admission
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
+    monkeypatch.setattr(qc_sichuan, "get_settings", _luxian_native_settings)
+    monkeypatch.setattr(qc_sichuan, "_dispatch_sichuan_workspace_batch_job", lambda **_: None, raising=False)
+    monkeypatch.setattr(qc_sichuan, "submit_detached_task", lambda *args: None)
+    requested = {"single": [one], "multiple": [two, direct, one], "filter": [],
+                 "foreign": [foreign], "unproven": [unknown], "mixed": [two, unknown], "substituted": [one]}[selection]
+    args = dict(request=SimpleNamespace(state=SimpleNamespace()), current_user={"id": "demo", "roles": ["qc_manager"], "is_demo_account": True},
+                qc_service=_ServiceStub(), payload=qc_sichuan.SichuanWorkspaceBatchJobCreateRequest(
+                    rule_set_key=qc_sichuan.LUXIAN_0609_RULE_SET_KEY, scope="final",
+                    record_refs=[ref.as_dict() for ref in requested]))
+    if selection == "substituted":
+        workspace.collect_records_for_admission = lambda **_: ([unknown.as_dict()], [])
+    if selection in {"foreign", "unproven", "mixed", "substituted"}:
+        with pytest.raises(HTTPException) as error:
+            await qc_sichuan.create_workspace_batch_job(**args)
+        assert error.value.status_code == 403
+        assert workspace.created_job is None
+    else:
+        result = await qc_sichuan.create_workspace_batch_job(**args)
+        assert result["success"]
+        actual = set(workspace.created_job["record_refs"])
+        assert actual == set(requested or (one, two, direct))

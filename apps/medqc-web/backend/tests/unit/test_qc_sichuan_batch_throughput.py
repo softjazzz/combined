@@ -2195,8 +2195,16 @@ async def test_create_workspace_batch_job_rejects_luxian_legacy_record_ids_befor
     assert workspace.created_job is None
 
 
+@pytest.fixture
+def bound_batch_operator(monkeypatch):
+    from app.services import saved_result_access
+
+    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: "HOSP-001")
+    return {"id": "tester", "roles": ["qc_manager"]}
+
+
 @pytest.mark.asyncio
-async def test_create_workspace_batch_job_freezes_full_visit_filter_scope(monkeypatch):
+async def test_create_workspace_batch_job_freezes_full_visit_filter_scope(monkeypatch, bound_batch_operator):
     workspace = _WorkspaceStub()
     collect_calls: List[Dict[str, Any]] = []
     matched_records = [
@@ -2239,7 +2247,7 @@ async def test_create_workspace_batch_job_freezes_full_visit_filter_scope(monkey
             keyword="待复核",
         ),
         qc_service=_ServiceStub(),  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -2254,6 +2262,7 @@ async def test_create_workspace_batch_job_freezes_full_visit_filter_scope(monkey
             "keyword": "待复核",
             "record_ids": None,
             "record_refs": None,
+            "institute_id": "HOSP-001",
         }
     ]
     assert workspace.created_job is not None
@@ -2268,7 +2277,7 @@ async def test_create_workspace_batch_job_freezes_full_visit_filter_scope(monkey
 
 
 @pytest.mark.asyncio
-async def test_create_workspace_batch_job_preserves_verified_today_inpatient_scope(monkeypatch):
+async def test_create_workspace_batch_job_preserves_verified_today_inpatient_scope(monkeypatch, bound_batch_operator):
     workspace = _WorkspaceStub()
     collect_calls: List[Dict[str, Any]] = []
     matched_records = [
@@ -2302,7 +2311,7 @@ async def test_create_workspace_batch_job_preserves_verified_today_inpatient_sco
             date_field="visit",
         ),
         qc_service=_ServiceStub(),  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -2317,6 +2326,7 @@ async def test_create_workspace_batch_job_preserves_verified_today_inpatient_sco
             "keyword": None,
             "record_ids": None,
             "record_refs": None,
+            "institute_id": "HOSP-001",
             "sync_scope": "today_inpatient",
         }
     ]
@@ -2327,7 +2337,7 @@ async def test_create_workspace_batch_job_preserves_verified_today_inpatient_sco
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_rejects_partial_or_duplicate_explicit_record_refs(
-    monkeypatch,
+    monkeypatch, bound_batch_operator,
 ):
     requested_refs = [
         {"institute_id": "HOSP-001", "patient_id": "PAT-1", "visit_id": "VISIT-1"},
@@ -2351,7 +2361,7 @@ async def test_create_workspace_batch_job_rejects_partial_or_duplicate_explicit_
                 record_refs=requested_refs,
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
     assert partial_error.value.status_code == 422
     assert partial_workspace.created_job is None
@@ -2367,7 +2377,7 @@ async def test_create_workspace_batch_job_rejects_partial_or_duplicate_explicit_
                 record_refs=[requested_refs[0], dict(requested_refs[0])],
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
     assert duplicate_error.value.status_code == 422
     assert duplicate_workspace.created_job is None
@@ -2375,7 +2385,7 @@ async def test_create_workspace_batch_job_rejects_partial_or_duplicate_explicit_
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_accepts_reordered_complete_explicit_record_refs(
-    monkeypatch,
+    monkeypatch, bound_batch_operator,
 ):
     requested_refs = [
         {"institute_id": "HOSP-001", "patient_id": "PAT-1", "visit_id": "VISIT-1"},
@@ -2397,7 +2407,7 @@ async def test_create_workspace_batch_job_accepts_reordered_complete_explicit_re
             record_refs=requested_refs,
         ),
         qc_service=_ServiceStub(),  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True

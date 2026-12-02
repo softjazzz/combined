@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..core.clinical_defaults import ordinary_donghua_owner
 from ..database import clinical_connection as clinical
+from .case_identity import CaseRef
 from .medical_records.detail_service import InstituteCaseScope
 
 
@@ -77,6 +78,53 @@ def ordinary_scope_for_actor(actor, institute):
     if person["institute_id"] == hospital and person["roles"] & {"admin", "super_admin", "qc_manager", "qc_staff"}:
         return OrdinaryBrowseScope(hospital, raw_institute, epoch)
     return None
+
+
+def verified_batch_aliases(actor, institute, requested) -> frozenset[CaseRef]:
+    """手动任务复用普通 CDM 的来源、持久账号及回执证明，每批复核一次。"""
+    from . import case_material_snapshot
+    from .validation_material_source import is_material_copy
+
+    if case_material_snapshot.current() is not None:
+        return frozenset()
+    scope = ordinary_scope_for_actor(actor, institute)
+    if scope is None:
+        return frozenset()
+    proof = scope.receipt_keys().subquery()
+    columns = (proof.c.institute_id, proof.c.patient_id, proof.c.visit_id)
+    query = select(*columns).distinct()
+    if requested:
+        aliases = [ref for ref in requested if ref.institute_id == scope.raw_institute]
+        if not aliases:
+            return frozenset()
+        # 过大的显式清单直接读该来源的投递证明，避免超出 PG 参数上限。
+        if len(aliases) <= 500:
+            query = query.where(tuple_(*columns).in_(aliases))
+    try:
+        with clinical.get_engine().connect() as conn:
+            return frozenset(CaseRef(*row) for row in conn.execute(query)
+                             if not is_material_copy(row.patient_id, row.visit_id))
+    except SQLAlchemyError:
+        raise HTTPException(503, "暂时无法核验所选病历的机构归属") from None
+
+
+def require_batch_case_institutes(institute, refs, verified_aliases):
+    from .saved_result_access import check_saved_result_institute
+
+    for ref in refs:
+        raw = ref.institute_id
+        if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+            raise HTTPException(403, "缺少可信病历机构范围")
+        if institute is not None and raw != institute and ref not in verified_aliases:
+            if raw == "CUSTOMER_TEST":
+                check_saved_result_institute(
+                    institute,
+                    raw,
+                    visit_id=ref.visit_id,
+                    patient_id=ref.patient_id,
+                )
+                continue
+            raise HTTPException(403, "所选病历超出账号质控范围或机构归属无法核验")
 
 
 def verified_current_institute(actor, institute, requested, patient, visit):

@@ -3713,9 +3713,11 @@ class CustomQCWorkspaceService:
         record_refs: Optional[Sequence[CaseRefInput]] = None,
         sync_scope: Optional[str] = None,
         institute_id: Optional[str] = None,
+        verified_aliases: frozenset[CaseRef] = frozenset(),
         _private_identity_collector: Callable[[str, Any], None] | None = None,
     ) -> List[Dict[str, Any]]:
         return self._record_repository().collect_records(
+            **({"verified_aliases": verified_aliases} if verified_aliases else {}),
             scope=scope,
             department=department,
             doctor=doctor,
