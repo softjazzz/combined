@@ -141,3 +141,32 @@ async def test_generate_without_hint_keeps_first_prompt_unchanged():
     )
     plain, hinted = client.main_prompts
     assert hinted == plain.replace(native._EXAM_LAB_RETRY_MARKER, "上次校验失败：示例\n" + native._EXAM_LAB_RETRY_MARKER, 1)
+
+
+@pytest.mark.asyncio
+async def test_strict_schema_main_extraction_disables_thinking_by_default():
+    projection, payload = _mixed_projection_and_payload()
+
+    class _StrictClient(_SequenceClient):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.call_kwargs = []
+
+        def supports_strict_json_schema(self):
+            return True
+
+        async def generate(self, prompt, **kwargs):
+            self.call_kwargs.append(dict(kwargs))
+            return await super().generate(prompt, **kwargs)
+
+    strict_client = _StrictClient([payload, payload])
+    await native._generate_exam_lab_fact_response(
+        llm_client=strict_client, selected_rule_ids=RULES, projection=projection,
+    )
+    await native._generate_exam_lab_fact_response(
+        llm_client=strict_client, selected_rule_ids=RULES, projection=projection,
+        retry_hint="上次校验失败：示例",
+    )
+    assert len(strict_client.call_kwargs) == 2
+    assert all(kw.get("enable_thinking") is False for kw in strict_client.call_kwargs)
+    assert all("response_format" in kw for kw in strict_client.call_kwargs)
