@@ -39,6 +39,7 @@ import {
   mapBatchJobToStructuredQC,
 } from '@/views/workstation-v4/utils/structuredQc'
 import {
+  isBatchJobAutoRetryRecovered,
   isBatchJobCancelable,
   isBatchJobPollingActive,
   getBatchJobRetryMessage,
@@ -2462,6 +2463,21 @@ export function useSemanticRulesBatchResultDrawerController(
       }
     }
     if (status === 'failed') {
+      if (isBatchJobAutoRetryRecovered(detail)) {
+        const completedCount = Number(
+          detail.summary?.completed_rule_count || detail.items?.length || 0,
+        )
+        const failedCount = Number(
+          detail.summary?.failed_rule_count || detail.failed_records?.length || 0,
+        )
+        return {
+          tone: 'completed',
+          title: '任务已完成（失败项已自动补跑恢复）',
+          description: `首次执行保留 ${completedCount} 项有效结果，另有 ${failedCount} 项已自动补跑完成。${getBatchJobRetryMessage(detail)}`,
+          meta,
+          pulse: false,
+        }
+      }
       const executionStatus = String(detail.summary?.execution_status || '')
         .trim()
         .toLowerCase()

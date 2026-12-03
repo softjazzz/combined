@@ -1410,6 +1410,22 @@ def project_customer_safe_batch_job(
             in {"retry_start_interrupted", "retry_execution_interrupted"}
         ):
             safe_automatic_retry["reason_code"] = raw_automatic_retry["reason_code"]
+        successor_job_id = _safe_text(raw_automatic_retry.get("successor_job_id"))
+        if successor_job_id and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", successor_job_id):
+            safe_automatic_retry["successor_job_id"] = successor_job_id
+        successor_status = _safe_text(raw_automatic_retry.get("successor_status")).lower()
+        if successor_status in {"queued", "running", "completed", "failed", "canceled"}:
+            safe_automatic_retry["successor_status"] = successor_status
+        if raw_automatic_retry.get("recovered_record_count") is not None:
+            safe_automatic_retry["recovered_record_count"] = max(
+                0,
+                _to_int(raw_automatic_retry.get("recovered_record_count")),
+            )
+        if raw_automatic_retry.get("recovered_rule_count") is not None:
+            safe_automatic_retry["recovered_rule_count"] = max(
+                0,
+                _to_int(raw_automatic_retry.get("recovered_rule_count")),
+            )
         safe_summary["automatic_failed_rule_retry"] = safe_automatic_retry
     model_counts = _normalize_luxian_model_execution_stats(raw_summary.get("model_execution_stats"))
     if model_counts is not None:
@@ -2869,6 +2885,223 @@ class CustomQCWorkspaceService:
         profile["token_breakdown_complete"] = _safe_int(profile.get("unattributed_tokens")) == 0
         return profile
 
+    def _overlay_automatic_retry_successor(
+        self,
+        session: Session,
+        job: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """只读叠加自动补跑后继任务状态，不改写原始终态任务记录。"""
+        if str(job.get("status") or "").strip().lower() != "failed":
+            return job
+        summary = job.get("summary")
+        if not isinstance(summary, dict):
+            return job
+        raw_retry = summary.get("automatic_failed_rule_retry")
+        if not isinstance(raw_retry, dict):
+            return job
+        retry_status = _safe_text(raw_retry.get("status")).lower()
+        if retry_status not in {"planned", "queued", "running"} and raw_retry.get("should_retry") is not True:
+            return job
+        job_id = _safe_text(job.get("id"))
+        if not job_id:
+            return job
+        created_by = _safe_text(job.get("created_by"))
+        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+        current_lineage = _safe_retry_lineage(filters)
+        current_attempt = max(0, _to_int(current_lineage.get("attempt")))
+
+        clauses = [
+            self._batch_job_table.c.id != job_id,
+            self._batch_job_table.c.filters_json.contains(job_id),
+        ]
+        if created_by:
+            clauses.append(self._batch_job_table.c.created_by == created_by)
+        candidate_rows = (
+            session.execute(
+                select(
+                    self._batch_job_table.c.id,
+                    self._batch_job_table.c.status,
+                    self._batch_job_table.c.filters_json,
+                    self._batch_job_table.c.summary_json,
+                    self._batch_job_table.c.success_count,
+                    self._batch_job_table.c.failed_count,
+                    self._batch_job_table.c.total_records,
+                    self._batch_job_table.c.created_at,
+                )
+                .where(and_(*clauses))
+                .order_by(desc(self._batch_job_table.c.created_at))
+                .limit(20)
+            )
+            .mappings()
+            .all()
+        )
+        if not candidate_rows:
+            return job
+
+        matched_rows: List[tuple[int, Dict[str, Any], Dict[str, Any]]] = []
+        for row in candidate_rows:
+            cand_filters = _safe_json_loads(row.get("filters_json"), {})
+            if not isinstance(cand_filters, dict):
+                continue
+            raw_lineage = cand_filters.get("retry_lineage")
+            if not isinstance(raw_lineage, dict):
+                continue
+            if _safe_text(raw_lineage.get("trigger")).lower() != "automatic":
+                continue
+            lineage = _safe_retry_lineage(cand_filters)
+            if not lineage:
+                continue
+            if lineage.get("source_job_id") != job_id and lineage.get("root_job_id") != job_id:
+                continue
+            attempt = max(0, _to_int(lineage.get("attempt")))
+            if attempt <= current_attempt:
+                continue
+            cand_summary = _safe_json_loads(row.get("summary_json"), {})
+            matched_rows.append(
+                (attempt, dict(row), cand_summary if isinstance(cand_summary, dict) else {})
+            )
+        if not matched_rows:
+            return job
+
+        # candidate_rows 已按 created_at 降序排列；严格大于优先保留更高 attempt 及最新创建时间。
+        best_attempt, best_row, best_summary = matched_rows[0]
+        for attempt, row_dict, row_summary in matched_rows[1:]:
+            if attempt > best_attempt:
+                best_attempt, best_row, best_summary = attempt, row_dict, row_summary
+
+        succ_id = _safe_text(best_row.get("id"))
+        succ_status = _safe_text(best_row.get("status")).lower()
+        if succ_status == "cancelled":
+            succ_status = "canceled"
+        succ_failed_count = max(0, _to_int(best_row.get("failed_count")))
+        succ_success_count = max(0, _to_int(best_row.get("success_count")))
+        succ_failed_rule_count = max(0, _to_int(best_summary.get("failed_rule_count")))
+        chain_recovered_rules = sum(
+            max(0, _to_int(item_summary.get("completed_rule_count")))
+            for _, _, item_summary in matched_rows
+        )
+
+        overlaid_retry: Dict[str, Any] = {
+            **raw_retry,
+            "successor_job_id": succ_id,
+            "successor_status": succ_status,
+        }
+        if succ_status in {"queued", "pending"}:
+            overlaid_retry.update(
+                status="queued",
+                should_retry=True,
+                completed_attempts=max(0, best_attempt - 1),
+                next_attempt=best_attempt,
+                successor_status="queued",
+            )
+        elif succ_status in {"running", "processing", "in_progress"}:
+            overlaid_retry.update(
+                status="running",
+                should_retry=True,
+                completed_attempts=max(0, best_attempt - 1),
+                next_attempt=best_attempt,
+                successor_status="running",
+            )
+        elif succ_status == "completed":
+            overlaid_retry["status"] = "completed"
+            overlaid_retry["should_retry"] = False
+            overlaid_retry["completed_attempts"] = max(
+                best_attempt,
+                _to_int(raw_retry.get("completed_attempts")),
+            )
+            overlaid_retry.pop("next_attempt", None)
+            overlaid_retry.pop("delay_seconds", None)
+            if succ_failed_count == 0 and succ_failed_rule_count == 0:
+                overlaid_retry["remaining_failure_count"] = 0
+                overlaid_retry["recovered_record_count"] = max(
+                    succ_success_count,
+                    max(0, _to_int(job.get("failed_count"))),
+                )
+                overlaid_retry["recovered_rule_count"] = max(
+                    chain_recovered_rules,
+                    max(0, _to_int(raw_retry.get("remaining_failure_count"))),
+                )
+            else:
+                overlaid_retry["remaining_failure_count"] = max(
+                    succ_failed_rule_count,
+                    succ_failed_count,
+                )
+        elif succ_status == "failed":
+            succ_retry = (
+                best_summary.get("automatic_failed_rule_retry")
+                if isinstance(best_summary.get("automatic_failed_rule_retry"), dict)
+                else {}
+            )
+            succ_retry_status = _safe_text(succ_retry.get("status")).lower()
+            valid_retry_statuses = {
+                "planned",
+                "queued",
+                "running",
+                "enqueue_failed",
+                "interrupted",
+                "completed",
+                "exhausted",
+                "not_applicable",
+                "not_retryable",
+            }
+            if succ_retry_status in valid_retry_statuses:
+                overlaid_retry["status"] = succ_retry_status
+                overlaid_retry["should_retry"] = (
+                    succ_retry["should_retry"]
+                    if isinstance(succ_retry.get("should_retry"), bool)
+                    else succ_retry_status in {"planned", "queued", "running"}
+                )
+                overlaid_retry["completed_attempts"] = max(
+                    best_attempt,
+                    _to_int(succ_retry.get("completed_attempts")),
+                )
+                overlaid_retry["remaining_failure_count"] = max(
+                    0,
+                    _to_int(
+                        succ_retry.get("remaining_failure_count"),
+                        max(succ_failed_rule_count, succ_failed_count),
+                    ),
+                )
+                if succ_retry.get("next_attempt") is not None:
+                    overlaid_retry["next_attempt"] = max(0, _to_int(succ_retry.get("next_attempt")))
+                else:
+                    overlaid_retry.pop("next_attempt", None)
+                if succ_retry.get("reason_code"):
+                    overlaid_retry["reason_code"] = succ_retry["reason_code"]
+            else:
+                overlaid_retry["status"] = "completed"
+                overlaid_retry["should_retry"] = False
+                overlaid_retry["completed_attempts"] = max(
+                    best_attempt,
+                    _to_int(raw_retry.get("completed_attempts")),
+                )
+                overlaid_retry["remaining_failure_count"] = max(
+                    succ_failed_rule_count,
+                    succ_failed_count,
+                    1,
+                )
+                overlaid_retry.pop("next_attempt", None)
+            if succ_success_count > 0:
+                overlaid_retry["recovered_record_count"] = succ_success_count
+            if chain_recovered_rules > 0:
+                overlaid_retry["recovered_rule_count"] = chain_recovered_rules
+        elif succ_status == "canceled":
+            overlaid_retry["status"] = "interrupted"
+            overlaid_retry["should_retry"] = False
+            overlaid_retry["reason_code"] = "retry_execution_interrupted"
+            overlaid_retry["completed_attempts"] = max(0, best_attempt - 1)
+            overlaid_retry.pop("next_attempt", None)
+        else:
+            return job
+
+        return {
+            **job,
+            "summary": {
+                **summary,
+                "automatic_failed_rule_retry": overlaid_retry,
+            },
+        }
+
     def _aggregate_parent_job(
         self,
         session: Session,
@@ -2877,7 +3110,7 @@ class CustomQCWorkspaceService:
         include_items: bool = True,
     ) -> Dict[str, Any]:
         if str(parent_job.get("job_kind") or "").strip().lower() != "parent":
-            return parent_job
+            return self._overlay_automatic_retry_successor(session, parent_job)
         child_job_ids = [
             str(item or "").strip()
             for item in list(parent_job.get("child_job_ids") or [])
