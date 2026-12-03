@@ -11,8 +11,18 @@ from __future__ import annotations
 from typing import Any
 
 
-def structured_output_kwargs(llm_client: Any) -> dict[str, Any]:
+def supports_strict_json_schema(llm_client: Any) -> bool:
     capability = getattr(llm_client, "supports_strict_json_schema", None)
+    try:
+        return bool(capability()) if callable(capability) else False
+    except Exception:
+        return False
+
+
+def structured_output_kwargs(llm_client: Any) -> dict[str, Any]:
+    capability = getattr(llm_client, "supports_structured_disable_thinking", None)
+    if not callable(capability):
+        capability = getattr(llm_client, "supports_strict_json_schema", None)
     try:
         supported = bool(capability()) if callable(capability) else False
     except Exception:
