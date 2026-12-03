@@ -464,10 +464,55 @@ def test_077_prompt_declares_the_existing_validation_requirements() -> None:
     from app.services.luxian_0609.course_quality.rule_077 import _prompt
 
     prompt = _prompt(first_diagnosis="合成诊断", full_diagnosis="合成诊断", differential="合成鉴别")
-    assert "unrelated 的 medical_analysis 必须为20至240字" in prompt
+    assert "不超过200字" in prompt
+    assert "unrelated 的 medical_analysis 必须为20至200字" in prompt
     assert "related 对应 same_clinical_problem" in prompt
     assert "unrelated 对应 no_related_item" in prompt
     assert "unknown 对应 insufficient_information" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("analysis_len,expected", [
+    (243, "non_compliant"),
+    (400, "non_compliant"),
+    (401, "technical_error"),
+])
+async def test_077_analysis_length_allows_buffer_up_to_hard_cap(analysis_len, expected, caplog) -> None:
+    import json
+    import logging
+
+    prefix = "所列鉴别诊断均未围绕第一诊断临床问题展开，"
+    analysis_text = prefix + ("核" * (analysis_len - len(prefix)))
+    assert len(analysis_text) == analysis_len
+
+    class Client:
+        async def generate(self, prompt, **kwargs):
+            return {"content": json.dumps({
+                "relation_state": "unrelated",
+                "rationale_code": "no_related_item",
+                "medical_analysis": analysis_text,
+                "evidence_id": "p01",
+            }, ensure_ascii=False)}
+
+    session = _session("LX0609-01-02-02", _077_rows())
+    with caplog.at_level(logging.WARNING):
+        execution = await execute_luxian_0609_native_course_quality_rules(
+            rule_ids=("LX0609-01-02-02",),
+            wrapper_rules=[get_luxian_0609_rule("LX0609-01-02-02")],
+            evidence_payload=None,
+            llm_client=Client(),
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            decision_rule_ids=("LX0609-01-02-02",),
+        )
+    _reduced, result = _canonical("LX0609-01-02-02", session, execution)
+    assert result["status"] == expected
+    if expected == "non_compliant":
+        assert analysis_text in result["criterion_results"][0]["medical_analysis"]
+        assert "analysis_too_long" not in caplog.text
+    else:
+        assert "analysis_too_long" in caplog.text
+        assert analysis_text not in caplog.text
 
 
 def test_077_required_structured_fields_survive_the_production_source_projection() -> None:

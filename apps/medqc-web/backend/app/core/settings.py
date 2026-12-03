@@ -212,6 +212,9 @@ class Settings(BaseSettings):
     LUXIAN_0609_025_SHADOW_ENABLED: bool = False
     # LX0609 独立准生产 API；默认关闭，人工验收后才允许显式开启。
     LUXIAN_0609_PREPRODUCTION_API_ENABLED: bool = False
+    # LX0609 质控结果修改建议与一键复制只读展示开关；绝不进入任务设置指纹或规则引擎判定。
+    LUXIAN_0609_REMEDIATION_COPY_ENABLED: bool = True
+    LUXIAN_0609_REMEDIATION_COPY_STATE_DIR: Optional[str] = None
 
     # LLM API Configuration (unified naming; compatible with legacy SICHUAN_* env vars)
     LLM_API_ENDPOINT: Optional[AnyHttpUrl] = Field(
@@ -235,6 +238,10 @@ class Settings(BaseSettings):
     LLM_ROLE_MODELS: Optional[str] = None
     LLM_ENABLE_THINKING: bool = False
     LLM_THINKING_BUDGET: Optional[int] = Field(default=None, ge=1)
+    # 显式覆写模型端点对 strict json_schema（如内网 vLLM/SGLang xgrammar）和结构化抽取关闭思考的支持；
+    # None 表示沿用内置能力矩阵。
+    LLM_SUPPORTS_STRICT_JSON_SCHEMA: Optional[bool] = None
+    LLM_STRUCTURED_DISABLE_THINKING: Optional[bool] = None
     LLM_TIMEOUT_SECONDS: int = Field(
         default=120,
         validation_alias=AliasChoices("LLM_TIMEOUT_SECONDS", "SICHUAN_TIMEOUT_SECONDS"),

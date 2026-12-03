@@ -1379,6 +1379,7 @@ async def _generate_exam_lab_fact_response(
             selected_rule_ids=selected_rule_ids,
             projection=projection,
         ),
+        **structured_output_kwargs(strict_client),
     )
 
 

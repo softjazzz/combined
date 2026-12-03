@@ -39,6 +39,7 @@ import {
   mapBatchJobToStructuredQC,
 } from '@/views/workstation-v4/utils/structuredQc'
 import {
+  isBatchJobAutoRetryRecovered,
   isBatchJobCancelable,
   isBatchJobPollingActive,
   getBatchJobRetryMessage,
@@ -1430,8 +1431,44 @@ export function useSemanticRulesBatchResultDrawerController(
       candidates.map((item) => String(item?.patient_id || '').trim()).find(Boolean) ||
       String(matchedIdentity?.patient_id || '').trim() ||
       ''
-    return { visitId, instituteId, patientId, recordRef: matchedRecordRef }
+    const jobId = String(props.batchJobDetail?.id || '').trim()
+    return {
+      visitId,
+      instituteId,
+      patientId,
+      recordRef: matchedRecordRef,
+      jobId,
+      resultView: jobId ? ('job' as const) : undefined,
+    }
   })
+
+  function resolveRemediationContextForIssue(item?: SichuanBatchIssueItem | null) {
+    const base = recordCompareCoordinates.value
+    if (!item) return base
+    const rawItemRecordRef = String(item.record_ref || '').trim()
+    const sameRecordAsBase =
+      !rawItemRecordRef || (Boolean(base.recordRef) && rawItemRecordRef === base.recordRef)
+    const itemRecordRef = rawItemRecordRef || base.recordRef
+    const matchedIdentity = itemRecordRef ? recordIdentities.value.get(itemRecordRef) : undefined
+    const jobId = String(props.batchJobDetail?.id || '').trim() || base.jobId
+    return {
+      instituteId:
+        String(item.institute_id || '').trim() ||
+        String(matchedIdentity?.institute_id || '').trim() ||
+        (sameRecordAsBase ? base.instituteId : ''),
+      patientId:
+        String(item.patient_id || '').trim() ||
+        String(matchedIdentity?.patient_id || '').trim() ||
+        (sameRecordAsBase ? base.patientId : ''),
+      visitId:
+        String(item.visit_id || '').trim() ||
+        String(matchedIdentity?.visit_id || '').trim() ||
+        (sameRecordAsBase ? base.visitId : ''),
+      recordRef: itemRecordRef,
+      jobId,
+      resultView: jobId ? ('job' as const) : undefined,
+    }
+  }
 
   function buildRecordCompareEvidence(
     item: SichuanBatchIssueItem,
@@ -2426,6 +2463,21 @@ export function useSemanticRulesBatchResultDrawerController(
       }
     }
     if (status === 'failed') {
+      if (isBatchJobAutoRetryRecovered(detail)) {
+        const completedCount = Number(
+          detail.summary?.completed_rule_count || detail.items?.length || 0,
+        )
+        const failedCount = Number(
+          detail.summary?.failed_rule_count || detail.failed_records?.length || 0,
+        )
+        return {
+          tone: 'completed',
+          title: '任务已完成（失败项已自动补跑恢复）',
+          description: `首次执行保留 ${completedCount} 项有效结果，另有 ${failedCount} 项已自动补跑完成。${getBatchJobRetryMessage(detail)}`,
+          meta,
+          pulse: false,
+        }
+      }
       const executionStatus = String(detail.summary?.execution_status || '')
         .trim()
         .toLowerCase()
@@ -3399,6 +3451,7 @@ export function useSemanticRulesBatchResultDrawerController(
     QCRecordCompareWorkbench,
     recordCompareCoordinates,
     recordCompareIssues,
+    resolveRemediationContextForIssue,
     resetIssueFilters,
     resolveAuditRows,
     resolveCopyEvidenceCompare,

@@ -118,6 +118,17 @@ class SichuanQCLLMClient:
             self.reasoning_effort: str = (
                 str(custom_params.get("reasoning_effort") or "").strip().lower()
             )
+            _env_settings = get_settings()
+            self.supports_strict_json_schema_override: Optional[bool] = self._resolve_optional_bool(
+                config.get("supports_strict_json_schema"),
+                custom_params.get("supports_strict_json_schema"),
+                getattr(_env_settings, "LLM_SUPPORTS_STRICT_JSON_SCHEMA", None),
+            )
+            self.structured_disable_thinking_override: Optional[bool] = self._resolve_optional_bool(
+                config.get("structured_disable_thinking"),
+                custom_params.get("structured_disable_thinking"),
+                getattr(_env_settings, "LLM_STRUCTURED_DISABLE_THINKING", None),
+            )
 
             logger.info(
                 "SichuanQCLLMClient custom init: model=%s source=%s temperature=%s top_p=%s max_tokens=%s enable_thinking=%s thinking_budget=%s",
@@ -204,6 +215,12 @@ class SichuanQCLLMClient:
             self.enable_thinking = s.LLM_ENABLE_THINKING
             self.thinking_budget = s.LLM_THINKING_BUDGET
             self.reasoning_effort = ""
+            self.supports_strict_json_schema_override = self._resolve_optional_bool(
+                getattr(s, "LLM_SUPPORTS_STRICT_JSON_SCHEMA", None),
+            )
+            self.structured_disable_thinking_override = self._resolve_optional_bool(
+                getattr(s, "LLM_STRUCTURED_DISABLE_THINKING", None),
+            )
 
             logger.info(
                 "SichuanQCLLMClient env init: source=%s endpoint_set=%s api_key_set=%s model=%s enable_thinking=%s thinking_budget=%s allow_mock=%s",
@@ -914,7 +931,23 @@ class SichuanQCLLMClient:
             )
         return deepcopy(dict(response_format))
 
+    @staticmethod
+    def _resolve_optional_bool(*candidates: Any) -> Optional[bool]:
+        for value in candidates:
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in {"true", "1", "yes", "on"}:
+                    return True
+                if lowered in {"false", "0", "no", "off"}:
+                    return False
+        return None
+
     def supports_strict_json_schema(self) -> bool:
+        override = getattr(self, "supports_strict_json_schema_override", None)
+        if isinstance(override, bool):
+            return override
         provider_code = str(self.provider_code or "").strip().lower()
         dashscope_hosts = {
             "dashscope.aliyuncs.com",
@@ -935,6 +968,12 @@ class SichuanQCLLMClient:
                 "qwen3.8-max",
             )
         )
+
+    def supports_structured_disable_thinking(self) -> bool:
+        override = getattr(self, "structured_disable_thinking_override", None)
+        if isinstance(override, bool):
+            return override
+        return self.supports_strict_json_schema()
 
     @staticmethod
     def _extract_usage_breakdown(result: Dict[str, Any]) -> Dict[str, int]:

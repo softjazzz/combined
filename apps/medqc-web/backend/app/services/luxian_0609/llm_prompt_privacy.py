@@ -749,6 +749,12 @@ class _Luxian0609PrivacyRedactingLLMClient:
             return False
         return bool(capability())
 
+    def supports_structured_disable_thinking(self) -> bool:
+        capability = getattr(self.delegate, "supports_structured_disable_thinking", None)
+        if callable(capability):
+            return bool(capability())
+        return self.supports_strict_json_schema()
+
 
 def wrap_luxian_0609_llm_client(
     client: Any,

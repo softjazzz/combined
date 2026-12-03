@@ -86,7 +86,7 @@ PACKAGE_NATIVE_CONSULTATION_RULE_IDS = (
 EXECUTOR_KEY = "consultation_quality"
 _SOURCE_KEY = "consultation_record"
 _SOURCE_LIMIT = 48
-_MAX_DOCUMENT_CHARS = 1600
+_MAX_DOCUMENT_CHARS = 4000
 _MAX_PROMPT_CHARS = 48000
 # 真实 29 个独立会诊事件、62 条建议和 67 份病程候选的共享投影为
 # 52,485 字符。第二阶段不重复候选正文后使用独立 64k 防御上限，避免

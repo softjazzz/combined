@@ -919,3 +919,313 @@ async def test_specific_item_beside_remainder_wording_is_rechecked_once_then_com
     outcome = await record.check_disposition_record(documents=docs, llm_client=client)
     assert (outcome.status, outcome.llm_call_count) == ("compliant", 3)
     assert "generic feedback hint" in client.prompts[2]
+
+
+def test_required_followups_ignores_past_results_and_conditional_clauses():
+    """已完成的既往复查结果及条件性复查（如病情允许）不得被强制列入必查复查项。"""
+    opinion_texts = [
+        "患者复查胸部CT示：双侧胸腔积液，复查白蛋白24.9g/L；"
+        "病情允许可复查右侧髋关节X片；建议1周后复查血常规及肝肾功。"
+    ]
+    assert record._required_followups(opinion_texts) == ("血常规", "肝肾功")
+
+
+def test_signoff_only_other_actions_do_not_trigger_false_positive():
+    """会诊医师客套结语（如“我科随访。”）即便被模型放进 other_actions，也不得导致假阳性。"""
+    text = "神经内科会诊意见：建议加用甲药125mg tid，我科随访。遵会诊意见，已加用甲药125mg tid。"
+    docs = documents(text)
+    roles = record.parse_opinions(
+        opinions("建议加用甲药125mg tid，我科随访。", "遵会诊意见，已加用甲药125mg tid。"),
+        docs,
+    )
+    facts = {
+        "content": json.dumps(
+            {
+                "schema_version": record.SCHEMA_VERSION,
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "medications": [item("建议加用甲药125mg tid", "遵会诊意见，已加用甲药125mg tid。", "performed")],
+                        "examinations": [],
+                        "therapies": [],
+                        "other_actions": [item("我科随访。", "", "missing")],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    assert record.parse_facts(facts, docs, roles) == (
+        "compliant",
+        "requirement_satisfied",
+        ("consultation_record-1",),
+    )
+
+
+@pytest.mark.parametrize("feedback", ["医嘱已执行。", "尊会诊意见执行。", "尊嘱。"])
+def test_generic_wording_covers_order_executed_and_typo_variants(feedback):
+    text = f"会诊意见：建议完善甲检查。{feedback}"
+    docs = documents(text)
+    roles = record.parse_opinions(opinions("建议完善甲检查。", feedback), docs)
+    facts = response(examinations=[item("建议完善甲检查。", feedback, "generic")])
+    assert record.parse_facts(facts, docs, roles) == (
+        "non_compliant",
+        "requirement_violated",
+        ("consultation_record-1",),
+    )
+
+
+@pytest.mark.asyncio
+async def test_dynamic_chunking_splits_large_batch_and_merges_outcomes():
+    """超过单块数量上限时自动分块并发执行并正确汇总缺陷文书引用。"""
+    docs = [
+        {"ref": f"consultation_record-{idx}", "text": f"会诊意见：建议项目{idx}。遵照执行。"}
+        for idx in range(1, 9)
+    ]
+    chunks = record._chunk_documents(docs)
+    assert len(chunks) == 2 and len(chunks[0]) == 6 and len(chunks[1]) == 2
+
+    class DynamicClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate(self, prompt, **kwargs):
+            self.calls += 1
+            if "DOCUMENTS_JSON=" in prompt:
+                payload = json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])
+                return {
+                    "content": json.dumps(
+                        {
+                            "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                            "documents": [
+                                {
+                                    "ref": d["ref"],
+                                    "scope": "ordinary",
+                                    "suggestion_state": "present",
+                                    "opinion_quotes": [f"建议项目{d['ref'].split('-')[-1]}"],
+                                    "feedback_quotes": ["遵照执行。"],
+                                }
+                                for d in payload
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            payload = json.loads(prompt.split("ROLE_FACTS_JSON=", 1)[1].split("\n资料结束", 1)[0])
+            return {
+                "content": json.dumps(
+                    {
+                        "schema_version": record.SCHEMA_VERSION,
+                        "documents": [
+                            {
+                                "ref": d["ref"],
+                                "medications": [],
+                                "examinations": [
+                                    item(f"建议项目{d['ref'].split('-')[-1]}", "遵照执行。", "generic")
+                                ],
+                                "therapies": [],
+                                "other_actions": [],
+                            }
+                            for d in payload
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            }
+
+    client = DynamicClient()
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+    assert outcome.status == "non_compliant"
+    assert len(outcome.fact_refs) == 8
+    assert outcome.llm_call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_split_fallback_isolates_malformed_document_in_three_doc_chunk():
+    """3 份及以上文书在第一阶段协议违约重试耗尽后，拆单隔离避免 1 份异常拖垮同块其余文书。"""
+    docs = [
+        {"ref": "consultation_record-1", "text": "建议完善检查甲。遵照执行。"},
+        {"ref": "consultation_record-2", "text": "建议完善检查乙。已完善检查乙。"},
+        {"ref": "consultation_record-3", "text": "建议完善检查丙。遵照执行。"},
+    ]
+
+    class SplitFallbackClient:
+        def __init__(self):
+            self.chunk_calls = 0
+            self.solo_calls = 0
+
+        async def generate(self, prompt, **kwargs):
+            if "DOCUMENTS_JSON=" in prompt:
+                payload = json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])
+                if len(payload) == 3:
+                    self.chunk_calls += 1
+                    # 前两次整块返回包含未落地引文的 _ReviewViolation
+                    return {
+                        "content": json.dumps(
+                            {
+                                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                                "documents": [
+                                    {
+                                        "ref": d["ref"],
+                                        "scope": "ordinary",
+                                        "suggestion_state": "present",
+                                        "opinion_quotes": ["不存在的原文引文"],
+                                        "feedback_quotes": [],
+                                    }
+                                    for d in payload
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                self.solo_calls += 1
+                doc = payload[0]
+                if doc["ref"] == "consultation_record-1":
+                    return opinions("建议完善检查甲。", "遵照执行。")
+                if doc["ref"] == "consultation_record-2":
+                    return {
+                        "content": json.dumps(
+                            {
+                                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                                "documents": [
+                                    {
+                                        "ref": "consultation_record-2",
+                                        "scope": "ordinary",
+                                        "suggestion_state": "present",
+                                        "opinion_quotes": ["建议完善检查乙。"],
+                                        "feedback_quotes": ["已完善检查乙。"],
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                # 第 3 份持续失败，只影响它自己，不拖垮第 1 份已确认缺陷
+                return {
+                    "content": json.dumps(
+                        {
+                            "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                            "documents": [
+                                {
+                                    "ref": "consultation_record-3",
+                                    "scope": "ordinary",
+                                    "suggestion_state": "present",
+                                    "opinion_quotes": ["仍不存在的原文"],
+                                    "feedback_quotes": [],
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            payload = json.loads(prompt.split("ROLE_FACTS_JSON=", 1)[1].split("\n资料结束", 1)[0])
+            doc = payload[0]
+            if doc["ref"] == "consultation_record-1":
+                return response(examinations=[item("建议完善检查甲。", "遵照执行。", "generic")])
+            return {
+                "content": json.dumps(
+                    {
+                        "schema_version": record.SCHEMA_VERSION,
+                        "documents": [
+                            {
+                                "ref": "consultation_record-2",
+                                "medications": [],
+                                "examinations": [item("建议完善检查乙。", "已完善检查乙。", "performed")],
+                                "therapies": [],
+                                "other_actions": [],
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            }
+
+    client = SplitFallbackClient()
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+    assert client.chunk_calls == 2 and client.solo_calls >= 3
+    assert outcome.status == "non_compliant"
+    assert outcome.fact_refs == ("consultation_record-1",)
+
+
+@pytest.mark.asyncio
+async def test_explicit_temperature_client_receives_zero_temperature():
+    """真实客户端显式声明 temperature 参数时传入 temperature=0.0 提升稳定性。"""
+    seen_kwargs: list[dict] = []
+
+    class DeterministicClient(Client):
+        def supports_strict_json_schema(self):
+            return True
+
+        async def generate(self, prompt, *, enable_thinking=None, temperature=None, **kwargs):
+            seen_kwargs.append({"enable_thinking": enable_thinking, "temperature": temperature, **kwargs})
+            return await super().generate(prompt)
+
+    client = DeterministicClient(
+        opinions("建议加用甲药。", "遵照执行。"),
+        response(medications=[item("建议加用甲药。", "遵照执行。", "generic")]),
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents("建议加用甲药。遵照执行。"), llm_client=client
+    )
+    assert outcome.status == "non_compliant"
+    assert seen_kwargs == [
+        {"enable_thinking": False, "temperature": 0.0},
+        {"enable_thinking": False, "temperature": 0.0},
+    ]
+
+
+def test_long_multi_specialty_document_under_4000_chars_not_truncated():
+    """多科联合会诊记录（如 2,000 字）在 4,000 字上限内不再触发 _SourceGap。"""
+    from app.services.luxian_0609.native_consultation_episode_execution import _documents
+
+    long_note = "多科联合会诊记录：" + ("临床药学建议调整抗感染方案并监测肝肾功。" * 95)
+    assert 1600 < len(long_note) < 4000
+    docs = _documents([{"document_id": "doc-multi-1", "record_time": "2026-07-27 11:10:00", "record_content": long_note}])
+    assert len(docs) == 1 and docs[0]["document_id"] == "doc-multi-1"
+
+
+def test_no_action_with_trailing_feedback_quote_is_normalized_cleanly():
+    """会诊意见为“暂无特殊处理”且句尾有“遵执。”时，模型顺带摘出 feedback_quotes 不应拖垮整批。"""
+    docs = documents("眼科会诊意见：暂无特殊处理。遵执。")
+    raw = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": [],
+                        "feedback_quotes": ["遵执。"],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    parsed = record.parse_opinions(raw, docs)
+    assert parsed["consultation_record-1"]["feedback_quotes"] == []
+
+
+def test_unexpected_opinion_quote_on_non_target_raises_review_violation():
+    docs = documents("麻醉科术前评估：无绝对禁忌症。遵执。")
+    raw = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "non_target",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": ["无绝对禁忌症。"],
+                        "feedback_quotes": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    with pytest.raises(record._ReviewViolation, match="unexpected role text"):
+        record.parse_opinions(raw, docs)

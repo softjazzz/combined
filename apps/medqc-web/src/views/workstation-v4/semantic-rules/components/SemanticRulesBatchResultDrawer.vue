@@ -20,6 +20,7 @@
           </div>
         </div>
         <div class="drawer-actions">
+          <QcRemediationCopyToggle variant="compact" />
           <a-button
             v-if="canCancelBatchJob"
             danger
@@ -740,7 +741,14 @@
                         :rule-id="
                           selectedBusinessIssueCard.rule_code || selectedBusinessIssueCard.rule_id
                         "
-                        :record-context="recordCompareCoordinates"
+                        :record-context="
+                          resolveRemediationContextForIssue(selectedBusinessIssueCard)
+                        "
+                        @locate-evidence="
+                          enableRecordComparison && isFocusedSingleRecordScope
+                            ? (issueViewMode = 'compare')
+                            : undefined
+                        "
                       />
                     </section>
                   </div>
@@ -1068,7 +1076,7 @@
                             :suggestion="item.customer_suggestion_text"
                             :status="resolveIssueCanonicalStatus(item)"
                             :rule-id="item.rule_code || item.rule_id"
-                            :record-context="recordCompareCoordinates"
+                            :record-context="resolveRemediationContextForIssue(item)"
                             dense
                           />
                         </div>
@@ -2064,6 +2072,7 @@ import MqIcon from '@/components/icons/MqIcon.vue'
 import RecordViewCloseIcon from '../../components/RecordViewCloseIcon.vue'
 import BatchRecordReviewPanel from '@/views/workstation-v4/semantic-rules/components/BatchRecordReviewPanel.vue'
 import TopIssueRulesCard from '@/views/workstation-v4/semantic-rules/components/TopIssueRulesCard.vue'
+import QcRemediationCopyToggle from '@/views/workstation-v4/components/qc/QcRemediationCopyToggle.vue'
 import QcRemediationSuggestion from '@/views/workstation-v4/components/qc/QcRemediationSuggestion.vue'
 import {
   useSemanticRulesBatchResultDrawerController,
@@ -2158,6 +2167,7 @@ const {
   QCRecordCompareWorkbench,
   recordCompareCoordinates,
   recordCompareIssues,
+  resolveRemediationContextForIssue,
   resetIssueFilters,
   resolveAuditRows,
   resolveCopyEvidenceCompare,

@@ -9,7 +9,11 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from ..llm_prompt_privacy import luxian_0609_llm_call_failure_reason
+from ..llm_prompt_privacy import (
+    classify_luxian_0609_llm_call_failure,
+    luxian_0609_llm_call_failure_reason,
+)
+from ..structured_output import structured_output_kwargs
 from ..course_row_material import course_row_has_material
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..decision_model import (
@@ -1805,6 +1809,31 @@ def _rule_009_with_selected_event_document_refs(
         criterion_results=decision.criterion_results,
     )
 
+_RULE_009_PRESERVED_LLM_ERROR_REASONS = frozenset({
+    "privacy_guard_blocked",
+    "model_invalid_output",
+    "model_timeout",
+    "model_rate_limited",
+    "model_transport_error",
+    "model_auth_error",
+    "model_config_error",
+    "model_request_error",
+})
+
+
+def _resolve_rule_009_llm_error_reason(
+    error: BaseException, *, classified: str, attempt: int
+) -> str:
+    if classified in _RULE_009_PRESERVED_LLM_ERROR_REASONS:
+        if attempt and classified == "model_transport_error":
+            return "model_invalid_output"
+        return classified
+    return luxian_0609_llm_call_failure_reason(
+        error,
+        "model_invalid_output" if attempt else "model_transport_error",
+    )
+
+
 async def evaluate_rules_008_009_typed(
     *,
     rule_id: str,
@@ -1954,15 +1983,21 @@ async def evaluate_rules_008_009_typed(
                         "\n本次为唯一一次JSON解析补核：上次应答无法解析为JSON对象。"
                         "请重新核对本批全部候选，仅按约定结构返回完整JSON对象，不得遗漏候选。"
                     )
-                response = await llm_client.generate(semantic_prompt)
+                response = await llm_client.generate(
+                    semantic_prompt,
+                    **structured_output_kwargs(llm_client),
+                )
             except Exception as error:
+                classified = classify_luxian_0609_llm_call_failure(error)
+                if not attempt and classified == "model_invalid_output":
+                    continue
+                error_reason = _resolve_rule_009_llm_error_reason(
+                    error, classified=classified, attempt=attempt
+                )
                 return Rule008009TypedExecution(
                     decision=_rule_009_semantic_decision(
                         base_decision=base_decision,
-                        error_reason=luxian_0609_llm_call_failure_reason(
-                            error,
-                            "model_invalid_output" if attempt else "model_transport_error",
-                        ),
+                        error_reason=error_reason,
                     ),
                     customer_display_facts=tuple(base_display_facts), **usage,
                 )

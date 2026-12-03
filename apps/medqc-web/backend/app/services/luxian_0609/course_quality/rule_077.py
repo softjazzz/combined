@@ -26,7 +26,7 @@ from ..llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     redact_luxian_0609_patient_privacy,
 )
-from ..structured_output import structured_output_kwargs
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..transfusion_order_trigger import _json_response_object
 from .shared import clean_text, response_text
 
@@ -68,6 +68,8 @@ _MAX_DIAGNOSIS_CHARS = 1600
 _MAX_CONTEXT_CHARS = 12000
 _MIN_PASSAGE_CHARS = 8
 _MAX_PASSAGE_CHARS = 100
+_PROMPT_MAX_ANALYSIS_CHARS = 200
+_HARD_MAX_ANALYSIS_CHARS = 400
 _RESPONSE_FIELDS = frozenset({"relation_state", "rationale_code", "medical_analysis", "evidence_id"})
 _NUMBERED_DIAGNOSIS_ITEM_PATTERN = re.compile(
     r"(?:^|(?=\d+\s*[、.．,，]))\d+\s*[、.．,，]\s*"
@@ -460,14 +462,14 @@ relation_state 只能是 related、unrelated、unknown：
 - unknown：信息存在但无法可靠判断。
 rationale_code 必须与 relation_state 成对：related 对应 same_clinical_problem；unrelated 对应 no_related_item；unknown 对应 insufficient_information。
 
-medical_analysis 用不超过240字说明具体关联或不相关依据，点明诊断及临床问题，不得只重复“未围绕第一诊断展开”。unrelated 的 medical_analysis 必须为20至240字，解释为什么所有已写的鉴别均不能解释该临床问题，并在 evidence_id 选择上面一个支持结论的片段编号。不要抄写、改写或拼接引文，也不要拼接编号。related 或 unknown 无需引用时填空字符串。信息不足以支持明确不相关时填 unknown。四个字段均使用字符串。不要输出人员姓名或身份信息。
+medical_analysis 用不超过{_PROMPT_MAX_ANALYSIS_CHARS}字说明具体关联或不相关依据，点明诊断及临床问题，不得只重复“未围绕第一诊断展开”。unrelated 的 medical_analysis 必须为20至{_PROMPT_MAX_ANALYSIS_CHARS}字，解释为什么所有已写的鉴别均不能解释该临床问题，并在 evidence_id 选择上面一个支持结论的片段编号。不要抄写、改写或拼接引文，也不要拼接编号。related 或 unknown 无需引用时填空字符串。信息不足以支持明确不相关时填 unknown。四个字段均使用字符串。不要输出人员姓名或身份信息。
 只输出 JSON：{{"relation_state":"related|unrelated|unknown","rationale_code":"same_clinical_problem|no_related_item|insufficient_information","medical_analysis":"具体依据","evidence_id":"一个候选编号或空字符串"}}。"""
 
 
 def _output_options(llm_client: Rule077LLMClient, evidence_passages: Mapping[str, _EvidencePassage]) -> dict[str, Any]:
     # 复用0609既有能力探测，不改变全局模型配置或不支持此能力的客户端。
     options = structured_output_kwargs(llm_client)
-    if not options:
+    if not supports_strict_json_schema(llm_client):
         return options
     options["response_format"] = {
         "type": "json_schema",
@@ -711,7 +713,7 @@ async def evaluate_rule_077(
         validation_errors.append("rationale_code_invalid")
     elif state in _RELATION_STATES and rationale != rationale_matches_state[state]:
         validation_errors.append("rationale_state_mismatch")
-    if len(analysis) > 240:
+    if len(analysis) > _HARD_MAX_ANALYSIS_CHARS:
         validation_errors.append("analysis_too_long")
     if "\x00" in analysis:
         validation_errors.append("analysis_contains_nul")

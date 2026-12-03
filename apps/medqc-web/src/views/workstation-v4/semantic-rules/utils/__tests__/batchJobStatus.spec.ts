@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { buildBatchJobPresentation } from '@/views/workstation-v4/customer-sample-validation/batchJobPresentation'
+import { buildTaskHistoryRow } from '@/views/workstation-v4/customer-sample-validation/taskHistoryPresentation'
+import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
 import {
+  getBatchJobAutoRetryRecoveredRecordCount,
   getBatchJobRetryMessage,
+  isBatchJobAutoRetryRecovered,
   isBatchJobCancelable,
   isBatchJobFinished,
   isBatchJobPollingActive,
@@ -186,4 +191,79 @@ it('取材失败展示根因而不是补跑提示', () => {
 })
 it('缺失补跑计划只说明没有返回计划', () => {
   expect(getBatchJobRetryMessage({status:'failed',summary:{}})).toBe('任务失败；未返回自动补跑计划，请查看失败原因。')
+})
+
+describe('自动补跑后继任务完全恢复的只读展示', () => {
+  const recoveredJob: SichuanBatchJob = {
+    id: 'job-parent-1',
+    draft_id: 'draft-1',
+    rule_code: 'LX0609',
+    rule_name: '泸县0609质控点验证 v1',
+    scene: 'final',
+    scope: 'final',
+    status: 'failed',
+    total_records: 20,
+    success_count: 19,
+    failed_count: 1,
+    issue_records: 0,
+    compliant_records: 19,
+    total_tokens: 1000,
+    total_processing_time: 120,
+    created_at: '2026-12-03T06:00:00Z',
+    finished_at: '2026-12-03T06:02:00Z',
+    summary: {
+      total_records: 20,
+      success_count: 19,
+      failed_count: 1,
+      failed_record_count: 1,
+      issue_records: 0,
+      compliant_records: 19,
+      total_tokens: 1000,
+      total_processing_time: 120,
+      execution_status: 'partial_failed',
+      completed_rule_count: 839,
+      failed_rule_count: 1,
+      customer_rule_count: 42,
+      progress: {
+        processed_records: 20,
+        total_records: 20,
+      },
+      automatic_failed_rule_retry: {
+        status: 'completed',
+        should_retry: false,
+        completed_attempts: 1,
+        max_attempts: 2,
+        remaining_failure_count: 0,
+        recovered_record_count: 1,
+        recovered_rule_count: 1,
+        successor_job_id: 'job-auto-retry-1',
+        successor_status: 'completed',
+      },
+    },
+  }
+
+  it('准确识别已补跑恢复状态并生成恢复文案', () => {
+    expect(isBatchJobAutoRetryRecovered(recoveredJob)).toBe(true)
+    expect(getBatchJobAutoRetryRecoveredRecordCount(recoveredJob)).toBe(1)
+    expect(isBatchJobPollingActive(recoveredJob)).toBe(false)
+    expect(isBatchJobFinished(recoveredJob)).toBe(true)
+    expect(getBatchJobRetryMessage(recoveredJob)).toContain('失败项已自动补跑完成')
+  })
+
+  it('batchJobPresentation 与 taskHistoryPresentation 均展示为已完成（已补跑）', () => {
+    const presentation = buildBatchJobPresentation(recoveredJob)
+    expect(presentation.statusLabel).toBe('已完成（已补跑）')
+    expect(presentation.statusClass).toBe('is-success')
+    expect(presentation.completedRecordCount).toBe(20)
+    expect(presentation.recordProgressText).toBe(
+      '病历进度：已完成 20 / 20 份（首次成功 19 份，自动补跑恢复 1 份）',
+    )
+    expect(presentation.phaseText).toContain('失败项已自动补跑完成')
+
+    const historyRow = buildTaskHistoryRow(recoveredJob)
+    expect(historyRow.statusLabel).toBe('已完成（已补跑）')
+    expect(historyRow.statusTone).toBe('success')
+    expect(historyRow.isCompleted).toBe(true)
+    expect(historyRow.detailText).toContain('自动补跑完成')
+  })
 })

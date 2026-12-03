@@ -502,6 +502,14 @@ class LLMConfigLoader:
             and settings.LLM_THINKING_BUDGET is not None
         ):
             custom_parameters["thinking_budget"] = settings.LLM_THINKING_BUDGET
+        if getattr(settings, "LLM_SUPPORTS_STRICT_JSON_SCHEMA", None) is not None:
+            custom_parameters["supports_strict_json_schema"] = bool(
+                settings.LLM_SUPPORTS_STRICT_JSON_SCHEMA
+            )
+        if getattr(settings, "LLM_STRUCTURED_DISABLE_THINKING", None) is not None:
+            custom_parameters["structured_disable_thinking"] = bool(
+                settings.LLM_STRUCTURED_DISABLE_THINKING
+            )
         custom_parameters = with_execution_concurrency_defaults(
             custom_parameters,
             settings=settings,
