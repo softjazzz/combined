@@ -11,7 +11,7 @@ import logging
 import os
 import stat
 from pathlib import Path
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Depends
 from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -74,6 +74,23 @@ from ..services.luxian_0609_result_export_service import (
 )
 from ..services.custom_qc_sample_pool_service import CustomQCSamplePoolService
 from ..services.luxian_0609.remediation_draft import generate_remediation_draft
+from ..services.luxian_0609.remediation_copy_control import (
+    RemediationCopyControlConflict,
+    RemediationCopyControlError,
+    is_remediation_copy_enabled,
+    load_remediation_copy_control,
+    save_remediation_copy_control,
+)
+from ..services.luxian_0609.remediation_copy_materials import (
+    load_job_bound_frozen_material,
+)
+from ..services.luxian_0609.remediation_copy_registry import (
+    REMEDIATION_COPY_RULE_IDS,
+)
+from ..services.luxian_0609.remediation_copy_service import (
+    build_disabled_remediation_copy_payload,
+    build_remediation_copy_payload,
+)
 from ..schemas.qc_sichuan import QcResultFeedbackRequest
 from ..services.qc_workspace.result_feedback_demo_store import (
     ResultFeedbackDemoConflict,
@@ -3367,6 +3384,629 @@ async def create_latest_workspace_record_remediation_draft(
     return success_response(
         data=draft,
         message="整改草稿生成完成" if draft.get("available") else "该结果暂不提供整改草稿",
+        trace_id=get_trace_id(request),
+    )
+
+
+_REMEDIATION_COPY_MANAGE_ROLES = frozenset(
+    {"admin", "super_admin", "sync_admin", "qc_manager"}
+)
+_REMEDIATION_COPY_VIEW_ROLES = (
+    "admin",
+    "qc_manager",
+    "sync_admin",
+    "super_admin",
+    "dept_qc",
+    "dept_director",
+    "doctor",
+)
+
+
+class Luxian0609RemediationCopySettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+    expected_revision: Optional[int] = Field(default=None, ge=0, strict=True)
+
+
+class Luxian0609RemediationCopyRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    rule_id: str = Field(..., min_length=1, max_length=64)
+    institute_id: Optional[str] = Field(default=None, max_length=128)
+    patient_id: Optional[str] = Field(default=None, max_length=128)
+    visit_id: Optional[str] = Field(default=None, max_length=128)
+    job_id: Optional[str] = Field(default=None, max_length=128)
+    record_ref: Optional[str] = Field(default=None, max_length=128)
+    result_view: str = Field(default="latest", max_length=32)
+    anchor_job_id: Optional[str] = Field(default=None, max_length=128)
+
+
+def _is_remediation_copy_demo_restricted(current_user: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(current_user, dict):
+        return False
+    from ..storage.memory import DEFAULT_DEMO_USER_EMAILS
+
+    email = str(current_user.get("email") or "").strip().lower()
+    is_demo = (current_user.get("is_demo_account") is True) or (email in DEFAULT_DEMO_USER_EMAILS)
+    if not is_demo:
+        return False
+    return not bool(_extract_user_roles(current_user).intersection({"sync_admin", "super_admin"}))
+
+
+def _can_manage_remediation_copy_settings(current_user: Dict[str, Any]) -> bool:
+    """仅持久管理角色且非受限演示账号可管理一键复制开关。"""
+    if _is_remediation_copy_demo_restricted(current_user):
+        return False
+    req_roles = _extract_user_roles(current_user)
+    if not req_roles.intersection(_REMEDIATION_COPY_MANAGE_ROLES):
+        return False
+    actor_id = _current_user_id(current_user)
+    if not actor_id:
+        return False
+    from ..database.connection import SessionLocal
+    from ..services.defect_rectification_service import RectificationError, _person
+
+    if SessionLocal is None:
+        return False
+    try:
+        with SessionLocal() as session:
+            actor = _person(session, actor_id)
+        persistent_roles = {str(r).strip().lower() for r in (actor.get("roles") or []) if str(r).strip()}
+        return bool(persistent_roles.intersection(_REMEDIATION_COPY_MANAGE_ROLES))
+    except RectificationError:
+        return False
+    except Exception:
+        return False
+
+
+def _remediation_copy_settings_view(current_user: Dict[str, Any]) -> Dict[str, Any]:
+    control, source = load_remediation_copy_control()
+    return {
+        "enabled": bool(control.enabled),
+        "source": source,
+        "revision": int(control.revision),
+        "updated_at": control.updated_at,
+        "updated_by": control.updated_by,
+        "can_manage": _can_manage_remediation_copy_settings(current_user),
+    }
+
+
+def _authorize_remediation_copy_case_access(
+    *,
+    request: Optional[Request],
+    current_user: Dict[str, Any],
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+) -> bool:
+    """在读取任何结果或冻结材料前，严格按持久数据库账号角色校验机构/科室/医生病历权限。"""
+    from ..database.connection import SessionLocal
+    from ..services.defect_rectification_service import RectificationError, _person
+    from ..services.doctor_case_scope import (
+        DoctorCaseScope,
+        get_case_access_scope,
+        is_department_case_scope,
+        resolve_doctor_case_scope,
+        resolve_saved_result_department_scope,
+    )
+    from ..services.saved_result_access import result_view_needs_donghua_proof
+
+    actor_id = _current_user_id(current_user)
+    if not actor_id:
+        raise HTTPException(status_code=403, detail="缺少可信账号身份")
+    if SessionLocal is None:
+        raise HTTPException(status_code=503, detail="账号机构权限来源暂不可用")
+    try:
+        with SessionLocal() as session:
+            actor = _person(session, actor_id)
+    except RectificationError:
+        raise HTTPException(status_code=403, detail="账号或机构权限无效") from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="账号机构权限来源暂不可用") from None
+
+    # 仅信任持久账号表中的角色，绝不信任请求上下文/令牌中可能过期的角色声明来跳过科室或医生隔离。
+    persistent_roles = {
+        str(role).strip().lower()
+        for role in (actor.get("roles") or [])
+        if str(role).strip()
+    }
+    has_management = bool(persistent_roles.intersection(_REMEDIATION_COPY_MANAGE_ROLES))
+    has_dept_readonly = bool(persistent_roles.intersection({"dept_qc", "dept_director"}))
+    has_doctor = "doctor" in persistent_roles
+
+    case_scope = get_case_access_scope(request) if request is not None else None
+    if not has_management:
+        if has_dept_readonly:
+            if not is_department_case_scope(case_scope):
+                case_scope = resolve_saved_result_department_scope(actor_id)
+            if case_scope is None:
+                raise HTTPException(status_code=403, detail="科室账号缺少可信科室范围")
+            case_scope.require_case(institute_id, patient_id, visit_id)
+            return result_view_needs_donghua_proof(
+                actor_id,
+                institute_id,
+                visit_id=visit_id,
+                patient_id=patient_id,
+            )
+        if has_doctor:
+            if not isinstance(case_scope, DoctorCaseScope):
+                case_scope = resolve_doctor_case_scope(actor_id)
+            if case_scope is None:
+                raise HTTPException(status_code=403, detail="医生账号缺少可信病历访问范围")
+            case_scope.require_case(institute_id, patient_id, visit_id)
+            return False
+        raise HTTPException(status_code=403, detail="无权读取质控结果")
+
+    if is_department_case_scope(case_scope):
+        case_scope.require_case(institute_id, patient_id, visit_id)
+    return result_view_needs_donghua_proof(
+        actor_id,
+        institute_id,
+        visit_id=visit_id,
+        patient_id=patient_id,
+    )
+
+
+def _expected_record_refs_for_coordinates(
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+) -> set[str]:
+    from ..services.custom_qc_workspace_service import _customer_record_ref
+    from ..services.qc_workspace.canonical_result_store import keyed_ref
+
+    inst = str(institute_id or "").strip()
+    pat = str(patient_id or "").strip()
+    vis = str(visit_id or "").strip()
+    if not (inst and pat and vis):
+        return set()
+    projection_key = customer_safe_projection_key()
+    case_key = CaseRef(institute_id=inst, patient_id=pat, visit_id=vis).as_key()
+    return {
+        keyed_ref("rec", case_key, hmac_key=projection_key),
+        _customer_record_ref(
+            {"institute_id": inst, "patient_id": pat, "visit_id": vis},
+            hmac_key=projection_key,
+        ),
+        _customer_record_ref(
+            {"institute_id": inst, "patient_id": pat, "visit_id": vis, "record_id": vis},
+            hmac_key=projection_key,
+        ),
+    }
+
+
+def _match_record_coordinates_in_job(
+    *,
+    workspace: CustomQCWorkspaceService,
+    job: Dict[str, Any],
+    record_ref: str,
+) -> Optional[tuple[str, str, str]]:
+    """从任务保存的 record_refs 中按安全 record_ref 服务端反解三坐标（绝不回显给前端）。"""
+    from ..services.custom_qc_workspace_service import _customer_record_ref
+    from ..services.qc_workspace.batch_record_identity import _job_case_refs
+    from ..services.qc_workspace.canonical_result_store import keyed_ref
+
+    target_ref = str(record_ref or "").strip()
+    if not target_ref:
+        return None
+    projection_key = customer_safe_projection_key()
+    candidates: list[Dict[str, Any]] = []
+    try:
+        case_refs = workspace.list_record_result_case_refs(job_id=str(job.get("id") or ""))
+    except Exception:
+        case_refs = []
+    for ref in list(case_refs or ()) or _job_case_refs(job):
+        ref_dict = ref.as_dict() if hasattr(ref, "as_dict") else (dict(ref) if isinstance(ref, dict) else {})
+        if ref_dict:
+            candidates.append(ref_dict)
+    filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+    for raw_ref in list(filters.get("record_refs") or []):
+        if isinstance(raw_ref, dict):
+            candidates.append(dict(raw_ref))
+
+    for ref_dict in candidates:
+        inst = str(ref_dict.get("institute_id") or "").strip()
+        pat = str(ref_dict.get("patient_id") or "").strip()
+        vis = str(ref_dict.get("visit_id") or ref_dict.get("record_id") or "").strip()
+        if not (inst and pat and vis):
+            continue
+        case_key = CaseRef(institute_id=inst, patient_id=pat, visit_id=vis).as_key()
+        if keyed_ref("rec", case_key, hmac_key=projection_key) == target_ref:
+            return inst, pat, vis
+        if _customer_record_ref(ref_dict, hmac_key=projection_key) == target_ref:
+            return inst, pat, vis
+        if _customer_record_ref(
+            {"institute_id": inst, "patient_id": pat, "visit_id": vis, "record_id": vis},
+            hmac_key=projection_key,
+        ) == target_ref:
+            return inst, pat, vis
+    return None
+
+
+def _extract_job_rule_item(
+    *,
+    job: Dict[str, Any],
+    rule_id: str,
+    record_ref: str = "",
+    institute_id: str = "",
+    patient_id: str = "",
+    visit_id: str = "",
+    verified_record_refs: Optional[set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """从已授权批量/历史任务中提取匹配规则编号与已核验病例的结果项，防止跨患者混配。"""
+    normalized_rule = str(rule_id or "").strip().upper()
+    target_ref = str(record_ref or "").strip()
+    target_inst = str(institute_id or "").strip()
+    target_pat = str(patient_id or "").strip()
+    target_visit = str(visit_id or "").strip()
+
+    allowed_refs = set(verified_record_refs or ())
+    if target_ref:
+        allowed_refs.add(target_ref)
+    if target_inst and target_pat and target_visit:
+        allowed_refs.update(
+            _expected_record_refs_for_coordinates(target_inst, target_pat, target_visit)
+        )
+
+    raw_items: list[Dict[str, Any]] = []
+    for source in (job, *(list(job.get("child_jobs") or job.get("children") or []))):
+        if not isinstance(source, dict):
+            continue
+        for entry in list(source.get("items") or []):
+            if isinstance(entry, dict):
+                raw_items.append(entry)
+        summary = source.get("summary") if isinstance(source.get("summary"), dict) else {}
+        for rr in list(summary.get("rule_results") or source.get("rule_results") or []):
+            if isinstance(rr, dict):
+                for entry in list(rr.get("items") or []):
+                    if isinstance(entry, dict):
+                        raw_items.append(entry)
+
+    for entry in raw_items:
+        item_rule = str(
+            entry.get("rule_id") or entry.get("rule_code") or entry.get("qc_point_id") or ""
+        ).strip().upper()
+        if item_rule != normalized_rule:
+            continue
+        entry_inst = str(entry.get("institute_id") or "").strip()
+        entry_pat = str(entry.get("patient_id") or "").strip()
+        entry_visit = str(entry.get("visit_id") or entry.get("record_id") or "").strip()
+        entry_ref = str(entry.get("record_ref") or "").strip()
+
+        # 若条目携带任意三坐标字段，必须与目标三坐标完全一致
+        if target_inst and entry_inst and entry_inst != target_inst:
+            continue
+        if target_pat and entry_pat and entry_pat != target_pat:
+            continue
+        if target_visit and entry_visit and entry_visit != target_visit:
+            continue
+        if allowed_refs and entry_ref and entry_ref not in allowed_refs:
+            continue
+
+        if allowed_refs and entry_ref and entry_ref in allowed_refs:
+            return entry
+        if target_inst and target_pat and target_visit and entry_inst and entry_pat and entry_visit:
+            if (entry_inst, entry_pat, entry_visit) == (target_inst, target_pat, target_visit):
+                return entry
+        if not entry_ref and not entry_inst and not entry_pat and target_visit and entry_visit == target_visit:
+            return entry
+    return None
+
+
+@router.get("/workspace/remediation-copy/settings")
+async def get_luxian_0609_remediation_copy_settings(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """读取 LX0609 修改建议与一键复制全局功能开关状态。"""
+    try:
+        data = await run_in_threadpool(_remediation_copy_settings_view, current_user)
+    except RemediationCopyControlError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return success_response(
+        data=data,
+        message="获取质控结果修改建议与一键复制开关状态成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.put("/workspace/remediation-copy/settings")
+async def update_luxian_0609_remediation_copy_settings(
+    request: Request,
+    payload: Luxian0609RemediationCopySettingsUpdateRequest,
+    current_user: Dict[str, Any] = Depends(
+        require_roles("admin", "super_admin", "sync_admin", "qc_manager")
+    ),
+):
+    """更新 LX0609 修改建议与一键复制全局功能开关（仅管理角色，不影响任何质控判定或任务）。"""
+    can_manage = await run_in_threadpool(_can_manage_remediation_copy_settings, current_user)
+    if not can_manage:
+        raise HTTPException(status_code=403, detail="无权修改质控结果修改建议与一键复制开关")
+    actor_id = _current_user_id(current_user) or "system-admin"
+    try:
+        updated = await run_in_threadpool(
+            save_remediation_copy_control,
+            enabled=payload.enabled,
+            actor=actor_id,
+            expected_revision=payload.expected_revision,
+        )
+    except RemediationCopyControlConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except RemediationCopyControlError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    audit_event(
+        request,
+        action="lx0609_remediation_copy.update",
+        resource="lx0609-remediation-copy",
+        outcome="success",
+        details={"enabled": bool(updated.enabled), "revision": int(updated.revision)},
+        current_user=current_user,
+    )
+    return success_response(
+        data={
+            "enabled": bool(updated.enabled),
+            "source": "file",
+            "revision": int(updated.revision),
+            "updated_at": updated.updated_at,
+            "updated_by": updated.updated_by,
+            "can_manage": True,
+        },
+        message="质控结果修改建议与一键复制开关已更新",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.post("/workspace/remediation-copy")
+async def get_luxian_0609_remediation_copy(
+    request: Request,
+    payload: Luxian0609RemediationCopyRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(*_REMEDIATION_COPY_VIEW_ROLES)),
+):
+    """按需构建单条 LX0609 规则的只读修改建议与条件式一键复制载荷。
+
+    严格只读：不写库、不改写质控判定、不调用 LLM；查看历史结果时仅读取绑定到原 job_id 的冻结材料快照。
+    """
+    rule_id = str(payload.rule_id or "").strip().upper()
+    if not rule_id:
+        raise HTTPException(status_code=400, detail="缺少规则编号")
+
+    # 1. 全局开关关闭时立即短路，不读取临床材料或保存结果
+    try:
+        feature_enabled = await run_in_threadpool(is_remediation_copy_enabled)
+    except RemediationCopyControlError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if not feature_enabled:
+        return success_response(
+            data=build_disabled_remediation_copy_payload(rule_id),
+            message="质控结果修改建议与一键复制功能当前已关闭",
+            trace_id=get_trace_id(request),
+        )
+
+    result_view = str(payload.result_view or "latest").strip().lower()
+    if result_view not in {"latest", "previous_valid", "job"}:
+        raise HTTPException(status_code=422, detail="结果视图参数无效")
+
+    institute_id = str(payload.institute_id or "").strip()
+    patient_id = str(payload.patient_id or "").strip()
+    visit_id = str(payload.visit_id or "").strip()
+    requested_job_id = str(payload.job_id or "").strip()
+    record_ref = str(payload.record_ref or "").strip()
+    anchor_job_id = str(payload.anchor_job_id or "").strip()
+
+    has_coords = bool(institute_id and patient_id and visit_id)
+    workspace = _sichuan_workspace_service()
+    item: Optional[Dict[str, Any]] = None
+    effective_job_id = requested_job_id
+    needs_proof = False
+
+    if has_coords:
+        # 2A. 传三坐标模式：先校验当前用户病例权限，再读取结果
+        needs_proof = await run_in_threadpool(
+            _authorize_remediation_copy_case_access,
+            request=request,
+            current_user=current_user,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+        )
+        if result_view == "job" and requested_job_id:
+            owner_filter = _batch_job_owner_filter(current_user)
+            job = await run_in_threadpool(
+                workspace.get_batch_job,
+                job_id=requested_job_id,
+                created_by=owner_filter,
+            )
+            if not job:
+                job = await run_in_threadpool(
+                    _resolve_shared_sample_pool_latest_job,
+                    workspace=workspace,
+                    job_id=requested_job_id,
+                    current_user=current_user,
+                )
+            if not _is_workspace_batch_job(job):
+                raise HTTPException(status_code=404, detail="历史质控任务不存在或无访问权限")
+            filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+            if str(filters.get("rule_set_key") or "").strip() == LUXIAN_0609_RULE_SET_KEY:
+                job = await run_in_threadpool(
+                    _hydrate_luxian_canonical_batch_job_or_409,
+                    workspace=workspace,
+                    job=job,
+                )
+            verified_refs = _expected_record_refs_for_coordinates(
+                institute_id, patient_id, visit_id
+            )
+            if record_ref:
+                resolved_from_ref = await run_in_threadpool(
+                    _match_record_coordinates_in_job,
+                    workspace=workspace,
+                    job=job,
+                    record_ref=record_ref,
+                )
+                if resolved_from_ref is not None:
+                    if resolved_from_ref != (institute_id, patient_id, visit_id):
+                        raise HTTPException(status_code=400, detail="病历引用与三坐标不符")
+                    verified_refs.add(record_ref)
+                elif record_ref not in verified_refs:
+                    raise HTTPException(status_code=400, detail="病历引用与三坐标不符")
+            item = _extract_job_rule_item(
+                job=job,
+                rule_id=rule_id,
+                record_ref=record_ref,
+                institute_id=institute_id,
+                patient_id=patient_id,
+                visit_id=visit_id,
+                verified_record_refs=verified_refs,
+            )
+            effective_job_id = str(job.get("id") or requested_job_id)
+        elif result_view == "previous_valid":
+            from ..services.custom_qc_workspace_service import (
+                PreviousRecordResultAnchorChanged,
+                PreviousRecordResultConflict,
+            )
+
+            try:
+                previous = await run_in_threadpool(
+                    workspace.get_previous_valid_luxian_0609_record_result,
+                    institute_id=institute_id,
+                    patient_id=patient_id,
+                    visit_id=visit_id,
+                    anchor_job_id=anchor_job_id,
+                    **({"require_donghua_proof": True} if needs_proof else {}),
+                )
+            except PreviousRecordResultAnchorChanged:
+                raise HTTPException(
+                    status_code=409, detail="最近一次质控任务已更新，请刷新后查看"
+                ) from None
+            except PreviousRecordResultConflict as error:
+                detail = (
+                    "历史质控任务的规则范围存在冲突，无法确认可查看的历史轮次"
+                    if str(error) == "record_result_scope_conflict"
+                    else "历史质控任务的创建时间和完成时间相同，无法确认可查看的历史轮次"
+                )
+                raise HTTPException(status_code=409, detail=detail) from None
+            if str(previous.get("state") or "") != "ready":
+                raise HTTPException(status_code=404, detail="暂无可查看的历史质控结果")
+            effective_job_id = str(
+                previous.get("job_id") or previous.get("root_job_id") or requested_job_id
+            ).strip()
+            item = next(
+                (
+                    cand
+                    for cand in list(previous.get("items") or [])
+                    if isinstance(cand, dict)
+                    and str(cand.get("rule_id") or "").strip().upper() == rule_id
+                ),
+                None,
+            )
+        else:
+            latest = await run_in_threadpool(
+                workspace.get_latest_luxian_0609_record_result,
+                institute_id=institute_id,
+                patient_id=patient_id,
+                visit_id=visit_id,
+                **({"require_donghua_proof": True} if needs_proof else {}),
+            )
+            if str(latest.get("state") or "") == "not_found":
+                raise HTTPException(status_code=404, detail="该病历暂无已保存质控结果或无访问权限")
+            effective_job_id = str(
+                latest.get("job_id") or latest.get("root_job_id") or requested_job_id
+            ).strip()
+            item = next(
+                (
+                    cand
+                    for cand in list(latest.get("items") or [])
+                    if isinstance(cand, dict)
+                    and str(cand.get("rule_id") or "").strip().upper() == rule_id
+                ),
+                None,
+            )
+    elif requested_job_id and record_ref:
+        # 2B. job_id + record_ref 模式：先校验任务访问权，再服务端反解三坐标并校验病例权限
+        owner_filter = _batch_job_owner_filter(current_user)
+        job = await run_in_threadpool(
+            workspace.get_batch_job,
+            job_id=requested_job_id,
+            created_by=owner_filter,
+        )
+        if not job:
+            job = await run_in_threadpool(
+                _resolve_shared_sample_pool_latest_job,
+                workspace=workspace,
+                job_id=requested_job_id,
+                current_user=current_user,
+            )
+        if not _is_workspace_batch_job(job):
+            raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
+        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+        if str(filters.get("rule_set_key") or "").strip() == LUXIAN_0609_RULE_SET_KEY:
+            job = await run_in_threadpool(
+                _hydrate_luxian_canonical_batch_job_or_409,
+                workspace=workspace,
+                job=job,
+            )
+        resolved = await run_in_threadpool(
+            _match_record_coordinates_in_job,
+            workspace=workspace,
+            job=job,
+            record_ref=record_ref,
+        )
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="未在指定任务中定位到对应病历")
+        institute_id, patient_id, visit_id = resolved
+        needs_proof = await run_in_threadpool(
+            _authorize_remediation_copy_case_access,
+            request=request,
+            current_user=current_user,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+        )
+        effective_job_id = str(job.get("id") or requested_job_id)
+        item = _extract_job_rule_item(
+            job=job,
+            rule_id=rule_id,
+            record_ref=record_ref,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            verified_record_refs={record_ref},
+        )
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail="请提供完整病历坐标（institute_id/patient_id/visit_id）或 job_id 与 record_ref",
+        )
+
+    if item is None:
+        raise HTTPException(status_code=404, detail="该病历质控结果中没有这条质控点")
+
+    # 3. 仅在确定不合规且属于42条规则白名单时读取绑定到原 job_id 的冻结材料快照
+    frozen_material = None
+    material_source = "saved_result_only"
+    item_status = str(
+        item.get("status") or item.get("result_status") or item.get("display_status") or ""
+    ).strip().lower()
+    if (
+        rule_id in REMEDIATION_COPY_RULE_IDS
+        and item_status in {"non_compliant", "confirmed_defect", "ai_suggested_non_compliant"}
+        and effective_job_id
+    ):
+        frozen_material, material_source = await run_in_threadpool(
+            load_job_bound_frozen_material,
+            job_id=effective_job_id,
+            identity=(institute_id, patient_id, visit_id),
+            needs_donghua_proof=needs_proof,
+        )
+
+    data = build_remediation_copy_payload(
+        item=item,
+        frozen_material=frozen_material,
+        material_source=material_source,
+        job_id=effective_job_id,
+        can_read_underlying_material=True,
+    )
+    return success_response(
+        data=data,
+        message="获取质控结果修改建议成功",
         trace_id=get_trace_id(request),
     )
 

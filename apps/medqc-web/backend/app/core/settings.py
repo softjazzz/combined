@@ -212,6 +212,9 @@ class Settings(BaseSettings):
     LUXIAN_0609_025_SHADOW_ENABLED: bool = False
     # LX0609 独立准生产 API；默认关闭，人工验收后才允许显式开启。
     LUXIAN_0609_PREPRODUCTION_API_ENABLED: bool = False
+    # LX0609 质控结果修改建议与一键复制只读展示开关；绝不进入任务设置指纹或规则引擎判定。
+    LUXIAN_0609_REMEDIATION_COPY_ENABLED: bool = True
+    LUXIAN_0609_REMEDIATION_COPY_STATE_DIR: Optional[str] = None
 
     # LLM API Configuration (unified naming; compatible with legacy SICHUAN_* env vars)
     LLM_API_ENDPOINT: Optional[AnyHttpUrl] = Field(

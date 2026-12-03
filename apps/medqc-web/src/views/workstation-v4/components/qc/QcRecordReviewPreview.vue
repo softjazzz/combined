@@ -228,6 +228,7 @@
               :rule-id="item.rule_id"
               :record-context="diagnosticContext"
               dense
+              @locate-evidence="openFull(item.rule_id)"
             />
             <div class="preview-item-actions">
               <button

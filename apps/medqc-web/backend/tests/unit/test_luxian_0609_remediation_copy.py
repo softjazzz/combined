@@ -1,0 +1,1497 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.core.security import get_current_user
+from app.core.settings import clear_settings_snapshot
+from app.database import connection
+from app.database.models.v36_reports import SysUser
+from app.routers import qc_sichuan
+from app.services.case_identity import CaseRef
+from app.services.custom_qc_workspace_service import customer_safe_projection_key
+from app.services.luxian_0609 import remediation_copy_control, rule_decision_settings
+from app.services.luxian_0609.remediation_copy_registry import (
+    ALL_REMEDIATION_COPY_SPECS,
+    REMEDIATION_COPY_REGISTRY,
+    REMEDIATION_COPY_RULE_IDS,
+    default_enabled_luxian_0609_rule_ids,
+    validate_remediation_copy_registry_against_rule_master,
+)
+from app.services.luxian_0609.remediation_copy_service import (
+    SCHEMA_VERSION,
+    build_disabled_remediation_copy_payload,
+    build_remediation_copy_payload,
+)
+from app.services.luxian_0609.remediation_draft import REMEDIATION_DRAFT_RULE_IDS
+from app.services.qc_workspace.canonical_result_store import keyed_ref
+
+
+def _assert_no_middle_dot(payload: Any) -> None:
+    dumped = json.dumps(payload, ensure_ascii=False)
+    assert "·" not in dumped, f"Found disallowed middle dot in payload: {dumped}"
+
+
+def _synthetic_item(
+    rule_id: str,
+    *,
+    status: str = "non_compliant",
+    reason_code: str = "required_field_missing",
+    facts: dict[str, Any] | None = None,
+    evidence: list[dict[str, Any]] | None = None,
+    data_gap_details: dict[str, Any] | None = None,
+    findings: str = "合成质控结论",
+) -> dict[str, Any]:
+    return {
+        "rule_id": rule_id,
+        "status": status,
+        "result_status": status,
+        "display_status": status,
+        "reason_code": reason_code,
+        "findings": findings,
+        "conclusion": findings,
+        "customer_display_facts": facts or {},
+        "evidence": evidence
+        if evidence is not None
+        else [
+            {
+                "source_ref": "src_" + "a" * 24,
+                "source_type": "daily_course_record",
+                "source_label": "日常病程记录",
+                "record_time": "2026-08-10 10:00:00",
+                "evidence_excerpt": "合成文书摘录",
+            }
+        ],
+        **({"data_gap_details": data_gap_details} if data_gap_details is not None else {}),
+    }
+
+
+def _full_synthetic_frozen_material() -> dict[str, Any]:
+    """零真实 PHI 的全合成冻结材料快照。"""
+    return {
+        "protocol": "case-material-v1",
+        "schema": "cdm",
+        "tables": {
+            "inpat_registration": [
+                {
+                    "id": "reg-1",
+                    "admission_datetime": "2026-08-01 08:00:00",
+                    "discharge_datetime": "2026-08-10 14:00:00",
+                    "death_datetime": "2026-08-09 22:15:00",
+                }
+            ],
+            "admission_record": [
+                {
+                    "document_id": "adm-1",
+                    "record_time": "2026-08-01 12:00:00",
+                    "chief_complaint": "反复咳嗽伴咳痰",
+                    "present_illness_history": "患者5天前无明显诱因出现咳嗽、咳白黏痰，无咯血。",
+                    "physical_exam": "双肺呼吸音粗，右下肺可闻及少量湿啰音。",
+                    "auxiliary_exam": "门诊胸片提示右下肺斑片影。",
+                    "primary_diagnosis": "社区获得性肺炎",
+                }
+            ],
+            "first_course_record": [
+                {
+                    "document_id": "fc-1",
+                    "record_time": "2026-08-01 13:00:00",
+                    "document_title": "首次病程记录",
+                    "primary_diagnosis": "社区获得性肺炎",
+                    "differential_diagnosis": "急性支气管炎",
+                    "record_content": "患者因咳嗽咳痰5天入院，初步考虑社区获得性肺炎。",
+                }
+            ],
+            "daily_course_record": [
+                {
+                    "document_id": "dc-1",
+                    "record_time": "2026-08-03 09:00:00",
+                    "document_title": "日常病程记录",
+                    "record_content": "患者仍有咳嗽，拟行胸部CT明确肺部渗出范围，今日予化疗方案紫杉醇静脉滴注。",
+                },
+                {
+                    "document_id": "dc-2",
+                    "record_time": "2026-08-05 09:30:00",
+                    "document_title": "日常病程记录",
+                    "record_content": "患者仍有咳嗽，一般情况同前，继续当前对症支持治疗。",
+                },
+            ],
+            "senior_course_record": [
+                {
+                    "document_id": "sc-1",
+                    "record_time": "2026-08-10 09:00:00",
+                    "document_title": "副主任医师查房记录",
+                    "doctor_name": "合成上级医师",
+                    "doctor_title": "副主任医师",
+                    "record_content": "副主任医师查房评估病情稳定，各项指标好转，同意出院并门诊随访。",
+                }
+            ],
+            "death_record": [
+                {
+                    "document_id": "death-1",
+                    "record_time": "2026-08-10 09:30:00",
+                    "submit_time": "2026-08-10 10:00:00",
+                    "death_datetime": "2026-08-09 22:15:00",
+                }
+            ],
+            "rescue_record": [
+                {
+                    "document_id": "rescue-1",
+                    "rescue_end_time": "2026-08-09 22:15:00",
+                    "rescue_process": "持续胸外按压及气管插管机械通气，抢救无效宣布临床死亡。",
+                }
+            ],
+            "exam_master": [
+                {
+                    "exam_id": "exam-1",
+                    "exam_item_name": "胸部CT平扫",
+                    "exam_part": "胸部",
+                    "order_time": "2026-08-03 10:00:00",
+                    "exam_reason": "咳嗽咳痰5天，评估肺部感染范围",
+                }
+            ],
+            "exam_item_report": [
+                {
+                    "report_id": "erpt-1",
+                    "exam_item_name": "胸部CT平扫",
+                    "exam_part": "胸部",
+                    "report_datetime": "2026-08-04 11:20:00",
+                    "exam_conclusion": "右肺下叶斑片状渗出影，考虑感染性病变。",
+                    "is_positive": True,
+                }
+            ],
+            "pathology_exam_master": [
+                {
+                    "pathology_exam_id": "pm-1",
+                    "specimen_site": "右肺下叶支气管黏膜",
+                    "specimen_name": "活检组织",
+                    "sampling_status": "已送检",
+                    "submission_time": "2026-08-04 15:00:00",
+                }
+            ],
+            "pathology_exam_report": [
+                {
+                    "pathology_exam_id": "pr-1",
+                    "specimen_site": "右肺下叶",
+                    "report_datetime": "2026-08-06 16:00:00",
+                    "pathology_diagnosis": "慢性炎伴局部肉芽组织增生",
+                }
+            ],
+            "microbiology_report": [
+                {
+                    "report_id": "mic-1",
+                    "specimen_name": "痰标本",
+                    "report_datetime": "2026-08-05 14:30:00",
+                    "culture_result": "检出肺炎克雷伯菌",
+                    "susceptibility_result": "对美罗培南敏感，对头孢曲松耐药",
+                }
+            ],
+            "inpat_prescription": [
+                {
+                    "prescription_id": "rx-1",
+                    "order_type": "出院带药",
+                    "order_status": "已确认",
+                    "prescribed_datetime": "2026-08-10 11:00:00",
+                }
+            ],
+            "inpat_prescription_item": [
+                {
+                    "prescription_item_id": "rxi-1",
+                    "prescription_id": "rx-1",
+                    "generic_name": "阿莫西林胶囊",
+                    "drug_specification": "0.25g*24粒/盒",
+                    "single_dose": "0.5",
+                    "single_dose_unit": "g",
+                    "drug_apply_method": "口服",
+                    "drug_frequency": "每日3次",
+                    "duration": "共7天",
+                },
+                {
+                    "prescription_item_id": "rxi-2",
+                    "prescription_id": "rx-1",
+                    "generic_name": "氨溴索片",
+                    "drug_specification": "30mg*20片/盒",
+                    "single_dose": "30mg*20片/盒",
+                    "single_dose_unit": "",
+                    "drug_apply_method": "口服",
+                    "drug_frequency": "",
+                    "duration": "",
+                },
+            ],
+            "consultation_record": [
+                {
+                    "document_id": "cons-1",
+                    "consult_dept_name": "呼吸科",
+                    "consultation_time": "2026-08-04 10:00:00",
+                    "consultation_opinion": "1. 建议复查胸部CT；2. 建议完善痰培养及药敏；3. 建议雾化吸入化痰。",
+                }
+            ],
+            "inpat_drug_order": [
+                {
+                    "order_id": "abx-1",
+                    "order_name": "头孢曲松钠",
+                    "dose": "2g",
+                    "route": "静脉滴注",
+                    "start_time": "2026-08-01 14:00:00",
+                    "is_antimicrobial": True,
+                },
+                {
+                    "order_id": "chemo-1",
+                    "order_name": "紫杉醇注射液",
+                    "dose": "210mg",
+                    "route": "静脉滴注",
+                    "start_time": "2026-08-03 10:00:00",
+                    "is_chemotherapy": True,
+                },
+            ],
+            "drug_execution_record": [
+                {
+                    "id": "cex-1",
+                    "drug_name": "紫杉醇注射液",
+                    "actual_dose": "210mg",
+                    "execution_time": "2026-08-03 11:00:00",
+                }
+            ],
+            "vital_signs": [
+                {
+                    "id": "vs-1",
+                    "measure_time": "2026-08-04 08:00:00",
+                    "temperature": "37.1℃",
+                }
+            ],
+            "labtest_item_report": [
+                {
+                    "report_id": "lab-1",
+                    "item_name": "白细胞计数(WBC)",
+                    "result_value": "7.8×10^9/L",
+                    "report_datetime": "2026-08-04 16:00:00",
+                }
+            ],
+            "critical_value_report": [
+                {
+                    "report_id": "cv-1",
+                    "item_name": "血清钾",
+                    "critical_flag": "PH",
+                    "result_value": "6.6",
+                    "unit": "mmol/L",
+                    "report_datetime": "2026-08-04 18:00:00",
+                }
+            ],
+            "critical_value_disposition": [
+                {
+                    "id": "cvd-1",
+                    "execution_time": "2026-08-04 18:20:00",
+                    "disposition_content": "予葡萄糖酸钙静脉推注及胰岛素静滴降钾",
+                    "recheck_result": "复查血钾 5.1 mmol/L",
+                }
+            ],
+            "surgery_record": [
+                {
+                    "surgery_id": "surg-1",
+                    "preop_diagnosis": "急性胆囊炎伴结石",
+                    "surgery_name": "腹腔镜胆囊切除术",
+                    "surgery_begin_time": "2026-08-02 09:00:00",
+                    "surgery_end_time": "2026-08-02 10:30:00",
+                    "operator_name": "合成术者",
+                    "surgery_process": "顺利游离胆囊三角，夹闭切断胆囊管及胆囊动脉，完整切除胆囊。",
+                }
+            ],
+            "transfer_out_record": [
+                {
+                    "document_id": "tout-1",
+                    "transfer_datetime": "2026-08-06 14:00:00",
+                    "from_dept_name": "普通外科",
+                    "to_dept_name": "重症医学科",
+                    "transfer_reason": "术后呼吸功能支持",
+                }
+            ],
+            "procedure_execution": [
+                {
+                    "id": "proc-1",
+                    "procedure_name": "胸腔穿刺抽液术",
+                    "execution_time": "2026-08-05 15:00:00",
+                    "operator_name": "合成操作医师",
+                }
+            ],
+            "inpat_nondrug_order": [
+                {
+                    "order_id": "nord-1",
+                    "order_name": "胸部CT平扫",
+                    "exam_part": "胸部",
+                    "order_time": "2026-08-03 10:00:00",
+                }
+            ],
+            "discharge_record": [
+                {
+                    "document_id": "dis-1",
+                    "discharge_datetime": "2026-08-10 14:00:00",
+                }
+            ],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. 42-Rule Registry & Immutability Invariants
+# ---------------------------------------------------------------------------
+
+
+def test_42_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
+    validate_remediation_copy_registry_against_rule_master()
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 42
+    assert len(REMEDIATION_COPY_RULE_IDS) == 42
+    assert REMEDIATION_COPY_RULE_IDS == default_enabled_luxian_0609_rule_ids()
+
+    counts = {g: sum(1 for s in ALL_REMEDIATION_COPY_SPECS if s.group == g) for g in ("A", "B", "C", "D")}
+    assert counts == {"A": 7, "B": 12, "C": 7, "D": 16}
+
+    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 42 条注册表
+    assert REMEDIATION_DRAFT_RULE_IDS == {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04"}
+    assert REMEDIATION_COPY_RULE_IDS.isdisjoint(REMEDIATION_DRAFT_RULE_IDS)
+
+    # 开关绝不能进入任务运行设置指纹
+    assert "LUXIAN_0609_REMEDIATION_COPY_ENABLED" not in rule_decision_settings._LX0609_TASK_FLAG_NAMES
+
+
+def test_consultation_triad_stays_unsupported_by_new_copy_builder() -> None:
+    for rule_id in sorted(REMEDIATION_DRAFT_RULE_IDS):
+        payload = build_remediation_copy_payload(item=_synthetic_item(rule_id))
+        assert payload["enabled"] is True
+        assert payload["available"] is False
+        assert payload["reason"] == "rule_not_supported"
+        assert payload["can_copy"] is False
+        assert payload["mode"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# 2. Status Priority Over Rule Allowlist
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rule_id", ["LX0609-01-01-02", "LX0609-03-01-05", "LX0609-04-01-01", "LX0609-01-01-01"])
+def test_data_gap_status_always_blocks_copy_and_never_blames_doctor(rule_id: str) -> None:
+    item = _synthetic_item(
+        rule_id,
+        status="data_gap",
+        reason_code="source_readiness_unproven",
+        facts={},
+        findings="现有资料不足以确认同步完整性。",
+    )
+    payload = build_remediation_copy_payload(
+        item=item,
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["mode"] == "data_gap_verify"
+    assert payload["can_copy"] is False
+    assert payload["copy_button_label"] == ""
+    assert payload["copy_template"] is None
+    assert payload["data_gap_guidance"] is not None
+    assert payload["data_gap_guidance"]["missing_items"]
+    assert payload["data_gap_guidance"]["verify_locations"]
+    assert "覆盖" in payload["data_gap_guidance"]["coverage_unproven_notice"]
+    assert "医生未记录" not in json.dumps(payload, ensure_ascii=False)
+    _assert_no_middle_dot(payload)
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["compliant", "not_applicable", "not_executed", "technical_error", "evaluation_unknown", "uncertain"],
+)
+def test_non_actionable_statuses_never_enable_copy(status: str) -> None:
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-08-01-02", status=status),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["mode"] == "none"
+    assert payload["can_copy"] is False
+    assert payload["copy_template"] is None
+    assert payload["copy_button_label"] == ""
+    if status == "technical_error":
+        assert "技术异常" in payload["guidance"]
+    _assert_no_middle_dot(payload)
+
+
+# ---------------------------------------------------------------------------
+# 3. Exhaustive 42-Rule Coverage & Evidence-Dependent Branching
+# ---------------------------------------------------------------------------
+
+
+def test_all_42_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
+    frozen = _full_synthetic_frozen_material()
+    for spec in ALL_REMEDIATION_COPY_SPECS:
+        facts: dict[str, Any] = {}
+        if spec.rule_id == "LX0609-06-04-01":
+            facts = {
+                "events": [
+                    {
+                        "critical_item_names": ["血清钾"],
+                        "critical_flags": ["PH"],
+                        "report_time": "2026-08-04 18:00:00",
+                        "disposition_time": "2026-08-05 01:00:00",
+                        "interval_hours": 7.0,
+                        "outcome": "overdue",
+                    }
+                ]
+            }
+        elif spec.group == "D":
+            facts = {
+                "admission_time": "2026-08-01 08:00:00",
+                "record_time": "2026-08-02 12:00:00",
+                "actual_interval_hours": 28.0,
+                "threshold_hours": 24,
+                "missing_dates": ["2026-08-04"],
+                "recorded_dates": ["2026-08-01", "2026-08-05"],
+                "discharge_date": "2026-08-10",
+                "checked_dates": ["2026-08-09", "2026-08-10"],
+                "antimicrobials": ["美罗培南"],
+            }
+        payload = build_remediation_copy_payload(
+            item=_synthetic_item(spec.rule_id, status="non_compliant", facts=facts),
+            frozen_material=frozen,
+            material_source="frozen_job_snapshot",
+            job_id="job-synth-1",
+        )
+        assert payload["schema_version"] == SCHEMA_VERSION
+        assert payload["enabled"] is True
+        assert payload["available"] is True
+        assert payload["rule_id"] == spec.rule_id
+        assert payload["rule_group"] == spec.group
+        assert payload["mode"] == spec.mode
+        assert payload["target_location"]
+        assert payload["guidance"]
+        _assert_no_middle_dot(payload)
+
+        if spec.group == "D":
+            assert payload["can_copy"] is False
+            assert payload["copy_button_label"] == ""
+            assert payload["copy_template"] is None
+            assert payload["verified_facts"], f"Group D rule {spec.rule_id} should surface verification facts"
+        else:
+            assert payload["can_copy"] is True, f"Rule {spec.rule_id} should be copyable with complete synthetic material"
+            assert payload["copy_button_label"] == spec.copy_button_label
+            assert payload["copy_template"] is not None
+            assert payload["clipboard_notice"]
+            if spec.group == "C":
+                assert payload["snippet_only_notice"]
+
+
+def test_rule_01_01_02_never_fabricates_duration_or_invents_symptoms() -> None:
+    frozen_no_duration = {
+        "tables": {
+            "admission_record": [
+                {
+                    "document_id": "adm-nodur",
+                    "chief_complaint": "咳嗽",
+                    "present_illness_history": "患者近期咳嗽，无发热。",
+                    "primary_diagnosis": "急性左心衰竭",
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-01-01-02"),
+        frozen_material=frozen_no_duration,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert payload["copy_template"]["base_text"] == "咳嗽。"
+    assert "左心衰竭" not in payload["copy_template"]["base_text"]
+    assert any("绝不编造病程时长" in w for w in payload["warnings"])
+    assert any("不会为凑合第一诊断" in w for w in payload["warnings"])
+
+
+def test_rule_04_02_08_conflict_free_vs_conflicting_vs_record_time_only() -> None:
+    # 1. Conflict-free authoritative death time
+    ok_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-04-02-08"),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert ok_payload["can_copy"] is True
+    assert "2026-08-09 22:15:00" in ok_payload["copy_template"]["base_text"]
+
+    # 2. Conflicting authoritative death times -> blocked, comparison shown
+    conflict_material = {
+        "tables": {
+            "inpat_registration": [{"id": "r1", "death_datetime": "2026-08-09 22:15:00"}],
+            "death_record": [{"document_id": "d1", "death_datetime": "2026-08-09 23:05:00"}],
+        }
+    }
+    conflict_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-04-02-08"),
+        frozen_material=conflict_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert conflict_payload["can_copy"] is False
+    assert conflict_payload["copy_blocked_reason"] == "conflicting_death_time"
+    assert conflict_payload["copy_template"] is None
+    assert len(conflict_payload["comparison_rows"]) == 1
+    assert conflict_payload["comparison_rows"][0]["conflict"] is True
+
+    # 3. Record/submit/sign time ONLY -> NEVER substituted as death time
+    non_auth_material = {
+        "tables": {
+            "death_record": [
+                {
+                    "document_id": "d2",
+                    "record_time": "2026-08-10 08:00:00",
+                    "submit_time": "2026-08-10 08:10:00",
+                    "sign_time": "2026-08-10 08:15:00",
+                }
+            ]
+        }
+    }
+    missing_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-04-02-08"),
+        frozen_material=non_auth_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert missing_payload["can_copy"] is False
+    assert missing_payload["copy_blocked_reason"] == "authoritative_death_time_missing"
+
+
+def test_rule_06_02_02_strictly_distinguishes_planned_vs_sampled_vs_submitted() -> None:
+    planned_material = {
+        "tables": {
+            "daily_course_record": [
+                {
+                    "document_id": "dc-plan",
+                    "record_time": "2026-08-04 09:00:00",
+                    "specimen_site": "胃窦",
+                    "specimen_name": "黏膜组织",
+                    "record_content": "拟行胃镜下胃窦黏膜活检，拟取材送检病理。",
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-06-02-02"),
+        frozen_material=planned_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert "拟行病理取材" in payload["copy_template"]["base_text"]
+    assert "已取材" not in payload["copy_template"]["base_text"]
+    assert "已送检" not in payload["copy_template"]["base_text"]
+
+
+def test_rule_06_02_03_multi_specimen_requires_explicit_selection() -> None:
+    multi_path = {
+        "tables": {
+            "pathology_exam_report": [
+                {
+                    "pathology_exam_id": "pr-1",
+                    "specimen_site": "胃窦活检",
+                    "report_datetime": "2026-08-05 10:00:00",
+                    "pathology_diagnosis": "慢性非萎缩性胃炎",
+                },
+                {
+                    "pathology_exam_id": "pr-2",
+                    "specimen_site": "升结肠息肉",
+                    "report_datetime": "2026-08-06 10:00:00",
+                    "pathology_diagnosis": "管状腺瘤",
+                },
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-06-02-03"),
+        frozen_material=multi_path,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert payload["selection_mode"] == "single"
+    assert len(payload["candidates"]) == 2
+    assert all(c["selected_by_default"] is False for c in payload["candidates"])
+    assert payload["copy_template"]["kind"] == "candidate_join"
+
+
+def test_rule_06_03_03_susceptibility_only_when_explicitly_listed() -> None:
+    no_susc = {
+        "tables": {
+            "microbiology_report": [
+                {
+                    "report_id": "m1",
+                    "specimen_name": "血培养",
+                    "report_datetime": "2026-08-05 12:00:00",
+                    "culture_result": "未见细菌生长",
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-06-03-03"),
+        frozen_material=no_susc,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert "药敏" not in payload["copy_template"]["base_text"]
+
+    with_susc = _full_synthetic_frozen_material()
+    payload2 = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-06-03-03"),
+        frozen_material=with_susc,
+        material_source="frozen_job_snapshot",
+    )
+    assert "药敏结果：对美罗培南敏感" in payload2["copy_template"]["base_text"]
+
+
+def test_rule_08_01_02_drug_selection_no_neighbor_borrowing_and_package_spec_guard() -> None:
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-08-01-02"),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert payload["selection_mode"] == "multiple"
+    assert len(payload["candidates"]) == 2
+    assert all(c["selected_by_default"] is False for c in payload["candidates"])
+
+    med1, med2 = payload["candidates"]
+    assert med1["label"] == "阿莫西林胶囊"
+    assert "0.5g" in med1["copy_fragment"]
+    assert "每日3次" in med1["copy_fragment"]
+    assert "共7天" in med1["copy_fragment"]
+
+    # 第二味药：不得借用第一味药的“每日3次/共7天”，且包装规格“30mg*20片/盒”不得放入剂量
+    assert med2["label"] == "氨溴索片"
+    assert "每日3次" not in med2["copy_fragment"]
+    assert "共7天" not in med2["copy_fragment"]
+    assert "30mg*20片/盒" not in med2["copy_fragment"]
+    assert "[剂量/单位请医师核对]" in med2["copy_fragment"]
+    assert any("包装规格" in w for w in med2["warnings"])
+    assert any(f["doubtful"] is True for f in payload["verified_facts"])
+
+
+def test_rule_03_01_05_per_opinion_status_controls_never_claim_executed_by_default() -> None:
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-03-01-05"),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert len(payload["confirm_fields"]) == 3
+    for cf in payload["confirm_fields"]:
+        assert cf["kind"] == "opinion_status"
+        assert cf["default_value"] == ""
+        assert cf["reason_required_when"] == "not_adopted"
+        option_labels = [opt["label"] for opt in cf["options"]]
+        assert option_labels == ["已执行", "已安排", "未采纳及原因"]
+    assert payload["copy_template"]["kind"] == "opinion_list"
+
+
+def test_rule_05_02_01_order_only_restricts_text_to_order_statement() -> None:
+    order_only_material = {
+        "tables": {
+            "inpat_drug_order": [
+                {
+                    "order_id": "chemo-only",
+                    "order_name": "卡培他滨片",
+                    "dose": "1.5g",
+                    "route": "口服",
+                    "order_time": "2026-08-03 10:00:00",
+                    "is_chemotherapy": True,
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-05-02-01"),
+        frozen_material=order_only_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert payload["copy_template"]["template"].startswith("医嘱为：")
+    assert any("仅见" in w or "医嘱为" in w for w in payload["warnings"])
+
+
+def test_rule_06_01_02_never_reverse_infers_reason_from_exam_conclusion() -> None:
+    no_reason_material = {
+        "tables": {
+            "exam_master": [
+                {
+                    "exam_id": "ex-nr",
+                    "exam_item_name": "头颅MRI平扫",
+                    "order_time": "2026-08-03 10:00:00",
+                }
+            ],
+            "exam_item_report": [
+                {
+                    "report_id": "er-nr",
+                    "exam_item_name": "头颅MRI平扫",
+                    "report_datetime": "2026-08-04 10:00:00",
+                    "exam_conclusion": "左侧基底节区腔隙性脑梗死",
+                }
+            ],
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-06-01-02"),
+        frozen_material=no_reason_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert payload["confirm_fields"][0]["default_value"] == ""
+    assert "腔隙性脑梗死" not in json.dumps(payload["confirm_fields"], ensure_ascii=False)
+    assert any("倒推" in w for w in payload["warnings"])
+
+
+def test_rule_08_02_02_window_opinion_copyable_vs_missing_opinion_blocked_vs_data_gap() -> None:
+    # 1. Clear superior physician opinion in window -> copyable
+    ok_payload = build_remediation_copy_payload(
+        item=_synthetic_item(
+            "LX0609-08-02-02",
+            facts={"discharge_date": "2026-08-10", "checked_dates": ["2026-08-09", "2026-08-10"]},
+        ),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert ok_payload["can_copy"] is True
+    assert "合成上级医师" in ok_payload["confirm_fields"][0]["default_value"]
+
+    # 2. No verifiable superior physician opinion in window -> blocked, NEVER generates “上级医师同意出院”
+    no_opinion_material = {
+        "tables": {
+            "discharge_record": [{"document_id": "dis-2", "discharge_datetime": "2026-08-10 14:00:00"}],
+            "daily_course_record": [
+                {
+                    "document_id": "dc-plain",
+                    "record_time": "2026-08-10 08:30:00",
+                    "document_title": "日常病程记录",
+                    "record_content": "患者今日精神可，继续观察。",
+                }
+            ],
+        }
+    }
+    blocked = build_remediation_copy_payload(
+        item=_synthetic_item(
+            "LX0609-08-02-02",
+            facts={"discharge_date": "2026-08-10", "checked_dates": ["2026-08-09", "2026-08-10"]},
+        ),
+        frozen_material=no_opinion_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert blocked["can_copy"] is False
+    assert blocked["copy_blocked_reason"] == "no_verifiable_senior_opinion_in_window"
+    assert blocked["copy_template"] is None
+    assert blocked["data_gap_guidance"] is not None
+
+    # 3. data_gap (case 03 style) -> verify-only
+    gap_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-08-02-02", status="data_gap", reason_code="semantic_extraction_unresolved"),
+        frozen_material=no_opinion_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert gap_payload["mode"] == "data_gap_verify"
+    assert gap_payload["can_copy"] is False
+
+
+def test_rule_10_02_02_and_10_03_01_order_only_vs_execution_proof() -> None:
+    # 10-02-02 order only -> may ONLY cite order
+    transfer_order_only = {
+        "tables": {
+            "inpat_nondrug_order": [
+                {
+                    "order_id": "tr-ord-1",
+                    "order_name": "转入心内科",
+                    "order_time": "2026-08-06 11:00:00",
+                }
+            ]
+        }
+    }
+    tr_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-10-02-02"),
+        frozen_material=transfer_order_only,
+        material_source="frozen_job_snapshot",
+    )
+    assert tr_payload["can_copy"] is True
+    assert "仅见转科医嘱" in tr_payload["copy_template"]["base_text"]
+
+    # 10-03-01 order only -> NEVER generates procedure process, can_copy=False
+    proc_order_only = {
+        "tables": {
+            "inpat_nondrug_order": [
+                {
+                    "order_id": "pr-ord-1",
+                    "order_name": "腰椎穿刺术",
+                    "order_time": "2026-08-05 10:00:00",
+                }
+            ]
+        }
+    }
+    pr_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-10-03-01"),
+        frozen_material=proc_order_only,
+        material_source="frozen_job_snapshot",
+    )
+    assert pr_payload["can_copy"] is False
+    assert pr_payload["copy_blocked_reason"] == "order_only_no_execution_proof"
+    assert pr_payload["copy_template"] is None
+
+
+def test_rule_12_01_02_new_material_vs_no_new_material_blocks_auto_rewrite() -> None:
+    # With new exam/lab between dc-1 (08-03) and dc-2 (08-05) -> copyable new changes only
+    with_new = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-12-01-02"),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert with_new["can_copy"] is True
+    assert len(with_new["comparison_rows"]) == 1
+    assert with_new["candidates"]
+
+    # Without any new material between two records -> blocked, NO auto-rewrite
+    no_new_material = {
+        "tables": {
+            "daily_course_record": [
+                {"document_id": "dc-a", "record_time": "2026-08-03 09:00:00", "record_content": "病情同前。"},
+                {"document_id": "dc-b", "record_time": "2026-08-04 09:00:00", "record_content": "病情同前。"},
+            ]
+        }
+    }
+    blocked = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-12-01-02"),
+        frozen_material=no_new_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert blocked["can_copy"] is False
+    assert blocked["copy_blocked_reason"] == "no_new_evidence_backed_changes"
+    assert blocked["copy_template"] is None
+    assert any("严禁自动改写或降重" in w for w in blocked["warnings"])
+
+
+def test_unauthorized_material_read_downgrades_to_guidance_without_leaking_raw_content() -> None:
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-08-01-02"),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+        can_read_underlying_material=False,
+    )
+    assert payload["mode"] == "guidance_only"
+    assert payload["can_copy"] is False
+    assert payload["copy_blocked_reason"] == "material_read_unauthorized"
+    assert payload["verified_facts"] == []
+    assert payload["candidates"] == []
+    assert "阿莫西林胶囊" not in json.dumps(payload, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# 4. Feature Switch Store + Router Endpoints + Permissions + Historical Binding
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def isolated_switch_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("LUXIAN_0609_REMEDIATION_COPY_STATE_DIR", str(tmp_path / "switch"))
+    monkeypatch.setenv("LUXIAN_0609_REMEDIATION_COPY_ENABLED", "true")
+    clear_settings_snapshot()
+    yield tmp_path / "switch"
+    clear_settings_snapshot()
+
+
+@pytest.fixture
+def persistent_accounts(monkeypatch):
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    SysUser.__table__.create(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions.begin() as session:
+        session.add_all(
+            [
+                SysUser(id="u-admin", username="admin", display_name="管理员", role="admin", institute_id=None, is_active=True),
+                SysUser(id="u-qc_manager", username="qc_manager", display_name="质控经理", role="qc_manager", institute_id="H1", is_active=True),
+                SysUser(id="u-dept_qc", username="dept_qc", display_name="科室质控", role="dept_qc", institute_id="H1", department="呼吸内科", is_active=True),
+                SysUser(id="u-doctor", username="doctor", display_name="医生", role="doctor", institute_id="H1", department="呼吸内科", is_active=True),
+                SysUser(id="u-reviewer", username="reviewer", display_name="复核员", role="reviewer", institute_id="H1", is_active=True),
+                SysUser(id="u-demo", username="demo", display_name="演示账号", role="admin", institute_id="H1", is_active=True),
+            ]
+        )
+    monkeypatch.setattr(connection, "SessionLocal", sessions)
+    yield sessions
+    engine.dispose()
+
+
+def _make_client(monkeypatch, user_dict: dict[str, Any], workspace_obj: Any = None) -> TestClient:
+    app = FastAPI()
+    app.include_router(qc_sichuan.router)
+    app.dependency_overrides[get_current_user] = lambda: user_dict
+    if workspace_obj is not None:
+        monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace_obj)
+    return TestClient(app)
+
+
+def test_switch_store_persistence_and_revision_conflict(isolated_switch_dir) -> None:
+    ctrl, source = remediation_copy_control.load_remediation_copy_control()
+    assert ctrl.enabled is True
+    assert ctrl.revision == 0
+    assert source == "environment"
+
+    updated = remediation_copy_control.save_remediation_copy_control(
+        enabled=False, actor="u-admin", expected_revision=0
+    )
+    assert updated.enabled is False
+    assert updated.revision == 1
+    assert remediation_copy_control.is_remediation_copy_enabled() is False
+
+    with pytest.raises(remediation_copy_control.RemediationCopyControlConflict):
+        remediation_copy_control.save_remediation_copy_control(
+            enabled=True, actor="u-admin", expected_revision=0
+        )
+
+
+def test_switch_endpoints_permissions_and_off_short_circuit(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    class _ForbiddenWorkspace:
+        def get_latest_luxian_0609_record_result(self, **_kwargs):
+            pytest.fail("开关关闭时绝不允许读取保存结果")
+
+    # 1. Manager can read (can_manage=True) and toggle OFF
+    admin_client = _make_client(
+        monkeypatch,
+        {"id": "u-admin", "roles": ["admin"], "email": "admin@example.test"},
+        _ForbiddenWorkspace(),
+    )
+    get_res = admin_client.get("/api/v1/qc/sichuan/workspace/remediation-copy/settings")
+    assert get_res.status_code == 200
+    assert get_res.json()["data"]["enabled"] is True
+    assert get_res.json()["data"]["can_manage"] is True
+
+    put_off = admin_client.put(
+        "/api/v1/qc/sichuan/workspace/remediation-copy/settings",
+        json={"enabled": False, "expected_revision": 0},
+    )
+    assert put_off.status_code == 200
+    assert put_off.json()["data"]["enabled"] is False
+    assert put_off.json()["data"]["revision"] == 1
+
+    # Stale revision -> 409
+    stale = admin_client.put(
+        "/api/v1/qc/sichuan/workspace/remediation-copy/settings",
+        json={"enabled": True, "expected_revision": 0},
+    )
+    assert stale.status_code == 409
+
+    # 2. When OFF, POST /workspace/remediation-copy short-circuits with feature_disabled
+    off_resp = admin_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-08-01-02",
+            "institute_id": "H1",
+            "patient_id": "P1",
+            "visit_id": "V1",
+        },
+    )
+    assert off_resp.status_code == 200
+    off_data = off_resp.json()["data"]
+    assert off_data == build_disabled_remediation_copy_payload("LX0609-08-01-02")
+    assert off_data["enabled"] is False
+    assert off_data["available"] is False
+    assert off_data["reason"] == "feature_disabled"
+    assert off_data["can_copy"] is False
+
+    # 3. dept_qc, doctor, and restricted demo account cannot toggle switch (403) and get can_manage=False
+    for user in (
+        {"id": "u-dept_qc", "roles": ["dept_qc"], "email": "dept@example.test"},
+        {"id": "u-doctor", "roles": ["doctor"], "email": "doc@example.test"},
+        {"id": "u-demo", "roles": ["admin"], "is_demo_account": True, "email": "demo@example.test"},
+    ):
+        client = _make_client(monkeypatch, user)
+        r_get = client.get("/api/v1/qc/sichuan/workspace/remediation-copy/settings")
+        assert r_get.status_code == 200
+        assert r_get.json()["data"]["can_manage"] is False
+        r_put = client.put(
+            "/api/v1/qc/sichuan/workspace/remediation-copy/settings",
+            json={"enabled": True},
+        )
+        assert r_put.status_code == 403
+
+
+def test_endpoint_enforces_cross_institute_and_role_permissions_before_result_load(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    class _TrapWorkspace:
+        def get_latest_luxian_0609_record_result(self, **_kwargs):
+            pytest.fail("越权请求不得进入结果读取")
+
+    # Cross-institute qc_manager (H1 asking for H2) -> 403 before workspace read
+    mgr_client = _make_client(
+        monkeypatch,
+        {"id": "u-qc_manager", "roles": ["qc_manager"], "email": "mgr@example.test"},
+        _TrapWorkspace(),
+    )
+    resp = mgr_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-08-01-02",
+            "institute_id": "H2",
+            "patient_id": "P1",
+            "visit_id": "V1",
+        },
+    )
+    assert resp.status_code == 403
+
+    # Unauthorized role (reviewer) -> 403
+    rev_client = _make_client(
+        monkeypatch,
+        {"id": "u-reviewer", "roles": ["reviewer"], "email": "rev@example.test"},
+        _TrapWorkspace(),
+    )
+    resp2 = rev_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-08-01-02",
+            "institute_id": "H1",
+            "patient_id": "P1",
+            "visit_id": "V1",
+        },
+    )
+    assert resp2.status_code == 403
+
+
+def test_endpoint_historical_job_material_binding_and_record_ref_no_coordinate_echo(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    projection_key = customer_safe_projection_key()
+    case_ref = CaseRef(institute_id="H1", patient_id="SYNTH-P-99", visit_id="SYNTH-V-88")
+    rec_ref = keyed_ref("rec", case_ref.as_key(), hmac_key=projection_key)
+
+    from app.services.sample_validation_rule_sets import WORKSPACE_BATCH_DRAFT_IDS
+
+    class _JobWorkspace:
+        def get_batch_job(self, *, job_id: str, created_by=None):
+            return {
+                "id": job_id,
+                "draft_id": next(iter(WORKSPACE_BATCH_DRAFT_IDS)),
+                "created_by": "u-qc_manager",
+                "job_type": "sichuan_batch_qc",
+                "filters": {
+                    "rule_set_key": "other_test_set",
+                    "record_refs": [case_ref.as_dict()],
+                },
+                "items": [
+                    {
+                        **_synthetic_item("LX0609-08-01-02"),
+                        "record_ref": rec_ref,
+                    }
+                ],
+            }
+
+        def list_record_result_case_refs(self, *, job_id: str):
+            return [case_ref]
+
+    loaded_calls: list[tuple[str, tuple[str, str, str]]] = []
+
+    def _fake_load_frozen(*, job_id: str, identity: tuple[str, str, str], needs_donghua_proof: bool = False):
+        loaded_calls.append((job_id, identity))
+        if job_id == "job-with-frozen":
+            return _full_synthetic_frozen_material(), "frozen_job_snapshot"
+        return None, "saved_result_only"
+
+    monkeypatch.setattr(qc_sichuan, "load_job_bound_frozen_material", _fake_load_frozen)
+
+    mgr_client = _make_client(
+        monkeypatch,
+        {"id": "u-qc_manager", "roles": ["qc_manager"], "email": "mgr@example.test"},
+        _JobWorkspace(),
+    )
+
+    # 1. Historical job WITH retained frozen snapshot -> uses frozen snapshot, never echoes raw patient_id/visit_id
+    res1 = mgr_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={"rule_id": "LX0609-08-01-02", "job_id": "job-with-frozen", "record_ref": rec_ref},
+    )
+    assert res1.status_code == 200, res1.text
+    body1 = res1.json()["data"]
+    assert body1["material_source"] == "frozen_job_snapshot"
+    assert body1["can_copy"] is True
+    assert loaded_calls[-1] == ("job-with-frozen", ("H1", "SYNTH-P-99", "SYNTH-V-88"))
+    dumped1 = json.dumps(body1, ensure_ascii=False)
+    assert "SYNTH-P-99" not in dumped1
+    assert "SYNTH-V-88" not in dumped1
+
+    # 2. Historical job WITHOUT frozen snapshot -> never falls back to live EMR; blocks copy cleanly
+    res2 = mgr_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={"rule_id": "LX0609-08-01-02", "job_id": "job-without-frozen", "record_ref": rec_ref},
+    )
+    assert res2.status_code == 200, res2.text
+    body2 = res2.json()["data"]
+    assert body2["material_source"] == "saved_result_only"
+    assert body2["can_copy"] is False
+    assert body2["copy_blocked_reason"] == "historical_material_snapshot_missing"
+
+
+def test_existing_consultation_draft_endpoint_remains_unchanged_even_when_switch_off(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    # Turn NEW 42-rule switch OFF
+    remediation_copy_control.save_remediation_copy_control(enabled=False, actor="u-admin")
+
+    class _LatestDraftWorkspace:
+        def get_latest_luxian_0609_record_result(self, **_kwargs):
+            return {
+                "state": "ready",
+                "items": [_synthetic_item("LX0609-03-01-01")],
+            }
+
+    async def _fake_generate_draft(*, item):
+        return {"available": True, "rule_id": item["rule_id"], "draft": "拟按会诊意见完善相关检查。"}
+
+    monkeypatch.setattr(qc_sichuan, "generate_remediation_draft", _fake_generate_draft)
+    admin_client = _make_client(
+        monkeypatch,
+        {"id": "u-admin", "roles": ["admin"], "email": "admin@example.test"},
+        _LatestDraftWorkspace(),
+    )
+    resp = admin_client.post(
+        "/api/v1/qc/sichuan/workspace/records/V1/latest-result/remediation-draft",
+        params={"institute_id": "H1", "patient_id": "P1"},
+        json={"rule_id": "LX0609-03-01-01"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"]["available"] is True
+    assert resp.json()["data"]["rule_id"] == "LX0609-03-01-01"
+
+
+def test_department_readonly_role_scope_and_previous_valid_view(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    from fastapi import HTTPException
+    from app.services import doctor_case_scope
+
+    class _FakeDeptScope:
+        is_department_scope = True
+        institute_id = "H1"
+        department = "呼吸内科"
+
+        def require_case(self, institute_id: str, patient_id: str, visit_id: str) -> None:
+            if visit_id != "V-OWN-DEPT":
+                raise HTTPException(status_code=403, detail="无权访问其他科室病历")
+
+    monkeypatch.setattr(
+        doctor_case_scope,
+        "resolve_saved_result_department_scope",
+        lambda _actor_id: _FakeDeptScope(),
+    )
+
+    class _PrevValidWorkspace:
+        def get_previous_valid_luxian_0609_record_result(self, **_kwargs):
+            return {
+                "state": "ready",
+                "job_id": "job-prev-1",
+                "items": [_synthetic_item("LX0609-04-02-08")],
+            }
+
+    monkeypatch.setattr(
+        qc_sichuan,
+        "load_job_bound_frozen_material",
+        lambda **kwargs: (_full_synthetic_frozen_material(), "frozen_job_snapshot"),
+    )
+    dept_client = _make_client(
+        monkeypatch,
+        {"id": "u-dept_qc", "roles": ["dept_qc"], "email": "dept@example.test"},
+        _PrevValidWorkspace(),
+    )
+
+    # Outside department -> 403 before result read
+    denied = dept_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-04-02-08",
+            "institute_id": "H1",
+            "patient_id": "P1",
+            "visit_id": "V-OTHER-DEPT",
+            "result_view": "previous_valid",
+        },
+    )
+    assert denied.status_code == 403
+
+    # Inside department -> 200 with historical job-bound frozen material
+    allowed = dept_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-04-02-08",
+            "institute_id": "H1",
+            "patient_id": "P1",
+            "visit_id": "V-OWN-DEPT",
+            "result_view": "previous_valid",
+        },
+    )
+    assert allowed.status_code == 200, allowed.text
+    data = allowed.json()["data"]
+    assert data["can_copy"] is True
+    assert data["job_id"] == "job-prev-1"
+    assert data["material_source"] == "frozen_job_snapshot"
+
+
+def test_enforce_default_auth_allows_clinical_roles_read_and_denies_switch_write(
+    monkeypatch, isolated_switch_dir
+) -> None:
+    """Finding #1 regression: production enforce_default_auth middleware for dept_qc/dept_director/qc_staff+dept_qc/doctor."""
+    from fastapi import Depends, HTTPException
+    from app.core import access_control
+    from app.core.security import create_access_token
+    from app.services import clinical_sources, doctor_case_scope
+    from app.services.doctor_case_scope import DepartmentCaseScope, DoctorCaseScope
+
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    SysUser.__table__.create(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions.begin() as session:
+        session.add_all(
+            [
+                SysUser(id="u-dqc", username="dqc", display_name="科室质控", role="dept_qc", institute_id="H1", department="呼吸内科", is_active=True),
+                SysUser(id="u-ddir", username="ddir", display_name="科室主任", role="dept_director", institute_id="H1", department="呼吸内科", is_active=True),
+                SysUser(id="u-dual", username="dual", display_name="兼任质控", role="qc_staff", roles_json=json.dumps(["qc_staff", "dept_qc"]), institute_id="H1", department="呼吸内科", is_active=True),
+                SysUser(id="u-doc", username="doc", display_name="经治医生", role="doctor", institute_id="H1", department="呼吸内科", is_active=True),
+            ]
+        )
+    monkeypatch.setattr(connection, "SessionLocal", sessions)
+    monkeypatch.setattr(clinical_sources, "prepare_request", lambda _req: None)
+    async def _noop_prepare_task(_req):
+        return None
+    monkeypatch.setattr(clinical_sources, "prepare_task_material_request", _noop_prepare_task)
+
+    def _fake_dept_scope(actor_id: str):
+        class _ScopedDept(DepartmentCaseScope):
+            def require_case(self, institute_id, patient_id, visit_id):
+                if visit_id != "V-IN-SCOPE":
+                    raise HTTPException(403, "仅可查看本科室病历")
+                return {"institute_id": institute_id, "patient_id": patient_id, "visit_id": visit_id}
+        return _ScopedDept(institute_id="H1", department="呼吸内科")
+
+    def _fake_doc_scope(actor_id: str):
+        return DoctorCaseScope(
+            institute_id="H1",
+            department="呼吸内科",
+            doctor_name="经治医生",
+            case_refs=frozenset({("H1", "P1", "V-IN-SCOPE")}),
+        )
+
+    monkeypatch.setattr(doctor_case_scope, "resolve_department_case_scope", _fake_dept_scope)
+    monkeypatch.setattr(doctor_case_scope, "resolve_saved_result_department_scope", _fake_dept_scope)
+    monkeypatch.setattr(doctor_case_scope, "resolve_doctor_case_scope", _fake_doc_scope)
+
+    class _LatestWorkspace:
+        def get_latest_luxian_0609_record_result(self, **_kwargs):
+            return {"state": "ready", "job_id": "job-auth-1", "items": [_synthetic_item("LX0609-04-02-08")]}
+
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: _LatestWorkspace())
+    monkeypatch.setattr(
+        qc_sichuan,
+        "load_job_bound_frozen_material",
+        lambda **_kwargs: (_full_synthetic_frozen_material(), "frozen_job_snapshot"),
+    )
+
+    app = FastAPI(dependencies=[Depends(access_control.enforce_default_auth)])
+    app.include_router(qc_sichuan.router)
+    client = TestClient(app)
+
+    user_map = {
+        "u-dqc": {"id": "u-dqc", "roles": ["dept_qc"], "email": "dqc@example.test"},
+        "u-ddir": {"id": "u-ddir", "roles": ["dept_director"], "email": "ddir@example.test"},
+        "u-dual": {"id": "u-dual", "roles": ["qc_staff", "dept_qc"], "email": "dual@example.test"},
+        "u-doc": {"id": "u-doc", "roles": ["doctor"], "email": "doc@example.test"},
+    }
+    monkeypatch.setattr(
+        access_control,
+        "resolve_current_user_from_token",
+        lambda token: user_map[token],
+    )
+
+    try:
+        for uid in ("u-dqc", "u-ddir", "u-dual", "u-doc"):
+            headers = {"Authorization": f"Bearer {uid}"}
+            # 1. Read switch status -> 200, can_manage=False
+            r_get = client.get("/api/v1/qc/sichuan/workspace/remediation-copy/settings", headers=headers)
+            assert r_get.status_code == 200, f"{uid} GET settings failed: {r_get.text}"
+            assert r_get.json()["data"]["can_manage"] is False
+            # 2. Write switch status -> 403
+            r_put = client.put(
+                "/api/v1/qc/sichuan/workspace/remediation-copy/settings",
+                headers=headers,
+                json={"enabled": False},
+            )
+            assert r_put.status_code == 403, f"{uid} PUT settings should be 403"
+            # 3. Out-of-scope remediation-copy -> 403
+            r_deny = client.post(
+                "/api/v1/qc/sichuan/workspace/remediation-copy",
+                headers=headers,
+                json={"rule_id": "LX0609-04-02-08", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-OUT-OF-SCOPE"},
+            )
+            assert r_deny.status_code == 403, f"{uid} out-of-scope POST should be 403"
+            # 4. In-scope remediation-copy -> 200
+            r_ok = client.post(
+                "/api/v1/qc/sichuan/workspace/remediation-copy",
+                headers=headers,
+                json={"rule_id": "LX0609-04-02-08", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-IN-SCOPE"},
+            )
+            assert r_ok.status_code == 200, f"{uid} in-scope POST failed: {r_ok.text}"
+            assert r_ok.json()["data"]["can_copy"] is True
+    finally:
+        engine.dispose()
+
+
+def test_stale_management_role_claim_cannot_bypass_persistent_dept_scope(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    """Finding #2 regression: persistent dept_qc with stale admin claim in current_user cannot skip DepartmentCaseScope."""
+    from fastapi import HTTPException
+    from app.services import doctor_case_scope
+
+    class _TrapWorkspace:
+        def get_latest_luxian_0609_record_result(self, **_kwargs):
+            pytest.fail("越权请求不得绕过持久科室范围读取结果")
+
+    class _StrictDeptScope:
+        is_department_scope = True
+        institute_id = "H1"
+        department = "呼吸内科"
+
+        def require_case(self, institute_id, patient_id, visit_id):
+            raise HTTPException(403, "仅可查看本科室病历")
+
+    monkeypatch.setattr(
+        doctor_case_scope,
+        "resolve_saved_result_department_scope",
+        lambda _actor_id: _StrictDeptScope(),
+    )
+
+    # Persistent DB user u-dept_qc ONLY has dept_qc, even though request user dict carries stale 'admin'
+    client = _make_client(
+        monkeypatch,
+        {"id": "u-dept_qc", "roles": ["admin", "dept_qc"], "email": "dept@example.test"},
+        _TrapWorkspace(),
+    )
+    resp = client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={"rule_id": "LX0609-04-02-08", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-OTHER-DEPT"},
+    )
+    assert resp.status_code == 403
+
+
+def test_job_view_rejects_cross_patient_record_ref_mismatch_and_previous_valid_409(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    """Findings #3 & #6 regressions: reject mismatched record_ref vs 3-coords; map previous_valid conflicts to 409."""
+    from app.services.custom_qc_workspace_service import (
+        PreviousRecordResultAnchorChanged,
+        PreviousRecordResultConflict,
+    )
+    from app.services.sample_validation_rule_sets import WORKSPACE_BATCH_DRAFT_IDS
+
+    projection_key = customer_safe_projection_key()
+    case_a = CaseRef(institute_id="H1", patient_id="PAT-A", visit_id="VIS-1")
+    case_b = CaseRef(institute_id="H1", patient_id="PAT-B", visit_id="VIS-2")
+    ref_a = keyed_ref("rec", case_a.as_key(), hmac_key=projection_key)
+    ref_b = keyed_ref("rec", case_b.as_key(), hmac_key=projection_key)
+
+    class _MultiPatientWorkspace:
+        def __init__(self, prev_exc=None):
+            self._prev_exc = prev_exc
+
+        def get_batch_job(self, *, job_id: str, created_by=None):
+            return {
+                "id": job_id,
+                "draft_id": next(iter(WORKSPACE_BATCH_DRAFT_IDS)),
+                "created_by": "u-qc_manager",
+                "filters": {"rule_set_key": "other_test_set", "record_refs": [case_a.as_dict(), case_b.as_dict()]},
+                "items": [
+                    {**_synthetic_item("LX0609-08-01-02"), "record_ref": ref_a},
+                    {**_synthetic_item("LX0609-08-01-02"), "record_ref": ref_b},
+                ],
+            }
+
+        def list_record_result_case_refs(self, *, job_id: str):
+            return [case_a, case_b]
+
+        def get_previous_valid_luxian_0609_record_result(self, **_kwargs):
+            raise self._prev_exc
+
+    mgr_client = _make_client(
+        monkeypatch,
+        {"id": "u-qc_manager", "roles": ["qc_manager"], "email": "mgr@example.test"},
+        _MultiPatientWorkspace(),
+    )
+
+    # Finding #3: Patient A's 3-coords + Patient B's record_ref -> 400 mismatch
+    mismatch = mgr_client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-08-01-02",
+            "institute_id": "H1",
+            "patient_id": "PAT-A",
+            "visit_id": "VIS-1",
+            "job_id": "job-multi-1",
+            "record_ref": ref_b,
+            "result_view": "job",
+        },
+    )
+    assert mismatch.status_code == 400
+
+    # Finding #6: PreviousRecordResultAnchorChanged & PreviousRecordResultConflict -> HTTP 409
+    for exc in (PreviousRecordResultAnchorChanged(), PreviousRecordResultConflict("record_result_scope_conflict")):
+        conflict_client = _make_client(
+            monkeypatch,
+            {"id": "u-qc_manager", "roles": ["qc_manager"], "email": "mgr@example.test"},
+            _MultiPatientWorkspace(prev_exc=exc),
+        )
+        res = conflict_client.post(
+            "/api/v1/qc/sichuan/workspace/remediation-copy",
+            json={
+                "rule_id": "LX0609-04-02-08",
+                "institute_id": "H1",
+                "patient_id": "PAT-A",
+                "visit_id": "VIS-1",
+                "result_view": "previous_valid",
+                "anchor_job_id": "job-old",
+            },
+        )
+        assert res.status_code == 409
+
+
+def test_cancelled_or_non_discharge_prescriptions_and_conclusionless_exam_master_excluded() -> None:
+    """Findings #4 & #5 regressions: never leak cancelled/inpatient Rx items; never emit exam_master order row as formal report."""
+    # Finding #4: all headers cancelled or non-discharge -> 0 candidates, can_copy=False
+    cancelled_rx_material = {
+        "tables": {
+            "inpat_prescription": [
+                {"prescription_id": "rx-cancel", "order_type": "出院带药", "order_status": "作废"},
+                {"prescription_id": "rx-inpat", "order_type": "长期医嘱", "order_status": "已确认"},
+            ],
+            "inpat_prescription_item": [
+                {"prescription_item_id": "i1", "prescription_id": "rx-cancel", "generic_name": "已作废药品", "single_dose": "10", "single_dose_unit": "mg"},
+                {"prescription_item_id": "i2", "prescription_id": "rx-inpat", "generic_name": "住院长期药品", "single_dose": "20", "single_dose_unit": "mg"},
+            ],
+        }
+    }
+    rx_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-08-01-02"),
+        frozen_material=cancelled_rx_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert rx_payload["can_copy"] is False
+    assert rx_payload["candidates"] == []
+    assert "已作废药品" not in json.dumps(rx_payload, ensure_ascii=False)
+    assert "住院长期药品" not in json.dumps(rx_payload, ensure_ascii=False)
+
+    # Finding #5: _full_synthetic_frozen_material() has 1 exam_master (no conclusion) + 1 exam_item_report -> MUST emit only 1 formal report
+    img_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-06-01-04"),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+    )
+    assert img_payload["can_copy"] is True
+    assert len(img_payload["candidates"]) == 1
+    assert img_payload["selection_mode"] == "none"
+    assert img_payload["copy_template"]["kind"] == "static"
+
+
