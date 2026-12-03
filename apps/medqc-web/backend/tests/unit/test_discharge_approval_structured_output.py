@@ -65,7 +65,7 @@ class FixedClient:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content,reason,fenced", [
     ("", "json_empty", False),
-    ("```json\n{}\n```", "json_decode_error", True),
+    ("```json\n{invalid}\n```", "json_decode_error", True),
     ('{} PRIVATE-EXTRA-SENTINEL', "json_extra_data", False),
     ('{"private":"PRIVATE-SENTINEL",}', "json_decode_error", False),
     ('{"private":"PRIVATE-SENTINEL}', "json_unterminated_string", False),
@@ -81,6 +81,24 @@ async def test_safe_json_metadata_does_not_log_content_or_retry(content, reason,
     assert "json_line=" in caplog.text and "json_column=" in caplog.text and "json_position=" in caplog.text
     assert "PRIVATE" not in caplog.text and DOCUMENTS[0].text not in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix,suffix,expected_state", [
+    ("```json\n", "\n```", "ready"),
+    ("```\n", "\n```", "ready"),
+    ("说明：\n```json\n", "\n```", "technical_error"),
+    ("```json\n", "\n```\n附言", "technical_error"),
+])
+async def test_complete_code_fence_is_unwrapped_while_prose_around_fence_is_rejected(prefix, suffix, expected_state):
+    body = json.dumps(PAYLOAD, ensure_ascii=False)
+    client = FixedClient(f"{prefix}{body}{suffix}")
+    result = await module.extract_discharge_approval(DOCUMENTS, client)
+    assert result.state == expected_state
+    if expected_state == "ready":
+        assert result.assertions[0].quote == DOCUMENTS[0].text
+    else:
+        assert result.reason_code == "model_invalid_output" and not result.assertions
 
 
 @pytest.mark.asyncio
