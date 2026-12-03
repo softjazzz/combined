@@ -1611,5 +1611,114 @@ def test_clinical_sources_prepare_request_allows_remediation_copy_when_cdm_disab
         assert getattr(req.state, "clinical_source", None) is not None
 
 
+def test_terminal_batch_job_cache_reuses_hydrated_job_without_bypassing_case_authz(
+    monkeypatch, isolated_switch_dir, persistent_accounts
+) -> None:
+    """Performance cache must reuse terminal batch job hydration & indexing while always enforcing per-case authz."""
+    qc_sichuan.clear_remediation_copy_job_cache()
+    from app.services.sample_validation_rule_sets import WORKSPACE_BATCH_DRAFT_IDS
+
+    get_calls = 0
+
+    class _CountingTerminalWorkspace:
+        def get_batch_job(self, *, job_id: str, created_by=None):
+            nonlocal get_calls
+            get_calls += 1
+            return {
+                "id": job_id,
+                "status": "completed",
+                "draft_id": next(iter(WORKSPACE_BATCH_DRAFT_IDS)),
+                "created_by": "u-qc_manager",
+                "job_type": "sichuan_batch_qc",
+                "filters": {
+                    "rule_set_key": "other_test_set",
+                    "record_refs": [
+                        {"institute_id": "H1", "patient_id": "P1", "visit_id": "V1"},
+                    ],
+                },
+                "items": [
+                    {**_synthetic_item("LX0609-08-01-02"), "institute_id": "H1", "patient_id": "P1", "visit_id": "V1"},
+                    {**_synthetic_item("LX0609-06-01-04"), "institute_id": "H1", "patient_id": "P1", "visit_id": "V1"},
+                ],
+            }
+
+        def list_record_result_case_refs(self, *, job_id: str):
+            return [CaseRef(institute_id="H1", patient_id="P1", visit_id="V1")]
+
+    ws = _CountingTerminalWorkspace()
+    monkeypatch.setattr(
+        qc_sichuan,
+        "load_job_bound_frozen_material",
+        lambda **_kwargs: (_full_synthetic_frozen_material(), "frozen_job_snapshot"),
+    )
+    client = _make_client(
+        monkeypatch,
+        {"id": "u-qc_manager", "roles": ["qc_manager"], "email": "mgr@example.test"},
+        ws,
+    )
+
+    r1 = client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-08-01-02",
+            "institute_id": "H1",
+            "patient_id": "P1",
+            "visit_id": "V1",
+            "job_id": "job-term-cache-1",
+            "result_view": "job",
+        },
+    )
+    assert r1.status_code == 200 and r1.json()["data"]["can_copy"] is True
+    assert get_calls == 1
+
+    # Second rule in the SAME terminal job reuses cached hydrated job bundle (get_calls stays 1!)
+    r2 = client.post(
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+        json={
+            "rule_id": "LX0609-06-01-04",
+            "institute_id": "H1",
+            "patient_id": "P1",
+            "visit_id": "V1",
+            "job_id": "job-term-cache-1",
+            "result_view": "job",
+        },
+    )
+    assert r2.status_code == 200 and r2.json()["data"]["can_copy"] is True
+    assert get_calls == 1
+
+    # Running (non-terminal) job must NOT be cached
+    running_calls = 0
+
+    class _CountingRunningWorkspace(_CountingTerminalWorkspace):
+        def get_batch_job(self, *, job_id: str, created_by=None):
+            nonlocal running_calls
+            running_calls += 1
+            data = super().get_batch_job(job_id=job_id, created_by=created_by)
+            data["status"] = "running"
+            return data
+
+    client_run = _make_client(
+        monkeypatch,
+        {"id": "u-qc_manager", "roles": ["qc_manager"], "email": "mgr@example.test"},
+        _CountingRunningWorkspace(),
+    )
+    for rid in ("LX0609-08-01-02", "LX0609-06-01-04"):
+        resp = client_run.post(
+            "/api/v1/qc/sichuan/workspace/remediation-copy",
+            json={
+                "rule_id": rid,
+                "institute_id": "H1",
+                "patient_id": "P1",
+                "visit_id": "V1",
+                "job_id": "job-running-1",
+                "result_view": "job",
+            },
+        )
+        assert resp.status_code == 200
+    assert running_calls == 2
+    qc_sichuan.clear_remediation_copy_job_cache()
+
+
+
 
 

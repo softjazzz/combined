@@ -8,15 +8,32 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 import re
+import threading
+import time
 from typing import Any
 
 from fastapi import HTTPException
 
 from .. import case_material_snapshot as case_material
 from ..qc_workspace.canonical_result_store import customer_safe_projection_key, keyed_ref
+
+_FROZEN_MATERIAL_CACHE_MAX_SIZE = 64
+_FROZEN_MATERIAL_CACHE_TTL_SECONDS = 120.0
+_FROZEN_MATERIAL_CACHE_LOCK = threading.Lock()
+_FROZEN_MATERIAL_CACHE: OrderedDict[
+    tuple[str, str, str, str, bool, str], tuple[float, dict[str, Any]]
+] = OrderedDict()
+_FROZEN_MATERIAL_STRIPE_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def clear_frozen_material_cache() -> None:
+    """清空冻结材料快照短时只读缓存（供测试隔离或维护调用）。"""
+    with _FROZEN_MATERIAL_CACHE_LOCK:
+        _FROZEN_MATERIAL_CACHE.clear()
 
 
 _TIME_NORM_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?")
@@ -151,30 +168,74 @@ def load_job_bound_frozen_material(
     if jobs_table is None:
         return None, "saved_result_only"
 
-    try:
-        with SessionLocal() as session:
-            if needs_donghua_proof:
-                snapshot = require_selected_donghua_job(
-                    session, jobs_table, normalized_job_id, identity
-                )
-            else:
-                source, material_job_id = _saved_job_material_owner(
-                    session, jobs_table, normalized_job_id, identity
-                )
-                with clinical.selected(source):
-                    snapshot = case_material.load(material_job_id, identity)
-    except (HTTPException, case_material.MaterialSnapshotError):
-        return None, "saved_result_only"
-    except Exception:
-        return None, "saved_result_only"
+    norm_identity = (
+        clean_text(identity[0]),
+        clean_text(identity[1]),
+        clean_text(identity[2]),
+    )
+    active_binding = str((clinical.current_selection() or {}).get("binding") or "").strip()
+    cache_key = (
+        normalized_job_id,
+        norm_identity[0],
+        norm_identity[1],
+        norm_identity[2],
+        bool(needs_donghua_proof),
+        active_binding,
+    )
+    now = time.monotonic()
+    with _FROZEN_MATERIAL_CACHE_LOCK:
+        cached = _FROZEN_MATERIAL_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, cached_snapshot = cached
+            if now < expires_at:
+                _FROZEN_MATERIAL_CACHE.move_to_end(cache_key)
+                return cached_snapshot, "frozen_job_snapshot"
+            _FROZEN_MATERIAL_CACHE.pop(cache_key, None)
+        inflight_lock = _FROZEN_MATERIAL_STRIPE_LOCKS[hash(cache_key) % len(_FROZEN_MATERIAL_STRIPE_LOCKS)]
 
-    if isinstance(snapshot, dict) and (
-        isinstance(snapshot.get("tables"), Mapping)
-        or isinstance(snapshot.get("documents"), Mapping)
-        or isinstance(snapshot.get("optional_views"), Mapping)
-    ):
-        return snapshot, "frozen_job_snapshot"
-    return None, "saved_result_only"
+    with inflight_lock:
+        now = time.monotonic()
+        with _FROZEN_MATERIAL_CACHE_LOCK:
+            cached = _FROZEN_MATERIAL_CACHE.get(cache_key)
+            if cached is not None:
+                expires_at, cached_snapshot = cached
+                if now < expires_at:
+                    _FROZEN_MATERIAL_CACHE.move_to_end(cache_key)
+                    return cached_snapshot, "frozen_job_snapshot"
+                _FROZEN_MATERIAL_CACHE.pop(cache_key, None)
+
+        try:
+            with SessionLocal() as session:
+                if needs_donghua_proof:
+                    snapshot = require_selected_donghua_job(
+                        session, jobs_table, normalized_job_id, identity
+                    )
+                else:
+                    source, material_job_id = _saved_job_material_owner(
+                        session, jobs_table, normalized_job_id, identity
+                    )
+                    with clinical.selected(source):
+                        snapshot = case_material.load(material_job_id, identity)
+        except (HTTPException, case_material.MaterialSnapshotError):
+            return None, "saved_result_only"
+        except Exception:
+            return None, "saved_result_only"
+
+        if isinstance(snapshot, dict) and (
+            isinstance(snapshot.get("tables"), Mapping)
+            or isinstance(snapshot.get("documents"), Mapping)
+            or isinstance(snapshot.get("optional_views"), Mapping)
+        ):
+            with _FROZEN_MATERIAL_CACHE_LOCK:
+                _FROZEN_MATERIAL_CACHE[cache_key] = (
+                    time.monotonic() + _FROZEN_MATERIAL_CACHE_TTL_SECONDS,
+                    snapshot,
+                )
+                _FROZEN_MATERIAL_CACHE.move_to_end(cache_key)
+                while len(_FROZEN_MATERIAL_CACHE) > _FROZEN_MATERIAL_CACHE_MAX_SIZE:
+                    _FROZEN_MATERIAL_CACHE.popitem(last=False)
+            return snapshot, "frozen_job_snapshot"
+        return None, "saved_result_only"
 
 
 def table_rows(

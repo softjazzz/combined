@@ -1,5 +1,6 @@
 import { computed, reactive } from 'vue'
 import { useAuthStore } from '@/stores/auth'
+import { clearLuxian0609RemediationCopyCache } from '@/services/luxian-remediation-copy-cache'
 import {
   getLuxian0609RemediationCopySettings,
   updateLuxian0609RemediationCopySettings,
@@ -51,10 +52,15 @@ function currentAuthIdentity(): string {
 }
 
 function applySettings(data: Luxian0609RemediationCopySettings, identityKey: string) {
-  state.enabled = Boolean(data.enabled)
+  const nextEnabled = Boolean(data.enabled)
+  const nextRevision = typeof data.revision === 'number' ? data.revision : 0
+  if (state.loaded && (state.enabled !== nextEnabled || state.revision !== nextRevision)) {
+    clearLuxian0609RemediationCopyCache()
+  }
+  state.enabled = nextEnabled
   state.canManage = Boolean(data.can_manage)
   state.source = data.source || 'environment'
-  state.revision = typeof data.revision === 'number' ? data.revision : 0
+  state.revision = nextRevision
   state.updatedAt = data.updated_at ?? null
   state.updatedBy = data.updated_by ?? null
   state.loaded = true
@@ -65,7 +71,8 @@ function applySettings(data: Luxian0609RemediationCopySettings, identityKey: str
 async function load(force = false): Promise<boolean> {
   const identityKey = currentAuthIdentity()
   if (state.identityKey && identityKey !== state.identityKey) {
-    // 账号或角色切换后立即清空旧状态，避免跨账号污染。
+    // 账号或角色切换后立即清空旧状态与只读响应缓存，避免跨账号污染。
+    clearLuxian0609RemediationCopyCache()
     requestGeneration += 1
     inflightLoad = null
     state.loaded = false
@@ -159,6 +166,7 @@ async function setEnabled(next: boolean): Promise<{ success: boolean; message?: 
 }
 
 export function resetRemediationCopySettingForTests() {
+  clearLuxian0609RemediationCopyCache()
   requestGeneration += 1
   inflightLoad = null
   state.enabled = false

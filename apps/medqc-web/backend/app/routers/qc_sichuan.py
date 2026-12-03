@@ -2,8 +2,11 @@ from app.services.case_material_snapshot import MaterialSnapshotError
 from app.services.material_admission import safe_material_failure
 from typing import List, Dict, Any, Literal, Optional, Sequence
 
+from collections import OrderedDict
 import asyncio
 import copy
+import threading
+import time
 import uuid
 import json
 import hashlib
@@ -3574,20 +3577,187 @@ def _expected_record_refs_for_coordinates(
     }
 
 
+_REMEDIATION_COPY_JOB_CACHE_MAX_SIZE = 8
+_REMEDIATION_COPY_JOB_CACHE_TTL_SECONDS = 120.0
+_REMEDIATION_COPY_TERMINAL_JOB_STATUSES = frozenset(
+    {"completed", "failed", "partial", "cancelled"}
+)
+_REMEDIATION_COPY_JOB_CACHE_LOCK = threading.Lock()
+_REMEDIATION_COPY_JOB_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[float, Dict[str, Any]]
+] = OrderedDict()
+_REMEDIATION_COPY_JOB_STRIPE_LOCKS = tuple(threading.Lock() for _ in range(32))
+
+
+def clear_remediation_copy_job_cache() -> None:
+    """清空修改建议与一键复制的已授权终态任务短时只读缓存。"""
+    with _REMEDIATION_COPY_JOB_CACHE_LOCK:
+        _REMEDIATION_COPY_JOB_CACHE.clear()
+
+
+def _build_remediation_job_index(
+    *,
+    workspace: CustomQCWorkspaceService,
+    job: Dict[str, Any],
+) -> Dict[str, Any]:
+    """为单次已授权批任务构建按规则编号与病历引用的 O(1) 只读索引。"""
+    from ..services.custom_qc_workspace_service import _customer_record_ref
+    from ..services.qc_workspace.batch_record_identity import _job_case_refs
+    from ..services.qc_workspace.canonical_result_store import keyed_ref
+
+    items_by_rule: Dict[str, list[Dict[str, Any]]] = {}
+    for source in (job, *(list(job.get("child_jobs") or job.get("children") or []))):
+        if not isinstance(source, dict):
+            continue
+        for entry in list(source.get("items") or []):
+            if not isinstance(entry, dict):
+                continue
+            item_rule = str(
+                entry.get("rule_id") or entry.get("rule_code") or entry.get("qc_point_id") or ""
+            ).strip().upper()
+            if item_rule:
+                items_by_rule.setdefault(item_rule, []).append(entry)
+        summary = source.get("summary") if isinstance(source.get("summary"), dict) else {}
+        for rr in list(summary.get("rule_results") or source.get("rule_results") or []):
+            if not isinstance(rr, dict):
+                continue
+            for entry in list(rr.get("items") or []):
+                if not isinstance(entry, dict):
+                    continue
+                item_rule = str(
+                    entry.get("rule_id") or entry.get("rule_code") or entry.get("qc_point_id") or ""
+                ).strip().upper()
+                if item_rule:
+                    items_by_rule.setdefault(item_rule, []).append(entry)
+
+    projection_key = customer_safe_projection_key()
+    candidates: list[Dict[str, Any]] = []
+    try:
+        case_refs = workspace.list_record_result_case_refs(job_id=str(job.get("id") or ""))
+    except Exception:
+        case_refs = []
+    for ref in list(case_refs or ()) or _job_case_refs(job):
+        ref_dict = ref.as_dict() if hasattr(ref, "as_dict") else (dict(ref) if isinstance(ref, dict) else {})
+        if ref_dict:
+            candidates.append(ref_dict)
+    filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+    for raw_ref in list(filters.get("record_refs") or []):
+        if isinstance(raw_ref, dict):
+            candidates.append(dict(raw_ref))
+
+    ref_to_coords: Dict[str, tuple[str, str, str]] = {}
+    for ref_dict in candidates:
+        inst = str(ref_dict.get("institute_id") or "").strip()
+        pat = str(ref_dict.get("patient_id") or "").strip()
+        vis = str(ref_dict.get("visit_id") or ref_dict.get("record_id") or "").strip()
+        if not (inst and pat and vis):
+            continue
+        coords = (inst, pat, vis)
+        case_key = CaseRef(institute_id=inst, patient_id=pat, visit_id=vis).as_key()
+        for candidate_ref in (
+            keyed_ref("rec", case_key, hmac_key=projection_key),
+            _customer_record_ref(ref_dict, hmac_key=projection_key),
+            _customer_record_ref(
+                {"institute_id": inst, "patient_id": pat, "visit_id": vis, "record_id": vis},
+                hmac_key=projection_key,
+            ),
+        ):
+            if candidate_ref and candidate_ref not in ref_to_coords:
+                ref_to_coords[candidate_ref] = coords
+
+    return {
+        "job": job,
+        "items_by_rule": items_by_rule,
+        "ref_to_coords": ref_to_coords,
+    }
+
+
+def _load_authorized_remediation_job_bundle(
+    *,
+    workspace: CustomQCWorkspaceService,
+    job_id: str,
+    current_user: Dict[str, Any],
+    not_found_detail: str,
+) -> Dict[str, Any]:
+    """按当前用户权限加载并水化批量/历史任务；仅对不可变终态任务做有界短时只读缓存与单飞去重。"""
+    owner_filter = _batch_job_owner_filter(current_user)
+    ws_identity = 0 if type(workspace) is CustomQCWorkspaceService else id(workspace)
+    owner_scope_key = (
+        ("all", "")
+        if owner_filter is None
+        else ("owner", str(owner_filter), _current_user_id(current_user) or "")
+    )
+    cache_key = (type(workspace), ws_identity, str(job_id), owner_scope_key)
+    now = time.monotonic()
+    with _REMEDIATION_COPY_JOB_CACHE_LOCK:
+        cached = _REMEDIATION_COPY_JOB_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, bundle = cached
+            if now < expires_at:
+                _REMEDIATION_COPY_JOB_CACHE.move_to_end(cache_key)
+                return bundle
+            _REMEDIATION_COPY_JOB_CACHE.pop(cache_key, None)
+
+    stripe_lock = _REMEDIATION_COPY_JOB_STRIPE_LOCKS[
+        hash(cache_key) % len(_REMEDIATION_COPY_JOB_STRIPE_LOCKS)
+    ]
+    with stripe_lock:
+        now = time.monotonic()
+        with _REMEDIATION_COPY_JOB_CACHE_LOCK:
+            cached = _REMEDIATION_COPY_JOB_CACHE.get(cache_key)
+            if cached is not None:
+                expires_at, bundle = cached
+                if now < expires_at:
+                    _REMEDIATION_COPY_JOB_CACHE.move_to_end(cache_key)
+                    return bundle
+                _REMEDIATION_COPY_JOB_CACHE.pop(cache_key, None)
+
+        job = workspace.get_batch_job(job_id=job_id, created_by=owner_filter)
+        if not job:
+            job = _resolve_shared_sample_pool_latest_job(
+                workspace=workspace,
+                job_id=job_id,
+                current_user=current_user,
+            )
+        if not _is_workspace_batch_job(job):
+            raise HTTPException(status_code=404, detail=not_found_detail)
+        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+        if str(filters.get("rule_set_key") or "").strip() == LUXIAN_0609_RULE_SET_KEY:
+            job = _hydrate_luxian_canonical_batch_job_or_409(
+                workspace=workspace,
+                job=job,
+            )
+        bundle = _build_remediation_job_index(workspace=workspace, job=job)
+        job_status = str(job.get("status") or "").strip().lower()
+        if job_status in _REMEDIATION_COPY_TERMINAL_JOB_STATUSES:
+            with _REMEDIATION_COPY_JOB_CACHE_LOCK:
+                _REMEDIATION_COPY_JOB_CACHE[cache_key] = (
+                    time.monotonic() + _REMEDIATION_COPY_JOB_CACHE_TTL_SECONDS,
+                    bundle,
+                )
+                _REMEDIATION_COPY_JOB_CACHE.move_to_end(cache_key)
+                while len(_REMEDIATION_COPY_JOB_CACHE) > _REMEDIATION_COPY_JOB_CACHE_MAX_SIZE:
+                    _REMEDIATION_COPY_JOB_CACHE.popitem(last=False)
+        return bundle
+
+
 def _match_record_coordinates_in_job(
     *,
     workspace: CustomQCWorkspaceService,
     job: Dict[str, Any],
     record_ref: str,
+    ref_to_coords: Optional[Dict[str, tuple[str, str, str]]] = None,
 ) -> Optional[tuple[str, str, str]]:
     """从任务保存的 record_refs 中按安全 record_ref 服务端反解三坐标（绝不回显给前端）。"""
+    target_ref = str(record_ref or "").strip()
+    if not target_ref:
+        return None
+    if ref_to_coords is not None:
+        return ref_to_coords.get(target_ref)
     from ..services.custom_qc_workspace_service import _customer_record_ref
     from ..services.qc_workspace.batch_record_identity import _job_case_refs
     from ..services.qc_workspace.canonical_result_store import keyed_ref
 
-    target_ref = str(record_ref or "").strip()
-    if not target_ref:
-        return None
     projection_key = customer_safe_projection_key()
     candidates: list[Dict[str, Any]] = []
     try:
@@ -3631,6 +3801,7 @@ def _extract_job_rule_item(
     patient_id: str = "",
     visit_id: str = "",
     verified_record_refs: Optional[set[str]] = None,
+    items_by_rule: Optional[Dict[str, list[Dict[str, Any]]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """从已授权批量/历史任务中提取匹配规则编号与已核验病例的结果项，防止跨患者混配。"""
     normalized_rule = str(rule_id or "").strip().upper()
@@ -3647,19 +3818,22 @@ def _extract_job_rule_item(
             _expected_record_refs_for_coordinates(target_inst, target_pat, target_visit)
         )
 
-    raw_items: list[Dict[str, Any]] = []
-    for source in (job, *(list(job.get("child_jobs") or job.get("children") or []))):
-        if not isinstance(source, dict):
-            continue
-        for entry in list(source.get("items") or []):
-            if isinstance(entry, dict):
-                raw_items.append(entry)
-        summary = source.get("summary") if isinstance(source.get("summary"), dict) else {}
-        for rr in list(summary.get("rule_results") or source.get("rule_results") or []):
-            if isinstance(rr, dict):
-                for entry in list(rr.get("items") or []):
-                    if isinstance(entry, dict):
-                        raw_items.append(entry)
+    if items_by_rule is not None:
+        raw_items = list(items_by_rule.get(normalized_rule) or ())
+    else:
+        raw_items = []
+        for source in (job, *(list(job.get("child_jobs") or job.get("children") or []))):
+            if not isinstance(source, dict):
+                continue
+            for entry in list(source.get("items") or []):
+                if isinstance(entry, dict):
+                    raw_items.append(entry)
+            summary = source.get("summary") if isinstance(source.get("summary"), dict) else {}
+            for rr in list(summary.get("rule_results") or source.get("rule_results") or []):
+                if isinstance(rr, dict):
+                    for entry in list(rr.get("items") or []):
+                        if isinstance(entry, dict):
+                            raw_items.append(entry)
 
     for entry in raw_items:
         item_rule = str(
@@ -3733,6 +3907,13 @@ async def update_luxian_0609_remediation_copy_settings(
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except RemediationCopyControlError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    if not updated.enabled:
+        clear_remediation_copy_job_cache()
+        from ..services.luxian_0609.remediation_copy_materials import (
+            clear_frozen_material_cache,
+        )
+
+        clear_frozen_material_cache()
     audit_event(
         request,
         action="lx0609_remediation_copy.update",
@@ -3809,37 +3990,23 @@ async def get_luxian_0609_remediation_copy(
             visit_id=visit_id,
         )
         if result_view == "job" and requested_job_id:
-            owner_filter = _batch_job_owner_filter(current_user)
-            job = await run_in_threadpool(
-                workspace.get_batch_job,
+            bundle = await run_in_threadpool(
+                _load_authorized_remediation_job_bundle,
+                workspace=workspace,
                 job_id=requested_job_id,
-                created_by=owner_filter,
+                current_user=current_user,
+                not_found_detail="历史质控任务不存在或无访问权限",
             )
-            if not job:
-                job = await run_in_threadpool(
-                    _resolve_shared_sample_pool_latest_job,
-                    workspace=workspace,
-                    job_id=requested_job_id,
-                    current_user=current_user,
-                )
-            if not _is_workspace_batch_job(job):
-                raise HTTPException(status_code=404, detail="历史质控任务不存在或无访问权限")
-            filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
-            if str(filters.get("rule_set_key") or "").strip() == LUXIAN_0609_RULE_SET_KEY:
-                job = await run_in_threadpool(
-                    _hydrate_luxian_canonical_batch_job_or_409,
-                    workspace=workspace,
-                    job=job,
-                )
+            job = bundle["job"]
             verified_refs = _expected_record_refs_for_coordinates(
                 institute_id, patient_id, visit_id
             )
             if record_ref:
-                resolved_from_ref = await run_in_threadpool(
-                    _match_record_coordinates_in_job,
+                resolved_from_ref = _match_record_coordinates_in_job(
                     workspace=workspace,
                     job=job,
                     record_ref=record_ref,
+                    ref_to_coords=bundle["ref_to_coords"],
                 )
                 if resolved_from_ref is not None:
                     if resolved_from_ref != (institute_id, patient_id, visit_id):
@@ -3855,6 +4022,7 @@ async def get_luxian_0609_remediation_copy(
                 patient_id=patient_id,
                 visit_id=visit_id,
                 verified_record_refs=verified_refs,
+                items_by_rule=bundle["items_by_rule"],
             )
             effective_job_id = str(job.get("id") or requested_job_id)
         elif result_view == "previous_valid":
@@ -3921,33 +4089,19 @@ async def get_luxian_0609_remediation_copy(
             )
     elif requested_job_id and record_ref:
         # 2B. job_id + record_ref 模式：先校验任务访问权，再服务端反解三坐标并校验病例权限
-        owner_filter = _batch_job_owner_filter(current_user)
-        job = await run_in_threadpool(
-            workspace.get_batch_job,
+        bundle = await run_in_threadpool(
+            _load_authorized_remediation_job_bundle,
+            workspace=workspace,
             job_id=requested_job_id,
-            created_by=owner_filter,
+            current_user=current_user,
+            not_found_detail="批量任务不存在或无权限",
         )
-        if not job:
-            job = await run_in_threadpool(
-                _resolve_shared_sample_pool_latest_job,
-                workspace=workspace,
-                job_id=requested_job_id,
-                current_user=current_user,
-            )
-        if not _is_workspace_batch_job(job):
-            raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
-        if str(filters.get("rule_set_key") or "").strip() == LUXIAN_0609_RULE_SET_KEY:
-            job = await run_in_threadpool(
-                _hydrate_luxian_canonical_batch_job_or_409,
-                workspace=workspace,
-                job=job,
-            )
-        resolved = await run_in_threadpool(
-            _match_record_coordinates_in_job,
+        job = bundle["job"]
+        resolved = _match_record_coordinates_in_job(
             workspace=workspace,
             job=job,
             record_ref=record_ref,
+            ref_to_coords=bundle["ref_to_coords"],
         )
         if resolved is None:
             raise HTTPException(status_code=404, detail="未在指定任务中定位到对应病历")
@@ -3969,6 +4123,7 @@ async def get_luxian_0609_remediation_copy(
             patient_id=patient_id,
             visit_id=visit_id,
             verified_record_refs={record_ref},
+            items_by_rule=bundle["items_by_rule"],
         )
     else:
         raise HTTPException(

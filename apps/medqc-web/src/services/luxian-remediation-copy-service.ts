@@ -193,6 +193,18 @@ export async function getLuxian0609RemediationCopySettings(options?: {
   )
 }
 
+import {
+  buildRemediationCopyCacheKey,
+  clearLuxian0609RemediationCopyCache,
+  getCachedRemediationCopyResult,
+  getInFlightRemediationCopyRequest,
+  getRemediationCopyCacheGeneration,
+  setCachedRemediationCopyResult,
+  setInFlightRemediationCopyRequest,
+} from './luxian-remediation-copy-cache'
+
+export { clearLuxian0609RemediationCopyCache }
+
 export async function updateLuxian0609RemediationCopySettings(
   payload: {
     enabled: boolean
@@ -202,7 +214,7 @@ export async function updateLuxian0609RemediationCopySettings(
     signal?: AbortSignal
   },
 ): Promise<RemediationCopyServiceResult<Luxian0609RemediationCopySettings>> {
-  return requestCopyEnvelope<Luxian0609RemediationCopySettings>(
+  const result = await requestCopyEnvelope<Luxian0609RemediationCopySettings>(
     {
       method: 'PUT',
       url: '/api/v1/qc/sichuan/workspace/remediation-copy/settings',
@@ -213,27 +225,60 @@ export async function updateLuxian0609RemediationCopySettings(
     },
     '更新修改建议与一键复制开关失败',
   )
+  if (result.success) {
+    clearLuxian0609RemediationCopyCache()
+  }
+  return result
 }
 
 /**
  * 读取单条 LX0609 规则的只读修改建议与一键复制辅助结构。
  * 不修改质控判定、不触发重跑、不写回病历系统。
+ * 内置短时只读缓存与并发去重，在开关变更或账号切换时自动失效。
  */
 export async function requestLuxian0609RemediationCopy(
   payload: Luxian0609RemediationCopyRequest,
   options?: {
     signal?: AbortSignal
+    bypassCache?: boolean
+    cacheScopeKey?: string
   },
 ): Promise<RemediationCopyServiceResult<Luxian0609RemediationCopyPayload>> {
-  return requestCopyEnvelope<Luxian0609RemediationCopyPayload>(
+  const bypassCache = Boolean(options?.bypassCache)
+  const key = buildRemediationCopyCacheKey(payload, options?.cacheScopeKey)
+
+  if (!bypassCache) {
+    const cached = getCachedRemediationCopyResult(key)
+    if (cached) {
+      return cached
+    }
+    const existing = getInFlightRemediationCopyRequest(key)
+    if (existing) {
+      return existing
+    }
+  }
+
+  const generation = getRemediationCopyCacheGeneration()
+  const task = requestCopyEnvelope<Luxian0609RemediationCopyPayload>(
     {
       method: 'POST',
       url: '/api/v1/qc/sichuan/workspace/remediation-copy',
       data: payload,
       timeout: SICHUAN_WORKSPACE_QUERY_TIMEOUT_MS,
       skipErrorToast: true,
-      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(bypassCache && options?.signal ? { signal: options.signal } : {}),
     },
     '获取修改建议辅助内容失败',
-  )
+  ).then((result) => {
+    if (!bypassCache && result.success && result.data?.enabled === true) {
+      setCachedRemediationCopyResult(key, result, generation)
+    }
+    return result
+  })
+
+  if (!bypassCache) {
+    setInFlightRemediationCopyRequest(key, task)
+  }
+
+  return task
 }
