@@ -822,6 +822,170 @@ def extract_culture_reports(
     return reports
 
 
+_CONSULT_ANCHOR_RE = re.compile(
+    r"(?:"
+    r"(?:[\u4e00-\u9fffA-Za-z0-9]{1,12}(?:科|组|中心))?"
+    r"[\u4e00-\u9fff]{1,6}(?:副主任|主任|主治|住院|主诊)?(?:医师|医生|教授|专家)"
+    r"(?:会诊后?|查看(?:病人|患者)后?|查房后?|阅片后?|床旁查看后?)?(?:指示|意见|建议|认为|指出|回复|答复)"
+    r"|(?:专科|专家)?(?:会诊后?)?(?:会诊意见|会诊建议|会诊指示|会诊回复|处理意见|治疗建议|诊疗意见)(?:如下)?"
+    r")\s*[:：]"
+)
+_CONSULT_ADVICE_INTRO_RE = re.compile(
+    r"(?:(?:我科|本科室?)?(?:治疗|诊疗|处理|康复|用药|后续)?(?:建议|意见|方案|措施)|建议(?:如下)?)\s*[:：]"
+)
+_CONSULT_TRAILING_FEEDBACK_RE = re.compile(
+    r"(?:"
+    r"(?:[。；;，,\s]*(?:我科处理|本科室反馈|本科室处理|申请科室处置|执行情况)\s*[:：].*$)"
+    r"|(?:[。；;，,\s]*(?:以上|上述)?(?:会诊)?(?:意见|建议)?(?:均|已|予以|予|现|全部|一律)?(?:遵嘱|遵照|遵医嘱|遵会诊意见|按会诊意见|按建议)(?:执行|落实|办理|照办).*$)"
+    r"|(?:[。；;，,\s]*(?:医生|医师|记录者|记录医师)签名\s*[:：]?.*$)"
+    r")"
+)
+_CONSULT_COURTESY_CLAUSE_RE = re.compile(
+    r"^(?:"
+    r"(?:如有(?:不适|病情变化|需要|疑问|异常|变化)[^。；;]*?(?:随访|联系|再请|复诊|告知|就诊|复查))"
+    r"|(?:(?:请)?(?:随时)?(?:联系我科|再请我科|我科(?:愿)?随访|我科随诊|不适随诊|谢邀|谢谢邀请|随诊|随访))"
+    r"|(?:(?:若|如|如果|必要时|视情况)[^。；;]*?(?:可转我科|转我科|转入我科|转入本科|再请我科|再请会诊|联系我科|我科随访|再评估)[^。；;]*)"
+    r")$"
+)
+_CONSULT_RECAP_PREFIX_RE = re.compile(
+    r"(?:查体|体检|专科检查|专科查体|肛查|神经系统查体|CT|MRI|DR|彩超|B超|超声|心电图|检验|化验|辅查|辅助检查|"
+    r"结合病史|我科诊断|我科考虑|中医诊断|西医诊断|诊断\s*[:：]|考虑\s*[:：]|印象\s*[:：]|辨证\s*[:：]|"
+    r"患者呈|神志|气管插管|呼吸机|保留胃管|持续胃肠减压)"
+)
+_CONSULT_ACTION_CUE_RE = re.compile(
+    r"(?:(?:我科|本科室?)?(?:可(?:暂)?(?:予|予以|给予|行|口服|静滴|加用|使用|继续|加强|完善|复查|调整|停用|考虑予|配合)|"
+    r"建议(?:予|予以|给予|行|口服|静滴|加用|使用|继续|加强|完善|复查|调整|停用|抗|补|控|监测|保持|禁食|流质|低盐|吸氧|雾化|引流|手术|置管|导尿|止痛|营养|康复|理疗|定期)|"
+    r"(?:暂)?(?:予以|给予)(?:[\u4e00-\u9fffA-Za-z0-9])|"
+    r"(?:拟|需|应)(?:予|予以|给予|行|加用|完善|复查|调整|停用)))"
+)
+_CONSULT_NON_ACTION_HEAD_RE = re.compile(
+    r"^(?:患者|患儿|查体|体检|专科检查|专科查体|肛查|神经系统查体|神志|生命体征|目前|结合病史|"
+    r"我科(?:诊断|考虑|拟诊|印象|辨证)|(?:中医|西医)?诊断\s*[:：]|考虑\s*[:：]|印象\s*[:：]|"
+    r"[^，,。；;]{0,20}(?:CT|MRI|DR|彩超|B超|超声|心电图|检验|化验|辅查|辅助检查)(?:示|提示|结果|回报|见))"
+)
+
+
+def _strip_consult_trailing_noise(text: str) -> str:
+    cleaned = clean_text(text)
+    if not cleaned:
+        return ""
+    # 循环剥离末尾签名、本科室笼统“遵嘱执行”/“我科处理”
+    prev = None
+    while cleaned and cleaned != prev:
+        prev = cleaned
+        cleaned = _CONSULT_TRAILING_FEEDBACK_RE.sub("", cleaned).strip(" ；;。，,")
+    # 剥离尾部的“如有不适,我科随访”、“若...可转我科治疗”、“谢邀”等非执行性结语
+    trailing_tail_patterns = (
+        r"[，,；;。]\s*如有(?:不适|病情变化|需要|疑问|异常)[^。；;]*?(?:随访|联系|再请|复诊|告知|就诊)\s*$",
+        r"[，,；;。]\s*(?:请)?(?:随时)?(?:联系我科|再请我科|我科(?:愿)?随访|我科随诊|不适随诊|谢邀|谢谢邀请)\s*$",
+        r"[，,；;。]\s*(?:若|如|如果|必要时|视情况)[^。；;]*?(?:可转我科|转我科|转入我科|转入本科|再请我科|再请会诊|联系我科|我科随访|再评估)[^。；;]*$",
+    )
+    prev = None
+    while cleaned and cleaned != prev:
+        prev = cleaned
+        for pat in trailing_tail_patterns:
+            cleaned = re.sub(pat, "", cleaned).strip(" ；;。，,")
+    return cleaned
+
+
+def _extract_consulting_physician_advice(raw_text: str) -> list[str]:
+    """从请会诊执行记录或会诊意见中精准提取会诊医师的具体可执行建议。
+
+    严格剥离：
+    1. 前文申请科室的诊断清单（如 1.脓毒症...29.糖尿病足?）、现病史、影像检查复述及请会诊背景；
+    2. 会诊医师段落中的患者状态、查体、肛查、影像复述及“我科诊断/我科考虑”等诊断判断；
+    3. 末尾“如有不适我科随访”“若...可转我科治疗”“以上会诊意见遵嘱执行”“医生签名”等客套/笼统回应。
+    """
+    compact = clean_text(raw_text)
+    if not compact:
+        return []
+
+    # 1. 先切掉本科室反馈和签名，避免锚点误匹配反馈段落
+    body = _strip_consult_trailing_noise(compact)
+    if not body:
+        return []
+
+    # 2. 定位会诊医师发言起点（取最后一个匹配的指示/会诊意见锚点）
+    anchor_matches = list(_CONSULT_ANCHOR_RE.finditer(body))
+    if anchor_matches:
+        speech = body[anchor_matches[-1].end():].strip(" ；;。，,")
+    else:
+        speech = body
+    speech = _strip_consult_trailing_noise(speech)
+    if not speech:
+        return []
+
+    # 3. 若会诊医师发言内另有显式“建议：/治疗建议：/处理意见：”小节，直接切入该小节
+    advice_intro_matches = list(_CONSULT_ADVICE_INTRO_RE.finditer(speech))
+    if advice_intro_matches:
+        after_intro = speech[advice_intro_matches[-1].end():].strip(" ；;。，,")
+        if len(after_intro) >= 4:
+            speech = after_intro
+
+    # 4. 按句末标点切句，过滤非建议性查体/辅查/诊断句；同行混合句切到可执行建议起始词
+    sentences = [
+        seg.strip(" ；;。，,")
+        for seg in re.split(r"[。；;]+", speech)
+        if seg and seg.strip(" ；;。，,")
+    ]
+    action_blocks: list[str] = []
+    for sent in sentences:
+        sent = _strip_consult_trailing_noise(sent)
+        if not sent or _CONSULT_COURTESY_CLAUSE_RE.fullmatch(sent):
+            continue
+
+        # 先检查句内是否带显式编号建议（如“1.加用... 2.复查...”）且不是诊断列表
+        if re.match(r"^(?:\d+[.、)）]|（\d+）)", sent) and not _CONSULT_NON_ACTION_HEAD_RE.match(
+            re.sub(r"^(?:\d+[.、)）]|（\d+）)\s*", "", sent)
+        ):
+            action_blocks.append(sent)
+            continue
+
+        # 查找句中可执行建议锚点
+        cue_match = _CONSULT_ACTION_CUE_RE.search(sent)
+        if cue_match:
+            prefix = sent[: cue_match.start()]
+            if prefix and _CONSULT_RECAP_PREFIX_RE.search(prefix):
+                sent = sent[cue_match.start():].strip(" ；;。，,")
+            # 去掉冗余说话者自称“我科可/我科建议”前缀中紧贴“予以/给予”的“我科可”
+            sent = re.sub(r"^(?:我科|本科室?)可(?=予以|给予)", "", sent).strip(" ；;。，,")
+            sent = _strip_consult_trailing_noise(sent)
+            if sent and not _CONSULT_COURTESY_CLAUSE_RE.fullmatch(sent):
+                action_blocks.append(sent)
+            continue
+
+        # 无显式动作锚点时，若是纯查体/辅查/诊断复述句则直接跳过
+        if _CONSULT_NON_ACTION_HEAD_RE.match(sent):
+            continue
+        action_blocks.append(sent)
+
+    # 5. 对提取出的可执行建议块做编号拆分与去重
+    extracted: list[str] = []
+    seen: set[str] = set()
+    for block in action_blocks:
+        parts = _split_numbered_opinions(block)
+        for part in parts:
+            cleaned_part = re.sub(
+                r"^(?:\d+[.、)）]|（\d+）)\s*", "", _strip_consult_trailing_noise(part)
+            ).strip(" ；;。，,")
+            if len(cleaned_part) < 3:
+                continue
+            if _CONSULT_COURTESY_CLAUSE_RE.fullmatch(cleaned_part):
+                continue
+            norm_key = re.sub(r"\s+", "", cleaned_part)
+            if norm_key in seen:
+                continue
+            seen.add(norm_key)
+            extracted.append(cleaned_part)
+
+    if extracted:
+        return extracted
+
+    # 保底：仍保持已剥离前文诊断与“遵嘱执行”的发言原文（截断至200字），不返回空列表
+    fallback = speech[:200].strip(" ；;。，,")
+    return [fallback] if len(fallback) >= 3 else []
+
+
 def extract_consultation_opinions(
     frozen_material: Mapping[str, Any] | None,
     facts: Mapping[str, Any] | None = None,
@@ -835,15 +999,16 @@ def extract_consultation_opinions(
             if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
                 for idx, entry in enumerate(raw, start=1):
                     if isinstance(entry, str) and entry.strip():
-                        opinions.append(
-                            {
-                                "index": idx,
-                                "text": clean_text(entry),
-                                "source_label": "会诊意见",
-                                "record_time": "",
-                                "source_ref": "",
-                            }
-                        )
+                        for part in _extract_consulting_physician_advice(entry):
+                            opinions.append(
+                                {
+                                    "index": len(opinions) + 1,
+                                    "text": part,
+                                    "source_label": "会诊意见",
+                                    "record_time": "",
+                                    "source_ref": "",
+                                }
+                            )
                     elif isinstance(entry, Mapping):
                         txt = first_text(
                             entry,
@@ -854,32 +1019,57 @@ def extract_consultation_opinions(
                             "content",
                         )
                         if txt:
-                            opinions.append(
-                                {
-                                    "index": int(entry.get("recommendation_index") or idx),
-                                    "text": txt,
-                                    "source_label": first_text(entry, "source_label") or "会诊记录",
-                                    "record_time": normalize_timestamp(
-                                        first_text(entry, "opinion_time", "record_time")
-                                    ),
-                                    "source_ref": first_text(entry, "source_ref"),
-                                }
-                            )
+                            for part in _extract_consulting_physician_advice(txt):
+                                opinions.append(
+                                    {
+                                        "index": int(entry.get("recommendation_index") or (len(opinions) + 1)),
+                                        "text": part,
+                                        "source_label": first_text(entry, "source_label") or "会诊记录",
+                                        "record_time": normalize_timestamp(
+                                            first_text(entry, "opinion_time", "record_time")
+                                        ),
+                                        "source_ref": first_text(entry, "source_ref"),
+                                    }
+                                )
                 if opinions:
                     return opinions
 
-    # 2. 从冻结材料会诊记录拆分逐条意见
-    rows = table_rows(frozen_material, "consultation_record", "consultation_execution_record")
-    for row in rows:
+    # 2. 从冻结材料会诊记录拆分逐条意见：若 evidence 已定位具体缺陷会诊文书，优先仅提取命中证据的文书
+    all_rows = table_rows(frozen_material, "consultation_record", "consultation_execution_record")
+    ev_refs = {
+        clean_text(ev.get("source_ref"))
+        for ev in evidence
+        if isinstance(ev, Mapping) and clean_text(ev.get("source_ref"))
+    }
+    ev_times = {
+        normalize_timestamp(ev.get("record_time"))
+        for ev in evidence
+        if isinstance(ev, Mapping) and normalize_timestamp(ev.get("record_time"))
+    }
+    matched_rows = [
+        row
+        for row in all_rows
+        if (ev_refs and row_source_ref(row) in ev_refs)
+        or (ev_times and normalize_timestamp(first_text(row, "consultation_time", "record_time")) in ev_times)
+    ]
+    target_rows = matched_rows if matched_rows else all_rows
+
+    seen_texts: set[str] = set()
+    for row in target_rows:
         raw_opinion = first_text(row, "consultation_opinion", "consultation_advice", "record_content")
         if not raw_opinion:
             continue
-        parts = _split_numbered_opinions(raw_opinion)
+        parts = _extract_consulting_physician_advice(raw_opinion)
         rec_time = normalize_timestamp(first_text(row, "consultation_time", "record_time"))
         sref = row_source_ref(row)
         dept = first_text(row, "consult_dept_name", "consultation_dept", "dept_name")
         label = f"{dept}会诊意见" if dept else "会诊记录"
         for part in parts:
+            norm_part = re.sub(r"\s+", "", part)
+            key = f"{rec_time}|{norm_part}"
+            if key in seen_texts:
+                continue
+            seen_texts.add(key)
             opinions.append(
                 {
                     "index": len(opinions) + 1,
@@ -899,7 +1089,7 @@ def extract_consultation_opinions(
         excerpt = first_text(ev, "evidence_excerpt", "excerpt")
         if not excerpt:
             continue
-        for part in _split_numbered_opinions(excerpt):
+        for part in _extract_consulting_physician_advice(excerpt):
             opinions.append(
                 {
                     "index": len(opinions) + 1,

@@ -1719,6 +1719,54 @@ def test_terminal_batch_job_cache_reuses_hydrated_job_without_bypassing_case_aut
     qc_sichuan.clear_remediation_copy_job_cache()
 
 
+def test_consultation_03_01_05_extracts_only_consulting_physician_actionable_advice() -> None:
+    """03-01-05 must ignore preamble diagnoses/CT/exam/follow-up/遵嘱执行 and scope to flagged evidence docs."""
+    from app.services.luxian_0609.remediation_copy_materials import extract_consultation_opinions
+
+    # Synthetic Case 1: numbered diagnosis list + CT recap + consulting doctor exam & diagnosis + concrete TCM advice + follow-up + 遵嘱执行
+    tcm_text = (
+        "目前考虑诊断:1.测试诊断甲;2.测试诊断乙;3.测试诊断丙;4.测试诊断丁。"
+        "目前患者禁食,2026-07-15 上腹部CT平扫:腹腔肠壁肿厚,建议随诊复查。"
+        "故请中医科会诊评估是否可予以中药灌肠;某医师指示:患者呈浅昏迷,保留胃管,"
+        "上腹部CT提示腹腔肠壁肿厚,结合病史及辅查,我科诊断:肠结,腑气不通,"
+        "我科可予以中药灌肠通便、益气扶正,方选:大承气汤加减配合治疗,如有不适,我科随访;以上会诊意见遵嘱执行。医生签名:"
+    )
+    # Synthetic Case 2: surgical consultation with exam + rectal exam + CT + differential diagnosis + concrete treatment + conditional transfer + 遵嘱执行
+    surg_text = (
+        "患者腹痛,已完善腹部CT平扫,故请普通外科会诊协助诊治,普通外科某医师会诊后指示:"
+        "患者查体:腹软,全腹压痛。肛查:未触及肿物。腹部CT示结肠内容物多。"
+        "我科考虑:不完全肠梗阻、尿潴留?。可暂予止痛、导尿对症治疗,"
+        "若CT结果回示明确空腔脏器穿孔,可转我科治疗。遵嘱执行。"
+    )
+    # Unflagged compliant consultation that should be ignored when evidence points only to the flagged doc
+    other_text = "神经内科某医师会诊意见：1.完善头颅MRI。我科处理：已开立头颅MRI检查。"
+
+    ops_tcm = extract_consultation_opinions(
+        {"tables": {"consultation_record": [{"document_id": "doc-tcm", "record_content": tcm_text}]}}
+    )
+    assert [o["text"] for o in ops_tcm] == ["予以中药灌肠通便、益气扶正,方选:大承气汤加减配合治疗"]
+
+    ops_surg = extract_consultation_opinions(
+        {"tables": {"consultation_record": [{"document_id": "doc-surg", "record_content": surg_text}]}}
+    )
+    assert [o["text"] for o in ops_surg] == ["可暂予止痛、导尿对症治疗"]
+
+    # Document scoping via evidence_links record_time: ignore unrelated consultation rows
+    scoped = extract_consultation_opinions(
+        {
+            "tables": {
+                "consultation_record": [
+                    {"document_id": "doc-tcm", "record_time": "2026-07-19 13:56:00", "record_content": tcm_text},
+                    {"document_id": "doc-other", "record_time": "2026-07-18 10:00:00", "record_content": other_text},
+                ]
+            }
+        },
+        evidence=[{"record_time": "2026-07-19 13:56:00", "source_label": "请会诊执行记录"}],
+    )
+    assert [o["text"] for o in scoped] == ["予以中药灌肠通便、益气扶正,方选:大承气汤加减配合治疗"]
+
+
+
 
 
 
