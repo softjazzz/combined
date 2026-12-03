@@ -1809,6 +1809,31 @@ def _rule_009_with_selected_event_document_refs(
         criterion_results=decision.criterion_results,
     )
 
+_RULE_009_PRESERVED_LLM_ERROR_REASONS = frozenset({
+    "privacy_guard_blocked",
+    "model_invalid_output",
+    "model_timeout",
+    "model_rate_limited",
+    "model_transport_error",
+    "model_auth_error",
+    "model_config_error",
+    "model_request_error",
+})
+
+
+def _resolve_rule_009_llm_error_reason(
+    error: BaseException, *, classified: str, attempt: int
+) -> str:
+    if classified in _RULE_009_PRESERVED_LLM_ERROR_REASONS:
+        if attempt and classified == "model_transport_error":
+            return "model_invalid_output"
+        return classified
+    return luxian_0609_llm_call_failure_reason(
+        error,
+        "model_invalid_output" if attempt else "model_transport_error",
+    )
+
+
 async def evaluate_rules_008_009_typed(
     *,
     rule_id: str,
@@ -1966,26 +1991,9 @@ async def evaluate_rules_008_009_typed(
                 classified = classify_luxian_0609_llm_call_failure(error)
                 if not attempt and classified == "model_invalid_output":
                     continue
-                if classified in {
-                    "privacy_guard_blocked",
-                    "model_invalid_output",
-                    "model_timeout",
-                    "model_rate_limited",
-                    "model_transport_error",
-                    "model_auth_error",
-                    "model_config_error",
-                    "model_request_error",
-                }:
-                    error_reason = (
-                        "model_invalid_output"
-                        if attempt and classified == "model_transport_error"
-                        else classified
-                    )
-                else:
-                    error_reason = luxian_0609_llm_call_failure_reason(
-                        error,
-                        "model_invalid_output" if attempt else "model_transport_error",
-                    )
+                error_reason = _resolve_rule_009_llm_error_reason(
+                    error, classified=classified, attempt=attempt
+                )
                 return Rule008009TypedExecution(
                     decision=_rule_009_semantic_decision(
                         base_decision=base_decision,
