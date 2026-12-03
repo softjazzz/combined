@@ -824,44 +824,66 @@ def extract_culture_reports(
 
 _CONSULT_ANCHOR_RE = re.compile(
     r"(?:"
-    r"(?:[\u4e00-\u9fffA-Za-z0-9]{1,12}(?:科|组|中心))?"
-    r"[\u4e00-\u9fff]{1,6}(?:副主任|主任|主治|住院|主诊)?(?:医师|医生|教授|专家)"
-    r"(?:会诊后?|查看(?:病人|患者)后?|查房后?|阅片后?|床旁查看后?)?(?:指示|意见|建议|认为|指出|回复|答复)"
-    r"|(?:专科|专家)?(?:会诊后?)?(?:会诊意见|会诊建议|会诊指示|会诊回复|处理意见|治疗建议|诊疗意见)(?:如下)?"
+    r"(?:[\u4e00-\u9fffA-Za-z0-9()（）]{1,16}(?:科|组|中心|室|ICU))?"
+    r"[\u4e00-\u9fff]{1,5}(?:副主任|主任|主治|住院|主诊|主管)?(?:医师|医生|药师|教授|专家|护士)"
+    r"(?:会诊后?|查看(?:病人|患者)后?|查房后?|阅片后?|床旁查看后?)?"
+    r"(?:指示|意见|建议|认为|指出|回复|答复|会诊|查房)?"
+    r"|(?:请[\u4e00-\u9fffA-Za-z0-9()（）]{1,16}(?:科|组|中心|室|ICU)会诊(?:查房|协助诊治)?)"
+    r"|(?:专科|专家)?(?:会诊后?)?(?:会诊意见|会诊建议|会诊指示|会诊回复|处理意见|治疗建议|诊疗意见|我科意见)(?:如下)?"
     r")\s*[:：]"
 )
 _CONSULT_ADVICE_INTRO_RE = re.compile(
-    r"(?:(?:我科|本科室?)?(?:治疗|诊疗|处理|康复|用药|后续)?(?:建议|意见|方案|措施)|建议(?:如下)?)\s*[:：]"
+    r"(?:"
+    r"(?:(?:我科|本科室?)?(?:治疗|诊疗|处理|康复|用药|后续)?建议(?:如下)?)"
+    r"|(?:(?:我科|本科室?)(?:处理|治疗|诊疗)?意见)"
+    r"|(?:(?:处理|治疗|诊疗|处置|会诊)意见)"
+    r"|(?:(?:处理|处置)(?:措施|方案)?)"
+    r"|(?:(?:肠内|肠外|口服)?营养(?:支持|补充)?方案)"
+    r")\s*[:：]"
 )
 _CONSULT_TRAILING_FEEDBACK_RE = re.compile(
     r"(?:"
-    r"(?:[。；;，,\s]*(?:我科处理|本科室反馈|本科室处理|申请科室处置|执行情况)\s*[:：].*$)"
-    r"|(?:[。；;，,\s]*(?:以上|上述)?(?:会诊)?(?:意见|建议)?(?:均|已|予以|予|现|全部|一律)?(?:遵嘱|遵照|遵医嘱|遵会诊意见|按会诊意见|按建议)(?:执行|落实|办理|照办).*$)"
-    r"|(?:[。；;，,\s]*(?:医生|医师|记录者|记录医师)签名\s*[:：]?.*$)"
+    r"(?:[。；;！!，,\s]*(?:我科处理|本科室反馈|本科室处理|申请科室处置|执行情况|会诊执行)\s*[:：].*$)"
+    r"|(?:[。；;！!，,\s]*(?:处理)\s*[;；:：]\s*(?:遵|尊|与|患者|已|拟|暂|密切|观察).*$)"
+    r"|(?:(?:^|[。；;！!\n])\s*(?:以上|上述)?(?:会诊)?(?:意见|建议)?(?:均|已|予以|予|现|全部|一律)?(?:医嘱已执行|已执行|遵嘱|尊嘱|遵照|遵医嘱|遵会诊意见|尊会诊意见|按会诊意见|按建议|遵执).*$)"
+    r"|(?:[，,\s]*(?:以上|上述)?(?:会诊)?(?:意见|建议)?(?:均|已|予以|予|现|全部|一律)?(?:医嘱已执行|已执行|遵嘱|尊嘱|遵照|遵医嘱|遵会诊意见|尊会诊意见|按会诊意见|按建议|遵执)(?:执行|落实|办理|照办)?[。！!\s]*$)"
+    r"|(?:[。；;！!\n]\s*(?:(?:与)?患者(?:及)?家属|患方|向患者(?:及)?家属)[^。；;]*?(?:不考虑|不愿意|拒绝|同意|表示|沟通|商量).*$)"
+    r"|(?:[。；;！!，,\s]*(?:医生|医师|记录者|记录医师)签名\s*[:：]?.*$)"
     r")"
 )
 _CONSULT_COURTESY_CLAUSE_RE = re.compile(
     r"^(?:"
     r"(?:如有(?:不适|病情变化|需要|疑问|异常|变化)[^。；;]*?(?:随访|联系|再请|复诊|告知|就诊|复查))"
-    r"|(?:(?:请)?(?:随时)?(?:联系我科|再请我科|我科(?:愿)?随访|我科随诊|不适随诊|谢邀|谢谢邀请|随诊|随访))"
+    r"|(?:(?:请)?(?:随时)?(?:联系我科|再请我科|我科(?:愿)?随访|我科随诊|专科随访|不适随诊|谢邀|谢谢邀请|随诊|随访|余同贵科|余治疗同贵科|余遵贵科|余无特殊(?:处理)?))"
     r"|(?:(?:若|如|如果|必要时|视情况)[^。；;]*?(?:可转我科|转我科|转入我科|转入本科|再请我科|再请会诊|联系我科|我科随访|再评估)[^。；;]*)"
     r")$"
 )
 _CONSULT_RECAP_PREFIX_RE = re.compile(
     r"(?:查体|体检|专科检查|专科查体|肛查|神经系统查体|CT|MRI|DR|彩超|B超|超声|心电图|检验|化验|辅查|辅助检查|"
+    r"血常规|血脂|肾功|肝功|凝血|糖化|proBNP|病史敬悉|病史已悉|病史据悉|"
     r"结合病史|我科诊断|我科考虑|中医诊断|西医诊断|诊断\s*[:：]|考虑\s*[:：]|印象\s*[:：]|辨证\s*[:：]|"
-    r"患者呈|神志|气管插管|呼吸机|保留胃管|持续胃肠减压)"
+    r"患者呈|神志|气管插管|呼吸机|保留胃管|持续胃肠减压|请[\u4e00-\u9fff]{1,12}科?会诊)"
 )
 _CONSULT_ACTION_CUE_RE = re.compile(
     r"(?:(?:我科|本科室?)?(?:可(?:暂)?(?:予|予以|给予|行|口服|静滴|加用|使用|继续|加强|完善|复查|调整|停用|考虑予|配合)|"
-    r"建议(?:予|予以|给予|行|口服|静滴|加用|使用|继续|加强|完善|复查|调整|停用|抗|补|控|监测|保持|禁食|流质|低盐|吸氧|雾化|引流|手术|置管|导尿|止痛|营养|康复|理疗|定期)|"
+    r"建议(?:予|予以|给予|行|口服|静滴|加用|使用|继续|加强|完善|复查|调整|停用|抗|补|控|监测|保持|禁食|流质|低盐|吸氧|雾化|引流|手术|置管|导尿|止痛|营养|康复|理疗|定期|请)|"
     r"(?:暂)?(?:予以|给予)(?:[\u4e00-\u9fffA-Za-z0-9])|"
+    r"(?:嘱|加用|口服|静滴|静脉|皮下注射|外用|涂|滴眼|灌肠|监测|动态复查|定期复查|完善|方选|方药|同意(?:继续)?使用)|"
     r"(?:拟|需|应)(?:予|予以|给予|行|加用|完善|复查|调整|停用)))"
 )
 _CONSULT_NON_ACTION_HEAD_RE = re.compile(
-    r"^(?:患者|患儿|查体|体检|专科检查|专科查体|肛查|神经系统查体|神志|生命体征|目前|结合病史|"
+    r"^(?:患者|患儿|病史|查体|体检|专科检查|专科查体|肛查|神经系统查体|神志|生命体征|目前|现患者|结合病史|综上|"
+    r"膳食调查|近期检查|实验室检查|血常规|血脂|常规心电图|心脏彩超|血管彩超|腹部彩超|胸部螺旋CT|上腹部螺旋CT|颅脑螺旋CT|"
+    r"本病人建议使用|故请|特请|请[\u4e00-\u9fff]{1,12}科?会诊|"
     r"我科(?:诊断|考虑|拟诊|印象|辨证)|(?:中医|西医)?诊断\s*[:：]|考虑\s*[:：]|印象\s*[:：]|"
-    r"[^，,。；;]{0,20}(?:CT|MRI|DR|彩超|B超|超声|心电图|检验|化验|辅查|辅助检查)(?:示|提示|结果|回报|见))"
+    r"\d{4}[-./]\d{1,2}[-./]\d{1,2}|"
+    r"[^，,。；;]{0,20}(?:CT|MRI|DR|彩超|B超|超声|心电图|检验|化验|辅查|辅助检查)(?:示|提示|结果|回报|见|诊断意见))"
+)
+_CONSULT_EXAM_FINDING_NOISE_RE = re.compile(
+    r"(?:诊断意见\s*[:：]|请结合临床|建议随诊复查|mmol/l|mmol/L|μmol/L|umol/L|pg/ml|pg/mL|10~|10TSS|"
+    r"左房增大|右房增大|瓣退行性改变|瓣反流|心影增大|壁钙化|退行性改变|骨皮质欠光整|囊肿\?|钙化灶|"
+    r"肺气肿|肺大泡|纤维灶|胸膜增厚|含气不良|淋巴结显示|胸椎退变|腰椎退变|腹主动脉及其分支钙化|扫及|胸腔(?:少量|中量|大量)?积液|"
+    r"与\d{4}-\d{2}-\d{2}片|请会诊协助诊治|请会诊以协助诊治|故请[^。；;]{1,16}会诊)"
 )
 
 
@@ -928,36 +950,45 @@ def _extract_consulting_physician_advice(raw_text: str) -> list[str]:
         for seg in re.split(r"[。；;]+", speech)
         if seg and seg.strip(" ；;。，,")
     ]
-    action_blocks: list[str] = []
+    cue_blocks: list[str] = []
+    plain_blocks: list[str] = []
     for sent in sentences:
         sent = _strip_consult_trailing_noise(sent)
         if not sent or _CONSULT_COURTESY_CLAUSE_RE.fullmatch(sent):
+            continue
+
+        # 跳过纯检查报告/影像所见/申请背景句（即使含“建议随诊复查/建议增强检查”等影像模板语）
+        if _CONSULT_EXAM_FINDING_NOISE_RE.search(sent) and not _CONSULT_ACTION_CUE_RE.search(
+            re.sub(r"建议(?:随诊复查|进一步检查|结合临床|增强检查|治疗后复查|随诊)", "", sent)
+        ):
             continue
 
         # 先检查句内是否带显式编号建议（如“1.加用... 2.复查...”）且不是诊断列表
         if re.match(r"^(?:\d+[.、)）]|（\d+）)", sent) and not _CONSULT_NON_ACTION_HEAD_RE.match(
             re.sub(r"^(?:\d+[.、)）]|（\d+）)\s*", "", sent)
         ):
-            action_blocks.append(sent)
+            cue_blocks.append(sent)
             continue
 
         # 查找句中可执行建议锚点
         cue_match = _CONSULT_ACTION_CUE_RE.search(sent)
         if cue_match:
             prefix = sent[: cue_match.start()]
-            if prefix and _CONSULT_RECAP_PREFIX_RE.search(prefix):
+            if prefix and (_CONSULT_RECAP_PREFIX_RE.search(prefix) or _CONSULT_EXAM_FINDING_NOISE_RE.search(prefix)):
                 sent = sent[cue_match.start():].strip(" ；;。，,")
             # 去掉冗余说话者自称“我科可/我科建议”前缀中紧贴“予以/给予”的“我科可”
             sent = re.sub(r"^(?:我科|本科室?)可(?=予以|给予)", "", sent).strip(" ；;。，,")
             sent = _strip_consult_trailing_noise(sent)
-            if sent and not _CONSULT_COURTESY_CLAUSE_RE.fullmatch(sent):
-                action_blocks.append(sent)
+            if sent and not _CONSULT_COURTESY_CLAUSE_RE.fullmatch(sent) and not _CONSULT_EXAM_FINDING_NOISE_RE.search(sent):
+                cue_blocks.append(sent)
             continue
 
-        # 无显式动作锚点时，若是纯查体/辅查/诊断复述句则直接跳过
-        if _CONSULT_NON_ACTION_HEAD_RE.match(sent):
+        # 无显式动作锚点时，若是纯查体/辅查/诊断/影像复述句则直接跳过
+        if _CONSULT_NON_ACTION_HEAD_RE.match(sent) or _CONSULT_EXAM_FINDING_NOISE_RE.search(sent):
             continue
-        action_blocks.append(sent)
+        plain_blocks.append(sent)
+
+    action_blocks = cue_blocks if cue_blocks else plain_blocks
 
     # 5. 对提取出的可执行建议块做编号拆分与去重
     extracted: list[str] = []
@@ -1037,21 +1068,29 @@ def extract_consultation_opinions(
     # 2. 从冻结材料会诊记录拆分逐条意见：若 evidence 已定位具体缺陷会诊文书，优先仅提取命中证据的文书
     all_rows = table_rows(frozen_material, "consultation_record", "consultation_execution_record")
     ev_refs = {
-        clean_text(ev.get("source_ref"))
+        clean_text(ev.get("source_document_id") or ev.get("source_ref"))
         for ev in evidence
-        if isinstance(ev, Mapping) and clean_text(ev.get("source_ref"))
+        if isinstance(ev, Mapping) and clean_text(ev.get("source_document_id") or ev.get("source_ref"))
     }
     ev_times = {
         normalize_timestamp(ev.get("record_time"))
         for ev in evidence
         if isinstance(ev, Mapping) and normalize_timestamp(ev.get("record_time"))
     }
-    matched_rows = [
-        row
-        for row in all_rows
-        if (ev_refs and row_source_ref(row) in ev_refs)
-        or (ev_times and normalize_timestamp(first_text(row, "consultation_time", "record_time")) in ev_times)
-    ]
+    if ev_refs:
+        matched_rows = [
+            row
+            for row in all_rows
+            if clean_text(row.get("document_id")) in ev_refs or row_source_ref(row) in ev_refs
+        ]
+    else:
+        matched_rows = []
+    if not matched_rows and ev_times:
+        matched_rows = [
+            row
+            for row in all_rows
+            if normalize_timestamp(first_text(row, "consultation_time", "record_time")) in ev_times
+        ]
     target_rows = matched_rows if matched_rows else all_rows
 
     seen_texts: set[str] = set()

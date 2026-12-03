@@ -1766,6 +1766,54 @@ def test_consultation_03_01_05_extracts_only_consulting_physician_actionable_adv
     assert [o["text"] for o in scoped] == ["予以中药灌肠通便、益气扶正,方选:大承气汤加减配合治疗"]
 
 
+def test_consultation_03_01_05_filters_embedded_imaging_reports_and_matches_source_document_id() -> None:
+    """03-01-05 抽取必须屏蔽嵌套影像的“诊断意见:”与检查数值，并按 source_document_id 精准隔离同分钟其他文书。"""
+    from app.services.luxian_0609.remediation_copy_service import build_remediation_copy_payload
+
+    resp_text = (
+        "患者高龄，拟近期行手术，请呼吸内科会诊查房：患者病史敬悉。"
+        "2026-08-28胸部螺旋CT平扫:诊断意见:慢支炎、肺气肿、左肺下叶肺大泡；心影增大。"
+        "血常规 *白细胞计数:7.71*10TSS029/L*血红蛋白:125g/L。"
+        "考虑:1.慢性阻塞性肺疾病?；建议完善肺功能及支气管舒张试验明确有无慢阻肺；嘱戒烟，羧甲司坦10ml tid祛痰止咳对症。遵执。"
+    )
+    anesthesia_same_minute = (
+        "患者拟近期行手术，请麻醉科会诊查房：围术期注意监测血压，维持血流动力学稳定。遵执。"
+    )
+    neuro_same_minute = (
+        "请神经内科会诊查房：我科考虑：陈旧性腔梗。若患者无禁忌，可予阿司匹林肠溶片100mg Qd抗血小板聚集。以上已遵嘱执行，家属表示商量后再决定。"
+    )
+    frozen = {
+        "tables": {
+            "consultation_record": [
+                {"document_id": "doc-resp", "record_time": "2026-08-29 15:08:00", "record_content": resp_text},
+                {"document_id": "doc-anes", "record_time": "2026-08-29 15:12:00", "record_content": anesthesia_same_minute},
+                {"document_id": "doc-neuro", "record_time": "2026-08-29 15:12:00", "record_content": neuro_same_minute},
+            ]
+        }
+    }
+    item = {
+        "rule_id": "LX0609-03-01-05",
+        "status": "non_compliant",
+        "reason_code": "requirement_violated",
+        "customer_evidence": [
+            {"source_type": "consultation_record", "source_document_id": "doc-resp", "record_time": "2026-08-29 15:08:00"},
+            {"source_type": "consultation_record", "source_document_id": "doc-neuro", "record_time": "2026-08-29 15:12:00"},
+        ],
+    }
+    payload = build_remediation_copy_payload(
+        item=item,
+        frozen_material=frozen,
+        material_source="frozen_job_snapshot",
+        job_id="job-test-030105",
+    )
+    values = [fact["value"] for fact in payload["verified_facts"]]
+    joined = " | ".join(values)
+    assert "肺功能" in joined and "羧甲司坦" in joined and "阿司匹林" in joined
+    assert "慢支炎" not in joined and "心影增大" not in joined and "白细胞计数" not in joined
+    assert "围术期注意监测血压" not in joined
+    assert "以上已遵嘱执行" not in joined and "商量后再决定" not in joined
+
+
 
 
 

@@ -187,7 +187,7 @@ def _extract_evidence_links(item: Mapping[str, Any]) -> list[dict[str, Any]]:
     for entry in raw_evidence:
         if not isinstance(entry, Mapping):
             continue
-        source_ref = clean_text(entry.get("source_ref"))
+        source_ref = clean_text(entry.get("source_ref") or entry.get("source_document_id"))
         source_type = clean_text(entry.get("source_type"))
         source_label = clean_text(entry.get("source_label") or entry.get("document_title") or source_type)
         record_time = normalize_timestamp(entry.get("record_time"))
