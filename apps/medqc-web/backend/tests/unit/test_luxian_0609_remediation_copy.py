@@ -1495,3 +1495,121 @@ def test_cancelled_or_non_discharge_prescriptions_and_conclusionless_exam_master
     assert img_payload["copy_template"]["kind"] == "static"
 
 
+def test_real_frozen_flat_optional_discharge_prescriptions_and_event_results_timeline() -> None:
+    """Live 27-case audit regressions:
+    1) optional_views.discharge_prescriptions flat {prescriptions, items} shape (excluding cancelled/inpatient headers);
+    2) customer_display_facts.event_results key on 06-04-01 & 06-04-02.
+    """
+    flat_rx_material = {
+        "optional_views": {
+            "discharge_prescriptions": {
+                "prescriptions": [
+                    {"prescription_id": "rx-ok", "order_type": "出院带药", "order_status": "执行", "is_deleted": "0"},
+                    {"prescription_id": "rx-cancel", "order_type": "出院带药", "order_status": "作废", "is_deleted": "0"},
+                    {"prescription_id": "rx-inpat", "order_type": "长期医嘱", "order_status": "执行", "is_deleted": "0"},
+                ],
+                "items": [
+                    {
+                        "prescription_id": "rx-ok",
+                        "prescription_item_id": "item-1",
+                        "generic_name": "阿司匹林肠溶片",
+                        "drug_specification": "100mg*30片/盒",
+                        "single_dose": "100",
+                        "single_dose_unit": "mg",
+                        "drug_apply_method": "口服",
+                        "drug_frequency": "qd",
+                        "is_deleted": "0",
+                    },
+                    {
+                        "prescription_id": "rx-cancel",
+                        "prescription_item_id": "item-2",
+                        "generic_name": "已作废测试药",
+                        "single_dose": "50",
+                        "single_dose_unit": "mg",
+                        "is_deleted": "0",
+                    },
+                    {
+                        "prescription_id": "rx-inpat",
+                        "prescription_item_id": "item-3",
+                        "generic_name": "住院长期测试药",
+                        "single_dose": "20",
+                        "single_dose_unit": "mg",
+                        "is_deleted": "0",
+                    },
+                ],
+            }
+        }
+    }
+    rx_payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-08-01-02"),
+        frozen_material=flat_rx_material,
+        material_source="frozen_job_snapshot",
+    )
+    assert rx_payload["can_copy"] is True
+    assert len(rx_payload["candidates"]) == 1
+    assert "阿司匹林肠溶片" in rx_payload["candidates"][0]["copy_fragment"]
+    dumped_rx = json.dumps(rx_payload, ensure_ascii=False)
+    assert "已作废测试药" not in dumped_rx
+    assert "住院长期测试药" not in dumped_rx
+
+    cv_item = {
+        **_synthetic_item("LX0609-06-04-01"),
+        "customer_display_facts": {
+            "event_results": [
+                {
+                    "critical_item_names": ["血钾"],
+                    "critical_flags": ["PH"],
+                    "report_time": "2026-01-02 09:00:00",
+                    "disposition_time": "2026-01-02 17:30:00",
+                    "interval_hours": 8.5,
+                    "outcome": "overdue",
+                }
+            ]
+        },
+    }
+    cv_payload = build_remediation_copy_payload(
+        item=cv_item,
+        frozen_material={"tables": {}},
+        material_source="frozen_job_snapshot",
+    )
+    assert cv_payload["can_copy"] is True
+    assert cv_payload["mode"] == "copy_verified_facts"
+    assert "血钾（PH）" in cv_payload["copy_template"]["base_text"]
+    assert "8.5 小时" in cv_payload["copy_template"]["base_text"]
+
+
+def test_clinical_sources_prepare_request_allows_remediation_copy_when_cdm_disabled(monkeypatch) -> None:
+    """Live middleware regression: remediation-copy settings & read-only payload endpoints must not fail with 409 clinical_source_disabled."""
+    from types import SimpleNamespace
+    from app.services import clinical_sources
+
+    monkeypatch.setattr(clinical_sources, "fixed_cdm", lambda: True)
+    monkeypatch.setattr(
+        clinical_sources,
+        "configuration",
+        lambda: clinical_sources.SourceSettings(
+            default_source="independent_cdm",
+            legacy_enabled=False,
+            cdm=clinical_sources.CDMProfile(enabled=False),
+        ),
+    )
+
+    for method, path in (
+        ("GET", "/api/v1/qc/sichuan/workspace/remediation-copy/settings"),
+        ("PUT", "/api/v1/qc/sichuan/workspace/remediation-copy/settings"),
+        ("POST", "/api/v1/qc/sichuan/workspace/remediation-copy"),
+    ):
+        req = SimpleNamespace(
+            method=method,
+            url=SimpleNamespace(path=path),
+            headers={},
+            query_params={},
+            path_params={},
+            state=SimpleNamespace(),
+        )
+        clinical_sources.prepare_request(req)
+        assert getattr(req.state, "clinical_source", None) is not None
+
+
+
+

@@ -372,14 +372,29 @@ def extract_discharge_prescription_items(
         return results
 
     # 1. 优先读取冻结快照中的 optional_views.discharge_prescriptions
+    #    同时兼容嵌套结构（prescriptions/groups 每项含 items）与真实冻结快照的扁平结构（prescriptions 头列表 + 顶层 items 列表）
     optional_views = frozen_material.get("optional_views")
     if isinstance(optional_views, Mapping):
         rx_view = optional_views.get("discharge_prescriptions")
         if isinstance(rx_view, Mapping):
             groups = rx_view.get("prescriptions") or rx_view.get("groups") or []
-            if isinstance(groups, Sequence) and not isinstance(groups, (str, bytes)):
+            flat_items = rx_view.get("items")
+            has_nested_items = (
+                isinstance(groups, Sequence)
+                and not isinstance(groups, (str, bytes))
+                and any(
+                    isinstance(group, Mapping)
+                    and isinstance(group.get("items"), Sequence)
+                    and not isinstance(group.get("items"), (str, bytes))
+                    and bool(group.get("items"))
+                    for group in groups
+                )
+            )
+            if has_nested_items:
                 for group in groups:
-                    if not isinstance(group, Mapping):
+                    if not isinstance(group, Mapping) or is_deleted_row(group):
+                        continue
+                    if not _is_discharge_rx_header(group):
                         continue
                     rx_time = normalize_timestamp(
                         first_text(group, "prescribed_datetime", "order_time", "prescribe_time")
@@ -423,6 +438,66 @@ def extract_discharge_prescription_items(
                                 "doubt_reason": doubt_reason,
                             }
                         )
+                if results:
+                    return results
+            elif isinstance(flat_items, Sequence) and not isinstance(flat_items, (str, bytes)):
+                flat_headers = (
+                    [h for h in groups if isinstance(h, Mapping) and not is_deleted_row(h)]
+                    if isinstance(groups, Sequence) and not isinstance(groups, (str, bytes))
+                    else []
+                )
+                valid_opt_rx_ids: dict[str, Mapping[str, Any]] = {}
+                for header in flat_headers:
+                    if not _is_discharge_rx_header(header):
+                        continue
+                    rx_id = first_text(header, "prescription_id", "id")
+                    if rx_id:
+                        valid_opt_rx_ids[rx_id] = header
+                if flat_headers and not valid_opt_rx_ids:
+                    return []
+                for idx, item in enumerate(flat_items, start=1):
+                    if not isinstance(item, Mapping) or is_deleted_row(item):
+                        continue
+                    rx_id = first_text(item, "prescription_id")
+                    if flat_headers and (not rx_id or rx_id not in valid_opt_rx_ids):
+                        continue
+                    header = valid_opt_rx_ids.get(rx_id, {})
+                    name = first_text(item, "generic_name", "drug_name", "brand_name")
+                    if not name:
+                        continue
+                    spec = first_text(item, "drug_specification", "specification", "spec")
+                    dose_val = first_text(item, "single_dose", "dose", "dosage")
+                    dose_unit = first_text(item, "single_dose_unit", "dose_unit")
+                    route = first_text(item, "drug_apply_method", "route", "administration_route")
+                    freq = first_text(item, "drug_frequency", "frequency")
+                    duration = first_text(item, "duration", "medication_duration", "course_days", "use_days")
+                    rx_time = normalize_timestamp(
+                        first_text(header, "prescribed_datetime", "order_time", "prescribe_time", "record_time")
+                        or first_text(item, "prescribed_datetime", "order_time", "record_time")
+                    )
+                    doubtful, doubt_reason = _evaluate_medication_dose_doubt(
+                        dose_text=dose_val,
+                        dose_unit=dose_unit,
+                        specification=spec,
+                    )
+                    results.append(
+                        {
+                            "id": first_text(item, "prescription_item_id", "item_id", "id")
+                            or f"rx_opt_flat_{idx}",
+                            "drug_name": name,
+                            "specification": spec,
+                            "dose": dose_val,
+                            "dose_unit": dose_unit,
+                            "route": route,
+                            "frequency": freq,
+                            "duration": duration,
+                            "record_time": rx_time,
+                            "source_label": "出院带药处方",
+                            "source_ref": row_source_ref(item) or row_source_ref(header),
+                            "doubtful": doubtful,
+                            "doubt_reason": doubt_reason,
+                        }
+                    )
                 if results:
                     return results
 

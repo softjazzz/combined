@@ -474,7 +474,9 @@ def _build_critical_value_timeline(
     cv_data = extract_critical_value_facts(frozen_material)
     events: list[dict[str, Any]] = []
 
-    raw_fact_events = facts.get("events")
+    raw_fact_events = facts.get("event_results")
+    if not (isinstance(raw_fact_events, Sequence) and not isinstance(raw_fact_events, (str, bytes)) and raw_fact_events):
+        raw_fact_events = facts.get("events")
     if isinstance(raw_fact_events, Sequence) and not isinstance(raw_fact_events, (str, bytes)):
         for entry in raw_fact_events:
             if not isinstance(entry, Mapping):
