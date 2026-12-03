@@ -156,3 +156,50 @@ def test_open_current_clinical_surgery_requires_directory_version(browse, monkey
     assert body not in stale.text
     wrong_visit = client.get("/api/v1/emr/wrong/render", params=params)
     assert wrong_visit.status_code == 422
+
+def test_current_pool_senior_time_and_detail_are_opt_in(browse, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+    client, _ = browse
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    monkeypatch.setattr(clinical_connection, "get_engine", lambda: engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ATTACH DATABASE ':memory:' AS sync_material")
+        conn.exec_driver_sql("CREATE TABLE sync_material.senior_directory_time_current "
+                             "(institute_id,patient_id,visit_id,document_id,record_datetime)")
+        conn.exec_driver_sql("INSERT INTO sync_material.senior_directory_time_current VALUES (?,?,?,?,?)", [
+            (*IDENTITY.values(), "D||2", "2026-11-22T17:00:00+00:00"),
+            ("OTHER", "P-SYN", "V-SYN", "D||1", "2026-11-30T00:00:00+00:00"),
+            (*IDENTITY.values(), "D||3", "2026-11-18T16:00:00+00:00"),
+        ])
+    docs = [
+        {**DOCUMENT, "doc_type": "senior_course_record", "source": "bundle", "document_id": key,
+         "doc_key": "senior_course_record::" + key, "submit_time": "2026-11-17 08:00:00",
+         "sort_time": "2026-11-17 08:00:00", "record_time_source": "source_submit_time"}
+        for key in ("D||2", "D||1", "D||3")
+    ]
+    docs.append({**DOCUMENT, "document_id": "D||3"})
+    monkeypatch.setattr(router, "load_current_documents", lambda **_: dict(documents=deepcopy(docs)))
+    params = {**IDENTITY, "source_view": "current", "include_senior_directory_time": True}
+    def directory(**query):
+        response = client.get("/api/v1/emr/V-SYN/documents", params={**params, **query})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+    result = directory()
+    assert [row.get("directory_time_source") for row in result["documents"]] == ["submit", "clinical", "clinical", None]
+    assert [row["directory_time"][:10] for row in result["documents"][:3]] == ["2026-11-17", "2026-11-19", "2026-11-23"]
+    assert result["documents"][2]["submit_time"] == docs[0]["submit_time"]
+    assert result["documents_tree"][0]["children"][2]["directory_time_source"] == "clinical"
+    response = client.get("/api/v1/emr/V-SYN/render", params={**params, "doc_type": "senior_course_record", "doc_id": "D||2"})
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["content"] == DOCUMENT["content"]
+    assert data["metadata"]["directory_time"].startswith("2026-11-23T01:00")
+    assert data["metadata"]["submit_time"] == docs[0]["submit_time"]
+    assert all("directory_time" not in d for d in directory(include_senior_directory_time=False)["documents"])
+    assert all("directory_time" not in d for d in directory(source_view="saved")["documents"])
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE sync_material.senior_directory_time_current")
+    assert [d["directory_time_source"] for d in directory()["documents"][:3]] == ["submit"] * 3
+    assert all("directory_time" not in d for d in docs)
+    engine.dispose()

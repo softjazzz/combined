@@ -22,7 +22,7 @@ import type {
   ManualSampleValidationRuleSetListResult,
   Sheet2ExactReviewAcceptancePackage,
 } from '@/views/workstation-v4/customer-sample-validation/types'
-import { deduplicateMedicalDocumentSections } from '@/views/workstation-v4/customer-sample-validation/medicalDocumentDisplay'
+import { deduplicateMedicalDocumentSections, seniorDirectoryClock } from '@/views/workstation-v4/customer-sample-validation/medicalDocumentDisplay'
 import { normalizeFrontpageDisplay } from '@/views/workstation-v4/customer-sample-validation/frontpageDisplay'
 
 export const HISTORICAL_SNAPSHOT_FALLBACK_NOTICE =
@@ -245,7 +245,7 @@ function readDocumentSections(source: Record<string, unknown>) {
 
 function normalizeEditableDocumentsResponse(
   value: unknown,
-  options: { includeSummaries?: boolean; includeClinicalSurgery?: boolean } = {},
+  options: { includeSummaries?: boolean; includeClinicalSurgery?: boolean; seniorDirectory?: boolean } = {},
 ): EditableMedicalRecordDocumentsResponse {
   const payload =
     value && typeof value === 'object' && 'data' in value
@@ -419,6 +419,8 @@ function normalizeEditableDocumentsResponse(
           readStringField(row, ['record_time_source']) ||
           (!rawRecordTime && !orderDisplayTime && submitTime ? 'source_submit_time' : ''),
         submit_time: submitTime,
+        ...(options.seniorDirectory && documentType === 'senior_course_record' && !row.version_id
+          ? seniorDirectoryClock(row, submitTime) : {}),
         order_start_time: readStringField(row, [
           'planned_start_datetime',
           'order_start_time',
@@ -650,6 +652,7 @@ type EditableDocumentRequestParams = {
   source_view?: 'saved' | 'current'
   document_scope?: 'clinical' | 'orders'
   include_clinical_surgery?: boolean
+  include_senior_directory_time?: boolean
   fallback_to_current?: boolean
   skipErrorToast?: boolean
 }
@@ -674,6 +677,7 @@ export async function getEditableMedicalRecordDocuments(
       success: true,
       data: normalizeEditableDocumentsResponse(response.data, {
         includeSummaries: queryParams.view === 'summary',
+        seniorDirectory: queryParams.source_view === 'current' && queryParams.include_senior_directory_time,
         includeClinicalSurgery:
           queryParams.source_view === 'current' && queryParams.include_clinical_surgery,
       }),

@@ -416,6 +416,8 @@ export type ManualTestRecordSourceMeta = {
 export type EditableMedicalRecordDocument = ManualTestRecordDocument & {
   key: string
   document_id?: string
+  directory_time?: string
+  directory_time_source?: 'clinical' | 'submit' | 'update' | 'missing'
   clinical_surgery_version?: string
   pdf_review_parent_key?: string
   pdf_review_relation?: 'same_content' | 'version_difference' | 'unmatched'
