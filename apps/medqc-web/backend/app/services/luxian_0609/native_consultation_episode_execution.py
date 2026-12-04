@@ -63,7 +63,7 @@ from .source_evidence_reader import (
     authoritative_document_time_value,
     read_luxian_0609_native_source_rows,
 )
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 
 
 logger = logging.getLogger(__name__)
@@ -1858,6 +1858,182 @@ def _prompt(documents: Sequence[Mapping[str, str]]) -> str:
     )
 
 
+def _recommendation_schema(*, include_refs: bool, doc_refs: Sequence[str]) -> dict[str, Any]:
+    properties: dict[str, Any] = {
+        "source_quote": {"type": "string"},
+        "normalized_action": {"type": "string"},
+        "action_type": {"type": "string", "enum": sorted(_RECOMMENDATION_TYPES)},
+        "execution_scope": {"type": "string", "enum": sorted(_EXECUTION_SCOPES)},
+        "scope_quote": {"type": "string"},
+        "continues_current_treatment": {"type": "boolean"},
+        "has_conditional_measures": {"type": "boolean"},
+        "decline_state": {"type": "string", "enum": sorted(_DECLINE_STATES)},
+        "declined_measures": {"type": "array", "items": {"type": "string"}},
+        "decline_quote": {"type": "string"},
+    }
+    required = [
+        "source_quote",
+        "normalized_action",
+        "action_type",
+        "execution_scope",
+        "scope_quote",
+        "continues_current_treatment",
+        "has_conditional_measures",
+        "decline_state",
+        "declined_measures",
+        "decline_quote",
+    ]
+    if include_refs:
+        ref_item: dict[str, Any] = (
+            {"type": "string", "enum": list(doc_refs)} if doc_refs else {"type": "string"}
+        )
+        properties = {
+            "recommendation_ref": {"type": "string"},
+            "opinion_ref": ref_item,
+            **properties,
+        }
+        required = ["recommendation_ref", "opinion_ref", *required]
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": required,
+        "properties": properties,
+    }
+
+
+def _stage_one_response_format(documents: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+    doc_refs = [_clean(document.get("ref")) for document in documents]
+    ref_item: dict[str, Any] = (
+        {"type": "string", "enum": doc_refs} if doc_refs else {"type": "string"}
+    )
+    if _uses_compact_document_contract(documents):
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "lx0609_consultation_compact_event_facts",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["consultation_event_facts"],
+                    "properties": {
+                        "consultation_event_facts": {
+                            "type": "array",
+                            "minItems": len(doc_refs),
+                            "maxItems": len(doc_refs),
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": [
+                                    "ref",
+                                    "scope",
+                                    "application_state",
+                                    "opinion_state",
+                                    "confidence",
+                                    "recommendations",
+                                ],
+                                "properties": {
+                                    "ref": ref_item,
+                                    "scope": {
+                                        "type": "string",
+                                        "enum": ["non_target", "ordinary", "unknown"],
+                                    },
+                                    "application_state": {
+                                        "type": "string",
+                                        "enum": sorted(_STATES),
+                                    },
+                                    "opinion_state": {
+                                        "type": "string",
+                                        "enum": sorted(_STATES),
+                                    },
+                                    "confidence": {
+                                        "type": "string",
+                                        "enum": sorted(_CONFIDENCE),
+                                    },
+                                    "recommendations": {
+                                        "type": "array",
+                                        "maxItems": _MAX_RECOMMENDATIONS_PER_EPISODE,
+                                        "items": _recommendation_schema(
+                                            include_refs=False, doc_refs=doc_refs
+                                        ),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_consultation_episode_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["episodes", "non_target_refs", "unresolved_refs"],
+                "properties": {
+                    "episodes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "episode_ref",
+                                "member_refs",
+                                "application_refs",
+                                "opinion_refs",
+                                "application_state",
+                                "opinion_state",
+                                "confidence",
+                                "recommendations",
+                            ],
+                            "properties": {
+                                "episode_ref": ref_item,
+                                "member_refs": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": ref_item,
+                                },
+                                "application_refs": {
+                                    "type": "array",
+                                    "items": ref_item,
+                                },
+                                "opinion_refs": {
+                                    "type": "array",
+                                    "items": ref_item,
+                                },
+                                "application_state": {
+                                    "type": "string",
+                                    "enum": sorted(_STATES),
+                                },
+                                "opinion_state": {
+                                    "type": "string",
+                                    "enum": sorted(_STATES),
+                                },
+                                "confidence": {
+                                    "type": "string",
+                                    "enum": sorted(_CONFIDENCE),
+                                },
+                                "recommendations": {
+                                    "type": "array",
+                                    "maxItems": _MAX_RECOMMENDATIONS_PER_EPISODE,
+                                    "items": _recommendation_schema(
+                                        include_refs=True, doc_refs=doc_refs
+                                    ),
+                                },
+                            },
+                        },
+                    },
+                    "non_target_refs": {"type": "array", "items": ref_item},
+                    "unresolved_refs": {"type": "array", "items": ref_item},
+                },
+            },
+        },
+    }
+
+
 def _parse_compact_document_facts(
     payload: Mapping[str, Any],
     documents: Sequence[Mapping[str, str]],
@@ -3370,6 +3546,106 @@ def _execution_prompt(
         + payload
     )
     return prompt, allowed_refs
+
+
+def _execution_response_format(
+    *,
+    completed: Sequence[_CompletedRecommendation],
+    candidates: Sequence[_CandidateDocument],
+    allowed_refs: Mapping[str, frozenset[str]],
+) -> dict[str, Any]:
+    rec_refs = [item.recommendation.recommendation_ref for item in completed]
+    alias_by_ref = _prompt_alias_by_ref(candidates, allowed_refs)
+    candidate_aliases = list(alias_by_ref.values())
+    ref_array_schema: dict[str, Any] = (
+        {"type": "array", "items": {"type": "string", "enum": candidate_aliases}}
+        if candidate_aliases
+        else {"type": "array", "maxItems": 0, "items": {"type": "string"}}
+    )
+    trace_candidates = tuple(
+        candidate
+        for candidate in candidates
+        if candidate.source_key in _CONTEXT_ONLY_EXECUTION_SOURCE_KEYS
+    )
+    compact_course_only = bool(trace_candidates) and not any(
+        candidate.source_key in _STRUCTURED_EXECUTION_EVIDENCE_SOURCE_KEYS
+        for candidate in candidates
+    )
+    record_states = ["generic_trace", "no_trace", "specific_trace", "unknown"]
+    if compact_course_only:
+        item_properties: dict[str, Any] = {
+            "recommendation_ref": {"type": "string", "enum": rec_refs},
+            "execution_record_state": {"type": "string", "enum": record_states},
+            "trace_refs": ref_array_schema,
+            "confidence": {"type": "string", "enum": sorted(_CONFIDENCE)},
+            "recommendation_coverage_state": {
+                "type": "string",
+                "enum": sorted(_RECOMMENDATION_COVERAGE_STATES),
+            },
+            "coverage_confidence": {"type": "string", "enum": sorted(_CONFIDENCE)},
+            "uncovered_source_quotes": {"type": "array", "items": {"type": "string"}},
+        }
+        schema_name = "lx0609_consultation_execution_compact"
+    else:
+        item_properties = {
+            "recommendation_ref": {"type": "string", "enum": rec_refs},
+            "execution_record_state": {"type": "string", "enum": record_states},
+            "trace_refs": ref_array_schema,
+            "execution_state": {"type": "string", "enum": sorted(_EXECUTION_STATES)},
+            "structured_action_refs": ref_array_schema,
+            "execution_quotes": {"type": "array", "items": {"type": "string"}},
+            "confidence": {"type": "string", "enum": sorted(_CONFIDENCE)},
+            "recommendation_coverage_state": {
+                "type": "string",
+                "enum": sorted(_RECOMMENDATION_COVERAGE_STATES),
+            },
+            "coverage_confidence": {"type": "string", "enum": sorted(_CONFIDENCE)},
+            "uncovered_source_quotes": {"type": "array", "items": {"type": "string"}},
+        }
+        schema_name = "lx0609_consultation_execution_full"
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_name,
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["executions"],
+                "properties": {
+                    "executions": {
+                        "type": "array",
+                        "minItems": len(rec_refs),
+                        "maxItems": len(rec_refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": list(item_properties),
+                            "properties": item_properties,
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _stage_two_generate_kwargs(
+    llm_client: Any,
+    *,
+    completed: Sequence[_CompletedRecommendation],
+    candidates: Sequence[_CandidateDocument],
+    allowed_refs: Mapping[str, frozenset[str]],
+) -> dict[str, Any]:
+    if not supports_strict_json_schema(llm_client):
+        return {}
+    return {
+        "response_format": _execution_response_format(
+            completed=completed,
+            candidates=candidates,
+            allowed_refs=allowed_refs,
+        )
+    }
 
 
 def _execution_event_batches(
@@ -5290,11 +5566,14 @@ async def _execute_consultation_episode_rules(
             extraction_client = client_for_task(llm_client, "fact_extraction")
             first_prompt = _prompt(documents)
             attempt_prompt = first_prompt
+            stage_one_options = structured_output_kwargs(extraction_client)
+            if supports_strict_json_schema(extraction_client):
+                stage_one_options["response_format"] = _stage_one_response_format(documents)
             for attempt in range(2):
                 started = time.perf_counter()
                 phase = "call"
                 calls += 1
-                response = await extraction_client.generate(attempt_prompt, **structured_output_kwargs(extraction_client))
+                response = await extraction_client.generate(attempt_prompt, **stage_one_options)
                 phase = "validate"
                 if not isinstance(response, Mapping):
                     raise _SemanticInvalid()
@@ -5719,10 +5998,16 @@ async def _execute_consultation_episode_rules(
                             calls += 1
                             retry_attempted = False
                             stage_two_phase = "call"
+                            stage_two_options = _stage_two_generate_kwargs(
+                                llm_client,
+                                completed=completed_recommendations,
+                                candidates=projection.candidates,
+                                allowed_refs=allowed_refs,
+                            )
                             try:
                                 started = time.perf_counter()
                                 try:
-                                    response = await llm_client.generate(second_prompt)
+                                    response = await llm_client.generate(second_prompt, **stage_two_options)
                                 except Exception as first_error:
                                     api_time += time.perf_counter() - started
                                     if (not _is_retryable_execution_transport_failure(first_error)
@@ -5732,7 +6017,7 @@ async def _execute_consultation_episode_rules(
                                     retry_attempted = True
                                     retry_started = time.perf_counter()
                                     try:
-                                        response = await llm_client.generate(second_prompt)
+                                        response = await llm_client.generate(second_prompt, **stage_two_options)
                                     except Exception:
                                         api_time += time.perf_counter() - retry_started
                                         raise
@@ -5769,7 +6054,7 @@ async def _execute_consultation_episode_rules(
                                         stage_two_phase = "call"
                                         try:
                                             semantic_retry_response = (
-                                                await llm_client.generate(second_prompt)
+                                                await llm_client.generate(second_prompt, **stage_two_options)
                                             )
                                         except Exception:
                                             api_time += (
@@ -5837,8 +6122,14 @@ async def _execute_consultation_episode_rules(
                                         missing_time_recorded = False
                                         try:
                                             stage_two_phase = "call"
+                                            missing_options = _stage_two_generate_kwargs(
+                                                llm_client,
+                                                completed=missing_completed,
+                                                candidates=projection.candidates,
+                                                allowed_refs=missing_allowed_refs,
+                                            )
                                             missing_response = await llm_client.generate(
-                                                missing_prompt
+                                                missing_prompt, **missing_options
                                             )
                                             missing_elapsed = (
                                                 time.perf_counter() - missing_started
@@ -5980,7 +6271,13 @@ async def _execute_consultation_episode_rules(
                                         )
                                         calls += 1
                                         recheck_started = time.perf_counter()
-                                        recheck_response = await llm_client.generate(recheck_prompt)
+                                        recheck_options = _stage_two_generate_kwargs(
+                                            llm_client,
+                                            completed=recheck_completed,
+                                            candidates=projection.candidates,
+                                            allowed_refs=recheck_allowed_refs,
+                                        )
+                                        recheck_response = await llm_client.generate(recheck_prompt, **recheck_options)
                                         if not isinstance(recheck_response, Mapping):
                                             raise _SemanticInvalid()
                                         (

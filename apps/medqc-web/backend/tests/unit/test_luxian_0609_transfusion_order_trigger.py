@@ -266,7 +266,10 @@ class _StructuredClient(FakeClient):
 def test_capable_client_classifies_with_thinking_disabled():
     client = _StructuredClient({0: ("transfusion", False)})
     assert _run([_row()], client).state == "present"
-    assert client.kwargs == {"enable_thinking": False}
+    assert client.kwargs["enable_thinking"] is False
+    assert client.kwargs["response_format"]["type"] == "json_schema"
+    assert client.kwargs["response_format"]["json_schema"]["strict"] is True
+    assert client.kwargs["response_format"]["json_schema"]["name"] == "lx0609_transfusion_order_trigger"
 
 
 def test_dropped_row_is_retried_once_and_second_valid_batch_is_used():

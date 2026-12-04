@@ -21,7 +21,11 @@ from .llm_prompt_privacy import (
     redact_luxian_0609_patient_privacy,
 )
 from .native_preop_content_execution import _usage
-from .structured_output import structured_output_kwargs
+from .structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from .transfusion_order_trigger import _json_response_object
 
 SCHEMA_VERSION = "lx0609-course-body-facts-v2"
@@ -133,7 +137,10 @@ def _retry_prompt(prompt: str, error: Exception, response: Mapping[str, Any]) ->
         hint = ("；".join(details) + "。quote必须是该份材料中逐字存在的一句原文（不超过40字），须逐字复制单个连续片段，不得删去中间文字后拼接；"
                 "修正引用、文书绑定及覆盖，其他已核验状态不因补核改变" if details else "输出必须完全符合上述JSON约定")
         try:
-            previous = json.dumps(json.loads(choice["message"]["content"]), ensure_ascii=False)
+            previous = json.dumps(
+                json.loads(unwrap_complete_json_fence(choice["message"]["content"])),
+                ensure_ascii=False,
+            )
         except (ValueError, TypeError, KeyError, RecursionError):
             previous = ""
         if previous and len(previous) <= 24000:
@@ -204,6 +211,50 @@ def _quote_grounded_in_original(quote: str, original: str) -> bool:
     调用方另行要求引用逐字出现在同一份实际发送正文中，不能借用其他材料或改写。
     """
     return quote in original or locate_luxian_0609_redacted_quote(quote, original) is not None
+
+
+def _response_format(inputs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    refs = [doc["document_ref"] for doc in inputs]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_course_body_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["document_ref", "clinical_body"],
+                            "properties": {
+                                "document_ref": {"type": "string", "enum": refs},
+                                "clinical_body": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["state", "quote"],
+                                    "properties": {
+                                        "state": {
+                                            "type": "string",
+                                            "enum": sorted(_STATES),
+                                        },
+                                        "quote": {"type": ["string", "null"]},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 def _parse_states(response: Mapping[str, Any], inputs: Sequence[Mapping[str, Any]]) -> dict[str, str]:
@@ -293,12 +344,15 @@ async def extract_course_body_facts(documents: Sequence[CourseBodyDocument], llm
     calls = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
     attempt_prompt = prompt
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(inputs)
     # 用户口径（2026-10-11）：协议违规重试 1 次，并告知违反项；真实样本中长引文抄写走样导致整份判资料不足。
     for attempt in range(PROTOCOL_ATTEMPTS):
         calls += 1
         try:
             response = await llm_client.generate(attempt_prompt, max_completion_tokens=MAX_COMPLETION_TOKENS,
-                                                 allow_length_retry=False, **structured_output_kwargs(llm_client))
+                                                 allow_length_retry=False, **options)
         except Exception as error:
             return CourseBodyExtraction("technical_error", classify_luxian_0609_llm_call_failure(error), llm_call_count=calls,
                 prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens,
