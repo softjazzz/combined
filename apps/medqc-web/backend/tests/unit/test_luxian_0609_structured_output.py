@@ -365,3 +365,138 @@ def test_rule_018_output_options_strict_schema_and_failure_categories():
         )
         == "invalid_signal_kind"
     )
+
+
+@pytest.mark.asyncio
+async def test_rule_018_typed_execution_passes_strict_schema_on_initial_and_retry(caplog):
+    import logging
+    from app.services.luxian_0609 import native_course_quality_execution as course
+    from app.services.luxian_0609.decision_binding import (
+        bind_and_reduce_luxian_0609_rule_decisions,
+    )
+    from app.services.luxian_0609.decision_reducer import CustomerFinalState
+    from app.services.luxian_0609.evidence_snapshot_provider import (
+        SnapshotSourceRows,
+        build_luxian_0609_evidence_read_session,
+    )
+
+    def read(**kwargs):
+        source_key = kwargs["source_key"]
+        if source_key == "admission_record":
+            rows = [
+                {
+                    "chief_complaint": "反复胸痛3天",
+                    "history_of_present_illness": "合成现病史：3天前无明显诱因出现胸痛。",
+                    "record_datetime": "2026-07-16 09:00:00",
+                }
+            ]
+        elif source_key == "diagnosis":
+            rows = [
+                {
+                    "diagnosis_type": "初步诊断",
+                    "diagnosis_no": "1",
+                    "diagnosis_name": "冠心病",
+                }
+            ]
+        else:
+            rows = []
+        return SnapshotSourceRows.create(
+            source_key=source_key, rows=rows, truncated=False, limit_rows=50
+        )
+
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=("LX0609-01-01-02",),
+        institute_id="I",
+        patient_id="P",
+        visit_id="V",
+        source_schema=None,
+        created_at="2026-07-16T12:00:00+08:00",
+        row_reader=read,
+    )
+    valid_payload = {
+        "chief_signal_kind": "localized_symptom_or_sign",
+        "chief_complaint_signals": ["反复胸痛"],
+        "anatomic_relation": "supports",
+        "laterality_relation": "not_applicable",
+        "symptom_relation": "supports",
+        "disease_course_relation": "not_applicable",
+        "disease_direction_relation": "supports",
+        "medical_analysis": "主诉胸痛指向冠脉相关疾病。",
+    }
+    bad_payload = {**valid_payload, "chief_complaint_signals": ["同义改写未命中原文"]}
+
+    class _TypedStubClient:
+        def __init__(self, payloads: list[dict], *, strict: bool) -> None:
+            self._payloads = list(payloads)
+            self._strict = strict
+            self.calls: list[dict] = []
+
+        def supports_strict_json_schema(self) -> bool:
+            return self._strict
+
+        def supports_structured_disable_thinking(self) -> bool:
+            return True
+
+        async def generate(self, prompt: str, **kwargs):
+            self.calls.append(dict(kwargs))
+            payload = self._payloads.pop(0)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(payload, ensure_ascii=False)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            }
+
+    strict_client = _TypedStubClient([bad_payload, valid_payload], strict=True)
+    with caplog.at_level(
+        logging.WARNING,
+        logger="app.services.luxian_0609.native_course_quality_execution",
+    ):
+        res_strict = await course.execute_luxian_0609_native_course_quality_rules(
+            rule_ids=("LX0609-01-01-02",),
+            decision_rule_ids=("LX0609-01-01-02",),
+            wrapper_rules=[],
+            evidence_payload=None,
+            llm_client=strict_client,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=res_strict.decisions,
+        expected_rule_ids=("LX0609-01-01-02",),
+        snapshot=session.snapshot,
+    )
+    assert reduced[0].final_state is CustomerFinalState.COMPLIANT
+    assert len(strict_client.calls) == 2
+    for call_kwargs in strict_client.calls:
+        assert call_kwargs["enable_thinking"] is False
+        rf = call_kwargs["response_format"]
+        assert rf["type"] == "json_schema"
+        assert rf["json_schema"]["name"] == "lx0609_rule_018_atomic_facts"
+    assert any("signals_ungrounded_or_invalid" in rec.message for rec in caplog.records)
+    assert all("反复胸痛" not in rec.message for rec in caplog.records)
+
+    # 非 strict 客户端（例如仅支持关思考）：typed 路径同样不附带 response_format
+    nonstrict_client = _TypedStubClient([valid_payload], strict=False)
+    res_ns = await course.execute_luxian_0609_native_course_quality_rules(
+        rule_ids=("LX0609-01-01-02",),
+        decision_rule_ids=("LX0609-01-01-02",),
+        wrapper_rules=[],
+        evidence_payload=None,
+        llm_client=nonstrict_client,
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )
+    reduced_ns = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=res_ns.decisions,
+        expected_rule_ids=("LX0609-01-01-02",),
+        snapshot=session.snapshot,
+    )
+    assert reduced_ns[0].final_state is CustomerFinalState.COMPLIANT
+    assert len(nonstrict_client.calls) == 1
+    assert nonstrict_client.calls[0]["enable_thinking"] is False
+    assert "response_format" not in nonstrict_client.calls[0]

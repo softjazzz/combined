@@ -75,7 +75,6 @@ from .course_quality.shared import (
     source_rows as _source_rows,
     substantive_rows as _substantive_rows,
 )
-from .structured_output import structured_output_kwargs
 from .source_evidence_reader import (
     authoritative_document_time_value,
     has_luxian_0609_current_visit_unstable_order,
@@ -1075,7 +1074,7 @@ async def execute_luxian_0609_native_course_quality_rules(
                         {
                             "max_completion_tokens": 600,
                             "allow_length_retry": False,
-                            **structured_output_kwargs(llm_client),
+                            **_lx018_output_options(llm_client),
                         }
                         if rule_id == "LX0609-01-01-02"
                         else {}
@@ -1128,6 +1127,12 @@ async def execute_luxian_0609_native_course_quality_rules(
                 if atomic_result is None:
                     # 018 原子事实协议解析失败时定向纠偏重试 1 次（强调主诉原文逐字截取与合法枚举），
                     # 仍失败则失败关闭为 model_invalid_output。
+                    logger.warning(
+                        "LX0609 01-01-02 原子事实首次校验未通过: category=%s",
+                        _lx018_failure_category(
+                            response, chief_complaint=chief_complaint
+                        ),
+                    )
                     llm_call_count += 1
                     try:
                         retry_response = await llm_client.generate(
@@ -1138,7 +1143,7 @@ async def execute_luxian_0609_native_course_quality_rules(
                             ),
                             max_completion_tokens=600,
                             allow_length_retry=False,
-                            **structured_output_kwargs(llm_client),
+                            **_lx018_output_options(llm_client),
                         )
                     except Exception as retry_error:
                         unresolved_semantic = _lx018_unknown_semantic_result(
@@ -1185,6 +1190,12 @@ async def execute_luxian_0609_native_course_quality_rules(
                         retry_response, chief_complaint=chief_complaint,
                     )
                 if atomic_result is None:
+                    logger.warning(
+                        "LX0609 01-01-02 原子事实重试校验仍未通过: category=%s",
+                        _lx018_failure_category(
+                            retry_response, chief_complaint=chief_complaint
+                        ),
+                    )
                     unresolved_semantic = _lx018_unknown_semantic_result(
                         "model_invalid_output"
                     )
