@@ -14,6 +14,7 @@ from typing import AbstractSet, Any, Literal, Mapping, Protocol, Sequence
 from ..llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..judgement_examples import DISCHARGE_MEDICATION_DOSE_EXAMPLES
 from ..llm_prompt_privacy import describe_luxian_0609_llm_parse_failure, redact_luxian_0609_patient_privacy
+from ..structured_output import supports_strict_json_schema, unwrap_complete_json_fence
 from ...llm_observability import safe_status_for_exception
 from .discharge_medication_identity import medication_identity_matches
 
@@ -564,11 +565,73 @@ def _clue_only_in_neighbor_clause(
     return found
 
 
+def _response_format() -> dict[str, Any]:
+    state_quote_field = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["state", "quote"],
+        "properties": {
+            "state": {"type": "string", "enum": ["present", "missing", "uncertain"]},
+            "quote": {"type": ["string", "null"]},
+        },
+    }
+    drug_name_field = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["state", "quote"],
+        "properties": {
+            "state": {"type": "string", "enum": ["present", "uncertain"]},
+            "quote": {"type": ["string", "null"]},
+        },
+    }
+    dose_field = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["judgement", "quote", "evidence_quote"],
+        "properties": {
+            "judgement": {"type": "string", "enum": sorted(_DOSE_JUDGEMENTS)},
+            "quote": {"type": ["string", "null"]},
+            "evidence_quote": {"type": ["string", "null"]},
+        },
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_discharge_medications",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "state", "items"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "state": {"type": "string", "enum": ["medications_present", "no_medications", "uncertain"]},
+                    "items": {
+                        "type": "array",
+                        "maxItems": MAX_MEDICATIONS,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": list(_WIRE_FIELDS),
+                            "properties": {
+                                "drug_name": drug_name_field,
+                                "dose": dose_field,
+                                "route": state_quote_field,
+                                "medication_time": state_quote_field,
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse(
     content: str, text: str, prescription_names: Sequence[str] = (),
     alias_pairs: AbstractSet[tuple[str, str]] = frozenset(),
 ) -> _ParsedPayload:
-    payload = json.loads(content, object_pairs_hook=_unique_object)
+    payload = json.loads(unwrap_complete_json_fence(content), object_pairs_hook=_unique_object)
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "state", "items"}:
         raise ValueError("invalid extraction fields")
     if payload["schema_version"] != SCHEMA_VERSION:
@@ -809,8 +872,8 @@ def _retry_prompt(text: str, error: _QuoteViolation, previous_content: str) -> s
         + "。须改为原文中单个连续片段逐字复制；dose.evidence_quote必须同时包含该药drug_name.quote及支持判断的上下文（跨句时连续覆盖到后一句）；"
         "若需要覆盖被同一药物其他字段隔开的文字，应取含中间文字的完整连续原文，不得删去中间文字后拼接；其余项与字段状态不因补核改变"
     )
-    # 引文失败时上次输出必为合法 JSON；先还原 \uXXXX 转义再脱敏，避免转义文字绕过脱敏。
-    previous = json.dumps(json.loads(previous_content), ensure_ascii=False)
+    # 引文失败时上次输出必为合法 JSON（可能带完整代码围栏）；先还原 \uXXXX 转义再脱敏，避免转义文字绕过脱敏。
+    previous = json.dumps(json.loads(unwrap_complete_json_fence(previous_content)), ensure_ascii=False)
     previous = (redact_luxian_0609_patient_privacy(previous)
                 if len(previous) <= MAX_RETRY_PREVIOUS_CHARS else "")
     if previous:
@@ -1005,11 +1068,14 @@ async def extract_discharge_medications(
         started = perf_counter()
         calls += 1
         try:
+            options: dict[str, Any] = {"enable_thinking": False}
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format()
             response = await llm_client.generate(
                 prompt,
                 max_completion_tokens=MAX_COMPLETION_TOKENS,
                 allow_length_retry=False,
-                enable_thinking=False,
+                **options,
             )
         except Exception as error:
             if pending_recheck is not None:

@@ -8,7 +8,19 @@ thinking 模式下模型偶尔把推理写进正文、JSON 前夹带分析，严
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+_COMPLETE_JSON_CODE_FENCE = re.compile(
+    r"\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*",
+    re.IGNORECASE,
+)
+
+
+def unwrap_complete_json_fence(content: str) -> str:
+    """仅剥离整段唯一且闭合的 Markdown JSON 代码围栏，不放宽前后杂文或截断块。"""
+    fenced = _COMPLETE_JSON_CODE_FENCE.fullmatch(content)
+    return fenced.group(1) if fenced is not None else content
 
 
 def supports_strict_json_schema(llm_client: Any) -> bool:

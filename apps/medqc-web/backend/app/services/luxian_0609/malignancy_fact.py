@@ -13,7 +13,11 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure
-from .structured_output import structured_output_kwargs
+from .structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from .cache_document_source_adapter import is_homepage_diagnosis
 
 logger = logging.getLogger(__name__)
@@ -276,7 +280,7 @@ def _response_payload(response: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(content, str):
         raise ValueError("malignancy response invalid")
     try:
-        payload = json.loads(content)
+        payload = json.loads(unwrap_complete_json_fence(content))
     except json.JSONDecodeError:
         raise ValueError("malignancy response invalid") from None
     if not isinstance(payload, Mapping):
@@ -380,6 +384,38 @@ def _prompt(items: Sequence[_DiagnosisItem]) -> str:
         '{"ref":"D01","state":"explicit_nonmalignant"}]}.\n'
         "输入：" + json.dumps(safe_items, ensure_ascii=False, separators=(",", ":"))
     )
+
+
+def _response_format(items: Sequence[_DiagnosisItem]) -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_malignancy_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "results"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "results": {
+                        "type": "array",
+                        "minItems": len(items),
+                        "maxItems": len(items),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["ref", "state"],
+                            "properties": {
+                                "ref": {"type": "string", "enum": [item.ref for item in items]},
+                                "state": {"type": "string", "enum": sorted(_ALLOWED_ITEM_STATES)},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 class MalignancyFactResolver:
@@ -493,12 +529,15 @@ class MalignancyFactResolver:
         distinct_items = _distinct_items(items)
         usage = empty_usage
         try:
-            # 严格 JSON 协议须关闭 thinking（与其他受控抽取一致）。
+            # 严格 JSON 协议须关闭 thinking（与其他受控抽取一致）；支持 strict schema 时锁定结构。
+            options = structured_output_kwargs(self._llm_client)
+            if supports_strict_json_schema(self._llm_client):
+                options["response_format"] = _response_format(distinct_items)
             response = await self._llm_client.generate(
                 _prompt(distinct_items),
                 max_completion_tokens=MAX_COMPLETION_TOKENS,
                 allow_length_retry=False,
-                **structured_output_kwargs(self._llm_client),
+                **options,
             )
         except Exception as error:
             logger.warning("LX0609 恶性诊断判定调用失败: error_kind=%s", type(error).__name__)
