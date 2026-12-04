@@ -922,7 +922,7 @@ class SichuanQCLLMClient:
                 chat_template_kwargs["thinking_budget"] = resolved_thinking_budget
             return {"chat_template_kwargs": chat_template_kwargs}
         if (
-            (self.model or "").lower().startswith("qwen3")
+            (self.model or "").lower().startswith(("qwen3", "qwen4"))
             and (
                 self.provider_code == "alibaba"
                 or self._endpoint_host()
