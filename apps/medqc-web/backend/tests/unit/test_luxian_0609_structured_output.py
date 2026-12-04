@@ -510,6 +510,7 @@ def test_exam_secondary_and_rule_009_strict_json_schemas_and_prompt_boundaries()
     from app.services.luxian_0609.exam_finding_analysis import (
         SCHEMA_VERSION as ANALYSIS_SCHEMA,
         _analysis_output_kwargs,
+        _prompt as analysis_prompt,
         _response_format as analysis_rf,
     )
     from app.services.luxian_0609.exam_finding_relevance import (
@@ -595,6 +596,18 @@ def test_exam_secondary_and_rule_009_strict_json_schemas_and_prompt_boundaries()
         ana["json_schema"]["schema"],
     )
     assert _analysis_output_kwargs(_Capable()) == {"enable_thinking": True, "thinking_budget": 1000}
+    from app.services.luxian_0609.exam_lab_fact_extraction import ExamLabTextProjection
+    ana_prompt = analysis_prompt(
+        ExamLabTextProjection(
+            context="",
+            document_refs=(),
+            course_times={},
+            course_candidates={"D07-01": ("合成病程记录正文", None, "daily_course_record")},
+        ),
+        {1: ("合成多异常报告：异常甲；异常乙。", ("D07-01",))},
+    )
+    assert "若同一份报告包含多项异常，须通览全部report_fragments" in ana_prompt
+    assert "不得跨疾病或跨异常借用" in ana_prompt
 
     # 4) rule_009 strict schema (including empty course_refs) + prompt boundaries
     r009_rf = _rule_009_response_format(("E01", "E02"), ("C01", "C02"))
