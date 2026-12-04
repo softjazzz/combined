@@ -6968,3 +6968,4 @@ def test_077_prompt_requires_no_related_item_for_unrelated() -> None:
     assert "没有任何一项与第一诊断的临床问题相关" in prompt
     assert "no_related_item" in prompt
     assert "至少一项明显无关" not in prompt
+    assert "非多发外伤场景下，若所写全部鉴别诊断仅围绕第二及以后的合并症" in prompt
