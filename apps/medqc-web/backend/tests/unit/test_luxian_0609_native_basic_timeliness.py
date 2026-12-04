@@ -939,6 +939,210 @@ def test_002_automatic_scope_binds_recorded_first_course(field, time, has_body, 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("anchor_source", "has_first_course", "expected_state", "expected_reason"),
+    [
+        (
+            "admission_record",
+            True,
+            CustomerFinalState.COMPLIANT,
+            "requirement_within_threshold",
+        ),
+        (
+            "inpat_registration",
+            True,
+            CustomerFinalState.COMPLIANT,
+            "requirement_within_threshold",
+        ),
+        (
+            "inpat_registration",
+            False,
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+        ),
+    ],
+    ids=(
+        "admission_record_anchor_timely_compliant",
+        "inpat_registration_anchor_timely_compliant",
+        "inpat_registration_anchor_missing_first_course_stays_data_gap",
+    ),
+)
+def test_002_automatic_scope_registration_anchor_matches_admission_anchor_and_preserves_missing_guard(
+    anchor_source: str,
+    has_first_course: bool,
+    expected_state: CustomerFinalState,
+    expected_reason: str,
+) -> None:
+    rule = "LX0609-01-02-01"
+    rows = {
+        "inpat_registration": [],
+        "admission_record": [],
+        "first_course_record": (
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 12:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查及诊疗计划。",
+            }]
+            if has_first_course
+            else []
+        ),
+    }
+    rows[anchor_source] = [{"admission_datetime": "2026-07-15 08:00:00"}]
+    session = _typed_basic_session(
+        rows, selected_rule_ids=(rule,), evaluation_as_of_date="2026-07-17",
+    )
+    execution, reduced = _reduce_with_automatic_scope(session, rows, rule)
+
+    assert reduced[0].final_state is expected_state
+    assert reduced[0].reason_code == expected_reason
+    if has_first_course:
+        refs = execution.decisions[0].fact_refs
+        assert {
+            item.source_key
+            for item in session.snapshot.observations
+            if item.snapshot_ref.removeprefix("sha256:") in refs
+        } == {
+            anchor_source,
+            "first_course_record",
+            source_evidence_reader.EVALUATION_HORIZON_SOURCE_KEY,
+        }
+        _assert_selected_document_ref(
+            execution,
+            session,
+            rule_id=rule,
+            source_key="first_course_record",
+            document_id="synthetic-first-course",
+        )
+    else:
+        assert execution.decisions[0].reason_code == "required_document_missing"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    (
+        "scope_status",
+        "read_error",
+        "truncated",
+        "registration_rows",
+        "admission_rows",
+        "expected_decision_reason",
+        "expected_state",
+        "expected_reason",
+    ),
+    [
+        (
+            "table_missing",
+            None,
+            frozenset(),
+            [{"admission_datetime": "2026-07-15 08:00:00"}],
+            [],
+            "requirement_within_threshold",
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+        ),
+        (
+            "columns_missing",
+            None,
+            frozenset(),
+            [{"admission_datetime": "2026-07-15 08:00:00"}],
+            [],
+            "requirement_within_threshold",
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+        ),
+        (
+            "table_missing",
+            SourceEvidenceUnavailable,
+            frozenset(),
+            [{"admission_datetime": "2026-07-15 08:00:00"}],
+            [],
+            "source_unavailable",
+            CustomerFinalState.DATA_GAP,
+            "source_unavailable",
+        ),
+        (
+            "empty_unconfirmed",
+            SourceEvidenceQueryError,
+            frozenset(),
+            [{"admission_datetime": "2026-07-15 08:00:00"}],
+            [],
+            "source_query_error",
+            CustomerFinalState.TECHNICAL_ERROR,
+            "source_query_error",
+        ),
+        (
+            "structure_ready",
+            None,
+            frozenset({"admission_record"}),
+            [{"admission_datetime": "2026-07-15 08:00:00"}],
+            [{"document_id": "synthetic-admission", "admission_datetime": "2026-07-15 08:00:00"}],
+            "source_truncated",
+            CustomerFinalState.DATA_GAP,
+            "source_truncated",
+        ),
+        (
+            "structure_ready",
+            None,
+            frozenset(),
+            [
+                {"admission_datetime": "2026-07-15 08:00:00"},
+                {"admission_datetime": "2026-07-15 09:00:00"},
+            ],
+            [],
+            "evidence_conflict",
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+        ),
+    ],
+    ids=(
+        "admission_table_missing_scope",
+        "admission_columns_missing_scope",
+        "admission_unavailable_read_error",
+        "admission_query_error",
+        "admission_truncated",
+        "registration_time_conflict",
+    ),
+)
+def test_002_registration_anchor_keeps_read_error_truncation_and_conflict_guards(
+    scope_status: str,
+    read_error,
+    truncated: frozenset[str],
+    registration_rows: list[dict],
+    admission_rows: list[dict],
+    expected_decision_reason: str,
+    expected_state: CustomerFinalState,
+    expected_reason: str,
+) -> None:
+    rule = "LX0609-01-02-01"
+    rows = {
+        "inpat_registration": registration_rows,
+        "admission_record": admission_rows,
+        "first_course_record": [{
+            "document_id": "synthetic-first-course",
+            "record_time": "2026-07-15 12:00:00",
+            "record_content": "患者入院后完成病史采集、体格检查及诊疗计划。",
+        }],
+    }
+    session = _typed_basic_session(
+        rows,
+        selected_rule_ids=(rule,),
+        evaluation_as_of_date="2026-07-17",
+        failures={"admission_record": read_error()} if read_error else None,
+        truncated_sources=truncated,
+    )
+    execution, reduced = _reduce_with_automatic_scope(
+        session,
+        rows,
+        rule,
+        source_statuses={"admission_record": scope_status},
+    )
+
+    assert execution.decisions[0].reason_code == expected_decision_reason
+    assert reduced[0].final_state is expected_state
+    assert reduced[0].reason_code == expected_reason
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("registration_time", "completion", "expected", "uses_registration"),
     [
         (None, "2026-07-15 12:03:42", CustomerFinalState.COMPLIANT, False),

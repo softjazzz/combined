@@ -295,12 +295,7 @@ def test_001_002_005_006_multi_document_selection_and_evidence_are_frozen():
             {"evaluation_context.horizon", "inpat_registration", "admission_record"}
         ),
         "LX0609-01-02-01": frozenset(
-            {
-            "evaluation_context.horizon",
-            "inpat_registration",
-            "first_course_record",
-            "admission_record",
-            }
+            {"evaluation_context.horizon", "inpat_registration", "first_course_record"}
         ),
         "LX0609-02-01-01": frozenset(
             {"evaluation_context.horizon", "inpat_registration", "daily_course_record"}
