@@ -36,7 +36,11 @@ from .exam_output_batching import bisect_targets, partition_targets
 from .judgement_examples import EXAM_FINDING_ANALYSIS_EXAMPLES
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .llm_role_routing import client_for_role
-from .structured_output import structured_output_kwargs, supports_strict_json_schema
+from .structured_output import (
+    structured_output_temperature,
+    supports_strict_json_schema,
+    supports_structured_disable_thinking,
+)
 from .transfusion_order_trigger import _json_response_object, _usage
 
 RULE_ID = "LX0609-06-01-05"
@@ -773,9 +777,14 @@ def _response_format(expected: Mapping[int, Sequence[str]]) -> dict[str, Any]:
 
 def _analysis_output_kwargs(llm_client: Any) -> dict[str, Any]:
     """支持结构化输出的客户端在本调用点开思考并限定预算；测试替身等不附加参数。"""
-    if not structured_output_kwargs(llm_client):
-        return {}
-    return {"enable_thinking": True, "thinking_budget": ANALYSIS_THINKING_BUDGET}
+    options: dict[str, Any] = {}
+    if supports_structured_disable_thinking(llm_client):
+        options["enable_thinking"] = True
+        options["thinking_budget"] = ANALYSIS_THINKING_BUDGET
+    temperature = structured_output_temperature(llm_client)
+    if temperature is not None:
+        options["temperature"] = temperature
+    return options
 
 
 def _subset(target: tuple[str, tuple[str, ...]], refs: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
