@@ -61,7 +61,8 @@ def course_007_gap_display(raw: Any) -> tuple[list[str], list[str], str] | None:
     labels = {"inpat_registration": ("本次住院登记", "入院时间"),
               "evaluation_context.horizon": ("质控观察截止资料", "观察截止时间"),
               "daily_course_record": ("日常病程记录", "查房记录时间"),
-              "senior_course_record": ("上级医师病程记录", "查房记录时间")}
+              "senior_course_record": ("上级医师病程记录", "查房记录时间"),
+              "inpat_nondrug_order.unstable_order": ("非药医嘱（病危/病重医嘱）", "本次住院病危/病重医嘱覆盖证明")}
     label, field = labels[source]
     gap = safe["gap_kind"]
     message = {
@@ -70,14 +71,15 @@ def course_007_gap_display(raw: Any) -> tuple[list[str], list[str], str] | None:
         "truncated": f"{label}读取不完整，暂时无法完成查房间隔核对。",
         "ambiguous": f"{label}存在多条记录，无法确定唯一的{field}，暂时无法完成查房间隔核对。",
         "time_missing": f"已读取{label}，但缺少有效的{field}，暂时无法完成查房间隔核对。",
+        "coverage_unproven": f"{label}同步覆盖尚未确认，暂无法确认本次就诊是否适用病情稳定患者病程核对。",
     }[gap]
     if "missing_time_count" in safe:
         label = "上级医师查房记录" if source == "senior_course_record" else "日常查房记录"
         count = safe["missing_time_count"]
         message = f"已读取{safe['record_count']}份{label}，其中{count}份缺少有效的查房记录时间，暂时无法完成查房间隔核对。请通过证据定位核对缺时间文书。"
         field = f"{label}的权威时间（{count}份）"
-    return ([label] if gap in {"empty", "unavailable", "truncated"} else [],
-            [field] if gap in {"empty", "ambiguous", "time_missing"} else [], message)
+    return ([label] if gap in {"empty", "unavailable", "truncated", "coverage_unproven"} else [],
+            [field] if gap in {"empty", "ambiguous", "time_missing", "coverage_unproven"} else [], message)
 
 
 def _course_007_time(value: Any) -> bool:
@@ -111,6 +113,10 @@ def _safe_007(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     kind = raw.get("failure_kind")
     if kind == "course_interval_source_gap":
         source, gap = raw.get("gap_source"), raw.get("gap_kind")
+        if source == "inpat_nondrug_order.unstable_order":
+            if gap != "coverage_unproven" or "record_count" in raw or "missing_time_count" in raw:
+                return None
+            return {"failure_kind": kind, "gap_source": source, "gap_kind": gap}
         if (not isinstance(source, str) or source not in {"inpat_registration", "evaluation_context.horizon", "daily_course_record", "senior_course_record"}
             or not isinstance(gap, str) or gap not in {"empty", "ambiguous", "time_missing", "unavailable", "truncated"}):
             return None
@@ -235,6 +241,8 @@ def validate_published_course_007_facts(raw: Any) -> dict[str, Any] | None:
         base = {"failure_kind", "gap_source", "gap_kind"}
         counts = {"record_count", "missing_time_count"}
         source, gap = raw.get("gap_source"), raw.get("gap_kind")
+        if source == "inpat_nondrug_order.unstable_order":
+            return dict(raw) if keys == base and gap == "coverage_unproven" else None
         if (type(source) is not str or source not in {"inpat_registration", "evaluation_context.horizon", "daily_course_record", "senior_course_record"}
                 or type(gap) is not str or gap not in {"empty", "ambiguous", "time_missing", "unavailable", "truncated"}
                 or (keys != base and keys != base | counts)):

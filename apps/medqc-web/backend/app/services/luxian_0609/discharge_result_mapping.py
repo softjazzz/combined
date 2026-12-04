@@ -653,12 +653,133 @@ def _safe_067(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_SAFE_068_GAP_KINDS = frozenset(
+    {
+        "predischarge_approval_window_course_missing",
+        "predischarge_approval_course_body_missing",
+        "predischarge_approval_semantic_not_run",
+        "predischarge_approval_coverage_unproven",
+    }
+)
+
+
+def _safe_068_approval_gap(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    kind = raw.get("failure_kind")
+    if kind not in _SAFE_068_GAP_KINDS:
+        return None
+    discharge_date = _safe_date(raw.get("discharge_date"))
+    checked_dates = _safe_text_list(raw.get("checked_dates"), minimum=2, maximum=2)
+    if (
+        not discharge_date
+        or checked_dates is None
+        or any(not _safe_date(item) for item in checked_dates)
+    ):
+        return None
+    expected = [
+        (datetime.strptime(discharge_date, "%Y-%m-%d") - timedelta(days=1)).date().isoformat(),
+        discharge_date,
+    ]
+    if checked_dates != expected:
+        return None
+    window_count = raw.get("window_course_count")
+    if type(window_count) is not int or window_count < 0:
+        return None
+    if kind == "predischarge_approval_window_course_missing":
+        allowed = {"failure_kind", "discharge_date", "checked_dates", "window_course_count"}
+        if not set(raw).issubset(allowed | _LEGACY_INTERNAL_KEYS) or window_count != 0:
+            return None
+        return {
+            "failure_kind": kind,
+            "discharge_date": discharge_date,
+            "checked_dates": checked_dates,
+            "window_course_count": 0,
+        }
+    if kind == "predischarge_approval_course_body_missing":
+        allowed = {
+            "failure_kind",
+            "discharge_date",
+            "checked_dates",
+            "window_course_count",
+            "missing_body_count",
+        }
+        missing_body = raw.get("missing_body_count")
+        if (
+            not set(raw).issubset(allowed | _LEGACY_INTERNAL_KEYS)
+            or window_count <= 0
+            or type(missing_body) is not int
+            or not 0 < missing_body <= window_count
+        ):
+            return None
+        return {
+            "failure_kind": kind,
+            "discharge_date": discharge_date,
+            "checked_dates": checked_dates,
+            "window_course_count": window_count,
+            "missing_body_count": missing_body,
+        }
+    allowed = {"failure_kind", "discharge_date", "checked_dates", "window_course_count"}
+    if not set(raw).issubset(allowed | _LEGACY_INTERNAL_KEYS) or window_count <= 0:
+        return None
+    return {
+        "failure_kind": kind,
+        "discharge_date": discharge_date,
+        "checked_dates": checked_dates,
+        "window_course_count": window_count,
+    }
+
+
+def discharge_approval_gap_display(
+    rule_id: str, raw: Any
+) -> tuple[list[str], list[str], str, str] | None:
+    """08-02-02 受控待核事实的可读解释，严格区分窗内无文书、空正文、未跑语义与覆盖未确认。"""
+
+    if rule_id != "LX0609-08-02-02" or not isinstance(raw, Mapping):
+        return None
+    safe = _safe_068_approval_gap(raw)
+    if safe is None:
+        return None
+    kind = safe["failure_kind"]
+    discharge = safe["discharge_date"]
+    dates = "、".join(safe["checked_dates"])
+    window_count = safe["window_course_count"]
+    if kind == "predischarge_approval_window_course_missing":
+        return (
+            ["日常病程记录", "上级医师查房记录"],
+            [],
+            "出院前窗口无病程记录",
+            f"出院日期{discharge}，核查窗口为{dates}。已同步资料中未找到可确认属于出院前一天或当天的病程记录，暂无法核对上级医师同意出院意见。",
+        )
+    if kind == "predischarge_approval_course_body_missing":
+        missing_body = safe["missing_body_count"]
+        return (
+            [],
+            [f"出院前一天或当天病程记录正文（{missing_body}份）"],
+            "出院前病程正文为空",
+            f"出院日期{discharge}，核查窗口为{dates}。已读取窗口内{window_count}份病程记录，其中{missing_body}份正文为空或仅有签名标签，暂无法核对上级医师同意出院意见。",
+        )
+    if kind == "predischarge_approval_semantic_not_run":
+        return (
+            [],
+            [],
+            "未运行语义提取",
+            f"出院日期{discharge}，核查窗口为{dates}。已读取窗口内{window_count}份病程记录，本次未运行语义提取，暂未核对正文中是否记录上级医师同意出院意见。",
+        )
+    return (
+        ["日常病程记录", "上级医师查房记录"],
+        [],
+        "病程同步覆盖未确认",
+        f"出院日期{discharge}，核查窗口为{dates}。已读取窗口内{window_count}份病程记录未见明确上级医师同意出院意见，但病程同步覆盖尚未确认，暂无法判定缺失。",
+    )
+
+
 def _safe_068(raw: Mapping[str, Any]) -> dict[str, Any] | None:
-    """复制活跃 068 合同；仅接受执行器已判定的批准路径及时间缺口。"""
+    """复制活跃 068 合同；仅接受执行器已判定的批准路径及受控待核事实。"""
     if "_approval_passages" in raw:
         raw = {key: value for key, value in raw.items() if key != "_approval_passages"}
     if raw.get("failure_kind") == "senior_discharge_approval_time_missing":
         return _safe_course_time_gap(raw)
+    if raw.get("failure_kind") in _SAFE_068_GAP_KINDS:
+        return _safe_068_approval_gap(raw)
 
     verification_kind = raw.get("verification_kind")
     failure_kind = raw.get("failure_kind")
@@ -926,6 +1047,10 @@ def validate_published_discharge_facts(
                     or raw.get("verification_kind") != "predischarge_course_presence_check"
                     or not _published_ordered_window(raw) or type(raw.get("course_present")) is not bool):
                 return None
+        elif rid == "LX0609-08-02-02" and raw.get("failure_kind") in _SAFE_068_GAP_KINDS:
+            validated_gap = _safe_068_approval_gap(raw)
+            if validated_gap is None or set(raw) != set(validated_gap):
+                return None
         else:
             base = {"discharge_date", "checked_dates", "checked_source", "approval_present"}
             if not _published_ordered_window(raw) or type(raw.get("approval_present")) is not bool:
@@ -1011,6 +1136,11 @@ def discharge_customer_fact_status_is_valid(
             )
         return normalized_status == "data_gap"
     if normalized == "LX0609-08-02-02":
+        if (
+            safe_facts.get("failure_kind") in _SAFE_068_GAP_KINDS
+            or safe_facts.get("failure_kind") == "senior_discharge_approval_time_missing"
+        ):
+            return normalized_status == "data_gap"
         return normalized_status == (
             "compliant"
             if safe_facts.get("approval_present") is True
@@ -1023,6 +1153,7 @@ def discharge_customer_fact_status_is_valid(
 
 __all__ = [
     "DISCHARGE_CUSTOMER_RULE_IDS",
+    "discharge_approval_gap_display",
     "discharge_customer_fact_status_is_valid",
     "is_discharge_customer_rule",
     "safe_discharge_customer_display_facts",

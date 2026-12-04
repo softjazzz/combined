@@ -791,7 +791,7 @@ def _rule_008_009_decision(
         if interval_exceeded and not materials.permits_absence("daily_course_record"):
             return decision(applicability=ApplicabilityState.APPLICABLE,
                             evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                            reason_code="source_unavailable", refs=refs, confidence=None)
+                            reason_code="source_readiness_unproven", refs=refs, confidence=None)
         if not interval_exceeded and horizon_date is None:
             return decision(
                 applicability=ApplicabilityState.APPLICABLE,
@@ -867,7 +867,7 @@ def _rule_008_009_decision(
     if missing_dates and not materials.permits_absence("daily_course_record"):
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                        reason_code="source_unavailable", refs=refs, confidence=None)
+                        reason_code="source_readiness_unproven", refs=refs, confidence=None)
     if missing_dates:
         return decision(
             applicability=ApplicabilityState.APPLICABLE,

@@ -28,7 +28,11 @@ from .continuity_result_mapping import (
     consultation_business_time_gap_display,
     transfer_event_association_gap_display,
 )
-from .discharge_result_mapping import discharge_course_body_gap_display, discharge_course_time_gap_display
+from .discharge_result_mapping import (
+    discharge_approval_gap_display,
+    discharge_course_body_gap_display,
+    discharge_course_time_gap_display,
+)
 from .tumor_pathology_result_mapping import pathology_report_gap_missing_fields
 
 
@@ -4223,6 +4227,9 @@ def customer_finding_from_controlled_facts(
     discharge_time_gap = discharge_course_time_gap_display(rule_id, facts)
     if discharge_time_gap is not None:
         return discharge_time_gap[1]
+    discharge_approval_gap = discharge_approval_gap_display(rule_id, facts)
+    if discharge_approval_gap is not None:
+        return discharge_approval_gap[3]
 
     if rule_id == "LX0609-08-02-01" and kind == "predischarge_course_presence_check":
         state = "已找到" if facts.get("course_present") is True else "未找到"
@@ -5100,6 +5107,7 @@ def render_luxian_0609_customer_result(
         course_gap = course_007_gap_display(safe_customer_display_facts) if decision.rule_id == "LX0609-02-01-03" else None
         discharge_time_gap = discharge_course_time_gap_display(decision.rule_id, safe_customer_display_facts)
         discharge_body_gap = discharge_course_body_gap_display(decision.rule_id, safe_customer_display_facts)
+        discharge_approval_gap = discharge_approval_gap_display(decision.rule_id, safe_customer_display_facts)
         if consultation_time_gap is not None:
             missing_times = "、".join(consultation_time_gap[0])
             findings = consultation_time_gap[1]
@@ -5131,10 +5139,21 @@ def render_luxian_0609_customer_result(
             findings = discharge_time_gap[1]
             evidence = "相关文书已读取，记录时间不足以确认是否位于出院前一天或当天。"
             suggestion = "请核对证据定位中的记录时间及同步情况后重新质控。"
+        elif discharge_approval_gap is not None:
+            findings = discharge_approval_gap[3]
+            evidence = "以上说明仅反映本次实际读取到的窗口病程状态，不代表临床未记录同意出院意见。"
+            suggestion = "请核对出院前一天至当天的病程资料及同步覆盖情况后重新评估。"
         elif course_gap is not None:
             findings = course_gap[2]
-            evidence = "当前缺口来自本次质控资料读取，不代表没有查房记录。"
-            suggestion = "请核对上述资料及同步情况后重新质控，不要据此补写已有查房记录。"
+            if (
+                isinstance(safe_customer_display_facts, Mapping)
+                and safe_customer_display_facts.get("gap_kind") == "coverage_unproven"
+            ):
+                evidence = "当前缺口为非药医嘱（病危/病重医嘱）覆盖尚未确认，暂无法判断本次是否适用病情稳定组。"
+                suggestion = "请先核对本次住院非药医嘱及同步覆盖情况后再重新评估，不要据此补写病程记录。"
+            else:
+                evidence = "当前缺口来自本次质控资料读取，不代表没有查房记录。"
+                suggestion = "请核对上述资料及同步情况后重新质控，不要据此补写已有查房记录。"
         elif surgery_gap is not None:
             findings = surgery_gap[1]
             evidence = "已定位手术记录；时间缺口来自结构化时间字段核对，文书正文摘要仅用于定位。"

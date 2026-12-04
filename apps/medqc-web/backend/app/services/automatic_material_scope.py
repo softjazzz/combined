@@ -149,6 +149,10 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
     )
     if not gap and not (absence_dependent and unknown_coverage):
         return decision
+    origin_reason = (
+        decision.guard_origin_reason_code
+        or (decision.reason_code if decision.reason_code != "source_readiness_unproven" else "")
+    )
     return replace(
         decision,
         applicability=ApplicabilityState.UNKNOWN,
@@ -157,6 +161,7 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         reason_code="source_readiness_unproven",
         criterion_results=(),
         affirmative_applicability=False,
+        guard_origin_reason_code=origin_reason,
         confidence=None,
         evaluator_version="cdm-auto-scope-v1",
     )

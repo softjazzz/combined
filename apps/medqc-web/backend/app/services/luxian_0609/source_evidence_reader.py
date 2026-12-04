@@ -1988,6 +1988,7 @@ def _normalize_snapshot_source_row(
 def _read_cache_diagnosis_source(
     *, source_key: str, institute_id: str, patient_id: str, visit_id: str,
     source_schema: str | None,
+    allow_empty_parent: bool = False,
 ) -> SnapshotSourceRows:
     """从同一就诊已同步文书/诊断补读侧资料，不写诊断子表或伪造首页来源。"""
     from .cache_document_source_adapter import (
@@ -2006,7 +2007,14 @@ def _read_cache_diagnosis_source(
         parent = read_luxian_0609_snapshot_source_rows(
             source_key=DIAGNOSIS_PARENTS[source_key][0], **coordinates,
         )
-        if parent.truncated or not parent.rows:
+        if parent.truncated:
+            raise SourceEvidenceUnavailable()
+        if not parent.rows:
+            if allow_empty_parent:
+                return SnapshotSourceRows.create(
+                    source_key=source_key, rows=[], truncated=False,
+                    limit_rows=_source_limit(source_key),
+                )
             raise SourceEvidenceUnavailable()
         try:
             generic = read_luxian_0609_snapshot_source_rows(source_key="diagnosis", **coordinates)
@@ -2196,6 +2204,7 @@ def read_luxian_0609_snapshot_source_rows(
         return _read_cache_diagnosis_source(
             source_key=normalized_source, institute_id=institute_id,
             patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
+            allow_empty_parent=True,
         )
     truncated = len(raw_rows) > limit_rows
     return SnapshotSourceRows.create(

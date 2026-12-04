@@ -757,7 +757,7 @@ def evaluate_physician_handoff(
                 "data_gap", daily_course_error, change_source_key
             )
         if not daily_scope_complete:
-            return PhysicianHandoffOutcome("data_gap", "source_unavailable", change_source_key)
+            return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
         effective_change_rows, derivation_error, derivation_facts = (
             _derive_change_rows_from_daily_courses(daily_course_rows)
         )

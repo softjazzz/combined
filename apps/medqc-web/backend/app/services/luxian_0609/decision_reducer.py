@@ -39,6 +39,7 @@ class ReducedRuleDecision:
     criterion_results: tuple[CriterionResult, ...]
     decision_fingerprint: str
     affirmative_applicability: bool
+    guard_origin_reason_code: str
 
     def __init__(
         self,
@@ -53,6 +54,7 @@ class ReducedRuleDecision:
         decision_fingerprint: str,
         criterion_results: tuple[CriterionResult, ...] = (),
         affirmative_applicability: bool = False,
+        guard_origin_reason_code: str = "",
         _attestation: object | None = None,
     ) -> None:
         if _attestation is not _REDUCER_ATTESTATION:
@@ -70,6 +72,7 @@ class ReducedRuleDecision:
             ("criterion_results", criterion_results),
             ("decision_fingerprint", decision_fingerprint),
             ("affirmative_applicability", affirmative_applicability),
+            ("guard_origin_reason_code", guard_origin_reason_code),
         ):
             object.__setattr__(self, name, value)
 
@@ -134,5 +137,6 @@ def reduce_luxian_0609_rule_decision(
         criterion_results=decision.criterion_results,
         decision_fingerprint=decision.fingerprint(),
         affirmative_applicability=decision.affirmative_applicability,
+        guard_origin_reason_code=decision.guard_origin_reason_code,
         _attestation=_REDUCER_ATTESTATION,
     )

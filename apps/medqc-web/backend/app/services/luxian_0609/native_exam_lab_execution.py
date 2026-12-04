@@ -1450,7 +1450,7 @@ def _uncited_verbatim_in_window_ref(
 
 
 def _incomplete_course_reason(rule_id: str, projection: ExamLabTextProjection) -> str:
-    if rule_id != "LX0609-06-01-05" or projection.course_projection_truncated:
+    if projection.course_projection_truncated:
         return "course_projection_incomplete"
     if projection.course_time_incomplete:
         return "document_completion_time_missing"

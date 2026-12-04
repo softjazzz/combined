@@ -195,12 +195,23 @@ _DEFAULT_DATA_GAP_EXPLANATION = {
 }
 
 _CUSTOMER_SOURCE_LABELS = {
+    "inpat_registration": "本次住院登记",
+    "admission_record": "入院记录",
+    "first_course_record": "首次病程记录",
+    "daily_course_record": "日常病程记录",
+    "senior_course_record": "上级医师查房记录",
+    "discharge_record": "出院记录",
+    "death_record": "死亡记录",
+    "death_discussion": "死亡病例讨论记录",
+    "presurg_summary": "术前小结",
     "summary_record": "阶段小结",
     "labtest_item_report": "检验结果明细",
     "exam_item_report": "检查报告明细",
     "consultation_record": "会诊记录",
     "inpat_drug_order": "药品医嘱",
     "inpat_nondrug_order": "非药品医嘱",
+    "inpat_nondrug_order.unstable_order": "非药医嘱（病危/病重医嘱）",
+    "inpat_nondrug_order.severity_order": "非药医嘱（病危/病重医嘱）",
     "physician_change_event": "经治医师变更记录",
     "medical_order": "诊疗医嘱",
     "inpat_bill_item": "住院收费明细",
@@ -1282,11 +1293,30 @@ def finalize_luxian_0609_reduced_customer_result(
         raise ValueError("invalid customer display facts")
 
     rule_id = decision.rule_id
-    if (decision.evaluator_version == "cdm-auto-scope-v1"
-            and decision.reason_code == "source_readiness_unproven"):
-        # 自动取材范围不足的待核结果不能携带执行器原来的缺陷清单或完成计数。
-        return finalize_luxian_0609_canonical_result(render_luxian_0609_customer_result(
-            decision=decision, safe_customer_display_facts=None, trace_sink=trace_sink))
+    if (
+        decision.evaluator_version in {"cdm-auto-scope-v1", "applicability-source-guard-v1"}
+        and decision.reason_code == "source_readiness_unproven"
+    ):
+        # 自动取材范围不足的待核结果严禁透传执行器原始缺陷清单或完成计数；
+        # 仅保留严格白名单化的非缺陷待核事实与最小可核实上下文。
+        safe_gap_facts = _whitelisted_readiness_gap_facts(
+            rule_id=rule_id, raw=raw_customer_display_facts,
+        )
+        rendered = render_luxian_0609_customer_result(
+            decision=decision,
+            safe_customer_display_facts=safe_gap_facts,
+            trace_sink=trace_sink,
+        )
+        if safe_gap_facts is not None:
+            rendered["customer_display_facts"] = safe_gap_facts
+        _attach_safe_readiness_gap_context(
+            rendered,
+            decision=decision,
+            safe_gap_facts=safe_gap_facts,
+            evidence_snapshot=evidence_snapshot,
+            evidence_materials=evidence_materials,
+        )
+        return finalize_luxian_0609_canonical_result(rendered)
     safe_facts = None
     finalizer_owns_facts = finalizer_owns_executor_customer_display_facts(rule_id)
     if raw_customer_display_facts is not None:
@@ -1413,10 +1443,125 @@ def finalize_luxian_0609_reduced_customer_result(
         result["customer_conclusion"] = (
             f"{base_conclusion}{LX0609_074_NO_EVIDENCE_LOCATION_NOTE}"
         )
+    if (
+        decision.final_state.value == "data_gap"
+        and decision.reason_code == "source_readiness_unproven"
+    ):
+        _attach_safe_readiness_gap_context(
+            result,
+            decision=decision,
+            safe_gap_facts=safe_facts if isinstance(safe_facts, Mapping) else None,
+            evidence_snapshot=evidence_snapshot,
+            evidence_materials=evidence_materials,
+        )
     return _with_applicability_receipt(
         finalize_luxian_0609_canonical_result(result),
         decision=decision, evidence_snapshot=evidence_snapshot, evidence_materials=evidence_materials,
     )
+
+
+def _whitelisted_readiness_gap_facts(
+    *, rule_id: str, raw: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """仅白名单提取非缺陷待核事实，绝不透传已降级缺陷或原始自由字段。"""
+
+    if not isinstance(raw, Mapping):
+        return None
+    normalized = str(rule_id or "").strip().upper()
+    kind = raw.get("failure_kind")
+    if normalized == "LX0609-08-02-02" and kind in {
+        "predischarge_approval_window_course_missing",
+        "predischarge_approval_course_body_missing",
+        "predischarge_approval_semantic_not_run",
+        "predischarge_approval_coverage_unproven",
+    }:
+        from .discharge_result_mapping import safe_discharge_customer_display_facts
+
+        return safe_discharge_customer_display_facts(rule_id=normalized, raw=raw)
+    if (
+        normalized == "LX0609-02-01-03"
+        and kind == "course_interval_source_gap"
+        and raw.get("gap_source") == "inpat_nondrug_order.unstable_order"
+        and raw.get("gap_kind") == "coverage_unproven"
+    ):
+        from .course_quality_result_mapping import safe_course_quality_customer_display_facts
+
+        return safe_course_quality_customer_display_facts(rule_id=normalized, raw=raw)
+    return None
+
+
+def _attach_safe_readiness_gap_context(
+    result: dict[str, Any],
+    *,
+    decision: "ReducedRuleDecision",
+    safe_gap_facts: Mapping[str, Any] | None,
+    evidence_snapshot: Any,
+    evidence_materials: Any,
+) -> None:
+    """在既有 data_gap_details 中写入少量可核实、零原文的首次触发上下文。"""
+
+    from .applicability_receipt import consumed_source_keys
+    from .decision_binding import _allowed_source_keys
+    from .evidence_snapshot import Luxian0609EvidenceSnapshot
+    from ..automatic_material_scope import source_scope as automatic_source_scope
+
+    details = dict(result.get("data_gap_details")) if isinstance(result.get("data_gap_details"), Mapping) else {}
+    if decision.guard_origin_reason_code:
+        details["trigger_reason_code"] = decision.guard_origin_reason_code
+
+    doc_types: list[str] = []
+    if isinstance(safe_gap_facts, Mapping):
+        checked_dates = safe_gap_facts.get("checked_dates")
+        if isinstance(checked_dates, list) and len(checked_dates) == 2 and all(isinstance(item, str) for item in checked_dates):
+            details["evaluation_window"] = list(checked_dates)
+        window_count = safe_gap_facts.get("window_course_count")
+        if type(window_count) is int and window_count >= 0:
+            details["window_available_count"] = window_count
+        gap_source = safe_gap_facts.get("gap_source")
+        if isinstance(gap_source, str) and gap_source in _CUSTOMER_SOURCE_LABELS:
+            doc_types.append(_CUSTOMER_SOURCE_LABELS[gap_source])
+        elif decision.rule_id == "LX0609-08-02-02":
+            doc_types.extend(["日常病程记录", "上级医师查房记录"])
+
+    if not doc_types and isinstance(evidence_snapshot, Luxian0609EvidenceSnapshot):
+        try:
+            if decision.evaluator_version in {"cdm-auto-scope-v1", "applicability-source-guard-v1"}:
+                keys = consumed_source_keys(
+                    decision=decision,
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                ) or _allowed_source_keys(decision.rule_id)
+            else:
+                keys = _allowed_source_keys(decision.rule_id)
+        except Exception:
+            keys = frozenset()
+        unproven_keys: list[str] = []
+        fallback_keys: list[str] = []
+        for source_key in sorted(keys):
+            if source_key == "evaluation_context.horizon":
+                continue
+            scope = None
+            if evidence_materials is not None and hasattr(evidence_materials, "scope"):
+                scope = evidence_materials.scope(source_key)
+            if scope is None:
+                scope = automatic_source_scope(source_key)
+            label = _CUSTOMER_SOURCE_LABELS.get(source_key) or _CUSTOMER_SOURCE_LABELS.get(source_key.split(".")[0])
+            if not label:
+                continue
+            if scope is not None and (
+                scope.get("can_judge_clinical_absence") is not True
+                or scope.get("status") in {"empty_unconfirmed", "table_missing", "columns_missing", "not_supplied"}
+            ):
+                if label not in unproven_keys:
+                    unproven_keys.append(label)
+            elif label not in fallback_keys:
+                fallback_keys.append(label)
+        doc_types = unproven_keys or fallback_keys
+
+    if doc_types:
+        details["required_document_types"] = doc_types
+    details["coverage_confirmed"] = False
+    result["data_gap_details"] = details
 
 
 def _missing_sources_from_customer_facts(result: Mapping[str, Any]) -> list[str]:
@@ -1449,7 +1594,13 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
     from .course_quality_result_mapping import course_007_gap_display
     course_gap = course_007_gap_display(result.get("customer_display_facts")) if rule_id == "LX0609-02-01-03" else None
     if course_gap is not None:
-        defaults = {**defaults, "missing_sources": course_gap[0], "missing_fields": course_gap[1], "reason_label": "查房间隔核对资料不足"}
+        course_gap_label = (
+            "稳定组适用性待核实"
+            if isinstance(result.get("customer_display_facts"), Mapping)
+            and result["customer_display_facts"].get("gap_kind") == "coverage_unproven"
+            else "查房间隔核对资料不足"
+        )
+        defaults = {**defaults, "missing_sources": course_gap[0], "missing_fields": course_gap[1], "reason_label": course_gap_label}
     from .tumor_pathology_result_mapping import pathology_report_gap_missing_fields
     pathology_report_gap_fields = (
         pathology_report_gap_missing_fields(result.get("customer_display_facts"))
@@ -1501,13 +1652,25 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
             "missing_sources": [],
             "missing_fields": consultation_time_gap[0],
         }
-    from .discharge_result_mapping import discharge_course_body_gap_display, discharge_course_time_gap_display
+    from .discharge_result_mapping import (
+        discharge_approval_gap_display,
+        discharge_course_body_gap_display,
+        discharge_course_time_gap_display,
+    )
     discharge_body_gap = discharge_course_body_gap_display(rule_id, result.get("customer_display_facts"))
     if discharge_body_gap is not None:
         defaults = {**defaults, "missing_sources": [], "missing_fields": discharge_body_gap[0]}
     discharge_time_gap = discharge_course_time_gap_display(rule_id, result.get("customer_display_facts"))
     if discharge_time_gap is not None:
         defaults = {**defaults, "missing_sources": [], "missing_fields": discharge_time_gap[0]}
+    discharge_approval_gap = discharge_approval_gap_display(rule_id, result.get("customer_display_facts"))
+    if discharge_approval_gap is not None:
+        defaults = {
+            **defaults,
+            "missing_sources": discharge_approval_gap[0],
+            "missing_fields": discharge_approval_gap[1],
+            "reason_label": discharge_approval_gap[2],
+        }
     completed_details = (
         dict(existing_details) if isinstance(existing_details, Mapping) else {}
     )
@@ -1532,16 +1695,20 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
             return detail_value
         return default
 
-    missing_sources = list(
-        consistent_value(
+    missing_sources = [
+        item.strip()
+        for item in consistent_value(
             "missing_sources",
             _missing_sources_from_customer_facts(result)
             or defaults["missing_sources"],
         )
-    )
-    missing_fields = list(
-        consistent_value("missing_fields", defaults["missing_fields"])
-    )
+        if isinstance(item, str) and item.strip()
+    ]
+    missing_fields = [
+        item.strip()
+        for item in consistent_value("missing_fields", defaults["missing_fields"])
+        if isinstance(item, str) and item.strip()
+    ]
     from .customer_renderer import data_gap_customer_message
 
     default_customer_message = data_gap_customer_message(
@@ -1569,6 +1736,8 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         default_customer_message = discharge_time_gap[1]
     if discharge_body_gap is not None:
         default_customer_message = discharge_body_gap[1]
+    if discharge_approval_gap is not None:
+        default_customer_message = discharge_approval_gap[3]
     if (
         rule_id == "LX0609-04-01-02"
         and isinstance(result.get("customer_display_facts"), Mapping)
@@ -1595,8 +1764,8 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         raise ValueError("conflicting data gap explanation field: reason_code")
     completed_details.setdefault("reason_code", reason_code)
     completed_details.setdefault("reason_label", defaults["reason_label"])
-    completed_details.setdefault("missing_sources", missing_sources)
-    completed_details.setdefault("missing_fields", missing_fields)
+    completed_details["missing_sources"] = missing_sources
+    completed_details["missing_fields"] = missing_fields
     completed_details.setdefault("customer_message", customer_message)
     result["data_gap_details"] = completed_details
 

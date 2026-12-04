@@ -32,6 +32,7 @@ from .discharge_approval_extraction import (
 )
 from .discharge_course import (
     PredischargeCourseOutcome,
+    _has_course_body,
     evaluate_predischarge_course_presence,
 )
 from .discharge_course_content import evaluate_discharge_course_content
@@ -1778,6 +1779,7 @@ async def execute_discharge_family(
                         )
                         if isinstance(text := row.get("record_content"), str)
                         and text.strip()
+                        and _has_course_body(row)
                     )
                     if semantic_candidates:
                         discharge_approval_extraction = (
@@ -1883,31 +1885,62 @@ async def execute_discharge_family(
                         )
                     )
                 else:
-                    window_course_count = sum(
-                        1
+                    window_rows = tuple(
+                        row
                         for rows in (daily_rows, senior_rows)
                         for row in rows
                         if _row_time(row) is not None
                         and _row_time(row).date() in valid_dates
                     )
+                    window_course_count = len(window_rows)
+                    missing_body_count = sum(1 for row in window_rows if not _has_course_body(row))
+                    checked_window = tuple(sorted(item.isoformat() for item in valid_dates))
                     if present:
                         final_state, reason_code = "compliant", "requirement_satisfied"
-                    elif any(
-                        not row_text(row)
-                        for rows in (daily_rows, senior_rows)
-                        for row in rows
-                        if _row_time(row) is not None
-                        and _row_time(row).date() in valid_dates
-                    ):
+                        render_display = True
+                    elif missing_body_count:
                         final_state, reason_code = "data_gap", "required_field_missing"
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "failure_kind": "predischarge_approval_course_body_missing",
+                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "checked_dates": checked_window,
+                                    "window_course_count": window_course_count,
+                                    "missing_body_count": missing_body_count,
+                                },
+                            )
+                        )
                     elif window_course_count and llm_client is None:
-                        window_course_count = 0
                         final_state, reason_code = (
                             "data_gap",
                             "semantic_extraction_unresolved",
                         )
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "failure_kind": "predischarge_approval_semantic_not_run",
+                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "checked_dates": checked_window,
+                                    "window_course_count": window_course_count,
+                                },
+                            )
+                        )
                     elif window_course_count and not daily_scope_complete:
-                        final_state, reason_code = "data_gap", "source_unavailable"
+                        final_state, reason_code = "data_gap", "source_readiness_unproven"
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "failure_kind": "predischarge_approval_coverage_unproven",
+                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "checked_dates": checked_window,
+                                    "window_course_count": window_course_count,
+                                },
+                            )
+                        )
                     elif window_course_count:
                         final_state, reason_code = (
                             "non_compliant",
@@ -1928,12 +1961,20 @@ async def execute_discharge_family(
                                 )
                             )
                         )
+                        render_display = True
                     else:
                         final_state, reason_code = "data_gap", "source_empty"
-                    render_display = (
-                        final_state != "data_gap"
-                        or reason_code != "source_unavailable"
-                    )
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "failure_kind": "predischarge_approval_window_course_missing",
+                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "checked_dates": checked_window,
+                                    "window_course_count": 0,
+                                },
+                            )
+                        )
                 if render_display:
                     approval_facts: dict[str, Any] = {}
                     if approval_match is not None:

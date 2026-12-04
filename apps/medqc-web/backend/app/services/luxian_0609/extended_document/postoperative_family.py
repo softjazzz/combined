@@ -662,7 +662,7 @@ async def execute_postoperative_family(
                     if unmet_events and not evidence_materials.permits_absence(
                         "postsurg_firstcourse_record"
                     ):
-                        final_state, reason_code = "data_gap", "source_unavailable"
+                        final_state, reason_code = "data_gap", "source_readiness_unproven"
             if gate_outcome is None:
                 display.append(
                     (

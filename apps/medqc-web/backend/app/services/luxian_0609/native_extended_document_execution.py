@@ -1392,7 +1392,7 @@ async def _execute_extended_document_group(
                     "first_course_record", "daily_course_record", "senior_course_record",
                     "postsurg_firstcourse_record", "surgery_record",
                 )):
-                    final_state, reason_code = "data_gap", "source_unavailable"
+                    final_state, reason_code = "data_gap", "source_readiness_unproven"
                 elif missing:
                     final_state, reason_code = "non_compliant", "required_document_missing"
                     display.append((rule_id, {
@@ -1709,7 +1709,7 @@ async def _execute_extended_document_group(
                 outcome = replace(
                     outcome,
                     final_state="data_gap",
-                    reason_code="source_unavailable",
+                    reason_code="source_readiness_unproven",
                     display_facts=None,
                 )
             if outcome.display_facts is not None:

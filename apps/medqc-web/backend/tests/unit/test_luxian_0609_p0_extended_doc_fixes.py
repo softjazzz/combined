@@ -603,7 +603,7 @@ async def test_p0_5_final_qc_respects_empty_unconfirmed_death_discussion_table_s
         },
     )
     assert finals["LX0609-09-02-01"]["status"] == "data_gap"
-    assert finals["LX0609-09-02-01"]["reason_code"] == "source_unavailable"
+    assert finals["LX0609-09-02-01"]["reason_code"] == "source_readiness_unproven"
 
 
 @pytest.mark.asyncio

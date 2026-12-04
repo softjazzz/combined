@@ -291,6 +291,8 @@ class RuleDecision:
     positive_document_refs: tuple[str, ...] = ()
     # 由执行器声明：不适用基于已观察的互斥事实或时间窗，而非未发现事件。
     affirmative_applicability: bool = False
+    # 仅当来源门控把原始判定改写为 source_readiness_unproven 时记录原安全枚举原因码。
+    guard_origin_reason_code: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.rule_id, str) or not _RULE_ID_PATTERN.fullmatch(
@@ -350,6 +352,17 @@ class RuleDecision:
             object.__setattr__(self, "confidence", float(self.confidence))
         if self.reason_code not in _ALL_ALLOWED_REASON_CODES:
             raise ValueError("invalid reason_code")
+        if self.guard_origin_reason_code:
+            if (
+                not isinstance(self.guard_origin_reason_code, str)
+                or self.guard_origin_reason_code not in _ALL_ALLOWED_REASON_CODES
+                or self.guard_origin_reason_code == "source_readiness_unproven"
+                or self.evidence_state is not EvidenceState.DATA_GAP
+                or self.reason_code != "source_readiness_unproven"
+            ):
+                raise ValueError("invalid guard_origin_reason_code")
+        elif self.guard_origin_reason_code != "":
+            raise ValueError("invalid guard_origin_reason_code")
         if (
             not isinstance(self.criterion_results, tuple)
             or len({item.criterion_id for item in self.criterion_results})
