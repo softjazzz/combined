@@ -14,7 +14,11 @@ from typing import Any, Mapping, Sequence
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure
 from .execution_time_budget import follow_up_fits
 from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure, redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from .transfusion_order_trigger import _json_response_object, _usage
 
 
@@ -283,7 +287,7 @@ def _review_retry_prompt(prompt: str, error: Exception, response: Any, marker: s
         hint = "上次校验失败：" + ("；".join(details) or
             f"{str(error)}；检查规定的结构、字段和枚举，重新输出完整JSON")
         try:
-            previous = json.dumps(json.loads(content), ensure_ascii=False)
+            previous = json.dumps(json.loads(unwrap_complete_json_fence(content)), ensure_ascii=False)
         except (ValueError, TypeError):
             previous = ""
         previous = redact_luxian_0609_patient_privacy(previous)
@@ -768,6 +772,99 @@ def parse_opinions(
 _SPLIT_FALLBACK_MIN_DOCS = 3
 
 
+def _opinion_response_format(refs: Sequence[str]) -> dict[str, Any]:
+    quote_item = {
+        "anyOf": [
+            {"type": "string"},
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["start", "end"],
+                "properties": {
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                },
+            },
+        ]
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_consultation_opinions",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION + "-opinions"]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["ref", "scope", "suggestion_state", "opinion_quotes", "feedback_quotes"],
+                            "properties": {
+                                "ref": {"type": "string", "enum": list(refs)},
+                                "scope": {"type": "string", "enum": ["ordinary", "non_target", "unknown"]},
+                                "suggestion_state": {"type": "string", "enum": ["present", "unavailable", "no_action"]},
+                                "opinion_quotes": {"type": "array", "maxItems": 8, "items": quote_item},
+                                "feedback_quotes": {"type": "array", "maxItems": 8, "items": quote_item},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _action_response_format(refs: Sequence[str]) -> dict[str, Any]:
+    action_item = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["action_quote", "feedback_quote", "feedback_kind", "referent_quote"],
+        "properties": {
+            "action_quote": {"type": "string"},
+            "feedback_quote": {"type": "string"},
+            "feedback_kind": {"type": "string", "enum": sorted(_KINDS)},
+            "referent_quote": {"type": "string"},
+        },
+    }
+    group_array = {"type": "array", "items": action_item}
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_consultation_actions",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["ref", *_ACTION_GROUPS],
+                            "properties": {
+                                "ref": {"type": "string", "enum": list(refs)},
+                                **{group: group_array for group in _ACTION_GROUPS},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _llm_generate_kwargs(llm_client: Any) -> dict[str, Any]:
     """兼容支持显式 temperature 参数的真实客户端，同时不改变测试替身的调用契约。"""
     kwargs = structured_output_kwargs(llm_client)
@@ -856,6 +953,8 @@ async def _check_disposition_chunk(
     elapsed = 0.0
     frozen: dict[str, Mapping[str, Any]] = {}
     generate_kwargs = _llm_generate_kwargs(llm_client)
+    strict_schema = supports_strict_json_schema(llm_client)
+    doc_refs = tuple(document["ref"] for document in documents)
 
     def extraction_failure(calls: int, reason: str) -> DispositionRecordOutcome:
         # 第一阶段引文只保留旧判定路径，缺少逐项动作核验时不能作为独立证据。
@@ -896,11 +995,18 @@ async def _check_disposition_chunk(
     while True:
         started = perf_counter()
         try:
-            # 两阶段都只关 thinking：真实对照（2026-10-17）中第二阶段叠加 json_object
-            # 5 次有 3 次输出残缺对象，不叠加 5 次全部合格。
+            # 两阶段都不叠加 json_object（实测 json_object 会导致第二阶段输出残缺对象）；
+            # 仅当客户端显式支持 strict json_schema 时，附加对应阶段的严格 schema 约束。
+            call_kwargs = dict(generate_kwargs)
+            if strict_schema:
+                call_kwargs["response_format"] = (
+                    _opinion_response_format(doc_refs)
+                    if stage == "opinion"
+                    else _action_response_format(doc_refs)
+                )
             response = await llm_client.generate(
                 redact_luxian_0609_patient_privacy(prompt),
-                **generate_kwargs,
+                **call_kwargs,
             )
         except Exception as error:
             elapsed += perf_counter() - started

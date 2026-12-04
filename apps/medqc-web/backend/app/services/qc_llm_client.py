@@ -966,6 +966,7 @@ class SichuanQCLLMClient:
                 "qwen3.7-max",
                 "qwen3.8-flash",
                 "qwen3.8-max",
+                "qwen4-35b-a3b",
             )
         )
 
