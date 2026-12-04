@@ -70,6 +70,8 @@ _MIN_PASSAGE_CHARS = 8
 _MAX_PASSAGE_CHARS = 100
 _PROMPT_MAX_ANALYSIS_CHARS = 200
 _HARD_MAX_ANALYSIS_CHARS = 400
+ANALYSIS_THINKING_BUDGET = 256
+MAX_COMPLETION_TOKENS = 1024
 _RESPONSE_FIELDS = frozenset({"relation_state", "rationale_code", "medical_analysis", "evidence_id"})
 _NUMBERED_DIAGNOSIS_ITEM_PATTERN = re.compile(
     r"(?:^|(?=\d+\s*[、.．,，]))\d+\s*[、.．,，]\s*"
@@ -467,8 +469,12 @@ medical_analysis 用不超过{_PROMPT_MAX_ANALYSIS_CHARS}字说明具体关联�
 
 
 def _output_options(llm_client: Rule077LLMClient, evidence_passages: Mapping[str, _EvidencePassage]) -> dict[str, Any]:
-    # 复用0609既有能力探测，不改变全局模型配置或不支持此能力的客户端。
-    options = structured_output_kwargs(llm_client)
+    # 01-02-02 属跨诊断临床逻辑核对，每份病历仅调用一次：对支持思考控制的能力客户端保留小预算思考，
+    # 仅在声明支持 strict json_schema 时附加 response_format；测试替身保持空参数。
+    options: dict[str, Any] = {}
+    if structured_output_kwargs(llm_client):
+        options["enable_thinking"] = True
+        options["thinking_budget"] = ANALYSIS_THINKING_BUDGET
     if not supports_strict_json_schema(llm_client):
         return options
     options["response_format"] = {
@@ -631,7 +637,7 @@ async def evaluate_rule_077(
                 clinical_background=clinical_background[:_MAX_CONTEXT_CHARS],
                 evidence_passages=evidence_passages,
             ),
-            max_completion_tokens=768,
+            max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
             **_output_options(llm_client, evidence_passages),
         )
