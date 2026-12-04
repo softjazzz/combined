@@ -4,7 +4,9 @@ import type {
   SichuanBatchJob,
 } from '@/views/workstation-v4/semantic-rules/types'
 import {
+  getBatchJobAutoRetryRecoveredRecordCount,
   getBatchJobRetryMessage,
+  isBatchJobAutoRetryRecovered,
   isBatchJobPollingActive,
 } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 
@@ -394,11 +396,16 @@ export function buildBatchJobPresentation(
     .toLowerCase()
   const isRunning = isBatchJobPollingActive(job)
   const automaticRetrying = isRunning && normalizedStatus === 'failed'
+  const autoRetryRecovered = isBatchJobAutoRetryRecovered(job)
+  const recoveredRecordCount = getBatchJobAutoRetryRecoveredRecordCount(job)
   const retryMessage = getBatchJobRetryMessage(job)
   const ruleIds = selectedRuleIds(job)
   const customerRuleCount = resolveCustomerRuleCount(job, ruleIds)
   const recordCount = resolveRecordCount(job)
   const completedRecordCount = resolveCompletedRecordCount(job)
+  const effectiveCompletedRecordCount = autoRetryRecovered
+    ? Math.min(recordCount, completedRecordCount + recoveredRecordCount)
+    : completedRecordCount
   const processedRecordCount = persistedCount(
     progress.processed_records ?? asRecord(summary.progress).processed_records,
   )
@@ -440,20 +447,28 @@ export function buildBatchJobPresentation(
             : 0
 
   const partialFailure =
-    normalizedStatus === 'failed' && summary.execution_status === 'partial_failed'
+    normalizedStatus === 'failed' &&
+    !autoRetryRecovered &&
+    summary.execution_status === 'partial_failed'
   const failedRuleCount = numeric(summary.failed_rule_count)
   const executionFailureText =
-    normalizedStatus === 'failed' && failedRuleCount > 0
+    normalizedStatus === 'failed' && !autoRetryRecovered && failedRuleCount > 0
       ? partialFailure
         ? `${failedRuleCount} 项质控执行未完成，已完成的 ${numeric(summary.completed_rule_count)} 条结果仍可查看。`
         : `${failedRuleCount} 项质控执行未完成，本次未形成可交付的判定。`
       : ''
   const statusLabel = automaticRetrying
     ? '自动补跑中'
-    : partialFailure
-      ? '部分执行失败'
-      : getBatchJobStatusText(job.status)
-  const statusClass = automaticRetrying ? 'is-running' : getBatchJobStatusClass(job.status)
+    : autoRetryRecovered
+      ? '已完成（已补跑）'
+      : partialFailure
+        ? '部分执行失败'
+        : getBatchJobStatusText(job.status)
+  const statusClass = automaticRetrying
+    ? 'is-running'
+    : autoRetryRecovered
+      ? 'is-success'
+      : getBatchJobStatusClass(job.status)
   const ruleSetText = String(
     job.rule_set_name || summary.rule_set_name || job.rule_name || '质控任务',
   )
@@ -475,9 +490,11 @@ export function buildBatchJobPresentation(
   const recordText = recordCount > 0 ? `${recordCount} 份病历` : '病历数未返回'
   const recordProgressText =
     recordCount > 0
-      ? recordProgressCount > completedRecordCount
-        ? `病历进度：已处理 ${recordProgressCount} / ${recordCount} 份（全部成功 ${Math.min(completedRecordCount, recordCount)} 份）`
-        : `病历进度：已完成 ${Math.min(completedRecordCount, recordCount)} / ${recordCount} 份`
+      ? autoRetryRecovered && recoveredRecordCount > 0
+        ? `病历进度：已完成 ${Math.min(effectiveCompletedRecordCount, recordCount)} / ${recordCount} 份（首次成功 ${Math.min(completedRecordCount, recordCount)} 份，自动补跑恢复 ${recoveredRecordCount} 份）`
+        : recordProgressCount > completedRecordCount
+          ? `病历进度：已处理 ${recordProgressCount} / ${recordCount} 份（全部成功 ${Math.min(completedRecordCount, recordCount)} 份）`
+          : `病历进度：已完成 ${Math.min(completedRecordCount, recordCount)} / ${recordCount} 份`
       : '病历进度：未返回'
   const resultCountText = resultCount > 0 ? `${resultCount} 条结果` : '结果数待返回'
   const resultProgressBase =
@@ -489,13 +506,15 @@ export function buildBatchJobPresentation(
           ? `结果回写：已返回 ${resultCount} 条`
           : '结果回写：等待结果'
   const resultProgressText =
-    failedRuleCount > 0
-      ? `${resultProgressBase}（${resultCount} 项有效结果，${failedRuleCount} 项失败）`
-      : resultProgressBase
+    autoRetryRecovered && failedRuleCount > 0
+      ? `${resultProgressBase}（首次失败 ${failedRuleCount} 项，均已自动补跑恢复）`
+      : failedRuleCount > 0
+        ? `${resultProgressBase}（${resultCount} 项有效结果，${failedRuleCount} 项失败）`
+        : resultProgressBase
 
   let phaseText = '任务状态待返回。'
   if (normalizedStatus === 'queued') phaseText = '等待后台领取任务，请勿重复发起。'
-  else if (automaticRetrying) phaseText = retryMessage
+  else if (automaticRetrying || autoRetryRecovered) phaseText = retryMessage
   else if (normalizedStatus === 'failed')
     phaseText = [
       executionFailureText || job.error_message || '本次任务执行失败。',
@@ -511,7 +530,7 @@ export function buildBatchJobPresentation(
 
   const attentionChips = statusChips.filter((chip) => ATTENTION_STATUSES.has(chip.key))
   let overviewText = '暂无结果摘要'
-  if (automaticRetrying) overviewText = retryMessage
+  if (automaticRetrying || autoRetryRecovered) overviewText = retryMessage
   else if (normalizedStatus === 'failed') overviewText = phaseText
   else if (isRunning) {
     overviewText =
@@ -538,7 +557,7 @@ export function buildBatchJobPresentation(
     scopeText,
     compactRuleIdsText,
     recordCount,
-    completedRecordCount,
+    completedRecordCount: effectiveCompletedRecordCount,
     recordText,
     recordProgressText,
     resultCount,

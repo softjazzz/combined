@@ -51,6 +51,7 @@
         <button class="mq-btn mq-btn--primary" :disabled="busy || enabled === config.rabbitmq_enabled" @click="run('save')">{{ busy ? '处理中…' : '保存设置' }}</button>
       </div>
     </template>
+    <QcRemediationCopyToggle variant="card" />
   </div>
 </template>
 
@@ -62,6 +63,7 @@ import {
   checkQcRuntimeSettings, getQcRuntimeSettings, saveQcRuntimeSettings,
   type QcRuntimeSettings,
 } from '@/api/qcRuntimeSettings'
+import QcRemediationCopyToggle from '@/views/workstation-v4/components/qc/QcRemediationCopyToggle.vue'
 
 const auth = useAuthStore()
 const config = ref<QcRuntimeSettings | null>(null)

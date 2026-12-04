@@ -15,7 +15,7 @@
           aria-hidden="true"
         >
           <CircleCheckBig
-            v-if="currentJob.status === 'completed'"
+            v-if="currentJob.status === 'completed' || autoRetryRecovered"
             :size="16"
           />
           <Square
@@ -243,7 +243,9 @@ import {
 } from '@/services/sichuan-rule-workspace-service'
 import type { SichuanBatchJob } from '../../semantic-rules/types'
 import {
+  getBatchJobAutoRetryRecoveredRecordCount,
   getBatchJobRetryMessage,
+  isBatchJobAutoRetryRecovered,
   isBatchJobFinished,
   isBatchJobPollingActive,
 } from '../../semantic-rules/utils/batchJobStatus'
@@ -360,6 +362,10 @@ const canceledSubnote = computed(() =>
     : '未完成的病历不会继续执行',
 )
 const automaticRetrying = computed(() => isActive.value && currentJob.value?.status === 'failed')
+const autoRetryRecovered = computed(() => isBatchJobAutoRetryRecovered(currentJob.value))
+const recoveredRecordCount = computed(() =>
+  getBatchJobAutoRetryRecoveredRecordCount(currentJob.value),
+)
 
 function finiteCount(value: unknown): number | null {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean')
@@ -502,6 +508,7 @@ const statusTitle = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return '质控结果暂不可查看'
   if (automaticRetrying.value) return '正在自动补跑失败项'
+  if (autoRetryRecovered.value) return '质控任务已完成（已补跑）'
   if (status === 'queued') return '质控任务已进入队列'
   if (status === 'running') return '正在执行质控'
   if (status === 'completed') return '质控任务已完成'
@@ -549,8 +556,11 @@ const workflowStages = computed<WorkflowStageItem[]>(() => {
             : stepKey === 'completed' || stepKey === 'failed' || stepKey === 'canceled'
               ? 3
               : 2
-  const terminalCompleted = status === 'completed'
-  const terminalError = !automaticRetrying.value && (status === 'failed' || status === 'canceled')
+  const terminalCompleted = status === 'completed' || autoRetryRecovered.value
+  const terminalError =
+    !automaticRetrying.value &&
+    !autoRetryRecovered.value &&
+    (status === 'failed' || status === 'canceled')
   const stateFor = (index: number): WorkflowStageState => {
     if (terminalCompleted) return 'complete'
     if (index < activeStageIndex) return 'complete'
@@ -617,6 +627,11 @@ const terminalSummary = computed(() => {
   if (currentJob.value?.status === 'completed') {
     return `成功 ${successRecords.value} 份 · 失败 ${failedRecords.value} 份`
   }
+  if (autoRetryRecovered.value) {
+    return recoveredRecordCount.value > 0
+      ? `首次成功 ${successRecords.value} 份，自动补跑恢复 ${recoveredRecordCount.value} 份`
+      : `首次成功 ${successRecords.value} 份，失败项已自动补跑恢复`
+  }
   if (!isBatchJobFinished(currentJob.value)) return ''
   const summary = currentJob.value?.summary
   if (summary?.material_failure) {
@@ -633,7 +648,7 @@ const terminalSummary = computed(() => {
 const tone = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return 'danger'
-  if (status === 'completed') return 'success'
+  if (status === 'completed' || autoRetryRecovered.value) return 'success'
   if (automaticRetrying.value) return 'active'
   if (status === 'canceled') return 'muted'
   if (status === 'failed') return 'danger'

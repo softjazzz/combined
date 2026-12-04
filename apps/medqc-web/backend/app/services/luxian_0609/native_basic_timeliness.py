@@ -1037,11 +1037,9 @@ def _typed_basic_decisions(
                 if timedelta(0) <= item[0] - anchor <= timedelta(hours=8)
             ]
             if timely_events:
-                sources = None
-                if anchor_source == "admission_record":
-                    # 入院记录提供精确锚点（如住院登记为空或入院时间为 NULL），首次病程证明按时完成，
-                    # 仅在登记表无读取异常时排除未参与判定的住院登记。
-                    sources = timely_sources(rule_id, anchor_source, "first_course_record")
+                # 住院登记或入院记录提供精确锚点、首次病程证明按时完成时，
+                # 仅在未参与判定的备选锚点来源无读取异常或截断时排除该备选来源。
+                sources = timely_sources(rule_id, anchor_source, "first_course_record")
                 observed, source_document_id, selected_row = min(timely_events, key=lambda item: item[0])
                 decision = attach_selected_row(
                     conclusive(

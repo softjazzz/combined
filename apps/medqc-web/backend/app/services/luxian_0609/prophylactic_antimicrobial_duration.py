@@ -26,7 +26,7 @@ from ..llm_token_budget import note_budget_failure
 
 from .extended_document.shared import order_repeat_kind
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import _json_response_object, _usage
 
 RULE_ID = "LX0609-05-01-01"
@@ -367,6 +367,43 @@ def _evidence_prompt(documents: Sequence[tuple[str, str]]) -> str:
     )
 
 
+def _evidence_response_format(documents: Sequence[tuple[str, str]]) -> dict[str, Any]:
+    doc_ids = [doc_id for doc_id, _ in documents]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_postop_infection_evidence",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(doc_ids),
+                        "maxItems": len(doc_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["id", "state", "quote"],
+                            "properties": {
+                                "id": {"type": "string", "enum": doc_ids},
+                                "state": {
+                                    "type": "string",
+                                    "enum": ["absent", "present", "unknown"],
+                                },
+                                "quote": {"type": ["string", "null"]},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse_evidence(response: Mapping[str, Any], documents: Sequence[tuple[str, str]]) -> dict[str, str]:
     choices = response.get("choices")
     if choices is not None:
@@ -420,12 +457,15 @@ async def _infection_evidence(
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return "technical_error", (), (0, 0, 0, 0, 0.0)
     started = perf_counter()
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _evidence_response_format(documents)
     try:
         response = await llm_client.generate(
             _evidence_prompt(documents),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
-            **structured_output_kwargs(llm_client),
+            **options,
         )
     except Exception as error:
         note_budget_failure(error)

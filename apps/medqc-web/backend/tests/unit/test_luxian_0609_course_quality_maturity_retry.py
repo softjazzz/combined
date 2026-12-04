@@ -95,3 +95,62 @@ async def test_course_quality_invalid_json_retry_failure_is_bounded(retry_transp
     assert result.llm_call_count == 3
     assert len(client.prompts) == 3
     assert result.total_tokens == expected_tokens
+
+
+class _StructuredKwargsClient(_MixedMaturityClient):
+    def __init__(self, *, first_error=None, second_error=None):
+        super().__init__(mature_course="C03")
+        self.first_error = first_error
+        self.second_error = second_error
+        self.calls = []
+
+    def supports_strict_json_schema(self):
+        return True
+
+    async def generate(self, prompt, **kwargs):
+        self.calls.append((prompt, dict(kwargs)))
+        if len(self.calls) == 1 and self.first_error is not None:
+            raise self.first_error
+        if len(self.calls) == 2 and self.second_error is not None:
+            raise self.second_error
+        return await super().generate(prompt, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_course_quality_passes_structured_output_kwargs_and_retries_invalid_output_error():
+    from app.services.qc_execution_errors import SafeExecutionError
+
+    client = _StructuredKwargsClient(
+        first_error=SafeExecutionError("model_invalid_output"),
+    )
+    _, reduced = await _run_typed_009(_mixed_session(), client)
+    assert reduced[0].final_state.value == "not_applicable"
+    assert len(client.calls) == 2
+    assert all(call_kwargs.get("enable_thinking") is False for _, call_kwargs in client.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_error_code,second_error_code,expected_calls,expected_reason",
+    [
+        ("model_invalid_output", "model_invalid_output", 2, "model_invalid_output"),
+        ("model_timeout", None, 1, "model_timeout"),
+    ],
+)
+async def test_course_quality_preserves_safe_execution_error_reason_code(
+    first_error_code, second_error_code, expected_calls, expected_reason
+):
+    from app.services.qc_execution_errors import SafeExecutionError
+
+    client = _StructuredKwargsClient(
+        first_error=SafeExecutionError(first_error_code),
+        second_error=(
+            SafeExecutionError(second_error_code)
+            if second_error_code
+            else None
+        ),
+    )
+    _, reduced = await _run_typed_009(_mixed_session(), client)
+    assert reduced[0].final_state.value == "technical_error"
+    assert reduced[0].reason_code == expected_reason
+    assert len(client.calls) == expected_calls

@@ -608,3 +608,44 @@ async def test_completed_analysis_conclusion_is_frozen_and_reused_without_model(
     reused = await check_exam_finding_analysis(projection, flipped)
     assert reused.state == "ready" and reused.analysed_refs == first.analysed_refs
     assert reused.llm_call_count == 0 and not flipped.prompts
+
+
+@pytest.mark.asyncio
+async def test_prompt_example7_distinguishes_targeted_management_from_generic_continuation():
+    """合成正反例⑦：明确排除危重急症并针对具体异常给靶向处置算分析；复述后接常规延续观察仍算 generic_plan。"""
+    report = "腹部CT示腹腔少量积液，肠管轻度扩张。"
+
+    def _abdomen_projection(course_text: str):
+        projection = build_exam_lab_text_projection(
+            rows_by_source={
+                "exam_master": (
+                    {"exam_id": "EX-7", "exam_name": "腹部CT平扫", "exam_time": "2026-08-18 12:30:00",
+                     "report_time": "2026-08-18 13:30:00", "exam_conclusion": report},
+                ),
+                "daily_course_record": (
+                    {"record_time": "2026-08-18 15:00:00", "record_content": course_text},
+                ),
+            }
+        )
+        return apply_relevance_hints(projection, {1: "positive"})
+
+    targeted_course = (
+        "上级医师查房指出：腹部CT未见急性消化道穿孔或绞窄征象，密切监测腹痛及腹膜刺激征；"
+        "另见肠管轻度扩张及少量积液，予禁食胃肠减压并控制补液速度。"
+    )
+    pos_proj = _abdomen_projection(targeted_course)
+    pos_ref = _report_ref(pos_proj)
+    pos_client = _Client([_answer(pos_ref, "management_linked", targeted_course, span="肠管轻度扩张")])
+    pos_outcome = await check_exam_finding_analysis(pos_proj, pos_client)
+    assert pos_outcome.analysed_refs == {1: (pos_ref,)}
+    assert "⑦“复查腹部CT示腹腔少量积液、肠管轻度扩张。继续原方案，注意观察病情。”" in pos_client.prompts[0]
+    assert "明确排除危重急症并针对具体异常所见给出靶向监测或处置" in pos_client.prompts[0]
+
+    _reset_analysis_freeze()
+    generic_course = "复查腹部CT示腹腔少量积液、肠管轻度扩张。继续原方案，注意观察病情。"
+    neg_proj = _abdomen_projection(generic_course)
+    neg_ref = _report_ref(neg_proj)
+    neg_ans = _answer(neg_ref, "generic_plan", generic_course, span="肠管轻度扩张")
+    neg_outcome = await check_exam_finding_analysis(neg_proj, _Client([neg_ans, neg_ans]))
+    assert neg_outcome.analysed_refs == {1: ()}
+    assert neg_outcome.gap_refs == {1: ((neg_ref, "plan_without_basis"),)}

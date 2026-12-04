@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, redact_luxian_0609_patient_privacy
 from .native_preop_content_execution import _usage
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import _json_response_object
 
 
@@ -155,6 +155,74 @@ def _prompt(inputs: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def _response_format(inputs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    grouped_refs: dict[tuple[str, ...], list[str]] = {}
+    for doc in inputs:
+        key = tuple(doc["required_fields"])
+        grouped_refs.setdefault(key, []).append(doc["document_ref"])
+
+    doc_schemas: list[dict[str, Any]] = []
+    for required_fields, doc_refs in grouped_refs.items():
+        field_properties = {
+            name: {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["state", "quote"],
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": (
+                            ["absent", "not_applicable", "present", "unknown"]
+                            if name in NOT_APPLICABLE_FIELDS
+                            else ["absent", "present", "unknown"]
+                        ),
+                    },
+                    "quote": {"type": ["string", "null"]},
+                },
+            }
+            for name in required_fields
+        }
+        doc_schemas.append(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["document_ref", "fields"],
+                "properties": {
+                    "document_ref": {"type": "string", "enum": doc_refs},
+                    "fields": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": list(required_fields),
+                        "properties": field_properties,
+                    },
+                },
+            }
+        )
+
+    item_schema = doc_schemas[0] if len(doc_schemas) == 1 else {"anyOf": doc_schemas}
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_anesthesia_visit_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(inputs),
+                        "maxItems": len(inputs),
+                        "items": item_schema,
+                    },
+                },
+            },
+        },
+    }
+
+
 async def extract_anesthesia_visit_facts(documents: Sequence[VisitDocument], llm_client: Any) -> VisitExtraction:
     """仅复用调用方受控客户端；一次逻辑调用，无本模块重试或原文日志。"""
     issue = visit_document_scope_issue(documents)
@@ -175,10 +243,13 @@ async def extract_anesthesia_visit_facts(documents: Sequence[VisitDocument], llm
     ref_by_alias = {f"d{index}": doc.document_ref for index, doc in enumerate(candidates, 1)}
     started = perf_counter()
     usage = (0, 0, 0, 0.0)
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(inputs)
     try:
         response = await llm_client.generate(
             _prompt(inputs), max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-            **structured_output_kwargs(llm_client),
+            **options,
         )
     except Exception as error:
         return VisitExtraction("technical_error", classify_luxian_0609_llm_call_failure(error), llm_call_count=1,

@@ -299,9 +299,13 @@ def test_capable_client_extracts_with_thinking_disabled():
     client = _StructuredClient({(0, 0): fact(("present", BODY, TARGET))})
     result = run(client)
     assert result.state == "ready"
-    assert client.calls[0][1] == {
-        "max_completion_tokens": 1_000_000, "allow_length_retry": False, "enable_thinking": False,
-    }
+    kwargs = client.calls[0][1]
+    assert kwargs["max_completion_tokens"] == 1_000_000
+    assert kwargs["allow_length_retry"] is False
+    assert kwargs["enable_thinking"] is False
+    assert kwargs["response_format"]["type"] == "json_schema"
+    assert kwargs["response_format"]["json_schema"]["strict"] is True
+    assert kwargs["response_format"]["json_schema"]["name"] == "lx0609_antimicrobial_effect_safety"
 
 
 def test_ready_effect_facts_are_frozen_and_reused_without_model_call():

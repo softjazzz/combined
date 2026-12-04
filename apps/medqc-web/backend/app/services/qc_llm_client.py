@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
 import logging
+import math
 import re
 import time
 import httpx
@@ -118,6 +119,22 @@ class SichuanQCLLMClient:
             self.reasoning_effort: str = (
                 str(custom_params.get("reasoning_effort") or "").strip().lower()
             )
+            _env_settings = get_settings()
+            self.supports_strict_json_schema_override: Optional[bool] = self._resolve_optional_bool(
+                config.get("supports_strict_json_schema"),
+                custom_params.get("supports_strict_json_schema"),
+                getattr(_env_settings, "LLM_SUPPORTS_STRICT_JSON_SCHEMA", None),
+            )
+            self.structured_disable_thinking_override: Optional[bool] = self._resolve_optional_bool(
+                config.get("structured_disable_thinking"),
+                custom_params.get("structured_disable_thinking"),
+                getattr(_env_settings, "LLM_STRUCTURED_DISABLE_THINKING", None),
+            )
+            self.structured_temperature_override: Optional[float] = self._resolve_optional_temperature(
+                config.get("structured_temperature"),
+                custom_params.get("structured_temperature"),
+                getattr(_env_settings, "LLM_STRUCTURED_TEMPERATURE", None),
+            )
 
             logger.info(
                 "SichuanQCLLMClient custom init: model=%s source=%s temperature=%s top_p=%s max_tokens=%s enable_thinking=%s thinking_budget=%s",
@@ -204,6 +221,15 @@ class SichuanQCLLMClient:
             self.enable_thinking = s.LLM_ENABLE_THINKING
             self.thinking_budget = s.LLM_THINKING_BUDGET
             self.reasoning_effort = ""
+            self.supports_strict_json_schema_override = self._resolve_optional_bool(
+                getattr(s, "LLM_SUPPORTS_STRICT_JSON_SCHEMA", None),
+            )
+            self.structured_disable_thinking_override = self._resolve_optional_bool(
+                getattr(s, "LLM_STRUCTURED_DISABLE_THINKING", None),
+            )
+            self.structured_temperature_override = self._resolve_optional_temperature(
+                getattr(s, "LLM_STRUCTURED_TEMPERATURE", None),
+            )
 
             logger.info(
                 "SichuanQCLLMClient env init: source=%s endpoint_set=%s api_key_set=%s model=%s enable_thinking=%s thinking_budget=%s allow_mock=%s",
@@ -251,6 +277,7 @@ class SichuanQCLLMClient:
             validate_model_selection(self.model, self.allowed_model_ids)
             self.temperature, self.top_p = 0, 1
             self.enable_thinking, self.thinking_budget, self.reasoning_effort = False, None, ''
+            self.structured_temperature_override = None
 
         # 接纳任务前固定全部角色运行配置；后续调用不再重新读取后台选型。
         from .luxian_0609.llm_role_routing import capture_legacy_role_runtimes
@@ -296,8 +323,15 @@ class SichuanQCLLMClient:
             # 继承原正式客户端，包括历史裁决环境配置；不额外创建请求。
             return owner
         if role not in owner._task_role_clients:
+            child_config = {**deepcopy(runtime), "legacy_role_runtimes": deepcopy(owner._legacy_role_runtimes)}
+            if (
+                owner.structured_temperature_override is not None
+                and "structured_temperature" not in child_config
+                and "structured_temperature" not in (child_config.get("custom_parameters") or {})
+            ):
+                child_config["structured_temperature"] = owner.structured_temperature_override
             child = SichuanQCLLMClient(
-                {**deepcopy(runtime), "legacy_role_runtimes": deepcopy(owner._legacy_role_runtimes)}, observability_recorder=owner._observability_recorder,
+                child_config, observability_recorder=owner._observability_recorder,
                 gateway_dispatch_client=owner._gateway_dispatch_client,
             )
             child._task_role_owner = owner
@@ -313,7 +347,14 @@ class SichuanQCLLMClient:
         if self.provider_code in {"ollama", "strata", "local_openai"} and runtime["provider_code"] not in {"ollama", "strata", "local_openai"}:
             raise ProviderConfigurationError("local legacy roles cannot route to cloud")
         if role not in self._legacy_role_clients:
-            child = SichuanQCLLMClient(deepcopy(runtime), observability_recorder=self._observability_recorder,
+            child_config = deepcopy(runtime)
+            if (
+                self.structured_temperature_override is not None
+                and "structured_temperature" not in child_config
+                and "structured_temperature" not in (child_config.get("custom_parameters") or {})
+            ):
+                child_config["structured_temperature"] = self.structured_temperature_override
+            child = SichuanQCLLMClient(child_config, observability_recorder=self._observability_recorder,
                 gateway_dispatch_client=self._gateway_dispatch_client)
             if runtime.get("dispatch_mode") == "gateway" and child.gateway_endpoint_sha256 != runtime.get("gateway_endpoint_sha256"):
                 raise ProviderConfigurationError("legacy role gateway identity changed")
@@ -443,6 +484,7 @@ class SichuanQCLLMClient:
         if temperature is not None and (
             isinstance(temperature, bool)
             or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
             or not 0 <= temperature <= 2
         ):
             raise ValueError("temperature must be a number between 0 and 2")
@@ -880,7 +922,7 @@ class SichuanQCLLMClient:
                 chat_template_kwargs["thinking_budget"] = resolved_thinking_budget
             return {"chat_template_kwargs": chat_template_kwargs}
         if (
-            (self.model or "").lower().startswith("qwen3")
+            (self.model or "").lower().startswith(("qwen3", "qwen4"))
             and (
                 self.provider_code == "alibaba"
                 or self._endpoint_host()
@@ -914,7 +956,23 @@ class SichuanQCLLMClient:
             )
         return deepcopy(dict(response_format))
 
+    @staticmethod
+    def _resolve_optional_bool(*candidates: Any) -> Optional[bool]:
+        for value in candidates:
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in {"true", "1", "yes", "on"}:
+                    return True
+                if lowered in {"false", "0", "no", "off"}:
+                    return False
+        return None
+
     def supports_strict_json_schema(self) -> bool:
+        override = getattr(self, "supports_strict_json_schema_override", None)
+        if isinstance(override, bool):
+            return override
         provider_code = str(self.provider_code or "").strip().lower()
         dashscope_hosts = {
             "dashscope.aliyuncs.com",
@@ -933,8 +991,44 @@ class SichuanQCLLMClient:
                 "qwen3.7-max",
                 "qwen3.8-flash",
                 "qwen3.8-max",
+                "qwen4-35b-a3b",
             )
         )
+
+    @staticmethod
+    def _resolve_optional_temperature(*candidates: Any) -> Optional[float]:
+        for value in candidates:
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                raise ValueError("structured_temperature must be a number between 0 and 2")
+            if isinstance(value, str):
+                stripped = value.strip()
+                if not stripped:
+                    continue
+                value = stripped
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("structured_temperature must be a number between 0 and 2") from exc
+            if not math.isfinite(parsed) or not 0.0 <= parsed <= 2.0:
+                raise ValueError("structured_temperature must be a number between 0 and 2")
+            return parsed
+        return None
+
+    def supports_structured_disable_thinking(self) -> bool:
+        override = getattr(self, "structured_disable_thinking_override", None)
+        if isinstance(override, bool):
+            return override
+        return self.supports_strict_json_schema()
+
+    def structured_output_temperature(self) -> Optional[float]:
+        override = getattr(self, "structured_temperature_override", None)
+        if override is None or isinstance(override, bool):
+            return None
+        if isinstance(override, (int, float)) and math.isfinite(override) and 0.0 <= override <= 2.0:
+            return float(override)
+        return None
 
     @staticmethod
     def _extract_usage_breakdown(result: Dict[str, Any]) -> Dict[str, int]:

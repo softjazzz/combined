@@ -578,9 +578,16 @@ async def test_lx018_atomic_facts_disable_thinking_for_capable_client() -> None:
         client=client,
     )
 
+    from app.services.luxian_0609.course_quality.rule_018 import _lx018_response_format
+
     assert result["status"] == "compliant"
     assert execution.llm_call_count == 1
     assert client.call_kwargs == [
-        {"max_completion_tokens": 600, "allow_length_retry": False, "enable_thinking": False}
+        {
+            "max_completion_tokens": 600,
+            "allow_length_retry": False,
+            "enable_thinking": False,
+            "response_format": _lx018_response_format(),
+        }
     ]
 

@@ -20,7 +20,7 @@ from .llm_prompt_privacy import (
 )
 from .native_preop_content_execution import _usage
 from .privacy_request_scope import current_luxian_0609_redaction_identities
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import _json_response_object
 
 
@@ -248,6 +248,73 @@ def build_lifesaving_purpose_prompt(prepared_surgeries: Sequence[Mapping[str, An
         "SURGERIES_JSON="
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
+
+
+def _response_format(prepared_surgeries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    surgery_keys = [item["surgery_key"] for item in prepared_surgeries]
+    doc_aliases = [
+        doc["alias"]
+        for item in prepared_surgeries
+        for doc in item["documents"]
+    ]
+    ref_schema: dict[str, Any] = (
+        {"type": "string", "enum": doc_aliases} if doc_aliases else {"type": "string"}
+    )
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_preop_lifesaving_purpose",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "surgeries"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "surgeries": {
+                        "type": "array",
+                        "minItems": len(surgery_keys),
+                        "maxItems": len(surgery_keys),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "surgery_key",
+                                "verdict",
+                                "summary",
+                                "citations",
+                                "missing_evidence",
+                            ],
+                            "properties": {
+                                "surgery_key": {"type": "string", "enum": surgery_keys},
+                                "verdict": {
+                                    "type": "string",
+                                    "enum": sorted(_ALLOWED_VERDICTS),
+                                },
+                                "summary": {"type": "string"},
+                                "citations": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["document_ref", "quote"],
+                                        "properties": {
+                                            "document_ref": ref_schema,
+                                            "quote": {"type": "string"},
+                                        },
+                                    },
+                                },
+                                "missing_evidence": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 def _parse_and_validate_response(
@@ -508,6 +575,8 @@ async def verify_surgeries_lifesaving_purpose(
         "allow_length_retry": False,
         **structured_output_kwargs(llm_client),
     }
+    if supports_strict_json_schema(llm_client):
+        call_kwargs["response_format"] = _response_format(prepared_surgeries)
     try:
         sig = inspect.signature(llm_client.generate)
         if not any(

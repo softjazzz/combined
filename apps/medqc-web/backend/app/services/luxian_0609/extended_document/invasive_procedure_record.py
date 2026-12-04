@@ -31,7 +31,7 @@ from ..llm_prompt_privacy import (
     luxian_0609_llm_call_failure_reason,
     redact_luxian_0609_patient_privacy,
 )
-from ..structured_output import structured_output_kwargs
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..transfusion_order_trigger import _json_response_object, _usage
 from ..source_evidence_reader import authoritative_document_time_value
 from ..basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
@@ -274,16 +274,24 @@ def _response_content(response: Mapping[str, Any]) -> Any:
     return response.get("content", response.get("text"))
 
 
-async def _call(llm_client: Any, prompt: str) -> tuple[Mapping[str, Any] | None, float]:
+async def _call(
+    llm_client: Any,
+    prompt: str,
+    *,
+    response_format: Mapping[str, Any] | None = None,
+) -> tuple[Mapping[str, Any] | None, float]:
     from ...llm_token_budget import budget_rule_scope, is_budget_error
     started = perf_counter()
     errors = []
     response = None
+    options = structured_output_kwargs(llm_client)
+    if response_format is not None and supports_strict_json_schema(llm_client):
+        options["response_format"] = response_format
     with budget_rule_scope(errors.append):
         try:
             response = await llm_client.generate(
                 prompt, max_completion_tokens=MAX_COMPLETION_TOKENS,
-                allow_length_retry=False, **structured_output_kwargs(llm_client),
+                allow_length_retry=False, **options,
             )
         except Exception as error:
             if is_budget_error(error):
@@ -333,6 +341,42 @@ def _mapping_prompt(order_names: Sequence[str]) -> str:
     )
 
 
+def _mapping_response_format(order_names: Sequence[str]) -> dict[str, Any]:
+    order_ids = [f"O{index:03d}" for index in range(1, len(order_names) + 1)]
+    catalog_ids = [
+        f"C{index:02d}"
+        for index in range(1, len(load_invasive_procedure_catalog()) + 1)
+    ]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_invasive_order_mapping",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "matches"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [MAPPING_SCHEMA_VERSION]},
+                    "matches": {
+                        "type": "array",
+                        "maxItems": len(order_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["id", "catalog"],
+                            "properties": {
+                                "id": {"type": "string", "enum": order_ids},
+                                "catalog": {"type": "string", "enum": catalog_ids},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse_mapping(
     response: Mapping[str, Any], order_names: Sequence[str],
 ) -> tuple[tuple[str, InvasiveProcedure], ...]:
@@ -374,7 +418,11 @@ async def map_orders_to_invasive_catalog(
         return OrderMappingResult("unresolved", "candidate_scope_incomplete")
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return OrderMappingResult("technical_error", "model_transport_error")
-    response, elapsed = await _call(llm_client, _mapping_prompt(names))
+    response, elapsed = await _call(
+        llm_client,
+        _mapping_prompt(names),
+        response_format=_mapping_response_format(names),
+    )
     if response is None:
         return OrderMappingResult("technical_error", "model_transport_error", 1, api_time=elapsed)
     if response.get("_call_failure"):
@@ -544,6 +592,44 @@ def _record_prompt(
     return prompt, texts
 
 
+def _record_response_format(triggers: Sequence[ProcedureTrigger]) -> dict[str, Any]:
+    procedure_ids = [f"P{index:02d}" for index in range(1, len(triggers) + 1)]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_invasive_procedure_record",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "items"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [RECORD_SCHEMA_VERSION]},
+                    "items": {
+                        "type": "array",
+                        "minItems": len(procedure_ids),
+                        "maxItems": len(procedure_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["id", "state", "record", "quote"],
+                            "properties": {
+                                "id": {"type": "string", "enum": procedure_ids},
+                                "state": {
+                                    "type": "string",
+                                    "enum": ["documented", "not_documented", "uncertain"],
+                                },
+                                "record": {"type": ["string", "null"]},
+                                "quote": {"type": ["string", "null"]},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse_records(
     response: Mapping[str, Any],
     triggers: Sequence[ProcedureTrigger],
@@ -686,7 +772,11 @@ async def check_invasive_procedure_records(
     prompt, texts = _record_prompt(triggers, records)
     if len(prompt) > MAX_RECORDS * MAX_RECORD_CHARS:
         return RecordDocumentationResult("unresolved", "candidate_scope_incomplete")
-    response, elapsed = await _call(llm_client, prompt)
+    response, elapsed = await _call(
+        llm_client,
+        prompt,
+        response_format=_record_response_format(triggers),
+    )
     if response is None:
         return RecordDocumentationResult("technical_error", "model_transport_error", 1, api_time=elapsed)
     if response.get("_call_failure"):

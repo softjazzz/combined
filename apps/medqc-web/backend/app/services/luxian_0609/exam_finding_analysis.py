@@ -36,7 +36,11 @@ from .exam_output_batching import bisect_targets, partition_targets
 from .judgement_examples import EXAM_FINDING_ANALYSIS_EXAMPLES
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .llm_role_routing import client_for_role
-from .structured_output import structured_output_kwargs
+from .structured_output import (
+    structured_output_temperature,
+    supports_strict_json_schema,
+    supports_structured_disable_thinking,
+)
 from .transfusion_order_trigger import _json_response_object, _usage
 
 RULE_ID = "LX0609-06-01-05"
@@ -279,6 +283,9 @@ def _prompt(projection: ExamLabTextProjection, targets: Mapping[int, tuple[str, 
         "病程片段在course_docs中各列一次，同一份病程可能对应多个事件；每个事件只核对其course_doc_refs列出的病程，"
         "下文“每份course_docs”均指该事件course_doc_refs中的病程。"
         "先以本次报告的具体异常锁定病程中的同一临床问题，再查找该问题的依据与判断。"
+        "若同一份报告包含多项异常，须通览全部report_fragments；只要该份病程对其中任意一项本次报告异常给出了完整依据链的实质分析，"
+        "优先选择该项已被分析的report_fragment_id及其对应的依据与判断片段，不要只锚定同份报告里另一项仅罗列未分析的异常而判无分析；"
+        "仍须严格核实所选依据与判断确实针对所选的同一项报告异常，不得跨疾病或跨异常借用。"
         "诊断依据按编号或病名分项时，各项属于各自的疾病，不能跨疾病拼接。"
         "例如影像列表记腰椎间盘膨出，另一项膝关节诊断依据写膝痛、关节间隙痛、结合院外MR可诊断，"
         "这只分析膝部问题，不能用来证明本次腰椎异常已分析；即使两处在同一份病程也不成立。"
@@ -711,11 +718,73 @@ class _CheckJob:
     complete_context: bool = True
 
 
+def _response_format(expected: Mapping[int, Sequence[str]]) -> dict[str, Any]:
+    positions = sorted(expected)
+    refs = sorted({ref for values in expected.values() for ref in values})
+    pair_count = sum(len(values) for values in expected.values())
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_exam_finding_analysis",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "docs"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "docs": {
+                        "type": "array",
+                        "minItems": pair_count,
+                        "maxItems": pair_count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "event_position",
+                                "course_doc_ref",
+                                "quote_type",
+                                "course_fragment_ids",
+                                "report_fragment_id",
+                                "basis_fragment_ids",
+                                "basis_relation",
+                            ],
+                            "properties": {
+                                "event_position": {"type": "integer", "enum": positions},
+                                "course_doc_ref": {"type": "string", "enum": refs},
+                                "quote_type": {"type": "string", "enum": list(QUOTE_TYPES)},
+                                "course_fragment_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "report_fragment_id": {"type": "string"},
+                                "basis_fragment_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "basis_relation": {
+                                    "type": "string",
+                                    "enum": ["same_finding", "different_finding", "uncertain", "none"],
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _analysis_output_kwargs(llm_client: Any) -> dict[str, Any]:
     """支持结构化输出的客户端在本调用点开思考并限定预算；测试替身等不附加参数。"""
-    if not structured_output_kwargs(llm_client):
-        return {}
-    return {"enable_thinking": True, "thinking_budget": ANALYSIS_THINKING_BUDGET}
+    options: dict[str, Any] = {}
+    if supports_structured_disable_thinking(llm_client):
+        options["enable_thinking"] = True
+        options["thinking_budget"] = ANALYSIS_THINKING_BUDGET
+    temperature = structured_output_temperature(llm_client)
+    if temperature is not None:
+        options["temperature"] = temperature
+    return options
 
 
 def _subset(target: tuple[str, tuple[str, ...]], refs: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
@@ -844,9 +913,12 @@ async def _check_batch(
         calls += 1
         try:
             from .exam_token_budget import generate as token_generate
+            options = _analysis_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(pending_expected)
             response = await token_generate(llm_client,
                 attempt_prompt, recovery=bool(attempt), max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-                **_analysis_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             from ..llm_token_budget import is_budget_error

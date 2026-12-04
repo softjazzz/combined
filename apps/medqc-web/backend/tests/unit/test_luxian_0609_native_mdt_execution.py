@@ -1734,7 +1734,10 @@ async def test_capable_client_extracts_participants_with_thinking_disabled():
     )
 
     assert execution.decisions[0].reason_code == "requirement_satisfied"
-    assert llm.kwargs == {"enable_thinking": False}
+    assert llm.kwargs["enable_thinking"] is False
+    assert llm.kwargs["response_format"]["type"] == "json_schema"
+    assert llm.kwargs["response_format"]["json_schema"]["strict"] is True
+    assert llm.kwargs["response_format"]["json_schema"]["name"] == "lx0609_mdt_participants"
 
 
 

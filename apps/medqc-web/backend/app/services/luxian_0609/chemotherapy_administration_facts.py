@@ -17,7 +17,7 @@ from time import perf_counter
 from typing import Any
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .transfusion_order_trigger import _json_response_object, _usage
 
@@ -190,6 +190,67 @@ def _prompt(documents: Sequence[CourseDocument], target_drugs: Sequence[str]) ->
     )
 
 
+def _response_format(
+    documents: Sequence[CourseDocument], target_drugs: Sequence[str],
+) -> dict[str, Any]:
+    doc_refs = [f"d{index}" for index in range(1, len(documents) + 1)]
+    target_indices = list(range(len(target_drugs)))
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_chemotherapy_administration",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(doc_refs),
+                        "maxItems": len(doc_refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["document_ref", "coverage", "facts"],
+                            "properties": {
+                                "document_ref": {"type": "string", "enum": doc_refs},
+                                "coverage": {"type": "string", "enum": ["complete", "unknown"]},
+                                "facts": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": [
+                                            "target",
+                                            "action",
+                                            "quote",
+                                            "drug_quote",
+                                            "dose_quote",
+                                            "route_quote",
+                                            "date_quote",
+                                        ],
+                                        "properties": {
+                                            "target": {"type": "integer", "enum": target_indices},
+                                            "action": {"type": "string", "enum": sorted(ACTIONS)},
+                                            "quote": {"type": "string"},
+                                            "drug_quote": {"type": "string"},
+                                            "dose_quote": {"type": ["string", "null"]},
+                                            "route_quote": {"type": ["string", "null"]},
+                                            "date_quote": {"type": ["string", "null"]},
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 async def extract_chemotherapy_administrations(
     documents: Sequence[CourseDocument],
     target_drugs: Sequence[str],
@@ -208,12 +269,15 @@ async def extract_chemotherapy_administrations(
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return AdministrationExtraction("technical_error", "model_transport_error")
     started = perf_counter()
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(documents, target_drugs)
     try:
         response = await llm_client.generate(
             _prompt(documents, target_drugs),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
-            **structured_output_kwargs(llm_client),
+            **options,
         )
     except Exception as error:
         return AdministrationExtraction("technical_error", classify_luxian_0609_llm_call_failure(error),

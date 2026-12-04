@@ -444,15 +444,25 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         and path.endswith("/latest-result")
         and request.method == "GET"
     )
+    is_remediation_copy_settings_read = (
+        path == "/api/v1/qc/sichuan/workspace/remediation-copy/settings"
+        and request.method == "GET"
+    )
+    is_remediation_copy_read = (
+        path == "/api/v1/qc/sichuan/workspace/remediation-copy"
+        and request.method == "POST"
+    )
     if user_roles & _MANAGEMENT_ROLES:
-        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result 仍须按本科室核验。
-        if is_latest_result_read and not (user_roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES):
+        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result 或 remediation-copy 仍须按本科室核验。
+        if (is_latest_result_read or (is_dept_readonly and is_remediation_copy_read)) and not (
+            user_roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES
+        ):
             scope = await run_in_threadpool(
                 resolve_saved_result_department_scope, str(user.get("id") or "")
             )
             request.state.doctor_case_scope = scope
             request.state.case_access_scope = scope
-            if scope is not None:
+            if scope is not None and is_latest_result_read:
                 parts = path.strip("/").split("/")
                 visit_id = parts[-2] if len(parts) >= 2 else ""
                 institute_id = str(request.query_params.get("institute_id") or "").strip()
@@ -465,8 +475,8 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         return
 
     if is_dept_readonly:
-        # 科室质控员与科室主任纯只读：仅放行认证/健康基础入口，不放行任何写/审批/整改业务前缀。
-        if path.startswith("/api/v1/auth/") or path in {
+        # 科室质控员与科室主任纯只读：仅放行认证/健康/只读开关状态基础入口，不放行任何写/审批/整改业务前缀。
+        if path.startswith("/api/v1/auth/") or is_remediation_copy_settings_read or path in {
             "/api/v1/runtime-build",
             "/api/v1/health",
             "/api/v1/clinical-sources/options",
@@ -478,7 +488,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
             "/api/v1/auth/", "/api/v1/notifications", "/api/v1/record-reviews",
             "/api/v1/modern-appeals", "/api/v1/defect-rectifications", "/api/v1/case-communications",
         )
-        if path.startswith(owned_prefixes) or path in {
+        if path.startswith(owned_prefixes) or is_remediation_copy_settings_read or path in {
             "/api/v1/runtime-build",
             "/api/v1/health",
             "/api/v1/clinical-sources/options",
@@ -499,6 +509,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or (path.startswith("/api/medical-records/") and request.method == "GET")
         or (path.startswith("/api/v1/emr/") and request.method == "GET")
         or is_latest_result_read
+        or is_remediation_copy_read
     )
     if not is_eligible_path:
         if is_dept_readonly:
@@ -510,6 +521,10 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     request.state.doctor_case_scope = scope
     request.state.case_access_scope = scope
     if scope is None:
+        return
+
+    if is_remediation_copy_read:
+        # 逐病历三坐标位于 JSON 请求体中，由路由解析后在任何结果或材料读取前立即调用 scope.require_case 校验。
         return
 
     is_dept_scope = is_department_case_scope(scope)

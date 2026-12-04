@@ -23,7 +23,7 @@ from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure
 from .llm_prompt_privacy import locate_luxian_0609_redacted_quote
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .native_preop_content_execution import _usage
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import _json_response_object
 
 
@@ -234,6 +234,40 @@ def _prompt(*, sampling: bool, events: Sequence[Mapping[str, Any]], documents: S
     )
 
 
+def _response_format(event_ids: Sequence[str]) -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_pathology_documentation_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "events"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "events": {
+                        "type": "array",
+                        "minItems": len(event_ids),
+                        "maxItems": len(event_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["event", "state", "document", "quote"],
+                            "properties": {
+                                "event": {"type": "string", "enum": list(event_ids)},
+                                "state": {"type": "string", "enum": sorted(_STATES)},
+                                "document": {"type": ["string", "null"]},
+                                "quote": {"type": ["string", "null"]},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parsed_events(
     response: Mapping[str, Any], *, event_ids: Sequence[str], documents: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, tuple[str, str, str]]:
@@ -311,13 +345,16 @@ async def extract_pathology_documentation_facts(
     calls = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
     parsed: dict[str, tuple[str, str, str]] = {}
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format([event.event_id for event in events])
     for attempt in range(PROTOCOL_ATTEMPTS):
         calls += 1
         try:
             response = await llm_client.generate(
                 attempt_prompt,
                 max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-                **structured_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             return PathologyDocumentationExtraction(

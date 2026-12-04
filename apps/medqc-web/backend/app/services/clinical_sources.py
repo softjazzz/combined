@@ -27,6 +27,11 @@ WORKSPACE_METADATA_GET_PATHS = frozenset({
     "/api/v1/qc/sichuan/workspace/batch-jobs",
     # 仅按已保存任务与脱敏记录引用读取反馈；/all 会补查当前病例，不在此列。
     "/api/v1/qc/sichuan/workspace/result-feedback-demo",
+    "/api/v1/qc/sichuan/workspace/remediation-copy/settings",
+})
+WORKSPACE_REMEDIATION_COPY_PATHS = frozenset({
+    "/api/v1/qc/sichuan/workspace/remediation-copy/settings",
+    "/api/v1/qc/sichuan/workspace/remediation-copy",
 })
 
 
@@ -236,14 +241,20 @@ def prepare_request(request: Request) -> None:
     if request.method == "POST" and path == "/api/v1/qc/sichuan/workspace/batch-jobs" and getattr(request.state, "registered_pdf_task_source", None):
         request.state.clinical_source = request.state.registered_pdf_task_source
         return
-    if request.method == "GET" and path in WORKSPACE_METADATA_GET_PATHS:
+    if (
+        (request.method == "GET" and path in WORKSPACE_METADATA_GET_PATHS)
+        or (
+            path in WORKSPACE_REMEDIATION_COPY_PATHS
+            and request.method in {"GET", "PUT", "POST"}
+        )
+    ):
         header = request.headers.get("x-clinical-source")
         query = request.query_params.get("source_id")
         if header and query and header != query:
             raise HTTPException(422, "clinical_source_selection_conflict")
         if (header or query) and (header or query) not in IDS:
             raise HTTPException(422, "unknown_clinical_source")
-        # 仅业务目录、账号历史列表与已保存反馈，不以旧库替代停用CDM。
+        # 仅业务目录、账号历史列表、已保存反馈与只读修改建议开关/冻结快照读取，不以旧库替代停用CDM。
         request.state.clinical_source = legacy_snapshot()
         return
     job_detail = "/workspace/batch-jobs/" in path

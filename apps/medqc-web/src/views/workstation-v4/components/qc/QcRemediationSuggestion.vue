@@ -33,7 +33,7 @@
       </div>
     </dl>
     <p
-      v-else
+      v-else-if="parsed.plain"
       class="qc-remediation-plain"
     >
       {{ parsed.plain }}
@@ -81,6 +81,15 @@
         </button>
       </div>
     </div>
+    <QcRemediationCopyPanel
+      v-if="canMountRemediationCopyPanel"
+      :rule-id="ruleId"
+      :status="status"
+      :record-context="recordContext"
+      :compact="compact"
+      :dense="dense"
+      @locate-evidence="emit('locate-evidence', $event)"
+    />
   </section>
 </template>
 
@@ -107,6 +116,9 @@ export interface QcRemediationDraftContext {
   instituteId?: string
   patientId?: string
   visitId?: string
+  jobId?: string
+  recordRef?: string
+  resultView?: 'latest' | 'previous_valid' | 'job'
 }
 
 export function canRequestQcRemediationDraft(
@@ -166,8 +178,15 @@ export function parseQcRemediationSuggestion(text?: string): ParsedQcRemediation
 </script>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRemediationCopySetting } from '@/composables/useRemediationCopySetting'
 import { requestLuxian0609RemediationDraft } from '@/services/sichuan-rule-workspace-service'
+import type { SingleRecordQcEvidence } from '@/views/workstation-v4/customer-sample-validation/single-record-result-model'
+import QcRemediationCopyPanel from './QcRemediationCopyPanel.vue'
+import {
+  isRemediationCopyEligibleStatus,
+  isRemediationCopyRule,
+} from './remediationCopyModel'
 
 const props = withDefaults(
   defineProps<{
@@ -190,6 +209,10 @@ const props = withDefaults(
   },
 )
 
+const emit = defineEmits<{
+  (event: 'locate-evidence', evidence: SingleRecordQcEvidence): void
+}>()
+
 const parsed = computed(() => parseQcRemediationSuggestion(props.suggestion))
 
 function sectionModifier(label: string) {
@@ -197,7 +220,38 @@ function sectionModifier(label: string) {
   if (label === '注意事项') return 'qc-remediation-section--caution'
   return ''
 }
-const hasContent = computed(() => parsed.value.plain.length > 0)
+const hasRemediationCopyContext = computed(() => {
+  const ctx = props.recordContext
+  if (!ctx) return false
+  const hasCoords = Boolean(
+    String(ctx.instituteId || '').trim() &&
+      String(ctx.patientId || '').trim() &&
+      String(ctx.visitId || '').trim(),
+  )
+  const hasJobRef = Boolean(String(ctx.jobId || '').trim() && String(ctx.recordRef || '').trim())
+  return hasCoords || hasJobRef
+})
+const remediationCopySetting = useRemediationCopySetting()
+const canMountRemediationCopyPanel = computed(
+  () =>
+    isRemediationCopyRule(props.ruleId) &&
+    isRemediationCopyEligibleStatus(props.status) &&
+    hasRemediationCopyContext.value,
+)
+const hasContent = computed(
+  () =>
+    parsed.value.plain.length > 0 ||
+    (canMountRemediationCopyPanel.value && remediationCopySetting.enabled.value),
+)
+watch(
+  canMountRemediationCopyPanel,
+  (eligible) => {
+    if (eligible && !remediationCopySetting.loaded.value) {
+      void remediationCopySetting.load()
+    }
+  },
+  { immediate: true },
+)
 const title = computed(() => resolveQcRemediationTitle(props.status))
 
 const draftText = ref('')

@@ -15,7 +15,11 @@ from time import perf_counter
 from typing import Any, Literal
 
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from ..structured_output import structured_output_kwargs
+from ..structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from ..transfusion_order_trigger import _json_response_object, _usage
 from ..model_failure import classify_model_failure, log_model_failure
 from ..antimicrobial_freeze import freeze_key, load_payload, save_payload
@@ -52,7 +56,7 @@ def _retry_prompt(prompt: str, error: Exception, response: Mapping[str, Any],
                  "遗漏配对须补齐，重复配对须只保留一项")
         try:
             content = choice["message"]["content"] if "choices" in response else response.get("content", response.get("text"))
-            previous = json.loads(content)
+            previous = json.loads(unwrap_complete_json_fence(content))
             if isinstance(previous, dict) and isinstance(previous.get("assertions"), list):
                 previous["assertions"] = [item for item in previous["assertions"] if not isinstance(item, dict)
                     or any(item.get("row_index") == row and item.get("target_index") == target for row, target in pending)]
@@ -141,6 +145,52 @@ def _prompt(bodies: Sequence[str], targets: Sequence[str],
                       "requested_pairs": [{"row_index": i, "target_index": j} for i, j in requested]},
                      ensure_ascii=False, separators=(",", ":"))
     )
+
+
+def _response_format(pairs: Sequence[tuple[int, int]]) -> dict[str, Any]:
+    row_ids = sorted({row for row, _ in pairs})
+    target_ids = sorted({target for _, target in pairs})
+    states = ["absent", "present", "regimen", "unknown"]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_antimicrobial_effect_safety",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "assertions"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "assertions": {
+                        "type": "array",
+                        "minItems": len(pairs),
+                        "maxItems": len(pairs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "row_index",
+                                "target_index",
+                                "effect_state",
+                                "safety_state",
+                                "quote",
+                                "target_quote",
+                            ],
+                            "properties": {
+                                "row_index": {"type": "integer", "enum": row_ids},
+                                "target_index": {"type": "integer", "enum": target_ids},
+                                "effect_state": {"type": "string", "enum": states},
+                                "safety_state": {"type": "string", "enum": states},
+                                "quote": {"type": "string"},
+                                "target_quote": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 def _completion_bound(bodies: Sequence[str], targets: Sequence[str],
@@ -324,8 +374,11 @@ async def _extract_antimicrobial_effects_uncached(
         calls += 1
         started = perf_counter()
         try:
+            options = structured_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(pending)
             response = await llm_client.generate(prompt, max_completion_tokens=max_completion_tokens,
-                                                 allow_length_retry=False, **structured_output_kwargs(llm_client))
+                                                 allow_length_retry=False, **options)
         except Exception as error:
             api_time += perf_counter() - started
             _, reason, transient = classify_model_failure(error)

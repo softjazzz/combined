@@ -2,8 +2,9 @@ from pydantic_settings import BaseSettings
 from pydantic import AnyHttpUrl, AliasChoices, Field, field_validator, model_validator
 from pydantic_settings.sources import DotEnvSettingsSource, EnvSettingsSource
 from typing import Any, List, Literal, Optional
-import os
 import logging
+import math
+import os
 import re
 from pathlib import Path
 from threading import RLock
@@ -212,6 +213,9 @@ class Settings(BaseSettings):
     LUXIAN_0609_025_SHADOW_ENABLED: bool = False
     # LX0609 独立准生产 API；默认关闭，人工验收后才允许显式开启。
     LUXIAN_0609_PREPRODUCTION_API_ENABLED: bool = False
+    # LX0609 质控结果修改建议与一键复制只读展示开关；绝不进入任务设置指纹或规则引擎判定。
+    LUXIAN_0609_REMEDIATION_COPY_ENABLED: bool = True
+    LUXIAN_0609_REMEDIATION_COPY_STATE_DIR: Optional[str] = None
 
     # LLM API Configuration (unified naming; compatible with legacy SICHUAN_* env vars)
     LLM_API_ENDPOINT: Optional[AnyHttpUrl] = Field(
@@ -235,6 +239,12 @@ class Settings(BaseSettings):
     LLM_ROLE_MODELS: Optional[str] = None
     LLM_ENABLE_THINKING: bool = False
     LLM_THINKING_BUDGET: Optional[int] = Field(default=None, ge=1)
+    # 显式覆写模型端点对 strict json_schema（如内网 vLLM/SGLang xgrammar）和结构化抽取关闭思考的支持；
+    # None 表示沿用内置能力矩阵。
+    LLM_SUPPORTS_STRICT_JSON_SCHEMA: Optional[bool] = None
+    LLM_STRUCTURED_DISABLE_THINKING: Optional[bool] = None
+    # 可选覆写结构化事实抽取的采样温度（0.0-2.0）；None 或空字符串表示沿用客户端默认策略。
+    LLM_STRUCTURED_TEMPERATURE: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     LLM_TIMEOUT_SECONDS: int = Field(
         default=120,
         validation_alias=AliasChoices("LLM_TIMEOUT_SECONDS", "SICHUAN_TIMEOUT_SECONDS"),
@@ -398,6 +408,7 @@ class Settings(BaseSettings):
             "model": self.LLM_MODEL,
             "enable_thinking": self.LLM_ENABLE_THINKING,
             "thinking_budget": self.LLM_THINKING_BUDGET,
+            "structured_temperature": self.LLM_STRUCTURED_TEMPERATURE,
             "timeout_seconds": self.LLM_TIMEOUT_SECONDS,
             "allow_mock_when_unconfigured": self.LLM_ALLOW_MOCK_WHEN_UNCONFIGURED,
         }
@@ -417,6 +428,26 @@ class Settings(BaseSettings):
         parsed = cls._parse_list_like_env(v)
         if isinstance(parsed, list):
             return [item.lower() for item in parsed]
+        return parsed
+
+    @field_validator("LLM_STRUCTURED_TEMPERATURE", mode="before")
+    @classmethod
+    def parse_structured_temperature(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("LLM_STRUCTURED_TEMPERATURE must be a number between 0.0 and 2.0")
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped:
+                return None
+            v = stripped
+        try:
+            parsed = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("LLM_STRUCTURED_TEMPERATURE must be a number between 0.0 and 2.0") from exc
+        if not math.isfinite(parsed):
+            raise ValueError("LLM_STRUCTURED_TEMPERATURE must be finite")
         return parsed
 
     @field_validator("OUTBOUND_ALLOWLIST", mode="before")

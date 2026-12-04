@@ -240,6 +240,10 @@ export interface SichuanBatchJobSummary {
     reason_code?: string
     next_attempt?: number
     delay_seconds?: number
+    successor_job_id?: string
+    successor_status?: 'queued' | 'running' | 'completed' | 'failed' | 'canceled' | string
+    recovered_record_count?: number
+    recovered_rule_count?: number
   }
   retry_status?: string
   retry_attempt?: number

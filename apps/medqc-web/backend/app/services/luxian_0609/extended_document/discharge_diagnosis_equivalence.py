@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from ..llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from ..structured_output import structured_output_kwargs
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..transfusion_order_trigger import _json_response_object, _usage
 
 SCHEMA_VERSION = "lx0609-discharge-diagnosis-equivalence-v1"
@@ -139,6 +139,40 @@ def _prompt(authoritative: Sequence[str], written: Sequence[str]) -> str:
     )
 
 
+def _response_format(authoritative: Sequence[str]) -> dict[str, Any]:
+    authority_ids = [f"A{index}" for index in range(1, len(authoritative) + 1)]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_discharge_diagnosis_equivalence",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "items"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "items": {
+                        "type": "array",
+                        "minItems": len(authority_ids),
+                        "maxItems": len(authority_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["id", "match", "relation"],
+                            "properties": {
+                                "id": {"type": "string", "enum": authority_ids},
+                                "match": {"type": ["string", "null"]},
+                                "relation": {"type": "string", "enum": list(_RELATIONS)},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse(
     response: Mapping[str, Any], authoritative: Sequence[str], written: Sequence[str],
 ) -> tuple[str, tuple[tuple[str, str], ...]]:
@@ -240,6 +274,9 @@ async def extract_discharge_diagnosis_equivalence(
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return DiagnosisEquivalenceResult("technical_error", reason_code="model_transport_error")
     prompt = _prompt(authoritative, written)
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(authoritative)
     totals = [0, 0, 0, 0.0]
     for attempt in (1, 2):
         started = perf_counter()
@@ -248,7 +285,7 @@ async def extract_discharge_diagnosis_equivalence(
                 prompt,
                 max_completion_tokens=MAX_COMPLETION_TOKENS,
                 allow_length_retry=False,
-                **structured_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             return DiagnosisEquivalenceResult(

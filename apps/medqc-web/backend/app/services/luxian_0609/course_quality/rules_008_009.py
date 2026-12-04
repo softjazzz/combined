@@ -9,7 +9,11 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from ..llm_prompt_privacy import luxian_0609_llm_call_failure_reason
+from ..llm_prompt_privacy import (
+    classify_luxian_0609_llm_call_failure,
+    luxian_0609_llm_call_failure_reason,
+)
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..course_row_material import course_row_has_material
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..decision_model import (
@@ -1539,7 +1543,7 @@ def _rule_009_semantic_prompt(
     return f"""你是 LX0609-02-01-05 病危病程语义核对器。
 
 Python 已确认病危期间每日病程覆盖。不要判定整条规则状态、不要重判每日频次。
-只判断每个受控外部检查/检验候选是否显示“相对既往基线发生明确改变”。“病情稳定”“继续观察”、可能/考虑/待排等不构成明确变化。
+只判断每个受控外部检查/检验候选是否显示“相对既往基线发生明确改变”。“病情稳定”“继续观察”、可能/考虑/待排，以及持续异常但较前次处于相近水平、未见明确新发异常或明显恶化/好转的常规复查，均不构成明确变化，应判is_explicit_change=false。
 只能引用材料中给出的 event_ref 和 course_ref，不得编造引用；事件发生时间由 Python 根据受控 event_ref 唯一确定。
 病程记录用于既往基线比较及变化后的对应记录候选，不是待分类事件；病程内已经记录的变化视为已由该病程同期记录，无需模型重复抽取为事件。
 
@@ -1551,6 +1555,7 @@ Python 已确认病危期间每日病程覆盖。不要判定整条规则状态�
 本批可见病程引用={allowed_course_refs}，其中事件前病程仅供基线比较。
 本次逐事件允许corresponding_course_ref={allowed_by_event}。
 每个事件只能从自己的允许列表中选择对应病程，或返回空字符串；不得借用其他事件的列表。
+若事件发生后有多份病程均记录了该变化，必须优先选择事件后最早记录该变化（尤其是24小时内）的病程引用，不得跳过早期已记录病程而选后续重复提及的病程。
 各列表仅包含本批权威时间不早于该事件的病程及时间待核验的病程；时间待核验仍由Python沿用既有规则校验。
 {external_ref_constraint}
 不得创建、改写或猜测列表以外的引用。
@@ -1558,6 +1563,50 @@ Python 已确认病危期间每日病程覆盖。不要判定整条规则状态�
 若同一事件涉及多个类别，只选择最主要的一个类别，禁止重复event_ref。
 明确变化事件无数量截断，必须全部返回，由Python合并全部批次后判定，禁止静默省略。
 只输出 JSON：{{"events":[{{"event_ref":"...","change_category":"subjective|objective|exam_lab|complication|special_state","is_explicit_change":true或false,"corresponding_course_ref":"...或空字符串"}}]}}。"""
+
+
+def _rule_009_response_format(
+    event_refs: Sequence[str],
+    course_refs: Sequence[str],
+) -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_rule_009_change_events",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["events"],
+                "properties": {
+                    "events": {
+                        "type": "array",
+                        "minItems": len(event_refs),
+                        "maxItems": len(event_refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "event_ref",
+                                "change_category",
+                                "is_explicit_change",
+                                "corresponding_course_ref",
+                            ],
+                            "properties": {
+                                "event_ref": {"type": "string", "enum": list(event_refs)},
+                                "change_category": {"type": "string", "enum": ["exam_lab"]},
+                                "is_explicit_change": {"type": "boolean"},
+                                "corresponding_course_ref": {
+                                    "type": "string",
+                                    "enum": ["", *dict.fromkeys(course_refs)],
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 def _parse_rule_009_change_events(response: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
@@ -1805,6 +1854,31 @@ def _rule_009_with_selected_event_document_refs(
         criterion_results=decision.criterion_results,
     )
 
+_RULE_009_PRESERVED_LLM_ERROR_REASONS = frozenset({
+    "privacy_guard_blocked",
+    "model_invalid_output",
+    "model_timeout",
+    "model_rate_limited",
+    "model_transport_error",
+    "model_auth_error",
+    "model_config_error",
+    "model_request_error",
+})
+
+
+def _resolve_rule_009_llm_error_reason(
+    error: BaseException, *, classified: str, attempt: int
+) -> str:
+    if classified in _RULE_009_PRESERVED_LLM_ERROR_REASONS:
+        if attempt and classified == "model_transport_error":
+            return "model_invalid_output"
+        return classified
+    return luxian_0609_llm_call_failure_reason(
+        error,
+        "model_invalid_output" if attempt else "model_transport_error",
+    )
+
+
 async def evaluate_rules_008_009_typed(
     *,
     rule_id: str,
@@ -1954,15 +2028,26 @@ async def evaluate_rules_008_009_typed(
                         "\n本次为唯一一次JSON解析补核：上次应答无法解析为JSON对象。"
                         "请重新核对本批全部候选，仅按约定结构返回完整JSON对象，不得遗漏候选。"
                     )
-                response = await llm_client.generate(semantic_prompt)
+                output_options = structured_output_kwargs(llm_client)
+                if supports_strict_json_schema(llm_client):
+                    output_options["response_format"] = _rule_009_response_format(
+                        pending_refs, allowed_courses
+                    )
+                response = await llm_client.generate(
+                    semantic_prompt,
+                    **output_options,
+                )
             except Exception as error:
+                classified = classify_luxian_0609_llm_call_failure(error)
+                if not attempt and classified == "model_invalid_output":
+                    continue
+                error_reason = _resolve_rule_009_llm_error_reason(
+                    error, classified=classified, attempt=attempt
+                )
                 return Rule008009TypedExecution(
                     decision=_rule_009_semantic_decision(
                         base_decision=base_decision,
-                        error_reason=luxian_0609_llm_call_failure_reason(
-                            error,
-                            "model_invalid_output" if attempt else "model_transport_error",
-                        ),
+                        error_reason=error_reason,
                     ),
                     customer_display_facts=tuple(base_display_facts), **usage,
                 )

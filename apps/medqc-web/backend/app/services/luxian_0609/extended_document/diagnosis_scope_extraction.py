@@ -12,7 +12,7 @@ from time import perf_counter
 from typing import Any, Literal, Protocol
 
 from ..llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from ..structured_output import structured_output_kwargs
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..llm_prompt_privacy import (
     describe_luxian_0609_llm_parse_failure,
     locate_luxian_0609_redacted_quote,
@@ -158,6 +158,96 @@ def _prompt(bodies: Sequence[str]) -> str:
             ensure_ascii=False, separators=(",", ":"),
         )
     )
+
+
+def _response_format(document_count: int) -> dict[str, Any]:
+    row_indices = list(range(document_count))
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_diagnosis_scope_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": document_count,
+                        "maxItems": document_count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["row_index", "coverage", "assertions"],
+                            "properties": {
+                                "row_index": {"type": "integer", "enum": row_indices},
+                                "coverage": {"type": "string", "enum": ["complete", "unknown"]},
+                                "assertions": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": [
+                                            "scope",
+                                            "diagnosis_state",
+                                            "polarity",
+                                            "temporal_scope",
+                                            "association",
+                                            "quote",
+                                            "problem_quote",
+                                            "uncertainty_quote",
+                                        ],
+                                        "properties": {
+                                            "scope": {
+                                                "type": "string",
+                                                "enum": [
+                                                    "diagnosis",
+                                                    "local_problem",
+                                                    "treatment_plan",
+                                                    "unknown",
+                                                ],
+                                            },
+                                            "diagnosis_state": {
+                                                "type": "string",
+                                                "enum": [
+                                                    "explicit",
+                                                    "undetermined",
+                                                    "unknown",
+                                                    "unresolved",
+                                                ],
+                                            },
+                                            "polarity": {
+                                                "type": "string",
+                                                "enum": ["affirmed", "negated", "unknown"],
+                                            },
+                                            "temporal_scope": {
+                                                "type": "string",
+                                                "enum": [
+                                                    "current",
+                                                    "future_conditional",
+                                                    "historical",
+                                                    "unknown",
+                                                ],
+                                            },
+                                            "association": {
+                                                "type": "string",
+                                                "enum": ["ambiguous", "explicit", "unknown"],
+                                            },
+                                            "quote": {"type": "string"},
+                                            "problem_quote": {"type": "string"},
+                                            "uncertainty_quote": {"type": "string"},
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 PROTOCOL_ATTEMPTS = 2
@@ -528,12 +618,15 @@ async def extract_diagnosis_scope(
     calls = 0
     totals = [0, 0, 0, 0.0]
     attempt_prompt = prompt
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(len(bodies))
     for attempt in range(PROTOCOL_ATTEMPTS):
         started = perf_counter()
         calls += 1
         try:
             response = await llm_client.generate(attempt_prompt, max_completion_tokens=max_completion_tokens, allow_length_retry=False,
-                                                 **structured_output_kwargs(llm_client))
+                                                 **options)
         except Exception as error:
             return DiagnosisScopeResult("technical_error", (), calls, *totals[:3], totals[3] + perf_counter() - started,
                                         reason_code=luxian_0609_llm_call_failure_reason(error))

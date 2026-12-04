@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -689,7 +690,15 @@ class _Luxian0609PrivacyRedactingLLMClient:
             _log_privacy_guard_block(error)
             raise
         if "temperature" not in kwargs and _accepts_temperature(self.delegate):
-            kwargs = {**kwargs, "temperature": EXTRACTION_TEMPERATURE}
+            configured_temperature = self.structured_output_temperature()
+            kwargs = {
+                **kwargs,
+                "temperature": (
+                    EXTRACTION_TEMPERATURE
+                    if configured_temperature is None
+                    else configured_temperature
+                ),
+            }
         return redacted, kwargs
 
     def probe_context_budget(self, prompt: str, **kwargs: Any):
@@ -748,6 +757,23 @@ class _Luxian0609PrivacyRedactingLLMClient:
         if not callable(capability):
             return False
         return bool(capability())
+
+    def supports_structured_disable_thinking(self) -> bool:
+        capability = getattr(self.delegate, "supports_structured_disable_thinking", None)
+        if callable(capability):
+            return bool(capability())
+        return self.supports_strict_json_schema()
+
+    def structured_output_temperature(self) -> float | None:
+        getter = getattr(self.delegate, "structured_output_temperature", None)
+        if not callable(getter):
+            return None
+        value = getter()
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and math.isfinite(value) and 0.0 <= value <= 2.0:
+            return float(value)
+        return None
 
 
 def wrap_luxian_0609_llm_client(

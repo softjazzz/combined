@@ -59,6 +59,39 @@ export function isBatchJobFinished(job?: BatchJobPollingState | null): boolean {
   )
 }
 
+export function isBatchJobAutoRetryRecovered(job?: BatchJobPollingState | null): boolean {
+  if (
+    String(job?.status || '')
+      .trim()
+      .toLowerCase() !== 'failed'
+  )
+    return false
+  const summary = asRecord(job?.summary)
+  const retry = asRecord(summary.automatic_failed_rule_retry)
+  const status = String(retry.status || '')
+    .trim()
+    .toLowerCase()
+  const successorStatus = String(retry.successor_status || '')
+    .trim()
+    .toLowerCase()
+  return (
+    status === 'completed' &&
+    retry.should_retry === false &&
+    retry.remaining_failure_count === 0 &&
+    successorStatus === 'completed'
+  )
+}
+
+export function getBatchJobAutoRetryRecoveredRecordCount(
+  job?: BatchJobPollingState | null,
+): number {
+  if (!isBatchJobAutoRetryRecovered(job)) return 0
+  const summary = asRecord(job?.summary)
+  const retry = asRecord(summary.automatic_failed_rule_retry)
+  const count = Number(retry.recovered_record_count ?? 0)
+  return Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0
+}
+
 /** 只转述后台自动补跑计划，不从失败原因或规则编号推断重试策略。 */
 export function getBatchJobRetryMessage(job?: BatchJobPollingState | null): string {
   if (
@@ -95,6 +128,9 @@ export function getBatchJobRetryMessage(job?: BatchJobPollingState | null): stri
   }
   if (status === 'exhausted') return '自动补跑次数已用尽，剩余失败项尚未恢复，请查看失败原因。'
   if (status === 'not_retryable') return '后台判定本次失败不适合自动补跑，请查看失败原因。'
+  if (isBatchJobAutoRetryRecovered(job)) {
+    return '失败项已自动补跑完成，全部病历质控结果均已齐备（原任务保留首次执行快照）。'
+  }
   if (status === 'completed') return '自动补跑已结束，任务仍有失败项，请查看失败原因。'
   return '后台未确认自动补跑计划，请查看失败原因。'
 }
