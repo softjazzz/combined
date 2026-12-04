@@ -314,3 +314,54 @@ async def test_antimicrobial_order_reason_strict_schema_and_fences(monkeypatch, 
     assert (await extract_antimicrobial_reasons(events, docs, per_event, ns_client)).state == "ready"
     assert "response_format" not in ns_client.calls[0]
     assert ns_client.calls[0]["enable_thinking"] is False
+
+
+def test_rule_018_output_options_strict_schema_and_failure_categories():
+    from app.services.luxian_0609.course_quality.rule_018 import (
+        _lx018_failure_category,
+        _lx018_output_options,
+        _lx018_response_format,
+    )
+
+    strict_opts = _lx018_output_options(_Capable())
+    assert strict_opts["enable_thinking"] is False
+    rf = strict_opts["response_format"]
+    assert rf["type"] == "json_schema"
+    assert rf["json_schema"]["name"] == "lx0609_rule_018_atomic_facts"
+
+    sample = {
+        "chief_signal_kind": "localized_symptom_or_sign",
+        "chief_complaint_signals": ["反复胸痛"],
+        "anatomic_relation": "supports",
+        "laterality_relation": "not_applicable",
+        "symptom_relation": "supports",
+        "disease_course_relation": "not_applicable",
+        "disease_direction_relation": "supports",
+        "medical_analysis": "主诉胸痛指向冠脉相关疾病。",
+    }
+    jsonschema.validate(sample, rf["json_schema"]["schema"])
+    assert rf == _lx018_response_format()
+
+    # 仅支持关思考的客户端不附带 response_format
+    disable_only_opts = _lx018_output_options(_DisableThinkingOnly())
+    assert disable_only_opts == {"enable_thinking": False}
+    assert _lx018_output_options(_Incapable()) == {}
+
+    # 脱敏固定分类码校验（不含任何原文或自由文本）
+    assert _lx018_failure_category({"content": "not json"}) == "invalid_json"
+    bad_signals = {**sample, "chief_complaint_signals": ["不存在的同义改写"]}
+    assert (
+        _lx018_failure_category(
+            {"content": json.dumps(bad_signals, ensure_ascii=False)},
+            chief_complaint="反复胸痛3天",
+        )
+        == "signals_ungrounded_or_invalid"
+    )
+    bad_enum = {**sample, "chief_signal_kind": "other_kind"}
+    assert (
+        _lx018_failure_category(
+            {"content": json.dumps(bad_enum, ensure_ascii=False)},
+            chief_complaint="反复胸痛3天",
+        )
+        == "invalid_signal_kind"
+    )
