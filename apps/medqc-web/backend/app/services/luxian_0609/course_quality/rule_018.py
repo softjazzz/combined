@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 
 from ..decision_model import CriterionResult, CriterionStatus
 from ..rule_contracts import RuleCriterionContract, load_luxian_0609_rule_contracts
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from .shared import (
     clean_text as _clean,
     response_json_payload as _response_json_payload,
@@ -318,6 +319,100 @@ def _lx018_prompt(*, context: str) -> str:
         '"medical_analysis":"..."}。\n'
         f"受控材料：\n{context}"
     )
+
+
+def _lx018_response_format() -> dict[str, Any]:
+    relation_field = {
+        "type": "string",
+        "enum": sorted(LX018_ATOMIC_RELATION_VALUES),
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_rule_018_atomic_facts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "chief_signal_kind",
+                    "chief_complaint_signals",
+                    *LX018_ATOMIC_RELATION_FIELDS,
+                    "medical_analysis",
+                ],
+                "properties": {
+                    "chief_signal_kind": {
+                        "type": "string",
+                        "enum": sorted(LX018_CHIEF_SIGNAL_KINDS),
+                    },
+                    "chief_complaint_signals": {
+                        "type": "array",
+                        "maxItems": 6,
+                        "items": {"type": "string"},
+                    },
+                    **{field_name: relation_field for field_name in LX018_ATOMIC_RELATION_FIELDS},
+                    "medical_analysis": {"type": "string"},
+                },
+            },
+        },
+    }
+
+
+def _lx018_output_options(llm_client: Any) -> dict[str, Any]:
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _lx018_response_format()
+    return options
+
+
+def _lx018_failure_category(
+    previous_response: Mapping[str, Any] | None,
+    *,
+    chief_complaint: str = "",
+) -> str:
+    """返回固定失败分类码，绝不暴露模型原文或病历文本。"""
+    if not isinstance(previous_response, Mapping):
+        return "non_mapping_response"
+    payload = _response_json_payload(previous_response)
+    if payload is None:
+        return "invalid_json"
+    signal_kind = _clean(payload.get("chief_signal_kind"))
+    if signal_kind not in LX018_CHIEF_SIGNAL_KINDS:
+        return "invalid_signal_kind"
+    signals = payload.get("chief_complaint_signals")
+
+    def normalize(value: str) -> str:
+        return "".join(
+            char
+            for char in value
+            if not char.isspace() and not unicodedata.category(char).startswith("P")
+        )
+
+    normalized_complaint = normalize(chief_complaint) if chief_complaint else ""
+    if (
+        not isinstance(signals, list)
+        or len(signals) > 6
+        or (signal_kind != "unknown" and not signals)
+        or any(
+            not isinstance(item, str)
+            or not 1 <= len(item) <= 20
+            or not normalize(item)
+            or (normalized_complaint and normalize(item) not in normalized_complaint)
+            for item in signals
+        )
+    ):
+        return "signals_ungrounded_or_invalid"
+    for field_name in LX018_ATOMIC_RELATION_FIELDS:
+        if _clean(payload.get(field_name)) not in LX018_ATOMIC_RELATION_VALUES:
+            return "invalid_relation_enum"
+    if "medical_analysis" in payload and not isinstance(payload.get("medical_analysis"), str):
+        return "invalid_medical_analysis_type"
+    if signal_kind == "unknown" and any(
+        _clean(payload.get(field_name)) in {"supports", "conflicts"}
+        for field_name in LX018_ATOMIC_RELATION_FIELDS
+    ):
+        return "unknown_signal_with_strong_relation"
+    return "other_contract_violation"
 
 
 def _lx018_retry_reason_hint(

@@ -42,6 +42,9 @@ def test_client_should_record_model_role_metadata():
         ("deepseek", "https://dashscope.aliyuncs.com/v1", "qwen3.7-max", False),
         ("siliconflow", "https://api.siliconflow.cn/v1", "qwen3.8-flash", False),
         ("alibaba", "https://dashscope.aliyuncs.com/v1", "qwen3.6-35b", False),
+        ("alibaba", "https://dashscope.aliyuncs.com/v1", "qwen3.8-27b", False),
+        ("alibaba", "https://dashscope.aliyuncs.com/v1", "qwen4-35b-a3b", True),
+        ("", "https://dashscope-intl.aliyuncs.com/v1", "qwen4-35b-a3b", True),
     ],
 )
 def test_supports_strict_json_schema_capability_matrix(
@@ -57,6 +60,84 @@ def test_supports_strict_json_schema_capability_matrix(
     )
 
     assert client.supports_strict_json_schema() is expected
+    assert client.supports_structured_disable_thinking() is expected
+
+
+def test_strict_json_schema_and_disable_thinking_overrides(monkeypatch):
+    # 1. 内网 vLLM / 自定义端点显式开启 strict json_schema：两个能力同时生效
+    onprem_client = SichuanQCLLMClient(
+        config={
+            "api_endpoint": "http://10.0.0.8:8000/v1",
+            "api_key": "dummy",
+            "model": "qwen3.8-27b",
+            "provider_code": "ollama",
+            "custom_parameters": {"supports_strict_json_schema": True},
+        }
+    )
+    assert onprem_client.supports_strict_json_schema() is True
+    assert onprem_client.supports_structured_disable_thinking() is True
+
+    # 2. 百炼 27B 仅解耦开启抽取关思考：不触发 strict json_schema，仅允许关思考
+    dashscope_27b = SichuanQCLLMClient(
+        config={
+            "api_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "api_key": "dummy",
+            "model": "qwen3.8-27b",
+            "provider_code": "alibaba",
+            "custom_parameters": {"structured_disable_thinking": True},
+        }
+    )
+    assert dashscope_27b.supports_strict_json_schema() is False
+    assert dashscope_27b.supports_structured_disable_thinking() is True
+
+    # 3. 强制思考模型（如 2.4t-a95b）：开启 strict schema 但禁止关思考
+    forced_thinking = SichuanQCLLMClient(
+        config={
+            "api_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "api_key": "dummy",
+            "model": "qwen3.8-2.4t-a95b",
+            "provider_code": "alibaba",
+            "custom_parameters": {
+                "supports_strict_json_schema": True,
+                "structured_disable_thinking": False,
+            },
+        }
+    )
+    assert forced_thinking.supports_strict_json_schema() is True
+    assert forced_thinking.supports_structured_disable_thinking() is False
+
+    # 4. 通过全局 Settings 覆写（内网统一 .env 生效），且单模型配置优先级高于全局
+    from app.core.settings import get_settings
+
+    patched = get_settings().model_copy(
+        update={
+            "LLM_SUPPORTS_STRICT_JSON_SCHEMA": True,
+            "LLM_STRUCTURED_DISABLE_THINKING": True,
+        }
+    )
+    monkeypatch.setattr(qc_llm_client_module, "get_settings", lambda: patched)
+    env_enabled = SichuanQCLLMClient(
+        config={
+            "api_endpoint": "http://10.0.0.8:8000/v1",
+            "api_key": "dummy",
+            "model": "qwen3.8-27b",
+            "provider_code": "ollama",
+        }
+    )
+    assert env_enabled.supports_strict_json_schema() is True
+    assert env_enabled.supports_structured_disable_thinking() is True
+
+    explicit_disabled = SichuanQCLLMClient(
+        config={
+            "api_endpoint": "http://10.0.0.8:8000/v1",
+            "api_key": "dummy",
+            "model": "qwen3.8-27b",
+            "provider_code": "ollama",
+            "custom_parameters": {"supports_strict_json_schema": False},
+        }
+    )
+    assert explicit_disabled.supports_strict_json_schema() is False
+    assert explicit_disabled.supports_structured_disable_thinking() is True
 
 
 def test_strip_think_tags():

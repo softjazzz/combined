@@ -32,7 +32,11 @@ from .exam_lab_fact_extraction import (
     exam_reason_anchor_time,
 )
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from .exam_output_batching import CallBudget, bisect_targets, partition_targets
 from .transfusion_order_trigger import _json_response_object, _usage
 
@@ -101,7 +105,7 @@ def _retry_prompt(
             details.append(f"{location}的{value_ref}：{issue.hint}")
         hint = "；".join(details) + "。请修正以上失败项并补齐覆盖，其余已核验判断不因补核改变。"
         try:
-            payload = json.loads(_response_content(response))
+            payload = json.loads(unwrap_complete_json_fence(_response_content(response)))
             if pending is not None and isinstance(payload, dict) and isinstance(payload.get("docs"), list):
                 payload = {**payload, "docs": [item for item in payload["docs"]
                            if isinstance(item, dict) and type(item.get("event_position")) is int
@@ -216,6 +220,48 @@ def _prompt(projection: ExamLabTextProjection, targets: Mapping[int, _Target]) -
     )
 
 
+def _response_format(targets: Mapping[int, _Target]) -> dict[str, Any]:
+    positions = sorted(targets)
+    refs = list(dict.fromkeys(ref for _, target in sorted(targets.items()) for ref in target.refs))
+    pair_count = sum(len(target.refs) for target in targets.values())
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_exam_reason_check",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "docs"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "docs": {
+                        "type": "array",
+                        "minItems": pair_count,
+                        "maxItems": pair_count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "event_position",
+                                "course_doc_ref",
+                                "quote_type",
+                                "quote",
+                            ],
+                            "properties": {
+                                "event_position": {"type": "integer", "enum": positions},
+                                "course_doc_ref": {"type": "string", "enum": refs},
+                                "quote_type": {"type": "string", "enum": list(QUOTE_TYPES)},
+                                "quote": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse(
     response: Mapping[str, Any],
     projection: ExamLabTextProjection,
@@ -309,9 +355,12 @@ async def _check_reason_batch(
         calls += 1
         try:
             from .exam_token_budget import generate as token_generate
+            options = structured_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(model_targets)
             response = await token_generate(llm_client,
                 attempt_prompt, recovery=bool(attempt), max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-                **structured_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             from ..llm_token_budget import is_budget_error

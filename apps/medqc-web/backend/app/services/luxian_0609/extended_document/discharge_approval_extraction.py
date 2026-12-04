@@ -17,6 +17,7 @@ from ..llm_prompt_privacy import (
     describe_luxian_0609_llm_parse_failure,
     redact_luxian_0609_patient_privacy,
 )
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 
 
 SCHEMA_VERSION = "lx0609_discharge_approval_v3"
@@ -474,6 +475,9 @@ def _passage_prompt(
     )
 
 
+_COMPLETE_CODE_FENCE = re.compile(r"\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*")
+
+
 def _log_json_rejection(error: json.JSONDecodeError, content: str) -> None:
     """不输出 error、msg、doc、引文或响应；只输出有限类别及数字位置。"""
     reason = "json_decode_error"
@@ -483,7 +487,7 @@ def _log_json_rejection(error: json.JSONDecodeError, content: str) -> None:
         reason = "json_extra_data"
     elif error.msg.startswith("Unterminated string"):
         reason = "json_unterminated_string"
-    fenced = bool(re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n[\s\S]*\r?\n```\s*", content))
+    fenced = bool(_COMPLETE_CODE_FENCE.fullmatch(content))
     logger.warning(
         "LX0609 discharge_approval_json_rejected reason=%s json_line=%d json_column=%d "
         "json_position=%d content_length=%d complete_code_fence=%s",
@@ -496,8 +500,12 @@ def _parse(
     documents: Sequence[DischargeApprovalInput],
     passages: Mapping[str, tuple[_Passage, ...]] | None = None,
 ) -> tuple[DischargeApprovalAssertion, ...]:
+    raw = content
+    fenced = _COMPLETE_CODE_FENCE.fullmatch(content)
+    if fenced is not None:
+        raw = fenced.group(1)
     try:
-        payload = json.loads(content, object_pairs_hook=_unique_object)
+        payload = json.loads(raw, object_pairs_hook=_unique_object)
     except json.JSONDecodeError as error:
         _log_json_rejection(error, content)
         raise
@@ -651,9 +659,8 @@ async def _extract_discharge_approval_once(
             {doc.local_doc_id: _passages(doc, safe) for doc, safe in zip(validated, safe_documents)}
             if numbered_passages else None
         )
-        options = {}
-        supports_schema = getattr(llm_client, "supports_strict_json_schema", None)
-        if callable(supports_schema) and supports_schema():
+        options = structured_output_kwargs(llm_client)
+        if supports_strict_json_schema(llm_client):
             options["response_format"] = _response_format(safe_documents, passages=passages)
         response = await llm_client.generate(
             (_passage_prompt(safe_documents, passages) if passages is not None else _prompt(safe_documents)) + (

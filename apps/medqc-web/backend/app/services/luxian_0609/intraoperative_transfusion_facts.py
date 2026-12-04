@@ -18,7 +18,7 @@ from time import perf_counter
 from typing import Any, Callable
 
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .transfusion_order_trigger import (
     _RecheckIssue, _RecheckViolation, _json_response_object, _recheck_prompt, _usage,
@@ -350,6 +350,56 @@ def _prompt(documents: Sequence[IntraoperativeDocument]) -> str:
     )
 
 
+def _response_format(documents: Sequence[IntraoperativeDocument]) -> dict[str, Any]:
+    refs = [f"d{index}" for index in range(1, len(documents) + 1)]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_intraoperative_transfusion_items",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["document_ref", "state", "items"],
+                            "properties": {
+                                "document_ref": {"type": "string", "enum": refs},
+                                "state": {
+                                    "type": "string",
+                                    "enum": ["present", "absent", "unknown"],
+                                },
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["quote", "component", "dose", "event_time"],
+                                        "properties": {
+                                            "quote": {"type": "string"},
+                                            "component": {"type": ["string", "null"]},
+                                            "dose": {"type": ["string", "null"]},
+                                            "event_time": {"type": ["string", "null"]},
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 async def extract_intraoperative_transfusion_items(
     documents: Sequence[IntraoperativeDocument],
     llm_client: Any,
@@ -370,6 +420,9 @@ async def extract_intraoperative_transfusion_items(
         return IntraoperativeExtraction("technical_error", "model_transport_error")
     prompt = _prompt(documents)
     attempt_prompt = prompt
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(documents)
     prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
     for attempt in range(2):
@@ -379,7 +432,7 @@ async def extract_intraoperative_transfusion_items(
                 attempt_prompt,
                 max_completion_tokens=MAX_COMPLETION_TOKENS,
                 allow_length_retry=False,
-                **structured_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             return IntraoperativeExtraction("technical_error", luxian_0609_llm_call_failure_reason(error),

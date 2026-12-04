@@ -22,7 +22,7 @@ from ..llm_prompt_privacy import (
     redact_luxian_0609_patient_privacy,
 )
 from ..native_preop_content_execution import _usage
-from ..structured_output import structured_output_kwargs
+from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..transfusion_order_trigger import (
     _RecheckIssue, _RecheckViolation, _json_response_object, _recheck_prompt,
 )
@@ -207,6 +207,41 @@ def _prompt(documents: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def _response_format(documents: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    refs = [doc["document_ref"] for doc in documents]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_transfusion_performance",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["document_ref", "state", "quote", "start_time_quote"],
+                            "properties": {
+                                "document_ref": {"type": "string", "enum": refs},
+                                "state": {"type": "string", "enum": sorted(_STATES)},
+                                "quote": {"type": ["string", "null"]},
+                                "start_time_quote": {"type": ["string", "null"]},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 async def extract_transfusion_performance(rows: Sequence[Mapping[str, Any]], llm_client: Any) -> PerformanceExtraction:
     # 实施事实与开始时刻的合同保持原样；时间不同的同正文请求不能共享。
     material = json.dumps([{key: row.get(key) for key in (
@@ -289,6 +324,9 @@ async def _extract_performance_batch(
         })
     prompt = _prompt(documents)
     attempt_prompt = prompt
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(documents)
     prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
     for attempt in range(2):
@@ -296,7 +334,7 @@ async def _extract_performance_batch(
         try:
             response = await llm_client.generate(
                 attempt_prompt, max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-                **structured_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             return PerformanceExtraction(unknown, classify_luxian_0609_llm_call_failure(error), llm_call_count=attempt + 1,

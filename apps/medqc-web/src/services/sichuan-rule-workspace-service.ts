@@ -407,3 +407,23 @@ export async function evaluateSichuanRuleForVisit(payload: {
     '深度复核失败',
   )
 }
+
+export {
+  getLuxian0609RemediationCopySettings,
+  requestLuxian0609RemediationCopy,
+  updateLuxian0609RemediationCopySettings,
+  type Luxian0609RemediationCopyPayload,
+  type Luxian0609RemediationCopyRequest,
+  type Luxian0609RemediationCopySettings,
+  type RemediationCopyCandidate,
+  type RemediationCopyComparisonRow,
+  type RemediationCopyConfirmField,
+  type RemediationCopyConfirmFieldOption,
+  type RemediationCopyDataGapGuidance,
+  type RemediationCopyEvidenceLink,
+  type RemediationCopyGroup,
+  type RemediationCopyMode,
+  type RemediationCopyServiceResult,
+  type RemediationCopyTemplate,
+  type RemediationCopyVerifiedFact,
+} from '@/services/luxian-remediation-copy-service'

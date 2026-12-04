@@ -5,6 +5,7 @@
  * 不读取、也不展示任何结果计数或结论；结果在“查看结果”抽屉里看。
  */
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
+import { isBatchJobAutoRetryRecovered } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../utils/qcTaskTime'
 import { buildBatchJobPresentation } from './batchJobPresentation'
 
@@ -61,10 +62,15 @@ export function cleanTaskTitle(name: string): string {
   return text || '质控任务'
 }
 
-function resolveTone(status: string, isRunning: boolean, partialFailure: boolean): TaskHistoryTone {
+function resolveTone(
+  status: string,
+  isRunning: boolean,
+  partialFailure: boolean,
+  autoRetryRecovered: boolean,
+): TaskHistoryTone {
   if (isRunning || status === 'queued') return 'info'
+  if (autoRetryRecovered || status === 'completed') return 'success'
   if (partialFailure) return 'warning'
-  if (status === 'completed') return 'success'
   if (status === 'failed') return 'danger'
   return 'neutral'
 }
@@ -73,10 +79,12 @@ export function buildTaskHistoryRow(job: SichuanBatchJob): TaskHistoryRow {
   const base = buildBatchJobPresentation(job)
   const summary = (job.summary || {}) as Record<string, unknown>
   const status = base.normalizedStatus
+  const autoRetryRecovered = isBatchJobAutoRetryRecovered(job)
   // 概览接口只告知“失败任务是否已有结果”；完整详情接口仍可给出 partial_failed。
   const partialFailure =
     status === 'failed' &&
     !base.isRunning &&
+    !autoRetryRecovered &&
     (summary.execution_status === 'partial_failed' || job.has_results === true)
   const created = parseQcTaskTime(job.created_at)
   const finished = parseQcTaskTime(job.finished_at)
@@ -94,7 +102,10 @@ export function buildTaskHistoryRow(job: SichuanBatchJob): TaskHistoryRow {
 
   let detailText = ''
   let detailTone: TaskHistoryRow['detailTone'] = 'muted'
-  if (status === 'failed' && !base.isRunning) {
+  if (autoRetryRecovered) {
+    detailText = '失败项已自动补跑完成，全部结果已齐备'
+    detailTone = 'muted'
+  } else if (status === 'failed' && !base.isRunning) {
     if (partialFailure) {
       detailText = '查看原因及已有结果'
       detailTone = 'warning'
@@ -122,10 +133,10 @@ export function buildTaskHistoryRow(job: SichuanBatchJob): TaskHistoryRow {
     id: job.id,
     title: cleanTaskTitle(String(job.rule_name || base.ruleSetText)),
     statusLabel: partialFailure ? '未全部完成' : base.statusLabel,
-    statusTone: resolveTone(status, base.isRunning, partialFailure),
+    statusTone: resolveTone(status, base.isRunning, partialFailure, autoRetryRecovered),
     isRunning: base.isRunning || status === 'queued',
-    isCompleted: status === 'completed',
-    canExport: status === 'completed' || partialFailure,
+    isCompleted: status === 'completed' || autoRetryRecovered,
+    canExport: status === 'completed' || autoRetryRecovered || partialFailure,
     metaText: metaParts.join(' · '),
     dateKey: created ? dateKeyOf(created) : '',
     timeText: created ? clockText(created) : '',

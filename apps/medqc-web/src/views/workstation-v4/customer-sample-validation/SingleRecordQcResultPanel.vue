@@ -13,8 +13,10 @@
             >{{ resultExecutionSummary }}</span
           >
         </div>
-        <div v-if="renderedItems.length > 0" class="toolbar-progress">
+        <div class="toolbar-progress">
+          <QcRemediationCopyToggle variant="compact" />
           <span
+            v-if="renderedItems.length > 0"
             class="toolbar-review-progress"
             :class="{ 'is-complete': reviewedVisibleCount === renderedItems.length }"
             data-testid="single-record-review-progress"
@@ -502,6 +504,7 @@
               :status="item.status"
               :rule-id="item.rule_id"
               :record-context="debugContext"
+              @locate-evidence="locateEvidenceItem(item, $event)"
             />
           </details>
 
@@ -599,6 +602,7 @@ import CriterionResultBlock from './CriterionResultBlock.vue'
 import ConsultationRecommendationSummary from './ConsultationRecommendationSummary.vue'
 import ExamLabEventResultBlock from './ExamLabEventResultBlock.vue'
 import TimelinessResultBlock from './TimelinessResultBlock.vue'
+import QcRemediationCopyToggle from '@/views/workstation-v4/components/qc/QcRemediationCopyToggle.vue'
 import QcRemediationSuggestion from '@/views/workstation-v4/components/qc/QcRemediationSuggestion.vue'
 import { buildExamLabEventPresentation } from './examLabEventPresentation'
 import { customerFactValueLabel } from './customerFactValuePresentation'

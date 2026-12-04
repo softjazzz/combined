@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+import inspect
 import json
 import logging
 import re
@@ -12,7 +14,11 @@ from typing import Any, Mapping, Sequence
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure
 from .execution_time_budget import follow_up_fits
 from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure, redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from .transfusion_order_trigger import _json_response_object, _usage
 
 
@@ -25,11 +31,33 @@ _KINDS = frozenset(
 )
 _SPECIFIC = frozenset({"performed", "planned", "declined"})
 _GENERIC = re.compile(
-    r"^(?:以上|均|已|予以|予|现|其余|余|全部|一律|处理|治疗|继续|遵执|遵照|遵嘱|遵医嘱|遵会诊意见|遵意见|执行|按会诊意见|按意见|落实|办理|照办|同前|上述治疗|当前治疗|方案|康复理疗|康复治疗|对症|[，,。；;：:！!\s])+$"
+    r"^(?:以上|均|已|予以|予|现|其余|余|全部|一律|处理|治疗|继续|医嘱|按医嘱|遵执|遵照|遵嘱|尊嘱|遵医嘱|遵会诊意见|尊会诊意见|遵意见|尊意见|执行|按会诊意见|按意见|落实|办理|照办|同前|上述治疗|当前治疗|方案|康复理疗|康复治疗|对症|[，,。；;：:！!\s])+$"
 )
 _GENERIC_REMAINDER = re.compile(
-    r"(?:其余|其他|余下|余)(?:建议|意见|处理|治疗)?(?:均|已|予以|予)?(?:遵嘱|遵照|遵医嘱|遵会诊意见|按会诊意见|按建议)"
+    r"(?:其余|其他|余下|余)(?:建议|意见|处理|治疗)?(?:均|已|予以|予)?(?:遵嘱|遵照|遵医嘱|遵会诊意见|尊会诊意见|按会诊意见|按建议)"
 )
+_FOLLOWUP_CONDITIONAL_GUARD = re.compile(
+    r"必要时|酌情|若|如|视情况|病情允许|条件允许|待.{0,12}后|好转后|稳定后|无需|无须|不必|不需|不用|暂不|不再"
+)
+_FOLLOWUP_PAST_PREFIX_RE = re.compile(
+    r"(?:已|今日|昨日|入院后|患者|目前|近期|此前|术前|术后|今|昨)"
+)
+_FOLLOWUP_FUTURE_CUE_RE = re.compile(
+    r"(?:建议|拟|需|应|动态|定期|请|可|待|再)"
+)
+_FOLLOWUP_RESULT_MARKER_RE = re.compile(
+    r"(?:示|提示|回报|结果|见|偏高|偏低|升高|降低|正常|阳性|阴性|异常|较前|"
+    r"\d+(?:\.\d+)?\s*(?:g/L|mg/L|mmol|μmol|umol|%|U/L|pg/mL|ng/mL|mmHg|ml|次/分))"
+)
+_SIGNOFF_ONLY_ACTION_RE = re.compile(
+    r"^(?:我科|专科|贵科|本专科)?(?:愿|可|继续)?(?:"
+    r"随访|谢邀|谢谢邀请|余同贵科|余治疗同贵科|余遵贵科|余无特殊(?:处理)?|"
+    r"我科暂无特殊(?:处理)?|暂无特殊(?:处理)?|加强沟通|密切观察(?:病情变化)?|"
+    r"观察病情变化|积极(?:治疗|处理)原发(?:性)?疾病"
+    r")[，,。；;！!\s]*$"
+)
+_CHUNK_MAX_DOCS = 6
+_CHUNK_MAX_CHARS = 2500
 _OPINION_ROLE_LABEL = r"(?:会诊意见|会诊建议|建议)[:：]?"
 _FEEDBACK_ROLE_LABEL = r"(?:我科处理|本科室反馈|申请科室处置)[:：]"
 _ROLE_SENTENCE_BOUNDARY = "。．.！!？?；;"
@@ -228,6 +256,7 @@ class _ReviewViolation(ValueError):
             "incomplete action coverage": "incomplete_action_coverage",
             "merged followup action": "merged_followup_action",
             "generic feedback hint": "generic_feedback_hint",
+            "unexpected role text": "unexpected_role_text",
         }
         return ",".join(sorted({codes.get(issue.reason, "other_review_issue") for issue in self.issues}))
 
@@ -258,7 +287,7 @@ def _review_retry_prompt(prompt: str, error: Exception, response: Any, marker: s
         hint = "上次校验失败：" + ("；".join(details) or
             f"{str(error)}；检查规定的结构、字段和枚举，重新输出完整JSON")
         try:
-            previous = json.dumps(json.loads(content), ensure_ascii=False)
+            previous = json.dumps(json.loads(unwrap_complete_json_fence(content)), ensure_ascii=False)
         except (ValueError, TypeError):
             previous = ""
         previous = redact_luxian_0609_patient_privacy(previous)
@@ -268,18 +297,21 @@ def _review_retry_prompt(prompt: str, error: Exception, response: Any, marker: s
 
 
 def _required_followups(opinions: Sequence[str]) -> tuple[str, ...]:
-    """显式复查项目必须单独核对；不据此推断是否执行或触发条件。"""
+    """显式复查项目必须单独核对；排除条件句与已完成的既往复查结果。"""
     targets = []
     for opinion in opinions:
         for clause in re.split(r"[，,；;。]", opinion):
             for match in re.finditer(r"复查([^，,；;。]{1,80})", clause):
-                if re.search(
-                    r"必要时|酌情|若|如|视情况|无需|无须|不必|不需|不用|暂不|不再",
-                    clause[: match.start()],
-                ):
+                prefix = clause[: match.start()]
+                if _FOLLOWUP_CONDITIONAL_GUARD.search(prefix):
+                    continue
+                if _FOLLOWUP_PAST_PREFIX_RE.search(prefix) and not _FOLLOWUP_FUTURE_CUE_RE.search(prefix):
+                    continue
+                raw_target = match[1]
+                if _FOLLOWUP_RESULT_MARKER_RE.search(raw_target):
                     continue
                 tail = re.split(
-                    r"以便|以|了解|明确|评估|根据|结合|后|并|再", match[1], maxsplit=1
+                    r"以便|以|了解|明确|评估|根据|结合|后|并|再", raw_target, maxsplit=1
                 )[0]
                 targets.extend(
                     name.strip() for name in re.split(r"[、及]", tail) if name.strip()
@@ -291,20 +323,30 @@ def build_prompt(documents: Sequence[Mapping[str, Any]]) -> str:
     return (
         "逐项核对会诊意见的书面处置，不判断医嘱或实际执行。输入已分开会诊医师意见和本科室反馈。\n"
         "分别扫描四类动作：medications用药，examinations检查检验和复查，therapies具体治疗操作，"
-        "other_actions会诊、随访及其他具体安排。每个独立动作列一项，不能遗漏没有反馈的建议。\n"
+        "other_actions要求本科室执行的明确会诊、转科或其他具体安排。每个独立动作列一项，不能遗漏没有反馈的建议。\n"
+        "排除以下非必回应项（不要列入任何四类数组）：会诊医师客套结语（我科随访、愿随访、专科随访、谢邀）、"
+        "笼统原则话术（积极治疗原发病、加强沟通、密切观察、余同贵科）以及已完成的既往检查结果；"
+        "若会诊建议为否定性维持原状（如“暂不建议抗凝”“暂不清创”）且本科室未与之矛盾，无需拆作必执行动作。\n"
+        "条件性建议区分：仅当附带的“必要时/若/病情允许”条件未触发且本科室未提及时，才可不列项；"
+        "只要本科室已明确回应（如沟通后同意或拒绝转科）或它就是本次会诊唯一核心建议，必须列入核对，不得留空数组。\n"
         "给予某药一周后复查CT有两个动作：给药属于medications，复查CT属于examinations；"
+        "多项不同检查或药物（如“动态心电图和心脏彩超”）须拆成独立项分别核对，只完成其中一项不得把合并项判为performed；"
         "只记录加药不能证明已写复查安排。同一治疗的部位、穴位、剂量和目的不是独立动作；"
         "required_followups列出了意见中显式提出的复查项目，须逐项放入examinations核对；不能并进medications。"
-        "明确二选一方案按一项核对，具体选择其中一种即可。必要时等触发条件不明的动作不纳入。\n"
+        "明确二选一方案按一项核对，具体选择其中一种即可。\n"
         "每项action_quote取opinion_quotes中的连续原话，不超过240字；feedback_quote只取feedback_quotes中"
         "与该项对应的连续反馈原话。严禁用会诊医师的建议证明本科室已经记载处置。\n"
         "feedback_kind取performed/planned/declined/generic/missing/unknown：具体处理为performed，明确具体安排为planned，"
-        "写明不采纳或暂缓项目及原因（包括患者拒绝）为declined；只写遵照执行、对症治疗、康复理疗为generic；"
+        "写明不采纳或暂缓项目及原因（包括患者拒绝）为declined；仅写“与患者/家属进一步沟通某检查”而未写明沟通结果（同意、预约或拒绝）不算具体安排，按generic或missing核对；"
+        "只写遵执、遵嘱、遵照执行、尊会诊意见执行、医嘱已执行、已执行、对症治疗、康复理疗而未说明具体项目为generic；"
         "完全未说明该项处置为missing，无法对应为unknown。安排不代表已经执行。\n"
+        "当反馈以“遵会诊意见/以上已遵嘱执行/遵嘱”开头并紧跟具体药物、检查、沟通结论或操作时，feedback_quote须引用含具体措施的整句并标performed/planned/declined，不得只截开头套话判generic。\n"
+        "微示例1：意见「加用甲药，我科随访」+反馈「遵会诊意见，已加用甲药」-> 仅列「加用甲药」，feedback_quote取「遵会诊意见，已加用甲药」标performed，「我科随访」不列项。\n"
+        "微示例2：意见「暂不建议抗凝，加用乙药」+反馈「以上已遵嘱执行，加用乙药」-> 仅列「加用乙药」标performed，不把「暂不建议抗凝」配「以上已遵嘱执行」判generic。\n"
         "继续上述药物治疗仅在所指方案唯一明确时可计入，referent_quote摘所指原话，否则为空。"
         "所有引文不超过240字，不得拼接或改写。missing的feedback_quote为空；generic须引用笼统回应；"
         "generic/missing/unknown的referent_quote为空。\n"
-        "每个ref恰好一次，每项动作只放一类；非目标或无建议时四类均为空数组。"
+        "每个ref恰好一次，每项动作只放一类；非目标或无具体动作时四类均为空数组。"
         "\nROLE_FACTS_JSON="
         + json.dumps(
             [
@@ -355,6 +397,7 @@ def _parse_facts(
     roles: Mapping[str, Mapping[str, Any]],
     *, review_issues: list[_ReviewIssue] | None = None,
     rechecked: bool = False,
+    invalid_refs: list[str] | None = None,
 ) -> DispositionRecordOutcome:
     """身份和覆盖仍整批严格校验；独立文书失败不能覆盖已核验的缺陷。
 
@@ -391,6 +434,8 @@ def _parse_facts(
             ))
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             invalid = True
+            if invalid_refs is not None:
+                invalid_refs.append(ref)
     defects = tuple(ref for item in outcomes if item.status == "non_compliant" for ref in item.fact_refs)
     if defects:
         return DispositionRecordOutcome(
@@ -437,14 +482,26 @@ def _parse_document_facts(
         role = roles[ref]
         if not all(isinstance(document[group], list) for group in _ACTION_GROUPS):
             raise ValueError("invalid action groups")
-        items = [(group, item) for group in _ACTION_GROUPS for item in document[group]]
+        raw_items = [(group, item) for group in _ACTION_GROUPS for item in document[group]]
         if role["scope"] != "ordinary" or role["suggestion_state"] != "present":
-            if items:
+            if raw_items:
                 raise ValueError("unexpected action items")
             unresolved |= role["scope"] == "unknown" or (
                 role["scope"] == "ordinary"
                 and role["suggestion_state"] == "unavailable"
             )
+            continue
+        items = [
+            (group, item)
+            for group, item in raw_items
+            if not (
+                group == "other_actions"
+                and isinstance(item, dict)
+                and isinstance(item.get("action_quote"), str)
+                and _SIGNOFF_ONLY_ACTION_RE.fullmatch(_normalized(item["action_quote"]))
+            )
+        ]
+        if not items and raw_items:
             continue
         applicable.append(ref)
         if not items:
@@ -591,23 +648,28 @@ def _parse_document_facts(
 def build_opinion_prompt(documents: Sequence[Mapping[str, str]]) -> str:
     return (
         "从会诊执行记录中区分两种说话者，只摘原文，不拆动作、不判断是否执行。\n"
-        "opinion_quotes：普通专科会诊医师提出的诊治建议原文段落；不摘病史检查结果或本科室反馈。"
-        "feedback_quotes：本科室对上述意见的处置回应原文段落，包括遵照执行、已处理、拟安排、患者拒绝等。"
+        "opinion_quotes：普通专科会诊医师提出的诊治建议原文段落；不摘病史检查结果、本科室反馈，也不摘结尾客套语（如“我科随访”“谢邀”）。\n"
+        "feedback_quotes：本科室对上述意见的处置回应原文段落，包括遵执、遵嘱、遵照执行、尊会诊意见执行、医嘱已执行、已执行、已处理、拟安排、患者拒绝等。\n"
+        "注意：句尾的“遵执。”“遵嘱。”“以上已遵嘱执行。”“医嘱已执行。”等属于本科室feedback_quotes，绝不可并入opinion_quotes，也绝不可用作opinion_quotes的end锚点。\n"
+        "抗菌药权限会诊中，前文“本病人建议使用【某药】、使用目的、指征...”属于申请科室的会诊申请，不是会诊意见；"
+        "其后“某科某医师...病史敬悉/同意使用/建议...”才是会诊医师的opinion_quotes，末尾“遵嘱/遵执/已加用...”才是本科室feedback_quotes。\n"
         "注意我科处理之后通常是本科室反馈；谢邀、我科愿随访通常仍为会诊医师结语。"
-        "没有我科处理等标题也可能已转入本科室回应，不能把会诊意见如下之后的全部文字都当作会诊建议。"
+        "没有我科处理等标题也可能已转入本科室回应，不能把会诊意见如下之后的全部文字都当作会诊建议。\n"
         "例如会诊建议甲药纠正贫血、乙药补铁，随后写患者用乙药后腹泻、暂不使用、拟加用甲药治疗："
         "前半段属于意见，后半段从患者用药反应到拟加用治疗整段属于本科室的具体处置回应；"
         "即使没有已执行字样，也必须完整摘入feedback_quotes，不能将拟加用再列为新建议。"
-        "相反，会诊医师自己说建议拟加用某药仍是opinion_quotes；不能仅凭拟、建议或药名判断说话者。"
+        "相反，会诊医师自己说建议拟加用某药仍是opinion_quotes；不能仅凭拟、建议或药名判断说话者。\n"
         "两组引文在正文中的位置不得重叠；同一种药分别出现在建议和回应中时，应分别摘录对应位置。"
         "两组每段都必须对应正文中的一个连续段落，不得拼接；分别不超过4000/2400字，每组最多8段。"
         "段落不超过60字时直接给原文字符串；超过60字时不要整段照抄，改给"
         '{"start":"段落开头约15字原文","end":"段落结尾约15字原文"}，'
-        "start与end都须逐字复制原文、各至少4字（start只取开头约15字即可），start须在该份正文中只出现一次，"
+        "start与end都须逐字复制原文、各至少4字（绝不能少于4字，如“遵执。”只有3字无效），start须在该份正文中只出现一次，"
         "程序会从start截到其后第一次出现的end。\n"
         "scope取ordinary/non_target/unknown：普通专科会诊为ordinary，术前邀请但有具体诊治意见也算；"
-        "纯麻醉耐受评估、MDT、空模板和非会诊为non_target，归属无法识别为unknown。混合正文只摘普通专科部分。"
-        "suggestion_state取present/unavailable/no_action：有具体建议、意见内容缺失、仅诊断或无需具体措施。"
+        "纯麻醉耐受评估、MDT、空模板和非会诊为non_target，归属无法识别为unknown。混合正文只摘普通专科部分。\n"
+        "suggestion_state取present/unavailable/no_action：有具体新增诊治建议取present；意见内容缺失取unavailable；"
+        "仅当全篇没有任何具体药物、检查、复查或治疗操作建议，仅作诊断或仅写“我科暂无特殊处理/余同贵科”（即使顺带“积极治疗原发病”“加强观察”“我科随访”）时才取no_action；"
+        "若同时写了任何具体复查、检查或用药（如“建议复查血常规及血凝，我科无特殊”），仍必须取present。\n"
         "仅ordinary且present填写opinion_quotes，其余两组均为空；找不到本科室回应时feedback_quotes为空。\n"
         "每个ref恰好返回一次，只输出JSON："
         f'{{"schema_version":"{SCHEMA_VERSION}-opinions","documents":['
@@ -687,7 +749,15 @@ def parse_opinions(
                 issues.append(_ReviewIssue("missing opinion text", position + ".opinion_quotes", "",
                                            "有建议时须摘录该文书中的意见原文"))
         elif item["opinion_quotes"] or item["feedback_quotes"]:
-            raise ValueError("unexpected role text")
+            if not item["opinion_quotes"] and state == "no_action":
+                item = {**item, "feedback_quotes": []}
+            else:
+                issues.append(_ReviewIssue(
+                    "unexpected role text",
+                    position,
+                    "",
+                    "非 ordinary 且 present 时 opinion_quotes 与 feedback_quotes 均须为空数组",
+                ))
         output[ref] = item
     for ref in sources:
         if ref in output:
@@ -699,19 +769,192 @@ def parse_opinions(
     return output
 
 
-async def check_disposition_record(
-    *, documents: Sequence[Mapping[str, str]], llm_client: Any
+_SPLIT_FALLBACK_MIN_DOCS = 3
+
+
+def _opinion_response_format(refs: Sequence[str]) -> dict[str, Any]:
+    quote_item = {
+        "anyOf": [
+            {"type": "string"},
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["start", "end"],
+                "properties": {
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                },
+            },
+        ]
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_consultation_opinions",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION + "-opinions"]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["ref", "scope", "suggestion_state", "opinion_quotes", "feedback_quotes"],
+                            "properties": {
+                                "ref": {"type": "string", "enum": list(refs)},
+                                "scope": {"type": "string", "enum": ["ordinary", "non_target", "unknown"]},
+                                "suggestion_state": {"type": "string", "enum": ["present", "unavailable", "no_action"]},
+                                "opinion_quotes": {"type": "array", "maxItems": 8, "items": quote_item},
+                                "feedback_quotes": {"type": "array", "maxItems": 8, "items": quote_item},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _action_response_format(refs: Sequence[str]) -> dict[str, Any]:
+    action_item = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["action_quote", "feedback_quote", "feedback_kind", "referent_quote"],
+        "properties": {
+            "action_quote": {"type": "string"},
+            "feedback_quote": {"type": "string"},
+            "feedback_kind": {"type": "string", "enum": sorted(_KINDS)},
+            "referent_quote": {"type": "string"},
+        },
+    }
+    group_array = {"type": "array", "items": action_item}
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_consultation_actions",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "documents"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "documents": {
+                        "type": "array",
+                        "minItems": len(refs),
+                        "maxItems": len(refs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["ref", *_ACTION_GROUPS],
+                            "properties": {
+                                "ref": {"type": "string", "enum": list(refs)},
+                                **{group: group_array for group in _ACTION_GROUPS},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _llm_generate_kwargs(llm_client: Any) -> dict[str, Any]:
+    """兼容支持显式 temperature 参数的真实客户端，同时不改变测试替身的调用契约。"""
+    kwargs = structured_output_kwargs(llm_client)
+    if kwargs:
+        try:
+            sig = inspect.signature(llm_client.generate)
+            if "temperature" in sig.parameters:
+                kwargs["temperature"] = 0.0
+        except (TypeError, ValueError):
+            pass
+    return kwargs
+
+
+def _chunk_documents(
+    documents: Sequence[Mapping[str, str]],
+    *,
+    max_docs: int = _CHUNK_MAX_DOCS,
+    max_chars: int = _CHUNK_MAX_CHARS,
+) -> tuple[tuple[Mapping[str, str], ...], ...]:
+    """按文书数量和字符预算动态分块，避免长病历打包导致引文漂移与漏判。"""
+    if len(documents) <= 1:
+        return (tuple(documents),) if documents else ()
+    chunks: list[tuple[Mapping[str, str], ...]] = []
+    current: list[Mapping[str, str]] = []
+    current_chars = 0
+    for doc in documents:
+        doc_chars = len(doc.get("text") or "")
+        if current and (len(current) >= max_docs or current_chars + doc_chars > max_chars):
+            chunks.append(tuple(current))
+            current = []
+            current_chars = 0
+        current.append(doc)
+        current_chars += doc_chars
+    if current:
+        chunks.append(tuple(current))
+    return tuple(chunks)
+
+
+def _merge_outcomes(
+    outcomes: Sequence[DispositionRecordOutcome],
+    *,
+    extra_calls: int = 0,
+    extra_totals: Sequence[int] = (0, 0, 0),
+    extra_elapsed: float = 0.0,
+) -> DispositionRecordOutcome:
+    calls = extra_calls + sum(item.llm_call_count for item in outcomes)
+    pt = int(extra_totals[0]) + sum(item.prompt_tokens for item in outcomes)
+    ct = int(extra_totals[1]) + sum(item.completion_tokens for item in outcomes)
+    tt = int(extra_totals[2]) + sum(item.total_tokens for item in outcomes)
+    elapsed = extra_elapsed + sum(item.api_time for item in outcomes)
+
+    defects = tuple(dict.fromkeys(ref for item in outcomes if item.status == "non_compliant" for ref in item.fact_refs))
+    if defects:
+        generic_refs = tuple(dict.fromkeys(ref for item in outcomes for ref in item.generic_feedback_refs))
+        return DispositionRecordOutcome(
+            "non_compliant", "requirement_violated", defects,
+            calls, pt, ct, tt, elapsed,
+            generic_feedback_refs=generic_refs,
+        )
+    for item in outcomes:
+        if item.status == "technical_error":
+            return DispositionRecordOutcome(
+                "technical_error", item.reason, (), calls, pt, ct, tt, elapsed,
+            )
+    for state, reason in (("data_gap", "semantic_extraction_unresolved"), ("compliant", "requirement_satisfied")):
+        matching = [item for item in outcomes if item.status == state]
+        if matching:
+            refs = tuple(dict.fromkeys(ref for item in matching for ref in item.fact_refs))
+            first_reason = matching[0].reason if state == "data_gap" else reason
+            return DispositionRecordOutcome(state, first_reason, refs, calls, pt, ct, tt, elapsed)
+    return DispositionRecordOutcome("not_applicable", "trigger_absent_complete", (), calls, pt, ct, tt, elapsed)
+
+
+async def _check_disposition_chunk(
+    *,
+    documents: Sequence[Mapping[str, str]],
+    llm_client: Any,
+    allow_split_fallback: bool = True,
 ) -> DispositionRecordOutcome:
     if not documents:
         return DispositionRecordOutcome("not_applicable", "trigger_absent_complete")
-    if llm_client is None:
-        return DispositionRecordOutcome("technical_error", "model_transport_error")
     prompt = build_opinion_prompt(documents)
     if len(prompt) > 60000:
         return DispositionRecordOutcome("data_gap", "source_truncated")
     totals = [0, 0, 0]
     elapsed = 0.0
     frozen: dict[str, Mapping[str, Any]] = {}
+    generate_kwargs = _llm_generate_kwargs(llm_client)
+    strict_schema = supports_strict_json_schema(llm_client)
+    doc_refs = tuple(document["ref"] for document in documents)
 
     def extraction_failure(calls: int, reason: str) -> DispositionRecordOutcome:
         # 第一阶段引文只保留旧判定路径，缺少逐项动作核验时不能作为独立证据。
@@ -726,6 +969,24 @@ async def check_disposition_record(
             refs, calls, *totals, elapsed,
         )
 
+    async def split_isolate(calls: int) -> DispositionRecordOutcome:
+        sub_outcomes = await asyncio.gather(
+            *(
+                _check_disposition_chunk(
+                    documents=(doc,),
+                    llm_client=llm_client,
+                    allow_split_fallback=False,
+                )
+                for doc in documents
+            )
+        )
+        return _merge_outcomes(
+            sub_outcomes,
+            extra_calls=calls,
+            extra_totals=totals,
+            extra_elapsed=elapsed,
+        )
+
     calls = 0
     stage = "opinion"
     stage_prompt = prompt
@@ -734,11 +995,18 @@ async def check_disposition_record(
     while True:
         started = perf_counter()
         try:
-            # 两阶段都只关 thinking：真实对照（2026-10-17）中第二阶段叠加 json_object
-            # 5 次有 3 次输出残缺对象，不叠加 5 次全部合格。
+            # 两阶段都不叠加 json_object（实测 json_object 会导致第二阶段输出残缺对象）；
+            # 仅当客户端显式支持 strict json_schema 时，附加对应阶段的严格 schema 约束。
+            call_kwargs = dict(generate_kwargs)
+            if strict_schema:
+                call_kwargs["response_format"] = (
+                    _opinion_response_format(doc_refs)
+                    if stage == "opinion"
+                    else _action_response_format(doc_refs)
+                )
             response = await llm_client.generate(
                 redact_luxian_0609_patient_privacy(prompt),
-                **structured_output_kwargs(llm_client),
+                **call_kwargs,
             )
         except Exception as error:
             elapsed += perf_counter() - started
@@ -780,9 +1048,21 @@ async def check_disposition_record(
                 stage = "action"
                 continue
             issues: list[_ReviewIssue] = []
+            invalid_refs: list[str] = []
             outcome = _parse_facts(
                 response, documents, frozen, review_issues=issues, rechecked=action_retried,
+                invalid_refs=invalid_refs,
             )
+            if invalid_refs and len(documents) >= _SPLIT_FALLBACK_MIN_DOCS:
+                for bad_ref in invalid_refs:
+                    issues.append(_ReviewIssue(
+                        "invalid document facts", f"ref={bad_ref}", bad_ref,
+                        "该文书动作结构或引文有误，请重新逐项核对并按规定JSON输出",
+                    ))
+                raise _ReviewViolation(
+                    issues,
+                    fallback=(outcome.status, outcome.reason, outcome.fact_refs),
+                )
             if issues and outcome.status == "data_gap":
                 raise _ReviewViolation(issues, fallback=(outcome.status, outcome.reason, outcome.fact_refs))
             return DispositionRecordOutcome(
@@ -801,16 +1081,53 @@ async def check_disposition_record(
             if stage == "opinion" and calls < _OPINION_ATTEMPTS and follow_up_fits(llm_client):
                 prompt = _review_retry_prompt(stage_prompt, error, response, "\nDOCUMENTS_JSON=")
                 continue
+            if (
+                stage == "opinion"
+                and isinstance(error, _ReviewViolation)
+                and allow_split_fallback
+                and len(documents) >= _SPLIT_FALLBACK_MIN_DOCS
+                and follow_up_fits(llm_client)
+            ):
+                return await split_isolate(calls)
             if stage == "action" and isinstance(error, _ReviewViolation):
                 if not action_retried and follow_up_fits(llm_client):
                     action_retried = True
                     action_fallback = error.fallback
                     prompt = _review_retry_prompt(stage_prompt, error, response, "\nROLE_FACTS_JSON=")
                     continue
+                if (
+                    allow_split_fallback
+                    and len(documents) >= _SPLIT_FALLBACK_MIN_DOCS
+                    and follow_up_fits(llm_client)
+                ):
+                    return await split_isolate(calls)
                 fallback = error.fallback or action_fallback
                 if fallback is not None:
                     return DispositionRecordOutcome(*fallback, calls, *totals, elapsed)
             return extraction_failure(calls, "model_invalid_output")
+
+
+async def check_disposition_record(
+    *, documents: Sequence[Mapping[str, str]], llm_client: Any
+) -> DispositionRecordOutcome:
+    if not documents:
+        return DispositionRecordOutcome("not_applicable", "trigger_absent_complete")
+    if llm_client is None:
+        return DispositionRecordOutcome("technical_error", "model_transport_error")
+    chunks = _chunk_documents(documents)
+    if len(chunks) == 1:
+        return await _check_disposition_chunk(
+            documents=chunks[0], llm_client=llm_client, allow_split_fallback=True,
+        )
+    outcomes = await asyncio.gather(
+        *(
+            _check_disposition_chunk(
+                documents=chunk, llm_client=llm_client, allow_split_fallback=True,
+            )
+            for chunk in chunks
+        )
+    )
+    return _merge_outcomes(outcomes)
 
 def safe_disposition_display_facts(raw: Any) -> dict[str, Any] | None:
     """只发布已核验的不具体处置文书数量，不携带原文或身份。"""

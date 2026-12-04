@@ -34,7 +34,11 @@ from ..llm_prompt_privacy import (
     describe_luxian_0609_llm_parse_failure,
     redact_luxian_0609_patient_privacy,
 )
-from ..structured_output import structured_output_kwargs
+from ..structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from ..antimicrobial_freeze import freeze_key, load_payload, save_payload
 from ..judgement_examples import ANTIMICROBIAL_SELECTION_REASON_EXAMPLES
 from ..consultation_disposition_record import _split_into_source_segments
@@ -386,11 +390,53 @@ def _usage(response: Mapping[str, Any]) -> tuple[int, int, int]:
 
 
 def _strip_fence(content: str) -> str:
-    text = content.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    return text
+    return unwrap_complete_json_fence(content)
+
+
+def _response_format(
+    *,
+    schema_version: str,
+    event_ids: Sequence[str],
+    quote_fields: Sequence[str],
+    schema_name: str,
+) -> dict[str, Any]:
+    event_properties: dict[str, Any] = {
+        "event_id": {"type": "string", "enum": list(event_ids)},
+        "documented_use": {"type": "string", "enum": ["yes", "no", "unknown"]},
+        **{f"{kind}_quote": {"type": "string"} for kind in quote_fields},
+        "quote_doc_refs": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": list(quote_fields),
+            "properties": {kind: {"type": "string"} for kind in quote_fields},
+        },
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_name,
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "events"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [schema_version]},
+                    "events": {
+                        "type": "array",
+                        "minItems": len(event_ids),
+                        "maxItems": len(event_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": list(event_properties),
+                            "properties": event_properties,
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 _ELLIPSIS = re.compile(r"\.{2,}|…+|。{3,}")
@@ -473,6 +519,7 @@ async def _run_extraction(
     llm_client: AntimicrobialReasonLLMClient | None,
     *,
     label: str,
+    response_format: Mapping[str, Any] | None = None,
 ) -> AntimicrobialReasonExtraction:
     """单次抽取；协议违规（引文不在原文、超出窗口等）最多重试一次。"""
 
@@ -484,6 +531,9 @@ async def _run_extraction(
     usage = [0, 0, 0]
     api_time = 0.0
     attempt_prompt = prompt
+    options = structured_output_kwargs(llm_client)
+    if response_format is not None and supports_strict_json_schema(llm_client):
+        options["response_format"] = response_format
     for attempt in range(2):
         started = perf_counter()
         calls += 1
@@ -491,7 +541,7 @@ async def _run_extraction(
         try:
             response = await llm_client.generate(
                 attempt_prompt, max_completion_tokens=MAX_COMPLETION_TOKENS,
-                allow_length_retry=False, **structured_output_kwargs(llm_client),
+                allow_length_retry=False, **options,
             )
         except Exception as error:  # noqa: BLE001 - 失败语义统一映射，不吞成资料缺口
             from ...llm_token_budget import note_budget_failure
@@ -568,6 +618,7 @@ async def _run_frozen_extraction(
     *,
     expected_event_ids: Sequence[str],
     label: str,
+    response_format: Mapping[str, Any] | None = None,
 ) -> AntimicrobialReasonExtraction:
     """同一提示词的已核验事实冻结复用（用户决定 2026-10-23，见 antimicrobial_freeze）。"""
 
@@ -580,7 +631,9 @@ async def _run_frozen_extraction(
     from ...llm_token_budget import budget_rule_scope
     budget_errors = []
     with budget_rule_scope(budget_errors.append):
-        result = await _run_extraction(prompt, parse, llm_client, label=label)
+        result = await _run_extraction(
+            prompt, parse, llm_client, label=label, response_format=response_format,
+        )
     if budget_errors:
         error = budget_errors[0]
         return replace(result, state="technical_error", reason_code=error.code, facts=(),
@@ -601,11 +654,18 @@ async def extract_antimicrobial_reasons(
         return AntimicrobialReasonExtraction("ready", "trigger_absent_complete")
     if len(targets) > MAX_EVENTS or len(documents) > MAX_DOCUMENTS:
         return AntimicrobialReasonExtraction("data_gap", "candidate_scope_incomplete")
+    event_ids = [event.event_id for event in targets]
     return await _run_frozen_extraction(
         "order_reason_full_text_v2",
         _prompt(targets, documents, per_event),
         lambda content: _parse(content, targets, documents, per_event),
-        llm_client, expected_event_ids=[event.event_id for event in targets], label="抗菌药理由",
+        llm_client, expected_event_ids=event_ids, label="抗菌药理由",
+        response_format=_response_format(
+            schema_version=SCHEMA_VERSION,
+            event_ids=event_ids,
+            quote_fields=_QUOTE_FIELDS,
+            schema_name="lx0609_antimicrobial_order_reason",
+        ),
     )
 
 
@@ -638,7 +698,8 @@ def _special_prompt(events: Sequence[AntimicrobialUseEvent], documents: Sequence
         "授权专家包括：感染科副主任医师及以上或感染专家、电子会诊单中副主任/主任医师会诊意见、"
         "以及正式《请会诊执行记录》中受邀的感染科/重症医学科/ICU会诊医师（未标明主治/住院/药师职称的电子会诊意见也算）；"
         "明确标明临床药师、主治医师、住院医师的意见、抗菌药使用申请单前缀文字（如“本病人建议使用…”），"
-        "以及只是讨论、拟请会诊、不同意、暂不使用、建议停用的都不算，留空；"
+        "以及仅写邀请某科/医师会诊的导语或标题（引文必须包含专家明确同意、建议或决定使用该药的具体给药意见本身）、"
+        "只是讨论、拟请会诊、不同意、暂不使用、建议停用的都不算，留空；"
         "若专家只笼统同意“特殊级抗菌药物方案”而未点药名、且存在多个特殊级药物事件，"
         "approval_quote 留空并把 documented_use 设为 unknown；"
         "emergency_indication_quote：写明紧急情况下先行使用该药及其指征的原文；"
@@ -663,6 +724,7 @@ async def extract_special_antimicrobial_approvals(
         return AntimicrobialReasonExtraction("ready", "trigger_absent_complete")
     if len(targets) > MAX_EVENTS or len(documents) > MAX_DOCUMENTS:
         return AntimicrobialReasonExtraction("data_gap", "candidate_scope_incomplete")
+    event_ids = [event.event_id for event in targets]
     return await _run_frozen_extraction(
         "special_approval_full_text_v2",
         _special_prompt(targets, documents, per_event),
@@ -670,7 +732,13 @@ async def extract_special_antimicrobial_approvals(
             content, targets, documents, per_event,
             schema_version=SPECIAL_SCHEMA_VERSION, quote_fields=("approval", "emergency_indication"),
         ),
-        llm_client, expected_event_ids=[event.event_id for event in targets], label="特殊级抗菌药专家同意",
+        llm_client, expected_event_ids=event_ids, label="特殊级抗菌药专家同意",
+        response_format=_response_format(
+            schema_version=SPECIAL_SCHEMA_VERSION,
+            event_ids=event_ids,
+            quote_fields=("approval", "emergency_indication"),
+            schema_name="lx0609_special_antimicrobial_approval",
+        ),
     )
 
 
