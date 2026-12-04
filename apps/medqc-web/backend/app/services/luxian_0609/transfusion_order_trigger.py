@@ -18,7 +18,7 @@ from .llm_prompt_privacy import (
     describe_luxian_0609_llm_parse_failure,
     redact_luxian_0609_patient_privacy,
 )
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +136,44 @@ def _prompt(batch: Sequence[Mapping[str, Any]]) -> str:
         "cancelled只允许true/false/null。\nINPUT_JSON="
         + json.dumps({"orders": list(batch)}, ensure_ascii=False, separators=(",", ":"))
     )
+
+
+def _response_format(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    indices = [row["index"] for row in batch]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_transfusion_order_trigger",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "orders"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "orders": {
+                        "type": "array",
+                        "minItems": len(indices),
+                        "maxItems": len(indices),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["index", "classification", "cancelled", "quote"],
+                            "properties": {
+                                "index": {"type": "integer", "enum": indices},
+                                "classification": {
+                                    "type": "string",
+                                    "enum": ["transfusion", "other", "unknown"],
+                                },
+                                "cancelled": {"type": ["boolean", "null"]},
+                                "quote": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -306,7 +344,10 @@ async def _classify_order_batch(
         started = perf_counter()
         calls += 1
         try:
-            response = await llm_client.generate(attempt_prompt, **structured_output_kwargs(llm_client))
+            options = structured_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(pending)
+            response = await llm_client.generate(attempt_prompt, **options)
         except Exception as error:
             api_time += perf_counter() - started
             reason_code = classify_luxian_0609_llm_call_failure(error)

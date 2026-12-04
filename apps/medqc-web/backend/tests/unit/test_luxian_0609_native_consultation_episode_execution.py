@@ -1426,7 +1426,10 @@ async def test_opinion_extraction_disables_thinking_for_capable_client(monkeypat
             return True
 
         async def generate(self, prompt, **kwargs):
-            assert kwargs == {"enable_thinking": False}
+            assert kwargs["enable_thinking"] is False
+            assert kwargs["response_format"]["type"] == "json_schema"
+            assert kwargs["response_format"]["json_schema"]["strict"] is True
+            assert kwargs["response_format"]["json_schema"]["name"] == "lx0609_consultation_episode_facts"
             return await super().generate(prompt)
 
     client = StructuredClient(_payload(episodes=[_episode("consultation_record-1", ["consultation_record-1", "consultation_record-2"])]))

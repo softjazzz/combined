@@ -11,7 +11,7 @@ from time import perf_counter
 import unicodedata
 from typing import Any, Literal
 
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     describe_luxian_0609_llm_parse_failure,
@@ -141,6 +141,43 @@ def _prompt(batch: Sequence[Mapping[str, Any]]) -> str:
         + "；records每项仅含index、kind、quote；kind仅允许record/not_record/unknown。\nINPUT_JSON="
         + json.dumps({"records": list(batch)}, ensure_ascii=False, separators=(",", ":"))
     )
+
+
+def _response_format(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    indices = [item["index"] for item in batch]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_transfusion_course_presence",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "records"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "records": {
+                        "type": "array",
+                        "minItems": len(indices),
+                        "maxItems": len(indices),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["index", "kind", "quote"],
+                            "properties": {
+                                "index": {"type": "integer", "enum": indices},
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["record", "not_record", "unknown"],
+                                },
+                                "quote": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 def _binding_text(value: str) -> str:
@@ -363,7 +400,10 @@ async def _classify_batch(batch, llm_client) -> _BatchPresenceResult:
         started = perf_counter()
         calls += 1
         try:
-            response = await llm_client.generate(attempt_prompt, **structured_output_kwargs(llm_client))
+            options = structured_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(pending)
+            response = await llm_client.generate(attempt_prompt, **options)
         except Exception as error:
             return _BatchPresenceResult((), calls, prompt_tokens, completion_tokens, total_tokens,
                 api_time + perf_counter() - started, classify_luxian_0609_llm_call_failure(error))

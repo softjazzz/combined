@@ -446,11 +446,13 @@ async def test_capable_client_extracts_with_thinking_disabled():
     result = await extraction.extract_antimicrobial_actions((candidate,), client)
 
     assert result.state == "ready"
-    assert client.calls[0][1] == {
-        "max_completion_tokens": 2048,
-        "allow_length_retry": False,
-        "enable_thinking": False,
-    }
+    kwargs = client.calls[0][1]
+    assert kwargs["max_completion_tokens"] == 2048
+    assert kwargs["allow_length_retry"] is False
+    assert kwargs["enable_thinking"] is False
+    assert kwargs["response_format"]["type"] == "json_schema"
+    assert kwargs["response_format"]["json_schema"]["strict"] is True
+    assert kwargs["response_format"]["json_schema"]["name"] == "lx0609_antimicrobial_actions"
 
 
 @pytest.mark.asyncio

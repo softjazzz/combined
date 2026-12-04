@@ -19,7 +19,11 @@ from ..llm_prompt_privacy import (
     describe_luxian_0609_llm_parse_failure,
     redact_luxian_0609_patient_privacy,
 )
-from ..structured_output import structured_output_kwargs
+from ..structured_output import (
+    structured_output_kwargs,
+    supports_strict_json_schema,
+    unwrap_complete_json_fence,
+)
 from .shared import _clean
 
 logger = logging.getLogger(__name__)
@@ -695,6 +699,44 @@ def _prompt(candidates: Sequence[AntimicrobialActionCandidate]) -> str:
     )
 
 
+def _response_format(
+    candidates: Sequence[AntimicrobialActionCandidate],
+) -> dict[str, Any]:
+    item_ids = [item.item_id for item in candidates]
+    antimicrobials = list(dict.fromkeys(item.antimicrobial for item in candidates))
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_antimicrobial_actions",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "items"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "items": {
+                        "type": "array",
+                        "minItems": len(item_ids),
+                        "maxItems": len(item_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["item_id", "antimicrobial", "state", "action_quote"],
+                            "properties": {
+                                "item_id": {"type": "string", "enum": item_ids},
+                                "antimicrobial": {"type": "string", "enum": antimicrobials},
+                                "state": {"type": "string", "enum": sorted(_ITEM_STATES)},
+                                "action_quote": {"type": ["string", "null"]},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _strict_usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
     usage = response.get("usage")
     if not isinstance(usage, Mapping):
@@ -726,7 +768,9 @@ def _parse(
     content: str,
     candidates: Sequence[AntimicrobialActionCandidate],
 ) -> tuple[AntimicrobialActionAssertion, ...]:
-    payload = json.loads(content, object_pairs_hook=_unique_object)
+    payload = json.loads(
+        unwrap_complete_json_fence(content), object_pairs_hook=_unique_object
+    )
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "items"}:
         raise ValueError("invalid output fields")
     if payload["schema_version"] != SCHEMA_VERSION or not isinstance(payload["items"], list):
@@ -808,12 +852,15 @@ async def extract_antimicrobial_actions(
             "technical_error", "model_transport_error"
         )
     started = perf_counter()
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(safe_candidates)
     try:
         response = await llm_client.generate(
             _prompt(safe_candidates),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
-            **structured_output_kwargs(llm_client),
+            **options,
         )
     except Exception as error:
         is_timeout = (

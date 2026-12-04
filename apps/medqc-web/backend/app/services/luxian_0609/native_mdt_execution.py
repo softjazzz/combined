@@ -25,7 +25,7 @@ from .evidence_material import (
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .native_execution import build_luxian_0609_native_result
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .source_evidence_reader import (
     authoritative_document_time_value,
     parse_strict_performed_time,
@@ -625,15 +625,40 @@ def _emergency_confirm_prompt(texts: Sequence[str]) -> str:
     )
 
 
+def _emergency_confirm_response_format() -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_mdt_emergency_confirm",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["state", "quote"],
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["emergency", "not_emergency", "unclear"],
+                    },
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+    }
+
+
 async def _confirm_emergency_surgery(
     texts: Sequence[str], llm_client: MdtLLMClient,
 ) -> tuple[str, int, tuple[int, int, int, float]]:
     """返回（emergency/not_emergency/unclear/invalid/transport/privacy_guard_blocked, 调用次数, 用量）。"""
 
     redacted = [redact_luxian_0609_patient_privacy(text) for text in texts]
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _emergency_confirm_response_format()
     try:
         response = await llm_client.generate(
-            _emergency_confirm_prompt(texts), **structured_output_kwargs(llm_client)
+            _emergency_confirm_prompt(texts), **options
         )
     except Exception as error:
         # 隐私护栏拒绝是确定性失败，不得记为可重试的 transport。
@@ -839,6 +864,28 @@ def _prompt(*, surgery_names: Sequence[str], context: str) -> str:
 手术名称：{names}
 术前参与人员字段（每项为一份独立记录）：
 {context}"""
+
+
+def _mdt_participants_response_format() -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_mdt_participants",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["state", "confidence"],
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["present", "absent", "unknown"],
+                    },
+                    "confidence": {"type": "number"},
+                },
+            },
+        },
+    }
 
 
 @budget_guarded_executor
@@ -1341,10 +1388,13 @@ async def execute_luxian_0609_native_mdt_rule(
             if _clean(row.get("surgery_name"))
         )
     )
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _mdt_participants_response_format()
     try:
         response = await llm_client.generate(
             _prompt(surgery_names=names, context=context),
-            **structured_output_kwargs(llm_client),
+            **options,
         )
     except Exception as error:
         return finish(

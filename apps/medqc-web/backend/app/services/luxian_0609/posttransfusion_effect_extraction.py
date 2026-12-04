@@ -25,7 +25,7 @@ from .llm_prompt_privacy import (
     describe_luxian_0609_llm_parse_failure,
     redact_luxian_0609_patient_privacy,
 )
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import MAX_BATCH_CHARS, PROTOCOL_ATTEMPTS, _json_response_object, _usage
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,40 @@ def _prompt(items: Sequence[dict[str, Any]]) -> str:
     )
 
 
+def _response_format(items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    indices = [item["index"] for item in items]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_posttransfusion_effect",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "items"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "items": {
+                        "type": "array",
+                        "minItems": len(indices),
+                        "maxItems": len(indices),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["index", "state", "quote"],
+                            "properties": {
+                                "index": {"type": "integer", "enum": indices},
+                                "state": {"type": "string", "enum": sorted(_STATES)},
+                                "quote": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _retry_prompt(prompt: str, indices: Sequence[int], response: dict[str, Any]) -> str:
     positions = "、".join(f"index={index}" for index in indices)
     hint = (
@@ -138,6 +172,9 @@ async def _confirm_effect_batch(
 ) -> PosttransfusionEffectResult:
     """完整单批核验；仅该批引文可补核一次，索引始终对应原始候选。"""
     prompt = attempt_prompt = _prompt(items)
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(items)
     calls = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
     for attempt in range(PROTOCOL_ATTEMPTS):
@@ -145,7 +182,7 @@ async def _confirm_effect_batch(
         calls += 1
         try:
             response = await llm_client.generate(attempt_prompt, max_completion_tokens=4096,
-                allow_length_retry=False, **structured_output_kwargs(llm_client))
+                allow_length_retry=False, **options)
         except Exception as error:
             api_time += perf_counter() - started
             return PosttransfusionEffectResult(
