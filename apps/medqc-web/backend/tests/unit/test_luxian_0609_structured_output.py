@@ -202,3 +202,115 @@ async def test_malignancy_pathology_and_discharge_med_fences_and_strict_schema()
 
     med_prose = _StubClient("说明：\n" + med_fenced, strict=False)
     assert (await extract_discharge_medications(med_text, med_prose)).state == "technical_error"
+
+
+@pytest.mark.asyncio
+async def test_antimicrobial_order_reason_strict_schema_and_fences(monkeypatch, tmp_path):
+    from datetime import datetime
+    from app.services.luxian_0609.extended_document.antimicrobial_order_reason import (
+        AntimicrobialUseEvent,
+        SCHEMA_VERSION as REASON_SCHEMA,
+        SPECIAL_SCHEMA_VERSION,
+        WindowDocument,
+        extract_antimicrobial_reasons,
+        extract_special_antimicrobial_approvals,
+    )
+
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))
+
+    class _StubClient:
+        def __init__(self, content: str, *, strict: bool) -> None:
+            self._content = content
+            self._strict = strict
+            self.calls: list[dict] = []
+
+        def supports_strict_json_schema(self) -> bool:
+            return self._strict
+
+        def supports_structured_disable_thinking(self) -> bool:
+            return True
+
+        async def generate(self, prompt: str, **kwargs):
+            self.calls.append(dict(kwargs))
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": self._content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            }
+
+    events = (
+        AntimicrobialUseEvent(
+            event_id="E1",
+            antimicrobial="美罗培南",
+            kind="start",
+            time=datetime(2026, 1, 2, 9, 0),
+            orders=(),
+        ),
+    )
+    docs = (
+        WindowDocument(
+            doc_ref="D1",
+            source_key="daily_course_record",
+            row={},
+            time=datetime(2026, 1, 2, 10, 0),
+            text="考虑肺部感染，经验性使用美罗培南抗感染，感染科主任会诊同意使用美罗培南。",
+        ),
+    )
+    per_event = {"E1": ("D1",)}
+
+    reason_payload = {
+        "schema_version": REASON_SCHEMA,
+        "events": [
+            {
+                "event_id": "E1",
+                "documented_use": "yes",
+                "infection_judgment_quote": "考虑肺部感染",
+                "selection_reason_quote": "经验性使用美罗培南抗感染",
+                "prophylaxis_quote": "",
+                "specimen_quote": "",
+                "planned_duration_quote": "",
+                "stop_reason_quote": "",
+                "quote_doc_refs": {
+                    "infection_judgment": "D1",
+                    "selection_reason": "D1",
+                    "prophylaxis": "",
+                    "specimen": "",
+                    "planned_duration": "",
+                    "stop_reason": "",
+                },
+            }
+        ],
+    }
+    strict_reason = _StubClient(f"```json\n{json.dumps(reason_payload, ensure_ascii=False)}\n```", strict=True)
+    res_reason = await extract_antimicrobial_reasons(events, docs, per_event, strict_reason)
+    assert res_reason.state == "ready"
+    rf1 = strict_reason.calls[0]["response_format"]
+    assert rf1["type"] == "json_schema"
+    assert rf1["json_schema"]["name"] == "lx0609_antimicrobial_order_reason"
+    jsonschema.validate(reason_payload, rf1["json_schema"]["schema"])
+
+    special_payload = {
+        "schema_version": SPECIAL_SCHEMA_VERSION,
+        "events": [
+            {
+                "event_id": "E1",
+                "documented_use": "yes",
+                "approval_quote": "感染科主任会诊同意使用美罗培南",
+                "emergency_indication_quote": "",
+                "quote_doc_refs": {"approval": "D1", "emergency_indication": ""},
+            }
+        ],
+    }
+    strict_special = _StubClient(f"```json\n{json.dumps(special_payload, ensure_ascii=False)}\n```", strict=True)
+    res_special = await extract_special_antimicrobial_approvals(events, docs, per_event, strict_special)
+    assert res_special.state == "ready"
+    rf2 = strict_special.calls[0]["response_format"]
+    assert rf2["type"] == "json_schema"
+    assert rf2["json_schema"]["name"] == "lx0609_special_antimicrobial_approval"
+    jsonschema.validate(special_payload, rf2["json_schema"]["schema"])
+
+    # 非 strict 客户端（例如仅支持关思考）：不附加 response_format，使用独立目录绕开冻结缓存
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path / "ns"))
+    ns_client = _StubClient(json.dumps(reason_payload, ensure_ascii=False), strict=False)
+    assert (await extract_antimicrobial_reasons(events, docs, per_event, ns_client)).state == "ready"
+    assert "response_format" not in ns_client.calls[0]
+    assert ns_client.calls[0]["enable_thinking"] is False

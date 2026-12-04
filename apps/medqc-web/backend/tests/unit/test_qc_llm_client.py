@@ -42,6 +42,9 @@ def test_client_should_record_model_role_metadata():
         ("deepseek", "https://dashscope.aliyuncs.com/v1", "qwen3.7-max", False),
         ("siliconflow", "https://api.siliconflow.cn/v1", "qwen3.8-flash", False),
         ("alibaba", "https://dashscope.aliyuncs.com/v1", "qwen3.6-35b", False),
+        ("alibaba", "https://dashscope.aliyuncs.com/v1", "qwen3.8-27b", False),
+        ("alibaba", "https://dashscope.aliyuncs.com/v1", "qwen4-35b-a3b", True),
+        ("", "https://dashscope-intl.aliyuncs.com/v1", "qwen4-35b-a3b", True),
     ],
 )
 def test_supports_strict_json_schema_capability_matrix(

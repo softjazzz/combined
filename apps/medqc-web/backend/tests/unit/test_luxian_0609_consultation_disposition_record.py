@@ -559,23 +559,53 @@ def test_a_conditional_or_negated_followup_is_not_mandatory(prefix):
 
 @pytest.mark.asyncio
 async def test_supported_client_uses_existing_output_options_without_extra_calls():
+    import jsonschema
+
+    seen_schemas = []
+
     class StructuredClient(Client):
         def supports_strict_json_schema(self):
             return True
 
         async def generate(self, prompt, **kwargs):
-            # 两阶段都不叠加 json_object：真实对照中它使第二阶段输出残缺对象。
-            assert kwargs == {"enable_thinking": False}
+            # 两阶段都不叠加 json_object；strict 客户端附加对应阶段的 json_schema。
+            assert kwargs.get("enable_thinking") is False
+            rf = kwargs.get("response_format")
+            assert isinstance(rf, dict) and rf.get("type") == "json_schema"
+            assert set(kwargs) == {"enable_thinking", "response_format"}
+            seen_schemas.append(rf["json_schema"])
             return await super().generate(prompt)
 
-    client = StructuredClient(
-        opinions("给予气压治疗", "遵照执行"),
-        response(item("给予气压治疗", "遵照执行", "generic")),
-    )
+    opinion_resp = opinions("给予气压治疗", "遵照执行")
+    action_resp = response(item("给予气压治疗", "遵照执行", "generic"))
+    client = StructuredClient(opinion_resp, action_resp)
     result = await record.check_disposition_record(
         documents=documents("建议给予气压治疗。遵照执行。"), llm_client=client
     )
     assert result.status == "non_compliant" and len(client.prompts) == 2
+    assert [s["name"] for s in seen_schemas] == [
+        "lx0609_consultation_opinions",
+        "lx0609_consultation_actions",
+    ]
+    jsonschema.validate(json.loads(opinion_resp["content"]), seen_schemas[0]["schema"])
+    jsonschema.validate(json.loads(action_resp["content"]), seen_schemas[1]["schema"])
+
+    class DisableThinkingOnlyClient(Client):
+        def supports_strict_json_schema(self):
+            return False
+
+        def supports_structured_disable_thinking(self):
+            return True
+
+        async def generate(self, prompt, **kwargs):
+            assert kwargs == {"enable_thinking": False}
+            return await super().generate(prompt)
+
+    non_strict = DisableThinkingOnlyClient(opinion_resp, action_resp)
+    ns_result = await record.check_disposition_record(
+        documents=documents("建议给予气压治疗。遵照执行。"), llm_client=non_strict
+    )
+    assert ns_result.status == "non_compliant" and len(non_strict.prompts) == 2
 
 
 @pytest.mark.asyncio
@@ -1168,10 +1198,14 @@ async def test_explicit_temperature_client_receives_zero_temperature():
         documents=documents("建议加用甲药。遵照执行。"), llm_client=client
     )
     assert outcome.status == "non_compliant"
-    assert seen_kwargs == [
-        {"enable_thinking": False, "temperature": 0.0},
-        {"enable_thinking": False, "temperature": 0.0},
-    ]
+    assert len(seen_kwargs) == 2
+    for call_kw, expected_name in zip(
+        seen_kwargs, ("lx0609_consultation_opinions", "lx0609_consultation_actions")
+    ):
+        assert call_kw["enable_thinking"] is False
+        assert call_kw["temperature"] == 0.0
+        assert call_kw["response_format"]["type"] == "json_schema"
+        assert call_kw["response_format"]["json_schema"]["name"] == expected_name
 
 
 def test_long_multi_specialty_document_under_4000_chars_not_truncated():
