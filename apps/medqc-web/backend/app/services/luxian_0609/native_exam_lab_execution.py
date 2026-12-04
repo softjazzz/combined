@@ -1362,7 +1362,12 @@ async def _generate_exam_lab_fact_response(
                 prompt, recovery=bool(retry_hint),
                 enable_thinking=enable_thinking,
             )
-        return await token_generate(llm_client, prompt, recovery=bool(retry_hint))
+        return await token_generate(
+            llm_client,
+            prompt,
+            recovery=bool(retry_hint),
+            **structured_output_kwargs(llm_client),
+        )
     strict_client = cast(_StrictJsonSchemaExamLabClient, llm_client)
     if enable_thinking is not None:
         return await token_generate(strict_client,

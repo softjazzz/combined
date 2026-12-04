@@ -601,7 +601,7 @@ async def test_077_runs_one_controlled_semantic_call_on_the_formal_native_family
     assert "急性胆囊炎" in client.prompts[0]
     assert "慢性胆囊炎" in client.prompts[0]
     assert client.calls == [
-        {"max_completion_tokens": 768, "allow_length_retry": False}
+        {"max_completion_tokens": 1024, "allow_length_retry": False}
     ]
     assert "消化性溃疡穿孔" in client.prompts[0]
     assert any(
@@ -880,7 +880,7 @@ async def test_076_077_use_the_formal_production_plan_without_legacy_fallback(
 
 
 @pytest.mark.asyncio
-async def test_077_capable_client_uses_non_thinking_strict_json_through_privacy_wrapper() -> None:
+async def test_077_capable_client_uses_bounded_thinking_and_strict_json_through_privacy_wrapper() -> None:
     from app.services.luxian_0609.llm_prompt_privacy import wrap_luxian_0609_llm_client
 
     class CapableClient(_SemanticClient):
@@ -889,7 +889,11 @@ async def test_077_capable_client_uses_non_thinking_strict_json_through_privacy_
 
         async def generate(self, prompt, **kwargs):
             # 旧入口只有提示词约束，模拟 HTTP 成功但正文是说明文字。
-            if kwargs.get("enable_thinking") is not False or "response_format" not in kwargs:
+            if (
+                kwargs.get("enable_thinking") is not True
+                or kwargs.get("thinking_budget") != 256
+                or "response_format" not in kwargs
+            ):
                 self.calls.append(dict(kwargs))
                 return {"content": "需要结合临床背景判断，未输出JSON。"}
             return await super().generate(prompt, **kwargs)
@@ -908,8 +912,9 @@ async def test_077_capable_client_uses_non_thinking_strict_json_through_privacy_
     assert result["status"] == "compliant"
     assert len(client.calls) == 1
     options = client.calls[0]
-    assert options["enable_thinking"] is False
-    assert options["max_completion_tokens"] == 768
+    assert options["enable_thinking"] is True
+    assert options["thinking_budget"] == 256
+    assert options["max_completion_tokens"] == 1024
     assert options["allow_length_retry"] is False
     response_format = options["response_format"]
     assert response_format["type"] == "json_schema"
@@ -1000,9 +1005,9 @@ async def test_077_strict_json_and_thinking_override_reach_real_http_payload(mon
     reduced, _ = _canonical("LX0609-01-02-02", session, execution)
     assert reduced.final_state is CustomerFinalState.COMPLIANT
     assert len(sent) == 1
-    assert sent[0]["enable_thinking"] is False
-    assert "thinking_budget" not in sent[0]
-    assert sent[0]["max_tokens"] == 768
+    assert sent[0]["enable_thinking"] is True
+    assert sent[0]["thinking_budget"] == 256
+    assert sent[0]["max_tokens"] == 1024
     assert sent[0]["response_format"]["type"] == "json_schema"
     import json
     jsonschema.validate(json.loads(recorded["content"]), sent[0]["response_format"]["json_schema"]["schema"])

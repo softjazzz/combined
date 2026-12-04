@@ -52,13 +52,13 @@ def test_decoupled_disable_thinking_and_strict_schema_capabilities():
     assert structured_output_kwargs(wrapped) == {"enable_thinking": False}
     assert supports_strict_json_schema(wrapped) is False
 
-    # rule_077 只在 strict schema 可用时附加 response_format，避免触发百炼 27B 数组包裹 bug
+    # rule_077 保留小预算思考，且只在 strict schema 可用时附加 response_format
     passages = {"p01": _EvidencePassage("ref-1", "合成鉴别诊断原文片段")}
     opts = _output_options(wrapped, passages)
-    assert opts == {"enable_thinking": False}
+    assert opts == {"enable_thinking": True, "thinking_budget": 256}
     assert "response_format" not in opts
 
-    # 强制思考但支持 strict schema 的模型：只发 response_format，不发 enable_thinking=False
+    # 强制思考但支持 strict schema 的模型：只发 response_format，不发思考控制参数
     forced = wrap_luxian_0609_llm_client(_StrictOnlyForceThinking())
     assert structured_output_kwargs(forced) == {}
     assert supports_strict_json_schema(forced) is True

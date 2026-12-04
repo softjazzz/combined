@@ -170,3 +170,24 @@ async def test_strict_schema_main_extraction_disables_thinking_by_default():
     assert len(strict_client.call_kwargs) == 2
     assert all(kw.get("enable_thinking") is False for kw in strict_client.call_kwargs)
     assert all("response_format" in kw for kw in strict_client.call_kwargs)
+
+    class _DisableThinkingOnlyClient(_SequenceClient):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.call_kwargs = []
+
+        def supports_strict_json_schema(self):
+            return False
+
+        def supports_structured_disable_thinking(self):
+            return True
+
+        async def generate(self, prompt, **kwargs):
+            self.call_kwargs.append(dict(kwargs))
+            return await super().generate(prompt, **kwargs)
+
+    non_strict_disable = _DisableThinkingOnlyClient([payload])
+    await native._generate_exam_lab_fact_response(
+        llm_client=non_strict_disable, selected_rule_ids=RULES, projection=projection,
+    )
+    assert non_strict_disable.call_kwargs == [{"enable_thinking": False}]
