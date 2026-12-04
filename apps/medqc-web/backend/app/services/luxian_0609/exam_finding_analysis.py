@@ -36,7 +36,7 @@ from .exam_output_batching import bisect_targets, partition_targets
 from .judgement_examples import EXAM_FINDING_ANALYSIS_EXAMPLES
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .llm_role_routing import client_for_role
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import _json_response_object, _usage
 
 RULE_ID = "LX0609-06-01-05"
@@ -711,6 +711,63 @@ class _CheckJob:
     complete_context: bool = True
 
 
+def _response_format(expected: Mapping[int, Sequence[str]]) -> dict[str, Any]:
+    positions = sorted(expected)
+    refs = sorted({ref for values in expected.values() for ref in values})
+    pair_count = sum(len(values) for values in expected.values())
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_exam_finding_analysis",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "docs"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "docs": {
+                        "type": "array",
+                        "minItems": pair_count,
+                        "maxItems": pair_count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "event_position",
+                                "course_doc_ref",
+                                "quote_type",
+                                "course_fragment_ids",
+                                "report_fragment_id",
+                                "basis_fragment_ids",
+                                "basis_relation",
+                            ],
+                            "properties": {
+                                "event_position": {"type": "integer", "enum": positions},
+                                "course_doc_ref": {"type": "string", "enum": refs},
+                                "quote_type": {"type": "string", "enum": list(QUOTE_TYPES)},
+                                "course_fragment_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "report_fragment_id": {"type": "string"},
+                                "basis_fragment_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "basis_relation": {
+                                    "type": "string",
+                                    "enum": ["same_finding", "different_finding", "uncertain", "none"],
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _analysis_output_kwargs(llm_client: Any) -> dict[str, Any]:
     """支持结构化输出的客户端在本调用点开思考并限定预算；测试替身等不附加参数。"""
     if not structured_output_kwargs(llm_client):
@@ -844,9 +901,12 @@ async def _check_batch(
         calls += 1
         try:
             from .exam_token_budget import generate as token_generate
+            options = _analysis_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(pending_expected)
             response = await token_generate(llm_client,
                 attempt_prompt, recovery=bool(attempt), max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-                **_analysis_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             from ..llm_token_budget import is_budget_error

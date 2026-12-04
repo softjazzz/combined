@@ -40,7 +40,7 @@ from .exam_lab_fact_extraction import (
     events_for_family,
 )
 from .llm_prompt_privacy import is_luxian_0609_privacy_block, redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .exam_output_batching import CallBudget, partition_targets, bisect_targets
 from .transfusion_order_trigger import _json_response_object, _usage
 
@@ -370,6 +370,57 @@ def _prompt(projection: ExamLabTextProjection, targets: Mapping[int, tuple[str, 
     )
 
 
+def _response_format(expected: Mapping[int, Sequence[str]]) -> dict[str, Any]:
+    positions = sorted(expected)
+    refs = sorted({ref for values in expected.values() for ref in values})
+    pair_count = sum(len(values) for values in expected.values())
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_exam_result_record",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "docs"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "docs": {
+                        "type": "array",
+                        "minItems": pair_count,
+                        "maxItems": pair_count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "event_position",
+                                "course_doc_ref",
+                                "quote_type",
+                                "quote",
+                                "report_span",
+                            ],
+                            "properties": {
+                                "event_position": {"type": "integer", "enum": positions},
+                                "course_doc_ref": {"type": "string", "enum": refs},
+                                "quote_type": {"type": "string", "enum": list(QUOTE_TYPES)},
+                                "quote": {"type": "string"},
+                                "report_span": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _output_options(llm_client: Any, expected: Mapping[int, Sequence[str]]) -> dict[str, Any]:
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = _response_format(expected)
+    return options
+
+
 def _parse(
     response: Mapping[str, Any],
     projection: ExamLabTextProjection,
@@ -536,9 +587,10 @@ async def _check_result_batch(projection, llm_client, targets, budget: CallBudge
         input_complete = all(_input_complete_for_event(projection, position, refs)
                              for position, refs in expected.items())
         selected, target = route.selected(input_complete=input_complete) if route is not None else (llm_client, "reference")
+        output_options = _output_options(selected, expected)
         if active(selected):
             verdict = client_probe(selected, prompt, max_completion_tokens=MAX_COMPLETION_TOKENS,
-                                   **structured_output_kwargs(selected))
+                                   **output_options)
             if verdict is None or verdict.status != "ACCEPT":
                 budget_failure = BudgetError(verdict).code if verdict is not None else "llm_context_count_unavailable"
                 state = "over_budget" if verdict is not None and verdict.status == "OVER_BUDGET" else "budget_failed"
@@ -558,7 +610,7 @@ async def _check_result_batch(projection, llm_client, targets, budget: CallBudge
             from app.services.strata_case_context import exam_result_prefix_scope
             with exam_result_prefix_scope():
                 response = await token_generate(selected, prompt, recovery=bool(attempt), max_completion_tokens=MAX_COMPLETION_TOKENS,
-                    allow_length_retry=False, **structured_output_kwargs(selected))
+                    allow_length_retry=False, **output_options)
         except asyncio.CancelledError:
             logging.getLogger(__name__).info("exam_context_batch_cancelled covered_pairs=%s pending_pairs=%s",
                 sorted(covered), [(position, ref) for position, (_, refs) in pending.items()

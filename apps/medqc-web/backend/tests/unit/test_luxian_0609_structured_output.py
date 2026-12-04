@@ -500,3 +500,140 @@ async def test_rule_018_typed_execution_passes_strict_schema_on_initial_and_retr
     assert len(nonstrict_client.calls) == 1
     assert nonstrict_client.calls[0]["enable_thinking"] is False
     assert "response_format" not in nonstrict_client.calls[0]
+
+
+def test_exam_secondary_and_rule_009_strict_json_schemas_and_prompt_boundaries():
+    from app.services.luxian_0609.course_quality.rules_008_009 import (
+        _rule_009_response_format,
+        _rule_009_semantic_prompt,
+    )
+    from app.services.luxian_0609.exam_finding_analysis import (
+        SCHEMA_VERSION as ANALYSIS_SCHEMA,
+        _analysis_output_kwargs,
+        _response_format as analysis_rf,
+    )
+    from app.services.luxian_0609.exam_finding_relevance import (
+        SCHEMA_VERSION as RELEVANCE_SCHEMA,
+        _response_format as relevance_rf,
+    )
+    from app.services.luxian_0609.exam_result_record_check import (
+        SCHEMA_VERSION as RECORD_SCHEMA,
+        _output_options as record_output_options,
+        _response_format as record_rf,
+    )
+    from app.services.luxian_0609.extended_document.antimicrobial_order_reason import (
+        AntimicrobialUseEvent,
+        WindowDocument,
+        _special_prompt,
+    )
+    from datetime import datetime
+
+    # 1) exam_finding_relevance strict schema
+    rel = relevance_rf([1, 2])
+    assert rel["type"] == "json_schema"
+    assert rel["json_schema"]["name"] == "lx0609_exam_finding_relevance"
+    jsonschema.validate(
+        {
+            "schema_version": RELEVANCE_SCHEMA,
+            "events": [
+                {"event_position": 1, "relevance": "related_abnormal"},
+                {"event_position": 2, "relevance": "incidental_only"},
+            ],
+        },
+        rel["json_schema"]["schema"],
+    )
+
+    # 2) exam_result_record_check strict schema + non-strict isolation
+    rec = record_rf({1: ("D07-01", "D07-02")})
+    assert rec["type"] == "json_schema"
+    assert rec["json_schema"]["name"] == "lx0609_exam_result_record"
+    jsonschema.validate(
+        {
+            "schema_version": RECORD_SCHEMA,
+            "docs": [
+                {
+                    "event_position": 1,
+                    "course_doc_ref": "D07-01",
+                    "quote_type": "result_recorded",
+                    "quote": "胸部CT提示右下肺渗出",
+                    "report_span": "右下肺渗出",
+                },
+                {
+                    "event_position": 1,
+                    "course_doc_ref": "D07-02",
+                    "quote_type": "none",
+                    "quote": "",
+                    "report_span": "",
+                },
+            ],
+        },
+        rec["json_schema"]["schema"],
+    )
+    assert "response_format" in record_output_options(_Capable(), {1: ("D07-01",)})
+    assert "response_format" not in record_output_options(_DisableThinkingOnly(), {1: ("D07-01",)})
+    assert record_output_options(_DisableThinkingOnly(), {1: ("D07-01",)}) == {"enable_thinking": False}
+
+    # 3) exam_finding_analysis strict schema (preserves thinking budget)
+    ana = analysis_rf({1: ("D07-01",)})
+    assert ana["type"] == "json_schema"
+    assert ana["json_schema"]["name"] == "lx0609_exam_finding_analysis"
+    jsonschema.validate(
+        {
+            "schema_version": ANALYSIS_SCHEMA,
+            "docs": [
+                {
+                    "event_position": 1,
+                    "course_doc_ref": "D07-01",
+                    "quote_type": "finding_linked",
+                    "course_fragment_ids": ["D07-01:C1"],
+                    "report_fragment_id": "E1:R1",
+                    "basis_fragment_ids": ["D07-01:C2"],
+                    "basis_relation": "same_finding",
+                }
+            ],
+        },
+        ana["json_schema"]["schema"],
+    )
+    assert _analysis_output_kwargs(_Capable()) == {"enable_thinking": True, "thinking_budget": 1000}
+
+    # 4) rule_009 strict schema (including empty course_refs) + prompt boundaries
+    r009_rf = _rule_009_response_format(("E01", "E02"), ("C01", "C02"))
+    assert r009_rf["type"] == "json_schema"
+    assert r009_rf["json_schema"]["name"] == "lx0609_rule_009_change_events"
+    jsonschema.validate(
+        {
+            "events": [
+                {
+                    "event_ref": "E01",
+                    "change_category": "exam_lab",
+                    "is_explicit_change": True,
+                    "corresponding_course_ref": "C01",
+                },
+                {
+                    "event_ref": "E02",
+                    "change_category": "exam_lab",
+                    "is_explicit_change": False,
+                    "corresponding_course_ref": "",
+                },
+            ]
+        },
+        r009_rf["json_schema"]["schema"],
+    )
+    r009_empty = _rule_009_response_format(("E01",), ())
+    assert r009_empty["json_schema"]["schema"]["properties"]["events"]["items"]["properties"]["corresponding_course_ref"]["enum"] == [""]
+    r009_prompt = _rule_009_semantic_prompt(
+        context="[external_event_ref=E01] 合成检验",
+        event_refs=("E01",),
+        course_refs=("C01",),
+        event_course_refs={"E01": ("C01",)},
+    )
+    assert "持续异常但较前次处于相近水平" in r009_prompt
+    assert "优先选择事件后最早记录该变化" in r009_prompt
+
+    # 5) 05-01-06 prompt forbids quoting consultation invitation headers alone
+    sp_prompt = _special_prompt(
+        (AntimicrobialUseEvent("E1", "美罗培南", "start", datetime(2026, 1, 2, 9, 0), ()),),
+        (WindowDocument("D1", "consultation_record", {}, datetime(2026, 1, 2, 10, 0), "合成会诊记录"),),
+        {"E1": ("D1",)},
+    )
+    assert "仅写邀请某科/医师会诊的导语或标题" in sp_prompt
