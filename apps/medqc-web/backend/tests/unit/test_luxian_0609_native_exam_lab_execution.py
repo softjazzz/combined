@@ -576,9 +576,12 @@ async def test_typed_strict_schema_client_receives_dynamic_schema_on_first_and_i
     )
 
     assert result.llm_call_count == 3  # 含 1 次 06-01-04 结果记录核对（替身未作答，回退主抽取）
-    assert len(client.response_formats) == 2
+    assert len(client.response_formats) == 3
     first_schema = client.response_formats[0]["json_schema"]
     retry_schema = client.response_formats[1]["json_schema"]
+    record_schema = client.response_formats[2]["json_schema"]
+    assert record_schema["name"] == "lx0609_exam_result_record"
+    assert record_schema["strict"] is True
     assert first_schema["strict"] is True
     assert retry_schema["strict"] is True
     assert first_schema["schema"]["additionalProperties"] is False

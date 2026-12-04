@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 from .exam_analysis_freeze import freeze_key, load_payload, save_payload
 from .exam_lab_fact_extraction import ExamLabTextProjection, events_for_family
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from .structured_output import structured_output_kwargs
+from .structured_output import structured_output_kwargs, supports_strict_json_schema
 from .transfusion_order_trigger import _json_response_object, _usage
 
 SCHEMA_VERSION = "lx0609-exam-finding-relevance-v1"
@@ -150,6 +150,39 @@ def _prompt(reports: Mapping[int, str], context: str) -> str:
     )
 
 
+def _response_format(expected_positions: Sequence[int]) -> dict[str, Any]:
+    positions = sorted(set(expected_positions))
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_exam_finding_relevance",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "events"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
+                    "events": {
+                        "type": "array",
+                        "minItems": len(positions),
+                        "maxItems": len(positions),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["event_position", "relevance"],
+                            "properties": {
+                                "event_position": {"type": "integer", "enum": positions},
+                                "relevance": {"type": "string", "enum": sorted(RELEVANCE_TO_HINT)},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _parse(response: Mapping[str, Any], expected: set[int]) -> dict[int, str]:
     choices = response.get("choices")
     if choices is not None:
@@ -212,9 +245,12 @@ async def classify_exam_finding_relevance(
         calls += 1
         try:
             from .exam_token_budget import generate as token_generate
+            options = structured_output_kwargs(llm_client)
+            if supports_strict_json_schema(llm_client):
+                options["response_format"] = _response_format(sorted(reports))
             response = await token_generate(llm_client,
                 attempt_prompt, recovery=bool(attempt), max_completion_tokens=MAX_COMPLETION_TOKENS, allow_length_retry=False,
-                **structured_output_kwargs(llm_client),
+                **options,
             )
         except Exception as error:
             from ..llm_token_budget import is_budget_error
