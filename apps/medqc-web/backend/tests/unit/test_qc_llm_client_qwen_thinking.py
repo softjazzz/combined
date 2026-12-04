@@ -67,6 +67,28 @@ def _response() -> dict[str, Any]:
         ),
         pytest.param(
             _config(
+                endpoint="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                provider_code="alibaba",
+                model="qwen4-35b-a3b",
+                enable_thinking=True,
+            ),
+            {"enable_thinking": True},
+            True,
+            id="alibaba-qwen4-enabled",
+        ),
+        pytest.param(
+            _config(
+                endpoint="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                provider_code="alibaba",
+                model="qwen4-35b-a3b",
+                enable_thinking=False,
+            ),
+            {"enable_thinking": False},
+            False,
+            id="alibaba-qwen4-disabled",
+        ),
+        pytest.param(
+            _config(
                 endpoint="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
                 provider_code="",
                 model="Qwen3.7-flash",
