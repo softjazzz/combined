@@ -26,7 +26,11 @@ from ..llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     redact_luxian_0609_patient_privacy,
 )
-from ..structured_output import structured_output_kwargs, supports_strict_json_schema
+from ..structured_output import (
+    structured_output_temperature,
+    supports_strict_json_schema,
+    supports_structured_disable_thinking,
+)
 from ..transfusion_order_trigger import _json_response_object
 from .shared import clean_text, response_text
 
@@ -472,9 +476,12 @@ def _output_options(llm_client: Rule077LLMClient, evidence_passages: Mapping[str
     # 01-02-02 属跨诊断临床逻辑核对，每份病历仅调用一次：对支持思考控制的能力客户端保留小预算思考，
     # 仅在声明支持 strict json_schema 时附加 response_format；测试替身保持空参数。
     options: dict[str, Any] = {}
-    if structured_output_kwargs(llm_client):
+    if supports_structured_disable_thinking(llm_client):
         options["enable_thinking"] = True
         options["thinking_budget"] = ANALYSIS_THINKING_BUDGET
+    temperature = structured_output_temperature(llm_client)
+    if temperature is not None:
+        options["temperature"] = temperature
     if not supports_strict_json_schema(llm_client):
         return options
     options["response_format"] = {

@@ -8,6 +8,7 @@ thinking 模式下模型偶尔把推理写进正文、JSON 前夹带分析，严
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -31,14 +32,36 @@ def supports_strict_json_schema(llm_client: Any) -> bool:
         return False
 
 
-def structured_output_kwargs(llm_client: Any) -> dict[str, Any]:
+def supports_structured_disable_thinking(llm_client: Any) -> bool:
     capability = getattr(llm_client, "supports_structured_disable_thinking", None)
     if not callable(capability):
         capability = getattr(llm_client, "supports_strict_json_schema", None)
     try:
-        supported = bool(capability()) if callable(capability) else False
+        return bool(capability()) if callable(capability) else False
     except Exception:
-        supported = False
-    if not supported:
-        return {}
-    return {"enable_thinking": False}
+        return False
+
+
+def structured_output_temperature(llm_client: Any) -> float | None:
+    getter = getattr(llm_client, "structured_output_temperature", None)
+    if not callable(getter):
+        return None
+    try:
+        value = getter()
+    except Exception:
+        return None
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and 0.0 <= value <= 2.0:
+        return float(value)
+    return None
+
+
+def structured_output_kwargs(llm_client: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if supports_structured_disable_thinking(llm_client):
+        kwargs["enable_thinking"] = False
+    temperature = structured_output_temperature(llm_client)
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    return kwargs
