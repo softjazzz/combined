@@ -269,8 +269,8 @@ async def test_codex_r4_core_counterexample_timeout_preserves_confirmed_defect_a
         llm_client=client,
     )
 
-    # 仅需语义核对的检查 2 调用模型，确定性 0 病程的检查 1 不送入模型。
-    assert execution.llm_call_count == 1
+    # 仅需语义核对的检查 2 调用模型，确定性 0 病程的检查 1 不送入模型（含 1 次并发启动的 06-01-02 专项核验调用）。
+    assert execution.llm_call_count == 2
     assert len(client.prompts) == 1
     assert "ZERO_NOTE_ONLY_MARKER" not in client.prompts[0]
 
@@ -320,7 +320,7 @@ async def test_codex_r4_invalid_output_preserves_confirmed_defect_and_labels_fai
         llm_client=client,
     )
 
-    assert execution.llm_call_count == 2
+    assert execution.llm_call_count == 3  # 含 1 次并发启动并已执行的 06-01-02 专项核验调用
     assert reduced.final_state.value == "non_compliant"
     assert final["status"] == "non_compliant"
     by_name = {
@@ -486,7 +486,7 @@ async def test_codex_r4_three_exam_mixed_defect_conflict_and_timeout() -> None:
         llm_client=client,
     )
 
-    assert execution.llm_call_count == 1
+    assert execution.llm_call_count == 2  # 含 1 次并发启动并已执行的 06-01-02 专项核验调用
     assert all("CONFLICT_EVENT2" not in prompt for prompt in client.prompts)
     assert reduced.final_state.value == "non_compliant"
     assert final["status"] == "non_compliant"

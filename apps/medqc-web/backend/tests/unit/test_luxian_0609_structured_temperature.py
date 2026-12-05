@@ -35,6 +35,8 @@ from app.services.qc_llm_client import SichuanQCLLMClient
 def _reset_settings_cache(monkeypatch):
     monkeypatch.delenv("LLM_STRUCTURED_TEMPERATURE", raising=False)
     monkeypatch.setenv("JWT_SECRET", "test-jwt-secret-for-unit-tests")
+    # 隔离本地开发 .env 中可能配置的 LLM_STRUCTURED_TEMPERATURE，保证“未设置”单测稳定可复现。
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     clear_settings_snapshot()
     yield
     clear_settings_snapshot()

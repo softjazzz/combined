@@ -1220,6 +1220,127 @@ def test_codex_req3_060102_incomplete_course_reason_end_to_end_final_display_rea
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("truncated", "time_incomplete", "scope_complete", "expected_final_reason"),
+    [
+        (True, False, True, "source_truncated"),
+        (False, True, True, "document_completion_time_missing"),
+        (False, False, False, "source_readiness_unproven"),
+    ],
+    ids=("present_out_of_window_truncated", "present_out_of_window_time_incomplete", "present_out_of_window_scope_unproven"),
+)
+def test_codex_060102_out_of_window_present_fact_uses_common_incomplete_course_reason(
+    truncated, time_incomplete, scope_complete, expected_final_reason
+):
+    """06-01-02 找到窗外检查理由且病程覆盖未知（无物理截断）时，不得误报 source_truncated。"""
+    from datetime import datetime
+
+    from app.services.luxian_0609.exam_lab_fact_extraction import (
+        ExamLabEventFact,
+        ExamLabSingleEvent,
+        ExamLabTextProjection,
+    )
+    from app.services.luxian_0609.exam_lab_result_mapping import (
+        build_exam_lab_rule_decision,
+    )
+    from app.services.luxian_0609.native_exam_lab_execution import _single_text_fact_outcome
+
+    rule_id = "LX0609-06-01-02"
+    rows = {
+        "exam_item_report": [
+            {
+                "document_id": "EXAM-CT-2",
+                "item_name": "胸部CT平扫",
+                "exam_time": "2026-11-20 10:00:00",
+                "report_time": "2026-11-20 12:00:00",
+                "report_conclusion": "双肺未见明显异常。",
+            }
+        ],
+        "daily_course_record": [
+            {
+                "document_id": "COURSE-OUT",
+                "record_time": "2026-11-21 15:00:00",
+                "record_content": "昨日因咳嗽行胸部CT平扫。",
+            }
+        ],
+    }
+    complete = ("exam_item_report", "exam_master", "inpat_nondrug_order", "daily_course_record", "first_course_record", "senior_course_record", "rescue_record") if scope_complete else ()
+    with material.activate(_auto_sources(rows, complete_sources=complete)):
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=(rule_id,),
+            institute_id="I",
+            patient_id="P",
+            visit_id="V",
+            source_schema=None,
+            created_at="2026-11-22T08:00:00+08:00",
+            evaluation_as_of_date="2026-11-22",
+            row_reader=_make_reader(rows),
+        )
+        exam_ref = build_material_document_refs("exam_item_report", rows["exam_item_report"])[0]
+        course_ref = build_material_document_refs("daily_course_record", rows["daily_course_record"])[0]
+        event = ExamLabSingleEvent(
+            family="exam",
+            document_refs=(exam_ref,),
+            exam_time=datetime(2026, 11, 20, 10, 0, 0),
+            report_time=datetime(2026, 11, 20, 12, 0, 0),
+            conflict_roles=frozenset(),
+            target_confirmed=True,
+            readable_text=True,
+            result_text_available=True,
+            order_time=datetime(2026, 11, 20, 9, 0, 0),
+            within_admission_window=False,
+        )
+        projection = ExamLabTextProjection(
+            context="胸部CT平扫",
+            document_refs=frozenset({exam_ref, course_ref}),
+            course_times={course_ref: datetime(2026, 11, 21, 15, 0, 0)},
+            imaging_event=event,
+            imaging_events=(event,),
+            course_time_incomplete=time_incomplete,
+            course_projection_truncated=truncated,
+            course_scope_complete=scope_complete,
+        )
+        fact = ExamLabEventFact(
+            rule_id=rule_id,
+            event_position=1,
+            applicability="applicable",
+            positive_state="unknown",
+            semantic_state="present",
+            evidence_refs=(exam_ref,),
+            course_doc_refs=(course_ref,),
+        )
+        outcome = _single_text_fact_outcome(
+            rule_id=rule_id,
+            fact=fact,
+            projection=projection,
+        )
+        allowed_keys = tuple(obs.source_key for obs in session.snapshot.observations)
+        decision = build_exam_lab_rule_decision(
+            outcome=outcome,
+            snapshot=session.snapshot,
+            allowed_source_keys=allowed_keys,
+            evaluator_version="exam-lab-authoritative-v1",
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=(decision,),
+            expected_rule_ids=(rule_id,),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )[0]
+        final = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced,
+            raw_customer_display_facts=None,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+
+    assert final["status"] == "data_gap"
+    assert final["reason_code"] == expected_final_reason
+    assert final["data_gap_details"]["reason_code"] == expected_final_reason
+    assert luxian_0609_customer_result_contract_holds(final)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("rule_id", ("LX0609-06-03-03", "LX0609-06-03-04"))
 def test_codex_req4_060303_and_060304_association_failed_clears_blank_missing_fields_without_fabricating(
     rule_id,

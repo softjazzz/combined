@@ -1306,3 +1306,71 @@ async def test_persistent_duplicate_action_fails_closed_after_single_retry():
     assert (outcome.status, outcome.reason, outcome.llm_call_count) == (
         "technical_error", "model_invalid_output", 3,
     )
+
+
+@pytest.mark.asyncio
+async def test_two_doc_mixed_proven_defect_and_persistent_duplicate_action_preserves_proven_defect():
+    """两份文书中第一份已独立证实缺陷、第二份连续两次重复动作时，经单次去重重试后保留第一份已证实缺陷。"""
+    docs = (
+        {"ref": "consultation_record-1", "text": "建议复查胸部CT。处理：暂未复查。"},
+        {"ref": "consultation_record-2", "text": "建议复查头颅CT。处理：已复查头颅CT。"},
+    )
+    two_doc_opinions = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查胸部CT"],
+                        "feedback_quotes": ["暂未复查"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查头颅CT"],
+                        "feedback_quotes": ["已复查头颅CT"],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    mixed_duplicate = {
+        "content": json.dumps(
+            {
+                "schema_version": record.SCHEMA_VERSION,
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "medications": [],
+                        "examinations": [item("复查胸部CT", "", "missing")],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "medications": [],
+                        "examinations": [
+                            item("复查头颅CT", "已复查头颅CT", "performed"),
+                            item("复查头颅CT", "已复查头颅CT", "performed"),
+                        ],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    client = Client(two_doc_opinions, mixed_duplicate, mixed_duplicate)
+
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason, outcome.llm_call_count) == (
+        "non_compliant", "requirement_violated", 3,
+    )
+    assert outcome.fact_refs == ("consultation_record-1",)

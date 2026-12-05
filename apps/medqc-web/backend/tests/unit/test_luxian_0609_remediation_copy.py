@@ -534,6 +534,62 @@ def test_rule_01_01_02_does_not_offer_verbatim_unchanged_chief_complaint_for_cop
     assert payload["verified_facts"]
 
 
+def test_rule_01_01_02_binds_duration_to_chief_complaint_symptom_not_other_disease() -> None:
+    """现病史含既往其他疾病时长与本次主诉时长时，必须绑定到主诉症状，绝不串用既往病时长。"""
+    frozen_mixed = {
+        "tables": {
+            "admission_record": [
+                {
+                    "document_id": "adm-mixed",
+                    "chief_complaint": "腹痛",
+                    "present_illness_history": "既往高血压5+年，此次腹痛2天。",
+                    "primary_diagnosis": "急性腹痛待查",
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-01-01-02"),
+        frozen_material=frozen_mixed,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is True
+    assert payload["copy_template"] is not None
+    assert payload["copy_template"]["base_text"] == "腹痛2天。"
+
+
+@pytest.mark.parametrize(
+    ("cc", "hpi"),
+    [
+        ("腹痛", "既往高血压5+年，糖尿病3年，今因不适来院就诊。"),
+        ("腹痛、发热", "腹痛3天，发热1天。"),
+        ("腹痛", "腹痛2天，加重5小时。"),
+    ],
+)
+def test_rule_01_01_02_blocks_copy_when_duration_attribution_is_ambiguous(cc: str, hpi: str) -> None:
+    """多病症或分阶段病程导致时长归属不清时，只给核对指引，不提供一键复制。"""
+    frozen_ambiguous = {
+        "tables": {
+            "admission_record": [
+                {
+                    "document_id": "adm-ambiguous",
+                    "chief_complaint": cc,
+                    "present_illness_history": hpi,
+                    "primary_diagnosis": "急性腹痛待查",
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-01-01-02"),
+        frozen_material=frozen_ambiguous,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is False
+    assert payload["copy_template"] is None
+    assert payload["copy_blocked_reason"] == "chief_complaint_requires_clinical_rewrite"
+
+
 def test_rule_04_02_08_conflict_free_vs_conflicting_vs_record_time_only() -> None:
     # 1. Conflict-free authoritative death time
     ok_payload = build_remediation_copy_payload(

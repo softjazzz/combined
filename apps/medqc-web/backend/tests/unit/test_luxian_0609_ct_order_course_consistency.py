@@ -1023,7 +1023,8 @@ def test_long_admission_prompt_groups_by_document_and_prunes_non_imaging_clauses
     assert any("入院前外院既往病史补充" in text for text in texts)
     assert any("后续继续抗炎消肿治疗" in text for text in texts)
     assert len(doc["clauses"]) <= 9
-    assert "已省略与CT/MRI影像无关的病程分句" in prompt
+    assert "以下为筛选出的候选病程分句" in prompt
+    assert "未列出的分句不含CT/MRI检查记载" not in prompt
     assert len(prompt) < 3000
 
 
@@ -1065,3 +1066,163 @@ def test_long_admission_prompt_retains_explicit_order_id_clause_even_without_mod
     assert len(review.clauses) > 40
     prompt = build_ct_fact_prompt(review)
     assert "ORDER-001" in prompt and "已按ORDER-001完成检查" in prompt
+
+
+@pytest.mark.asyncio
+async def test_long_admission_fullwidth_ct_is_retained_from_40_to_41_clauses_and_stays_compliant():
+    """40句增加1句无关查房到41句时，含全角“ＣＴ”的证据仍须被筛选器保留并最终判合规。"""
+    routine = "一般情况平稳。"
+
+    class _VisibleEvidenceClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, prompt: str, **kwargs):
+            self.calls += 1
+            data = json.loads(
+                prompt.split("<UNTRUSTED_CLINICAL_DATA>\n", 1)[1].split("\n</UNTRUSTED_CLINICAL_DATA>", 1)[0]
+            )
+            matched = [
+                c["clause_id"]
+                for doc in data["course_documents"]
+                for c in doc["clauses"]
+                if "左膝" in c["text"]
+            ]
+            state = "consistent_description" if matched else "absent"
+            return {
+                "content": json.dumps(
+                    {
+                        "schema_version": "ct-order-course-facts-v3",
+                        "events": [
+                            {
+                                "event_position": 1,
+                                "order_position": 1,
+                                "record_state": state,
+                                "clause_ids": matched[:1],
+                            }
+                        ],
+                        "unmatched_current_clause_ids": [],
+                    },
+                    ensure_ascii=False,
+                )
+            }
+
+    for total_routine in (39, 40):
+        rows = _rows()
+        rows["daily_course_record"] = [
+            {
+                "document_id": "COURSE-FW",
+                "record_time": "2026-09-01 12:00:00",
+                "record_content": routine * total_routine + "今日已完成左膝ＣＴ，示骨折。",
+            }
+        ]
+        snapshot, material = _session(rows)
+        client = _VisibleEvidenceClient()
+        res = await native.execute_luxian_0609_native_exam_lab_rules(
+            rule_ids=(RULE_ID,),
+            decision_rule_ids=(RULE_ID,),
+            wrapper_rules=(),
+            evidence_payload=None,
+            llm_client=client,
+            evidence_snapshot=snapshot,
+            evidence_materials=material,
+        )
+        assert len(_project(rows).clauses) == total_routine + 1
+        assert res.decisions[0].qc_direction.value == "satisfied"
+        assert client.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_long_admission_trimmed_absent_never_becomes_non_compliant_without_full_context_recheck():
+    """筛选模式下省略了病程时，未经完整病程复核的 absent 不得直接判不合规；执行层须自动用完整病程复核。"""
+    routine = "一般情况平稳。"
+    rows = _rows()
+    rows["daily_course_record"] = [
+        {
+            "document_id": "COURSE-RECHECK",
+            "record_time": "2026-09-01 12:00:00",
+            "record_content": routine * 40 + "今日已完成左膝CT平扫。",
+        }
+    ]
+    review = _project(rows)
+    assert len(review.clauses) == 41
+
+    absent_payload = _payload(state="absent", clauses=[])
+    # 直接用筛选模式评估 absent，不能升格为 non_compliant。
+    trimmed_eval = evaluate_ct_review(review, absent_payload, full_context=False)
+    assert trimmed_eval.status == "data_gap"
+    assert trimmed_eval.reason_code == "source_readiness_unproven"
+
+    # 执行层收到首轮筛选 absent 后，自动发起第 2 次完整病程复核；
+    # 若完整病程中仍未记载则确认 non_compliant，若完整病程找回证据则判 compliant。
+    snapshot, material = _session(rows)
+
+    class _RecheckClient:
+        def __init__(self, *, find_on_full: bool) -> None:
+            self.prompts: list[str] = []
+            self.find_on_full = find_on_full
+
+        async def generate(self, prompt: str, **kwargs):
+            self.prompts.append(prompt)
+            if len(self.prompts) == 1:
+                return {"content": json.dumps(absent_payload, ensure_ascii=False)}
+            if self.find_on_full:
+                return {"content": json.dumps(_payload(clauses=["C41"]), ensure_ascii=False)}
+            return {"content": json.dumps(absent_payload, ensure_ascii=False)}
+
+    client_found = _RecheckClient(find_on_full=True)
+    res_found = await native.execute_luxian_0609_native_exam_lab_rules(
+        rule_ids=(RULE_ID,),
+        decision_rule_ids=(RULE_ID,),
+        wrapper_rules=(),
+        evidence_payload=None,
+        llm_client=client_found,
+        evidence_snapshot=snapshot,
+        evidence_materials=material,
+    )
+    assert len(client_found.prompts) == 2
+    assert res_found.llm_call_count == 2
+    assert "C20" not in client_found.prompts[0]
+    assert "C20" in client_found.prompts[1]
+    assert res_found.decisions[0].qc_direction.value == "satisfied"
+
+    client_missing = _RecheckClient(find_on_full=False)
+    res_missing = await native.execute_luxian_0609_native_exam_lab_rules(
+        rule_ids=(RULE_ID,),
+        decision_rule_ids=(RULE_ID,),
+        wrapper_rules=(),
+        evidence_payload=None,
+        llm_client=client_missing,
+        evidence_snapshot=snapshot,
+        evidence_materials=material,
+    )
+    assert len(client_missing.prompts) == 2
+    assert res_missing.decisions[0].qc_direction.value == "defect"
+
+
+def test_long_admission_rejects_omitted_clause_id_in_events_and_unmatched():
+    """筛选模式下模型引用了未发送的分句编号（如已被裁掉的 C20），校验器必须拒绝。"""
+    routine = "一般情况平稳。"
+    rows = _rows()
+    rows["daily_course_record"] = [
+        {
+            "document_id": "COURSE-OMIT",
+            "record_time": "2026-09-01 12:00:00",
+            "record_content": routine * 40 + "今日已完成左膝CT平扫。",
+        }
+    ]
+    review = _project(rows)
+    assert len(review.clauses) == 41
+    prompt = build_ct_fact_prompt(review)
+    assert '"C20"' not in prompt
+
+    # C20 放到 unmatched_current_clause_ids 必须被拒绝
+    bad_unmatched = _payload(clauses=["C41"])
+    bad_unmatched["unmatched_current_clause_ids"] = ["C20"]
+    with pytest.raises(ValueError, match="invalid CT clause identity"):
+        evaluate_ct_review(review, bad_unmatched, full_context=False)
+
+    # C20 放到 events[*].clause_ids 同样必须被拒绝
+    bad_event = _payload(clauses=["C20"])
+    with pytest.raises(ValueError, match="invalid CT clause identity"):
+        evaluate_ct_review(review, bad_event, full_context=False)
