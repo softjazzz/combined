@@ -3355,7 +3355,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         llm_call_count += 1
 
                         async def generate_ct_response(*, full_context: bool = False) -> Mapping[str, Any]:
-                            prompt_text = build_ct_fact_prompt(ct_review, full_context=full_context)
+                            prompt_text = (
+                                build_ct_fact_prompt(ct_review, full_context=True)
+                                if full_context
+                                else build_ct_fact_prompt(ct_review)
+                            )
                             if _supports_strict_json_schema(llm_client):
                                 return await cast(_SinglePassCtClient, llm_client).generate(
                                     prompt_text,
