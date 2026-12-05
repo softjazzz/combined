@@ -86,10 +86,14 @@ _GENERIC_DATA_GAP_REASON_CODES = frozenset(
     }
 )
 
-_SYMPTOM_DURATION_RE = re.compile(
-    r"([^，。；;\n]{1,20}?\d+\s*(?:余?天|余?日|余?周|余?月|余?年|余?小时|h))"
+_DURATION_TOKEN = (
+    r"(?:(?:\d+(?:\.\d+)?\s*[+＋余多]*|半|数)\s*(?:个?月|余?天|余?日|余?周|余?年|余?小时|分钟|min|h))"
 )
-_HPI_TIME_RE = re.compile(r"(\d+\s*(?:余?天|余?日|余?周|余?月|余?年|余?小时))")
+_SYMPTOM_DURATION_RE = re.compile(
+    rf"([^，。；;\n]{{1,20}}?{_DURATION_TOKEN})",
+    re.IGNORECASE,
+)
+_HPI_TIME_RE = re.compile(rf"({_DURATION_TOKEN})", re.IGNORECASE)
 _SUPERIOR_TITLE_RE = re.compile(r"(?:主任医师|副主任医师|主治医师|上级医师|教授|科主任|医疗组长)")
 _DISCHARGE_APPROVAL_RE = re.compile(r"(?:同意出院|准予出院|可予出院|今日出院|办理出院|拟明日出院)")
 
@@ -690,26 +694,31 @@ def _build_group_a(
                 _fact_item(key="first_diagnosis", label="入院第一诊断", value=first_diag, source_ref=sref, source_label="入院记录诊断", record_time=rtime)
             )
 
-        # 仅从原主诉与现病史中提取已有症状与时长，绝不编造时长或为匹配第一诊断虚构症状
+        # 仅从原主诉与现病史中提取已有症状与时长，绝不编造时长或为匹配第一诊断虚构症状；
+        # 若原主诉本身已含时长（多因超长或与第一诊断不符触发质控）或现病史也无新时长，
+        # 不得把原样不合格主诉当作“待复制补写文字”提供复制，而是降级为核对指引。
         cc_has_duration = bool(_HPI_TIME_RE.search(cc))
         hpi_match = _SYMPTOM_DURATION_RE.search(hpi)
         hpi_time = _HPI_TIME_RE.search(hpi)
         synthesized = ""
-        if cc and cc_has_duration:
-            synthesized = cc.rstrip("。；;") + "。"
-        elif cc and hpi_time:
+        if cc and not cc_has_duration and hpi_time:
             synthesized = f"{cc.rstrip('。；;，,')}{hpi_time.group(1)}。"
-        elif hpi_match:
+        elif not cc and hpi_match:
             synthesized = f"{hpi_match.group(1).strip('，,。；;')}。"
+        elif cc and cc_has_duration:
+            warnings.append(
+                "原主诉已包含持续时间；若因主诉超长或与第一诊断线索不符触发质控，系统不会自动删改症状或原样复制不合格主诉，请医师结合现病史与第一诊断亲自精简或调整书写。"
+            )
         elif cc:
-            synthesized = cc.rstrip("。；;") + "。"
             warnings.append("原主诉与现病史均未明确记载持续时间，系统绝不编造病程时长，请医师据实核对补充。")
 
         if first_diag:
             warnings.append(
                 f"当前第一诊断为「{first_diag}」；系统不会为凑合第一诊断而虚构症状，如诊断方向与主诉线索需调整，请医师临床核实后再确认书写。"
             )
-        if synthesized:
+        norm_cc = re.sub(r"[\s。；;，,！!？?.]+$", "", cc)
+        norm_syn = re.sub(r"[\s。；;，,！!？?.]+$", "", synthesized)
+        if synthesized and norm_syn != norm_cc:
             can_copy = True
             copy_template = {
                 "kind": "static",
@@ -719,6 +728,9 @@ def _build_group_a(
                 "base_text": synthesized,
                 "template": "",
             }
+        elif cc:
+            can_copy = False
+            copy_blocked_reason = "chief_complaint_requires_clinical_rewrite"
         else:
             copy_blocked_reason = _snapshot_missing_reason(material_source)
             warnings.append("未读取到可核实的原主诉或现病史原文，无法整合补写文字。")
@@ -1581,7 +1593,7 @@ def _build_group_b(
                     verified_facts.append(_fact_item(key=f"pos_img_ev_{idx}", label=link["source_label"], value=link["excerpt"], source_ref=link["source_ref"], source_label=link["source_label"], record_time=link["record_time"]))
         if verified_facts:
             can_copy = True
-            finding_lead = verified_facts[0]["value"]
+            finding_lead = verified_facts[0]["value"].rstrip("。；;")
             confirm_fields = [
                 _confirm_field(
                     key="clinical_significance",
@@ -1633,7 +1645,7 @@ def _build_group_b(
                     verified_facts.append(_fact_item(key=f"pos_culture_ev_{idx}", label=link["source_label"], value=link["excerpt"], source_ref=link["source_ref"], source_label=link["source_label"], record_time=link["record_time"]))
         if verified_facts:
             can_copy = True
-            culture_lead = verified_facts[0]["value"]
+            culture_lead = verified_facts[0]["value"].rstrip("。；;")
             confirm_fields = [
                 _confirm_field(
                     key="clinical_judgment",

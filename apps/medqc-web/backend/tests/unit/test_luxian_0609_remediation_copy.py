@@ -501,11 +501,37 @@ def test_rule_01_01_02_never_fabricates_duration_or_invents_symptoms() -> None:
         frozen_material=frozen_no_duration,
         material_source="frozen_job_snapshot",
     )
-    assert payload["can_copy"] is True
-    assert payload["copy_template"]["base_text"] == "咳嗽。"
-    assert "左心衰竭" not in payload["copy_template"]["base_text"]
+    assert payload["can_copy"] is False
+    assert payload["copy_template"] is None
+    assert payload["copy_blocked_reason"] == "chief_complaint_requires_clinical_rewrite"
     assert any("绝不编造病程时长" in w for w in payload["warnings"])
     assert any("不会为凑合第一诊断" in w for w in payload["warnings"])
+
+
+def test_rule_01_01_02_does_not_offer_verbatim_unchanged_chief_complaint_for_copy() -> None:
+    """原主诉已含持续时间（如超长或与第一诊断不符）时，不得把原样不合格主诉作为待复制文字提供一键复制。"""
+    frozen_overlong = {
+        "tables": {
+            "admission_record": [
+                {
+                    "document_id": "adm-overlong",
+                    "chief_complaint": "反复咳嗽咳痰活动后呼吸困难5+年，加重伴发热1+小时。",
+                    "present_illness_history": "患者5年前出现咳嗽咳痰，1小时前加重伴发热。",
+                    "primary_diagnosis": "慢性阻塞性肺疾病急性加重",
+                }
+            ]
+        }
+    }
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item("LX0609-01-01-02"),
+        frozen_material=frozen_overlong,
+        material_source="frozen_job_snapshot",
+    )
+    assert payload["can_copy"] is False
+    assert payload["copy_template"] is None
+    assert payload["copy_blocked_reason"] == "chief_complaint_requires_clinical_rewrite"
+    assert any("原主诉已包含持续时间" in w for w in payload["warnings"])
+    assert payload["verified_facts"]
 
 
 def test_rule_04_02_08_conflict_free_vs_conflicting_vs_record_time_only() -> None:

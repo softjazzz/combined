@@ -95,3 +95,23 @@ async def test_wrapped_span_json_sends_only_redacted_valid_json():
 )
 def test_absent_or_unrecognized_sex_value_does_not_expand_name_inference(text):
     assert redact(text) == text
+
+
+def test_json_quoted_demographic_intro_without_patient_prefix_is_redacted():
+    """分句正文嵌入 JSON 字段值开头（如 "text": "张三，男，60岁"）时，无“患者”前缀也须正常脱敏。"""
+    payload = json.dumps(
+        {"clauses": [{"clause_id": "C71", "text": "张三，男，60岁，今日复查胸部CT。"}]},
+        ensure_ascii=False,
+    )
+    redacted = redact(payload, identity_values=("张三",))
+    assert "张三" not in redacted
+    parsed = json.loads(redacted)
+    assert parsed["clauses"][0]["text"] == "[患者姓名已脱敏]，男，60岁，今日复查胸部CT。"
+    assert redact(redacted, identity_values=("张三",)) == redacted
+
+    nested = json.dumps({"inner": payload}, ensure_ascii=False)
+    nested_redacted = redact(nested, identity_values=("张三",))
+    assert "张三" not in nested_redacted
+    assert json.loads(json.loads(nested_redacted)["inner"])["clauses"][0]["text"] == (
+        "[患者姓名已脱敏]，男，60岁，今日复查胸部CT。"
+    )
