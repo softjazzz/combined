@@ -10,8 +10,10 @@ import asyncio
 
 from ..llm_task_roles import task_role_call
 from collections import Counter
+from contextvars import ContextVar
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timedelta
+from functools import wraps
 import json
 import logging
 import sys
@@ -91,6 +93,7 @@ from .ct_order_course_consistency import (
     build_ct_fact_prompt,
     ct_fact_response_format,
     evaluate_ct_review,
+    needs_ct_full_context_verification,
     CtEvidenceBudgetExceeded,
 )
 from .native_execution import build_luxian_0609_native_result
@@ -1758,9 +1761,13 @@ def _single_text_fact_outcome(
         compliant = window is not None and any(
             window[0] <= item <= window[1] for item in course_times if item is not None
         )
-        if not compliant and (projection.course_projection_truncated or not projection.course_scope_complete):
+        if not compliant and (
+            projection.course_time_incomplete
+            or projection.course_projection_truncated
+            or not projection.course_scope_complete
+        ):
             return _ExamLabOutcome(
-                rule_id, "data_gap", "course_projection_incomplete", refs
+                rule_id, "data_gap", _incomplete_course_reason(rule_id, projection), refs
             )
         return _ExamLabOutcome(
             rule_id,
@@ -2632,12 +2639,34 @@ async def _extract_exam_lab_batch_uncached(
                 budget_rule_failures = dict.fromkeys(eligible_rule_ids, classify_luxian_0609_llm_call_failure(error))
             return None
 
-    async def _cancel_specialty_tasks(tasks: list[asyncio.Task]) -> None:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    accounted_specialty_tasks: set[asyncio.Task] = set()
+
+    def _account_specialty_outcome(task: asyncio.Task, check_outcome: Any) -> None:
+        nonlocal llm_call_count, prompt_tokens, completion_tokens, total_tokens, api_time
+        if task in accounted_specialty_tasks:
+            return
+        accounted_specialty_tasks.add(task)
+        if check_outcome is not None:
+            llm_call_count += check_outcome.llm_call_count
+            prompt_tokens += check_outcome.prompt_tokens
+            completion_tokens += check_outcome.completion_tokens
+            total_tokens += check_outcome.total_tokens
+            api_time += check_outcome.api_time
+
+    async def _finish_specialty_tasks(tasks: list[asyncio.Task], *, cancel_pending: bool) -> None:
+        pending = [task for task in tasks if task not in accounted_specialty_tasks]
+        if not pending:
+            return
+        if cancel_pending:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+        results = await asyncio.gather(*pending, return_exceptions=True)
+        for task, result in zip(pending, results):
+            if isinstance(result, tuple) and len(result) == 2:
+                _account_specialty_outcome(task, result[0])
+            else:
+                accounted_specialty_tasks.add(task)
 
     # 先创建主抽取任务再启动专项任务，确保顺序桩客户端的首个调用仍归主抽取；
     # 两者并发重叠执行，显著缩短单批冷跑关键路径。
@@ -2648,17 +2677,18 @@ async def _extract_exam_lab_batch_uncached(
     ]
     try:
         response = await main_task
-    except BaseException:
-        await _cancel_specialty_tasks([task for _, _, task in specialty_tasks])
-        raise
-    if response is None:
-        await _cancel_specialty_tasks([task for _, _, task in specialty_tasks])
-        return _ExamLabBatchResult(
-            facts=None, failure_reason="exam_lab_llm_failure", llm_call_count=llm_call_count,
-            budget_rule_failures=budget_rule_failures,
-            transport_rule_ids=frozenset(eligible_rule_ids),
-        )
-    else:
+        if response is None:
+            await _finish_specialty_tasks(
+                [task for _, _, task in specialty_tasks], cancel_pending=True
+            )
+            return _ExamLabBatchResult(
+                facts=None, failure_reason="exam_lab_llm_failure",
+                llm_call_count=llm_call_count, prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens, total_tokens=total_tokens,
+                api_time=api_time,
+                budget_rule_failures=budget_rule_failures,
+                transport_rule_ids=frozenset(eligible_rule_ids),
+            )
         prompt, completion, total, elapsed = _usage(response)
         prompt_tokens += prompt
         completion_tokens += completion
@@ -2886,20 +2916,11 @@ async def _extract_exam_lab_batch_uncached(
                 else:
                     unused_tasks.append(task)
             if unused_tasks:
-                await _cancel_specialty_tasks(unused_tasks)
+                await _finish_specialty_tasks(unused_tasks, cancel_pending=True)
             if active_checks:
-                try:
-                    check_outcomes = await asyncio.gather(*(task for _, _, task in active_checks))
-                except BaseException:
-                    await _cancel_specialty_tasks([task for _, _, task in active_checks])
-                    raise
-                for (rule_id, apply, _), (check_outcome, failures) in zip(active_checks, check_outcomes):
-                    if check_outcome is not None:
-                        llm_call_count += check_outcome.llm_call_count
-                        prompt_tokens += check_outcome.prompt_tokens
-                        completion_tokens += check_outcome.completion_tokens
-                        total_tokens += check_outcome.total_tokens
-                        api_time += check_outcome.api_time
+                check_outcomes = await asyncio.gather(*(task for _, _, task in active_checks))
+                for (rule_id, apply, task), (check_outcome, failures) in zip(active_checks, check_outcomes):
+                    _account_specialty_outcome(task, check_outcome)
                     budget_reason = getattr(check_outcome, "budget_failure_reason", None)
                     if failures or budget_reason:
                         budget_rule_failures[rule_id] = budget_reason or (
@@ -2964,7 +2985,12 @@ async def _extract_exam_lab_batch_uncached(
                     else:
                         text_facts = apply(text_facts, check_outcome)
         else:
-            await _cancel_specialty_tasks([task for _, _, task in specialty_tasks])
+            await _finish_specialty_tasks([task for _, _, task in specialty_tasks], cancel_pending=True)
+    finally:
+        if not main_task.done():
+            main_task.cancel()
+            await asyncio.gather(main_task, return_exceptions=True)
+        await _finish_specialty_tasks([task for _, _, task in specialty_tasks], cancel_pending=True)
     return _ExamLabBatchResult(
         facts=text_facts, rule_failures=isolated_rule_failures,
         budget_rule_failures=budget_rule_failures,
@@ -3073,9 +3099,34 @@ async def _extract_exam_lab_batches_legacy(
     ), requested_rule_count
 
 
+_MANAGED_EXAM_LAB_TASKS: ContextVar[list[asyncio.Task[Any]] | None] = ContextVar(
+    "_MANAGED_EXAM_LAB_TASKS",
+    default=None,
+)
+
+
+def _cleanup_managed_tasks(fn):
+    @wraps(fn)
+    async def _wrapped(*args, **kwargs):
+        tasks: list[asyncio.Task[Any]] = []
+        token = _MANAGED_EXAM_LAB_TASKS.set(tasks)
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _MANAGED_EXAM_LAB_TASKS.reset(token)
+            pending = [task for task in tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    return _wrapped
+
+
 @task_role_call("judgment_analysis")
 @budget_guarded_executor
 @exam_recovery_executor
+@_cleanup_managed_tasks
 async def execute_luxian_0609_native_exam_lab_rules(
     *,
     rule_ids: Sequence[str],
@@ -3291,7 +3342,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     if ct_frozen_payload is not None:
                         try:
                             evaluate_ct_review(ct_review, ct_frozen_payload)
-                            if any(item.get("record_state") == "unknown" for item in ct_frozen_payload["events"]):
+                            if (
+                                any(item.get("record_state") == "unknown" for item in ct_frozen_payload["events"])
+                                or needs_ct_full_context_verification(ct_review, ct_frozen_payload)
+                            ):
                                 ct_frozen_payload = None
                         except (TypeError, ValueError):
                             ct_frozen_payload = None
@@ -3300,16 +3354,17 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     elif ct_frozen_payload is None:
                         llm_call_count += 1
 
-                        async def generate_ct_response() -> Mapping[str, Any]:
+                        async def generate_ct_response(*, full_context: bool = False) -> Mapping[str, Any]:
+                            prompt_text = build_ct_fact_prompt(ct_review, full_context=full_context)
                             if _supports_strict_json_schema(llm_client):
                                 return await cast(_SinglePassCtClient, llm_client).generate(
-                                    build_ct_fact_prompt(ct_review),
+                                    prompt_text,
                                     response_format=ct_fact_response_format(ct_review),
                                     allow_length_retry=False,
                                     **structured_output_kwargs(llm_client),
                                 )
                             return await cast(_SinglePassCtClient, llm_client).generate(
-                                build_ct_fact_prompt(ct_review),
+                                prompt_text,
                                 allow_length_retry=False,
                             )
 
@@ -3317,6 +3372,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         # 模型输出，先发起调用，使它与 06-01-05 的异常相关性
                         # 前置判断及后续独立语义链重叠。
                         ct_response_task = asyncio.create_task(generate_ct_response())
+                        managed_tasks = _MANAGED_EXAM_LAB_TASKS.get()
+                        if managed_tasks is not None:
+                            managed_tasks.append(ct_response_task)
         for rule_id in selected:
             if rule_id not in typed_requested or rule_id in typed_processed:
                 continue
@@ -4162,13 +4220,51 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     ct_payload = json.loads(_response_text(ct_response))
                 except (TypeError, ValueError):
                     ct_model_failure = "exam_lab_llm_invalid_output"
+        ct_used_full_context = False
         if ct_model_failure is None:
             try:
-                ct_evaluation = evaluate_ct_review(ct_review, ct_payload)
+                ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=False)
             except CtEvidenceBudgetExceeded:
                 ct_model_failure = "ct_evidence_budget_exceeded"
             except (TypeError, ValueError):
                 ct_model_failure = "exam_lab_llm_invalid_output"
+        if (
+            ct_model_failure is None
+            and ct_response_task is not None
+            and llm_client is not None
+            and needs_ct_full_context_verification(ct_review, ct_payload)
+        ):
+            # 长病程筛选模式下若存在未覆盖的 absent，须用完整病程复核一次后才能形成最终判定。
+            llm_call_count += 1
+            try:
+                ct_full_response = await generate_ct_response(full_context=True)
+                used_prompt, used_completion, used_total, used_time = _usage(
+                    ct_full_response
+                )
+                prompt_tokens += used_prompt
+                completion_tokens += used_completion
+                total_tokens += used_total
+                api_time += used_time
+            except Exception as error:  # noqa: BLE001
+                from ..llm_token_budget import is_budget_error
+                from ..qc_execution_errors import safe_exception_failure
+
+                if is_budget_error(error):
+                    raise
+                ct_model_failure = safe_exception_failure(error)["reason_code"]
+            if ct_model_failure is None:
+                try:
+                    ct_payload = json.loads(_response_text(ct_full_response))
+                except (TypeError, ValueError):
+                    ct_model_failure = "exam_lab_llm_invalid_output"
+            if ct_model_failure is None:
+                try:
+                    ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=True)
+                    ct_used_full_context = True
+                except CtEvidenceBudgetExceeded:
+                    ct_model_failure = "ct_evidence_budget_exceeded"
+                except (TypeError, ValueError):
+                    ct_model_failure = "exam_lab_llm_invalid_output"
 
         display_count_before_ct = len(customer_display_facts)
         if ct_model_failure:
@@ -4180,7 +4276,18 @@ async def execute_luxian_0609_native_exam_lab_rules(
         else:
             if (ct_response_task is not None and isinstance(ct_payload, dict)
                     and all(item.get("record_state") != "unknown" for item in ct_payload.get("events", []))):
-                save_facts("ct_order_consistency", ct_freeze_key, ct_payload)
+                save_key = (
+                    fact_freeze_key(
+                        protocol="ct-order-course-validated-v1",
+                        prompt=build_ct_fact_prompt(ct_review, full_context=True),
+                        client=llm_client,
+                        materials=ct_review.freeze_material(),
+                        scope=evidence_snapshot.visit_ref,
+                    )
+                    if ct_used_full_context
+                    else ct_freeze_key
+                )
+                save_facts("ct_order_consistency", save_key, ct_payload)
             first_success_count += int(ct_review.needs_model)
             emit_typed(
                 CT_CONSISTENCY_RULE,

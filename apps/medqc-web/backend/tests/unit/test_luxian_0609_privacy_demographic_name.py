@@ -115,3 +115,27 @@ def test_json_quoted_demographic_intro_without_patient_prefix_is_redacted():
     assert json.loads(json.loads(nested_redacted)["inner"])["clauses"][0]["text"] == (
         "[患者姓名已脱敏]，男，60岁，今日复查胸部CT。"
     )
+
+
+def test_json_quoted_diagnosis_followed_by_male_patient_is_not_redacted_or_globally_replaced():
+    """JSON 引号后的病名如“高血压，男性患者”不得被误判为患者姓名或跨字段擦除诊断，同时真实已知姓名仍须脱敏。"""
+    payload = json.dumps(
+        {
+            "diagnosis": "高血压",
+            "clauses": [
+                {"clause_id": "C1", "text": "高血压，男性患者，今日因血压升高复诊。"},
+                {"clause_id": "C2", "text": "李四，男，62岁，今日复查胸部CT。"},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    redacted = redact(payload, identity_values=("李四",))
+    parsed = json.loads(redacted)
+    assert parsed["diagnosis"] == "高血压"
+    assert parsed["clauses"][0]["text"] == "高血压，男性患者，今日因血压升高复诊。"
+    assert parsed["clauses"][1]["text"] == "[患者姓名已脱敏]，男，62岁，今日复查胸部CT。"
+    assert "李四" not in redacted
+
+    # 无已知姓名上下文且正文位于行首时，同样不得把“高血压，男性患者”误判为姓名。
+    plain = "高血压，男性患者，今日因血压升高复诊。\n诊断：高血压"
+    assert redact(plain, identity_values=()) == plain

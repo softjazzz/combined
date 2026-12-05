@@ -1071,6 +1071,9 @@ async def _check_disposition_chunk(
                 len(documents) >= _SPLIT_FALLBACK_MIN_DOCS
                 or (issues and not action_retried)
             ):
+                # 混合多文书契约：单文书连续两次重复动作仍 fail-closed 报技术错误；
+                # 多文书分块中若部分文书已独立证实 non_compliant、另一文书重试仍重复动作，
+                # 通过 fallback 保留已独立证实的缺陷结论而非用局部格式错遮蔽真实缺陷。
                 for bad_ref in invalid_refs:
                     issues.append(_ReviewIssue(
                         "invalid document facts", f"ref={bad_ref}", bad_ref,

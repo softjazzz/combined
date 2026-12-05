@@ -200,7 +200,7 @@ async def test_persistent_cross_event_citation_is_failure_not_missing_field(monk
             {"schema_version": "wrong", "facts": []},
         ],
     )
-    assert result.llm_call_count == 3
+    assert result.llm_call_count == 4  # 含 1 次并发启动并已执行的 06-01-04 专项核验调用
     assert result.parse_failure_kinds == ("evidence_ref",)
     assert rows["LX0609-06-01-04"]["status"] == "technical_error"
     assert rows["LX0609-06-01-04"]["reason_code"] != "required_field_missing"
@@ -239,7 +239,7 @@ async def test_outer_schema_failure_cannot_bypass_citation_check_on_retry(monkey
     bad = _answer()
     bad["facts"][1]["course_doc_positions"] = [1]
     result, rows, _ = await _execute(monkeypatch, [{"schema_version": "wrong", "facts": []}, bad])
-    assert result.llm_call_count == 2
+    assert result.llm_call_count == 3  # 含 1 次并发启动并已执行的 06-01-04 专项核验调用
     assert rows["LX0609-06-01-04"]["status"] == "technical_error"
     assert rows["LX0609-06-01-05"]["status"] == "compliant"
     assert result.model_execution_stats["first_answer_success_rate"] == 0.0

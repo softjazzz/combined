@@ -307,22 +307,24 @@ def _event_orders(event: HandbookEvent) -> tuple[Mapping[str, Any], ...]:
 
 
 def _select_prompt_clauses(review: CtReviewInput) -> tuple[tuple[CourseClause, ...], int]:
-    """长病程提示词裁剪：仅保留影像/医嘱标识相关分句及其同文书前后上下文，不改变完整核对输入。"""
+    """长病程提示词筛选：按与校验器一致的全半角/检查名归一化保留影像相关分句及其同文书上下文。"""
     total = len(review.clauses)
     if total <= _PROMPT_FILTER_MIN_CLAUSES:
         return review.clauses, 0
 
     identifiers: set[str] = set()
     normalized_names: set[str] = set()
+    eligible_orders: list[tuple[HandbookEvent, int]] = []
     for position in review.eligible_positions:
         event = review.events[position - 1]
         orders = _event_orders(event)
         if len(orders) == 1 and event.key and not event.key.startswith("order:"):
-            identifiers.add(event.key)
-        for row in orders:
+            identifiers.add(unicodedata.normalize("NFKC", event.key))
+        for order_position, row in enumerate(orders, 1):
+            eligible_orders.append((event, order_position))
             order_id = str(row.get("order_id") or "")
             if order_id and not order_id.startswith("order:"):
-                identifiers.add(order_id)
+                identifiers.add(unicodedata.normalize("NFKC", order_id))
             normalized = _normalized_name(row.get("order_name"))
             if normalized:
                 normalized_names.add(normalized)
@@ -333,15 +335,20 @@ def _select_prompt_clauses(review: CtReviewInput) -> tuple[tuple[CourseClause, .
     )
 
     def _is_relevant(clause: CourseClause) -> bool:
-        text = clause.text
-        if target_name("exam", text) or _PROMPT_IMAGING_SIGNAL_RE.search(text):
+        nfkc_text = unicodedata.normalize("NFKC", clause.text)
+        if target_name("exam", nfkc_text) or _PROMPT_IMAGING_SIGNAL_RE.search(nfkc_text):
             return True
-        if id_patterns and any(pattern.search(text) for pattern in id_patterns):
+        if id_patterns and any(pattern.search(nfkc_text) for pattern in id_patterns):
             return True
         if normalized_names:
-            norm_text = _normalized_name(text)
+            norm_text = _normalized_name(nfkc_text)
             if any(name in norm_text for name in normalized_names):
                 return True
+        if any(
+            _has_explicit_order_description(event, order_position, (clause,))
+            for event, order_position in eligible_orders
+        ):
+            return True
         return False
 
     grouped: list[list[CourseClause]] = []
@@ -366,14 +373,43 @@ def _select_prompt_clauses(review: CtReviewInput) -> tuple[tuple[CourseClause, .
             # 保留命中影像文书的开头及前置出处/段落锚点（如院外、门急诊、入院前、既往），避免长首次病程丢失检查来源上下文。
             keep_indices.update(range(min(_PROMPT_DOC_HEAD_CLAUSES, doc_len)))
             for idx in range(last_hit):
-                if idx not in keep_indices and _PROMPT_PROVENANCE_ANCHOR_RE.search(doc_clauses[idx].text):
+                if idx not in keep_indices and _PROMPT_PROVENANCE_ANCHOR_RE.search(
+                    unicodedata.normalize("NFKC", doc_clauses[idx].text)
+                ):
                     keep_indices.add(idx)
         for idx in sorted(keep_indices):
             kept.append(doc_clauses[idx])
     return tuple(kept), total - len(kept)
 
 
-def build_ct_fact_prompt(review: CtReviewInput) -> str:
+def ct_prompt_omits_clauses(review: CtReviewInput) -> bool:
+    """判断常规筛选提示词是否省略了部分病程分句。"""
+    return _select_prompt_clauses(review)[1] > 0
+
+
+def needs_ct_full_context_verification(
+    review: CtReviewInput, payload: Mapping[str, Any] | None,
+) -> bool:
+    """长病程筛选模式下若存在未被同事件兄弟医嘱覆盖的 absent，须用完整病程复核后才能定性。"""
+    if not review.needs_model or not ct_prompt_omits_clauses(review):
+        return False
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("events"), list):
+        return False
+    described_events = {
+        item.get("event_position")
+        for item in payload["events"]
+        if isinstance(item, Mapping)
+        and item.get("record_state") in {"consistent_description", "contradictory_description"}
+    }
+    return any(
+        isinstance(item, Mapping)
+        and item.get("record_state") == "absent"
+        and item.get("event_position") not in described_events
+        for item in payload["events"]
+    )
+
+
+def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -> str:
     catalog = []
     for position in review.eligible_positions:
         event = review.events[position - 1]
@@ -395,7 +431,9 @@ def build_ct_fact_prompt(review: CtReviewInput) -> str:
                 for key in ("exam_time", "exam_datetime", "performed_datetime") if row.get(key)
             )),
         })
-    selected_clauses, omitted_count = _select_prompt_clauses(review)
+    selected_clauses, omitted_count = (
+        (review.clauses, 0) if full_context else _select_prompt_clauses(review)
+    )
     grouped_documents: list[tuple[tuple[int, str, str], list[dict[str, str]]]] = []
     for clause in selected_clauses:
         doc_key = (clause.document_position, clause.source, clause.record_time)
@@ -415,7 +453,7 @@ def build_ct_fact_prompt(review: CtReviewInput) -> str:
         ],
     }
     omission_note = (
-        "已省略与CT/MRI影像无关的病程分句，未列出的分句不含CT/MRI检查记载；若下列分句中未见对应检查，标absent而非unknown。"
+        "以下为筛选出的候选病程分句；请仅依据下列分句核对，未见对应检查时标absent，系统将在必要时结合完整病程复核。"
         if omitted_count > 0
         else ""
     )
@@ -693,19 +731,28 @@ def _before_current_stay(review: CtReviewInput, clause: CourseClause) -> bool:
     return bool(record_days) and bool(mentioned) and max(mentioned) < min(record_days)
 
 
-def evaluate_ct_review(review: CtReviewInput, payload: Mapping[str, Any] | None = None) -> HandbookEvaluation:
-    """响应必须覆盖整批事件；不把模型失败当作资料缺失。"""
+def evaluate_ct_review(
+    review: CtReviewInput,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    full_context: bool = False,
+) -> HandbookEvaluation:
+    """响应必须覆盖整批事件；引用严格限定在本次实际发送的分句集合内，不把模型失败当作资料缺失。"""
     if review.reference_budget_exceeded:
         raise CtEvidenceBudgetExceeded("CT evidence exceeds RuleDecision reference budget")
     findings = dict(review.initial_findings)
     extras: list[HandbookFinding] = []
     order_bindings: list[tuple[int, int, str, str, tuple[str, ...], tuple[CourseClause, ...]]] = []
     clause_map = {item.clause_id: item for item in review.clauses}
+    sent_clauses, omitted_count = (
+        (review.clauses, 0) if full_context else _select_prompt_clauses(review)
+    )
+    allowed_clause_ids = {item.clause_id for item in sent_clauses}
 
     def cited(value: Any, *, maximum: int) -> tuple[CourseClause, ...]:
         if not isinstance(value, list) or len(value) > maximum or any(type(item) is not str for item in value):
             raise ValueError("invalid CT clause references")
-        if len(value) != len(set(value)) or any(item not in clause_map for item in value):
+        if len(value) != len(set(value)) or any(item not in allowed_clause_ids for item in value):
             raise ValueError("invalid CT clause identity")
         return tuple(clause_map[item] for item in value)
 
@@ -767,6 +814,9 @@ def evaluate_ct_review(review: CtReviewInput, payload: Mapping[str, Any] | None 
                     tuple(HandbookFinding(_ISSUE_STATES[item], item) for item, _ in siblings), True
                 )
                 issue, clauses = next(item for item in siblings if _ISSUE_STATES[item[0]] == status)
+            elif state == "absent" and omitted_count > 0 and issue == "course_record_missing":
+                # 筛选模式下省略了部分病程，未经完整病程复核的 absent 不得直接升格为医生缺陷。
+                issue = "source_scope_incomplete"
             event = review.events[position - 1]
             refs = tuple(dict.fromkeys((*event.refs, *(clause.document_ref for clause in clauses))))
             order_findings.setdefault(position, []).append(HandbookFinding(_ISSUE_STATES[issue], issue, refs, event.name))

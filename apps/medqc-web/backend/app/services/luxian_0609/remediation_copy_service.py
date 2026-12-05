@@ -94,8 +94,97 @@ _SYMPTOM_DURATION_RE = re.compile(
     re.IGNORECASE,
 )
 _HPI_TIME_RE = re.compile(rf"({_DURATION_TOKEN})", re.IGNORECASE)
+_CC_SPLIT_RE = re.compile(r"[、，,。；;及和与伴并\s]+")
+_CC_LEADING_MODIFIER_RE = re.compile(
+    r"^(?:反复|阵发性|间断性?|持续性?|发作性?|突发|渐进性?|活动后|劳累后|餐后|夜间|自觉|因|出现)+"
+)
+_HPI_CLAUSE_SPLIT_RE = re.compile(r"[。；;\n，,]+")
+_HPI_PROGRESSION_START_RE = re.compile(
+    r"^(?:此次|本次|近|近期)?(?:加重|再发|复发|加剧|明显加重|缓解|好转|伴|伴有|伴随|并|继而|后出现)"
+)
+_HPI_PAST_PREFIX_RE = re.compile(r"^(?:既往|平素|素有|有.{0,6}病史|确诊|诊断为)")
 _SUPERIOR_TITLE_RE = re.compile(r"(?:主任医师|副主任医师|主治医师|上级医师|教授|科主任|医疗组长)")
 _DISCHARGE_APPROVAL_RE = re.compile(r"(?:同意出院|准予出院|可予出院|今日出院|办理出院|拟明日出院)")
+
+
+def _extract_cc_symptom_tokens(cc: str) -> list[str]:
+    cleaned_cc = re.sub(r"[\s。；;，,！!？?.]+$", "", cc).strip()
+    if not cleaned_cc:
+        return []
+    tokens: list[str] = []
+    for raw_part in _CC_SPLIT_RE.split(cleaned_cc):
+        part = raw_part.strip()
+        if not part:
+            continue
+        stripped = _CC_LEADING_MODIFIER_RE.sub("", part).strip()
+        for candidate in (stripped, part):
+            if len(candidate) >= 2 and candidate not in tokens:
+                tokens.append(candidate)
+    if len(cleaned_cc) >= 2 and cleaned_cc not in tokens:
+        tokens.append(cleaned_cc)
+    if not tokens:
+        tokens.append(cleaned_cc)
+    return tokens
+
+
+def _extract_bound_hpi_duration(cc: str, hpi: str) -> tuple[str, bool]:
+    """仅提取能明确绑定到原主诉症状的单一病程时长，避免串用既往史/其他病症时长。
+
+    返回值: (bound_duration, has_any_hpi_duration)
+    """
+    if not hpi:
+        return "", False
+    cc_tokens = _extract_cc_symptom_tokens(cc)
+    if not cc_tokens:
+        return "", bool(_HPI_TIME_RE.search(hpi))
+
+    clauses = [clause.strip() for clause in _HPI_CLAUSE_SPLIT_RE.split(hpi) if clause.strip()]
+    bound_durations: list[str] = []
+    bound_indices: list[int] = []
+    unbound_clauses: list[tuple[int, str]] = []
+    has_any_duration = False
+
+    for idx, clause in enumerate(clauses):
+        matches = [m.group(1).strip() for m in _HPI_TIME_RE.finditer(clause)]
+        if not matches:
+            continue
+        has_any_duration = True
+        if any(token in clause for token in cc_tokens):
+            if len(matches) != 1:
+                return "", True
+            bound_durations.append(matches[0])
+            bound_indices.append(idx)
+        else:
+            unbound_clauses.append((idx, clause))
+
+    if not bound_durations or len(set(bound_durations)) != 1:
+        return "", has_any_duration
+    first_bound = bound_indices[0]
+    if any(
+        u_idx > first_bound and _HPI_PROGRESSION_START_RE.search(u_clause)
+        for u_idx, u_clause in unbound_clauses
+    ):
+        return "", has_any_duration
+    return bound_durations[0], has_any_duration
+
+
+def _extract_unambiguous_hpi_symptom_duration(hpi: str) -> str:
+    """原主诉为空时，仅在现病史存在唯一非既往史症状+时长分句时提取。"""
+    if not hpi:
+        return ""
+    clauses = [clause.strip() for clause in _HPI_CLAUSE_SPLIT_RE.split(hpi) if clause.strip()]
+    matches: list[tuple[int, str]] = []
+    for idx, clause in enumerate(clauses):
+        if _HPI_PAST_PREFIX_RE.search(clause):
+            continue
+        found = list(_SYMPTOM_DURATION_RE.finditer(clause))
+        if len(found) > 1:
+            return ""
+        if len(found) == 1:
+            matches.append((idx, found[0].group(1).strip("，,。；;")))
+    if len(matches) != 1:
+        return ""
+    return matches[0][1]
 
 
 def _normalize_status(item: Mapping[str, Any]) -> str:
@@ -694,20 +783,24 @@ def _build_group_a(
                 _fact_item(key="first_diagnosis", label="入院第一诊断", value=first_diag, source_ref=sref, source_label="入院记录诊断", record_time=rtime)
             )
 
-        # 仅从原主诉与现病史中提取已有症状与时长，绝不编造时长或为匹配第一诊断虚构症状；
-        # 若原主诉本身已含时长（多因超长或与第一诊断不符触发质控）或现病史也无新时长，
-        # 不得把原样不合格主诉当作“待复制补写文字”提供复制，而是降级为核对指引。
+        # 仅从原主诉与现病史中提取已有症状与明确归属该症状的时长，绝不编造时长、
+        # 绝不把既往史/其他病症时长串用到当前主诉，也不为匹配第一诊断虚构症状；
+        # 若原主诉本身已含时长、多病症归属不清或现病史无明确可绑定时长，降级为核对指引。
         cc_has_duration = bool(_HPI_TIME_RE.search(cc))
-        hpi_match = _SYMPTOM_DURATION_RE.search(hpi)
-        hpi_time = _HPI_TIME_RE.search(hpi)
+        bound_duration, hpi_has_any_duration = _extract_bound_hpi_duration(cc, hpi)
+        unambiguous_hpi_phrase = "" if cc else _extract_unambiguous_hpi_symptom_duration(hpi)
         synthesized = ""
-        if cc and not cc_has_duration and hpi_time:
-            synthesized = f"{cc.rstrip('。；;，,')}{hpi_time.group(1)}。"
-        elif not cc and hpi_match:
-            synthesized = f"{hpi_match.group(1).strip('，,。；;')}。"
+        if cc and not cc_has_duration and bound_duration:
+            synthesized = f"{cc.rstrip('。；;，,')}{bound_duration}。"
+        elif not cc and unambiguous_hpi_phrase:
+            synthesized = f"{unambiguous_hpi_phrase}。"
         elif cc and cc_has_duration:
             warnings.append(
                 "原主诉已包含持续时间；若因主诉超长或与第一诊断线索不符触发质控，系统不会自动删改症状或原样复制不合格主诉，请医师结合现病史与第一诊断亲自精简或调整书写。"
+            )
+        elif cc and hpi_has_any_duration:
+            warnings.append(
+                "现病史中存在多段病程或时长归属不够明确，系统不会自动拼接以免串用其他疾病时长，请医师核对后手动补充主诉持续时间。"
             )
         elif cc:
             warnings.append("原主诉与现病史均未明确记载持续时间，系统绝不编造病程时长，请医师据实核对补充。")
