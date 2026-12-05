@@ -98,8 +98,20 @@ async def _execute(
         ),
         evaluation_horizon_rows=({"horizon_date": "2026-04-30"},),
     )
+    class _MainOnlyClient(_Client):
+        def __init__(self, outputs: list[object]) -> None:
+            super().__init__(outputs)
+            self.specialty_call_options: list[dict] = []
+
+        async def generate(self, prompt: str, **kwargs) -> dict:
+            # 专项核验与主抽取并发启动；本文件仅向主抽取提供预设应答，专项核验保持未作答回退。
+            if "你是泸县0609检查检验事实抽取器" not in prompt:
+                self.specialty_call_options.append(dict(kwargs))
+                raise IndexError("specialty stub unconfigured")
+            return await super().generate(prompt, **kwargs)
+
     rule_ids = ("LX0609-06-01-04", "LX0609-06-01-05")
-    client = _Client(answers)
+    client = _MainOnlyClient(answers)
     result = await native.execute_luxian_0609_native_exam_lab_rules(
         rule_ids=rule_ids,
         wrapper_rules=[_wrapper(rule) for rule in rule_ids],
@@ -149,7 +161,9 @@ async def test_cross_event_citation_recovers_with_event_isolated_context(monkeyp
         {},
         {"enable_thinking": False},
         {"enable_thinking": False},
-        # 06-01-04 结果记录核对（严格 JSON 抽取，限制输出长度）。
+    ]
+    assert client.specialty_call_options == [
+        # 06-01-04 结果记录核对（并发启动，严格 JSON 抽取，限制输出长度）。
         {"allow_length_retry": False, "max_completion_tokens": 4096},
     ]
 
@@ -167,9 +181,9 @@ async def test_complex_assessment_event_recovery_keeps_configured_thinking(monke
     assert result.llm_call_count == 4  # 含 1 次 06-01-04 结果记录核对（替身未作答：专项未核实，06-01-04 保留资料不足，用户口径 2026-11-08）
     assert rows["LX0609-06-01-04"]["status"] == "data_gap"
     assert rows["LX0609-06-01-05"]["status"] == "compliant"
-    assert client.call_options == [
-        {}, {}, {},
-        # 06-01-04 结果记录核对（严格 JSON 抽取，限制输出长度）。
+    assert client.call_options == [{}, {}, {}]
+    assert client.specialty_call_options == [
+        # 06-01-04 结果记录核对（并发启动，严格 JSON 抽取，限制输出长度）。
         {"allow_length_retry": False, "max_completion_tokens": 4096},
     ]
 
