@@ -155,6 +155,8 @@ const BLOCKED_REASON_LABELS: Record<string, string> = {
   missing_required_facts: '当前已核实资料不足以拼装可靠复制内容，请先查看依据并按实际诊疗补写。',
   insufficient_verified_evidence:
     '当前已核实资料不足以拼装可靠复制内容，请先查看依据并按实际诊疗补写。',
+  chief_complaint_requires_clinical_rewrite:
+    '当前主诉需要医师结合现病史与第一诊断进行临床精简或调整，系统不会原样复制不合格主诉或虚构症状时长，请参考上方依据手工修改。',
   guidance_only_rule: '本条规则仅提供核对指引，不提供一键复制。',
 }
 
