@@ -1263,3 +1263,46 @@ def test_unexpected_opinion_quote_on_non_target_raises_review_violation():
     }
     with pytest.raises(record._ReviewViolation, match="unexpected role text"):
         record.parse_opinions(raw, docs)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_action_triggers_single_review_retry_and_recovers(caplog):
+    """第二阶段单文书重复列出同一 action_quote 时，经定向去重补核一次即可恢复正常结论。"""
+    docs = documents("建议复查胸部CT。处理：暂未复查。")
+    duplicate_resp = response(
+        examinations=[
+            item("复查胸部CT", "", "missing"),
+            item("复查胸部CT", "", "missing"),
+        ]
+    )
+    clean_resp = response(examinations=[item("复查胸部CT", "", "missing")])
+    client = Client(opinions("建议复查胸部CT", "暂未复查"), duplicate_resp, clean_resp)
+
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason, outcome.llm_call_count) == (
+        "non_compliant", "requirement_violated", 3,
+    )
+    assert outcome.fact_refs == ("consultation_record-1",)
+    assert "duplicate action" in client.prompts[2]
+    messages = [r.getMessage() for r in caplog.records if r.name == record.__name__]
+    assert any("review_codes=duplicate_action" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_persistent_duplicate_action_fails_closed_after_single_retry():
+    """定向去重补核一次后仍重复列出同一 action_quote 时，单文书保持 fail-closed 技术错误。"""
+    docs = documents("建议复查胸部CT。处理：已复查胸部CT。")
+    duplicate_resp = response(
+        examinations=[
+            item("复查胸部CT", "已复查胸部CT", "performed"),
+            item("复查胸部CT", "已复查胸部CT", "performed"),
+        ]
+    )
+    client = Client(opinions("建议复查胸部CT", "已复查胸部CT"), duplicate_resp, duplicate_resp)
+
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason, outcome.llm_call_count) == (
+        "technical_error", "model_invalid_output", 3,
+    )

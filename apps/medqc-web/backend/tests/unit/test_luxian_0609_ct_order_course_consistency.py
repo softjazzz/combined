@@ -981,3 +981,87 @@ def test_unmatched_clause_dated_before_current_stay_is_not_current_exam():
 ])
 def test_unmatched_clause_on_or_after_stay_or_undated_still_blocks(text):
     assert evaluate_ct_review(_dated_review(text), _unmatched_only("C1")).status == "data_gap"
+
+
+def test_long_admission_prompt_groups_by_document_and_prunes_non_imaging_clauses():
+    """长病程提示词按文书分组并裁剪无关日常查房分句，保留影像分句及其前后上下文且不改变完整输入分句数。"""
+    rows = _rows()
+    routine = "患者一般情况可，饮食睡眠正常，生命体征平稳，双肺呼吸音清。"
+    rows["daily_course_record"] = [
+        {
+            "document_id": "COURSE-1",
+            "record_time": "2026-09-01 09:00:00",
+            "record_content": routine * 30,
+        },
+        {
+            "document_id": "COURSE-2",
+            "record_time": "2026-09-02 09:00:00",
+            "record_content": (
+                routine * 15
+                + "入院前外院既往病史补充。"
+                + "今日已完成左膝CT平扫。"
+                + "后续继续抗炎消肿治疗。"
+                + routine * 15
+            ),
+        },
+    ]
+    review = _project(rows)
+    assert review.complete and review.needs_model
+    assert len(review.clauses) == 63
+
+    prompt = build_ct_fact_prompt(review)
+    data = json.loads(
+        prompt.split("<UNTRUSTED_CLINICAL_DATA>\n", 1)[1].split("\n</UNTRUSTED_CLINICAL_DATA>", 1)[0]
+    )
+    assert "course_documents" in data
+    assert len(data["course_documents"]) == 1
+    doc = data["course_documents"][0]
+    assert doc["document_position"] == 2
+    assert doc["source"] == "daily_course_record"
+    texts = [item["text"] for item in doc["clauses"]]
+    assert any("左膝CT平扫" in text for text in texts)
+    assert any("入院前外院既往病史补充" in text for text in texts)
+    assert any("后续继续抗炎消肿治疗" in text for text in texts)
+    assert len(doc["clauses"]) <= 9
+    assert "已省略与CT/MRI影像无关的病程分句" in prompt
+    assert len(prompt) < 3000
+
+
+def test_long_admission_prompt_keeps_distant_provenance_header_before_ct_clause():
+    """长首次病程中距离 CT 分句较远的“院外/门急诊”段落出处句仍须保留，防止误判为本次住院检查。"""
+    rows = {
+        "first_course_record": [
+            {
+                "document_id": "FIRST-1",
+                "record_time": "2026-09-01 10:00:00",
+                "record_content": (
+                    "患者因咳嗽入院。"
+                    + "以下为入院前外院急诊辅助检查汇总。"
+                    + "生命体征平稳，双肺呼吸音粗。" * 45
+                    + "2026-09-01胸部CT示双肺少许渗出。"
+                ),
+            }
+        ],
+    }
+    review = _project(rows)
+    assert len(review.clauses) > 40
+    prompt = build_ct_fact_prompt(review)
+    assert "以下为入院前外院急诊辅助检查汇总" in prompt
+    assert "2026-09-01胸部CT示双肺少许渗出" in prompt
+
+
+def test_long_admission_prompt_retains_explicit_order_id_clause_even_without_modality_word():
+    """即便分句仅写了医嘱号未写CT/MRI字样，长病程裁剪仍必须保留该分句。"""
+    rows = _rows()
+    routine = "患者生命体征平稳，继续观察治疗。"
+    rows["daily_course_record"] = [
+        {
+            "document_id": "COURSE-1",
+            "record_time": "2026-09-01 10:00:00",
+            "record_content": routine * 45 + "已按ORDER-001完成检查，结果待回。" + routine * 5,
+        }
+    ]
+    review = _project(rows)
+    assert len(review.clauses) > 40
+    prompt = build_ct_fact_prompt(review)
+    assert "ORDER-001" in prompt and "已按ORDER-001完成检查" in prompt

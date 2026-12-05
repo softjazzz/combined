@@ -257,6 +257,8 @@ class _ReviewViolation(ValueError):
             "merged followup action": "merged_followup_action",
             "generic feedback hint": "generic_feedback_hint",
             "unexpected role text": "unexpected_role_text",
+            "duplicate action": "duplicate_action",
+            "invalid document facts": "invalid_document_facts",
         }
         return ",".join(sorted({codes.get(issue.reason, "other_review_issue") for issue in self.issues}))
 
@@ -346,7 +348,7 @@ def build_prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         "继续上述药物治疗仅在所指方案唯一明确时可计入，referent_quote摘所指原话，否则为空。"
         "所有引文不超过240字，不得拼接或改写。missing的feedback_quote为空；generic须引用笼统回应；"
         "generic/missing/unknown的referent_quote为空。\n"
-        "每个ref恰好一次，每项动作只放一类；非目标或无具体动作时四类均为空数组。"
+        "每个ref恰好一次，同一动作原文不得重复列出且只放一类；非目标或无具体动作时四类均为空数组。"
         "\nROLE_FACTS_JSON="
         + json.dumps(
             [
@@ -424,6 +426,7 @@ def _parse_facts(
         raise _ReviewViolation(issues)
     outcomes = []
     invalid = False
+    non_reviewable_invalid = False
     for item in items:
         ref = item["ref"]
         try:
@@ -432,8 +435,10 @@ def _parse_facts(
                 (expected[ref],), {ref: roles[ref]}, review_issues=review_issues,
                 rechecked=rechecked,
             ))
-        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
             invalid = True
+            if str(error) != "duplicate action":
+                non_reviewable_invalid = True
             if invalid_refs is not None:
                 invalid_refs.append(ref)
     defects = tuple(ref for item in outcomes if item.status == "non_compliant" for ref in item.fact_refs)
@@ -443,6 +448,8 @@ def _parse_facts(
             generic_feedback_refs=tuple(ref for item in outcomes for ref in item.generic_feedback_refs),
         )
     if invalid:
+        if review_issues and not non_reviewable_invalid:
+            raise _ReviewViolation(review_issues)
         raise ValueError("invalid document facts")
     for state, reason in (("data_gap", "semantic_extraction_unresolved"), ("compliant", "requirement_satisfied")):
         matching = [item for item in outcomes if item.status == state]
@@ -574,6 +581,13 @@ def _parse_document_facts(
                 )
             key = _normalized(action)
             if key in actions:
+                if review_issues is not None:
+                    review_issues.append(_ReviewIssue(
+                        "duplicate action",
+                        position + ".action_quote",
+                        action,
+                        "同一动作原文不得重复列出；请去重，每项独立建议只保留一条",
+                    ))
                 raise ValueError("duplicate action")
             actions.add(key)
             if (feedback and not _in_quotes(feedback, role["feedback_quotes"])) or (
@@ -1053,7 +1067,10 @@ async def _check_disposition_chunk(
                 response, documents, frozen, review_issues=issues, rechecked=action_retried,
                 invalid_refs=invalid_refs,
             )
-            if invalid_refs and len(documents) >= _SPLIT_FALLBACK_MIN_DOCS:
+            if invalid_refs and (
+                len(documents) >= _SPLIT_FALLBACK_MIN_DOCS
+                or (issues and not action_retried)
+            ):
                 for bad_ref in invalid_refs:
                     issues.append(_ReviewIssue(
                         "invalid document facts", f"ref={bad_ref}", bad_ref,
