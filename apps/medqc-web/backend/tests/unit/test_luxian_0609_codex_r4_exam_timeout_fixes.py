@@ -111,6 +111,9 @@ class _ScriptedOrFailingExamLabClient:
         self.prompts: list[str] = []
 
     async def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        # 专项核验与主抽取并发启动；本文件替身仅为主抽取注入超时/非法输出，专项核验不得抢占预置序列。
+        if "你是泸县0609检查检验事实抽取器" not in prompt:
+            raise IndexError("specialty check not scripted")
         self.prompts.append(prompt)
         if not self._responses:
             raise AssertionError("unexpected extra LLM call")

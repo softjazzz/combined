@@ -2575,25 +2575,84 @@ async def _extract_exam_lab_batch_uncached(
     api_time = 0.0
     parse_failure_kinds: list[str] = []
     budget_rule_failures = {}
-    llm_call_count += 1
-    try:
-        response = await _generate_exam_lab_fact_response(
-            llm_client=llm_client,
-            selected_rule_ids=eligible_rule_ids,
-            projection=projection,
-        )
-    except Exception as error:
+
+    async def _guarded_specialty_check(check):
+        from ..llm_token_budget import budget_failure_scope
         from ..llm_token_budget import is_budget_error
-        if is_budget_error(error):
-            budget_rule_failures = dict.fromkeys(eligible_rule_ids, error.code)
-            llm_call_count -= int(not getattr(error, "request_started", False))
-        elif isinstance(error, asyncio.TimeoutError):
-            budget_rule_failures = dict.fromkeys(eligible_rule_ids, "model_timeout")
-        else:
-            # 安全失败码优先于旧传输兜底；显式停止重试也编码在原因中，贯穿后续投影。
-            budget_rule_failures = dict.fromkeys(eligible_rule_ids, classify_luxian_0609_llm_call_failure(error))
-        response = None
+        with budget_failure_scope() as failures:
+            try:
+                outcome = await check
+            except Exception as error:
+                if not (is_budget_error(error) or is_luxian_0609_privacy_block(error)):
+                    raise
+                return None, [error]
+            return outcome, failures
+
+    # 专项核验（06-01-05/06-01-02/06-01-04）只依赖当前 projection 与 llm_client，
+    # 不依赖主抽取产物 text_facts；与主抽取并发启动可消除关键路径上的假串行等待。
+    # 仅在主抽取成功且对应规则未孤立失败时才消费核验结果；主抽取失败时及时取消未完成核验任务。
+    specialty_specs: list[tuple[str, Any, Any]] = []
+    if "LX0609-06-01-05" in eligible_rule_ids:
+        specialty_specs.append((
+            "LX0609-06-01-05",
+            lambda: check_exam_finding_analysis(projection, llm_client),
+            apply_finding_analysis,
+        ))
+    if "LX0609-06-01-02" in eligible_rule_ids:
+        specialty_specs.append((
+            "LX0609-06-01-02",
+            lambda: check_exam_reason(projection, llm_client),
+            apply_exam_reason,
+        ))
+    if "LX0609-06-01-04" in eligible_rule_ids:
+        specialty_specs.append((
+            "LX0609-06-01-04",
+            lambda: check_exam_result_record(projection, llm_client),
+            apply_result_record,
+        ))
+
+    async def _run_main_generate():
+        nonlocal llm_call_count, budget_rule_failures
+        llm_call_count += 1
+        try:
+            return await _generate_exam_lab_fact_response(
+                llm_client=llm_client,
+                selected_rule_ids=eligible_rule_ids,
+                projection=projection,
+            )
+        except Exception as error:
+            from ..llm_token_budget import is_budget_error
+            if is_budget_error(error):
+                budget_rule_failures = dict.fromkeys(eligible_rule_ids, error.code)
+                llm_call_count -= int(not getattr(error, "request_started", False))
+            elif isinstance(error, asyncio.TimeoutError):
+                budget_rule_failures = dict.fromkeys(eligible_rule_ids, "model_timeout")
+            else:
+                # 安全失败码优先于旧传输兜底；显式停止重试也编码在原因中，贯穿后续投影。
+                budget_rule_failures = dict.fromkeys(eligible_rule_ids, classify_luxian_0609_llm_call_failure(error))
+            return None
+
+    async def _cancel_specialty_tasks(tasks: list[asyncio.Task]) -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    # 先创建主抽取任务再启动专项任务，确保顺序桩客户端的首个调用仍归主抽取；
+    # 两者并发重叠执行，显著缩短单批冷跑关键路径。
+    main_task = asyncio.create_task(_run_main_generate())
+    specialty_tasks: list[tuple[str, Any, asyncio.Task]] = [
+        (rule_id, apply_fn, asyncio.create_task(_guarded_specialty_check(factory())))
+        for rule_id, factory, apply_fn in specialty_specs
+    ]
+    try:
+        response = await main_task
+    except BaseException:
+        await _cancel_specialty_tasks([task for _, _, task in specialty_tasks])
+        raise
     if response is None:
+        await _cancel_specialty_tasks([task for _, _, task in specialty_tasks])
         return _ExamLabBatchResult(
             facts=None, failure_reason="exam_lab_llm_failure", llm_call_count=llm_call_count,
             budget_rule_failures=budget_rule_failures,
@@ -2818,43 +2877,23 @@ async def _extract_exam_lab_batch_uncached(
         if text_facts is not None:
             # 用户口径（2026-10-12）：06-01-05 是否已分析由逐份病程的分析要素核对固定；
             # 06-01-02 检查前原因只看检查前窗口内病程单独核对（方案 A）；06-01-04 报告结果
-            # 是否记录由逐份病程核对固定。各步互不依赖，并发调用；任一失败时该规则沿用主抽取原判断。
-            checks = []
-            if ("LX0609-06-01-05" in eligible_rule_ids
-                    and "LX0609-06-01-05" not in isolated_rule_failures):
-                checks.append((
-                    "LX0609-06-01-05",
-                    check_exam_finding_analysis(projection, llm_client),
-                    apply_finding_analysis,
-                ))
-            if ("LX0609-06-01-02" in eligible_rule_ids
-                    and "LX0609-06-01-02" not in isolated_rule_failures):
-                checks.append((
-                    "LX0609-06-01-02",
-                    check_exam_reason(projection, llm_client),
-                    apply_exam_reason,
-                ))
-            if ("LX0609-06-01-04" in eligible_rule_ids
-                    and "LX0609-06-01-04" not in isolated_rule_failures):
-                checks.append((
-                    "LX0609-06-01-04",
-                    check_exam_result_record(projection, llm_client),
-                    apply_result_record,
-                ))
-            if checks:
-                async def guarded_check(check):
-                    from ..llm_token_budget import budget_failure_scope
-                    from ..llm_token_budget import is_budget_error
-                    with budget_failure_scope() as failures:
-                        try:
-                            outcome = await check
-                        except Exception as error:
-                            if not (is_budget_error(error) or is_luxian_0609_privacy_block(error)):
-                                raise
-                            return None, [error]
-                        return outcome, failures
-                check_outcomes = await asyncio.gather(*(guarded_check(check) for _, check, _ in checks))
-                for (rule_id, _, apply), (check_outcome, failures) in zip(checks, check_outcomes):
+            # 是否记录由逐份病程核对固定。各步互不依赖，与主抽取并发启动；任一失败时该规则沿用主抽取原判断。
+            active_checks: list[tuple[str, Any, asyncio.Task]] = []
+            unused_tasks: list[asyncio.Task] = []
+            for rule_id, apply_fn, task in specialty_tasks:
+                if rule_id not in isolated_rule_failures:
+                    active_checks.append((rule_id, apply_fn, task))
+                else:
+                    unused_tasks.append(task)
+            if unused_tasks:
+                await _cancel_specialty_tasks(unused_tasks)
+            if active_checks:
+                try:
+                    check_outcomes = await asyncio.gather(*(task for _, _, task in active_checks))
+                except BaseException:
+                    await _cancel_specialty_tasks([task for _, _, task in active_checks])
+                    raise
+                for (rule_id, apply, _), (check_outcome, failures) in zip(active_checks, check_outcomes):
                     if check_outcome is not None:
                         llm_call_count += check_outcome.llm_call_count
                         prompt_tokens += check_outcome.prompt_tokens
@@ -2924,6 +2963,8 @@ async def _extract_exam_lab_batch_uncached(
                             incomplete_specialty_rule_ids.add(rule_id)
                     else:
                         text_facts = apply(text_facts, check_outcome)
+        else:
+            await _cancel_specialty_tasks([task for _, _, task in specialty_tasks])
     return _ExamLabBatchResult(
         facts=text_facts, rule_failures=isolated_rule_failures,
         budget_rule_failures=budget_rule_failures,

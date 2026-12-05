@@ -563,7 +563,18 @@ async def test_typed_strict_schema_client_receives_dynamic_schema_on_first_and_i
     first_response = _fact_response(("LX0609-06-01-04", "LX0609-06-01-05"))
     first_response["facts"][0]["semantic_state"] = "unsupported"
     retry_response = _fact_response(("LX0609-06-01-04",), semantic_state="present")
-    client = _StrictSchemaClient([first_response, retry_response])
+
+    class _DispatchingStrictSchemaClient(_StrictSchemaClient):
+        async def generate(self, prompt: str, *, response_format: dict, **kwargs) -> dict:
+            self.response_formats.append(response_format)
+            name = (response_format.get("json_schema") or {}).get("name")
+            if name == "lx0609_exam_result_record":
+                self.prompts.append(prompt)
+                self.call_options.append(dict(kwargs))
+                raise IndexError("stub has no response for result_record")
+            return await _Client.generate(self, prompt, **kwargs)
+
+    client = _DispatchingStrictSchemaClient([first_response, retry_response])
 
     result = await exam_lab.execute_luxian_0609_native_exam_lab_rules(
         rule_ids=("LX0609-06-01-04", "LX0609-06-01-05"),
@@ -575,11 +586,22 @@ async def test_typed_strict_schema_client_receives_dynamic_schema_on_first_and_i
         decision_rule_ids=("LX0609-06-01-04", "LX0609-06-01-05"),
     )
 
-    assert result.llm_call_count == 3  # 含 1 次 06-01-04 结果记录核对（替身未作答，回退主抽取）
+    assert result.llm_call_count == 3  # 含 1 次 06-01-04 结果记录核对（并发启动，替身未作答回退主抽取）
     assert len(client.response_formats) == 3
-    first_schema = client.response_formats[0]["json_schema"]
-    retry_schema = client.response_formats[1]["json_schema"]
-    record_schema = client.response_formats[2]["json_schema"]
+    fact_schemas = [
+        rf["json_schema"]
+        for rf in client.response_formats
+        if rf["json_schema"]["name"] == "lx0609_exam_lab_facts"
+    ]
+    record_schemas = [
+        rf["json_schema"]
+        for rf in client.response_formats
+        if rf["json_schema"]["name"] == "lx0609_exam_result_record"
+    ]
+    assert len(fact_schemas) == 2
+    assert len(record_schemas) == 1
+    first_schema, retry_schema = fact_schemas
+    record_schema = record_schemas[0]
     assert record_schema["name"] == "lx0609_exam_result_record"
     assert record_schema["strict"] is True
     assert first_schema["strict"] is True
@@ -6880,6 +6902,13 @@ async def test_typed_value_failure_retries_only_failed_rule_and_keeps_valid_sibl
     monkeypatch,
 ):
     """011 的枚举错误不能污染同批已通过的 012，重试只询问 011。"""
+
+    from app.services.luxian_0609.exam_result_record_check import ResultRecordOutcome
+
+    async def _skip_result_record(_projection, _llm_client):
+        return ResultRecordOutcome("skipped", {})
+
+    monkeypatch.setattr(exam_lab, "check_exam_result_record", _skip_result_record)
 
     snapshot, materials = _typed_session(
         monkeypatch,
