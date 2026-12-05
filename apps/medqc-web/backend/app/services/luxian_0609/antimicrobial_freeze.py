@@ -26,6 +26,7 @@ import uuid
 from ..llm_experiment import experiment_store_dir
 from .freeze_storage import (
     PathLock as _PathLock,
+    is_freeze_cache_enabled as _is_freeze_cache_enabled,
     is_valid_freeze_file as _is_valid_freeze_file,
     kernel_file_lock as _kernel_file_lock,
     path_lock as _path_lock,
@@ -56,6 +57,8 @@ def freeze_key(prompt: str) -> str:
 
 
 def load_payload(namespace: str, key: str) -> Mapping[str, Any] | None:
+    if not _is_freeze_cache_enabled():
+        return None
     path = experiment_store_dir(default_store_dir()) / namespace / f"{key}.json"
     if not path.is_file():
         return None
@@ -72,6 +75,8 @@ def load_payload(namespace: str, key: str) -> Mapping[str, Any] | None:
 
 def save_payload(namespace: str, key: str, payload: Mapping[str, Any]) -> None:
     """首次写入者赢：已有同键冻结时不覆盖。"""
+    if not _is_freeze_cache_enabled():
+        return
     from ..llm_token_budget import context_budget_failed
     if context_budget_failed():
         return

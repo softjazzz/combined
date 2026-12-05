@@ -794,6 +794,7 @@ def test_fallback_and_link_recover_interrupted_8byte_corrupt_file_from_subproces
 
     # 2. 硬链接主路径：若已有 8 字节残损文件，os.link 抛 FileExistsError 后也应通过内核锁原子恢复。
     monkeypatch.undo()
+    monkeypatch.setenv("LUXIAN_0609_FREEZE_CACHE_ENABLED", "true")
     monkeypatch.setenv(owner._ENV_STORE_DIR, str(store))
     link_key = owner.freeze_key(f"synthetic-8byte-link-{namespace}")
     link_target = store / namespace / f"{link_key}.json"

@@ -19,8 +19,14 @@ def _legacy_clinical_contract_for_existing_rule_fixtures(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _isolate_consultation_opinion_freeze(tmp_path, monkeypatch):
-    """会诊意见事实冻结按用例隔离：避免用例之间复用第一阶段事实，也不写入 data/ 目录。"""
+    """会诊意见事实冻结按用例隔离：避免用例之间复用第一阶段事实，也不写入 data/ 目录。
 
+    生产默认关闭本地磁盘冻结缓存（LUXIAN_0609_FREEZE_CACHE_ENABLED=false）；
+    既有冻结单测在隔离临时目录内显式开启以持续验证锁、指纹失效与复现合同，
+    真实默认关闭行为由 test_luxian_0609_freeze_cache_toggle.py 删除环境变量后独立断言。
+    """
+
+    monkeypatch.setenv("LUXIAN_0609_FREEZE_CACHE_ENABLED", "true")
     monkeypatch.setenv(
         "LUXIAN_0609_OPINION_FREEZE_DIR", str(tmp_path / "opinion-freeze")
     )

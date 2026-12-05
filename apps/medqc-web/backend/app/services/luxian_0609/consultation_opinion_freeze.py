@@ -33,6 +33,7 @@ from .freeze_storage import (
     atomic_replace as _atomic_replace,
     case_scope_hash as _case_scope_hash,
     freeze_stem as _freeze_stem,
+    is_freeze_cache_enabled as _is_freeze_cache_enabled,
     path_lock as _path_lock,
     resolve_case_scope as _resolve_case_scope,
 )
@@ -117,6 +118,8 @@ def load_opinion_payload(
 ) -> FrozenOpinionPayload | None:
     """命中同一病例版本的冻结事实；缺失、指纹不符或内容损坏时返回 None。"""
 
+    if not _is_freeze_cache_enabled():
+        return None
     scope_hash = _case_scope_hash(
         visit_id, institute_id=institute_id, patient_id=patient_id
     )
@@ -181,6 +184,16 @@ def save_opinion_payload(
         institute_id=institute_id,
         patient_id=patient_id,
     )
+    if not _is_freeze_cache_enabled():
+        fingerprint = documents_fingerprint(documents)
+        stamp = created_at or datetime.now().astimezone().isoformat(timespec="seconds")
+        return FrozenOpinionPayload(
+            payload=payload,
+            fingerprint=fingerprint,
+            created_at=stamp,
+            state="disabled",
+            path=path,
+        )
     with _path_lock(path):
         existing = load_opinion_payload(
             visit_id=visit_id,

@@ -5610,12 +5610,13 @@ async def _execute_consultation_episode_rules(
             if issues:
                 raise _EpisodeGroundingViolation(issues)
             phase = "opinion_freeze"
-            freeze_state = save_opinion_payload(
+            saved_opinion = save_opinion_payload(
                 visit_id=visit_id,
                 documents=documents,
                 payload=payload,
                 store_dir=opinion_freeze_dir,
-            ).state
+            )
+            freeze_state = saved_opinion.state if saved_opinion is not None else "disabled"
         logger.info(
             "consultation_opinion_freeze visit=%s state=%s calls=%s",
             visit_id,
