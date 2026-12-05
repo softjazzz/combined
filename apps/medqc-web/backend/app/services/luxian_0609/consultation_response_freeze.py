@@ -33,6 +33,7 @@ from .freeze_storage import (
     atomic_replace as _atomic_replace,
     case_scope_hash as _case_scope_hash,
     freeze_stem as _freeze_stem,
+    is_freeze_cache_enabled as _is_freeze_cache_enabled,
     path_lock as _path_lock,
     resolve_case_scope as _resolve_case_scope,
 )
@@ -142,10 +143,14 @@ class FrozenResponseClient:
         self._store_path = _path(
             visit_id, institute_id=institute_id, patient_id=patient_id
         )
-        self._stored = _read_entries(
-            self._store_path,
-            visit_id=visit_id,
-            case_scope_hash=self._case_scope_hash,
+        self._stored = (
+            _read_entries(
+                self._store_path,
+                visit_id=visit_id,
+                case_scope_hash=self._case_scope_hash,
+            )
+            if _is_freeze_cache_enabled()
+            else {}
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -181,6 +186,8 @@ class FrozenResponseClient:
 
     async def _generate_with(self, inner: Any, prompt: str, **kwargs: Any) -> Any:
         self._require_same_experiment()
+        if not _is_freeze_cache_enabled():
+            return await inner.generate(prompt, **kwargs)
         key = _key(prompt, kwargs)
         if getattr(inner, "task_role_identity", None):
             key += ":" + str(getattr(inner, "model_role", "default"))
@@ -203,6 +210,8 @@ class FrozenResponseClient:
     def commit(self) -> None:
         """整次运行可交付时落盘：已有提示词的记录不覆盖（首次写入者赢），只补入新提示词。"""
         self._require_same_experiment()
+        if not _is_freeze_cache_enabled():
+            return
         from ..llm_token_budget import context_budget_failed
         if context_budget_failed():
             return

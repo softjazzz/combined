@@ -216,6 +216,7 @@ class Settings(BaseSettings):
     # LX0609 质控结果修改建议与一键复制只读展示开关；绝不进入任务设置指纹或规则引擎判定。
     LUXIAN_0609_REMEDIATION_COPY_ENABLED: bool = True
     LUXIAN_0609_REMEDIATION_COPY_STATE_DIR: Optional[str] = None
+    LUXIAN_0609_FREEZE_CACHE_ENABLED: bool = False
 
     # LLM API Configuration (unified naming; compatible with legacy SICHUAN_* env vars)
     LLM_API_ENDPOINT: Optional[AnyHttpUrl] = Field(
@@ -409,6 +410,7 @@ class Settings(BaseSettings):
             "enable_thinking": self.LLM_ENABLE_THINKING,
             "thinking_budget": self.LLM_THINKING_BUDGET,
             "structured_temperature": self.LLM_STRUCTURED_TEMPERATURE,
+            "freeze_cache_enabled": self.LUXIAN_0609_FREEZE_CACHE_ENABLED,
             "timeout_seconds": self.LLM_TIMEOUT_SECONDS,
             "allow_mock_when_unconfigured": self.LLM_ALLOW_MOCK_WHEN_UNCONFIGURED,
         }

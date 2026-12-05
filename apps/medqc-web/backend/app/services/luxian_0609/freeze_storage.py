@@ -20,6 +20,31 @@ from typing import Iterator
 import weakref
 
 _SAFE_NAME = re.compile(r"[^0-9A-Za-z_.-]+")
+ENV_FREEZE_CACHE_ENABLED = "LUXIAN_0609_FREEZE_CACHE_ENABLED"
+_TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_FLAG_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def is_freeze_cache_enabled() -> bool:
+    """返回 LX0609 本地磁盘冻结缓存是否开启（默认关闭）。
+
+    优先读取进程环境变量（便于单测与单次运行覆盖，不强制要求完整 Settings 校验）；
+    未显式设置环境变量时回退至后端 Settings（含 .env），最终默认 False。
+    """
+    raw = os.environ.get(ENV_FREEZE_CACHE_ENABLED)
+    if raw is not None:
+        normalized = raw.strip().lower()
+        if normalized in _TRUTHY_FLAG_VALUES:
+            return True
+        if normalized in _FALSY_FLAG_VALUES or not normalized:
+            return False
+        return False
+    try:
+        from ...core.settings import get_settings
+
+        return bool(getattr(get_settings(), "LUXIAN_0609_FREEZE_CACHE_ENABLED", False))
+    except Exception:
+        return False
 
 
 class PathLock:
