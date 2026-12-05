@@ -960,591 +960,665 @@ async def _execute_extended_document_group(
     discharge_outcomes: list[Any] = []
     diagnosis_change_outcomes: list[Any] = []
 
-    for rule_id in selected:
-        if rule_id in DISCHARGE_RULE_IDS:
-            discharge_outcome = await execute_discharge_family(
-                rule_ids=(rule_id,),
-                evidence_snapshot=evidence_snapshot,
-                evidence_materials=evidence_materials,
-                llm_client=llm_client,
-                source_cache=group_source_cache,
-            )
-            discharge_outcomes.append(discharge_outcome)
-            pending_results.extend(discharge_outcome.pending_results)
-            display.extend(discharge_outcome.display_facts)
-            decisions.extend(discharge_outcome.decisions)
-            continue
+    async def _run_extended_rule(target_rule_id: str) -> None:
+        nonlocal diagnosis_scope_extraction, diagnosis_equivalence_extraction
+        nonlocal transfusion_performance_extraction, transfusion_course_extraction
+        for rule_id in (target_rule_id,):
+            if rule_id in DISCHARGE_RULE_IDS:
+                discharge_outcome = await execute_discharge_family(
+                    rule_ids=(rule_id,),
+                    evidence_snapshot=evidence_snapshot,
+                    evidence_materials=evidence_materials,
+                    llm_client=llm_client,
+                    source_cache=group_source_cache,
+                )
+                discharge_outcomes.append(discharge_outcome)
+                pending_results.extend(discharge_outcome.pending_results)
+                display.extend(discharge_outcome.display_facts)
+                decisions.extend(discharge_outcome.decisions)
+                continue
 
-        if rule_id == "LX0609-03-02-01":
-            source_error = (
-                (registration_error and admission_error)
-                or daily_error
-                or diffcase_error
-            )
-            admission_time = next(
-                (
-                    _parse_datetime(row.get("admission_datetime") or row.get("admission_time"))
-                    for row in (*registration_rows, *admission_rows)
-                    if _parse_datetime(row.get("admission_datetime") or row.get("admission_time"))
-                    is not None
-                ),
-                None,
-            )
-            strong_candidates = []
-            local_candidates = []
-            unknown_candidates = []
-            scope_resolution = "ready"
-            extraction_error = None
-            if not source_error and admission_time is not None:
-                # 权威时间已排除的早期病程不进入语义调用；缺时保留，不能静默排除。
-                # 无权威时间的病程以最后修改时间为上限：上限早于第7天的必然是早期病程（用户口径 2026-10-20）。
-                scope_rows = tuple(
-                    row for row in daily_rows
-                    if ((value := _row_time(row)) is not None and value >= admission_time + timedelta(days=7))
-                    or (value is None and not (
-                        (bound := row_time_upper_bound(row)) is not None
-                        and bound < admission_time + timedelta(days=7)))
+            if rule_id == "LX0609-03-02-01":
+                source_error = (
+                    (registration_error and admission_error)
+                    or daily_error
+                    or diffcase_error
                 )
-                diagnosis_scope_extraction = await extract_diagnosis_scope(
-                    scope_rows, llm_client, max_prompt_bytes=65536, max_completion_tokens=16384,
-                )
-                if diagnosis_scope_extraction.state != "ready":
-                    extraction_error = (diagnosis_scope_extraction.state, diagnosis_scope_extraction.reason_code)
-                    scope_resolution = (
-                        "capacity_exceeded" if diagnosis_scope_extraction.reason_code == "candidate_scope_incomplete"
-                        else "unavailable" if diagnosis_scope_extraction.state == "data_gap" else "invalid"
-                    )
-                else:
-                    for document in diagnosis_scope_extraction.documents:
-                        row = scope_rows[document.row_index]
-                        # 2026-10-20按用户要求核对国家核心制度：某一诊断明确不能
-                        # 抵消另一当前诊疗疑难。局部问题范围不明仍按既有合同交付
-                        # 资料不足，不据主诊断明确豁免，也不强行认定已触发。
-                        if document.coverage == "unknown":
-                            unknown_candidates.append(row)
-                        for assertion in document.assertions:
-                            if assertion.temporal_scope in {"historical", "future_conditional"}:
-                                continue
-                            if "unknown" in (assertion.polarity, assertion.temporal_scope,
-                                             assertion.diagnosis_state, assertion.scope):
-                                unknown_candidates.append(row)
-                                continue
-                            # 否定“明确”与肯定“未明确”均表示当前未解决；未知不能当成不存在。
-                            is_unresolved = (
-                                assertion.polarity == "affirmed"
-                                and assertion.diagnosis_state in {"unresolved", "undetermined"}
-                            ) or (assertion.polarity == "negated" and assertion.diagnosis_state == "explicit")
-                            if is_unresolved and assertion.temporal_scope == "current":
-                                if assertion.scope in {"diagnosis", "treatment_plan"}:
-                                    if row not in strong_candidates:
-                                        strong_candidates.append(row)
-                                elif assertion.scope == "local_problem":
-                                    if row not in local_candidates:
-                                        local_candidates.append(row)
-                                else:
-                                    unknown_candidates.append(row)
-            strong_candidate_rows = tuple(strong_candidates)
-            local_candidate_rows = tuple(local_candidates)
-            unknown_scope_rows = tuple(row for row in unknown_candidates
-                if _row_time(row) is None or (admission_time is not None and _row_time(row) >= admission_time + timedelta(days=7)))
-            candidate_time_gap_rows = tuple(
-                row for row in daily_rows
-                if (row in strong_candidate_rows or row in local_candidate_rows)
-                and _row_time(row) is None
-            )
-            strong_uncertain_rows = tuple(
-                row for row in strong_candidate_rows
-                if admission_time is not None
-                and (row_time := _row_time(row)) is not None
-                and row_time >= admission_time + timedelta(days=7)
-            )
-            local_uncertain_rows = tuple(
-                row for row in local_candidate_rows
-                if admission_time is not None and (row_time := _row_time(row)) is not None
-                and row_time >= admission_time + timedelta(days=7)
-            )
-            uncertain_rows = strong_uncertain_rows or local_uncertain_rows
-            if source_error:
-                final_state, reason_code = "data_gap", source_error
-            elif extraction_error is not None:
-                final_state, reason_code = extraction_error
-            elif admission_time is None:
-                final_state, reason_code = "data_gap", "authoritative_time_missing"
-            elif not strong_uncertain_rows and candidate_time_gap_rows:
-                # 缺时只表示候选无法定位；不能据此确认七天触发或完整未触发。
-                final_state, reason_code = "data_gap", "authoritative_time_missing"
-            elif not strong_uncertain_rows and unknown_scope_rows:
-                # 院方口径（2026-10-10）：诊断范围无法确认按资料不足交付，不交付 uncertain。
-                final_state, reason_code = "data_gap", "diagnosis_scope_uncertain"
-                scope_resolution = "unknown"
-            elif not uncertain_rows and not daily_scope_complete:
-                final_state, reason_code = "data_gap", "source_unavailable"
-            elif not uncertain_rows:
-                final_state, reason_code = "not_applicable", "trigger_absent_complete"
-            elif not strong_uncertain_rows:
-                final_state, reason_code = "data_gap", "diagnosis_scope_uncertain"
-            elif diffcase_rows and not any(
-                isinstance(row.get("record_content"), str) and row["record_content"].strip()
-                for row in diffcase_rows
-            ):
-                # 已定位资料行不能代替可读取正文；不借标题或非字符串补造正文。
-                final_state, reason_code = "data_gap", "required_field_missing"
-            elif diffcase_rows:
-                final_state, reason_code = "compliant", "requirement_satisfied"
-            else:
-                final_state, reason_code = "non_compliant", "required_document_missing"
-            scope_uncertain = reason_code == "diagnosis_scope_uncertain"
-            body_gap_only = reason_code == "required_field_missing" and final_state == "data_gap" and extraction_error is None
-            time_gap_only = bool(candidate_time_gap_rows) and reason_code == "authoritative_time_missing"
-            selected_time_gap_refs: list[str] = []
-            if admission_time is not None and not source_error:
-                facts = {
-                    "verification_kind": (
-                        "uncertain_diagnosis_discussion_body_gap" if body_gap_only
-                        else "uncertain_diagnosis_course_time_gap" if time_gap_only
-                        else "uncertain_diagnosis_scope_unverified" if scope_uncertain
-                        else "uncertain_diagnosis_discussion_check"
+                admission_time = next(
+                    (
+                        _parse_datetime(row.get("admission_datetime") or row.get("admission_time"))
+                        for row in (*registration_rows, *admission_rows)
+                        if _parse_datetime(row.get("admission_datetime") or row.get("admission_time"))
+                        is not None
                     ),
-                    "admission_time": admission_time.isoformat(sep=" "),
-                    "uncertain_record_times": [
-                        value.isoformat(sep=" ")
-                        for row in (local_uncertain_rows if scope_uncertain else strong_uncertain_rows)
-                        if (value := _row_time(row)) is not None
-                    ],
-                    "discussion_count": len(diffcase_rows),
-                }
-                if scope_resolution != "ready":
-                    facts["diagnosis_scope_resolution"] = scope_resolution
-                if body_gap_only:
-                    facts["discussion_body_gap_count"] = len(diffcase_rows)
-                if candidate_time_gap_rows:
-                    facts["candidate_course_time_gap_count"] = len(candidate_time_gap_rows)
-                if candidate_time_gap_rows or body_gap_only:
-                    # 只给本次实际使用的病程和讨论附加精确文书引用。
-                    # 无ID或重复ID仍保留既有来源快照锚，不能制造定位坐标。
-                    consumed_courses = (*strong_uncertain_rows, *candidate_time_gap_rows)
-                    for source_key, consumed_rows in (
-                        ("daily_course_record", consumed_courses),
-                        ("diffcase_discussion_record", diffcase_rows),
-                    ):
-                        document_rows = evidence_materials.document_rows(source_key, snapshot=evidence_snapshot)
-                        for reference, row in document_rows:
-                            document_id = _clean(row.get("document_id") or row.get("id"))
-                            if (document_id and row in consumed_rows and sum(
-                                _clean(other.get("document_id") or other.get("id")) == document_id
-                                for _, other in document_rows
-                            ) == 1):
-                                selected_time_gap_refs.append(reference)
-                display.append((rule_id, facts))
-            decisions.append(_decision(
-                rule_id=rule_id, snapshot=evidence_snapshot,
-                source_keys=(
-                    "inpat_registration",
-                    "admission_record",
-                    "daily_course_record",
-                    "diffcase_discussion_record",
-                ),
-                final_state=final_state, reason_code=reason_code,
-                document_refs=selected_time_gap_refs,
-            ))
-            continue
-
-        if rule_id in CRITICAL_VALUE_RULE_IDS:
-            if rule_id in critical_value_display_by_rule:
-                display.append((rule_id, critical_value_display_by_rule[rule_id]))
-            decisions.append(critical_value_decisions_by_rule[rule_id])
-            continue
-
-        if rule_id in ANTIMICROBIAL_RULE_IDS:
-            if rule_id in antimicrobial_display_by_rule:
-                display.append((rule_id, antimicrobial_display_by_rule[rule_id]))
-            decisions.append(antimicrobial_decisions_by_rule[rule_id])
-            continue
-
-        if rule_id == "LX0609-07-01-03":
-            source_keys = (
-                "inpat_registration", "admission_record", "bloodtrans_record", "labtest_item_report",
-                "daily_course_record", "senior_course_record", "inpat_nondrug_order", "inpat_drug_order",
-            )
-            performance_rows = tuple(bloodtrans_record_rows)
-            dedicated_performance_source = bool(performance_rows)
-            if not performance_rows:
-                performance_rows = select_transfusion_course_candidates((*daily_rows, *senior_rows))
-                if performance_rows:
-                    transfusion_course_extraction = await classify_transfusion_course_records(performance_rows, llm_client)
-                    if transfusion_course_extraction.state in {"absent", "present"}:
-                        valid_ids = set(transfusion_course_extraction.valid_document_ids)
-                        performance_rows = tuple(row for row in performance_rows
-                                                 if str(row.get("document_id", row.get("id"))) in valid_ids)
-            pending_order = any(
-                re.search(r"输血|输(?:注|入)?(?:红细胞|悬浮红|去白|血浆|血小板|冷沉淀|全血)",
-                          _clean(row.get("order_name") or row.get("generic_name")))
-                for row in (*nondrug_order_rows, *drug_order_rows)
-                if not any(word in _clean(row.get("order_status")) for word in ("取消", "作废", "撤销", "未执行"))
-            )
-            transfusion_source_error = bloodtrans_record_error
-            # 无专用输血记录时实施事实靠病程兜底：病程读取失败不能当作“没有输血”或“全部已核”。
-            course_fallback_error = "" if dedicated_performance_source else (daily_error or senior_error)
-            order_source_error = nondrug_order_error or drug_order_error
-            actual_transfusion_rows: tuple[Mapping[str, Any], ...] = ()
-            consumed_bloodtrans_rows: list[Mapping[str, Any]] = []
-            unconfirmed_record_count = 0
-            extraction_reason = ""
-            performed_time_missing = False
-            if transfusion_source_error:
-                final_state, reason_code = "data_gap", transfusion_source_error
-            elif transfusion_course_extraction is not None and transfusion_course_extraction.state == "technical_error":
-                final_state, reason_code = "technical_error", transfusion_course_extraction.reason_code or "model_invalid_output"
-            elif transfusion_course_extraction is not None and transfusion_course_extraction.state == "data_gap":
-                final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
-            elif not performance_rows:
-                final_state, reason_code = (
-                    ("data_gap", course_fallback_error) if course_fallback_error
-                    else ("data_gap", "positive_assertion_not_explicit") if pending_order
-                    else ("data_gap", order_source_error) if order_source_error
-                    else ("not_applicable", "trigger_absent_complete")
+                    None,
                 )
-            else:
-                transfusion_performance_extraction = await extract_transfusion_performance(
-                    [{**row, "record_time": _row_time(row)} for row in performance_rows], llm_client,
-                )
-                extraction_reason = transfusion_performance_extraction.reason_code
-                # 全部专用行均用于事实抽取或范围门控；否定资料不计入实施事件。
-                consumed_bloodtrans_rows = list(performance_rows)
-                confirmed_records = []
-                for row, state, event_time in zip(
-                    performance_rows,
-                    transfusion_performance_extraction.states,
-                    transfusion_performance_extraction.event_times,
-                ):
-                    if state == "performed" and (
-                        event_time is not None or (dedicated_performance_source and _row_time(row) is not None)
-                    ):
-                        # 正文写明实际开始时刻时按开始时刻核对“输血前”；否则沿用记录时间合同。
-                        confirmed_records.append(
-                            {**row, "transfution_datetime": event_time.isoformat(sep=" ")}
-                            if event_time is not None else {**row, "record_time": _row_time(row)}
+                strong_candidates = []
+                local_candidates = []
+                unknown_candidates = []
+                scope_resolution = "ready"
+                extraction_error = None
+                if not source_error and admission_time is not None:
+                    # 权威时间已排除的早期病程不进入语义调用；缺时保留，不能静默排除。
+                    # 无权威时间的病程以最后修改时间为上限：上限早于第7天的必然是早期病程（用户口径 2026-10-20）。
+                    scope_rows = tuple(
+                        row for row in daily_rows
+                        if ((value := _row_time(row)) is not None and value >= admission_time + timedelta(days=7))
+                        or (value is None and not (
+                            (bound := row_time_upper_bound(row)) is not None
+                            and bound < admission_time + timedelta(days=7)))
+                    )
+                    diagnosis_scope_extraction = await extract_diagnosis_scope(
+                        scope_rows, llm_client, max_prompt_bytes=65536, max_completion_tokens=16384,
+                    )
+                    if diagnosis_scope_extraction.state != "ready":
+                        extraction_error = (diagnosis_scope_extraction.state, diagnosis_scope_extraction.reason_code)
+                        scope_resolution = (
+                            "capacity_exceeded" if diagnosis_scope_extraction.reason_code == "candidate_scope_incomplete"
+                            else "unavailable" if diagnosis_scope_extraction.state == "data_gap" else "invalid"
                         )
-                    elif state in {"performed", "unknown"}:
-                        unconfirmed_record_count += 1
-                        performed_time_missing = performed_time_missing or state == "performed"
-                actual_transfusion_rows = tuple(confirmed_records)
-                extraction_failed = transfusion_performance_extraction.technical_failure
-                if extraction_failed:
-                    # 实施抽取的模型调用失败不代表病历资料缺失，不能要求医院补写实施事实。
-                    final_state, reason_code = "technical_error", extraction_reason
-                elif not actual_transfusion_rows:
-                    final_state = "data_gap"
-                    reason_code = (
-                        "authoritative_time_missing" if performed_time_missing
-                        else extraction_reason or "positive_assertion_not_explicit"
-                    )
-                elif registration_error:
-                    final_state, reason_code = "data_gap", registration_error
-                elif lab_item_error:
-                    final_state, reason_code = "data_gap", lab_item_error
-                else:
-                    final_state, detail_reason, facts = evaluate_pretransfusion_nine_items(
-                        {
-                            "inpat_registration": list(registration_rows) if any(
-                                resolve_pretransfusion_admission_time(row) is not None for row in registration_rows
-                            ) else list(admission_rows),
-                            "performed_transfusion_events": list(actual_transfusion_rows),
-                            "labtest_item_report": list(lab_item_rows),
-                            "blood_application": [],
-                            "__logical_source_states__": {
-                                "labtest_item_report": "available" if lab_item_rows else "empty",
-                            },
-                        },
-                        require_current_stay=True,
-                    )
-                    reason_code = {
-                        "pretransfusion_items_complete": "requirement_satisfied",
-                        "pretransfusion_items_incomplete": "requirement_violated",
-                        "pretransfusion_tests_after_transfusion": "requirement_violated",
-                        "pretransfusion_test_time_missing": "authoritative_time_missing",
-                        "authoritative_time_missing": "authoritative_time_missing",
-                        "transfusion_time_unavailable": "authoritative_time_missing",
-                        "admission_time_unavailable": "authoritative_time_missing",
-                        "pretransfusion_item_contract_unavailable": "source_unavailable",
-                        "pretransfusion_lab_results_absent": "source_unavailable",
-                        "pretransfusion_tests_outside_current_stay": "requirement_violated",
-                        "source_query_error": "source_query_error",
-                    }.get(detail_reason, "required_field_missing")
-                    if final_state == "compliant" and unconfirmed_record_count and extraction_failed:
-                        # 结构化输注已可核对，但其余记录因模型失败未核实实施，不能确认合规；
-                        # 不合规结论只依赖已确认事件，照常保留。
-                        final_state, reason_code, facts = "technical_error", extraction_reason, None
-                    elif final_state == "compliant" and unconfirmed_record_count:
-                        final_state = "data_gap"
-                        reason_code = "authoritative_time_missing" if performed_time_missing else extraction_reason or "positive_assertion_not_explicit"
-                        facts = None
-                    elif final_state == "non_compliant" and unconfirmed_record_count and facts is not None:
-                        facts = {**facts, "unconfirmed_record_count": unconfirmed_record_count}
-                    if final_state == "compliant" and course_fallback_error:
-                        # 读取失败的病程里可能还有未核对的输血事件，不能确认合规。
-                        final_state, reason_code, facts = "data_gap", course_fallback_error, None
-                    if facts is not None:
-                        display.append((rule_id, dict(facts)))
-            decisions.append(_decision(
-                rule_id=rule_id, snapshot=evidence_snapshot,
-                source_keys=source_keys,
-                final_state=final_state, reason_code=reason_code,
-                exact_document_refs=bool(consumed_bloodtrans_rows) and not transfusion_source_error,
-                document_refs=(
-                    _070_document_refs(snapshot=evidence_snapshot, materials=evidence_materials,
-                        consumed_bloodtrans_rows=consumed_bloodtrans_rows,
-                        include_pretransfusion_materials=bool(actual_transfusion_rows))
-                    if (actual_transfusion_rows or consumed_bloodtrans_rows) and not transfusion_source_error
-                    else ()
-                ),
-            ))
-            continue
-
-        if rule_id == "LX0609-10-03-01":
-            # 院方口径（2026-10-11）：有创操作目录为院方目录中的治疗性操作与介入治疗
-            # 共 92 项。运行病历只看医嘱（模型把不规范的医嘱名称归入目录）；终末质控
-            # 以原始医嘱及文书记载核对；不以首页编码触发。
-            final_state, reason_code = "", ""
-            invasive_document_refs: tuple[str, ...] = ()
-            affirmative_invasive_window = False
-            triggers: tuple[Any, ...] = ()
-            order_rows = _invasive_candidate_order_rows(nondrug_order_rows)
-            if nondrug_order_error:
-                final_state, reason_code = "data_gap", nondrug_order_error
-            else:
-                mapping = await map_orders_to_invasive_catalog(
-                    [row.get("order_name") for row in order_rows], llm_client,
+                    else:
+                        for document in diagnosis_scope_extraction.documents:
+                            row = scope_rows[document.row_index]
+                            # 2026-10-20按用户要求核对国家核心制度：某一诊断明确不能
+                            # 抵消另一当前诊疗疑难。局部问题范围不明仍按既有合同交付
+                            # 资料不足，不据主诊断明确豁免，也不强行认定已触发。
+                            if document.coverage == "unknown":
+                                unknown_candidates.append(row)
+                            for assertion in document.assertions:
+                                if assertion.temporal_scope in {"historical", "future_conditional"}:
+                                    continue
+                                if "unknown" in (assertion.polarity, assertion.temporal_scope,
+                                                 assertion.diagnosis_state, assertion.scope):
+                                    unknown_candidates.append(row)
+                                    continue
+                                # 否定“明确”与肯定“未明确”均表示当前未解决；未知不能当成不存在。
+                                is_unresolved = (
+                                    assertion.polarity == "affirmed"
+                                    and assertion.diagnosis_state in {"unresolved", "undetermined"}
+                                ) or (assertion.polarity == "negated" and assertion.diagnosis_state == "explicit")
+                                if is_unresolved and assertion.temporal_scope == "current":
+                                    if assertion.scope in {"diagnosis", "treatment_plan"}:
+                                        if row not in strong_candidates:
+                                            strong_candidates.append(row)
+                                    elif assertion.scope == "local_problem":
+                                        if row not in local_candidates:
+                                            local_candidates.append(row)
+                                    else:
+                                        unknown_candidates.append(row)
+                strong_candidate_rows = tuple(strong_candidates)
+                local_candidate_rows = tuple(local_candidates)
+                unknown_scope_rows = tuple(row for row in unknown_candidates
+                    if _row_time(row) is None or (admission_time is not None and _row_time(row) >= admission_time + timedelta(days=7)))
+                candidate_time_gap_rows = tuple(
+                    row for row in daily_rows
+                    if (row in strong_candidate_rows or row in local_candidate_rows)
+                    and _row_time(row) is None
                 )
-                invasive_extractions.append(mapping)
-                if mapping.state == "technical_error":
-                    final_state, reason_code = "technical_error", mapping.reason_code
-                elif mapping.state == "unresolved":
-                    final_state, reason_code = "data_gap", mapping.reason_code
+                strong_uncertain_rows = tuple(
+                    row for row in strong_candidate_rows
+                    if admission_time is not None
+                    and (row_time := _row_time(row)) is not None
+                    and row_time >= admission_time + timedelta(days=7)
+                )
+                local_uncertain_rows = tuple(
+                    row for row in local_candidate_rows
+                    if admission_time is not None and (row_time := _row_time(row)) is not None
+                    and row_time >= admission_time + timedelta(days=7)
+                )
+                uncertain_rows = strong_uncertain_rows or local_uncertain_rows
+                if source_error:
+                    final_state, reason_code = "data_gap", source_error
+                elif extraction_error is not None:
+                    final_state, reason_code = extraction_error
+                elif admission_time is None:
+                    final_state, reason_code = "data_gap", "authoritative_time_missing"
+                elif not strong_uncertain_rows and candidate_time_gap_rows:
+                    # 缺时只表示候选无法定位；不能据此确认七天触发或完整未触发。
+                    final_state, reason_code = "data_gap", "authoritative_time_missing"
+                elif not strong_uncertain_rows and unknown_scope_rows:
+                    # 院方口径（2026-10-10）：诊断范围无法确认按资料不足交付，不交付 uncertain。
+                    final_state, reason_code = "data_gap", "diagnosis_scope_uncertain"
+                    scope_resolution = "unknown"
+                elif not uncertain_rows and not daily_scope_complete:
+                    final_state, reason_code = "data_gap", "source_unavailable"
+                elif not uncertain_rows:
+                    final_state, reason_code = "not_applicable", "trigger_absent_complete"
+                elif not strong_uncertain_rows:
+                    final_state, reason_code = "data_gap", "diagnosis_scope_uncertain"
+                elif diffcase_rows and not any(
+                    isinstance(row.get("record_content"), str) and row["record_content"].strip()
+                    for row in diffcase_rows
+                ):
+                    # 已定位资料行不能代替可读取正文；不借标题或非字符串补造正文。
+                    final_state, reason_code = "data_gap", "required_field_missing"
+                elif diffcase_rows:
+                    final_state, reason_code = "compliant", "requirement_satisfied"
                 else:
-                    triggers = _merge_invasive_triggers((
-                        *_invasive_order_triggers(order_rows, mapping.mapped),
-                    ))
-                    if not triggers:
-                        final_state, reason_code = "not_applicable", "trigger_absent_complete"
-                    elif any(trigger.anchor_date is None for trigger in triggers):
-                        final_state, reason_code = "data_gap", "authoritative_time_missing"
-                    elif (
-                        first_course_error or daily_error or senior_error
-                        or postop_first_error or surgery_record_error
+                    final_state, reason_code = "non_compliant", "required_document_missing"
+                scope_uncertain = reason_code == "diagnosis_scope_uncertain"
+                body_gap_only = reason_code == "required_field_missing" and final_state == "data_gap" and extraction_error is None
+                time_gap_only = bool(candidate_time_gap_rows) and reason_code == "authoritative_time_missing"
+                selected_time_gap_refs: list[str] = []
+                if admission_time is not None and not source_error:
+                    facts = {
+                        "verification_kind": (
+                            "uncertain_diagnosis_discussion_body_gap" if body_gap_only
+                            else "uncertain_diagnosis_course_time_gap" if time_gap_only
+                            else "uncertain_diagnosis_scope_unverified" if scope_uncertain
+                            else "uncertain_diagnosis_discussion_check"
+                        ),
+                        "admission_time": admission_time.isoformat(sep=" "),
+                        "uncertain_record_times": [
+                            value.isoformat(sep=" ")
+                            for row in (local_uncertain_rows if scope_uncertain else strong_uncertain_rows)
+                            if (value := _row_time(row)) is not None
+                        ],
+                        "discussion_count": len(diffcase_rows),
+                    }
+                    if scope_resolution != "ready":
+                        facts["diagnosis_scope_resolution"] = scope_resolution
+                    if body_gap_only:
+                        facts["discussion_body_gap_count"] = len(diffcase_rows)
+                    if candidate_time_gap_rows:
+                        facts["candidate_course_time_gap_count"] = len(candidate_time_gap_rows)
+                    if candidate_time_gap_rows or body_gap_only:
+                        # 只给本次实际使用的病程和讨论附加精确文书引用。
+                        # 无ID或重复ID仍保留既有来源快照锚，不能制造定位坐标。
+                        consumed_courses = (*strong_uncertain_rows, *candidate_time_gap_rows)
+                        for source_key, consumed_rows in (
+                            ("daily_course_record", consumed_courses),
+                            ("diffcase_discussion_record", diffcase_rows),
+                        ):
+                            document_rows = evidence_materials.document_rows(source_key, snapshot=evidence_snapshot)
+                            for reference, row in document_rows:
+                                document_id = _clean(row.get("document_id") or row.get("id"))
+                                if (document_id and row in consumed_rows and sum(
+                                    _clean(other.get("document_id") or other.get("id")) == document_id
+                                    for _, other in document_rows
+                                ) == 1):
+                                    selected_time_gap_refs.append(reference)
+                    display.append((rule_id, facts))
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=(
+                        "inpat_registration",
+                        "admission_record",
+                        "daily_course_record",
+                        "diffcase_discussion_record",
+                    ),
+                    final_state=final_state, reason_code=reason_code,
+                    document_refs=selected_time_gap_refs,
+                ))
+                continue
+
+            if rule_id in CRITICAL_VALUE_RULE_IDS:
+                if rule_id in critical_value_display_by_rule:
+                    display.append((rule_id, critical_value_display_by_rule[rule_id]))
+                decisions.append(critical_value_decisions_by_rule[rule_id])
+                continue
+
+            if rule_id in ANTIMICROBIAL_RULE_IDS:
+                if rule_id in antimicrobial_display_by_rule:
+                    display.append((rule_id, antimicrobial_display_by_rule[rule_id]))
+                decisions.append(antimicrobial_decisions_by_rule[rule_id])
+                continue
+
+            if rule_id == "LX0609-07-01-03":
+                source_keys = (
+                    "inpat_registration", "admission_record", "bloodtrans_record", "labtest_item_report",
+                    "daily_course_record", "senior_course_record", "inpat_nondrug_order", "inpat_drug_order",
+                )
+                performance_rows = tuple(bloodtrans_record_rows)
+                dedicated_performance_source = bool(performance_rows)
+                if not performance_rows:
+                    performance_rows = select_transfusion_course_candidates((*daily_rows, *senior_rows))
+                    if performance_rows:
+                        transfusion_course_extraction = await classify_transfusion_course_records(performance_rows, llm_client)
+                        if transfusion_course_extraction.state in {"absent", "present"}:
+                            valid_ids = set(transfusion_course_extraction.valid_document_ids)
+                            performance_rows = tuple(row for row in performance_rows
+                                                     if str(row.get("document_id", row.get("id"))) in valid_ids)
+                pending_order = any(
+                    re.search(r"输血|输(?:注|入)?(?:红细胞|悬浮红|去白|血浆|血小板|冷沉淀|全血)",
+                              _clean(row.get("order_name") or row.get("generic_name")))
+                    for row in (*nondrug_order_rows, *drug_order_rows)
+                    if not any(word in _clean(row.get("order_status")) for word in ("取消", "作废", "撤销", "未执行"))
+                )
+                transfusion_source_error = bloodtrans_record_error
+                # 无专用输血记录时实施事实靠病程兜底：病程读取失败不能当作“没有输血”或“全部已核”。
+                course_fallback_error = "" if dedicated_performance_source else (daily_error or senior_error)
+                order_source_error = nondrug_order_error or drug_order_error
+                actual_transfusion_rows: tuple[Mapping[str, Any], ...] = ()
+                consumed_bloodtrans_rows: list[Mapping[str, Any]] = []
+                unconfirmed_record_count = 0
+                extraction_reason = ""
+                performed_time_missing = False
+                if transfusion_source_error:
+                    final_state, reason_code = "data_gap", transfusion_source_error
+                elif transfusion_course_extraction is not None and transfusion_course_extraction.state == "technical_error":
+                    final_state, reason_code = "technical_error", transfusion_course_extraction.reason_code or "model_invalid_output"
+                elif transfusion_course_extraction is not None and transfusion_course_extraction.state == "data_gap":
+                    final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
+                elif not performance_rows:
+                    final_state, reason_code = (
+                        ("data_gap", course_fallback_error) if course_fallback_error
+                        else ("data_gap", "positive_assertion_not_explicit") if pending_order
+                        else ("data_gap", order_source_error) if order_source_error
+                        else ("not_applicable", "trigger_absent_complete")
+                    )
+                else:
+                    transfusion_performance_extraction = await extract_transfusion_performance(
+                        [{**row, "record_time": _row_time(row)} for row in performance_rows], llm_client,
+                    )
+                    extraction_reason = transfusion_performance_extraction.reason_code
+                    # 全部专用行均用于事实抽取或范围门控；否定资料不计入实施事件。
+                    consumed_bloodtrans_rows = list(performance_rows)
+                    confirmed_records = []
+                    for row, state, event_time in zip(
+                        performance_rows,
+                        transfusion_performance_extraction.states,
+                        transfusion_performance_extraction.event_times,
                     ):
-                        final_state, reason_code = "data_gap", (
+                        if state == "performed" and (
+                            event_time is not None or (dedicated_performance_source and _row_time(row) is not None)
+                        ):
+                            # 正文写明实际开始时刻时按开始时刻核对“输血前”；否则沿用记录时间合同。
+                            confirmed_records.append(
+                                {**row, "transfution_datetime": event_time.isoformat(sep=" ")}
+                                if event_time is not None else {**row, "record_time": _row_time(row)}
+                            )
+                        elif state in {"performed", "unknown"}:
+                            unconfirmed_record_count += 1
+                            performed_time_missing = performed_time_missing or state == "performed"
+                    actual_transfusion_rows = tuple(confirmed_records)
+                    extraction_failed = transfusion_performance_extraction.technical_failure
+                    if extraction_failed:
+                        # 实施抽取的模型调用失败不代表病历资料缺失，不能要求医院补写实施事实。
+                        final_state, reason_code = "technical_error", extraction_reason
+                    elif not actual_transfusion_rows:
+                        final_state = "data_gap"
+                        reason_code = (
+                            "authoritative_time_missing" if performed_time_missing
+                            else extraction_reason or "positive_assertion_not_explicit"
+                        )
+                    elif registration_error:
+                        final_state, reason_code = "data_gap", registration_error
+                    elif lab_item_error:
+                        final_state, reason_code = "data_gap", lab_item_error
+                    else:
+                        final_state, detail_reason, facts = evaluate_pretransfusion_nine_items(
+                            {
+                                "inpat_registration": list(registration_rows) if any(
+                                    resolve_pretransfusion_admission_time(row) is not None for row in registration_rows
+                                ) else list(admission_rows),
+                                "performed_transfusion_events": list(actual_transfusion_rows),
+                                "labtest_item_report": list(lab_item_rows),
+                                "blood_application": [],
+                                "__logical_source_states__": {
+                                    "labtest_item_report": "available" if lab_item_rows else "empty",
+                                },
+                            },
+                            require_current_stay=True,
+                        )
+                        reason_code = {
+                            "pretransfusion_items_complete": "requirement_satisfied",
+                            "pretransfusion_items_incomplete": "requirement_violated",
+                            "pretransfusion_tests_after_transfusion": "requirement_violated",
+                            "pretransfusion_test_time_missing": "authoritative_time_missing",
+                            "authoritative_time_missing": "authoritative_time_missing",
+                            "transfusion_time_unavailable": "authoritative_time_missing",
+                            "admission_time_unavailable": "authoritative_time_missing",
+                            "pretransfusion_item_contract_unavailable": "source_unavailable",
+                            "pretransfusion_lab_results_absent": "source_unavailable",
+                            "pretransfusion_tests_outside_current_stay": "requirement_violated",
+                            "source_query_error": "source_query_error",
+                        }.get(detail_reason, "required_field_missing")
+                        if final_state == "compliant" and unconfirmed_record_count and extraction_failed:
+                            # 结构化输注已可核对，但其余记录因模型失败未核实实施，不能确认合规；
+                            # 不合规结论只依赖已确认事件，照常保留。
+                            final_state, reason_code, facts = "technical_error", extraction_reason, None
+                        elif final_state == "compliant" and unconfirmed_record_count:
+                            final_state = "data_gap"
+                            reason_code = "authoritative_time_missing" if performed_time_missing else extraction_reason or "positive_assertion_not_explicit"
+                            facts = None
+                        elif final_state == "non_compliant" and unconfirmed_record_count and facts is not None:
+                            facts = {**facts, "unconfirmed_record_count": unconfirmed_record_count}
+                        if final_state == "compliant" and course_fallback_error:
+                            # 读取失败的病程里可能还有未核对的输血事件，不能确认合规。
+                            final_state, reason_code, facts = "data_gap", course_fallback_error, None
+                        if facts is not None:
+                            display.append((rule_id, dict(facts)))
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=source_keys,
+                    final_state=final_state, reason_code=reason_code,
+                    exact_document_refs=bool(consumed_bloodtrans_rows) and not transfusion_source_error,
+                    document_refs=(
+                        _070_document_refs(snapshot=evidence_snapshot, materials=evidence_materials,
+                            consumed_bloodtrans_rows=consumed_bloodtrans_rows,
+                            include_pretransfusion_materials=bool(actual_transfusion_rows))
+                        if (actual_transfusion_rows or consumed_bloodtrans_rows) and not transfusion_source_error
+                        else ()
+                    ),
+                ))
+                continue
+
+            if rule_id == "LX0609-10-03-01":
+                # 院方口径（2026-10-11）：有创操作目录为院方目录中的治疗性操作与介入治疗
+                # 共 92 项。运行病历只看医嘱（模型把不规范的医嘱名称归入目录）；终末质控
+                # 以原始医嘱及文书记载核对；不以首页编码触发。
+                final_state, reason_code = "", ""
+                invasive_document_refs: tuple[str, ...] = ()
+                affirmative_invasive_window = False
+                triggers: tuple[Any, ...] = ()
+                order_rows = _invasive_candidate_order_rows(nondrug_order_rows)
+                if nondrug_order_error:
+                    final_state, reason_code = "data_gap", nondrug_order_error
+                else:
+                    mapping = await map_orders_to_invasive_catalog(
+                        [row.get("order_name") for row in order_rows], llm_client,
+                    )
+                    invasive_extractions.append(mapping)
+                    if mapping.state == "technical_error":
+                        final_state, reason_code = "technical_error", mapping.reason_code
+                    elif mapping.state == "unresolved":
+                        final_state, reason_code = "data_gap", mapping.reason_code
+                    else:
+                        triggers = _merge_invasive_triggers((
+                            *_invasive_order_triggers(order_rows, mapping.mapped),
+                        ))
+                        if not triggers:
+                            final_state, reason_code = "not_applicable", "trigger_absent_complete"
+                        elif any(trigger.anchor_date is None for trigger in triggers):
+                            final_state, reason_code = "data_gap", "authoritative_time_missing"
+                        elif (
                             first_course_error or daily_error or senior_error
                             or postop_first_error or surgery_record_error
+                        ):
+                            final_state, reason_code = "data_gap", (
+                                first_course_error or daily_error or senior_error
+                                or postop_first_error or surgery_record_error
+                            )
+                if not final_state:
+                    # 0910 源库日常病程为空、病程多记于查房记录，操作记录须同时核对
+                    # 首次病程、日常病程、查房记录、术后首次病程与手术记录。
+                    candidate_records = tuple(
+                        (source, row)
+                        for source, rows in (
+                            ("first_course_record", first_course_rows),
+                            ("daily_course_record", daily_rows),
+                            ("senior_course_record", senior_rows),
+                            ("postsurg_firstcourse_record", postop_first_rows),
+                            ("surgery_record", surgery_record_rows),
                         )
-            if not final_state:
-                # 0910 源库日常病程为空、病程多记于查房记录，操作记录须同时核对
-                # 首次病程、日常病程、查房记录、术后首次病程与手术记录。
-                candidate_records = tuple(
-                    (source, row)
-                    for source, rows in (
-                        ("first_course_record", first_course_rows),
-                        ("daily_course_record", daily_rows),
-                        ("senior_course_record", senior_rows),
-                        ("postsurg_firstcourse_record", postop_first_rows),
-                        ("surgery_record", surgery_record_rows),
+                        for row in rows
                     )
-                    for row in rows
-                )
-                documentation = await check_invasive_procedure_records(
-                    triggers, tuple(row for _source, row in candidate_records), llm_client,
-                )
-                invasive_extractions.append(documentation)
-                states = dict(documentation.states)
-                # 逐次（目录项+操作日）核对；客户事实沿用按目录项去重的名称形状。
-                names = list(dict.fromkeys(trigger.procedure.name for trigger in triggers))
-                missing_triggers = [
-                    trigger for trigger in triggers
-                    if states.get(_invasive_trigger_key(trigger)) == "not_documented"
-                ]
-                missing = [trigger.procedure.name for trigger in missing_triggers]
-                mature_missing = list(dict.fromkeys(
-                    trigger.procedure.name for trigger in missing_triggers
-                    if not antimicrobial_horizon_error and antimicrobial_evaluation_horizon is not None
-                    and frozen_window_is_mature(antimicrobial_evaluation_horizon, datetime.combine(
-                        trigger.anchor_date + timedelta(days=INVASIVE_RECORD_WINDOW_DAYS), datetime.min.time()))
-                ))
-                if documentation.state == "technical_error":
-                    final_state, reason_code = "technical_error", documentation.reason_code
-                elif documentation.state == "unresolved":
-                    final_state, reason_code = "data_gap", documentation.reason_code
-                elif missing and (antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None):
-                    final_state, reason_code = "data_gap", antimicrobial_horizon_error or "authoritative_time_missing"
-                elif missing and not mature_missing:
-                    if any(state == "uncertain" for state in states.values()):
+                    documentation = await check_invasive_procedure_records(
+                        triggers, tuple(row for _source, row in candidate_records), llm_client,
+                    )
+                    invasive_extractions.append(documentation)
+                    states = dict(documentation.states)
+                    # 逐次（目录项+操作日）核对；客户事实沿用按目录项去重的名称形状。
+                    names = list(dict.fromkeys(trigger.procedure.name for trigger in triggers))
+                    missing_triggers = [
+                        trigger for trigger in triggers
+                        if states.get(_invasive_trigger_key(trigger)) == "not_documented"
+                    ]
+                    missing = [trigger.procedure.name for trigger in missing_triggers]
+                    mature_missing = list(dict.fromkeys(
+                        trigger.procedure.name for trigger in missing_triggers
+                        if not antimicrobial_horizon_error and antimicrobial_evaluation_horizon is not None
+                        and frozen_window_is_mature(antimicrobial_evaluation_horizon, datetime.combine(
+                            trigger.anchor_date + timedelta(days=INVASIVE_RECORD_WINDOW_DAYS), datetime.min.time()))
+                    ))
+                    if documentation.state == "technical_error":
+                        final_state, reason_code = "technical_error", documentation.reason_code
+                    elif documentation.state == "unresolved":
+                        final_state, reason_code = "data_gap", documentation.reason_code
+                    elif missing and (antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None):
+                        final_state, reason_code = "data_gap", antimicrobial_horizon_error or "authoritative_time_missing"
+                    elif missing and not mature_missing:
+                        if any(state == "uncertain" for state in states.values()):
+                            final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
+                        elif any(
+                            after_frozen_horizon(
+                                datetime.combine(trigger.anchor_date, datetime.min.time()),
+                                antimicrobial_evaluation_horizon,
+                            )
+                            for trigger in triggers
+                        ):
+                            final_state, reason_code = "data_gap", "authoritative_time_conflict"
+                        else:
+                            final_state, reason_code = "not_applicable", "evaluation_window_not_mature"
+                    elif missing and not all(evidence_materials.permits_absence(source) for source in (
+                        "first_course_record", "daily_course_record", "senior_course_record",
+                        "postsurg_firstcourse_record", "surgery_record",
+                    )):
+                        final_state, reason_code = "data_gap", "source_readiness_unproven"
+                    elif missing:
+                        final_state, reason_code = "non_compliant", "required_document_missing"
+                        display.append((rule_id, {
+                            "failure_kind": "invasive_procedure_record_missing",
+                            "procedures": names,
+                            "procedure_count": len(names),
+                            "missing_procedures": mature_missing,
+                        }))
+                    elif any(state == "uncertain" for state in states.values()):
                         final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
-                    elif any(
-                        after_frozen_horizon(
-                            datetime.combine(trigger.anchor_date, datetime.min.time()),
-                            antimicrobial_evaluation_horizon,
+                    else:
+                        final_state, reason_code = "compliant", "requirement_satisfied"
+                        display.append((rule_id, {
+                            "verification_kind": "invasive_procedure_record_complete",
+                            "procedures": names,
+                            "procedure_count": len(names),
+                        }))
+                    if final_state == "compliant" or reason_code == "evaluation_window_not_mature":
+                        invasive_binding = bind_consumed_continuity_document_rows(
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                            consumed_rows=(
+                                *(("inpat_nondrug_order", row) for trigger in triggers for row in trigger.orders),
+                                *(candidate_records[index] for index in documentation.selected_record_indexes),
+                            ),
                         )
-                        for trigger in triggers
-                    ):
-                        final_state, reason_code = "data_gap", "authoritative_time_conflict"
-                    else:
-                        final_state, reason_code = "not_applicable", "evaluation_window_not_mature"
-                elif missing and not all(evidence_materials.permits_absence(source) for source in (
-                    "first_course_record", "daily_course_record", "senior_course_record",
-                    "postsurg_firstcourse_record", "surgery_record",
-                )):
-                    final_state, reason_code = "data_gap", "source_readiness_unproven"
-                elif missing:
-                    final_state, reason_code = "non_compliant", "required_document_missing"
-                    display.append((rule_id, {
-                        "failure_kind": "invasive_procedure_record_missing",
-                        "procedures": names,
-                        "procedure_count": len(names),
-                        "missing_procedures": mature_missing,
-                    }))
-                elif any(state == "uncertain" for state in states.values()):
-                    final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
-                else:
-                    final_state, reason_code = "compliant", "requirement_satisfied"
-                    display.append((rule_id, {
-                        "verification_kind": "invasive_procedure_record_complete",
-                        "procedures": names,
-                        "procedure_count": len(names),
-                    }))
-                if final_state == "compliant" or reason_code == "evaluation_window_not_mature":
-                    invasive_binding = bind_consumed_continuity_document_rows(
-                        snapshot=evidence_snapshot,
-                        materials=evidence_materials,
-                        consumed_rows=(
-                            *(("inpat_nondrug_order", row) for trigger in triggers for row in trigger.orders),
-                            *(candidate_records[index] for index in documentation.selected_record_indexes),
-                        ),
-                    )
-                    if invasive_binding.binding_failed or not invasive_binding.document_refs:
-                        final_state, reason_code = "technical_error", "snapshot_mismatch"
-                    else:
-                        invasive_document_refs = invasive_binding.document_refs
-                        if reason_code == "evaluation_window_not_mature":
-                            horizon_refs = _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
-                            affirmative_invasive_window = bool(horizon_refs)
-                            invasive_document_refs += horizon_refs
-            decisions.append(_decision(
-                rule_id=rule_id, snapshot=evidence_snapshot,
-                source_keys=(
-                    "inpat_nondrug_order", "first_course_record", "daily_course_record",
-                    "senior_course_record", "postsurg_firstcourse_record", "surgery_record",
-                    "evaluation_context.horizon",
-                ),
-                final_state=final_state, reason_code=reason_code,
-                document_refs=invasive_document_refs,
-                exact_document_refs=bool(invasive_document_refs),
-                affirmative_applicability=affirmative_invasive_window,
-            ))
-            continue
-
-        if rule_id == "LX0609-10-04-01":
-            from .extended_document.stage_summary_timeliness import evaluate_stage_summary_timeliness
-
-            source_keys = ("summary_record", "handoff_record", "handover_record", "transfer_in_record", "transfer_out_record")
-            all_sources = (*source_keys, "inpat_registration", "admission_record", "evaluation_context.horizon")
-            try:
-                documents = {source: _source_rows(evidence_materials, source) for source in source_keys}
-                source_error = registration_error or admission_error or horizon_error or next(
-                    (error for _, error in documents.values() if error), "",
-                )
-                outcome = evaluate_stage_summary_timeliness(
-                    registration_rows=registration_rows, admission_rows=admission_rows,
-                    document_rows={source: rows for source, (rows, _) in documents.items()},
-                    horizon_rows=horizon_rows, source_error=source_error,
-                )
-                binding = bind_consumed_continuity_document_rows(
-                    snapshot=evidence_snapshot, materials=evidence_materials,
-                    consumed_rows=outcome.consumed_rows,
-                )
-                selected_refs = binding.document_refs
-                if binding.binding_failed:
-                    raise EvidenceMaterialUnavailable("selected_stage_document_unavailable")
-            except Exception:
-                decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=all_sources,
-                    final_state="technical_error", reason_code="native_stage_summary_failure"))
+                        if invasive_binding.binding_failed or not invasive_binding.document_refs:
+                            final_state, reason_code = "technical_error", "snapshot_mismatch"
+                        else:
+                            invasive_document_refs = invasive_binding.document_refs
+                            if reason_code == "evaluation_window_not_mature":
+                                horizon_refs = _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
+                                affirmative_invasive_window = bool(horizon_refs)
+                                invasive_document_refs += horizon_refs
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=(
+                        "inpat_nondrug_order", "first_course_record", "daily_course_record",
+                        "senior_course_record", "postsurg_firstcourse_record", "surgery_record",
+                        "evaluation_context.horizon",
+                    ),
+                    final_state=final_state, reason_code=reason_code,
+                    document_refs=invasive_document_refs,
+                    exact_document_refs=bool(invasive_document_refs),
+                    affirmative_applicability=affirmative_invasive_window,
+                ))
                 continue
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=all_sources,
-                final_state=outcome.final_state, reason_code=outcome.reason_code,
-                document_refs=selected_refs, exact_document_refs=bool(selected_refs)))
-            continue
 
-        if rule_id == "LX0609-04-02-09":
-            from .extended_document.death_record_timeliness import evaluate_death_record_timeliness
+            if rule_id == "LX0609-10-04-01":
+                from .extended_document.stage_summary_timeliness import evaluate_stage_summary_timeliness
 
-            try:
-                effective_death_rows = _filter_death_rows_for_timeliness(death_rows)
-                source_error = registration_error or death_error or discharge_error
-                outcome = evaluate_death_record_timeliness(
-                    death_rows=effective_death_rows, discharge_rows=discharge_rows,
-                    registration_rows=registration_rows,
-                    source_error=source_error,
-                    frozen_at=evidence_snapshot.created_at,
-                )
-                # 活人出院病例（含无 document_title 的可见普通出院记录）与 04-02-06/04-02-08 保持一致判 not_applicable；
-                # 若出院记录全为被冻结截断的未来死亡文书（无可见普通出院记录），仍保持 data_gap(source_empty)。
-                from .basic_timeliness_facts import parse_authoritative_datetime as _parse_auth_dt
+                source_keys = ("summary_record", "handoff_record", "handover_record", "transfer_in_record", "transfer_out_record")
+                all_sources = (*source_keys, "inpat_registration", "admission_record", "evaluation_context.horizon")
+                try:
+                    documents = {source: _source_rows(evidence_materials, source) for source in source_keys}
+                    source_error = registration_error or admission_error or horizon_error or next(
+                        (error for _, error in documents.values() if error), "",
+                    )
+                    outcome = evaluate_stage_summary_timeliness(
+                        registration_rows=registration_rows, admission_rows=admission_rows,
+                        document_rows={source: rows for source, (rows, _) in documents.items()},
+                        horizon_rows=horizon_rows, source_error=source_error,
+                    )
+                    binding = bind_consumed_continuity_document_rows(
+                        snapshot=evidence_snapshot, materials=evidence_materials,
+                        consumed_rows=outcome.consumed_rows,
+                    )
+                    selected_refs = binding.document_refs
+                    if binding.binding_failed:
+                        raise EvidenceMaterialUnavailable("selected_stage_document_unavailable")
+                except Exception:
+                    decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=all_sources,
+                        final_state="technical_error", reason_code="native_stage_summary_failure"))
+                    continue
+                if outcome.display_facts is not None:
+                    display.append((rule_id, outcome.display_facts))
+                decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=all_sources,
+                    final_state=outcome.final_state, reason_code=outcome.reason_code,
+                    document_refs=selected_refs, exact_document_refs=bool(selected_refs)))
+                continue
 
-                frozen_cutoff = _parse_auth_dt(evidence_snapshot.created_at) if evidence_snapshot.created_at else None
-                has_visible_ordinary_discharge = False
-                for _drow in discharge_rows:
-                    _dtitle = _clean(_drow.get("document_title"))
-                    if "死亡" in _dtitle:
+            if rule_id == "LX0609-04-02-09":
+                from .extended_document.death_record_timeliness import evaluate_death_record_timeliness
+
+                try:
+                    effective_death_rows = _filter_death_rows_for_timeliness(death_rows)
+                    source_error = registration_error or death_error or discharge_error
+                    outcome = evaluate_death_record_timeliness(
+                        death_rows=effective_death_rows, discharge_rows=discharge_rows,
+                        registration_rows=registration_rows,
+                        source_error=source_error,
+                        frozen_at=evidence_snapshot.created_at,
+                    )
+                    # 活人出院病例（含无 document_title 的可见普通出院记录）与 04-02-06/04-02-08 保持一致判 not_applicable；
+                    # 若出院记录全为被冻结截断的未来死亡文书（无可见普通出院记录），仍保持 data_gap(source_empty)。
+                    from .basic_timeliness_facts import parse_authoritative_datetime as _parse_auth_dt
+
+                    frozen_cutoff = _parse_auth_dt(evidence_snapshot.created_at) if evidence_snapshot.created_at else None
+                    has_visible_ordinary_discharge = False
+                    for _drow in discharge_rows:
+                        _dtitle = _clean(_drow.get("document_title"))
+                        if "死亡" in _dtitle:
+                            continue
+                        _dclock_raw = authoritative_document_time_value(_drow) or _drow.get("discharge_time") or _drow.get("discharge_datetime")
+                        _dclock = _parse_auth_dt(_dclock_raw) if _dclock_raw else None
+                        if frozen_cutoff is not None and _dclock is not None and _dclock > frozen_cutoff:
+                            continue
+                        has_visible_ordinary_discharge = True
+                        break
+                    if (
+                        not source_error
+                        and outcome.final_state == "data_gap"
+                        and outcome.reason_code == "source_empty"
+                        and death_state == "absent"
+                        and has_visible_ordinary_discharge
+                    ):
+                        decisions.append(_decision(
+                            rule_id=rule_id, snapshot=evidence_snapshot,
+                            source_keys=("inpat_registration", "death_record", "discharge_record"),
+                            final_state="not_applicable", reason_code="trigger_absent_complete",
+                        ))
                         continue
-                    _dclock_raw = authoritative_document_time_value(_drow) or _drow.get("discharge_time") or _drow.get("discharge_datetime")
-                    _dclock = _parse_auth_dt(_dclock_raw) if _dclock_raw else None
-                    if frozen_cutoff is not None and _dclock is not None and _dclock > frozen_cutoff:
-                        continue
-                    has_visible_ordinary_discharge = True
-                    break
-                if (
-                    not source_error
-                    and outcome.final_state == "data_gap"
-                    and outcome.reason_code == "source_empty"
-                    and death_state == "absent"
-                    and has_visible_ordinary_discharge
-                ):
+                    # 只绑定执行器实际消费的原始行，避免同ID未来版本重新混入证据。
+                    binding = bind_consumed_continuity_document_rows(
+                        snapshot=evidence_snapshot, materials=evidence_materials,
+                        consumed_rows=outcome.consumed_rows,
+                    )
+                    selected_refs = binding.document_refs
+                    if binding.binding_failed:
+                        raise EvidenceMaterialUnavailable("selected_death_document_unavailable")
+                except Exception:
+                    # 新规则意外故障只影响自身，不重新裁定相邻死亡/出院规则。
                     decisions.append(_decision(
                         rule_id=rule_id, snapshot=evidence_snapshot,
-                        source_keys=("inpat_registration", "death_record", "discharge_record"),
-                        final_state="not_applicable", reason_code="trigger_absent_complete",
+                        source_keys=("death_record", "discharge_record", "inpat_registration"),
+                        final_state="technical_error", reason_code="native_death_timeliness_failure",
                     ))
                     continue
-                # 只绑定执行器实际消费的原始行，避免同ID未来版本重新混入证据。
-                binding = bind_consumed_continuity_document_rows(
-                    snapshot=evidence_snapshot, materials=evidence_materials,
-                    consumed_rows=outcome.consumed_rows,
-                )
-                selected_refs = binding.document_refs
-                if binding.binding_failed:
-                    raise EvidenceMaterialUnavailable("selected_death_document_unavailable")
-            except Exception:
-                # 新规则意外故障只影响自身，不重新裁定相邻死亡/出院规则。
+                if outcome.display_facts is not None:
+                    display.append((rule_id, outcome.display_facts))
                 decisions.append(_decision(
                     rule_id=rule_id, snapshot=evidence_snapshot,
                     source_keys=("death_record", "discharge_record", "inpat_registration"),
-                    final_state="technical_error", reason_code="native_death_timeliness_failure",
+                    final_state=outcome.final_state, reason_code=outcome.reason_code,
+                    # 空集合也是执行器的明确选择，不能退回整个来源重新带入未来文书。
+                    document_refs=selected_refs, exact_document_refs=True,
                 ))
                 continue
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            decisions.append(_decision(
-                rule_id=rule_id, snapshot=evidence_snapshot,
-                source_keys=("death_record", "discharge_record", "inpat_registration"),
-                final_state=outcome.final_state, reason_code=outcome.reason_code,
-                # 空集合也是执行器的明确选择，不能退回整个来源重新带入未来文书。
-                document_refs=selected_refs, exact_document_refs=True,
-            ))
-            continue
 
-        if rule_id in {"LX0609-09-02-01", "LX0609-04-02-06", "LX0609-04-02-08"}:
-            source_error = registration_error or death_error or discharge_error
-            if source_error and death_state == "unknown":
+            if rule_id in {"LX0609-09-02-01", "LX0609-04-02-06", "LX0609-04-02-08"}:
+                source_error = registration_error or death_error or discharge_error
+                if source_error and death_state == "unknown":
+                    decisions.append(
+                        _decision(
+                            rule_id=rule_id,
+                            snapshot=evidence_snapshot,
+                            source_keys=(
+                                "inpat_registration",
+                                "death_record",
+                                "discharge_record",
+                            ),
+                            final_state="data_gap",
+                            reason_code=source_error,
+                        )
+                    )
+                    continue
+                if death_state == "absent":
+                    decisions.append(
+                        _decision(
+                            rule_id=rule_id,
+                            snapshot=evidence_snapshot,
+                            source_keys=(
+                                "inpat_registration",
+                                "death_record",
+                                "discharge_record",
+                            ),
+                            final_state="not_applicable",
+                            reason_code="trigger_absent_complete",
+                        )
+                    )
+                    continue
+                if death_state != "present":
+                    decisions.append(
+                        _decision(
+                            rule_id=rule_id,
+                            snapshot=evidence_snapshot,
+                            source_keys=(
+                                "inpat_registration",
+                                "death_record",
+                                "discharge_record",
+                            ),
+                            final_state="data_gap",
+                            reason_code=(
+                                "authoritative_time_conflict"
+                                if death_state == "conflict"
+                                else "applicability_source_gap"
+                            ),
+                        )
+                    )
+                    continue
+
+            if rule_id == "LX0609-04-02-08":
+                try:
+                    death_document_rows = tuple(
+                        (ref, row)
+                        for ref, row in evidence_materials.document_rows(
+                            "death_record", snapshot=evidence_snapshot
+                        )
+                        if not _is_ghost_death_row(row)
+                    )
+                except EvidenceMaterialTruncated:
+                    death_document_rows = ()
+                    death_rule_error = "source_truncated"
+                except EvidenceMaterialUnavailable:
+                    death_document_rows = ()
+                    death_rule_error = "source_unavailable"
+                else:
+                    death_rule_error = death_error
+                outcome = evaluate_rule_076(
+                    death_state=death_state,
+                    death_rows=death_document_rows,
+                    source_error=death_rule_error,
+                )
                 decisions.append(
                     _decision(
                         rule_id=rule_id,
@@ -1554,417 +1628,365 @@ async def _execute_extended_document_group(
                             "death_record",
                             "discharge_record",
                         ),
-                        final_state="data_gap",
-                        reason_code=source_error,
+                        final_state=outcome.status,
+                        reason_code=outcome.reason_code,
+                        document_refs=outcome.document_refs,
+                        criterion_results=outcome.criterion_results,
+                        exact_document_refs=bool(outcome.document_refs),
+                        positive_document_refs=(
+                            outcome.document_refs if outcome.status == "non_compliant" else ()
+                        ),
                     )
                 )
                 continue
-            if death_state == "absent":
-                decisions.append(
-                    _decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=(
-                            "inpat_registration",
-                            "death_record",
-                            "discharge_record",
-                        ),
-                        final_state="not_applicable",
-                        reason_code="trigger_absent_complete",
-                    )
-                )
+
+            if rule_id == "LX0609-04-02-06" and death_error:
+                decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=("death_record",), final_state="data_gap", reason_code=death_error))
                 continue
-            if death_state != "present":
+
+            if rule_id == "LX0609-04-02-06":
+                final_state = "compliant" if death_rows else "non_compliant"
+                death_document_refs = _death_document_refs(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    selected_document_refs=tuple(
+                        {
+                            "source_type": "death_record",
+                            "source_document_id": _clean(
+                                row.get("document_id") or row.get("id")
+                            ),
+                        }
+                        for row in death_rows
+                        if _clean(row.get("document_id") or row.get("id"))
+                    ),
+                )
+                display.append((rule_id, {
+                    "verification_kind": "death_record_presence_check",
+                    "death_confirmed": True,
+                    "death_time": death_time.isoformat(sep=" ") if death_time else None,
+                    "death_record_count": len(death_rows),
+                }))
                 decisions.append(
                     _decision(
                         rule_id=rule_id,
                         snapshot=evidence_snapshot,
-                        source_keys=(
-                            "inpat_registration",
-                            "death_record",
-                            "discharge_record",
-                        ),
-                        final_state="data_gap",
+                        source_keys=("inpat_registration", "death_record"),
+                        final_state=final_state,
                         reason_code=(
-                            "authoritative_time_conflict"
-                            if death_state == "conflict"
-                            else "applicability_source_gap"
+                            "requirement_satisfied"
+                            if death_rows
+                            else "required_document_missing"
                         ),
+                        document_refs=death_document_refs,
+                        # 无可定位文书 ID 时仍保留原来源级事实引用，让 Binding
+                        # 维持既有临床结论；公共投影会因没有真实 ID 而不展示证据。
+                        exact_document_refs=bool(death_document_refs),
                     )
                 )
                 continue
 
-        if rule_id == "LX0609-04-02-08":
-            try:
-                death_document_rows = tuple(
-                    (ref, row)
-                    for ref, row in evidence_materials.document_rows(
-                        "death_record", snapshot=evidence_snapshot
-                    )
-                    if not _is_ghost_death_row(row)
-                )
-            except EvidenceMaterialTruncated:
-                death_document_rows = ()
-                death_rule_error = "source_truncated"
-            except EvidenceMaterialUnavailable:
-                death_document_rows = ()
-                death_rule_error = "source_unavailable"
-            else:
-                death_rule_error = death_error
-            outcome = evaluate_rule_076(
-                death_state=death_state,
-                death_rows=death_document_rows,
-                source_error=death_rule_error,
-            )
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
+            if rule_id == "LX0609-09-02-01":
+                effective_horizon_rows = _resolve_death_discussion_horizon_rows(
+                    horizon_rows=horizon_rows,
+                    horizon_error=horizon_error,
+                    death_time=death_time,
                     snapshot=evidence_snapshot,
-                    source_keys=(
-                        "inpat_registration",
-                        "death_record",
-                        "discharge_record",
-                    ),
-                    final_state=outcome.status,
-                    reason_code=outcome.reason_code,
-                    document_refs=outcome.document_refs,
-                    criterion_results=outcome.criterion_results,
-                    exact_document_refs=bool(outcome.document_refs),
-                    positive_document_refs=(
-                        outcome.document_refs if outcome.status == "non_compliant" else ()
-                    ),
+                    registration_rows=registration_rows,
+                    death_rows=death_rows,
                 )
-            )
-            continue
-
-        if rule_id == "LX0609-04-02-06" and death_error:
-            decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=("death_record",), final_state="data_gap", reason_code=death_error))
-            continue
-
-        if rule_id == "LX0609-04-02-06":
-            final_state = "compliant" if death_rows else "non_compliant"
-            death_document_refs = _death_document_refs(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                selected_document_refs=tuple(
-                    {
-                        "source_type": "death_record",
-                        "source_document_id": _clean(
-                            row.get("document_id") or row.get("id")
-                        ),
-                    }
-                    for row in death_rows
-                    if _clean(row.get("document_id") or row.get("id"))
-                ),
-            )
-            display.append((rule_id, {
-                "verification_kind": "death_record_presence_check",
-                "death_confirmed": True,
-                "death_time": death_time.isoformat(sep=" ") if death_time else None,
-                "death_record_count": len(death_rows),
-            }))
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=("inpat_registration", "death_record"),
-                    final_state=final_state,
-                    reason_code=(
-                        "requirement_satisfied"
-                        if death_rows
-                        else "required_document_missing"
-                    ),
-                    document_refs=death_document_refs,
-                    # 无可定位文书 ID 时仍保留原来源级事实引用，让 Binding
-                    # 维持既有临床结论；公共投影会因没有真实 ID 而不展示证据。
-                    exact_document_refs=bool(death_document_refs),
-                )
-            )
-            continue
-
-        if rule_id == "LX0609-09-02-01":
-            effective_horizon_rows = _resolve_death_discussion_horizon_rows(
-                horizon_rows=horizon_rows,
-                horizon_error=horizon_error,
-                death_time=death_time,
-                snapshot=evidence_snapshot,
-                registration_rows=registration_rows,
-                death_rows=death_rows,
-            )
-            outcome = evaluate_death_discussion_timeliness(
-                death_time=death_time,
-                death_rows=death_rows,
-                discussion_rows=discussion_rows,
-                discussion_error=discussion_error,
-                horizon_rows=effective_horizon_rows,
-                horizon_error=horizon_error,
-            )
-            if (
-                outcome.final_state == "non_compliant"
-                and outcome.reason_code == "required_document_missing"
-                and not discussion_rows
-                and not evidence_materials.permits_absence("death_discussion")
-            ):
-                # 死亡讨论表未确认全量同步（empty_unconfirmed）时，窗口届满仍降级为资料不足。
-                outcome = replace(
-                    outcome,
-                    final_state="data_gap",
-                    reason_code="source_readiness_unproven",
-                    display_facts=None,
-                )
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            raw_selected_document_refs = (
-                outcome.display_facts.get("source_document_refs")
-                if isinstance(outcome.display_facts, Mapping)
-                else ()
-            )
-            selected_document_refs = (
-                tuple(item for item in raw_selected_document_refs if isinstance(item, Mapping))
-                if isinstance(raw_selected_document_refs, (list, tuple))
-                else ()
-            )
-            death_document_refs = _death_document_refs(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                selected_document_refs=selected_document_refs,
-            )
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=(
-                        "death_record",
-                        "death_discussion",
-                        "evaluation_context.horizon",
-                    ),
-                    final_state=outcome.final_state,
-                    reason_code=outcome.reason_code,
-                    document_refs=death_document_refs,
-                    # 没有真实文书 ID 时不能把正常资料缺失升级成技术错误；仅在
-                    # 已选择到同快照文书时收紧为逐行引用。
-                    exact_document_refs=bool(death_document_refs),
-                )
-            )
-            continue
-
-        if rule_id in POSTOPERATIVE_RULE_IDS:
-            postoperative_outcome = await execute_postoperative_family(
-                rule_ids=(rule_id,),
-                evidence_snapshot=evidence_snapshot,
-                evidence_materials=evidence_materials,
-                llm_client=llm_client,
-                source_cache=group_source_cache,
-            )
-            postoperative_outcomes.append(postoperative_outcome)
-            display.extend(postoperative_outcome.display_facts)
-            decisions.extend(postoperative_outcome.decisions)
-            continue
-
-        if rule_id == "LX0609-04-02-07":
-            outcome = evaluate_consultation_timeliness(
-                consultation_rows=consultation_rows,
-                consultation_error=consultation_error,
-            )
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            consultation_binding = bind_consultation_evidence(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                consultation_rows=consultation_rows,
-                display_facts=outcome.display_facts,
-                consumed_document_rows=outcome.consumed_document_rows,
-            )
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=(
-                        ()
-                        if consultation_binding.document_refs
-                        else ("consultation_record",)
-                    ),
-                    document_refs=consultation_binding.document_refs,
-                    exact_document_refs=bool(consultation_binding.document_refs),
-                    final_state=(
-                        "technical_error"
-                        if consultation_binding.binding_failed
-                        else outcome.final_state
-                    ),
-                    reason_code=(
-                        "snapshot_mismatch"
-                        if consultation_binding.binding_failed
-                        else outcome.reason_code
-                    ),
-                )
-            )
-            continue
-
-        if rule_id == "LX0609-10-01-01":
-            outcome = evaluate_physician_handoff(
-                physician_change_rows=physician_change_rows,
-                physician_change_error=physician_change_error,
-                nondrug_order_rows=nondrug_order_rows,
-                nondrug_order_error=nondrug_order_error,
-                daily_course_rows=daily_rows,
-                daily_course_error=daily_error,
-                daily_scope_complete=daily_scope_complete,
-                handoff_rows=handoff_rows,
-                handoff_error=handoff_error,
-                handover_rows=handover_rows,
-                handover_error=handover_error,
-                evaluation_horizon_datetime=antimicrobial_evaluation_horizon,
-                evaluation_horizon_error=antimicrobial_horizon_error or "",
-            )
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            handoff_binding = bind_handoff_evidence(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                handoff_rows=handoff_rows,
-                handover_rows=handover_rows,
-                display_facts=outcome.display_facts,
-                daily_course_rows=daily_rows,
-            )
-            pending_handoff_refs: tuple[str, ...] = ()
-            if outcome.pending_change_rows and outcome.pending_binding_facts:
-                pending_facts = outcome.pending_binding_facts
-                event_facts = pending_facts.get("events")
-                needed_record_count = (
-                    sum(bool(event.get(field)) for event in event_facts for field in ("handoff_time", "handover_time"))
-                    if event_facts is not None
-                    else len(pending_facts.get("handoff_times", ())) + len(pending_facts.get("handover_times", ()))
-                )
-                selections = tuple(
-                    (reference["source_type"], reference["source_document_id"])
-                    for reference in pending_facts.get("source_document_refs", ())
-                )
-                selected_handoff_rows = tuple(
-                    (source, row)
-                    for source, rows in (("handoff_record", handoff_rows), ("handover_record", handover_rows))
-                    for row in rows
-                    if (source, _clean(row.get("document_id") or row.get("id"))) in selections
+                outcome = evaluate_death_discussion_timeliness(
+                    death_time=death_time,
+                    death_rows=death_rows,
+                    discussion_rows=discussion_rows,
+                    discussion_error=discussion_error,
+                    horizon_rows=effective_horizon_rows,
+                    horizon_error=horizon_error,
                 )
                 if (
-                    len(selected_handoff_rows) == len(selections) == needed_record_count
-                    and any(source == "handoff_record" for source, _row in selected_handoff_rows)
+                    outcome.final_state == "non_compliant"
+                    and outcome.reason_code == "required_document_missing"
+                    and not discussion_rows
+                    and not evidence_materials.permits_absence("death_discussion")
                 ):
-                    pending_binding = bind_consumed_continuity_document_rows(
+                    # 死亡讨论表未确认全量同步（empty_unconfirmed）时，窗口届满仍降级为资料不足。
+                    outcome = replace(
+                        outcome,
+                        final_state="data_gap",
+                        reason_code="source_readiness_unproven",
+                        display_facts=None,
+                    )
+                if outcome.display_facts is not None:
+                    display.append((rule_id, outcome.display_facts))
+                raw_selected_document_refs = (
+                    outcome.display_facts.get("source_document_refs")
+                    if isinstance(outcome.display_facts, Mapping)
+                    else ()
+                )
+                selected_document_refs = (
+                    tuple(item for item in raw_selected_document_refs if isinstance(item, Mapping))
+                    if isinstance(raw_selected_document_refs, (list, tuple))
+                    else ()
+                )
+                death_document_refs = _death_document_refs(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    selected_document_refs=selected_document_refs,
+                )
+                decisions.append(
+                    _decision(
+                        rule_id=rule_id,
                         snapshot=evidence_snapshot,
-                        materials=evidence_materials,
-                        consumed_rows=(
-                            *((outcome.change_source_key, row) for row in outcome.pending_change_rows),
-                            *selected_handoff_rows,
+                        source_keys=(
+                            "death_record",
+                            "death_discussion",
+                            "evaluation_context.horizon",
+                        ),
+                        final_state=outcome.final_state,
+                        reason_code=outcome.reason_code,
+                        document_refs=death_document_refs,
+                        # 没有真实文书 ID 时不能把正常资料缺失升级成技术错误；仅在
+                        # 已选择到同快照文书时收紧为逐行引用。
+                        exact_document_refs=bool(death_document_refs),
+                    )
+                )
+                continue
+
+            if rule_id in POSTOPERATIVE_RULE_IDS:
+                postoperative_outcome = await execute_postoperative_family(
+                    rule_ids=(rule_id,),
+                    evidence_snapshot=evidence_snapshot,
+                    evidence_materials=evidence_materials,
+                    llm_client=llm_client,
+                    source_cache=group_source_cache,
+                )
+                postoperative_outcomes.append(postoperative_outcome)
+                display.extend(postoperative_outcome.display_facts)
+                decisions.extend(postoperative_outcome.decisions)
+                continue
+
+            if rule_id == "LX0609-04-02-07":
+                outcome = evaluate_consultation_timeliness(
+                    consultation_rows=consultation_rows,
+                    consultation_error=consultation_error,
+                )
+                if outcome.display_facts is not None:
+                    display.append((rule_id, outcome.display_facts))
+                consultation_binding = bind_consultation_evidence(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    consultation_rows=consultation_rows,
+                    display_facts=outcome.display_facts,
+                    consumed_document_rows=outcome.consumed_document_rows,
+                )
+                decisions.append(
+                    _decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(
+                            ()
+                            if consultation_binding.document_refs
+                            else ("consultation_record",)
+                        ),
+                        document_refs=consultation_binding.document_refs,
+                        exact_document_refs=bool(consultation_binding.document_refs),
+                        final_state=(
+                            "technical_error"
+                            if consultation_binding.binding_failed
+                            else outcome.final_state
+                        ),
+                        reason_code=(
+                            "snapshot_mismatch"
+                            if consultation_binding.binding_failed
+                            else outcome.reason_code
                         ),
                     )
-                    horizon_refs = _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
-                    if pending_binding.document_refs and horizon_refs:
-                        pending_handoff_refs = (*pending_binding.document_refs, *horizon_refs)
+                )
+                continue
+
+            if rule_id == "LX0609-10-01-01":
+                outcome = evaluate_physician_handoff(
+                    physician_change_rows=physician_change_rows,
+                    physician_change_error=physician_change_error,
+                    nondrug_order_rows=nondrug_order_rows,
+                    nondrug_order_error=nondrug_order_error,
+                    daily_course_rows=daily_rows,
+                    daily_course_error=daily_error,
+                    daily_scope_complete=daily_scope_complete,
+                    handoff_rows=handoff_rows,
+                    handoff_error=handoff_error,
+                    handover_rows=handover_rows,
+                    handover_error=handover_error,
+                    evaluation_horizon_datetime=antimicrobial_evaluation_horizon,
+                    evaluation_horizon_error=antimicrobial_horizon_error or "",
+                )
+                if outcome.display_facts is not None:
+                    display.append((rule_id, outcome.display_facts))
+                handoff_binding = bind_handoff_evidence(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    handoff_rows=handoff_rows,
+                    handover_rows=handover_rows,
+                    display_facts=outcome.display_facts,
+                    daily_course_rows=daily_rows,
+                )
+                pending_handoff_refs: tuple[str, ...] = ()
+                if outcome.pending_change_rows and outcome.pending_binding_facts:
+                    pending_facts = outcome.pending_binding_facts
+                    event_facts = pending_facts.get("events")
+                    needed_record_count = (
+                        sum(bool(event.get(field)) for event in event_facts for field in ("handoff_time", "handover_time"))
+                        if event_facts is not None
+                        else len(pending_facts.get("handoff_times", ())) + len(pending_facts.get("handover_times", ()))
+                    )
+                    selections = tuple(
+                        (reference["source_type"], reference["source_document_id"])
+                        for reference in pending_facts.get("source_document_refs", ())
+                    )
+                    selected_handoff_rows = tuple(
+                        (source, row)
+                        for source, rows in (("handoff_record", handoff_rows), ("handover_record", handover_rows))
+                        for row in rows
+                        if (source, _clean(row.get("document_id") or row.get("id"))) in selections
+                    )
+                    if (
+                        len(selected_handoff_rows) == len(selections) == needed_record_count
+                        and any(source == "handoff_record" for source, _row in selected_handoff_rows)
+                    ):
+                        pending_binding = bind_consumed_continuity_document_rows(
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                            consumed_rows=(
+                                *((outcome.change_source_key, row) for row in outcome.pending_change_rows),
+                                *selected_handoff_rows,
+                            ),
+                        )
+                        horizon_refs = _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
+                        if pending_binding.document_refs and horizon_refs:
+                            pending_handoff_refs = (*pending_binding.document_refs, *horizon_refs)
+                decisions.append(
+                    _decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(
+                            (outcome.change_source_key, "evaluation_context.horizon")
+                        ),
+                        document_refs=pending_handoff_refs or handoff_binding.document_refs,
+                        # physician_change_event 尚未纳入客户文书投影白名单。保留它的
+                        # snapshot 判定锚点，并只让已匹配的交/接班文书进入公共证据；
+                        # 兼容字段待后续结构提交统一删除。
+                        exact_document_refs=bool(pending_handoff_refs),
+                        affirmative_applicability=bool(pending_handoff_refs),
+                        final_state=(
+                            "technical_error"
+                            if handoff_binding.binding_failed
+                            else outcome.final_state
+                        ),
+                        reason_code=(
+                            "snapshot_mismatch"
+                            if handoff_binding.binding_failed
+                            else outcome.reason_code
+                        ),
+                    )
+                )
+                continue
+
+            if rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"}:
+                transfer_visibility_date = None
+                transfer_visibility_error = None
+                if rule_id == "LX0609-10-02-01" and len(horizon_rows) == 1 and horizon_rows[0].get("basis") == "discharge_date":
+                    try:
+                        transfer_visibility_date = date.fromisoformat(str(horizon_rows[0].get("task_frozen_date") or ""))
+                    except ValueError:
+                        transfer_visibility_error = "authoritative_time_missing"
+                outcome = evaluate_transfer_documentation(
+                    rule_id=rule_id,
+                    nondrug_order_error=nondrug_order_error,
+                    transfer_in_error=transfer_in_error,
+                    transfer_out_error=transfer_out_error,
+                    nondrug_order_rows=nondrug_order_rows,
+                    transfer_in_rows=transfer_in_rows,
+                    transfer_out_rows=transfer_out_rows,
+                    evaluation_horizon_date=transfer_horizon_date,
+                    evaluation_horizon_datetime=transfer_horizon_datetime,
+                    evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
+                    evaluation_visibility_date=transfer_visibility_date,
+                )
+                final_state, reason_code = outcome.final_state, outcome.reason_code
+                if outcome.display_facts is not None:
+                    display.append((rule_id, outcome.display_facts))
+                transfer_binding = bind_transfer_evidence(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    nondrug_order_rows=nondrug_order_rows,
+                    transfer_in_rows=transfer_in_rows,
+                    transfer_out_rows=transfer_out_rows,
+                    display_facts=outcome.display_facts,
+                    consumed_rows=outcome.consumed_rows,
+                )
+                decisions.append(
+                    _decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(
+                            () if transfer_binding.document_refs else ("inpat_nondrug_order",)
+                        ),
+                        document_refs=transfer_binding.document_refs,
+                        exact_document_refs=bool(transfer_binding.document_refs),
+                        final_state=(
+                            "technical_error"
+                            if transfer_binding.binding_failed
+                            else final_state
+                        ),
+                        reason_code=(
+                            "snapshot_mismatch"
+                            if transfer_binding.binding_failed
+                            else reason_code
+                        ),
+                    )
+                )
+                continue
+
+            if rule_id in DIAGNOSIS_CHANGE_RULE_IDS:
+                diagnosis_change_outcome = await execute_diagnosis_change_family(
+                    rule_ids=(rule_id,),
+                    evidence_snapshot=evidence_snapshot,
+                    evidence_materials=evidence_materials,
+                    llm_client=llm_client,
+                    source_cache=group_source_cache,
+                )
+                diagnosis_change_outcomes.append(diagnosis_change_outcome)
+                display.extend(diagnosis_change_outcome.display_facts)
+                decisions.extend(diagnosis_change_outcome.decisions)
+                continue
+
             decisions.append(
                 _decision(
                     rule_id=rule_id,
                     snapshot=evidence_snapshot,
-                    source_keys=(
-                        (outcome.change_source_key, "evaluation_context.horizon")
-                    ),
-                    document_refs=pending_handoff_refs or handoff_binding.document_refs,
-                    # physician_change_event 尚未纳入客户文书投影白名单。保留它的
-                    # snapshot 判定锚点，并只让已匹配的交/接班文书进入公共证据；
-                    # 兼容字段待后续结构提交统一删除。
-                    exact_document_refs=bool(pending_handoff_refs),
-                    affirmative_applicability=bool(pending_handoff_refs),
-                    final_state=(
-                        "technical_error"
-                        if handoff_binding.binding_failed
-                        else outcome.final_state
-                    ),
-                    reason_code=(
-                        "snapshot_mismatch"
-                        if handoff_binding.binding_failed
-                        else outcome.reason_code
-                    ),
+                    source_keys=EXTENDED_DOCUMENT_SOURCE_KEYS,
+                    final_state="data_gap",
+                    reason_code="source_readiness_unproven",
                 )
             )
-            continue
 
-        if rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"}:
-            transfer_visibility_date = None
-            transfer_visibility_error = None
-            if rule_id == "LX0609-10-02-01" and len(horizon_rows) == 1 and horizon_rows[0].get("basis") == "discharge_date":
-                try:
-                    transfer_visibility_date = date.fromisoformat(str(horizon_rows[0].get("task_frozen_date") or ""))
-                except ValueError:
-                    transfer_visibility_error = "authoritative_time_missing"
-            outcome = evaluate_transfer_documentation(
-                rule_id=rule_id,
-                nondrug_order_error=nondrug_order_error,
-                transfer_in_error=transfer_in_error,
-                transfer_out_error=transfer_out_error,
-                nondrug_order_rows=nondrug_order_rows,
-                transfer_in_rows=transfer_in_rows,
-                transfer_out_rows=transfer_out_rows,
-                evaluation_horizon_date=transfer_horizon_date,
-                evaluation_horizon_datetime=transfer_horizon_datetime,
-                evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
-                evaluation_visibility_date=transfer_visibility_date,
-            )
-            final_state, reason_code = outcome.final_state, outcome.reason_code
-            if outcome.display_facts is not None:
-                display.append((rule_id, outcome.display_facts))
-            transfer_binding = bind_transfer_evidence(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                nondrug_order_rows=nondrug_order_rows,
-                transfer_in_rows=transfer_in_rows,
-                transfer_out_rows=transfer_out_rows,
-                display_facts=outcome.display_facts,
-                consumed_rows=outcome.consumed_rows,
-            )
-            decisions.append(
-                _decision(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    source_keys=(
-                        () if transfer_binding.document_refs else ("inpat_nondrug_order",)
-                    ),
-                    document_refs=transfer_binding.document_refs,
-                    exact_document_refs=bool(transfer_binding.document_refs),
-                    final_state=(
-                        "technical_error"
-                        if transfer_binding.binding_failed
-                        else final_state
-                    ),
-                    reason_code=(
-                        "snapshot_mismatch"
-                        if transfer_binding.binding_failed
-                        else reason_code
-                    ),
-                )
-            )
-            continue
+    if len(selected) <= 1:
+        for rule_id in selected:
+            await _run_extended_rule(rule_id)
+    else:
+        rule_tasks = [asyncio.create_task(_run_extended_rule(rule_id)) for rule_id in selected]
+        try:
+            await asyncio.gather(*rule_tasks)
+        except BaseException:
+            for task in rule_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*rule_tasks, return_exceptions=True)
+            raise
 
-        if rule_id in DIAGNOSIS_CHANGE_RULE_IDS:
-            diagnosis_change_outcome = await execute_diagnosis_change_family(
-                rule_ids=(rule_id,),
-                evidence_snapshot=evidence_snapshot,
-                evidence_materials=evidence_materials,
-                llm_client=llm_client,
-                source_cache=group_source_cache,
-            )
-            diagnosis_change_outcomes.append(diagnosis_change_outcome)
-            display.extend(diagnosis_change_outcome.display_facts)
-            decisions.extend(diagnosis_change_outcome.decisions)
-            continue
-
-        decisions.append(
-            _decision(
-                rule_id=rule_id,
-                snapshot=evidence_snapshot,
-                source_keys=EXTENDED_DOCUMENT_SOURCE_KEYS,
-                final_state="data_gap",
-                reason_code="source_readiness_unproven",
-            )
-        )
+    order = {rule_id: index for index, rule_id in enumerate(selected)}
+    pending_results.sort(key=lambda item: order.get(item["rule_id"], len(order)))
+    decisions.sort(key=lambda item: order.get(item.rule_id, len(order)))
+    display.sort(key=lambda item: order.get(item[0], len(order)))
 
     return NativeExtendedDocumentExecutionResult(
         results=tuple(pending_results),

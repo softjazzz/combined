@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor, budget_rule_scope
 
@@ -1754,9 +1755,30 @@ async def execute_luxian_0609_native_course_quality_rules(
         else:
             results.append(_result(rule_id, 'technical_error', error.code, executor_type='program'))
 
-    for rule_id in selected:
-        with budget_rule_scope(lambda error: emit_budget_failure(rule_id, error)):
-            await run_rule(rule_id)
+    async def _run_scoped_rule(target_rule_id: str) -> None:
+        with budget_rule_scope(
+            lambda error, rid=target_rule_id: emit_budget_failure(rid, error)
+        ):
+            await run_rule(target_rule_id)
+
+    if len(selected) <= 1:
+        for rule_id in selected:
+            await _run_scoped_rule(rule_id)
+    else:
+        tasks = [asyncio.create_task(_run_scoped_rule(rule_id)) for rule_id in selected]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    order = {rule_id: index for index, rule_id in enumerate(selected)}
+    results.sort(key=lambda item: order.get(item["rule_id"], len(order)))
+    decisions.sort(key=lambda item: order.get(item.rule_id, len(order)))
+    customer_display_facts.sort(key=lambda item: order.get(item[0], len(order)))
 
     return NativeCourseQualityExecutionResult(
         results=tuple(results),
