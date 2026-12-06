@@ -295,7 +295,14 @@ def sync_job_evaluation_items_if_ready(
     evaluated_at: datetime,
 ) -> int:
     """Atomically replace normalized evaluation items for ``job_id`` if table exists."""
-    conn = session.connection() if hasattr(session, "connection") else session.get_bind()
+    if hasattr(session, "connection"):
+        conn = session.connection()
+    elif hasattr(session, "get_bind"):
+        conn = session.get_bind()
+    else:
+        return 0
+    if conn is None:
+        return 0
     dialect_name = getattr(getattr(conn, "dialect", None), "name", "")
     schema = _PG_SCHEMA if dialect_name == "postgresql" else None
     if not sa.inspect(conn).has_table(EVALUATION_ITEMS_TABLE_NAME, schema=schema):
