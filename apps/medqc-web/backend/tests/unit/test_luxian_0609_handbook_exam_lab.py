@@ -725,3 +725,14 @@ async def test_native_culture_rule_reads_evaluation_horizon_basis(basis, expecte
     )
     reduced = [reduce_luxian_0609_rule_decision(item) for item in execution.decisions]
     assert [item.final_state.value for item in reduced] == [expected]
+
+
+def test_fullwidth_ct_and_mri_names_are_recognized():
+    result, _, _ = _evaluate(
+        CT_RULE,
+        rows={
+            "exam_master": ({"exam_id": "E-FW", "exam_name": "左膝ＣＴ平扫", "exam_time": "2026-09-01 09:00:00"},),
+            "exam_item_report": ({"exam_id": "E-FW", "exam_name": "左膝ＣＴ平扫", "report_time": "2026-09-01 10:00:00", "result": "左膝骨质连续。"},),
+        },
+    )
+    assert result.status == "compliant"

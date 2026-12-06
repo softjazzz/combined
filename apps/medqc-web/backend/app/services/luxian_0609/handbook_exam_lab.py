@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
@@ -94,15 +95,20 @@ def course_text(row: Mapping[str, Any]) -> str:
     return "\n".join(dict.fromkeys(clean(row.get(field)) for field in _COURSE_FIELDS if clean(row.get(field))))
 
 
+def _norm(value: Any) -> str:
+    return unicodedata.normalize("NFKC", clean(value))
+
+
 def target_name(family: str, value: str) -> bool:
     """PCT、ACTH、胶片耗材及普通病毒 PCR 不属于本轮目标。"""
-    return bool(_IMAGING.search(value) and not _SUPPLY.search(value)) if family == "exam" else "培养" in value
+    normalized = _norm(value)
+    return bool(_IMAGING.search(normalized) and not _SUPPLY.search(normalized)) if family == "exam" else "培养" in normalized
 
 
 def _names(row: Mapping[str, Any]) -> str:
     names = " ".join(dict.fromkeys(clean(row.get(field)) for field in _NAME_FIELDS if clean(row.get(field))))
     # 仅缺名称时使用明确模态科室；普通放射科/影像科不能推定 CT/MRI。
-    department = clean(row.get("performed_dept"))
+    department = _norm(row.get("performed_dept"))
     if not names and re.fullmatch(r"(?:CT|MRI|MR|磁共振|核磁共振)(?:检查)?室", department, re.I):
         return "MRI" if department.upper().startswith("MR") else department
     return names
@@ -110,15 +116,16 @@ def _names(row: Mapping[str, Any]) -> str:
 
 def _identity_state(family: str, value: str) -> str:
     """复用既有目标/非目标口径，混合身份与未识别身份均不作确定推断。"""
+    normalized = _norm(value)
     pattern = _EXPLICIT_NON_TARGET_EXAM_PATTERN if family == "exam" else _EXPLICIT_NON_TARGET_CULTURE_PATTERN
-    target = target_name(family, value)
-    non_target = bool(pattern.search(value) or (family == "exam" and _SUPPLY.search(value)))
+    target = target_name(family, normalized)
+    non_target = bool(pattern.search(normalized) or (family == "exam" and _SUPPLY.search(normalized)))
     return "target" if target and not non_target else "non_target" if non_target and not target else "unknown"
 
 
 def _modality_identity(value: Any) -> str | None:
     """只归一化结构化模态整值；类别和未知值不作检查模态推断。"""
-    return {"CT": "CT", "MR": "MRI", "MRI": "MRI", "US": "US", "DR": "DR"}.get(clean(value).upper())
+    return {"CT": "CT", "MR": "MRI", "MRI": "MRI", "US": "US", "DR": "DR"}.get(_norm(value).upper())
 
 
 def _identity_conflicts(

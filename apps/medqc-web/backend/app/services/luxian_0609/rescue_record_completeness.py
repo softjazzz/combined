@@ -9,7 +9,12 @@ import re
 import time
 from typing import Any, Awaitable, Mapping, Protocol
 
-from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
+from .llm_prompt_privacy import (
+    LUXIAN_0609_REDACTION_PLACEHOLDER,
+    locate_luxian_0609_redacted_quote,
+    luxian_0609_llm_call_failure_reason,
+    redact_luxian_0609_patient_privacy,
+)
 from .basic_timeliness_customer_projection import RESCUE_CONTENT_FIELDS
 from .basic_timeliness_facts import extract_rescue_events
 from .decision_model import ApplicabilityState, EvidenceState, QcDirection, RuleDecision
@@ -17,6 +22,7 @@ from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMa
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .native_execution import NativeExecutionResult, build_luxian_0609_native_result
 from .source_evidence_reader import CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY
+from .structured_output import structured_output_kwargs, unwrap_complete_json_fence
 
 
 RESCUE_COMPLETENESS_RULE_ID = "LX0609-09-01-02"
@@ -136,20 +142,27 @@ def _narrated_rescue_time(body: str, time_atom: Mapping[str, Any]) -> bool:
     return _OTHER_TIME_LABEL.search(preceding) is None
 
 
-def _located_present(atom: Mapping[str, Any], body: str) -> dict[str, Any] | None:
+def _located_present(
+    atom: Mapping[str, Any], body: str, *, redacted_prompt_bodies: str = ""
+) -> dict[str, Any] | None:
     start, end, quote = (atom[key] for key in ("start", "end", "quote"))
     if type(start) is not int or type(end) is not int or not isinstance(quote, str):
         return None
-    if not 0 <= start < end <= len(body):
-        return None
     if not 0 < len(quote) <= 160 or not quote.strip():
         return None
-    if body[start:end] == quote:
-        return dict(atom)
-    found = body.find(quote)
-    if found < 0 or body.find(quote, found + 1) >= 0:
-        return None
-    return {**atom, "start": found, "end": found + len(quote)}
+    if 0 <= start < end <= len(body):
+        if body[start:end] == quote:
+            return dict(atom)
+        found = body.find(quote)
+        if found >= 0 and body.find(quote, found + 1) < 0:
+            return {**atom, "start": found, "end": found + len(quote)}
+    if 0 <= start < end and LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote):
+        redacted_scope = redacted_prompt_bodies or redact_luxian_0609_patient_privacy(body)
+        if quote in redacted_scope:
+            span = locate_luxian_0609_redacted_quote(quote, body)
+            if span is not None and 0 <= span[0] < span[1] <= len(body):
+                return {**atom, "start": span[0], "end": span[1], "quote": body[span[0]:span[1]]}
+    return None
 
 
 def _source_issue(snapshot: Luxian0609EvidenceSnapshot, source: str) -> str:
@@ -220,13 +233,14 @@ def _parse(response: Mapping[str, Any], documents: tuple[_Document, ...]) -> dic
     raw = response.get("content") or response.get("text")
     if not raw:
         raw = response["choices"][0]["message"]["content"]
-    payload = json.loads(raw) if isinstance(raw, str) else raw
+    payload = json.loads(unwrap_complete_json_fence(raw)) if isinstance(raw, str) else raw
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "documents"}:
         raise ValueError("invalid rescue content payload")
     items = payload["documents"]
     if payload["schema_version"] != _SCHEMA_VERSION or not isinstance(items, list) or len(items) != len(documents):
         raise ValueError("incomplete rescue content coverage")
     by_ref = {doc.document_ref: doc for doc in documents}
+    redacted_prompt_bodies = redact_luxian_0609_patient_privacy("\n".join(doc.body for doc in documents))
     resolved: dict[str, dict[str, Any]] = {}
     for item in items:
         if not isinstance(item, dict) or set(item) != {"document_ref", "fields"}:
@@ -248,7 +262,7 @@ def _parse(response: Mapping[str, Any], documents: tuple[_Document, ...]) -> dic
             elif state == "absent":
                 valid = type(start) is int and start == 0 and type(end) is int and end == len(doc.body) and quote is None
             elif state == "present":
-                located = _located_present(atom, doc.body)
+                located = _located_present(atom, doc.body, redacted_prompt_bodies=redacted_prompt_bodies)
                 valid = located is not None
             else:
                 valid = False
@@ -381,7 +395,12 @@ def execute_rescue_record_completeness(
     async def resolve() -> RescueContentExecution:
         started = time.perf_counter()
         usage = (1, 0, 0, 0, 0.0)
-        kwargs: dict[str, Any] = {"enable_thinking": False, "max_completion_tokens": MAX_COMPLETION_TOKENS, "allow_length_retry": False}
+        kwargs: dict[str, Any] = {
+            **structured_output_kwargs(llm_client),
+            "enable_thinking": False,
+            "max_completion_tokens": MAX_COMPLETION_TOKENS,
+            "allow_length_retry": False,
+        }
         try:
             supports = getattr(llm_client, "supports_strict_json_schema", None)
             if callable(supports) and supports():

@@ -543,3 +543,12 @@ async def test_published_facts_reject_private_identifiers_missing_and_wrong_shap
             validate_luxian_0609_published_customer_display_facts(
                 rule_id=BLOOD, raw=bad, status="compliant"
             )
+
+
+def test_fullwidth_transcription_and_numeric_values_are_recognized():
+    from app.services.luxian_0609.routine_lab_presence import _copy_result_count, _has_result, _item_name
+
+    assert _item_name("红细胞体积分布宽度ＳＤ") == "红细胞体积分布宽度SD"
+    assert _has_result("blood", "５．２") is True
+    assert _has_result("urine", "＋＋") is True
+    assert _copy_result_count("blood", "ＷＢＣ：５．２") == 1
