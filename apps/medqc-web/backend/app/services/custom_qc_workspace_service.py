@@ -79,6 +79,10 @@ from .luxian_0609.customer_renderer import (
     compliant_customer_finding,
     customer_finding_from_controlled_facts,
 )
+from .qc_workspace.batch_job_payload_compaction import (
+    compact_batch_job_storage_payload,
+    hydrate_batch_job_storage_payload,
+)
 from .qc_workspace.export_service import (
     append_complete_workbook_row,
     map_item_status_label as _map_item_status_label,
@@ -2042,6 +2046,12 @@ def _row_to_batch_job(row: Dict[str, Any], *, include_items: bool = True) -> Dic
                         "rule_name": _safe_text(raw_item.get("rule_name")) or _safe_text(row.get("rule_name")),
                     }
                 )
+    summary_dict = hydrate_batch_job_storage_payload(
+        summary=summary_dict,
+        normalized_items=normalized_items,
+        include_items=include_items,
+        fallback_rule_code=_safe_text(row.get("rule_code")),
+    )
     rule_results: List[Dict[str, Any]] = []
     if summary_dict is not None:
         candidate = summary_dict.get("rule_results")
@@ -3332,9 +3342,14 @@ class CustomQCWorkspaceService:
                     failures=failures,
                     expected_rule_ids=expected_rule_ids,
                 )
+            compact_parent_summary, _ = compact_batch_job_storage_payload(
+                summary=aggregate.get("summary") or {},
+                items=None,
+                fallback_rule_code=_safe_text(row.get("rule_code")),
+            )
             values: Dict[str, Any] = {
                 "status": status,
-                "summary_json": _safe_json_dumps(aggregate.get("summary") or {}),
+                "summary_json": _safe_json_dumps(compact_parent_summary or {}),
                 "success_count": int(aggregate.get("success_count") or 0),
                 "failed_count": int(aggregate.get("failed_count") or 0),
                 "issue_records": int(aggregate.get("issue_records") or 0),
@@ -7438,8 +7453,13 @@ class CustomQCWorkspaceService:
             now = _now_utc()
             merged_summary["updated_at"] = now.isoformat()
 
+            compact_summary, compact_items = compact_batch_job_storage_payload(
+                summary=merged_summary,
+                items=items,
+                fallback_rule_code=_safe_text(row.get("rule_code")),
+            )
             values: Dict[str, Any] = {
-                "summary_json": _safe_json_dumps(merged_summary),
+                "summary_json": _safe_json_dumps(compact_summary),
                 "updated_at": now,
                 "total_records": int(merged_summary.get("total_records") or total_records or 0),
                 "success_count": int(merged_summary.get("success_count") or 0),
@@ -7449,8 +7469,8 @@ class CustomQCWorkspaceService:
                 "total_tokens": int(merged_summary.get("total_tokens") or 0),
                 "total_processing_time": float(merged_summary.get("total_processing_time") or 0.0),
             }
-            if items is not None:
-                values["items_json"] = _safe_json_dumps(items)
+            if compact_items is not None:
+                values["items_json"] = _safe_json_dumps(compact_items)
             if failed_records is not None:
                 values["failed_records_json"] = _safe_json_dumps(failed_records)
 
@@ -7570,6 +7590,11 @@ class CustomQCWorkspaceService:
                 },
                 "updated_at": now.isoformat(),
             }
+            compact_summary, compact_items = compact_batch_job_storage_payload(
+                summary=merged_summary,
+                items=items,
+                fallback_rule_code=_safe_text(row.get("rule_code")),
+            )
             completion_update = session.execute(
                 update(self._batch_job_table)
                 .where(and_(
@@ -7582,8 +7607,8 @@ class CustomQCWorkspaceService:
                 ))
                 .values(
                     status="failed" if execution_failed else "completed",
-                    summary_json=_safe_json_dumps(merged_summary),
-                    items_json=_safe_json_dumps(items),
+                    summary_json=_safe_json_dumps(compact_summary),
+                    items_json=_safe_json_dumps(compact_items),
                     failed_records_json=_safe_json_dumps(failed_records),
                     total_records=int(summary.get("total_records") or 0),
                     success_count=int(summary.get("success_count") or 0),
