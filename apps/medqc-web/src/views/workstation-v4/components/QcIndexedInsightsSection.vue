@@ -721,9 +721,13 @@ onBeforeUnmount(() => {
   background: transparent;
   border: 1px solid transparent;
   border-radius: 10px;
+  box-sizing: border-box;
   cursor: pointer;
   display: grid;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 8px 10px;
   text-align: left;
   transition: background-color 0.15s ease, border-color 0.15s ease;
@@ -922,24 +926,30 @@ onBeforeUnmount(() => {
 }
 
 .insights-job-grid {
+  align-items: start;
   display: grid;
-  gap: 16px;
-  grid-template-columns: minmax(280px, 1fr) minmax(360px, 1.4fr);
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
 }
 
 .insights-rule-list {
   display: grid;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .insights-rule-head {
   align-items: baseline;
   display: flex;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .insights-rule-id {
   color: #0a6cff;
+  flex: 0 0 auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
   font-weight: 700;
@@ -947,8 +957,9 @@ onBeforeUnmount(() => {
 
 .insights-rule-name {
   color: #334155;
-  flex: 1;
+  flex: 1 1 auto;
   font-size: 12px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -956,6 +967,7 @@ onBeforeUnmount(() => {
 
 .insights-rate {
   color: #475569;
+  flex: 0 0 auto;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }

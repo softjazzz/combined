@@ -587,7 +587,16 @@ function normalizeDepartmentList(values: unknown): string[] {
   return [
     ...new Set(
       values
-        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .map((item) =>
+          typeof item === 'string'
+            ? item
+                .normalize('NFKC')
+                .replace(/\s+/g, ' ')
+                .replace(/\s*\(\s*/g, '(')
+                .replace(/\s*\)\s*/g, ')')
+                .trim()
+            : '',
+        )
         .filter(Boolean),
     ),
   ]
