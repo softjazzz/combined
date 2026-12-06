@@ -437,6 +437,15 @@
             </article>
           </section>
         </template>
+
+        <QcIndexedInsightsSection
+          :department="department"
+          :job-id="jobId"
+          :rule-set-key="payload.scope.rule_set_key || 'luxian_0609_qc_v1'"
+          :days="indexedWindowDays"
+          :confirmed-results-only="confirmedResultsOnly"
+          @select-department="openDepartmentReport"
+        />
       </template>
     </section>
   </div>
@@ -448,6 +457,8 @@ import { useRoute, useRouter } from 'vue-router'
 import dayjs from 'dayjs'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import QcIndexedInsightsSection from './components/QcIndexedInsightsSection.vue'
+import { fetchCanonicalDepartments } from '@/api/qcAnalytics'
 import { ApiService } from '@/services/apiService'
 import {
   ANALYTICS_PROBLEM_RESULT_STATUS_PARAM,
@@ -536,6 +547,15 @@ const dateRange = ref<[string, string]>()
 const department = ref<string>()
 const jobId = ref('')
 const cachedDepartmentOptions = ref<string[]>([])
+const canonicalDepartmentOptions = ref<string[]>([])
+
+const indexedWindowDays = computed<number | undefined>(() => {
+  const start = cleanDateValue(dateRange.value?.[0])
+  if (!start) return undefined
+  const diff = dayjs().diff(dayjs(start), 'day')
+  if (!Number.isFinite(diff) || diff < 1) return 1
+  return Math.min(3650, diff + 1)
+})
 let isMounted = false
 let lastObservedRouteSignature = ''
 let lastSyncedRouteSignature = ''
@@ -675,6 +695,7 @@ const departmentOptions = computed(() => {
   const selected = department.value?.trim() ? [department.value.trim()] : []
   const merged = [
     ...new Set([
+      ...canonicalDepartmentOptions.value,
       ...cachedDepartmentOptions.value,
       ...fromPayloadOptions,
       ...fromDistribution,
@@ -1100,8 +1121,20 @@ watch(
   },
 )
 
+async function loadCanonicalDepartmentOptions() {
+  try {
+    const items = await fetchCanonicalDepartments()
+    if (items.length > 0) {
+      canonicalDepartmentOptions.value = normalizeDepartmentList(items.map((item) => item.name))
+    }
+  } catch {
+    // 非阻断：字典不可用时继续沿用统计响应内置科室列表
+  }
+}
+
 onMounted(() => {
   isMounted = true
+  void loadCanonicalDepartmentOptions()
   void fetchAnalytics()
 })
 
