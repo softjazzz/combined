@@ -23,6 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database.connection import engine
+from app.services.custom_qc_workspace_service import is_sample_validation_batch_job
 from app.services.qc_workspace.evaluation_items_store import (
     project_evaluation_item_rows,
     query_department_defect_summary,
@@ -92,13 +93,17 @@ def main() -> int:
             batch_insert: List[dict[str, Any]] = []
             delete_ids: List[str] = []
             for row in rows:
-                items = json.loads(row["items_json"]) if row["items_json"] else []
-                if not isinstance(items, list) or not items:
-                    continue
                 filters = json.loads(row["filters_json"]) if row["filters_json"] else {}
                 summary = json.loads(row["summary_json"]) if row["summary_json"] else {}
                 filters = filters if isinstance(filters, dict) else {}
                 summary = summary if isinstance(summary, dict) else {}
+                if is_sample_validation_batch_job(filters):
+                    if args.apply:
+                        delete_ids.append(str(row["id"]))
+                    continue
+                items = json.loads(row["items_json"]) if row["items_json"] else []
+                if not isinstance(items, list) or not items:
+                    continue
                 evaluated_at = row["evaluated_at"] or datetime.now(timezone.utc)
                 projected = project_evaluation_item_rows(
                     job_id=str(row["id"]),
@@ -110,11 +115,12 @@ def main() -> int:
                     items=items,
                     evaluated_at=evaluated_at,
                 )
+                if args.apply:
+                    delete_ids.append(str(row["id"]))
                 if projected:
                     projected_jobs += 1
                     projected_rows += len(projected)
                     if args.apply:
-                        delete_ids.append(str(row["id"]))
                         batch_insert.extend(projected)
 
             if args.apply and delete_ids:

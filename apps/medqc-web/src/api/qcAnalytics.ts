@@ -16,7 +16,6 @@ export interface JobRuleBreakdownRow {
 
 export interface JobRuleBreakdownResponse {
   job_id: string
-  root_job_id: string
   source: string
   total_rules: number
   total_items: number
@@ -27,11 +26,7 @@ export interface JobRuleBreakdownResponse {
 export interface EvaluationItemRow {
   id: string
   job_id: string
-  root_job_id: string
-  institute_id: string
-  patient_id: string
-  visit_id: string
-  record_id: string
+  record_ref: string
   department: string
   scene: string
   rule_set_key: string
@@ -45,13 +40,11 @@ export interface EvaluationItemRow {
   executor_type: string
   tokens_total: number
   duration_seconds: number
-  facts_json: Record<string, unknown> | unknown[] | null
   evaluated_at: string
 }
 
 export interface JobEvaluationItemsPage {
   job_id: string
-  root_job_id: string
   total: number
   page: number
   page_size: number

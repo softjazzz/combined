@@ -171,7 +171,18 @@ def test_token_version_end_to_end_logout_password_and_admin_mutations(client, mo
         headers=headers_v2,
     )
     assert pw_resp.status_code == 200
+    pw_payload = pw_resp.json()
+    assert pw_payload.get("access_token")
+    assert pw_payload.get("refresh_token")
+    # Old tv=2 tokens are immediately revoked, while the freshly minted tv=3 token works
     assert client.get("/api/v1/auth/me", headers=headers_v2).status_code == 401
+    assert (
+        client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {pw_payload['access_token']}"},
+        ).status_code
+        == 200
+    )
     assert (
         client.post(
             "/api/v1/auth/refresh", json={"refresh_token": login_v2["refresh_token"]}
@@ -209,6 +220,116 @@ def test_token_version_end_to_end_logout_password_and_admin_mutations(client, mo
     with sessions() as s:
         tv_after_reset, _ = read_user_token_version(s, None, "u-doc")
     assert tv_after_reset == 5
+    engine.dispose()
+
+
+def test_m5_refresh_token_logout_demo_skip_and_column_cache(client, monkeypatch) -> None:
+    from app.core.rate_limit import reset_rate_limit_store_for_testing
+    from app.storage.memory import DEFAULT_DEMO_USER_EMAILS
+    from app.services import sys_governance as sg
+
+    reset_rate_limit_store_for_testing()
+    sg.clear_token_version_column_cache()
+    engine, sessions = _setup_sqlite_auth_db(monkeypatch)
+    demo_email = sorted(DEFAULT_DEMO_USER_EMAILS)[0]
+
+    with sessions() as session:
+        session.add_all(
+            [
+                SysUser(
+                    id="u-m5-normal",
+                    username="m5normal",
+                    email="m5normal@example.test",
+                    display_name="普通账号",
+                    password_hash=get_password_hash("NormalPass123!"),
+                    role="doctor",
+                    roles_json=json.dumps(["doctor"]),
+                    is_active=True,
+                ),
+                SysUser(
+                    id="u-m5-demo",
+                    username="m5demo",
+                    email=demo_email,
+                    display_name="演示账号",
+                    password_hash=get_password_hash("DemoPass123!"),
+                    role="doctor",
+                    roles_json=json.dumps(["doctor"]),
+                    is_active=True,
+                ),
+            ]
+        )
+        session.commit()
+
+    # 1. Normal user logs in; even with an expired access token, passing refresh_token in /logout revokes it
+    normal_tokens = client.post(
+        "/api/v1/auth/login",
+        json={"account": "m5normal@example.test", "password": "NormalPass123!"},
+    ).json()
+    expired_access = create_access_token(
+        {"sub": "m5normal@example.test", "uid": "u-m5-normal", "tv": 1, "type": "access"},
+        expires_delta=timedelta(seconds=-10),
+    )
+    logout_resp = client.post(
+        "/api/v1/auth/logout",
+        headers={"Authorization": f"Bearer {expired_access}"},
+        json={"refresh_token": normal_tokens["refresh_token"]},
+    )
+    assert logout_resp.status_code == 200
+    assert (
+        client.post(
+            "/api/v1/auth/refresh",
+            json={"refresh_token": normal_tokens["refresh_token"]},
+        ).status_code
+        == 401
+    )
+
+    # 2. Demo account logout skips global token_version bump (concurrent demo tabs stay alive),
+    # while password change STILL bumps token_version globally and returns fresh tokens
+    demo_tokens = client.post(
+        "/api/v1/auth/login",
+        json={"account": demo_email, "password": "DemoPass123!"},
+    ).json()
+    demo_headers = {"Authorization": f"Bearer {demo_tokens['access_token']}"}
+    assert (
+        client.post(
+            "/api/v1/auth/logout",
+            headers=demo_headers,
+            json={"refresh_token": demo_tokens["refresh_token"]},
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/v1/auth/me", headers=demo_headers).status_code == 200
+
+    demo_pw = client.put(
+        "/api/v1/auth/password",
+        data={"current_password": "DemoPass123!", "new_password": "DemoPass456!"},
+        headers=demo_headers,
+    )
+    assert demo_pw.status_code == 200
+    assert client.get("/api/v1/auth/me", headers=demo_headers).status_code == 401
+    assert (
+        client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {demo_pw.json()['access_token']}"},
+        ).status_code
+        == 200
+    )
+
+    # 3. Positive column presence is cached per engine (no repeated sa.inspect calls)
+    inspect_calls = 0
+    real_inspect = sa.inspect
+
+    def _counting_inspect(obj):
+        nonlocal inspect_calls
+        inspect_calls += 1
+        return real_inspect(obj)
+
+    monkeypatch.setattr(sg.sa, "inspect", _counting_inspect)
+    with sessions() as s:
+        tv1, enf1 = read_user_token_version(s, None, "u-m5-normal")
+        tv2, enf2 = read_user_token_version(s, None, "u-m5-normal")
+    assert enf1 is True and enf2 is True and tv1 == tv2 == 2
+    assert inspect_calls == 0
     engine.dispose()
 
 

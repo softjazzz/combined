@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import sqlalchemy as sa
@@ -32,6 +33,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+from ..sample_validation_rule_sets import (
+    LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS,
+    LUXIAN_0609_QC_RULE_SET_KEY as LUXIAN_0609_RULE_SET_KEY,
+)
 from ..sys_governance import normalize_department_name
 
 
@@ -40,11 +45,24 @@ _PG_SCHEMA = "qc"
 
 _STATUS_NORMALIZATION = {
     "confirmed_defect": "non_compliant",
+    "ai_suggested_non_compliant": "non_compliant",
+    "needs_manual_review": "non_compliant",
+    "ai_suggested_compliant": "compliant",
     "data_quality_gap": "data_gap",
     "technical_error_internal": "technical_error",
     "rejected_by_system": "technical_error",
     "evaluation_unknown": "uncertain",
     "failed": "technical_error",
+}
+
+_DEDUP_STATUS_PRIORITY = {
+    "non_compliant": 60,
+    "uncertain": 50,
+    "data_gap": 40,
+    "compliant": 30,
+    "not_applicable": 20,
+    "not_executed": 10,
+    "technical_error": 5,
 }
 
 
@@ -129,12 +147,25 @@ def create_qc_evaluation_items_table(bind: Any) -> Table:
 
 
 def _safe_str(value: Any, *, max_len: int = 0, default: str = "") -> str:
-    text = str(value).strip() if value is not None else ""
+    text = str(value).replace("\x00", "").strip() if value is not None else ""
     if not text:
         text = default
     if max_len > 0 and len(text) > max_len:
         return text[:max_len]
     return text
+
+
+def _sanitize_json_payload(value: Any) -> Any:
+    """Coerce arbitrary nested structures into PostgreSQL JSONB-safe JSON (no NUL bytes)."""
+    if not isinstance(value, (dict, list)):
+        return None
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+        if "\\u0000" in serialized or "\x00" in serialized:
+            serialized = serialized.replace("\\u0000", "").replace("\x00", "")
+        return json.loads(serialized)
+    except Exception:
+        return None
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -197,14 +228,21 @@ def project_evaluation_item_rows(
     fallback_rule = _safe_str(fallback_rule_code, max_len=128).upper()
 
     deduped: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    is_lx0609 = safe_rsk == LUXIAN_0609_RULE_SET_KEY
     for raw in items:
         if not isinstance(raw, Mapping):
             continue
         rule_id = _safe_str(
-            raw.get("rule_id") or raw.get("rule_code") or fallback_rule,
+            raw.get("customer_rule_id")
+            or raw.get("qc_point_id")
+            or raw.get("rule_id")
+            or raw.get("rule_code")
+            or fallback_rule,
             max_len=128,
         ).upper()
         if not rule_id:
+            continue
+        if is_lx0609 and rule_id in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS:
             continue
         record_id = _safe_str(raw.get("record_id") or raw.get("visit_id"), max_len=128)
         institute_id = _safe_str(raw.get("institute_id"), max_len=128)
@@ -220,9 +258,7 @@ def project_evaluation_item_rows(
                 else {}
             )
         )
-        facts = raw.get("customer_display_facts")
-        if not isinstance(facts, (dict, list)):
-            facts = None
+        facts = _sanitize_json_payload(raw.get("customer_display_facts"))
 
         row_dict = {
             "id": _deterministic_item_id(
@@ -279,7 +315,17 @@ def project_evaluation_item_rows(
             "evaluated_at": ts,
             "created_at": ts,
         }
-        deduped[(institute_id, patient_id, visit_id, rule_id)] = row_dict
+        dedup_key = (institute_id, patient_id, visit_id, rule_id)
+        existing = deduped.get(dedup_key)
+        if existing is None:
+            deduped[dedup_key] = row_dict
+        else:
+            existing_pri = _DEDUP_STATUS_PRIORITY.get(str(existing.get("status") or ""), 0)
+            incoming_pri = _DEDUP_STATUS_PRIORITY.get(str(row_dict.get("status") or ""), 0)
+            # Preserve higher-severity conclusion when multiple doc-level items collapse into one (case, rule);
+            # on equal severity, keep the later evaluation.
+            if incoming_pri >= existing_pri:
+                deduped[dedup_key] = row_dict
 
     return list(deduped.values())
 
@@ -401,38 +447,75 @@ def query_department_defect_summary(
     institute_id: Optional[str] = None,
     department: Optional[str] = None,
     rule_set_key: Optional[str] = None,
+    scene: Optional[str] = "final",
     since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
-    """Aggregate department-level defect counts & rates via SQL GROUP BY."""
+    """Aggregate department-level defect counts & rates via deduplicated SQL window query.
+
+    Each ``(institute_id, patient_id, visit_id, rule_id)`` is counted at most once using its
+    latest valid evaluation (preferring non-``technical_error`` rows over superseded error rows)
+    so re-running QC on the same case does not double-count defects.
+    """
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
-    conditions = []
+    base_conditions = []
     if institute_id:
-        conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
-    if department:
-        conditions.append(tbl.c.department == _safe_str(normalize_department_name(department), max_len=128))
+        base_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     if rule_set_key:
-        conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
+        base_conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
+    if scene:
+        base_conditions.append(tbl.c.scene == _safe_str(scene, max_len=32))
     if since is not None:
-        conditions.append(tbl.c.evaluated_at >= _utc_dt(since))
+        base_conditions.append(tbl.c.evaluated_at >= _utc_dt(since))
 
-    evaluated_expr = func.sum(
-        case((tbl.c.status.in_(("compliant", "non_compliant")), 1), else_=0)
-    )
-    defect_expr = func.sum(case((tbl.c.status == "non_compliant", 1), else_=0))
-
-    stmt = select(
+    tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
+    ranked_stmt = select(
         tbl.c.institute_id,
         tbl.c.department,
-        func.count().label("total_items"),
-        evaluated_expr.label("evaluated_items"),
-        defect_expr.label("defect_items"),
-        func.sum(case((tbl.c.status == "data_gap", 1), else_=0)).label("data_gap_items"),
+        tbl.c.status,
+        func.row_number()
+        .over(
+            partition_by=(
+                tbl.c.institute_id,
+                tbl.c.patient_id,
+                tbl.c.visit_id,
+                tbl.c.rule_id,
+            ),
+            order_by=(
+                tech_error_rank.asc(),
+                tbl.c.evaluated_at.desc(),
+                tbl.c.id.desc(),
+            ),
+        )
+        .label("rn"),
     )
-    if conditions:
-        stmt = stmt.where(and_(*conditions))
-    stmt = stmt.group_by(tbl.c.institute_id, tbl.c.department).order_by(
-        defect_expr.desc(), tbl.c.institute_id.asc(), tbl.c.department.asc()
+    if base_conditions:
+        ranked_stmt = ranked_stmt.where(and_(*base_conditions))
+    ranked = ranked_stmt.subquery("ranked_eval_items")
+
+    outer_conditions = [ranked.c.rn == 1]
+    if department:
+        outer_conditions.append(
+            ranked.c.department == _safe_str(normalize_department_name(department), max_len=128)
+        )
+
+    evaluated_expr = func.sum(
+        case((ranked.c.status.in_(("compliant", "non_compliant")), 1), else_=0)
+    )
+    defect_expr = func.sum(case((ranked.c.status == "non_compliant", 1), else_=0))
+
+    stmt = (
+        select(
+            ranked.c.institute_id,
+            ranked.c.department,
+            func.count().label("total_items"),
+            evaluated_expr.label("evaluated_items"),
+            defect_expr.label("defect_items"),
+            func.sum(case((ranked.c.status == "data_gap", 1), else_=0)).label("data_gap_items"),
+        )
+        .where(and_(*outer_conditions))
+        .group_by(ranked.c.institute_id, ranked.c.department)
+        .order_by(defect_expr.desc(), ranked.c.institute_id.asc(), ranked.c.department.asc())
     )
 
     results: List[Dict[str, Any]] = []

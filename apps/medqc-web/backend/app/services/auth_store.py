@@ -116,15 +116,29 @@ def _normalize_memory_user(user: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+_INSTITUTE_ID_COLUMN_CACHE: dict[tuple[int, str], bool] = {}
+
+
+def _sys_users_has_institute_id(session, owner: str | None) -> bool:
+    conn = session.connection()
+    cache_key = (id(getattr(conn, "engine", conn)), str(owner or ""))
+    if _INSTITUTE_ID_COLUMN_CACHE.get(cache_key) is True:
+        return True
+    columns = {item["name"] for item in inspect(conn).get_columns("sys_users", schema=owner)}
+    has_col = "institute_id" in columns
+    if has_col:
+        _INSTITUTE_ID_COLUMN_CACHE[cache_key] = True
+    return has_col
+
+
 def _orm_user_to_dict(user: SysUser, *, session) -> dict[str, Any]:
     overlay = _memory_overlay(email=user.email, user_id=user.id)
     roles = _normalize_roles(user.role, user.roles_json)
     username = str(user.username or "").strip() or overlay.get("username") or _derive_username(user.email)
     # 旧登录ORM不声明报表51新增列；从同一持久owner读取，不能采用缓存或客户端机构。
     owner = resolve_user_owner_schema(session)
-    columns = {item["name"] for item in inspect(session.connection()).get_columns("sys_users", schema=owner)}
     institute_id = ""
-    if "institute_id" in columns:
+    if _sys_users_has_institute_id(session, owner):
         table = SysUser.__table__.to_metadata(MetaData(), schema=owner)
         institute_id = session.execute(
             select(column("institute_id")).select_from(table).where(table.c.id == user.id)

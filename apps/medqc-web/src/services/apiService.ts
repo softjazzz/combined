@@ -634,10 +634,22 @@ export class ApiService {
     currentPassword?: string,
   ): Promise<ApiResponse<void>> {
     try {
-      await apiClient.put('/api/v1/auth/password', {
+      const response = await apiClient.put<{
+        access_token?: string
+        refresh_token?: string
+        data?: { access_token?: string; refresh_token?: string }
+      }>('/api/v1/auth/password', {
         new_password: newPassword,
         current_password: currentPassword,
       })
+      const nextAccess = response.data?.access_token || response.data?.data?.access_token
+      const nextRefresh = response.data?.refresh_token || response.data?.data?.refresh_token
+      if (nextAccess) {
+        TokenManager.setToken(nextAccess)
+      }
+      if (nextRefresh) {
+        TokenManager.setRefreshToken(nextRefresh)
+      }
       return {
         success: true,
         message: '密码修改成功',
@@ -654,8 +666,12 @@ export class ApiService {
    * 用户登出
    */
   static async logout(): Promise<ApiResponse<void>> {
+    const refreshToken = TokenManager.getRefreshToken()
     try {
-      await apiClient.post('/api/v1/auth/logout')
+      await apiClient.post(
+        '/api/v1/auth/logout',
+        refreshToken ? { refresh_token: refreshToken } : undefined,
+      )
       TokenManager.clearTokens()
       return {
         success: true,
