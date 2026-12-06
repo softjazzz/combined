@@ -456,3 +456,180 @@ def rollup_and_prune_llm_call_events(
         "pruned_rows": pruned_rows,
         "cutoff_utc": cutoff.isoformat(),
     }
+
+
+def query_sys_departments(session: Any, *, active_only: bool = True) -> List[Dict[str, Any]]:
+    """Read canonical clinical departments from ``sys.sys_departments`` (or SQLite fallback)."""
+    conn = session.connection() if hasattr(session, "connection") else None
+    if conn is None:
+        return []
+    schema = _resolve_sys_schema(conn)
+    insp = sa.inspect(conn)
+    if not insp.has_table("sys_departments", schema=schema):
+        return []
+    q_tbl = _quote_table(schema, "sys_departments")
+    where = "WHERE is_active = TRUE" if active_only else ""
+    rows = conn.execute(
+        text(
+            f"SELECT id, code, name, category, is_active, sort_order "
+            f"FROM {q_tbl} {where} ORDER BY sort_order ASC, name ASC"
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "code": str(r["code"] or ""),
+            "name": str(r["name"] or ""),
+            "category": str(r["category"] or ""),
+            "is_active": bool(r["is_active"]),
+            "sort_order": int(r["sort_order"] or 0),
+        }
+        for r in rows
+    ]
+
+
+def query_sys_roles(session: Any, *, active_only: bool = True) -> List[Dict[str, Any]]:
+    """Read canonical RBAC roles from ``sys.sys_roles`` with builtin fallback."""
+    conn = session.connection() if hasattr(session, "connection") else None
+    if conn is not None:
+        schema = _resolve_sys_schema(conn)
+        insp = sa.inspect(conn)
+        if insp.has_table("sys_roles", schema=schema):
+            q_tbl = _quote_table(schema, "sys_roles")
+            where = "WHERE is_active = TRUE" if active_only else ""
+            rows = conn.execute(
+                text(
+                    f"SELECT id, role_code, role_name, description, is_builtin, is_active "
+                    f"FROM {q_tbl} {where} ORDER BY is_builtin DESC, role_code ASC"
+                )
+            ).mappings().all()
+            if rows:
+                return [
+                    {
+                        "id": str(r["id"]),
+                        "role_code": str(r["role_code"] or ""),
+                        "role_name": str(r["role_name"] or ""),
+                        "description": str(r["description"] or ""),
+                        "is_builtin": bool(r["is_builtin"]),
+                        "is_active": bool(r["is_active"]),
+                    }
+                    for r in rows
+                ]
+    return [
+        {
+            "id": r["role_code"],
+            "role_code": r["role_code"],
+            "role_name": r["role_name"],
+            "description": r["description"],
+            "is_builtin": bool(r["is_builtin"]),
+            "is_active": True,
+        }
+        for r in BUILTIN_SYS_ROLES
+    ]
+
+
+def query_llm_daily_stats(
+    session: Any,
+    *,
+    days: int = 30,
+    provider_code: Optional[str] = None,
+    model: Optional[str] = None,
+    business_scene: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read daily LLM observability rollups from ``sys.llm_call_daily_stats``."""
+    conn = session.connection() if hasattr(session, "connection") else None
+    empty_summary = {
+        "total_calls": 0,
+        "success_calls": 0,
+        "error_calls": 0,
+        "success_rate": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cached_input_tokens": 0,
+        "avg_latency_ms": 0.0,
+    }
+    if conn is None:
+        return {"days": max(1, int(days)), "summary": empty_summary, "items": []}
+    schema = _resolve_sys_schema(conn)
+    insp = sa.inspect(conn)
+    if not insp.has_table(LLM_DAILY_STATS_TABLE_NAME, schema=schema):
+        return {"days": max(1, int(days)), "summary": empty_summary, "items": []}
+
+    safe_days = max(1, min(365, int(days)))
+    cutoff_date = (datetime.now(timezone.utc) - timedelta(days=safe_days)).date()
+    tbl = build_llm_call_daily_stats_table(schema=schema)
+    conditions = [tbl.c.stat_date >= cutoff_date]
+    if provider_code:
+        conditions.append(tbl.c.provider_code == str(provider_code).strip()[:64])
+    if model:
+        conditions.append(tbl.c.model == str(model).strip()[:128])
+    if business_scene:
+        conditions.append(tbl.c.business_scene == str(business_scene).strip()[:64])
+
+    rows = (
+        conn.execute(
+            sa.select(tbl)
+            .where(sa.and_(*conditions))
+            .order_by(tbl.c.stat_date.desc(), tbl.c.total_calls.desc(), tbl.c.model.asc())
+        )
+        .mappings()
+        .all()
+    )
+
+    items: List[Dict[str, Any]] = []
+    tot_calls = 0
+    tot_ok = 0
+    tot_err = 0
+    tot_in = 0
+    tot_out = 0
+    tot_tok = 0
+    tot_cached = 0
+    weighted_lat = 0.0
+
+    for r in rows:
+        calls = int(r["total_calls"] or 0)
+        ok = int(r["success_calls"] or 0)
+        err = int(r["error_calls"] or 0)
+        lat = float(r["avg_latency_ms"] or 0.0)
+        tot_calls += calls
+        tot_ok += ok
+        tot_err += err
+        tot_in += int(r["input_tokens"] or 0)
+        tot_out += int(r["output_tokens"] or 0)
+        tot_tok += int(r["total_tokens"] or 0)
+        tot_cached += int(r["cached_input_tokens"] or 0)
+        weighted_lat += lat * calls
+        items.append(
+            {
+                "stat_date": r["stat_date"].isoformat() if isinstance(r["stat_date"], date) else str(r["stat_date"]),
+                "provider_code": r["provider_code"] or "",
+                "model": r["model"] or "",
+                "business_scene": r["business_scene"] or "",
+                "total_calls": calls,
+                "success_calls": ok,
+                "error_calls": err,
+                "success_rate": round(ok / calls, 4) if calls > 0 else 0.0,
+                "input_tokens": int(r["input_tokens"] or 0),
+                "output_tokens": int(r["output_tokens"] or 0),
+                "total_tokens": int(r["total_tokens"] or 0),
+                "cached_input_tokens": int(r["cached_input_tokens"] or 0),
+                "avg_latency_ms": round(lat, 2),
+            }
+        )
+
+    return {
+        "days": safe_days,
+        "summary": {
+            "total_calls": tot_calls,
+            "success_calls": tot_ok,
+            "error_calls": tot_err,
+            "success_rate": round(tot_ok / tot_calls, 4) if tot_calls > 0 else 0.0,
+            "input_tokens": tot_in,
+            "output_tokens": tot_out,
+            "total_tokens": tot_tok,
+            "cached_input_tokens": tot_cached,
+            "avg_latency_ms": round(weighted_lat / tot_calls, 2) if tot_calls > 0 else 0.0,
+        },
+        "items": items,
+    }
