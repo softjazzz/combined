@@ -2007,14 +2007,25 @@ def _row_to_batch_job(row: Dict[str, Any], *, include_items: bool = True) -> Dic
     filters = _safe_json_loads(row.get("filters_json"), {})
     record_ids = _safe_json_loads(row.get("record_ids_json"), [])
     summary = _safe_json_loads(row.get("summary_json"), None)
-    items = _safe_json_loads(row.get("items_json"), []) if include_items else []
+    summary_dict = summary if isinstance(summary, dict) else None
+    needs_compacted_rule_hydration = (
+        not include_items
+        and isinstance(summary_dict, dict)
+        and isinstance(summary_dict.get("_storage_compaction"), dict)
+        and bool(summary_dict["_storage_compaction"].get("rule_results_items_omitted"))
+        and bool(row.get("items_json"))
+    )
+    items = (
+        _safe_json_loads(row.get("items_json"), [])
+        if (include_items or needs_compacted_rule_hydration)
+        else []
+    )
     failed_records = _safe_json_loads(row.get("failed_records_json"), []) if include_items else []
     child_job_ids = _safe_json_loads(row.get("child_job_ids_json"), [])
     child_summary = _safe_json_loads(row.get("child_summary_json"), {})
     filters_dict = dict(filters) if isinstance(filters, dict) else {}
     filters_dict.pop(LX0609_ATTEMPT_FILTER_KEY, None)
     filters_dict.pop(LX0609_LEASE_FILTER_KEY, None)
-    summary_dict = summary if isinstance(summary, dict) else None
     draft_ids = _normalize_string_list(filters_dict.get("draft_ids"))
     if not draft_ids:
         draft_id = _safe_text(row.get("draft_id"))
@@ -2032,25 +2043,27 @@ def _row_to_batch_job(row: Dict[str, Any], *, include_items: bool = True) -> Dic
     rule_count = int((summary_dict or {}).get("rule_count") or 0)
     if rule_count <= 0:
         rule_count = max(1, len(draft_ids))
-    normalized_items: List[Dict[str, Any]] = []
+    hydration_items: List[Dict[str, Any]] = []
     if isinstance(items, list):
         for raw_item in items:
             if isinstance(raw_item, dict):
-                normalized_items.append(
+                hydration_items.append(
                     {
                         **raw_item,
                         "rule_code": _safe_text(raw_item.get("rule_code")) or (
                             _safe_text(raw_item.get("rule_id"))
                             if filters_dict.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
-                            else _safe_text(row.get("rule_code"))
+                            else (_safe_text(raw_item.get("rule_id")) or _safe_text(row.get("rule_code")))
                         ),
                         "rule_name": _safe_text(raw_item.get("rule_name")) or _safe_text(row.get("rule_name")),
                     }
                 )
+    normalized_items: List[Dict[str, Any]] = hydration_items if include_items else []
     summary_dict = hydrate_batch_job_storage_payload(
         summary=summary_dict,
-        normalized_items=normalized_items,
+        normalized_items=hydration_items,
         include_items=include_items,
+        hydrate_rule_results=include_items or needs_compacted_rule_hydration,
         fallback_rule_code=_safe_text(row.get("rule_code")),
     )
     rule_results: List[Dict[str, Any]] = []

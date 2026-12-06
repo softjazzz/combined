@@ -218,6 +218,50 @@ def apply_sys_governance_schema(connection: Any) -> Dict[str, Any]:
     return applied
 
 
+def rollback_sys_governance_schema(connection: Any) -> Dict[str, Any]:
+    """Safely drop only additive 067 objects (never touches pre-existing tables/data)."""
+    dialect = getattr(getattr(connection, "dialect", None), "name", "")
+    schema = _resolve_sys_schema(connection)
+    insp = sa.inspect(connection)
+    removed: Dict[str, Any] = {
+        "dialect": dialect,
+        "schema": schema,
+        "dropped_daily_stats": False,
+        "dropped_indexes": [],
+        "dropped_token_version": False,
+    }
+
+    if insp.has_table(LLM_DAILY_STATS_TABLE_NAME, schema=schema):
+        q_daily = _quote_table(schema, LLM_DAILY_STATS_TABLE_NAME)
+        connection.execute(text(f"DROP TABLE IF EXISTS {q_daily}"))
+        removed["dropped_daily_stats"] = True
+
+    if insp.has_table("llm_call_events", schema=schema):
+        existing_idx = {idx["name"] for idx in insp.get_indexes("llm_call_events", schema=schema)}
+        if "ix_llm_call_events_created_at_status" in existing_idx:
+            q_idx = _quote_table(schema, "ix_llm_call_events_created_at_status")
+            connection.execute(text(f"DROP INDEX IF EXISTS {q_idx}"))
+            removed["dropped_indexes"].append("ix_llm_call_events_created_at_status")
+
+    if insp.has_table("sys_users", schema=schema):
+        existing_idx = {idx["name"] for idx in insp.get_indexes("sys_users", schema=schema)}
+        if "ix_sys_users_is_active_role" in existing_idx:
+            q_idx = _quote_table(schema, "ix_sys_users_is_active_role")
+            connection.execute(text(f"DROP INDEX IF EXISTS {q_idx}"))
+            removed["dropped_indexes"].append("ix_sys_users_is_active_role")
+
+        cols = {c["name"] for c in insp.get_columns("sys_users", schema=schema)}
+        if "token_version" in cols:
+            q_users = _quote_table(schema, "sys_users")
+            if dialect == "postgresql":
+                connection.execute(text(f"ALTER TABLE {q_users} DROP COLUMN IF EXISTS token_version"))
+            else:
+                connection.execute(text(f"ALTER TABLE {q_users} DROP COLUMN token_version"))
+            removed["dropped_token_version"] = True
+
+    return removed
+
+
 def _sys_users_has_token_version(session: Any, owner_schema: Optional[str]) -> bool:
     conn = session.connection() if hasattr(session, "connection") else None
     if conn is None:
@@ -344,7 +388,17 @@ def rollup_and_prune_llm_call_events(
     batch_size: int = 5000,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Roll up daily LLM metrics into ``llm_call_daily_stats`` and optionally prune old events."""
+    """Roll up daily LLM metrics into ``llm_call_daily_stats`` and optionally prune old events.
+
+    Boundary-day safety invariants (M1 fix):
+    - ``cutoff`` is strictly floored to UTC midnight (``00:00:00Z``) so pruning
+      NEVER deletes half of a calendar day.
+    - Days strictly older than ``cutoff_date`` that already exist in
+      ``llm_call_daily_stats`` are treated as finalized and are NEVER overwritten
+      by partial remnants.
+    - In-flight statuses (``running``, ``queued``, ``pending``, ``in_progress``)
+      are excluded from ``error_calls``; ``avg_latency_ms`` ignores NULL latencies.
+    """
     dialect = getattr(getattr(connection, "dialect", None), "name", "")
     schema = _resolve_sys_schema(connection)
     insp = sa.inspect(connection)
@@ -359,7 +413,19 @@ def rollup_and_prune_llm_call_events(
     ts_now = now if now is not None else datetime.now(timezone.utc)
     if ts_now.tzinfo is None:
         ts_now = ts_now.replace(tzinfo=timezone.utc)
-    cutoff = ts_now - timedelta(days=max(1, int(retention_days)))
+    else:
+        ts_now = ts_now.astimezone(timezone.utc)
+    # Floor strictly to UTC midnight so pruning only ever removes complete UTC days
+    cutoff_date = (ts_now - timedelta(days=max(1, int(retention_days)))).date()
+    cutoff = datetime(cutoff_date.year, cutoff_date.month, cutoff_date.day, tzinfo=timezone.utc)
+    cutoff_param: Any = cutoff.replace(tzinfo=None) if dialect != "postgresql" else cutoff
+
+    existing_finalized_dates: set[date] = {
+        (date.fromisoformat(str(r[0])[:10]) if not isinstance(r[0], date) else r[0])
+        for r in connection.execute(
+            sa.select(daily_tbl.c.stat_date).where(daily_tbl.c.stat_date < cutoff_date).distinct()
+        ).all()
+    }
 
     date_expr = "DATE(created_at)" if dialect != "postgresql" else "(created_at AT TIME ZONE 'UTC')::date"
     agg_rows = connection.execute(
@@ -371,13 +437,20 @@ def rollup_and_prune_llm_call_events(
                 COALESCE(model, '') AS model,
                 COALESCE(business_scene, '') AS business_scene,
                 COUNT(*) AS total_calls,
-                SUM(CASE WHEN status IN ('success', 'ok', 'completed') THEN 1 ELSE 0 END) AS success_calls,
-                SUM(CASE WHEN status NOT IN ('success', 'ok', 'completed') THEN 1 ELSE 0 END) AS error_calls,
+                SUM(CASE WHEN LOWER(COALESCE(status, '')) IN ('success', 'ok', 'completed') THEN 1 ELSE 0 END) AS success_calls,
+                SUM(
+                    CASE
+                        WHEN LOWER(COALESCE(status, '')) NOT IN (
+                            'success', 'ok', 'completed', 'running', 'queued', 'pending', 'in_progress'
+                        ) THEN 1
+                        ELSE 0
+                    END
+                ) AS error_calls,
                 COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
                 COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens,
                 COALESCE(SUM(COALESCE(total_tokens, 0)), 0) AS total_tokens,
                 COALESCE(SUM(COALESCE(cached_input_tokens, 0)), 0) AS cached_input_tokens,
-                COALESCE(AVG(COALESCE(latency_ms, 0)), 0) AS avg_latency_ms
+                COALESCE(AVG(latency_ms), 0) AS avg_latency_ms
             FROM {q_events}
             GROUP BY 1, 2, 3, 4
             ORDER BY 1 ASC, 2 ASC, 3 ASC, 4 ASC
@@ -386,11 +459,14 @@ def rollup_and_prune_llm_call_events(
     ).mappings().all()
 
     rollup_payload: List[Dict[str, Any]] = []
-    dates_touched: set[date] = set()
+    dates_to_replace: set[date] = set()
     for r in agg_rows:
         raw_d = r["stat_date"]
         d_obj = date.fromisoformat(str(raw_d)[:10]) if not isinstance(raw_d, date) else raw_d
-        dates_touched.add(d_obj)
+        # Never overwrite an already-finalized day strictly older than cutoff_date
+        if d_obj in existing_finalized_dates:
+            continue
+        dates_to_replace.add(d_obj)
         dim_key = "|".join((d_obj.isoformat(), str(r["provider_code"]), str(r["model"]), str(r["business_scene"])))
         row_id = hashlib.sha256(dim_key.encode("utf-8")).hexdigest()[:40]
         rollup_payload.append(
@@ -412,15 +488,15 @@ def rollup_and_prune_llm_call_events(
             }
         )
 
-    if dates_touched:
-        connection.execute(daily_tbl.delete().where(daily_tbl.c.stat_date.in_(sorted(dates_touched))))
+    if dates_to_replace:
+        connection.execute(daily_tbl.delete().where(daily_tbl.c.stat_date.in_(sorted(dates_to_replace))))
         for i in range(0, len(rollup_payload), 500):
             connection.execute(daily_tbl.insert(), rollup_payload[i : i + 500])
 
     expired_candidates = int(
         connection.execute(
             text(f"SELECT COUNT(*) FROM {q_events} WHERE created_at < :cutoff"),
-            {"cutoff": cutoff},
+            {"cutoff": cutoff_param},
         ).scalar()
         or 0
     )
@@ -435,7 +511,7 @@ def rollup_and_prune_llm_call_events(
                         f"DELETE FROM {q_events} WHERE ctid IN ("
                         f"SELECT ctid FROM {q_events} WHERE created_at < :cutoff LIMIT :lim)"
                     ),
-                    {"cutoff": cutoff, "lim": safe_batch},
+                    {"cutoff": cutoff_param, "lim": safe_batch},
                 )
             else:
                 res = connection.execute(
@@ -443,7 +519,7 @@ def rollup_and_prune_llm_call_events(
                         f"DELETE FROM {q_events} WHERE rowid IN ("
                         f"SELECT rowid FROM {q_events} WHERE created_at < :cutoff LIMIT :lim)"
                     ),
-                    {"cutoff": cutoff, "lim": safe_batch},
+                    {"cutoff": cutoff_param, "lim": safe_batch},
                 )
             deleted = int(getattr(res, "rowcount", 0) or 0)
             pruned_rows += deleted

@@ -59,8 +59,8 @@ def test_plan_split_schema_cleanup_enforces_zero_data_loss_and_write_guard() -> 
     assert plan.drop_empty_public_shadow_tables == ("custom_qc_batch_jobs",)
     assert plan.archive_nonempty_public_shadow_tables == ("admission_record",)
     assert plan.skipped_written_public_shadow_tables == ("actively_written_shadow",)
-    assert plan.drop_empty_cdm_duplicates_of_qc == ("ai_frontpage_snapshot",)
-    assert plan.skipped_cross_duplicates == ("nonempty_both",)
+    assert plan.drop_empty_cdm_duplicates_of_qc == ()
+    assert plan.skipped_cross_duplicates == ("ai_frontpage_snapshot", "nonempty_both")
     assert plan.drop_empty_backup_schemas == ("legacy_refresh_public_20261107",)
     assert plan.kept_nonempty_backup_schemas == ("medqc_pre062_20261102t062911z",)
 

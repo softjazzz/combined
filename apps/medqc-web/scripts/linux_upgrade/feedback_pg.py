@@ -22,14 +22,16 @@ def migrate(backend, env, snapshot, source_digest):
         with engine.begin() as conn:
             conn.execute(sa.text('SELECT pg_advisory_xact_lock(12012026,65)'))
             revision=conn.execute(sa.text('SELECT version_num FROM public.alembic_version')).scalars().all()
-            if revision not in (['20261106_000064'],['20261112_000065']):
+            if revision not in (['20261106_000064'],['20261112_000065'],['20261206_000066'],['20261206_000067']):
                 raise ValueError('migration_baseline_mismatch')
-            config=Config()
-            config.set_main_option('script_location',str(backend/'alembic'))
-            config.attributes['connection']=conn
-            command.upgrade(config,'20261112_000065')
+            target_rev = revision[0] if revision in (['20261206_000066'],['20261206_000067']) else '20261112_000065'
+            if revision == ['20261106_000064']:
+                config=Config()
+                config.set_main_option('script_location',str(backend/'alembic'))
+                config.attributes['connection']=conn
+                command.upgrade(config,'20261112_000065')
             result=import_rows(conn,snapshot,source_digest) if snapshot else {'inserted':0,'skipped':0,'total':0}
-        return {'ok':True,'revision':'20261112_000065',**result}
+        return {'ok':True,'revision':target_rev,**result}
     finally:
         engine.dispose()
 

@@ -12,6 +12,7 @@ from app.database import connection as db_conn
 from app.database.models.qc import SysUser as QcSysUser
 from app.database.models.v36_reports import SysUser as ReportSysUser
 from app.services import auth_store
+from app.storage.memory import DEFAULT_DEMO_USER_EMAILS
 from app.services.qc_workspace.evaluation_items_store import (
     create_qc_evaluation_items_table,
     sync_job_evaluation_items_if_ready,
@@ -126,6 +127,48 @@ def _setup_analytics_db(monkeypatch):
                     "updated_at": now_naive,
                 },
                 {
+                    "id": "u-peer-h1",
+                    "username": "peerh1",
+                    "email": "peerh1@example.test",
+                    "password_hash": pw,
+                    "display_name": "同院质控员",
+                    "institute_id": "HOSP1",
+                    "department": "质控科",
+                    "role": "qc_staff",
+                    "roles_json": json.dumps(["qc_staff"]),
+                    "is_active": True,
+                    "created_at": now_naive,
+                    "updated_at": now_naive,
+                },
+                {
+                    "id": "u-unbound-qcm",
+                    "username": "unboundqcm",
+                    "email": "unboundqcm@example.test",
+                    "password_hash": pw,
+                    "display_name": "未绑院质控主任",
+                    "institute_id": None,
+                    "department": "质控科",
+                    "role": "qc_manager",
+                    "roles_json": json.dumps(["qc_manager"]),
+                    "is_active": True,
+                    "created_at": now_naive,
+                    "updated_at": now_naive,
+                },
+                {
+                    "id": "u-demo-h1",
+                    "username": "demo",
+                    "email": sorted(DEFAULT_DEMO_USER_EMAILS)[0],
+                    "password_hash": pw,
+                    "display_name": "演示质控主任",
+                    "institute_id": "HOSP1",
+                    "department": "质控科",
+                    "role": "qc_manager",
+                    "roles_json": json.dumps(["qc_manager"]),
+                    "is_active": True,
+                    "created_at": now_naive,
+                    "updated_at": now_naive,
+                },
+                {
                     "id": "u-dir-icu",
                     "username": "diricu",
                     "email": "diricu@example.test",
@@ -157,8 +200,9 @@ def _setup_analytics_db(monkeypatch):
         )
         conn.execute(
             sa.text(
-                "INSERT INTO custom_qc_batch_jobs (id, parent_job_id, created_by, status, rule_code, scene) "
-                "VALUES ('job-h1', NULL, 'u-qcm-h1', 'completed', 'CUSTOMER-RULE-LIBRARY', 'final')"
+                "INSERT INTO custom_qc_batch_jobs (id, parent_job_id, created_by, status, rule_code, scene) VALUES "
+                "('job-h1', NULL, 'u-qcm-h1', 'completed', 'CUSTOMER-RULE-LIBRARY', 'final'), "
+                "('job-demo', NULL, 'u-demo-h1', 'completed', 'CUSTOMER-RULE-LIBRARY', 'final')"
             )
         )
         conn.execute(
@@ -230,6 +274,38 @@ def _setup_analytics_db(monkeypatch):
             ],
             evaluated_at=datetime.now(timezone.utc),
         )
+        sync_job_evaluation_items_if_ready(
+            s,
+            job_id="job-demo",
+            root_job_id="job-demo",
+            scene="final",
+            rule_set_key="luxian_0609_qc_v1",
+            rule_set_version="v1",
+            fallback_rule_code="CUSTOMER-RULE-LIBRARY",
+            items=[
+                {
+                    "rule_id": "LX0609-08-01-05",
+                    "rule_name": "出院记录诊疗经过完整性",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P10",
+                    "visit_id": "V10",
+                    "department": "重症医学科(ICU)",
+                    "status": "non_compliant",
+                    "reason_code": "requirement_violated",
+                },
+                {
+                    "rule_id": "LX0609-06-03-02",
+                    "rule_name": "微生物培养报告单完整性",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P10",
+                    "visit_id": "V10",
+                    "department": "重症医学科(ICU)",
+                    "status": "data_gap",
+                    "reason_code": "required_field_missing",
+                },
+            ],
+            evaluated_at=datetime.now(timezone.utc),
+        )
 
     monkeypatch.setattr(db_conn, "SessionLocal", sessions)
     monkeypatch.setattr(auth_store, "SessionLocal", sessions)
@@ -246,25 +322,35 @@ def test_p2_analytics_endpoints_and_rbac_isolation(client, monkeypatch) -> None:
     try:
         h_global = _auth_headers("gadmin@example.test", "u-global")
         h_qcm = _auth_headers("qcmh1@example.test", "u-qcm-h1")
+        h_peer = _auth_headers("peerh1@example.test", "u-peer-h1")
+        h_unbound = _auth_headers("unboundqcm@example.test", "u-unbound-qcm")
+        h_demo = _auth_headers(sorted(DEFAULT_DEMO_USER_EMAILS)[0], "u-demo-h1")
         h_dir = _auth_headers("diricu@example.test", "u-dir-icu")
         h_doc = _auth_headers("docother@example.test", "u-doc-other")
 
-        # 1. Job rule breakdown: owner scoped to HOSP1 (2 items), global admin sees all 3, unrelated doctor -> 403
+        # 1. Job rule breakdown: owner scoped to HOSP1, super_admin sees all, peer qc_staff -> uniform 404 (no enumeration!)
         r_ok = client.get("/api/v1/qc/analytics/jobs/job-h1/rule-breakdown", headers=h_qcm)
         assert r_ok.status_code == 200
         body = r_ok.json()["data"]
         assert body["total_items"] == 2
         assert body["total_defects"] == 1
+        assert "root_job_id" not in body
 
         r_global_job = client.get("/api/v1/qc/analytics/jobs/job-h1/rule-breakdown", headers=h_global)
         assert r_global_job.status_code == 200
         assert r_global_job.json()["data"]["total_items"] == 3
         assert r_global_job.json()["data"]["total_defects"] == 2
 
-        r_deny = client.get("/api/v1/qc/analytics/jobs/job-h1/rule-breakdown", headers=h_doc)
-        assert r_deny.status_code == 403
+        # H1.1 & H1.5: Same-institute peer qc_staff reading another user's job gets exact same 404 as nonexistent job
+        r_peer_deny = client.get("/api/v1/qc/analytics/jobs/job-h1/rule-breakdown", headers=h_peer)
+        r_missing = client.get("/api/v1/qc/analytics/jobs/nonexistent-job/rule-breakdown", headers=h_peer)
+        assert r_peer_deny.status_code == 404
+        assert r_missing.status_code == 404
+        assert r_peer_deny.json().get("error") == r_missing.json().get("error")
+        assert client.get("/api/v1/qc/analytics/jobs/job-h1/items", headers=h_peer).status_code == 404
+        assert client.get("/api/v1/qc/analytics/jobs/job-h1/rule-breakdown", headers=h_doc).status_code == 403
 
-        # 2. Job items pagination with full-width department auto-normalized
+        # 2. H1.3: Job items allowlist + HMAC record_ref (ZERO raw 3-coordinates or facts_json!)
         r_page = client.get(
             "/api/v1/qc/analytics/jobs/job-h1/items",
             params={"department": "重症医学科（ICU）", "status": "non_compliant"},
@@ -273,9 +359,29 @@ def test_p2_analytics_endpoints_and_rbac_isolation(client, monkeypatch) -> None:
         assert r_page.status_code == 200
         page_data = r_page.json()["data"]
         assert page_data["total"] == 1
-        assert page_data["items"][0]["department"] == "重症医学科(ICU)"
+        item0 = page_data["items"][0]
+        assert item0["department"] == "重症医学科(ICU)"
+        assert len(item0["record_ref"]) == 24
+        for forbidden_key in ("patient_id", "visit_id", "record_id", "institute_id", "facts_json", "root_job_id"):
+            assert forbidden_key not in item0
 
-        # 3. Department defect summary RBAC & cross-institute/department isolation
+        # H1.4: Restricted demo account sees ONLY non_compliant even when asking for status="" or status="data_gap"
+        for requested_status in ("", "data_gap"):
+            r_demo_items = client.get(
+                "/api/v1/qc/analytics/jobs/job-demo/items",
+                params={"status": requested_status},
+                headers=h_demo,
+            )
+            assert r_demo_items.status_code == 200
+            demo_items = r_demo_items.json()["data"]["items"]
+            assert len(demo_items) == 1
+            assert all(it["status"] == "non_compliant" for it in demo_items)
+
+        r_demo_br = client.get("/api/v1/qc/analytics/jobs/job-demo/rule-breakdown", headers=h_demo)
+        assert r_demo_br.status_code == 200
+        assert all(r["data_gap"] == 0 and r["technical_error"] == 0 for r in r_demo_br.json()["data"]["rules"])
+
+        # 3. Department defect summary RBAC, unbound fail-closed, & cross-institute isolation
         r_global_dept = client.get(
             "/api/v1/qc/analytics/departments/defect-summary",
             params={"rule_set_key": "luxian_0609_qc_v1"},
@@ -283,6 +389,9 @@ def test_p2_analytics_endpoints_and_rbac_isolation(client, monkeypatch) -> None:
         )
         assert r_global_dept.status_code == 200
         assert r_global_dept.json()["data"]["total_groups"] == 3
+
+        # H1.2: Unbound non-global qc_manager fails closed with 403
+        assert client.get("/api/v1/qc/analytics/departments/defect-summary", headers=h_unbound).status_code == 403
 
         # HOSP1 qc_manager cannot query HOSP2
         r_cross_inst = client.get(
@@ -304,13 +413,14 @@ def test_p2_analytics_endpoints_and_rbac_isolation(client, monkeypatch) -> None:
         assert client.get("/api/v1/qc/analytics/departments/defect-summary", headers=h_dir).status_code == 403
         assert client.get("/api/v1/qc/analytics/departments/defect-summary", headers=h_doc).status_code == 403
 
-        # 4. LLM daily stats: qc_manager allowed, doctor -> 403
-        r_llm = client.get("/api/v1/qc/analytics/llm-daily-stats", params={"days": 30}, headers=h_qcm)
+        # 4. H2: LLM daily stats restricted strictly to global system admins (bound qc_manager -> 403!)
+        assert client.get("/api/v1/qc/analytics/llm-daily-stats", params={"days": 30}, headers=h_qcm).status_code == 403
+        assert client.get("/api/v1/qc/analytics/llm-daily-stats", headers=h_doc).status_code == 403
+        r_llm = client.get("/api/v1/qc/analytics/llm-daily-stats", params={"days": 30}, headers=h_global)
         assert r_llm.status_code == 200
         llm_data = r_llm.json()["data"]
         assert llm_data["summary"]["total_calls"] == 1
         assert llm_data["summary"]["total_tokens"] == 600
-        assert client.get("/api/v1/qc/analytics/llm-daily-stats", headers=h_doc).status_code == 403
 
         # 5. Canonical dictionaries: hospital QC/admin allowed, doctor -> 403
         r_depts = client.get("/api/v1/qc/analytics/dictionaries/departments", headers=h_qcm)

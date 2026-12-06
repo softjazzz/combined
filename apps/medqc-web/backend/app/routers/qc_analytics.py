@@ -3,11 +3,24 @@
 Reads directly from normalized indexed tables (``qc.qc_evaluation_items``,
 ``sys.llm_call_daily_stats``, ``sys.sys_departments``, ``sys.sys_roles``)
 without deserializing multi-megabyte JSON blobs from ``custom_qc_batch_jobs``.
+
+Security invariants (hardened per Codex adversarial review):
+- Job endpoints enforce exact owner-or-super-admin contract matching
+  ``/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}`` and return uniform 404 for
+  unauthorized or nonexistent jobs (no existence enumeration or ``root_job_id`` leak).
+- Non-global roles without a bound ``institute_id`` fail closed with 403.
+- ``/items`` projects strict allowlisted fields using HMAC ``record_ref`` in place of
+  raw three-coordinate identifiers and never exposes raw ``facts_json``.
+- Restricted demo accounts are strictly trimmed to ``non_compliant`` confirmed results.
+- ``/llm-daily-stats`` requires ``require_global_system_admin`` (matching
+  ``llm_observability_read.py``).
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -20,15 +33,19 @@ from ..core.roles import effective_roles
 from ..core.security import (
     get_current_user,
     is_global_system_admin_principal,
+    require_global_system_admin,
     require_roles,
 )
+from ..core.settings import get_settings
 from ..database import connection as db_conn
+from ..services.defect_rectification_service import RectificationError
 from ..services.qc_workspace.evaluation_items_store import (
     is_evaluation_items_table_ready,
     query_department_defect_summary,
     query_evaluation_items_page,
     query_job_rule_breakdown,
 )
+from ..services.report_institute_scope import authorized_report_institute
 from ..services.sys_governance import (
     normalize_department_name,
     query_llm_daily_stats,
@@ -37,6 +54,9 @@ from ..services.sys_governance import (
 )
 
 router = APIRouter(prefix="/api/v1/qc/analytics", tags=["qc-analytics"])
+
+_SUPER_ADMIN_ROLES = {"sync_admin", "super_admin"}
+_DEMO_FULL_RESULT_ROLES = {"sync_admin", "super_admin", "developer"}
 
 
 def _session_factory():
@@ -47,6 +67,78 @@ def _session_factory():
             detail="分析数据库会话不可用",
         )
     return factory
+
+
+def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(current_user, dict):
+        return False
+    if current_user.get("is_demo_account") is not True:
+        return False
+    roles = set(effective_roles(current_user.get("roles")))
+    return not bool(roles & _DEMO_FULL_RESULT_ROLES)
+
+
+def _resolve_strict_institute_scope(current_user: Dict[str, Any]) -> Optional[str]:
+    """Return ``None`` only for global system admins; non-global accounts fail closed."""
+    roles = set(effective_roles(current_user.get("roles")))
+    actor_id = str(current_user.get("id") or current_user.get("user_id") or "").strip()
+    actor_inst = str(current_user.get("institute_id") or "").strip()
+    if is_global_system_admin_principal(roles, actor_inst):
+        return None
+    if actor_inst:
+        return actor_inst
+    try:
+        resolved = authorized_report_institute(actor_id)
+    except RectificationError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="账号未绑定机构范围，无权访问全院区分析数据",
+        ) from None
+    resolved_str = str(resolved or "").strip()
+    if not resolved_str:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="账号未绑定机构范围，无权访问全院区分析数据",
+        )
+    return resolved_str
+
+
+def _hmac_record_ref(item: Dict[str, Any]) -> str:
+    secret = str(get_settings().JWT_SECRET or "medqc-record-ref").encode("utf-8")
+    raw_key = "\x1f".join(
+        (
+            str(item.get("institute_id") or ""),
+            str(item.get("patient_id") or ""),
+            str(item.get("visit_id") or ""),
+        )
+    ).encode("utf-8")
+    return hmac.new(secret, raw_key, hashlib.sha256).hexdigest()[:24]
+
+
+def _project_safe_evaluation_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Strict allowlist projection: replaces 3-coordinates with HMAC record_ref and omits facts_json."""
+    evaluated_at = item.get("evaluated_at")
+    return {
+        "id": str(item.get("id") or ""),
+        "job_id": str(item.get("job_id") or ""),
+        "record_ref": _hmac_record_ref(item),
+        "department": str(item.get("department") or ""),
+        "scene": str(item.get("scene") or ""),
+        "rule_set_key": str(item.get("rule_set_key") or ""),
+        "rule_set_version": str(item.get("rule_set_version") or ""),
+        "rule_id": str(item.get("rule_id") or ""),
+        "rule_name": str(item.get("rule_name") or ""),
+        "status": str(item.get("status") or ""),
+        "reason_code": str(item.get("reason_code") or ""),
+        "defect_level": str(item.get("defect_level") or ""),
+        "score_deduct": float(item.get("score_deduct") or 0.0),
+        "executor_type": str(item.get("executor_type") or ""),
+        "tokens_total": int(item.get("tokens_total") or 0),
+        "duration_seconds": float(item.get("duration_seconds") or 0.0),
+        "evaluated_at": evaluated_at.isoformat() if isinstance(evaluated_at, datetime) else str(evaluated_at or ""),
+    }
 
 
 def _resolve_batch_jobs_table_sql(session: Any) -> Optional[str]:
@@ -67,7 +159,7 @@ def _resolve_batch_jobs_table_sql(session: Any) -> Optional[str]:
 def _authorize_batch_job_access(
     session: Any, *, job_id: str, current_user: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Verify job exists and enforce ownership / institute-scoped QC access."""
+    """Enforce exact owner-or-super-admin contract; return uniform 404 when unauthorized."""
     q_jobs = _resolve_batch_jobs_table_sql(session)
     if not q_jobs:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
@@ -88,21 +180,18 @@ def _authorize_batch_job_access(
 
     roles = set(effective_roles(current_user.get("roles")))
     actor_id = str(current_user.get("id") or current_user.get("user_id") or "").strip()
-    actor_inst = str(current_user.get("institute_id") or "").strip()
     owner_id = str(row.get("created_by") or "").strip()
     root_job_id = str(row.get("parent_job_id") or row.get("id") or "").strip()
 
-    if is_global_system_admin_principal(roles, actor_inst):
+    if roles & _SUPER_ADMIN_ROLES:
         return {"job": dict(row), "root_job_id": root_job_id, "institute_filter": None}
 
-    if actor_id and owner_id and actor_id == owner_id:
-        return {"job": dict(row), "root_job_id": root_job_id, "institute_filter": actor_inst or None}
+    if not actor_id or not owner_id or actor_id != owner_id:
+        # Uniform 404 prevents job_id existence enumeration across users/institutes
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
 
-    if roles & {"admin", "qc_manager", "qc_staff"}:
-        # Hospital-wide QC roles may inspect jobs within their bound institute
-        return {"job": dict(row), "root_job_id": root_job_id, "institute_filter": actor_inst or None}
-
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看该批量任务的明细统计")
+    institute_scope = _resolve_strict_institute_scope(current_user)
+    return {"job": dict(row), "root_job_id": root_job_id, "institute_filter": institute_scope}
 
 
 @router.get("/jobs/{job_id}/rule-breakdown")
@@ -112,6 +201,7 @@ async def get_job_rule_breakdown(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Per-rule defect & token breakdown for a batch job via SQL index scan."""
+    demo_restricted = _is_restricted_demo_account(current_user)
 
     def _run():
         with _session_factory()() as session:
@@ -121,8 +211,10 @@ async def get_job_rule_breakdown(
             if not is_evaluation_items_table_ready(session):
                 return {
                     "job_id": job_id,
-                    "root_job_id": authz["root_job_id"],
                     "source": "unmigrated",
+                    "total_rules": 0,
+                    "total_items": 0,
+                    "total_defects": 0,
                     "rules": [],
                 }
             rules = query_job_rule_breakdown(
@@ -130,9 +222,30 @@ async def get_job_rule_breakdown(
                 root_job_id=authz["root_job_id"],
                 institute_id=authz["institute_filter"],
             )
+            if demo_restricted:
+                trimmed = []
+                for r in rules:
+                    nc = int(r["non_compliant"] or 0)
+                    comp = int(r["compliant"] or 0)
+                    evaluated = nc + comp
+                    trimmed.append(
+                        {
+                            "rule_id": r["rule_id"],
+                            "rule_name": r["rule_name"],
+                            "total_count": evaluated,
+                            "compliant": comp,
+                            "non_compliant": nc,
+                            "not_applicable": 0,
+                            "data_gap": 0,
+                            "technical_error": 0,
+                            "not_executed": 0,
+                            "tokens_total": int(r["tokens_total"] or 0),
+                            "defect_rate": round(nc / evaluated, 4) if evaluated > 0 else 0.0,
+                        }
+                    )
+                rules = trimmed
             return {
                 "job_id": job_id,
-                "root_job_id": authz["root_job_id"],
                 "source": "qc_evaluation_items",
                 "total_rules": len(rules),
                 "total_items": sum(r["total_count"] for r in rules),
@@ -160,7 +273,9 @@ async def get_job_evaluation_items(
     page_size: int = Query(default=50, ge=1, le=200),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """Filtered, paginated SQL query over normalized evaluation items for a job."""
+    """Filtered, paginated SQL query over customer-safe evaluation item projections."""
+    demo_restricted = _is_restricted_demo_account(current_user)
+    effective_status = "non_compliant" if demo_restricted else item_status
 
     def _run():
         with _session_factory()() as session:
@@ -170,7 +285,6 @@ async def get_job_evaluation_items(
             if not is_evaluation_items_table_ready(session):
                 return {
                     "job_id": job_id,
-                    "root_job_id": authz["root_job_id"],
                     "total": 0,
                     "page": page,
                     "page_size": page_size,
@@ -183,15 +297,17 @@ async def get_job_evaluation_items(
                 institute_id=authz["institute_filter"],
                 department=norm_dept,
                 rule_id=rule_id,
-                status=item_status,
+                status=effective_status,
                 reason_code=reason_code,
                 page=page,
                 page_size=page_size,
             )
             return {
                 "job_id": job_id,
-                "root_job_id": authz["root_job_id"],
-                **result,
+                "total": result["total"],
+                "page": result["page"],
+                "page_size": result["page_size"],
+                "items": [_project_safe_evaluation_item(row) for row in result["items"]],
             }
 
     data = await run_in_threadpool(_run)
@@ -214,32 +330,21 @@ async def get_department_defect_summary(
     ),
 ):
     """Department-level defect counts & rates aggregated directly via SQL GROUP BY."""
-    roles = set(effective_roles(current_user.get("roles")))
-    actor_inst = str(current_user.get("institute_id") or "").strip()
-    actor_dept = normalize_department_name(current_user.get("department"))
+    demo_restricted = _is_restricted_demo_account(current_user)
     req_inst = str(institute_id or "").strip()
     req_dept = normalize_department_name(department) if department else ""
+    bound_inst = _resolve_strict_institute_scope(current_user)
 
-    if is_global_system_admin_principal(roles, actor_inst):
+    if bound_inst is None:
         effective_inst = req_inst or None
-        effective_dept = req_dept or None
     else:
-        if req_inst and actor_inst and req_inst != actor_inst:
+        if req_inst and req_inst != bound_inst:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="无权跨院区查询科室质控统计",
             )
-        effective_inst = actor_inst or req_inst or None
-        is_hospital_qc = bool(roles & {"admin", "qc_manager", "qc_staff"})
-        if is_hospital_qc:
-            effective_dept = req_dept or None
-        else:
-            if req_dept and actor_dept and req_dept != actor_dept:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="科室级角色仅可查询本科室质控统计",
-                )
-            effective_dept = actor_dept or req_dept or None
+        effective_inst = bound_inst
+    effective_dept = req_dept or None
 
     since_dt = (
         datetime.now(timezone.utc) - timedelta(days=int(days))
@@ -258,6 +363,8 @@ async def get_department_defect_summary(
                 rule_set_key=rule_set_key,
                 since=since_dt,
             )
+            if demo_restricted:
+                groups = [{**g, "data_gap_items": 0} for g in groups]
             return {
                 "source": "qc_evaluation_items",
                 "institute_id": effective_inst,
@@ -283,9 +390,9 @@ async def get_llm_daily_stats(
     provider_code: Optional[str] = Query(default=None, max_length=64),
     model: Optional[str] = Query(default=None, max_length=128),
     business_scene: Optional[str] = Query(default=None, max_length=64),
-    current_user: Dict[str, Any] = Depends(require_roles("admin", "qc_manager")),
+    current_user: Dict[str, Any] = Depends(require_global_system_admin),
 ):
-    """Daily LLM token, latency, and error-rate trends from ``sys.llm_call_daily_stats``."""
+    """Daily LLM token, latency, and error-rate trends (global system admins only)."""
     _ = current_user
 
     def _run():

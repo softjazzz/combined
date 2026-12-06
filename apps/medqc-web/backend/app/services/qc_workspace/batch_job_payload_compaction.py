@@ -244,14 +244,23 @@ def hydrate_batch_job_storage_payload(
     normalized_items: List[Dict[str, Any]],
     include_items: bool,
     fallback_rule_code: str = "",
+    hydrate_rule_results: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Re-hydrate compacted ``summary`` on read when ``include_items=True``."""
+    """Re-hydrate compacted ``summary`` on read.
+
+    When ``hydrate_rule_results`` is True (or ``include_items=True``), omitted
+    ``rule_results[*].items`` arrays are reconstructed from ``normalized_items`` so
+    list-view summary consumers (``_compact_workspace_summary`` and LX0609 customer
+    safe list projection) retain exact pre-compaction parity even when top-level
+    ``include_items=False``.
+    """
 
     if not isinstance(summary, Mapping):
         return None
 
     hydrated = dict(summary)
     hydrated.pop(_STORAGE_COMPACTION_KEY, None)
+    should_hydrate_rules = include_items if hydrate_rule_results is None else bool(hydrate_rule_results)
 
     raw_rule_results = hydrated.get("rule_results")
     if isinstance(raw_rule_results, list):
@@ -261,7 +270,7 @@ def hydrate_batch_job_storage_payload(
         )
         if needs_rule_hydration:
             items_by_rule: Dict[str, List[Dict[str, Any]]] = {}
-            if include_items and normalized_items:
+            if should_hydrate_rules and normalized_items:
                 for item in normalized_items:
                     key = _safe_rule_key(item, fallback_rule_code)
                     if key:
@@ -274,7 +283,7 @@ def hydrate_batch_job_storage_payload(
                 rr_copy = dict(raw_rr)
                 was_omitted = rr_copy.pop(_ITEMS_OMITTED_KEY, False) is True
                 if was_omitted:
-                    if include_items:
+                    if should_hydrate_rules:
                         rr_key = _safe_rule_key(rr_copy, fallback_rule_code)
                         rr_copy["items"] = list(items_by_rule.get(rr_key, ()))
                     else:

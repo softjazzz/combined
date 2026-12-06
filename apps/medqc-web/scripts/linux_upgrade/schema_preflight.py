@@ -47,7 +47,7 @@ def check(backend, env, revision='20261106_000064'):
             try:
                 if conn.execute(sa.text('SHOW transaction_read_only')).scalar_one() != 'on': raise ValueError('readonly_not_effective')
                 if conn.execute(sa.text('SELECT current_database()')).scalar_one() != 'medqc_business': raise ValueError('wrong_database')
-                if revision not in ('20261106_000064','20261112_000065'):
+                if revision not in ('20261106_000064','20261112_000065','20261206_000066','20261206_000067'):
                     raise ValueError('unsupported_revision')
                 if conn.execute(sa.text('SELECT version_num FROM public.alembic_version')).scalars().all() != [revision]:
                     raise ValueError('public_alembic_revision_mismatch')
@@ -55,10 +55,16 @@ def check(backend, env, revision='20261106_000064'):
                 inspector = sa.inspect(conn)
                 if revision == '20261106_000064' and any(inspector.has_table(name,schema='qc') for name in ('demo_feedbacks','demo_feedback_imports')):
                     raise ValueError('feedback_tables_exist_before_065_manual_review_required')
-                if revision == '20261112_000065':
+                if revision in ('20261112_000065','20261206_000066','20261206_000067'):
                     for name in ('demo_feedbacks','demo_feedback_imports'):
                         if not inspector.has_table(name,schema='qc'):
                             raise ValueError('feedback_pg_tables_missing')
+                if revision in ('20261206_000066','20261206_000067'):
+                    if not inspector.has_table('qc_evaluation_items', schema='qc'):
+                        raise ValueError('qc_evaluation_items_table_missing')
+                if revision == '20261206_000067':
+                    if not inspector.has_table('llm_call_daily_stats', schema='sys'):
+                        raise ValueError('llm_call_daily_stats_table_missing')
                 for table in tables:
                     if not inspector.has_table(table, schema='qc'): raise ValueError('required_qc_table_missing')
                 owner = choose_owner(search_path=path.split(',') if path else [], schemas_with_user_table=[s for s in ('sys','public') if inspector.has_table('sys_users', schema=s)])
