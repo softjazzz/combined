@@ -77,10 +77,14 @@ def _get_session_factory():
         logger.warning("DATABASE_URL 未设置，SQLAlchemy 适配客户端不可用")
         return None
 
+    from ..database.schema_hygiene import resolve_database_search_path
+
     schema_mode = os.getenv("DB_SCHEMA_MODE", "single").strip().lower()
-    search_path = os.getenv("DB_SEARCH_PATH", "").strip()
-    if not search_path and schema_mode == "split":
-        search_path = "public,qc,sys,cdm,legacy"
+    search_path = resolve_database_search_path(
+        schema_mode,
+        os.getenv("DB_SEARCH_PATH", ""),
+        default_split="public,qc,sys,cdm,legacy",
+    )
 
     engine_kwargs = {}
     if db_url.startswith("sqlite"):
@@ -109,6 +113,10 @@ def _get_session_factory():
         schema_mode,
         search_path or "<default>",
     )
+    if schema_mode == "split":
+        from ..database.schema_hygiene import warn_if_split_schema_shadow_conflicts
+
+        warn_if_split_schema_shadow_conflicts(_engine)
     return _SessionLocal
 
 

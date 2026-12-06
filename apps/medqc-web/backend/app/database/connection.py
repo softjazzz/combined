@@ -37,12 +37,15 @@ def _resolve_schema_mode() -> str:
 
 
 def _resolve_search_path(schema_mode: str) -> str:
-    search_path = os.getenv("DB_SEARCH_PATH", "").strip()
-    if not search_path and schema_mode == "split":
-        # Keep public first to avoid accidental CREATE TABLE into qc/sys/cdm
-        # from legacy init_db/create_all paths.
-        search_path = "public,qc,sys,cdm,legacy"
-    return search_path
+    from .schema_hygiene import resolve_database_search_path
+
+    # Keep public first to avoid accidental CREATE TABLE into qc/sys/cdm
+    # from legacy init_db/create_all paths.
+    return resolve_database_search_path(
+        schema_mode,
+        os.getenv("DB_SEARCH_PATH", ""),
+        default_split="public,qc,sys,cdm,legacy",
+    )
 
 
 DB_SCHEMA_MODE = _resolve_schema_mode()
