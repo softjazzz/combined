@@ -81,13 +81,18 @@ def main() -> int:
             safe_v = validate_safe_sql_identifier(view_name)
             conn.execute(text(f'DROP VIEW IF EXISTS public."{safe_v}"'))
 
-        # 2. Drop 0-row shadow tables in public (re-verify COUNT(*) = 0 in transaction)
-        for tbl_name in plan.drop_empty_public_shadow_tables:
-            safe_t = validate_safe_sql_identifier(tbl_name)
-            cnt = int(conn.execute(text(f'SELECT COUNT(*) FROM public."{safe_t}"')).scalar() or 0)
-            if cnt != 0:
-                raise RuntimeError(f"Refusing to drop non-empty table public.{safe_t} (rows={cnt})")
-            conn.execute(text(f'DROP TABLE public."{safe_t}"'))
+        # 2. Drop 0-row shadow tables in public in a single multi-table DROP TABLE
+        #    (no CASCADE): resolves internal FKs among the verified empty set while
+        #    still refusing if any external table depends on them.
+        if plan.drop_empty_public_shadow_tables:
+            verified_public: list[str] = []
+            for tbl_name in plan.drop_empty_public_shadow_tables:
+                safe_t = validate_safe_sql_identifier(tbl_name)
+                cnt = int(conn.execute(text(f'SELECT COUNT(*) FROM public."{safe_t}"')).scalar() or 0)
+                if cnt != 0:
+                    raise RuntimeError(f"Refusing to drop non-empty table public.{safe_t} (rows={cnt})")
+                verified_public.append(f'public."{safe_t}"')
+            conn.execute(text("DROP TABLE " + ", ".join(verified_public)))
 
         # 3. Move non-empty shadow tables in public out of search_path into archive schema
         if plan.archive_nonempty_public_shadow_tables:
@@ -97,12 +102,15 @@ def main() -> int:
                 conn.execute(text(f'ALTER TABLE public."{safe_t}" SET SCHEMA "{archive_schema}"'))
 
         # 4. Drop 0-row cdm duplicates of qc tables (re-verify COUNT(*) = 0 in transaction)
-        for tbl_name in plan.drop_empty_cdm_duplicates_of_qc:
-            safe_t = validate_safe_sql_identifier(tbl_name)
-            cnt = int(conn.execute(text(f'SELECT COUNT(*) FROM cdm."{safe_t}"')).scalar() or 0)
-            if cnt != 0:
-                raise RuntimeError(f"Refusing to drop non-empty table cdm.{safe_t} (rows={cnt})")
-            conn.execute(text(f'DROP TABLE cdm."{safe_t}"'))
+        if plan.drop_empty_cdm_duplicates_of_qc:
+            verified_cdm: list[str] = []
+            for tbl_name in plan.drop_empty_cdm_duplicates_of_qc:
+                safe_t = validate_safe_sql_identifier(tbl_name)
+                cnt = int(conn.execute(text(f'SELECT COUNT(*) FROM cdm."{safe_t}"')).scalar() or 0)
+                if cnt != 0:
+                    raise RuntimeError(f"Refusing to drop non-empty table cdm.{safe_t} (rows={cnt})")
+                verified_cdm.append(f'cdm."{safe_t}"')
+            conn.execute(text("DROP TABLE " + ", ".join(verified_cdm)))
 
         # 5. Drop completely empty backup schemas when requested
         for sch_name in plan.drop_empty_backup_schemas:
