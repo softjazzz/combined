@@ -13,6 +13,7 @@ from .transfer_documentation import select_transfer_order_rows
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from ..structured_output import structured_output_kwargs
 
 RULE_ID = "LX0609-08-01-05"
 FIELDS = stages.FIELDS
@@ -181,8 +182,14 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         for attempt in range(PROTOCOL_ATTEMPTS):
             metrics["llm_call_count"] += 1
             try:
-                response = await llm_client.generate(attempt_prompt,
-                    max_completion_tokens=8192, allow_length_retry=False, enable_thinking=False, **options)
+                call_kwargs = {
+                    **structured_output_kwargs(llm_client),
+                    "max_completion_tokens": 8192,
+                    "allow_length_retry": False,
+                    "enable_thinking": False,
+                    **options,
+                }
+                response = await llm_client.generate(attempt_prompt, **call_kwargs)
             except Exception:
                 # 其他阶段已完成事实仍然保留。
                 return None, "failed"
@@ -190,7 +197,7 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                 usage = response.get("usage") or {}
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     metrics[key] += int(usage.get(key) or 0)
-                metrics["api_time"] += float(response.get("_api_time") or 0)
+                metrics["api_time"] += float(response.get("_api_time") or response.get("response_time") or 0)
                 payload = response_json_payload(response)
                 return stages.validate_response(stage, payload, docs, events), "complete"
             except (ValueError, TypeError, KeyError, AttributeError, jsonschema.ValidationError) as error:

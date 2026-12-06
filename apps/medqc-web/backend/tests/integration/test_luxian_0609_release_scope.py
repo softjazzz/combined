@@ -16,6 +16,7 @@ from app.services.luxian_0609.phase_scope import (
     frozen_luxian_0609_delivery_scope,
     get_luxian_0609_acceptance_only_rule_ids,
 )
+from app.services.luxian_0609.remediation_copy_registry import default_enabled_luxian_0609_rule_ids
 from app.services.luxian_0609_rule_master import load_luxian_0609_rule_master
 from app.services.sample_validation_rule_sets import (
     get_luxian_0609_customer_delivery_rule_ids,
@@ -24,11 +25,9 @@ from app.services.sample_validation_rule_sets import (
 _isolated_database = chain._isolated_database
 
 PILOTS = {
-    "LX0609-08-01-05",
-    "LX0609-06-01-03",
-    "LX0609-06-02-01",
-    "LX0609-06-03-02",
-    "LX0609-09-01-02",
+    "LX0609-04-01-02",
+    "LX0609-04-03-01",
+    "LX0609-04-04-03",
 }
 
 
@@ -126,7 +125,7 @@ def test_defaults_freeze_scope(monkeypatch, _isolated_database, entry):
     chain._read_canonical(app, job_id, chain._RECORD_A, expected)
 
 
-@pytest.mark.parametrize("selected", ["LX0609-06-02-01", "LX0609-06-01-03"])
+@pytest.mark.parametrize("selected", ["LX0609-04-01-02", "LX0609-04-03-01"])
 def test_acceptance_explicit_and_legacy_retry(monkeypatch, _isolated_database, selected):
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
@@ -198,7 +197,7 @@ def test_failed_retry_cannot_expand_frozen_scope(
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
-    selected = "LX0609-06-02-01"
+    selected = "LX0609-04-01-02"
     with TestClient(app) as client:
         response = client.post(
             f"/api/v1/qc/sample-pools/{pool_id}/run",
@@ -276,8 +275,8 @@ def test_grouped_default_freezes_parent_and_children(monkeypatch, _isolated_data
         executed.update(child["filters"]["rule_ids"])
         assert not set(child["filters"]["rule_ids"]) & PILOTS
     assert delivered == expected
-    assert len(delivered) == 75
-    assert len(executed) == 65
+    assert executed == set(default_enabled_luxian_0609_rule_ids())
+    assert len(executed) == 51
 
 
 @pytest.mark.parametrize(
@@ -289,7 +288,7 @@ def test_explicit_paused_family_completes_parent(
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
-    selected = ["LX0609-01-01-01", "LX0609-06-03-02", "LX0609-03-01-01", *extra]
+    selected = ["LX0609-01-01-01", "LX0609-04-03-01", "LX0609-03-01-01", *extra]
     monkeypatch.setattr(
         chain.qc_sample_pools, "submit_detached_task", lambda *args, **kwargs: None
     )
@@ -331,8 +330,8 @@ def test_explicit_paused_family_completes_parent(
             "data"
         ]
     assert "filters" not in public
-    assert public["acceptance_only_rule_ids"] == ["LX0609-06-03-02"]
-    _assert_frontend_scope(public, ["LX0609-06-03-02"])
+    assert public["acceptance_only_rule_ids"] == ["LX0609-04-03-01"]
+    _assert_frontend_scope(public, ["LX0609-04-03-01"])
     for child in public.get("child_jobs", []):
         assert "filters" not in child
         _assert_frontend_scope(child, child["acceptance_only_rule_ids"])
@@ -366,7 +365,7 @@ process.stdout.write(JSON.stringify(buildBatchJobPresentation(JSON.parse(input))
 
 @pytest.mark.parametrize(
     "snapshot,expected",
-    [(None, []), ([], []), (["LX0609-06-02-01"], ["LX0609-06-02-01"])],
+    [(None, []), ([], []), (["LX0609-04-01-02"], ["LX0609-04-01-02"])],
 )
 def test_public_task_snapshot_reaches_frontend(
     monkeypatch, _isolated_database, snapshot, expected

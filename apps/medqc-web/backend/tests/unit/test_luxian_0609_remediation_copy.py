@@ -338,20 +338,20 @@ def _full_synthetic_frozen_material() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. 42-Rule Registry & Immutability Invariants
+# 1. 51-Rule Registry & Immutability Invariants
 # ---------------------------------------------------------------------------
 
 
-def test_42_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
+def test_51_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     validate_remediation_copy_registry_against_rule_master()
-    assert len(ALL_REMEDIATION_COPY_SPECS) == 42
-    assert len(REMEDIATION_COPY_RULE_IDS) == 42
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 51
+    assert len(REMEDIATION_COPY_RULE_IDS) == 51
     assert REMEDIATION_COPY_RULE_IDS == default_enabled_luxian_0609_rule_ids()
 
     counts = {g: sum(1 for s in ALL_REMEDIATION_COPY_SPECS if s.group == g) for g in ("A", "B", "C", "D")}
-    assert counts == {"A": 7, "B": 12, "C": 7, "D": 16}
+    assert counts == {"A": 7, "B": 12, "C": 7, "D": 25}
 
-    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 42 条注册表
+    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 51 条注册表
     assert REMEDIATION_DRAFT_RULE_IDS == {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04"}
     assert REMEDIATION_COPY_RULE_IDS.isdisjoint(REMEDIATION_DRAFT_RULE_IDS)
 
@@ -420,11 +420,11 @@ def test_non_actionable_statuses_never_enable_copy(status: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Exhaustive 42-Rule Coverage & Evidence-Dependent Branching
+# 3. Exhaustive 51-Rule Coverage & Evidence-Dependent Branching
 # ---------------------------------------------------------------------------
 
 
-def test_all_42_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
+def test_all_51_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
     frozen = _full_synthetic_frozen_material()
     for spec in ALL_REMEDIATION_COPY_SPECS:
         facts: dict[str, Any] = {}
@@ -452,6 +452,11 @@ def test_all_42_rules_produce_valid_dto_with_synthetic_frozen_material() -> None
                 "discharge_date": "2026-08-10",
                 "checked_dates": ["2026-08-09", "2026-08-10"],
                 "antimicrobials": ["美罗培南"],
+                "panel": "blood",
+                "stay_hours": 72.0,
+                "missing_fields": ["rescue_measures"],
+                "checks": [{"document_index": 1, "field": "treatment", "state": "missing"}],
+                "events": [{"document_index": 2, "kind": "test", "matches": [{"document_index": 1, "state": "missing"}]}],
             }
         payload = build_remediation_copy_payload(
             item=_synthetic_item(spec.rule_id, status="non_compliant", facts=facts),

@@ -196,9 +196,9 @@ async def test_actual_ordinary_discharge_remains_not_applicable():
     assert result["status"] == "not_applicable"
 
 
-def test_acceptance_rule_keeps_existing_default_selection_unchanged():
+def test_death_record_timeliness_is_enabled_in_default_release_scope():
     from app.services.luxian_0609.phase_scope import get_luxian_0609_acceptance_only_rule_ids
-    assert "LX0609-04-02-09" in get_luxian_0609_acceptance_only_rule_ids()
+    assert "LX0609-04-02-09" not in get_luxian_0609_acceptance_only_rule_ids()
 
 
 @pytest.mark.asyncio

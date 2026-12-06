@@ -4,7 +4,7 @@
 - 纯只读、确定性、零 LLM 调用、零数据库写入；
 - 绝不改写质控判定、原因码、证据绑定、任务状态、历史结果或默认启用规则范围；
 - 状态优先于规则白名单：data_gap / compliant / not_applicable / not_executed / technical_error / evaluation_unknown 一律 can_copy=False；
-- 严格遵循 42 条默认启用规则的 A/B/C/D 分组与单规则安全边界。
+- 严格遵循 51 条默认启用规则的 A/B/C/D 分组与单规则安全边界。
 """
 
 from __future__ import annotations
@@ -2455,18 +2455,21 @@ def _build_group_d(
     warnings: list[str] = []
 
     if spec.subcategory == "timeliness":
-        # 5 timeliness rules: anchor time, completion time, actual interval, source
+        # 6 timeliness rules: anchor time, completion time, actual interval, source
         for key, label in (
             ("admission_time", "锚点时间（入院时间）"),
             ("surgery_end_time", "锚点时间（手术结束时间）"),
             ("rescue_end_time", "锚点时间（抢救结束时间）"),
             ("discharge_time", "锚点时间（出院时间）"),
+            ("death_time", "锚点时间（死亡时间）"),
+            ("death_datetime", "锚点时间（死亡时间）"),
             ("anchor_time", "锚点时间"),
             ("record_time", "文书完成时间"),
             ("completion_time", "文书完成时间"),
             ("document_time", "文书完成时间"),
             ("actual_interval_hours", "实际时间间隔（小时）"),
             ("interval_hours", "实际时间间隔（小时）"),
+            ("elapsed_seconds", "实际时间间隔（秒）"),
             ("threshold_hours", "规则时限要求（小时）"),
             ("anchor_time_source", "锚点时间来源"),
             ("completion_time_source", "完成时间来源"),
@@ -2499,7 +2502,7 @@ def _build_group_d(
         warnings.append("本规则属于查房频次与连续性核查，仅展示缺失时段与已有文书，不提供查房记录代写复制。")
 
     elif spec.subcategory == "doc_window_timeliness":
-        # 4 doc/window timeliness rules: missing doc, time window, existing records
+        # 5 doc/window timeliness rules: missing doc, time window, existing records
         for key, label in (
             ("death_time", "死亡时间"),
             ("deadline_time", "时限截止时间"),
@@ -2510,6 +2513,8 @@ def _build_group_d(
             ("transfer_out_time", "转出记录时间"),
             ("transfer_in_time", "转入记录时间"),
             ("threshold_hours", "窗口时限（小时）"),
+            ("stay_days", "住院天数"),
+            ("missing_cycles", "缺失周期"),
             ("discussion_count", "已检出讨论记录份数"),
             ("transfer_out_count", "已检出转出记录份数"),
             ("transfer_in_count", "已检出转入记录份数"),
@@ -2555,6 +2560,73 @@ def _build_group_d(
                 )
             )
         warnings.append("本规则属于用药前前置证明核查，不提供补写复制文案，请直接核对原始检验或会诊证明。")
+
+    elif spec.subcategory == "report_completeness":
+        for key, label in (
+            ("panel", "检验项目类别"),
+            ("stay_hours", "住院时长（小时）"),
+            ("missing_items", "缺失项目"),
+            ("missing_reports", "缺失报告"),
+            ("missing_events", "缺失报告事件"),
+        ):
+            val = facts.get(key)
+            if val not in (None, "", []):
+                text = "、".join(str(v) for v in val) if isinstance(val, list) else str(val)
+                verified_facts.append(_fact_item(key=key, label=label, value=text, source_label="报告完整性核对"))
+        warnings.append("本规则属于检查检验报告完整性核查，仅提供原始报告归档核对指引，不提供代写复制。")
+
+    elif spec.subcategory == "document_content_completeness":
+        for key, label in (
+            ("source_label", "目标文书"),
+            ("missing_fields", "缺失要素"),
+            ("unknown_fields", "待核实要素"),
+        ):
+            val = facts.get(key)
+            if val not in (None, "", []):
+                text = "、".join(str(v) for v in val) if isinstance(val, list) else str(val)
+                verified_facts.append(_fact_item(key=key, label=label, value=text, source_label="文书内容完整性核对"))
+        checks = facts.get("checks")
+        if isinstance(checks, list):
+            missing_check_fields = list(
+                dict.fromkeys(
+                    str(c.get("field"))
+                    for c in checks
+                    if isinstance(c, Mapping) and c.get("state") == "missing" and c.get("field")
+                )
+            )
+            if missing_check_fields:
+                verified_facts.append(
+                    _fact_item(
+                        key="missing_course_fields",
+                        label="诊疗经过缺失项",
+                        value="、".join(missing_check_fields),
+                        source_label="出院记录诊疗经过",
+                    )
+                )
+        events = facts.get("events")
+        if isinstance(events, list):
+            missing_event_kinds = list(
+                dict.fromkeys(
+                    str(e.get("kind"))
+                    for e in events
+                    if isinstance(e, Mapping)
+                    and any(
+                        isinstance(m, Mapping) and m.get("state") == "missing"
+                        for m in (e.get("matches") or [])
+                    )
+                    and e.get("kind")
+                )
+            )
+            if missing_event_kinds:
+                verified_facts.append(
+                    _fact_item(
+                        key="missing_major_events",
+                        label="未体现的重要住院事件类别",
+                        value="、".join(missing_event_kinds),
+                        source_label="住院事件核对",
+                    )
+                )
+        warnings.append("本规则属于文书内容完整性核查，仅展示缺失要素指引，请按实际临床事实补充，不提供代写复制。")
 
     if not verified_facts and evidence_links:
         for idx, link in enumerate(evidence_links[:4], start=1):
@@ -2610,7 +2682,7 @@ def build_remediation_copy_payload(
     job_id: str = "",
     can_read_underlying_material: bool = True,
 ) -> dict[str, Any]:
-    """按状态优先与42条规则白名单构造只读修改建议与一键复制载荷。"""
+    """按状态优先与51条规则白名单构造只读修改建议与一键复制载荷。"""
 
     rule_id = clean_text(item.get("rule_id") or item.get("rule_code")).upper()
     status = _normalize_status(item)

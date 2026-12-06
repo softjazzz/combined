@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 from .basic_timeliness_facts import (
     AdmissionAnchorState,
@@ -143,7 +144,7 @@ def _text(value: Any) -> str:
 
 
 def _item_name(value: Any) -> str:
-    return re.sub(r"\s+", "", _text(value)).lstrip("*＊")
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", _text(value))).lstrip("*")
 
 
 def _is_active_lab_order(row: Mapping[str, Any]) -> bool:
@@ -153,9 +154,9 @@ def _is_active_lab_order(row: Mapping[str, Any]) -> bool:
     if _CANCELLED_ORDER.search(_text(row.get("order_status"))):
         return False
     for field in ("order_type", "order_class"):
-        if _LAB_ORDER_CLASS.search(_text(row.get(field))):
+        if _LAB_ORDER_CLASS.search(unicodedata.normalize("NFKC", _text(row.get(field)))):
             return True
-    return bool(_LAB_ORDER_NAME.search(_text(row.get("order_name"))))
+    return bool(_LAB_ORDER_NAME.search(unicodedata.normalize("NFKC", _text(row.get("order_name")))))
 
 
 def _has_active_lab_orders(
@@ -173,7 +174,7 @@ def _gap(reason: str) -> RoutineLabOutcome:
 
 
 def _has_result(panel: str, value: Any) -> bool:
-    text = _text(value).replace("－", "-")
+    text = unicodedata.normalize("NFKC", _text(value)).replace("－", "-")
     # 本院尿常规将尿胆原结果记作 Normal、弱阳性记作 +-；二者是结果值，
     # 不等同于病程中笼统描述“尿常规正常”，也不放宽血常规数值要求。
     return bool(
@@ -212,7 +213,7 @@ def _pending(row: Mapping[str, Any]) -> bool:
 def _copy_result_count(panel: str, text: str) -> int:
     """只接受目标项目下连续的结果项，遇到其他项目/语境即停止。"""
     count = 0
-    for part in re.split(r"[，,]", text):
+    for part in re.split(r"[，,]", unicodedata.normalize("NFKC", text)):
         part = _DATE.sub("", part).strip()
         match = _COPY_RESULT[panel].search(part)
         prefix = part[: match.start()] if match else part

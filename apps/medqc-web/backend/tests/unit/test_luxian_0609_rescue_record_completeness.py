@@ -531,3 +531,60 @@ def test_separate_nonactual_time_does_not_hide_actual_labeled_time():
     result = _execute(session, FakeLLM(_response(session, missing_by_id={"R1": ("rescue_time",)})))
     assert _state(result) == "compliant"
     assert "2026-07-16" in _facts(result)["rescue_content_events"][0]["field_facts"]["rescue_time"]["quote"]
+
+
+def test_structured_temperature_and_fenced_json_are_accepted():
+    session = _session([_row()])
+    payload = _response(session)
+
+    class _FencedTempLLM(FakeLLM):
+        def structured_output_temperature(self):
+            return 0.0
+
+        async def generate(self, prompt, **kwargs):
+            self.calls.append((prompt, kwargs))
+            return {
+                "content": "```json\n" + json.dumps(self.payload, ensure_ascii=False) + "\n```",
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                "response_time": 0.15,
+            }
+
+    llm = _FencedTempLLM(payload)
+    result = _execute(session, llm)
+    assert _state(result) == "compliant"
+    assert llm.calls[0][1]["temperature"] == 0.0
+    assert llm.calls[0][1]["enable_thinking"] is False
+
+
+def test_redacted_patient_name_quote_remaps_and_fabricated_placeholder_is_rejected():
+    body = (
+        "患者姓名：张测试，病情变化：突发呼吸困难。\n"
+        + "\n".join(v for k, v in SNIPPETS.items() if k != "condition_change")
+    )
+    session = _session([_row(body=body)])
+    payload = _response(session)
+    redacted_quote = "患者姓名：[患者姓名已脱敏]，病情变化：突发呼吸困难。"
+    payload["documents"][0]["fields"]["condition_change"] = {
+        "state": "present",
+        "start": 0,
+        "end": len(redacted_quote),
+        "quote": redacted_quote,
+    }
+    result = _execute(session, FakeLLM(payload))
+    assert _state(result) == "compliant"
+    mapped = _facts(result)["rescue_content_events"][0]["field_facts"]["condition_change"]
+    assert body[mapped["start"]:mapped["end"]] == mapped["quote"]
+    assert "张测试" in mapped["quote"]
+
+    # 无患者脱敏时，模型伪造占位符不得被当作有效引文
+    clean_session = _session([_row()])
+    bad_payload = _response(clean_session)
+    bad_payload["documents"][0]["fields"]["condition_change"] = {
+        "state": "present",
+        "start": 0,
+        "end": 18,
+        "quote": "病情变化：[患者姓名已脱敏]困难。",
+    }
+    bad_result = _execute(clean_session, FakeLLM(bad_payload))
+    assert _state(bad_result) == "data_gap"
+    assert _facts(bad_result)["failure_kind"] == "model_invalid_output"

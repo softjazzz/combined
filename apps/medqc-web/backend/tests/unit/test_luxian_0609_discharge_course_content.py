@@ -342,3 +342,23 @@ async def test_multiple_discharges_cannot_share_missing_coverage():
     response["C"]["events"][0]["matches"] = response["C"]["events"][0]["matches"][:1]
     result = await evaluate_discharge_course_content(snapshot=snapshot, materials=materials, llm_client=Client(response))
     assert result.state == "data_gap" and result.facts["review"]["stages"]["C"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_structured_temperature_and_response_time_are_forwarded():
+    class _TempClient(Client):
+        def structured_output_temperature(self):
+            return 0.0
+
+        async def generate(self, prompt, **kwargs):
+            out = await super().generate(prompt, **kwargs)
+            out["response_time"] = 0.25
+            return out
+
+    snapshot, materials = _session({"discharge_record": [{"document_id": "d1", "treatment_course": TEXT}]})
+    client = _TempClient(payload())
+    result = await evaluate_discharge_course_content(snapshot=snapshot, materials=materials, llm_client=client)
+    assert result.state == "compliant"
+    assert client.calls[0][1]["temperature"] == 0.0
+    assert client.calls[0][1]["enable_thinking"] is False
+    assert result.api_time == pytest.approx(0.25)
