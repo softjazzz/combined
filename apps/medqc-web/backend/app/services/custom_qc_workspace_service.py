@@ -7696,19 +7696,41 @@ class CustomQCWorkspaceService:
             )
             if envelope_items and not execution_failed:
                 self._notify_saved_result(session, job_row=dict(row), now=now)
-            sync_job_evaluation_items_if_ready(
-                session,
-                job_id=job_id,
-                root_job_id=parent_job_id or job_id,
-                scene=_safe_text(row.get("scene"), "final"),
-                rule_set_key=rule_set_key,
-                rule_set_version=_safe_text(
-                    filters.get("rule_set_version") or summary.get("rule_set_version")
-                ),
-                fallback_rule_code=_safe_text(row.get("rule_code")),
-                items=items,
-                evaluated_at=now,
-            )
+            if not is_sample_validation_batch_job(filters):
+                try:
+                    nested = (
+                        session.begin_nested()
+                        if hasattr(session, "begin_nested")
+                        else None
+                    )
+                    try:
+                        sync_job_evaluation_items_if_ready(
+                            session,
+                            job_id=job_id,
+                            root_job_id=parent_job_id or job_id,
+                            scene=_safe_text(row.get("scene"), "final"),
+                            rule_set_key=rule_set_key,
+                            rule_set_version=_safe_text(
+                                filters.get("rule_set_version")
+                                or summary.get("rule_set_version")
+                            ),
+                            fallback_rule_code=_safe_text(row.get("rule_code")),
+                            items=items,
+                            evaluated_at=now,
+                        )
+                        if nested is not None:
+                            nested.commit()
+                    except Exception:
+                        if nested is not None:
+                            nested.rollback()
+                        raise
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "qc_evaluation_items projection sync failed for job_id=%s; "
+                        "formal job completion and Canonical Envelopes will still commit",
+                        job_id,
+                        exc_info=True,
+                    )
             session.commit()
             if getattr(completion_update, "rowcount", None) == 1:
                 capture_committed_results(diagnostic_receipts)

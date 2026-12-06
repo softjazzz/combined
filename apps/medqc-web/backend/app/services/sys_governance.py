@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import logging
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 import uuid
 
@@ -39,6 +39,16 @@ from sqlalchemy import (
 logger = logging.getLogger(__name__)
 
 LLM_DAILY_STATS_TABLE_NAME = "llm_call_daily_stats"
+
+# Positive-only cache for ``sys_users.token_version`` column presence keyed by
+# ``(id(engine), owner_schema)``. Avoids repeated ``sa.inspect().has_table/get_columns``
+# catalog round-trips on every authenticated request while still re-checking when False.
+_TOKEN_VERSION_COLUMN_CACHE: Dict[Tuple[int, str], bool] = {}
+
+
+def clear_token_version_column_cache() -> None:
+    """Clear cached ``sys_users.token_version`` column presence (used by tests/rollbacks)."""
+    _TOKEN_VERSION_COLUMN_CACHE.clear()
 
 # Builtin RBAC roles seeded into sys.sys_roles
 BUILTIN_SYS_ROLES: Sequence[Dict[str, Any]] = (
@@ -258,6 +268,10 @@ def rollback_sys_governance_schema(connection: Any) -> Dict[str, Any]:
             else:
                 connection.execute(text(f"ALTER TABLE {q_users} DROP COLUMN token_version"))
             removed["dropped_token_version"] = True
+            _TOKEN_VERSION_COLUMN_CACHE.pop(
+                (id(getattr(connection, "engine", connection)), str(schema or "")),
+                None,
+            )
 
     return removed
 
@@ -266,11 +280,17 @@ def _sys_users_has_token_version(session: Any, owner_schema: Optional[str]) -> b
     conn = session.connection() if hasattr(session, "connection") else None
     if conn is None:
         return False
+    cache_key = (id(getattr(conn, "engine", conn)), str(owner_schema or ""))
+    if _TOKEN_VERSION_COLUMN_CACHE.get(cache_key) is True:
+        return True
     insp = sa.inspect(conn)
     if not insp.has_table("sys_users", schema=owner_schema):
         return False
     cols = {c["name"] for c in insp.get_columns("sys_users", schema=owner_schema)}
-    return "token_version" in cols
+    has_col = "token_version" in cols
+    if has_col:
+        _TOKEN_VERSION_COLUMN_CACHE[cache_key] = True
+    return has_col
 
 
 def read_user_token_version(

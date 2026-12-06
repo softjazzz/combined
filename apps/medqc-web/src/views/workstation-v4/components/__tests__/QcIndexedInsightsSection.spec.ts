@@ -80,7 +80,6 @@ describe('QcIndexedInsightsSection', () => {
     })
     mocks.fetchJobRuleBreakdown.mockResolvedValue({
       job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
-      root_job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
       source: 'qc_evaluation_items',
       total_rules: 82,
       total_items: 410,
@@ -103,7 +102,6 @@ describe('QcIndexedInsightsSection', () => {
     })
     mocks.fetchJobEvaluationItems.mockResolvedValue({
       job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
-      root_job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
       total: 3,
       page: 1,
       page_size: 10,
@@ -111,11 +109,7 @@ describe('QcIndexedInsightsSection', () => {
         {
           id: 'item-1',
           job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
-          root_job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
-          institute_id: 'HOSP1',
-          patient_id: 'P1',
-          visit_id: 'V1',
-          record_id: 'V1',
+          record_ref: 'ref_abcdef0123456789abcd',
           department: '重症医学科(ICU)',
           scene: 'final',
           rule_set_key: 'luxian_0609_qc_v1',
@@ -129,7 +123,6 @@ describe('QcIndexedInsightsSection', () => {
           executor_type: 'llm',
           tokens_total: 1400,
           duration_seconds: 1.5,
-          facts_json: null,
           evaluated_at: '2026-12-06T08:00:00Z',
         },
       ],
@@ -179,5 +172,119 @@ describe('QcIndexedInsightsSection', () => {
 
     expect(wrapper.find('[data-testid="indexed-llm-daily-stats"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="indexed-department-summary"]').exists()).toBe(true)
+  })
+
+  it('aborts stale page 1 request so faster page 2 response is not overwritten (M6)', async () => {
+    let resolvePage1!: (value: unknown) => void
+    let signal1: AbortSignal | undefined
+    mocks.fetchJobEvaluationItems
+      .mockImplementationOnce((_jobId: string, _params: unknown, signal?: AbortSignal) => {
+        signal1 = signal
+        return new Promise((resolve) => {
+          resolvePage1 = resolve
+        })
+      })
+      .mockResolvedValueOnce({
+        job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+        total: 25,
+        page: 2,
+        page_size: 10,
+        items: [
+          {
+            id: 'item-p2',
+            job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+            record_ref: 'ref_page2_0123456789abcd',
+            department: '心血管内科',
+            scene: 'final',
+            rule_set_key: 'luxian_0609_qc_v1',
+            rule_set_version: 'v1',
+            rule_id: 'LX0609-08-01-05',
+            rule_name: '出院记录诊疗经过完整性',
+            status: 'non_compliant',
+            reason_code: 'page2_winner_reason',
+            defect_level: '乙级',
+            score_deduct: 2,
+            executor_type: 'llm',
+            tokens_total: 1200,
+            duration_seconds: 1.2,
+            evaluated_at: '2026-12-06T08:00:00Z',
+          },
+        ],
+      })
+
+    const wrapper = mount(QcIndexedInsightsSection, {
+      props: {
+        jobId: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+        ruleSetKey: 'luxian_0609_qc_v1',
+      },
+      global: { stubs: { 'a-button': true } },
+    })
+    await flushPromises()
+
+    // Trigger a second items fetch (status switch) while the first one is still in-flight
+    const statusButtons = wrapper.findAll('[data-testid="indexed-job-panel"] .insights-tab-btn')
+    expect(statusButtons.length).toBeGreaterThan(1)
+    await statusButtons[1].trigger('click')
+    await flushPromises()
+
+    expect(signal1?.aborted).toBe(true)
+    expect(wrapper.find('[data-testid="indexed-job-panel"]').text()).toContain('page2_winner_reason')
+
+    // Now resolve the slow first request late: it must NOT overwrite the newer response
+    resolvePage1({
+      job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+      total: 25,
+      page: 1,
+      page_size: 10,
+      items: [
+        {
+          id: 'item-p1',
+          job_id: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+          record_ref: 'ref_page1_0123456789abcd',
+          department: '呼吸内科',
+          scene: 'final',
+          rule_set_key: 'luxian_0609_qc_v1',
+          rule_set_version: 'v1',
+          rule_id: 'LX0609-08-01-05',
+          rule_name: '出院记录诊疗经过完整性',
+          status: 'non_compliant',
+          reason_code: 'stale_page1_reason',
+          defect_level: '乙级',
+          score_deduct: 2,
+          executor_type: 'llm',
+          tokens_total: 1200,
+          duration_seconds: 1.2,
+          evaluated_at: '2026-12-06T08:00:00Z',
+        },
+      ],
+    })
+    await flushPromises()
+
+    const panelText = wrapper.find('[data-testid="indexed-job-panel"]').text()
+    expect(panelText).toContain('page2_winner_reason')
+    expect(panelText).not.toContain('stale_page1_reason')
+  })
+
+  it('refreshes job evaluation items from page 1 when department prop changes (M6)', async () => {
+    const wrapper = mount(QcIndexedInsightsSection, {
+      props: {
+        jobId: '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+        department: '',
+        ruleSetKey: 'luxian_0609_qc_v1',
+      },
+      global: { stubs: { 'a-button': true } },
+    })
+    await flushPromises()
+    expect(mocks.fetchJobEvaluationItems).toHaveBeenCalledTimes(1)
+
+    await wrapper.setProps({ department: '心血管内科' })
+    await flushPromises()
+
+    expect(mocks.fetchJobEvaluationItems).toHaveBeenCalledTimes(2)
+    expect(mocks.fetchJobEvaluationItems).toHaveBeenLastCalledWith(
+      '542afd4c-7fd4-4449-bf32-a8f2cf0a27d7',
+      expect.objectContaining({ department: '心血管内科', page: 1 }),
+      expect.any(AbortSignal),
+    )
   })
 })

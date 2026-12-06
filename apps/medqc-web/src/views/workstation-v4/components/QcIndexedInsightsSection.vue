@@ -378,6 +378,8 @@ const jobItemsPageNum = ref<number>(1)
 let deptAbort: AbortController | null = null
 let llmAbort: AbortController | null = null
 let jobAbort: AbortController | null = null
+let jobItemsAbort: AbortController | null = null
+let jobItemsSeq = 0
 
 const hasValidJobId = computed(() => UUID_RE.test((props.jobId || '').trim()))
 
@@ -536,29 +538,50 @@ async function loadLlmStats() {
 }
 
 async function loadJobItems() {
+  const reqSeq = ++jobItemsSeq
+  jobItemsAbort?.abort()
   const trimmed = (props.jobId || '').trim()
   if (!UUID_RE.test(trimmed)) {
+    jobItemsAbort = null
     jobItemsPage.value = null
+    jobItemsLoading.value = false
     return
   }
+  const controller = new AbortController()
+  jobItemsAbort = controller
   jobItemsLoading.value = true
   try {
-    jobItemsPage.value = await fetchJobEvaluationItems(trimmed, {
-      department: props.department || undefined,
-      rule_id: selectedJobRuleId.value || undefined,
-      status: jobItemStatus.value || undefined,
-      page: jobItemsPageNum.value,
-      page_size: 10,
-    })
+    const res = await fetchJobEvaluationItems(
+      trimmed,
+      {
+        department: props.department || undefined,
+        rule_id: selectedJobRuleId.value || undefined,
+        status: jobItemStatus.value || undefined,
+        page: jobItemsPageNum.value,
+        page_size: 10,
+      },
+      controller.signal,
+    )
+    if (controller.signal.aborted || reqSeq !== jobItemsSeq) return
+    jobItemsPage.value = res
   } catch {
-    jobItemsPage.value = null
+    if (!controller.signal.aborted && reqSeq === jobItemsSeq) {
+      jobItemsPage.value = null
+    }
   } finally {
-    jobItemsLoading.value = false
+    if (reqSeq === jobItemsSeq) {
+      jobItemsAbort = null
+      jobItemsLoading.value = false
+    }
   }
 }
 
 async function loadJobAnalytics() {
   jobAbort?.abort()
+  jobItemsAbort?.abort()
+  jobItemsAbort = null
+  jobItemsSeq += 1
+  jobItemsLoading.value = false
   const trimmed = (props.jobId || '').trim()
   if (!UUID_RE.test(trimmed)) {
     jobBreakdown.value = null
@@ -607,8 +630,12 @@ function changeJobItemsPage(nextPage: number) {
 
 watch(
   () => [props.department, props.ruleSetKey, props.days],
-  () => {
+  ([nextDept], [prevDept]) => {
     void loadDepartmentSummary()
+    if (nextDept !== prevDept && hasValidJobId.value) {
+      jobItemsPageNum.value = 1
+      void loadJobItems()
+    }
   },
 )
 
@@ -631,6 +658,7 @@ onBeforeUnmount(() => {
   deptAbort?.abort()
   llmAbort?.abort()
   jobAbort?.abort()
+  jobItemsAbort?.abort()
 })
 </script>
 

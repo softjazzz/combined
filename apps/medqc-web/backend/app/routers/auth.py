@@ -1,7 +1,8 @@
 from datetime import timedelta
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Form, Request
-from pydantic import EmailStr
+from typing import Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, status, Form, Request
+from pydantic import BaseModel, EmailStr
 
 from ..core.response import success_response, get_trace_id
 from ..schemas.auth import UserUpdate, LoginRequest, RefreshTokenRequest
@@ -34,6 +35,10 @@ from ..storage.memory import DEFAULT_DEMO_USER_EMAILS
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
 
 
 async def _registration_call(method, *args):
@@ -242,24 +247,74 @@ async def update_password(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="密码格式无效") from None
     if updated_user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
-    return success_response(data={}, message="密码修改成功", trace_id=get_trace_id(request))
+    settings = get_settings()
+    token_sub = str(updated_user.get("email") or updated_user.get("id") or user.get("email") or user.get("id"))
+    new_token_version = max(1, int(updated_user.get("token_version") or 1))
+    new_access_token = create_access_token(
+        data={"sub": token_sub, "uid": updated_user.get("id"), "tv": new_token_version, "type": "access"},
+        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    new_refresh_token = create_access_token(
+        data={"sub": token_sub, "uid": updated_user.get("id"), "tv": new_token_version, "type": "refresh"},
+        expires_delta=timedelta(days=7),
+    )
+    return _auth_shell(
+        request,
+        _login_payload(access_token=new_access_token, refresh_token=new_refresh_token),
+        message="密码修改成功",
+    )
 
 
 @router.post("/logout")
-async def logout(request: Request):
-    # 若携带有效 Bearer 令牌则递增 token_version 立即吊销当前及刷新令牌；
+async def logout(
+    request: Request,
+    payload: Optional[LogoutRequest] = Body(default=None),
+):
+    # 若携带有效 Bearer access token 或有效 refresh_token，则对非演示账号递增 token_version
+    # 立即吊销当前及刷新令牌；演示共用账号登出跳过全局递增（改密/管理变更仍全局吊销）。
     # 缺失或已过期时仍返回 200，避免前端因过期令牌无法完成退出流程。
+    resolved_user: Optional[dict] = None
     auth_header = str(request.headers.get("authorization") or "").strip()
     if auth_header.lower().startswith("bearer "):
         raw_token = auth_header[7:].strip()
         if raw_token:
             try:
-                user = resolve_current_user_from_token(raw_token)
-                uid = str(user.get("id") or "").strip()
-                if uid:
-                    bump_user_token_version(uid)
+                resolved_user = resolve_current_user_from_token(raw_token)
             except Exception:
-                pass
+                resolved_user = None
+
+    if resolved_user is None and payload is not None and payload.refresh_token:
+        raw_refresh = str(payload.refresh_token or "").strip()
+        if raw_refresh:
+            try:
+                from jose import jwt
+
+                settings = get_settings()
+                decoded = jwt.decode(
+                    raw_refresh,
+                    settings.JWT_SECRET,
+                    algorithms=[settings.JWT_ALGORITHM],
+                )
+                token_subject = decoded.get("sub")
+                if token_subject and decoded.get("type") == "refresh":
+                    candidate = resolve_auth_store_user_by_subject(str(token_subject))
+                    if candidate is not None and candidate.get("is_active") is not False:
+                        validate_token_version(decoded, candidate)
+                        resolved_user = candidate
+            except Exception:
+                resolved_user = None
+
+    if resolved_user is not None:
+        uid = str(resolved_user.get("id") or "").strip()
+        normalized_email = str(resolved_user.get("email") or "").strip().lower()
+        is_demo = bool(resolved_user.get("is_demo_account")) or (
+            normalized_email in DEFAULT_DEMO_USER_EMAILS
+        )
+        if uid and not is_demo:
+            bump_user_token_version(uid)
+        elif uid and is_demo:
+            logger.info("auth.logout.demo_skip_global_revoke uid=%s", uid)
+
     return success_response(data={}, message="登出成功", trace_id=get_trace_id(request))
 
 

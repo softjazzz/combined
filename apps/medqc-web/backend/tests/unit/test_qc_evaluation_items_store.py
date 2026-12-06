@@ -274,3 +274,277 @@ def test_complete_batch_job_atomically_syncs_evaluation_items(
     assert by_rule["LX0609-08-01-05"]["compliant"] == 1
     assert by_rule["LX0609-06-03-02"]["data_gap"] == 1
     engine.dispose()
+
+
+def test_m2_ai_suggested_excluded_rules_severity_dedup_and_cross_job_latest() -> None:
+    from app.services.sample_validation_rule_sets import (
+        LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS,
+        LUXIAN_0609_QC_RULE_SET_KEY as LUXIAN_0609_RULE_SET_KEY,
+    )
+
+    excluded_rule = sorted(LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS)[0]
+    engine = create_engine("sqlite:///:memory:")
+    create_qc_evaluation_items_table(engine)
+    t1 = datetime(2026, 12, 6, 8, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 6, 9, 0, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 6, 10, 0, 0, tzinfo=timezone.utc)
+
+    with Session(engine) as session:
+        # Job 1: ai_suggested_non_compliant followed by compliant on same case+rule (must keep non_compliant),
+        # plus an excluded LX0609 rule (must be filtered out), plus an ai_suggested_compliant item.
+        written1 = sync_job_evaluation_items_if_ready(
+            session,
+            job_id="job-m2-1",
+            root_job_id="job-m2-1",
+            scene="final",
+            rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version="v1",
+            fallback_rule_code="CUSTOMER-RULE-LIBRARY",
+            items=[
+                {
+                    "rule_id": "LX0609-08-01-05",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "record_id": "DOC1",
+                    "department": "呼吸内科",
+                    "status": "ai_suggested_non_compliant",
+                },
+                {
+                    "rule_id": "LX0609-08-01-05",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "record_id": "DOC2",
+                    "department": "呼吸内科",
+                    "status": "compliant",
+                },
+                {
+                    "rule_id": excluded_rule,
+                    "institute_id": "HOSP1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "department": "呼吸内科",
+                    "status": "non_compliant",
+                },
+                {
+                    "rule_id": "LX0609-06-01-03",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "department": "呼吸内科",
+                    "status": "ai_suggested_compliant",
+                },
+            ],
+            evaluated_at=t1,
+        )
+        assert written1 == 2
+
+        # Job 2: re-evaluates the exact same case+rule (P1, V1, LX0609-08-01-05) as compliant at t2.
+        sync_job_evaluation_items_if_ready(
+            session,
+            job_id="job-m2-2",
+            root_job_id="job-m2-2",
+            scene="final",
+            rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version="v1",
+            fallback_rule_code="CUSTOMER-RULE-LIBRARY",
+            items=[
+                {
+                    "rule_id": "LX0609-08-01-05",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "department": "呼吸内科",
+                    "status": "compliant",
+                }
+            ],
+            evaluated_at=t2,
+        )
+
+        # Job 3: later technical_error on same case+rule must NOT supersede valid t2 result,
+        # and non-final scene must be excluded from default final department summary.
+        sync_job_evaluation_items_if_ready(
+            session,
+            job_id="job-m2-3",
+            root_job_id="job-m2-3",
+            scene="final",
+            rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version="v1",
+            fallback_rule_code="CUSTOMER-RULE-LIBRARY",
+            items=[
+                {
+                    "rule_id": "LX0609-08-01-05",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "department": "呼吸内科",
+                    "status": "technical_error",
+                }
+            ],
+            evaluated_at=t3,
+        )
+        sync_job_evaluation_items_if_ready(
+            session,
+            job_id="job-m2-inprogress",
+            root_job_id="job-m2-inprogress",
+            scene="in_progress",
+            rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version="v1",
+            fallback_rule_code="CUSTOMER-RULE-LIBRARY",
+            items=[
+                {
+                    "rule_id": "LX0609-08-01-05",
+                    "institute_id": "HOSP1",
+                    "patient_id": "P9",
+                    "visit_id": "V9",
+                    "department": "呼吸内科",
+                    "status": "non_compliant",
+                }
+            ],
+            evaluated_at=t3,
+        )
+        session.commit()
+
+        # Job 1 breakdown preserves severity dedup (non_compliant) & excluded rule omission
+        b1 = {r["rule_id"]: r for r in query_job_rule_breakdown(session, root_job_id="job-m2-1")}
+        assert excluded_rule not in b1
+        assert b1["LX0609-08-01-05"]["non_compliant"] == 1
+        assert b1["LX0609-06-01-03"]["compliant"] == 1
+
+        # Cross-job department summary deduplicates (P1, V1, LX0609-08-01-05) to latest valid (t2 compliant)
+        # and excludes in_progress scene by default
+        summary = query_department_defect_summary(
+            session, institute_id="HOSP1", rule_set_key=LUXIAN_0609_RULE_SET_KEY
+        )
+        assert len(summary) == 1
+        assert summary[0]["department"] == "呼吸内科"
+        assert summary[0]["total_items"] == 2
+        assert summary[0]["evaluated_items"] == 2
+        assert summary[0]["defect_items"] == 0
+        assert summary[0]["defect_rate"] == 0.0
+    engine.dispose()
+
+
+def test_m3_facts_sanitization_savepoint_isolation_and_skip_sample_validation(
+    monkeypatch, workspace_tables_without_database
+) -> None:
+    import json
+    import sqlalchemy as sa
+    from sqlalchemy.orm import sessionmaker
+    from app.services import custom_qc_workspace_service as workspace
+
+    # 1. facts_json sanitization strips NUL bytes and coerces non-JSON objects safely
+    sanitized = project_evaluation_item_rows(
+        job_id="j-san",
+        root_job_id="j-san",
+        scene="final",
+        rule_set_key="generic_qc_v1",
+        rule_set_version="v1",
+        fallback_rule_code="R",
+        items=[
+            {
+                "rule_id": "R-01",
+                "institute_id": "H1",
+                "patient_id": "P1\x00",
+                "visit_id": "V1",
+                "department": "内科\x00",
+                "status": "non_compliant",
+                "customer_display_facts": {
+                    "ts": datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
+                    "bad": "hello\x00world",
+                    "tags": {"a"},
+                },
+            }
+        ],
+        evaluated_at=datetime.now(timezone.utc),
+    )
+    assert len(sanitized) == 1
+    assert "\x00" not in sanitized[0]["patient_id"]
+    assert "\x00" not in sanitized[0]["department"]
+    assert sanitized[0]["facts_json"]["bad"] == "helloworld"
+    assert isinstance(sanitized[0]["facts_json"]["ts"], str)
+
+    # 2. Projection exception inside complete_batch_job is isolated by SAVEPOINT; job still completes!
+    service = workspace.CustomQCWorkspaceService()
+    md = sa.MetaData()
+    job_table = service._batch_job_table.to_metadata(md, schema=None)
+    env_table = service._record_result_envelope_table.to_metadata(md, schema=None)
+    engine = create_engine("sqlite://")
+    md.create_all(engine)
+    create_qc_evaluation_items_table(engine)
+    service._batch_job_table = job_table
+    service._record_result_envelope_table = env_table
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(workspace, "_session", factory)
+
+    now = datetime(2026, 12, 6, 10, 0, 0)
+    with engine.begin() as conn:
+        conn.execute(
+            job_table.insert().values(
+                id="job-m3-savepoint",
+                draft_id="sichuan-rule-library",
+                created_by="tester",
+                status="running",
+                rule_code="CUSTOMER-RULE-LIBRARY",
+                rule_name="综合测试",
+                scene="final",
+                scope="final",
+                total_records=1,
+                created_at=now,
+                updated_at=now,
+                filters_json=json.dumps({"rule_set_key": "generic_qc_v1"}),
+            )
+        )
+        conn.execute(
+            job_table.insert().values(
+                id="job-m2-sample-val",
+                draft_id="sichuan-rule-library",
+                created_by="tester",
+                status="running",
+                rule_code="CUSTOMER-RULE-LIBRARY",
+                rule_name="样本验证",
+                scene="final",
+                scope="final",
+                total_records=1,
+                created_at=now,
+                updated_at=now,
+                filters_json=json.dumps(
+                    {"rule_set_key": "generic_qc_v1", "sample_pool_id": "pool-1"}
+                ),
+            )
+        )
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated evaluation_items DB write failure")
+
+    monkeypatch.setattr(workspace, "sync_job_evaluation_items_if_ready", _boom)
+
+    # Must NOT raise and must commit status='completed'
+    service.complete_batch_job(
+        job_id="job-m3-savepoint",
+        summary={"total_records": 1, "success_count": 1, "failed_count": 0},
+        items=_sample_items()[:1],
+        failed_records=[],
+        persist_record_envelopes=False,
+    )
+    with engine.connect() as conn:
+        status_val = conn.execute(
+            sa.select(job_table.c.status).where(job_table.c.id == "job-m3-savepoint")
+        ).scalar_one()
+    assert status_val == "completed"
+
+    # 3. Sample-validation job skips evaluation_items sync completely
+    monkeypatch.setattr(
+        workspace, "sync_job_evaluation_items_if_ready", sync_job_evaluation_items_if_ready
+    )
+    service.complete_batch_job(
+        job_id="job-m2-sample-val",
+        summary={"total_records": 1, "success_count": 1, "failed_count": 0},
+        items=_sample_items()[:1],
+        failed_records=[],
+        persist_record_envelopes=False,
+    )
+    with factory() as session:
+        assert query_job_rule_breakdown(session, root_job_id="job-m2-sample-val") == []
+    engine.dispose()
