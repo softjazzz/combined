@@ -83,6 +83,7 @@ from .qc_workspace.batch_job_payload_compaction import (
     compact_batch_job_storage_payload,
     hydrate_batch_job_storage_payload,
 )
+from .qc_workspace.evaluation_items_store import sync_job_evaluation_items_if_ready
 from .qc_workspace.export_service import (
     append_complete_workbook_row,
     map_item_status_label as _map_item_status_label,
@@ -7682,6 +7683,19 @@ class CustomQCWorkspaceService:
             )
             if envelope_items and not execution_failed:
                 self._notify_saved_result(session, job_row=dict(row), now=now)
+            sync_job_evaluation_items_if_ready(
+                session,
+                job_id=job_id,
+                root_job_id=parent_job_id or job_id,
+                scene=_safe_text(row.get("scene"), "final"),
+                rule_set_key=rule_set_key,
+                rule_set_version=_safe_text(
+                    filters.get("rule_set_version") or summary.get("rule_set_version")
+                ),
+                fallback_rule_code=_safe_text(row.get("rule_code")),
+                items=items,
+                evaluated_at=now,
+            )
             session.commit()
             if getattr(completion_update, "rowcount", None) == 1:
                 capture_committed_results(diagnostic_receipts)

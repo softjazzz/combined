@@ -14,7 +14,7 @@ def validate_server_schema(engine):
                 .scalars()
                 .all()
             )
-            if heads != ["20261112_000065"]:
+            if heads not in (["20261112_000065"], ["20261206_000066"]):
                 raise RuntimeError("server_business_migration_065_required")
             from ..database.demo_feedback_transfer import Feedback, imports
             for feedback_table in (Feedback.__table__, imports):
