@@ -297,13 +297,10 @@ def plan_split_schema_cleanup(
         else:
             archive_nonempty_public.append(tbl.name)
 
-    drop_empty_cdm = []
-    skipped_cross = []
-    for dup in sorted(report.split_cross_duplicates, key=lambda x: x.name):
-        if set(dup.schemas_with_rows.keys()) == {"cdm", "qc"} and dup.schemas_with_rows.get("cdm") == 0:
-            drop_empty_cdm.append(dup.name)
-        else:
-            skipped_cross.append(dup.name)
+    # CDM is owned by the data-integration sync layer (read-only for business scripts).
+    # Never schedule DDL drops against cdm; report all cross-schema duplicates for manual/sync review.
+    drop_empty_cdm: List[str] = []
+    skipped_cross = [dup.name for dup in sorted(report.split_cross_duplicates, key=lambda x: x.name)]
 
     drop_backups = []
     kept_backups = []

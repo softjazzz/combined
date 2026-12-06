@@ -107,8 +107,16 @@ def main() -> int:
     mode.add_argument("--dry-run", action="store_true", help="Inspect potential savings without modifying DB.")
     mode.add_argument("--apply", action="store_true", help="Compact terminal rows in-place with round-trip verification.")
     parser.add_argument("--batch-size", type=int, default=50, help="Rows processed per batch (default: 50).")
+    parser.add_argument(
+        "--allow-rewrite-historical",
+        action="store_true",
+        help="Explicit opt-in required with --apply (production default compacts new writes only).",
+    )
     parser.add_argument("--vacuum-full", action="store_true", help="Run VACUUM FULL ANALYZE after --apply.")
     args = parser.parse_args()
+
+    if args.apply and not args.allow_rewrite_historical:
+        parser.error("--apply requires --allow-rewrite-historical (production policy compacts new writes only)")
 
     if engine is None:
         raise RuntimeError("DATABASE_URL is not configured")

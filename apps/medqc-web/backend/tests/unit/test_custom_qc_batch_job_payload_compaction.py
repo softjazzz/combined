@@ -238,3 +238,60 @@ def test_performance_results_dropped_even_when_paused_items_lack_per_item_profil
         include_items=True,
     )
     assert len(hydrated["performance_profile"]["results"]) == len(items) - 1
+
+
+def test_h3_row_to_batch_job_include_items_false_preserves_list_summaries_and_rule_items() -> None:
+    """Codex H3: compacted rows read with include_items=False must retain exact rule_results[*].items parity."""
+    import json
+    from app.routers.qc_sichuan import _compact_workspace_summary
+    from app.services.custom_qc_workspace_service import _row_to_batch_job
+
+    summary, items = _build_realistic_payload(record_count=2, rule_count=2)
+    items[0]["status"] = "non_compliant"
+    items[0]["findings"] = "缺少关键检查记录"
+    summary["rule_results"][0]["items"][0]["status"] = "non_compliant"
+    summary["rule_results"][0]["items"][0]["findings"] = "缺少关键检查记录"
+
+    compact_summary, compact_items = compact_batch_job_storage_payload(
+        summary=summary, items=items, fallback_rule_code="CUSTOMER-RULE-LIBRARY"
+    )
+    base_row = {
+        "id": "job-h3",
+        "draft_id": "sichuan-rule-library",
+        "rule_code": "CUSTOMER-RULE-LIBRARY",
+        "rule_name": "测试任务",
+        "scene": "final",
+        "scope": "final",
+        "status": "completed",
+        "filters_json": json.dumps({"rule_set_key": "generic_qc_v1"}),
+        "record_ids_json": json.dumps(["V0000", "V0001"]),
+        "total_records": 2,
+        "success_count": 2,
+        "failed_count": 0,
+    }
+    uncompacted_job = _row_to_batch_job(
+        {**base_row, "summary_json": json.dumps(summary), "items_json": json.dumps(items)},
+        include_items=False,
+    )
+    compacted_job = _row_to_batch_job(
+        {
+            **base_row,
+            "summary_json": json.dumps(compact_summary),
+            "items_json": json.dumps(compact_items),
+        },
+        include_items=False,
+    )
+
+    assert uncompacted_job["items"] == []
+    assert compacted_job["items"] == []
+    assert [len(rr["items"]) for rr in compacted_job["rule_results"]] == [
+        len(rr["items"]) for rr in uncompacted_job["rule_results"]
+    ]
+    uncompacted_list_summary = _compact_workspace_summary(
+        uncompacted_job["summary"], uncompacted_job["rule_results"]
+    )
+    compacted_list_summary = _compact_workspace_summary(
+        compacted_job["summary"], compacted_job["rule_results"]
+    )
+    assert compacted_list_summary["history_issue_summaries"] == uncompacted_list_summary["history_issue_summaries"]
+    assert len(compacted_list_summary["history_issue_summaries"]) >= 1

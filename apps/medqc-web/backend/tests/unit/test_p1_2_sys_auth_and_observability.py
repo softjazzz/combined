@@ -271,3 +271,102 @@ def test_rollup_and_prune_llm_call_events() -> None:
         ).all()
         assert stats == [(2, 1, 1, 230), (1, 1, 0, 300)]
     engine.dispose()
+
+
+def test_m1_boundary_day_rollup_never_overwritten_and_running_not_error() -> None:
+    """Codex M1 3-run repro: boundary day with 24 events must stay 24 across consecutive prunes."""
+    from app.services.sys_governance import rollback_sys_governance_schema
+
+    engine = sa.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE llm_call_events (
+                event_id VARCHAR(64) PRIMARY KEY,
+                provider_code VARCHAR(64),
+                model VARCHAR(128),
+                business_scene VARCHAR(64),
+                status VARCHAR(32),
+                input_tokens BIGINT,
+                output_tokens BIGINT,
+                total_tokens BIGINT,
+                cached_input_tokens BIGINT,
+                latency_ms BIGINT,
+                created_at TIMESTAMP NOT NULL
+            )
+            """
+        )
+        apply_sys_governance_schema(conn)
+        boundary_day = datetime(2026, 9, 7, 0, 0, 0)
+        # 10 events before 10:00 + 14 events after 10:00 (including 1 running with NULL latency)
+        rows = []
+        for i in range(10):
+            rows.append(
+                {
+                    "id": f"am-{i}",
+                    "status": "success",
+                    "lat": 500,
+                    "ts": boundary_day + timedelta(hours=2, minutes=i),
+                }
+            )
+        for i in range(13):
+            rows.append(
+                {
+                    "id": f"pm-{i}",
+                    "status": "success",
+                    "lat": 500,
+                    "ts": boundary_day + timedelta(hours=14, minutes=i),
+                }
+            )
+        rows.append(
+            {
+                "id": "pm-running",
+                "status": "running",
+                "lat": None,
+                "ts": boundary_day + timedelta(hours=18),
+            }
+        )
+        for r in rows:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO llm_call_events "
+                    "(event_id, provider_code, model, business_scene, status, input_tokens, output_tokens, total_tokens, cached_input_tokens, latency_ms, created_at) "
+                    "VALUES (:id, 'dashscope', 'qwen3.8-flash', 'qc', :status, 10, 5, 15, 0, :lat, :ts)"
+                ),
+                r,
+            )
+
+        # Run 1: now = 2026-12-06 10:00 UTC -> cutoff = 2026-09-07 00:00 UTC (whole boundary day kept!)
+        r1 = rollup_and_prune_llm_call_events(
+            conn, retention_days=90, prune=True, now=datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        )
+        assert r1["pruned_rows"] == 0
+
+        # Run 2: next day 2026-12-07 10:00 UTC -> cutoff = 2026-09-08 00:00 UTC (all 24 pruned cleanly after rollup!)
+        r2 = rollup_and_prune_llm_call_events(
+            conn, retention_days=90, prune=True, now=datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+        )
+        assert r2["pruned_rows"] == 24
+
+        # Run 3: 2026-12-08 10:00 UTC -> boundary day stays 24 forever!
+        r3 = rollup_and_prune_llm_call_events(
+            conn, retention_days=90, prune=True, now=datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        )
+        assert r3["pruned_rows"] == 0
+
+        stat = conn.execute(
+            sa.text(
+                "SELECT total_calls, success_calls, error_calls, avg_latency_ms "
+                "FROM llm_call_daily_stats WHERE stat_date = '2026-09-07'"
+            )
+        ).one()
+        assert stat[0] == 24
+        assert stat[1] == 23
+        assert stat[2] == 0  # running is NOT counted as error
+        assert stat[3] == 500.0  # NULL latency ignored, not treated as 0
+
+        # H5: verify safe additive-only rollback
+        rb = rollback_sys_governance_schema(conn)
+        assert rb["dropped_daily_stats"] is True
+        assert not sa.inspect(conn).has_table("llm_call_daily_stats")
+    engine.dispose()
