@@ -14,6 +14,7 @@ from ..database.connection import SessionLocal
 from ..database.models.qc import SysUser
 from ..database.models.account_registration import registration_is_approved
 from ..storage.memory import DEFAULT_DEMO_USER_EMAILS, users_db
+from .sys_governance import bump_user_token_version_in_session, read_user_token_version
 from .user_scope_owner import resolve_user_owner_schema, user_owner_options
 
 
@@ -105,6 +106,11 @@ def _normalize_memory_user(user: dict[str, Any]) -> dict[str, Any]:
     normalized.setdefault("avatar", "")
     normalized.setdefault("bio", "")
     normalized.setdefault("phone", None)
+    try:
+        normalized["token_version"] = max(1, int(normalized.get("token_version") or 1))
+    except (TypeError, ValueError):
+        normalized["token_version"] = 1
+    normalized.setdefault("token_version_enforced", False)
     if not isinstance(normalized.get("is_demo_account"), bool):
         normalized["is_demo_account"] = _is_demo_email(normalized.get("email"))
     return normalized
@@ -123,6 +129,7 @@ def _orm_user_to_dict(user: SysUser, *, session) -> dict[str, Any]:
         institute_id = session.execute(
             select(column("institute_id")).select_from(table).where(table.c.id == user.id)
         ).scalar_one()
+    token_version, token_version_enforced = read_user_token_version(session, owner, user.id)
     normalized_email = str(user.email or "").strip().lower()
     return {
         "id": user.id,
@@ -141,6 +148,8 @@ def _orm_user_to_dict(user: SysUser, *, session) -> dict[str, Any]:
         "password_hash": str(user.password_hash or ""),
         "is_active": bool(user.is_active),
         "is_demo_account": _is_demo_email(normalized_email),
+        "token_version": token_version,
+        "token_version_enforced": token_version_enforced,
     }
 
 
@@ -168,6 +177,8 @@ def _sync_memory_user(user: dict[str, Any]) -> None:
         "bio": user.get("bio") or "",
         "created_at": user.get("created_at") or datetime.utcnow().isoformat() + "Z",
         "last_login": user.get("last_login"),
+        "token_version": max(1, int(user.get("token_version") or 1)),
+        "token_version_enforced": bool(user.get("token_version_enforced", False)),
     }
 
 
@@ -538,6 +549,8 @@ def update_user_password(*, user_id: str, password_hash: str) -> dict[str, Any] 
             ).scalar_one_or_none()
             if user is not None:
                 user.password_hash = password_hash
+                owner = resolve_user_owner_schema(session)
+                bump_user_token_version_in_session(session, owner, user_id)
                 session.commit()
                 if owner_opts:
                     session.connection(execution_options=owner_opts)
@@ -559,6 +572,7 @@ def update_user_password(*, user_id: str, password_hash: str) -> dict[str, Any] 
     for email, raw_user in users_db.items():
         if str(raw_user.get("id") or "").strip() == str(user_id or "").strip():
             raw_user["password_hash"] = password_hash
+            raw_user["token_version"] = max(1, int(raw_user.get("token_version") or 1)) + 1
             users_db[email] = raw_user
             updated_payload = _normalize_memory_user(raw_user)
             break
@@ -566,3 +580,41 @@ def update_user_password(*, user_id: str, password_hash: str) -> dict[str, Any] 
     if updated_payload is not None:
         _sync_memory_user(updated_payload)
     return updated_payload
+
+
+def bump_user_token_version(user_id: str) -> int:
+    """Increment a user's token_version in DB (if migrated) and memory store."""
+    normalized_id = str(user_id or "").strip()
+    if not normalized_id:
+        return 1
+
+    new_version: Optional[int] = None
+    if SessionLocal is not None:
+        session = SessionLocal()
+        try:
+            if _supports_persistent_auth(session):
+                owner = resolve_user_owner_schema(session)
+                owner_opts = user_owner_options(session)
+                if owner_opts:
+                    session.rollback()
+                    session.connection(execution_options=owner_opts)
+                bumped = bump_user_token_version_in_session(session, owner, normalized_id)
+                session.commit()
+                if bumped is not None:
+                    new_version = bumped
+        except Exception:
+            session.rollback()
+            logger.warning("Auth DB token_version bump failed; falling back to memory store", exc_info=True)
+        finally:
+            session.close()
+
+    for email, raw_user in users_db.items():
+        if str(raw_user.get("id") or "").strip() == normalized_id:
+            mem_next = new_version if new_version is not None else max(1, int(raw_user.get("token_version") or 1)) + 1
+            raw_user["token_version"] = mem_next
+            users_db[email] = raw_user
+            if new_version is None:
+                new_version = mem_next
+            break
+
+    return new_version if new_version is not None else 1

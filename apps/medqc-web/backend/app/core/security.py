@@ -74,6 +74,29 @@ def resolve_user_by_subject(subject: str | None) -> Optional[dict]:
     return resolve_auth_store_user_by_subject(subject)
 
 
+def validate_token_version(payload: dict, user: dict) -> None:
+    """Reject revoked JWTs whose ``tv`` claim no longer matches ``user.token_version``.
+
+    - Tokens carrying ``tv`` (all tokens issued by ``/login`` and ``/refresh``) must
+      strictly match ``user['token_version']``.
+    - Legacy tokens without ``tv`` are accepted during rolling upgrade while
+      ``token_version == 1``, and rejected once a persistent user's ``token_version > 1``.
+    """
+    try:
+        current_tv = max(1, int(user.get("token_version") or 1))
+    except (TypeError, ValueError):
+        current_tv = 1
+    token_tv = payload.get("tv")
+    if token_tv is not None:
+        try:
+            if int(token_tv) != current_tv:
+                raise _credentials_exception()
+        except (TypeError, ValueError):
+            raise _credentials_exception()
+    elif bool(user.get("token_version_enforced")) and current_tv > 1:
+        raise _credentials_exception()
+
+
 def resolve_current_user_from_token(token: str) -> dict:
     payload = _decode_token(token)
     token_type = payload.get("type")
@@ -86,6 +109,7 @@ def resolve_current_user_from_token(token: str) -> dict:
     user = resolve_user_by_subject(token_subject)
     if user is None or user.get("is_active") is False:
         raise _credentials_exception()
+    validate_token_version(payload, user)
     return effective_principal(user)
 
 
