@@ -55,13 +55,14 @@ def main() -> int:
         observed_raw: set[str] = set()
         for q in (
             "SELECT DISTINCT department FROM qc.qc_evaluation_items WHERE department IS NOT NULL AND TRIM(department) <> ''",
-            "SELECT DISTINCT admission_dept FROM cdm.admission_record WHERE admission_dept IS NOT NULL AND TRIM(admission_dept) <> ''",
+            "SELECT DISTINCT dept_name FROM cdm.admission_record WHERE dept_name IS NOT NULL AND TRIM(dept_name) <> ''",
             "SELECT DISTINCT department FROM sys.sys_users WHERE department IS NOT NULL AND TRIM(department) <> ''",
         ):
             try:
-                for row in conn.execute(text(q)).all():
-                    if row[0]:
-                        observed_raw.add(str(row[0]))
+                with conn.begin_nested():
+                    for row in conn.execute(text(q)).all():
+                        if row[0]:
+                            observed_raw.add(str(row[0]))
             except Exception:
                 pass
 
