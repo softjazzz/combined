@@ -284,6 +284,21 @@ def project_evaluation_item_rows(
     return list(deduped.values())
 
 
+def is_evaluation_items_table_ready(session: Any) -> bool:
+    """Return True if ``qc_evaluation_items`` exists on the active session bind."""
+    if hasattr(session, "connection"):
+        conn = session.connection()
+    elif hasattr(session, "get_bind"):
+        conn = session.get_bind()
+    else:
+        return False
+    if conn is None:
+        return False
+    dialect_name = getattr(getattr(conn, "dialect", None), "name", "")
+    schema = _PG_SCHEMA if dialect_name == "postgresql" else None
+    return bool(sa.inspect(conn).has_table(EVALUATION_ITEMS_TABLE_NAME, schema=schema))
+
+
 def sync_job_evaluation_items_if_ready(
     session: Any,
     *,
@@ -329,11 +344,14 @@ def sync_job_evaluation_items_if_ready(
 
 
 def query_job_rule_breakdown(
-    session: Any, *, root_job_id: str
+    session: Any, *, root_job_id: str, institute_id: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """Aggregate per-rule status counts and tokens directly via SQL index scan."""
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
+    conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
+    if institute_id:
+        conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     stmt = (
         select(
             tbl.c.rule_id,
@@ -347,34 +365,41 @@ def query_job_rule_breakdown(
             func.sum(case((tbl.c.status == "not_executed", 1), else_=0)).label("not_executed"),
             func.sum(tbl.c.tokens_total).label("tokens_total"),
         )
-        .where(tbl.c.root_job_id == _safe_str(root_job_id, max_len=64))
+        .where(and_(*conditions))
         .group_by(tbl.c.rule_id)
         .order_by(
             func.sum(case((tbl.c.status == "non_compliant", 1), else_=0)).desc(),
             tbl.c.rule_id.asc(),
         )
     )
-    return [
-        {
-            "rule_id": r.rule_id,
-            "rule_name": r.rule_name or "",
-            "total_count": int(r.total_count or 0),
-            "compliant": int(r.compliant or 0),
-            "non_compliant": int(r.non_compliant or 0),
-            "not_applicable": int(r.not_applicable or 0),
-            "data_gap": int(r.data_gap or 0),
-            "technical_error": int(r.technical_error or 0),
-            "not_executed": int(r.not_executed or 0),
-            "tokens_total": int(r.tokens_total or 0),
-        }
-        for r in session.execute(stmt).all()
-    ]
+    results: List[Dict[str, Any]] = []
+    for r in session.execute(stmt).all():
+        compliant = int(r.compliant or 0)
+        non_compliant = int(r.non_compliant or 0)
+        evaluated = compliant + non_compliant
+        results.append(
+            {
+                "rule_id": r.rule_id,
+                "rule_name": r.rule_name or "",
+                "total_count": int(r.total_count or 0),
+                "compliant": compliant,
+                "non_compliant": non_compliant,
+                "not_applicable": int(r.not_applicable or 0),
+                "data_gap": int(r.data_gap or 0),
+                "technical_error": int(r.technical_error or 0),
+                "not_executed": int(r.not_executed or 0),
+                "tokens_total": int(r.tokens_total or 0),
+                "defect_rate": round(non_compliant / evaluated, 4) if evaluated > 0 else 0.0,
+            }
+        )
+    return results
 
 
 def query_department_defect_summary(
     session: Any,
     *,
     institute_id: Optional[str] = None,
+    department: Optional[str] = None,
     rule_set_key: Optional[str] = None,
     since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
@@ -384,6 +409,8 @@ def query_department_defect_summary(
     conditions = []
     if institute_id:
         conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
+    if department:
+        conditions.append(tbl.c.department == _safe_str(normalize_department_name(department), max_len=128))
     if rule_set_key:
         conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
     if since is not None:

@@ -78,6 +78,7 @@ from .routers import pre_grouping as pre_grouping_router
 from .routers import payment_monitoring as payment_monitoring_router
 from .routers import product_activation as product_activation_router
 from .routers import quality_reports as quality_reports_router
+from .routers import qc_analytics as qc_analytics_router
 from .routers import staff_work_analysis as staff_work_analysis_router
 from .routers import manual_quality_reports as manual_quality_reports_router
 from .routers import manual_defect_reviews as manual_defect_reviews_router
@@ -386,6 +387,7 @@ def create_app() -> FastAPI:
     app.include_router(manual_defect_reviews_router.router)
     app.include_router(core_system_reports_router.router)
     app.include_router(special_record_reports_router.router)
+    app.include_router(qc_analytics_router.router)
 
     # Include legacy routes afterwards to keep compatibility
     # Temporarily disabled to avoid route conflicts with semantic-rules
