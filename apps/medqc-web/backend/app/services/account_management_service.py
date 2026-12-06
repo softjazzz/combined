@@ -13,6 +13,7 @@ from ..database.connection import SessionLocal
 from ..database.models.v36_reports import SysUser
 from ..database.models.account_registration import registration_is_approved
 from .defect_rectification_service import RectificationError, _persistent_roles, _effective_persistent_roles
+from .sys_governance import bump_user_token_version_in_session
 from .user_scope_owner import resolve_user_owner_schema
 
 logger = logging.getLogger(__name__)
@@ -292,6 +293,14 @@ class AccountManagementService:
                     updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
                 )
             )
+            security_scope_changed = (
+                bool(data["is_active"]) != bool(row["is_active"])
+                or set(roles) != old_roles
+                or new_inst != old_inst
+                or str(data["department"] or "").strip() != str(row["department"] or "").strip()
+            )
+            if security_scope_changed:
+                bump_user_token_version_in_session(session, table.schema, user_id)
             result = _view(
                 session.execute(select(table).where(table.c.id == user_id))
                 .mappings()
@@ -347,6 +356,7 @@ class AccountManagementService:
                     updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
                 )
             )
+            bump_user_token_version_in_session(session, table.schema, user_id)
             result = _view(
                 session.execute(select(table).where(table.c.id == user_id))
                 .mappings()

@@ -15,16 +15,20 @@ from ..core.security import (
     consume_password_reset_jti,
     get_current_user,
     get_password_hash,
+    resolve_current_user_from_token,
+    validate_token_version,
     verify_password_reset_token,
     verify_password,
 )
 from ..services.auth_store import (
+    bump_user_token_version,
     find_user_by_account,
     resolve_user_by_subject as resolve_auth_store_user_by_subject,
     touch_last_login,
     update_user_password,
     update_user_profile,
 )
+from ..services.sys_governance import record_login_audit_event
 from ..storage.memory import DEFAULT_DEMO_USER_EMAILS
 
 
@@ -99,9 +103,22 @@ async def login(request: Request, login_data: LoginRequest):
     enforce_rate_limit(request, bucket="auth_login", max_requests=10, window_seconds=60)
     settings = get_settings()
     account = _normalize_account(login_data.account)
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+    trace_id = get_trace_id(request)
     user = _find_user_by_account(account)
     if not user or not verify_password(login_data.password, user["password_hash"]):
         # 防止爆破（失败也计入限流）
+        record_login_audit_event(
+            user_id=(user.get("id") if user else None),
+            username=(user.get("username") if user else account),
+            email=(user.get("email") if user else None),
+            outcome="failure",
+            reason="invalid_credentials",
+            ip_address=client_ip,
+            user_agent=user_agent,
+            trace_id=trace_id,
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
 
     updated_user = touch_last_login(str(user.get("id") or ""))
@@ -111,18 +128,28 @@ async def login(request: Request, login_data: LoginRequest):
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     # 旧账号沿用邮箱 subject；无邮箱注册账号使用已有持久 ID 解析链路。
     token_sub = str(user.get("email") or user["id"])
+    token_version = max(1, int(user.get("token_version") or 1))
     access_token = create_access_token(
-        data={"sub": token_sub, "uid": user.get("id"), "type": "access"},
+        data={"sub": token_sub, "uid": user.get("id"), "tv": token_version, "type": "access"},
         expires_delta=access_token_expires,
     )
 
     refresh_token_expires = timedelta(days=7)
     refresh_token = create_access_token(
-        data={"sub": token_sub, "uid": user.get("id"), "type": "refresh"},
+        data={"sub": token_sub, "uid": user.get("id"), "tv": token_version, "type": "refresh"},
         expires_delta=refresh_token_expires,
     )
 
     # 审计日志（不记录明文凭据）
+    record_login_audit_event(
+        user_id=str(user.get("id") or "") or None,
+        username=user.get("username"),
+        email=user.get("email"),
+        outcome="success",
+        ip_address=client_ip,
+        user_agent=user_agent,
+        trace_id=trace_id,
+    )
     logger.info("auth.login.success account=%s email=%s", account, user["email"])
     return _auth_shell(
         request,
@@ -219,8 +246,20 @@ async def update_password(
 
 
 @router.post("/logout")
-async def logout(    request: Request,):
-    # 放宽登出：无论是否携带 Authorization，都返回 200，避免前端因 token 过期/缺失导致 401/403
+async def logout(request: Request):
+    # 若携带有效 Bearer 令牌则递增 token_version 立即吊销当前及刷新令牌；
+    # 缺失或已过期时仍返回 200，避免前端因过期令牌无法完成退出流程。
+    auth_header = str(request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+        if raw_token:
+            try:
+                user = resolve_current_user_from_token(raw_token)
+                uid = str(user.get("id") or "").strip()
+                if uid:
+                    bump_user_token_version(uid)
+            except Exception:
+                pass
     return success_response(data={}, message="登出成功", trace_id=get_trace_id(request))
 
 
@@ -244,10 +283,12 @@ async def refresh_token(
         user = resolve_auth_store_user_by_subject(token_subject)
         if user is None or user.get("is_active") is False:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在")
+        validate_token_version(decoded, user)
 
         access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        token_version = max(1, int(user.get("token_version") or 1))
         access_token = create_access_token(
-            data={"sub": token_subject, "uid": user.get("id"), "type": "access"},
+            data={"sub": token_subject, "uid": user.get("id"), "tv": token_version, "type": "access"},
             expires_delta=access_token_expires,
         )
         logger.info("auth.refresh.success subject=%s email=%s", token_subject, user.get("email"))

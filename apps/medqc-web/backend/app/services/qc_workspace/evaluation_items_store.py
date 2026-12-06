@@ -32,6 +32,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+from ..sys_governance import normalize_department_name
+
 
 EVALUATION_ITEMS_TABLE_NAME = "qc_evaluation_items"
 _PG_SCHEMA = "qc"
@@ -232,7 +234,7 @@ def project_evaluation_item_rows(
             "patient_id": patient_id,
             "visit_id": visit_id,
             "record_id": record_id,
-            "department": _safe_str(raw.get("department"), max_len=128),
+            "department": _safe_str(normalize_department_name(raw.get("department")), max_len=128),
             "scene": safe_scene,
             "rule_set_key": safe_rsk,
             "rule_set_version": safe_rsv,
