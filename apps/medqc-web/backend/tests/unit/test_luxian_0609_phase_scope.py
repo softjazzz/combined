@@ -29,11 +29,14 @@ _CUSTOMER_EXCLUDED_IDS = frozenset(
         "LX0609-11-03-02",
     }
 )
-_ACCEPTANCE_ONLY_IDS = frozenset()
-_PROMOTED_SURGERY_IDS = frozenset(
+_ACCEPTANCE_ONLY_IDS = frozenset(
     {
         "LX0609-04-01-02",
         "LX0609-04-03-01",
+    }
+)
+_PROMOTED_SURGERY_IDS = frozenset(
+    {
         "LX0609-04-04-03",
     }
 )

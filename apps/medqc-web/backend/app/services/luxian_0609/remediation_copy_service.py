@@ -4,7 +4,7 @@
 - 纯只读、确定性、零 LLM 调用、零数据库写入；
 - 绝不改写质控判定、原因码、证据绑定、任务状态、历史结果或默认启用规则范围；
 - 状态优先于规则白名单：data_gap / compliant / not_applicable / not_executed / technical_error / evaluation_unknown 一律 can_copy=False；
-- 严格遵循 54 条默认启用规则的 A/B/C/D 分组与单规则安全边界。
+- 严格遵循 52 条默认启用规则的 A/B/C/D 分组与单规则安全边界。
 """
 
 from __future__ import annotations
@@ -2738,7 +2738,7 @@ def build_remediation_copy_payload(
     job_id: str = "",
     can_read_underlying_material: bool = True,
 ) -> dict[str, Any]:
-    """按状态优先与54条规则白名单构造只读修改建议与一键复制载荷。"""
+    """按状态优先与52条规则白名单构造只读修改建议与一键复制载荷。"""
 
     rule_id = clean_text(item.get("rule_id") or item.get("rule_code")).upper()
     status = _normalize_status(item)

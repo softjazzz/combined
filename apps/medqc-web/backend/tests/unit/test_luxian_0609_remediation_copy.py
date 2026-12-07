@@ -338,25 +338,43 @@ def _full_synthetic_frozen_material() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. 54-Rule Registry & Immutability Invariants
+# 1. 52-Rule Registry & Immutability Invariants
 # ---------------------------------------------------------------------------
 
 
-def test_54_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
+def test_52_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     validate_remediation_copy_registry_against_rule_master()
-    assert len(ALL_REMEDIATION_COPY_SPECS) == 54
-    assert len(REMEDIATION_COPY_RULE_IDS) == 54
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 52
+    assert len(REMEDIATION_COPY_RULE_IDS) == 52
     assert REMEDIATION_COPY_RULE_IDS == default_enabled_luxian_0609_rule_ids()
 
     counts = {g: sum(1 for s in ALL_REMEDIATION_COPY_SPECS if s.group == g) for g in ("A", "B", "C", "D")}
-    assert counts == {"A": 7, "B": 12, "C": 7, "D": 28}
+    assert counts == {"A": 7, "B": 12, "C": 7, "D": 26}
 
-    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 54 条注册表
+    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 52 条注册表
     assert REMEDIATION_DRAFT_RULE_IDS == {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04"}
     assert REMEDIATION_COPY_RULE_IDS.isdisjoint(REMEDIATION_DRAFT_RULE_IDS)
 
     # 开关绝不能进入任务运行设置指纹
     assert "LUXIAN_0609_REMEDIATION_COPY_ENABLED" not in rule_decision_settings._LX0609_TASK_FLAG_NAMES
+
+    # 前端医生端规则白名单必须与后端 52 条注册表严格 1:1 一致，防止医生端拦截新增规则指引
+    from pathlib import Path as _Path
+    import re as _re
+
+    frontend_model = (
+        _Path(__file__).resolve().parents[3]
+        / "src"
+        / "views"
+        / "workstation-v4"
+        / "components"
+        / "qc"
+        / "remediationCopyModel.ts"
+    )
+    if frontend_model.is_file():
+        text = frontend_model.read_text(encoding="utf-8")
+        frontend_ids = frozenset(_re.findall(r"'(LX0609-\d{2}-\d{2}-\d{2})'", text))
+        assert frontend_ids == REMEDIATION_COPY_RULE_IDS
 
 
 def test_consultation_triad_stays_unsupported_by_new_copy_builder() -> None:
@@ -420,11 +438,11 @@ def test_non_actionable_statuses_never_enable_copy(status: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Exhaustive 54-Rule Coverage & Evidence-Dependent Branching
+# 3. Exhaustive 52-Rule Coverage & Evidence-Dependent Branching
 # ---------------------------------------------------------------------------
 
 
-def test_all_54_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
+def test_all_52_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
     frozen = _full_synthetic_frozen_material()
     for spec in ALL_REMEDIATION_COPY_SPECS:
         facts: dict[str, Any] = {}
@@ -1904,47 +1922,17 @@ def test_consultation_03_01_05_filters_embedded_imaging_reports_and_matches_sour
     assert "以上已遵嘱执行" not in joined and "商量后再决定" not in joined
 
 
-@pytest.mark.parametrize(
-    ("rule_id", "facts", "expected_snippet"),
-    [
-        (
-            "LX0609-04-03-01",
-            {
-                "failure_kind": "surgery_document_blank",
-                "target_document": "surgery_safecheck_record",
-                "performed_surgery_confirmed": True,
-            },
-            "手术安全核查表正文为空",
-        ),
-        (
+def test_promoted_anesthesia_rule_renders_group_d_guidance_and_keeps_acceptance_only_rules_unsupported() -> None:
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item(
             "LX0609-04-04-03",
-            {
+            status="non_compliant",
+            facts={
                 "failure_kind": "anesthesia_record_missing",
                 "performed_anesthesia_confirmed": True,
                 "checked_sources": ["anesthesia_record"],
             },
-            "缺少对应麻醉记录单",
         ),
-        (
-            "LX0609-04-01-02",
-            {
-                "failure_kind": "surgeon_not_in_preop_discussion",
-                "performed_surgery_confirmed": True,
-                "emergency_rescue_exception_absent": True,
-                "discussion_state": "present",
-                "surgeon_participation_state": "absent",
-            },
-            "未见术者参加",
-        ),
-    ],
-)
-def test_promoted_surgery_rules_render_group_d_guidance_without_copy(
-    rule_id: str,
-    facts: dict[str, Any],
-    expected_snippet: str,
-) -> None:
-    payload = build_remediation_copy_payload(
-        item=_synthetic_item(rule_id, status="non_compliant", facts=facts),
         frozen_material=_full_synthetic_frozen_material(),
         material_source="frozen_job_snapshot",
         job_id="job-surgery-d",
@@ -1955,6 +1943,18 @@ def test_promoted_surgery_rules_render_group_d_guidance_without_copy(
     assert payload["can_copy"] is False
     assert payload["copy_template"] is None
     joined_facts = " | ".join(fact["value"] for fact in payload["verified_facts"])
-    assert expected_snippet in joined_facts
+    assert "缺少对应麻醉记录单" in joined_facts
+    assert "麻醉记录单" in joined_facts
     _assert_no_middle_dot(payload)
+
+    for acceptance_rule_id in ("LX0609-04-01-02", "LX0609-04-03-01"):
+        blocked = build_remediation_copy_payload(
+            item=_synthetic_item(acceptance_rule_id, status="non_compliant"),
+            frozen_material=_full_synthetic_frozen_material(),
+            material_source="frozen_job_snapshot",
+            job_id="job-surgery-d",
+        )
+        assert blocked["available"] is False
+        assert blocked["reason"] == "rule_not_supported"
+        assert blocked["can_copy"] is False
 

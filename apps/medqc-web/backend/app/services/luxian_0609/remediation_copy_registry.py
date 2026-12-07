@@ -1,6 +1,6 @@
-"""LX0609 质控结果修改建议与一键复制 54 条默认启用规则注册表。
+"""LX0609 质控结果修改建议与一键复制 52 条默认启用规则注册表。
 
-严格对应当前正式默认启用的 54 条规则（A组7 + B组12 + C组7 + D组28 = 54）。
+严格对应当前正式默认启用的 52 条规则（A组7 + B组12 + C组7 + D组26 = 52）。
 本模块只定义展示与复制辅助元信息，不修改规则总表、执行范围或任何判定口径。
 """
 
@@ -575,17 +575,7 @@ _GROUP_D_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
         default_guidance="请核对出院记录诊疗经过中缺失的诊疗措施、病情演变、疗效转归及重要住院事件（手术、病理、输血、抢救、转科、危急值），按实际住院事实补充，不提供代写复制。",
         subcategory="document_content_completeness",
     ),
-    # 3 promoted surgery rules (guidance_only)
-    RemediationCopyRuleSpec(
-        rule_id="LX0609-04-03-01",
-        group="D",
-        mode="guidance_only",
-        copy_button_label=COPY_BUTTON_LABEL_D,
-        target_location="手术安全核查表",
-        guidance_action_label="查看依据",
-        default_guidance="请核对已实施手术对应的手术安全核查表归档与正文完整情况，确认麻醉前、手术前及手术后核查与三方签名，不提供代写复制。",
-        subcategory="surgery_document_presence",
-    ),
+    # 1 promoted surgery/anesthesia rule (guidance_only)
     RemediationCopyRuleSpec(
         rule_id="LX0609-04-04-03",
         group="D",
@@ -594,16 +584,6 @@ _GROUP_D_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
         target_location="麻醉记录单",
         guidance_action_label="查看依据",
         default_guidance="请核对非局麻手术对应的正式麻醉记录单归档及麻醉方式、用药与生命体征记录，不提供麻醉记录代写复制。",
-        subcategory="surgery_document_presence",
-    ),
-    RemediationCopyRuleSpec(
-        rule_id="LX0609-04-01-02",
-        group="D",
-        mode="guidance_only",
-        copy_button_label=COPY_BUTTON_LABEL_D,
-        target_location="术前讨论记录及术者参加情况",
-        guidance_action_label="查看依据",
-        default_guidance="请核对非紧急抢救手术的术前讨论记录归档及术者参加记载；确属紧急抢救生命的急诊手术请核对病历中抢救依据，不提供代写复制。",
         subcategory="surgery_document_presence",
     ),
 )
@@ -621,8 +601,8 @@ REMEDIATION_COPY_REGISTRY: dict[str, RemediationCopyRuleSpec] = {
 
 REMEDIATION_COPY_RULE_IDS: frozenset[str] = frozenset(REMEDIATION_COPY_REGISTRY)
 
-if len(ALL_REMEDIATION_COPY_SPECS) != 54 or len(REMEDIATION_COPY_REGISTRY) != 54:
-    raise RuntimeError("LX0609 remediation-copy registry must contain exactly 54 unique rules")
+if len(ALL_REMEDIATION_COPY_SPECS) != 52 or len(REMEDIATION_COPY_REGISTRY) != 52:
+    raise RuntimeError("LX0609 remediation-copy registry must contain exactly 52 unique rules")
 
 
 def get_remediation_copy_rule_spec(rule_id: str) -> RemediationCopyRuleSpec | None:
@@ -631,7 +611,7 @@ def get_remediation_copy_rule_spec(rule_id: str) -> RemediationCopyRuleSpec | No
 
 
 def default_enabled_luxian_0609_rule_ids() -> frozenset[str]:
-    """从唯一规则总表投影当前默认启用的 54 条正式规则编号。"""
+    """从唯一规则总表投影当前默认启用的 52 条正式规则编号。"""
     return frozenset(
         entry.rule_id
         for entry in load_luxian_0609_rule_master()
@@ -642,7 +622,7 @@ def default_enabled_luxian_0609_rule_ids() -> frozenset[str]:
 
 
 def validate_remediation_copy_registry_against_rule_master() -> None:
-    """校验 54 条注册表与唯一规则总表默认启用范围完全一致。"""
+    """校验 52 条注册表与唯一规则总表默认启用范围完全一致。"""
     master_ids = default_enabled_luxian_0609_rule_ids()
     if REMEDIATION_COPY_RULE_IDS != master_ids:
         missing = sorted(master_ids - REMEDIATION_COPY_RULE_IDS)
@@ -654,5 +634,5 @@ def validate_remediation_copy_registry_against_rule_master() -> None:
         group: sum(1 for spec in ALL_REMEDIATION_COPY_SPECS if spec.group == group)
         for group in ("A", "B", "C", "D")
     }
-    if group_counts != {"A": 7, "B": 12, "C": 7, "D": 28}:
+    if group_counts != {"A": 7, "B": 12, "C": 7, "D": 26}:
         raise RuntimeError(f"LX0609 remediation-copy group counts invalid: {group_counts}")

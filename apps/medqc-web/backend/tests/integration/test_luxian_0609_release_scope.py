@@ -27,43 +27,19 @@ _isolated_database = chain._isolated_database
 PILOTS = {
     "LX0609-04-01-02",
     "LX0609-04-03-01",
-    "LX0609-04-04-03",
 }
 
 
-def _pin_acceptance_only(monkeypatch, rule_ids):
-    frozen = frozenset(rule_ids)
-    monkeypatch.setattr(
-        "app.services.luxian_0609.phase_scope.get_luxian_0609_acceptance_only_rule_ids",
-        lambda: frozen,
-    )
-    monkeypatch.setattr(
-        chain.qc_sichuan,
-        "get_luxian_0609_acceptance_only_rule_ids",
-        lambda: frozen,
-    )
-    monkeypatch.setattr(
-        chain.qc_sample_pools,
-        "get_luxian_0609_acceptance_only_rule_ids",
-        lambda: frozen,
-    )
-
-
 def test_master_and_recovery():
-    assert get_luxian_0609_acceptance_only_rule_ids() == frozenset()
+    assert get_luxian_0609_acceptance_only_rule_ids() == PILOTS
     entries = {e.rule_id: e for e in load_luxian_0609_rule_master()}
-    for rule_id in PILOTS:
-        assert entries[rule_id].release_scope == "default"
-        assert entries[rule_id].implementation_status == "active"
-        assert entries[rule_id].phase_status == "phase_1_target"
-    entry = entries["LX0609-04-01-02"]
+    assert entries["LX0609-04-04-03"].release_scope == "default"
+    assert entries["LX0609-04-04-03"].implementation_status == "active"
+    assert entries["LX0609-04-04-03"].phase_status == "phase_1_target"
+    entry = next(e for e in load_luxian_0609_rule_master() if e.rule_id in PILOTS)
     for changes in (
         {"release_scope": "unknown"},
-        {
-            "release_scope": "acceptance_only",
-            "phase_status": "pending_definition",
-            "pending_reason_code": "pending",
-        },
+        {"phase_status": "pending_definition", "pending_reason_code": "pending"},
     ):
         with pytest.raises(ValueError):
             replace(entry, **changes)
@@ -105,7 +81,6 @@ def setup_chain(monkeypatch, isolated):
 
 @pytest.mark.parametrize("entry", ["single", "batch", "sample"])
 def test_defaults_freeze_scope(monkeypatch, _isolated_database, entry):
-    _pin_acceptance_only(monkeypatch, PILOTS)
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
@@ -155,7 +130,6 @@ def test_defaults_freeze_scope(monkeypatch, _isolated_database, entry):
 
 @pytest.mark.parametrize("selected", ["LX0609-04-01-02", "LX0609-04-03-01"])
 def test_acceptance_explicit_and_legacy_retry(monkeypatch, _isolated_database, selected):
-    _pin_acceptance_only(monkeypatch, PILOTS)
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
@@ -223,7 +197,6 @@ def test_acceptance_explicit_and_legacy_retry(monkeypatch, _isolated_database, s
 def test_failed_retry_cannot_expand_frozen_scope(
     monkeypatch, _isolated_database, outside
 ):
-    _pin_acceptance_only(monkeypatch, PILOTS)
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
@@ -296,17 +269,18 @@ def test_grouped_default_freezes_parent_and_children(monkeypatch, _isolated_data
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     parent = workspace.get_batch_job_for_processing(job_id=data["job_id"])
-    expected = set(get_luxian_0609_customer_delivery_rule_ids())
+    expected = set(get_luxian_0609_customer_delivery_rule_ids()) - PILOTS
     assert set(parent["filters"]["scoped_customer_rule_ids"]) == expected
     delivered, executed = set(), set()
     for child_id in data["child_job_ids"]:
         child = workspace.get_batch_job_for_processing(job_id=child_id)
         delivered.update(child["filters"]["scoped_customer_rule_ids"])
         executed.update(child["filters"]["rule_ids"])
+        assert not set(child["filters"]["rule_ids"]) & PILOTS
     assert delivered == expected
-    assert PILOTS <= executed
+    assert "LX0609-04-04-03" in executed
     assert executed == set(default_enabled_luxian_0609_rule_ids())
-    assert len(executed) == 54
+    assert len(executed) == 52
 
 
 @pytest.mark.parametrize(
@@ -315,7 +289,6 @@ def test_grouped_default_freezes_parent_and_children(monkeypatch, _isolated_data
 def test_explicit_paused_family_completes_parent(
     monkeypatch, _isolated_database, grouped, extra
 ):
-    _pin_acceptance_only(monkeypatch, PILOTS)
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
@@ -401,7 +374,6 @@ process.stdout.write(JSON.stringify(buildBatchJobPresentation(JSON.parse(input))
 def test_public_task_snapshot_reaches_frontend(
     monkeypatch, _isolated_database, snapshot, expected
 ):
-    _pin_acceptance_only(monkeypatch, PILOTS)
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
