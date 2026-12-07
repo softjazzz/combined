@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
+import time
 import uuid
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -111,6 +116,35 @@ _LUXIAN_0609_REPORT_FILES = {
 }
 _SAMPLE_VALIDATION_DEDUP_WINDOW = timedelta(minutes=2)
 _SAMPLE_VALIDATION_DEDUP_STATUSES = {"queued", "running"}
+_SAMPLE_RUN_DEDUP_LOCKS_GUARD = threading.Lock()
+_SAMPLE_RUN_DEDUP_LOCKS: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def _sample_run_scope_lock(created_by: str, execution_scope_hash: str):
+    """按账号与执行范围对查重、建单、派发串行化，防止同进程线程池并发重复建单。"""
+    key = (str(created_by or "").strip(), str(execution_scope_hash or "").strip())
+    with _SAMPLE_RUN_DEDUP_LOCKS_GUARD:
+        entry = _SAMPLE_RUN_DEDUP_LOCKS.get(key)
+        if entry is None:
+            lock = threading.Lock()
+            _SAMPLE_RUN_DEDUP_LOCKS[key] = (lock, 1)
+        else:
+            lock, ref_count = entry
+            _SAMPLE_RUN_DEDUP_LOCKS[key] = (lock, ref_count + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _SAMPLE_RUN_DEDUP_LOCKS_GUARD:
+            current = _SAMPLE_RUN_DEDUP_LOCKS.get(key)
+            if current is not None:
+                cur_lock, cur_count = current
+                if cur_count <= 1:
+                    _SAMPLE_RUN_DEDUP_LOCKS.pop(key, None)
+                else:
+                    _SAMPLE_RUN_DEDUP_LOCKS[key] = (cur_lock, cur_count - 1)
 # 阶段冻结规则保留在客户结果集合中，由 worker 统一投影为 not_executed。
 _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS = frozenset(
     entry.rule_id
@@ -1339,6 +1373,9 @@ async def get_sample_pool_sync_job(
     )
 
 
+logger = logging.getLogger(__name__)
+
+
 @router.post("/{pool_id}/run")
 async def run_sample_pool_intrinsic_validation(
     request: Request,
@@ -1347,368 +1384,401 @@ async def run_sample_pool_intrinsic_validation(
     current_user: Dict[str, Any] = Depends(get_current_user),
     _: Dict[str, Any] = Depends(require_product_activation),
 ):
-    if payload.record_ids:
-        raise HTTPException(
-            status_code=422,
-            detail="record_ids 已停止用于新质控任务，请提交完整 record_refs 三坐标",
-        )
-    service = _service()
-    pool = service.get_pool(pool_id=pool_id)
-    if not pool:
-        raise HTTPException(status_code=404, detail="样本池不存在")
-    inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
+    admit_started = time.perf_counter()
+    validation_ref = getattr(request.state, "rule_validation_reference", None)
+    trace_id = get_trace_id(request)
 
-    requested_rule_set_key = str(payload.rule_set_key or "").strip()
-    resolved_rule_set = None
-    validation_mode = str(payload.validation_mode or "customer").strip().lower() or "customer"
-    if requested_rule_set_key:
-        try:
-            resolved = resolve_sample_validation_rule_set_by_key(requested_rule_set_key)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        validation_mode = str(resolved["validation_mode"])
-        resolved_rule_set = resolved["rule_set"]
-    if validation_mode not in {"customer", "sc", "programmatic", FORMAL_FAST_SCREEN_FULL_MODE}:
-        raise HTTPException(status_code=422, detail="未知验证模式，仅支持 customer、sc、programmatic 或 formal_fast_screen_full")
-    is_formal_fast_screen_full = validation_mode == FORMAL_FAST_SCREEN_FULL_MODE
-    requested_selected_rule_ids = _normalize_rule_id_list(payload.selected_rule_ids)
-    explicit_fields = set(getattr(payload, "model_fields_set", set()) or set())
-    if "selected_rule_ids" in explicit_fields and not requested_selected_rule_ids:
-        raise HTTPException(status_code=422, detail="所选质控点不能为空")
-    selected_customer_delivery_rule_ids = list(requested_selected_rule_ids)
-    if requested_selected_rule_ids and validation_mode != "customer":
-        raise HTTPException(status_code=422, detail="selected_rule_ids 仅支持客户专项规则验证模式")
-    requested_record_ref_values = [
-        CaseRef(item.institute_id, item.patient_id, item.visit_id)
-        for item in list(payload.record_refs or [])
-    ]
-    requested_record_refs = (
-        normalize_case_refs(requested_record_ref_values)
-        if requested_record_ref_values
-        else ()
-    )
-    if len(requested_record_refs) != len(requested_record_ref_values):
-        raise HTTPException(status_code=422, detail="所选病历三坐标存在重复")
-    for ref in requested_record_refs:
-        enforce_institute_access(
-            inst_scope,
-            ref.institute_id,
-            visit_id=ref.visit_id,
-            patient_id=ref.patient_id,
-        )
-    requested_sample_item_ids = [
-        str(item_id or "").strip()
-        for item_id in list(payload.sample_item_ids or [])
-        if str(item_id or "").strip()
-    ]
-    if "sample_item_ids" in explicit_fields and payload.sample_item_ids and not requested_sample_item_ids:
-        raise HTTPException(status_code=422, detail="所选样本不能为空")
-    if len(set(requested_sample_item_ids)) != len(requested_sample_item_ids):
-        raise HTTPException(status_code=422, detail="所选样本存在重复")
-    if bool(requested_sample_item_ids) != bool(requested_record_refs):
-        raise HTTPException(
-            status_code=422,
-            detail="显式选择病历时必须同时提交 sample_item_ids 与 record_refs",
-        )
-    requires_explicit_sample_selection = (
-        is_formal_fast_screen_full
-        or requested_rule_set_key in {
-            LUXIAN_0609_QC_RULE_SET_KEY,
-            LUXIAN_0916_QC_RULE_SET_KEY,
-        }
-    )
-    if requires_explicit_sample_selection and not (
-        requested_sample_item_ids or requested_record_refs
-    ):
-        selection_name = (
-            "正式84条质控"
-            if is_formal_fast_screen_full
-            else "Luxian0916质控"
-            if requested_rule_set_key == LUXIAN_0916_QC_RULE_SET_KEY
-            else "泸县0609质控"
-        )
-        raise HTTPException(status_code=422, detail=f"{selection_name}请先选择病历")
-
-    if requested_sample_item_ids or not requested_record_refs:
-        readiness = service.inspect_run_selection(
-            pool_id=pool_id,
-            validation_mode=validation_mode,
-            item_ids=requested_sample_item_ids,
-            record_ids=[],
-        )
-        if not bool(readiness.get("ready")):
-            readiness_messages = {
-                "missing_item": "所选样本不存在或不属于当前样本池",
-                "missing_record": "所选病历未匹配到当前样本池",
-                "selection_mismatch": "所选样本与病历范围不一致",
-                "ambiguous": "所选样本的病历匹配存在歧义",
-                "unmatched": "所选样本包含未匹配病历",
-                "not_synced": "所选样本尚未同步到本地",
-                "bundle_not_ready": "所选样本的病历包尚未就绪",
-                "empty_selection": "当前样本池没有可执行样本",
-            }
-            reason_code = str(readiness.get("reason_code") or "empty_selection")
+    def _stage_prepare_selection() -> Dict[str, Any]:
+        if payload.record_ids:
             raise HTTPException(
                 status_code=422,
-                detail=readiness_messages.get(reason_code, "所选样本当前不可执行"),
+                detail="record_ids 已停止用于新质控任务，请提交完整 record_refs 三坐标",
             )
+        service = _service()
+        pool = service.get_pool(pool_id=pool_id)
+        if not pool:
+            raise HTTPException(status_code=404, detail="样本池不存在")
+        inst_scope = _enforce_sample_pool_institute_access(service, pool, current_user)
 
-    runnable_kwargs: Dict[str, Any] = {
-        "pool_id": pool_id,
-        "validation_mode": validation_mode,
-        "item_ids": requested_sample_item_ids,
-        "record_ids": [],
-    }
-    if inst_scope is not None and not requested_sample_item_ids and not requested_record_refs:
-        try:
-            runnable_items = service.get_runnable_items(
-                **runnable_kwargs,
-                allowed_institute_id=inst_scope,
+        requested_rule_set_key = str(payload.rule_set_key or "").strip()
+        resolved_rule_set = None
+        validation_mode = str(payload.validation_mode or "customer").strip().lower() or "customer"
+        if requested_rule_set_key:
+            try:
+                resolved = resolve_sample_validation_rule_set_by_key(requested_rule_set_key)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            validation_mode = str(resolved["validation_mode"])
+            resolved_rule_set = resolved["rule_set"]
+        if validation_mode not in {"customer", "sc", "programmatic", FORMAL_FAST_SCREEN_FULL_MODE}:
+            raise HTTPException(status_code=422, detail="未知验证模式，仅支持 customer、sc、programmatic 或 formal_fast_screen_full")
+        is_formal_fast_screen_full = validation_mode == FORMAL_FAST_SCREEN_FULL_MODE
+        requested_selected_rule_ids = _normalize_rule_id_list(payload.selected_rule_ids)
+        explicit_fields = set(getattr(payload, "model_fields_set", set()) or set())
+        if "selected_rule_ids" in explicit_fields and not requested_selected_rule_ids:
+            raise HTTPException(status_code=422, detail="所选质控点不能为空")
+        selected_customer_delivery_rule_ids = list(requested_selected_rule_ids)
+        if requested_selected_rule_ids and validation_mode != "customer":
+            raise HTTPException(status_code=422, detail="selected_rule_ids 仅支持客户专项规则验证模式")
+        requested_record_ref_values = [
+            CaseRef(item.institute_id, item.patient_id, item.visit_id)
+            for item in list(payload.record_refs or [])
+        ]
+        requested_record_refs = (
+            normalize_case_refs(requested_record_ref_values)
+            if requested_record_ref_values
+            else ()
+        )
+        if len(requested_record_refs) != len(requested_record_ref_values):
+            raise HTTPException(status_code=422, detail="所选病历三坐标存在重复")
+        for ref in requested_record_refs:
+            enforce_institute_access(
+                inst_scope,
+                ref.institute_id,
+                visit_id=ref.visit_id,
+                patient_id=ref.patient_id,
             )
-        except TypeError:
-            runnable_items = [
-                item
-                for item in service.get_runnable_items(**runnable_kwargs)
-                if _pool_item_accessible_for_institute(item, inst_scope)
-            ]
-    else:
-        runnable_items = service.get_runnable_items(**runnable_kwargs)
-    if requested_sample_item_ids:
-        runnable_item_ids = {
-            str(item.get("id") or "").strip()
-            for item in runnable_items
-            if str(item.get("id") or "").strip()
+        requested_sample_item_ids = [
+            str(item_id or "").strip()
+            for item_id in list(payload.sample_item_ids or [])
+            if str(item_id or "").strip()
+        ]
+        if "sample_item_ids" in explicit_fields and payload.sample_item_ids and not requested_sample_item_ids:
+            raise HTTPException(status_code=422, detail="所选样本不能为空")
+        if len(set(requested_sample_item_ids)) != len(requested_sample_item_ids):
+            raise HTTPException(status_code=422, detail="所选样本存在重复")
+        if bool(requested_sample_item_ids) != bool(requested_record_refs):
+            raise HTTPException(
+                status_code=422,
+                detail="显式选择病历时必须同时提交 sample_item_ids 与 record_refs",
+            )
+        requires_explicit_sample_selection = (
+            is_formal_fast_screen_full
+            or requested_rule_set_key in {
+                LUXIAN_0609_QC_RULE_SET_KEY,
+                LUXIAN_0916_QC_RULE_SET_KEY,
+            }
+        )
+        if requires_explicit_sample_selection and not (
+            requested_sample_item_ids or requested_record_refs
+        ):
+            selection_name = (
+                "正式84条质控"
+                if is_formal_fast_screen_full
+                else "Luxian0916质控"
+                if requested_rule_set_key == LUXIAN_0916_QC_RULE_SET_KEY
+                else "泸县0609质控"
+            )
+            raise HTTPException(status_code=422, detail=f"{selection_name}请先选择病历")
+
+        if requested_sample_item_ids or not requested_record_refs:
+            readiness = service.inspect_run_selection(
+                pool_id=pool_id,
+                validation_mode=validation_mode,
+                item_ids=requested_sample_item_ids,
+                record_ids=[],
+            )
+            if not bool(readiness.get("ready")):
+                readiness_messages = {
+                    "missing_item": "所选样本不存在或不属于当前样本池",
+                    "missing_record": "所选病历未匹配到当前样本池",
+                    "selection_mismatch": "所选样本与病历范围不一致",
+                    "ambiguous": "所选样本的病历匹配存在歧义",
+                    "unmatched": "所选样本包含未匹配病历",
+                    "not_synced": "所选样本尚未同步到本地",
+                    "bundle_not_ready": "所选样本的病历包尚未就绪",
+                    "empty_selection": "当前样本池没有可执行样本",
+                }
+                reason_code = str(readiness.get("reason_code") or "empty_selection")
+                raise HTTPException(
+                    status_code=422,
+                    detail=readiness_messages.get(reason_code, "所选样本当前不可执行"),
+                )
+
+        runnable_kwargs: Dict[str, Any] = {
+            "pool_id": pool_id,
+            "validation_mode": validation_mode,
+            "item_ids": requested_sample_item_ids,
+            "record_ids": [],
         }
-        if runnable_item_ids != set(requested_sample_item_ids):
-            raise HTTPException(status_code=422, detail="所选样本范围已变化，请刷新后重试")
-    if not runnable_items:
-        if requested_record_refs:
-            raise HTTPException(status_code=422, detail="当前选中病历没有可执行的样本问题")
+        if inst_scope is not None and not requested_sample_item_ids and not requested_record_refs:
+            try:
+                runnable_items = service.get_runnable_items(
+                    **runnable_kwargs,
+                    allowed_institute_id=inst_scope,
+                )
+            except TypeError:
+                runnable_items = [
+                    item
+                    for item in service.get_runnable_items(**runnable_kwargs)
+                    if _pool_item_accessible_for_institute(item, inst_scope)
+                ]
+        else:
+            runnable_items = service.get_runnable_items(**runnable_kwargs)
         if requested_sample_item_ids:
-            raise HTTPException(status_code=422, detail="当前选中样本没有可执行的病历")
-        raise HTTPException(status_code=422, detail="当前样本池没有可执行的样本病历")
+            runnable_item_ids = {
+                str(item.get("id") or "").strip()
+                for item in runnable_items
+                if str(item.get("id") or "").strip()
+            }
+            if runnable_item_ids != set(requested_sample_item_ids):
+                raise HTTPException(status_code=422, detail="所选样本范围已变化，请刷新后重试")
+        if not runnable_items:
+            if requested_record_refs:
+                raise HTTPException(status_code=422, detail="当前选中病历没有可执行的样本问题")
+            if requested_sample_item_ids:
+                raise HTTPException(status_code=422, detail="当前选中样本没有可执行的病历")
+            raise HTTPException(status_code=422, detail="当前样本池没有可执行的样本病历")
 
-    candidate_record_refs = [
-        CaseRef(
-            str(item.get("matched_institute_id") or "").strip(),
-            str(item.get("matched_patient_id") or "").strip(),
-            str(item.get("matched_visit_id") or "").strip(),
-        )
-        for item in runnable_items
-    ]
-    if not candidate_record_refs or not all(all(ref) for ref in candidate_record_refs):
-        raise HTTPException(status_code=422, detail="样本病历缺少完整三坐标，无法创建质控任务")
-    record_refs = normalize_case_refs(candidate_record_refs)
-    for ref in record_refs:
-        enforce_institute_access(
-            inst_scope,
-            ref.institute_id,
-            visit_id=ref.visit_id,
-            patient_id=ref.patient_id,
-        )
-    if requested_record_refs and set(record_refs) != set(requested_record_refs):
-        raise HTTPException(status_code=422, detail="所选样本与病历三坐标范围不一致，请刷新后重试")
-    record_ids = sorted({record_ref.visit_id for record_ref in record_refs})
-    selected_record_count = len(record_refs) if requested_record_refs or requested_sample_item_ids else 0
-    record_rule_map: Dict[str, list[str]] = {}
-    if not is_formal_fast_screen_full and resolved_rule_set is None:
-        for item in runnable_items:
-            record_ref = CaseRef(
+        candidate_record_refs = [
+            CaseRef(
                 str(item.get("matched_institute_id") or "").strip(),
                 str(item.get("matched_patient_id") or "").strip(),
                 str(item.get("matched_visit_id") or "").strip(),
             )
-            record_map_key = record_ref.as_key()
-            bucket = record_rule_map.setdefault(record_map_key, [])
-            for rule_id in list(item.get("candidate_rule_ids") or []):
-                normalized_rule_id = str(rule_id or "").strip()
-                if normalized_rule_id and normalized_rule_id not in bucket:
-                    bucket.append(normalized_rule_id)
-    if not record_refs:
-        raise HTTPException(status_code=422, detail="当前样本池没有已匹配的病历")
-
-    if resolved_rule_set is not None:
-        rule_ids = [str(rule_id).strip() for rule_id in resolved_rule_set.rule_ids if str(rule_id).strip()]
-        rule_set_key = resolved_rule_set.key
-        rule_set_name = resolved_rule_set.name
-        rule_set_version = resolved_rule_set.version
-    elif validation_mode == "customer":
-        effective_rule_set_key = requested_rule_set_key or CUSTOMER_LUXIAN_RULE_SET_KEY
-        if effective_rule_set_key == CUSTOMER_LUXIAN_RULE_SET_KEY:
-            customer_rule_set = get_customer_luxian_rule_set()
-        else:
-            raise HTTPException(status_code=422, detail=f"未知客户规则包: {effective_rule_set_key}")
-        rule_ids = sorted({str(rule_id).strip() for rule_id in customer_rule_set.rule_ids if str(rule_id).strip()})
-        rule_set_key = customer_rule_set.key
-        rule_set_name = customer_rule_set.name
-        rule_set_version = customer_rule_set.version
-    elif validation_mode == "sc":
-        rule_ids = sorted(
-            {
-                str(rule_id).strip()
-                for item in runnable_items
-                for rule_id in (item.get("candidate_rule_ids") or [])
-                if str(rule_id).strip()
-            }
-        )
-        rule_set_key = ""
-        rule_set_name = "SC样本规则模式"
-        rule_set_version = "running-batch-1"
-    elif validation_mode == "programmatic":
-        programmatic_rule_set = get_sample_programmatic_rule_set()
-        rule_ids = list(programmatic_rule_set.rule_ids)
-        rule_set_key = programmatic_rule_set.key
-        rule_set_name = programmatic_rule_set.name
-        rule_set_version = programmatic_rule_set.version
-    else:
-        requested_rule_set_key = requested_rule_set_key or FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY
-        if requested_rule_set_key != FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY:
-            raise HTTPException(status_code=422, detail=f"正式质控 84 条仅支持规则集: {FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY}")
-        formal_rule_set = get_sichuan_rule_set(FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY)
-        if not formal_rule_set:
-            raise HTTPException(status_code=422, detail=f"未知规则集: {FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY}")
-        rule_ids = [str(rule_id).strip() for rule_id in formal_rule_set.rule_ids if str(rule_id).strip()]
-        rule_set_key = formal_rule_set.key
-        rule_set_name = formal_rule_set.name
-        rule_set_version = formal_rule_set.version
-
-    if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY:
-        # 先校验原选择；暂停投影不能把未注册或客户排除项带入任务。
-        allowed_customer_rule_ids = {
-            str(rule_id or "").strip().upper() for rule_id in rule_ids
-        }
-        invalid_selected_rule_ids = [
-            rule_id for rule_id in requested_selected_rule_ids
-            if rule_id not in allowed_customer_rule_ids
+            for item in runnable_items
         ]
-        if invalid_selected_rule_ids:
-            raise HTTPException(
-                status_code=422,
-                detail=f"所选质控点不属于当前规则集: {', '.join(invalid_selected_rule_ids)}",
-            )
-        if not requested_selected_rule_ids:
-            acceptance_only = get_luxian_0609_acceptance_only_rule_ids()
-            rule_ids = [rid for rid in rule_ids if rid not in acceptance_only]
-            selected_customer_delivery_rule_ids = list(rule_ids)
-        paused_selected_rule_ids = [
-            rule_id
-            for rule_id in requested_selected_rule_ids
-            if rule_id in _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS
-        ]
-        requested_selected_rule_ids = [
-            rule_id
-            for rule_id in requested_selected_rule_ids
-            if rule_id not in _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS
-        ]
-        rule_ids = [
-            rule_id
-            for rule_id in rule_ids
-            if str(rule_id).strip().upper() not in _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS
-        ]
-        if paused_selected_rule_ids and not requested_selected_rule_ids:
-            raise HTTPException(
-                status_code=422,
-                detail="所选质控点当前均暂不执行，请调整质控范围",
-            )
-        # 目录仍展示全部 75 条规则；将本次未进入执行器的规则明确传给 worker，
-        # 避免客户结果层把“策略暂停”误投影为“未返回执行结果”。
-        paused_customer_rule_ids = (
-            paused_selected_rule_ids
-            if requested_selected_rule_ids
-            else sorted(_LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS.intersection(selected_customer_delivery_rule_ids))
-        )
-    else:
-        paused_customer_rule_ids = []
-
-    selected_execution_rule_ids: list[str] = []
-    if requested_selected_rule_ids:
-        if rule_set_key != LUXIAN_0609_QC_RULE_SET_KEY:
-            raise HTTPException(status_code=422, detail="selected_rule_ids 当前仅支持泸县0609质控点验证")
-        allowed_rule_ids = {str(rule_id or "").strip().upper() for rule_id in list(rule_ids or [])}
-        execution_rule_ids, invalid_rule_ids, gate_only_customer_rule_ids = _resolve_luxian_0609_execution_scope(
-            requested_selected_rule_ids,
-            allowed_rule_ids=allowed_rule_ids,
-        )
-        if invalid_rule_ids:
-            raise HTTPException(
-                status_code=422,
-                detail=f"所选质控点不属于当前规则集: {', '.join(invalid_rule_ids)}",
-            )
-        rule_ids = execution_rule_ids
-        selected_execution_rule_ids = list(execution_rule_ids)
-        record_rule_map = (
-            {record_ref.as_key(): list(execution_rule_ids) for record_ref in record_refs}
-            if execution_rule_ids
-            else {}
-        )
-    else:
-        gate_only_customer_rule_ids = []
-
-    if not rule_ids and not gate_only_customer_rule_ids:
-        raise HTTPException(status_code=422, detail="当前样本池没有可执行规则")
-    customer_rule_count = (
-        len(selected_customer_delivery_rule_ids)
-        if selected_customer_delivery_rule_ids
-        else len(rule_ids) + len(paused_customer_rule_ids)
-        if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
-        else len(rule_ids)
-    )
-    execution_strategy = (
-        EXECUTION_STRATEGY_FAST_SCREEN
-        if is_formal_fast_screen_full
-        else _resolve_sample_validation_execution_strategy(
-            validation_mode=validation_mode,
-            rule_ids=rule_ids,
-        )
-    )
-
-    workspace = _workspace_service()
-    runtime_config = await LLMConfigLoader.load_config(config_name="default", user_id=None)
-    execution_concurrency = concurrency_from_custom_parameters(
-        (runtime_config or {}).get("custom_parameters") or {}
-    )
-    # 单次任务可以选择更低值，但不能突破系统模型设置中的病历并发上限。
-    # 规则族子任务沿用该有效值，避免拆分后意外退化为单病历串行。
-    effective_max_parallel_records = min(
-        execution_concurrency.max_parallel_records,
-        max(
-            1,
-            int(
-                payload.max_parallel_records
-                or execution_concurrency.max_parallel_records
-            ),
-        ),
-    )
-    requested_scope = "final" if is_formal_fast_screen_full else str(pool.get("scene") or "running").strip().lower() or "running"
-    effective_scope = requested_scope
-    selected_records = workspace.collect_records(
-        scope=effective_scope,
-        department=payload.department,
-        doctor=payload.doctor,
-        date_field="admission",
-        start_date=None,
-        end_date=None,
-        keyword=None,
-        record_ids=None,
-        record_refs=record_refs,
-    )
-    record_count = len(selected_records)
-    if record_count == 0 and is_formal_fast_screen_full:
-        raise HTTPException(status_code=422, detail="选中病历未同步为终末病历，无法发起正式终末质控")
-
-    def _workspace_record_refs(records: list[Dict[str, Any]]) -> tuple[CaseRef, ...]:
-        candidates = [CaseRef.from_mapping(record) for record in records]
-        if candidates and not all(all(ref) for ref in candidates):
+        if not candidate_record_refs or not all(all(ref) for ref in candidate_record_refs):
             raise HTTPException(status_code=422, detail="样本病历缺少完整三坐标，无法创建质控任务")
-        refs = normalize_case_refs(candidates) if candidates else ()
-        if len(refs) != len(candidates):
-            raise HTTPException(status_code=422, detail="样本病历三坐标关联不唯一，无法创建质控任务")
-        return refs
+        record_refs = normalize_case_refs(candidate_record_refs)
+        for ref in record_refs:
+            enforce_institute_access(
+                inst_scope,
+                ref.institute_id,
+                visit_id=ref.visit_id,
+                patient_id=ref.patient_id,
+            )
+        if requested_record_refs and set(record_refs) != set(requested_record_refs):
+            raise HTTPException(status_code=422, detail="所选样本与病历三坐标范围不一致，请刷新后重试")
+        record_ids = sorted({record_ref.visit_id for record_ref in record_refs})
+        selected_record_count = len(record_refs) if requested_record_refs or requested_sample_item_ids else 0
+        record_rule_map: Dict[str, list[str]] = {}
+        if not is_formal_fast_screen_full and resolved_rule_set is None:
+            for item in runnable_items:
+                record_ref = CaseRef(
+                    str(item.get("matched_institute_id") or "").strip(),
+                    str(item.get("matched_patient_id") or "").strip(),
+                    str(item.get("matched_visit_id") or "").strip(),
+                )
+                record_map_key = record_ref.as_key()
+                bucket = record_rule_map.setdefault(record_map_key, [])
+                for rule_id in list(item.get("candidate_rule_ids") or []):
+                    normalized_rule_id = str(rule_id or "").strip()
+                    if normalized_rule_id and normalized_rule_id not in bucket:
+                        bucket.append(normalized_rule_id)
+        if not record_refs:
+            raise HTTPException(status_code=422, detail="当前样本池没有已匹配的病历")
 
-    selected_record_refs = _workspace_record_refs(selected_records)
-    if set(selected_record_refs) != set(record_refs) and effective_scope != "all":
-        fallback_records = workspace.collect_records(
-            scope="all",
+        if resolved_rule_set is not None:
+            rule_ids = [str(rule_id).strip() for rule_id in resolved_rule_set.rule_ids if str(rule_id).strip()]
+            rule_set_key = resolved_rule_set.key
+            rule_set_name = resolved_rule_set.name
+            rule_set_version = resolved_rule_set.version
+        elif validation_mode == "customer":
+            effective_rule_set_key = requested_rule_set_key or CUSTOMER_LUXIAN_RULE_SET_KEY
+            if effective_rule_set_key == CUSTOMER_LUXIAN_RULE_SET_KEY:
+                customer_rule_set = get_customer_luxian_rule_set()
+            else:
+                raise HTTPException(status_code=422, detail=f"未知客户规则包: {effective_rule_set_key}")
+            rule_ids = sorted({str(rule_id).strip() for rule_id in customer_rule_set.rule_ids if str(rule_id).strip()})
+            rule_set_key = customer_rule_set.key
+            rule_set_name = customer_rule_set.name
+            rule_set_version = customer_rule_set.version
+        elif validation_mode == "sc":
+            rule_ids = sorted(
+                {
+                    str(rule_id).strip()
+                    for item in runnable_items
+                    for rule_id in (item.get("candidate_rule_ids") or [])
+                    if str(rule_id).strip()
+                }
+            )
+            rule_set_key = ""
+            rule_set_name = "SC样本规则模式"
+            rule_set_version = "running-batch-1"
+        elif validation_mode == "programmatic":
+            programmatic_rule_set = get_sample_programmatic_rule_set()
+            rule_ids = list(programmatic_rule_set.rule_ids)
+            rule_set_key = programmatic_rule_set.key
+            rule_set_name = programmatic_rule_set.name
+            rule_set_version = programmatic_rule_set.version
+        else:
+            requested_rule_set_key = requested_rule_set_key or FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY
+            if requested_rule_set_key != FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY:
+                raise HTTPException(status_code=422, detail=f"正式质控 84 条仅支持规则集: {FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY}")
+            formal_rule_set = get_sichuan_rule_set(FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY)
+            if not formal_rule_set:
+                raise HTTPException(status_code=422, detail=f"未知规则集: {FORMAL_FAST_SCREEN_FULL_RULE_SET_KEY}")
+            rule_ids = [str(rule_id).strip() for rule_id in formal_rule_set.rule_ids if str(rule_id).strip()]
+            rule_set_key = formal_rule_set.key
+            rule_set_name = formal_rule_set.name
+            rule_set_version = formal_rule_set.version
+
+        if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY:
+            # 先校验原选择；暂停投影不能把未注册或客户排除项带入任务。
+            allowed_customer_rule_ids = {
+                str(rule_id or "").strip().upper() for rule_id in rule_ids
+            }
+            invalid_selected_rule_ids = [
+                rule_id for rule_id in requested_selected_rule_ids
+                if rule_id not in allowed_customer_rule_ids
+            ]
+            if invalid_selected_rule_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"所选质控点不属于当前规则集: {', '.join(invalid_selected_rule_ids)}",
+                )
+            if not requested_selected_rule_ids:
+                acceptance_only = get_luxian_0609_acceptance_only_rule_ids()
+                rule_ids = [rid for rid in rule_ids if rid not in acceptance_only]
+                selected_customer_delivery_rule_ids = list(rule_ids)
+            paused_selected_rule_ids = [
+                rule_id
+                for rule_id in requested_selected_rule_ids
+                if rule_id in _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS
+            ]
+            requested_selected_rule_ids = [
+                rule_id
+                for rule_id in requested_selected_rule_ids
+                if rule_id not in _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS
+            ]
+            rule_ids = [
+                rule_id
+                for rule_id in rule_ids
+                if str(rule_id).strip().upper() not in _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS
+            ]
+            if paused_selected_rule_ids and not requested_selected_rule_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail="所选质控点当前均暂不执行，请调整质控范围",
+                )
+            # 目录仍展示全部 75 条规则；将本次未进入执行器的规则明确传给 worker，
+            # 避免客户结果层把“策略暂停”误投影为“未返回执行结果”。
+            paused_customer_rule_ids = (
+                paused_selected_rule_ids
+                if requested_selected_rule_ids
+                else sorted(_LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS.intersection(selected_customer_delivery_rule_ids))
+            )
+        else:
+            paused_customer_rule_ids = []
+
+        selected_execution_rule_ids: list[str] = []
+        if requested_selected_rule_ids:
+            if rule_set_key != LUXIAN_0609_QC_RULE_SET_KEY:
+                raise HTTPException(status_code=422, detail="selected_rule_ids 当前仅支持泸县0609质控点验证")
+            allowed_rule_ids = {str(rule_id or "").strip().upper() for rule_id in list(rule_ids or [])}
+            execution_rule_ids, invalid_rule_ids, gate_only_customer_rule_ids = _resolve_luxian_0609_execution_scope(
+                requested_selected_rule_ids,
+                allowed_rule_ids=allowed_rule_ids,
+            )
+            if invalid_rule_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"所选质控点不属于当前规则集: {', '.join(invalid_rule_ids)}",
+                )
+            rule_ids = execution_rule_ids
+            selected_execution_rule_ids = list(execution_rule_ids)
+            record_rule_map = (
+                {record_ref.as_key(): list(execution_rule_ids) for record_ref in record_refs}
+                if execution_rule_ids
+                else {}
+            )
+        else:
+            gate_only_customer_rule_ids = []
+
+        if not rule_ids and not gate_only_customer_rule_ids:
+            raise HTTPException(status_code=422, detail="当前样本池没有可执行规则")
+        customer_rule_count = (
+            len(selected_customer_delivery_rule_ids)
+            if selected_customer_delivery_rule_ids
+            else len(rule_ids) + len(paused_customer_rule_ids)
+            if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+            else len(rule_ids)
+        )
+        execution_strategy = (
+            EXECUTION_STRATEGY_FAST_SCREEN
+            if is_formal_fast_screen_full
+            else _resolve_sample_validation_execution_strategy(
+                validation_mode=validation_mode,
+                rule_ids=rule_ids,
+            )
+        )
+
+        return {
+            "service": service,
+            "pool": pool,
+            "validation_mode": validation_mode,
+            "is_formal_fast_screen_full": is_formal_fast_screen_full,
+            "requested_selected_rule_ids": requested_selected_rule_ids,
+            "selected_customer_delivery_rule_ids": selected_customer_delivery_rule_ids,
+            "requested_sample_item_ids": requested_sample_item_ids,
+            "runnable_items": runnable_items,
+            "record_refs": record_refs,
+            "record_ids": record_ids,
+            "selected_record_count": selected_record_count,
+            "record_rule_map": record_rule_map,
+            "rule_ids": rule_ids,
+            "rule_set_key": rule_set_key,
+            "rule_set_name": rule_set_name,
+            "rule_set_version": rule_set_version,
+            "paused_customer_rule_ids": paused_customer_rule_ids,
+            "selected_execution_rule_ids": selected_execution_rule_ids,
+            "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
+            "customer_rule_count": customer_rule_count,
+            "execution_strategy": execution_strategy,
+        }
+
+    stage_t0 = time.perf_counter()
+    sel = await run_in_threadpool(_stage_prepare_selection)
+    selection_ms = (time.perf_counter() - stage_t0) * 1000.0
+    service = sel["service"]
+    pool = sel["pool"]
+    validation_mode = sel["validation_mode"]
+    is_formal_fast_screen_full = sel["is_formal_fast_screen_full"]
+    requested_selected_rule_ids = sel["requested_selected_rule_ids"]
+    selected_customer_delivery_rule_ids = sel["selected_customer_delivery_rule_ids"]
+    requested_sample_item_ids = sel["requested_sample_item_ids"]
+    runnable_items = sel["runnable_items"]
+    record_refs = sel["record_refs"]
+    record_ids = sel["record_ids"]
+    selected_record_count = sel["selected_record_count"]
+    record_rule_map = sel["record_rule_map"]
+    rule_ids = sel["rule_ids"]
+    rule_set_key = sel["rule_set_key"]
+    rule_set_name = sel["rule_set_name"]
+    rule_set_version = sel["rule_set_version"]
+    paused_customer_rule_ids = sel["paused_customer_rule_ids"]
+    selected_execution_rule_ids = sel["selected_execution_rule_ids"]
+    gate_only_customer_rule_ids = sel["gate_only_customer_rule_ids"]
+    customer_rule_count = sel["customer_rule_count"]
+    execution_strategy = sel["execution_strategy"]
+
+    stage_t1 = time.perf_counter()
+    runtime_config = await LLMConfigLoader.load_config(config_name="default", user_id=None)
+    llm_config_ms = (time.perf_counter() - stage_t1) * 1000.0
+
+    def _stage_collect_records_and_snapshots() -> Dict[str, Any]:
+        nonlocal record_refs, record_rule_map
+        workspace = _workspace_service()
+        execution_concurrency = concurrency_from_custom_parameters(
+            (runtime_config or {}).get("custom_parameters") or {}
+        )
+        # 单次任务可以选择更低值，但不能突破系统模型设置中的病历并发上限。
+        # 规则族子任务沿用该有效值，避免拆分后意外退化为单病历串行。
+        effective_max_parallel_records = min(
+            execution_concurrency.max_parallel_records,
+            max(
+                1,
+                int(
+                    payload.max_parallel_records
+                    or execution_concurrency.max_parallel_records
+                ),
+            ),
+        )
+        requested_scope = "final" if is_formal_fast_screen_full else str(pool.get("scene") or "running").strip().lower() or "running"
+        effective_scope = requested_scope
+        selected_records = workspace.collect_records(
+            scope=effective_scope,
             department=payload.department,
             doctor=payload.doctor,
             date_field="admission",
@@ -1718,77 +1788,136 @@ async def run_sample_pool_intrinsic_validation(
             record_ids=None,
             record_refs=record_refs,
         )
-        fallback_record_refs = _workspace_record_refs(fallback_records)
-        if set(fallback_record_refs) == set(record_refs):
-            record_count = len(fallback_records)
-            effective_scope = "all"
-            selected_records = fallback_records
-            selected_record_refs = fallback_record_refs
-    if record_count == 0:
-        raise HTTPException(status_code=422, detail="样本池匹配病历未同步到当前 PG，无法执行")
-    if set(selected_record_refs) != set(record_refs):
-        raise HTTPException(status_code=422, detail="样本病历三坐标未完整命中当前病历池，请刷新后重试")
-    record_refs = selected_record_refs
-    if selected_execution_rule_ids:
-        record_rule_map = {
-            record_ref.as_key(): list(selected_execution_rule_ids)
-            for record_ref in record_refs
-        }
-    elif record_rule_map:
-        exact_rule_map = dict(record_rule_map)
-        mapped_rule_map: dict[str, list[str]] = {}
-        for record_ref in record_refs:
-            mapped_rules = list(exact_rule_map.get(record_ref.as_key()) or [])
-            if mapped_rules:
-                mapped_rule_map[record_ref.as_key()] = mapped_rules
-        record_rule_map = mapped_rule_map
-    record_scene_snapshot = _build_workspace_record_scene_snapshot(
-        selected_records,
-        query_scope=effective_scope,
-        primary_documents_only=rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY,
-    )
-    task_frozen_date = (
-        datetime.now().astimezone().date().isoformat()
-        if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
-        else ""
-    )
-    # 自建测试病例固定了评价时间点，逐病例代替任务当天；历史病例无此字段时仍取当天。
-    pinned_evaluation_dates = (
-        {
-            CaseRef(
-                str(item.get("matched_institute_id") or "").strip(),
-                str(item.get("matched_patient_id") or "").strip(),
-                str(item.get("matched_visit_id") or "").strip(),
-            ).as_key(): str((item.get("raw_payload") or {}).get("evaluation_as_of_date") or "").strip()
-            for item in runnable_items
-            if isinstance(item.get("raw_payload"), dict)
-            and str(item["raw_payload"].get("evaluation_as_of_date") or "").strip()
-        }
-        if pool_id == CUSTOMER_TEST_POOL_ID
-        else {}
-    )
-    record_evaluation_snapshot = (
-        build_record_evaluation_horizon_snapshot(
-            selected_records,
-            task_frozen_date=task_frozen_date,
-            record_frozen_dates=pinned_evaluation_dates,
-        )
-        if task_frozen_date
-        else []
-    )
+        record_count = len(selected_records)
+        if record_count == 0 and is_formal_fast_screen_full:
+            raise HTTPException(status_code=422, detail="选中病历未同步为终末病历，无法发起正式终末质控")
 
-    task_settings_snapshot = (
-        capture_luxian_0609_task_settings(
-            resolve_mainline_rule_decision_settings(get_settings())
+        def _workspace_record_refs(records: list[Dict[str, Any]]) -> tuple[CaseRef, ...]:
+            candidates = [CaseRef.from_mapping(record) for record in records]
+            if candidates and not all(all(ref) for ref in candidates):
+                raise HTTPException(status_code=422, detail="样本病历缺少完整三坐标，无法创建质控任务")
+            refs = normalize_case_refs(candidates) if candidates else ()
+            if len(refs) != len(candidates):
+                raise HTTPException(status_code=422, detail="样本病历三坐标关联不唯一，无法创建质控任务")
+            return refs
+
+        selected_record_refs = _workspace_record_refs(selected_records)
+        if is_formal_fast_screen_full:
+            if set(selected_record_refs) != set(record_refs):
+                raise HTTPException(status_code=422, detail="选中病历未同步为终末病历，无法发起正式终末质控")
+        elif set(selected_record_refs) != set(record_refs) and effective_scope != "all":
+            fallback_records = workspace.collect_records(
+                scope="all",
+                department=payload.department,
+                doctor=payload.doctor,
+                date_field="admission",
+                start_date=None,
+                end_date=None,
+                keyword=None,
+                record_ids=None,
+                record_refs=record_refs,
+            )
+            fallback_record_refs = _workspace_record_refs(fallback_records)
+            if set(fallback_record_refs) == set(record_refs):
+                record_count = len(fallback_records)
+                effective_scope = "all"
+                selected_records = fallback_records
+                selected_record_refs = fallback_record_refs
+        if record_count == 0:
+            raise HTTPException(status_code=422, detail="样本池匹配病历未同步到当前 PG，无法执行")
+        if set(selected_record_refs) != set(record_refs):
+            raise HTTPException(status_code=422, detail="样本病历三坐标未完整命中当前病历池，请刷新后重试")
+        record_refs = selected_record_refs
+        if selected_execution_rule_ids:
+            record_rule_map = {
+                record_ref.as_key(): list(selected_execution_rule_ids)
+                for record_ref in record_refs
+            }
+        elif record_rule_map:
+            exact_rule_map = dict(record_rule_map)
+            mapped_rule_map: dict[str, list[str]] = {}
+            for record_ref in record_refs:
+                mapped_rules = list(exact_rule_map.get(record_ref.as_key()) or [])
+                if mapped_rules:
+                    mapped_rule_map[record_ref.as_key()] = mapped_rules
+            record_rule_map = mapped_rule_map
+        record_scene_snapshot = _build_workspace_record_scene_snapshot(
+            selected_records,
+            query_scope=effective_scope,
+            primary_documents_only=rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY,
         )
-        if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
-        else None
-    )
-    reference_catalogs_snapshot = (
-        capture_catalog_snapshots_for_institutes(ref.institute_id for ref in record_refs)
-        if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
-        else None
-    )
+        task_frozen_date = (
+            datetime.now().astimezone().date().isoformat()
+            if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+            else ""
+        )
+        # 自建测试病例固定了评价时间点，逐病例代替任务当天；历史病例无此字段时仍取当天。
+        pinned_evaluation_dates = (
+            {
+                CaseRef(
+                    str(item.get("matched_institute_id") or "").strip(),
+                    str(item.get("matched_patient_id") or "").strip(),
+                    str(item.get("matched_visit_id") or "").strip(),
+                ).as_key(): str((item.get("raw_payload") or {}).get("evaluation_as_of_date") or "").strip()
+                for item in runnable_items
+                if isinstance(item.get("raw_payload"), dict)
+                and str(item["raw_payload"].get("evaluation_as_of_date") or "").strip()
+            }
+            if pool_id == CUSTOMER_TEST_POOL_ID
+            else {}
+        )
+        record_evaluation_snapshot = (
+            build_record_evaluation_horizon_snapshot(
+                selected_records,
+                task_frozen_date=task_frozen_date,
+                record_frozen_dates=pinned_evaluation_dates,
+            )
+            if task_frozen_date
+            else []
+        )
+
+        task_settings_snapshot = (
+            capture_luxian_0609_task_settings(
+                resolve_mainline_rule_decision_settings(get_settings())
+            )
+            if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+            else None
+        )
+        reference_catalogs_snapshot = (
+            capture_catalog_snapshots_for_institutes(ref.institute_id for ref in record_refs)
+            if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+            else None
+        )
+        return {
+            "workspace": workspace,
+            "effective_max_parallel_records": effective_max_parallel_records,
+            "effective_scope": effective_scope,
+            "record_count": record_count,
+            "record_refs": record_refs,
+            "record_rule_map": record_rule_map,
+            "record_scene_snapshot": record_scene_snapshot,
+            "task_frozen_date": task_frozen_date,
+            "record_evaluation_snapshot": record_evaluation_snapshot,
+            "task_settings_snapshot": task_settings_snapshot,
+            "reference_catalogs_snapshot": reference_catalogs_snapshot,
+        }
+
+    stage_t2 = time.perf_counter()
+    snap = await run_in_threadpool(_stage_collect_records_and_snapshots)
+    collect_snapshot_ms = (time.perf_counter() - stage_t2) * 1000.0
+    workspace = snap["workspace"]
+    effective_max_parallel_records = snap["effective_max_parallel_records"]
+    effective_scope = snap["effective_scope"]
+    record_count = snap["record_count"]
+    record_refs = snap["record_refs"]
+    record_rule_map = snap["record_rule_map"]
+    record_scene_snapshot = snap["record_scene_snapshot"]
+    task_frozen_date = snap["task_frozen_date"]
+    record_evaluation_snapshot = snap["record_evaluation_snapshot"]
+    task_settings_snapshot = snap["task_settings_snapshot"]
+    reference_catalogs_snapshot = snap["reference_catalogs_snapshot"]
+
+    stage_t3 = time.perf_counter()
     task_runtime_snapshot = None
     if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY:
         try:
@@ -1814,441 +1943,459 @@ async def run_sample_pool_intrinsic_validation(
                     status_code=422,
                     detail=f"LX0609任务不支持覆盖当前模型配置：{requested_key}；请在系统设置中调整后重新发起",
                 )
-    pseudo_draft = resolve_sample_validation_pseudo_draft(
-        validation_mode=validation_mode,
-        pool_name=str(pool.get("name") or ""),
-        rule_count=len(rule_ids),
-        rule_set_key=rule_set_key,
-        rule_set_name=rule_set_name,
-    )
-    # 仅规则验收路由设置request.state；HTTP请求体不能注入此引用。
-    validation_ref = getattr(request.state, "rule_validation_reference", None)
-    if validation_ref is not None and (
-        pool_id != CUSTOMER_TEST_POOL_ID or payload.group_by_luxian_family
-        or sorted(requested_sample_item_ids) != sorted(validation_ref["item_ids"])
-        or rule_set_key not in {LUXIAN_0609_QC_RULE_SET_KEY, LUXIAN_0916_QC_RULE_SET_KEY}
-        or rule_set_key != validation_ref.get("rule_set_key", LUXIAN_0609_QC_RULE_SET_KEY)
-    ):
-        raise HTTPException(status_code=422, detail="规则验收仅支持自建测试池的0609或0916任务，且病例、规则集须与验收运行一致")
-    job_filters = {
-        **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
-        **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
-        **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
-        "rule_ids": rule_ids,
-        "rule_set_key": rule_set_key,
-        "rule_set_name": rule_set_name,
-        "rule_set_version": rule_set_version,
-        "rule_count": len(rule_ids),
-        "customer_rule_count": customer_rule_count,
-        "execution_rule_count": len(rule_ids),
-        "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
-        "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
-        "paused_customer_rule_ids": paused_customer_rule_ids,
-        "paused_customer_rule_count": len(paused_customer_rule_ids),
-        "execution_strategy": execution_strategy,
-        "quality_profile": "throughput_v1",
-        "bucket_strategy": "fixed_packs",
-        "batch_output_mode": "minimal",
-        "enable_selective_refine": False,
-        "refine_confidence_threshold": 0.0,
-        "max_refine_candidates": 0,
-        "source": "manual_sample_formal_fast_screen_full" if is_formal_fast_screen_full else "manual_problem_sample_pool",
-        "sample_pool_id": pool_id,
-        "selected_rule_ids": requested_selected_rule_ids,
-        "selected_record_ids": record_ids if selected_record_count else [],
-        "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
-        # 仅用于任务摘要，执行范围仍由上面的冻结计划决定。
-        "acceptance_only_rule_ids": [
-            rid for rid in selected_customer_delivery_rule_ids
-            if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
-            and rid in get_luxian_0609_acceptance_only_rule_ids()
-        ],
-        "selected_sample_item_ids": [str(item.get("id") or "").strip() for item in runnable_items if str(item.get("id") or "").strip()],
-        "selected_sample_count": len(runnable_items),
-        "dedup_record_count": len(record_refs),
-        "department": payload.department,
-        "doctor": payload.doctor,
-        "temperature": payload.temperature,
-        "top_p": payload.top_p,
-        "max_tokens": payload.max_tokens,
-        "model_code": payload.model_code,
-        "max_parallel_records": effective_max_parallel_records,
-        "effective_scope": effective_scope,
-        "query_scope": effective_scope,
-        "validation_mode": validation_mode,
-        "record_scene_snapshot": record_scene_snapshot,
-        **({"task_frozen_date": task_frozen_date} if task_frozen_date else {}),
-        **(
-            {"record_evaluation_snapshot": record_evaluation_snapshot}
-            if record_evaluation_snapshot
-            else {}
-        ),
-    }
-    if rule_set_key == LUXIAN_0916_QC_RULE_SET_KEY:
-        job_filters["bucket_strategy"] = "domain_only"
-        for legacy_scope_key in (
-            "selected_rule_ids",
-            "scoped_customer_rule_ids",
-            "gate_only_customer_rule_ids",
-            "gate_only_customer_rule_count",
-            "paused_customer_rule_ids",
-            "paused_customer_rule_count",
+    runtime_snapshot_ms = (time.perf_counter() - stage_t3) * 1000.0
+
+    def _stage_persist_and_dispatch() -> tuple[Dict[str, Any], str]:
+        pseudo_draft = resolve_sample_validation_pseudo_draft(
+            validation_mode=validation_mode,
+            pool_name=str(pool.get("name") or ""),
+            rule_count=len(rule_ids),
+            rule_set_key=rule_set_key,
+            rule_set_name=rule_set_name,
+        )
+        # 仅规则验收路由设置request.state；HTTP请求体不能注入此引用。
+        if validation_ref is not None and (
+            pool_id != CUSTOMER_TEST_POOL_ID or payload.group_by_luxian_family
+            or sorted(requested_sample_item_ids) != sorted(validation_ref["item_ids"])
+            or rule_set_key not in {LUXIAN_0609_QC_RULE_SET_KEY, LUXIAN_0916_QC_RULE_SET_KEY}
+            or rule_set_key != validation_ref.get("rule_set_key", LUXIAN_0609_QC_RULE_SET_KEY)
         ):
-            job_filters.pop(legacy_scope_key, None)
-    if record_rule_map:
-        job_filters["record_rule_map"] = record_rule_map
-
-    luxian_family_scopes: list[dict[str, Any]] = []
-    paused_rule_ids_by_family: dict[str, list[str]] = {}
-    if payload.group_by_luxian_family and rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY:
-        luxian_scope_rule_ids = selected_customer_delivery_rule_ids
-        if not luxian_scope_rule_ids:
-            luxian_scope_rule_ids = _normalize_rule_id_list(rule_ids)
-        luxian_family_scopes = _build_luxian_0609_family_scopes(
-            [rid for rid in luxian_scope_rule_ids if rid not in paused_customer_rule_ids]
-        )
-        paused_rule_ids_by_family = {
-            str(scope.get("key") or "").strip(): _normalize_rule_id_list(
-                list(scope.get("rule_ids") or [])
-            )
-            for scope in _build_luxian_0609_family_scopes(paused_customer_rule_ids)
-            if str(scope.get("key") or "").strip()
-        }
-
-        # 仅含暂停项的族不启动医学执行；由首个已有子任务通过既有暂停路径交付。
-        # 不删除父范围中的选择，也不为暂停规则增加模型调用。
-        active_family_keys = {str(scope["key"]) for scope in luxian_family_scopes}
-        orphan_paused_ids = [
-            rid for key, ids in paused_rule_ids_by_family.items()
-            if key not in active_family_keys for rid in ids
-        ]
-        if orphan_paused_ids and luxian_family_scopes:
-            owner_key = str(luxian_family_scopes[0]["key"])
-            paused_rule_ids_by_family[owner_key] = _normalize_rule_id_list(
-                paused_rule_ids_by_family.get(owner_key, []) + orphan_paused_ids
-            )
-
-    selected_sample_item_ids = [
-        str(item.get("id") or "").strip()
-        for item in runnable_items
-        if str(item.get("id") or "").strip()
-    ]
-    if rule_set_key in {CUSTOMER_LUXIAN_RULE_SET_KEY, LUXIAN_0609_QC_RULE_SET_KEY}:
-        identity_rule_ids = selected_customer_delivery_rule_ids or (
-            _normalize_rule_id_list(rule_ids + paused_customer_rule_ids)
-            if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
-            else _normalize_rule_id_list(rule_ids)
-        )
-    else:
-        identity_rule_ids = list(rule_ids)
-    created_by = _current_user_id(current_user)
-    execution_scope_hash = build_sample_validation_execution_scope_hash(
-        created_by=created_by,
-        pool_id=pool_id,
-        validation_mode=validation_mode,
-        rule_set_key=rule_set_key,
-        selected_rule_ids=identity_rule_ids,
-        record_ids=record_ids,
-        record_refs=record_refs,
-        sample_item_ids=selected_sample_item_ids,
-        group_by_luxian_family=bool(payload.group_by_luxian_family),
-        effective_scope=effective_scope,
-        execution_options={
+            raise HTTPException(status_code=422, detail="规则验收仅支持自建测试池的0609或0916任务，且病例、规则集须与验收运行一致")
+        job_filters = {
             **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
             **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
             **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
-            "model_code": payload.model_code,
-            "temperature": payload.temperature,
-            "top_p": payload.top_p,
-            "max_tokens": payload.max_tokens,
-            "max_parallel_records": effective_max_parallel_records,
+            "rule_ids": rule_ids,
+            "rule_set_key": rule_set_key,
+            "rule_set_name": rule_set_name,
             "rule_set_version": rule_set_version,
-            "record_scene_snapshot": record_scene_snapshot,
-            **(
-                {"record_evaluation_snapshot": record_evaluation_snapshot}
-                if record_evaluation_snapshot
-                else {}
-            ),
-            **({"task_frozen_date": task_frozen_date} if task_frozen_date else {}),
-        },
-    )
-    duplicate_job = _find_recent_sample_validation_job(
-        workspace=workspace,
-        created_by=created_by,
-        execution_scope_hash=execution_scope_hash,
-    )
-    if duplicate_job is not None:
-        if validation_ref is not None:
-            # 验收运行必须绑定自己的冻结版本；拒绝复用并由外层结束 creating 状态。
-            raise HTTPException(status_code=409, detail="相同范围的任务仍在运行，请完成后重新发起验收")
-        duplicate_filters = duplicate_job.get("filters") if isinstance(duplicate_job.get("filters"), dict) else {}
-        return success_response(
-            data={
-                "pool_id": pool_id,
-                "job_id": str(duplicate_job.get("id") or "").strip(),
-                "job_kind": str(duplicate_job.get("job_kind") or "leaf").strip() or "leaf",
-                "child_job_ids": list(duplicate_job.get("child_job_ids") or []),
-                "family_scopes": luxian_family_scopes,
-                "sample_item_count": len(runnable_items),
-                "selected_record_count": selected_record_count,
-                "record_count": record_count,
-                "rule_count": len(rule_ids),
-                "customer_rule_count": customer_rule_count,
-                "execution_rule_count": len(rule_ids),
-                "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
-                "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
-                "selected_rule_ids": requested_selected_rule_ids,
-                "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
-                "record_rule_map": record_rule_map,
-                "record_ids": record_ids,
-                "rule_ids": rule_ids,
-                "validation_mode": validation_mode,
-                "rule_set_key": rule_set_key,
-                "rule_set_name": rule_set_name,
-                "rule_set_version": rule_set_version,
-                "operation_ref": str(duplicate_filters.get("operation_ref") or "").strip(),
-                "execution_scope_hash": execution_scope_hash,
-                "deduplicated": True,
-            },
-            message="相同样本与规则范围的近期任务已存在，已复用原任务",
-            trace_id=get_trace_id(request),
-        )
-
-    operation_ref = _sample_validation_operation_ref()
-    job_filters["operation_ref"] = operation_ref
-    job_filters["execution_scope_hash"] = execution_scope_hash
-
-    try:
-        assert_new_qc_task_dispatch_ready(
-            eligible_for_rabbitmq=rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY,
-            family_parent=len(luxian_family_scopes) > 1,
-            task_runtime_snapshot=task_runtime_snapshot,
-            settings=get_settings(),
-        )
-    except QCDispatchEntrypointError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    if len(luxian_family_scopes) > 1:
-        parent_filters = {
-            **job_filters,
-            "group_by_luxian_family": True,
-            "family_scopes": luxian_family_scopes,
-            "selected_rule_ids": [
-                rule_id
-                for family_scope in luxian_family_scopes
-                for rule_id in list(family_scope.get("rule_ids") or [])
-            ],
-            "scoped_customer_rule_ids": list(selected_customer_delivery_rule_ids),
-        }
-        parent_job = workspace.create_batch_job(
-            draft=pseudo_draft,
-            created_by=created_by,
-            scope=effective_scope,
-            filters=parent_filters,
-            record_ids=record_ids,
-            total_records=record_count,
-            record_refs=record_refs,
-            draft_ids=parent_filters["scoped_customer_rule_ids"],
-            execution_mode="multi",
-            run_mode="parallel",
-            rule_count=len(parent_filters["scoped_customer_rule_ids"]),
-            job_kind="parent",
-            child_summary={
-                "mode": "luxian_0609_family_parallel",
-                "family_count": len(luxian_family_scopes),
-            },
-        )
-        parent_job_id = str(parent_job.get("id") or "").strip()
-        allowed_execution_rule_ids = {str(rule_id or "").strip().upper() for rule_id in list(rule_ids or [])}
-        child_jobs: list[dict[str, Any]] = []
-        child_job_ids: list[str] = []
-        for family_scope in luxian_family_scopes:
-            family_rule_ids = _normalize_rule_id_list(list(family_scope.get("rule_ids") or []))
-            family_key = str(family_scope.get("key") or "").strip()
-            family_paused_rule_ids = paused_rule_ids_by_family.get(family_key, [])
-            family_delivery_rule_ids = _normalize_rule_id_list(
-                [
-                    *family_rule_ids,
-                    *family_paused_rule_ids,
-                ]
-            )
-            family_execution_rule_ids, invalid_family_rule_ids, family_gate_only_rule_ids = (
-                _resolve_luxian_0609_execution_scope(
-                    family_rule_ids,
-                    allowed_rule_ids=allowed_execution_rule_ids,
-                )
-            )
-            if invalid_family_rule_ids:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"{family_scope.get('name') or '规则族'}包含无效质控点: {', '.join(invalid_family_rule_ids)}",
-                )
-            if not family_execution_rule_ids and not family_gate_only_rule_ids:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"{family_scope.get('name') or '规则族'}当前没有可执行的映射规则",
-                )
-            family_record_rule_map = (
-                {
-                    record_ref.as_key(): list(family_execution_rule_ids)
-                    for record_ref in record_refs
-                }
-                if family_execution_rule_ids
-                else {}
-            )
-            child_filters = {
-                **job_filters,
-                "rule_ids": family_execution_rule_ids,
-                "rule_count": len(family_execution_rule_ids),
-                "customer_rule_count": len(family_delivery_rule_ids),
-                "execution_rule_count": len(family_execution_rule_ids),
-                "gate_only_customer_rule_ids": family_gate_only_rule_ids,
-                "gate_only_customer_rule_count": len(family_gate_only_rule_ids),
-                "paused_customer_rule_ids": family_paused_rule_ids,
-                "paused_customer_rule_count": len(family_paused_rule_ids),
-                "selected_rule_ids": family_rule_ids,
-                "scoped_customer_rule_ids": family_delivery_rule_ids,
-                "acceptance_only_rule_ids": [
-                    rid for rid in job_filters["acceptance_only_rule_ids"]
-                    if rid in family_delivery_rule_ids
-                ],
-                "record_rule_map": family_record_rule_map,
-                "group_by_luxian_family": False,
-                "parent_job_id": parent_job_id,
-                "family_key": family_key,
-                "family_name": str(family_scope.get("name") or "").strip(),
-                "max_parallel_records": effective_max_parallel_records,
-            }
-            child_job = workspace.create_batch_job(
-                draft=pseudo_draft,
-                created_by=created_by,
-                scope=effective_scope,
-                filters=child_filters,
-                record_ids=record_ids,
-                total_records=record_count,
-                record_refs=record_refs,
-                draft_ids=family_execution_rule_ids,
-                execution_mode="multi",
-                run_mode="parallel",
-                rule_count=len(family_rule_ids),
-                job_kind="child",
-                parent_job_id=parent_job_id,
-                family_key=str(family_scope.get("key") or "").strip(),
-                family_name=str(family_scope.get("name") or "").strip(),
-            )
-            child_jobs.append(child_job)
-            child_job_ids.append(str(child_job.get("id") or "").strip())
-
-        parent_job = workspace.update_parent_child_jobs(
-            parent_job_id=parent_job_id,
-            created_by=created_by,
-            child_job_ids=child_job_ids,
-            child_summary={
-                "mode": "luxian_0609_family_parallel",
-                "family_count": len(luxian_family_scopes),
-                "families": [
-                    {
-                        "key": str(family_scope.get("key") or "").strip(),
-                        "name": str(family_scope.get("name") or "").strip(),
-                        "rule_ids": list(family_scope.get("rule_ids") or []),
-                        "job_id": child_job_ids[index] if index < len(child_job_ids) else "",
-                    }
-                    for index, family_scope in enumerate(luxian_family_scopes)
-                ],
-            },
-        ) or parent_job
-        service.update_pool_latest_job(pool_id=pool_id, job_id=parent_job_id, job_status="queued")
-        if all(should_submit_detached_qc_task(child_job) for child_job in child_jobs):
-            for child_job_id in child_job_ids:
-                submit_detached_task(
-                    "sample_pool_luxian_family_child_batch_job",
-                    _run_sichuan_workspace_batch_job,
-                    child_job_id,
-                )
-        return success_response(
-            data={
-                "pool_id": pool_id,
-                "job_id": parent_job_id,
-                "job_kind": "parent",
-                "child_job_ids": child_job_ids,
-                "child_jobs": child_jobs,
-                "family_scopes": luxian_family_scopes,
-                "sample_item_count": len(runnable_items),
-                "selected_record_count": selected_record_count,
-                "record_count": record_count,
-                "rule_count": len(rule_ids),
-                "customer_rule_count": len(parent_filters["scoped_customer_rule_ids"]),
-                "execution_rule_count": len(rule_ids),
-                "gate_only_customer_rule_ids": parent_filters.get("gate_only_customer_rule_ids") or [],
-                "gate_only_customer_rule_count": int(parent_filters.get("gate_only_customer_rule_count") or 0),
-                "selected_rule_ids": parent_filters["selected_rule_ids"],
-                "scoped_customer_rule_ids": parent_filters["scoped_customer_rule_ids"],
-                "record_rule_map": parent_filters.get("record_rule_map"),
-                "record_ids": record_ids,
-                "rule_ids": rule_ids,
-                "validation_mode": validation_mode,
-                "rule_set_key": rule_set_key,
-                "rule_set_name": rule_set_name,
-                "rule_set_version": rule_set_version,
-                "operation_ref": operation_ref,
-                "execution_scope_hash": execution_scope_hash,
-                "deduplicated": False,
-            },
-            message="泸县0609总任务已创建，规则族子任务已并发入队",
-            trace_id=get_trace_id(request),
-        )
-
-    try:
-        job = workspace.create_batch_job(
-            draft=pseudo_draft,
-            created_by=_current_user_id(current_user),
-            scope=effective_scope,
-            filters=job_filters,
-            record_ids=record_ids,
-            total_records=record_count,
-            record_refs=record_refs,
-            draft_ids=rule_ids,
-            execution_mode="multi",
-            run_mode="parallel",
-            rule_count=len(rule_ids),
-        )
-    except QCDispatchSchemaUnavailable as exc:
-        raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
-    if validation_ref is not None:
-        from ..services.rule_validation import RuleValidationService
-        RuleValidationService().bind_run(validation_ref["run_id"], job["id"], job_filters)
-    service.update_pool_latest_job(pool_id=pool_id, job_id=job["id"], job_status="queued")
-    if should_submit_detached_qc_task(job):
-        submit_detached_task(
-            "sample_pool_sichuan_workspace_batch_job",
-            _run_sichuan_workspace_batch_job,
-            job["id"],
-        )
-    return success_response(
-        data={
-            "pool_id": pool_id,
-            "job_id": job["id"],
-            "sample_item_count": len(runnable_items),
-            "selected_record_count": selected_record_count,
-            "record_count": record_count,
             "rule_count": len(rule_ids),
             "customer_rule_count": customer_rule_count,
             "execution_rule_count": len(rule_ids),
             "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
             "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
+            "paused_customer_rule_ids": paused_customer_rule_ids,
+            "paused_customer_rule_count": len(paused_customer_rule_ids),
+            "execution_strategy": execution_strategy,
+            "quality_profile": "throughput_v1",
+            "bucket_strategy": "fixed_packs",
+            "batch_output_mode": "minimal",
+            "enable_selective_refine": False,
+            "refine_confidence_threshold": 0.0,
+            "max_refine_candidates": 0,
+            "source": "manual_sample_formal_fast_screen_full" if is_formal_fast_screen_full else "manual_problem_sample_pool",
+            "sample_pool_id": pool_id,
             "selected_rule_ids": requested_selected_rule_ids,
+            "selected_record_ids": record_ids if selected_record_count else [],
             "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
-            "record_rule_map": record_rule_map,
-            "record_ids": record_ids,
-            "rule_ids": rule_ids,
+            # 仅用于任务摘要，执行范围仍由上面的冻结计划决定。
+            "acceptance_only_rule_ids": [
+                rid for rid in selected_customer_delivery_rule_ids
+                if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+                and rid in get_luxian_0609_acceptance_only_rule_ids()
+            ],
+            "selected_sample_item_ids": [str(item.get("id") or "").strip() for item in runnable_items if str(item.get("id") or "").strip()],
+            "selected_sample_count": len(runnable_items),
+            "dedup_record_count": len(record_refs),
+            "department": payload.department,
+            "doctor": payload.doctor,
+            "temperature": payload.temperature,
+            "top_p": payload.top_p,
+            "max_tokens": payload.max_tokens,
+            "model_code": payload.model_code,
+            "max_parallel_records": effective_max_parallel_records,
+            "effective_scope": effective_scope,
+            "query_scope": effective_scope,
             "validation_mode": validation_mode,
-            "rule_set_key": rule_set_key,
-            "rule_set_name": rule_set_name,
-            "rule_set_version": rule_set_version,
-            "operation_ref": operation_ref,
-            "execution_scope_hash": execution_scope_hash,
-            "deduplicated": False,
-        },
-        message="正式质控任务已创建" if is_formal_fast_screen_full else "客户样本验证任务已创建",
-        trace_id=get_trace_id(request),
+            "record_scene_snapshot": record_scene_snapshot,
+            **({"task_frozen_date": task_frozen_date} if task_frozen_date else {}),
+            **(
+                {"record_evaluation_snapshot": record_evaluation_snapshot}
+                if record_evaluation_snapshot
+                else {}
+            ),
+        }
+        if rule_set_key == LUXIAN_0916_QC_RULE_SET_KEY:
+            job_filters["bucket_strategy"] = "domain_only"
+            for legacy_scope_key in (
+                "selected_rule_ids",
+                "scoped_customer_rule_ids",
+                "gate_only_customer_rule_ids",
+                "gate_only_customer_rule_count",
+                "paused_customer_rule_ids",
+                "paused_customer_rule_count",
+            ):
+                job_filters.pop(legacy_scope_key, None)
+        if record_rule_map:
+            job_filters["record_rule_map"] = record_rule_map
+
+        luxian_family_scopes: list[dict[str, Any]] = []
+        paused_rule_ids_by_family: dict[str, list[str]] = {}
+        if payload.group_by_luxian_family and rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY:
+            luxian_scope_rule_ids = selected_customer_delivery_rule_ids
+            if not luxian_scope_rule_ids:
+                luxian_scope_rule_ids = _normalize_rule_id_list(rule_ids)
+            luxian_family_scopes = _build_luxian_0609_family_scopes(
+                [rid for rid in luxian_scope_rule_ids if rid not in paused_customer_rule_ids]
+            )
+            paused_rule_ids_by_family = {
+                str(scope.get("key") or "").strip(): _normalize_rule_id_list(
+                    list(scope.get("rule_ids") or [])
+                )
+                for scope in _build_luxian_0609_family_scopes(paused_customer_rule_ids)
+                if str(scope.get("key") or "").strip()
+            }
+
+            # 仅含暂停项的族不启动医学执行；由首个已有子任务通过既有暂停路径交付。
+            # 不删除父范围中的选择，也不为暂停规则增加模型调用。
+            active_family_keys = {str(scope["key"]) for scope in luxian_family_scopes}
+            orphan_paused_ids = [
+                rid for key, ids in paused_rule_ids_by_family.items()
+                if key not in active_family_keys for rid in ids
+            ]
+            if orphan_paused_ids and luxian_family_scopes:
+                owner_key = str(luxian_family_scopes[0]["key"])
+                paused_rule_ids_by_family[owner_key] = _normalize_rule_id_list(
+                    paused_rule_ids_by_family.get(owner_key, []) + orphan_paused_ids
+                )
+
+        selected_sample_item_ids = [
+            str(item.get("id") or "").strip()
+            for item in runnable_items
+            if str(item.get("id") or "").strip()
+        ]
+        if rule_set_key in {CUSTOMER_LUXIAN_RULE_SET_KEY, LUXIAN_0609_QC_RULE_SET_KEY}:
+            identity_rule_ids = selected_customer_delivery_rule_ids or (
+                _normalize_rule_id_list(rule_ids + paused_customer_rule_ids)
+                if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+                else _normalize_rule_id_list(rule_ids)
+            )
+        else:
+            identity_rule_ids = list(rule_ids)
+        created_by = _current_user_id(current_user)
+        execution_scope_hash = build_sample_validation_execution_scope_hash(
+            created_by=created_by,
+            pool_id=pool_id,
+            validation_mode=validation_mode,
+            rule_set_key=rule_set_key,
+            selected_rule_ids=identity_rule_ids,
+            record_ids=record_ids,
+            record_refs=record_refs,
+            sample_item_ids=selected_sample_item_ids,
+            group_by_luxian_family=bool(payload.group_by_luxian_family),
+            effective_scope=effective_scope,
+            execution_options={
+                **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
+                **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
+                **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
+                "model_code": payload.model_code,
+                "temperature": payload.temperature,
+                "top_p": payload.top_p,
+                "max_tokens": payload.max_tokens,
+                "max_parallel_records": effective_max_parallel_records,
+                "rule_set_version": rule_set_version,
+                "record_scene_snapshot": record_scene_snapshot,
+                **(
+                    {"record_evaluation_snapshot": record_evaluation_snapshot}
+                    if record_evaluation_snapshot
+                    else {}
+                ),
+                **({"task_frozen_date": task_frozen_date} if task_frozen_date else {}),
+            },
+        )
+        with _sample_run_scope_lock(created_by, execution_scope_hash):
+            duplicate_job = _find_recent_sample_validation_job(
+                workspace=workspace,
+                created_by=created_by,
+                execution_scope_hash=execution_scope_hash,
+            )
+            if duplicate_job is not None:
+                if validation_ref is not None:
+                    # 验收运行必须绑定自己的冻结版本；拒绝复用并由外层结束 creating 状态。
+                    raise HTTPException(status_code=409, detail="相同范围的任务仍在运行，请完成后重新发起验收")
+                duplicate_filters = duplicate_job.get("filters") if isinstance(duplicate_job.get("filters"), dict) else {}
+                return ({
+                        "pool_id": pool_id,
+                        "job_id": str(duplicate_job.get("id") or "").strip(),
+                        "job_kind": str(duplicate_job.get("job_kind") or "leaf").strip() or "leaf",
+                        "child_job_ids": list(duplicate_job.get("child_job_ids") or []),
+                        "family_scopes": luxian_family_scopes,
+                        "sample_item_count": len(runnable_items),
+                        "selected_record_count": selected_record_count,
+                        "record_count": record_count,
+                        "rule_count": len(rule_ids),
+                        "customer_rule_count": customer_rule_count,
+                        "execution_rule_count": len(rule_ids),
+                        "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
+                        "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
+                        "selected_rule_ids": requested_selected_rule_ids,
+                        "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
+                        "record_rule_map": record_rule_map,
+                        "record_ids": record_ids,
+                        "rule_ids": rule_ids,
+                        "validation_mode": validation_mode,
+                        "rule_set_key": rule_set_key,
+                        "rule_set_name": rule_set_name,
+                        "rule_set_version": rule_set_version,
+                        "operation_ref": str(duplicate_filters.get("operation_ref") or "").strip(),
+                        "execution_scope_hash": execution_scope_hash,
+                        "deduplicated": True,
+                    }, "相同样本与规则范围的近期任务已存在，已复用原任务")
+
+            operation_ref = _sample_validation_operation_ref()
+            job_filters["operation_ref"] = operation_ref
+            job_filters["execution_scope_hash"] = execution_scope_hash
+
+            try:
+                assert_new_qc_task_dispatch_ready(
+                    eligible_for_rabbitmq=rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY,
+                    family_parent=len(luxian_family_scopes) > 1,
+                    task_runtime_snapshot=task_runtime_snapshot,
+                    settings=get_settings(),
+                )
+            except QCDispatchEntrypointError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+            if len(luxian_family_scopes) > 1:
+                parent_filters = {
+                    **job_filters,
+                    "group_by_luxian_family": True,
+                    "family_scopes": luxian_family_scopes,
+                    "selected_rule_ids": [
+                        rule_id
+                        for family_scope in luxian_family_scopes
+                        for rule_id in list(family_scope.get("rule_ids") or [])
+                    ],
+                    "scoped_customer_rule_ids": list(selected_customer_delivery_rule_ids),
+                }
+                parent_job = workspace.create_batch_job(
+                    draft=pseudo_draft,
+                    created_by=created_by,
+                    scope=effective_scope,
+                    filters=parent_filters,
+                    record_ids=record_ids,
+                    total_records=record_count,
+                    record_refs=record_refs,
+                    draft_ids=parent_filters["scoped_customer_rule_ids"],
+                    execution_mode="multi",
+                    run_mode="parallel",
+                    rule_count=len(parent_filters["scoped_customer_rule_ids"]),
+                    job_kind="parent",
+                    child_summary={
+                        "mode": "luxian_0609_family_parallel",
+                        "family_count": len(luxian_family_scopes),
+                    },
+                )
+                parent_job_id = str(parent_job.get("id") or "").strip()
+                allowed_execution_rule_ids = {str(rule_id or "").strip().upper() for rule_id in list(rule_ids or [])}
+                child_jobs: list[dict[str, Any]] = []
+                child_job_ids: list[str] = []
+                for family_scope in luxian_family_scopes:
+                    family_rule_ids = _normalize_rule_id_list(list(family_scope.get("rule_ids") or []))
+                    family_key = str(family_scope.get("key") or "").strip()
+                    family_paused_rule_ids = paused_rule_ids_by_family.get(family_key, [])
+                    family_delivery_rule_ids = _normalize_rule_id_list(
+                        [
+                            *family_rule_ids,
+                            *family_paused_rule_ids,
+                        ]
+                    )
+                    family_execution_rule_ids, invalid_family_rule_ids, family_gate_only_rule_ids = (
+                        _resolve_luxian_0609_execution_scope(
+                            family_rule_ids,
+                            allowed_rule_ids=allowed_execution_rule_ids,
+                        )
+                    )
+                    if invalid_family_rule_ids:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"{family_scope.get('name') or '规则族'}包含无效质控点: {', '.join(invalid_family_rule_ids)}",
+                        )
+                    if not family_execution_rule_ids and not family_gate_only_rule_ids:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"{family_scope.get('name') or '规则族'}当前没有可执行的映射规则",
+                        )
+                    family_record_rule_map = (
+                        {
+                            record_ref.as_key(): list(family_execution_rule_ids)
+                            for record_ref in record_refs
+                        }
+                        if family_execution_rule_ids
+                        else {}
+                    )
+                    child_filters = {
+                        **job_filters,
+                        "rule_ids": family_execution_rule_ids,
+                        "rule_count": len(family_execution_rule_ids),
+                        "customer_rule_count": len(family_delivery_rule_ids),
+                        "execution_rule_count": len(family_execution_rule_ids),
+                        "gate_only_customer_rule_ids": family_gate_only_rule_ids,
+                        "gate_only_customer_rule_count": len(family_gate_only_rule_ids),
+                        "paused_customer_rule_ids": family_paused_rule_ids,
+                        "paused_customer_rule_count": len(family_paused_rule_ids),
+                        "selected_rule_ids": family_rule_ids,
+                        "scoped_customer_rule_ids": family_delivery_rule_ids,
+                        "acceptance_only_rule_ids": [
+                            rid for rid in job_filters["acceptance_only_rule_ids"]
+                            if rid in family_delivery_rule_ids
+                        ],
+                        "record_rule_map": family_record_rule_map,
+                        "group_by_luxian_family": False,
+                        "parent_job_id": parent_job_id,
+                        "family_key": family_key,
+                        "family_name": str(family_scope.get("name") or "").strip(),
+                        "max_parallel_records": effective_max_parallel_records,
+                    }
+                    child_job = workspace.create_batch_job(
+                        draft=pseudo_draft,
+                        created_by=created_by,
+                        scope=effective_scope,
+                        filters=child_filters,
+                        record_ids=record_ids,
+                        total_records=record_count,
+                        record_refs=record_refs,
+                        draft_ids=family_execution_rule_ids,
+                        execution_mode="multi",
+                        run_mode="parallel",
+                        rule_count=len(family_rule_ids),
+                        job_kind="child",
+                        parent_job_id=parent_job_id,
+                        family_key=str(family_scope.get("key") or "").strip(),
+                        family_name=str(family_scope.get("name") or "").strip(),
+                    )
+                    child_jobs.append(child_job)
+                    child_job_ids.append(str(child_job.get("id") or "").strip())
+
+                parent_job = workspace.update_parent_child_jobs(
+                    parent_job_id=parent_job_id,
+                    created_by=created_by,
+                    child_job_ids=child_job_ids,
+                    child_summary={
+                        "mode": "luxian_0609_family_parallel",
+                        "family_count": len(luxian_family_scopes),
+                        "families": [
+                            {
+                                "key": str(family_scope.get("key") or "").strip(),
+                                "name": str(family_scope.get("name") or "").strip(),
+                                "rule_ids": list(family_scope.get("rule_ids") or []),
+                                "job_id": child_job_ids[index] if index < len(child_job_ids) else "",
+                            }
+                            for index, family_scope in enumerate(luxian_family_scopes)
+                        ],
+                    },
+                ) or parent_job
+                service.update_pool_latest_job(pool_id=pool_id, job_id=parent_job_id, job_status="queued")
+                if all(should_submit_detached_qc_task(child_job) for child_job in child_jobs):
+                    for child_job_id in child_job_ids:
+                        submit_detached_task(
+                            "sample_pool_luxian_family_child_batch_job",
+                            _run_sichuan_workspace_batch_job,
+                            child_job_id,
+                        )
+                return ({
+                        "pool_id": pool_id,
+                        "job_id": parent_job_id,
+                        "job_kind": "parent",
+                        "child_job_ids": child_job_ids,
+                        "child_jobs": child_jobs,
+                        "family_scopes": luxian_family_scopes,
+                        "sample_item_count": len(runnable_items),
+                        "selected_record_count": selected_record_count,
+                        "record_count": record_count,
+                        "rule_count": len(rule_ids),
+                        "customer_rule_count": len(parent_filters["scoped_customer_rule_ids"]),
+                        "execution_rule_count": len(rule_ids),
+                        "gate_only_customer_rule_ids": parent_filters.get("gate_only_customer_rule_ids") or [],
+                        "gate_only_customer_rule_count": int(parent_filters.get("gate_only_customer_rule_count") or 0),
+                        "selected_rule_ids": parent_filters["selected_rule_ids"],
+                        "scoped_customer_rule_ids": parent_filters["scoped_customer_rule_ids"],
+                        "record_rule_map": parent_filters.get("record_rule_map"),
+                        "record_ids": record_ids,
+                        "rule_ids": rule_ids,
+                        "validation_mode": validation_mode,
+                        "rule_set_key": rule_set_key,
+                        "rule_set_name": rule_set_name,
+                        "rule_set_version": rule_set_version,
+                        "operation_ref": operation_ref,
+                        "execution_scope_hash": execution_scope_hash,
+                        "deduplicated": False,
+                    }, "泸县0609总任务已创建，规则族子任务已并发入队")
+
+            try:
+                job = workspace.create_batch_job(
+                    draft=pseudo_draft,
+                    created_by=_current_user_id(current_user),
+                    scope=effective_scope,
+                    filters=job_filters,
+                    record_ids=record_ids,
+                    total_records=record_count,
+                    record_refs=record_refs,
+                    draft_ids=rule_ids,
+                    execution_mode="multi",
+                    run_mode="parallel",
+                    rule_count=len(rule_ids),
+                )
+            except QCDispatchSchemaUnavailable as exc:
+                raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
+            if validation_ref is not None:
+                from ..services.rule_validation import RuleValidationService
+                RuleValidationService().bind_run(validation_ref["run_id"], job["id"], job_filters)
+            service.update_pool_latest_job(pool_id=pool_id, job_id=job["id"], job_status="queued")
+            if should_submit_detached_qc_task(job):
+                submit_detached_task(
+                    "sample_pool_sichuan_workspace_batch_job",
+                    _run_sichuan_workspace_batch_job,
+                    job["id"],
+                )
+            return ({
+                    "pool_id": pool_id,
+                    "job_id": job["id"],
+                    "sample_item_count": len(runnable_items),
+                    "selected_record_count": selected_record_count,
+                    "record_count": record_count,
+                    "rule_count": len(rule_ids),
+                    "customer_rule_count": customer_rule_count,
+                    "execution_rule_count": len(rule_ids),
+                    "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
+                    "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
+                    "selected_rule_ids": requested_selected_rule_ids,
+                    "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
+                    "record_rule_map": record_rule_map,
+                    "record_ids": record_ids,
+                    "rule_ids": rule_ids,
+                    "validation_mode": validation_mode,
+                    "rule_set_key": rule_set_key,
+                    "rule_set_name": rule_set_name,
+                    "rule_set_version": rule_set_version,
+                    "operation_ref": operation_ref,
+                    "execution_scope_hash": execution_scope_hash,
+                    "deduplicated": False,
+                }, "正式质控任务已创建" if is_formal_fast_screen_full else "客户样本验证任务已创建")
+
+    stage_t4 = time.perf_counter()
+    response_data, response_message = await run_in_threadpool(_stage_persist_and_dispatch)
+    persist_dispatch_ms = (time.perf_counter() - stage_t4) * 1000.0
+    total_admit_ms = (time.perf_counter() - admit_started) * 1000.0
+    logger.info(
+        "sample_pool_run.stage_timing pool_id=%s job_id=%s job_kind=%s deduplicated=%s "
+        "record_count=%d rule_count=%d selection_ms=%.1f llm_config_ms=%.1f "
+        "collect_snapshot_ms=%.1f runtime_snapshot_ms=%.1f persist_dispatch_ms=%.1f total_admit_ms=%.1f",
+        pool_id,
+        str(response_data.get("job_id") or ""),
+        str(response_data.get("job_kind") or "leaf"),
+        bool(response_data.get("deduplicated")),
+        int(response_data.get("record_count") or 0),
+        int(response_data.get("rule_count") or 0),
+        selection_ms,
+        llm_config_ms,
+        collect_snapshot_ms,
+        runtime_snapshot_ms,
+        persist_dispatch_ms,
+        total_admit_ms,
+    )
+    return success_response(
+        data=response_data,
+        message=response_message,
+        trace_id=trace_id,
     )
