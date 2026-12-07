@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import json
+from types import MappingProxyType
+
+import pytest
+
+from app.services.luxian_0609 import source_registry
+from app.services.luxian_0609.phase_scope import get_luxian_0609_phase_scope
+from app.services.luxian_0609.rule_contracts import load_luxian_0609_rule_contracts
+from app.services.luxian_0609.source_rule_mapping import (
+    build_luxian_0609_source_rule_mapping,
+    resolve_affected_rules_for_source_keys,
+)
+
+
+EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
+EXPECTED_MAPPING_DIGEST = "73eca86283fcce26521ed8dc86ceb2272a55af8ac4e7bb7575b148f02d60fd5b"
+
+
+def test_mapping_binds_source_registry_version_and_digest() -> None:
+    snapshot = build_luxian_0609_source_rule_mapping()
+
+    assert snapshot.registry_version == source_registry.SOURCE_REGISTRY_VERSION
+    assert snapshot.registry_version == EXPECTED_REGISTRY_VERSION, (
+        "source_registry 版本已变更，请人工复核来源键到规则集的静态映射并更新基线"
+    )
+    assert snapshot.mapping_digest == EXPECTED_MAPPING_DIGEST, (
+        "source_registry 依赖映射已漂移，请人工复核受影响规则并更新映射摘要基线"
+    )
+    assert snapshot.rule_count == len(load_luxian_0609_rule_contracts())
+    assert snapshot.source_count == len(snapshot.entries)
+    assert isinstance(snapshot.entries, MappingProxyType)
+
+
+def test_mapping_covers_all_three_dependency_categories_without_loss() -> None:
+    snapshot = build_luxian_0609_source_rule_mapping()
+    contracts = load_luxian_0609_rule_contracts()
+    rule_ids = tuple(contract.rule_id for contract in contracts)
+
+    resolved_applicable = source_registry.resolve_luxian_0609_rule_sources(rule_ids)
+    for rule_id in rule_ids:
+        for entry in resolved_applicable[rule_id]:
+            for key in (entry.document_type, *entry.source_keys):
+                assert key in snapshot.entries
+                assert rule_id in snapshot.entries[key].applicable_document_rules
+                assert rule_id in snapshot.entries[key].all_rules
+
+        for key in source_registry.resolve_luxian_0609_decision_support_source_keys((rule_id,)):
+            assert key in snapshot.entries
+            assert rule_id in snapshot.entries[key].decision_support_rules
+            assert rule_id in snapshot.entries[key].all_rules
+
+        for key in source_registry.resolve_luxian_0609_controlled_fact_source_keys((rule_id,)):
+            assert key in snapshot.entries
+            assert rule_id in snapshot.entries[key].controlled_fact_rules
+            assert rule_id in snapshot.entries[key].all_rules
+
+    for key, entry in snapshot.entries.items():
+        assert source_registry.is_registered_luxian_0609_source_key(key)
+        assert set(entry.all_rules) == (
+            set(entry.applicable_document_rules)
+            | set(entry.decision_support_rules)
+            | set(entry.controlled_fact_rules)
+        )
+
+
+def test_mapping_detects_added_and_removed_source_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = build_luxian_0609_source_rule_mapping()
+
+    # 1. 新增一条 decision_support 依赖必须导致映射摘要变化。
+    mutated_decision = dict(source_registry._DECISION_SUPPORT_SOURCES_BY_RULE)
+    mutated_decision["LX0609-01-01-01"] = (
+        *mutated_decision["LX0609-01-01-01"],
+        "surgery_record",
+    )
+    monkeypatch.setattr(
+        source_registry,
+        "_DECISION_SUPPORT_SOURCES_BY_RULE",
+        MappingProxyType(mutated_decision),
+    )
+    added = build_luxian_0609_source_rule_mapping()
+    assert added.mapping_digest != baseline.mapping_digest
+    assert "LX0609-01-01-01" in added.entries["surgery_record"].decision_support_rules
+    monkeypatch.undo()
+
+    # 2. 删除一条 controlled_fact 依赖必须导致映射摘要变化。
+    monkeypatch.setattr(
+        source_registry,
+        "_CONTROLLED_FACT_SOURCES_BY_RULE",
+        MappingProxyType({}),
+    )
+    removed = build_luxian_0609_source_rule_mapping()
+    assert removed.mapping_digest != baseline.mapping_digest
+    assert "inpat_nondrug_order.unstable_order" not in removed.entries
+    monkeypatch.undo()
+
+    # 3. 注入未注册来源键必须失败关闭。
+    bad_decision = dict(source_registry._DECISION_SUPPORT_SOURCES_BY_RULE)
+    bad_decision["LX0609-01-01-01"] = (*bad_decision["LX0609-01-01-01"], "unregistered_custom_table")
+    monkeypatch.setattr(
+        source_registry,
+        "_DECISION_SUPPORT_SOURCES_BY_RULE",
+        MappingProxyType(bad_decision),
+    )
+    with pytest.raises(ValueError, match="unregistered LX0609 source key"):
+        build_luxian_0609_source_rule_mapping()
+
+
+def test_affected_rules_expand_derived_and_respect_delivery_scope_and_phase_gate() -> None:
+    expanded = resolve_affected_rules_for_source_keys(["inpat_nondrug_order"], expand_derived=True)
+    direct = resolve_affected_rules_for_source_keys(["inpat_nondrug_order"], expand_derived=False)
+
+    assert "inpat_nondrug_order.unstable_order" in expanded.expanded_source_keys
+    assert "medical_order" in expanded.expanded_source_keys
+    assert "LX0609-02-01-03" in expanded.matched_rule_ids
+    assert set(direct.matched_rule_ids) <= set(expanded.matched_rule_ids)
+    assert set(expanded.executable_rule_ids).isdisjoint(expanded.withheld_rule_ids)
+    assert set(expanded.paused_rule_ids) <= set(expanded.withheld_rule_ids)
+    for rule_id in expanded.paused_rule_ids:
+        phase = get_luxian_0609_phase_scope(rule_id)
+        assert phase is not None and phase.phase_status == "pending_definition"
+
+    # 与冻结交付范围取交集后不得越界，暂停规则仍归入 paused_rule_ids。
+    sample_scope = (*expanded.executable_rule_ids[:2], *expanded.paused_rule_ids[:1])
+    narrowed = resolve_affected_rules_for_source_keys(
+        ["inpat_nondrug_order"],
+        delivery_scope=sample_scope,
+        expand_derived=True,
+    )
+    assert set(narrowed.matched_rule_ids) == set(sample_scope)
+    assert set(narrowed.executable_rule_ids) == set(expanded.executable_rule_ids[:2])
+    assert set(narrowed.paused_rule_ids) == set(expanded.paused_rule_ids[:1])
+
+    with pytest.raises(ValueError, match="at least one registered source key"):
+        resolve_affected_rules_for_source_keys([])
+    with pytest.raises(ValueError, match="unregistered LX0609 source key"):
+        resolve_affected_rules_for_source_keys(["unknown_document_type"])
+
+
+def test_report_dict_is_deterministic_and_json_serializable() -> None:
+    first = build_luxian_0609_source_rule_mapping().to_report_dict()
+    second = build_luxian_0609_source_rule_mapping().to_report_dict()
+
+    assert first == second
+    serialized = json.dumps(first, ensure_ascii=False, sort_keys=True)
+    assert EXPECTED_REGISTRY_VERSION in serialized
+    assert EXPECTED_MAPPING_DIGEST in serialized
