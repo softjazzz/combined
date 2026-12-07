@@ -9,8 +9,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Sequence as SequenceABC
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Mapping
+from uuid import UUID
 
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .source_evidence_reader import (
@@ -67,6 +70,43 @@ def _build_material_document_rows(
             )
         )
     return tuple(document_rows)
+
+
+def _is_recursively_cache_safe(value: Any) -> bool:
+    """仅允许不会在 snapshot 创建后被原地改写的行值进入缓存。"""
+
+    if type(value) in (
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        date,
+        datetime,
+        time,
+        Decimal,
+        UUID,
+    ):
+        return True
+    if type(value) is tuple:
+        return all(_is_recursively_cache_safe(item) for item in value)
+    if type(value) is MappingProxyType:
+        return all(
+            _is_recursively_cache_safe(key)
+            and _is_recursively_cache_safe(item)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _source_rows_are_cache_safe(rows: tuple[Mapping[str, Any], ...]) -> bool:
+    """只复用顶层和嵌套层均不可变的 ``SnapshotSourceRows``。"""
+
+    return all(
+        type(row) is MappingProxyType and _is_recursively_cache_safe(row)
+        for row in rows
+    )
 
 
 def _material_is_owned_immutable(material: SnapshotSourceRows) -> bool:
