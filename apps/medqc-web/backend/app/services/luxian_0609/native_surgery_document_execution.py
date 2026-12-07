@@ -691,6 +691,12 @@ _PERSON_TITLE_SUFFIX_PATTERN = re.compile(
     r"(?:[（(]\s*)?(?:副主任医师|主任医师|主治医师|住院医师|执业医师|"
     r"副主任医生|主任医生|主治医生|住院医生|医师|医生)(?:\s*[)）])?$"
 )
+_PERSON_ADMIN_TITLE_SUFFIX_PATTERN = re.compile(
+    r"(?:[（(]\s*)?(?:科副主任|科主任|副主任|主任|副教授|教授|医师查房)(?:\s*[)）])?$"
+)
+_STAFF_TRAILING_META_BOUNDARY_PATTERN = re.compile(
+    r"(?:讨论地点|讨论时间|讨论日期|主持地点|会议地点)\s*[：:].*$"
+)
 _NON_PERSON_VALUES = frozenset(
     {"有", "无", "是", "否", "已签名", "签名", "已参加", "参加", "未知", "暂无"}
 )
@@ -740,7 +746,17 @@ def _person_names(value: Any) -> set[str]:
             continue
         name = _PERSON_ROLE_PATTERN.sub("", raw_name).strip(" :：()（）[]【】")
         name = _PERSON_ROLE_SUFFIX_PATTERN.sub("", name).strip()
-        name = _PERSON_TITLE_SUFFIX_PATTERN.sub("", name.rstrip("。.")).strip(" :：()（）[]【】")
+        before_title = name.rstrip("。.")
+        after_title = _PERSON_TITLE_SUFFIX_PATTERN.sub("", before_title).strip(
+            " :：()（）[]【】"
+        )
+        if after_title == before_title:
+            admin_stripped = _PERSON_ADMIN_TITLE_SUFFIX_PATTERN.sub(
+                "", before_title
+            ).strip(" :：()（）[]【】")
+            if len(admin_stripped) >= 2:
+                after_title = admin_stripped
+        name = after_title
         if (
             name
             and len(name) <= _MAX_PERSON_NAME_CHARS
@@ -770,7 +786,7 @@ def _structured_staff_field_names(value: Any) -> set[str]:
     """Parse structured staff fields while preventing full-narrative HIS dumps from exploding into prose tokens."""
     if not isinstance(value, str):
         return _person_names(value)
-    raw = value.strip()
+    raw = _STAFF_TRAILING_META_BOUNDARY_PATTERN.sub("", value.strip()).strip()
     if not raw:
         return set()
     is_prose_dump = len(raw) > 160 or "。" in raw or bool(
@@ -832,6 +848,8 @@ def _discussion_participants(rows: Sequence[Mapping[str, Any]]) -> set[str]:
         row_names: set[str] = set()
         for field in ("discuss_staff", "host_name", "physician_sign"):
             row_names.update(_structured_staff_field_names(row.get(field)))
+        # 主持人小结中显式标注的“主持人签名：”同样属于受控签名栏。
+        row_names.update(_discussion_participants_from_content(row.get("host_summary")))
         if not row_names:
             row_names.update(_discussion_participants_from_content(row.get("record_content")))
         participants.update(row_names)

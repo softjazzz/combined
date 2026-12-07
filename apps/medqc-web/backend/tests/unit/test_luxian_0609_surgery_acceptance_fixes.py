@@ -222,3 +222,213 @@ def test_04_01_02_discussion_participants_pdf_content_fallback_and_prose_dump_gu
     assert {"甲主任", "乙主刀", "丙住院"}.issubset(his_people)
     assert len(his_people) <= 6
     assert not any("患者" in p or "己未到" in p or "骨折" in p for p in his_people)
+
+
+def test_04_01_02_host_name_glued_location_and_admin_titles() -> None:
+    """HIS host_name frequently appends '讨论地点：:...' and admin titles like '科主任'."""
+    cases = [
+        ("张三副主任医师讨论地点：:耳鼻咽喉科医师办公室", {"张三"}),
+        ("李四主治医师讨论地点：:眼科医师办公室", {"李四"}),
+        ("王五科主任讨论地点：:妇产科医生办公室", {"王五"}),
+        ("赵六副主任讨论地点：:神经外科办公室", {"赵六"}),
+        ("钱七讨论地点：:泌尿外科医生办公室", {"钱七"}),
+        ("孙八医师查房讨论地点：:骨科示教室", {"孙八"}),
+    ]
+    for raw_host, expected in cases:
+        parsed = surgery_doc._discussion_participants(
+            [{"document_id": "d1", "host_name": raw_host, "discuss_staff": ""}]
+        )
+        assert parsed == expected, f"failed on {raw_host!r}: got {parsed!r}"
+
+    # Labeled host signature inside host_summary is also extracted without leaking prose.
+    summary_row = {
+        "document_id": "d2",
+        "host_name": "",
+        "discuss_staff": "乙主刀主治医师",
+        "host_summary": "患者术前检查完善，未参会丁医生曾会诊。\n主持人签名：周九主任医师",
+    }
+    people = surgery_doc._discussion_participants([summary_row])
+    assert people == {"乙主刀", "周九"}
+    assert "丁医生" not in people
+
+
+@pytest.mark.asyncio
+async def test_04_04_03_multi_surgery_pg_two_digit_tz_offset_matching() -> None:
+    """PostgreSQL text timestamptz '+00'/'+08' offsets must parse cleanly in Python 3.10."""
+    from app.services.luxian_0609.extended_document.shared import _parse_datetime
+
+    # 2026-09-08 01:00:00+00 == 2026-09-08 09:00:00+08:00 (Asia/Shanghai)
+    dt_utc = _parse_datetime("2026-09-08 01:00:00+00")
+    dt_sh = _parse_datetime("2026-09-08 09:00:00+08")
+    assert dt_utc is not None
+    assert dt_utc == dt_sh
+
+    # 2 surgeries with +00 offsets, only 1 anesthesia record matching surgery #2 -> non_compliant (missing #1)
+    missing_one = await _run_doc_rule(
+        "LX0609-04-04-03",
+        surgery_record=(
+            {
+                "document_id": "surg-1",
+                "surgery_name": "第一次手术",
+                "anesthesia_method": "静吸复合全麻",
+                "surgery_begin_time": "2026-09-05 01:00:00+00",
+                "surgery_process": "第一台手术过程。",
+            },
+            {
+                "document_id": "surg-2",
+                "surgery_name": "第二次手术",
+                "anesthesia_method": "静吸复合全麻",
+                "surgery_begin_time": "2026-09-08 01:00:00+00",
+                "surgery_process": "第二台手术过程。",
+            },
+        ),
+        anesthesia_record=(
+            {
+                "document_id": "anes-2",
+                "record_content": "手术开始时间：2026-09-08 09:00:00+08:00\n麻醉方式：静吸复合全麻",
+            },
+        ),
+    )
+    assert missing_one == ("non_compliant", "required_document_missing")
+
+    # Both surgeries covered by matching anesthesia records -> compliant
+    both_covered = await _run_doc_rule(
+        "LX0609-04-04-03",
+        surgery_record=(
+            {
+                "document_id": "surg-1",
+                "surgery_name": "第一次手术",
+                "anesthesia_method": "静吸复合全麻",
+                "surgery_begin_time": "2026-09-05 01:00:00+00",
+                "surgery_process": "第一台手术过程。",
+            },
+            {
+                "document_id": "surg-2",
+                "surgery_name": "第二次手术",
+                "anesthesia_method": "静吸复合全麻",
+                "surgery_begin_time": "2026-09-08 01:00:00+00",
+                "surgery_process": "第二台手术过程。",
+            },
+        ),
+        anesthesia_record=(
+            {
+                "document_id": "anes-1",
+                "surgery_begin_datetime": "2026-09-05 09:00:00+08",
+                "record_content": "麻醉方式：静吸复合全麻",
+            },
+            {
+                "document_id": "anes-2",
+                "record_content": "手术开始时间：2026-09-08 09:00:00+08:00\n麻醉方式：静吸复合全麻",
+            },
+        ),
+    )
+    assert both_covered == ("compliant", "requirement_satisfied")
+
+
+def test_04_01_02_rescue_quote_grounding_allows_verbatim_chinese_sentence_up_to_300_chars() -> None:
+    from app.services.luxian_0609.preop_discussion_rescue_verification import (
+        MAX_QUOTE_CHARS,
+        _quote_grounded,
+    )
+
+    assert MAX_QUOTE_CHARS >= 300
+    long_sentence = (
+        "患者突发剧烈腹痛伴休克表现，血压持续下降至80/50mmHg，心率增快至128次/分，血氧饱和度下降至88%，"
+        "急诊CT提示空腔脏器穿孔并弥漫性腹膜炎、腹腔大量积液及膈下游离气体，经快速补液、输血及去甲肾上腺素持续泵入升压维持生命体征仍不稳定，"
+        "病情危重随时可能危及生命，为紧急挽救患者生命，向家属充分告知手术风险后立即急诊入手术室行剖腹探查及穿孔修补术。"
+    )
+    assert 140 < len(long_sentence) <= MAX_QUOTE_CHARS
+    body = f"入院病程记录：{long_sentence}术后转ICU监护。"
+    assert _quote_grounded(long_sentence, sent_body=body, original_body=body) is True
+
+    # Still rejects fabricated quotes and quotes exceeding MAX_QUOTE_CHARS
+    assert _quote_grounded("捏造的抢救经过原句", sent_body=body, original_body=body) is False
+    too_long = "病" * (MAX_QUOTE_CHARS + 1)
+    assert _quote_grounded(too_long, sent_body=too_long, original_body=too_long) is False
+
+
+def test_04_01_02_auxiliary_short_or_ellipsis_citation_dropped_when_grounded_citation_exists() -> None:
+    import json
+    from app.services.luxian_0609.preop_discussion_rescue_verification import (
+        SCHEMA_VERSION,
+        _parse_and_validate_response,
+    )
+
+    body_1 = "患者突发失血性休克，血压测不出，为挽救患者生命立即急诊手术。"
+    body_2 = "急诊手术：是。术中见腹腔大量积血，持续升压维持生命体征。"
+    prepared = [
+        {
+            "event_index": 1,
+            "surgery_key": "S1",
+            "documents": [
+                {
+                    "alias": "d1",
+                    "document_ref": "doc-1",
+                    "source_key": "daily_course_record",
+                    "sent_body": body_1,
+                    "original_body": body_1,
+                },
+                {
+                    "alias": "d2",
+                    "document_ref": "doc-2",
+                    "source_key": "surgery_record",
+                    "sent_body": body_2,
+                    "original_body": body_2,
+                },
+            ],
+        }
+    ]
+
+    def _resp(citations: list[dict[str, str]], verdict: str = "lifesaving_confirmed") -> dict:
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "surgeries": [
+                {
+                    "surgery_key": "S1",
+                    "verdict": verdict,
+                    "summary": "急诊失血性休克为挽救生命立即手术",
+                    "citations": citations,
+                    "missing_evidence": [],
+                }
+            ],
+        }
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps(payload, ensure_ascii=False)},
+                }
+            ]
+        }
+
+    # 1 grounded verbatim citation + 1 auxiliary 1-char quote -> keeps only verified citation
+    verdicts = _parse_and_validate_response(
+        _resp(
+            [
+                {"document_ref": "d1", "quote": "为挽救患者生命立即急诊手术"},
+                {"document_ref": "d2", "quote": "是"},
+            ]
+        ),
+        prepared,
+    )
+    assert len(verdicts[1].citations) == 1
+    assert verdicts[1].citations[0].document_ref == "doc-1"
+
+    # Sole ungrounded / ellipsis citation -> still fails closed with ValueError
+    with pytest.raises(ValueError, match="citation_quote_not_grounded"):
+        _parse_and_validate_response(
+            _resp([{"document_ref": "d1", "quote": "失血性休克…立即急诊手术"}]),
+            prepared,
+        )
+
+    # Cross-surgery / unknown document_ref -> still fails closed even when another citation is grounded
+    with pytest.raises(ValueError, match="citation_ref_not_in_surgery_scope"):
+        _parse_and_validate_response(
+            _resp(
+                [
+                    {"document_ref": "d1", "quote": "为挽救患者生命立即急诊手术"},
+                    {"document_ref": "d99", "quote": "不存在的文书引用"},
+                ]
+            ),
+            prepared,
+        )

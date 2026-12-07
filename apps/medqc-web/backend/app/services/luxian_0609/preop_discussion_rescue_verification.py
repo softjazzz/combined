@@ -30,7 +30,7 @@ MAX_DOCUMENTS_PER_SURGERY = 12
 MAX_TOTAL_DOCUMENTS = 24
 MAX_DOC_CHARS = 2400
 MAX_TOTAL_CHARS = 20000
-MAX_QUOTE_CHARS = 140
+MAX_QUOTE_CHARS = 300
 MIN_QUOTE_CHARS = 4
 MAX_COMPLETION_TOKENS = 2048
 
@@ -241,7 +241,7 @@ def build_lifesaving_purpose_prompt(prepared_surgeries: Sequence[Mapping[str, An
         '   {"schema_version":"' + SCHEMA_VERSION + '","surgeries":['
         '{"surgery_key":"S1","verdict":"lifesaving_confirmed|not_lifesaving|insufficient|conflict",'
         '"summary":"不超过80字客观概括原文对本台手术实施目的的记载",'
-        '"citations":[{"document_ref":"d1","quote":"逐字连续原句（4-140字）"}],'
+        '"citations":[{"document_ref":"d1","quote":"逐字连续原句（4-260字，禁止省略号与单字摘录）"}],'
         '"missing_evidence":["若insufficient时说明缺少哪类证据，其余情况为空数组"]}]}\n'
         "当 verdict 为 lifesaving_confirmed 时，citations 必须至少有 1 条有效原句引用；"
         "当 verdict 为 conflict 时，citations 必须至少有 2 条来自不同文书（document_ref 不同）的有效原句引用。\n"
@@ -404,7 +404,9 @@ def _parse_and_validate_response(
                 sent_body=doc_info["sent_body"],
                 original_body=doc_info["original_body"],
             ):
-                raise ValueError("citation_quote_not_grounded")
+                # 丢弃未通过逐字校验的辅助引文（如单字摘录或含省略号片段），
+                # 下方仍强制要求至少保留有效逐字引文，否则整单判校验失败。
+                continue
             verified_citations.append(
                 VerifiedCitation(
                     document_ref=doc_info["document_ref"],
@@ -413,6 +415,8 @@ def _parse_and_validate_response(
                 )
             )
 
+        if raw_citations and not verified_citations:
+            raise ValueError("citation_quote_not_grounded")
         if verdict == "lifesaving_confirmed" and not verified_citations:
             raise ValueError("verdict_requires_verified_citation")
         if verdict == "conflict":

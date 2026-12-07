@@ -261,6 +261,10 @@ _NATIVE_SOURCE_FIELDS = {
         "document_id",
         "document_title",
         *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
+        "surgery_begin_datetime",
+        "surgery_end_datetime",
+        "anesthesia_begin_datetime",
+        "anesthesia_end_datetime",
         "record_content",
     ),
     "preane_surveil_record": (
