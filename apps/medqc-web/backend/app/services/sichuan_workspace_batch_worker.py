@@ -3,6 +3,7 @@ from __future__ import annotations
 from .clinical_sources import bound_job
 
 import asyncio
+from collections import deque
 from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -1387,6 +1388,240 @@ def _renew_luxian_0609_lease_until_stopped(
                          safe_exception_failure(error)["reason_code"])
 
 
+_LIVE_RESULT_FLUSH_INTERVAL_SECONDS = 3.0
+_LIVE_PHASE_FLUSH_INTERVAL_SECONDS = 3.0
+
+
+def _workspace_supports_off_loop_writes(workspace: Any) -> bool:
+    """判断当前 workspace 是否安全支持在后台线程并发使用独立数据库连接。
+
+    SQLite（尤其是单测使用的 StaticPool）跨线程共享同一底层连接时，后台线程
+    COMMIT 会结束主线程读事务；此类连接池仅在单消费者协程内保持合并节流与有序
+    落盘。PostgreSQL 等连接池及内存替身均启用 ``asyncio.to_thread`` 离环写库。
+    """
+    write_fn = getattr(workspace, "update_batch_job_progress", None)
+    write_owner = getattr(write_fn, "__self__", None)
+    if not isinstance(workspace, CustomQCWorkspaceService) and not isinstance(
+        write_owner, CustomQCWorkspaceService
+    ):
+        return True
+    from sqlalchemy.pool import StaticPool
+    from . import custom_qc_workspace_service as workspace_module
+
+    candidates: List[Any] = []
+    session_factory = getattr(workspace_module, "_session", None)
+    session_kw = getattr(session_factory, "kw", None)
+    if isinstance(session_kw, dict) and session_kw.get("bind") is not None:
+        candidates.append(session_kw["bind"])
+    else:
+        default_factory = getattr(workspace_module, "SessionLocal", None)
+        default_kw = getattr(default_factory, "kw", None)
+        if isinstance(default_kw, dict) and default_kw.get("bind") is not None:
+            candidates.append(default_kw["bind"])
+    module_engine = getattr(workspace_module, "engine", None)
+    if module_engine is not None:
+        candidates.append(module_engine)
+    for bind in candidates:
+        pool = getattr(bind, "pool", None)
+        dialect_name = str(
+            getattr(getattr(bind, "dialect", None), "name", "") or ""
+        ).lower()
+        if isinstance(pool, StaticPool) or dialect_name == "sqlite":
+            return False
+    return True
+
+
+class _OrderedAsyncProgressWriter:
+    """单任务严格串行、可合并最新中间快照的异步进度写库器。
+
+    - 后台通过 ``asyncio.to_thread`` 执行 ``update_batch_job_progress``，不阻塞 worker 事件循环，
+      并沿用外层 ``ContextVar`` 以保留 ``result_write`` 阶段观测。
+    - 可合并写入（``coalesce=True``）只保留队列末尾最新一份中间快照；若新快照未携带
+      ``items`` / ``failed_records``，保留前一份待写快照中的结果与失败列表并浅合并
+      ``summary_patch``，避免丢失尚未落盘的部分结果。
+    - ``close_and_drain(drop_pending=True)`` 立即开启关闭栅栏、丢弃未发出的中间快照并等待
+      唯一在途线程写入返回，确保取消、失败或终态保存后绝无迟到旧进度覆盖数据库。
+    """
+
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        write_fn: Callable[..., Optional[Dict[str, Any]]],
+        offload_to_thread: bool = True,
+    ) -> None:
+        self._job_id = job_id
+        self._write_fn = write_fn
+        self._offload_to_thread = bool(offload_to_thread)
+        self._queue: deque[
+            tuple[
+                bool,
+                int,
+                Dict[str, Any],
+                Optional[asyncio.Future[Optional[Dict[str, Any]]]],
+            ]
+        ] = deque()
+        self._worker_task: Optional[asyncio.Task[None]] = None
+        self._write_lock = threading.Lock()
+        self._seq = 0
+        self._latest_committed_seq = 0
+        self._closed = False
+        self._canceled_observed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def canceled_observed(self) -> bool:
+        return self._canceled_observed
+
+    def _execute_serialized(self, seq: int, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._write_lock:
+            if seq < self._latest_committed_seq:
+                return None
+            result = self._write_fn(**payload)
+            self._latest_committed_seq = max(self._latest_committed_seq, seq)
+            return result
+
+    @staticmethod
+    def _merge_coalesced_payload(
+        previous: Dict[str, Any],
+        incoming: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        merged = dict(incoming)
+        prev_summary = previous.get("summary_patch")
+        new_summary = incoming.get("summary_patch")
+        if isinstance(prev_summary, dict) and isinstance(new_summary, dict):
+            merged["summary_patch"] = {**prev_summary, **new_summary}
+        elif isinstance(prev_summary, dict) and "summary_patch" not in incoming:
+            merged["summary_patch"] = dict(prev_summary)
+        if "items" not in incoming and "items" in previous:
+            merged["items"] = previous["items"]
+        if "failed_records" not in incoming and "failed_records" in previous:
+            merged["failed_records"] = previous["failed_records"]
+        if "progress_patch" not in incoming and "progress_patch" in previous:
+            merged["progress_patch"] = previous["progress_patch"]
+        return merged
+
+    def _resolve_and_clear_pending(self) -> None:
+        while self._queue:
+            _coalesce, _seq, _payload, future = self._queue.popleft()
+            if future is not None and not future.done():
+                future.set_result(None)
+
+    def submit(self, payload: Dict[str, Any], *, coalesce: bool = True) -> bool:
+        if self._closed:
+            return False
+        self._seq += 1
+        seq = self._seq
+        snapshot = dict(payload)
+        if coalesce and self._queue and self._queue[-1][0]:
+            _prev_coalesce, _prev_seq, prev_payload, _prev_future = self._queue.pop()
+            snapshot = self._merge_coalesced_payload(prev_payload, snapshot)
+        self._queue.append((coalesce, seq, snapshot, None))
+        self._ensure_worker_running()
+        return True
+
+    def write_sync_serialized(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """同步串行写入（仅用于首条结果立即落盘），避免与在途异步写入乱序竞争。"""
+        if self._closed:
+            return None
+        self._seq += 1
+        seq = self._seq
+        while self._queue and self._queue[-1][0]:
+            self._queue.pop()
+        result = self._execute_serialized(seq, dict(payload))
+        if isinstance(result, dict) and result.get("status") == "canceled":
+            self._canceled_observed = True
+            self._closed = True
+            self._resolve_and_clear_pending()
+        return result
+
+    def _ensure_worker_running(self) -> None:
+        if self._worker_task is not None and not self._worker_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._worker_task = loop.create_task(
+            self._run_loop(),
+            name=f"sichuan-progress-writer-{self._job_id}",
+        )
+
+    async def _run_loop(self) -> None:
+        while self._queue:
+            if self._closed:
+                self._resolve_and_clear_pending()
+                return
+            _coalesce, seq, payload, future = self._queue.popleft()
+            try:
+                if self._offload_to_thread:
+                    result = await asyncio.to_thread(
+                        self._execute_serialized, seq, payload
+                    )
+                else:
+                    result = self._execute_serialized(seq, payload)
+                    await asyncio.sleep(0)
+            except Exception:
+                logger.error("批量任务异步进度回写失败: job_id=%s", self._job_id)
+                if future is not None and not future.done():
+                    future.set_result(None)
+                continue
+            if future is not None and not future.done():
+                future.set_result(result)
+            if isinstance(result, dict) and result.get("status") == "canceled":
+                self._canceled_observed = True
+                self._closed = True
+                self._resolve_and_clear_pending()
+                return
+
+    async def flush_now(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """入队不可合并快照并等待后台单消费者按序写完后返回结果。"""
+        if self._closed:
+            return None
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Optional[Dict[str, Any]]] = loop.create_future()
+        self._seq += 1
+        seq = self._seq
+        self._queue.append((False, seq, dict(payload), future))
+        self._ensure_worker_running()
+        return await future
+
+    async def drain(self) -> None:
+        """等待已入队进度全部按序落盘。"""
+        while True:
+            task = self._worker_task
+            if task is None:
+                if not self._queue or self._closed:
+                    return
+                self._ensure_worker_running()
+                task = self._worker_task
+                if task is None:
+                    return
+            await asyncio.shield(task)
+            if not self._queue or self._closed:
+                return
+            self._ensure_worker_running()
+
+    async def close_and_drain(self, *, drop_pending: bool = True) -> None:
+        """关闭写入栅栏，必要时丢弃未发出的中间快照，并等待唯一在途线程写入结束。"""
+        self._closed = True
+        if drop_pending:
+            self._resolve_and_clear_pending()
+        task = self._worker_task
+        cancelled = False
+        while task is not None and not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._resolve_and_clear_pending()
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 @observe_worker_timing
 @diagnostic_job_lifecycle
 @bound_job
@@ -1414,6 +1649,7 @@ async def run_sichuan_workspace_batch_job(
     attempt_kwargs: dict[str, str] = {}
     lease_stop: threading.Event | None = None
     identity_collector: _Luxian0609IdentityCollector | None = None
+    progress_writer: Optional[_OrderedAsyncProgressWriter] = None
     try:
         # HTTP 门禁之外在所有实际质控 Worker 入口统一验签，阻止旧队列或内部调用绕过授权。
         # 不存在的任务及父任务已在上方返回，不触发授权检查。
@@ -1733,6 +1969,11 @@ async def run_sichuan_workspace_batch_job(
                 first_result_source = retry_base_summary["first_result_source"]
         live_buffer = LiveResultBuffer()
         last_live_flush = {"result": 0.0, "phase": 0.0}
+        progress_writer = _OrderedAsyncProgressWriter(
+            job_id=job_id,
+            write_fn=workspace.update_batch_job_progress,
+            offload_to_thread=_workspace_supports_off_loop_writes(workspace),
+        )
         executor_program = 0
         executor_llm = 0
         executor_native = 0
@@ -1960,6 +2201,8 @@ async def run_sichuan_workspace_batch_job(
             }
 
         def _is_cancelled() -> bool:
+            if progress_writer is not None and progress_writer.canceled_observed:
+                return True
             if external_cancellation_check is not None and bool(
                 external_cancellation_check()
             ):
@@ -2211,14 +2454,20 @@ async def run_sichuan_workspace_batch_job(
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
 
-        def _live_items():
+        def _live_items_and_failures():
             rows = live_buffer.combine(all_items)
+            failures = list(all_failed_records)
             if merge_retry_history:
-                rows, _ = merge_failed_rule_retry_results(
-                    base_items=retry_base_items, base_failures=retry_base_failures,
-                    retry_items=rows, retry_failures=[row for row in all_failed_records if row.get("error_phase") != "material_capture"],
+                rows, failures = merge_failed_rule_retry_results(
+                    base_items=retry_base_items,
+                    base_failures=retry_base_failures,
+                    retry_items=rows,
+                    retry_failures=[
+                        row for row in all_failed_records
+                        if row.get("error_phase") != "material_capture"
+                    ],
                 )
-            return rows
+            return rows, failures
 
         def _publish_family(record, executor_key, published):
             nonlocal first_result_latency, first_result_source
@@ -2253,23 +2502,48 @@ async def run_sichuan_workspace_batch_job(
                 return
             live_buffer.add(rows)
             now = time.perf_counter()
-            if last_live_flush["result"] and now - last_live_flush["result"] < 1.0:
+            is_first_live_write = first_result_latency is None and not is_failed_rule_retry
+            if (
+                not is_first_live_write
+                and last_live_flush["result"]
+                and now - last_live_flush["result"] < _LIVE_RESULT_FLUSH_INTERVAL_SECONDS
+            ):
                 return
-            preview = _live_items()
+            preview, preview_failures = _live_items_and_failures()
             processed = int(completed_records_state["count"])
-            result = workspace.update_batch_job_progress(
-                job_id=job_id, **attempt_kwargs, step_key="run", rule_index=0,
-                rule_count=total_rules, processed_records=processed, total_records=total_records,
-                summary_patch={**_build_progress_patch(processed), "stream_state": {
-                    "enabled": True, "kind": "native_executor_phase", "event": "published",
-                    "executor_key": executor_key, "partial_item_count": len(preview),
-                }}, progress_patch=_record_runtime_progress(processed), items=preview,
-            )
-            if result is not None and result.get("status") != "canceled":
-                if first_result_latency is None and not is_failed_rule_retry:
+            live_payload = {
+                "job_id": job_id,
+                **attempt_kwargs,
+                "step_key": "run",
+                "rule_index": 0,
+                "rule_count": total_rules,
+                "processed_records": processed,
+                "total_records": total_records,
+                "summary_patch": {
+                    **_build_progress_patch(processed),
+                    "stream_state": {
+                        "enabled": True,
+                        "kind": "native_executor_phase",
+                        "event": "published",
+                        "executor_key": executor_key,
+                        "partial_item_count": len(preview),
+                    },
+                },
+                "progress_patch": _record_runtime_progress(processed),
+                "items": preview,
+                "failed_records": preview_failures,
+            }
+            if is_first_live_write:
+                # 首条通过正式合同的结果仍立即落盘，确保医生端首结果延迟不退化；
+                # 通过写锁与递增序号与异步写入器严格串行化，防止旧进度乱序覆盖。
+                result = progress_writer.write_sync_serialized(live_payload)
+                if result is not None and result.get("status") != "canceled":
                     first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
                     first_result_source = "validated_family_write"
+                    last_live_flush["result"] = now
+            else:
                 last_live_flush["result"] = now
+                progress_writer.submit(live_payload, coalesce=True)
 
         async def _evaluate_single_record_impl(record: Dict[str, Any]) -> Dict[str, Any]:
             _raise_if_cancelled()
@@ -2400,46 +2674,57 @@ async def run_sichuan_workspace_batch_job(
                             >= trace_state["total_batches"]
                         )
                         now = time.perf_counter()
-                        phase_due = enable_incremental_results and now - last_live_flush["phase"] >= 1.0
+                        phase_interval = (
+                            _LIVE_PHASE_FLUSH_INTERVAL_SECONDS
+                            if total_records > 1
+                            else 1.0
+                        )
+                        phase_due = enable_incremental_results and (
+                            not last_live_flush["phase"]
+                            or now - last_live_flush["phase"] >= phase_interval
+                        )
                         if not should_persist_terminal_state and not phase_due:
                             return
                         trace_state["terminal_state_persisted"] = should_persist_terminal_state
                         last_live_flush["phase"] = now
-                        workspace.update_batch_job_progress(
-                            job_id=job_id,
-                            **attempt_kwargs,
-                            step_key="run",
-                            rule_index=int(trace_state["completed_rule_count"]),
-                            rule_count=int(trace_state["total_rule_count"]),
-                            processed_records=int(completed_records_state["count"]),
-                            total_records=total_records,
-                            summary_patch={
-                                "stream_state": {
-                                    "enabled": True,
-                                    "kind": "native_executor_phase",
-                                    "event": event,
-                                    "executor_key": executor_key,
-                                    "completed_batches": int(
-                                        trace_state["completed_batches"]
-                                    ),
-                                    "total_batches": int(trace_state["total_batches"]),
-                                    "active_executor_keys": sorted(
-                                        trace_state["active_executor_keys"]
-                                    ),
-                                    "record_id": record_id,
+                        progress_writer.submit(
+                            {
+                                "job_id": job_id,
+                                **attempt_kwargs,
+                                "step_key": "run",
+                                "rule_index": int(trace_state["completed_rule_count"]),
+                                "rule_count": int(trace_state["total_rule_count"]),
+                                "processed_records": int(completed_records_state["count"]),
+                                "total_records": total_records,
+                                "summary_patch": {
+                                    "stream_state": {
+                                        "enabled": True,
+                                        "kind": "native_executor_phase",
+                                        "event": event,
+                                        "executor_key": executor_key,
+                                        "completed_batches": int(
+                                            trace_state["completed_batches"]
+                                        ),
+                                        "total_batches": int(trace_state["total_batches"]),
+                                        "active_executor_keys": sorted(
+                                            trace_state["active_executor_keys"]
+                                        ),
+                                        "record_id": record_id,
+                                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                                        "current_rule_count": max(
+                                            0, int((trace or {}).get("rule_count") or 0)
+                                        ),
+                                        "completed_rule_count": int(
+                                            trace_state["completed_rule_count"]
+                                        ),
+                                        "total_rule_count": int(
+                                            trace_state["total_rule_count"]
+                                        ),
+                                    },
                                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                                    "current_rule_count": max(
-                                        0, int((trace or {}).get("rule_count") or 0)
-                                    ),
-                                    "completed_rule_count": int(
-                                        trace_state["completed_rule_count"]
-                                    ),
-                                    "total_rule_count": int(
-                                        trace_state["total_rule_count"]
-                                    ),
                                 },
-                                "updated_at": datetime.now(timezone.utc).isoformat(),
                             },
+                            coalesce=total_records > 1,
                         )
                     except Exception:
                         # 回调数据库失败不能反向影响原生执行或客户结果。
@@ -3643,7 +3928,7 @@ async def run_sichuan_workspace_batch_job(
                                                   and not any(result.get("failed_by_rule", {}).values())),
                             })
 
-        def _merge_record_result(record_result: Dict[str, Any], processed_records_count: int) -> None:
+        async def _merge_record_result(record_result: Dict[str, Any], processed_records_count: int) -> None:
             nonlocal total_tokens
             nonlocal total_prompt_tokens
             nonlocal total_completion_tokens
@@ -3792,7 +4077,17 @@ async def run_sichuan_workspace_batch_job(
             live_buffer.finish(record_result.get("_live_case", ()))
             summary_patch = _build_progress_patch(processed_records_count)
             update_kwargs: Dict[str, Any] = {}
+            now = time.perf_counter()
+            needs_first_result_write = bool(
+                enable_incremental_results
+                and not is_failed_rule_retry
+                and first_result_latency is None
+                and all_items
+            )
             if enable_incremental_results:
+                # 每次对外推进已完成病历数时，必须把对应的有效结果与失败项放在
+                # 同一次持久化载荷中；突发连续完成由 _OrderedAsyncProgressWriter
+                # 自动折叠合并，避免取消后出现计数超前于结果/失败列表。
                 progress_items = live_buffer.combine(all_items)
                 progress_failures = list(all_failed_records)
                 if merge_retry_history:
@@ -3800,7 +4095,10 @@ async def run_sichuan_workspace_batch_job(
                         base_items=retry_base_items,
                         base_failures=retry_base_failures,
                         retry_items=all_items,
-                        retry_failures=[row for row in all_failed_records if row.get("error_phase") != "material_capture"],
+                        retry_failures=[
+                            row for row in all_failed_records
+                            if row.get("error_phase") != "material_capture"
+                        ],
                     )
                 summary_patch = {
                     **summary_patch,
@@ -3816,24 +4114,30 @@ async def run_sichuan_workspace_batch_job(
                     "items": progress_items,
                     "failed_records": progress_failures,
                 }
+                last_live_flush["result"] = now
 
-            write_result = workspace.update_batch_job_progress(
-                job_id=job_id,
+            record_progress_payload = {
+                "job_id": job_id,
                 **attempt_kwargs,
-                step_key="run",
-                rule_index=(len(material_executed_rules) if material_failures else len(output_rule_ids)),
-                rule_count=total_rules,
-                processed_records=processed_records_count,
-                total_records=total_records,
-                summary_patch=summary_patch,
-                progress_patch=_record_runtime_progress(processed_records_count),
+                "step_key": "run",
+                "rule_index": (len(material_executed_rules) if material_failures else len(output_rule_ids)),
+                "rule_count": total_rules,
+                "processed_records": processed_records_count,
+                "total_records": total_records,
+                "summary_patch": summary_patch,
+                "progress_patch": _record_runtime_progress(processed_records_count),
                 **update_kwargs,
-            )
-
-            if (enable_incremental_results and not is_failed_rule_retry and first_result_latency is None and all_items
-                    and write_result is not None and write_result.get("status") != "canceled"):
-                first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
-                first_result_source = "validated_record_write"
+            }
+            if needs_first_result_write:
+                write_result = await progress_writer.flush_now(record_progress_payload)
+                if write_result is not None and write_result.get("status") != "canceled":
+                    first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
+                    first_result_source = "validated_record_write"
+            else:
+                progress_writer.submit(
+                    record_progress_payload,
+                    coalesce=not is_failed_rule_retry and total_records > 1,
+                )
 
         initial_progress_patch = _build_progress_patch(0)
         if enable_incremental_results:
@@ -3883,16 +4187,19 @@ async def run_sichuan_workspace_batch_job(
                     _raise_if_cancelled()
                     active_records_state["count"] += 1
                     processed_count = int(completed_records_state["count"])
-                    workspace.update_batch_job_progress(
-                        job_id=job_id,
-                        **attempt_kwargs,
-                        step_key="run",
-                        rule_index=0,
-                        rule_count=total_rules,
-                        processed_records=processed_count,
-                        total_records=total_records,
-                        summary_patch=_build_progress_patch(processed_count),
-                        progress_patch=_record_runtime_progress(processed_count),
+                    progress_writer.submit(
+                        {
+                            "job_id": job_id,
+                            **attempt_kwargs,
+                            "step_key": "run",
+                            "rule_index": 0,
+                            "rule_count": total_rules,
+                            "processed_records": processed_count,
+                            "total_records": total_records,
+                            "summary_patch": _build_progress_patch(processed_count),
+                            "progress_patch": _record_runtime_progress(processed_count),
+                        },
+                        coalesce=True,
                     )
                     try:
                         return await _evaluate_single_record(record)
@@ -3924,9 +4231,10 @@ async def run_sichuan_workspace_batch_job(
                         _raise_if_cancelled()
                         record_result = done_task.result()
                         completed_count += 1
-                        _merge_record_result(record_result, completed_count)
+                        await _merge_record_result(record_result, completed_count)
             except QCJobCancelled:
                 await _cancel_pending_batch_tasks(tasks)
+                await progress_writer.close_and_drain(drop_pending=True)
                 logger.info("四川批量任务 %s 已取消，停止执行", job_id)
                 return
             except asyncio.CancelledError:
@@ -3934,6 +4242,7 @@ async def run_sichuan_workspace_batch_job(
                 # 已取消后由 finally 等待其余病例继续发起模型调用。先取消全部子任务
                 # 并回收，再把取消传播给进程生命周期 owner。
                 await _cancel_pending_batch_tasks(tasks)
+                await progress_writer.close_and_drain(drop_pending=True)
                 raise
             finally:
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -3941,26 +4250,34 @@ async def run_sichuan_workspace_batch_job(
             for processed_index, record in enumerate(hydrated_records, start=1):
                 active_records_state["count"] = 1
                 processed_count = int(completed_records_state["count"])
-                workspace.update_batch_job_progress(
-                    job_id=job_id,
-                    **attempt_kwargs,
-                    step_key="run",
-                    rule_index=0,
-                    rule_count=total_rules,
-                    processed_records=processed_count,
-                    total_records=total_records,
-                    summary_patch=_build_progress_patch(processed_count),
-                    progress_patch=_record_runtime_progress(processed_count),
+                progress_writer.submit(
+                    {
+                        "job_id": job_id,
+                        **attempt_kwargs,
+                        "step_key": "run",
+                        "rule_index": 0,
+                        "rule_count": total_rules,
+                        "processed_records": processed_count,
+                        "total_records": total_records,
+                        "summary_patch": _build_progress_patch(processed_count),
+                        "progress_patch": _record_runtime_progress(processed_count),
+                    },
+                    coalesce=total_records > 1,
                 )
                 try:
                     _raise_if_cancelled()
                     record_result = await _evaluate_single_record(record)
                 except QCJobCancelled:
+                    await progress_writer.close_and_drain(drop_pending=True)
                     logger.info("四川批量任务 %s 已取消，停止执行", job_id)
                     return
                 finally:
                     active_records_state["count"] = 0
-                _merge_record_result(record_result, processed_index)
+                await _merge_record_result(record_result, processed_index)
+
+        # 所有病历结束后先按序排空中间进度，再关闭异步写入栅栏，防止迟到写入覆盖终态。
+        await progress_writer.drain()
+        await progress_writer.close_and_drain(drop_pending=True)
 
         if material_failures:
             from .material_admission import safe_material_failure
@@ -4416,12 +4733,18 @@ async def run_sichuan_workspace_batch_job(
                 expected_dispatch_generation=None if str(retried_job.get("id") or job_id) != job_id else expected_dispatch_generation,
             )
     except QCJobCancelled:
+        if progress_writer is not None:
+            await progress_writer.close_and_drain(drop_pending=True)
         logger.info("四川规则批量任务 %s 已取消，后台执行已停止", job_id)
     except ProviderConfigurationError:
+        if progress_writer is not None:
+            await progress_writer.close_and_drain(drop_pending=True)
         # Provider/Gateway 身份损坏必须让独立进程失败关闭；不能吞成普通任务
         # 失败后继续消费，也不能回退另一个云 Provider。
         raise
     except Exception as exc:
+        if progress_writer is not None:
+            await progress_writer.close_and_drain(drop_pending=True)
         failure = safe_exception_failure(exc)
         logger.error("四川规则批量任务执行失败: reason_code=%s", failure["reason_code"])
         workspace.fail_batch_job(
@@ -4435,7 +4758,11 @@ async def run_sichuan_workspace_batch_job(
             ),
         )
     finally:
-        if identity_collector is not None:
-            identity_collector.close()
-        if lease_stop is not None:
-            lease_stop.set()
+        try:
+            if progress_writer is not None and not progress_writer.closed:
+                await progress_writer.close_and_drain(drop_pending=True)
+        finally:
+            if identity_collector is not None:
+                identity_collector.close()
+            if lease_stop is not None:
+                lease_stop.set()
