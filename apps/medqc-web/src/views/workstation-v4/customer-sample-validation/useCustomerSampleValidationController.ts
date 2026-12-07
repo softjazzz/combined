@@ -329,6 +329,8 @@ export function useCustomerSampleValidationController() {
   let luxianAggregateRefreshInFlightGeneration: number | null = null
   let luxianAggregatePollTimer: ReturnType<typeof setInterval> | null = null
   let luxianAggregatePollReadFailures = 0
+  const luxianAggregateChildReadFailures = new Map<string, number>()
+  const luxianAggregateChildReadStopped = new Set<string>()
   // 仅缓存聚合子任务经由单任务详情接口拉回的终态完整详情，父任务摘要和普通任务绝不写入此缓存。
   const luxianChildFullDetailCache = new Map<string, SichuanBatchJob>()
 
@@ -3098,6 +3100,8 @@ export function useCustomerSampleValidationController() {
     luxianAggregateParentJobId.value = parentJobId
     luxianAggregateErrorMessage.value = ''
     luxianAggregatePollReadFailures = 0
+    luxianAggregateChildReadFailures.clear()
+    luxianAggregateChildReadStopped.clear()
     if (Array.isArray(initialRunResult?.child_jobs) && initialRunResult.child_jobs.length > 0) {
       luxianAggregateJobs.value = buildLuxianAggregateJobsFromParentJob({
         id: parentJobId,
@@ -3136,8 +3140,13 @@ export function useCustomerSampleValidationController() {
     startLuxianAggregatePolling(generation)
   }
 
-  async function refreshLuxianAggregateJobs(parentJobId?: string, expectedGeneration?: number) {
+  async function refreshLuxianAggregateJobs(
+    parentJobId?: string,
+    expectedGeneration?: number,
+    options?: { manual?: boolean },
+  ) {
     const generation = expectedGeneration ?? luxianAggregateGeneration
+    const isManualRefresh = Boolean(options?.manual ?? expectedGeneration === undefined)
     const effectiveParentJobId = parentJobId || luxianAggregateParentJobId.value
     if (
       pageDisposed ||
@@ -3147,6 +3156,10 @@ export function useCustomerSampleValidationController() {
       (!luxianAggregateJobs.value.length && !effectiveParentJobId)
     ) {
       return
+    }
+    if (isManualRefresh) {
+      luxianAggregateChildReadFailures.clear()
+      luxianAggregateChildReadStopped.clear()
     }
     luxianAggregateRefreshInFlightGeneration = generation
     luxianAggregateLoading.value = true
@@ -3203,8 +3216,13 @@ export function useCustomerSampleValidationController() {
         nextJobs = await Promise.all(
           nextJobs.map(async (item) => {
             if (!item.jobId) return item
+            if (!isManualRefresh && luxianAggregateChildReadStopped.has(item.jobId)) {
+              return item
+            }
             const cachedDetail = luxianChildFullDetailCache.get(item.jobId)
             if (cachedDetail) {
+              luxianAggregateChildReadFailures.delete(item.jobId)
+              luxianAggregateChildReadStopped.delete(item.jobId)
               return {
                 ...item,
                 status: cachedDetail.status,
@@ -3214,11 +3232,24 @@ export function useCustomerSampleValidationController() {
             }
             const result = await getSichuanWorkspaceBatchJob(item.jobId)
             if (!result.success || !result.data) {
+              const failures = (luxianAggregateChildReadFailures.get(item.jobId) || 0) + 1
+              luxianAggregateChildReadFailures.set(item.jobId, failures)
+              const decision = decidePollReadFailure(result.status, failures, result.jobStatus)
+              const detailReason = String(result.message || '').trim()
+              if (decision !== 'retry') {
+                luxianAggregateChildReadStopped.add(item.jobId)
+                return {
+                  ...item,
+                  errorMessage: detailReason ? `详情无法读取：${detailReason}` : '详情无法读取',
+                }
+              }
               return {
                 ...item,
-                errorMessage: result.message || '获取子任务状态失败',
+                errorMessage: detailReason || '获取子任务状态失败',
               }
             }
+            luxianAggregateChildReadFailures.delete(item.jobId)
+            luxianAggregateChildReadStopped.delete(item.jobId)
             if (isCacheableLuxianChildDetail(result.data)) {
               luxianChildFullDetailCache.set(item.jobId, result.data)
             }
@@ -3242,7 +3273,11 @@ export function useCustomerSampleValidationController() {
       luxianAggregateJobs.value = nextJobs
       if (
         !parentStillRunning &&
-        nextJobs.every((item) => !isBatchJobRunning(item.detail || item.status))
+        nextJobs.every(
+          (item) =>
+            !isBatchJobRunning(item.detail || item.status) ||
+            luxianAggregateChildReadStopped.has(item.jobId),
+        )
       ) {
         stopLuxianAggregatePolling()
         await loadPools()
@@ -3294,6 +3329,8 @@ export function useCustomerSampleValidationController() {
     luxianAggregateOpen.value = false
     luxianAggregateParentJobId.value = ''
     luxianAggregateErrorMessage.value = ''
+    luxianAggregateChildReadFailures.clear()
+    luxianAggregateChildReadStopped.clear()
     if (!pageDisposed && currentQcTask.value && isBatchJobRunning(currentQcTask.value)) {
       startCurrentQcTaskPolling(currentQcTask.value.id)
     }
@@ -4005,6 +4042,8 @@ export function useCustomerSampleValidationController() {
     stopSyncJobPolling()
     stopSyncStatusAutoHideTimer()
     luxianChildFullDetailCache.clear()
+    luxianAggregateChildReadFailures.clear()
+    luxianAggregateChildReadStopped.clear()
   }
 
   onBeforeUnmount(disposePage)

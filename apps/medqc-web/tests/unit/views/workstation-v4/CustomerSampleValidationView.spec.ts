@@ -6331,4 +6331,131 @@ describe('CustomerSampleValidationView', () => {
       vi.useRealTimers()
     }
   })
+
+  it('父任务终态且 child_jobs 为空时，子详情返回 404 停止自动补读并展示详情无法读取，不篡改子任务状态且保留手动刷新', async () => {
+    vi.useFakeTimers()
+    try {
+      let parentCalls = 0
+      let childCalls = 0
+      let allowChildSuccess = false
+      getSichuanWorkspaceBatchJob.mockImplementation(async (jobId: string) => {
+        if (jobId === 'parent-fallback-404') {
+          parentCalls += 1
+          if (parentCalls <= 2) {
+            return {
+              success: true,
+              data: {
+                id: 'parent-fallback-404',
+                job_kind: 'parent',
+                status: 'running',
+                scope: 'running',
+                rule_code: 'LX0609',
+                rule_name: '泸县0609总任务',
+                child_job_ids: ['child-missing-404'],
+                child_jobs: [
+                  {
+                    id: 'child-missing-404',
+                    job_kind: 'child',
+                    parent_job_id: 'parent-fallback-404',
+                    status: 'running',
+                    scope: 'running',
+                    rule_code: 'LX0609',
+                    rule_name: '基础时限',
+                    family_key: 'basic_timeliness',
+                    family_name: '基础时限',
+                  },
+                ],
+              },
+            }
+          }
+          return {
+            success: true,
+            data: {
+              id: 'parent-fallback-404',
+              job_kind: 'parent',
+              status: 'completed',
+              scope: 'running',
+              rule_code: 'LX0609',
+              rule_name: '泸县0609总任务',
+              child_job_ids: ['child-missing-404'],
+              child_jobs: [],
+            },
+          }
+        }
+        if (jobId === 'child-missing-404') {
+          childCalls += 1
+          if (!allowChildSuccess) {
+            return {
+              success: false,
+              status: 404,
+              message: '批量任务不存在或无权限',
+            }
+          }
+          return {
+            success: true,
+            data: {
+              id: 'child-missing-404',
+              job_kind: 'child',
+              parent_job_id: 'parent-fallback-404',
+              status: 'completed',
+              scope: 'running',
+              rule_code: 'LX0609',
+              rule_name: '基础时限',
+              family_key: 'basic_timeliness',
+              family_name: '基础时限',
+              total_records: 1,
+              success_count: 1,
+              failed_count: 0,
+              summary: { status_counts: { compliant: 1 } },
+            },
+          }
+        }
+        return { success: false, status: 404, message: 'not found' }
+      })
+
+      const wrapper = await mountView()
+      await flushPromises()
+      const vm = wrapper.vm as unknown as {
+        openBatchJob: (jobId: string) => Promise<void>
+        refreshLuxianAggregateJobs: () => Promise<void>
+        luxianAggregateSortedJobs: Array<{ jobId: string; status: string; errorMessage?: string }>
+      }
+
+      // 1. 打开运行中父任务，子任务先呈现 running
+      await vm.openBatchJob('parent-fallback-404')
+      await flushPromises()
+      await nextTick()
+      expect(parentCalls).toBe(2)
+      expect(childCalls).toBe(0)
+      expect(vm.luxianAggregateSortedJobs[0].status).toBe('running')
+
+      // 2. 下一轮父任务返回 completed 且 child_jobs=[]，触发子详情补读并收到 404
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      await nextTick()
+      expect(parentCalls).toBe(3)
+      expect(childCalls).toBe(1)
+      expect(vm.luxianAggregateSortedJobs[0].status).toBe('running')
+      expect(vm.luxianAggregateSortedJobs[0].errorMessage).toContain('详情无法读取')
+      expect(wrapper.text()).toContain('详情无法读取')
+
+      // 3. 后续定时器不再重复发起父/子 GET
+      await vi.advanceTimersByTimeAsync(9000)
+      await flushPromises()
+      expect(parentCalls).toBe(3)
+      expect(childCalls).toBe(1)
+
+      // 4. 手动刷新仍可重新发起补读并在恢复后更新终态结果
+      allowChildSuccess = true
+      await vm.refreshLuxianAggregateJobs()
+      await flushPromises()
+      await nextTick()
+      expect(parentCalls).toBe(4)
+      expect(childCalls).toBe(2)
+      expect(vm.luxianAggregateSortedJobs[0].status).toBe('completed')
+      expect(vm.luxianAggregateSortedJobs[0].errorMessage || '').toBe('')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
