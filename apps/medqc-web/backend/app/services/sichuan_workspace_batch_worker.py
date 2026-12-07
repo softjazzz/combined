@@ -2178,6 +2178,8 @@ async def run_sichuan_workspace_batch_job(
         record_rule_map_raw = dict(
             failed_rule_retry_scope.get("record_rule_map")
             if is_failed_rule_retry
+            else unprocessed_record_retry_scope.get("record_rule_map")
+            if is_unprocessed_record_retry and unprocessed_record_retry_scope.get("record_rule_map")
             else filters.get("record_rule_map")
             or {}
         )
@@ -2800,7 +2802,7 @@ async def run_sichuan_workspace_batch_job(
             ]
             result_rule_ids = (
                 active_rule_ids
-                if use_luxian_customer_results and is_failed_rule_retry
+                if use_luxian_customer_results and (is_failed_rule_retry or bool(record_rule_map))
                 else output_rule_ids
                 if use_luxian_customer_results
                 else active_rule_ids
@@ -3956,13 +3958,8 @@ async def run_sichuan_workspace_batch_job(
                                 frozen = None
                                 if all(identity) and (is_material_copy(patient_id, visit_id) or material_clinical.configured() or backed_by_pg):
                                     try:
-                                        strict_existing_snapshot = bool(
-                                            is_failed_rule_retry
-                                            or is_material_copy(patient_id, visit_id)
-                                            or (bool(retry_lineage) and not is_unprocessed_record_retry)
-                                        )
                                         frozen = await obtain_for_batch(material_job_id, identity,
-                                            retry=strict_existing_snapshot, cancellation_check=_raise_if_cancelled)
+                                            retry=bool(retry_lineage), cancellation_check=_raise_if_cancelled)
                                     except materials.MaterialSnapshotError as error:
                                         return _material_failed_record(record, identity, str(error), stage="capture")
                                 with materials.activate(frozen):
@@ -4356,6 +4353,9 @@ async def run_sichuan_workspace_batch_job(
                 preserved_items, preserved_failures = merge_failed_rule_retry_results(
                     base_items=retry_base_items, base_failures=retry_base_failures,
                     retry_items=all_items, retry_failures=[row for row in all_failed_records if row.get("error_phase") != "material_capture"])
+            elif is_unprocessed_record_retry:
+                preserved_items = [*unprocessed_base_items, *all_items]
+                preserved_failures = [*unprocessed_base_failures, *all_failed_records]
             workspace.update_batch_job_progress(
                 job_id=job_id, **attempt_kwargs, step_key="failed",
                 rule_index=len(material_executed_rules), rule_count=total_rules,
@@ -4457,6 +4457,10 @@ async def run_sichuan_workspace_batch_job(
                 remaining_record_refs=list(
                     unprocessed_record_retry_scope.get("record_refs") or []
                 ),
+                failed_record_refs=list(
+                    unprocessed_record_retry_scope.get("failed_record_refs") or []
+                ),
+                record_rule_map=unprocessed_record_retry_scope.get("record_rule_map") or None,
             )
             total_records = len(unprocessed_original_case_refs)
             rule_results = merge_failed_rule_retry_rule_results(
@@ -4495,7 +4499,7 @@ async def run_sichuan_workspace_batch_job(
                 for failure in gate_failures
             )
         ):
-            first_failure = safe_failure_projection(all_failed_records[0])
+            first_failure = safe_failure_projection(gate_failures[0])
             # 正式客户结果在任一病例失败时必须停止进入 Canonical，但不能丢失
             # 失败定位信息；否则任务只会留下一个无法调试的“执行失败”。
             failure_diagnostics: list[dict[str, Any]] = []

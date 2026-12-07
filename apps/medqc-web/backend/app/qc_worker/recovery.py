@@ -165,7 +165,7 @@ class WorkerRecovery:
         failure_budget = int(getattr(dispatch, "failure_budget", 0) or 0)
 
         unprocessed_scope = None
-        if has_success and not has_failed_scope:
+        if has_success or has_failed_scope:
             if is_unprocessed_record_retry_budget_exhausted(job, max_attempts=failure_budget):
                 if not self._repository.record_terminal_failure(
                     job_id,
@@ -179,18 +179,18 @@ class WorkerRecovery:
             unprocessed_scope = build_unprocessed_record_retry_scope(
                 job, max_attempts=failure_budget
             )
-            if unprocessed_scope is None:
-                if not self._repository.register_recovery(
-                    job_id,
-                    generation,
-                    recovery_kind="manual_scope_required",
-                    reason_code="saved_results_without_provable_scope",
-                    scope={"saved_result_count": self._saved_result_count(job_id, job)},
-                ):
-                    if self._has_retry_successor(job_id, generation):
-                        return RecoveryOutcome.RETRY_SCHEDULED
-                    raise RuntimeError("manual recovery state was not persisted")
-                return RecoveryOutcome.MANUAL_SCOPE_REQUIRED
+        if has_success and not has_failed_scope and unprocessed_scope is None:
+            if not self._repository.register_recovery(
+                job_id,
+                generation,
+                recovery_kind="manual_scope_required",
+                reason_code="saved_results_without_provable_scope",
+                scope={"saved_result_count": self._saved_result_count(job_id, job)},
+            ):
+                if self._has_retry_successor(job_id, generation):
+                    return RecoveryOutcome.RETRY_SCHEDULED
+                raise RuntimeError("manual recovery state was not persisted")
+            return RecoveryOutcome.MANUAL_SCOPE_REQUIRED
 
         if failure_budget <= 0 or failure_count >= failure_budget:
             if not self._repository.record_terminal_failure(
@@ -210,6 +210,8 @@ class WorkerRecovery:
                 "saved_result_count": self._saved_result_count(job_id, job),
                 "preserved_count": unprocessed_scope["preserved_count"],
                 "remaining_count": unprocessed_scope["remaining_count"],
+                "retryable_partial_count": unprocessed_scope.get("retryable_partial_count", 0),
+                "failed_item_count": len(job.get("failed_records") or []),
             }
         else:
             recovery_kind = "failed_scope" if has_failed_scope else "unstarted"

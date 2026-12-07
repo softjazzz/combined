@@ -122,6 +122,8 @@ def _seed_material_snapshots(
 
 @pytest.fixture
 def resume_storage(monkeypatch: pytest.MonkeyPatch):
+    from app.services.qc_dispatch.repository import QCDispatchRepository
+
     account_engine = _install_retry_account(monkeypatch)
     service = workspace.CustomQCWorkspaceService()
     metadata = sa.MetaData()
@@ -132,10 +134,15 @@ def resume_storage(monkeypatch: pytest.MonkeyPatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
+    dispatch_repo = QCDispatchRepository(factory, jobs, schema=None)
+    dispatch_repo.dispatch_table = dispatch_repo.dispatch_table.to_metadata(metadata, schema=None)
+    dispatch_repo.outbox_table = dispatch_repo.outbox_table.to_metadata(metadata, schema=None)
+    dispatch_repo.archive_table = dispatch_repo.archive_table.to_metadata(metadata, schema=None)
+    metadata.create_all(engine)
     service._batch_job_table = jobs
     service._record_result_envelope_table = envelopes
+    service._qc_dispatch = dispatch_repo
     monkeypatch.setattr(workspace, "_session", factory)
     yield service, engine, jobs, envelopes
     engine.dispose()
@@ -202,6 +209,7 @@ def _build_synthetic_qc_service(
     refs: list[dict[str, str]],
     evaluated_visits: list[str],
     fingerprints_seen: dict[str, str],
+    evaluated_calls: list[tuple[str, tuple[str, ...]]] | None = None,
 ):
     from app.core.settings import Settings
     from app.services.bundles import assembly as material_assembly
@@ -272,7 +280,10 @@ def _build_synthetic_qc_service(
         visit_id = str(bundle.get("visit_id") or kwargs.get("visit_id") or "")
         institute_id = str(bundle.get("institute_id") or kwargs.get("institute_id") or "test-i")
         patient_id = str(bundle.get("patient_id") or kwargs.get("patient_id") or "")
+        rule_ids = tuple(kwargs.get("rule_ids") or _RULE_IDS)
         evaluated_visits.append(visit_id)
+        if evaluated_calls is not None:
+            evaluated_calls.append((visit_id, rule_ids))
         active = materials.current()
         assert active is not None, "补跑必须激活原任务冻结快照"
         fingerprints_seen[visit_id] = active["fingerprint"]
@@ -284,7 +295,7 @@ def _build_synthetic_qc_service(
         return {
             "evaluation_results": [
                 _canonical_item(identity, rule_id)
-                for rule_id in _RULE_IDS
+                for rule_id in rule_ids
             ],
             "token_usage": {"total_tokens": 100, "prompt_tokens": 80, "completion_tokens": 20},
         }
@@ -293,7 +304,15 @@ def _build_synthetic_qc_service(
         visit_id = str(kwargs.get("source_visit_id") or kwargs.get("document_id") or "")
         institute_id = str(kwargs.get("source_institute_id") or "test-i")
         patient_id = str(kwargs.get("source_patient_id") or "")
+        raw_rules = kwargs.get("rules") or ()
+        rule_ids = tuple(
+            str(rule.get("rule_id") or rule.get("rule_code") or "").strip().upper()
+            for rule in raw_rules
+            if isinstance(rule, dict) and str(rule.get("rule_id") or rule.get("rule_code") or "").strip()
+        ) or _RULE_IDS
         evaluated_visits.append(visit_id)
+        if evaluated_calls is not None:
+            evaluated_calls.append((visit_id, rule_ids))
         active = materials.current()
         assert active is not None, "补跑必须激活原任务冻结快照"
         fingerprints_seen[visit_id] = active["fingerprint"]
@@ -305,7 +324,7 @@ def _build_synthetic_qc_service(
         return {
             "evaluation_results": [
                 _canonical_item(identity, rule_id)
-                for rule_id in _RULE_IDS
+                for rule_id in rule_ids
             ],
             "token_usage": {"total_tokens": 100, "prompt_tokens": 80, "completion_tokens": 20},
         }
@@ -892,3 +911,403 @@ async def test_chained_zero_progress_crash_carries_forward_preserved_source_and_
             ).mappings()
         )
     assert env_visits == ["syn-v01", "syn-v02", "syn-v03", "syn-v04", "syn-v05"]
+
+
+@pytest.mark.asyncio
+async def test_partial_failed_case_preserves_valid_rule_items_and_failure_on_resume(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1：A 两条成功、B 一条成功加一条不可重试失败、C 未处理；续跑仅执行 C，新任务保留 5 有效加 1 失败且可回读 B。"""
+    service, engine, jobs, envelopes = resume_storage
+    refs = [_case_ref(1), _case_ref(2), _case_ref(3)]
+    ref_a, ref_b, ref_c = refs
+    job_id = str(uuid.uuid4())
+    fingerprints = _seed_material_snapshots(tmp_path, monkeypatch, job_id=job_id, refs=refs)
+
+    evaluated_visits: list[str] = []
+    fingerprints_seen: dict[str, str] = {}
+    qc_service, runtime_filters = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs,
+        evaluated_visits=evaluated_visits,
+        fingerprints_seen=fingerprints_seen,
+    )
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=job_id,
+        refs=refs,
+        status="queued",
+        extra_filters=runtime_filters,
+    )
+    claim = service.mark_batch_job_running(job_id=job_id)
+    assert isinstance(claim, str)
+
+    fp_a = fingerprints[(ref_a["institute_id"], ref_a["patient_id"], ref_a["visit_id"])]
+    fp_b = fingerprints[(ref_b["institute_id"], ref_b["patient_id"], ref_b["visit_id"])]
+    items = [
+        _canonical_item(ref_a, _RULE_IDS[0], fingerprint=fp_a),
+        _canonical_item(ref_a, _RULE_IDS[1], fingerprint=fp_a),
+        _canonical_item(ref_b, _RULE_IDS[0], fingerprint=fp_b),
+    ]
+    b_failure = {
+        **ref_b,
+        "record_id": ref_b["visit_id"],
+        "record_key": CaseRef.from_mapping(ref_b).as_key(),
+        "rule_id": _RULE_IDS[1],
+        "reason_code": "privacy_guard_blocked",
+        "error_phase": "result_status",
+        "error": "模型请求未通过隐私保护检查。",
+    }
+    service.update_batch_job_progress(
+        job_id=job_id,
+        attempt_filters_json=claim,
+        step_key="run",
+        rule_index=2,
+        rule_count=2,
+        processed_records=2,
+        total_records=3,
+        items=items,
+        failed_records=[b_failure],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.update()
+            .where(jobs.c.id == job_id)
+            .values(updated_at=datetime.utcnow() - timedelta(minutes=10))
+        )
+
+    outcome = qc_sichuan.recover_stale_legacy_luxian_0609_jobs(
+        service,
+        stale_before=datetime.utcnow() - timedelta(minutes=3),
+        submit_job=lambda _jid: None,
+    )
+    assert len(outcome["resumed"]) == 1
+    retry_job_id = outcome["resumed"][0]
+    retry_job = service.get_batch_job_for_processing(job_id=retry_job_id)
+    assert retry_job is not None
+    assert retry_job["filters"]["record_refs"] == [ref_c]
+
+    async def _fake_qc_service():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        retry_job_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service,
+    )
+
+    assert evaluated_visits == ["syn-v03"]
+    final_job = service.get_batch_job_for_processing(job_id=retry_job_id)
+    assert final_job is not None
+    assert final_job["status"] == "failed"
+    assert len(final_job["items"]) == 5
+    assert len(final_job["failed_records"]) == 1
+    assert final_job["failed_records"][0]["visit_id"] == "syn-v02"
+    assert final_job["failed_records"][0]["rule_id"] == _RULE_IDS[1]
+    assert final_job["failed_records"][0]["reason_code"] == "privacy_guard_blocked"
+
+    b_items = [item for item in final_job["items"] if item.get("visit_id") == "syn-v02"]
+    assert len(b_items) == 1
+    assert b_items[0]["rule_id"] == _RULE_IDS[0]
+    assert b_items[0]["case_material_fingerprint"] == fp_b
+
+    # 从新任务可以直接读回 B 的有效项与失败原因。
+    b_latest = service.build_latest_single_record_result_dto(
+        institute_id=ref_b["institute_id"],
+        patient_id=ref_b["patient_id"],
+        visit_id=ref_b["visit_id"],
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+    )
+    assert b_latest["state"] == "ready"
+    assert b_latest["data_origin"] == "saved_partial_task"
+    assert b_latest["job_id"] == retry_job_id
+    assert b_latest["execution_status"] == "partial_failed"
+    assert b_latest["completed_rule_count"] == 1
+    assert b_latest["failed_rule_ids"] == [_RULE_IDS[1]]
+    assert len(b_latest["items"]) == 1
+    assert b_latest["items"][0]["rule_id"] == _RULE_IDS[0]
+
+    # A 和 C 均成功写入新任务的 Canonical Envelope。
+    with engine.connect() as conn:
+        env_visits = sorted(
+            row["visit_id"]
+            for row in conn.execute(
+                sa.select(envelopes.c.visit_id).where(envelopes.c.root_job_id == retry_job_id)
+            ).mappings()
+        )
+    assert env_visits == ["syn-v01", "syn-v03"]
+
+
+@pytest.mark.asyncio
+async def test_unprocessed_retry_fails_closed_when_remaining_case_snapshot_missing(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2：原任务从未为 C 建快照时，续跑必须明确返回 original_task_material_not_retained，且 CDM 读取次数为 0。"""
+    from app.database import clinical_connection as material_clinical
+
+    service, engine, jobs, _envelopes = resume_storage
+    refs = [_case_ref(1), _case_ref(2), _case_ref(3)]
+    job_id = str(uuid.uuid4())
+    # 故意仅给 A、B 预建原任务快照，不为 C 建快照。
+    fingerprints = _seed_material_snapshots(tmp_path, monkeypatch, job_id=job_id, refs=refs[:2])
+
+    evaluated_visits: list[str] = []
+    fingerprints_seen: dict[str, str] = {}
+    qc_service, runtime_filters = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs,
+        evaluated_visits=evaluated_visits,
+        fingerprints_seen=fingerprints_seen,
+    )
+    cdm_read_calls = 0
+
+    def _forbid_cdm(*_args, **_kwargs):
+        nonlocal cdm_read_calls
+        cdm_read_calls += 1
+        raise AssertionError("缺失原快照的续跑绝不允许读取实时 CDM")
+
+    monkeypatch.setattr(case_material_capture, "capture", _forbid_cdm)
+    monkeypatch.setattr(case_material_capture, "_capture_source", _forbid_cdm)
+    monkeypatch.setattr(material_clinical, "submit_capture", _forbid_cdm)
+
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=job_id,
+        refs=refs,
+        status="queued",
+        extra_filters=runtime_filters,
+    )
+    claim = service.mark_batch_job_running(job_id=job_id)
+    assert isinstance(claim, str)
+    items = [
+        _canonical_item(
+            ref,
+            rule_id,
+            fingerprint=fingerprints[(ref["institute_id"], ref["patient_id"], ref["visit_id"])],
+        )
+        for ref in refs[:2]
+        for rule_id in _RULE_IDS
+    ]
+    service.update_batch_job_progress(
+        job_id=job_id,
+        attempt_filters_json=claim,
+        step_key="run",
+        rule_index=2,
+        rule_count=2,
+        processed_records=2,
+        total_records=3,
+        items=items,
+        failed_records=[],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.update()
+            .where(jobs.c.id == job_id)
+            .values(updated_at=datetime.utcnow() - timedelta(minutes=10))
+        )
+
+    outcome = qc_sichuan.recover_stale_legacy_luxian_0609_jobs(
+        service,
+        stale_before=datetime.utcnow() - timedelta(minutes=3),
+        submit_job=lambda _jid: None,
+    )
+    assert len(outcome["resumed"]) == 1
+    retry_job_id = outcome["resumed"][0]
+
+    async def _fake_qc_service():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        retry_job_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service,
+    )
+
+    assert cdm_read_calls == 0
+    assert evaluated_visits == []
+    final_job = service.get_batch_job_for_processing(job_id=retry_job_id)
+    assert final_job is not None
+    assert final_job["status"] == "failed"
+    assert final_job["summary"]["material_failure"]["code"] == "original_task_material_not_retained"
+    assert len(final_job["items"]) == 4
+    assert any(
+        row.get("visit_id") == "syn-v03"
+        and row.get("reason_code") == "original_task_material_not_retained"
+        for row in final_job["failed_records"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_mq_worker_recovery_mixed_failed_and_unprocessed_includes_c_and_respects_b_policy(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2：MQ WorkerRecovery 遇到明确失败项 B 与未处理病例 C 并存时，将 C 纳入恢复且 B 遵守各自重试策略。"""
+    service, engine, jobs, envelopes = resume_storage
+    dispatch_repo = service._qc_dispatch
+
+    def _seed_failed_mq_dispatch(job_id: str, failure_budget: int = 3) -> None:
+        with workspace._session() as session:
+            dispatch_repo.add_dispatch(session, job_id=job_id, mode="rabbitmq", enqueue_leaf=False)
+            session.execute(
+                sa.update(dispatch_repo.dispatch_table)
+                .where(dispatch_repo.dispatch_table.c.job_id == job_id)
+                .values(status="failed", failure_count=1, failure_budget=failure_budget)
+            )
+            session.commit()
+
+    def _successor_id(source_job_id: str) -> str:
+        rec = dispatch_repo.get_dispatch(source_job_id)
+        assert rec is not None and rec.recovery_scope_json
+        return json.loads(rec.recovery_scope_json)["retry_job_id"]
+
+    # 子场景 1：B 为不可重试失败（privacy_guard_blocked），C 未处理 -> 仅恢复 C，B 不被重跑且保留有效项。
+    refs_1 = [_case_ref(1), _case_ref(2), _case_ref(3)]
+    ref_a1, ref_b1, ref_c1 = refs_1
+    job_1 = str(uuid.uuid4())
+    fps_1 = _seed_material_snapshots(tmp_path / "m1", monkeypatch, job_id=job_1, refs=refs_1)
+    eval_visits_1: list[str] = []
+    eval_calls_1: list[tuple[str, tuple[str, ...]]] = []
+    qc_service_1, runtime_filters_1 = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs_1,
+        evaluated_visits=eval_visits_1,
+        fingerprints_seen={},
+        evaluated_calls=eval_calls_1,
+    )
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=job_1,
+        refs=refs_1,
+        status="failed",
+        extra_filters={**runtime_filters_1, "qc_dispatch": {"schema_version": 1, "mode": "rabbitmq"}},
+        items=[
+            _canonical_item(ref_a1, _RULE_IDS[0], fingerprint=fps_1[(ref_a1["institute_id"], ref_a1["patient_id"], ref_a1["visit_id"])]),
+            _canonical_item(ref_a1, _RULE_IDS[1], fingerprint=fps_1[(ref_a1["institute_id"], ref_a1["patient_id"], ref_a1["visit_id"])]),
+            _canonical_item(ref_b1, _RULE_IDS[0], fingerprint=fps_1[(ref_b1["institute_id"], ref_b1["patient_id"], ref_b1["visit_id"])]),
+        ],
+        failed_records=[
+            {
+                **ref_b1,
+                "record_id": ref_b1["visit_id"],
+                "record_key": CaseRef.from_mapping(ref_b1).as_key(),
+                "rule_id": _RULE_IDS[1],
+                "reason_code": "privacy_guard_blocked",
+                "error_phase": "result_status",
+            }
+        ],
+        summary={"execution_status": "partial_failed", "stale_attempt": True},
+    )
+    _seed_failed_mq_dispatch(job_1)
+
+    outcome_1 = WorkerRecovery(repository=dispatch_repo, workspace=service).recover_failed_job(job_1)
+    assert outcome_1 == RecoveryOutcome.RETRY_SCHEDULED
+    rec_1 = dispatch_repo.get_dispatch(job_1)
+    assert rec_1 is not None
+    assert rec_1.recovery_kind == "unprocessed_records"
+    retry_1_id = _successor_id(job_1)
+    retry_1 = service.get_batch_job_for_processing(job_id=retry_1_id)
+    assert retry_1 is not None
+    assert retry_1["filters"]["record_refs"] == [ref_c1]
+
+    # 子场景 2：B 为可重试失败（model_timeout），C 未处理 -> 恢复计划同时纳入 C（全规则）与 B（仅失败规则 R2），A 与 B.R1 均 0 调用。
+    refs_2 = [_case_ref(11), _case_ref(12), _case_ref(13)]
+    ref_a2, ref_b2, ref_c2 = refs_2
+    job_2 = str(uuid.uuid4())
+    fps_2 = _seed_material_snapshots(tmp_path / "m2", monkeypatch, job_id=job_2, refs=refs_2)
+    eval_visits_2: list[str] = []
+    eval_calls_2: list[tuple[str, tuple[str, ...]]] = []
+    qc_service_2, runtime_filters_2 = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs_2,
+        evaluated_visits=eval_visits_2,
+        fingerprints_seen={},
+        evaluated_calls=eval_calls_2,
+    )
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=job_2,
+        refs=refs_2,
+        status="failed",
+        extra_filters={**runtime_filters_2, "qc_dispatch": {"schema_version": 1, "mode": "rabbitmq"}},
+        items=[
+            _canonical_item(ref_a2, _RULE_IDS[0], fingerprint=fps_2[(ref_a2["institute_id"], ref_a2["patient_id"], ref_a2["visit_id"])]),
+            _canonical_item(ref_a2, _RULE_IDS[1], fingerprint=fps_2[(ref_a2["institute_id"], ref_a2["patient_id"], ref_a2["visit_id"])]),
+            _canonical_item(ref_b2, _RULE_IDS[0], fingerprint=fps_2[(ref_b2["institute_id"], ref_b2["patient_id"], ref_b2["visit_id"])]),
+        ],
+        failed_records=[
+            {
+                **ref_b2,
+                "record_id": ref_b2["visit_id"],
+                "record_key": CaseRef.from_mapping(ref_b2).as_key(),
+                "rule_id": _RULE_IDS[1],
+                "reason_code": "model_timeout",
+                "error_phase": "result_status",
+                "retryable": True,
+            }
+        ],
+        summary={"execution_status": "partial_failed", "stale_attempt": True},
+    )
+    _seed_failed_mq_dispatch(job_2)
+
+    outcome_2 = WorkerRecovery(repository=dispatch_repo, workspace=service).recover_failed_job(job_2)
+    assert outcome_2 == RecoveryOutcome.RETRY_SCHEDULED
+    rec_2 = dispatch_repo.get_dispatch(job_2)
+    assert rec_2 is not None
+    assert rec_2.recovery_kind == "unprocessed_records"
+
+    retry_2_id = _successor_id(job_2)
+    retry_2 = service.get_batch_job_for_processing(job_id=retry_2_id)
+    assert retry_2 is not None
+    assert retry_2["filters"]["record_refs"] == [ref_b2, ref_c2]
+    assert retry_2["filters"][UNPROCESSED_RECORD_RETRY_FILTER_KEY]["record_rule_map"] == {
+        CaseRef.from_mapping(ref_b2).as_key(): [_RULE_IDS[1]],
+        CaseRef.from_mapping(ref_c2).as_key(): list(_RULE_IDS),
+    }
+    assert "record_rule_map" not in retry_2["filters"]
+
+    async def _fake_qc_service_2():
+        return qc_service_2
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        retry_2_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service_2,
+    )
+
+    assert dict(eval_calls_2) == {
+        "syn-v12": (_RULE_IDS[1],),
+        "syn-v13": _RULE_IDS,
+    }
+    final_2 = service.get_batch_job_for_processing(job_id=retry_2_id)
+    assert final_2["status"] == "completed"
+    assert final_2["total_records"] == 3
+    assert len(final_2["items"]) == 6
+    assert final_2["failed_records"] == []
+    with engine.connect() as conn:
+        env_visits_2 = sorted(
+            row["visit_id"]
+            for row in conn.execute(
+                sa.select(envelopes.c.visit_id).where(envelopes.c.root_job_id == retry_2_id)
+            ).mappings()
+        )
+    assert env_visits_2 == ["syn-v11", "syn-v12", "syn-v13"]
+    for ref in refs_2:
+        latest = service.build_latest_single_record_result_dto(
+            institute_id=ref["institute_id"],
+            patient_id=ref["patient_id"],
+            visit_id=ref["visit_id"],
+            rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version=workspace.RULE_SET_VERSION,
+        )
+        assert latest["state"] == "ready"
+        assert latest["job_id"] == retry_2_id
+        assert len(latest["items"]) == 2

@@ -1,8 +1,9 @@
 """中断任务的未处理病例补跑范围与结果合并合同。
 
-当批量任务在运行中途崩溃或续约过期、已有部分病例完整落盘但剩余病例尚未处理时，
-本模块仅针对“未处理病例”构建增量补跑范围，复用原任务冻结材料快照（``material_job_id``），
-绝不重跑已完整保存的病例，也不带走已有失败记录（含不可重试失败）的病例。
+当批量任务在运行中途崩溃或续约过期、已有部分病例保存进度但剩余病例尚未处理时，
+本模块仅针对未处理病例（以及混合场景下部分失败病例的可自动重试失败规则）构建增量补跑范围，
+严格复用原任务冻结材料快照（``material_job_id``），绝不重跑已完整保存病例或已成功的规则项，
+同时完整保留部分失败病例原有的有效结果与不可重试失败记录。
 """
 
 from __future__ import annotations
@@ -12,6 +13,10 @@ from typing import Any
 
 from ..case_identity import CaseRef
 from ..qc_execution_errors import task_error_blocks_automatic_retry
+from .failed_rule_retry import (
+    _FAILED_RULE_AUTO_RETRY_PHASES,
+    _automatic_retryable_failure,
+)
 from .partial_record_delivery import select_complete_record_items
 
 
@@ -19,6 +24,7 @@ _LUXIAN_0609_RULE_SET_KEY = "luxian_0609_qc_v1"
 UNPROCESSED_RECORD_RETRY_FILTER_KEY = "unprocessed_record_retry"
 UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION = "unprocessed-record-retry-v1"
 UNPROCESSED_RECORD_AUTO_RETRY_MAX_ATTEMPTS = 3
+_NON_DELIVERED_STATUSES = frozenset({"", "technical_error", "uncertain"})
 
 
 def _normalize_case_refs(raw_refs: Any) -> list[CaseRef]:
@@ -57,10 +63,57 @@ def _previous_unprocessed_scope(filters: Mapping[str, Any]) -> Mapping[str, Any]
     return None
 
 
+def _is_retryable_rule_failure(
+    failure: Mapping[str, Any], *, expected_rule_set: set[str]
+) -> bool:
+    rule_id = _rule_id(failure)
+    if not rule_id or rule_id not in expected_rule_set:
+        return False
+    phase = str(failure.get("error_phase") or "").strip().lower()
+    if phase not in _FAILED_RULE_AUTO_RETRY_PHASES:
+        return False
+    return _automatic_retryable_failure(failure)
+
+
+def _normalize_record_rule_map(
+    raw_map: Mapping[str, Any] | None,
+) -> dict[str, list[str]]:
+    if not isinstance(raw_map, Mapping):
+        return {}
+    normalized: dict[str, list[str]] = {}
+    for raw_key, raw_rules in raw_map.items():
+        key = str(raw_key or "").strip()
+        if not key or not isinstance(raw_rules, Sequence) or isinstance(raw_rules, (str, bytes)):
+            continue
+        rules = list(
+            dict.fromkeys(
+                str(rule or "").strip().upper()
+                for rule in raw_rules
+                if str(rule or "").strip()
+            )
+        )
+        if rules:
+            normalized[key] = rules
+    return normalized
+
+
 def _extract_unprocessed_partition(
     job: Mapping[str, Any],
-) -> tuple[list[CaseRef], list[CaseRef], list[CaseRef], list[CaseRef], list[str], str] | None:
-    """严格拆分原任务冻结病例为：已完整保存、已有失败记录、未处理三类，并返回保存源任务 ID。"""
+    *,
+    include_retryable_failures: bool = True,
+) -> (
+    tuple[
+        list[CaseRef],
+        list[CaseRef],
+        list[CaseRef],
+        list[CaseRef],
+        dict[str, list[str]],
+        list[str],
+        str,
+    ]
+    | None
+):
+    """严格拆分原任务冻结病例为：已完整保存、已有失败记录、未处理三类，并给出可重试规则映射与保存源。"""
 
     if str(job.get("status") or "").strip().lower() != "failed":
         return None
@@ -82,6 +135,7 @@ def _extract_unprocessed_partition(
         return None
     if not expected_rule_ids:
         return None
+    expected_rule_set = set(expected_rule_ids)
 
     prev_scope = _previous_unprocessed_scope(filters)
     if prev_scope is not None:
@@ -100,23 +154,34 @@ def _extract_unprocessed_partition(
     # 链式补跑尚未写出任何进度即再次中断时，直接沿用上一轮已验证的保留边界与保存源。
     if prev_scope is not None and not items and not failures:
         prev_source_job_id = str(prev_scope.get("source_job_id") or "").strip()
-        prev_preserved = _normalize_case_refs(prev_scope.get("preserved_record_refs"))
+        prev_preserved = _normalize_case_refs(prev_scope.get("preserved_record_refs") or [])
         prev_failed = _normalize_case_refs(prev_scope.get("failed_record_refs") or [])
-        prev_remaining = _normalize_case_refs(prev_scope.get("record_refs"))
+        prev_unprocessed = _normalize_case_refs(
+            prev_scope.get("unprocessed_record_refs") or prev_scope.get("record_refs")
+        )
+        prev_rule_map = _normalize_record_rule_map(prev_scope.get("record_rule_map"))
+        retryable_partial_map = {
+            ref.as_key(): prev_rule_map[ref.as_key()]
+            for ref in prev_failed
+            if ref.as_key() in prev_rule_map
+        }
         if (
             prev_source_job_id
-            and prev_preserved
-            and prev_remaining
-            and not (set(prev_preserved) & set(prev_remaining))
+            and (prev_preserved or prev_failed)
+            and prev_unprocessed
+            and not (set(prev_preserved) & set(prev_unprocessed))
+            and not (set(prev_preserved) & set(prev_failed))
+            and not (set(prev_failed) & set(prev_unprocessed))
             and set(prev_preserved).issubset(set(original_refs))
             and set(prev_failed).issubset(set(original_refs))
-            and set(prev_remaining).issubset(set(original_refs))
+            and set(prev_unprocessed).issubset(set(original_refs))
         ):
             return (
                 original_refs,
                 prev_preserved,
                 prev_failed,
-                prev_remaining,
+                prev_unprocessed,
+                retryable_partial_map,
                 expected_rule_ids,
                 prev_source_job_id,
             )
@@ -125,6 +190,7 @@ def _extract_unprocessed_partition(
     # 任一失败项缺少完整病例三坐标时，无法证明未处理边界，必须失败关闭。
     failed_ref_set: set[CaseRef] = set()
     failed_refs_ordered: list[CaseRef] = []
+    retryable_rules_by_ref: dict[str, list[str]] = {}
     for failure in failures:
         if not isinstance(failure, Mapping):
             return None
@@ -134,6 +200,13 @@ def _extract_unprocessed_partition(
         if ref not in failed_ref_set:
             failed_ref_set.add(ref)
             failed_refs_ordered.append(ref)
+        if include_retryable_failures and _is_retryable_rule_failure(
+            failure, expected_rule_set=expected_rule_set
+        ):
+            rule_id = _rule_id(failure)
+            bucket = retryable_rules_by_ref.setdefault(ref.as_key(), [])
+            if rule_id not in bucket:
+                bucket.append(rule_id)
 
     _, complete_refs_raw = select_complete_record_items(
         items=items,
@@ -143,19 +216,28 @@ def _extract_unprocessed_partition(
     original_set = set(original_refs)
     complete_set = {ref for ref in complete_refs_raw if ref in original_set}
     complete_refs_ordered = [ref for ref in original_refs if ref in complete_set]
-    remaining_refs = [
+    unprocessed_refs = [
         ref
         for ref in original_refs
         if ref not in complete_set and ref not in failed_ref_set
     ]
-    if not complete_refs_ordered or not remaining_refs:
+    if (not complete_refs_ordered and not failed_refs_ordered) or not unprocessed_refs:
         return None
+
+    # 保持原规则顺序。
+    ordered_retryable_rules: dict[str, list[str]] = {}
+    for key, rules in retryable_rules_by_ref.items():
+        rule_set = set(rules)
+        ordered = [r for r in expected_rule_ids if r in rule_set]
+        if ordered:
+            ordered_retryable_rules[key] = ordered
 
     return (
         original_refs,
         complete_refs_ordered,
         failed_refs_ordered,
-        remaining_refs,
+        unprocessed_refs,
+        ordered_retryable_rules,
         expected_rule_ids,
         str(job.get("id") or ""),
     )
@@ -198,37 +280,68 @@ def is_unprocessed_record_retry_budget_exhausted(
 
 
 def build_unprocessed_record_retry_scope(
-    job: Mapping[str, Any], *, max_attempts: int | None = None
+    job: Mapping[str, Any],
+    *,
+    max_attempts: int | None = None,
+    include_retryable_failures: bool = True,
 ) -> dict[str, Any] | None:
     """为中断失败的叶子任务构建未处理病例补跑范围。"""
 
-    partition = _extract_unprocessed_partition(job)
+    partition = _extract_unprocessed_partition(
+        job, include_retryable_failures=include_retryable_failures
+    )
     if partition is None:
         return None
     (
         original_refs,
         complete_refs,
         failed_refs,
-        remaining_refs,
-        _expected_rule_ids,
+        unprocessed_refs,
+        retryable_partial_map,
+        expected_rule_ids,
         preserved_source_job_id,
     ) = partition
     previous_attempt, budget = _resolve_attempt_and_budget(job, max_attempts=max_attempts)
     if budget <= 0 or previous_attempt >= budget:
         return None
 
-    return {
+    retryable_partial_refs = [
+        ref for ref in failed_refs if ref.as_key() in retryable_partial_map
+    ]
+    unprocessed_set = set(unprocessed_refs)
+    retryable_partial_set = set(retryable_partial_refs)
+    execution_refs = [
+        ref
+        for ref in original_refs
+        if ref in unprocessed_set or ref in retryable_partial_set
+    ]
+
+    record_rule_map: dict[str, list[str]] = {}
+    if retryable_partial_refs:
+        for ref in execution_refs:
+            key = ref.as_key()
+            if ref in retryable_partial_set:
+                record_rule_map[key] = list(retryable_partial_map[key])
+            else:
+                record_rule_map[key] = list(expected_rule_ids)
+
+    scope: dict[str, Any] = {
         "schema_version": UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION,
         "attempt": previous_attempt + 1,
         "max_attempts": budget,
         "source_job_id": preserved_source_job_id,
         "preserved_record_refs": [ref.as_dict() for ref in complete_refs],
         "failed_record_refs": [ref.as_dict() for ref in failed_refs],
-        "record_refs": [ref.as_dict() for ref in remaining_refs],
+        "unprocessed_record_refs": [ref.as_dict() for ref in unprocessed_refs],
+        "record_refs": [ref.as_dict() for ref in execution_refs],
         "original_record_refs": [ref.as_dict() for ref in original_refs],
         "preserved_count": len(complete_refs),
-        "remaining_count": len(remaining_refs),
+        "remaining_count": len(unprocessed_refs),
+        "retryable_partial_count": len(retryable_partial_refs),
     }
+    if record_rule_map:
+        scope["record_rule_map"] = record_rule_map
+    return scope
 
 
 def extract_preserved_unprocessed_retry_results(
@@ -237,17 +350,29 @@ def extract_preserved_unprocessed_retry_results(
     retry_scope: Mapping[str, Any],
     expected_rule_ids: Sequence[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """从源尝试中仅提取已完整保存病例的有效结果与既有失败项，过滤半截中间结果。"""
+    """从源尝试中提取已完整保存病例与部分失败病例的有效结果及保留失败项，过滤半截中间结果。"""
 
     if retry_scope.get("schema_version") != UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION:
         raise ValueError("unprocessed_record_retry_scope_invalid")
-    preserved_refs = _normalize_case_refs(retry_scope.get("preserved_record_refs"))
-    if not preserved_refs:
+    preserved_refs = _normalize_case_refs(retry_scope.get("preserved_record_refs") or [])
+    failed_refs = _normalize_case_refs(retry_scope.get("failed_record_refs") or [])
+    if not preserved_refs and not failed_refs:
         raise ValueError("unprocessed_record_retry_preserved_refs_missing")
     preserved_set = set(preserved_refs)
-
-    failed_refs = _normalize_case_refs(retry_scope.get("failed_record_refs") or [])
     failed_set = set(failed_refs)
+    if preserved_set & failed_set:
+        raise ValueError("unprocessed_record_retry_scope_invalid")
+
+    expected_rule_set = {
+        str(rule_id or "").strip().upper()
+        for rule_id in expected_rule_ids
+        if str(rule_id or "").strip()
+    }
+    record_rule_map = _normalize_record_rule_map(retry_scope.get("record_rule_map"))
+    retrying_pairs: set[tuple[str, str, str, str]] = set()
+    for ref in failed_refs:
+        for rule_id in record_rule_map.get(ref.as_key(), ()):
+            retrying_pairs.add((*ref, rule_id))
 
     source_items = list(source_job.get("items") or [])
     source_failures = list(source_job.get("failed_records") or [])
@@ -256,19 +381,51 @@ def extract_preserved_unprocessed_retry_results(
         failures=source_failures,
         expected_rule_ids=expected_rule_ids,
     )
-    if not preserved_set.issubset(set(complete_refs)):
+    if preserved_set and not preserved_set.issubset(set(complete_refs)):
         raise ValueError("unprocessed_record_retry_preserved_results_incomplete")
 
-    preserved_items = [
+    preserved_items: list[dict[str, Any]] = [
         dict(item)
         for item in complete_items
         if CaseRef.from_mapping(item) in preserved_set
     ]
-    preserved_failures = [
-        dict(failure)
-        for failure in source_failures
-        if isinstance(failure, Mapping) and CaseRef.from_mapping(failure) in failed_set
-    ]
+
+    all_failed_pairs: set[tuple[str, str, str, str]] = set()
+    preserved_failures: list[dict[str, Any]] = []
+    for failure in source_failures:
+        if not isinstance(failure, Mapping):
+            continue
+        ref = CaseRef.from_mapping(failure)
+        if ref not in failed_set:
+            continue
+        rule_id = _rule_id(failure)
+        pair = (*ref, rule_id)
+        if rule_id:
+            all_failed_pairs.add(pair)
+        if rule_id and pair in retrying_pairs:
+            # 属于本轮可自动重试的失败规则，将在本轮重新执行，不再作为旧失败保留。
+            continue
+        preserved_failures.append(dict(failure))
+
+    seen_partial_keys: set[tuple[str, str, str, str]] = set()
+    for raw_item in source_items:
+        if not isinstance(raw_item, Mapping):
+            continue
+        ref = CaseRef.from_mapping(raw_item)
+        if ref not in failed_set:
+            continue
+        rule_id = _rule_id(raw_item)
+        status = str(raw_item.get("status") or "").strip().lower()
+        if not rule_id or rule_id not in expected_rule_set or status in _NON_DELIVERED_STATUSES:
+            continue
+        pair = (*ref, rule_id)
+        if pair in all_failed_pairs or pair in retrying_pairs:
+            continue
+        if pair in seen_partial_keys:
+            raise ValueError("unprocessed_record_retry_duplicate_item")
+        seen_partial_keys.add(pair)
+        preserved_items.append(dict(raw_item))
+
     return preserved_items, preserved_failures
 
 
@@ -280,13 +437,29 @@ def merge_unprocessed_record_retry_results(
     retry_failures: Sequence[Mapping[str, Any]],
     preserved_record_refs: Sequence[Mapping[str, Any]],
     remaining_record_refs: Sequence[Mapping[str, Any]],
+    failed_record_refs: Sequence[Mapping[str, Any]] = (),
+    record_rule_map: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """把原已完整保存的病例与本轮补跑病例严格合并，禁止改写原病例或引入越界项。"""
+    """把原已保存的有效结果与本轮补跑结果严格合并，禁止改写原已成功项或引入越界项。"""
 
     preserved_set = set(_normalize_case_refs(list(preserved_record_refs)))
+    failed_set = set(_normalize_case_refs(list(failed_record_refs))) if failed_record_refs else set()
     remaining_set = set(_normalize_case_refs(list(remaining_record_refs)))
-    if not preserved_set or not remaining_set or preserved_set & remaining_set:
+    if (
+        (not preserved_set and not failed_set)
+        or not remaining_set
+        or (preserved_set & remaining_set)
+        or (preserved_set & failed_set)
+    ):
         raise ValueError("unprocessed_record_retry_scope_invalid")
+
+    normalized_rule_map = _normalize_record_rule_map(record_rule_map)
+    partial_retry_refs = failed_set & remaining_set
+    for ref in partial_retry_refs:
+        if not normalized_rule_map.get(ref.as_key()):
+            raise ValueError("unprocessed_record_retry_scope_invalid")
+
+    preserved_allowed_refs = preserved_set | failed_set
 
     merged_items: list[dict[str, Any]] = []
     seen_item_keys: set[tuple[str, str, str, str]] = set()
@@ -294,7 +467,9 @@ def merge_unprocessed_record_retry_results(
         item = dict(raw)
         ref = CaseRef.from_mapping(item)
         key = _result_key(item)
-        if ref not in preserved_set or not all(key):
+        if ref not in preserved_allowed_refs or not all(key):
+            raise ValueError("unprocessed_record_retry_preserved_item_invalid")
+        if ref in partial_retry_refs and key[3] in set(normalized_rule_map.get(ref.as_key(), ())):
             raise ValueError("unprocessed_record_retry_preserved_item_invalid")
         if key in seen_item_keys:
             raise ValueError("unprocessed_record_retry_duplicate_item")
@@ -307,17 +482,36 @@ def merge_unprocessed_record_retry_results(
         key = _result_key(item)
         if ref not in remaining_set or not all(key):
             raise ValueError("unprocessed_record_retry_out_of_scope_item")
+        if ref in partial_retry_refs and key[3] not in set(normalized_rule_map.get(ref.as_key(), ())):
+            raise ValueError("unprocessed_record_retry_out_of_scope_item")
         if key in seen_item_keys:
             raise ValueError("unprocessed_record_retry_duplicate_item")
         seen_item_keys.add(key)
         merged_items.append(item)
 
-    merged_failures: list[dict[str, Any]] = [dict(row) for row in preserved_failures]
+    merged_failures: list[dict[str, Any]] = []
+    for raw in preserved_failures:
+        failure = dict(raw)
+        ref = CaseRef.from_mapping(failure)
+        if failed_set and ref not in failed_set:
+            raise ValueError("unprocessed_record_retry_preserved_failure_invalid")
+        rule_id = _rule_id(failure)
+        if rule_id and (*ref, rule_id) in seen_item_keys:
+            raise ValueError("unprocessed_record_retry_item_failure_conflict")
+        merged_failures.append(failure)
+
     for raw in retry_failures:
         failure = dict(raw)
         ref = CaseRef.from_mapping(failure)
         if ref not in remaining_set:
             raise ValueError("unprocessed_record_retry_out_of_scope_failure")
+        rule_id = _rule_id(failure)
+        if ref in partial_retry_refs and rule_id and rule_id not in set(
+            normalized_rule_map.get(ref.as_key(), ())
+        ):
+            raise ValueError("unprocessed_record_retry_out_of_scope_failure")
+        if rule_id and (*ref, rule_id) in seen_item_keys:
+            raise ValueError("unprocessed_record_retry_item_failure_conflict")
         merged_failures.append(failure)
 
     return merged_items, merged_failures

@@ -123,9 +123,36 @@ from .qc_workspace.failed_rule_retry import (
 )
 from .qc_workspace.unprocessed_record_retry import (
     UNPROCESSED_RECORD_RETRY_FILTER_KEY,
+    UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION,
     build_unprocessed_record_retry_scope,
     is_unprocessed_record_retry_budget_exhausted,
 )
+
+
+def _saved_partial_candidate_case_refs(filters: Mapping[str, Any]) -> set[CaseRef]:
+    """返回部分失败读模型认可的持久三坐标集合（含未处理病例补跑的原始冻结病例）。"""
+
+    result: set[CaseRef] = set()
+    raw_refs = filters.get("record_refs")
+    if isinstance(raw_refs, list):
+        for ref in raw_refs:
+            if isinstance(ref, Mapping):
+                parsed = CaseRef.from_mapping(ref)
+                if all(parsed):
+                    result.add(parsed)
+    unprocessed_scope = filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY)
+    if (
+        isinstance(unprocessed_scope, Mapping)
+        and unprocessed_scope.get("schema_version") == UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION
+    ):
+        original_refs = unprocessed_scope.get("original_record_refs")
+        if isinstance(original_refs, list):
+            for ref in original_refs:
+                if isinstance(ref, Mapping):
+                    parsed = CaseRef.from_mapping(ref)
+                    if all(parsed):
+                        result.add(parsed)
+    return result
 from .sample_validation_rule_sets import LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
 from .qc_reference_catalog_service import activate_task_reference_catalogs
 from .bundles.emr_view import load_bundle_documents
@@ -4712,10 +4739,8 @@ class CustomQCWorkspaceService:
                 if row["id"] in canonical_job_ids:
                     continue
                 # SQL 仅作就诊号预筛；无 Envelope 时必须由持久三坐标证明归属。
-                refs = filters.get("record_refs")
-                if not isinstance(refs, list) or case_ref not in {
-                    CaseRef.from_mapping(ref) for ref in refs if isinstance(ref, Mapping)
-                }:
+                candidate_refs = _saved_partial_candidate_case_refs(filters)
+                if not candidate_refs or case_ref not in candidate_refs:
                     continue
             try:
                 scope = saved_record_rule_scope(filters, case_ref)
@@ -5409,10 +5434,7 @@ class CustomQCWorkspaceService:
                     ):
                         current_jobs_by_visit.setdefault(visit_id, []).append(job)
                 if include_latest_partial and _safe_text(job.get("status")).lower() == "failed":
-                    for raw_ref in filters_dict.get("record_refs") or []:
-                        if not isinstance(raw_ref, Mapping):
-                            continue
-                        exact_ref = CaseRef.from_mapping(raw_ref)
+                    for exact_ref in _saved_partial_candidate_case_refs(filters_dict):
                         identity = tuple(exact_ref)
                         if (
                             all(exact_ref)
@@ -6669,11 +6691,8 @@ class CustomQCWorkspaceService:
                 # 行锁内复核；已登记的恢复意图不能覆盖后保存的任务级拒绝。
                 if task_error_blocks_automatic_retry(current.get("summary")):
                     return None
-            retry_scope_result = build_failed_rule_retry_scope(
-                current, automatic_only=automatic
-            )
             unprocessed_scope: Optional[Dict[str, Any]] = None
-            if formal_0609 and retry_scope_result is None:
+            if formal_0609:
                 unprocessed_budget = (
                     dispatch_record.failure_budget if dispatch_record is not None else None
                 )
@@ -6721,6 +6740,11 @@ class CustomQCWorkspaceService:
                             and bool((current.get("summary") or {}).get("stale_attempt"))
                         ):
                             unprocessed_scope = candidate_unprocessed
+            retry_scope_result = (
+                None
+                if unprocessed_scope is not None
+                else build_failed_rule_retry_scope(current, automatic_only=automatic)
+            )
             if automatic and formal_0609 and retry_scope_result is None and unprocessed_scope is None:
                 # 仅持久恢复 owner 已登记的空产出 MQ 失败可自动完整重试。
                 # 请求 filters 不提供恢复权限；任务行锁与原始 attempt CAS 仍在上方裁决。
