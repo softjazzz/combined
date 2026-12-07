@@ -9,11 +9,8 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Sequence as SequenceABC
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
-from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Mapping
-from uuid import UUID
 
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .source_evidence_reader import (
@@ -72,41 +69,10 @@ def _build_material_document_rows(
     return tuple(document_rows)
 
 
-def _is_recursively_cache_safe(value: Any) -> bool:
-    """仅允许不会在 snapshot 创建后被原地改写的行值进入缓存。"""
+def _material_is_owned_immutable(material: SnapshotSourceRows) -> bool:
+    """仅对经 ``SnapshotSourceRows.create()`` 证明行、嵌套值与范围均独占不可变的来源启用缓存。"""
 
-    if type(value) in (
-        type(None),
-        bool,
-        int,
-        float,
-        str,
-        bytes,
-        date,
-        datetime,
-        time,
-        Decimal,
-        UUID,
-    ):
-        return True
-    if type(value) is tuple:
-        return all(_is_recursively_cache_safe(item) for item in value)
-    if type(value) is MappingProxyType:
-        return all(
-            _is_recursively_cache_safe(key)
-            and _is_recursively_cache_safe(item)
-            for key, item in value.items()
-        )
-    return False
-
-
-def _source_rows_are_cache_safe(rows: tuple[Mapping[str, Any], ...]) -> bool:
-    """只复用顶层和嵌套层均不可变的 ``SnapshotSourceRows``。"""
-
-    return all(
-        type(row) is MappingProxyType and _is_recursively_cache_safe(row)
-        for row in rows
-    )
+    return bool(getattr(material, "_owned_immutable", False))
 
 
 def build_material_snapshot_ref(
@@ -221,7 +187,9 @@ class Luxian0609EvidenceMaterialStore:
             )
             if observation.completeness is not expected_completeness:
                 raise ValueError("material completeness does not match snapshot")
-            document_rows = _build_material_document_rows(source_key, material.rows)
+            document_rows = _build_material_document_rows(
+                source_key, material.rows
+            )
             document_refs = tuple(item[0] for item in document_rows)
             expected_snapshot_ref = build_material_snapshot_ref(
                 source_key=source_key,
@@ -234,7 +202,7 @@ class Luxian0609EvidenceMaterialStore:
             if observation.snapshot_ref != expected_snapshot_ref:
                 raise ValueError("material rows do not match snapshot identity")
             frozen[source_key] = material
-            if _source_rows_are_cache_safe(material.rows):
+            if _material_is_owned_immutable(material):
                 document_rows_by_source[source_key] = document_rows
                 if not document_refs or set(document_refs).issubset(snapshot_doc_refs):
                     verified_origin_sources.add(source_key)

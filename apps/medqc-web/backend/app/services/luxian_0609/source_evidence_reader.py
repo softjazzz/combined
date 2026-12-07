@@ -1,13 +1,15 @@
 """LX0609 受控只读来源证据：纯时间/摘要函数与显式有界查询。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 import re
 from types import MappingProxyType
 from typing import Any, Mapping
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.services.bundles import assembly as bundle_assembly
@@ -926,6 +928,68 @@ def parse_luxian_0609_rescue_end_time(value: Any) -> datetime | None:
     return None
 
 
+_IMMUTABLE_SOURCE_SCALAR_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    date,
+    datetime,
+    time,
+    Decimal,
+    UUID,
+)
+
+
+def _freeze_owned_row_value(value: Any) -> tuple[bool, Any]:
+    """在不改变容器语义的前提下冻结可安全缓存的行值；发现共享可变对象时返回 False。"""
+    if type(value) in _IMMUTABLE_SOURCE_SCALAR_TYPES:
+        return True, value
+    if type(value) is tuple:
+        frozen_items: list[Any] = []
+        all_owned = True
+        for item in value:
+            ok, frozen_item = _freeze_owned_row_value(item)
+            all_owned = all_owned and ok
+            frozen_items.append(frozen_item)
+        return all_owned, tuple(frozen_items)
+    if type(value) is MappingProxyType:
+        frozen_dict: dict[Any, Any] = {}
+        all_owned = True
+        for key, item in value.items():
+            key_ok, frozen_key = _freeze_owned_row_value(key)
+            val_ok, frozen_val = _freeze_owned_row_value(item)
+            all_owned = all_owned and key_ok and val_ok
+            frozen_dict[frozen_key] = frozen_val
+        return all_owned, MappingProxyType(frozen_dict)
+    return False, value
+
+
+def _freeze_owned_scope_value(value: Any) -> tuple[bool, Any]:
+    if type(value) in _IMMUTABLE_SOURCE_SCALAR_TYPES:
+        return True, value
+    if isinstance(value, Mapping):
+        frozen_dict: dict[Any, Any] = {}
+        all_owned = True
+        for key, item in value.items():
+            key_ok, frozen_key = _freeze_owned_scope_value(key)
+            val_ok, frozen_val = _freeze_owned_scope_value(item)
+            all_owned = all_owned and key_ok and val_ok
+            frozen_dict[frozen_key] = frozen_val
+        return all_owned, MappingProxyType(frozen_dict)
+    if isinstance(value, (list, tuple)):
+        frozen_items: list[Any] = []
+        all_owned = True
+        for item in value:
+            ok, frozen_item = _freeze_owned_scope_value(item)
+            all_owned = all_owned and ok
+            frozen_items.append(frozen_item)
+        return all_owned, tuple(frozen_items)
+    return False, value
+
+
 @dataclass(frozen=True)
 class SnapshotSourceRows:
     """provider 内部读取结果；raw rows 不得进入客户或 safe summary。"""
@@ -935,6 +999,12 @@ class SnapshotSourceRows:
     truncated: bool
     limit_rows: int
     material_scope: Mapping[str, Any] | None = None
+    _owned_immutable: bool = field(
+        default=False,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     @classmethod
     def create(
@@ -960,25 +1030,36 @@ class SnapshotSourceRows:
             raise ValueError("truncated snapshot rows cannot be empty")
         if not all(isinstance(row, Mapping) for row in raw_rows):
             raise TypeError("snapshot rows must contain mappings")
-        frozen_rows = tuple(MappingProxyType(dict(row)) for row in raw_rows)
+        rows_owned = True
+        frozen_row_list: list[Mapping[str, Any]] = []
+        for row in raw_rows:
+            cloned_row: dict[Any, Any] = {}
+            for key, value in row.items():
+                key_ok, frozen_key = _freeze_owned_row_value(key)
+                val_ok, frozen_val = _freeze_owned_row_value(value)
+                rows_owned = rows_owned and key_ok and val_ok
+                cloned_row[frozen_key] = frozen_val
+            frozen_row_list.append(MappingProxyType(cloned_row))
+        frozen_rows = tuple(frozen_row_list)
         if material_scope is None:
             from ..automatic_material_scope import source_scope
             material_scope = source_scope(normalized_source)
-        return cls(
+        scope_owned, frozen_scope = _freeze_owned_scope_value(material_scope)
+        instance = cls(
             source_key=normalized_source,
             rows=frozen_rows,
             truncated=truncated,
             limit_rows=limit_rows,
-            material_scope=_freeze_scope(material_scope),
+            material_scope=frozen_scope,
         )
+        if rows_owned and scope_owned:
+            object.__setattr__(instance, "_owned_immutable", True)
+        return instance
 
 
 def _freeze_scope(value):
-    if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze_scope(item) for key, item in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_scope(item) for item in value)
-    return value
+    _, frozen = _freeze_owned_scope_value(value)
+    return frozen
 
 
 def canonical_source_evidence(value: Any) -> str:
