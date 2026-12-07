@@ -2454,14 +2454,20 @@ async def run_sichuan_workspace_batch_job(
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
 
-        def _live_items():
+        def _live_items_and_failures():
             rows = live_buffer.combine(all_items)
+            failures = list(all_failed_records)
             if merge_retry_history:
-                rows, _ = merge_failed_rule_retry_results(
-                    base_items=retry_base_items, base_failures=retry_base_failures,
-                    retry_items=rows, retry_failures=[row for row in all_failed_records if row.get("error_phase") != "material_capture"],
+                rows, failures = merge_failed_rule_retry_results(
+                    base_items=retry_base_items,
+                    base_failures=retry_base_failures,
+                    retry_items=rows,
+                    retry_failures=[
+                        row for row in all_failed_records
+                        if row.get("error_phase") != "material_capture"
+                    ],
                 )
-            return rows
+            return rows, failures
 
         def _publish_family(record, executor_key, published):
             nonlocal first_result_latency, first_result_source
@@ -2503,7 +2509,7 @@ async def run_sichuan_workspace_batch_job(
                 and now - last_live_flush["result"] < _LIVE_RESULT_FLUSH_INTERVAL_SECONDS
             ):
                 return
-            preview = _live_items()
+            preview, preview_failures = _live_items_and_failures()
             processed = int(completed_records_state["count"])
             live_payload = {
                 "job_id": job_id,
@@ -2525,6 +2531,7 @@ async def run_sichuan_workspace_batch_job(
                 },
                 "progress_patch": _record_runtime_progress(processed),
                 "items": preview,
+                "failed_records": preview_failures,
             }
             if is_first_live_write:
                 # 首条通过正式合同的结果仍立即落盘，确保医生端首结果延迟不退化；
@@ -4077,46 +4084,37 @@ async def run_sichuan_workspace_batch_job(
                 and first_result_latency is None
                 and all_items
             )
-            attach_incremental_items = bool(
-                enable_incremental_results
-                and (
-                    needs_first_result_write
-                    or is_failed_rule_retry
-                    or total_records <= 1
-                    or processed_records_count >= total_records
-                    or not last_live_flush["result"]
-                    or (now - last_live_flush["result"]) >= _LIVE_RESULT_FLUSH_INTERVAL_SECONDS
-                )
-            )
             if enable_incremental_results:
+                # 每次对外推进已完成病历数时，必须把对应的有效结果与失败项放在
+                # 同一次持久化载荷中；突发连续完成由 _OrderedAsyncProgressWriter
+                # 自动折叠合并，避免取消后出现计数超前于结果/失败列表。
+                progress_items = live_buffer.combine(all_items)
+                progress_failures = list(all_failed_records)
+                if merge_retry_history:
+                    progress_items, progress_failures = merge_failed_rule_retry_results(
+                        base_items=retry_base_items,
+                        base_failures=retry_base_failures,
+                        retry_items=all_items,
+                        retry_failures=[
+                            row for row in all_failed_records
+                            if row.get("error_phase") != "material_capture"
+                        ],
+                    )
                 summary_patch = {
                     **summary_patch,
                     "stream_state": _build_stream_state(record_result, processed_records_count),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
-                if attach_incremental_items:
-                    progress_items = live_buffer.combine(all_items)
-                    progress_failures = list(all_failed_records)
-                    if merge_retry_history:
-                        progress_items, progress_failures = merge_failed_rule_retry_results(
-                            base_items=retry_base_items,
-                            base_failures=retry_base_failures,
-                            retry_items=all_items,
-                            retry_failures=[
-                                row for row in all_failed_records
-                                if row.get("error_phase") != "material_capture"
-                            ],
-                        )
-                    if is_failed_rule_retry:
-                        summary_patch["stream_state"] = {
-                            **dict(summary_patch.get("stream_state") or {}),
-                            "partial_item_count": len(progress_items),
-                        }
-                    update_kwargs = {
-                        "items": progress_items,
-                        "failed_records": progress_failures,
+                if is_failed_rule_retry:
+                    summary_patch["stream_state"] = {
+                        **dict(summary_patch.get("stream_state") or {}),
+                        "partial_item_count": len(progress_items),
                     }
-                    last_live_flush["result"] = now
+                update_kwargs = {
+                    "items": progress_items,
+                    "failed_records": progress_failures,
+                }
+                last_live_flush["result"] = now
 
             record_progress_payload = {
                 "job_id": job_id,

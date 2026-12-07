@@ -237,3 +237,199 @@ def test_workspace_off_loop_write_guard_skips_sqlite_static_pool(
     monkeypatch.setattr(workspace_module, "engine", pg_engine)
     monkeypatch.setattr(workspace_module, "_session", SimpleNamespace(kw={"bind": pg_engine}))
     assert _workspace_supports_off_loop_writes(workspace) is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_second_record_within_throttle_window_preserves_both_results_and_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """三病例验收：A 已保存、B 在 3 秒节流窗口内完成（含有效项与失败项）、C 运行中取消。
+
+    一旦对外可见的 processed_records 推进到 2，取消任务后重开必须同时读回 A 与 B 的有效结果
+    以及 B 的失败原因，不能出现计数超前于结果/失败列表。
+    """
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from app.core.settings import Settings
+    from app.services import sichuan_workspace_batch_worker as worker
+    from app.services.luxian_0609.rule_decision_settings import (
+        capture_luxian_0609_task_runtime,
+        capture_luxian_0609_task_settings,
+        resolve_mainline_rule_decision_settings,
+    )
+    from tests.unit.test_qc_sichuan_batch_throughput import (
+        _ServiceStub,
+        _WorkspaceStub,
+        _luxian_native_settings,
+    )
+
+    rule_ids = ["LX0609-01-01-01", "LX0609-01-02-01"]
+    service = _ServiceStub()
+    service.client.max_parallel_records = 3
+    settings = Settings(
+        _env_file=None,
+        JWT_SECRET="synthetic-atomic-cancel-test",
+        **vars(_luxian_native_settings()),
+    )
+    workspace = _WorkspaceStub()
+    workspace.job["record_ids"] = ["visit-A", "visit-B", "visit-C"]
+    workspace.job["total_records"] = 3
+    workspace.job["filters"] = {
+        "rule_set_key": "luxian_0609_qc_v1",
+        "rule_ids": rule_ids,
+        "selected_rule_ids": rule_ids,
+        "scoped_customer_rule_ids": rule_ids,
+        "sample_pool_id": "SYNTHETIC-POOL-ATOMIC",
+        "validation_mode": "programmatic",
+        "run_mode": "parallel",
+        "record_refs": [
+            {"institute_id": "I", "patient_id": "P-A", "visit_id": "visit-A"},
+            {"institute_id": "I", "patient_id": "P-B", "visit_id": "visit-B"},
+            {"institute_id": "I", "patient_id": "P-C", "visit_id": "visit-C"},
+        ],
+        "lx0609_task_settings": capture_luxian_0609_task_settings(
+            resolve_mainline_rule_decision_settings(settings)
+        ),
+        "lx0609_task_runtime": capture_luxian_0609_task_runtime(service),
+    }
+
+    persisted_state: Dict[str, Any] = {
+        "processed_records": 0,
+        "items": [],
+        "failed_records": [],
+    }
+    persisted_lock = threading.Lock()
+    second_record_persisted = threading.Event()
+    record_a_persisted = threading.Event()
+    canceled = False
+    orig_update = workspace.update_batch_job_progress
+
+    def _update_progress(**kwargs: Any) -> Dict[str, Any]:
+        items = kwargs.pop("items", None)
+        failed_records = kwargs.pop("failed_records", None)
+        orig_update(**kwargs)
+        with persisted_lock:
+            persisted_state["processed_records"] = int(kwargs.get("processed_records") or 0)
+            if items is not None:
+                persisted_state["items"] = deepcopy(items)
+            if failed_records is not None:
+                persisted_state["failed_records"] = deepcopy(failed_records)
+            if persisted_state["processed_records"] >= 1:
+                record_a_persisted.set()
+            if persisted_state["processed_records"] >= 2:
+                second_record_persisted.set()
+        return {"status": "canceled" if canceled else "running"}
+
+    workspace.update_batch_job_progress = _update_progress
+
+    release_b = asyncio.Event()
+    release_c = asyncio.Event()
+    c_started = asyncio.Event()
+
+    def _valid_item(rule_id: str, findings: str) -> Dict[str, Any]:
+        return {
+            "rule_id": rule_id,
+            "rule_code": rule_id,
+            "schema_version": "lx0609-customer-result-v2",
+            "status": "compliant",
+            "result_status": "compliant",
+            "display_status": "compliant",
+            "is_compliant": True,
+            "reason_code": "requirement_within_threshold",
+            "findings": findings,
+        }
+
+    async def _evaluate_bundle(**kwargs: Any) -> Dict[str, Any]:
+        visit_id = str(
+            (kwargs.get("bundle") or {}).get("visit_id")
+            or kwargs.get("visit_id")
+            or ""
+        )
+        if visit_id == "visit-A":
+            return {
+                "evaluation_results": [
+                    _valid_item(rule_ids[0], "病例 A 规则 1 合规"),
+                    _valid_item(rule_ids[1], "病例 A 规则 2 合规"),
+                ],
+                "token_usage": {"total_tokens": 10},
+            }
+        if visit_id == "visit-B":
+            await release_b.wait()
+            return {
+                "evaluation_results": [
+                    _valid_item(rule_ids[0], "病例 B 规则 1 有效结果"),
+                    {
+                        "rule_id": rule_ids[1],
+                        "rule_code": rule_ids[1],
+                        "schema_version": "lx0609-customer-result-v2",
+                        "status": "technical_error",
+                        "result_status": "technical_error",
+                        "is_compliant": None,
+                        "reason_code": "model_invalid_output",
+                        "error": "model_invalid_output",
+                    },
+                ],
+                "token_usage": {"total_tokens": 10},
+            }
+        c_started.set()
+        await release_c.wait()
+        return {"evaluation_results": [], "token_usage": {"total_tokens": 0}}
+
+    service.evaluate_running_final_bundle_input = _evaluate_bundle
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        worker,
+        "get_product_activation_service",
+        lambda: SimpleNamespace(enforce=lambda: None),
+    )
+
+    async def _provider():
+        return service
+
+    worker_task = asyncio.create_task(
+        worker.run_sichuan_workspace_batch_job(
+            workspace.job["id"],
+            workspace=workspace,
+            qc_service_provider=_provider,
+            record_concurrency_limit=3,
+            external_cancellation_check=lambda: canceled,
+        )
+    )
+
+    # 先等 A 持久化（开启 3 秒节流窗口）且 C 已进入运行，再立即放行 B（落在 3 秒窗口内）。
+    await asyncio.wait_for(c_started.wait(), timeout=5.0)
+    for _ in range(250):
+        if record_a_persisted.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert record_a_persisted.is_set()
+
+    release_b.set()
+    for _ in range(250):
+        if second_record_persisted.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert second_record_persisted.is_set(), "B 完成后 processed_records 应推进到 2"
+
+    # 看到已完成 2 份后取消任务，释放 C 并等待 worker 安全退出。
+    canceled = True
+    workspace.job["status"] = "canceled"
+    release_c.set()
+    await asyncio.wait_for(worker_task, timeout=5.0)
+
+    with persisted_lock:
+        final_processed = persisted_state["processed_records"]
+        final_items = list(persisted_state["items"])
+        final_failures = list(persisted_state["failed_records"])
+
+    assert final_processed == 2
+    saved_item_pairs = {(row.get("visit_id"), row.get("rule_id")) for row in final_items}
+    assert ("visit-A", rule_ids[0]) in saved_item_pairs
+    assert ("visit-A", rule_ids[1]) in saved_item_pairs
+    assert ("visit-B", rule_ids[0]) in saved_item_pairs
+    assert any(
+        row.get("visit_id") == "visit-B"
+        and row.get("rule_id") == rule_ids[1]
+        and row.get("reason_code") == "model_invalid_output"
+        for row in final_failures
+    )
