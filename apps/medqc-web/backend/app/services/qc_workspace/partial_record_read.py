@@ -94,13 +94,15 @@ class SavedPartialRecordBatch:
     items: dict[CaseRef, list[dict[str, Any]]]
     failures: dict[CaseRef, list[Mapping[str, Any]]]
     preparation_identities_valid: bool
+    stale_interrupted: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> SavedPartialRecordBatch:
         try:
             summary = json.loads(row["summary_json"])
             items = json.loads(row["items_json"])
-            failures = json.loads(row["failed_records_json"])
+            raw_failures = row.get("failed_records_json")
+            failures = json.loads(raw_failures) if raw_failures is not None else []
         except (TypeError, ValueError):
             raise ValueError("saved_partial_result_invalid") from None
         if not (isinstance(summary, dict) and isinstance(items, list) and isinstance(failures, list)):
@@ -118,7 +120,13 @@ class SavedPartialRecordBatch:
                 raise ValueError("saved_partial_failure_invalid")
             failures_by_ref.setdefault(ref, []).append(failure)
             exact_identities = exact_identities and _has_exact_preparation_identity(failure)
-        return cls(isinstance(summary.get("rule_results"), list), items_by_ref, failures_by_ref, exact_identities)
+        return cls(
+            isinstance(summary.get("rule_results"), list),
+            items_by_ref,
+            failures_by_ref,
+            exact_identities,
+            bool(summary.get("stale_attempt")),
+        )
 
     def read(
         self, *, ref: CaseRef, expected_rules: list[str], projection_key: str,
@@ -130,11 +138,13 @@ class SavedPartialRecordBatch:
             preparation_failure = _record_material_preparation_failure(items, failures, ref)
             if preparation_failure:
                 return {**preparation_failure, "items": []}
-        if not self.has_rule_results:
+        allow_complete_stale = bool(self.stale_interrupted and items and not failures)
+        if not self.has_rule_results and not allow_complete_stale:
             raise ValueError("saved_partial_result_invalid")
         return _project_saved_partial_record(
             items=items, failures=failures, ref=ref, expected_rules=expected_rules,
             projection_key=projection_key, projector=projector,
+            allow_complete_stale_record=allow_complete_stale,
         )
 
 
@@ -155,9 +165,10 @@ def read_saved_partial_record(
     projector: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
     """从顶层权威成功项校验同病例、同范围；不重判、不拼接其他轮次。"""
+    stale_interrupted = isinstance(summary, Mapping) and bool(summary.get("stale_attempt"))
     if (
         not isinstance(summary, Mapping)
-        or not isinstance(summary.get("rule_results"), list)
+        or (not isinstance(summary.get("rule_results"), list) and not stale_interrupted)
         or not isinstance(items, list)
         or not isinstance(failures, list)
     ):
@@ -174,9 +185,13 @@ def read_saved_partial_record(
             raise ValueError("saved_partial_failure_invalid")
         if CaseRef.from_mapping(failure) == ref:
             matching_failures.append(failure)
+    allow_complete_stale = bool(stale_interrupted and rows and not matching_failures)
+    if not isinstance(summary.get("rule_results"), list) and not allow_complete_stale:
+        raise ValueError("saved_partial_result_invalid")
     return _project_saved_partial_record(
         items=rows, failures=matching_failures, ref=ref, expected_rules=expected_rules,
         projection_key=projection_key, projector=projector,
+        allow_complete_stale_record=allow_complete_stale,
     )
 
 
@@ -184,6 +199,7 @@ def _project_saved_partial_record(
     *, items: list[dict[str, Any]], failures: list[Mapping[str, Any]], ref: CaseRef,
     expected_rules: list[str], projection_key: str,
     projector: Callable[[dict[str, Any]], dict[str, Any]],
+    allow_complete_stale_record: bool = False,
 ) -> dict[str, Any]:
     for item in items:
         rule_id = str(item.get("rule_id") or item.get("rule_code") or "").strip().upper()
@@ -203,8 +219,16 @@ def _project_saved_partial_record(
         # 失败详情只暴露规则身份，不输出原始异常或患者坐标。
         safe_failures.append({"rule_id": rule_id})
     delivered = {str(item.get("rule_id") or item.get("rule_code")) for item in items}
-    if (not failed_rules or delivered & set(failed_rules)
-            or delivered | set(failed_rules) != set(expected_rules)):
+    is_complete_stale_record = (
+        allow_complete_stale_record
+        and not failed_rules
+        and delivered == set(expected_rules)
+    )
+    if not is_complete_stale_record and (
+        not failed_rules
+        or delivered & set(failed_rules)
+        or delivered | set(failed_rules) != set(expected_rules)
+    ):
         raise ValueError("saved_partial_scope_invalid")
     record_ref = keyed_ref("rec", ref.as_key(), hmac_key=projection_key)
     projected = []
@@ -218,7 +242,10 @@ def _project_saved_partial_record(
         projected.append(public)
     return {
         "record_ref": record_ref, "items": projected,
-        "execution_status": "partial_failed" if items else "failed",
+        "execution_status": (
+            "completed" if is_complete_stale_record
+            else ("partial_failed" if items else "failed")
+        ),
         "failed_rule_ids": failed_rules, "failed_rule_count": len(failed_rules),
         "failed_rules": safe_failures, "completed_rule_count": len(items),
     }

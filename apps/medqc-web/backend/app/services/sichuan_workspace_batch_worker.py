@@ -114,6 +114,12 @@ from .qc_workspace.failed_rule_retry import (
     merge_failed_rule_retry_results,
     merge_failed_rule_retry_rule_results,
 )
+from .qc_workspace.unprocessed_record_retry import (
+    UNPROCESSED_RECORD_RETRY_FILTER_KEY,
+    UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION,
+    extract_preserved_unprocessed_retry_results,
+    merge_unprocessed_record_retry_results,
+)
 from .qc_dispatch.contracts import qc_dispatch_mode_from_filters
 
 logger = logging.getLogger(__name__)
@@ -1717,6 +1723,58 @@ async def run_sichuan_workspace_batch_job(
         ):
             raise TaskExecutionContractError("task_scope_invalid", "失败规则超出原任务冻结范围，请新建质控任务")
         retry_lineage = filters.get("retry_lineage") if isinstance(filters.get("retry_lineage"), dict) else {}
+        unprocessed_record_retry_scope = (
+            dict(filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY) or {})
+            if isinstance(filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY), dict)
+            else {}
+        )
+        is_unprocessed_record_retry = (
+            not is_failed_rule_retry
+            and unprocessed_record_retry_scope.get("schema_version")
+            == UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION
+        )
+        unprocessed_base_items: List[Dict[str, Any]] = []
+        unprocessed_base_failures: List[Dict[str, Any]] = []
+        unprocessed_original_case_refs: List[CaseRef] = []
+        if is_unprocessed_record_retry:
+            source_job_id = str(
+                unprocessed_record_retry_scope.get("source_job_id")
+                or retry_lineage.get("source_job_id")
+                or ""
+            ).strip()
+            source_job = (
+                workspace.get_batch_job_for_processing(job_id=source_job_id)
+                if source_job_id
+                else None
+            )
+            if not isinstance(source_job, dict):
+                raise TaskExecutionContractError(
+                    "unprocessed_retry_source_unavailable",
+                    "未处理病例补跑无法读取原任务已保存结果，请新建质控任务",
+                )
+            try:
+                unprocessed_base_items, unprocessed_base_failures = (
+                    extract_preserved_unprocessed_retry_results(
+                        source_job=source_job,
+                        retry_scope=unprocessed_record_retry_scope,
+                        expected_rule_ids=filters["scoped_customer_rule_ids"],
+                    )
+                )
+            except ValueError as exc:
+                raise TaskExecutionContractError(
+                    str(exc),
+                    "未处理病例补跑无法校验原任务已保存结果，请新建质控任务",
+                ) from None
+            unprocessed_original_case_refs = [
+                CaseRef.from_mapping(ref)
+                for ref in list(unprocessed_record_retry_scope.get("original_record_refs") or [])
+                if isinstance(ref, dict) and all(CaseRef.from_mapping(ref))
+            ]
+            if not unprocessed_original_case_refs:
+                raise TaskExecutionContractError(
+                    "unprocessed_record_retry_scope_invalid",
+                    "未处理病例补跑缺少原任务完整病例范围",
+                )
         # 独立补跑只统计自身执行；仅旧的同 ID 重试恢复历史结果。
         merge_retry_history = is_failed_rule_retry and not retry_lineage.get("source_job_id")
         retry_base_items = list(current.get("items") or []) if merge_retry_history else []
@@ -2467,6 +2525,9 @@ async def run_sichuan_workspace_batch_job(
                         if row.get("error_phase") != "material_capture"
                     ],
                 )
+            elif is_unprocessed_record_retry:
+                rows = [*unprocessed_base_items, *rows]
+                failures = [*unprocessed_base_failures, *failures]
             return rows, failures
 
         def _publish_family(record, executor_key, published):
@@ -3895,8 +3956,13 @@ async def run_sichuan_workspace_batch_job(
                                 frozen = None
                                 if all(identity) and (is_material_copy(patient_id, visit_id) or material_clinical.configured() or backed_by_pg):
                                     try:
+                                        strict_existing_snapshot = bool(
+                                            is_failed_rule_retry
+                                            or is_material_copy(patient_id, visit_id)
+                                            or (bool(retry_lineage) and not is_unprocessed_record_retry)
+                                        )
                                         frozen = await obtain_for_batch(material_job_id, identity,
-                                            retry=bool(retry_lineage) or is_failed_rule_retry, cancellation_check=_raise_if_cancelled)
+                                            retry=strict_existing_snapshot, cancellation_check=_raise_if_cancelled)
                                     except materials.MaterialSnapshotError as error:
                                         return _material_failed_record(record, identity, str(error), stage="capture")
                                 with materials.activate(frozen):
@@ -4100,6 +4166,9 @@ async def run_sichuan_workspace_batch_job(
                             if row.get("error_phase") != "material_capture"
                         ],
                     )
+                elif is_unprocessed_record_retry:
+                    progress_items = [*unprocessed_base_items, *progress_items]
+                    progress_failures = [*unprocessed_base_failures, *progress_failures]
                 summary_patch = {
                     **summary_patch,
                     "stream_state": _build_stream_state(record_result, processed_records_count),
@@ -4375,11 +4444,55 @@ async def run_sichuan_workspace_batch_job(
                     key for key in base_unknown_keys if isinstance(key, str) and key
                 )
 
+        current_attempt_failures = list(all_failed_records)
+        if is_unprocessed_record_retry:
+            all_items, all_failed_records = merge_unprocessed_record_retry_results(
+                preserved_items=unprocessed_base_items,
+                preserved_failures=unprocessed_base_failures,
+                retry_items=all_items,
+                retry_failures=all_failed_records,
+                preserved_record_refs=list(
+                    unprocessed_record_retry_scope.get("preserved_record_refs") or []
+                ),
+                remaining_record_refs=list(
+                    unprocessed_record_retry_scope.get("record_refs") or []
+                ),
+            )
+            total_records = len(unprocessed_original_case_refs)
+            rule_results = merge_failed_rule_retry_rule_results(
+                base_rule_results=[],
+                retry_rule_results=rule_results,
+                merged_items=all_items,
+                merged_failures=all_failed_records,
+                total_records=total_records,
+            )
+            issue_record_ids = {
+                str(item.get("record_key") or item.get("record_id") or "").strip()
+                for item in all_items
+                if str(item.get("status") or "").strip().lower()
+                in {"non_compliant", "ai_suggested_non_compliant"}
+                and str(item.get("record_key") or item.get("record_id") or "").strip()
+            }
+            uncertain_record_ids = {
+                str(item.get("record_key") or item.get("record_id") or "").strip()
+                for item in all_items
+                if str(item.get("status") or "").strip().lower() == "uncertain"
+                and str(item.get("record_key") or item.get("record_id") or "").strip()
+            }
+            failed_record_ids = {
+                str(item.get("record_key") or item.get("record_id") or "").strip()
+                for item in all_failed_records
+                if str(item.get("record_key") or item.get("record_id") or "").strip()
+            }
+
+        gate_failures = (
+            current_attempt_failures if is_unprocessed_record_retry else all_failed_records
+        )
         if (
-            use_luxian_customer_results and failed_record_ids and all_failed_records
+            use_luxian_customer_results and failed_record_ids and gate_failures
             and any(
                 failure.get("error_phase") not in {"result_status", "result_missing"}
-                for failure in all_failed_records
+                for failure in gate_failures
             )
         ):
             first_failure = safe_failure_projection(all_failed_records[0])
@@ -4595,6 +4708,15 @@ async def run_sichuan_workspace_batch_job(
             retry_scope=failed_rule_retry_scope,
         )
         summary["automatic_failed_rule_retry"] = automatic_retry_plan
+        if is_unprocessed_record_retry:
+            summary["unprocessed_record_retry"] = {
+                "status": "completed" if not all_failed_records else "partial_failed",
+                "attempt": int(unprocessed_record_retry_scope.get("attempt") or 1),
+                "max_attempts": int(unprocessed_record_retry_scope.get("max_attempts") or 3),
+                "preserved_count": int(unprocessed_record_retry_scope.get("preserved_count") or 0),
+                "remaining_count": int(unprocessed_record_retry_scope.get("remaining_count") or 0),
+                "source_job_id": str(unprocessed_record_retry_scope.get("source_job_id") or ""),
+            }
         if is_failed_rule_retry:
             original_rule_count = int(
                 retry_base_summary.get("rule_count")
@@ -4666,6 +4788,9 @@ async def run_sichuan_workspace_batch_job(
             },
             progress_patch=_record_runtime_progress(total_records),
         )
+        complete_extra_kwargs: Dict[str, Any] = {}
+        if is_unprocessed_record_retry and unprocessed_original_case_refs:
+            complete_extra_kwargs["merged_record_refs"] = unprocessed_original_case_refs
         with diagnostic_capture.result_scope() if diagnostic_capture else nullcontext():
             completed = workspace.complete_batch_job(
                 job_id=job_id,
@@ -4673,6 +4798,7 @@ async def run_sichuan_workspace_batch_job(
                 summary=summary,
                 items=all_items,
                 failed_records=all_failed_records,
+                **complete_extra_kwargs,
             )
         if attempt_filters_json is not None and completed is not True:
             return

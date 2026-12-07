@@ -14,7 +14,7 @@ from app.services.qc_dispatch.contracts import BatchDispatchEnvelope
 logger = logging.getLogger(__name__)
 
 _TERMINAL_ACK_STATUSES = frozenset({"completed", "canceled"})
-_ACKABLE_RECOVERY_KINDS = frozenset({"delivery", "failed_scope", "unstarted"})
+_ACKABLE_RECOVERY_KINDS = frozenset({"delivery", "failed_scope", "unprocessed_records", "unstarted"})
 
 
 class Delivery(Protocol):

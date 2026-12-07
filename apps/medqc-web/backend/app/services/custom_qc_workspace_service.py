@@ -121,6 +121,11 @@ from .qc_workspace.failed_rule_retry import (
     FAILED_RULE_RETRY_FILTER_KEY,
     build_failed_rule_retry_scope,
 )
+from .qc_workspace.unprocessed_record_retry import (
+    UNPROCESSED_RECORD_RETRY_FILTER_KEY,
+    build_unprocessed_record_retry_scope,
+    is_unprocessed_record_retry_budget_exhausted,
+)
 from .sample_validation_rule_sets import LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
 from .qc_reference_catalog_service import activate_task_reference_catalogs
 from .bundles.emr_view import load_bundle_documents
@@ -6459,6 +6464,7 @@ class CustomQCWorkspaceService:
     def _create_retry_attempt(
         self, session: Session, *, row: Mapping[str, Any], current: Dict[str, Any],
         retry_scope_result: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]],
+        unprocessed_scope: Optional[Dict[str, Any]] = None,
         automatic: bool, retry_delay_seconds: float,
         task_runtime_snapshot: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
@@ -6509,6 +6515,7 @@ class CustomQCWorkspaceService:
             if not set(retry_scope["rule_ids"]).issubset(filters["scoped_customer_rule_ids"]):
                 raise ValueError("失败规则超出原任务冻结范围，请新建质控任务")
             filters[FAILED_RULE_RETRY_FILTER_KEY] = retry_scope
+            filters.pop(UNPROCESSED_RECORD_RETRY_FILTER_KEY, None)
             filters["record_refs"] = retry_scope["record_refs"]
             filters["rule_ids"] = retry_scope["rule_ids"]
             filters["selected_rule_ids"] = retry_scope["rule_ids"]
@@ -6516,8 +6523,13 @@ class CustomQCWorkspaceService:
             filters["scoped_customer_rule_ids"] = retry_scope["rule_ids"]
             filters["paused_customer_rule_ids"] = []
             filters["gate_only_customer_rule_ids"] = []
+        elif unprocessed_scope is not None:
+            filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
+            filters[UNPROCESSED_RECORD_RETRY_FILTER_KEY] = unprocessed_scope
+            filters["record_refs"] = unprocessed_scope["record_refs"]
         else:
             filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
+            filters.pop(UNPROCESSED_RECORD_RETRY_FILTER_KEY, None)
         refs = normalize_case_refs(filters.get("record_refs") or [])
         if not refs:
             raise ValueError("重试任务缺少原始病历三坐标，请新建质控任务")
@@ -6544,6 +6556,15 @@ class CustomQCWorkspaceService:
         auto_plan = (current.get("summary") or {}).get("automatic_failed_rule_retry")
         if automatic and isinstance(auto_plan, dict):
             summary["automatic_failed_rule_retry"] = {**auto_plan, "status": "queued", "queued_at": now.isoformat()}
+        if unprocessed_scope is not None:
+            summary["unprocessed_record_retry"] = {
+                "status": "queued",
+                "attempt": unprocessed_scope["attempt"],
+                "max_attempts": unprocessed_scope["max_attempts"],
+                "preserved_count": unprocessed_scope["preserved_count"],
+                "remaining_count": unprocessed_scope["remaining_count"],
+                "queued_at": now.isoformat(),
+            }
         payload = dict(row)
         payload.update(id=new_id, filters_json=_safe_json_dumps(filters), status="queued",
                        record_ids_json=_safe_json_dumps([ref.visit_id for ref in refs]),
@@ -6648,8 +6669,59 @@ class CustomQCWorkspaceService:
                 # 行锁内复核；已登记的恢复意图不能覆盖后保存的任务级拒绝。
                 if task_error_blocks_automatic_retry(current.get("summary")):
                     return None
-            retry_scope_result = build_failed_rule_retry_scope(current)
-            if automatic and formal_0609 and retry_scope_result is None:
+            retry_scope_result = build_failed_rule_retry_scope(
+                current, automatic_only=automatic
+            )
+            unprocessed_scope: Optional[Dict[str, Any]] = None
+            if formal_0609 and retry_scope_result is None:
+                unprocessed_budget = (
+                    dispatch_record.failure_budget if dispatch_record is not None else None
+                )
+                if is_unprocessed_record_retry_budget_exhausted(
+                    current, max_attempts=unprocessed_budget
+                ):
+                    if automatic:
+                        existing_summary = dict(current.get("summary") or {})
+                        existing_summary["unprocessed_record_retry"] = {
+                            "status": "exhausted",
+                            "reason_code": "retry_budget_exhausted",
+                            "updated_at": now.isoformat(),
+                        }
+                        session.execute(
+                            update(self._batch_job_table)
+                            .where(and_(
+                                self._batch_job_table.c.id == job_id,
+                                self._batch_job_table.c.status == "failed",
+                                self._batch_job_table.c.filters_json == original_filters_json,
+                            ))
+                            .values(
+                                summary_json=_safe_json_dumps(existing_summary),
+                                updated_at=now,
+                            )
+                        )
+                        session.commit()
+                        return None
+                else:
+                    candidate_unprocessed = build_unprocessed_record_retry_scope(
+                        current, max_attempts=unprocessed_budget
+                    )
+                    if candidate_unprocessed is not None:
+                        if not automatic:
+                            unprocessed_scope = candidate_unprocessed
+                        elif dispatch_record is not None:
+                            if (
+                                dispatch_record.status == "failed"
+                                and dispatch_record.recovery_kind == "unprocessed_records"
+                                and dispatch_record.recovery_registered_at is not None
+                                and 0 <= dispatch_record.failure_count < dispatch_record.failure_budget
+                            ):
+                                unprocessed_scope = candidate_unprocessed
+                        elif (
+                            current.get("status") == "failed"
+                            and bool((current.get("summary") or {}).get("stale_attempt"))
+                        ):
+                            unprocessed_scope = candidate_unprocessed
+            if automatic and formal_0609 and retry_scope_result is None and unprocessed_scope is None:
                 # 仅持久恢复 owner 已登记的空产出 MQ 失败可自动完整重试。
                 # 请求 filters 不提供恢复权限；任务行锁与原始 attempt CAS 仍在上方裁决。
                 summary = current.get("summary") or {}
@@ -6679,15 +6751,12 @@ class CustomQCWorkspaceService:
                 )).limit(1)).first()
                 if saved_envelope is not None:
                     return None
-            if automatic and retry_scope_result is not None:
-                retry_scope_result = build_failed_rule_retry_scope(current, automatic_only=True)
-                if retry_scope_result is None:
-                    return None
             if formal_0609:
                 if automatic and str(current.get("job_kind") or "").lower() == "parent":
                     return None
                 return self._create_retry_attempt(
                     session, row=row, current=current, retry_scope_result=retry_scope_result,
+                    unprocessed_scope=unprocessed_scope,
                     automatic=automatic, retry_delay_seconds=retry_delay_seconds,
                     task_runtime_snapshot=task_runtime_snapshot,
                 )
@@ -7377,6 +7446,7 @@ class CustomQCWorkspaceService:
                         updated_at=now,
                         summary_json=_safe_json_dumps({
                             **summary,
+                            "stale_attempt": True,
                             "luxian_0609_usage_observation_complete": False,
                             "progress": {**progress, "step_key": "failed"},
                             "updated_at": now.isoformat(),
@@ -7545,6 +7615,7 @@ class CustomQCWorkspaceService:
         persist_record_envelopes: bool = True,
         attempt_filters_json: str | None = None,
         recovery_baseline: Dict[str, Any] | None = None,
+        merged_record_refs: Optional[Sequence[CaseRef]] = None,
     ) -> bool | None:
         session = _session()
         try:
@@ -7609,6 +7680,25 @@ class CustomQCWorkspaceService:
                 items=items,
                 fallback_rule_code=_safe_text(row.get("rule_code")),
             )
+            completion_values: Dict[str, Any] = dict(
+                status="failed" if execution_failed else "completed",
+                summary_json=_safe_json_dumps(compact_summary),
+                items_json=_safe_json_dumps(compact_items),
+                failed_records_json=_safe_json_dumps(failed_records),
+                total_records=int(summary.get("total_records") or 0),
+                success_count=int(summary.get("success_count") or 0),
+                failed_count=int(summary.get("failed_count") or 0),
+                issue_records=int(summary.get("issue_records") or 0),
+                compliant_records=int(summary.get("compliant_records") or 0),
+                total_tokens=int(summary.get("total_tokens") or 0),
+                total_processing_time=float(summary.get("total_processing_time") or 0.0),
+                finished_at=now,
+                updated_at=now,
+            )
+            if merged_record_refs is not None:
+                completion_values["record_ids_json"] = _safe_json_dumps(
+                    [ref.visit_id for ref in merged_record_refs]
+                )
             completion_update = session.execute(
                 update(self._batch_job_table)
                 .where(and_(
@@ -7619,21 +7709,7 @@ class CustomQCWorkspaceService:
                     self._batch_job_table, job_id=job_id, attempt_filters_json=attempt_filters_json,
                     observed_filters_json=row.get("filters_json"),
                 ))
-                .values(
-                    status="failed" if execution_failed else "completed",
-                    summary_json=_safe_json_dumps(compact_summary),
-                    items_json=_safe_json_dumps(compact_items),
-                    failed_records_json=_safe_json_dumps(failed_records),
-                    total_records=int(summary.get("total_records") or 0),
-                    success_count=int(summary.get("success_count") or 0),
-                    failed_count=int(summary.get("failed_count") or 0),
-                    issue_records=int(summary.get("issue_records") or 0),
-                    compliant_records=int(summary.get("compliant_records") or 0),
-                    total_tokens=int(summary.get("total_tokens") or 0),
-                    total_processing_time=float(summary.get("total_processing_time") or 0.0),
-                    finished_at=now,
-                    updated_at=now,
-                )
+                .values(**completion_values)
             )
             # 取消请求可能在本次完成写入前已提交。此时 WHERE 不会命中，
             # 不能让迟到的执行结果继续写入 Canonical Envelope。
@@ -7665,7 +7741,9 @@ class CustomQCWorkspaceService:
             envelope_items: Sequence[Dict[str, Any]] = (
                 items if persist_record_envelopes and not execution_failed else ()
             )
-            envelope_record_refs: Optional[Sequence[CaseRef]] = None
+            envelope_record_refs: Optional[Sequence[CaseRef]] = (
+                list(merged_record_refs) if merged_record_refs is not None else None
+            )
             if execution_failed:
                 if _safe_text(filters.get("rule_set_key")) == LUXIAN_0609_RULE_SET_KEY:
                     scoped_rule_ids = list(filters.get("scoped_customer_rule_ids") or [])

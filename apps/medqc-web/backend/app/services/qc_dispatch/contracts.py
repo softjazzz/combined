@@ -38,7 +38,7 @@ TERMINAL_FAILURE_CODES = frozenset(
     }
 )
 RECOVERY_KINDS = frozenset(
-    {"delivery", "failed_scope", "manual_scope_required", "unstarted"}
+    {"delivery", "failed_scope", "manual_scope_required", "unprocessed_records", "unstarted"}
 )
 
 

@@ -13,6 +13,10 @@ from fastapi import HTTPException
 from app.services.luxian_0609 import LUXIAN_0609_RULE_SET_KEY
 from app.services.qc_dispatch.contracts import qc_dispatch_mode_from_filters
 from app.services.qc_execution_errors import task_error_blocks_automatic_retry
+from app.services.qc_workspace.unprocessed_record_retry import (
+    build_unprocessed_record_retry_scope,
+    is_unprocessed_record_retry_budget_exhausted,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -157,22 +161,37 @@ class WorkerRecovery:
             return RecoveryOutcome.TERMINAL_FAILURE
         has_success = self._has_saved_success(job_id, job)
         has_failed_scope = self._has_explicit_failed_scope(job)
-
-        if has_success and not has_failed_scope:
-            if not self._repository.register_recovery(
-                job_id,
-                generation,
-                recovery_kind="manual_scope_required",
-                reason_code="saved_results_without_provable_scope",
-                scope={"saved_result_count": self._saved_result_count(job_id, job)},
-            ):
-                if self._has_retry_successor(job_id, generation):
-                    return RecoveryOutcome.RETRY_SCHEDULED
-                raise RuntimeError("manual recovery state was not persisted")
-            return RecoveryOutcome.MANUAL_SCOPE_REQUIRED
-
         failure_count = int(getattr(dispatch, "failure_count", 0) or 0)
         failure_budget = int(getattr(dispatch, "failure_budget", 0) or 0)
+
+        unprocessed_scope = None
+        if has_success and not has_failed_scope:
+            if is_unprocessed_record_retry_budget_exhausted(job, max_attempts=failure_budget):
+                if not self._repository.record_terminal_failure(
+                    job_id,
+                    generation,
+                    error_code="retry_budget_exhausted",
+                ):
+                    if self._has_retry_successor(job_id, generation):
+                        return RecoveryOutcome.RETRY_SCHEDULED
+                    raise RuntimeError("terminal recovery state was not persisted")
+                return RecoveryOutcome.TERMINAL_FAILURE
+            unprocessed_scope = build_unprocessed_record_retry_scope(
+                job, max_attempts=failure_budget
+            )
+            if unprocessed_scope is None:
+                if not self._repository.register_recovery(
+                    job_id,
+                    generation,
+                    recovery_kind="manual_scope_required",
+                    reason_code="saved_results_without_provable_scope",
+                    scope={"saved_result_count": self._saved_result_count(job_id, job)},
+                ):
+                    if self._has_retry_successor(job_id, generation):
+                        return RecoveryOutcome.RETRY_SCHEDULED
+                    raise RuntimeError("manual recovery state was not persisted")
+                return RecoveryOutcome.MANUAL_SCOPE_REQUIRED
+
         if failure_budget <= 0 or failure_count >= failure_budget:
             if not self._repository.record_terminal_failure(
                 job_id,
@@ -184,21 +203,31 @@ class WorkerRecovery:
                 raise RuntimeError("terminal recovery state was not persisted")
             return RecoveryOutcome.TERMINAL_FAILURE
 
-        recovery_kind = "failed_scope" if has_failed_scope else "unstarted"
-        reason_code = (
-            "explicit_failed_scope"
-            if has_failed_scope
-            else "no_saved_results_after_stale_attempt"
-        )
+        if unprocessed_scope is not None:
+            recovery_kind = "unprocessed_records"
+            reason_code = "unprocessed_records_after_stale_attempt"
+            recovery_scope = {
+                "saved_result_count": self._saved_result_count(job_id, job),
+                "preserved_count": unprocessed_scope["preserved_count"],
+                "remaining_count": unprocessed_scope["remaining_count"],
+            }
+        else:
+            recovery_kind = "failed_scope" if has_failed_scope else "unstarted"
+            reason_code = (
+                "explicit_failed_scope"
+                if has_failed_scope
+                else "no_saved_results_after_stale_attempt"
+            )
+            recovery_scope = {
+                "saved_result_count": self._saved_result_count(job_id, job),
+                "failed_item_count": len(job.get("failed_records") or []),
+            }
         if not self._repository.register_recovery(
             job_id,
             generation,
             recovery_kind=recovery_kind,
             reason_code=reason_code,
-            scope={
-                "saved_result_count": self._saved_result_count(job_id, job),
-                "failed_item_count": len(job.get("failed_records") or []),
-            },
+            scope=recovery_scope,
         ):
             if self._has_retry_successor(job_id, generation):
                 return RecoveryOutcome.RETRY_SCHEDULED
