@@ -5852,4 +5852,196 @@ describe('CustomerSampleValidationView', () => {
     expect(wrapper.text()).not.toContain('展开内部验收诊断')
     expect(wrapper.find('.customer-sample-diagnostic-panel').exists()).toBe(false)
   })
+
+  it('总任务聚合抽屉轮询仅请求父任务，终态子任务首次展开按需拉取完整详情与失败原因并按 jobId 缓存', async () => {
+    vi.useFakeTimers()
+    try {
+      const parentRunningPayload = {
+        id: 'parent-poll-1',
+        job_id: 'parent-poll-1',
+        job_kind: 'parent',
+        status: 'running',
+        scope: 'running',
+        rule_code: 'LX0609',
+        rule_name: '泸县0609质控点验证 v1',
+        rule_set_key: 'luxian_0609_qc_v1',
+        child_job_ids: ['child-basic-1', 'child-tumor-1'],
+        child_jobs: [
+          {
+            id: 'child-basic-1',
+            job_kind: 'child',
+            parent_job_id: 'parent-poll-1',
+            status: 'completed',
+            scope: 'running',
+            rule_code: 'LX0609',
+            rule_name: '基础时限',
+            family_key: 'basic_timeliness',
+            family_name: '基础时限',
+            total_records: 2,
+            success_count: 2,
+            failed_count: 0,
+            summary: { status_counts: { compliant: 2 }, total_records: 2, success_count: 2, failed_count: 0 },
+            items: [],
+            failed_records: [],
+          },
+          {
+            id: 'child-tumor-1',
+            job_kind: 'child',
+            parent_job_id: 'parent-poll-1',
+            status: 'running',
+            scope: 'running',
+            rule_code: 'LX0609',
+            rule_name: '肿瘤病理',
+            family_key: 'tumor_pathology',
+            family_name: '肿瘤病理',
+            total_records: 2,
+            success_count: 1,
+            failed_count: 0,
+            summary: { status_counts: { compliant: 1 }, total_records: 2, success_count: 1, failed_count: 0 },
+            items: [],
+            failed_records: [],
+          },
+        ],
+      }
+      const parentTerminalPayload = {
+        ...parentRunningPayload,
+        status: 'failed',
+        child_jobs: [
+          parentRunningPayload.child_jobs[0],
+          {
+            ...parentRunningPayload.child_jobs[1],
+            status: 'failed',
+            failed_count: 1,
+            error_message: '肿瘤病理模型超时',
+            summary: {
+              execution_status: 'partial_failed',
+              status_counts: { compliant: 1, technical_error: 1 },
+              total_records: 2,
+              success_count: 1,
+              failed_count: 1,
+              execution_error: { message: '肿瘤病理模型超时' },
+            },
+          },
+        ],
+      }
+      const childTumorFullDetail = {
+        id: 'child-tumor-1',
+        job_kind: 'child',
+        parent_job_id: 'parent-poll-1',
+        status: 'failed',
+        scope: 'running',
+        rule_code: 'LX0609',
+        rule_name: '肿瘤病理',
+        rule_set_key: 'luxian_0609_qc_v1',
+        total_records: 2,
+        success_count: 1,
+        failed_count: 1,
+        error_message: '肿瘤病理模型超时',
+        summary: {
+          execution_status: 'partial_failed',
+          status_counts: { non_compliant: 1, technical_error: 1 },
+          total_records: 2,
+          success_count: 1,
+          failed_count: 1,
+          execution_error: { message: '肿瘤病理模型超时' },
+        },
+        items: [
+          {
+            rule_id: 'LX0609-06-02-03',
+            rule_name: '病理结果记录',
+            status: 'non_compliant',
+            record_ref: 'ref_synth_01',
+            findings: '缺少病理最终结果记录。',
+          },
+        ],
+        failed_records: [
+          {
+            record_ref: 'ref_synth_02',
+            rule_id: 'LX0609-06-02-03',
+            status: 'technical_error',
+            error_message: '模型响应超时',
+          },
+        ],
+      }
+
+      let parentFetchCount = 0
+      getSichuanWorkspaceBatchJob.mockImplementation(async (jobId: string) => {
+        if (jobId === 'parent-poll-1') {
+          parentFetchCount += 1
+          return {
+            success: true,
+            data: parentFetchCount <= 2 ? parentRunningPayload : parentTerminalPayload,
+          }
+        }
+        if (jobId === 'child-tumor-1') {
+          return { success: true, data: childTumorFullDetail }
+        }
+        return { success: true, data: parentRunningPayload.child_jobs[0] }
+      })
+
+      const wrapper = await mountView()
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        openBatchJob: (jobId: string) => Promise<void>
+        openLuxianAggregateChildJob: (item: { jobId: string }) => Promise<void>
+        closeBatchDrawer: () => void
+        batchJobDetail: { id?: string; items?: unknown[]; failed_records?: unknown[]; error_message?: string } | null
+        luxianAggregateSortedJobs: Array<{ jobId: string; status: string; errorMessage?: string }>
+      }
+
+      // 1. 打开父任务进入聚合抽屉：首轮刷新 + 定时轮询均只查父任务，不拉取子任务详情
+      await vm.openBatchJob('parent-poll-1')
+      await flushPromises()
+      await nextTick()
+      expect(getSichuanWorkspaceBatchJob).toHaveBeenCalledWith('parent-poll-1')
+      expect(getSichuanWorkspaceBatchJob).not.toHaveBeenCalledWith('child-basic-1')
+      expect(getSichuanWorkspaceBatchJob).not.toHaveBeenCalledWith('child-tumor-1')
+
+      // 推进定时轮询，父任务进入终态（child-tumor-1 变为 failed）
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      await nextTick()
+
+      // 轮询结束后依然零次调用子任务详情接口，且列表已反映失败状态与失败摘要
+      expect(getSichuanWorkspaceBatchJob).not.toHaveBeenCalledWith('child-basic-1')
+      expect(getSichuanWorkspaceBatchJob).not.toHaveBeenCalledWith('child-tumor-1')
+      const tumorItem = vm.luxianAggregateSortedJobs.find((item) => item.jobId === 'child-tumor-1')
+      expect(tumorItem?.status).toBe('failed')
+      expect(tumorItem?.errorMessage).toContain('肿瘤病理模型超时')
+      expect(wrapper.text()).toContain('肿瘤病理模型超时')
+
+      // 2. 子任务结束后首次点击展开：不能复用父摘要，必须按需拉取完整详情，展示最终结果和失败原因
+      const tumorCard = wrapper
+        .findAll('.customer-sample-luxian-aggregate-item')
+        .find((node) => node.text().includes('肿瘤病理'))
+      expect(tumorCard).toBeTruthy()
+      await tumorCard!.find('button').trigger('click')
+      await flushPromises()
+      await nextTick()
+      const childCallsAfterFirstOpen = getSichuanWorkspaceBatchJob.mock.calls.filter(
+        ([id]) => id === 'child-tumor-1',
+      )
+      expect(childCallsAfterFirstOpen).toHaveLength(1)
+      expect(vm.batchJobDetail?.id).toBe('child-tumor-1')
+      expect(vm.batchJobDetail?.items).toHaveLength(1)
+      expect(vm.batchJobDetail?.failed_records).toHaveLength(1)
+      expect(vm.batchJobDetail?.error_message).toBe('肿瘤病理模型超时')
+
+      // 3. 关闭后再次展开同一终态子任务：命中按 jobId 缓存，不再发起重复 GET
+      vm.closeBatchDrawer()
+      await vm.openBatchJob('child-tumor-1')
+      await flushPromises()
+      const childCallsAfterSecondOpen = getSichuanWorkspaceBatchJob.mock.calls.filter(
+        ([id]) => id === 'child-tumor-1',
+      )
+      expect(childCallsAfterSecondOpen).toHaveLength(1)
+      expect(vm.batchJobDetail?.items).toHaveLength(1)
+      expect(vm.batchJobDetail?.failed_records).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
