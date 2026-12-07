@@ -2802,7 +2802,14 @@ async def run_sichuan_workspace_batch_job(
             ]
             result_rule_ids = (
                 active_rule_ids
-                if use_luxian_customer_results and (is_failed_rule_retry or bool(record_rule_map))
+                if use_luxian_customer_results
+                and (
+                    is_failed_rule_retry
+                    or (
+                        is_unprocessed_record_retry
+                        and bool(unprocessed_record_retry_scope.get("record_rule_map"))
+                    )
+                )
                 else output_rule_ids
                 if use_luxian_customer_results
                 else active_rule_ids
