@@ -222,6 +222,11 @@ def test_workspace_off_loop_write_guard_skips_sqlite_static_pool(
         monkeypatch.setattr(workspace_module, "engine", sqlite_engine)
         monkeypatch.setattr(workspace_module, "_session", sessionmaker(bind=sqlite_engine))
         assert _workspace_supports_off_loop_writes(workspace) is False
+        # 替身外壳把 update_batch_job_progress 绑定到真实 CustomQCWorkspaceService 时同样识别。
+        stub_with_bound_method = SimpleNamespace(
+            update_batch_job_progress=workspace.update_batch_job_progress,
+        )
+        assert _workspace_supports_off_loop_writes(stub_with_bound_method) is False
     finally:
         sqlite_engine.dispose()
 

@@ -1399,7 +1399,11 @@ def _workspace_supports_off_loop_writes(workspace: Any) -> bool:
     COMMIT 会结束主线程读事务；此类连接池仅在单消费者协程内保持合并节流与有序
     落盘。PostgreSQL 等连接池及内存替身均启用 ``asyncio.to_thread`` 离环写库。
     """
-    if not isinstance(workspace, CustomQCWorkspaceService):
+    write_fn = getattr(workspace, "update_batch_job_progress", None)
+    write_owner = getattr(write_fn, "__self__", None)
+    if not isinstance(workspace, CustomQCWorkspaceService) and not isinstance(
+        write_owner, CustomQCWorkspaceService
+    ):
         return True
     from sqlalchemy.pool import StaticPool
     from . import custom_qc_workspace_service as workspace_module
@@ -1409,6 +1413,11 @@ def _workspace_supports_off_loop_writes(workspace: Any) -> bool:
     session_kw = getattr(session_factory, "kw", None)
     if isinstance(session_kw, dict) and session_kw.get("bind") is not None:
         candidates.append(session_kw["bind"])
+    else:
+        default_factory = getattr(workspace_module, "SessionLocal", None)
+        default_kw = getattr(default_factory, "kw", None)
+        if isinstance(default_kw, dict) and default_kw.get("bind") is not None:
+            candidates.append(default_kw["bind"])
     module_engine = getattr(workspace_module, "engine", None)
     if module_engine is not None:
         candidates.append(module_engine)
