@@ -338,20 +338,20 @@ def _full_synthetic_frozen_material() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. 51-Rule Registry & Immutability Invariants
+# 1. 54-Rule Registry & Immutability Invariants
 # ---------------------------------------------------------------------------
 
 
-def test_51_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
+def test_54_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     validate_remediation_copy_registry_against_rule_master()
-    assert len(ALL_REMEDIATION_COPY_SPECS) == 51
-    assert len(REMEDIATION_COPY_RULE_IDS) == 51
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 54
+    assert len(REMEDIATION_COPY_RULE_IDS) == 54
     assert REMEDIATION_COPY_RULE_IDS == default_enabled_luxian_0609_rule_ids()
 
     counts = {g: sum(1 for s in ALL_REMEDIATION_COPY_SPECS if s.group == g) for g in ("A", "B", "C", "D")}
-    assert counts == {"A": 7, "B": 12, "C": 7, "D": 25}
+    assert counts == {"A": 7, "B": 12, "C": 7, "D": 28}
 
-    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 51 条注册表
+    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 54 条注册表
     assert REMEDIATION_DRAFT_RULE_IDS == {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04"}
     assert REMEDIATION_COPY_RULE_IDS.isdisjoint(REMEDIATION_DRAFT_RULE_IDS)
 
@@ -420,11 +420,11 @@ def test_non_actionable_statuses_never_enable_copy(status: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Exhaustive 51-Rule Coverage & Evidence-Dependent Branching
+# 3. Exhaustive 54-Rule Coverage & Evidence-Dependent Branching
 # ---------------------------------------------------------------------------
 
 
-def test_all_51_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
+def test_all_54_rules_produce_valid_dto_with_synthetic_frozen_material() -> None:
     frozen = _full_synthetic_frozen_material()
     for spec in ALL_REMEDIATION_COPY_SPECS:
         facts: dict[str, Any] = {}
@@ -457,6 +457,9 @@ def test_all_51_rules_produce_valid_dto_with_synthetic_frozen_material() -> None
                 "missing_fields": ["rescue_measures"],
                 "checks": [{"document_index": 1, "field": "treatment", "state": "missing"}],
                 "events": [{"document_index": 2, "kind": "test", "matches": [{"document_index": 1, "state": "missing"}]}],
+                "failure_kind": "surgery_document_missing",
+                "target_document": "surgery_safecheck_record",
+                "checked_sources": ["anesthesia_record"],
             }
         payload = build_remediation_copy_payload(
             item=_synthetic_item(spec.rule_id, status="non_compliant", facts=facts),
@@ -1901,7 +1904,57 @@ def test_consultation_03_01_05_filters_embedded_imaging_reports_and_matches_sour
     assert "以上已遵嘱执行" not in joined and "商量后再决定" not in joined
 
 
-
-
-
+@pytest.mark.parametrize(
+    ("rule_id", "facts", "expected_snippet"),
+    [
+        (
+            "LX0609-04-03-01",
+            {
+                "failure_kind": "surgery_document_blank",
+                "target_document": "surgery_safecheck_record",
+                "performed_surgery_confirmed": True,
+            },
+            "手术安全核查表正文为空",
+        ),
+        (
+            "LX0609-04-04-03",
+            {
+                "failure_kind": "anesthesia_record_missing",
+                "performed_anesthesia_confirmed": True,
+                "checked_sources": ["anesthesia_record"],
+            },
+            "缺少对应麻醉记录单",
+        ),
+        (
+            "LX0609-04-01-02",
+            {
+                "failure_kind": "surgeon_not_in_preop_discussion",
+                "performed_surgery_confirmed": True,
+                "emergency_rescue_exception_absent": True,
+                "discussion_state": "present",
+                "surgeon_participation_state": "absent",
+            },
+            "未见术者参加",
+        ),
+    ],
+)
+def test_promoted_surgery_rules_render_group_d_guidance_without_copy(
+    rule_id: str,
+    facts: dict[str, Any],
+    expected_snippet: str,
+) -> None:
+    payload = build_remediation_copy_payload(
+        item=_synthetic_item(rule_id, status="non_compliant", facts=facts),
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+        job_id="job-surgery-d",
+    )
+    assert payload["available"] is True
+    assert payload["rule_group"] == "D"
+    assert payload["mode"] == "guidance_only"
+    assert payload["can_copy"] is False
+    assert payload["copy_template"] is None
+    joined_facts = " | ".join(fact["value"] for fact in payload["verified_facts"])
+    assert expected_snippet in joined_facts
+    _assert_no_middle_dot(payload)
 

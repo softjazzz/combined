@@ -286,7 +286,7 @@
       "source_document": "手术安全核查表",
       "qc_point": "有手术记录但无手术安全核查表",
       "implementation_status": "active",
-      "release_scope": "acceptance_only",
+      "release_scope": "default",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "当前按客户已确认的《手术安全核查表》质控点执行；新增或变更口径须单独验收。"
     },
@@ -348,7 +348,7 @@
       "source_document": "麻醉记录单",
       "qc_point": "无麻醉记录单（局麻除外）",
       "implementation_status": "active",
-      "release_scope": "acceptance_only",
+      "release_scope": "default",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "当前按客户已确认的《麻醉记录单》质控点执行；新增或变更口径须单独验收。"
     },
@@ -357,7 +357,7 @@
       "source_document": "术前讨论记录",
       "qc_point": "除紧急抢救生命的急诊手术外，住院患者手术无术前讨论或术者未参加",
       "implementation_status": "active",
-      "release_scope": "acceptance_only",
+      "release_scope": "default",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "当前按客户已确认的《术前讨论记录》质控点执行；新增或变更口径须单独验收。"
     },

@@ -29,7 +29,8 @@ _CUSTOMER_EXCLUDED_IDS = frozenset(
         "LX0609-11-03-02",
     }
 )
-_ACCEPTANCE_ONLY_IDS = frozenset(
+_ACCEPTANCE_ONLY_IDS = frozenset()
+_PROMOTED_SURGERY_IDS = frozenset(
     {
         "LX0609-04-01-02",
         "LX0609-04-03-01",
@@ -277,6 +278,12 @@ def test_acceptance_only_registration_is_separate_from_phase_and_customer_select
     assert all(entries[rule_id].phase_status == "phase_1_target" for rule_id in acceptance_ids)
     assert acceptance_ids.isdisjoint(_CUSTOMER_EXCLUDED_IDS)
     assert acceptance_ids.issubset(get_luxian_0609_customer_delivery_rule_ids())
+    for rule_id in _PROMOTED_SURGERY_IDS:
+        assert entries[rule_id].release_scope == "default"
+        assert entries[rule_id].implementation_status == "active"
+        assert entries[rule_id].phase_status == "phase_1_target"
+    assert _PROMOTED_SURGERY_IDS.isdisjoint(_CUSTOMER_EXCLUDED_IDS)
+    assert _PROMOTED_SURGERY_IDS.issubset(get_luxian_0609_customer_delivery_rule_ids())
 
 
 def test_phase_scope_fails_closed_for_partial_rule_until_criterion_projection_exists(

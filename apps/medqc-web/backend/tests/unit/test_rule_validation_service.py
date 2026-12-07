@@ -29,7 +29,8 @@ def test_catalog_uses_formal_selectable_scope():
     assert {rid for rid in catalog if rid.startswith("LX0609-")} <= set(get_luxian_0609_sample_validation_rule_set().rule_ids)
     assert not set(catalog) & LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
     assert catalog["LX0609-06-01-03"]["release_scope"] == "default"
-    assert catalog["LX0609-04-01-02"]["release_scope"] == "acceptance_only"
+    for rule_id in ("LX0609-04-01-02", "LX0609-04-03-01", "LX0609-04-04-03"):
+        assert catalog[rule_id]["release_scope"] == "default"
 
 CATALOG = {RULE: {"rule_id": RULE, "name": "CT报告未记录", "source_document": "CT/MRI检查记录",
                   "release_scope": "acceptance_only", "policy_summary": "口径"}}
