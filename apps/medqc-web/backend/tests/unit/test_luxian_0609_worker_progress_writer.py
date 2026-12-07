@@ -8,7 +8,11 @@ from typing import Any, Dict, List
 import pytest
 
 from app.core.execution_timing import current_timing_snapshot, timed, timing_scope
-from app.services.sichuan_workspace_batch_worker import _OrderedAsyncProgressWriter
+from app.services import custom_qc_workspace_service as workspace_module
+from app.services.sichuan_workspace_batch_worker import (
+    _OrderedAsyncProgressWriter,
+    _workspace_supports_off_loop_writes,
+)
 
 
 @pytest.mark.asyncio
@@ -197,3 +201,34 @@ async def test_flush_now_and_write_sync_serialized_preserve_strict_ordering() ->
     assert writer._execute_serialized(1, {"tag": "stale-old"}) is None
     await writer.close_and_drain(drop_pending=True)
     assert order == ["async-1", "flush-2", "async-3", "sync-first"]
+
+
+def test_workspace_off_loop_write_guard_skips_sqlite_static_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    # 非 CustomQCWorkspaceService 替身对象允许离环写库。
+    assert _workspace_supports_off_loop_writes(SimpleNamespace()) is True
+
+    workspace = object.__new__(workspace_module.CustomQCWorkspaceService)
+    sqlite_engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    try:
+        monkeypatch.setattr(workspace_module, "engine", sqlite_engine)
+        monkeypatch.setattr(workspace_module, "_session", sessionmaker(bind=sqlite_engine))
+        assert _workspace_supports_off_loop_writes(workspace) is False
+    finally:
+        sqlite_engine.dispose()
+
+    pg_engine = SimpleNamespace(
+        dialect=SimpleNamespace(name="postgresql"),
+        pool=object(),
+    )
+    monkeypatch.setattr(workspace_module, "engine", pg_engine)
+    monkeypatch.setattr(workspace_module, "_session", SimpleNamespace(kw={"bind": pg_engine}))
+    assert _workspace_supports_off_loop_writes(workspace) is True

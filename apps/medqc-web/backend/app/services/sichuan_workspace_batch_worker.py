@@ -1392,6 +1392,36 @@ _LIVE_RESULT_FLUSH_INTERVAL_SECONDS = 3.0
 _LIVE_PHASE_FLUSH_INTERVAL_SECONDS = 3.0
 
 
+def _workspace_supports_off_loop_writes(workspace: Any) -> bool:
+    """判断当前 workspace 是否安全支持在后台线程并发使用独立数据库连接。
+
+    SQLite（尤其是单测使用的 StaticPool）跨线程共享同一底层连接时，后台线程
+    COMMIT 会结束主线程读事务；此类连接池仅在单消费者协程内保持合并节流与有序
+    落盘。PostgreSQL 等连接池及内存替身均启用 ``asyncio.to_thread`` 离环写库。
+    """
+    if not isinstance(workspace, CustomQCWorkspaceService):
+        return True
+    from sqlalchemy.pool import StaticPool
+    from . import custom_qc_workspace_service as workspace_module
+
+    candidates: List[Any] = []
+    session_factory = getattr(workspace_module, "_session", None)
+    session_kw = getattr(session_factory, "kw", None)
+    if isinstance(session_kw, dict) and session_kw.get("bind") is not None:
+        candidates.append(session_kw["bind"])
+    module_engine = getattr(workspace_module, "engine", None)
+    if module_engine is not None:
+        candidates.append(module_engine)
+    for bind in candidates:
+        pool = getattr(bind, "pool", None)
+        dialect_name = str(
+            getattr(getattr(bind, "dialect", None), "name", "") or ""
+        ).lower()
+        if isinstance(pool, StaticPool) or dialect_name == "sqlite":
+            return False
+    return True
+
+
 class _OrderedAsyncProgressWriter:
     """单任务严格串行、可合并最新中间快照的异步进度写库器。
 
@@ -1409,9 +1439,11 @@ class _OrderedAsyncProgressWriter:
         *,
         job_id: str,
         write_fn: Callable[..., Optional[Dict[str, Any]]],
+        offload_to_thread: bool = True,
     ) -> None:
         self._job_id = job_id
         self._write_fn = write_fn
+        self._offload_to_thread = bool(offload_to_thread)
         self._queue: deque[
             tuple[
                 bool,
@@ -1516,7 +1548,13 @@ class _OrderedAsyncProgressWriter:
                 return
             _coalesce, seq, payload, future = self._queue.popleft()
             try:
-                result = await asyncio.to_thread(self._execute_serialized, seq, payload)
+                if self._offload_to_thread:
+                    result = await asyncio.to_thread(
+                        self._execute_serialized, seq, payload
+                    )
+                else:
+                    result = self._execute_serialized(seq, payload)
+                    await asyncio.sleep(0)
             except Exception:
                 logger.error("批量任务异步进度回写失败: job_id=%s", self._job_id)
                 if future is not None and not future.done():
@@ -1925,6 +1963,7 @@ async def run_sichuan_workspace_batch_job(
         progress_writer = _OrderedAsyncProgressWriter(
             job_id=job_id,
             write_fn=workspace.update_batch_job_progress,
+            offload_to_thread=_workspace_supports_off_loop_writes(workspace),
         )
         executor_program = 0
         executor_llm = 0
