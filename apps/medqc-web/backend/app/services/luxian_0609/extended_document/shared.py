@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -22,6 +23,9 @@ def _parse_datetime(value: Any) -> datetime | None:
     if not text:
         return None
     normalized = text.replace("T", " ").replace("Z", "+00:00")
+    # Python 3.10 fromisoformat 不接受两位数 (+00/+08) 或紧凑四位数 (+0800) 时区偏移。
+    normalized = re.sub(r"([+-]\d{2})$", r"\1:00", normalized)
+    normalized = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", normalized)
     try:
         parsed = datetime.fromisoformat(normalized)
     except ValueError:
