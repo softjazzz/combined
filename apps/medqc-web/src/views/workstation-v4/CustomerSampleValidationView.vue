@@ -1830,6 +1830,14 @@
           </a-button>
         </div>
 
+        <div
+          v-if="luxianAggregateErrorMessage"
+          data-testid="luxian-aggregate-error-banner"
+          class="customer-sample-luxian-aggregate-error"
+        >
+          {{ luxianAggregateErrorMessage }}
+        </div>
+
         <div class="customer-sample-luxian-aggregate-summary">
           <div class="is-danger">
             <span>确定问题</span>
@@ -2071,6 +2079,7 @@ const {
   loadManagedPools,
   loadRecords,
   luxianAggregateActionText,
+  luxianAggregateErrorMessage,
   luxianAggregateHeadline,
   luxianAggregateItemPriorityClass,
   luxianAggregateLoading,

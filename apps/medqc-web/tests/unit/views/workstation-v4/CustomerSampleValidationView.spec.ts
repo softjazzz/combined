@@ -6044,4 +6044,291 @@ describe('CustomerSampleValidationView', () => {
       vi.useRealTimers()
     }
   })
+
+  it('终态任务人工复核后关闭重开展示最新复核报告，且普通终态任务不写入子任务缓存', async () => {
+    const childBeforeReview = {
+      id: 'child-review-1',
+      job_kind: 'child',
+      parent_job_id: 'parent-review-1',
+      status: 'completed',
+      scope: 'running',
+      rule_code: 'LX0609',
+      rule_name: '基础时限',
+      rule_set_key: 'luxian_0609_qc_v1',
+      total_records: 1,
+      success_count: 1,
+      failed_count: 0,
+      summary: {
+        status_counts: { non_compliant: 1 },
+        total_records: 1,
+        success_count: 1,
+        failed_count: 0,
+      },
+      items: [
+        {
+          rule_id: 'LX0609-01-01-01',
+          rule_name: '入院记录24小时内完成',
+          status: 'non_compliant',
+          record_ref: 'ref_synth_01',
+          findings: '复核前结论',
+        },
+      ],
+      failed_records: [],
+    }
+    const latestReviewReport = {
+      scope: 'luxian_0609_qc_v1',
+      summary: {
+        total_findings: 2,
+        reviewed_at: '2026-12-07T02:00:00Z',
+      },
+      findings: [
+        { rule_id: 'LX0609-01-01-01', note: '人工复核已确认最新意见' },
+      ],
+    }
+    const childAfterReview = {
+      ...childBeforeReview,
+      summary: {
+        ...childBeforeReview.summary,
+        review_report: latestReviewReport,
+      },
+      review_report: latestReviewReport,
+    }
+
+    let leafFetchCount = 0
+    getSichuanWorkspaceBatchJob.mockImplementation(async (jobId: string) => {
+      if (jobId === 'child-review-1') {
+        return { success: true, data: childBeforeReview }
+      }
+      if (jobId === 'leaf-terminal-1') {
+        leafFetchCount += 1
+        return {
+          success: true,
+          data: {
+            id: 'leaf-terminal-1',
+            job_kind: 'leaf',
+            status: 'completed',
+            scope: 'running',
+            rule_code: 'LX0609',
+            rule_name: '单任务',
+            total_records: 1,
+            success_count: 1,
+            failed_count: 0,
+            summary: { status_counts: { compliant: 1 }, fetch_seq: leafFetchCount },
+            items: [],
+            failed_records: [],
+          },
+        }
+      }
+      return { success: false, message: 'not found', status: 404 }
+    })
+    reviewSichuanWorkspaceBatchJob.mockResolvedValueOnce({
+      success: true,
+      data: {
+        job: childAfterReview,
+        review_report: latestReviewReport,
+      },
+    })
+
+    const wrapper = await mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      openBatchJob: (jobId: string) => Promise<void>
+      handleReviewBatchResult: () => Promise<void>
+      closeBatchDrawer: () => void
+      batchJobDetail: {
+        id?: string
+        summary?: { review_report?: { summary?: { total_findings?: number } }; fetch_seq?: number }
+      } | null
+    }
+
+    // 1. 打开终态聚合子任务 -> 人工复核 -> 关闭 -> 重开：必须看到复核后的最新报告
+    await vm.openBatchJob('child-review-1')
+    await flushPromises()
+    expect(vm.batchJobDetail?.summary?.review_report).toBeUndefined()
+
+    await vm.handleReviewBatchResult()
+    await flushPromises()
+    expect(vm.batchJobDetail?.summary?.review_report?.summary?.total_findings).toBe(2)
+
+    vm.closeBatchDrawer()
+    await vm.openBatchJob('child-review-1')
+    await flushPromises()
+    expect(vm.batchJobDetail?.id).toBe('child-review-1')
+    expect(vm.batchJobDetail?.summary?.review_report?.summary?.total_findings).toBe(2)
+
+    // 2. 普通非聚合终态任务不写入子任务缓存：关闭重开仍向后端拉取最新详情
+    vm.closeBatchDrawer()
+    await vm.openBatchJob('leaf-terminal-1')
+    await flushPromises()
+    expect(vm.batchJobDetail?.summary?.fetch_seq).toBe(1)
+
+    vm.closeBatchDrawer()
+    await vm.openBatchJob('leaf-terminal-1')
+    await flushPromises()
+    expect(vm.batchJobDetail?.summary?.fetch_seq).toBe(2)
+  })
+
+  it('仅凭父任务 ID 打开时，首次 GET 临时失败不停止轮询且下次成功可恢复展示', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempt = 0
+      getSichuanWorkspaceBatchJob.mockImplementation(async (jobId: string) => {
+        if (jobId !== 'parent-transient-1') {
+          return { success: false, status: 404, message: 'not found' }
+        }
+        attempt += 1
+        // 第 1 次由 openBatchJob 识别出 job_kind=parent 并以仅父任务 ID 打开聚合抽屉
+        if (attempt === 1) {
+          return {
+            success: true,
+            data: {
+              id: 'parent-transient-1',
+              job_kind: 'parent',
+              status: 'running',
+              scope: 'running',
+              rule_code: 'LX0609',
+              rule_name: '泸县0609总任务',
+              child_job_ids: [],
+              child_jobs: [],
+            },
+          }
+        }
+        // 第 2 次是聚合抽屉内首次刷新，模拟 503 临时失败（此时子列表为空）
+        if (attempt === 2) {
+          return { success: false, status: 503, message: '上游服务暂不可用' }
+        }
+        return {
+          success: true,
+          data: {
+            id: 'parent-transient-1',
+            job_kind: 'parent',
+            status: 'completed',
+            scope: 'running',
+            rule_code: 'LX0609',
+            rule_name: '泸县0609总任务',
+            child_job_ids: ['child-recovered-1'],
+            child_jobs: [
+              {
+                id: 'child-recovered-1',
+                job_kind: 'child',
+                parent_job_id: 'parent-transient-1',
+                status: 'completed',
+                scope: 'running',
+                rule_code: 'LX0609',
+                rule_name: '基础时限',
+                family_key: 'basic_timeliness',
+                family_name: '基础时限',
+                total_records: 1,
+                success_count: 1,
+                failed_count: 0,
+                summary: { status_counts: { compliant: 1 } },
+              },
+            ],
+          },
+        }
+      })
+
+      const wrapper = await mountView()
+      await flushPromises()
+      const vm = wrapper.vm as unknown as {
+        openBatchJob: (jobId: string) => Promise<void>
+        luxianAggregateSortedJobs: Array<{ jobId: string; status: string }>
+        luxianAggregateErrorMessage: string
+      }
+
+      await vm.openBatchJob('parent-transient-1')
+      await flushPromises()
+      await nextTick()
+      // 首次 503 临时失败后保留重试机会，不停止轮询
+      expect(attempt).toBe(2)
+      expect(vm.luxianAggregateSortedJobs).toHaveLength(0)
+      expect(vm.luxianAggregateErrorMessage).toBe('')
+
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      await nextTick()
+      expect(attempt).toBe(3)
+      expect(vm.luxianAggregateSortedJobs).toHaveLength(1)
+      expect(vm.luxianAggregateSortedJobs[0].jobId).toBe('child-recovered-1')
+      expect(vm.luxianAggregateSortedJobs[0].status).toBe('completed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('聚合抽屉已有运行中子摘要时，父接口返回终态 409 立即停止轮询并展示终态原因', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempt = 0
+      getSichuanWorkspaceBatchJob.mockImplementation(async (jobId: string) => {
+        if (jobId !== 'parent-409-1') {
+          return { success: false, status: 404, message: 'not found' }
+        }
+        attempt += 1
+        // 第 1 次 openBatchJob 识别父任务，第 2 次抽屉首刷加载运行中子摘要
+        if (attempt <= 2) {
+          return {
+            success: true,
+            data: {
+              id: 'parent-409-1',
+              job_kind: 'parent',
+              status: 'running',
+              scope: 'running',
+              rule_code: 'LX0609',
+              rule_name: '泸县0609总任务',
+              child_job_ids: ['child-running-409'],
+              child_jobs: [
+                {
+                  id: 'child-running-409',
+                  job_kind: 'child',
+                  parent_job_id: 'parent-409-1',
+                  status: 'running',
+                  scope: 'running',
+                  rule_code: 'LX0609',
+                  rule_name: '基础时限',
+                  family_key: 'basic_timeliness',
+                  family_name: '基础时限',
+                },
+              ],
+            },
+          }
+        }
+        return {
+          success: false,
+          status: 409,
+          jobStatus: 'failed',
+          message: '历史质控结果交付合同不完整，无法安全展示',
+        }
+      })
+
+      const wrapper = await mountView()
+      await flushPromises()
+      const vm = wrapper.vm as unknown as {
+        openBatchJob: (jobId: string) => Promise<void>
+        luxianAggregateErrorMessage: string
+      }
+
+      await vm.openBatchJob('parent-409-1')
+      await flushPromises()
+      await nextTick()
+      expect(attempt).toBe(2)
+
+      // 下一次轮询收到带终态信息的 409：展示终态原因并立即停止轮询
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      await nextTick()
+      expect(attempt).toBe(3)
+      expect(vm.luxianAggregateErrorMessage).toContain('历史质控结果交付合同不完整，无法安全展示')
+      expect(wrapper.get('[data-testid="luxian-aggregate-error-banner"]').text()).toContain(
+        '历史质控结果交付合同不完整，无法安全展示',
+      )
+
+      // 继续推进多个轮询周期，不再发起重复 GET
+      await vi.advanceTimersByTimeAsync(9000)
+      await flushPromises()
+      expect(attempt).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
