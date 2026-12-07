@@ -146,6 +146,18 @@ _LOCAL_ANESTHESIA_VALUES = frozenset({"局麻", "局部麻醉", "表面麻醉", 
 _ANESTHESIA_METHOD_LABEL_PATTERN = re.compile(
     r"麻醉方式\s*[：:]\s*([^\s，,；;。]{1,32})"
 )
+_PAREN_ANNOTATION_PATTERN = re.compile(r"[\(（][^\)）]*[\)）]")
+
+
+def _is_local_anesthesia_method(method: str) -> bool:
+    """Return True only when ``method`` denotes pure local anesthesia (not compound with general/IV/regional)."""
+    cleaned = _clean(method)
+    if not cleaned:
+        return False
+    if cleaned in _LOCAL_ANESTHESIA_VALUES:
+        return True
+    base = _PAREN_ANNOTATION_PATTERN.sub("", cleaned).strip()
+    return base in _LOCAL_ANESTHESIA_VALUES
 
 _CONSENT_SOURCES = ("anesthesia_consent", "anesthesia_consent_form", "consent_form")
 _PREANE_SOURCES = ("preane_surveil_record", "preanesthesia_visit")
@@ -644,8 +656,12 @@ def _typed_anesthesia_trigger(
         return "absent", "", ""
     methods = {method for _, method, _ in candidates if method}
     if len(methods) > 1:
-        return "unknown", "", ""
-    method = next(iter(methods)) if methods else ""
+        local_flags = {_is_local_anesthesia_method(m) for m in methods}
+        if len(local_flags) > 1:
+            return "unknown", "", ""
+        method = next(m for _, m, _ in candidates if m)
+    else:
+        method = next(iter(methods)) if methods else ""
     source_key = candidates[0][2]
     return "present", method, source_key
 
@@ -678,6 +694,17 @@ _PERSON_TITLE_SUFFIX_PATTERN = re.compile(
 _NON_PERSON_VALUES = frozenset(
     {"有", "无", "是", "否", "已签名", "签名", "已参加", "参加", "未知", "暂无"}
 )
+_SENTENCE_PUNCTUATION_PATTERN = re.compile(r"[。？！?!“”《》]")
+_DISCUSSION_NARRATIVE_BOUNDARY_PATTERN = re.compile(
+    r"(?:病史汇报|入院时情况|讨论内容|辅助检查|目前诊断|术前诊断|拟行手术|主持人小结|参加人员发言)\s*[：:]"
+)
+_DISCUSSION_PARTICIPANT_LINE_PATTERN = re.compile(
+    r"(?:^|[\r\n])\s*(?:参加讨论者|参加讨论人员|参加人员|讨论人员|与会人员|参与人员|参加医师|参会人员|主持人签名|主持人|术者签名)\s*[：:]\s*([^\r\n]{1,160})"
+)
+_DISCUSSION_TITLED_SPEAKER_PATTERN = re.compile(
+    r"(?:^|[\s，,。；;：:])([\u4e00-\u9fff]{2,4})(?:副主任医师|主任医师|主治医师|住院医师|执业医师)\s*[：:]"
+)
+_MAX_PERSON_NAME_CHARS = 12
 
 
 def _person_names(value: Any) -> set[str]:
@@ -709,11 +736,68 @@ def _person_names(value: Any) -> set[str]:
 
     names: set[str] = set()
     for raw_name in _PERSON_SPLIT_PATTERN.split(text):
+        if _SENTENCE_PUNCTUATION_PATTERN.search(raw_name):
+            continue
         name = _PERSON_ROLE_PATTERN.sub("", raw_name).strip(" :：()（）[]【】")
         name = _PERSON_ROLE_SUFFIX_PATTERN.sub("", name).strip()
         name = _PERSON_TITLE_SUFFIX_PATTERN.sub("", name.rstrip("。.")).strip(" :：()（）[]【】")
-        if name and name not in _NON_PERSON_VALUES:
+        if (
+            name
+            and len(name) <= _MAX_PERSON_NAME_CHARS
+            and name not in _NON_PERSON_VALUES
+            and ":" not in name
+            and "：" not in name
+        ):
             names.add(name)
+    return names
+
+
+def _discussion_participants_from_content(content: Any) -> set[str]:
+    """Extract participant/host/signer names only from explicit labeled lines in discussion content."""
+    if not isinstance(content, str) or not content.strip():
+        return set()
+    names: set[str] = set()
+    for match in _DISCUSSION_PARTICIPANT_LINE_PATTERN.finditer(content):
+        segment = match.group(1).strip()
+        boundary = _DISCUSSION_NARRATIVE_BOUNDARY_PATTERN.search(segment)
+        if boundary:
+            segment = segment[: boundary.start()].strip()
+        names.update(_person_names(segment))
+    return names
+
+
+def _structured_staff_field_names(value: Any) -> set[str]:
+    """Parse structured staff fields while preventing full-narrative HIS dumps from exploding into prose tokens."""
+    if not isinstance(value, str):
+        return _person_names(value)
+    raw = value.strip()
+    if not raw:
+        return set()
+    is_prose_dump = len(raw) > 160 or "。" in raw or bool(
+        _DISCUSSION_NARRATIVE_BOUNDARY_PATTERN.search(raw)
+    )
+    if not is_prose_dump:
+        return _person_names(raw)
+
+    names: set[str] = set()
+    # 1. Extract leading attendee list before the first narrative heading or sentence period
+    cut_positions = [len(raw)]
+    boundary = _DISCUSSION_NARRATIVE_BOUNDARY_PATTERN.search(raw)
+    if boundary:
+        cut_positions.append(boundary.start())
+    period_pos = raw.find("。")
+    if period_pos != -1:
+        cut_positions.append(period_pos)
+    head = raw[: min(cut_positions)].strip()
+    # Drop trailing "姓名+汇报:" fragment stuck to the end of the leading attendee list
+    if "：" in head or ":" in head:
+        head = re.sub(r"[\s、,，;；]+[^\s、,，;；]*[：:].*$", "", head).strip()
+    if head:
+        names.update(_person_names(head))
+    # 2. Also extract any explicit labeled participant lines or titled physician speaker headers
+    names.update(_discussion_participants_from_content(raw))
+    for speaker in _DISCUSSION_TITLED_SPEAKER_PATTERN.finditer(raw):
+        names.update(_person_names(speaker.group(1)))
     return names
 
 
@@ -743,10 +827,15 @@ def _surgery_and_discussion_people(
 
 def _discussion_participants(rows: Sequence[Mapping[str, Any]]) -> set[str]:
     # 上传/提交人只证明数据操作，不能证明实际参加讨论。
-    return set().union(*(
-        _person_names(row.get(field))
-        for row in rows for field in ("discuss_staff", "host_name", "physician_sign")
-    ))
+    participants: set[str] = set()
+    for row in rows:
+        row_names: set[str] = set()
+        for field in ("discuss_staff", "host_name", "physician_sign"):
+            row_names.update(_structured_staff_field_names(row.get(field)))
+        if not row_names:
+            row_names.update(_discussion_participants_from_content(row.get("record_content")))
+        participants.update(row_names)
+    return participants
 
 
 def _unique_material_document_id(
@@ -2384,9 +2473,12 @@ def _typed_038_session_outcome(
             method for row in group if (method := _clean(row.get("anesthesia_method")))
             and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(method)
         }
-        if len(methods) != 1:
+        if not methods:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
-        if next(iter(methods)) not in _LOCAL_ANESTHESIA_VALUES:
+        local_flags = {_is_local_anesthesia_method(m) for m in methods}
+        if len(local_flags) != 1:
+            return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
+        if not next(iter(local_flags)):
             required.add(index)
     if not required:
         return _SurgeryDocumentOutcome(rule_id, "not_applicable", "local_anesthesia_exception", "program")
@@ -2491,7 +2583,7 @@ def _typed_terminal_outcome(
         )
     if _anesthesia_record_association_state(materials) == "ambiguous":
         return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
-    is_local = anesthesia_method in _LOCAL_ANESTHESIA_VALUES
+    is_local = _is_local_anesthesia_method(anesthesia_method)
     if rule_id in {"LX0609-04-04-01", "LX0609-04-04-02", "LX0609-04-04-03"}:
         if is_local:
             return _SurgeryDocumentOutcome(

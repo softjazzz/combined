@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
@@ -321,8 +321,19 @@ def _resolve_multi_surgery_safecheck_linkage(
     if len(surgery_by_minute) == 1 and confirmed_minutes and len(safecheck_rows) <= 1:
         if safecheck_rows:
             minute, invalid = _safecheck_surgery_minute(safecheck_rows[0])
-            if invalid or (minute is not None and minute not in surgery_by_minute):
+            if invalid:
                 return "data_gap", "association_failed"
+            if minute is not None and minute not in surgery_by_minute:
+                surgery_minute = next(iter(surgery_by_minute))
+                surgery_dt = datetime(*surgery_minute)
+                safecheck_dt = datetime(*minute)
+                # 单台已确认手术与唯一安全核查表同日记录允许 <= 30 分钟临床时钟偏差，
+                # 多台手术仍保持下方精确分钟双向唯一关联。
+                if (
+                    surgery_dt.date() != safecheck_dt.date()
+                    or abs(safecheck_dt - surgery_dt) > timedelta(minutes=30)
+                ):
+                    return "data_gap", "association_failed"
         # 单台单表没有时间字段时保留原资格门槛，不推断额外的时间事实。
         return None
 
