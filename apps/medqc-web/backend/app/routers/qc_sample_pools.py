@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Dict, Literal, Optional
@@ -114,6 +116,35 @@ _LUXIAN_0609_REPORT_FILES = {
 }
 _SAMPLE_VALIDATION_DEDUP_WINDOW = timedelta(minutes=2)
 _SAMPLE_VALIDATION_DEDUP_STATUSES = {"queued", "running"}
+_SAMPLE_RUN_DEDUP_LOCKS_GUARD = threading.Lock()
+_SAMPLE_RUN_DEDUP_LOCKS: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def _sample_run_scope_lock(created_by: str, execution_scope_hash: str):
+    """按账号与执行范围对查重、建单、派发串行化，防止同进程线程池并发重复建单。"""
+    key = (str(created_by or "").strip(), str(execution_scope_hash or "").strip())
+    with _SAMPLE_RUN_DEDUP_LOCKS_GUARD:
+        entry = _SAMPLE_RUN_DEDUP_LOCKS.get(key)
+        if entry is None:
+            lock = threading.Lock()
+            _SAMPLE_RUN_DEDUP_LOCKS[key] = (lock, 1)
+        else:
+            lock, ref_count = entry
+            _SAMPLE_RUN_DEDUP_LOCKS[key] = (lock, ref_count + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _SAMPLE_RUN_DEDUP_LOCKS_GUARD:
+            current = _SAMPLE_RUN_DEDUP_LOCKS.get(key)
+            if current is not None:
+                cur_lock, cur_count = current
+                if cur_count <= 1:
+                    _SAMPLE_RUN_DEDUP_LOCKS.pop(key, None)
+                else:
+                    _SAMPLE_RUN_DEDUP_LOCKS[key] = (cur_lock, cur_count - 1)
 # 阶段冻结规则保留在客户结果集合中，由 worker 统一投影为 not_executed。
 _LUXIAN_0609_PAUSED_CUSTOMER_RULE_IDS = frozenset(
     entry.rule_id
@@ -1771,7 +1802,10 @@ async def run_sample_pool_intrinsic_validation(
             return refs
 
         selected_record_refs = _workspace_record_refs(selected_records)
-        if set(selected_record_refs) != set(record_refs) and effective_scope != "all":
+        if is_formal_fast_screen_full:
+            if set(selected_record_refs) != set(record_refs):
+                raise HTTPException(status_code=422, detail="选中病历未同步为终末病历，无法发起正式终末质控")
+        elif set(selected_record_refs) != set(record_refs) and effective_scope != "all":
             fallback_records = workspace.collect_records(
                 scope="all",
                 department=payload.department,
@@ -2069,22 +2103,254 @@ async def run_sample_pool_intrinsic_validation(
                 **({"task_frozen_date": task_frozen_date} if task_frozen_date else {}),
             },
         )
-        duplicate_job = _find_recent_sample_validation_job(
-            workspace=workspace,
-            created_by=created_by,
-            execution_scope_hash=execution_scope_hash,
-        )
-        if duplicate_job is not None:
+        with _sample_run_scope_lock(created_by, execution_scope_hash):
+            duplicate_job = _find_recent_sample_validation_job(
+                workspace=workspace,
+                created_by=created_by,
+                execution_scope_hash=execution_scope_hash,
+            )
+            if duplicate_job is not None:
+                if validation_ref is not None:
+                    # 验收运行必须绑定自己的冻结版本；拒绝复用并由外层结束 creating 状态。
+                    raise HTTPException(status_code=409, detail="相同范围的任务仍在运行，请完成后重新发起验收")
+                duplicate_filters = duplicate_job.get("filters") if isinstance(duplicate_job.get("filters"), dict) else {}
+                return ({
+                        "pool_id": pool_id,
+                        "job_id": str(duplicate_job.get("id") or "").strip(),
+                        "job_kind": str(duplicate_job.get("job_kind") or "leaf").strip() or "leaf",
+                        "child_job_ids": list(duplicate_job.get("child_job_ids") or []),
+                        "family_scopes": luxian_family_scopes,
+                        "sample_item_count": len(runnable_items),
+                        "selected_record_count": selected_record_count,
+                        "record_count": record_count,
+                        "rule_count": len(rule_ids),
+                        "customer_rule_count": customer_rule_count,
+                        "execution_rule_count": len(rule_ids),
+                        "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
+                        "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
+                        "selected_rule_ids": requested_selected_rule_ids,
+                        "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
+                        "record_rule_map": record_rule_map,
+                        "record_ids": record_ids,
+                        "rule_ids": rule_ids,
+                        "validation_mode": validation_mode,
+                        "rule_set_key": rule_set_key,
+                        "rule_set_name": rule_set_name,
+                        "rule_set_version": rule_set_version,
+                        "operation_ref": str(duplicate_filters.get("operation_ref") or "").strip(),
+                        "execution_scope_hash": execution_scope_hash,
+                        "deduplicated": True,
+                    }, "相同样本与规则范围的近期任务已存在，已复用原任务")
+
+            operation_ref = _sample_validation_operation_ref()
+            job_filters["operation_ref"] = operation_ref
+            job_filters["execution_scope_hash"] = execution_scope_hash
+
+            try:
+                assert_new_qc_task_dispatch_ready(
+                    eligible_for_rabbitmq=rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY,
+                    family_parent=len(luxian_family_scopes) > 1,
+                    task_runtime_snapshot=task_runtime_snapshot,
+                    settings=get_settings(),
+                )
+            except QCDispatchEntrypointError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+            if len(luxian_family_scopes) > 1:
+                parent_filters = {
+                    **job_filters,
+                    "group_by_luxian_family": True,
+                    "family_scopes": luxian_family_scopes,
+                    "selected_rule_ids": [
+                        rule_id
+                        for family_scope in luxian_family_scopes
+                        for rule_id in list(family_scope.get("rule_ids") or [])
+                    ],
+                    "scoped_customer_rule_ids": list(selected_customer_delivery_rule_ids),
+                }
+                parent_job = workspace.create_batch_job(
+                    draft=pseudo_draft,
+                    created_by=created_by,
+                    scope=effective_scope,
+                    filters=parent_filters,
+                    record_ids=record_ids,
+                    total_records=record_count,
+                    record_refs=record_refs,
+                    draft_ids=parent_filters["scoped_customer_rule_ids"],
+                    execution_mode="multi",
+                    run_mode="parallel",
+                    rule_count=len(parent_filters["scoped_customer_rule_ids"]),
+                    job_kind="parent",
+                    child_summary={
+                        "mode": "luxian_0609_family_parallel",
+                        "family_count": len(luxian_family_scopes),
+                    },
+                )
+                parent_job_id = str(parent_job.get("id") or "").strip()
+                allowed_execution_rule_ids = {str(rule_id or "").strip().upper() for rule_id in list(rule_ids or [])}
+                child_jobs: list[dict[str, Any]] = []
+                child_job_ids: list[str] = []
+                for family_scope in luxian_family_scopes:
+                    family_rule_ids = _normalize_rule_id_list(list(family_scope.get("rule_ids") or []))
+                    family_key = str(family_scope.get("key") or "").strip()
+                    family_paused_rule_ids = paused_rule_ids_by_family.get(family_key, [])
+                    family_delivery_rule_ids = _normalize_rule_id_list(
+                        [
+                            *family_rule_ids,
+                            *family_paused_rule_ids,
+                        ]
+                    )
+                    family_execution_rule_ids, invalid_family_rule_ids, family_gate_only_rule_ids = (
+                        _resolve_luxian_0609_execution_scope(
+                            family_rule_ids,
+                            allowed_rule_ids=allowed_execution_rule_ids,
+                        )
+                    )
+                    if invalid_family_rule_ids:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"{family_scope.get('name') or '规则族'}包含无效质控点: {', '.join(invalid_family_rule_ids)}",
+                        )
+                    if not family_execution_rule_ids and not family_gate_only_rule_ids:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"{family_scope.get('name') or '规则族'}当前没有可执行的映射规则",
+                        )
+                    family_record_rule_map = (
+                        {
+                            record_ref.as_key(): list(family_execution_rule_ids)
+                            for record_ref in record_refs
+                        }
+                        if family_execution_rule_ids
+                        else {}
+                    )
+                    child_filters = {
+                        **job_filters,
+                        "rule_ids": family_execution_rule_ids,
+                        "rule_count": len(family_execution_rule_ids),
+                        "customer_rule_count": len(family_delivery_rule_ids),
+                        "execution_rule_count": len(family_execution_rule_ids),
+                        "gate_only_customer_rule_ids": family_gate_only_rule_ids,
+                        "gate_only_customer_rule_count": len(family_gate_only_rule_ids),
+                        "paused_customer_rule_ids": family_paused_rule_ids,
+                        "paused_customer_rule_count": len(family_paused_rule_ids),
+                        "selected_rule_ids": family_rule_ids,
+                        "scoped_customer_rule_ids": family_delivery_rule_ids,
+                        "acceptance_only_rule_ids": [
+                            rid for rid in job_filters["acceptance_only_rule_ids"]
+                            if rid in family_delivery_rule_ids
+                        ],
+                        "record_rule_map": family_record_rule_map,
+                        "group_by_luxian_family": False,
+                        "parent_job_id": parent_job_id,
+                        "family_key": family_key,
+                        "family_name": str(family_scope.get("name") or "").strip(),
+                        "max_parallel_records": effective_max_parallel_records,
+                    }
+                    child_job = workspace.create_batch_job(
+                        draft=pseudo_draft,
+                        created_by=created_by,
+                        scope=effective_scope,
+                        filters=child_filters,
+                        record_ids=record_ids,
+                        total_records=record_count,
+                        record_refs=record_refs,
+                        draft_ids=family_execution_rule_ids,
+                        execution_mode="multi",
+                        run_mode="parallel",
+                        rule_count=len(family_rule_ids),
+                        job_kind="child",
+                        parent_job_id=parent_job_id,
+                        family_key=str(family_scope.get("key") or "").strip(),
+                        family_name=str(family_scope.get("name") or "").strip(),
+                    )
+                    child_jobs.append(child_job)
+                    child_job_ids.append(str(child_job.get("id") or "").strip())
+
+                parent_job = workspace.update_parent_child_jobs(
+                    parent_job_id=parent_job_id,
+                    created_by=created_by,
+                    child_job_ids=child_job_ids,
+                    child_summary={
+                        "mode": "luxian_0609_family_parallel",
+                        "family_count": len(luxian_family_scopes),
+                        "families": [
+                            {
+                                "key": str(family_scope.get("key") or "").strip(),
+                                "name": str(family_scope.get("name") or "").strip(),
+                                "rule_ids": list(family_scope.get("rule_ids") or []),
+                                "job_id": child_job_ids[index] if index < len(child_job_ids) else "",
+                            }
+                            for index, family_scope in enumerate(luxian_family_scopes)
+                        ],
+                    },
+                ) or parent_job
+                service.update_pool_latest_job(pool_id=pool_id, job_id=parent_job_id, job_status="queued")
+                if all(should_submit_detached_qc_task(child_job) for child_job in child_jobs):
+                    for child_job_id in child_job_ids:
+                        submit_detached_task(
+                            "sample_pool_luxian_family_child_batch_job",
+                            _run_sichuan_workspace_batch_job,
+                            child_job_id,
+                        )
+                return ({
+                        "pool_id": pool_id,
+                        "job_id": parent_job_id,
+                        "job_kind": "parent",
+                        "child_job_ids": child_job_ids,
+                        "child_jobs": child_jobs,
+                        "family_scopes": luxian_family_scopes,
+                        "sample_item_count": len(runnable_items),
+                        "selected_record_count": selected_record_count,
+                        "record_count": record_count,
+                        "rule_count": len(rule_ids),
+                        "customer_rule_count": len(parent_filters["scoped_customer_rule_ids"]),
+                        "execution_rule_count": len(rule_ids),
+                        "gate_only_customer_rule_ids": parent_filters.get("gate_only_customer_rule_ids") or [],
+                        "gate_only_customer_rule_count": int(parent_filters.get("gate_only_customer_rule_count") or 0),
+                        "selected_rule_ids": parent_filters["selected_rule_ids"],
+                        "scoped_customer_rule_ids": parent_filters["scoped_customer_rule_ids"],
+                        "record_rule_map": parent_filters.get("record_rule_map"),
+                        "record_ids": record_ids,
+                        "rule_ids": rule_ids,
+                        "validation_mode": validation_mode,
+                        "rule_set_key": rule_set_key,
+                        "rule_set_name": rule_set_name,
+                        "rule_set_version": rule_set_version,
+                        "operation_ref": operation_ref,
+                        "execution_scope_hash": execution_scope_hash,
+                        "deduplicated": False,
+                    }, "泸县0609总任务已创建，规则族子任务已并发入队")
+
+            try:
+                job = workspace.create_batch_job(
+                    draft=pseudo_draft,
+                    created_by=_current_user_id(current_user),
+                    scope=effective_scope,
+                    filters=job_filters,
+                    record_ids=record_ids,
+                    total_records=record_count,
+                    record_refs=record_refs,
+                    draft_ids=rule_ids,
+                    execution_mode="multi",
+                    run_mode="parallel",
+                    rule_count=len(rule_ids),
+                )
+            except QCDispatchSchemaUnavailable as exc:
+                raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
             if validation_ref is not None:
-                # 验收运行必须绑定自己的冻结版本；拒绝复用并由外层结束 creating 状态。
-                raise HTTPException(status_code=409, detail="相同范围的任务仍在运行，请完成后重新发起验收")
-            duplicate_filters = duplicate_job.get("filters") if isinstance(duplicate_job.get("filters"), dict) else {}
+                from ..services.rule_validation import RuleValidationService
+                RuleValidationService().bind_run(validation_ref["run_id"], job["id"], job_filters)
+            service.update_pool_latest_job(pool_id=pool_id, job_id=job["id"], job_status="queued")
+            if should_submit_detached_qc_task(job):
+                submit_detached_task(
+                    "sample_pool_sichuan_workspace_batch_job",
+                    _run_sichuan_workspace_batch_job,
+                    job["id"],
+                )
             return ({
                     "pool_id": pool_id,
-                    "job_id": str(duplicate_job.get("id") or "").strip(),
-                    "job_kind": str(duplicate_job.get("job_kind") or "leaf").strip() or "leaf",
-                    "child_job_ids": list(duplicate_job.get("child_job_ids") or []),
-                    "family_scopes": luxian_family_scopes,
+                    "job_id": job["id"],
                     "sample_item_count": len(runnable_items),
                     "selected_record_count": selected_record_count,
                     "record_count": record_count,
@@ -2102,241 +2368,10 @@ async def run_sample_pool_intrinsic_validation(
                     "rule_set_key": rule_set_key,
                     "rule_set_name": rule_set_name,
                     "rule_set_version": rule_set_version,
-                    "operation_ref": str(duplicate_filters.get("operation_ref") or "").strip(),
-                    "execution_scope_hash": execution_scope_hash,
-                    "deduplicated": True,
-                }, "相同样本与规则范围的近期任务已存在，已复用原任务")
-
-        operation_ref = _sample_validation_operation_ref()
-        job_filters["operation_ref"] = operation_ref
-        job_filters["execution_scope_hash"] = execution_scope_hash
-
-        try:
-            assert_new_qc_task_dispatch_ready(
-                eligible_for_rabbitmq=rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY,
-                family_parent=len(luxian_family_scopes) > 1,
-                task_runtime_snapshot=task_runtime_snapshot,
-                settings=get_settings(),
-            )
-        except QCDispatchEntrypointError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-        if len(luxian_family_scopes) > 1:
-            parent_filters = {
-                **job_filters,
-                "group_by_luxian_family": True,
-                "family_scopes": luxian_family_scopes,
-                "selected_rule_ids": [
-                    rule_id
-                    for family_scope in luxian_family_scopes
-                    for rule_id in list(family_scope.get("rule_ids") or [])
-                ],
-                "scoped_customer_rule_ids": list(selected_customer_delivery_rule_ids),
-            }
-            parent_job = workspace.create_batch_job(
-                draft=pseudo_draft,
-                created_by=created_by,
-                scope=effective_scope,
-                filters=parent_filters,
-                record_ids=record_ids,
-                total_records=record_count,
-                record_refs=record_refs,
-                draft_ids=parent_filters["scoped_customer_rule_ids"],
-                execution_mode="multi",
-                run_mode="parallel",
-                rule_count=len(parent_filters["scoped_customer_rule_ids"]),
-                job_kind="parent",
-                child_summary={
-                    "mode": "luxian_0609_family_parallel",
-                    "family_count": len(luxian_family_scopes),
-                },
-            )
-            parent_job_id = str(parent_job.get("id") or "").strip()
-            allowed_execution_rule_ids = {str(rule_id or "").strip().upper() for rule_id in list(rule_ids or [])}
-            child_jobs: list[dict[str, Any]] = []
-            child_job_ids: list[str] = []
-            for family_scope in luxian_family_scopes:
-                family_rule_ids = _normalize_rule_id_list(list(family_scope.get("rule_ids") or []))
-                family_key = str(family_scope.get("key") or "").strip()
-                family_paused_rule_ids = paused_rule_ids_by_family.get(family_key, [])
-                family_delivery_rule_ids = _normalize_rule_id_list(
-                    [
-                        *family_rule_ids,
-                        *family_paused_rule_ids,
-                    ]
-                )
-                family_execution_rule_ids, invalid_family_rule_ids, family_gate_only_rule_ids = (
-                    _resolve_luxian_0609_execution_scope(
-                        family_rule_ids,
-                        allowed_rule_ids=allowed_execution_rule_ids,
-                    )
-                )
-                if invalid_family_rule_ids:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"{family_scope.get('name') or '规则族'}包含无效质控点: {', '.join(invalid_family_rule_ids)}",
-                    )
-                if not family_execution_rule_ids and not family_gate_only_rule_ids:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"{family_scope.get('name') or '规则族'}当前没有可执行的映射规则",
-                    )
-                family_record_rule_map = (
-                    {
-                        record_ref.as_key(): list(family_execution_rule_ids)
-                        for record_ref in record_refs
-                    }
-                    if family_execution_rule_ids
-                    else {}
-                )
-                child_filters = {
-                    **job_filters,
-                    "rule_ids": family_execution_rule_ids,
-                    "rule_count": len(family_execution_rule_ids),
-                    "customer_rule_count": len(family_delivery_rule_ids),
-                    "execution_rule_count": len(family_execution_rule_ids),
-                    "gate_only_customer_rule_ids": family_gate_only_rule_ids,
-                    "gate_only_customer_rule_count": len(family_gate_only_rule_ids),
-                    "paused_customer_rule_ids": family_paused_rule_ids,
-                    "paused_customer_rule_count": len(family_paused_rule_ids),
-                    "selected_rule_ids": family_rule_ids,
-                    "scoped_customer_rule_ids": family_delivery_rule_ids,
-                    "acceptance_only_rule_ids": [
-                        rid for rid in job_filters["acceptance_only_rule_ids"]
-                        if rid in family_delivery_rule_ids
-                    ],
-                    "record_rule_map": family_record_rule_map,
-                    "group_by_luxian_family": False,
-                    "parent_job_id": parent_job_id,
-                    "family_key": family_key,
-                    "family_name": str(family_scope.get("name") or "").strip(),
-                    "max_parallel_records": effective_max_parallel_records,
-                }
-                child_job = workspace.create_batch_job(
-                    draft=pseudo_draft,
-                    created_by=created_by,
-                    scope=effective_scope,
-                    filters=child_filters,
-                    record_ids=record_ids,
-                    total_records=record_count,
-                    record_refs=record_refs,
-                    draft_ids=family_execution_rule_ids,
-                    execution_mode="multi",
-                    run_mode="parallel",
-                    rule_count=len(family_rule_ids),
-                    job_kind="child",
-                    parent_job_id=parent_job_id,
-                    family_key=str(family_scope.get("key") or "").strip(),
-                    family_name=str(family_scope.get("name") or "").strip(),
-                )
-                child_jobs.append(child_job)
-                child_job_ids.append(str(child_job.get("id") or "").strip())
-
-            parent_job = workspace.update_parent_child_jobs(
-                parent_job_id=parent_job_id,
-                created_by=created_by,
-                child_job_ids=child_job_ids,
-                child_summary={
-                    "mode": "luxian_0609_family_parallel",
-                    "family_count": len(luxian_family_scopes),
-                    "families": [
-                        {
-                            "key": str(family_scope.get("key") or "").strip(),
-                            "name": str(family_scope.get("name") or "").strip(),
-                            "rule_ids": list(family_scope.get("rule_ids") or []),
-                            "job_id": child_job_ids[index] if index < len(child_job_ids) else "",
-                        }
-                        for index, family_scope in enumerate(luxian_family_scopes)
-                    ],
-                },
-            ) or parent_job
-            service.update_pool_latest_job(pool_id=pool_id, job_id=parent_job_id, job_status="queued")
-            if all(should_submit_detached_qc_task(child_job) for child_job in child_jobs):
-                for child_job_id in child_job_ids:
-                    submit_detached_task(
-                        "sample_pool_luxian_family_child_batch_job",
-                        _run_sichuan_workspace_batch_job,
-                        child_job_id,
-                    )
-            return ({
-                    "pool_id": pool_id,
-                    "job_id": parent_job_id,
-                    "job_kind": "parent",
-                    "child_job_ids": child_job_ids,
-                    "child_jobs": child_jobs,
-                    "family_scopes": luxian_family_scopes,
-                    "sample_item_count": len(runnable_items),
-                    "selected_record_count": selected_record_count,
-                    "record_count": record_count,
-                    "rule_count": len(rule_ids),
-                    "customer_rule_count": len(parent_filters["scoped_customer_rule_ids"]),
-                    "execution_rule_count": len(rule_ids),
-                    "gate_only_customer_rule_ids": parent_filters.get("gate_only_customer_rule_ids") or [],
-                    "gate_only_customer_rule_count": int(parent_filters.get("gate_only_customer_rule_count") or 0),
-                    "selected_rule_ids": parent_filters["selected_rule_ids"],
-                    "scoped_customer_rule_ids": parent_filters["scoped_customer_rule_ids"],
-                    "record_rule_map": parent_filters.get("record_rule_map"),
-                    "record_ids": record_ids,
-                    "rule_ids": rule_ids,
-                    "validation_mode": validation_mode,
-                    "rule_set_key": rule_set_key,
-                    "rule_set_name": rule_set_name,
-                    "rule_set_version": rule_set_version,
                     "operation_ref": operation_ref,
                     "execution_scope_hash": execution_scope_hash,
                     "deduplicated": False,
-                }, "泸县0609总任务已创建，规则族子任务已并发入队")
-
-        try:
-            job = workspace.create_batch_job(
-                draft=pseudo_draft,
-                created_by=_current_user_id(current_user),
-                scope=effective_scope,
-                filters=job_filters,
-                record_ids=record_ids,
-                total_records=record_count,
-                record_refs=record_refs,
-                draft_ids=rule_ids,
-                execution_mode="multi",
-                run_mode="parallel",
-                rule_count=len(rule_ids),
-            )
-        except QCDispatchSchemaUnavailable as exc:
-            raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
-        if validation_ref is not None:
-            from ..services.rule_validation import RuleValidationService
-            RuleValidationService().bind_run(validation_ref["run_id"], job["id"], job_filters)
-        service.update_pool_latest_job(pool_id=pool_id, job_id=job["id"], job_status="queued")
-        if should_submit_detached_qc_task(job):
-            submit_detached_task(
-                "sample_pool_sichuan_workspace_batch_job",
-                _run_sichuan_workspace_batch_job,
-                job["id"],
-            )
-        return ({
-                "pool_id": pool_id,
-                "job_id": job["id"],
-                "sample_item_count": len(runnable_items),
-                "selected_record_count": selected_record_count,
-                "record_count": record_count,
-                "rule_count": len(rule_ids),
-                "customer_rule_count": customer_rule_count,
-                "execution_rule_count": len(rule_ids),
-                "gate_only_customer_rule_ids": gate_only_customer_rule_ids,
-                "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
-                "selected_rule_ids": requested_selected_rule_ids,
-                "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
-                "record_rule_map": record_rule_map,
-                "record_ids": record_ids,
-                "rule_ids": rule_ids,
-                "validation_mode": validation_mode,
-                "rule_set_key": rule_set_key,
-                "rule_set_name": rule_set_name,
-                "rule_set_version": rule_set_version,
-                "operation_ref": operation_ref,
-                "execution_scope_hash": execution_scope_hash,
-                "deduplicated": False,
-            }, "正式质控任务已创建" if is_formal_fast_screen_full else "客户样本验证任务已创建")
+                }, "正式质控任务已创建" if is_formal_fast_screen_full else "客户样本验证任务已创建")
 
     stage_t4 = time.perf_counter()
     response_data, response_message = await run_in_threadpool(_stage_persist_and_dispatch)

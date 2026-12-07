@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -341,4 +342,239 @@ async def test_grouped_family_parent_child_creation_runs_off_event_loop_with_tim
     timing_logs = [rec.getMessage() for rec in caplog.records if "sample_pool_run.stage_timing" in rec.getMessage()]
     assert len(timing_logs) == 1
     assert "job_kind=parent" in timing_logs[0]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_requests_deduplicate_and_dispatch_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool_stub = _BlockingPoolServiceStub()
+    persisted_jobs: List[Dict[str, Any]] = []
+    persisted_lock = threading.Lock()
+    both_entered_stage3 = threading.Barrier(2, timeout=2.0)
+
+    class _SlowCreateWorkspace(_BlockingWorkspaceStub):
+        def create_batch_job(self, **kwargs: Any) -> Dict[str, Any]:
+            # 模拟查重后建单耗时，若无范围锁，并发请求必然在此窗口同时建单。
+            time.sleep(0.08)
+            job = super().create_batch_job(**kwargs)
+            with persisted_lock:
+                persisted_jobs.append(job)
+            return job
+
+    workspace_stub = _SlowCreateWorkspace()
+    submitted = _wire_common_stubs(monkeypatch, pool_stub, workspace_stub)
+
+    orig_build_hash = qc_sample_pools.build_sample_validation_execution_scope_hash
+
+    def _synced_build_hash(*args: Any, **kwargs: Any) -> str:
+        digest = orig_build_hash(*args, **kwargs)
+        # 强制两个并发请求在同一时刻抵达查重/建单临界区。
+        both_entered_stage3.wait()
+        return digest
+
+    def _lookup_recent_job(*, created_by: str, execution_scope_hash: str, **_kwargs: Any) -> Dict[str, Any] | None:
+        with persisted_lock:
+            for job in persisted_jobs:
+                filters = job.get("filters") or {}
+                if (
+                    str(job.get("created_by") or "") == str(created_by)
+                    and str(filters.get("execution_scope_hash") or "") == str(execution_scope_hash)
+                ):
+                    return job
+        return None
+
+    monkeypatch.setattr(qc_sample_pools, "build_sample_validation_execution_scope_hash", _synced_build_hash)
+    monkeypatch.setattr(qc_sample_pools, "_find_recent_sample_validation_job", _lookup_recent_job)
+
+    payload = qc_sample_pools.SamplePoolRunRequest(
+        rule_set_key="luxian_0609_qc_v1",
+        validation_mode="customer",
+        selected_rule_ids=["LX0609-01-01-01"],
+        sample_item_ids=["item-1"],
+        record_refs=[{"institute_id": "INST-1", "patient_id": "PAT-1", "visit_id": "VIS-1"}],
+        group_by_luxian_family=False,
+    )
+
+    resp_a, resp_b = await asyncio.gather(
+        qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(),
+            pool_id="pool-1",
+            payload=payload,
+            current_user={"id": "admin-1", "roles": ["admin"]},
+        ),
+        qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(),
+            pool_id="pool-1",
+            payload=payload,
+            current_user={"id": "admin-1", "roles": ["admin"]},
+        ),
+    )
+
+    assert resp_a["success"] is True and resp_b["success"] is True
+    assert resp_a["data"]["execution_scope_hash"] == resp_b["data"]["execution_scope_hash"]
+    assert resp_a["data"]["job_id"] == resp_b["data"]["job_id"] == "job-1"
+    assert sorted([bool(resp_a["data"]["deduplicated"]), bool(resp_b["data"]["deduplicated"])]) == [False, True]
+    assert len(workspace_stub.created_jobs) == 1
+    assert len(submitted) == 1
+    assert qc_sample_pools._SAMPLE_RUN_DEDUP_LOCKS == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_different_scopes_still_execute_in_parallel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool_stub = _BlockingPoolServiceStub()
+    parallel_barrier = threading.Barrier(2, timeout=2.0)
+
+    class _ParallelBarrierWorkspace(_BlockingWorkspaceStub):
+        def create_batch_job(self, **kwargs: Any) -> Dict[str, Any]:
+            # 若范围锁误做成全局锁，两路不同范围请求会在此死锁超时。
+            parallel_barrier.wait()
+            return super().create_batch_job(**kwargs)
+
+    workspace_stub = _ParallelBarrierWorkspace()
+    submitted = _wire_common_stubs(monkeypatch, pool_stub, workspace_stub)
+
+    payload_a = qc_sample_pools.SamplePoolRunRequest(
+        rule_set_key="luxian_0609_qc_v1",
+        validation_mode="customer",
+        selected_rule_ids=["LX0609-01-01-01"],
+        sample_item_ids=["item-1"],
+        record_refs=[{"institute_id": "INST-1", "patient_id": "PAT-1", "visit_id": "VIS-1"}],
+        group_by_luxian_family=False,
+    )
+    payload_b = qc_sample_pools.SamplePoolRunRequest(
+        rule_set_key="luxian_0609_qc_v1",
+        validation_mode="customer",
+        selected_rule_ids=["LX0609-04-04-03"],
+        sample_item_ids=["item-1"],
+        record_refs=[{"institute_id": "INST-1", "patient_id": "PAT-1", "visit_id": "VIS-1"}],
+        group_by_luxian_family=False,
+    )
+
+    resp_a, resp_b = await asyncio.gather(
+        qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(),
+            pool_id="pool-1",
+            payload=payload_a,
+            current_user={"id": "admin-1", "roles": ["admin"]},
+        ),
+        qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(),
+            pool_id="pool-1",
+            payload=payload_b,
+            current_user={"id": "admin-1", "roles": ["admin"]},
+        ),
+    )
+
+    assert resp_a["data"]["job_id"] != resp_b["data"]["job_id"]
+    assert resp_a["data"]["deduplicated"] is False
+    assert resp_b["data"]["deduplicated"] is False
+    assert len(submitted) == 2
+    assert qc_sample_pools._SAMPLE_RUN_DEDUP_LOCKS == {}
+
+
+@pytest.mark.asyncio
+async def test_formal_fast_screen_full_rejects_partial_final_match_while_customer_allows_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    two_items = [
+        {
+            "id": "item-1",
+            "matched_institute_id": "INST-1",
+            "matched_patient_id": "PAT-1",
+            "matched_visit_id": "VIS-1",
+            "candidate_rule_ids": ["LX0609-01-01-01"],
+        },
+        {
+            "id": "item-2",
+            "matched_institute_id": "INST-1",
+            "matched_patient_id": "PAT-2",
+            "matched_visit_id": "VIS-2",
+            "candidate_rule_ids": ["LX0609-01-01-01"],
+        },
+    ]
+    two_records = [
+        {
+            "institute_id": "INST-1",
+            "patient_id": "PAT-1",
+            "visit_id": "VIS-1",
+            "scene": "final",
+            "status": "discharged",
+        },
+        {
+            "institute_id": "INST-1",
+            "patient_id": "PAT-2",
+            "visit_id": "VIS-2",
+            "scene": "running",
+            "status": "in_hospital",
+        },
+    ]
+
+    class _TwoItemPoolStub(_BlockingPoolServiceStub):
+        def get_runnable_items(self, **_kwargs: Any) -> List[Dict[str, Any]]:
+            return list(two_items)
+
+    class _PartialMatchWorkspaceStub(_BlockingWorkspaceStub):
+        def collect_records(self, *, scope: str, **_kwargs: Any) -> List[Dict[str, Any]]:
+            self.collect_scopes.append(scope)
+            if scope in {"final", "running"}:
+                return [two_records[0]]
+            return list(two_records)
+
+    # 1. 正式终末模式：两份选中仅一份在 final 命中，必须直接 422 拒绝，禁止回退 scope=all
+    formal_pool = _TwoItemPoolStub()
+    formal_workspace = _PartialMatchWorkspaceStub()
+    _wire_common_stubs(monkeypatch, formal_pool, formal_workspace)
+
+    formal_payload = qc_sample_pools.SamplePoolRunRequest(
+        validation_mode="formal_fast_screen_full",
+        sample_item_ids=["item-1", "item-2"],
+        record_refs=[
+            {"institute_id": "INST-1", "patient_id": "PAT-1", "visit_id": "VIS-1"},
+            {"institute_id": "INST-1", "patient_id": "PAT-2", "visit_id": "VIS-2"},
+        ],
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(),
+            pool_id="pool-1",
+            payload=formal_payload,
+            current_user={"id": "admin-1", "roles": ["admin"]},
+        )
+
+    assert exc_info.value.status_code == 422
+    assert "未同步为终末病历" in str(exc_info.value.detail)
+    assert formal_workspace.collect_scopes == ["final"]
+    assert formal_workspace.created_jobs == []
+
+    # 2. 客户样本模式：两份选中仅一份在 running 命中，仍允许回退 scope=all 覆盖全部 2 份
+    customer_pool = _TwoItemPoolStub()
+    customer_workspace = _PartialMatchWorkspaceStub()
+    _wire_common_stubs(monkeypatch, customer_pool, customer_workspace)
+
+    customer_payload = qc_sample_pools.SamplePoolRunRequest(
+        rule_set_key="luxian_0609_qc_v1",
+        validation_mode="customer",
+        selected_rule_ids=["LX0609-01-01-01"],
+        sample_item_ids=["item-1", "item-2"],
+        record_refs=[
+            {"institute_id": "INST-1", "patient_id": "PAT-1", "visit_id": "VIS-1"},
+            {"institute_id": "INST-1", "patient_id": "PAT-2", "visit_id": "VIS-2"},
+        ],
+        group_by_luxian_family=False,
+    )
+    resp = await qc_sample_pools.run_sample_pool_intrinsic_validation(
+        request=_build_request(),
+        pool_id="pool-1",
+        payload=customer_payload,
+        current_user={"id": "admin-1", "roles": ["admin"]},
+    )
+
+    assert resp["success"] is True
+    assert customer_workspace.collect_scopes == ["running", "all"]
+    assert customer_workspace.created_jobs[0]["scope"] == "all"
+    assert resp["data"]["record_count"] == 2
+
 
