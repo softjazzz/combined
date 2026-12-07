@@ -402,8 +402,11 @@ def test_v2_default_gate_requires_exact_current_candidate_acceptance_matrix() ->
     )
     acceptance_only = {raw["rule_id"] for raw in raw_active if raw.get("release_scope") == "acceptance_only"}
     assert acceptance_only == {
-        "LX0609-04-01-02", "LX0609-04-03-01", "LX0609-04-04-03",
+        "LX0609-04-01-02", "LX0609-04-03-01",
     }
+    promoted_surgery = {"LX0609-04-04-03"}
+    assert promoted_surgery.issubset(expected_executable)
+    assert promoted_surgery.isdisjoint(excluded)
     assert acceptance_only.issubset(expected_executable)
     assert acceptance_only.isdisjoint(excluded)
     assert excluded.issubset(expected_catalog)

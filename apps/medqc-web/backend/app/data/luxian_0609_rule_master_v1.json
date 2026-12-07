@@ -348,7 +348,7 @@
       "source_document": "麻醉记录单",
       "qc_point": "无麻醉记录单（局麻除外）",
       "implementation_status": "active",
-      "release_scope": "acceptance_only",
+      "release_scope": "default",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "当前按客户已确认的《麻醉记录单》质控点执行；新增或变更口径须单独验收。"
     },

@@ -9,7 +9,7 @@
       <div class="qc-rc-toggle-card-copy">
         <strong>质控结果修改建议与一键复制</strong>
         <p>
-          开启后，在单病历质控结果中提供 42 条启用规则的修改位置、核对依据与受控一键复制辅助（仅写入剪贴板，不写回病历系统，不改变质控结论）；关闭后恢复基础修改建议展示。
+          开启后，在单病历质控结果中提供 52 条启用规则的修改位置、核对依据与受控一键复制辅助（仅写入剪贴板，不写回病历系统，不改变质控结论）；关闭后恢复基础修改建议展示。
         </p>
         <p class="qc-rc-toggle-card-meta" data-testid="remediation-copy-toggle-meta">
           当前状态：<strong>{{ setting.enabled.value ? '已开启' : '已关闭' }}</strong>，配置来源：{{

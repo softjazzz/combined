@@ -100,19 +100,23 @@ function buildPayload(
   }
 }
 
-describe('LX0609 42-rule registry completeness', () => {
-  it('contains exact 7+12+7+16=42 unique enabled rules and excludes 03-01-01/03/04', () => {
+describe('LX0609 52-rule registry completeness', () => {
+  it('contains exact 7+12+7+26=52 unique enabled rules and excludes 03-01-01/03/04 and acceptance-only rules', () => {
     expect(GROUP_A_RULE_IDS).toHaveLength(7)
     expect(GROUP_B_RULE_IDS).toHaveLength(12)
     expect(GROUP_C_RULE_IDS).toHaveLength(7)
-    expect(GROUP_D_RULE_IDS).toHaveLength(16)
-    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(42)
-    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(42)
+    expect(GROUP_D_RULE_IDS).toHaveLength(26)
+    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(52)
+    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(52)
 
     expect(isRemediationCopyRule('LX0609-03-01-01')).toBe(false)
     expect(isRemediationCopyRule('LX0609-03-01-03')).toBe(false)
     expect(isRemediationCopyRule('LX0609-03-01-04')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-01-02')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-04-03-01')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-04-04-03')).toBe(true)
+    expect(isRemediationCopyRule('04-04-03')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-08-01-05')).toBe(true)
     expect(isRemediationCopyRule('LX0609-08-01-02')).toBe(true)
     expect(isRemediationCopyRule('08-01-02')).toBe(true)
   })
@@ -704,6 +708,54 @@ describe('QcRemediationCopyPanel & QcRemediationSuggestion integration', () => {
       source_ref: 'src_000000000000000000000001',
       source_type: 'discharge_record',
     })
+  })
+
+  it('Group D (04-04-03): QcRemediationSuggestion mounts guidance-only panel for non_compliant anesthesia record without copy button', async () => {
+    vi.mocked(requestLuxian0609RemediationCopy).mockResolvedValueOnce({
+      success: true,
+      data: buildPayload({
+        rule_id: 'LX0609-04-04-03',
+        rule_group: 'D',
+        status: 'non_compliant',
+        reason_code: 'required_document_missing',
+        mode: 'guidance_only',
+        can_copy: false,
+        copy_button_label: '',
+        copy_blocked_reason: 'guidance_only_rule',
+        target_location: '麻醉记录单',
+        guidance: '请核对非局麻手术对应的正式麻醉记录单归档及麻醉方式、用药与生命体征记录，不提供麻醉记录代写复制。',
+        guidance_action_label: '查看依据',
+        verified_facts: [
+          { key: 'failure_kind', label: '核查发现', value: '缺少对应麻醉记录单', source_label: '手术文书核查' },
+          { key: 'checked_sources', label: '已核对文书来源', value: '麻醉记录单', source_label: '手术文书核查' },
+        ],
+        warnings: ['本规则属于手术及麻醉核心文书存在性与参会核查，仅提供归档与核对指引，不提供代写复制。'],
+        copy_template: null,
+        clipboard_notice: '',
+      }),
+    })
+
+    const wrapper = mount(QcRemediationSuggestion, {
+      props: {
+        suggestion: '修改对象：麻醉记录单\n需要补充：麻醉方式、用药、生命体征及术中事件',
+        status: 'non_compliant',
+        ruleId: 'LX0609-04-04-03',
+        recordContext: RECORD_CONTEXT,
+      },
+    })
+    await flushPromises()
+
+    expect(requestLuxian0609RemediationCopy).toHaveBeenCalledTimes(1)
+    expect(requestLuxian0609RemediationCopy).toHaveBeenCalledWith(
+      expect.objectContaining({ rule_id: 'LX0609-04-04-03' }),
+      expect.any(Object),
+    )
+    expect(wrapper.find('[data-testid="qc-remediation-copy-panel"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('仅展示核对指引')
+    expect(wrapper.text()).toContain('麻醉记录单')
+    expect(wrapper.text()).toContain('缺少对应麻醉记录单')
+    expect(wrapper.text()).toContain('不提供麻醉记录代写复制')
+    expect(wrapper.find('[data-testid="qc-remediation-copy-btn"]').exists()).toBe(false)
   })
 
   it('clipboard failure shows graceful manual-copy fallback notice', async () => {

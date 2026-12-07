@@ -4,7 +4,7 @@
 - 纯只读、确定性、零 LLM 调用、零数据库写入；
 - 绝不改写质控判定、原因码、证据绑定、任务状态、历史结果或默认启用规则范围；
 - 状态优先于规则白名单：data_gap / compliant / not_applicable / not_executed / technical_error / evaluation_unknown 一律 can_copy=False；
-- 严格遵循 51 条默认启用规则的 A/B/C/D 分组与单规则安全边界。
+- 严格遵循 52 条默认启用规则的 A/B/C/D 分组与单规则安全边界。
 """
 
 from __future__ import annotations
@@ -2628,6 +2628,62 @@ def _build_group_d(
                 )
         warnings.append("本规则属于文书内容完整性核查，仅展示缺失要素指引，请按实际临床事实补充，不提供代写复制。")
 
+    elif spec.subcategory == "surgery_document_presence":
+        failure_labels = {
+            "surgery_document_missing": "缺少对应手术安全核查表",
+            "surgery_document_blank": "手术安全核查表正文为空",
+            "anesthesia_record_missing": "缺少对应麻醉记录单",
+            "preop_discussion_missing": "缺少对应术前讨论记录",
+            "surgeon_not_in_preop_discussion": "术前讨论记录未见术者参加",
+        }
+        target_labels = {
+            "surgery_safecheck_record": "手术安全核查表",
+            "anesthesia_record": "麻醉记录单",
+            "presurg_discussion": "术前讨论记录",
+        }
+        failure_kind = clean_text(facts.get("failure_kind"))
+        if failure_kind in failure_labels:
+            verified_facts.append(
+                _fact_item(
+                    key="failure_kind",
+                    label="核查发现",
+                    value=failure_labels[failure_kind],
+                    source_label="手术文书核查",
+                )
+            )
+        target_doc = clean_text(facts.get("target_document"))
+        if target_doc in target_labels:
+            verified_facts.append(
+                _fact_item(
+                    key="target_document",
+                    label="核查目标文书",
+                    value=target_labels[target_doc],
+                    source_label="手术文书核查",
+                )
+            )
+        checked_sources = facts.get("checked_sources")
+        if isinstance(checked_sources, list):
+            source_labels = [target_labels[s] for s in checked_sources if isinstance(s, str) and s in target_labels]
+            if source_labels:
+                verified_facts.append(
+                    _fact_item(
+                        key="checked_sources",
+                        label="已核对文书来源",
+                        value="、".join(dict.fromkeys(source_labels)),
+                        source_label="手术文书核查",
+                    )
+                )
+        if facts.get("discussion_state") == "present" and facts.get("surgeon_participation_state") == "absent":
+            verified_facts.append(
+                _fact_item(
+                    key="surgeon_participation_state",
+                    label="术者参会核对",
+                    value="已检出术前讨论记录，但参会人员或主持人中未见术者",
+                    source_label="术前讨论核查",
+                )
+            )
+        warnings.append("本规则属于手术及麻醉核心文书存在性与参会核查，仅提供归档与核对指引，不提供代写复制。")
+
     if not verified_facts and evidence_links:
         for idx, link in enumerate(evidence_links[:4], start=1):
             verified_facts.append(
@@ -2682,7 +2738,7 @@ def build_remediation_copy_payload(
     job_id: str = "",
     can_read_underlying_material: bool = True,
 ) -> dict[str, Any]:
-    """按状态优先与51条规则白名单构造只读修改建议与一键复制载荷。"""
+    """按状态优先与52条规则白名单构造只读修改建议与一键复制载荷。"""
 
     rule_id = clean_text(item.get("rule_id") or item.get("rule_code")).upper()
     status = _normalize_status(item)

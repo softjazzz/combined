@@ -27,12 +27,15 @@ _isolated_database = chain._isolated_database
 PILOTS = {
     "LX0609-04-01-02",
     "LX0609-04-03-01",
-    "LX0609-04-04-03",
 }
 
 
 def test_master_and_recovery():
     assert get_luxian_0609_acceptance_only_rule_ids() == PILOTS
+    entries = {e.rule_id: e for e in load_luxian_0609_rule_master()}
+    assert entries["LX0609-04-04-03"].release_scope == "default"
+    assert entries["LX0609-04-04-03"].implementation_status == "active"
+    assert entries["LX0609-04-04-03"].phase_status == "phase_1_target"
     entry = next(e for e in load_luxian_0609_rule_master() if e.rule_id in PILOTS)
     for changes in (
         {"release_scope": "unknown"},
@@ -275,8 +278,9 @@ def test_grouped_default_freezes_parent_and_children(monkeypatch, _isolated_data
         executed.update(child["filters"]["rule_ids"])
         assert not set(child["filters"]["rule_ids"]) & PILOTS
     assert delivered == expected
+    assert "LX0609-04-04-03" in executed
     assert executed == set(default_enabled_luxian_0609_rule_ids())
-    assert len(executed) == 51
+    assert len(executed) == 52
 
 
 @pytest.mark.parametrize(
