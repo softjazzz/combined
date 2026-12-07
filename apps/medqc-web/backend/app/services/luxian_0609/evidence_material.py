@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence as SequenceABC
+from collections.abc import Collection, Sequence as SequenceABC
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -145,6 +145,40 @@ class Luxian0609EvidenceMaterialStore:
         repr=False,
         compare=False,
     )
+    _origin_snapshot: Luxian0609EvidenceSnapshot | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _verified_origin_sources: frozenset[str] = field(
+        default_factory=frozenset,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _doc_ref_to_source_keys: Mapping[str, frozenset[str]] = field(
+        default_factory=lambda: MappingProxyType({}),
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _identity_rows_cache: dict[
+        tuple[str, tuple[str, ...]], Mapping[str, tuple[Mapping[str, object], ...]]
+    ] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _identity_doc_refs_cache: dict[
+        tuple[str, tuple[str, ...]], Mapping[str, frozenset[str]]
+    ] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     @classmethod
     def create(
@@ -164,6 +198,9 @@ class Luxian0609EvidenceMaterialStore:
         document_rows_by_source: dict[
             str, tuple[tuple[str, Mapping[str, Any]], ...]
         ] = {}
+        verified_origin_sources: set[str] = set()
+        ref_to_sources: dict[str, set[str]] = {}
+        snapshot_doc_refs = snapshot.document_refs
         for raw_source_key, material in sources.items():
             source_key = str(raw_source_key or "").strip().lower()
             observation = observation_by_source.get(source_key)
@@ -199,6 +236,10 @@ class Luxian0609EvidenceMaterialStore:
             frozen[source_key] = material
             if _source_rows_are_cache_safe(material.rows):
                 document_rows_by_source[source_key] = document_rows
+                if not document_refs or set(document_refs).issubset(snapshot_doc_refs):
+                    verified_origin_sources.add(source_key)
+                    for ref in document_refs:
+                        ref_to_sources.setdefault(ref, set()).add(source_key)
         store = cls(
             snapshot_hash=snapshot.snapshot_hash,
             _sources=MappingProxyType(frozen),
@@ -209,6 +250,17 @@ class Luxian0609EvidenceMaterialStore:
             store,
             "_document_rows_cache",
             MappingProxyType(document_rows_by_source),
+        )
+        object.__setattr__(store, "_origin_snapshot", snapshot)
+        object.__setattr__(
+            store,
+            "_verified_origin_sources",
+            frozenset(verified_origin_sources),
+        )
+        object.__setattr__(
+            store,
+            "_doc_ref_to_source_keys",
+            MappingProxyType({k: frozenset(v) for k, v in ref_to_sources.items()}),
         )
         return store
 
@@ -276,6 +328,13 @@ class Luxian0609EvidenceMaterialStore:
             raise ValueError("invalid material source")
         if material.truncated and require_complete:
             raise EvidenceMaterialTruncated()
+        if (
+            snapshot is self._origin_snapshot
+            and normalized in self._verified_origin_sources
+        ):
+            cached_verified = self._document_rows_cache.get(normalized)
+            if cached_verified is not None:
+                return cached_verified
         observation = next(
             (
                 item
@@ -315,6 +374,116 @@ class Luxian0609EvidenceMaterialStore:
         ):
             raise ValueError("material rows do not match snapshot identity")
         return document_rows
+
+    def source_keys_for_document_refs(
+        self,
+        document_refs: Collection[str],
+        *,
+        snapshot: Luxian0609EvidenceSnapshot,
+    ) -> frozenset[str] | None:
+        """同源快照下按 document_ref O(1) 反查命中的 source_key 集合；无法保证完备时返回 None。"""
+
+        if (
+            snapshot is not self._origin_snapshot
+            or len(self._verified_origin_sources) != len(self._sources)
+        ):
+            return None
+        matched: set[str] = set()
+        ref_map = self._doc_ref_to_source_keys
+        for ref in document_refs:
+            source_keys = ref_map.get(ref)
+            if source_keys:
+                matched.update(source_keys)
+        return frozenset(matched)
+
+    def rows_matching_identity(
+        self,
+        source_key: str,
+        document_id: str,
+        *,
+        identity_fields: tuple[str, ...],
+    ) -> tuple[Mapping[str, object], ...]:
+        """按身份字段集合精确匹配来源行；不可变已冻结来源走 O(1) 惰性索引。"""
+
+        source_rows = self.rows(source_key)
+        normalized_id = str(document_id if document_id is not None else "").strip()
+        if not normalized_id:
+            return ()
+        normalized = str(source_key or "").strip().lower()
+        if normalized not in self._document_rows_cache:
+            return tuple(
+                row
+                for row in source_rows
+                if isinstance(row, Mapping)
+                and any(
+                    str(row.get(f) if row.get(f) is not None else "").strip() == normalized_id
+                    for f in identity_fields
+                )
+            )
+        cache_key = (normalized, identity_fields)
+        index = self._identity_rows_cache.get(cache_key)
+        if index is None:
+            buckets: dict[str, list[Mapping[str, object]]] = {}
+            for row in source_rows:
+                if not isinstance(row, Mapping):
+                    continue
+                seen_ids: set[str] = set()
+                for f in identity_fields:
+                    raw = row.get(f)
+                    if raw is None:
+                        continue
+                    val = str(raw).strip()
+                    if val and val not in seen_ids:
+                        seen_ids.add(val)
+                        buckets.setdefault(val, []).append(row)
+            index = MappingProxyType({k: tuple(v) for k, v in buckets.items()})
+            self._identity_rows_cache[cache_key] = index
+        return index.get(normalized_id, ())
+
+    def document_refs_matching_identity(
+        self,
+        source_key: str,
+        document_id: str,
+        *,
+        identity_fields: tuple[str, ...],
+        snapshot: Luxian0609EvidenceSnapshot,
+    ) -> frozenset[str]:
+        """按身份字段集合精确匹配同快照下的全部 document_ref；同源不可变快照走 O(1) 惰性索引。"""
+
+        document_rows = self.document_rows(source_key, snapshot=snapshot)
+        normalized_id = str(document_id if document_id is not None else "").strip()
+        if not normalized_id:
+            return frozenset()
+        normalized = str(source_key or "").strip().lower()
+        if (
+            snapshot is not self._origin_snapshot
+            or normalized not in self._verified_origin_sources
+        ):
+            return frozenset(
+                reference
+                for reference, row in document_rows
+                if any(
+                    str(row.get(f) if row.get(f) is not None else "").strip() == normalized_id
+                    for f in identity_fields
+                )
+            )
+        cache_key = (normalized, identity_fields)
+        index = self._identity_doc_refs_cache.get(cache_key)
+        if index is None:
+            buckets: dict[str, set[str]] = {}
+            for reference, row in document_rows:
+                if not isinstance(row, Mapping):
+                    continue
+                for f in identity_fields:
+                    raw = row.get(f)
+                    if raw is None:
+                        continue
+                    val = str(raw).strip()
+                    if val:
+                        buckets.setdefault(val, set()).add(reference)
+            index = MappingProxyType({k: frozenset(v) for k, v in buckets.items()})
+            self._identity_doc_refs_cache[cache_key] = index
+        return index.get(normalized_id, frozenset())
 
     def bounded_rows(self, source_key: str) -> tuple[Mapping[str, object], ...]:
         """返回请求内有界前缀；是否可作否定结论必须另查 snapshot 完整性。"""

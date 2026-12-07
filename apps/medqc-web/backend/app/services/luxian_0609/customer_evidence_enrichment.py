@@ -313,10 +313,15 @@ def project_selected_document_evidence(
         return []
 
     selected_refs = set(selected)
+    candidate_source_keys = evidence_materials.source_keys_for_document_refs(
+        selected_refs, snapshot=evidence_snapshot
+    )
     located_by_ref: dict[str, dict[str, Any]] = {}
     resolved: set[str] = set()
     for observation in evidence_snapshot.observations:
         source_key = observation.source_key
+        if candidate_source_keys is not None and source_key not in candidate_source_keys:
+            continue
         customer_source_type = resolve_luxian_0609_customer_document_type(source_key)
         if customer_source_type is None:
             continue
@@ -358,11 +363,12 @@ def project_selected_document_evidence(
         for document_id, selected_source_refs in selected_by_document_id.items():
             # 同 ID 的重复材料行必须全部被决策选择，才可安全折叠为一个客户文书；
             # 同一来源可同时投影多个各自完整的业务文书。
-            same_document_refs = {
-                reference
-                for reference, row in document_rows
-                if _row_has_identity(row, document_id)
-            }
+            same_document_refs = evidence_materials.document_refs_matching_identity(
+                source_key,
+                document_id,
+                identity_fields=_IDENTITY_FIELDS,
+                snapshot=evidence_snapshot,
+            )
             coordinate_source = customer_source_type
             if not same_document_refs or selected_source_refs != same_document_refs:
                 # 入院/出院诊断多行可共用真实父文书 ID；仅按明确外键定位同快照中
@@ -535,16 +541,29 @@ def enrich_customer_evidence(
         if not source_type or not document_id or evidence_materials is None:
             enriched_rows.append(evidence)
             continue
-        try:
-            source_rows = evidence_materials.rows(source_type)
-        except Exception:
-            enriched_rows.append(evidence)
-            continue
-        matches = [
-            row
-            for row in source_rows
-            if isinstance(row, Mapping) and _row_has_identity(row, document_id)
-        ]
+        if isinstance(evidence_materials, Luxian0609EvidenceMaterialStore):
+            try:
+                matches: Sequence[Mapping[str, Any]] = (
+                    evidence_materials.rows_matching_identity(
+                        source_type,
+                        document_id,
+                        identity_fields=_IDENTITY_FIELDS,
+                    )
+                )
+            except Exception:
+                enriched_rows.append(evidence)
+                continue
+        else:
+            try:
+                source_rows = evidence_materials.rows(source_type)
+            except Exception:
+                enriched_rows.append(evidence)
+                continue
+            matches = [
+                row
+                for row in source_rows
+                if isinstance(row, Mapping) and _row_has_identity(row, document_id)
+            ]
         if len(matches) != 1:
             enriched_rows.append(evidence)
             continue
