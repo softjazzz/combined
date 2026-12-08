@@ -43,6 +43,8 @@ import {
   isBatchJobCancelable,
   isBatchJobPollingActive,
   getBatchJobRetryMessage,
+  getBatchJobPartialOutcome,
+  describePartialRuleOutcome,
 } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 import BatchResultOverview from '@/views/workstation-v4/semantic-rules/components/BatchResultOverview.vue'
 import BatchResultTraceModal from '@/views/workstation-v4/semantic-rules/components/BatchResultTraceModal.vue'
@@ -2116,7 +2118,7 @@ export function useSemanticRulesBatchResultDrawerController(
       title: resultReviewOverviewTitle.value,
       confirmedResultsOnly: confirmedResultsOnly.value,
       statusClass: props.getBatchJobStatusTagClass(status),
-      statusText: props.getBatchJobStatusText(status),
+      statusText: partialOutcome.value ? '局部未完成' : props.getBatchJobStatusText(status),
       createdAtText: props.batchJobDetail?.created_at
         ? props.formatDateTime(props.batchJobDetail.created_at)
         : '',
@@ -2478,22 +2480,13 @@ export function useSemanticRulesBatchResultDrawerController(
           pulse: false,
         }
       }
-      const executionStatus = String(detail.summary?.execution_status || '')
-        .trim()
-        .toLowerCase()
-      if (executionStatus === 'partial_failed') {
-        const completedCount = Number(
-          detail.summary?.completed_rule_count || detail.items?.length || 0,
-        )
-        const failedCount = Number(
-          detail.summary?.failed_rule_count || detail.failed_records?.length || 0,
-        )
+      if (partialFailureText.value) {
         return {
           tone: 'failed',
-          title: '任务部分执行失败，有效结果已保留',
-          description: `已保留 ${completedCount} 项有效结果，另有 ${failedCount} 项模型执行失败。${getBatchJobRetryMessage(detail)}`,
+          title: partialOutcome.value ? '局部未完成' : '失败项补跑中',
+          description: partialFailureText.value,
           meta,
-          pulse: false,
+          pulse: !partialOutcome.value,
         }
       }
       return {
@@ -2513,33 +2506,18 @@ export function useSemanticRulesBatchResultDrawerController(
     }
   })
 
-  const partialFailureItems = computed(() => {
-    const detail = props.batchJobDetail
-    if (
-      String(detail?.status || '')
-        .trim()
-        .toLowerCase() !== 'failed' ||
-      String(detail?.summary?.execution_status || '')
-        .trim()
-        .toLowerCase() !== 'partial_failed'
-    ) {
-      return []
-    }
-    return Array.isArray(detail?.failed_records) ? detail.failed_records : []
+  const partialOutcome = computed(() => getBatchJobPartialOutcome(props.batchJobDetail))
+  const partialFailureText = computed(() => {
+    if (partialOutcome.value) return partialOutcome.value.text
+    const job = props.batchJobDetail
+    if (job?.status !== 'failed' || !isBatchJobPollingActive(job) ||
+        job.summary?.execution_status !== 'partial_failed') return ''
+    const counts = describePartialRuleOutcome(job.summary.completed_rule_count, job.summary.failed_rule_count)
+    return counts ? `已保存 ${counts.saved} 项结果，${counts.failed} 项正在等待补跑结果。` : ''
   })
-
-  const partialFailureSummary = computed(() => ({
-    completedCount: Number(
-      props.batchJobDetail?.summary?.completed_rule_count ||
-        props.batchJobDetail?.items?.length ||
-        0,
-    ),
-    failedCount: Number(
-      props.batchJobDetail?.summary?.failed_rule_count || partialFailureItems.value.length || 0,
-    ),
-  }))
-
-  const failedRuleRetryMessage = computed(() => getBatchJobRetryMessage(props.batchJobDetail))
+  const partialFailureItems = computed(() => props.batchJobDetail?.failed_records ?? [])
+  const failedRuleRetryMessage = computed(() => props.batchJobDetail?.summary?.automatic_failed_rule_retry
+    ? getBatchJobRetryMessage(props.batchJobDetail) : '')
 
   const primarySummaryCards = computed(() => {
     const summary = props.batchJobDetail?.summary
@@ -3445,7 +3423,7 @@ export function useSemanticRulesBatchResultDrawerController(
     openIssueDeepReview,
     openIssueTrace,
     partialFailureItems,
-    partialFailureSummary,
+    partialFailureText,
     failedRuleRetryMessage,
     progressSummary,
     QCRecordCompareWorkbench,

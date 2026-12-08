@@ -237,6 +237,7 @@ export interface QcRecordResultRow {
   admissionTime?: string
   dischargeTime?: string
   resultStatus:
+    | 'partial'
     | 'priority'
     | 'data-gap'
     | 'uncertain'

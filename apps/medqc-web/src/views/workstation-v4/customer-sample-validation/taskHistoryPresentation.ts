@@ -5,7 +5,7 @@
  * 不读取、也不展示任何结果计数或结论；结果在“查看结果”抽屉里看。
  */
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
-import { isBatchJobAutoRetryRecovered } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
+import { getBatchJobPartialOutcome, isBatchJobAutoRetryRecovered } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../utils/qcTaskTime'
 import { buildBatchJobPresentation } from './batchJobPresentation'
 
@@ -81,11 +81,12 @@ export function buildTaskHistoryRow(job: SichuanBatchJob): TaskHistoryRow {
   const status = base.normalizedStatus
   const autoRetryRecovered = isBatchJobAutoRetryRecovered(job)
   // 概览接口只告知“失败任务是否已有结果”；完整详情接口仍可给出 partial_failed。
+  const partialOutcome = getBatchJobPartialOutcome(job)
   const partialFailure =
     status === 'failed' &&
     !base.isRunning &&
     !autoRetryRecovered &&
-    (summary.execution_status === 'partial_failed' || job.has_results === true)
+    (Boolean(partialOutcome) || summary.execution_status === 'partial_failed' || job.has_results === true)
   const created = parseQcTaskTime(job.created_at)
   const finished = parseQcTaskTime(job.finished_at)
   const started = parseQcTaskTime(job.started_at) || created
@@ -107,7 +108,7 @@ export function buildTaskHistoryRow(job: SichuanBatchJob): TaskHistoryRow {
     detailTone = 'muted'
   } else if (status === 'failed' && !base.isRunning) {
     if (partialFailure) {
-      detailText = '查看原因及已有结果'
+      detailText = partialOutcome?.text || '查看原因及已有结果'
       detailTone = 'warning'
     } else {
       detailText = '查看失败原因'

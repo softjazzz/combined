@@ -60,13 +60,13 @@
           :key="job.id"
           type="button"
           class="record-pool-task-history__item"
-          :data-status="job.status"
+          :data-status="getBatchJobPartialOutcome(job) ? 'partial' : job.status"
           @click="openJob(job.id)"
         >
           <span class="record-pool-task-history__item-main">
             <span class="record-pool-task-history__item-heading">
               <strong>{{ job.rule_set_name || job.rule_name || '病历池质控任务' }}</strong>
-              <em>{{ getBatchJobStatusText(job.status) }}</em>
+              <em>{{ getBatchJobPartialOutcome(job)?.text || getBatchJobStatusText(job.status) }}</em>
             </span>
             <span class="record-pool-task-history__item-meta">
               <span>{{ scopeLabel(job.scope) }}</span>
@@ -127,6 +127,7 @@ import {
 } from '@/services/sichuan-rule-workspace-service'
 import { formatPaddedQcTaskDateTime } from '../../utils/qcTaskTime'
 import SemanticRulesBatchResultDrawer from '../../semantic-rules/components/SemanticRulesBatchResultDrawer.vue'
+import { getBatchJobPartialOutcome } from '../../semantic-rules/utils/batchJobStatus'
 import type { SichuanBatchJob, SichuanBatchJobDebugSnapshot } from '../../semantic-rules/types'
 import {
   getBatchJobStatusTagClass,
@@ -495,6 +496,12 @@ function durationLabel(job: SichuanBatchJob): string {
   font-style: normal;
   font-weight: 500;
 }
+.record-pool-task-history__item[data-status='partial'] .record-pool-task-history__item-heading em {
+  flex-shrink: 1;
+  color: var(--mq-warning-text);
+  background: color-mix(in srgb, var(--mq-warning-icon) 10%, transparent);
+}
+
 .record-pool-task-history__item[data-status='failed'] .record-pool-task-history__item-heading em {
   color: #c62828;
   background: rgba(239, 68, 68, 0.08);

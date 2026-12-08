@@ -77,9 +77,9 @@ describe('batchJobPresentation', () => {
     job.progress = { total_records: 1, processed_records: 1, step_key: 'failed' }
     const model = buildBatchJobPresentation(job)
     expect(model.resultCount).toBe(75)
-    expect(model.resultProgressText).toBe('结果回写：75 / 76 条（75 项有效结果，1 项失败）')
+    expect(model.resultProgressText).toBe('质控已结束：75/76 项结果已保存，1 项未能判定。')
     expect(model.recordProgressText).toBe('病历进度：已处理 1 / 1 份（全部成功 0 份）')
-    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.statusLabel).toBe('部分结果已保存')
     expect(model.isRunning).toBe(false)
     expect(model.completedRecordCount).toBe(0)
     expect(model.statusChips).toEqual([])
@@ -108,6 +108,13 @@ describe('batchJobPresentation', () => {
     const model = buildBatchJobPresentation(job)
     expect(model.recordProgressText).toBe('病历进度：已处理 27 / 27 份（全部成功 25 份）')
     expect(model.completedRecordCount).toBe(25)
+  })
+
+  it('整份病历资料准备失败时不把病例数用作未能判定的规则项数', () => {
+    const job = buildJob({ status: 'failed', failed_records: [{ error_phase: 'material_capture' }] })
+    Object.assign(job.summary!, { completed_rule_count: 82, failed_rule_count: 1,
+      execution_status: 'partial_failed', material_failed_record_count: 1 })
+    expect(buildBatchJobPresentation(job).phaseText).not.toContain('82/83')
   })
 
   it('缺少持久已处理数时不把失败规则数推算成处理病历数', () => {
@@ -189,9 +196,9 @@ describe('batchJobPresentation', () => {
     }
     const model = buildBatchJobPresentation(job)
     expect(model.isRunning).toBe(false)
-    expect(model.statusLabel).toBe('部分执行失败')
-    expect(model.phaseText).toContain('1 项质控执行未完成，已完成的 1 条结果仍可查看。')
-    expect(model.phaseText).toContain('未返回自动补跑计划')
+    expect(model.statusLabel).toBe('部分结果已保存')
+    expect(model.phaseText).toContain('质控已结束：1/2 项结果已保存，1 项未能判定。')
+    expect(model.phaseText).not.toContain('补跑计划')
     expect(model.overviewText).toBe(model.phaseText)
     expect(model.resultCount).toBe(1)
     expect(model.phaseText).not.toContain('无问题')

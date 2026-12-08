@@ -372,6 +372,10 @@ onBeforeUnmount(stopLiveResultRotation)
   border-color: rgba(239, 68, 68, 0.25);
 }
 
+.qc-task-status.is-warning {
+  border-color: var(--mq-warning-icon);
+}
+
 .qc-task-status.is-canceled {
   border-color: rgba(100, 116, 139, 0.2);
 }

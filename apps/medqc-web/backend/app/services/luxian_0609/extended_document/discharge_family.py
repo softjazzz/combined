@@ -1843,6 +1843,10 @@ async def execute_discharge_family(
                             if semantic_match is not None:
                                 approval_match = semantic_match
                                 present = True
+                            elif discharge_approval_extraction.unresolved_doc_ids:
+                                # 补核未定位原文，不能据此认定窗口内缺少上级医师意见。
+                                final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
+                                approval_resolution_blocked = True
                             elif semantic_undated:
                                 undated_approvals = (
                                     *undated_approvals,

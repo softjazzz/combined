@@ -82,6 +82,8 @@ describe('SemanticRulesBatchPanel', () => {
             summary: {
               ...createJob('failed', 'job-partial').summary,
               execution_status: 'partial_failed',
+              completed_rule_count: 82,
+              failed_rule_count: 1,
             },
           },
         ],
@@ -125,7 +127,7 @@ describe('SemanticRulesBatchPanel', () => {
 
     const buttonTexts = wrapper.findAll('button').map((node) => node.text())
     expect(buttonTexts).toContain('重试失败项')
-    expect(wrapper.text()).toContain('部分执行失败')
+    expect(wrapper.text()).toContain('质控已结束：82/83 项结果已保存，1 项未能判定。')
     expect(buttonTexts).toContain('停止')
     expect(buttonTexts).toContain('重试')
 

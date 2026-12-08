@@ -16,7 +16,7 @@ import {
   listSichuanWorkspaceBatchJobs,
   retrySichuanWorkspaceBatchJob,
 } from '@/services/sichuan-rule-workspace-service'
-import { isBatchJobPollingActive } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
+import { getBatchJobPartialOutcome, isBatchJobPollingActive } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 import { retryTargetJobId } from '@/utils/batchJobRetryIdentity'
 import {
   decidePollReadFailure,
@@ -508,6 +508,16 @@ export function useSichuanBatchJobs() {
     if (isBatchJobPollingActive(job)) return
     if (!['completed', 'failed', 'canceled'].includes(currentStatus)) return
     if (!['queued', 'running'].includes(previous)) return
+    const partial = getBatchJobPartialOutcome(job)
+    if (partial) {
+      notification.warning({
+        key: `sichuan-batch-job-${job.id}-${currentStatus}`,
+        message: '部分结果已保存',
+        description: partial.text,
+        placement: 'topRight',
+      })
+      return
+    }
     const issueCount = Number(job.summary?.issue_records ?? job.issue_records ?? 0)
     const uncertainCount = Number(job.summary?.uncertain_records ?? 0)
     const title =

@@ -98,12 +98,8 @@
           </div>
         </template>
         <template v-else-if="column.key === 'status'">
-          <a-tag :class="getBatchJobStatusTagClass(record.status)">
-            {{
-              record.status === 'failed' && record.summary?.execution_status === 'partial_failed'
-                ? '部分执行失败'
-                : getBatchJobStatusText(record.status)
-            }}
+          <a-tag :class="record.statusClass">
+            {{ record.statusText }}
           </a-tag>
         </template>
         <template v-else-if="column.key === 'execution'">
@@ -162,6 +158,7 @@ import { computed } from 'vue'
 import { SearchOutlined } from '@ant-design/icons-vue'
 import ProStandardTable from '@/components/pro/ProStandardTable.vue'
 import type { TablePaginationConfig } from 'ant-design-vue'
+import { getBatchJobPartialOutcome } from '../utils/batchJobStatus'
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
 import {
   getBatchJobStatusTagClass,
@@ -216,7 +213,14 @@ const cacheHitOptions = [
   { label: '未命中', value: 'miss' },
 ]
 
-const displayBatchJobs = computed(() => props.batchJobs)
+const displayBatchJobs = computed(() => props.batchJobs.map((job) => {
+  const partial = getBatchJobPartialOutcome(job)
+  return {
+    ...job,
+    statusText: partial?.text || getBatchJobStatusText(job.status),
+    statusClass: partial ? 'batch-partial-status' : getBatchJobStatusTagClass(job.status),
+  }
+}))
 
 function updateQuery(
   field: 'keyword' | 'status' | 'scope' | 'executor_type' | 'cache_hit',
@@ -237,6 +241,11 @@ function updateQuery(
 </script>
 
 <style scoped>
+.batch-partial-status {
+  color: var(--mq-warning-text);
+  white-space: normal;
+}
+
 .batch-shell {
   margin-top: 16px;
   border-radius: 24px;

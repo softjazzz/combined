@@ -216,7 +216,7 @@ const visibleItems = computed(() =>
 function statusClass(status: BatchResultRecordItem['resultStatus']): string {
   if (status === 'priority') return 'is-danger'
   if (status === 'completed') return 'is-success'
-  if (status === 'technical-error' || status === 'data-gap' || status === 'uncertain') {
+  if (status === 'partial' || status === 'technical-error' || status === 'data-gap' || status === 'uncertain') {
     return 'is-warning'
   }
   return 'is-neutral'

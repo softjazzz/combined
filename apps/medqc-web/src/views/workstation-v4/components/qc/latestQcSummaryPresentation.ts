@@ -3,6 +3,7 @@
  * 只把后端 latest_qc_summary 的状态计数翻译为界面文案，不重新判定状态。
  */
 import { CAPTURE_FAILED_NOTICE, MATERIAL_PREPARATION_FAILED_LABEL } from '../../customer-sample-validation/single-record-result-model'
+import { describePartialRuleOutcome } from '../../semantic-rules/utils/batchJobStatus'
 import { QC_RESULT_STATUS_LABELS } from '../../utils/qcResultStatusLabels'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../../utils/qcTaskTime'
 import type { QcSummaryLoadState, RecordLatestQcSummary } from '../../types'
@@ -52,6 +53,34 @@ export function resolveResultPresentation(
       resultLabel: '未质控',
       issueSummary: '暂无结果',
       latestQcTime: '—',
+    }
+  }
+
+  if (summary.status === 'ready' && summary.executionStatus === 'partial_failed') {
+    // 病例摘要接口的 total_rule_count 是已保存结果数，旧摘要可缺少 completed_rule_count。
+    const saved = summary.completedRuleCount ?? summary.totalRuleCount
+    const partial = describePartialRuleOutcome(saved, summary.failedRuleCount)
+    const counts = summary.statusCounts || {}
+    const confirmed = statusCount(counts, 'non_compliant')
+    const gap = confirmedOnly ? 0 : statusCount(counts, 'data_gap')
+    const uncertain = confirmedOnly ? 0 : statusCount(counts, 'uncertain')
+    if (saved === 0) {
+      return {
+        resultStatus: 'technical-error', resultLabel: '执行失败',
+        issueSummary: '质控已结束，尚无已保存结果。',
+        latestQcTime: formatQcCompletedAt(summary.completedAt),
+      }
+    }
+    return {
+      resultStatus: confirmed ? 'priority' : 'partial',
+      resultLabel: confirmed ? '需优先复核' : '部分结果已保存',
+      issueSummary: [
+        partial?.text || (saved ? `质控已结束，${saved} 项结果已保存。` : '质控已结束，部分结果已保存。'),
+        confirmed ? `有 ${confirmed} 项确定问题` : '',
+        gap ? `待核实 ${gap}` : '',
+        uncertain ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',
+      ].filter(Boolean).join(' · '),
+      latestQcTime: formatQcCompletedAt(summary.completedAt),
     }
   }
 
@@ -125,20 +154,6 @@ export function resolveResultPresentation(
   const nonCompliant = statusCount(statusCounts, 'non_compliant')
   const dataGap = statusCount(statusCounts, 'data_gap')
   const uncertain = statusCount(statusCounts, 'uncertain')
-  if (summary.executionStatus === 'partial_failed') {
-    return {
-      resultStatus: 'technical-error', resultLabel: '部分执行失败',
-      issueSummary: [
-        '部分执行失败',
-        `${summary.totalRuleCount || 0} 项有效结果`,
-        `${summary.failedRuleCount || 0} 项失败`,
-        nonCompliant ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',
-        dataGap ? `待核实 ${dataGap}` : '',
-        uncertain ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',
-      ].filter(Boolean).join(' · '),
-      latestQcTime: formatQcCompletedAt(summary.completedAt),
-    }
-  }
   const issueSummary =
     [
       nonCompliant > 0 ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',

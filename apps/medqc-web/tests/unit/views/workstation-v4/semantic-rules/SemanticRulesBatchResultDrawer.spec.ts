@@ -509,7 +509,7 @@ describe('SemanticRulesBatchResultDrawer', () => {
   })
 
   it.each([
-    { retry: undefined, expected: '任务失败；未返回自动补跑计划，请查看失败原因。' },
+    { retry: undefined, expected: '' },
     {
       retry: { status: 'planned', should_retry: true },
       expected: '补跑计划尚未进入执行队列',
@@ -537,7 +537,7 @@ describe('SemanticRulesBatchResultDrawer', () => {
     { retry: { status: 'completed', should_retry: false }, expected: '自动补跑已结束' },
     { retry: { status: 'queued', should_retry: false }, expected: '后台未确认自动补跑计划' },
     { retry: { status: 'unknown', should_retry: true }, expected: '后台未确认自动补跑计划' },
-  ])('部分失败说明按后台重试状态显示：$expected', ({ retry, expected }) => {
+  ])('部分失败说明按后台重试状态显示：$expected', async ({ retry, expected }) => {
     const props = buildProps()
     props.batchJobDetail.status = 'failed'
     props.batchJobDetail.rule_set_key = 'luxian_0609_qc_v1'
@@ -550,7 +550,10 @@ describe('SemanticRulesBatchResultDrawer', () => {
     props.batchJobDetail.failed_records = [{ rule_id: 'LX0609-07-01-02', record_ref: 'safe-case' }]
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
     const notice = wrapper.get('[data-testid="partial-failure-notice"]')
-    expect(notice.text()).toContain(expected)
+    expect(notice.text()).not.toContain('任务失败；')
+    await notice.get('button').trigger('click')
+    if (expected) expect(notice.text()).toContain(expected)
+    else expect(notice.text()).not.toContain('补跑计划')
     expect(notice.text()).toContain('2050')
     expect(notice.text()).toContain('2')
     expect(notice.text()).not.toContain('系统会自动重试')
@@ -578,7 +581,7 @@ describe('SemanticRulesBatchResultDrawer', () => {
       },
       expected: '自动补跑已中断，已保存结果保留',
     },
-  ])('非LX0609任务Hero按$retry.status展示真实失败状态', ({ retry, expected }) => {
+  ])('非LX0609任务部分结果按$retry.status展示真实失败状态', async ({ retry, expected }) => {
     const props = buildProps()
     props.batchJobDetail.status = 'failed'
     props.batchJobDetail.rule_set_key = 'custom_qc_v1'
@@ -591,9 +594,11 @@ describe('SemanticRulesBatchResultDrawer', () => {
     props.batchJobDetail.failed_records = [{ rule_id: 'CUSTOM-001', record_ref: 'safe-case' }]
 
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
-    const description = wrapper.get('.status-hero-desc').text()
-    expect(description).toContain('已保留 75 项有效结果')
-    expect(description).toContain('另有 1 项模型执行失败')
+    const notice = wrapper.get('[data-testid="partial-failure-notice"]')
+    await notice.get('button').trigger('click')
+    const description = notice.text()
+    expect(description).toContain('75/76 项结果已保存')
+    expect(description).toContain('1 项未能判定')
     expect(description).toContain(expected)
     expect(description).not.toContain('已排队')
     expect(description).not.toContain('系统会自动只重试失败项')
@@ -635,13 +640,13 @@ describe('SemanticRulesBatchResultDrawer', () => {
 
     // 2026-10-23 客户视图：泸县任务只给一行轻提示，规则编号等明细按需展开。
     const notice = wrapper.find('[data-testid="partial-failure-notice"]')
-    expect(notice.text()).toContain('有 3 项质控点本次未能完成判定')
-    expect(notice.text()).toContain('已保留 1297 项有效结果')
+    expect(notice.text()).toContain('1297/1300 项结果已保存，3 项未能判定')
+    expect(wrapper.find('[data-testid="batch-task-failure"]').exists()).toBe(false)
     expect(notice.text()).not.toContain('LX0609-06-01-05')
     await notice.find('button').trigger('click')
     expect(wrapper.text()).toContain('LX0609-06-01-05')
     expect(wrapper.text()).toContain('病例-失败-1')
-    expect(wrapper.text()).toContain('执行失败，未形成质控结论')
+    expect(notice.text()).toContain('执行未完成')
   })
 
   it('泸县0609任务应展示复核建议并允许手动触发复核', async () => {

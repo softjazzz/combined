@@ -120,6 +120,22 @@
       >
         当前为定向质控结果，仅覆盖本次选择的 {{ latestResult.expected_rule_count }} 项。
       </section>
+      <section
+        v-if="partialOutcome"
+        v-show="!showLoading"
+        role="status"
+        class="customer-record-result-warning"
+      >
+        <strong>{{ partialOutcome.text }}</strong>
+        <details v-if="latestResult?.failed_rule_ids?.length" :key="latestResult.job_id">
+          <summary>查看未能判定的质控项</summary>
+          <ul>
+            <li v-for="id in latestResult.failed_rule_ids" :key="id">
+              {{ id }} · {{ failureReasons.get(id) || '未返回具体原因' }}
+            </li>
+          </ul>
+        </details>
+      </section>
       <CopyQcDiffSummaryCard
         v-if="showCopyDiffCard && copyDiffContext"
         v-show="!showLoading"
@@ -209,6 +225,7 @@ import {
 import EmrQcFloatingOverlay from './emr-demo/EmrQcFloatingOverlay.vue'
 import CopyQcDiffSummaryCard from './CopyQcDiffSummaryCard.vue'
 import type { CopyDiffContext } from './copyQcDiff'
+import { describePartialRuleOutcome, getBatchFailedRuleReason } from '../semantic-rules/utils/batchJobStatus'
 import { formatQcCompletedAt } from '../components/qc/latestQcSummaryPresentation'
 import { formatQcTaskDateTime, parseQcTaskTime } from '../utils/qcTaskTime'
 import { downloadBlob, normalizeBatchExportBlob } from './batchExport'
@@ -315,6 +332,13 @@ const showLoading = useMinimumLoading(() => loading.value, () => props.open)
 const exporting = ref(false)
 const loadError = ref('')
 const latestResult = ref<SingleRecordQcResultPayload | null>(null)
+const partialOutcome = computed(() => {
+  const result = latestResult.value
+  return result?.execution_status === 'partial_failed'
+    ? describePartialRuleOutcome(result.completed_rule_count ?? result.result_rule_count, result.failed_rule_count)
+    : null
+})
+const failureReasons = ref(new Map<string, string>())
 const previousRequest = ref<PreviousResultRequest>()
 const historyView = ref<PreviousResultRequest>()
 const authorizedRecordRef = ref('')
@@ -424,6 +448,7 @@ async function loadResult(previous?: PreviousResultRequest) {
   const requestSequence = ++activeRequestSequence
   const focus = props.focus
   latestResult.value = null
+  failureReasons.value = new Map()
   previousRequest.value = undefined
   historyView.value = previous
   qcTimeText.value = ''
@@ -493,6 +518,13 @@ async function loadQcTime(jobId: string, requestSequence: number) {
     const response = await getSichuanWorkspaceBatchJob(jobId)
     if (requestSequence !== activeRequestSequence) return
     const job = response.success ? response.data : undefined
+    if (partialOutcome.value) {
+      for (const failure of job?.failed_records || []) {
+        if (failure.rule_id && failure.record_ref === authorizedRecordRef.value) {
+          failureReasons.value.set(failure.rule_id, getBatchFailedRuleReason(failure))
+        }
+      }
+    }
     if (job?.status === 'running' || job?.status === 'queued') {
       qcTimeText.value = '质控进行中'
     } else if (job?.finished_at && (job.status === 'completed' || latestResult.value?.execution_status)) {

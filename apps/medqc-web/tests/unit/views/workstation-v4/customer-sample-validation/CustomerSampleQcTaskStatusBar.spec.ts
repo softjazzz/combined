@@ -100,9 +100,9 @@ describe('CustomerSampleQcTaskStatusBar', () => {
       global: { stubs },
     })
     const text = wrapper.text()
-    expect(text).toContain('部分执行失败')
+    expect(text).toContain('部分结果已保存')
     expect(text).toContain('病历进度：已处理 1 / 1 份（全部成功 0 份）')
-    expect(text).toContain('结果回写：75 / 76 条（75 项有效结果，1 项失败）')
+    expect(text).toContain('质控已结束：75/76 项结果已保存，1 项未能判定。')
     expect(text).not.toContain('结果回写：0 /')
     expect(text).not.toContain('自动补跑中')
     expect(wrapper.find('[data-testid="qc-task-cancel"]').exists()).toBe(false)

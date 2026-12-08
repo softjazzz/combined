@@ -158,6 +158,7 @@ const qcTone = computed(() => {
   switch (qc.value.resultStatus) {
     case 'priority':
       return 'mq-status--danger'
+    case 'partial':
     case 'data-gap':
     case 'uncertain':
     case 'technical-error':

@@ -86,61 +86,34 @@
           第 {{ batchJobDetail.retry_lineage.attempt }} 次重试 · 来源任务 {{ batchJobDetail.retry_lineage.source_job_id }}。
           本次结果独立保存，原任务结果保留。
         </p>
-        <BatchTaskFailureSummary :job="batchJobDetail" />
+        <BatchTaskFailureSummary v-if="!partialFailureText" :job="batchJobDetail" />
         <BatchResultOverview :model="resultReviewOverviewModel" />
 
         <div
-          v-if="partialFailureItems.length && isLuxian0609BatchJob"
+          v-if="partialFailureText"
           class="partial-failure-notice mq-soft"
           data-testid="partial-failure-notice"
         >
           <p>
-            有 {{ partialFailureSummary.failedCount }} 项质控点本次未能完成判定， 已保留
-            {{ partialFailureSummary.completedCount }} 项有效结果。
-            {{ failedRuleRetryMessage }}
-            <button type="button" @click="showFailureDetail = !showFailureDetail">
+            {{ partialFailureText }}
+            <button v-if="partialFailureItems.length || failedRuleRetryMessage" type="button" :aria-expanded="showFailureDetail" @click="showFailureDetail = !showFailureDetail">
               {{ showFailureDetail ? '收起明细' : '查看明细' }}
             </button>
           </p>
-          <ul v-if="showFailureDetail">
+          <p v-if="showFailureDetail && failedRuleRetryMessage">{{ failedRuleRetryMessage }}</p>
+          <ul v-if="showFailureDetail && partialFailureItems.length">
             <li
               v-for="(failure, index) in partialFailureItems"
               :key="`${failure.record_ref || failure.record_id || index}-${failure.rule_id || index}`"
             >
               <span class="mq-mono">{{ failure.rule_id || '未知规则' }}</span>
               <span>{{ failureRecordLabel(failure) }}</span>
-              <span>执行失败，未形成质控结论</span>
+              <span>{{ getBatchFailedRuleReason(failure) }}</span>
             </li>
           </ul>
         </div>
-        <section v-else-if="partialFailureItems.length" class="partial-failure-panel">
-          <div class="partial-failure-head">
-            <div>
-              <strong>部分执行失败</strong>
-              <p>
-                已保留并可查看 {{ partialFailureSummary.completedCount }} 项有效结果；
-                {{ partialFailureSummary.failedCount }} 项执行失败未形成临床结论。
-              </p>
-            </div>
-            <span>{{ failedRuleRetryMessage }}</span>
-          </div>
-          <div class="partial-failure-list">
-            <div
-              v-for="(failure, index) in partialFailureItems"
-              :key="`${failure.record_ref || failure.record_id || index}-${failure.rule_id || index}`"
-              class="partial-failure-item"
-            >
-              <strong>{{ failure.rule_id || '未知规则' }}</strong>
-              <span>{{
-                failure.record_ref || failure.visit_id || failure.record_id || '未知病历'
-              }}</span>
-              <em>执行失败，未形成质控结论</em>
-            </div>
-          </div>
-        </section>
-
         <div
-          v-if="batchJobDetail && statusHero && !showResultReviewOverview && !isLuxian0609BatchJob"
+          v-if="batchJobDetail && statusHero && !partialFailureText && !showResultReviewOverview && !isLuxian0609BatchJob"
           class="status-hero"
           :class="`status-hero--${statusHero.tone}`"
         >
@@ -2067,6 +2040,7 @@
 <script setup lang="ts">
 import BatchTaskFailureSummary from './BatchTaskFailureSummary.vue'
 import { ref } from 'vue'
+import { getBatchFailedRuleReason } from '../utils/batchJobStatus'
 import type { SichuanBatchIssueItem } from '@/views/workstation-v4/semantic-rules/types'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import RecordViewCloseIcon from '../../components/RecordViewCloseIcon.vue'
@@ -2161,7 +2135,7 @@ const {
   openIssueDeepReview,
   openIssueTrace,
   partialFailureItems,
-  partialFailureSummary,
+  partialFailureText,
   failedRuleRetryMessage,
   progressSummary,
   QCRecordCompareWorkbench,
