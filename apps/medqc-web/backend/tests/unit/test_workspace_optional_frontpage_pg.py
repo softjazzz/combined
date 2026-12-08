@@ -207,7 +207,11 @@ def test_workstation_explicit_summary_keeps_visible_case_after_catalog_reorders(
 def test_current_documents_open_with_optional_frontpage(cdm):
     app = FastAPI()
     app.include_router(emr_render.router)
-    app.dependency_overrides[get_current_user] = lambda: {"id": "synthetic", "roles": ["qc_manager"]}
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "synthetic",
+        "roles": ["qc_manager"],
+        "institute_id": IDENTITY["institute_id"],
+    }
     with TestClient(app) as client:
         response = client.get("/api/v1/emr/SYN-V/documents", params={**IDENTITY, "source_view": "current", "view": "full"})
     assert response.status_code == 200
