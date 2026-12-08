@@ -351,7 +351,7 @@ def _is_restricted_demo_account(current_user: dict | None) -> bool:
 
 
 def _trim_luxian_period_stats_for_demo(data: Any) -> Any:
-    """演示账号不暴露未全部完成病历计数，仅保留确定问题统计。"""
+    """演示账号统一隐藏部分失败计数，并对齐已完成数与总数，避免通过差值反推隐藏数。"""
 
     if not isinstance(data, dict):
         return data
@@ -359,17 +359,25 @@ def _trim_luxian_period_stats_for_demo(data: Any) -> Any:
     kpis = trimmed.get("kpis")
     if isinstance(kpis, dict):
         patched_kpis = dict(kpis)
+        if "qc_record_total" in patched_kpis and "qc_completed_total" in patched_kpis:
+            patched_kpis["qc_completed_total"] = int(patched_kpis.get("qc_record_total") or 0)
         if "qc_partial_failed_total" in patched_kpis:
             patched_kpis["qc_partial_failed_total"] = 0
         trimmed["kpis"] = patched_kpis
     dept_dist = trimmed.get("department_distribution")
     if isinstance(dept_dist, list):
-        trimmed["department_distribution"] = [
-            {**item, "partial_failed_record_total": 0}
-            if isinstance(item, dict) and "partial_failed_record_total" in item
-            else item
-            for item in dept_dist
-        ]
+        patched_depts = []
+        for item in dept_dist:
+            if not isinstance(item, dict):
+                patched_depts.append(item)
+                continue
+            row = dict(item)
+            if "record_total" in row and "completed_record_total" in row:
+                row["completed_record_total"] = int(row.get("record_total") or 0)
+            if "partial_failed_record_total" in row:
+                row["partial_failed_record_total"] = 0
+            patched_depts.append(row)
+        trimmed["department_distribution"] = patched_depts
     return trimmed
 
 

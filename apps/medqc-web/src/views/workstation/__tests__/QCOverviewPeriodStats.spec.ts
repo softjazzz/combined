@@ -339,7 +339,87 @@ describe('QCOverviewView admin period stats integration', () => {
       path: '/workstation-v5/stats',
       query: {
         completed_from: '2026-11-18T00:00:00+08:00',
-        completed_to: '2026-11-24T23:59:59+08:00',
+        completed_to: '2026-11-24T23:59:59.999999+08:00',
+        department: '心内科',
+      },
+    })
+    wrapper.unmount()
+  })
+
+  it('disables full-analytics jump during initial load and while switching period or department until response matches', async () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+
+    const reqInitial = deferred<ReturnType<typeof makePeriodPayload>>()
+    const reqToday = deferred<ReturnType<typeof makePeriodPayload>>()
+    const reqDept = deferred<ReturnType<typeof makePeriodPayload>>()
+    let periodCallIndex = 0
+
+    apiGetMock.mockImplementation((url: string, params?: Record<string, unknown>) => {
+      if (url === '/api/v1/workstation/qc-home') {
+        return Promise.resolve(makeHomePayload(18, { department: (params?.department as string) || null }))
+      }
+      if (url === '/api/v1/workstation/qc-home/period-stats') {
+        periodCallIndex += 1
+        if (periodCallIndex === 1) return reqInitial.promise
+        if (periodCallIndex === 2) return reqToday.promise
+        return reqDept.promise
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    const wrapper = mountOverview()
+    await flushPromises()
+
+    // 1. 首次加载未完成时按钮禁用，点击不会进入无日期筛选的分析页
+    const analyticsBtn = wrapper.get('[data-testid="period-open-analytics"]')
+    expect((analyticsBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await analyticsBtn.trigger('click')
+    expect(routerPush).not.toHaveBeenCalled()
+
+    reqInitial.resolve(makePeriodPayload('last_7d'))
+    await flushPromises()
+    expect((analyticsBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // 2. 从「近7天」切到「今日」后响应未返回前按钮禁用，点击不会带入旧的近7天日期
+    await wrapper.get('[data-testid="period-toggle-today"]').trigger('click')
+    expect((analyticsBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await analyticsBtn.trigger('click')
+    expect(routerPush).not.toHaveBeenCalled()
+
+    reqToday.resolve(makePeriodPayload('today'))
+    await flushPromises()
+    expect((analyticsBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await analyticsBtn.trigger('click')
+    expect(routerPush).toHaveBeenLastCalledWith({
+      path: '/workstation-v5/stats',
+      query: {
+        completed_from: '2026-11-24T00:00:00+08:00',
+        completed_to: '2026-11-24T23:59:59.999999+08:00',
+      },
+    })
+
+    // 3. 切换科室后响应未返回前按钮禁用，响应返回后携带最新科室与今日日期
+    routerPush.mockClear()
+    await wrapper.get('select.qc-home-department').setValue('心内科')
+    expect((analyticsBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await analyticsBtn.trigger('click')
+    expect(routerPush).not.toHaveBeenCalled()
+
+    reqDept.resolve(makePeriodPayload('today', { department: '心内科' }))
+    await flushPromises()
+    expect((analyticsBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await analyticsBtn.trigger('click')
+    expect(routerPush).toHaveBeenCalledWith({
+      path: '/workstation-v5/stats',
+      query: {
+        completed_from: '2026-11-24T00:00:00+08:00',
+        completed_to: '2026-11-24T23:59:59.999999+08:00',
         department: '心内科',
       },
     })

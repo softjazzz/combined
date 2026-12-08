@@ -64,7 +64,7 @@
   border: 0.5px solid rgba(20, 40, 80, 0.14);
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.78);
-  color: var(--qc-brand-text, #0a58cc);
+  color: var(--mq-brand-700);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -72,16 +72,23 @@
   cursor: pointer;
   transition:
     background-color 140ms ease,
-    border-color 140ms ease;
+    border-color 140ms ease,
+    opacity 140ms ease;
 }
 
-.qc-period-head__link:hover {
-  border-color: rgba(10, 108, 255, 0.34);
-  background: rgba(10, 108, 255, 0.08);
+.qc-period-head__link:hover:not(:disabled) {
+  border-color: var(--mq-info-border);
+  background: var(--mq-info-bg);
+}
+
+.qc-period-head__link:disabled {
+  color: var(--mq-text-disabled);
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .qc-period-head__link:focus-visible {
-  outline: 2px solid rgba(10, 108, 255, 0.45);
+  outline: 2px solid var(--mq-brand-400);
   outline-offset: 2px;
 }
 
@@ -126,15 +133,15 @@
 }
 
 .qc-period-kpi--brand:not(.is-zero) .qc-period-kpi__value {
-  color: var(--qc-brand-text, #0a58cc);
+  color: var(--mq-brand-700);
 }
 
 .qc-period-kpi--danger:not(.is-zero) .qc-period-kpi__value {
-  color: var(--qc-danger-text, #c81e32);
+  color: var(--mq-danger-text);
 }
 
 .qc-period-kpi--warning:not(.is-zero) .qc-period-kpi__value {
-  color: var(--qc-warning-text, #a64d00);
+  color: var(--mq-warning-text);
 }
 
 .qc-period-kpi.is-zero .qc-period-kpi__value {
@@ -202,16 +209,16 @@
 }
 
 .qc-period-legend__swatch--records {
-  background: #3b82f6;
+  background: var(--mq-brand-600);
 }
 
 .qc-period-legend__swatch--problem {
-  background: #ef4444;
+  background: var(--mq-danger-icon);
 }
 
 .qc-period-legend__swatch--events {
   border-radius: 999px;
-  background: #64748b;
+  background: var(--mq-neutral-text);
 }
 
 /* 纯 CSS/SVG 趋势柱图 */
@@ -293,19 +300,19 @@
   width: 24px;
   max-width: 72%;
   border-radius: 6px 6px 3px 3px;
-  background: linear-gradient(180deg, #60a5fa, #2563eb);
+  background: linear-gradient(180deg, var(--mq-brand-400), var(--mq-brand-600));
   overflow: hidden;
   transition: height 180ms ease;
 }
 
 .qc-period-bar__pillar.is-zero {
   height: 3px !important;
-  background: rgba(118, 128, 160, 0.2);
+  background: var(--mq-bg-muted);
 }
 
 .qc-period-bar__problem {
   width: 100%;
-  background: linear-gradient(180deg, #f87171, #dc2626);
+  background: linear-gradient(180deg, var(--mq-danger-icon), var(--mq-danger-text));
 }
 
 .qc-period-bar__event-marker {
@@ -313,9 +320,9 @@
   left: 50%;
   width: 6px;
   height: 6px;
-  border: 1.5px solid #ffffff;
+  border: 1.5px solid var(--mq-bg-surface);
   border-radius: 999px;
-  background: #475569;
+  background: var(--mq-neutral-text);
   transform: translate(-50%, 50%);
   pointer-events: none;
 }
@@ -336,7 +343,7 @@
 }
 
 .qc-period-bar.is-today .qc-period-bar__label {
-  color: var(--qc-brand-text, #0a58cc);
+  color: var(--mq-brand-700);
   font-weight: 600;
 }
 
@@ -376,8 +383,8 @@
 }
 
 .qc-period-dept-row:hover {
-  border-color: rgba(10, 108, 255, 0.24);
-  background: #ffffff;
+  border-color: var(--mq-info-border);
+  background: var(--mq-bg-surface);
 }
 
 .qc-period-dept-row.is-active {
@@ -421,7 +428,7 @@
 }
 
 .qc-period-dept-row__bar i.is-nonzero {
-  background: linear-gradient(90deg, #ff7a70, #ff3b30);
+  background: linear-gradient(90deg, var(--mq-danger-icon), var(--mq-danger-text));
 }
 
 .qc-period-dept-row__stats {
@@ -434,7 +441,7 @@
 }
 
 .qc-period-dept-row__defects {
-  color: var(--qc-danger-text, #c81e32);
+  color: var(--mq-danger-text);
   font-size: 13px;
   font-weight: 600;
 }
@@ -495,7 +502,7 @@
   padding: 0 12px;
   border: 0.5px solid rgba(20, 40, 80, 0.16);
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--mq-bg-surface);
   color: var(--mq-text-primary);
   font: inherit;
   font-size: 13px;
@@ -505,8 +512,8 @@
 
 .qc-period-btn--primary {
   border-color: transparent;
-  background: #0a6cff;
-  color: #ffffff;
+  background: var(--mq-brand-600);
+  color: var(--mq-bg-surface);
 }
 
 .qc-period-skeleton {

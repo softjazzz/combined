@@ -203,6 +203,19 @@ def _bound_to_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _upper_bound_to_utc(value: datetime) -> datetime:
+    """将查询上界统一为 UTC aware datetime；整秒 23:59:59（无微秒）自动扩展至 23:59:59.999999，覆盖当日最后一秒小数部分。"""
+    localized = value.replace(tzinfo=_ASIA_SHANGHAI) if value.tzinfo is None else value
+    if (
+        localized.hour == 23
+        and localized.minute == 59
+        and localized.second == 59
+        and localized.microsecond == 0
+    ):
+        localized = localized.replace(microsecond=999999)
+    return localized.astimezone(timezone.utc)
+
+
 def _json_loads_if_needed(value: Any) -> Any:
     if isinstance(value, (dict, list)) or value is None:
         return value
@@ -653,7 +666,7 @@ class WorkstationAggregationService:
         if scoped_filter_active and records_by_identity is not None and not records_by_identity:
             return [], 0
         completed_from_utc = _bound_to_utc(completed_from) if completed_from is not None else None
-        completed_to_utc = _bound_to_utc(completed_to) if completed_to is not None else None
+        completed_to_utc = _upper_bound_to_utc(completed_to) if completed_to is not None else None
         normalized_job_id = _safe_text(job_id).strip() or None
         normalized_institute_id = _safe_text(institute_id).strip() or None
         cache_key = self._build_luxian_analytics_events_cache_key(
@@ -800,7 +813,7 @@ class WorkstationAggregationService:
         """
 
         completed_from_utc = _bound_to_utc(completed_from) if completed_from is not None else None
-        completed_to_utc = _bound_to_utc(completed_to) if completed_to is not None else None
+        completed_to_utc = _upper_bound_to_utc(completed_to) if completed_to is not None else None
         if completed_from_utc and completed_to_utc and completed_from_utc > completed_to_utc:
             raise ValueError("completed_from 不能晚于 completed_to")
         normalized_job_id = _safe_text(job_id).strip() or None
@@ -1221,7 +1234,7 @@ class WorkstationAggregationService:
         status_col = batch_job_table.c.status
         finished_at_is_tz = bool(getattr(getattr(finished_at_col, "type", None), "timezone", False))
         completed_from_utc = _bound_to_utc(completed_from) if completed_from is not None else None
-        completed_to_utc = _bound_to_utc(completed_to) if completed_to is not None else None
+        completed_to_utc = _upper_bound_to_utc(completed_to) if completed_to is not None else None
         jobs_query = select(
             batch_job_table.c.id,
             status_col,

@@ -225,6 +225,7 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
 
     records = [
         {"institute_id": "H1", "patient_id": "p1", "visit_id": "v1", "department": "骨科"},
+        {"institute_id": "H1", "patient_id": "p1b", "visit_id": "v1b", "department": "骨科"},
         {"institute_id": "H2", "patient_id": "p2", "visit_id": "v2", "department": "普外科"},
         {"institute_id": "CUSTOMER_TEST", "patient_id": "p3", "visit_id": "v3", "department": "测试科"},
     ]
@@ -234,6 +235,12 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
             "execution_status": "partial_failed",
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "status_counts": {"non_compliant": 2},
+        },
+        ("H1", "p1b", "v1b"): {
+            "status": "ready",
+            "execution_status": "completed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "status_counts": {"compliant": 3},
         },
         ("H2", "p2", "v2"): {
             "status": "ready",
@@ -259,7 +266,7 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
         resp = client.get("/api/v1/workstation/qc-home/period-stats?period=last_7d")
         assert resp.status_code == 403
 
-    # 2. 单院区管理员仅能看到 H1（且演示账号清零 qc_partial_failed_total）
+    # 2. 单院区演示账号（H1 含 1 份完成 + 1 份部分失败）：汇总与科室均对齐已完成数与总数，无法通过差值反推隐藏数
     current_user_holder["user"] = {
         "id": "u-h1-demo",
         "role": "admin",
@@ -271,13 +278,19 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
     assert resp_h1.status_code == 200
     body_h1 = resp_h1.json()["data"]
     assert body_h1["scope"]["hospital_scope"] == "institute"
-    assert body_h1["kpis"]["qc_record_total"] == 1
-    assert body_h1["kpis"]["defect_total"] == 2
+    assert body_h1["kpis"]["qc_record_total"] == 2
+    assert body_h1["kpis"]["qc_completed_total"] == 2
     assert body_h1["kpis"]["qc_partial_failed_total"] == 0
+    assert body_h1["kpis"]["qc_record_total"] - body_h1["kpis"]["qc_completed_total"] == 0
+    assert body_h1["kpis"]["defect_total"] == 2
     assert [d["department"] for d in body_h1["department_distribution"]] == ["骨科"]
-    assert body_h1["department_distribution"][0]["partial_failed_record_total"] == 0
+    dept_h1 = body_h1["department_distribution"][0]
+    assert dept_h1["record_total"] == 2
+    assert dept_h1["completed_record_total"] == 2
+    assert dept_h1["partial_failed_record_total"] == 0
+    assert dept_h1["record_total"] - dept_h1["completed_record_total"] == 0
 
-    # 3. 全局超级管理员看到 H1 + H2，自动排除合成院区 CUSTOMER_TEST，且保留 partial_failed
+    # 3. 全局超级管理员看到 H1(2) + H2(1) = 3，自动排除合成院区 CUSTOMER_TEST，且保留真实 partial_failed=1
     current_user_holder["user"] = {
         "id": "u-super",
         "role": "super_admin",
@@ -288,7 +301,8 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
     assert resp_all.status_code == 200
     body_all = resp_all.json()["data"]
     assert body_all["scope"]["hospital_scope"] == "all"
-    assert body_all["kpis"]["qc_record_total"] == 2
+    assert body_all["kpis"]["qc_record_total"] == 3
+    assert body_all["kpis"]["qc_completed_total"] == 2
     assert body_all["kpis"]["qc_partial_failed_total"] == 1
     assert body_all["kpis"]["defect_total"] == 7
     assert {d["department"] for d in body_all["department_distribution"]} == {"骨科", "普外科"}
@@ -321,3 +335,104 @@ def test_period_stats_route_blocks_multi_institute_when_service_lacks_scope_para
     client = TestClient(app)
     resp = client.get("/api/v1/workstation/qc-home/period-stats?period=today")
     assert resp.status_code == 403
+
+
+def test_subsecond_end_of_day_aligned_between_home_period_and_full_analytics() -> None:
+    """23:59:59.500 完成的记录在首页与完整分析页均计入，次日 00:00:00.000 均排除。"""
+    from app.services.sample_validation_rule_sets import (
+        get_luxian_0609_customer_delivery_rule_ids,
+    )
+    from app.services.workstation.worklist_service import (
+        _ASIA_SHANGHAI,
+        _bound_to_utc,
+        _upper_bound_to_utc,
+    )
+
+    sample_rule_id = sorted(get_luxian_0609_customer_delivery_rule_ids())[0]
+    records = [
+        {"institute_id": "H1", "patient_id": "p-ms", "visit_id": "v-ms", "department": "心内科"},
+        {"institute_id": "H1", "patient_id": "p-next", "visit_id": "v-next", "department": "心内科"},
+    ]
+    # 2026-11-24 23:59:59.500+08:00 == 2026-11-24 15:59:59.500Z
+    # 2026-11-25 00:00:00.000+08:00 == 2026-11-24 16:00:00.000Z
+    ts_last_half_sec_utc = datetime(2026, 11, 24, 15, 59, 59, 500000, tzinfo=timezone.utc)
+    ts_next_day_zero_utc = datetime(2026, 11, 24, 16, 0, 0, 0, tzinfo=timezone.utc)
+
+    summaries = {
+        ("H1", "p-ms", "v-ms"): {
+            "status": "ready",
+            "execution_status": "completed",
+            "completed_at": ts_last_half_sec_utc.isoformat(),
+            "status_counts": {"non_compliant": 1},
+        },
+        ("H1", "p-next", "v-next"): {
+            "status": "ready",
+            "execution_status": "completed",
+            "completed_at": ts_next_day_zero_utc.isoformat(),
+            "status_counts": {"non_compliant": 2},
+        },
+    }
+    raw_events = [
+        {
+            "root_job_id": "job-ms",
+            "identity": ("H1", "p-ms", "v-ms"),
+            "department": "心内科",
+            "finished_at": ts_last_half_sec_utc.isoformat(),
+            "items": [{"rule_id": sample_rule_id, "status": "non_compliant"}],
+        },
+        {
+            "root_job_id": "job-next",
+            "identity": ("H1", "p-next", "v-next"),
+            "department": "心内科",
+            "finished_at": ts_next_day_zero_utc.isoformat(),
+            "items": [{"rule_id": sample_rule_id, "status": "non_compliant"}],
+        },
+    ]
+
+    svc = _build_service(records, summaries, events=raw_events)
+
+    # 覆盖 _load_luxian_0609_analytics_events 使用与生产完全一致的 _bound_to_utc / _upper_bound_to_utc 边界判定
+    def _filtered_events(
+        _session,
+        *,
+        completed_from=None,
+        completed_to=None,
+        **kwargs,
+    ):
+        from_utc = _bound_to_utc(completed_from) if completed_from is not None else None
+        to_utc = _upper_bound_to_utc(completed_to) if completed_to is not None else None
+        matched = []
+        for ev in raw_events:
+            ev_dt = datetime.fromisoformat(ev["finished_at"])
+            if from_utc is not None and ev_dt < from_utc:
+                continue
+            if to_utc is not None and ev_dt > to_utc:
+                continue
+            matched.append(ev)
+        return matched, 0
+
+    svc._load_luxian_0609_analytics_events = _filtered_events  # type: ignore[method-assign]
+
+    # 1. 首页今日周期统计：纳入 23:59:59.500，排除次日 00:00:00
+    period_res = svc.get_luxian_0609_home_period_stats(
+        period="today",
+        now=datetime(2026, 11, 24, 23, 59, 59, 600000, tzinfo=_ASIA_SHANGHAI),
+    )
+    assert period_res["kpis"]["qc_record_total"] == 1
+    assert period_res["kpis"]["completed_event_total"] == 1
+    assert period_res["kpis"]["defect_total"] == 1
+
+    # 2. 完整分析页（无论是显式 .999999+08:00、带时区整秒 23:59:59+08:00 还是日期控件发出的 naive 23:59:59）：
+    #    均纳入 23:59:59.500 且排除次日 00:00:00
+    for completed_to in (
+        datetime(2026, 11, 24, 23, 59, 59, 999999, tzinfo=_ASIA_SHANGHAI),
+        datetime(2026, 11, 24, 23, 59, 59, 0, tzinfo=_ASIA_SHANGHAI),
+        datetime(2026, 11, 24, 23, 59, 59),
+    ):
+        analytics_res = svc.get_luxian_0609_analytics(
+            completed_from=datetime(2026, 11, 24, 0, 0, 0, tzinfo=_ASIA_SHANGHAI),
+            completed_to=completed_to,
+        )
+        assert analytics_res["kpis"]["completed_event_total"] == 1
+        assert analytics_res["kpis"]["distinct_record_total"] == 1
+        assert analytics_res["kpis"]["records_with_non_compliant"] == 1

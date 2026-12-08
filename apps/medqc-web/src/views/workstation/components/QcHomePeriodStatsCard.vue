@@ -52,6 +52,7 @@
           type="button"
           class="qc-period-head__link"
           data-testid="period-open-analytics"
+          :disabled="!canOpenFullAnalytics"
           @click="openFullAnalytics"
         >
           查看完整分析
@@ -397,6 +398,14 @@ const activeDepartment = computed(() => {
   return val && val !== 'all' ? val : ''
 })
 
+const canOpenFullAnalytics = computed(() => {
+  const scope = stats.value?.scope
+  if (!scope || loading.value || loadError.value) return false
+  if (scope.period !== period.value) return false
+  if ((scope.department || '') !== activeDepartment.value) return false
+  return Boolean(scope.date_from && scope.date_to)
+})
+
 const subtitleText = computed(() => {
   if (!stats.value) {
     return period.value === 'today' ? '按质控完成时间统计今日完成情况' : '按质控完成时间统计近7天完成情况'
@@ -506,11 +515,13 @@ function selectPeriod(next: QcHomePeriodType) {
 }
 
 function openFullAnalytics() {
+  if (!canOpenFullAnalytics.value) return
   const scope = stats.value?.scope
+  if (!scope) return
   const query: Record<string, string> = {}
-  if (scope?.date_from) query.completed_from = `${scope.date_from}T00:00:00+08:00`
-  if (scope?.date_to) query.completed_to = `${scope.date_to}T23:59:59+08:00`
-  const dept = scope?.department || activeDepartment.value
+  if (scope.date_from) query.completed_from = `${scope.date_from}T00:00:00+08:00`
+  if (scope.date_to) query.completed_to = `${scope.date_to}T23:59:59.999999+08:00`
+  const dept = scope.department || activeDepartment.value
   if (dept) query.department = dept
   void router.push({
     path: '/workstation-v5/stats',
