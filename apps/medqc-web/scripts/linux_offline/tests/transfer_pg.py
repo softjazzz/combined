@@ -26,14 +26,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--kit", type=Path, required=True)
+    parser.add_argument("--env-file", type=Path, default=None)
+    parser.add_argument("--reject-head-env", type=Path, default=None)
     args = parser.parse_args()
-    cfg = dotenv_values(args.root / "config/business.env")
+    env_file = args.env_file or (args.root / "config/business.env")
+    cfg = dotenv_values(env_file)
     url = cfg["DATABASE_URL"]
     parts = urlsplit(url)
+    target_db = parts.path.lstrip("/")
     if (
         parts.hostname != "127.0.0.1"
         or parts.port != 55498
-        or parts.path != "/medqc_business"
+        or target_db not in {"medqc_business", "medqc_business_062"}
         or not str(args.root).startswith("/tmp/medqc-linux-offline-")
     ):
         raise RuntimeError("disposable_cluster_required")
@@ -47,7 +51,9 @@ def main():
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT current_database(),inet_server_port()")
-            assert cur.fetchone() == ("medqc_business", 55498)
+            assert cur.fetchone() == (target_db, 55498)
+            cur.execute("SELECT version_num FROM public.alembic_version")
+            assert {row[0] for row in cur.fetchall()} == {transfer.REVISION}
             # 独立冻结的真实导出结构20项，不是用目标库自身反射后自证兼容。
             for table in contract["tables"]:
                 actual = transfer.descriptor(cur, table["schema"], table["name"])
@@ -230,13 +236,13 @@ def main():
             def save_manifest():
                 transfer.write_json(folder / "manifest.json", manifest)
 
-            def command(action, *, failure=None):
+            def command(action, *, failure=None, target_env=None):
                 command = [
                     sys.executable,
                     str(args.kit / "deploy/sample_set_transfer.py"),
                     action,
                     "--env-file",
-                    str(args.root / "config/business.env"),
+                    str(target_env or env_file),
                     "--package",
                     str(folder),
                     "--owner-username",
@@ -260,6 +266,14 @@ def main():
                     return json.loads(result.stdout.splitlines()[-1])
 
             save_manifest()
+            if args.reject_head_env is not None:
+                # 保留062版本保护：样本集搬迁工具面对已升级至head(067)的库必须明确拒绝。
+                command(
+                    "check",
+                    failure="target_must_be_migration_062",
+                    target_env=args.reject_head_env,
+                )
+                checks.append("head_067_target_rejected_by_062_version_guard")
             assert command("check")["preflight"]
             job = next(t for t in tables if t["name"] == "custom_qc_batch_jobs")
             original = (folder / job["file"]).read_text()
@@ -359,20 +373,28 @@ def main():
         # 正式任务创建仍保留NULL表示尚无结果；只建合成元数据，不执行质控。
         os.environ.update({k: v for k, v in cfg.items() if v is not None})
         sys.path.insert(0, str(args.root / "current/backend"))
+        from app.database import clinical_connection as clinical
         from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
 
-        created = CustomQCWorkspaceService().create_batch_job(
-            draft={
-                "id": "synthetic-draft",
-                "rule_code": "SYNTHETIC",
-                "name": "synthetic",
-            },
-            created_by=owner,
-            scope="final",
-            filters={},
-            record_ids=[],
-            total_records=0,
-        )
+        synthetic_source = {
+            "id": "independent_cdm",
+            "version": 1,
+            "name": "synthetic-smoke",
+            "binding": "cdm-read-v1:synthetic-smoke",
+        }
+        with clinical.selected(synthetic_source):
+            created = CustomQCWorkspaceService().create_batch_job(
+                draft={
+                    "id": "synthetic-draft",
+                    "rule_code": "SYNTHETIC",
+                    "name": "synthetic",
+                },
+                created_by=owner,
+                scope="final",
+                filters={},
+                record_ids=[],
+                total_records=0,
+            )
         assert created["status"] == "queued" and created["items"] == []
         with conn.cursor() as cur:
             cur.execute(
