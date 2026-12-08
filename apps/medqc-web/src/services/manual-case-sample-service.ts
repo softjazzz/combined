@@ -243,7 +243,7 @@ function readDocumentSections(source: Record<string, unknown>) {
   return deduplicateMedicalDocumentSections(sections)
 }
 
-function normalizeEditableDocumentsResponse(
+export function normalizeEditableDocumentsResponse(
   value: unknown,
   options: { includeSummaries?: boolean; includeClinicalSurgery?: boolean; seniorDirectory?: boolean } = {},
 ): EditableMedicalRecordDocumentsResponse {
@@ -419,8 +419,15 @@ function normalizeEditableDocumentsResponse(
           readStringField(row, ['record_time_source']) ||
           (!rawRecordTime && !orderDisplayTime && submitTime ? 'source_submit_time' : ''),
         submit_time: submitTime,
-        ...(options.seniorDirectory && documentType === 'senior_course_record' && !row.version_id
-          ? seniorDirectoryClock(row, submitTime) : {}),
+        ...(options.seniorDirectory &&
+        documentType === 'senior_course_record' &&
+        !row.version_id &&
+        (row.directory_time_source === 'clinical' ||
+          row.directory_time_source === 'submit' ||
+          row.directory_time_source === 'update' ||
+          row.directory_time_source === 'missing')
+          ? seniorDirectoryClock(row, submitTime)
+          : {}),
         order_start_time: readStringField(row, [
           'planned_start_datetime',
           'order_start_time',

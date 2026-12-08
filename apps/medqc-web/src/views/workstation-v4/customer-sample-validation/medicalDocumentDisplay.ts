@@ -26,6 +26,9 @@ export function seniorDirectoryClock(row: Record<string, unknown>, submitTime: s
   EditableMedicalRecordDocument, 'directory_time' | 'directory_time_source'
 > {
   const source = row.directory_time_source
+  if (source === 'missing') {
+    return { directory_time: '', directory_time_source: 'missing' }
+  }
   const returned = formatSeniorClock(row.directory_time)
   const fraction = typeof row.directory_time === 'string' ? row.directory_time.match(/\.(\d+)/u)?.[1] : ''
   const sortClock = fraction ? returned + '.' + fraction.padEnd(6, '0') : returned

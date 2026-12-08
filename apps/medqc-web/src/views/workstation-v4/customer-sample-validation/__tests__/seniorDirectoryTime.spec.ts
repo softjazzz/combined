@@ -1,7 +1,13 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import Workbench from '../../semantic-rules/components/QCRecordCompareWorkbench.vue'
 import { describe, expect, it } from 'vitest'
-import { formatSeniorClock, seniorDirectoryClock } from '../medicalDocumentDisplay'
+import {
+  formatSeniorClock,
+  resolveMedicalDocumentTime,
+  resolveMedicalDocumentTimeLabel,
+  seniorDirectoryClock,
+} from '../medicalDocumentDisplay'
+import { normalizeEditableDocumentsResponse } from '../../../../services/manual-case-sample-service'
 
 describe('当前病历池的查房时间', () => {
   it('将 Clinical 跨日时间显示为北京时间', () => {
@@ -13,6 +19,50 @@ describe('当前病历池的查房时间', () => {
     expect(seniorDirectoryClock({ record_time_source: 'fallback_display_time', sort_time: '2026-11-17 10:00:00' }, '').directory_time_source).toBe('update')
     expect(seniorDirectoryClock({ record_time: '2026-12-01' }, '').directory_time_source).toBe('missing')
     expect(formatSeniorClock('not-time')).toBe('')
+  })
+  it('区分后端已核验缺时间与后端未参与补充的查房文书', () => {
+    const normalized = normalizeEditableDocumentsResponse(
+      {
+        documents: [
+          {
+            doc_key: 'doc-unverified',
+            doc_type: 'senior_course_record',
+            title: '上级医师查房记录',
+            record_time: '2026-11-23 10:00:00',
+            content: '合成未补充正文',
+          },
+          {
+            doc_key: 'doc-unverified-submit',
+            doc_type: 'senior_course_record',
+            title: '上级医师查房记录',
+            submit_time: '2026-11-23 11:00:00',
+            content: '合成仅提交时间正文',
+          },
+          {
+            doc_key: 'doc-verified-missing',
+            doc_type: 'senior_course_record',
+            title: '上级医师查房记录',
+            record_time: '2026-11-23 10:00:00',
+            directory_time: null,
+            directory_time_source: 'missing',
+            content: '合成已核验缺时间正文',
+          },
+        ],
+      },
+      { seniorDirectory: true },
+    )
+    const [unverified, unverifiedSubmit, verifiedMissing] = normalized.documents
+    expect(unverified.directory_time_source).toBeUndefined()
+    expect(resolveMedicalDocumentTime(unverified)).toBe('2026-11-23 10:00:00')
+    expect(resolveMedicalDocumentTimeLabel(unverified)).toBe('记录时间')
+
+    expect(unverifiedSubmit.directory_time_source).toBeUndefined()
+    expect(resolveMedicalDocumentTime(unverifiedSubmit)).toBe('2026-11-23 11:00:00')
+    expect(resolveMedicalDocumentTimeLabel(unverifiedSubmit)).toBe('提交时间')
+
+    expect(verifiedMissing.directory_time_source).toBe('missing')
+    expect(resolveMedicalDocumentTime(verifiedMissing)).toBe('')
+    expect(resolveMedicalDocumentTimeLabel(verifiedMissing)).toBe('时间未提供')
   })
 })
 
