@@ -340,8 +340,19 @@ def _mapping_prompt(orders: Mapping[str, str], catalog: Mapping[str, InvasivePro
 
 
 def _mapping_response_format(
-    orders: Mapping[str, str], catalog: Mapping[str, InvasiveProcedure],
+    orders: Mapping[str, str] | Sequence[str],
+    catalog: Mapping[str, InvasiveProcedure] | None = None,
 ) -> dict[str, Any]:
+    order_ids = (
+        list(orders)
+        if isinstance(orders, Mapping)
+        else [f"O{index:03d}" for index in range(1, len(orders) + 1)]
+    )
+    catalog_ids = (
+        list(catalog)
+        if catalog is not None
+        else [f"C{index:02d}" for index in range(1, len(load_invasive_procedure_catalog()) + 1)]
+    )
     return {
         "type": "json_schema",
         "json_schema": {
@@ -355,14 +366,14 @@ def _mapping_response_format(
                     "schema_version": {"type": "string", "enum": [MAPPING_SCHEMA_VERSION]},
                     "matches": {
                         "type": "array",
-                        "maxItems": len(orders),
+                        "maxItems": len(order_ids),
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
                             "required": ["id", "catalog"],
                             "properties": {
-                                "id": {"type": "string", "enum": list(orders)},
-                                "catalog": {"type": "string", "enum": list(catalog)},
+                                "id": {"type": "string", "enum": order_ids},
+                                "catalog": {"type": "string", "enum": catalog_ids},
                             },
                         },
                     },
