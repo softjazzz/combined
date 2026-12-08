@@ -609,6 +609,9 @@ class WorkstationAggregationService:
             normalized_inst = _safe_text(institute_id).strip() or None
             if case_scope is None:
                 scope_key: Any = ("institute", normalized_inst) if normalized_inst else ("all",)
+            elif _is_ordinary_browse_scope(case_scope):
+                # 投递回执位于独立临床库，业务库水位无法感知回执新增或撤销，跳过水位缓存避免脏读。
+                return None
             elif _is_institute_case_scope(case_scope):
                 scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
                 if normalized_inst and scope_inst and normalized_inst != scope_inst:

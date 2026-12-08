@@ -465,10 +465,48 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
     epoch = clinical_defaults.get_clinical_defaults().saved_result_epoch
     home_digest = target_hash(dict(zip(catalog.KEYS, home)))
 
-    # 将 3 个合成已完成任务时间戳设为当前 UTC，确保首页周期统计（近 7 天）能够命中。
+    # 预置第 4 份带重跑（2 次已完成任务）的占位机构病例（先不给回执，确保后续补回执时业务库水位完全不变）。
+    home_later = (home[0], "SYN-P-LATER", "SYN-V-LATER")
+    home_later_digest = target_hash(dict(zip(catalog.KEYS, home_later)))
+    with owner.begin() as db:
+        db.execute(
+            text(
+                "INSERT INTO cdm.admission_record(institute_id,patient_id,visit_id,admission_datetime,document_id,record_content) "
+                "VALUES (:i,:p,:v,CURRENT_DATE,'ADM-LATER','合成补回执病例正文')"
+            ),
+            {"i": home_later[0], "p": home_later[1], "v": home_later[2]},
+        )
+    for idx, hour in enumerate((4, 5), start=1):
+        later_row = _save_result(
+            f"synthetic-owner-later-{idx}",
+            hour,
+            RULES,
+            identity=dict(zip(catalog.KEYS, home_later)),
+        )
+        later_filters = json.loads(later_row["filters_json"])
+        later_filters[clinical_sources.TASK_KEY] = source
+        with business.begin() as db:
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == later_row["id"])
+                .values(filters_json=json.dumps(later_filters, ensure_ascii=False))
+            )
+
+    # 将全部合成已完成任务时间戳设为当前 UTC，确保首页周期统计（近 7 天）能够命中；
+    # 重跑用例的两轮任务错开 5 分钟，避免同秒时间戳歧义。
+    from datetime import timedelta
+
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     with business.begin() as db:
         db.execute(jobs.update().values(finished_at=now_utc, created_at=now_utc))
+        db.execute(
+            jobs.update()
+            .where(jobs.c.id == "synthetic-owner-later-1")
+            .values(
+                finished_at=now_utc - timedelta(minutes=5),
+                created_at=now_utc - timedelta(minutes=5),
+            )
+        )
 
     # 准备真实冻结材料快照供 saved_result_access.require_donghua_frozen_result 核验。
     snapshot_binding = {"value": source["binding"]}
@@ -579,6 +617,39 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
         analytics_kpis = analytics_resp.json()["data"]["kpis"]
         assert analytics_kpis["distinct_record_total"] == 1
         assert analytics_kpis["completed_event_total"] == 1
+
+        # 1.5) P2 回归：先预热首页周期统计与完整分析缓存后，仅补入第 2 份带重跑病例的投递回执
+        # （业务库水位完全不变），两处统计均应立即升至 2 份病例 / 3 份次，撤回后立即回落至 1 / 1。
+        with owner.begin() as db:
+            db.execute(
+                text("INSERT INTO sync_delivery.receipt VALUES ('web.admission_record',:digest,:epoch,1,'mapping',1)"),
+                {"epoch": epoch, "digest": home_later_digest},
+            )
+        after_grant_period = client.get(
+            "/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}
+        )
+        assert after_grant_period.status_code == 200, after_grant_period.text
+        grant_period_kpis = after_grant_period.json()["data"]["kpis"]
+        assert grant_period_kpis["qc_record_total"] == 2
+        assert grant_period_kpis["qc_completed_total"] == 2
+        assert grant_period_kpis["completed_event_total"] == 3
+
+        after_grant_analytics = client.get("/api/v1/workstation/analytics/luxian-0609")
+        assert after_grant_analytics.status_code == 200, after_grant_analytics.text
+        grant_analytics_kpis = after_grant_analytics.json()["data"]["kpis"]
+        assert grant_analytics_kpis["distinct_record_total"] == 2
+        assert grant_analytics_kpis["completed_event_total"] == 3
+
+        with owner.begin() as db:
+            db.execute(
+                text("DELETE FROM sync_delivery.receipt WHERE target_key_hash = :digest"),
+                {"digest": home_later_digest},
+            )
+        after_drop_period = client.get(
+            "/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}
+        ).json()["data"]["kpis"]
+        assert after_drop_period["qc_completed_total"] == 1
+        assert after_drop_period["completed_event_total"] == 1
 
         def qc_detail(identity: tuple[str, str, str]):
             return client.get(

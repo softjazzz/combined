@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -436,3 +436,136 @@ def test_subsecond_end_of_day_aligned_between_home_period_and_full_analytics() -
         assert analytics_res["kpis"]["completed_event_total"] == 1
         assert analytics_res["kpis"]["distinct_record_total"] == 1
         assert analytics_res["kpis"]["records_with_non_compliant"] == 1
+
+
+def test_ordinary_browse_scope_bypasses_events_watermark_cache_on_new_receipt(monkeypatch) -> None:
+    """P2 回归：先预热事件缓存再新增第 2 份病例回执（业务库水位不变），首页周期统计应立即计入新增病例与重跑份次。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.services.ordinary_case_owner import OrdinaryBrowseScope
+    from app.services.workstation import worklist_service as wl_mod
+    from app.services.workstation.worklist_service import (
+        WorkstationAggregationService,
+        _ASIA_SHANGHAI,
+        clear_luxian_0609_analytics_caches,
+    )
+
+    clear_luxian_0609_analytics_caches()
+    engine = create_engine("sqlite:///:memory:")
+    factory = sessionmaker(bind=engine)
+
+    class _ConstantWatermarkWorkspace:
+        def _read_luxian_summary_watermark(self, _session):
+            return ("constant-watermark", 1)
+
+    svc = WorkstationAggregationService(session_factory=factory)
+    svc._custom_qc_workspace_service = _ConstantWatermarkWorkspace()
+
+    scope = OrdinaryBrowseScope(
+        institute_id="本院",
+        raw_institute="机构号",
+        epoch="epoch-1",
+    )
+
+    # 验证事件缓存键对 OrdinaryBrowseScope 返回 None，避免受业务库静态水位阻塞。
+    with factory() as session:
+        assert (
+            svc._build_luxian_analytics_events_cache_key(
+                session,
+                completed_from_utc=None,
+                completed_to_utc=None,
+                job_id=None,
+                institute_id="本院",
+                case_scope=scope,
+            )
+            is None
+        )
+
+    # 保持 _is_original_analytics_event_loader 为 True 以真实走过 load_cached_luxian_0609_analytics_events 缓存层。
+    visible_identities = {("机构号", "P1", "V1")}
+    now_utc = datetime(2026, 11, 24, 6, 0, 0, tzinfo=timezone.utc)
+    all_events = [
+        {
+            "root_job_id": "job-1",
+            "identity": ("机构号", "P1", "V1"),
+            "department": "心内科",
+            "finished_at": now_utc.isoformat(),
+            "items": [{"rule_id": "LX0609-01-01-01", "status": "compliant"}],
+        },
+        {
+            "root_job_id": "job-2a",
+            "identity": ("机构号", "P2", "V2"),
+            "department": "心内科",
+            "finished_at": now_utc.isoformat(),
+            "items": [{"rule_id": "LX0609-01-01-01", "status": "compliant"}],
+        },
+        {
+            "root_job_id": "job-2b",
+            "identity": ("机构号", "P2", "V2"),
+            "department": "心内科",
+            "finished_at": (now_utc + timedelta(minutes=5)).isoformat(),
+            "items": [{"rule_id": "LX0609-01-01-01", "status": "non_compliant"}],
+        },
+    ]
+
+    def _fake_load_events(self, _session, **kwargs):
+        return [ev for ev in all_events if ev["identity"] in visible_identities], 0
+
+    monkeypatch.setattr(
+        WorkstationAggregationService,
+        "_load_luxian_0609_analytics_events",
+        _fake_load_events,
+    )
+    from app.services import ordinary_case_owner
+
+    monkeypatch.setattr(
+        ordinary_case_owner,
+        "verified_ordinary_identities",
+        lambda _scope, identities: {item for item in identities if item in visible_identities},
+    )
+    monkeypatch.setattr(
+        svc,
+        "_load_luxian_home_records",
+        lambda _session, **_kwargs: [
+            {"institute_id": inst, "patient_id": pat, "visit_id": vis, "department": "心内科"}
+            for inst, pat, vis in sorted(visible_identities)
+        ],
+    )
+    monkeypatch.setattr(
+        svc,
+        "_load_luxian_0609_summaries",
+        lambda refs: {
+            (r["institute_id"], r["patient_id"], r["visit_id"]): {
+                "status": "ready",
+                "execution_status": "completed",
+                "completed_at": now_utc.isoformat(),
+                "status_counts": {"non_compliant": 1 if r["patient_id"] == "P2" else 0},
+            }
+            for r in refs
+        },
+    )
+
+    now_sh = datetime(2026, 11, 24, 18, 0, 0, tzinfo=_ASIA_SHANGHAI)
+    first = svc.get_luxian_0609_home_period_stats(
+        period="today",
+        now=now_sh,
+        case_scope=scope,
+        institute_id="本院",
+    )
+    assert first["kpis"]["qc_record_total"] == 1
+    assert first["kpis"]["qc_completed_total"] == 1
+    assert first["kpis"]["completed_event_total"] == 1
+
+    # 业务库水位保持不变，仅补入第 2 份含重跑病例的投递回执。
+    visible_identities.add(("机构号", "P2", "V2"))
+    second = svc.get_luxian_0609_home_period_stats(
+        period="today",
+        now=now_sh,
+        case_scope=scope,
+        institute_id="本院",
+    )
+    assert second["kpis"]["qc_record_total"] == 2
+    assert second["kpis"]["qc_completed_total"] == 2
+    assert second["kpis"]["completed_event_total"] == 3
+    clear_luxian_0609_analytics_caches()
+    engine.dispose()
