@@ -693,3 +693,67 @@ def test_source_observation_cannot_impersonate_positive_document_proof():
     )
     assert reduced.final_state.value == "technical_error"
     assert reduced.reason_code == "snapshot_mismatch"
+
+
+def test_guard_decision_gates_01_02_01_overdue_on_first_course_coverage_only():
+    from test_luxian_0609_decision_binding import _snapshot, _decision
+    from app.services.automatic_material_scope import guard_decision
+    from app.services.luxian_0609.decision_model import EvidenceState, QcDirection
+
+    base = _decision(_snapshot())
+    overdue_0102 = replace(
+        base,
+        rule_id="LX0609-01-02-01",
+        qc_direction=QcDirection.DEFECT,
+        reason_code="threshold_exceeded",
+    )
+    overdue_sibling = replace(
+        base,
+        rule_id="LX0609-01-01-01",
+        qc_direction=QcDirection.DEFECT,
+        reason_code="threshold_exceeded",
+    )
+
+    with material.activate({
+        "automatic_material": {
+            "sources": {
+                "admission_record": {
+                    "status": "available",
+                    "can_judge_clinical_absence": True,
+                },
+                "first_course_record": {
+                    "status": "available",
+                    "can_judge_clinical_absence": False,
+                },
+            }
+        }
+    }):
+        guarded = guard_decision(
+            overdue_0102, ("admission_record", "first_course_record"),
+        )
+        assert guarded.evidence_state is EvidenceState.DATA_GAP
+        assert guarded.reason_code == "source_readiness_unproven"
+        assert guarded.guard_origin_reason_code == "threshold_exceeded"
+        assert (
+            guard_decision(overdue_sibling, ("admission_record", "first_course_record"))
+            == overdue_sibling
+        )
+
+    with material.activate({
+        "automatic_material": {
+            "sources": {
+                "admission_record": {
+                    "status": "available",
+                    "can_judge_clinical_absence": False,
+                },
+                "first_course_record": {
+                    "status": "available",
+                    "can_judge_clinical_absence": True,
+                },
+            }
+        }
+    }):
+        assert (
+            guard_decision(overdue_0102, ("admission_record", "first_course_record"))
+            == overdue_0102
+        )
