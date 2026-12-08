@@ -13,12 +13,14 @@ import logging
 from datetime import date
 from typing import Any
 
+import jsonschema
 import pytest
 
 from app.services.luxian_0609.extended_document import invasive_procedure_record as module
 from app.services.luxian_0609.llm_prompt_privacy import wrap_luxian_0609_llm_client
 from app.services.luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
 from app.services.qc_execution_errors import safe_failure_projection
+from app.services.qc_llm_client import SichuanQCLLMClient
 
 IDENTITY = "合成甲"
 PROCEDURE = module.load_invasive_procedure_catalog()[0]
@@ -148,3 +150,92 @@ async def test_order_mapping_accepts_catalog_match_and_rejects_duplicate_binding
     assert [record.getMessage() for record in caplog.records if record.name == module.__name__] == [
         "LX0609 有创操作模型输出未通过合同: step=order_mapping category=id_binding",
     ]
+
+
+@pytest.mark.parametrize("position", [0, -1], ids=["reordered-first-id", "removed-last-id"])
+@pytest.mark.asyncio
+async def test_order_mapping_uses_the_catalog_visible_at_request_start(monkeypatch, position):
+    catalog = module.load_invasive_procedure_catalog()
+    expected = catalog[position]
+    reads = []
+
+    def load_catalog():
+        reads.append(current_catalog)
+        return current_catalog
+
+    current_catalog = catalog
+    monkeypatch.setattr(module, "load_invasive_procedure_catalog", load_catalog)
+
+    def build(payload):
+        nonlocal current_catalog
+        catalog_id = payload["catalog"][position]["id"]
+        current_catalog = catalog[1:]
+        return json.dumps({"schema_version": module.MAPPING_SCHEMA_VERSION,
+                           "matches": [{"id": "O001", "catalog": catalog_id}]}), "stop"
+
+    result = await module.map_orders_to_invasive_catalog(["合成治疗医嘱"], _Reply(build))
+    assert (result.state, result.mapped) == ("ready", (("合成治疗医嘱", expected),))
+    assert result.llm_call_count == 1
+    assert reads == [catalog]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.asyncio
+async def test_order_mapping_schema_and_local_validation_use_the_same_ids(strict, caplog, monkeypatch):
+    invalid = [None, "", 1, ["C01"], "C001", "C1", "C151", "PRIVATE-CATALOG-NAME"]
+    valid = {"schema_version": module.MAPPING_SCHEMA_VERSION,
+             "matches": [{"id": "O001", "catalog": "C01"}]}
+
+    class MappingReply(_Reply):
+        def supports_strict_json_schema(self):
+            return strict
+
+    def client_for(body):
+        return MappingReply(lambda _: (json.dumps(body), "stop"))
+
+    client = SichuanQCLLMClient({
+        "api_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "api_key": "synthetic-only",
+        "provider_code": "alibaba",
+        "model": "qwen3.8-flash" if strict else "qwen3.6-flash",
+        "endpoint_settings_snapshot": {"version": 0, "providers": {}},
+        "custom_parameters": {"enable_thinking": True, "thinking_budget": 256},
+    })
+    requests = []
+
+    async def transport(**kwargs):
+        requests.append(kwargs["payload"])
+        return await client_for(valid).generate(requests[-1]["messages"][-1]["content"]), None
+
+    monkeypatch.setattr(client, "_perform_observed_attempt", transport)
+    result = await module.map_orders_to_invasive_catalog(
+        ["合成治疗医嘱"], wrap_luxian_0609_llm_client(client),
+    )
+    assert (result.state, result.llm_call_count) == ("ready", 1)
+    payload, = requests
+    assert ("response_format" in payload) is strict
+    assert payload["enable_thinking"] is (not strict)
+    if strict:
+        schema = payload["response_format"]["json_schema"]["schema"]
+        jsonschema.Draft202012Validator.check_schema(schema)
+        validator = jsonschema.Draft202012Validator(schema)
+        jsonschema.validate(valid, schema)
+        prompt = payload["messages"][-1]["content"]
+        prompt_data = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+        item_fields = schema["properties"]["matches"]["items"]["properties"]
+        assert item_fields["id"]["enum"] == [item["id"] for item in prompt_data["orders"]]
+        assert item_fields["catalog"]["enum"] == [item["id"] for item in prompt_data["catalog"]]
+
+    for bad_value, shape in zip(invalid, ["null", "empty", "non_str", "non_str",
+                                          "padding_mismatch", "padding_mismatch", "out_of_range", "other"]):
+        body = {**valid, "matches": [{"id": "O001", "catalog": bad_value}]}
+        if strict:
+            assert not validator.is_valid(body)
+        caplog.clear()
+        failed = await module.map_orders_to_invasive_catalog(["合成治疗医嘱"], client_for(body))
+        assert (failed.state, failed.reason_code, failed.llm_call_count, failed.mapped) == (
+            "technical_error", "model_invalid_output", 1, (),
+        )
+        assert f"category=catalog_binding catalog_size={len(module.load_invasive_procedure_catalog())} schema_requested={str(strict).lower()} value_shape={shape}" in caplog.text
+        assert "PRIVATE-CATALOG-NAME" not in caplog.text
+        assert "合成治疗医嘱" not in caplog.text

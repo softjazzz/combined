@@ -314,15 +314,12 @@ def _usage_tuple(response: Mapping[str, Any], elapsed: float) -> tuple[int, int,
     return parsed[0], parsed[1], parsed[2], parsed[3] or elapsed
 
 
-def _mapping_prompt(order_names: Sequence[str]) -> str:
+def _mapping_prompt(orders: Mapping[str, str], catalog: Mapping[str, InvasiveProcedure]) -> str:
     payload = {
-        "catalog": [
-            {"id": f"C{index:02d}", "name": item.name}
-            for index, item in enumerate(load_invasive_procedure_catalog(), start=1)
-        ],
+        "catalog": [{"id": catalog_id, "name": item.name} for catalog_id, item in catalog.items()],
         "orders": [
-            {"id": f"O{index:03d}", "name": redact_luxian_0609_patient_privacy(name)}
-            for index, name in enumerate(order_names, start=1)
+            {"id": order_id, "name": redact_luxian_0609_patient_privacy(name)}
+            for order_id, name in orders.items()
         ],
     }
     return (
@@ -336,17 +333,15 @@ def _mapping_prompt(order_names: Sequence[str]) -> str:
         "只输出属于目录的医嘱，不属于目录的医嘱不要输出；每条医嘱最多输出一次。"
         "严格JSON根对象只含schema_version和matches，schema_version="
         + MAPPING_SCHEMA_VERSION
-        + "；matches每项只含id（医嘱id）和catalog（目录id），没有命中时matches为空数组。\nINPUT_JSON="
+        + "；matches每项只含id（医嘱id）和catalog（目录id），没有命中时matches为空数组。"
+        "两个编号都必须原样复制输入中的id。例如目录C01不得写成C001，也不得填写操作名称或编码。\nINPUT_JSON="
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
 
 
-def _mapping_response_format(order_names: Sequence[str]) -> dict[str, Any]:
-    order_ids = [f"O{index:03d}" for index in range(1, len(order_names) + 1)]
-    catalog_ids = [
-        f"C{index:02d}"
-        for index in range(1, len(load_invasive_procedure_catalog()) + 1)
-    ]
+def _mapping_response_format(
+    orders: Mapping[str, str], catalog: Mapping[str, InvasiveProcedure],
+) -> dict[str, Any]:
     return {
         "type": "json_schema",
         "json_schema": {
@@ -360,14 +355,14 @@ def _mapping_response_format(order_names: Sequence[str]) -> dict[str, Any]:
                     "schema_version": {"type": "string", "enum": [MAPPING_SCHEMA_VERSION]},
                     "matches": {
                         "type": "array",
-                        "maxItems": len(order_ids),
+                        "maxItems": len(orders),
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
                             "required": ["id", "catalog"],
                             "properties": {
-                                "id": {"type": "string", "enum": order_ids},
-                                "catalog": {"type": "string", "enum": catalog_ids},
+                                "id": {"type": "string", "enum": list(orders)},
+                                "catalog": {"type": "string", "enum": list(catalog)},
                             },
                         },
                     },
@@ -377,8 +372,26 @@ def _mapping_response_format(order_names: Sequence[str]) -> dict[str, Any]:
     }
 
 
+class _CatalogBindingError(ValueError):
+    def __init__(self, value: Any) -> None:
+        super().__init__("catalog item outside catalog")
+        if value is None:
+            self.value_shape = "null"
+        elif not isinstance(value, str):
+            self.value_shape = "non_str"
+        elif value == "":
+            self.value_shape = "empty"
+        elif re.fullmatch(r"C[0-9]+", value):
+            digits = value[1:]
+            self.value_shape = (
+                "out_of_range" if digits == digits.lstrip("0").zfill(2) else "padding_mismatch"
+            )
+        else:
+            self.value_shape = "other"
+
+
 def _parse_mapping(
-    response: Mapping[str, Any], order_names: Sequence[str],
+    response: Mapping[str, Any], orders: Mapping[str, str], catalog: Mapping[str, InvasiveProcedure],
 ) -> tuple[tuple[str, InvasiveProcedure], ...]:
     payload = _json_response_object(_response_content(response))
     if (
@@ -388,21 +401,16 @@ def _parse_mapping(
         or not isinstance(payload["matches"], list)
     ):
         raise ValueError("invalid mapping schema")
-    catalog = {
-        f"C{index:02d}": item
-        for index, item in enumerate(load_invasive_procedure_catalog(), start=1)
-    }
-    orders = {f"O{index:03d}": name for index, name in enumerate(order_names, start=1)}
     seen: set[str] = set()
     mapped: list[tuple[str, InvasiveProcedure]] = []
     for item in payload["matches"]:
         if not isinstance(item, dict) or set(item) != {"id", "catalog"}:
             raise ValueError("invalid mapping item")
         order_id, catalog_id = item["id"], item["catalog"]
-        if order_id not in orders or order_id in seen:
+        if not isinstance(order_id, str) or order_id not in orders or order_id in seen:
             raise ValueError("invalid order binding")
-        if catalog_id not in catalog:
-            raise ValueError("catalog item outside catalog")
+        if not isinstance(catalog_id, str) or catalog_id not in catalog:
+            raise _CatalogBindingError(catalog_id)
         seen.add(order_id)
         mapped.append((orders[order_id], catalog[catalog_id]))
     return tuple(mapped)
@@ -418,10 +426,18 @@ async def map_orders_to_invasive_catalog(
         return OrderMappingResult("unresolved", "candidate_scope_incomplete")
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return OrderMappingResult("technical_error", "model_transport_error")
+    # 请求发出后目录仍可能切换，编号必须始终指向本次请求里的操作。
+    catalog = {
+        f"C{index:02d}": item
+        for index, item in enumerate(load_invasive_procedure_catalog(), start=1)
+    }
+    orders = {f"O{index:03d}": name for index, name in enumerate(names, start=1)}
+    response_format = _mapping_response_format(orders, catalog) if catalog else None
+    schema_requested = response_format is not None and supports_strict_json_schema(llm_client)
     response, elapsed = await _call(
         llm_client,
-        _mapping_prompt(names),
-        response_format=_mapping_response_format(names),
+        _mapping_prompt(orders, catalog),
+        response_format=response_format,
     )
     if response is None:
         return OrderMappingResult("technical_error", "model_transport_error", 1, api_time=elapsed)
@@ -431,7 +447,14 @@ async def map_orders_to_invasive_catalog(
         return OrderMappingResult("technical_error", response["_context_failure"], int(response["_request_started"]), api_time=elapsed)
     usage = _usage_tuple(response, elapsed)
     try:
-        mapped = _parse_mapping(response, names)
+        mapped = _parse_mapping(response, orders, catalog)
+    except _CatalogBindingError as error:
+        logger.warning(
+            "LX0609 有创操作模型输出未通过合同: step=order_mapping category=catalog_binding "
+            "catalog_size=%d schema_requested=%s value_shape=%s",
+            len(catalog), str(schema_requested).lower(), error.value_shape,
+        )
+        return OrderMappingResult("technical_error", "model_invalid_output", 1, *usage)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         _log_parse_rejection("order_mapping", error)
         return OrderMappingResult("technical_error", "model_invalid_output", 1, *usage)
