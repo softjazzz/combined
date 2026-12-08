@@ -9,11 +9,49 @@ import {
 export { resolveMedicalDocumentGroup, resolveMedicalDocumentTitle, resolveMedicalDocumentTypeLabel }
 export type { MedicalDocumentGroup }
 
+const beijingClock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+})
+
+export function formatSeniorClock(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) return ''
+  const normalized = value.trim().replace(' ', 'T')
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/iu.test(normalized) ? normalized : normalized + '+08:00'
+  const date = new Date(zoned)
+  return Number.isFinite(date.getTime()) ? beijingClock.format(date) : ''
+}
+
+export function seniorDirectoryClock(row: Record<string, unknown>, submitTime: string): Pick<
+  EditableMedicalRecordDocument, 'directory_time' | 'directory_time_source'
+> {
+  const source = row.directory_time_source
+  if (source === 'missing') {
+    return { directory_time: '', directory_time_source: 'missing' }
+  }
+  const returned = formatSeniorClock(row.directory_time)
+  const fraction = typeof row.directory_time === 'string' ? row.directory_time.match(/\.(\d+)/u)?.[1] : ''
+  const sortClock = fraction ? returned + '.' + fraction.padEnd(6, '0') : returned
+  if (returned && (source === 'clinical' || source === 'submit' || source === 'update')) {
+    return { directory_time: sortClock, directory_time_source: source }
+  }
+  const submitted = formatSeniorClock(submitTime)
+  if (submitted) return { directory_time: submitted, directory_time_source: 'submit' }
+  const updated = formatSeniorClock(row.update_time || row.last_modified_datetime ||
+    (row.record_time_source === 'fallback_display_time' ? row.sort_time : ''))
+  return updated ? { directory_time: updated, directory_time_source: 'update' }
+    : { directory_time: '', directory_time_source: 'missing' }
+}
+
 export function resolveMedicalDocumentTime(document: EditableMedicalRecordDocument): string {
+  if (document.directory_time_source) return document.directory_time || ''
   return String(document.record_time || document.submit_time || '').trim()
 }
 
 export function resolveMedicalDocumentTimeLabel(document: EditableMedicalRecordDocument): string {
+  if (document.directory_time_source) {
+    return { clinical: '记录时间（Clinical）', submit: '提交时间', update: '更新时间', missing: '时间未提供' }[document.directory_time_source]
+  }
   return document.record_time_source === 'source_submit_time' ||
     (!String(document.record_time || '').trim() && Boolean(document.submit_time?.trim()))
     ? '提交时间'

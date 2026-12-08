@@ -3,7 +3,7 @@ import { getEditableMedicalRecordDocuments } from './manual-case-sample-service'
 export function loadCurrentMedicalRecord(
   visitId: string,
   identity: { instituteId?: string; patientId?: string },
-  includeClinicalSurgery = false,
+  browseDirectory = false,
 ) {
   const id = visitId.trim()
   return getEditableMedicalRecordDocuments(id, {
@@ -12,6 +12,6 @@ export function loadCurrentMedicalRecord(
     visit_id: id,
     source_view: 'current',
     view: 'full',
-    ...(includeClinicalSurgery ? { include_clinical_surgery: true } : {}),
+    ...(browseDirectory ? { include_clinical_surgery: true, include_senior_directory_time: true } : {}),
   })
 }

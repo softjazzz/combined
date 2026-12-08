@@ -284,6 +284,9 @@ def _query_workstation(
     # CDM 和业务摘要使用同步数据库调用，交由 FastAPI 在线程池执行。
     try:
         case_scope = _effective_case_scope(request, current_user)
+        if type(case_scope) is InstituteCaseScope:
+            from ..services.ordinary_case_owner import ordinary_scope_for_actor
+            case_scope = ordinary_scope_for_actor(current_user, case_scope.institute_id) or case_scope
         call_params = dict(parameters)
         is_demo = _is_restricted_demo_account(current_user)
         raw_status = call_params.get("analytics_result_status")

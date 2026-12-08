@@ -338,7 +338,11 @@ def prepare_request(request: Request) -> None:
             workstation_summary = path == "/api/medical-records/workstation/qc-summary" and request.method == "POST"
             if not workstation_summary and (request.method != "GET" or not suffix.startswith(supported)):
                 raise PipelineError("clinical_source_operation_not_supported", 422)
-        if request.state.clinical_source["id"] == "independent_cdm" and path.startswith("/api/v1/records"):
+        if (
+            request.state.clinical_source["id"] == "independent_cdm"
+            and path.startswith("/api/v1/records")
+            and not (request.method == "GET" and path.startswith("/api/v1/records/") and path.endswith("/qc-detail"))
+        ):
             raise PipelineError("clinical_source_legacy_record_api_not_supported", 422)
 
     except PipelineError as error:

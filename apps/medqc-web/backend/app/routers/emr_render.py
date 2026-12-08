@@ -17,6 +17,7 @@ from ..services.medical_records.detail_service import (
     resolve_non_global_institute_scope,
 )
 from ..services.saved_result_access import scope_needs_donghua_result_proof
+from ..services.bundles import senior_directory_time
 from ..services.bundles.emr_view import (
     build_documents_tree,
     load_bundle_document,
@@ -394,6 +395,19 @@ def _pick_live_document(documents, domain, doc_type, doc_id):
     return pick_document(documents=candidates, doc_type=doc_type, doc_id=doc_id)
 
 
+async def _current_or_scoped_institute(request, actor, scope, institute, patient, visit, record_id, source_view):
+    if not str(institute or "").strip() or institute == scope:
+        return scope
+    if (source_view == "current" and visit == record_id and patient and visit
+            and not request.query_params.get("job_id") and case_material.current() is None
+            and not getattr(request.state, "material_root_job_id", None)
+            and not getattr(request.state, "material_source_fallback", False)):
+        from ..services.ordinary_case_owner import verified_current_institute
+        return await run_in_threadpool(verified_current_institute, actor, scope, institute, patient, visit)
+    enforce_institute_access(scope, institute)
+    return scope
+
+
 def _resolve_verified_donghua_history_material(
     request: Request,
     *,
@@ -461,7 +475,7 @@ def _run_with_verified_history_context(
         return fn(**kwargs)
 
 
-def _resolve_authorized_emr_institute(
+async def _resolve_authorized_emr_institute(
     request: Request,
     *,
     current_user: Dict[str, Any],
@@ -488,15 +502,27 @@ def _resolve_authorized_emr_institute(
         return str(institute_id or "").strip(), verified_history_material
     if institute_id is not None and str(institute_id).strip():
         normalized_inst = str(institute_id).strip()
-        enforce_institute_access(
+        if normalized_inst == inst_scope:
+            return inst_scope, None
+        if normalized_inst == "CUSTOMER_TEST":
+            enforce_institute_access(
+                inst_scope,
+                normalized_inst,
+                visit_id=_resolve_bundle_visit_id(record_id, visit_id),
+                patient_id=patient_id,
+            )
+            return normalized_inst, None
+        resolved_inst = await _current_or_scoped_institute(
+            request,
+            current_user,
             inst_scope,
-            normalized_inst,
-            visit_id=_resolve_bundle_visit_id(record_id, visit_id),
-            patient_id=patient_id,
+            institute_id,
+            patient_id,
+            visit_id,
+            record_id,
+            source_view,
         )
-        return (
-            normalized_inst if normalized_inst == "CUSTOMER_TEST" else inst_scope
-        ), None
+        return resolved_inst, None
     return inst_scope, None
 
 
@@ -511,6 +537,7 @@ async def get_record_documents(
     source_view: str = Query("saved", pattern="^(saved|current)$", description="当前病历或已保存文书"),
     document_scope: Optional[str] = Query(None, pattern="^(clinical|orders)$", description="历史文书目录中的非医嘱或医嘱"),
     include_clinical_surgery: bool = False,
+    include_senior_directory_time: bool = False,
     fallback_to_current: bool = Query(False, description="历史快照未保留时是否平滑回退至当前病历文书"),
     execution_domain: Optional[str] = Query(
         None,
@@ -526,7 +553,7 @@ async def get_record_documents(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+        institute_id, verified_history_material = await _resolve_authorized_emr_institute(
             request,
             current_user=current_user,
             record_id=record_id,
@@ -547,9 +574,9 @@ async def get_record_documents(
         }
         if not all(identity.values()):
             raise HTTPException(status_code=422, detail="缺少完整住院身份，无法读取当前病历")
-        if include_clinical_surgery and record_id != identity["visit_id"]:
+        if (include_clinical_surgery or include_senior_directory_time) and record_id != identity["visit_id"]:
             raise HTTPException(422, "病历路径与住院身份不符")
-        if include_clinical_surgery and request.query_params.get("job_id"):
+        if (include_clinical_surgery or include_senior_directory_time) and request.query_params.get("job_id"):
             raise HTTPException(422, "当前病历目录不可指定历史任务")
         try:
             payload = await run_in_threadpool(
@@ -559,6 +586,8 @@ async def get_record_documents(
                 payload = await run_in_threadpool(
                     clinical_surgery_browse.supplement_directory, payload, tuple(identity.values()),
                 )
+            if include_senior_directory_time:
+                payload = await run_in_threadpool(senior_directory_time.decorate, payload, tuple(identity.values()))
         except Exception as exc:
             logger.warning("当前文书更新失败: error_type=%s", type(exc).__name__)
             raise HTTPException(status_code=503, detail="文书更新失败，请稍后重试；本次未展示旧文书。") from exc
@@ -622,6 +651,7 @@ async def render_document(
     institute_id: Optional[str] = Query(None, description="机构号（兼容工作台）"),
     execution_domain: str = Query("", description="目录返回的文书领域"),
     source_view: str = "saved",
+    include_senior_directory_time: bool = False,
     clinical_surgery_version: str | None = Query(None, pattern="^[a-f0-9]{64}$"),
     fallback_to_current: bool = Query(False, description="历史快照未保留时是否平滑回退至当前病历文书"),
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -635,7 +665,7 @@ async def render_document(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+        institute_id, verified_history_material = await _resolve_authorized_emr_institute(
             request,
             current_user=current_user,
             record_id=record_id,
@@ -694,6 +724,11 @@ async def render_document(
             current = await run_in_threadpool(
                 _load_live_cdm_documents, record_id, institute_id, patient_id, visit_id)
     if current is not None:
+        identity = tuple(str(value or "").strip() for value in (institute_id, patient_id, visit_id))
+        if (include_senior_directory_time and source_view == "current" and identity[2] == record_id
+                and not request.query_params.get("job_id") and not getattr(request.state, "material_root_job_id", None)
+                and not use_current_fallback):
+            current = await run_in_threadpool(senior_directory_time.decorate, current, identity)
         current = _project_customer_safe_source_refs(current)
         selected = _pick_live_document(
             current["documents"], execution_domain,
@@ -826,7 +861,7 @@ async def get_discharge_prescriptions(
     if own_identity:
         institute_id, patient_id, visit_id = (own_identity[k] for k in ("institute_id", "patient_id", "visit_id"))
     else:
-        institute_id, verified_history_material = _resolve_authorized_emr_institute(
+        institute_id, verified_history_material = await _resolve_authorized_emr_institute(
             request,
             current_user=current_user,
             record_id=record_id,

@@ -5,10 +5,11 @@ import os
 from uuid import uuid4
 
 import pytest
+from tests.unit.test_latest_full_record_result import RULES, saved_jobs
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, event, literal, select, text
+from sqlalchemy.engine import URL, make_url
 
 from app.core.security import get_current_user
 from app.database import clinical_connection as clinical
@@ -206,7 +207,11 @@ def test_workstation_explicit_summary_keeps_visible_case_after_catalog_reorders(
 def test_current_documents_open_with_optional_frontpage(cdm):
     app = FastAPI()
     app.include_router(emr_render.router)
-    app.dependency_overrides[get_current_user] = lambda: {"id": "synthetic", "roles": ["qc_manager"]}
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "synthetic",
+        "roles": ["qc_manager"],
+        "institute_id": IDENTITY["institute_id"],
+    }
     with TestClient(app) as client:
         response = client.get("/api/v1/emr/SYN-V/documents", params={**IDENTITY, "source_view": "current", "view": "full"})
     assert response.status_code == 200
@@ -216,3 +221,616 @@ def test_current_documents_open_with_optional_frontpage(cdm):
     assert ("mr" in docs) is (cdm == "available")
     if cdm == "available":
         assert "合成首页" in docs["mr"]["content"]
+
+
+@pytest.mark.parametrize("cdm", ["available"], indirect=True)
+@pytest.mark.parametrize(("date_field", "hospital_status", "expected_total"), [
+    ("visit", "all", 2),
+    ("admission", "inpatient", 0),
+    ("discharge", "discharged", 1),
+])
+def test_postgres_workstation_list_with_date_range(cdm, date_field, hospital_status, expected_total):
+    result = catalog.workstation(
+        date_field=date_field, hospital_status=hospital_status,
+        start_date="2026-11-01", end_date="2026-11-30", page_size=15,
+        qc_summary_mode="deferred",
+    )
+    assert result["total"] == len(result["records"]) == expected_total
+
+
+@pytest.mark.parametrize("cdm", ["available"], indirect=True)
+def test_postgres_catalog_calendar_with_bound_dates(cdm):
+    with clinical.get_engine().connect() as connection:
+        for raw, expected in (
+            ("1900-02-29", None), ("2000-02-29", "2000-02-29"),
+            ("2024-02-29", "2024-02-29"), ("2026-02-29", None),
+            ("2024-02-29T18:00:00Z", "2024-03-01"),
+        ):
+            day, timestamp = connection.execute(select(
+                catalog._ShanghaiISODate(literal(raw)),
+                catalog._ShanghaiISOTimestamp(literal(raw)),
+            )).one()
+            assert day == expected
+            assert (timestamp[:10] if timestamp is not None else None) == expected
+
+
+@pytest.fixture
+def ordinary_owner_app(cdm, monkeypatch, saved_jobs):
+    """仅用一次性库与受限 CDM 角色，登录、机构解析、目录和正文走真实业务路径。"""
+    from datetime import date
+    from sqlalchemy.orm import sessionmaker
+    from app.core import access_control, clinical_defaults
+    from app.core.security import get_password_hash
+    from app.database import connection
+    from app.database.models.v36_reports import SysUser
+    from app.routers import auth, medical_records
+    from app.services import auth_store, clinical_sources
+    from app.services.cdm_publication_evidence import target_hash
+    from app.services import custom_qc_workspace_service as workspace
+
+    service, save_result, business, jobs = saved_jobs
+    SysUser.__table__.create(business)
+    factory = sessionmaker(bind=business)
+    key = ("机构号", "SYN-P", "SYN-V")
+    other = ("SYN-FOREIGN", key[1], key[2])
+    unknown = ("机构号", "SYN-UNKNOWN", key[2])
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "fixed_donghua_cdm")
+    for name in ("MEDQC_HOSPITAL_NAME","MEDQC_SAVED_RESULT_CASE_INSTITUTE","MEDQC_SAVED_RESULT_SOURCE_EPOCH","MEDQC_SAVED_RESULT_SOURCE_BINDING"):
+        monkeypatch.delenv(name, raising=False)
+    hospital = clinical_defaults.get_clinical_defaults().hospital_name
+    with factory.begin() as session:
+        session.add(SysUser(id="synthetic-owner", username="synthetic-owner", email="owner@example.com",
+                            password_hash=get_password_hash("synthetic-owner-password"), display_name="合成质控员",
+                            institute_id=hospital, role="qc_manager", is_active=True))
+        session.add(SysUser(id="synthetic-foreign", username="synthetic-foreign", email="foreign@example.com",
+                            password_hash=get_password_hash("synthetic-foreign-password"), display_name="合成外院账号",
+                            institute_id=other[0], role="qc_manager", is_active=True))
+    monkeypatch.setattr(connection, "SessionLocal", factory)
+    monkeypatch.setattr(auth_store, "SessionLocal", factory)
+    owner = create_engine(os.environ["PR8_DISPOSABLE_PG_URL"])
+    url = clinical.get_engine().url
+    binding = clinical.build_source_binding(url.host, url.port, url.database, url.username)
+    monkeypatch.setattr(clinical_defaults, "_LEGACY_RESULT_BINDING", binding)
+    assert clinical_defaults.ordinary_donghua_owner() is not None, clinical_defaults.get_clinical_defaults()
+    epoch = clinical_defaults.get_clinical_defaults().saved_result_epoch
+    monkeypatch.setattr(clinical_sources, "configuration", lambda: clinical_sources.SourceSettings())
+    source = {"id": "independent_cdm", "binding": binding, "version": 1, "name": "合成来源",
+              "url": URL.create(url.drivername, username=url.username, host=url.host, port=url.port, database=url.database).render_as_string()}
+    monkeypatch.setattr(clinical_sources, "snapshot", lambda *_args, **_kwargs: source)
+    with clinical.get_engine().connect() as reader:
+        role = reader.exec_driver_sql("select current_user").scalar_one()
+    assert role.startswith("workspace_frontpage_") and role.isidentifier()
+    with owner.begin() as db:
+        db.exec_driver_sql("CREATE SCHEMA sync_delivery")
+        db.exec_driver_sql("CREATE TABLE sync_delivery.receipt(interface_name text, target_key_hash text, source_epoch uuid, activation int, mapping_hash text, generation bigint)")
+        db.exec_driver_sql("CREATE TABLE sync_delivery.contract(interface_name text, source_epoch uuid, activation int, mapping_hash text)")
+        db.exec_driver_sql(f"GRANT USAGE ON SCHEMA sync_delivery TO {role}")
+        db.exec_driver_sql(f"GRANT SELECT ON ALL TABLES IN SCHEMA sync_delivery TO {role}")
+        for table in ("admission_record", "discharge_record", "inpat_registration"):
+            db.execute(text(f"UPDATE cdm.{table} SET institute_id=:inst"), {"inst": key[0]})
+        for table, field in (("admission_record","admission_datetime"), ("discharge_record","discharge_time"),
+                             ("inpat_registration","admission_datetime")):
+            db.execute(text(f"UPDATE cdm.{table} SET {field}=:today"), {"today": date.today()})
+        for inst, patient, visit in (other, unknown):
+            db.execute(text("INSERT INTO cdm.admission_record(institute_id,patient_id,visit_id,admission_datetime,document_id,record_content) VALUES (:i,:p,:v,CURRENT_DATE,'ADM','不可展示')"),
+                       {"i": inst, "p": patient, "v": visit})
+        db.execute(text("INSERT INTO sync_delivery.contract VALUES ('web.admission_record',:epoch,1,'mapping')"), {"epoch": epoch})
+        for identity in (key, other):
+            db.execute(text("INSERT INTO sync_delivery.receipt VALUES ('web.admission_record',:digest,:epoch,1,'mapping',1)"),
+                       {"epoch": epoch, "digest": target_hash(dict(zip(catalog.KEYS, identity)))})
+    # 用真实合成任务和信封验证摘要投影，外院病例刻意与本院使用同一就诊号。
+    for hour, identity in enumerate((key, other, unknown), start=1):
+        row = save_result(f"synthetic-owner-{hour}", hour, RULES, identity=dict(zip(catalog.KEYS, identity)))
+        filters = json.loads(row["filters_json"])
+        filters[clinical_sources.TASK_KEY] = source
+        with business.begin() as db:
+            db.execute(jobs.update().where(jobs.c.id == row["id"]).values(filters_json=json.dumps(filters, ensure_ascii=False)))
+    monkeypatch.setattr(workspace, "_batch_jobs_table", lambda **_: jobs)
+    monkeypatch.setattr(workspace, "_record_result_envelopes_table", lambda: service._record_result_envelope_table)
+    app = FastAPI(dependencies=[Depends(access_control.enforce_default_auth), Depends(clinical_sources.bind_request)])
+    for router in (auth.router, medical_records.router, emr_render.router):
+        app.include_router(router)
+    try:
+        yield app, key, other, unknown, owner, source
+    finally:
+        with owner.begin() as db:
+            db.exec_driver_sql("DROP SCHEMA sync_delivery CASCADE")
+        owner.dispose()
+
+
+@pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
+def test_ordinary_workstation_and_documents_prove_owner(ordinary_owner_app):
+    from app.services.case_identity import CaseRef
+    app, home, foreign, unknown, owner, source = ordinary_owner_app
+    with TestClient(app) as client:
+        login = client.post("/api/v1/auth/login", json={"account":"synthetic-owner", "password":"synthetic-owner-password"})
+        assert login.status_code == 200, login.text
+        client.headers["Authorization"] = "Bearer " + login.json()["data"]["access_token"]
+        url = "/api/medical-records/workstation"
+        keys = [CaseRef(*identity).as_key() for identity in (home, foreign, unknown)]
+        def visible(field="visit", status="all"):
+            page = client.get(url, params={"date_field":field,"hospital_status":status,"qc_summary_mode":"deferred"})
+            assert page.status_code == 200, page.text
+            return [r["recordKey"] for r in page.json()["records"]]
+        assert visible() == visible("discharge","discharged") == keys[:1]
+        assert visible("admission","inpatient") == []
+        summary = client.post(url + "/qc-summary", json={"record_keys":keys, "include_totals": False})
+        assert summary.status_code == 200, summary.text
+        assert [r["recordKey"] for r in summary.json()["records"]] == keys[:1]
+        projection = summary.json()["records"][0]["latest_qc_summary"]
+        assert projection["status"] == "ready", projection
+        def emr(identity, route, source_view="current"):
+            params = dict(zip(catalog.KEYS, identity), source_view=source_view, doc_type="admission_record", doc_id="ADM")
+            return client.get(f"/api/v1/emr/{identity[2]}/{route}", params=params)
+        directory = emr(home, "documents")
+        assert directory.status_code == 200, directory.text
+        assert any(doc.get("doc_type") == "admission_record" for doc in directory.json()["data"]["documents"])
+        body = emr(home, "render")
+        assert body.status_code == 200, body.text
+        assert "合成入院正文" in body.json()["data"]["content"]
+        for identity in (foreign, unknown):
+            assert emr(identity, "documents").status_code == emr(identity,"render").status_code == 403
+        assert emr(home,"documents","saved").status_code == 403
+        home_token = client.headers["Authorization"]
+        foreign_login = client.post("/api/v1/auth/login", json={"account":"synthetic-foreign","password":"synthetic-foreign-password"})
+        assert foreign_login.status_code == 200
+        client.headers["Authorization"] = "Bearer " + foreign_login.json()["data"]["access_token"]
+        assert visible() == [keys[1]]
+        assert emr(foreign, "render").status_code == 200
+        assert emr(home, "render").status_code == emr(unknown, "documents").status_code == 403
+        client.headers["Authorization"] = home_token
+        # 同一可核验住院移去出院事实后仍可浏览，但未知状态不进入运行列表。
+        with owner.begin() as db:
+            db.execute(text("DELETE FROM cdm.discharge_record WHERE institute_id=:i AND patient_id=:p AND visit_id=:v"),
+                       dict(zip(("i", "p", "v"), home)))
+        assert visible("admission", "unknown") == keys[:1]
+        assert visible("admission", "inpatient") == []
+        original_binding = source["binding"]
+        source["binding"] = "other-source"
+        assert visible() == [] and emr(home,"render").status_code == 403
+        with owner.begin() as db:
+            db.exec_driver_sql("UPDATE sync_delivery.contract SET activation=2")
+        source["binding"] = original_binding
+        assert visible() == [] and emr(home,"render").status_code == 403
+
+@pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
+def test_ordinary_batch_creation_with_receipt_and_authenticated_account(ordinary_owner_app, monkeypatch):
+    from sqlalchemy import inspect
+    from app.routers import qc_sichuan
+    from app.services.case_identity import CaseRef
+    from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
+    from app.services.qc_workspace import record_repository as repo
+    from tests.unit.test_qc_sichuan_batch_throughput import _ServiceStub, _WorkspaceStub, _luxian_native_settings
+
+    app, home, foreign, unknown, owner, source = ordinary_owner_app
+    # 普通浏览夹具仅含目录字段；这里补任务仓库实际读取的 ORM 列，仍使用原只读角色。
+    with owner.begin() as db:
+        for model in (repo.InpatRegistration, repo.AdmissionRecord, repo.DischargeRecord):
+            table = model.__table__
+            existing = {c["name"] for c in inspect(db).get_columns(table.name, schema="cdm")}
+            for column in table.c:
+                if column.name not in existing:
+                    db.exec_driver_sql(f'ALTER TABLE cdm."{table.name}" ADD COLUMN "{column.name}" '
+                                       + column.type.compile(dialect=db.dialect))
+    workspace = _WorkspaceStub()
+    workspace.collect_records_for_admission = object.__new__(CustomQCWorkspaceService).collect_records_for_admission
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
+    monkeypatch.setattr(qc_sichuan, "get_settings", _luxian_native_settings)
+    monkeypatch.setattr(qc_sichuan, "submit_detached_task", lambda *args: None)
+    # 隔离许可与执行替身，保留真实登录、创建角色、持久账号、回执、候选 SQL 和场景判断。
+    app.include_router(qc_sichuan.router)
+    app.dependency_overrides[qc_sichuan.require_product_activation] = get_current_user
+    app.dependency_overrides[qc_sichuan.get_qc_service] = lambda: _ServiceStub()
+    with TestClient(app) as client:
+        login = client.post("/api/v1/auth/login", json={"account":"synthetic-owner", "password":"synthetic-owner-password"})
+        client.headers["Authorization"] = "Bearer " + login.json()["data"]["access_token"]
+        def submit(*identities):
+            workspace.created_job = None
+            return client.post("/api/v1/qc/sichuan/workspace/batch-jobs", json={
+                "rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY, "scope": "final",
+                "record_refs": [dict(zip(catalog.KEYS, key)) for key in identities]})
+        for targets in ((home,), ()):
+            result = submit(*targets)
+            assert result.status_code == 200, result.text
+            assert list(workspace.created_job["record_refs"]) == [CaseRef(*home)]
+        for invalid in (foreign, unknown):
+            assert submit(home, invalid).status_code == 403
+            assert workspace.created_job is None
+        bound = source["binding"]
+        source["binding"] = "synthetic-other-source"
+        assert submit(home).status_code == 403 and workspace.created_job is None
+        source["binding"] = bound
+        with owner.begin() as db:
+            db.exec_driver_sql("UPDATE sync_delivery.contract SET activation=2")
+        assert submit(home).status_code == 403 and workspace.created_job is None
+
+
+@pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
+def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
+    ordinary_owner_app, saved_jobs, monkeypatch,
+):
+    """隔离 PG 全链验收：本院账号 -> 病历池 -> 首页累计与周期统计 -> 联审详情（含撤回执、外院与历史来源不符反例）。"""
+    from datetime import datetime, timezone
+    from app.core import clinical_defaults
+    from app.database import connection
+    from app.routers import records as records_router, workstation as workstation_router
+    from app.services import case_material_snapshot, clinical_sources
+    from app.services import custom_qc_workspace_service as workspace_mod
+    from app.services.case_identity import CaseRef
+    from app.services.cdm_publication_evidence import target_hash
+    from app.services.workstation.worklist_service import WorkstationAggregationService
+
+    app, home, foreign, unknown, owner, source = ordinary_owner_app
+    service, _save_result, business, jobs = saved_jobs
+    epoch = clinical_defaults.get_clinical_defaults().saved_result_epoch
+    home_digest = target_hash(dict(zip(catalog.KEYS, home)))
+
+    # 预置第 4 份带重跑（2 次已完成任务）的占位机构病例（先不给回执，确保后续补回执时业务库水位完全不变）。
+    home_later = (home[0], "SYN-P-LATER", "SYN-V-LATER")
+    home_later_digest = target_hash(dict(zip(catalog.KEYS, home_later)))
+    with owner.begin() as db:
+        db.execute(
+            text(
+                "INSERT INTO cdm.admission_record(institute_id,patient_id,visit_id,admission_datetime,document_id,record_content) "
+                "VALUES (:i,:p,:v,CURRENT_DATE,'ADM-LATER','合成补回执病例正文')"
+            ),
+            {"i": home_later[0], "p": home_later[1], "v": home_later[2]},
+        )
+    for idx, hour in enumerate((4, 5), start=1):
+        later_row = _save_result(
+            f"synthetic-owner-later-{idx}",
+            hour,
+            RULES,
+            identity=dict(zip(catalog.KEYS, home_later)),
+        )
+        later_filters = json.loads(later_row["filters_json"])
+        later_filters[clinical_sources.TASK_KEY] = source
+        with business.begin() as db:
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == later_row["id"])
+                .values(filters_json=json.dumps(later_filters, ensure_ascii=False))
+            )
+
+    # 将全部合成已完成任务时间戳设为当前 UTC，确保首页周期统计（近 7 天）能够命中；
+    # 重跑用例的两轮任务错开 5 分钟，避免同秒时间戳歧义。
+    from datetime import timedelta
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    with business.begin() as db:
+        db.execute(jobs.update().values(finished_at=now_utc, created_at=now_utc))
+        db.execute(
+            jobs.update()
+            .where(jobs.c.id == "synthetic-owner-later-1")
+            .values(
+                finished_at=now_utc - timedelta(minutes=5),
+                created_at=now_utc - timedelta(minutes=5),
+            )
+        )
+
+    # 准备真实冻结材料快照供 saved_result_access.require_donghua_frozen_result 核验。
+    snapshot_binding = {"value": source["binding"]}
+
+    def _load_frozen(job_id: str, identity: tuple):
+        if job_id != "synthetic-owner-1" or tuple(identity) != home:
+            return None
+        return {
+            "schema": "cdm",
+            "binding": snapshot_binding["value"],
+            "identity": list(home),
+            "automatic_material": {
+                "publication": {
+                    "status": "metadata_available",
+                    "rows": {
+                        "admission_record": [
+                            {
+                                "status": "receipt_verified",
+                                "target_key_hash": home_digest,
+                                "receipt": {
+                                    "target_key_hash": home_digest,
+                                    "source_epoch": epoch,
+                                },
+                                "operation": {
+                                    "source_epoch": epoch,
+                                    "interface_name": "web.admission_record",
+                                },
+                            }
+                        ],
+                        "discharge_record": [],
+                    },
+                }
+            },
+        }
+
+    monkeypatch.setattr(case_material_snapshot, "load", _load_frozen)
+
+    monkeypatch.setattr(
+        clinical_sources,
+        "configuration",
+        lambda: clinical_sources.SourceSettings(cdm=clinical_sources.CDMProfile(enabled=True)),
+    )
+    agg_service = WorkstationAggregationService(session_factory=connection.SessionLocal)
+    agg_service._custom_qc_workspace_service = service
+    monkeypatch.setattr(workstation_router, "default_workstation_aggregation_service", agg_service)
+    monkeypatch.setattr(workspace_mod, "CustomQCWorkspaceService", lambda *a, **kw: service)
+    monkeypatch.setattr(records_router, "SessionLocal", records_router._INITIAL_SESSION_LOCAL)
+
+    app.include_router(workstation_router.router)
+    app.include_router(records_router.router)
+
+    with TestClient(app) as client:
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-owner", "password": "synthetic-owner-password"},
+        )
+        assert login.status_code == 200, login.text
+        home_token = "Bearer " + login.json()["data"]["access_token"]
+        client.headers["Authorization"] = home_token
+
+        home_key = CaseRef(*home).as_key()
+        foreign_key = CaseRef(*foreign).as_key()
+
+        # 1) 有本院回执与匹配历史来源证明：病历池、首页累计、首页周期统计、联审详情全链通过。
+        pool_resp = client.get(
+            "/api/medical-records/workstation",
+            params={"date_field": "visit", "hospital_status": "all", "qc_summary_mode": "deferred"},
+        )
+        assert pool_resp.status_code == 200, pool_resp.text
+        assert [r["recordKey"] for r in pool_resp.json()["records"]] == [home_key]
+
+        overview_resp = client.get("/api/v1/workstation/qc-home")
+        assert overview_resp.status_code == 200, overview_resp.text
+        overview_data = overview_resp.json()["data"]["clinical_qc"]
+        assert overview_data["kpis"]["records_total"] == 1
+        assert overview_data["kpis"]["qc_completed_total"] == 1
+        assert overview_data["canonical_status_counts"] == {"compliant": len(RULES)}
+        # 显式验证首页响应过滤层不会误杀有回执的占位机构 priority_items，同时仍拦截外院与无回执项。
+        from app.services.ordinary_case_owner import ordinary_scope_for_actor
+        with clinical.selected(source):
+            home_scope = ordinary_scope_for_actor({"id": "synthetic-owner"}, clinical_defaults.get_clinical_defaults().hospital_name)
+            assert home_scope is not None
+            filtered_home = workstation_router._filter_home_payload(
+                {
+                    "clinical_qc": {
+                        "priority_items": [
+                            dict(zip(catalog.KEYS, home)),
+                            dict(zip(catalog.KEYS, foreign)),
+                            dict(zip(catalog.KEYS, unknown)),
+                        ]
+                    }
+                },
+                home_scope.institute_id,
+                case_scope=home_scope,
+            )
+            assert filtered_home["clinical_qc"]["priority_items"] == [dict(zip(catalog.KEYS, home))]
+
+        period_resp = client.get("/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"})
+        assert period_resp.status_code == 200, period_resp.text
+        period_kpis = period_resp.json()["data"]["kpis"]
+        assert period_kpis["qc_record_total"] == 1
+        assert period_kpis["qc_completed_total"] == 1
+        assert period_kpis["completed_event_total"] == 1
+
+        # 完整分析与首页累计/周期统计口径一致（同账号、同病例）。
+        analytics_resp = client.get("/api/v1/workstation/analytics/luxian-0609")
+        assert analytics_resp.status_code == 200, analytics_resp.text
+        analytics_kpis = analytics_resp.json()["data"]["kpis"]
+        assert analytics_kpis["distinct_record_total"] == 1
+        assert analytics_kpis["completed_event_total"] == 1
+
+        # 1.5) P2 回归：先预热首页周期统计与完整分析缓存后，仅补入第 2 份带重跑病例的投递回执
+        # （业务库水位完全不变），两处统计均应立即升至 2 份病例 / 3 份次，撤回后立即回落至 1 / 1。
+        with owner.begin() as db:
+            db.execute(
+                text("INSERT INTO sync_delivery.receipt VALUES ('web.admission_record',:digest,:epoch,1,'mapping',1)"),
+                {"epoch": epoch, "digest": home_later_digest},
+            )
+        after_grant_period = client.get(
+            "/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}
+        )
+        assert after_grant_period.status_code == 200, after_grant_period.text
+        grant_period_kpis = after_grant_period.json()["data"]["kpis"]
+        assert grant_period_kpis["qc_record_total"] == 2
+        assert grant_period_kpis["qc_completed_total"] == 2
+        assert grant_period_kpis["completed_event_total"] == 3
+
+        after_grant_analytics = client.get("/api/v1/workstation/analytics/luxian-0609")
+        assert after_grant_analytics.status_code == 200, after_grant_analytics.text
+        grant_analytics_kpis = after_grant_analytics.json()["data"]["kpis"]
+        assert grant_analytics_kpis["distinct_record_total"] == 2
+        assert grant_analytics_kpis["completed_event_total"] == 3
+
+        with owner.begin() as db:
+            db.execute(
+                text("DELETE FROM sync_delivery.receipt WHERE target_key_hash = :digest"),
+                {"digest": home_later_digest},
+            )
+        after_drop_period = client.get(
+            "/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}
+        ).json()["data"]["kpis"]
+        assert after_drop_period["qc_completed_total"] == 1
+        assert after_drop_period["completed_event_total"] == 1
+
+        def qc_detail(identity: tuple[str, str, str]):
+            return client.get(
+                f"/api/v1/records/{identity[2]}/qc-detail",
+                params=dict(zip(catalog.KEYS, identity)),
+            )
+
+        detail_ok = qc_detail(home)
+        assert detail_ok.status_code == 200, detail_ok.text
+        detail_data = detail_ok.json()["data"]
+        assert detail_data["review_result_state"] == "ready"
+        assert len(detail_data["review_items"]) == len(RULES)
+
+        # 2) 外院和归属不明病例在联审详情中被严格拒绝。
+        assert qc_detail(foreign).status_code == 403
+        assert qc_detail(unknown).status_code == 403
+
+        # 3) 当前回执有效，但历史结果来源不符（冻结快照 binding 漂移 / 非 independent_cdm 来源）时联审拒绝。
+        snapshot_binding["value"] = "synthetic-drifted-binding"
+        assert qc_detail(home).status_code == 403
+        snapshot_binding["value"] = source["binding"]
+        assert qc_detail(home).status_code == 200
+
+        with business.begin() as db:
+            row = db.execute(select(jobs.c.filters_json).where(jobs.c.id == "synthetic-owner-1")).one()
+            orig_filters = row[0]
+            bad_filters = json.loads(orig_filters)
+            bad_filters[clinical_sources.TASK_KEY] = clinical_sources.legacy_snapshot()
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == "synthetic-owner-1")
+                .values(filters_json=json.dumps(bad_filters, ensure_ascii=False))
+            )
+        assert qc_detail(home).status_code == 403
+        with business.begin() as db:
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == "synthetic-owner-1")
+                .values(filters_json=orig_filters)
+            )
+        assert qc_detail(home).status_code == 200
+
+        # 4) 外院账号仅统计自身病历，不能看到或联审本院「机构号」病历。
+        foreign_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-foreign", "password": "synthetic-foreign-password"},
+        )
+        assert foreign_login.status_code == 200, foreign_login.text
+        client.headers["Authorization"] = "Bearer " + foreign_login.json()["data"]["access_token"]
+        f_pool = client.get(
+            "/api/medical-records/workstation",
+            params={"date_field": "visit", "hospital_status": "all", "qc_summary_mode": "deferred"},
+        )
+        assert [r["recordKey"] for r in f_pool.json()["records"]] == [foreign_key]
+        f_overview = client.get("/api/v1/workstation/qc-home").json()["data"]["clinical_qc"]
+        assert f_overview["kpis"]["records_total"] == 1
+        assert f_overview["kpis"]["qc_completed_total"] == 1
+        f_period = client.get("/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}).json()["data"]
+        assert f_period["kpis"]["qc_record_total"] == 1
+        assert f_period["kpis"]["completed_event_total"] == 1
+        f_analytics = client.get("/api/v1/workstation/analytics/luxian-0609").json()["data"]
+        assert f_analytics["kpis"]["distinct_record_total"] == 1
+        assert f_analytics["kpis"]["completed_event_total"] == 1
+        assert qc_detail(home).status_code == 403
+
+        # 4.5) 仅有出院记录且具备 web.discharge_record 回执的本院占位键病例仍可通过联审详情，
+        # 同就诊号外院仅出院病例严格拒绝。
+        client.headers["Authorization"] = home_token
+        discharge_only = (home[0], "SYN-P-DC-ONLY", "SYN-V-DC-ONLY")
+        discharge_foreign = ("SYN-OTHER-INST", "SYN-P-DC-FOREIGN", "SYN-V-DC-ONLY")
+        discharge_digest = target_hash(dict(zip(catalog.KEYS, discharge_only)))
+        with owner.begin() as db:
+            db.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record(institute_id,patient_id,visit_id,discharge_time,document_id,record_content) "
+                    "VALUES (:i1,:p1,:v1,CURRENT_DATE,'DIS-ONLY','合成仅出院正文'), "
+                    "(:i2,:p2,:v2,CURRENT_DATE,'DIS-FOREIGN','合成外院仅出院正文')"
+                ),
+                {
+                    "i1": discharge_only[0], "p1": discharge_only[1], "v1": discharge_only[2],
+                    "i2": discharge_foreign[0], "p2": discharge_foreign[1], "v2": discharge_foreign[2],
+                },
+            )
+            db.execute(
+                text("INSERT INTO sync_delivery.contract VALUES ('web.discharge_record',:epoch,1,'mapping')"),
+                {"epoch": epoch},
+            )
+            db.execute(
+                text("INSERT INTO sync_delivery.receipt VALUES ('web.discharge_record',:digest,:epoch,1,'mapping',1)"),
+                {"epoch": epoch, "digest": discharge_digest},
+            )
+        dc_only_resp = qc_detail(discharge_only)
+        assert dc_only_resp.status_code == 200, dc_only_resp.text
+        dc_only_data = dc_only_resp.json()["data"]
+        assert dc_only_data["review_items"] == []
+        assert dc_only_data["review_result_state"] == "not_found"
+        assert qc_detail(discharge_foreign).status_code == 403
+
+        # 4.6) P1 真实 PG 回归：全局管理账号在独立 CDM 下按完整三键打开无结果病例 A，
+        # 即使业务库存在同就诊号旧来源病例 B 的已完成批任务，也不能串读 B 的任何内容。
+        from app.core.security import get_password_hash
+        from app.database.models.v36_reports import SysUser
+
+        leak_marker = "SYNTHETIC_LEGACY_CASE_B_MARKER"
+        with connection.SessionLocal.begin() as s:
+            s.add(
+                SysUser(
+                    id="synthetic-global",
+                    username="synthetic-global",
+                    email="global@example.com",
+                    password_hash=get_password_hash("synthetic-global-password"),
+                    display_name="合成全局管理员",
+                    institute_id=None,
+                    role="sync_admin",
+                    is_active=True,
+                )
+            )
+        legacy_row = _save_result(
+            "synthetic-legacy-collision",
+            9,
+            RULES,
+            identity={"institute_id": "LEGACY-H", "patient_id": "LEGACY-P-B", "visit_id": discharge_only[2]},
+        )
+        legacy_filters = json.loads(legacy_row["filters_json"])
+        legacy_filters[clinical_sources.TASK_KEY] = clinical_sources.legacy_snapshot()
+        with business.begin() as db:
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == legacy_row["id"])
+                .values(
+                    draft_id="workspace_batch_v1",
+                    filters_json=json.dumps(legacy_filters, ensure_ascii=False),
+                    items_json=json.dumps(
+                        [
+                            {
+                                "record_id": discharge_only[2],
+                                "visit_id": discharge_only[2],
+                                "rule_code": "LEGACY-R1",
+                                "rule_name": leak_marker,
+                                "findings": leak_marker,
+                                "status": "non_compliant",
+                            }
+                        ],
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+        global_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-global", "password": "synthetic-global-password"},
+        )
+        assert global_login.status_code == 200, global_login.text
+        client.headers["Authorization"] = "Bearer " + global_login.json()["data"]["access_token"]
+        global_resp = qc_detail(discharge_only)
+        assert global_resp.status_code == 200, global_resp.text
+        assert leak_marker not in global_resp.text
+        global_data = global_resp.json()["data"]
+        assert global_data["review_items"] == []
+        assert global_data["review_job"] is None
+        assert global_data["review_result_state"] == "not_found"
+        client.headers["Authorization"] = home_token
+
+        # 5) 撤掉本院回执后，病历池、首页累计、首页周期统计、完整分析、联审详情全部排除/拒绝。
+        with owner.begin() as db:
+            db.execute(
+                text("DELETE FROM sync_delivery.receipt WHERE target_key_hash IN (:d1, :d2)"),
+                {"d1": home_digest, "d2": discharge_digest},
+            )
+        assert client.get(
+            "/api/medical-records/workstation",
+            params={"date_field": "visit", "hospital_status": "all", "qc_summary_mode": "deferred"},
+        ).json()["records"] == []
+        revoked_overview = client.get("/api/v1/workstation/qc-home").json()["data"]["clinical_qc"]
+        assert revoked_overview["kpis"]["records_total"] == 0
+        assert revoked_overview["kpis"]["qc_completed_total"] == 0
+        assert revoked_overview["priority_items"] == []
+        revoked_period = client.get("/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}).json()["data"]
+        assert revoked_period["kpis"]["qc_record_total"] == 0
+        assert revoked_period["kpis"]["completed_event_total"] == 0
+        revoked_analytics = client.get("/api/v1/workstation/analytics/luxian-0609").json()["data"]
+        assert revoked_analytics["kpis"]["distinct_record_total"] == 0
+        assert revoked_analytics["kpis"]["completed_event_total"] == 0
+        assert qc_detail(home).status_code == 403
+        assert qc_detail(discharge_only).status_code == 403

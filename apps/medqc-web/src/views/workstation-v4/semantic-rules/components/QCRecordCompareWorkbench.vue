@@ -96,7 +96,14 @@
               :class="{ 'is-missing': !resolveDocumentTime(selectedDocument) }"
             >
               <span>{{ resolveMedicalDocumentTimeLabel(selectedDocument) }}</span>
-              <b>{{ formatDocumentTime(resolveDocumentTime(selectedDocument)) }}</b>
+              <b v-if="selectedDocument.directory_time_source !== 'missing'">{{ formatDocumentTime(resolveDocumentTime(selectedDocument)) }}</b>
+            </time>
+            <time
+              v-if="selectedDocument?.directory_time_source && selectedDocument.directory_time_source !== 'submit' && selectedDocument.submit_time"
+              class="record-content-time"
+            >
+              <span>提交时间</span>
+              <b>{{ formatSeniorClock(selectedDocument.submit_time) }}</b>
             </time>
             <time
               v-if="
@@ -581,6 +588,7 @@ import {
   formatDiagnosisSection,
   resolvePreliminaryDiagnosisDisplay,
   formatMedicalDocumentTime,
+  formatSeniorClock,
   isMedicalOrderDocument,
   resolveMedicalDocumentTime,
   resolveMedicalDocumentTimeLabel,

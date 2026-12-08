@@ -2721,16 +2721,16 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if payload.record_refs and len(requested_record_refs) != len(payload.record_refs):
         raise HTTPException(status_code=422, detail="record_refs 不可重复")
-    if scheduled_origin is None and requested_record_refs:
-        from ..services.saved_result_access import check_saved_result_institute
-
-        for case_ref in requested_record_refs:
-            check_saved_result_institute(
-                institute_scope,
-                case_ref.institute_id,
-                visit_id=case_ref.visit_id,
-                patient_id=case_ref.patient_id,
+    from ..services.ordinary_case_owner import require_batch_case_institutes, verified_batch_aliases
+    verified_aliases = frozenset()
+    if scheduled_origin is None:
+        if institute_scope is not None and is_direct_native_selection and (
+            not requested_record_refs or any(ref.institute_id != institute_scope for ref in requested_record_refs)
+        ):
+            verified_aliases = await run_in_threadpool(
+                verified_batch_aliases, current_user, institute_scope, requested_record_refs
             )
+        require_batch_case_institutes(institute_scope, requested_record_refs, verified_aliases)
     collect_kwargs: Dict[str, Any] = dict(
         scope=normalized_scope,
         department=payload.department,
@@ -2748,6 +2748,8 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         collect_kwargs["institute_id"] = scheduled_origin["institute_id"]
     elif institute_scope is not None:
         collect_kwargs["institute_id"] = institute_scope
+    if verified_aliases:
+        collect_kwargs["verified_aliases"] = verified_aliases
     admission_reader = getattr(workspace, "collect_records_for_admission", None)
     if is_direct_native_selection and callable(admission_reader):
         records, scene_rejections = admission_reader(**collect_kwargs)
@@ -2772,10 +2774,7 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="病历缺少完整三坐标，无法创建质控任务") from exc
     if scheduled_origin is None:
-        from ..services.saved_result_access import check_saved_result_institute
-
-        for case_ref in effective_record_refs:
-            check_saved_result_institute(institute_scope, case_ref.institute_id)
+        require_batch_case_institutes(institute_scope, effective_record_refs, verified_aliases)
     if requested_record_refs and set(effective_record_refs) != set(requested_record_refs):
         raise HTTPException(status_code=422, detail="所选病历与服务端匹配结果不一致，请刷新后重试")
     if payload.record_ids and not requested_record_refs:

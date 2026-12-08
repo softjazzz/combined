@@ -903,6 +903,8 @@ def build_documents_tree(documents: list[dict[str, Any]]) -> list[dict[str, Any]
             "projection_incomplete": doc.get("projection_incomplete") is True,
             "projection_notice": _safe_text(doc.get("projection_notice")),
         }
+        if "directory_time_source" in doc:
+            node.update(directory_time=doc["directory_time"], directory_time_source=doc["directory_time_source"])
         by_group["all"].append(node)
         group_key = _safe_text(doc.get("group_key"))
         if group_key in by_group:
@@ -1715,7 +1717,7 @@ def build_render_view(document: dict[str, Any] | None) -> dict[str, Any]:
             "chief_physician_sign_datetime": _safe_text(document.get("chief_physician_sign_datetime")),
             "projection_incomplete": document.get("projection_incomplete") is True,
             "projection_notice": _safe_text(document.get("projection_notice")),
-            **{key: document[key] for key in _MATERIAL_DISPLAY_FIELDS if key in document},
+            **{key: document[key] for key in (*_MATERIAL_DISPLAY_FIELDS, "directory_time", "directory_time_source") if key in document},
             "source": "bundle",
         },
         "render_blocks": render_blocks,

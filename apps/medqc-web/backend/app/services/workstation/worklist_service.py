@@ -281,6 +281,14 @@ def _is_department_case_scope(case_scope: Any) -> bool:
     return is_department_case_scope(case_scope)
 
 
+def _is_ordinary_browse_scope(case_scope: Any) -> bool:
+    if case_scope is None:
+        return False
+    from ..ordinary_case_owner import OrdinaryBrowseScope
+
+    return isinstance(case_scope, OrdinaryBrowseScope)
+
+
 def _is_institute_case_scope(case_scope: Any) -> bool:
     return (
         case_scope is not None
@@ -601,6 +609,9 @@ class WorkstationAggregationService:
             normalized_inst = _safe_text(institute_id).strip() or None
             if case_scope is None:
                 scope_key: Any = ("institute", normalized_inst) if normalized_inst else ("all",)
+            elif _is_ordinary_browse_scope(case_scope):
+                # 投递回执位于独立临床库，业务库水位无法感知回执新增或撤销，跳过水位缓存避免脏读。
+                return None
             elif _is_institute_case_scope(case_scope):
                 scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
                 if normalized_inst and scope_inst and normalized_inst != scope_inst:
@@ -777,6 +788,9 @@ class WorkstationAggregationService:
                     _safe_text(getattr(case_scope, "institute_id", None)).strip(),
                     case_scope.normalized_department(),
                 )
+            elif _is_ordinary_browse_scope(case_scope):
+                # 投递回执位于独立临床库，业务库水位无法感知回执撤销，跳过水位缓存避免脏读。
+                return None
             elif _is_institute_case_scope(case_scope):
                 case_scope_key = (
                     "institute",
@@ -861,18 +875,31 @@ class WorkstationAggregationService:
                     for key in ("institute_id", "patient_id", "visit_id")
                 )
             }
-            if normalized_institute_id is not None:
-                scoped_by_identity = {
-                    identity: record
-                    for identity, record in scoped_by_identity.items()
-                    if identity[0] == normalized_institute_id
-                }
-            if case_scope is not None:
-                scoped_by_identity = {
-                    identity: record
-                    for identity, record in scoped_by_identity.items()
-                    if _matches_case_scope_identity(identity, case_scope)
-                }
+            if _is_ordinary_browse_scope(case_scope):
+                if normalized_institute_id is not None and normalized_institute_id != case_scope.institute_id:
+                    scoped_by_identity = {}
+                else:
+                    from ..ordinary_case_owner import verified_ordinary_identities
+
+                    verified_aliases = verified_ordinary_identities(case_scope, scoped_by_identity.keys())
+                    scoped_by_identity = {
+                        identity: record
+                        for identity, record in scoped_by_identity.items()
+                        if identity[0] == case_scope.institute_id or identity in verified_aliases
+                    }
+            else:
+                if normalized_institute_id is not None:
+                    scoped_by_identity = {
+                        identity: record
+                        for identity, record in scoped_by_identity.items()
+                        if identity[0] == normalized_institute_id
+                    }
+                if case_scope is not None:
+                    scoped_by_identity = {
+                        identity: record
+                        for identity, record in scoped_by_identity.items()
+                        if _matches_case_scope_identity(identity, case_scope)
+                    }
             if normalized_institute_id is None and case_scope is None:
                 scoped_by_identity = {
                     identity: record
@@ -1351,6 +1378,7 @@ class WorkstationAggregationService:
         if not jobs:
             return [], 0
 
+        is_ordinary_scope = _is_ordinary_browse_scope(case_scope)
         scope_institute_id = (
             _safe_text(institute_id).strip()
             or (
@@ -1367,7 +1395,15 @@ class WorkstationAggregationService:
             envelope_table.c.rule_set_key == LUXIAN_0609_RULE_SET_KEY,
             envelope_table.c.rule_set_version == LUXIAN_0609_RULE_SET_VERSION,
         ]
-        if scope_institute_id is not None:
+        if is_ordinary_scope:
+            allowed_insts = [case_scope.institute_id]
+            raw_inst = _safe_text(getattr(case_scope, "raw_institute", None)).strip()
+            if raw_inst and raw_inst not in allowed_insts:
+                allowed_insts.append(raw_inst)
+            envelope_conditions.append(
+                envelope_table.c.institute_id.in_(allowed_insts)
+            )
+        elif scope_institute_id is not None:
             envelope_conditions.append(
                 envelope_table.c.institute_id == scope_institute_id
             )
@@ -1481,7 +1517,16 @@ class WorkstationAggregationService:
                         if ev_key[0] == root_job_id
                         and (not record_ids or ev_key[3] in record_ids)
                     ]
-                if scope_institute_id is not None:
+                if is_ordinary_scope:
+                    from ..ordinary_case_owner import verified_ordinary_identities
+
+                    verified_aliases = verified_ordinary_identities(case_scope, matching_identities)
+                    matching_identities = [
+                        identity
+                        for identity in matching_identities
+                        if identity[0] == case_scope.institute_id or identity in verified_aliases
+                    ]
+                elif scope_institute_id is not None:
                     matching_identities = [
                         identity
                         for identity in matching_identities
@@ -1493,7 +1538,7 @@ class WorkstationAggregationService:
                         for identity in matching_identities
                         if identity[0] not in SYNTHETIC_TEST_INSTITUTE_IDS
                     ]
-                if case_scope is not None:
+                if case_scope is not None and not is_ordinary_scope:
                     matching_identities = [
                         identity
                         for identity in matching_identities
@@ -1845,26 +1890,46 @@ class WorkstationAggregationService:
             load_kwargs["institute_id"] = normalized_institute_id
 
         scoped_records = self._load_luxian_home_records(session, **load_kwargs)
-        if normalized_institute_id is not None:
-            scoped_records = [
-                record
-                for record in scoped_records
-                if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
-            ]
-        if case_scope is not None:
-            scoped_records = [
-                record
-                for record in scoped_records
-                if _matches_case_scope_identity(
-                    (
-                        _safe_text(record.get("institute_id")).strip(),
-                        _safe_text(record.get("patient_id")).strip(),
-                        _safe_text(record.get("visit_id")).strip(),
-                    ),
-                    case_scope,
-                    department=record.get("department"),
+        if _is_ordinary_browse_scope(case_scope):
+            if normalized_institute_id is not None and normalized_institute_id != case_scope.institute_id:
+                return [], []
+            from ..ordinary_case_owner import verified_ordinary_identities
+
+            identities = [
+                (
+                    _safe_text(record.get("institute_id")).strip(),
+                    _safe_text(record.get("patient_id")).strip(),
+                    _safe_text(record.get("visit_id")).strip(),
                 )
+                for record in scoped_records
             ]
+            verified_aliases = verified_ordinary_identities(case_scope, identities)
+            scoped_records = [
+                record
+                for record, identity in zip(scoped_records, identities)
+                if identity[0] == case_scope.institute_id or identity in verified_aliases
+            ]
+        else:
+            if normalized_institute_id is not None:
+                scoped_records = [
+                    record
+                    for record in scoped_records
+                    if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
+                ]
+            if case_scope is not None:
+                scoped_records = [
+                    record
+                    for record in scoped_records
+                    if _matches_case_scope_identity(
+                        (
+                            _safe_text(record.get("institute_id")).strip(),
+                            _safe_text(record.get("patient_id")).strip(),
+                            _safe_text(record.get("visit_id")).strip(),
+                        ),
+                        case_scope,
+                        department=record.get("department"),
+                    )
+                ]
         if normalized_institute_id is None and case_scope is None:
             scoped_records = [
                 record
@@ -2345,7 +2410,13 @@ class WorkstationAggregationService:
 
         effective_case_scope = case_scope
         effective_institute_id = normalized_institute_id
-        if _is_institute_case_scope(case_scope):
+        if _is_ordinary_browse_scope(case_scope):
+            scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
+            if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
+                return []
+            # 保留 OrdinaryBrowseScope 由目录查询按投递回执放行本院占位键，不得退化为原始机构等值。
+            effective_institute_id = None
+        elif _is_institute_case_scope(case_scope):
             scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
             if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
                 return []
@@ -2639,7 +2710,12 @@ class WorkstationAggregationService:
 
             effective_case_scope = case_scope
             effective_institute_id = normalized_institute_id
-            if _is_institute_case_scope(case_scope):
+            if _is_ordinary_browse_scope(case_scope):
+                scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
+                if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
+                    return []
+                effective_institute_id = None
+            elif _is_institute_case_scope(case_scope):
                 scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
                 if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
                     return []

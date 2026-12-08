@@ -73,18 +73,48 @@ def _effective_case_scope(request: Request, current_user: dict | None):
         return doctor_scope
     inst_scope = resolve_non_global_institute_scope(current_user)
     if inst_scope is not None:
-        return InstituteCaseScope(inst_scope)
+        from ..services.ordinary_case_owner import ordinary_scope_for_actor
+
+        return ordinary_scope_for_actor(current_user, inst_scope) or InstituteCaseScope(inst_scope)
     return None
 
 
-def _filter_items_by_institute(items: object, inst_scope: Optional[str]) -> list:
+def _filter_items_by_institute(
+    items: object,
+    inst_scope: Optional[str],
+    case_scope: Any = None,
+) -> list:
     if not isinstance(items, list):
         return []
     if inst_scope is None:
         return items
+    from ..services.ordinary_case_owner import OrdinaryBrowseScope, verified_ordinary_identities
+
+    verified_aliases: frozenset[tuple[str, str, str]] = frozenset()
+    if isinstance(case_scope, OrdinaryBrowseScope):
+        alias_identities = [
+            (
+                str(item.get("institute_id") or "").strip(),
+                str(item.get("patient_id") or "").strip(),
+                str(item.get("visit_id") or "").strip(),
+            )
+            for item in items
+            if isinstance(item, dict)
+            and str(item.get("institute_id") or "").strip() == case_scope.raw_institute
+        ]
+        if alias_identities:
+            verified_aliases = verified_ordinary_identities(case_scope, alias_identities)
     return [
         item for item in items
-        if isinstance(item, dict) and str(item.get("institute_id") or "") == inst_scope
+        if isinstance(item, dict)
+        and (
+            str(item.get("institute_id") or "") == inst_scope
+            or (
+                str(item.get("institute_id") or "").strip(),
+                str(item.get("patient_id") or "").strip(),
+                str(item.get("visit_id") or "").strip(),
+            ) in verified_aliases
+        )
     ]
 
 
@@ -174,13 +204,13 @@ def _has_other_institute_records(inst_scope: str) -> bool:
         return True
 
 
-def _filter_worklist_payload(data: dict, inst_scope: Optional[str]) -> dict:
+def _filter_worklist_payload(data: dict, inst_scope: Optional[str], case_scope: Any = None) -> dict:
     if inst_scope is None or not isinstance(data, dict):
         return data
     raw_items = data.get("items")
     if not isinstance(raw_items, list):
         return data
-    filtered = _filter_items_by_institute(raw_items, inst_scope)
+    filtered = _filter_items_by_institute(raw_items, inst_scope, case_scope=case_scope)
     if len(filtered) == len(raw_items):
         return data
     updated = dict(data)
@@ -189,16 +219,21 @@ def _filter_worklist_payload(data: dict, inst_scope: Optional[str]) -> dict:
     return updated
 
 
-def _filter_home_payload(data: dict, inst_scope: Optional[str]) -> dict:
+def _filter_home_payload(data: dict, inst_scope: Optional[str], case_scope: Any = None) -> dict:
     if inst_scope is None or not isinstance(data, dict):
         return data
     updated = dict(data)
     for key in ("hotspots", "my_todo_items", "items"):
         if isinstance(updated.get(key), list):
-            filtered = _filter_items_by_institute(updated[key], inst_scope)
+            filtered = _filter_items_by_institute(updated[key], inst_scope, case_scope=case_scope)
             updated[key] = filtered
             if key == "items" and "total" in updated:
                 updated["total"] = len(filtered)
+    for list_key in ("priority_items", "priority_records"):
+        if isinstance(updated.get(list_key), list):
+            updated[list_key] = _filter_items_by_institute(
+                updated[list_key], inst_scope, case_scope=case_scope
+            )
     clinical_qc = updated.get("clinical_qc")
     if isinstance(clinical_qc, dict):
         patched_clinical_qc = dict(clinical_qc)
@@ -206,7 +241,7 @@ def _filter_home_payload(data: dict, inst_scope: Optional[str]) -> dict:
         for list_key in ("priority_items", "priority_records"):
             if isinstance(patched_clinical_qc.get(list_key), list):
                 patched_clinical_qc[list_key] = _filter_items_by_institute(
-                    patched_clinical_qc[list_key], inst_scope
+                    patched_clinical_qc[list_key], inst_scope, case_scope=case_scope
                 )
                 changed = True
         if changed:
@@ -661,7 +696,7 @@ async def get_workstation_home(
                 default_workstation_aggregation_service.get_home,
                 **kwargs,
             )
-        data = _filter_home_payload(data, inst_scope)
+        data = _filter_home_payload(data, inst_scope, case_scope=effective_scope)
         return success_response(data=data, trace_id=get_trace_id(request))
     except Exception as exc:
         _raise_workstation_http_error(exc)
@@ -695,7 +730,7 @@ async def get_luxian_0609_home(
             default_workstation_aggregation_service.get_luxian_0609_home,
             **kwargs,
         )
-        data = _filter_home_payload(data, inst_scope)
+        data = _filter_home_payload(data, inst_scope, case_scope=effective_scope)
         return success_response(data=data, trace_id=get_trace_id(request))
     except Exception as exc:
         _raise_workstation_http_error(exc)
@@ -717,6 +752,11 @@ async def get_luxian_0609_home_period_stats(
             "department": department,
         }
         if inst_scope is not None:
+            from ..services.ordinary_case_owner import ordinary_scope_for_actor
+
+            ordinary_scope = await run_in_threadpool(
+                ordinary_scope_for_actor, current_user, inst_scope
+            )
             scope_kwargs: dict[str, Any] = {"institute_id": inst_scope}
             try:
                 params = inspect.signature(
@@ -724,7 +764,11 @@ async def get_luxian_0609_home_period_stats(
                 ).parameters
             except (TypeError, ValueError):
                 params = {}
-            if "case_scope" in params and "institute_id" not in params:
+            if ordinary_scope is not None and "case_scope" in params:
+                scope_kwargs = {"case_scope": ordinary_scope}
+                if "institute_id" in params:
+                    scope_kwargs["institute_id"] = inst_scope
+            elif "case_scope" in params and "institute_id" not in params:
                 scope_kwargs = {"case_scope": InstituteCaseScope(inst_scope)}
             try:
                 data = await run_in_threadpool(
@@ -776,6 +820,11 @@ async def get_luxian_0609_analytics(
             job_id=str(job_id) if job_id else None,
         )
         if inst_scope is not None:
+            from ..services.ordinary_case_owner import ordinary_scope_for_actor
+
+            ordinary_scope = await run_in_threadpool(
+                ordinary_scope_for_actor, current_user, inst_scope
+            )
             scope_kwargs: dict[str, Any] = {"institute_id": inst_scope}
             try:
                 params = inspect.signature(
@@ -783,7 +832,11 @@ async def get_luxian_0609_analytics(
                 ).parameters
             except (TypeError, ValueError):
                 params = {}
-            if "case_scope" in params and "institute_id" not in params:
+            if ordinary_scope is not None and "case_scope" in params:
+                scope_kwargs = {"case_scope": ordinary_scope}
+                if "institute_id" in params:
+                    scope_kwargs["institute_id"] = inst_scope
+            elif "case_scope" in params and "institute_id" not in params:
                 scope_kwargs = {"case_scope": InstituteCaseScope(inst_scope)}
             try:
                 data = await run_in_threadpool(

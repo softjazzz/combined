@@ -369,3 +369,223 @@ def test_canonical_loader_uses_explicit_authorized_identity_under_collision(monk
         )
     assert caught.value.status_code == 403
     assert len(seen_lookup) == 1
+
+
+def test_qc_detail_independent_cdm_global_admin_does_not_leak_same_visit_legacy_case(
+    qc_detail_env, monkeypatch,
+):
+    """P1 回归：全局管理员在独立 CDM 下按完整三键打开无结果病例 A，绝不能回退读到同就诊号旧来源病例 B。"""
+    from app.database import clinical_connection
+
+    client = qc_detail_env["client"]
+    leak_marker = "SYNTHETIC_CASE_B_LEAK_MARKER"
+
+    class _FakeTable:
+        def __init__(self, name: str):
+            self._name = name
+
+        def select(self, *_args, **_kwargs):
+            return self
+
+        def eq(self, *_args, **_kwargs):
+            return self
+
+        def in_(self, *_args, **_kwargs):
+            return self
+
+        def order(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, *_args, **_kwargs):
+            return self
+
+        def execute(self):
+            class _Resp:
+                def __init__(self, data):
+                    self.data = data
+
+            if self._name == "qc_defects":
+                return _Resp([{"id": "d-b", "record_id": "V-shared", "description": leak_marker}])
+            return _Resp([{"id": "V-shared", "record_id": "V-shared", "content": leak_marker}])
+
+    class _FakeSupabase:
+        def table(self, name: str):
+            return _FakeTable(name)
+
+    monkeypatch.setattr(clinical_connection, "configured", lambda: True)
+    monkeypatch.setattr(records, "get_supabase", lambda: _FakeSupabase())
+    monkeypatch.setitem(
+        records.medical_records_db,
+        "V-shared",
+        {"id": "V-shared", "content": leak_marker, "patient_name": leak_marker},
+    )
+    monkeypatch.setattr(
+        records,
+        "_load_review_items_from_latest_batch",
+        lambda _rid: {
+            "review_items": [{"id": "b-1", "rule_name": leak_marker, "description": leak_marker}],
+            "review_job": {"id": "legacy-job-b"},
+        },
+    )
+    monkeypatch.setattr(
+        records,
+        "_load_luxian_0609_review_items_from_canonical",
+        lambda *_args, **_kwargs: {"review_items": [], "review_job": None, "state": "not_found"},
+    )
+    monkeypatch.setattr(
+        records,
+        "_load_bundle_payload_for_record",
+        lambda _rid, *, authorized_identity=None: {},
+    )
+
+    resp = client.get(
+        "/api/v1/records/V-shared/qc-detail",
+        params={"institute_id": "H-A", "patient_id": "P-A-only", "visit_id": "V-shared"},
+        headers={"Authorization": "Bearer admin-global"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert leak_marker not in resp.text
+    data = resp.json()["data"]
+    assert data["defects"] == []
+    assert data["review_items"] == []
+    assert data["review_job"] is None
+    assert data["review_result_state"] == "not_found"
+
+
+def test_qc_detail_independent_cdm_accepts_frontpage_only_and_discharge_only_home_cases(
+    qc_detail_env, monkeypatch,
+):
+    """P2 回归：独立 CDM 下仅有病案首页或仅有出院记录的本院病例均可通过三键核验，同号外院病例仍 403。"""
+    from app.database import clinical_connection
+
+    client = qc_detail_env["client"]
+    cdm_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    with cdm_engine.connect() as conn:
+        conn.execute(text("ATTACH DATABASE ':memory:' AS cdm"))
+        conn.commit()
+    MR.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+    AdmissionRecord.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+    DischargeRecord.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+
+    with cdm_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO cdm.mr(institute_id, patient_id, visit_id, name) "
+                "VALUES ('H-A', 'P-fp-home', 'V-fp', '合成首页本院'), "
+                "('H-B', 'P-fp-foreign', 'V-fp', '合成首页外院')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO cdm.discharge_record(institute_id, patient_id, visit_id) "
+                "VALUES ('H-A', 'P-dc-home', 'V-dc'), "
+                "('H-B', 'P-dc-foreign', 'V-dc')"
+            )
+        )
+
+    monkeypatch.setattr(records, "SessionLocal", records._INITIAL_SESSION_LOCAL)
+    monkeypatch.setattr(clinical_connection, "configured", lambda: True)
+    monkeypatch.setattr(clinical_connection, "get_engine", lambda: cdm_engine)
+
+    # 1) 仅有病案首页的本院病例可读，同就诊号外院病例拒绝。
+    fp_ok = client.get(
+        "/api/v1/records/V-fp/qc-detail",
+        params={"institute_id": "H-A", "patient_id": "P-fp-home", "visit_id": "V-fp"},
+        headers={"Authorization": "Bearer manager-a"},
+    )
+    assert fp_ok.status_code == 200, fp_ok.text
+    fp_foreign = client.get(
+        "/api/v1/records/V-fp/qc-detail",
+        params={"institute_id": "H-B", "patient_id": "P-fp-foreign", "visit_id": "V-fp"},
+        headers={"Authorization": "Bearer manager-a"},
+    )
+    assert fp_foreign.status_code == 403
+
+    # 2) 仅有出院记录（且即使 cdm.mr 表不存在）的本院病例可读，同就诊号外院病例拒绝。
+    with cdm_engine.begin() as conn:
+        conn.execute(text("DROP TABLE cdm.mr"))
+    dc_ok = client.get(
+        "/api/v1/records/V-dc/qc-detail",
+        params={"institute_id": "H-A", "patient_id": "P-dc-home", "visit_id": "V-dc"},
+        headers={"Authorization": "Bearer manager-a"},
+    )
+    assert dc_ok.status_code == 200, dc_ok.text
+    dc_foreign = client.get(
+        "/api/v1/records/V-dc/qc-detail",
+        params={"institute_id": "H-B", "patient_id": "P-dc-foreign", "visit_id": "V-dc"},
+        headers={"Authorization": "Bearer manager-a"},
+    )
+    assert dc_foreign.status_code == 403
+
+
+def test_qc_detail_independent_cdm_reuses_single_pool_connection_under_contention(
+    qc_detail_env, monkeypatch, tmp_path,
+):
+    """P2 回归：独立 CDM 连接池仅剩 1 条空闲连接时，三键核验复用当前连接，合法本院病例仍返回 200。"""
+    from sqlalchemy import event
+    from sqlalchemy.pool import QueuePool
+    from app.database import clinical_connection
+
+    client = qc_detail_env["client"]
+    main_db = tmp_path / "main.db"
+    cdm_db = tmp_path / "cdm.db"
+
+    cdm_engine = create_engine(
+        f"sqlite:///{main_db.as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=QueuePool,
+        pool_size=5,
+        max_overflow=0,
+        pool_timeout=0.5,
+    )
+
+    @event.listens_for(cdm_engine, "connect")
+    def _attach_cdm(dbapi_conn, _conn_record):
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute(f"ATTACH DATABASE '{cdm_db.as_posix()}' AS cdm")
+        finally:
+            cur.close()
+
+    held_conns = []
+    try:
+        MR.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+        AdmissionRecord.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+        DischargeRecord.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+        with cdm_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record(institute_id, patient_id, visit_id) "
+                    "VALUES ('H-A', 'P-pool-home', 'V-pool'), "
+                    "('H-B', 'P-pool-foreign', 'V-pool')"
+                )
+            )
+
+        monkeypatch.setattr(records, "SessionLocal", records._INITIAL_SESSION_LOCAL)
+        monkeypatch.setattr(clinical_connection, "configured", lambda: True)
+        monkeypatch.setattr(clinical_connection, "get_engine", lambda: cdm_engine)
+
+        # 占满 5 条连接中的 4 条，仅留最后 1 条空闲连接给 _verify_case_identity_in_cdm。
+        held_conns = [cdm_engine.connect() for _ in range(4)]
+
+        ok = client.get(
+            "/api/v1/records/V-pool/qc-detail",
+            params={"institute_id": "H-A", "patient_id": "P-pool-home", "visit_id": "V-pool"},
+            headers={"Authorization": "Bearer manager-a"},
+        )
+        assert ok.status_code == 200, ok.text
+
+        foreign = client.get(
+            "/api/v1/records/V-pool/qc-detail",
+            params={"institute_id": "H-B", "patient_id": "P-pool-foreign", "visit_id": "V-pool"},
+            headers={"Authorization": "Bearer manager-a"},
+        )
+        assert foreign.status_code == 403
+    finally:
+        for conn in held_conns:
+            conn.close()
+        cdm_engine.dispose()

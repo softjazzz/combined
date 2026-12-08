@@ -279,6 +279,7 @@ import {
   medicalDocumentHasContent,
   resolveMedicalDocumentGroup,
   resolveMedicalDocumentTime,
+  resolveMedicalDocumentTimeLabel,
   resolveMedicalDocumentTitle,
 } from './medicalDocumentDisplay'
 import { DISCHARGE_PRESCRIPTION_DOC_KEY } from './dischargePrescriptionDisplay'
@@ -428,6 +429,16 @@ const documentGroups = computed(() => {
     groups.set(group.key, current)
   })
   for (const [parentKey, parentGroups] of nestedGroups) {
+    const senior = parentGroups.get('course.senior')
+    if (senior?.items.some((doc) => doc.directory_time_source)) {
+      // 只重排当前目录提供时间来源的查房条目，其他版本和分组保留原序。
+      const sorted = senior.items.filter((doc) => doc.directory_time_source).sort((left, right) =>
+        (left.directory_time || '\uffff').localeCompare(right.directory_time || '\uffff') ||
+        left.key.localeCompare(right.key),
+      )
+      let index = 0
+      senior.items = senior.items.map((doc) => doc.directory_time_source ? sorted[index++]! : doc)
+    }
     const subgroupOrder =
       parentKey === 'admission'
         ? ['admission.record', 'admission.first']
@@ -551,6 +562,9 @@ function formatDocumentMeta(document: EditableMedicalRecordDocument): string {
   if (match) {
     const monthDay = `${match[2].padStart(2, '0')}月${match[3].padStart(2, '0')}日`
     label = Number(match[1]) === new Date().getFullYear() ? monthDay : `${match[1]}年${monthDay}`
+  }
+  if (document.directory_time_source) {
+    return document.directory_time ? `${resolveMedicalDocumentTimeLabel(document)} · ${label}` : '时间未提供'
   }
   const pages = document.pdf_source_pages || []
   if (document.pdf_source_file_id && pages.length) {

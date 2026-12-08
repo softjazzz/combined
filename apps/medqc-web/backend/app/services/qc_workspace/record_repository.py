@@ -342,6 +342,7 @@ class RecordRepository:
         self, session: Session, *, record_ids: Optional[Sequence[str]] = None,
         institute_id: Optional[str] = None, sync_scope: Optional[str] = None,
         include_test_records: bool = False,
+        verified_aliases: frozenset[CaseRef] = frozenset(),
     ) -> List[CaseRef]:
         """只从原始住院登记/入院文书发现身份，旧 visit 入口必须唯一。"""
         effective_include_test = bool(include_test_records or self._include_test_records)
@@ -351,12 +352,17 @@ class RecordRepository:
             record_ids=record_ids,
         )
         refs: set[CaseRef] = set()
+        owner_institute = _safe_text(institute_id)
+        alias_institutes = {ref.institute_id for ref in verified_aliases}
         for model in (InpatRegistration, AdmissionRecord):
             query = session.query(model.institute_id, model.patient_id, model.visit_id)
             if record_ids:
                 query = query.filter(model.visit_id.in_(record_ids))
-            if institute_id:
-                query = query.filter(model.institute_id == _safe_text(institute_id))
+            if alias_institutes and institute_id:
+                # 此处仅读三键；在下方按完整回执键剔除未授权行，再进入正文取材。
+                query = query.filter(model.institute_id.in_(alias_institutes | {owner_institute}))
+            elif institute_id:
+                query = query.filter(model.institute_id == owner_institute)
             elif exclude_customer_test:
                 query = query.filter(model.institute_id != CUSTOMER_TEST_INSTITUTE_ID)
             if _safe_text(sync_scope).lower() == "today_inpatient":
@@ -369,7 +375,7 @@ class RecordRepository:
                 )))
             for row in query.distinct().all():
                 ref = CaseRef(_safe_text(row.institute_id), _safe_text(row.patient_id), _safe_text(row.visit_id))
-                if all(ref):
+                if all(ref) and (not verified_aliases or ref.institute_id == owner_institute or ref in verified_aliases):
                     refs.add(ref)
         if record_ids:
             by_visit: Dict[str, set[CaseRef]] = {}
@@ -1180,6 +1186,7 @@ class RecordRepository:
         _metadata_only: bool = False,
         _private_identity_collector: Callable[[str, Any], None] | None = None,
         institute_id: Optional[str] = None,
+        verified_aliases: frozenset[CaseRef] = frozenset(),
         include_test_records: bool = False,
         _load_verified_status: bool = True,
     ) -> List[Dict[str, Any]]:
@@ -1203,6 +1210,7 @@ class RecordRepository:
                         date_field=date_field, start_date=start_date, end_date=end_date, keyword=keyword,
                         record_refs=group, sync_scope=sync_scope, _private_identity_collector=_private_identity_collector,
                         institute_id=institute_id, include_test_records=effective_include_test,
+                        verified_aliases=verified_aliases if schema is None else frozenset(),
                         _metadata_only=_metadata_only, _load_verified_status=_load_verified_status))
                 return collected
         if record_ids and any(str(value).startswith("pdfv_") for value in record_ids):
@@ -1305,9 +1313,9 @@ class RecordRepository:
         try:
             refs = list(normalize_case_refs(record_refs)) if record_refs else self._raw_case_refs(
                 session, record_ids=record_ids, institute_id=institute_id, sync_scope=sync_scope,
-                include_test_records=effective_include_test)
+                include_test_records=effective_include_test, verified_aliases=verified_aliases)
             if institute_id:
-                refs = [ref for ref in refs if ref.institute_id == _safe_text(institute_id)]
+                refs = [ref for ref in refs if ref.institute_id == _safe_text(institute_id) or ref in verified_aliases]
             elif _should_exclude_customer_test(
                 institute_id=institute_id,
                 include_test_records=effective_include_test,
@@ -1317,7 +1325,7 @@ class RecordRepository:
                 refs = [ref for ref in refs if ref.institute_id != CUSTOMER_TEST_INSTITUTE_ID]
             if record_refs and _safe_text(sync_scope).lower() == "today_inpatient":
                 verified = set(self._raw_case_refs(
-                    session, institute_id=institute_id, sync_scope=sync_scope,
+                    session, institute_id=institute_id, sync_scope=sync_scope, verified_aliases=verified_aliases,
                     include_test_records=effective_include_test or any(
                         ref.institute_id == CUSTOMER_TEST_INSTITUTE_ID for ref in refs
                     ),
