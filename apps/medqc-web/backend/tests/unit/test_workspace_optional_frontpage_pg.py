@@ -573,6 +573,13 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
         assert period_kpis["qc_completed_total"] == 1
         assert period_kpis["completed_event_total"] == 1
 
+        # 完整分析与首页累计/周期统计口径一致（同账号、同病例）。
+        analytics_resp = client.get("/api/v1/workstation/analytics/luxian-0609")
+        assert analytics_resp.status_code == 200, analytics_resp.text
+        analytics_kpis = analytics_resp.json()["data"]["kpis"]
+        assert analytics_kpis["distinct_record_total"] == 1
+        assert analytics_kpis["completed_event_total"] == 1
+
         def qc_detail(identity: tuple[str, str, str]):
             return client.get(
                 f"/api/v1/records/{identity[2]}/qc-detail",
@@ -632,14 +639,113 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
         f_period = client.get("/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}).json()["data"]
         assert f_period["kpis"]["qc_record_total"] == 1
         assert f_period["kpis"]["completed_event_total"] == 1
+        f_analytics = client.get("/api/v1/workstation/analytics/luxian-0609").json()["data"]
+        assert f_analytics["kpis"]["distinct_record_total"] == 1
+        assert f_analytics["kpis"]["completed_event_total"] == 1
         assert qc_detail(home).status_code == 403
 
-        # 5) 撤掉本院回执后，病历池、首页累计、首页周期统计、联审详情全部排除/拒绝。
+        # 4.5) 仅有出院记录且具备 web.discharge_record 回执的本院占位键病例仍可通过联审详情，
+        # 同就诊号外院仅出院病例严格拒绝。
         client.headers["Authorization"] = home_token
+        discharge_only = (home[0], "SYN-P-DC-ONLY", "SYN-V-DC-ONLY")
+        discharge_foreign = ("SYN-OTHER-INST", "SYN-P-DC-FOREIGN", "SYN-V-DC-ONLY")
+        discharge_digest = target_hash(dict(zip(catalog.KEYS, discharge_only)))
         with owner.begin() as db:
             db.execute(
-                text("DELETE FROM sync_delivery.receipt WHERE target_key_hash = :digest"),
-                {"digest": home_digest},
+                text(
+                    "INSERT INTO cdm.discharge_record(institute_id,patient_id,visit_id,discharge_time,document_id,record_content) "
+                    "VALUES (:i1,:p1,:v1,CURRENT_DATE,'DIS-ONLY','合成仅出院正文'), "
+                    "(:i2,:p2,:v2,CURRENT_DATE,'DIS-FOREIGN','合成外院仅出院正文')"
+                ),
+                {
+                    "i1": discharge_only[0], "p1": discharge_only[1], "v1": discharge_only[2],
+                    "i2": discharge_foreign[0], "p2": discharge_foreign[1], "v2": discharge_foreign[2],
+                },
+            )
+            db.execute(
+                text("INSERT INTO sync_delivery.contract VALUES ('web.discharge_record',:epoch,1,'mapping')"),
+                {"epoch": epoch},
+            )
+            db.execute(
+                text("INSERT INTO sync_delivery.receipt VALUES ('web.discharge_record',:digest,:epoch,1,'mapping',1)"),
+                {"epoch": epoch, "digest": discharge_digest},
+            )
+        dc_only_resp = qc_detail(discharge_only)
+        assert dc_only_resp.status_code == 200, dc_only_resp.text
+        dc_only_data = dc_only_resp.json()["data"]
+        assert dc_only_data["review_items"] == []
+        assert dc_only_data["review_result_state"] == "not_found"
+        assert qc_detail(discharge_foreign).status_code == 403
+
+        # 4.6) P1 真实 PG 回归：全局管理账号在独立 CDM 下按完整三键打开无结果病例 A，
+        # 即使业务库存在同就诊号旧来源病例 B 的已完成批任务，也不能串读 B 的任何内容。
+        from app.core.security import get_password_hash
+        from app.database.models.v36_reports import SysUser
+
+        leak_marker = "SYNTHETIC_LEGACY_CASE_B_MARKER"
+        with connection.SessionLocal.begin() as s:
+            s.add(
+                SysUser(
+                    id="synthetic-global",
+                    username="synthetic-global",
+                    email="global@example.com",
+                    password_hash=get_password_hash("synthetic-global-password"),
+                    display_name="合成全局管理员",
+                    institute_id=None,
+                    role="sync_admin",
+                    is_active=True,
+                )
+            )
+        legacy_row = _save_result(
+            "synthetic-legacy-collision",
+            9,
+            RULES,
+            identity={"institute_id": "LEGACY-H", "patient_id": "LEGACY-P-B", "visit_id": discharge_only[2]},
+        )
+        legacy_filters = json.loads(legacy_row["filters_json"])
+        legacy_filters[clinical_sources.TASK_KEY] = clinical_sources.legacy_snapshot()
+        with business.begin() as db:
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == legacy_row["id"])
+                .values(
+                    draft_id="workspace_batch_v1",
+                    filters_json=json.dumps(legacy_filters, ensure_ascii=False),
+                    items_json=json.dumps(
+                        [
+                            {
+                                "record_id": discharge_only[2],
+                                "visit_id": discharge_only[2],
+                                "rule_code": "LEGACY-R1",
+                                "rule_name": leak_marker,
+                                "findings": leak_marker,
+                                "status": "non_compliant",
+                            }
+                        ],
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+        global_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-global", "password": "synthetic-global-password"},
+        )
+        assert global_login.status_code == 200, global_login.text
+        client.headers["Authorization"] = "Bearer " + global_login.json()["data"]["access_token"]
+        global_resp = qc_detail(discharge_only)
+        assert global_resp.status_code == 200, global_resp.text
+        assert leak_marker not in global_resp.text
+        global_data = global_resp.json()["data"]
+        assert global_data["review_items"] == []
+        assert global_data["review_job"] is None
+        assert global_data["review_result_state"] == "not_found"
+        client.headers["Authorization"] = home_token
+
+        # 5) 撤掉本院回执后，病历池、首页累计、首页周期统计、完整分析、联审详情全部排除/拒绝。
+        with owner.begin() as db:
+            db.execute(
+                text("DELETE FROM sync_delivery.receipt WHERE target_key_hash IN (:d1, :d2)"),
+                {"d1": home_digest, "d2": discharge_digest},
             )
         assert client.get(
             "/api/medical-records/workstation",
@@ -652,4 +758,8 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
         revoked_period = client.get("/api/v1/workstation/qc-home/period-stats", params={"period": "last_7d"}).json()["data"]
         assert revoked_period["kpis"]["qc_record_total"] == 0
         assert revoked_period["kpis"]["completed_event_total"] == 0
+        revoked_analytics = client.get("/api/v1/workstation/analytics/luxian-0609").json()["data"]
+        assert revoked_analytics["kpis"]["distinct_record_total"] == 0
+        assert revoked_analytics["kpis"]["completed_event_total"] == 0
         assert qc_detail(home).status_code == 403
+        assert qc_detail(discharge_only).status_code == 403

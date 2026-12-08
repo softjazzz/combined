@@ -785,6 +785,9 @@ class WorkstationAggregationService:
                     _safe_text(getattr(case_scope, "institute_id", None)).strip(),
                     case_scope.normalized_department(),
                 )
+            elif _is_ordinary_browse_scope(case_scope):
+                # 投递回执位于独立临床库，业务库水位无法感知回执撤销，跳过水位缓存避免脏读。
+                return None
             elif _is_institute_case_scope(case_scope):
                 case_scope_key = (
                     "institute",
@@ -869,18 +872,31 @@ class WorkstationAggregationService:
                     for key in ("institute_id", "patient_id", "visit_id")
                 )
             }
-            if normalized_institute_id is not None:
-                scoped_by_identity = {
-                    identity: record
-                    for identity, record in scoped_by_identity.items()
-                    if identity[0] == normalized_institute_id
-                }
-            if case_scope is not None:
-                scoped_by_identity = {
-                    identity: record
-                    for identity, record in scoped_by_identity.items()
-                    if _matches_case_scope_identity(identity, case_scope)
-                }
+            if _is_ordinary_browse_scope(case_scope):
+                if normalized_institute_id is not None and normalized_institute_id != case_scope.institute_id:
+                    scoped_by_identity = {}
+                else:
+                    from ..ordinary_case_owner import verified_ordinary_identities
+
+                    verified_aliases = verified_ordinary_identities(case_scope, scoped_by_identity.keys())
+                    scoped_by_identity = {
+                        identity: record
+                        for identity, record in scoped_by_identity.items()
+                        if identity[0] == case_scope.institute_id or identity in verified_aliases
+                    }
+            else:
+                if normalized_institute_id is not None:
+                    scoped_by_identity = {
+                        identity: record
+                        for identity, record in scoped_by_identity.items()
+                        if identity[0] == normalized_institute_id
+                    }
+                if case_scope is not None:
+                    scoped_by_identity = {
+                        identity: record
+                        for identity, record in scoped_by_identity.items()
+                        if _matches_case_scope_identity(identity, case_scope)
+                    }
             if normalized_institute_id is None and case_scope is None:
                 scoped_by_identity = {
                     identity: record
@@ -2691,7 +2707,12 @@ class WorkstationAggregationService:
 
             effective_case_scope = case_scope
             effective_institute_id = normalized_institute_id
-            if _is_institute_case_scope(case_scope):
+            if _is_ordinary_browse_scope(case_scope):
+                scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
+                if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
+                    return []
+                effective_institute_id = None
+            elif _is_institute_case_scope(case_scope):
                 scope_inst = _safe_text(getattr(case_scope, "institute_id", None)).strip() or None
                 if effective_institute_id and scope_inst and effective_institute_id != scope_inst:
                     return []
