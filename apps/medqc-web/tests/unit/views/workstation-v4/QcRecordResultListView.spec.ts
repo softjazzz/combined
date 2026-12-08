@@ -786,6 +786,7 @@ describe('QcRecordResultListView', () => {
       params: {
         institute_id: 'H', patient_id: 'P', visit_id: 'V-not-run',
         source_view: 'current', view: 'full', include_clinical_surgery: true,
+        include_senior_directory_time: true,
       },
     }))
     expect(reader.props('jobId')).toBeUndefined()
