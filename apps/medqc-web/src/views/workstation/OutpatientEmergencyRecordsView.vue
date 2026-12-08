@@ -423,7 +423,11 @@ const openDetail = async (record: AdminRecordItem) => {
   detailVisible.value = true
   detailLoading.value = true
   try {
-    const res = await getRecordDetail(recordId)
+    const res = await getRecordDetail(recordId, {
+      institute_id: record.institute_id,
+      patient_id: record.patient_id,
+      visit_id: record.visit_id,
+    })
     if (res.success) {
       detailData.value = (res.data as Record<string, unknown>) || {}
       return

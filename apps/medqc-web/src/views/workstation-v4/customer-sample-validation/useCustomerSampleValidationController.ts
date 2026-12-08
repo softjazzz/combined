@@ -218,6 +218,9 @@ export function useCustomerSampleValidationController() {
   const reviewDrawerRecord = ref<{
     id: string
     record_id: string
+    institute_id?: string
+    patient_id?: string
+    visit_id?: string
     patient_name?: string
     department?: string
     discharge_date?: string

@@ -24,6 +24,7 @@ from ..storage.memory import medical_records_db
 from ..core.settings import get_settings
 from ..database.connection import DB_SCHEMA_MODE, SessionLocal, engine
 from ..database.models.cdm import AdmissionRecord, DischargeRecord, MedicalRecordFrontpage
+_INITIAL_SESSION_LOCAL = SessionLocal
 from ..database.models.qc import QCDefect, QCResultBiz
 from ..services.bundles.emr_view import build_documents_tree, load_bundle_documents
 from ..services.sample_validation_rule_sets import WORKSPACE_BATCH_DRAFT_IDS
@@ -213,14 +214,38 @@ def _safe_json_loads(value: Any, default: Any) -> Any:
         return default
 
 
+def _resolve_session_factory():
+    """优先尊重测试对本模块 SessionLocal 的显式替身，否则动态读取连接模块的 SessionLocal。"""
+    if SessionLocal is not _INITIAL_SESSION_LOCAL:
+        return SessionLocal
+    from ..database import connection as db_connection
+
+    return db_connection.SessionLocal
+
+
 def _resolve_visit_identity(record_id: str) -> Dict[str, str]:
     """单号仅在所有可用临床来源共同证明唯一完整三坐标时解析成功。"""
-    if SessionLocal is None:
+    if SessionLocal is _INITIAL_SESSION_LOCAL:
+        from ..database import clinical_connection
+
+        if clinical_connection.configured():
+            try:
+                from ..services.clinical_case_catalog import resolve_identity
+
+                resolved = resolve_identity(record_id)
+                keys = ("institute_id", "patient_id", "visit_id")
+                identity = {k: str(resolved.get(k) or "").strip() for k in keys}
+                return identity if all(identity.values()) else {}
+            except Exception as exc:
+                logger.warning("独立临床库解析病历唯一身份失败（%s）", type(exc).__name__)
+                return {}
+    factory = _resolve_session_factory()
+    if factory is None:
         return {}
     keys = ("institute_id", "patient_id", "visit_id")
     identities = set()
     try:
-        with SessionLocal() as session:
+        with factory() as session:
             for model in (MedicalRecordFrontpage, DischargeRecord, AdmissionRecord):
                 rows = (
                     clinical_query(session, model)
@@ -242,6 +267,63 @@ def _resolve_visit_identity(record_id: str) -> Dict[str, str]:
         logger.warning("解析病历唯一身份失败（%s）", type(exc).__name__)
         return {}
     return dict(zip(keys, next(iter(identities)))) if len(identities) == 1 else {}
+
+
+def _verify_case_identity_in_cdm(institute_id: str, patient_id: str, visit_id: str) -> bool:
+    """核验显式传入的三坐标是否在临床源表中真实存在，防止伪造坐标或放行机构不明病例。"""
+    if not all((institute_id, patient_id, visit_id)):
+        return False
+    if any(value != value.strip() for value in (institute_id, patient_id, visit_id)):
+        return False
+    if SessionLocal is _INITIAL_SESSION_LOCAL:
+        from ..database import clinical_connection
+
+        if clinical_connection.configured():
+            try:
+                from sqlalchemy import select
+                from ..services.clinical_case_catalog import catalog
+
+                source = catalog(clinical_connection.get_engine(), include_frontpage=True)
+                with clinical_connection.get_engine().connect() as conn:
+                    hit = conn.execute(
+                        select(source.c.visit_id)
+                        .where(
+                            source.c.institute_id == institute_id,
+                            source.c.patient_id == patient_id,
+                            source.c.visit_id == visit_id,
+                        )
+                        .limit(1)
+                    ).first()
+                return hit is not None
+            except Exception as exc:
+                logger.warning("独立临床库核验病历三坐标失败（%s）", type(exc).__name__)
+                return False
+    factory = _resolve_session_factory()
+    if factory is None:
+        return False
+    try:
+        with factory() as session:
+            for model in (MedicalRecordFrontpage, AdmissionRecord, DischargeRecord):
+                try:
+                    hit = (
+                        clinical_query(session, model)
+                        .with_entities(model.visit_id)
+                        .filter(
+                            model.institute_id == institute_id,
+                            model.patient_id == patient_id,
+                            model.visit_id == visit_id,
+                        )
+                        .limit(1)
+                        .first()
+                    )
+                except Exception:
+                    continue
+                if hit is not None:
+                    return True
+    except Exception as exc:
+        logger.warning("核验病历三坐标失败（%s）", type(exc).__name__)
+        return False
+    return False
 
 
 def _load_bundle_payload_for_record(record_id: str, *, authorized_identity=None) -> Dict[str, Any]:
@@ -616,7 +698,10 @@ def _map_canonical_item_to_review_item(
 
 
 def _load_luxian_0609_review_items_from_canonical(
-    record_id: str, *, authorize_identity: Callable[[tuple[str, str, str]], None],
+    record_id: str,
+    *,
+    authorize_identity: Callable[[tuple[str, str, str]], None],
+    authorized_identity: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """0609 单病历复核项的唯一正式读取入口：只交付已发布 Canonical 结果。
 
@@ -633,16 +718,24 @@ def _load_luxian_0609_review_items_from_canonical(
         logger.warning("加载 0609 Canonical 读取依赖失败（%s）", type(exc).__name__)
         return dict(empty)
 
-    try:
-        identity, state = _resolve_luxian_0609_identity(
-            record_id, rule_set_key=LUXIAN_0609_RULE_SET_KEY, rule_set_version=RULE_SET_VERSION
-        )
-    except Exception as exc:
-        # 数据库异常可能包含 SQL 绑定参数，只记录异常类型。
-        logger.warning("核对 0609 病历身份失败（%s）", type(exc).__name__)
-        return {**empty, "state": "technical_error"}
-    if identity is None:
-        return {**empty, "state": state}
+    explicit_tuple = (
+        tuple(str(authorized_identity.get(k) or "").strip() for k in ("institute_id", "patient_id", "visit_id"))
+        if isinstance(authorized_identity, dict)
+        else ()
+    )
+    if len(explicit_tuple) == 3 and all(explicit_tuple):
+        identity = explicit_tuple
+    else:
+        try:
+            identity, state = _resolve_luxian_0609_identity(
+                record_id, rule_set_key=LUXIAN_0609_RULE_SET_KEY, rule_set_version=RULE_SET_VERSION
+            )
+        except Exception as exc:
+            # 数据库异常可能包含 SQL 绑定参数，只记录异常类型。
+            logger.warning("核对 0609 病历身份失败（%s）", type(exc).__name__)
+            return {**empty, "state": "technical_error"}
+        if identity is None:
+            return {**empty, "state": state}
 
     institute_id, patient_id, visit_id = identity
     # 身份解析不等于授权；未通过的请求不能进入 Canonical 结果查询。
@@ -1413,6 +1506,9 @@ async def get_final_records(
 async def get_record_qc_detail(
     request: Request,
     record_id: str,
+    institute_id: Optional[str] = None,
+    patient_id: Optional[str] = None,
+    visit_id: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
 ):
     """
@@ -1430,10 +1526,24 @@ async def get_record_qc_detail(
       exists: bool
     }
     """
+    for raw_coord in (institute_id, patient_id, visit_id):
+        if raw_coord is not None and raw_coord != raw_coord.strip():
+            raise HTTPException(403, "病历三坐标参数无效")
+    if visit_id and visit_id != record_id:
+        raise HTTPException(403, "病历路径与三坐标不符")
+    explicit_coordinates = (
+        {"institute_id": institute_id, "patient_id": patient_id, "visit_id": record_id}
+        if (institute_id and patient_id)
+        else None
+    )
+
     own_identity = getattr(request.state, "doctor_case_identity", None)
     authorized_identity = own_identity or None
     if own_identity:
         # 由全局医生病例归属守卫赋值，不来自请求参数；完整三坐标必须一致。
+        for coord_key, coord_val in (("institute_id", institute_id), ("patient_id", patient_id), ("visit_id", visit_id)):
+            if coord_val and coord_val != own_identity.get(coord_key):
+                raise HTTPException(403, "病历三坐标与授权范围不符")
         def authorize_identity(identity):
             if tuple(own_identity.get(key) for key in ("institute_id", "patient_id", "visit_id")) != identity:
                 raise HTTPException(403, "仅可查看本人名下病历")
@@ -1447,11 +1557,30 @@ async def get_record_qc_detail(
             ) != identity:
                 raise HTTPException(403, "病历完整身份与授权范围不一致")
         if institute_scope is not None:
-            authorized_identity = _resolve_visit_identity(record_id)
-            check_saved_result_institute(institute_scope, authorized_identity.get("institute_id"))
+            if explicit_coordinates is not None:
+                check_saved_result_institute(
+                    institute_scope,
+                    explicit_coordinates["institute_id"],
+                    visit_id=record_id,
+                    patient_id=explicit_coordinates["patient_id"],
+                )
+                if not _verify_case_identity_in_cdm(
+                    explicit_coordinates["institute_id"],
+                    explicit_coordinates["patient_id"],
+                    record_id,
+                ):
+                    raise HTTPException(403, "病历完整身份与授权范围不一致")
+                authorized_identity = dict(explicit_coordinates)
+            else:
+                authorized_identity = _resolve_visit_identity(record_id)
+                check_saved_result_institute(institute_scope, authorized_identity.get("institute_id"))
+                for coord_key, coord_val in (("institute_id", institute_id), ("patient_id", patient_id)):
+                    if coord_val and coord_val != authorized_identity.get(coord_key):
+                        raise HTTPException(403, "病历完整身份与授权范围不一致")
     # 单号旧表、内存和全局批任务缺少可验证三坐标，不能把当前CDM身份补给它们。
     # 作用域管理账号与医生只读取绑定完整授权身份的bundle和Canonical。
     allow_legacy = authorized_identity is None
+    bundle_identity = authorized_identity or explicit_coordinates
     supabase = get_supabase() if allow_legacy else None
     settings = get_settings()
 
@@ -1573,8 +1702,8 @@ async def get_record_qc_detail(
                 payload["exists"] = True
 
         bundle_payload = (
-            _load_bundle_payload_for_record(record_id, authorized_identity=authorized_identity)
-            if authorized_identity else _load_bundle_payload_for_record(record_id)
+            _load_bundle_payload_for_record(record_id, authorized_identity=bundle_identity)
+            if bundle_identity else _load_bundle_payload_for_record(record_id)
         )
         bundle_docs = list(bundle_payload.get("documents") or [])
         if _should_prefer_bundle_documents(payload["documents"]["raw_documents"], bundle_docs):
@@ -1588,9 +1717,16 @@ async def get_record_qc_detail(
         if not payload["defects"]:
             # 正式 0609 结果只从已发布 Canonical Envelope 读取；raw items_json
             # 仅保留给非 0609 legacy 规则集。
-            canonical_payload = _load_luxian_0609_review_items_from_canonical(
-                record_id, authorize_identity=authorize_identity,
-            )
+            if explicit_coordinates is not None:
+                canonical_payload = _load_luxian_0609_review_items_from_canonical(
+                    record_id,
+                    authorize_identity=authorize_identity,
+                    authorized_identity=bundle_identity,
+                )
+            else:
+                canonical_payload = _load_luxian_0609_review_items_from_canonical(
+                    record_id, authorize_identity=authorize_identity,
+                )
             canonical_items = list(canonical_payload.get("review_items") or [])
             canonical_state = _controlled_review_state(canonical_payload.get("state"))
             if canonical_items:
