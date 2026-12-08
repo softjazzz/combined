@@ -373,20 +373,28 @@ def main():
         # 正式任务创建仍保留NULL表示尚无结果；只建合成元数据，不执行质控。
         os.environ.update({k: v for k, v in cfg.items() if v is not None})
         sys.path.insert(0, str(args.root / "current/backend"))
+        from app.database import clinical_connection as clinical
         from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
 
-        created = CustomQCWorkspaceService().create_batch_job(
-            draft={
-                "id": "synthetic-draft",
-                "rule_code": "SYNTHETIC",
-                "name": "synthetic",
-            },
-            created_by=owner,
-            scope="final",
-            filters={},
-            record_ids=[],
-            total_records=0,
-        )
+        synthetic_source = {
+            "id": "independent_cdm",
+            "version": 1,
+            "name": "synthetic-smoke",
+            "binding": "cdm-read-v1:synthetic-smoke",
+        }
+        with clinical.selected(synthetic_source):
+            created = CustomQCWorkspaceService().create_batch_job(
+                draft={
+                    "id": "synthetic-draft",
+                    "rule_code": "SYNTHETIC",
+                    "name": "synthetic",
+                },
+                created_by=owner,
+                scope="final",
+                filters={},
+                record_ids=[],
+                total_records=0,
+            )
         assert created["status"] == "queued" and created["items"] == []
         with conn.cursor() as cur:
             cur.execute(
