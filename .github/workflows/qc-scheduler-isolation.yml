@@ -65,6 +65,7 @@ jobs:
           -B scripts/run_qc_scheduler_tests.py --profile offline
           tests/unit/test_clinical_sources.py tests/unit/test_latest_full_record_result.py
           tests/unit/test_workstation_query_service.py tests/unit/test_doctor_case_scope.py
+          tests/unit/test_workstation_qc_home_period_stats.py
           tests/unit/test_current_document_view.py tests/unit/test_current_frontpage_view.py
           tests/unit/test_workspace_metadata_readonly.py
       - name: M2 synthetic Outbox and Worker delivery

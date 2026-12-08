@@ -52,6 +52,7 @@
           type="button"
           class="qc-period-head__link"
           data-testid="period-open-analytics"
+          title="完整分析页按质控事件累计，与本卡片按病历最新结果去重口径略有差异"
           :disabled="!canOpenFullAnalytics"
           @click="openFullAnalytics"
         >
@@ -408,12 +409,14 @@ const canOpenFullAnalytics = computed(() => {
 
 const subtitleText = computed(() => {
   if (!stats.value) {
-    return period.value === 'today' ? '按质控完成时间统计今日完成情况' : '按质控完成时间统计近7天完成情况'
+    return period.value === 'today'
+      ? '按质控完成时间统计今日完成情况（完整分析按质控事件统计）'
+      : '按质控完成时间统计近7天完成情况（完整分析按质控事件统计）'
   }
   const { date_from, date_to, department } = stats.value.scope
   const rangeText = date_from === date_to ? date_from : `${date_from} 至 ${date_to}`
   const deptText = department || '全部科室'
-  return `${rangeText} / 按质控完成时间 / ${deptText}`
+  return `${rangeText} / 按质控完成时间 / ${deptText}（完整分析按质控事件统计）`
 })
 
 const recordMetaText = computed(() => {

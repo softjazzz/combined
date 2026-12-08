@@ -1817,6 +1817,73 @@ class WorkstationAggregationService:
             "bucket_stats": bucket_stats,
         }
 
+    def _load_scoped_luxian_home_records(
+        self,
+        session: Session,
+        *,
+        department: Optional[str],
+        keyword: Optional[str] = None,
+        institute_id: Optional[str] = None,
+        case_scope=None,
+    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        """加载并按机构、病例范围、合成测试院区与科室统一过滤首页权威病历集。"""
+
+        normalized_department = _normalized_department_filter(department)
+        normalized_institute_id = _safe_text(institute_id).strip() or None
+        from ..medical_records.query_service import SYNTHETIC_TEST_INSTITUTE_IDS
+
+        if case_scope is not None and hasattr(case_scope, "require_filters"):
+            case_scope.require_filters(normalized_department, None)
+
+        load_kwargs: Dict[str, Any] = {
+            "department": None,
+            "keyword": keyword,
+        }
+        if case_scope is not None:
+            load_kwargs["case_scope"] = case_scope
+        if normalized_institute_id is not None:
+            load_kwargs["institute_id"] = normalized_institute_id
+
+        scoped_records = self._load_luxian_home_records(session, **load_kwargs)
+        if normalized_institute_id is not None:
+            scoped_records = [
+                record
+                for record in scoped_records
+                if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
+            ]
+        if case_scope is not None:
+            scoped_records = [
+                record
+                for record in scoped_records
+                if _matches_case_scope_identity(
+                    (
+                        _safe_text(record.get("institute_id")).strip(),
+                        _safe_text(record.get("patient_id")).strip(),
+                        _safe_text(record.get("visit_id")).strip(),
+                    ),
+                    case_scope,
+                    department=record.get("department"),
+                )
+            ]
+        if normalized_institute_id is None and case_scope is None:
+            scoped_records = [
+                record
+                for record in scoped_records
+                if _safe_text(record.get("institute_id")).strip()
+                not in SYNTHETIC_TEST_INSTITUTE_IDS
+            ]
+
+        if normalized_department is not None:
+            filtered_records = [
+                record
+                for record in scoped_records
+                if _normalized_department_label(record.get("department"))
+                == normalized_department
+            ]
+        else:
+            filtered_records = scoped_records
+        return scoped_records, filtered_records
+
     def get_luxian_0609_home_period_stats(
         self,
         *,
@@ -1828,13 +1895,16 @@ class WorkstationAggregationService:
         completed_from: Optional[datetime] = None,
         completed_to: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """管理员质控首页「今日 / 近7天」周期统计，复用首页权威摘要链与分析事件作业量。"""
+        """管理员质控首页「今日 / 近7天」周期统计，复用首页权威摘要链与分析事件作业量。
+
+        注：`now`、`completed_from`、`completed_to` 为内部及单测专用参数（用于固定时钟与
+        全历史等价性验收），HTTP 路由不对外暴露自定义时间窗。
+        """
 
         if period not in {"today", "last_7d"}:
             raise ValueError("period 仅支持 today 或 last_7d")
         normalized_department = _normalized_department_filter(department)
         normalized_institute_id = _safe_text(institute_id).strip() or None
-        from ..medical_records.query_service import SYNTHETIC_TEST_INSTITUTE_IDS
 
         if case_scope is not None and hasattr(case_scope, "require_filters"):
             case_scope.require_filters(normalized_department, None)
@@ -1910,53 +1980,13 @@ class WorkstationAggregationService:
 
         session: Session = self._session_factory()
         try:
-            load_kwargs: Dict[str, Any] = {
-                "department": None,
-                "keyword": None,
-            }
-            if case_scope is not None:
-                load_kwargs["case_scope"] = case_scope
-            if normalized_institute_id is not None:
-                load_kwargs["institute_id"] = normalized_institute_id
-
-            scoped_records = self._load_luxian_home_records(session, **load_kwargs)
-            if normalized_institute_id is not None:
-                scoped_records = [
-                    record
-                    for record in scoped_records
-                    if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
-                ]
-            if case_scope is not None:
-                scoped_records = [
-                    record
-                    for record in scoped_records
-                    if _matches_case_scope_identity(
-                        (
-                            _safe_text(record.get("institute_id")).strip(),
-                            _safe_text(record.get("patient_id")).strip(),
-                            _safe_text(record.get("visit_id")).strip(),
-                        ),
-                        case_scope,
-                        department=record.get("department"),
-                    )
-                ]
-            if normalized_institute_id is None and case_scope is None:
-                scoped_records = [
-                    record
-                    for record in scoped_records
-                    if _safe_text(record.get("institute_id")).strip()
-                    not in SYNTHETIC_TEST_INSTITUTE_IDS
-                ]
-
-            if normalized_department is not None:
-                records = [
-                    record
-                    for record in scoped_records
-                    if _normalized_department_label(record.get("department"))
-                    == normalized_department
-                ]
-            else:
-                records = scoped_records
+            _, records = self._load_scoped_luxian_home_records(
+                session,
+                department=normalized_department,
+                keyword=None,
+                institute_id=normalized_institute_id,
+                case_scope=case_scope,
+            )
 
             record_refs = [
                 {
@@ -2147,48 +2177,13 @@ class WorkstationAggregationService:
 
         normalized_department = _normalized_department_filter(department)
         normalized_institute_id = _safe_text(institute_id).strip() or None
-        from ..medical_records.query_service import SYNTHETIC_TEST_INSTITUTE_IDS
-
-        if case_scope is not None and hasattr(case_scope, "require_filters"):
-            case_scope.require_filters(normalized_department, None)
-
-        load_kwargs: Dict[str, Any] = {
-            "department": None,
-            "keyword": keyword,
-        }
-        if case_scope is not None:
-            load_kwargs["case_scope"] = case_scope
-        if normalized_institute_id is not None:
-            load_kwargs["institute_id"] = normalized_institute_id
-
-        scoped_records = self._load_luxian_home_records(session, **load_kwargs)
-        if normalized_institute_id is not None:
-            scoped_records = [
-                record
-                for record in scoped_records
-                if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
-            ]
-        if case_scope is not None:
-            scoped_records = [
-                record
-                for record in scoped_records
-                if _matches_case_scope_identity(
-                    (
-                        _safe_text(record.get("institute_id")).strip(),
-                        _safe_text(record.get("patient_id")).strip(),
-                        _safe_text(record.get("visit_id")).strip(),
-                    ),
-                    case_scope,
-                    department=record.get("department"),
-                )
-            ]
-        if normalized_institute_id is None and case_scope is None:
-            scoped_records = [
-                record
-                for record in scoped_records
-                if _safe_text(record.get("institute_id")).strip()
-                not in SYNTHETIC_TEST_INSTITUTE_IDS
-            ]
+        scoped_records, records = self._load_scoped_luxian_home_records(
+            session,
+            department=normalized_department,
+            keyword=keyword,
+            institute_id=normalized_institute_id,
+            case_scope=case_scope,
+        )
 
         # 科室下拉选项必须来自科室筛选前的当前范围病历，避免选中单个科室后抹去其他选项。
         department_options = sorted(
@@ -2197,15 +2192,6 @@ class WorkstationAggregationService:
                 for record in scoped_records
             }
         )
-        if normalized_department is not None:
-            records = [
-                record
-                for record in scoped_records
-                if _normalized_department_label(record.get("department"))
-                == normalized_department
-            ]
-        else:
-            records = scoped_records
         record_refs = [
             {
                 "institute_id": _safe_text(record.get("institute_id")).strip(),
