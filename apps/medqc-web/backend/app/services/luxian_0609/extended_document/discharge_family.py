@@ -1798,12 +1798,16 @@ async def execute_discharge_family(
                         )
                         extractions.append(discharge_approval_extraction)
                         if discharge_approval_extraction.state == "ready":
+                            assertions_by_id = {
+                                assertion.local_doc_id: assertion
+                                for assertion in discharge_approval_extraction.assertions
+                            }
                             extracted_candidates = tuple(
                                 (source_key, row, row_time, assertion)
-                                for (source_key, row, row_time, _text), assertion in zip(
-                                    semantic_candidates,
-                                    discharge_approval_extraction.assertions,
+                                for index, (source_key, row, row_time, _text) in enumerate(
+                                    semantic_candidates, start=1
                                 )
+                                if (assertion := assertions_by_id.get(f"doc_{index:02d}")) is not None
                             )
                             passage_spans = tuple(
                                 (source_key, version, *assertion.source_span)
@@ -1852,6 +1856,10 @@ async def execute_discharge_family(
                                     ),
                                 )
                         elif discharge_approval_extraction.state == "technical_error":
+                            # 08-02-02 规则合同（luxian_0609_rule_master_v1 / engine_judgment_v1）
+                            # 仅定义窗口内文书完整核验后的合规/不合规口径，未授权在同批存在补核失败文书
+                            # （failed_doc_ids 非空）时仅凭其他已核验断言（assertions）自行推定合规；
+                            # 因此保留 technical_error 待复核/重跑，新口径须按规则总表要求单独确认验收。
                             final_state = "technical_error"
                             reason_code = discharge_approval_extraction.reason_code
                             approval_resolution_blocked = True

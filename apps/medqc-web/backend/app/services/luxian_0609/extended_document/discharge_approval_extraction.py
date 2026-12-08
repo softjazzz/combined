@@ -96,6 +96,7 @@ class DischargeApprovalExtraction:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    failed_doc_ids: tuple[str, ...] = ()
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -651,8 +652,13 @@ async def _extract_discharge_approval_once(
     )
     if sum(len(item.text) for item in safe_documents) > MAX_TEXT_CHARS:
         return DischargeApprovalExtraction("data_gap", "source_truncated")
+    validated_ids = tuple(item.local_doc_id for item in validated)
     if llm_client is None:
-        return DischargeApprovalExtraction("technical_error", "model_transport_error")
+        return DischargeApprovalExtraction(
+            "technical_error",
+            "model_transport_error",
+            failed_doc_ids=validated_ids,
+        )
     started = perf_counter()
     try:
         passages = (
@@ -701,6 +707,7 @@ async def _extract_discharge_approval_once(
             "model_timeout" if is_timeout else classify_luxian_0609_llm_call_failure(error),
             llm_call_count=1,
             api_time=perf_counter() - started,
+            failed_doc_ids=validated_ids,
         )
     usage_values = (0, 0, 0)
     api_time = perf_counter() - started
@@ -745,6 +752,7 @@ async def _extract_discharge_approval_once(
             completion_tokens=usage_values[1],
             total_tokens=usage_values[2],
             api_time=api_time,
+            failed_doc_ids=validated_ids,
         )
     return DischargeApprovalExtraction(
         "ready",
@@ -806,17 +814,29 @@ async def extract_discharge_approval(
     pending_ids = instruction_ids | role_ids | condition_ids
     if pending_ids:
         # 标题或混合主体不能直接反推“未同意”；其他已核验文书不重复抽取。
+        pending_documents = tuple(item for item in documents if item.local_doc_id in pending_ids)
         repaired = await _extract_discharge_approval_once(
-            tuple(item for item in documents if item.local_doc_id in pending_ids),
+            pending_documents,
             llm_client, instruction_correction=bool(instruction_ids),
             role_correction=bool(role_ids), condition_correction=bool(condition_ids), numbered_passages=numbered_passages,
         )
-        by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
+        if repaired.state == "ready":
+            by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
+            merged_assertions = tuple(
+                by_id.get(assertion.local_doc_id, assertion) for assertion in result.assertions
+            )
+            failed_doc_ids: tuple[str, ...] = ()
+        else:
+            # 补核失败时保留首轮已核验（不在 pending_ids 内）的断言，并显式记录补核失败文书，
+            # 让下游能明确区分“已核验文书”与“补核失败文书”，同时不把未通过复核的文书混入已核验断言。
+            merged_assertions = tuple(
+                assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
+            )
+            failed_doc_ids = tuple(item.local_doc_id for item in pending_documents)
         result = replace(
             repaired,
-            assertions=(tuple(
-                by_id.get(assertion.local_doc_id, assertion) for assertion in result.assertions
-            ) if repaired.state == "ready" else ()),
+            assertions=merged_assertions,
+            failed_doc_ids=failed_doc_ids,
             llm_call_count=result.llm_call_count + repaired.llm_call_count,
             prompt_tokens=result.prompt_tokens + repaired.prompt_tokens,
             completion_tokens=result.completion_tokens + repaired.completion_tokens,
@@ -824,11 +844,27 @@ async def extract_discharge_approval(
             api_time=result.api_time + repaired.api_time,
         )
     if numbered_passages and result.state == "ready":
-        for assertion in result.assertions:
-            if _approval_passage_lacks_disposition(assertion):
-                logger.warning(
-                    "LX0609 discharge_approval_rejected reason=approval_passage_lacks_disposition local_doc_id=%s",
-                    assertion.local_doc_id,
-                )
-                return replace(result, state="technical_error", reason_code="model_invalid_output", assertions=())
+        invalid_ids = {
+            assertion.local_doc_id
+            for assertion in result.assertions
+            if _approval_passage_lacks_disposition(assertion)
+        }
+        if invalid_ids:
+            for assertion in result.assertions:
+                if assertion.local_doc_id in invalid_ids:
+                    logger.warning(
+                        "LX0609 discharge_approval_rejected reason=approval_passage_lacks_disposition local_doc_id=%s",
+                        assertion.local_doc_id,
+                    )
+            return replace(
+                result,
+                state="technical_error",
+                reason_code="model_invalid_output",
+                assertions=tuple(
+                    assertion for assertion in result.assertions if assertion.local_doc_id not in invalid_ids
+                ),
+                failed_doc_ids=tuple(
+                    item.local_doc_id for item in documents if item.local_doc_id in invalid_ids
+                ),
+            )
     return result
