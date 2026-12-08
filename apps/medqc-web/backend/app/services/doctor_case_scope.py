@@ -560,10 +560,41 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
                 parameters["visit_id"],
             )
             return
+        if path.startswith("/api/medical-records/frontpage-sheet/"):
+            patient_id = parameters.get("patient_id")
+            visit_id = parameters.get("visit_id")
+            query_institute = request.query_params.get("institute_id")
+            if patient_id and visit_id and query_institute:
+                identity = await run_in_threadpool(
+                    scope.require_case,
+                    query_institute,
+                    patient_id,
+                    visit_id,
+                )
+            else:
+                identity = await run_in_threadpool(
+                    resolve_record_identity, scope, str(visit_id or ""),
+                )
+                if patient_id and patient_id != identity["patient_id"]:
+                    raise HTTPException(403, forbidden_case_detail)
+            if (
+                (patient_id and patient_id != identity["patient_id"])
+                or (visit_id and visit_id != identity["visit_id"])
+            ):
+                raise HTTPException(403, "病历路径与三坐标不符")
+            for key, value in identity.items():
+                query_value = request.query_params.get(key)
+                if (
+                    query_value is not None
+                    and (key != "institute_id" or query_value != "")
+                    and query_value != value
+                ):
+                    raise HTTPException(403, "病历三坐标与授权范围不符")
+            request.state.doctor_case_identity = identity
+            return
         if path.startswith((
             "/api/medical-records/documents/",
             "/api/medical-records/frontpage-by-mr/",
-            "/api/medical-records/frontpage-sheet/",
         )):
             key = parameters.get("mr_no") or parameters.get("visit_id")
             identity = await run_in_threadpool(resolve_record_identity, scope, str(key or ""))

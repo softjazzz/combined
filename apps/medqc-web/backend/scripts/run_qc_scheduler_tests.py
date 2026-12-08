@@ -140,7 +140,10 @@ SUITES: dict[str, tuple[str, ...]] = {
         "tests/unit/test_llm_observability.py",
         "tests/unit/test_llm_dispatch_routing.py",
     ),
-    "m2-infra": ("tests/infra/test_qc_m2_real_infra.py",),
+    "m2-infra": (
+        "tests/infra/test_qc_m2_real_infra.py",
+        "tests/integration/test_frontpage_sheet_scope_pg.py",
+    ),
     "m0-isolation": (
         "tests/unit/test_qc_scheduler_isolation.py",
         "tests/unit/test_qc_infra_isolation.py",

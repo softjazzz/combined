@@ -98,9 +98,20 @@ def _get_frontpage_sheet_sync(request: Request, patient_id: str, visit_id: str):
     try:
         identity = getattr(request.state, "doctor_case_identity", None)
         institute = request.query_params.get("institute_id")
-        if identity and institute and institute != identity["institute_id"]:
+        query_patient_id = request.query_params.get("patient_id")
+        query_visit_id = request.query_params.get("visit_id")
+        if (
+            (query_patient_id is not None and query_patient_id != patient_id)
+            or (query_visit_id is not None and query_visit_id != visit_id)
+        ):
             raise HTTPException(403, "clinical_case_identity_forbidden")
         if identity:
+            if (
+                (institute and institute != identity["institute_id"])
+                or (identity.get("patient_id") and identity["patient_id"] != patient_id)
+                or (identity.get("visit_id") and identity["visit_id"] != visit_id)
+            ):
+                raise HTTPException(403, "clinical_case_identity_forbidden")
             institute = identity["institute_id"]
         else:
             current_user = _resolve_request_user(request)
@@ -108,7 +119,8 @@ def _get_frontpage_sheet_sync(request: Request, patient_id: str, visit_id: str):
                 raise HTTPException(401, "Authentication required")
             scope = inspect_institute_scope(current_user)
             if scope.kind == "global":
-                pass
+                if institute and institute != institute.strip():
+                    raise HTTPException(403, "clinical_case_identity_forbidden")
             elif scope.kind == "institute" and scope.institute_id:
                 if institute and institute != scope.institute_id:
                     raise HTTPException(403, "clinical_case_identity_forbidden")

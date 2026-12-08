@@ -14,4 +14,5 @@ def main(manifest: str) -> int:
         return pytest.main([
             "--confcutdir=tests/infra", "-q", "--tb=short", "-o", "addopts=",
             "tests/infra/test_qc_m2_real_infra.py",
+            "tests/integration/test_frontpage_sheet_scope_pg.py",
         ])

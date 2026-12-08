@@ -350,3 +350,149 @@ def test_sheet_export_filters_all_clinical_components_by_authorized_institute(cl
     assert response.status_code == 200
     assert "本人" in response.text
     assert "外院" not in response.text
+
+
+def test_frontpage_sheet_three_key_authorizes_same_hospital_and_rejects_foreign_or_mismatch(
+    client, database, monkeypatch
+):
+    from app.routers import medical_records_export
+
+    with database() as session:
+        for id_, name, institute, department, role in (
+            ("dept-a", "合成质控员", "H-A", "内科", "dept_qc"),
+            ("qc-manager-a", "合成质控经理", "H-A", "内科", "qc_manager"),
+            ("qc-manager-unbound", "合成无院区经理", None, "内科", "qc_manager"),
+        ):
+            session.add(
+                SysUser(
+                    id=id_,
+                    username=id_,
+                    display_name=name,
+                    institute_id=institute,
+                    department=department,
+                    role=role,
+                    roles_json=json.dumps([role]),
+                    is_active=True,
+                )
+            )
+        session.commit()
+        connection = session.connection().execution_options(schema_translate_map={None: "cdm"})
+        connection.execute(
+            MR.__table__.insert().values(
+                institute_id="",
+                patient_id="P-noinst",
+                visit_id="V-noinst",
+                mr_no="MR-P-noinst",
+                name="无机构归属病例",
+                discharge_dept_name="内科",
+                admission_dept_name="内科",
+                attending_physician_sign="合成甲",
+                resident_physician_sign="其他",
+                admission_datetime=datetime(2026, 1, 1),
+                discharge_datetime=datetime(2026, 1, 3),
+            )
+        )
+        session.commit()
+
+    captured_calls: list[tuple[str, str, str | None]] = []
+
+    def fake_sheet(patient_id: str, visit_id: str, *, institute_id: str | None = None):
+        captured_calls.append((patient_id, visit_id, institute_id))
+        return {
+            "basic": {
+                "institute_id": institute_id,
+                "patient_id": patient_id,
+                "visit_id": visit_id,
+            },
+            "diagnoses": [],
+            "surgeries": [],
+            "cost": None,
+            "other_medical_info": {},
+        }
+
+    monkeypatch.setattr(medical_records_export, "get_frontpage_sheet", fake_sheet)
+
+    # 跨院同号（H-A 与 H-B 均存在 P-own/V-own）：携带本院 institute_id=H-A 时三类账号均放行并绑定 H-A
+    for actor in ("doctor-a", "dept-a", "qc-manager-a"):
+        captured_calls.clear()
+        resp = client.get(
+            "/api/medical-records/frontpage-sheet/P-own/V-own?institute_id=H-A",
+            headers={"Authorization": f"Bearer {actor}"},
+        )
+        assert resp.status_code == 200, f"{actor} expected 200, got {resp.status_code}: {resp.text}"
+        assert resp.json()["basic"] == {
+            "institute_id": "H-A",
+            "patient_id": "P-own",
+            "visit_id": "V-own",
+        }
+        assert captured_calls == [("P-own", "V-own", "H-A")]
+
+        # 外院 institute_id=H-B 全部 403，且不得触发底层首页读取
+        captured_calls.clear()
+        foreign = client.get(
+            "/api/medical-records/frontpage-sheet/P-own/V-own?institute_id=H-B",
+            headers={"Authorization": f"Bearer {actor}"},
+        )
+        assert foreign.status_code == 403, f"{actor} foreign institute must be 403"
+        assert captured_calls == []
+
+        # 三键查询参数与路径不一致或含空白 -> 403
+        for bad_query in (
+            "institute_id=H-A&patient_id=P-other",
+            "institute_id=H-A&visit_id=V-other",
+            "institute_id=H-A%20",
+            "institute_id=%20",
+        ):
+            captured_calls.clear()
+            mismatch = client.get(
+                f"/api/medical-records/frontpage-sheet/P-own/V-own?{bad_query}",
+                headers={"Authorization": f"Bearer {actor}"},
+            )
+            assert mismatch.status_code == 403, f"{actor} mismatch {bad_query} must be 403"
+            assert captured_calls == []
+
+    # 缺少 institute_id 且跨院撞号 -> doctor / dept_qc 保留歧义 403 拒绝
+    for actor in ("doctor-a", "dept-a"):
+        for url in (
+            "/api/medical-records/frontpage-sheet/P-own/V-own",
+            "/api/medical-records/frontpage-sheet/P-own/V-own?institute_id=",
+            "/api/medical-records/frontpage-sheet/P-wrong/V-own?institute_id=H-A",
+            "/api/medical-records/frontpage-sheet/P-noinst/V-noinst",
+            "/api/medical-records/frontpage-sheet/P-noinst/V-noinst?institute_id=H-A",
+        ):
+            captured_calls.clear()
+            denied = client.get(url, headers={"Authorization": f"Bearer {actor}"})
+            assert denied.status_code == 403, f"{actor} on {url} must be 403"
+            assert captured_calls == []
+
+    # 角色内最小范围不放宽：doctor 不可看同科同事，dept_qc 可看本科室同事但不可看外科学科
+    assert (
+        client.get(
+            "/api/medical-records/frontpage-sheet/P-colleague/V-colleague?institute_id=H-A",
+            headers={"Authorization": "Bearer doctor-a"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            "/api/medical-records/frontpage-sheet/P-colleague/V-colleague?institute_id=H-A",
+            headers={"Authorization": "Bearer dept-a"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/api/medical-records/frontpage-sheet/P-otherdept/V-otherdept?institute_id=H-A",
+            headers={"Authorization": "Bearer dept-a"},
+        ).status_code
+        == 403
+    )
+
+    # 无机构归属的 qc_manager 仍 fail-closed 403
+    assert (
+        client.get(
+            "/api/medical-records/frontpage-sheet/P-own/V-own?institute_id=H-A",
+            headers={"Authorization": "Bearer qc-manager-unbound"},
+        ).status_code
+        == 403
+    )
