@@ -4590,6 +4590,7 @@ class CustomQCWorkspaceService:
         rule_set_version: str = RULE_SET_VERSION,
         expected_rule_ids: Optional[Sequence[str]] = None,
         require_donghua_proof: bool = False,
+        allow_empty_with_donghua_proof: bool = False,
     ) -> Dict[str, Any]:
         """读取一份病历当前规则代次的唯一客户结果。
 
@@ -4609,7 +4610,10 @@ class CustomQCWorkspaceService:
         expected_rule_ids_for_count = request["expected_rule_ids_for_count"]
         session = _session()
         try:
-            candidates = self._luxian_0609_record_result_candidates(session, request)
+            rejected_by_source: List[str] = []
+            candidates = self._luxian_0609_record_result_candidates(
+                session, request, rejected_out=rejected_by_source,
+            )
             selection = select_latest_authoritative_record_result_job(
                 candidates,
                 record_id=request["visit_id"],
@@ -4618,7 +4622,11 @@ class CustomQCWorkspaceService:
                 prefer_full_scope=True,
             )
             if selection.state != "ready" or not isinstance(selection.job, dict):
-                if require_donghua_proof:
+                if require_donghua_proof and not (
+                    allow_empty_with_donghua_proof
+                    and not candidates
+                    and not rejected_by_source
+                ):
                     from fastapi import HTTPException
                     raise HTTPException(403, "缺少可核验的历史结果机构归属")
                 return _record_result_unselected(selection.state, selection.reason_code, expected_rule_ids_for_count)
@@ -4682,7 +4690,11 @@ class CustomQCWorkspaceService:
         }
 
     def _luxian_0609_record_result_candidates(
-        self, session: Session, request: Mapping[str, Any],
+        self,
+        session: Session,
+        request: Mapping[str, Any],
+        *,
+        rejected_out: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """按三坐标、规则版本与冻结范围列出可选轮次，只读轻量字段。"""
 
@@ -4787,9 +4799,6 @@ class CustomQCWorkspaceService:
             # 先用轻量身份与冻结范围选轮，只加载选中任务的结果大字段。
             candidate = _row_to_batch_job(dict(row))
             filters = candidate.get("filters") or {}
-            from .clinical_sources import job_matches
-            if not job_matches(filters, normalized_patient_id, normalized_visit_id):
-                continue
             saved_partial_attempt = bool(row.get("saved_partial_attempt"))
             if saved_partial_attempt:
                 if row["id"] in canonical_job_ids:
@@ -4798,6 +4807,11 @@ class CustomQCWorkspaceService:
                 candidate_refs = _saved_partial_candidate_case_refs(filters)
                 if not candidate_refs or case_ref not in candidate_refs:
                     continue
+            from .clinical_sources import job_matches
+            if not job_matches(filters, normalized_patient_id, normalized_visit_id):
+                if rejected_out is not None:
+                    rejected_out.append(str(row.get("id") or ""))
+                continue
             try:
                 scope = saved_record_rule_scope(filters, case_ref)
             except (ValueError, TypeError):
@@ -6330,6 +6344,7 @@ class CustomQCWorkspaceService:
         rule_set_key: str = LUXIAN_0609_RULE_SET_KEY,
         rule_set_version: str = RULE_SET_VERSION,
         require_donghua_proof: bool = False,
+        allow_empty_with_donghua_proof: bool = False,
     ) -> Dict[str, Any]:
         """单病历结果接口的唯一服务入口。"""
 
@@ -6341,6 +6356,11 @@ class CustomQCWorkspaceService:
             rule_set_version=rule_set_version,
             expected_rule_ids=expected_rule_ids,
             **({"require_donghua_proof": True} if require_donghua_proof else {}),
+            **(
+                {"allow_empty_with_donghua_proof": True}
+                if allow_empty_with_donghua_proof
+                else {}
+            ),
         )
 
     def get_previous_valid_luxian_0609_record_result(

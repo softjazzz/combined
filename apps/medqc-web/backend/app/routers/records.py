@@ -280,21 +280,42 @@ def _verify_case_identity_in_cdm(institute_id: str, patient_id: str, visit_id: s
 
         if clinical_connection.configured():
             try:
-                from sqlalchemy import select
-                from ..services.clinical_case_catalog import catalog
+                from sqlalchemy import MetaData, Table, inspect as sa_inspect, select
+                from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
+                from ..services.clinical_read import optional_frontpage_unavailable
 
-                source = catalog(clinical_connection.get_engine(), include_frontpage=False)
-                with clinical_connection.get_engine().connect() as conn:
-                    hit = conn.execute(
-                        select(source.c.visit_id)
-                        .where(
-                            source.c.institute_id == institute_id,
-                            source.c.patient_id == patient_id,
-                            source.c.visit_id == visit_id,
-                        )
-                        .limit(1)
-                    ).first()
-                return hit is not None
+                eng = clinical_connection.get_engine()
+                if eng is None:
+                    return False
+                inspector = sa_inspect(eng)
+                metadata = MetaData()
+                with eng.connect() as conn:
+                    for table_name in ("mr", "admission_record", "discharge_record", "inpat_registration"):
+                        if not inspector.has_table(table_name, schema="cdm"):
+                            continue
+                        try:
+                            tbl = Table(table_name, metadata, schema="cdm", autoload_with=eng)
+                            if not {"institute_id", "patient_id", "visit_id"} <= set(tbl.c.keys()):
+                                continue
+                            hit = conn.execute(
+                                select(tbl.c.visit_id)
+                                .where(
+                                    tbl.c.institute_id == institute_id,
+                                    tbl.c.patient_id == patient_id,
+                                    tbl.c.visit_id == visit_id,
+                                )
+                                .limit(1)
+                            ).first()
+                        except NoSuchTableError:
+                            continue
+                        except SQLAlchemyError as exc:
+                            if table_name == "mr" and optional_frontpage_unavailable(exc):
+                                conn.rollback()
+                                continue
+                            raise
+                        if hit is not None:
+                            return True
+                return False
             except Exception as exc:
                 logger.warning("独立临床库核验病历三坐标失败（%s）", type(exc).__name__)
                 return False
@@ -341,6 +362,10 @@ def _load_bundle_payload_for_record(record_id: str, *, authorized_identity=None)
             return payload
     except Exception as exc:
         logger.warning("从 bundle 加载病历文书失败: %s", exc)
+    from ..database import clinical_connection as _clinical_conn
+    if _clinical_conn.configured():
+        # 独立 CDM 模式下禁止回退到旧单库 public.final_record_bundle / running_record_bundle，防止跨来源串文书。
+        return {}
     if engine is None:
         return {}
 
@@ -750,6 +775,9 @@ def _load_luxian_0609_review_items_from_canonical(
         }
         if require_donghua_proof:
             query_kwargs["require_donghua_proof"] = True
+            # 联审详情在调用前已核验当前 CDM 归属回执；完全无历史任务的新病例可返回空结果，
+            # 只要存在任何不匹配来源或未通过冻结证明的历史任务仍严格 403。
+            query_kwargs["allow_empty_with_donghua_proof"] = True
         result = CustomQCWorkspaceService().get_latest_luxian_0609_record_result(
             **query_kwargs,
         )
@@ -1617,9 +1645,19 @@ async def get_record_qc_detail(
                 for coord_key, coord_val in (("institute_id", institute_id), ("patient_id", patient_id)):
                     if coord_val and coord_val != authorized_identity.get(coord_key):
                         raise HTTPException(403, "病历完整身份与授权范围不一致")
-    # 单号旧表、内存和全局批任务缺少可验证三坐标，不能把当前CDM身份补给它们。
-    # 作用域管理账号与医生只读取绑定完整授权身份的bundle和Canonical。
-    allow_legacy = authorized_identity is None
+    # 单号旧表、内存和全局批任务缺少可验证三坐标与来源绑定，不能把当前CDM身份补给它们。
+    # 独立CDM、显式三坐标请求、作用域管理账号与医生只读取绑定完整身份与所选来源的bundle和Canonical。
+    from ..database import clinical_connection as _clinical_conn
+    selected_source = getattr(getattr(request, "state", None), "clinical_source", None)
+    is_independent_cdm = bool(
+        (isinstance(selected_source, dict) and selected_source.get("id") == "independent_cdm")
+        or _clinical_conn.configured()
+    )
+    allow_legacy = (
+        authorized_identity is None
+        and explicit_coordinates is None
+        and not is_independent_cdm
+    )
     bundle_identity = authorized_identity or explicit_coordinates
     supabase = get_supabase() if allow_legacy else None
     settings = get_settings()
