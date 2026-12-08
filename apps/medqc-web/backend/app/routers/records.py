@@ -283,7 +283,7 @@ def _verify_case_identity_in_cdm(institute_id: str, patient_id: str, visit_id: s
                 from sqlalchemy import select
                 from ..services.clinical_case_catalog import catalog
 
-                source = catalog(clinical_connection.get_engine(), include_frontpage=True)
+                source = catalog(clinical_connection.get_engine(), include_frontpage=False)
                 with clinical_connection.get_engine().connect() as conn:
                     hit = conn.execute(
                         select(source.c.visit_id)
@@ -702,6 +702,7 @@ def _load_luxian_0609_review_items_from_canonical(
     *,
     authorize_identity: Callable[[tuple[str, str, str]], None],
     authorized_identity: Optional[Dict[str, str]] = None,
+    require_donghua_proof: bool = False,
 ) -> Dict[str, Any]:
     """0609 单病历复核项的唯一正式读取入口：只交付已发布 Canonical 结果。
 
@@ -741,12 +742,19 @@ def _load_luxian_0609_review_items_from_canonical(
     # 身份解析不等于授权；未通过的请求不能进入 Canonical 结果查询。
     authorize_identity(identity)
     try:
+        query_kwargs: Dict[str, Any] = {
+            "institute_id": institute_id,
+            "patient_id": patient_id,
+            "visit_id": visit_id,
+            "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+        }
+        if require_donghua_proof:
+            query_kwargs["require_donghua_proof"] = True
         result = CustomQCWorkspaceService().get_latest_luxian_0609_record_result(
-            institute_id=institute_id,
-            patient_id=patient_id,
-            visit_id=visit_id,
-            rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+            **query_kwargs,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("读取 0609 Canonical 结果失败（%s）", type(exc).__name__)
         return {**empty, "state": "technical_error"}
@@ -1539,6 +1547,7 @@ async def get_record_qc_detail(
 
     own_identity = getattr(request.state, "doctor_case_identity", None)
     authorized_identity = own_identity or None
+    require_donghua_proof = False
     if own_identity:
         # 由全局医生病例归属守卫赋值，不来自请求参数；完整三坐标必须一致。
         for coord_key, coord_val in (("institute_id", institute_id), ("patient_id", patient_id), ("visit_id", visit_id)):
@@ -1548,21 +1557,46 @@ async def get_record_qc_detail(
             if tuple(own_identity.get(key) for key in ("institute_id", "patient_id", "visit_id")) != identity:
                 raise HTTPException(403, "仅可查看本人名下病历")
     else:
-        from ..services.saved_result_access import check_saved_result_institute, saved_result_institute_scope
+        from ..services.ordinary_case_owner import verified_current_institute
+        from ..services.saved_result_access import (
+            saved_result_institute_scope,
+            scope_needs_donghua_result_proof,
+        )
+
         institute_scope = saved_result_institute_scope(str(current_user.get("id") or ""))
+
+        def _authorize_saved_or_ordinary(identity: tuple[str | None, str | None, str | None]) -> bool:
+            needs_proof = scope_needs_donghua_result_proof(
+                institute_scope,
+                identity[0],
+                visit_id=identity[2],
+                patient_id=identity[1],
+            )
+            if needs_proof:
+                verified_current_institute(
+                    current_user,
+                    institute_scope,
+                    identity[0],
+                    identity[1],
+                    identity[2],
+                )
+            return needs_proof
+
         def authorize_identity(identity):
-            check_saved_result_institute(institute_scope, identity[0])
+            _authorize_saved_or_ordinary(identity)
             if authorized_identity is not None and tuple(
                 authorized_identity.get(key) for key in ("institute_id", "patient_id", "visit_id")
             ) != identity:
                 raise HTTPException(403, "病历完整身份与授权范围不一致")
+
         if institute_scope is not None:
             if explicit_coordinates is not None:
-                check_saved_result_institute(
-                    institute_scope,
-                    explicit_coordinates["institute_id"],
-                    visit_id=record_id,
-                    patient_id=explicit_coordinates["patient_id"],
+                require_donghua_proof = _authorize_saved_or_ordinary(
+                    (
+                        explicit_coordinates["institute_id"],
+                        explicit_coordinates["patient_id"],
+                        record_id,
+                    )
                 )
                 if not _verify_case_identity_in_cdm(
                     explicit_coordinates["institute_id"],
@@ -1573,7 +1607,13 @@ async def get_record_qc_detail(
                 authorized_identity = dict(explicit_coordinates)
             else:
                 authorized_identity = _resolve_visit_identity(record_id)
-                check_saved_result_institute(institute_scope, authorized_identity.get("institute_id"))
+                require_donghua_proof = _authorize_saved_or_ordinary(
+                    (
+                        authorized_identity.get("institute_id"),
+                        authorized_identity.get("patient_id"),
+                        authorized_identity.get("visit_id"),
+                    )
+                )
                 for coord_key, coord_val in (("institute_id", institute_id), ("patient_id", patient_id)):
                     if coord_val and coord_val != authorized_identity.get(coord_key):
                         raise HTTPException(403, "病历完整身份与授权范围不一致")
@@ -1718,14 +1758,22 @@ async def get_record_qc_detail(
             # 正式 0609 结果只从已发布 Canonical Envelope 读取；raw items_json
             # 仅保留给非 0609 legacy 规则集。
             if explicit_coordinates is not None:
+                canonical_kwargs: Dict[str, Any] = {
+                    "authorize_identity": authorize_identity,
+                    "authorized_identity": bundle_identity,
+                }
+                if require_donghua_proof:
+                    canonical_kwargs["require_donghua_proof"] = True
                 canonical_payload = _load_luxian_0609_review_items_from_canonical(
                     record_id,
-                    authorize_identity=authorize_identity,
-                    authorized_identity=bundle_identity,
+                    **canonical_kwargs,
                 )
             else:
+                canonical_kwargs = {"authorize_identity": authorize_identity}
+                if require_donghua_proof:
+                    canonical_kwargs["require_donghua_proof"] = True
                 canonical_payload = _load_luxian_0609_review_items_from_canonical(
-                    record_id, authorize_identity=authorize_identity,
+                    record_id, **canonical_kwargs,
                 )
             canonical_items = list(canonical_payload.get("review_items") or [])
             canonical_state = _controlled_review_state(canonical_payload.get("state"))
