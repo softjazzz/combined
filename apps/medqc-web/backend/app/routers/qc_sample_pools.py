@@ -86,7 +86,11 @@ from ..services.sample_validation_rule_sets import (
     resolve_sample_validation_rule_set_by_key,
     resolve_sample_validation_pseudo_draft,
 )
-from ..services.luxian_0609.phase_scope import load_luxian_0609_phase_scope
+from ..services.luxian_0609.phase_scope import (
+    PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
+    freeze_luxian_0609_paused_rule_reasons,
+    load_luxian_0609_phase_scope,
+)
 from ..services.qc_rule_sets import get_sichuan_rule_set
 from ..services.llm_config_loader import LLMConfigLoader
 from ..services.llm_execution_concurrency import concurrency_from_custom_parameters
@@ -1976,6 +1980,15 @@ async def run_sample_pool_intrinsic_validation(
             "gate_only_customer_rule_count": len(gate_only_customer_rule_ids),
             "paused_customer_rule_ids": paused_customer_rule_ids,
             "paused_customer_rule_count": len(paused_customer_rule_ids),
+            **(
+                {
+                    PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY: freeze_luxian_0609_paused_rule_reasons(
+                        paused_customer_rule_ids
+                    )
+                }
+                if paused_customer_rule_ids
+                else {}
+            ),
             "execution_strategy": execution_strategy,
             "quality_profile": "throughput_v1",
             "bucket_strategy": "fixed_packs",
@@ -2024,6 +2037,7 @@ async def run_sample_pool_intrinsic_validation(
                 "gate_only_customer_rule_count",
                 "paused_customer_rule_ids",
                 "paused_customer_rule_count",
+                PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
             ):
                 job_filters.pop(legacy_scope_key, None)
         if record_rule_map:
@@ -2224,6 +2238,16 @@ async def run_sample_pool_intrinsic_validation(
                         if family_execution_rule_ids
                         else {}
                     )
+                    family_paused_rule_reasons = (
+                        freeze_luxian_0609_paused_rule_reasons(
+                            family_paused_rule_ids,
+                            existing_reasons=job_filters.get(
+                                PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY
+                            ),
+                        )
+                        if family_paused_rule_ids
+                        else {}
+                    )
                     child_filters = {
                         **job_filters,
                         "rule_ids": family_execution_rule_ids,
@@ -2247,6 +2271,12 @@ async def run_sample_pool_intrinsic_validation(
                         "family_name": str(family_scope.get("name") or "").strip(),
                         "max_parallel_records": effective_max_parallel_records,
                     }
+                    if family_paused_rule_reasons:
+                        child_filters[PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY] = (
+                            family_paused_rule_reasons
+                        )
+                    else:
+                        child_filters.pop(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY, None)
                     child_job = workspace.create_batch_job(
                         draft=pseudo_draft,
                         created_by=created_by,

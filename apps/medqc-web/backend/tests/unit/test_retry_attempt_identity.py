@@ -220,3 +220,89 @@ def test_retry_of_batch_child_keeps_validated_parent_material_origin(canonical_s
     rows = {row["id"]: row for row in _rows(engine, jobs)}
     assert resolve_material_job_id(rows[retried["id"]], rows.get) == "synthetic-parent"
     assert [row for row in _rows(engine, jobs) if row["id"] != retried["id"]] == before
+
+
+def test_create_and_full_retry_freeze_paused_rule_reasons_and_preserve_attempt_fencing(
+    canonical_storage, monkeypatch,
+):
+    from app.services.luxian_0609 import phase_scope as phase_scope_module
+
+    service, _engine, _jobs, _envelopes = canonical_storage
+    created = service.create_batch_job(
+        draft={"id": "sichuan-rule-library", "rule_code": "SC-BATCH", "name": "合成冻结测试", "scene": "final"},
+        created_by="tester",
+        scope="final",
+        filters={
+            "rule_set_key": workspace.LUXIAN_0609_RULE_SET_KEY,
+            "rule_ids": [_RERUN_RULE_IDS[0]],
+            "scoped_customer_rule_ids": [_RERUN_RULE_IDS[0], "LX0609-07-04-02"],
+            "paused_customer_rule_ids": ["LX0609-07-04-02"],
+            "record_refs": [_RERUN_RECORD_A],
+        },
+        record_ids=[_RERUN_RECORD_A["visit_id"]],
+        total_records=1,
+        record_refs=[_RERUN_RECORD_A],
+        draft_ids=[_RERUN_RULE_IDS[0]],
+        execution_mode="multi",
+        run_mode="parallel",
+        rule_count=1,
+    )
+    assert created["filters"]["paused_customer_rule_reasons"] == {
+        "LX0609-07-04-02": "charging_source_unavailable_customer_scope",
+    }
+
+    # 乐观锁 attempt_filters_json 校验保持正常，且过期 claim 被拒绝。
+    claim = service.mark_batch_job_running(job_id=created["id"])
+    assert isinstance(claim, str) and claim
+    assert service.is_batch_job_canceled_or_missing(job_id=created["id"], attempt_filters_json=claim) is False
+    completed_summary = {
+        "execution_status": "completed",
+        "total_records": 1,
+        "success_count": 1,
+        "failed_count": 0,
+        "completed_rule_count": 2,
+        "failed_rule_count": 0,
+        "rule_results": [],
+    }
+    completed_items = [
+        _canonical_item(_RERUN_RECORD_A, _RERUN_RULE_IDS[0]),
+        {
+            **phase_scope_module.build_luxian_0609_pending_definition_result("LX0609-07-04-02"),
+            **_RERUN_RECORD_A,
+            "record_id": _RERUN_RECORD_A["visit_id"],
+        },
+    ]
+    assert service.complete_batch_job(
+        job_id=created["id"],
+        attempt_filters_json="stale-attempt-filters",
+        summary=completed_summary,
+        items=completed_items,
+        failed_records=[],
+    ) is False
+    assert service.complete_batch_job(
+        job_id=created["id"],
+        attempt_filters_json=claim,
+        summary=completed_summary,
+        items=completed_items,
+        failed_records=[],
+    ) is True
+
+    # 目录升级启用 07-04-02 后对旧任务完整重跑，仍保留其原暂停身份与冻结原因。
+    upgraded = tuple(
+        phase_scope_module.Luxian0609PhaseScopeEntry(
+            rule_id=entry.rule_id,
+            phase_status="phase_1_target",
+            catalog_registered=entry.catalog_registered,
+            definition_version=entry.definition_version,
+        )
+        if entry.rule_id == "LX0609-07-04-02"
+        else entry
+        for entry in phase_scope_module.load_luxian_0609_phase_scope()
+    )
+    monkeypatch.setattr(phase_scope_module, "load_luxian_0609_phase_scope", lambda: upgraded)
+    retried = service.retry_batch_job(job_id=created["id"], created_by="tester")
+    assert retried is not None
+    assert "LX0609-07-04-02" in retried["filters"]["paused_customer_rule_ids"]
+    assert retried["filters"]["paused_customer_rule_reasons"] == {
+        "LX0609-07-04-02": "charging_source_unavailable_customer_scope",
+    }

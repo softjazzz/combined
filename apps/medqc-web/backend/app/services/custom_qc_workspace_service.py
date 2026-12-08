@@ -38,7 +38,12 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.orm import Session
-from .luxian_0609.phase_scope import frozen_luxian_0609_delivery_scope
+from .luxian_0609.phase_scope import (
+    PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
+    freeze_luxian_0609_paused_rule_reasons,
+    frozen_luxian_0609_delivery_scope,
+    normalize_luxian_0609_paused_rule_reasons,
+)
 from .qc_diagnostics.capture import capture_committed_results, diagnostic_capture_enabled
 from .qc_dispatch.contracts import (
     DISPATCH_FILTER_KEY,
@@ -3827,6 +3832,27 @@ class CustomQCWorkspaceService:
             if DISPATCH_FILTER_KEY in base_filters:
                 raise ValueError("qc_dispatch 由任务服务冻结，调用方不得注入")
             formal_0609 = base_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
+            if formal_0609:
+                paused_rule_ids = [
+                    str(item or "").strip().upper()
+                    for item in list(base_filters.get("paused_customer_rule_ids") or [])
+                    if str(item or "").strip()
+                ]
+                if paused_rule_ids:
+                    frozen_paused_reasons = freeze_luxian_0609_paused_rule_reasons(
+                        paused_rule_ids,
+                        existing_reasons=base_filters.get(
+                            PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY
+                        ),
+                    )
+                    if frozen_paused_reasons:
+                        base_filters[PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY] = (
+                            frozen_paused_reasons
+                        )
+                    else:
+                        base_filters.pop(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY, None)
+                else:
+                    base_filters.pop(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY, None)
             settings = get_settings()
             try:
                 dispatch_mode = effective_dispatch_mode(settings) if formal_0609 else "legacy"
@@ -6522,17 +6548,43 @@ class CustomQCWorkspaceService:
         if not refs:
             raise ValueError("重试任务缺少原始病历三坐标，请新建质控任务")
         from .luxian_0609.phase_scope import get_luxian_0609_phase_scope
+        prior_paused_ids = {
+            str(item or "").strip().upper()
+            for item in list(filters.get("paused_customer_rule_ids") or [])
+            if str(item or "").strip()
+        }
+        prior_paused_reasons = normalize_luxian_0609_paused_rule_reasons(
+            filters.get(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY)
+        )
+        executable_rule_ids = {
+            str(item or "").strip().upper()
+            for item in list(filters.get("rule_ids") or [])
+            if str(item or "").strip()
+        }
         paused_ids = []
         for rule_id in filters["scoped_customer_rule_ids"]:
             phase = get_luxian_0609_phase_scope(rule_id)
             if phase is None:
                 raise ValueError("重试规则范围无法恢复，请新建质控任务")
-            if phase.phase_status == "pending_definition":
+            normalized_rule_id = str(rule_id or "").strip().upper()
+            if phase.phase_status == "pending_definition" or (
+                retry_scope_result is None
+                and normalized_rule_id in prior_paused_ids
+                and normalized_rule_id not in executable_rule_ids
+            ):
                 paused_ids.append(rule_id)
         if retry_scope_result is not None and len(paused_ids) == len(filters["scoped_customer_rule_ids"]):
             raise ValueError("retry_rule_scope_paused：失败规则当前已暂停，请按当前可执行范围新建任务")
         # 保留交付范围，暂停项由当前执行器交付“未启用”，不能借旧冻结范围执行。
         filters["paused_customer_rule_ids"] = paused_ids
+        frozen_paused_reasons = freeze_luxian_0609_paused_rule_reasons(
+            paused_ids,
+            existing_reasons=prior_paused_reasons,
+        )
+        if frozen_paused_reasons:
+            filters[PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY] = frozen_paused_reasons
+        else:
+            filters.pop(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY, None)
         now = _now_utc()
         rule_count = len(filters["scoped_customer_rule_ids"])
         summary = {"rule_count": rule_count, "total_records": len(refs),

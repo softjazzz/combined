@@ -7,9 +7,12 @@ import pytest
 from app.services.luxian_0609_rule_master import load_luxian_0609_rule_master
 from app.services.luxian_0609_rule_catalog import load_luxian_0609_rules
 from app.services.luxian_0609.phase_scope import (
+    FROZEN_PENDING_REASON_MISSING_CODE,
     Luxian0609PhaseScopeEntry,
     build_luxian_0609_pending_definition_result,
+    freeze_luxian_0609_paused_rule_reasons,
     load_luxian_0609_phase_scope,
+    normalize_luxian_0609_paused_rule_reasons,
     partition_luxian_0609_rule_scope,
 )
 from app.services.sample_validation_rule_sets import (
@@ -326,3 +329,83 @@ def test_phase_scope_fails_closed_for_partial_rule_until_criterion_projection_ex
 
     assert executable == ("LX0609-01-01-01",)
     assert withheld == ("LX0609-01-02-01", "LX0609-04-02-01")
+
+
+def test_pending_definition_result_supports_frozen_reason_and_safe_fallback_after_catalog_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frozen = freeze_luxian_0609_paused_rule_reasons(
+        ("LX0609-07-04-02", "LX0609-03-01-01", "LX0609-12-01-01")
+    )
+    assert frozen == {
+        "LX0609-07-04-02": "charging_source_unavailable_customer_scope",
+        "LX0609-03-01-01": "consultation_source_document_unavailable_customer_scope",
+    }
+
+    upgraded_entries = tuple(
+        Luxian0609PhaseScopeEntry(
+            rule_id=entry.rule_id,
+            phase_status="phase_1_target",
+            catalog_registered=entry.catalog_registered,
+            definition_version=entry.definition_version,
+        )
+        if entry.rule_id == "LX0609-07-04-02"
+        else entry
+        for entry in load_luxian_0609_phase_scope()
+    )
+    monkeypatch.setattr(
+        "app.services.luxian_0609.phase_scope.load_luxian_0609_phase_scope",
+        lambda: upgraded_entries,
+    )
+
+    # 建单后目录启用该规则，但冻结原因仍能生成合法 not_executed 结果。
+    frozen_result = build_luxian_0609_pending_definition_result(
+        "LX0609-07-04-02",
+        pending_reason_code=frozen["LX0609-07-04-02"],
+    )
+    assert frozen_result["status"] == "not_executed"
+    assert frozen_result["reason_code"] == "policy_definition_pending"
+    assert frozen_result["is_compliant"] is None
+    assert frozen_result["evidence"] == []
+    assert (
+        frozen_result["metadata"]["pending_reason_code"]
+        == "charging_source_unavailable_customer_scope"
+    )
+    assert "frozen_pending_reason_missing" not in frozen_result["metadata"]
+
+    # 未传冻结原因且未允许旧任务兜底时，仍严格拒绝已启用规则。
+    with pytest.raises(ValueError, match="not an LX0609 pending definition"):
+        build_luxian_0609_pending_definition_result("LX0609-07-04-02")
+
+    # 历史旧任务缺失冻结原因元数据时，仅该规则失败关闭为 not_executed。
+    fallback_result = build_luxian_0609_pending_definition_result(
+        "LX0609-07-04-02",
+        allow_missing_frozen_reason=True,
+    )
+    assert fallback_result["status"] == "not_executed"
+    assert fallback_result["reason_code"] == "policy_definition_pending"
+    assert fallback_result["is_compliant"] is None
+    assert fallback_result["evidence"] == []
+    assert (
+        fallback_result["metadata"]["pending_reason_code"]
+        == FROZEN_PENDING_REASON_MISSING_CODE
+    )
+    assert fallback_result["metadata"]["frozen_pending_reason_missing"] is True
+    assert "不参与正式结论" in fallback_result["findings"]
+
+    # 未注册规则即使允许兜底或传入冻结原因也必须拒绝。
+    with pytest.raises(ValueError, match="not an LX0609 pending definition"):
+        build_luxian_0609_pending_definition_result(
+            "LX0609-06-03-01",
+            pending_reason_code="synthetic_reason",
+            allow_missing_frozen_reason=True,
+        )
+
+    # 已有冻结原因在升级后重试/规范化时保持原值，非法项被忽略。
+    assert normalize_luxian_0609_paused_rule_reasons(
+        {" lx0609-07-04-02 ": " charging_source_unavailable_customer_scope ", "bad": None, "": "x"}
+    ) == {"LX0609-07-04-02": "charging_source_unavailable_customer_scope"}
+    assert freeze_luxian_0609_paused_rule_reasons(
+        ("LX0609-07-04-02",),
+        existing_reasons=frozen,
+    ) == {"LX0609-07-04-02": "charging_source_unavailable_customer_scope"}

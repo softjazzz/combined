@@ -128,7 +128,11 @@ from ..services.luxian_0609.rule_decision_settings import (
 from ..services.luxian_0609.native_package import (
     assert_luxian_0609_formal_package_plan_native_only,
 )
-from ..services.luxian_0609.phase_scope import partition_luxian_0609_rule_scope
+from ..services.luxian_0609.phase_scope import (
+    PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
+    freeze_luxian_0609_paused_rule_reasons,
+    partition_luxian_0609_rule_scope,
+)
 from ..services.sample_validation_rule_sets import (
     LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS,
     LUXIAN_0916_QC_RULE_SET_KEY,
@@ -2894,6 +2898,15 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                 "query_scope": normalized_scope,
                 "rule_ids": rule_ids,
                 "paused_customer_rule_ids": list(pending_customer_rule_ids),
+                **(
+                    {
+                        PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY: freeze_luxian_0609_paused_rule_reasons(
+                            pending_customer_rule_ids
+                        )
+                    }
+                    if pending_customer_rule_ids
+                    else {}
+                ),
                 "rule_set_key": rule_set_key,
                 **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
                 **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
