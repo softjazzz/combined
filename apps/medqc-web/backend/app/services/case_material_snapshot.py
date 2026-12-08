@@ -274,6 +274,72 @@ def _read_object(root, digest):
         raise MaterialSnapshotError("material_object_unavailable") from None
 
 
+def _tracking_path(job_id):
+    if not job_id or not isinstance(job_id, str):
+        raise MaterialSnapshotError("material_task_identity_required")
+    return storage_root() / "tasks" / (fingerprint(["capture-tracking-v1", job_id]) + ".tracking.json")
+
+
+def _capture_started_path(job_id, identity):
+    return storage_root() / "tasks" / (_reference(job_id, identity) + ".started.json")
+
+
+def mark_capture_tracking_enabled(job_id):
+    """原子标记该任务已开启病例级取材启动追踪，用于区分「从未开始取材」与「历史未追踪任务」。"""
+    path = _tracking_path(job_id)
+    marker = {"protocol": "capture-tracking-v1", "job_id": job_id, "enabled_at": datetime.now().astimezone().isoformat()}
+    _exclusive(path, canonical(marker))
+
+
+def is_capture_tracking_enabled(job_id):
+    path = _tracking_path(job_id)
+    if not path.exists():
+        return False
+    if path.is_symlink():
+        raise MaterialSnapshotError("material_symlink_forbidden")
+    return True
+
+
+def mark_capture_started(job_id, identity):
+    """在正式开始某份病历取材前原子落盘启动标记；若后续崩溃缺快照，不得再误判为「从未开始」。"""
+    path = _capture_started_path(job_id, identity)
+    marker = {
+        "protocol": "capture-started-v1",
+        "job_id": job_id,
+        "identity": list(identity),
+        "started_at": datetime.now().astimezone().isoformat(),
+    }
+    _exclusive(path, canonical(marker))
+
+
+def has_capture_started(job_id, identity):
+    path = _capture_started_path(job_id, identity)
+    if not path.exists():
+        return False
+    if path.is_symlink():
+        raise MaterialSnapshotError("material_symlink_forbidden")
+    return True
+
+
+def load_reference(job_id, identity):
+    """只读返回快照引用元数据（fingerprint 与 captured_at）；无快照返回 None。"""
+    root = storage_root()
+    path = root / "tasks" / (_reference(job_id, identity) + ".json")
+    if not path.exists():
+        return None
+    if path.is_symlink():
+        raise MaterialSnapshotError("material_symlink_forbidden")
+    try:
+        reference = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(reference, dict) or not reference.get("fingerprint"):
+            raise MaterialSnapshotError("material_reference_corrupt")
+        return reference
+    except MaterialSnapshotError:
+        raise
+    except Exception:
+        raise MaterialSnapshotError("material_reference_corrupt") from None
+
+
 def load(job_id, identity):
     root = storage_root()
     path = root / "tasks" / (_reference(job_id, identity) + ".json")

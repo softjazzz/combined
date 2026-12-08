@@ -26,11 +26,19 @@ def _text(value: Any) -> str:
 
 
 def _record_ids(job: Mapping[str, Any]) -> set[str]:
-    return {
+    ids = {
         _text(value)
         for value in list(job.get("record_ids") or [])
         if _text(value)
     }
+    raw_result_refs = _filters(job).get("result_record_refs")
+    if isinstance(raw_result_refs, list):
+        for ref in raw_result_refs:
+            if isinstance(ref, Mapping):
+                visit_id = _text(ref.get("visit_id"))
+                if visit_id:
+                    ids.add(visit_id)
+    return ids
 
 
 def _filters(job: Mapping[str, Any]) -> Mapping[str, Any]:

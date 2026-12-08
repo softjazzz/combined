@@ -588,10 +588,15 @@ class QCDispatchRepository:
             raise ValueError("retry_source_dispatch_changed")
         if automatic and source.failure_count >= source.failure_budget:
             raise ValueError("retry_budget_exhausted")
+        preserved_kind = (
+            source.recovery_kind
+            if source.recovery_kind in {"unprocessed_records", "unstarted", "failed_scope"}
+            else "failed_scope"
+        )
         changed = session.execute(update(self.dispatch_table).where(and_(
             self.dispatch_table.c.job_id == source_job_id,
             self.dispatch_table.c.generation == source_generation,
-        )).values(recovery_kind="failed_scope", recovery_reason_code="retry_successor_created",
+        )).values(recovery_kind=preserved_kind, recovery_reason_code="retry_successor_created",
                   recovery_scope_json=json.dumps({"retry_job_id": successor_job_id}),
                   recovery_registered_at=_utcnow(), updated_at=_utcnow()))
         if getattr(changed, "rowcount", 0) != 1:

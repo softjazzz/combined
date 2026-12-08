@@ -2481,16 +2481,57 @@ _LX0609_RECOVERY_SCAN_SECONDS = 30
 _LX0609_LEASE_STALE_AFTER = timedelta(minutes=3)
 
 
+def recover_stale_legacy_luxian_0609_jobs(
+    workspace: Optional[CustomQCWorkspaceService] = None,
+    *,
+    stale_before: Optional[datetime] = None,
+    submit_job: Any = None,
+) -> dict[str, tuple[str, ...]]:
+    """巡检失联 legacy 任务；对有可证明未处理病例的任务自动生成续跑并投递。"""
+
+    svc = workspace if workspace is not None else _sichuan_workspace_service()
+    cutoff = stale_before if stale_before is not None else (datetime.utcnow() - _LX0609_LEASE_STALE_AFTER)
+    expired = tuple(svc.fail_stale_luxian_0609_running_jobs(stale_before=cutoff))
+    resumed: list[str] = []
+    dispatcher = submit_job or (
+        lambda target_job_id: submit_detached_task(
+            "sichuan_workspace_batch_job_stale_resume",
+            _run_sichuan_workspace_batch_job,
+            target_job_id,
+        )
+    )
+    for job_id in expired:
+        try:
+            job = svc.get_batch_job_for_processing(job_id=job_id)
+            if not isinstance(job, dict):
+                continue
+            retried = svc.retry_batch_job(
+                job_id=job_id,
+                created_by=str(job.get("created_by") or "") or None,
+                automatic=True,
+                expected_attempt_filters_json=job.get("_claim_filters_json"),
+            )
+            if retried and str(retried.get("status") or "") == "queued":
+                retried_id = str(retried.get("id") or "").strip()
+                if retried_id:
+                    dispatcher(retried_id)
+                    resumed.append(retried_id)
+        except Exception:
+            logger.warning("失联 LX0609 任务自动续跑未触发: job_id=%s", job_id)
+    return {"expired": expired, "resumed": tuple(resumed)}
+
+
 async def _monitor_luxian_0609_stale_attempts() -> None:
     while True:
         await asyncio.sleep(_LX0609_RECOVERY_SCAN_SECONDS)
         try:
-            expired = await asyncio.to_thread(
-                _sichuan_workspace_service().fail_stale_luxian_0609_running_jobs,
-                stale_before=datetime.utcnow() - _LX0609_LEASE_STALE_AFTER,
-            )
-            if expired:
-                logger.warning("已停止 %d 个续约过期的 LX0609 执行尝试", len(expired))
+            outcome = await asyncio.to_thread(recover_stale_legacy_luxian_0609_jobs)
+            if outcome["expired"]:
+                logger.warning(
+                    "已停止 %d 个续约过期的 LX0609 执行尝试，自动续跑 %d 个",
+                    len(outcome["expired"]),
+                    len(outcome["resumed"]),
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
