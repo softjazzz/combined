@@ -42,13 +42,76 @@ def test_production_guard_still_rejects_injected_demo():
         )
 
 
+@pytest.mark.parametrize("revision", ["20261112_000065", "20261206_000066", "20261206_000067"])
 @pytest.mark.parametrize("missing", [None, "validation_material_copies"])
 def test_core_schema_validation_is_readonly_and_optional_tables_are_not_required(
-    monkeypatch, missing
+    monkeypatch, revision, missing
 ):
     from types import SimpleNamespace
     from app.core import server_startup
+    from app.database.demo_feedback_transfer import Feedback, imports
     from app.services import user_scope_owner, auth_store
+
+    events = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, statement):
+            events.append(str(statement))
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: [revision])
+            )
+
+        def rollback(self):
+            events.append("rollback")
+
+    qc_columns = {
+        Feedback.__table__.name: list(Feedback.__table__.columns.keys()),
+        imports.name: list(imports.columns.keys()),
+    }
+
+    class Inspector:
+        def has_table(self, name, schema):
+            return name not in {
+                "rule_validation_runs",
+                "rule_validation_events",
+                missing,
+            } and schema in {"qc", "sys"}
+
+        def get_columns(self, table_name, schema=None, **_kw):
+            if schema == "qc" and table_name in qc_columns:
+                return [{"name": n} for n in qc_columns[table_name]]
+            return [
+                {"name": n}
+                for n in auth_store._REQUIRED_AUTH_COLUMNS | {"institute_id"}
+            ]
+
+    from app.services.bundles import refresh_storage
+    monkeypatch.setattr(refresh_storage, "bind_storage", lambda _: {})
+    monkeypatch.setattr(server_startup.sa, "inspect", lambda _: Inspector())
+    monkeypatch.setattr(
+        user_scope_owner, "configured_search_path", lambda: ["sys", "qc", "public"]
+    )
+    engine = SimpleNamespace(
+        dialect=SimpleNamespace(name="postgresql"), connect=lambda: Connection()
+    )
+    if missing:
+        with pytest.raises(RuntimeError, match="server_required_table_missing"):
+            server_startup.validate_server_schema(engine)
+    else:
+        server_startup.validate_server_schema(engine)
+    assert events[0] == "SET TRANSACTION READ ONLY"
+    assert events[-1] == "rollback"
+
+
+def test_core_schema_validation_rejects_pre_065_revision():
+    from types import SimpleNamespace
+    from app.core import server_startup
 
     events = []
 
@@ -68,33 +131,10 @@ def test_core_schema_validation_is_readonly_and_optional_tables_are_not_required
         def rollback(self):
             events.append("rollback")
 
-    class Inspector:
-        def has_table(self, name, schema):
-            return name not in {
-                "rule_validation_runs",
-                "rule_validation_events",
-                missing,
-            } and schema in {"qc", "sys"}
-
-        def get_columns(self, *a, **kw):
-            return [
-                {"name": n}
-                for n in auth_store._REQUIRED_AUTH_COLUMNS | {"institute_id"}
-            ]
-
-    from app.services.bundles import refresh_storage
-    monkeypatch.setattr(refresh_storage, "bind_storage", lambda _: {})
-    monkeypatch.setattr(server_startup.sa, "inspect", lambda _: Inspector())
-    monkeypatch.setattr(
-        user_scope_owner, "configured_search_path", lambda: ["sys", "qc", "public"]
-    )
     engine = SimpleNamespace(
         dialect=SimpleNamespace(name="postgresql"), connect=lambda: Connection()
     )
-    if missing:
-        with pytest.raises(RuntimeError, match="server_required_table_missing"):
-            server_startup.validate_server_schema(engine)
-    else:
+    with pytest.raises(RuntimeError, match="server_business_migration_065_required"):
         server_startup.validate_server_schema(engine)
     assert events[0] == "SET TRANSACTION READ ONLY"
     assert events[-1] == "rollback"
