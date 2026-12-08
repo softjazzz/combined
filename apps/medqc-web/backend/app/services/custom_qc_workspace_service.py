@@ -4664,6 +4664,35 @@ class CustomQCWorkspaceService:
         normalized_rule_set_key = request["rule_set_key"]
         normalized_rule_set_version = request["rule_set_version"]
         case_ref = request["case_ref"]
+        visit_token = json.dumps(normalized_visit_id, ensure_ascii=False)
+        partial_scope_match = self._batch_job_table.c.record_ids_json.contains(
+            visit_token, autoescape=True,
+        )
+        if "filters_json" in self._batch_job_table.c:
+            result_scope_checks = [
+                self._batch_job_table.c.filters_json.contains(
+                    '"result_record_refs"', autoescape=True,
+                ),
+                self._batch_job_table.c.filters_json.contains(
+                    visit_token, autoescape=True,
+                ),
+            ]
+            payload_checks = []
+            if "items_json" in self._batch_job_table.c:
+                payload_checks.append(
+                    self._batch_job_table.c.items_json.contains(
+                        visit_token, autoescape=True,
+                    )
+                )
+            if "failed_records_json" in self._batch_job_table.c:
+                payload_checks.append(
+                    self._batch_job_table.c.failed_records_json.contains(
+                        visit_token, autoescape=True,
+                    )
+                )
+            if payload_checks:
+                result_scope_checks.append(or_(*payload_checks))
+            partial_scope_match = or_(partial_scope_match, and_(*result_scope_checks))
         root_rows = (
             session.execute(
                 select(
@@ -4714,27 +4743,7 @@ class CustomQCWorkspaceService:
                         self._batch_job_table.c.status == "failed",
                         or_(self._batch_job_table.c.parent_job_id.is_(None),
                             self._batch_job_table.c.parent_job_id == ""),
-                        or_(
-                            self._batch_job_table.c.record_ids_json.contains(
-                                json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
-                            ),
-                            and_(
-                                self._batch_job_table.c.filters_json.contains(
-                                    '"result_record_refs"', autoescape=True,
-                                ),
-                                self._batch_job_table.c.filters_json.contains(
-                                    json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
-                                ),
-                                or_(
-                                    self._batch_job_table.c.items_json.contains(
-                                        json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
-                                    ),
-                                    self._batch_job_table.c.failed_records_json.contains(
-                                        json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
-                                    ),
-                                ),
-                            ),
-                        ),
+                        partial_scope_match,
                     ))
                 )
                 .order_by(
