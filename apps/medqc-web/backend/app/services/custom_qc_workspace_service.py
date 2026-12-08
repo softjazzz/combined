@@ -130,16 +130,17 @@ from .qc_workspace.unprocessed_record_retry import (
 
 
 def _saved_partial_candidate_case_refs(filters: Mapping[str, Any]) -> set[CaseRef]:
-    """返回部分失败读模型认可的持久三坐标集合（含未处理病例补跑的原始冻结病例）。"""
+    """返回部分失败读模型认可的持久三坐标集合（含未处理病例补跑的可查询结果病例范围）。"""
 
     result: set[CaseRef] = set()
-    raw_refs = filters.get("record_refs")
-    if isinstance(raw_refs, list):
-        for ref in raw_refs:
-            if isinstance(ref, Mapping):
-                parsed = CaseRef.from_mapping(ref)
-                if all(parsed):
-                    result.add(parsed)
+    for field in ("record_refs", "result_record_refs"):
+        raw_refs = filters.get(field)
+        if isinstance(raw_refs, list):
+            for ref in raw_refs:
+                if isinstance(ref, Mapping):
+                    parsed = CaseRef.from_mapping(ref)
+                    if all(parsed):
+                        result.add(parsed)
     unprocessed_scope = filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY)
     if (
         isinstance(unprocessed_scope, Mapping)
@@ -4713,8 +4714,26 @@ class CustomQCWorkspaceService:
                         self._batch_job_table.c.status == "failed",
                         or_(self._batch_job_table.c.parent_job_id.is_(None),
                             self._batch_job_table.c.parent_job_id == ""),
-                        self._batch_job_table.c.record_ids_json.contains(
-                            json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
+                        or_(
+                            self._batch_job_table.c.record_ids_json.contains(
+                                json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
+                            ),
+                            and_(
+                                self._batch_job_table.c.filters_json.contains(
+                                    '"result_record_refs"', autoescape=True,
+                                ),
+                                self._batch_job_table.c.filters_json.contains(
+                                    json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
+                                ),
+                                or_(
+                                    self._batch_job_table.c.items_json.contains(
+                                        json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
+                                    ),
+                                    self._batch_job_table.c.failed_records_json.contains(
+                                        json.dumps(normalized_visit_id, ensure_ascii=False), autoescape=True,
+                                    ),
+                                ),
+                            ),
                         ),
                     ))
                 )
@@ -5434,12 +5453,13 @@ class CustomQCWorkspaceService:
                     ):
                         current_jobs_by_visit.setdefault(visit_id, []).append(job)
                 if include_latest_partial and _safe_text(job.get("status")).lower() == "failed":
+                    has_result_scope = isinstance(filters_dict.get("result_record_refs"), list)
                     for exact_ref in _saved_partial_candidate_case_refs(filters_dict):
                         identity = tuple(exact_ref)
                         if (
                             all(exact_ref)
                             and identity in identities
-                            and exact_ref.visit_id in job_visit_ids
+                            and (exact_ref.visit_id in job_visit_ids or has_result_scope)
                         ):
                             failed_jobs_by_identity.setdefault(identity, []).append(job)
             if not jobs_by_id:
@@ -6538,6 +6558,7 @@ class CustomQCWorkspaceService:
                 raise ValueError("失败规则超出原任务冻结范围，请新建质控任务")
             filters[FAILED_RULE_RETRY_FILTER_KEY] = retry_scope
             filters.pop(UNPROCESSED_RECORD_RETRY_FILTER_KEY, None)
+            filters.pop("result_record_refs", None)
             filters["record_refs"] = retry_scope["record_refs"]
             filters["rule_ids"] = retry_scope["rule_ids"]
             filters["selected_rule_ids"] = retry_scope["rule_ids"]
@@ -6548,10 +6569,14 @@ class CustomQCWorkspaceService:
         elif unprocessed_scope is not None:
             filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
             filters[UNPROCESSED_RECORD_RETRY_FILTER_KEY] = unprocessed_scope
+            # 执行范围严格限定为待补跑病例（record_refs / record_ids_json），
+            # 可查询结果范围单独登记在 result_record_refs，避免扩大执行范围导致重跑已保存病例。
             filters["record_refs"] = unprocessed_scope["record_refs"]
+            filters["result_record_refs"] = unprocessed_scope["original_record_refs"]
         else:
             filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
             filters.pop(UNPROCESSED_RECORD_RETRY_FILTER_KEY, None)
+            filters.pop("result_record_refs", None)
         refs = normalize_case_refs(filters.get("record_refs") or [])
         if not refs:
             raise ValueError("重试任务缺少原始病历三坐标，请新建质控任务")

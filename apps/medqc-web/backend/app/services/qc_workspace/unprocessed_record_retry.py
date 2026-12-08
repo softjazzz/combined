@@ -325,6 +325,18 @@ def build_unprocessed_record_retry_scope(
             else:
                 record_rule_map[key] = list(expected_rule_ids)
 
+    filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
+    prev_scope = _previous_unprocessed_scope(filters)
+    prior_capture_job_ids: list[str] = []
+    if prev_scope is not None:
+        for candidate_id in list(prev_scope.get("material_capture_job_ids") or []):
+            text_id = str(candidate_id or "").strip()
+            if text_id and text_id not in prior_capture_job_ids:
+                prior_capture_job_ids.append(text_id)
+        prev_job_id = str(job.get("id") or "").strip()
+        if prev_job_id and prev_job_id not in prior_capture_job_ids:
+            prior_capture_job_ids.append(prev_job_id)
+
     scope: dict[str, Any] = {
         "schema_version": UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION,
         "attempt": previous_attempt + 1,
@@ -339,6 +351,8 @@ def build_unprocessed_record_retry_scope(
         "remaining_count": len(unprocessed_refs),
         "retryable_partial_count": len(retryable_partial_refs),
     }
+    if prior_capture_job_ids:
+        scope["material_capture_job_ids"] = prior_capture_job_ids
     if record_rule_map:
         scope["record_rule_map"] = record_rule_map
     return scope

@@ -1311,3 +1311,529 @@ async def test_mq_worker_recovery_mixed_failed_and_unprocessed_includes_c_and_re
         assert latest["state"] == "ready"
         assert latest["job_id"] == retry_2_id
         assert len(latest["items"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_f4_material_failure_on_c_keeps_a_and_b_readable_for_doctor_and_separates_execution_scope(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4 验收：C 取材失败时执行范围仍严格为 [C]，可查询结果范围为 [A, B, C]，医生端能完整读回 A、B 及 C 失败原因。"""
+    from app.database import clinical_connection as material_clinical
+
+    service, engine, jobs, _envelopes = resume_storage
+    refs = [_case_ref(1), _case_ref(2), _case_ref(3)]
+    ref_a, ref_b, ref_c = refs
+    origin_job_id = str(uuid.uuid4())
+    fingerprints = _seed_material_snapshots(tmp_path, monkeypatch, job_id=origin_job_id, refs=[ref_a, ref_b])
+    fp_a = fingerprints[(ref_a["institute_id"], ref_a["patient_id"], ref_a["visit_id"])]
+    fp_b = fingerprints[(ref_b["institute_id"], ref_b["patient_id"], ref_b["visit_id"])]
+
+    evaluated_visits: list[str] = []
+    qc_service, runtime_filters = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs,
+        evaluated_visits=evaluated_visits,
+        fingerprints_seen={},
+    )
+    cdm_read_calls = 0
+
+    def _forbid_cdm(*_args, **_kwargs):
+        nonlocal cdm_read_calls
+        cdm_read_calls += 1
+        raise AssertionError("无法证明从未取材时绝不允许读取实时 CDM")
+
+    monkeypatch.setattr(case_material_capture, "capture", _forbid_cdm)
+    monkeypatch.setattr(case_material_capture, "_capture_source", _forbid_cdm)
+    monkeypatch.setattr(material_clinical, "submit_capture", _forbid_cdm)
+
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=origin_job_id,
+        refs=refs,
+        status="queued",
+        extra_filters=runtime_filters,
+    )
+    claim = service.mark_batch_job_running(job_id=origin_job_id)
+    assert isinstance(claim, str)
+    items = [
+        _canonical_item(ref_a, _RULE_IDS[0], fingerprint=fp_a),
+        _canonical_item(ref_a, _RULE_IDS[1], fingerprint=fp_a),
+        _canonical_item(ref_b, _RULE_IDS[0], fingerprint=fp_b),
+    ]
+    b_failure = {
+        **ref_b,
+        "record_id": ref_b["visit_id"],
+        "record_key": CaseRef.from_mapping(ref_b).as_key(),
+        "rule_id": _RULE_IDS[1],
+        "reason_code": "privacy_guard_blocked",
+        "error_phase": "result_status",
+        "error": "模型请求未通过隐私保护检查。",
+    }
+    service.update_batch_job_progress(
+        job_id=origin_job_id,
+        attempt_filters_json=claim,
+        step_key="run",
+        rule_index=2,
+        rule_count=2,
+        processed_records=2,
+        total_records=3,
+        items=items,
+        failed_records=[b_failure],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.update()
+            .where(jobs.c.id == origin_job_id)
+            .values(updated_at=datetime.utcnow() - timedelta(minutes=10))
+        )
+
+    outcome = qc_sichuan.recover_stale_legacy_luxian_0609_jobs(
+        service,
+        stale_before=datetime.utcnow() - timedelta(minutes=3),
+        submit_job=lambda _jid: None,
+    )
+    assert len(outcome["resumed"]) == 1
+    retry_job_id = outcome["resumed"][0]
+
+    async def _fake_qc_service():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        retry_job_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service,
+    )
+
+    assert cdm_read_calls == 0
+    assert evaluated_visits == []
+    final_job = service.get_batch_job_for_processing(job_id=retry_job_id)
+    assert final_job is not None
+    assert final_job["status"] == "failed"
+    # 执行范围与可查询结果范围严格分离，绝不扩大执行范围。
+    assert final_job["record_ids"] == ["syn-v03"]
+    assert final_job["filters"]["record_refs"] == [ref_c]
+    assert final_job["filters"]["result_record_refs"] == refs
+    assert final_job["total_records"] == 3
+    assert final_job["summary"]["execution_record_count"] == 1
+    assert final_job["summary"]["result_record_count"] == 3
+    assert isinstance(final_job["summary"].get("rule_results"), list)
+
+    # 医生端单病历最新结果：A 两项可读，B 有效项与失败原因可读，C 单独报取材失败。
+    a_latest = service.build_latest_single_record_result_dto(
+        institute_id=ref_a["institute_id"],
+        patient_id=ref_a["patient_id"],
+        visit_id=ref_a["visit_id"],
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+    )
+    assert a_latest["state"] == "ready"
+    assert a_latest["job_id"] == retry_job_id
+    assert len(a_latest["items"]) == 2
+    assert {item["rule_id"] for item in a_latest["items"]} == set(_RULE_IDS)
+
+    b_latest = service.build_latest_single_record_result_dto(
+        institute_id=ref_b["institute_id"],
+        patient_id=ref_b["patient_id"],
+        visit_id=ref_b["visit_id"],
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+    )
+    assert b_latest["state"] == "ready"
+    assert b_latest["data_origin"] == "saved_partial_task"
+    assert b_latest["job_id"] == retry_job_id
+    assert b_latest["execution_status"] == "partial_failed"
+    assert b_latest["completed_rule_count"] == 1
+    assert b_latest["failed_rule_ids"] == [_RULE_IDS[1]]
+    assert len(b_latest["items"]) == 1
+    assert b_latest["items"][0]["rule_id"] == _RULE_IDS[0]
+
+    c_latest = service.build_latest_single_record_result_dto(
+        institute_id=ref_c["institute_id"],
+        patient_id=ref_c["patient_id"],
+        visit_id=ref_c["visit_id"],
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+    )
+    assert c_latest["state"] == "technical_error"
+    assert c_latest["failure_stage"] == "material_capture"
+    assert c_latest["reason_code"] == "original_task_material_not_retained"
+    assert c_latest["job_id"] == retry_job_id
+
+    # 批量摘要读模型同样可见 A、B、C。
+    summaries = service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=refs,
+        include_latest_partial=True,
+    )
+    assert summaries[tuple(CaseRef.from_mapping(ref_a))]["status"] == "ready"
+    assert summaries[tuple(CaseRef.from_mapping(ref_b))]["status"] == "ready"
+    assert summaries[tuple(CaseRef.from_mapping(ref_b))]["execution_status"] == "partial_failed"
+    assert summaries[tuple(CaseRef.from_mapping(ref_c))]["status"] == "technical_error"
+
+
+@pytest.mark.asyncio
+async def test_f1_never_started_case_captures_first_time_under_resume_job_and_reuses_on_second_crash(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 验收：有可靠追踪证明未开始取材的 C1/C2 允许在续跑任务首次取材并记录溯源；二次中断后复用 C1 且首次取材 C2。"""
+    service, engine, jobs, envelopes = resume_storage
+    refs = [_case_ref(1), _case_ref(2), _case_ref(3), _case_ref(4)]
+    ref_a, ref_b, ref_c1, ref_c2 = refs
+    origin_job_id = str(uuid.uuid4())
+    # 原任务仅给 A、B 建了快照并开启追踪，C1、C2 从未开始取材。
+    fingerprints = _seed_material_snapshots(tmp_path, monkeypatch, job_id=origin_job_id, refs=[ref_a, ref_b])
+    materials.mark_capture_tracking_enabled(origin_job_id)
+    materials.mark_capture_started(origin_job_id, (ref_a["institute_id"], ref_a["patient_id"], ref_a["visit_id"]))
+    materials.mark_capture_started(origin_job_id, (ref_b["institute_id"], ref_b["patient_id"], ref_b["visit_id"]))
+
+    captured_identities: list[tuple[str, str, str]] = []
+
+    def _fake_capture(*, identity, cancellation_check=None):
+        from app.services.sample_programmatic_evidence import programmatic_source_tables
+
+        captured_identities.append(tuple(identity))
+        empty_programmatic = {
+            table: {"rows": []}
+            for table in (*programmatic_source_tables(), "inpat_registration")
+        }
+        return {
+            "protocol": materials.PROTOCOL,
+            "identity": list(identity),
+            "binding": materials.source_binding(identity),
+            "schema": "cdm",
+            "tables": {},
+            "columns": {},
+            "queries": {},
+            "programmatic_sources": empty_programmatic,
+            "domain_names": [],
+            "read_contract": {},
+            "captured_in_resume_for": identity[2],
+        }
+
+    evaluated_visits: list[str] = []
+    fingerprints_seen: dict[str, str] = {}
+    qc_service, runtime_filters = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs,
+        evaluated_visits=evaluated_visits,
+        fingerprints_seen=fingerprints_seen,
+    )
+    monkeypatch.setattr(case_material_capture, "capture", _fake_capture)
+
+    async def _obtain_via_local_capture(job_id, identity, *, retry=False, cancellation_check=None):
+        return case_material_capture.obtain(
+            job_id, identity, retry=retry, cancellation_check=cancellation_check
+        )
+
+    monkeypatch.setattr(case_material_capture, "obtain_for_batch", _obtain_via_local_capture)
+
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=origin_job_id,
+        refs=refs,
+        status="queued",
+        extra_filters=runtime_filters,
+    )
+    claim_origin = service.mark_batch_job_running(job_id=origin_job_id)
+    assert isinstance(claim_origin, str)
+    fp_a = fingerprints[(ref_a["institute_id"], ref_a["patient_id"], ref_a["visit_id"])]
+    fp_b = fingerprints[(ref_b["institute_id"], ref_b["patient_id"], ref_b["visit_id"])]
+    origin_items = [
+        _canonical_item(ref_a, _RULE_IDS[0], fingerprint=fp_a),
+        _canonical_item(ref_a, _RULE_IDS[1], fingerprint=fp_a),
+        _canonical_item(ref_b, _RULE_IDS[0], fingerprint=fp_b),
+    ]
+    b_failure = {
+        **ref_b,
+        "record_id": ref_b["visit_id"],
+        "record_key": CaseRef.from_mapping(ref_b).as_key(),
+        "rule_id": _RULE_IDS[1],
+        "reason_code": "privacy_guard_blocked",
+        "error_phase": "result_status",
+        "error": "模型请求未通过隐私保护检查。",
+    }
+    service.update_batch_job_progress(
+        job_id=origin_job_id,
+        attempt_filters_json=claim_origin,
+        step_key="run",
+        rule_index=2,
+        rule_count=2,
+        processed_records=2,
+        total_records=4,
+        items=origin_items,
+        failed_records=[b_failure],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.update()
+            .where(jobs.c.id == origin_job_id)
+            .values(updated_at=datetime.utcnow() - timedelta(minutes=10))
+        )
+
+    # 第一次恢复：创建续跑任务 1，执行范围严格为 [C1, C2]。
+    outcome_1 = qc_sichuan.recover_stale_legacy_luxian_0609_jobs(
+        service,
+        stale_before=datetime.utcnow() - timedelta(minutes=3),
+        submit_job=lambda _jid: None,
+    )
+    assert len(outcome_1["resumed"]) == 1
+    resume_1_id = outcome_1["resumed"][0]
+
+    # 模拟续跑任务 1 首次取材并完成 C1，尚未开始 C2 即再次中断。
+    claim_r1 = service.mark_batch_job_running(job_id=resume_1_id)
+    assert isinstance(claim_r1, str)
+    c1_identity = (ref_c1["institute_id"], ref_c1["patient_id"], ref_c1["visit_id"])
+    materials.mark_capture_tracking_enabled(resume_1_id)
+    materials.mark_capture_started(resume_1_id, c1_identity)
+    c1_frozen = case_material_capture.obtain(resume_1_id, c1_identity, retry=False)
+    fp_c1 = c1_frozen["fingerprint"]
+    assert materials.load(origin_job_id, c1_identity) is None  # 绝不污染原任务快照目录
+    assert materials.load(resume_1_id, c1_identity) is not None
+
+    service.update_batch_job_progress(
+        job_id=resume_1_id,
+        attempt_filters_json=claim_r1,
+        step_key="run",
+        rule_index=2,
+        rule_count=2,
+        processed_records=3,
+        total_records=4,
+        items=[
+            *origin_items,
+            _canonical_item(ref_c1, _RULE_IDS[0], fingerprint=fp_c1),
+            _canonical_item(ref_c1, _RULE_IDS[1], fingerprint=fp_c1),
+        ],
+        failed_records=[b_failure],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.update()
+            .where(jobs.c.id == resume_1_id)
+            .values(updated_at=datetime.utcnow() - timedelta(minutes=10))
+        )
+
+    # 第二次恢复：仅剩 C2 未处理，C1 与 A、B 全部保留；C2 首次取材落盘在续跑任务 2 名下。
+    outcome_2 = qc_sichuan.recover_stale_legacy_luxian_0609_jobs(
+        service,
+        stale_before=datetime.utcnow() - timedelta(minutes=3),
+        submit_job=lambda _jid: None,
+    )
+    assert len(outcome_2["resumed"]) == 1
+    resume_2_id = outcome_2["resumed"][0]
+    resume_2_job = service.get_batch_job_for_processing(job_id=resume_2_id)
+    assert resume_2_job is not None
+    assert resume_2_job["filters"]["record_refs"] == [ref_c2]
+    assert resume_2_job["filters"][UNPROCESSED_RECORD_RETRY_FILTER_KEY]["material_capture_job_ids"] == [resume_1_id]
+
+    async def _fake_qc_service():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        resume_2_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service,
+    )
+
+    c2_identity = (ref_c2["institute_id"], ref_c2["patient_id"], ref_c2["visit_id"])
+    assert evaluated_visits == ["syn-v04"]
+    assert captured_identities == [c1_identity, c2_identity]
+    assert materials.load(origin_job_id, c2_identity) is None  # 原任务快照目录保持干净
+    assert materials.load(resume_2_id, c2_identity) is not None
+
+    final_job = service.get_batch_job_for_processing(job_id=resume_2_id)
+    assert final_job is not None
+    assert final_job["status"] == "failed"  # B 仍保留不可重试失败
+    assert len(final_job["items"]) == 7
+    assert len(final_job["failed_records"]) == 1
+    provenance = final_job["summary"]["material_provenance"][CaseRef.from_mapping(ref_c2).as_key()]
+    assert provenance["material_capture_mode"] == "resume_first_capture"
+    assert provenance["material_origin_job_id"] == resume_2_id
+    assert provenance["origin_batch_job_id"] == origin_job_id
+    assert provenance["material_captured_at"]
+    assert provenance["material_fingerprint"] == fingerprints_seen["syn-v04"]
+
+    # 医生端 4 例全部可读：A、C1、C2 为完整交付，B 为部分失败且保留有效项和失败原因。
+    for ref in (ref_a, ref_c1, ref_c2):
+        latest = service.build_latest_single_record_result_dto(
+            institute_id=ref["institute_id"],
+            patient_id=ref["patient_id"],
+            visit_id=ref["visit_id"],
+            rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version=workspace.RULE_SET_VERSION,
+        )
+        assert latest["state"] == "ready"
+        assert latest["job_id"] == resume_2_id
+        assert len(latest["items"]) == 2
+    b_latest = service.build_latest_single_record_result_dto(
+        institute_id=ref_b["institute_id"],
+        patient_id=ref_b["patient_id"],
+        visit_id=ref_b["visit_id"],
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+    )
+    assert b_latest["state"] == "ready"
+    assert b_latest["job_id"] == resume_2_id
+    assert b_latest["execution_status"] == "partial_failed"
+    assert b_latest["completed_rule_count"] == 1
+    assert b_latest["failed_rule_ids"] == [_RULE_IDS[1]]
+
+
+@pytest.mark.asyncio
+async def test_f1_capture_started_but_missing_snapshot_fails_closed_with_zero_cdm(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 边界验收：原任务已开启追踪且 C 已标记开始取材但快照丢失，绝不能误判为从未开始，必须 fail-closed 且 0 次读 CDM。"""
+    from app.database import clinical_connection as material_clinical
+
+    service, engine, jobs, _envelopes = resume_storage
+    refs = [_case_ref(1), _case_ref(2), _case_ref(3)]
+    ref_a, ref_b, ref_c = refs
+    origin_job_id = str(uuid.uuid4())
+    fingerprints = _seed_material_snapshots(tmp_path, monkeypatch, job_id=origin_job_id, refs=[ref_a, ref_b])
+    materials.mark_capture_tracking_enabled(origin_job_id)
+    # 故意标记 C 已开始取材，但没有落盘快照（模拟取材后快照丢失/损坏）。
+    materials.mark_capture_started(origin_job_id, (ref_c["institute_id"], ref_c["patient_id"], ref_c["visit_id"]))
+
+    evaluated_visits: list[str] = []
+    qc_service, runtime_filters = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=refs,
+        evaluated_visits=evaluated_visits,
+        fingerprints_seen={},
+    )
+    cdm_read_calls = 0
+
+    def _forbid_cdm(*_args, **_kwargs):
+        nonlocal cdm_read_calls
+        cdm_read_calls += 1
+        raise AssertionError("已开始取材但快照丢失绝不允许重读实时 CDM")
+
+    monkeypatch.setattr(case_material_capture, "capture", _forbid_cdm)
+    monkeypatch.setattr(case_material_capture, "_capture_source", _forbid_cdm)
+    monkeypatch.setattr(material_clinical, "submit_capture", _forbid_cdm)
+
+    _insert_lx0609_job(engine, jobs, job_id=origin_job_id, refs=refs, status="queued", extra_filters=runtime_filters)
+    claim = service.mark_batch_job_running(job_id=origin_job_id)
+    assert isinstance(claim, str)
+    items = [
+        _canonical_item(ref, rule_id, fingerprint=fingerprints[(ref["institute_id"], ref["patient_id"], ref["visit_id"])])
+        for ref in (ref_a, ref_b)
+        for rule_id in _RULE_IDS
+    ]
+    service.update_batch_job_progress(
+        job_id=origin_job_id,
+        attempt_filters_json=claim,
+        step_key="run",
+        rule_index=2,
+        rule_count=2,
+        processed_records=2,
+        total_records=3,
+        items=items,
+        failed_records=[],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.update()
+            .where(jobs.c.id == origin_job_id)
+            .values(updated_at=datetime.utcnow() - timedelta(minutes=10))
+        )
+
+    outcome = qc_sichuan.recover_stale_legacy_luxian_0609_jobs(
+        service,
+        stale_before=datetime.utcnow() - timedelta(minutes=3),
+        submit_job=lambda _jid: None,
+    )
+    assert len(outcome["resumed"]) == 1
+    retry_job_id = outcome["resumed"][0]
+
+    async def _fake_qc_service():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        retry_job_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service,
+    )
+
+    assert cdm_read_calls == 0
+    assert evaluated_visits == []
+    final_job = service.get_batch_job_for_processing(job_id=retry_job_id)
+    assert final_job is not None
+    assert final_job["status"] == "failed"
+    assert final_job["summary"]["material_failure"]["code"] == "original_task_material_not_retained"
+
+
+@pytest.mark.asyncio
+async def test_f2_legacy_failed_rule_retry_without_retry_lineage_fails_closed_on_missing_snapshot(
+    resume_storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2 回归验收：旧式同任务 failed_rule_retry（无 retry_lineage）缺快照时必须 fail-closed，绝不改读实时 CDM。"""
+    from app.database import clinical_connection as material_clinical
+    from app.services.qc_workspace.failed_rule_retry import (
+        FAILED_RULE_RETRY_FILTER_KEY,
+        FAILED_RULE_RETRY_SCHEMA_VERSION,
+    )
+
+    service, engine, jobs, _envelopes = resume_storage
+    ref_a = _case_ref(1)
+    legacy_job_id = str(uuid.uuid4())
+    monkeypatch.setenv("QC_CASE_MATERIAL_DIR", str(tmp_path / "empty-materials"))
+
+    evaluated_visits: list[str] = []
+    qc_service, runtime_filters = _build_synthetic_qc_service(
+        monkeypatch,
+        service=service,
+        refs=[ref_a],
+        evaluated_visits=evaluated_visits,
+        fingerprints_seen={},
+    )
+    cdm_read_calls = 0
+
+    def _forbid_cdm(*_args, **_kwargs):
+        nonlocal cdm_read_calls
+        cdm_read_calls += 1
+        raise AssertionError("旧式失败规则重试缺快照绝不允许读取实时 CDM")
+
+    monkeypatch.setattr(case_material_capture, "capture", _forbid_cdm)
+    monkeypatch.setattr(case_material_capture, "_capture_source", _forbid_cdm)
+    monkeypatch.setattr(material_clinical, "submit_capture", _forbid_cdm)
+
+    legacy_filters = {
+        **runtime_filters,
+        FAILED_RULE_RETRY_FILTER_KEY: {
+            "schema_version": FAILED_RULE_RETRY_SCHEMA_VERSION,
+            "attempt": 1,
+            "max_attempts": 2,
+            "record_refs": [ref_a],
+            "rule_ids": [_RULE_IDS[1]],
+            "record_rule_map": {CaseRef.from_mapping(ref_a).as_key(): [_RULE_IDS[1]]},
+        },
+    }
+    _insert_lx0609_job(
+        engine,
+        jobs,
+        job_id=legacy_job_id,
+        refs=[ref_a],
+        status="queued",
+        extra_filters=legacy_filters,
+    )
+
+    async def _fake_qc_service():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        legacy_job_id,
+        workspace=service,
+        qc_service_provider=_fake_qc_service,
+    )
+
+    assert cdm_read_calls == 0
+    assert evaluated_visits == []
+    final_job = service.get_batch_job_for_processing(job_id=legacy_job_id)
+    assert final_job is not None
+    assert final_job["status"] == "failed"
+    assert final_job["summary"]["material_failure"]["code"] == "original_task_material_not_retained"

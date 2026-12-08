@@ -95,6 +95,7 @@ class SavedPartialRecordBatch:
     failures: dict[CaseRef, list[Mapping[str, Any]]]
     preparation_identities_valid: bool
     stale_interrupted: bool = False
+    preserved_complete_allowed: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> SavedPartialRecordBatch:
@@ -126,6 +127,7 @@ class SavedPartialRecordBatch:
             failures_by_ref,
             exact_identities,
             bool(summary.get("stale_attempt")),
+            isinstance(summary.get("unprocessed_record_retry"), Mapping),
         )
 
     def read(
@@ -138,13 +140,15 @@ class SavedPartialRecordBatch:
             preparation_failure = _record_material_preparation_failure(items, failures, ref)
             if preparation_failure:
                 return {**preparation_failure, "items": []}
-        allow_complete_stale = bool(self.stale_interrupted and items and not failures)
-        if not self.has_rule_results and not allow_complete_stale:
+        allow_complete_preserved = bool(
+            (self.stale_interrupted or self.preserved_complete_allowed) and items and not failures
+        )
+        if not self.has_rule_results and not (self.stale_interrupted and items and not failures):
             raise ValueError("saved_partial_result_invalid")
         return _project_saved_partial_record(
             items=items, failures=failures, ref=ref, expected_rules=expected_rules,
             projection_key=projection_key, projector=projector,
-            allow_complete_stale_record=allow_complete_stale,
+            allow_complete_stale_record=allow_complete_preserved,
         )
 
 
@@ -186,12 +190,17 @@ def read_saved_partial_record(
         if CaseRef.from_mapping(failure) == ref:
             matching_failures.append(failure)
     allow_complete_stale = bool(stale_interrupted and rows and not matching_failures)
+    allow_complete_preserved = bool(
+        (stale_interrupted or isinstance(summary.get("unprocessed_record_retry"), Mapping))
+        and rows
+        and not matching_failures
+    )
     if not isinstance(summary.get("rule_results"), list) and not allow_complete_stale:
         raise ValueError("saved_partial_result_invalid")
     return _project_saved_partial_record(
         items=rows, failures=matching_failures, ref=ref, expected_rules=expected_rules,
         projection_key=projection_key, projector=projector,
-        allow_complete_stale_record=allow_complete_stale,
+        allow_complete_stale_record=allow_complete_preserved,
     )
 
 

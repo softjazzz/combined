@@ -1736,6 +1736,9 @@ async def run_sichuan_workspace_batch_job(
         unprocessed_base_items: List[Dict[str, Any]] = []
         unprocessed_base_failures: List[Dict[str, Any]] = []
         unprocessed_original_case_refs: List[CaseRef] = []
+        unprocessed_pure_case_refs: set[CaseRef] = set()
+        unprocessed_prior_capture_job_ids: List[str] = []
+        case_material_provenance: Dict[str, Dict[str, Any]] = {}
         if is_unprocessed_record_retry:
             source_job_id = str(
                 unprocessed_record_retry_scope.get("source_job_id")
@@ -1770,6 +1773,30 @@ async def run_sichuan_workspace_batch_job(
                 for ref in list(unprocessed_record_retry_scope.get("original_record_refs") or [])
                 if isinstance(ref, dict) and all(CaseRef.from_mapping(ref))
             ]
+            unprocessed_pure_case_refs = {
+                CaseRef.from_mapping(ref)
+                for ref in list(
+                    unprocessed_record_retry_scope.get("unprocessed_record_refs") or []
+                )
+                if isinstance(ref, dict) and all(CaseRef.from_mapping(ref))
+            }
+            unprocessed_prior_capture_job_ids = [
+                str(cid).strip()
+                for cid in list(
+                    unprocessed_record_retry_scope.get("material_capture_job_ids") or []
+                )
+                if str(cid or "").strip()
+            ]
+            prev_summary = (
+                source_job.get("summary")
+                if isinstance(source_job.get("summary"), dict)
+                else {}
+            )
+            prev_provenance = prev_summary.get("material_provenance")
+            if isinstance(prev_provenance, dict):
+                for key, entry in prev_provenance.items():
+                    if isinstance(key, str) and isinstance(entry, dict):
+                        case_material_provenance[key] = dict(entry)
             if not unprocessed_original_case_refs:
                 raise TaskExecutionContractError(
                     "unprocessed_record_retry_scope_invalid",
@@ -3965,8 +3992,101 @@ async def run_sichuan_workspace_batch_job(
                                 frozen = None
                                 if all(identity) and (is_material_copy(patient_id, visit_id) or material_clinical.configured() or backed_by_pg):
                                     try:
-                                        frozen = await obtain_for_batch(material_job_id, identity,
-                                            retry=bool(retry_lineage), cancellation_check=_raise_if_cancelled)
+                                        case_ref_obj = CaseRef(*identity)
+                                        case_key_str = case_ref_obj.as_key()
+                                        if not retry_lineage and not is_failed_rule_retry and not is_unprocessed_record_retry:
+                                            await asyncio.to_thread(materials.mark_capture_tracking_enabled, material_job_id)
+                                            await asyncio.to_thread(materials.mark_capture_started, material_job_id, identity)
+                                            frozen = await obtain_for_batch(
+                                                material_job_id,
+                                                identity,
+                                                retry=False,
+                                                cancellation_check=_raise_if_cancelled,
+                                            )
+                                        elif is_unprocessed_record_retry:
+                                            # 三态材料来源合同：
+                                            # 1. 原任务或前序续跑已有完整可校验快照 -> 严格复用（0 次 CDM 重读）；
+                                            # 2. 有可靠追踪证明该未处理病例从未开始取材 -> 允许在当前续跑任务首次取材并记录实际时间与来源；
+                                            # 3. 已开始取材但缺快照/损坏，或无法证明从未开始 -> 严格 fail-closed。
+                                            candidate_material_jobs = list(
+                                                dict.fromkeys([material_job_id, *unprocessed_prior_capture_job_ids])
+                                            )
+                                            matched_owner_job_id = None
+                                            for candidate_job_id in candidate_material_jobs:
+                                                loaded = await asyncio.to_thread(
+                                                    materials.load, candidate_job_id, identity
+                                                )
+                                                if loaded is not None:
+                                                    frozen = loaded
+                                                    matched_owner_job_id = candidate_job_id
+                                                    break
+                                            if frozen is not None and matched_owner_job_id is not None:
+                                                ref_meta = await asyncio.to_thread(
+                                                    materials.load_reference, matched_owner_job_id, identity
+                                                )
+                                                case_material_provenance[case_key_str] = {
+                                                    "material_capture_mode": (
+                                                        "origin_snapshot_reused"
+                                                        if matched_owner_job_id == material_job_id
+                                                        else "prior_resume_snapshot_reused"
+                                                    ),
+                                                    "material_origin_job_id": matched_owner_job_id,
+                                                    "origin_batch_job_id": material_job_id,
+                                                    "material_captured_at": (ref_meta or {}).get("captured_at"),
+                                                    "material_fingerprint": frozen.get("fingerprint"),
+                                                }
+                                            else:
+                                                origin_tracked = await asyncio.to_thread(
+                                                    materials.is_capture_tracking_enabled, material_job_id
+                                                )
+                                                started_anywhere = False
+                                                if origin_tracked:
+                                                    for candidate_job_id in candidate_material_jobs:
+                                                        if await asyncio.to_thread(
+                                                            materials.has_capture_started,
+                                                            candidate_job_id,
+                                                            identity,
+                                                        ):
+                                                            started_anywhere = True
+                                                            break
+                                                if (
+                                                    case_ref_obj in unprocessed_pure_case_refs
+                                                    and origin_tracked
+                                                    and not started_anywhere
+                                                ):
+                                                    await asyncio.to_thread(
+                                                        materials.mark_capture_tracking_enabled, job_id
+                                                    )
+                                                    await asyncio.to_thread(
+                                                        materials.mark_capture_started, job_id, identity
+                                                    )
+                                                    frozen = await obtain_for_batch(
+                                                        job_id,
+                                                        identity,
+                                                        retry=False,
+                                                        cancellation_check=_raise_if_cancelled,
+                                                    )
+                                                    ref_meta = await asyncio.to_thread(
+                                                        materials.load_reference, job_id, identity
+                                                    )
+                                                    case_material_provenance[case_key_str] = {
+                                                        "material_capture_mode": "resume_first_capture",
+                                                        "material_origin_job_id": job_id,
+                                                        "origin_batch_job_id": material_job_id,
+                                                        "material_captured_at": (ref_meta or {}).get("captured_at"),
+                                                        "material_fingerprint": frozen.get("fingerprint"),
+                                                    }
+                                                else:
+                                                    raise materials.MaterialSnapshotError(
+                                                        "original_task_material_not_retained"
+                                                    )
+                                        else:
+                                            frozen = await obtain_for_batch(
+                                                material_job_id,
+                                                identity,
+                                                retry=bool(retry_lineage) or is_failed_rule_retry,
+                                                cancellation_check=_raise_if_cancelled,
+                                            )
                                     except materials.MaterialSnapshotError as error:
                                         return _material_failed_record(record, identity, str(error), stage="capture")
                                 with materials.activate(frozen):
@@ -4356,6 +4476,8 @@ async def run_sichuan_workspace_batch_job(
             from .material_admission import safe_material_failure
             failure = safe_material_failure(material_failures[0]["error"])
             preserved_items, preserved_failures = all_items, all_failed_records
+            material_failure_total_records = total_records
+            material_failure_extra_summary: Dict[str, Any] = {}
             if merge_retry_history:
                 preserved_items, preserved_failures = merge_failed_rule_retry_results(
                     base_items=retry_base_items, base_failures=retry_base_failures,
@@ -4363,16 +4485,44 @@ async def run_sichuan_workspace_batch_job(
             elif is_unprocessed_record_retry:
                 preserved_items = [*unprocessed_base_items, *all_items]
                 preserved_failures = [*unprocessed_base_failures, *all_failed_records]
+                material_failure_total_records = len(unprocessed_original_case_refs)
+                material_failure_rule_results = merge_failed_rule_retry_rule_results(
+                    base_rule_results=[],
+                    retry_rule_results=_build_rule_results_snapshot(
+                        processed_records_count=total_records,
+                        final=True,
+                    ),
+                    merged_items=preserved_items,
+                    merged_failures=preserved_failures,
+                    total_records=material_failure_total_records,
+                )
+                material_failure_extra_summary = {
+                    "rule_results": material_failure_rule_results,
+                    "total_records": material_failure_total_records,
+                    "execution_record_count": total_records,
+                    "result_record_count": material_failure_total_records,
+                    "unprocessed_record_retry": {
+                        "status": "failed",
+                        "attempt": int(unprocessed_record_retry_scope.get("attempt") or 1),
+                        "max_attempts": int(unprocessed_record_retry_scope.get("max_attempts") or 3),
+                        "preserved_count": int(unprocessed_record_retry_scope.get("preserved_count") or 0),
+                        "remaining_count": int(unprocessed_record_retry_scope.get("remaining_count") or 0),
+                        "source_job_id": str(unprocessed_record_retry_scope.get("source_job_id") or ""),
+                    },
+                }
+                if case_material_provenance:
+                    material_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
             workspace.update_batch_job_progress(
                 job_id=job_id, **attempt_kwargs, step_key="failed",
                 rule_index=len(material_executed_rules), rule_count=total_rules,
-                processed_records=total_records, total_records=total_records,
+                processed_records=total_records, total_records=material_failure_total_records,
                 items=preserved_items, failed_records=preserved_failures,
                 summary_patch={**_build_progress_patch(total_records),
                     "material_failure": failure, "material_failed_record_count": len(material_failures),
                     "processed_rule_count": len(material_executed_rules),
                     "failed_rule_count": sum(bool(row.get("rule_id")) for row in preserved_failures),
-                    "automatic_failed_rule_retry": {"status": "not_retryable", "should_retry": False}},
+                    "automatic_failed_rule_retry": {"status": "not_retryable", "should_retry": False},
+                    **material_failure_extra_summary},
                 progress_patch={**_record_runtime_progress(total_records),
                                 "processed_rule_count": len(material_executed_rules)})
             raise SafeExecutionError(failure["code"]) from None
@@ -4530,6 +4680,19 @@ async def run_sichuan_workspace_batch_job(
                 failure_diagnostics.append(diagnostic)
                 if len(failure_diagnostics) >= 40:
                     break
+            gate_failure_progress_kwargs: Dict[str, Any] = {}
+            gate_failure_extra_summary: Dict[str, Any] = {}
+            if is_unprocessed_record_retry:
+                gate_failure_progress_kwargs["items"] = all_items
+                gate_failure_progress_kwargs["failed_records"] = all_failed_records
+                gate_failure_extra_summary = {
+                    "rule_results": rule_results,
+                    "total_records": total_records,
+                    "execution_record_count": len(hydrated_records),
+                    "result_record_count": total_records,
+                }
+                if case_material_provenance:
+                    gate_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
             workspace.update_batch_job_progress(
                 job_id=job_id,
                 **attempt_kwargs,
@@ -4542,8 +4705,10 @@ async def run_sichuan_workspace_batch_job(
                     "failed_record_count": len(failed_record_ids),
                     "failed_count": len(all_failed_records),
                     "failure_diagnostics": failure_diagnostics,
+                    **gate_failure_extra_summary,
                 },
                 progress_patch=_record_runtime_progress(total_records),
+                **gate_failure_progress_kwargs,
             )
             logger.error(
                 "LX0609正式质控未形成可交付结果，停止进入Canonical: reason_code=%s",
@@ -4727,7 +4892,11 @@ async def run_sichuan_workspace_batch_job(
                 "preserved_count": int(unprocessed_record_retry_scope.get("preserved_count") or 0),
                 "remaining_count": int(unprocessed_record_retry_scope.get("remaining_count") or 0),
                 "source_job_id": str(unprocessed_record_retry_scope.get("source_job_id") or ""),
+                "execution_record_count": len(hydrated_records),
+                "result_record_count": total_records,
             }
+            if case_material_provenance:
+                summary["material_provenance"] = dict(case_material_provenance)
         if is_failed_rule_retry:
             original_rule_count = int(
                 retry_base_summary.get("rule_count")
