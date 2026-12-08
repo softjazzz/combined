@@ -555,7 +555,7 @@ def validate_luxian_0609_published_customer_display_facts(
             from .phase_scope import get_luxian_0609_phase_scope
 
             scope = get_luxian_0609_phase_scope(normalized_rule_id)
-            if scope is not None and scope.phase_status == "pending_definition":
+            if scope is not None and scope.catalog_registered:
                 return None
     from .basic_timeliness_customer_projection import (
         basic_timeliness_allows_absent_published_facts,

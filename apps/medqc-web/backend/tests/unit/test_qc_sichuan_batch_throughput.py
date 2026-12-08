@@ -4147,6 +4147,398 @@ async def test_native_luxian_paused_customer_rule_is_persisted_as_paused_not_mis
                 assert row["compliant_records"] == 0
 
 
+def _patch_luxian_phase_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_rule_ids: set[str] | None = None,
+    pause_rule_reasons: Dict[str, str] | None = None,
+) -> None:
+    from app.services.luxian_0609 import phase_scope as phase_scope_module
+
+    enable_set = {rid.upper() for rid in (enable_rule_ids or set())}
+    pause_map = {rid.upper(): reason for rid, reason in (pause_rule_reasons or {}).items()}
+    base_entries = phase_scope_module.load_luxian_0609_phase_scope()
+    updated_entries = []
+    for entry in base_entries:
+        if entry.rule_id in enable_set:
+            updated_entries.append(
+                phase_scope_module.Luxian0609PhaseScopeEntry(
+                    rule_id=entry.rule_id,
+                    phase_status="phase_1_target",
+                    catalog_registered=entry.catalog_registered,
+                    definition_version=entry.definition_version,
+                )
+            )
+        elif entry.rule_id in pause_map:
+            updated_entries.append(
+                phase_scope_module.Luxian0609PhaseScopeEntry(
+                    rule_id=entry.rule_id,
+                    phase_status="pending_definition",
+                    catalog_registered=entry.catalog_registered,
+                    definition_version=entry.definition_version,
+                    pending_reason_code=pause_map[entry.rule_id],
+                )
+            )
+        else:
+            updated_entries.append(entry)
+    frozen_entries = tuple(updated_entries)
+    monkeypatch.setattr(
+        phase_scope_module,
+        "load_luxian_0609_phase_scope",
+        lambda: frozen_entries,
+    )
+
+
+def _configure_luxian_paused_worker_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    workspace: _WorkspaceStub,
+    service: _ServiceStub,
+    rules: List[Dict[str, Any]],
+) -> None:
+    from app.core.settings import Settings
+    from app.services.luxian_0609.rule_decision_settings import (
+        capture_luxian_0609_task_runtime,
+        capture_luxian_0609_task_settings,
+        resolve_mainline_rule_decision_settings,
+    )
+
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
+
+    async def _get_qc_service() -> _ServiceStub:
+        return service
+
+    monkeypatch.setattr(qc_sichuan, "get_qc_service", _get_qc_service)
+    monkeypatch.setattr(batch_worker, "load_luxian_0609_rules", lambda: rules)
+    settings = Settings(
+        _env_file=None,
+        JWT_SECRET="offline-count-test",
+        **vars(_luxian_native_settings()),
+    )
+    workspace.job["filters"]["lx0609_task_settings"] = capture_luxian_0609_task_settings(
+        resolve_mainline_rule_decision_settings(settings)
+    )
+    workspace.job["filters"]["lx0609_task_runtime"] = capture_luxian_0609_task_runtime(service)
+    monkeypatch.setattr(batch_worker, "get_settings", lambda: settings)
+
+
+@pytest.mark.asyncio
+async def test_old_luxian_job_delivers_frozen_paused_rule_after_catalog_enables_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """建单时暂停的 07-04-02 在目录升级启用后，旧任务按冻结原因交付 not_executed 且整体完成。"""
+
+    from app.services.luxian_0609.phase_scope import (
+        PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
+        freeze_luxian_0609_paused_rule_reasons,
+    )
+
+    active_rule = get_luxian_0609_rule("LX0609-12-01-01")
+    paused_ids = [
+        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03",
+        "LX0609-04-02-04", "LX0609-04-04-01", "LX0609-04-04-02",
+        "LX0609-07-04-02", "LX0609-05-03-01",
+    ]
+    paused_rules = [get_luxian_0609_rule(rule_id) for rule_id in paused_ids]
+    assert active_rule is not None and all(paused_rules)
+
+    # 建单阶段（目录升级前）冻结暂停原因码。
+    frozen_reasons = freeze_luxian_0609_paused_rule_reasons(paused_ids)
+    assert frozen_reasons["LX0609-07-04-02"] == "charging_source_unavailable_customer_scope"
+
+    workspace = _WorkspaceStub()
+    workspace.job["record_ids"] = ["visit-001"]
+    workspace.job["filters"] = {
+        "rule_ids": ["LX0609-12-01-01"],
+        "selected_rule_ids": ["LX0609-12-01-01"],
+        "scoped_customer_rule_ids": ["LX0609-12-01-01", *paused_ids],
+        "paused_customer_rule_ids": paused_ids,
+        PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY: frozen_reasons,
+        "rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
+        "validation_mode": "programmatic",
+    }
+    executed_rule_ids_seen: List[str] = []
+    service = _ServiceStub()
+
+    async def _evaluate_running_final_bundle_input(**kwargs: Any) -> Dict[str, Any]:
+        executed_rule_ids_seen.extend(list(kwargs.get("rule_ids") or []))
+        return {
+            "evaluation_results": [
+                {
+                    "rule_id": "LX0609-12-01-01",
+                    "status": "compliant",
+                    "result_status": "compliant",
+                    "reason_code": "requirement_satisfied",
+                    "is_compliant": True,
+                    "metadata": {"executor_type": "program"},
+                }
+            ],
+            "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
+        }
+
+    service.evaluate_running_final_bundle_input = _evaluate_running_final_bundle_input  # type: ignore[attr-defined]
+    _configure_luxian_paused_worker_fixture(
+        monkeypatch, workspace=workspace, service=service, rules=[active_rule, *paused_rules],
+    )
+    # 模拟目录升级：LX0609-07-04-02 改为 phase_1_target。
+    _patch_luxian_phase_scope(monkeypatch, enable_rule_ids={"LX0609-07-04-02"})
+
+    await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
+
+    assert workspace.job["status"] == "completed"
+    assert workspace.failed_records == []
+    assert executed_rule_ids_seen == ["LX0609-12-01-01"]
+    assert len(workspace.items) == 9
+    by_rule = {item["rule_id"]: item for item in workspace.items}
+    assert by_rule["LX0609-12-01-01"]["status"] == "compliant"
+    assert by_rule["LX0609-12-01-01"]["is_compliant"] is True
+    paused_item = by_rule["LX0609-07-04-02"]
+    assert paused_item["status"] == "not_executed"
+    assert paused_item["result_status"] == "not_executed"
+    assert paused_item["is_compliant"] is None
+    assert not paused_item["evidence"]
+    assert paused_item["metadata"]["reason_code"] == "policy_definition_pending"
+    assert (
+        paused_item["metadata"]["pending_reason_code"]
+        == "charging_source_unavailable_customer_scope"
+    )
+    assert "frozen_pending_reason_missing" not in paused_item["metadata"]
+    assert "不参与正式结论" in paused_item["findings"]
+    assert workspace.summary["status_breakdown"]["compliant"] == 1
+    assert workspace.summary["status_breakdown"]["not_executed"] == 8
+    assert workspace.summary["record_status_breakdown"]["compliant"] == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_luxian_job_without_frozen_reason_fails_closed_for_enabled_rule_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """历史库中缺少冻结原因字段的旧任务，在目录启用 07-04-02 后仅该规则失败关闭，整体任务不失败。"""
+
+    from app.services.luxian_0609.phase_scope import FROZEN_PENDING_REASON_MISSING_CODE
+
+    active_rule = get_luxian_0609_rule("LX0609-12-01-01")
+    paused_ids = [
+        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03",
+        "LX0609-04-02-04", "LX0609-04-04-01", "LX0609-04-04-02",
+        "LX0609-07-04-02", "LX0609-05-03-01",
+    ]
+    paused_rules = [get_luxian_0609_rule(rule_id) for rule_id in paused_ids]
+    assert active_rule is not None and all(paused_rules)
+
+    workspace = _WorkspaceStub()
+    workspace.job["record_ids"] = ["visit-001"]
+    # 故意不写 paused_customer_rule_reasons，模拟修复前已落库的旧任务。
+    workspace.job["filters"] = {
+        "rule_ids": ["LX0609-12-01-01"],
+        "selected_rule_ids": ["LX0609-12-01-01"],
+        "scoped_customer_rule_ids": ["LX0609-12-01-01", *paused_ids],
+        "paused_customer_rule_ids": paused_ids,
+        "rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
+        "validation_mode": "programmatic",
+    }
+    service = _ServiceStub()
+
+    async def _evaluate_running_final_bundle_input(**_: Any) -> Dict[str, Any]:
+        return {
+            "evaluation_results": [
+                {
+                    "rule_id": "LX0609-12-01-01",
+                    "status": "compliant",
+                    "result_status": "compliant",
+                    "reason_code": "requirement_satisfied",
+                    "is_compliant": True,
+                    "metadata": {"executor_type": "program"},
+                }
+            ],
+            "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
+        }
+
+    service.evaluate_running_final_bundle_input = _evaluate_running_final_bundle_input  # type: ignore[attr-defined]
+    _configure_luxian_paused_worker_fixture(
+        monkeypatch, workspace=workspace, service=service, rules=[active_rule, *paused_rules],
+    )
+    _patch_luxian_phase_scope(monkeypatch, enable_rule_ids={"LX0609-07-04-02"})
+
+    await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
+
+    assert workspace.job["status"] == "completed"
+    assert workspace.failed_records == []
+    assert len(workspace.items) == 9
+    by_rule = {item["rule_id"]: item for item in workspace.items}
+    assert by_rule["LX0609-12-01-01"]["status"] == "compliant"
+    assert by_rule["LX0609-12-01-01"]["is_compliant"] is True
+    # 仅 07-04-02 因缺冻结原因且目录已启用而进入安全兜底。
+    fallback_item = by_rule["LX0609-07-04-02"]
+    assert fallback_item["status"] == "not_executed"
+    assert fallback_item["result_status"] == "not_executed"
+    assert fallback_item["is_compliant"] is None
+    assert not fallback_item["evidence"]
+    assert fallback_item["metadata"]["reason_code"] == "policy_definition_pending"
+    assert fallback_item["metadata"]["pending_reason_code"] == FROZEN_PENDING_REASON_MISSING_CODE
+    assert fallback_item["metadata"]["frozen_pending_reason_missing"] is True
+    # 其余仍在目录中暂停的规则仍沿用目录原因码，不受影响。
+    still_paused = by_rule["LX0609-03-01-01"]
+    assert still_paused["status"] == "not_executed"
+    assert (
+        still_paused["metadata"]["pending_reason_code"]
+        == "consultation_source_document_unavailable_customer_scope"
+    )
+    assert "frozen_pending_reason_missing" not in still_paused["metadata"]
+    assert workspace.summary["status_breakdown"]["compliant"] == 1
+    assert workspace.summary["status_breakdown"]["not_executed"] == 8
+
+
+@pytest.mark.asyncio
+async def test_new_luxian_job_after_catalog_upgrade_executes_newly_enabled_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """目录启用 07-04-02 后新建的任务，07-04-02 正常进入执行并产出业务结论。"""
+
+    from app.services.luxian_0609.phase_scope import (
+        PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
+        freeze_luxian_0609_paused_rule_reasons,
+        partition_luxian_0609_rule_scope,
+    )
+
+    active_rule = get_luxian_0609_rule("LX0609-12-01-01")
+    candidate_ids = [
+        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03",
+        "LX0609-04-02-04", "LX0609-04-04-01", "LX0609-04-04-02",
+        "LX0609-07-04-02", "LX0609-05-03-01",
+    ]
+    candidate_rules = [get_luxian_0609_rule(rule_id) for rule_id in candidate_ids]
+    assert active_rule is not None and all(candidate_rules)
+
+    # 先升级目录，再按建单链路拆分可执行与暂停规则。
+    _patch_luxian_phase_scope(monkeypatch, enable_rule_ids={"LX0609-07-04-02"})
+    scoped_ids = ["LX0609-12-01-01", *candidate_ids]
+    executable_ids, pending_ids = partition_luxian_0609_rule_scope(scoped_ids)
+    frozen_reasons = freeze_luxian_0609_paused_rule_reasons(pending_ids)
+    assert "LX0609-07-04-02" in executable_ids
+    assert "LX0609-07-04-02" not in pending_ids
+    assert "LX0609-07-04-02" not in frozen_reasons
+
+    workspace = _WorkspaceStub()
+    workspace.job["record_ids"] = ["visit-001"]
+    workspace.job["filters"] = {
+        "rule_ids": list(executable_ids),
+        "selected_rule_ids": list(scoped_ids),
+        "scoped_customer_rule_ids": list(scoped_ids),
+        "paused_customer_rule_ids": list(pending_ids),
+        PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY: frozen_reasons,
+        "rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
+        "validation_mode": "programmatic",
+    }
+    executed_rule_ids_seen: List[str] = []
+    service = _ServiceStub()
+
+    async def _evaluate_running_final_bundle_input(**kwargs: Any) -> Dict[str, Any]:
+        requested = list(kwargs.get("rule_ids") or [])
+        executed_rule_ids_seen.extend(requested)
+        return {
+            "evaluation_results": [
+                {
+                    "rule_id": rule_id,
+                    "status": "compliant",
+                    "result_status": "compliant",
+                    "reason_code": "requirement_satisfied",
+                    "is_compliant": True,
+                    "metadata": {"executor_type": "program"},
+                }
+                for rule_id in requested
+            ],
+            "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
+        }
+
+    service.evaluate_running_final_bundle_input = _evaluate_running_final_bundle_input  # type: ignore[attr-defined]
+    _configure_luxian_paused_worker_fixture(
+        monkeypatch, workspace=workspace, service=service, rules=[active_rule, *candidate_rules],
+    )
+
+    await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
+
+    assert workspace.job["status"] == "completed"
+    assert workspace.failed_records == []
+    assert set(executed_rule_ids_seen) == {"LX0609-12-01-01", "LX0609-07-04-02"}
+    by_rule = {item["rule_id"]: item for item in workspace.items}
+    assert by_rule["LX0609-07-04-02"]["status"] == "compliant"
+    assert by_rule["LX0609-07-04-02"]["is_compliant"] is True
+    assert by_rule["LX0609-12-01-01"]["status"] == "compliant"
+    assert workspace.summary["status_breakdown"]["compliant"] == 2
+    assert workspace.summary["status_breakdown"]["not_executed"] == 7
+
+
+@pytest.mark.asyncio
+async def test_old_luxian_job_reverse_catalog_pause_preserves_prefixed_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """反向变更（建单时可执行、后续目录暂停）保持修复前行为：按当前目录暂停原因交付 not_executed。"""
+
+    active_rule = get_luxian_0609_rule("LX0609-12-01-01")
+    later_paused_rule = get_luxian_0609_rule("LX0609-01-01-01")
+    assert active_rule is not None and later_paused_rule is not None
+
+    workspace = _WorkspaceStub()
+    workspace.job["record_ids"] = ["visit-001"]
+    workspace.job["filters"] = {
+        "rule_ids": ["LX0609-12-01-01", "LX0609-01-01-01"],
+        "selected_rule_ids": ["LX0609-12-01-01", "LX0609-01-01-01"],
+        "scoped_customer_rule_ids": ["LX0609-12-01-01", "LX0609-01-01-01"],
+        "paused_customer_rule_ids": [],
+        "rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
+        "validation_mode": "programmatic",
+    }
+    service = _ServiceStub()
+
+    async def _evaluate_running_final_bundle_input(**_: Any) -> Dict[str, Any]:
+        return {
+            "evaluation_results": [
+                {
+                    "rule_id": "LX0609-12-01-01",
+                    "status": "compliant",
+                    "result_status": "compliant",
+                    "reason_code": "requirement_satisfied",
+                    "is_compliant": True,
+                    "metadata": {"executor_type": "program"},
+                }
+            ],
+            "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
+        }
+
+    service.evaluate_running_final_bundle_input = _evaluate_running_final_bundle_input  # type: ignore[attr-defined]
+    _configure_luxian_paused_worker_fixture(
+        monkeypatch,
+        workspace=workspace,
+        service=service,
+        rules=[active_rule, later_paused_rule],
+    )
+    _patch_luxian_phase_scope(
+        monkeypatch,
+        pause_rule_reasons={
+            "LX0609-01-01-01": "event_quality_control_paused_current_release",
+        },
+    )
+
+    await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
+
+    assert workspace.job["status"] == "completed"
+    assert workspace.failed_records == []
+    by_rule = {item["rule_id"]: item for item in workspace.items}
+    assert by_rule["LX0609-12-01-01"]["status"] == "compliant"
+    paused_item = by_rule["LX0609-01-01-01"]
+    assert paused_item["status"] == "not_executed"
+    assert paused_item["is_compliant"] is None
+    assert paused_item["metadata"]["reason_code"] == "policy_definition_pending"
+    assert (
+        paused_item["metadata"]["pending_reason_code"]
+        == "event_quality_control_paused_current_release"
+    )
+    assert "frozen_pending_reason_missing" not in paused_item["metadata"]
+    assert workspace.summary["status_breakdown"]["compliant"] == 1
+    assert workspace.summary["status_breakdown"]["not_executed"] == 1
+
+
 @pytest.mark.asyncio
 async def test_native_copy_result_is_not_reinterpreted_by_legacy_batch_guard(
     monkeypatch: pytest.MonkeyPatch,

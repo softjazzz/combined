@@ -93,7 +93,9 @@ from .sample_validation_rule_sets import (
     get_sample_programmatic_rule_set,
 )
 from .luxian_0609.phase_scope import (
+    PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY,
     build_luxian_0609_pending_definition_result,
+    normalize_luxian_0609_paused_rule_reasons,
     partition_luxian_0609_rule_scope,
 )
 from .sichuan_qc_service import RuleSourceGuardError, SichuanQCService
@@ -2074,11 +2076,15 @@ async def run_sichuan_workspace_batch_job(
             for rule_id in list(filters.get("gate_only_customer_rule_ids") or [])
             if str(rule_id or "").strip()
         }
-        paused_customer_rule_ids = {
+        frozen_paused_customer_rule_ids = {
             str(rule_id or "").strip().upper()
             for rule_id in list(filters.get("paused_customer_rule_ids") or [])
             if str(rule_id or "").strip()
         }
+        frozen_paused_rule_reasons = normalize_luxian_0609_paused_rule_reasons(
+            filters.get(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY)
+        )
+        paused_customer_rule_ids = set(frozen_paused_customer_rule_ids)
         if use_luxian_customer_results:
             _, phase_pending_rule_ids = partition_luxian_0609_rule_scope(
                 tuple(
@@ -3316,7 +3322,14 @@ async def run_sichuan_workspace_batch_job(
                             if is_paused_customer_rule:
                                 eval_item = {
                                     **build_luxian_0609_pending_definition_result(
-                                        normalized_rule_id
+                                        normalized_rule_id,
+                                        pending_reason_code=frozen_paused_rule_reasons.get(
+                                            normalized_rule_id
+                                        ),
+                                        allow_missing_frozen_reason=(
+                                            normalized_rule_id
+                                            in frozen_paused_customer_rule_ids
+                                        ),
                                     ),
                                     "rule_name": rule_name,
                                 }
