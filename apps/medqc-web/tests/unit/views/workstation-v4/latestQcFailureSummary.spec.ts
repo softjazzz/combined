@@ -19,11 +19,35 @@ describe('病历池失败语义传到最终展示', () => {
     expect(record.latestQcSummary?.failedRuleCount).toBe(2 - delivered)
     expect(record.latestQcSummary?.failedRuleIds).toEqual(summary.failed_rule_ids)
     const shown = resolveResultPresentation(record.latestQcSummary)
-    expect(shown.resultLabel).toBe(delivered ? '部分执行失败' : '执行失败')
-    expect(shown.issueSummary).toContain(`${2 - delivered} 项失败`)
-    if (delivered) expect(shown.issueSummary).toContain('确定问题 1')
+    expect(shown.resultLabel).toBe(delivered ? '需优先复核' : '执行失败')
+    expect(shown.issueSummary).toContain(delivered ? '质控已结束：1/2 项结果已保存，1 项未能判定。' : '2 项失败')
+    if (delivered) expect(shown.issueSummary).toContain('有 1 项确定问题')
     expect(shown.issueSummary).not.toContain('未发现确定问题')
     expect(shown.resultStatus).not.toBe('completed')
+  })
+
+  it.each([true, false])('部分保存的病历摘要保留结果入口及可见分类（confirmedOnly=%s）', (confirmedOnly) => {
+    const record = normalizeRecord({ latest_qc_summary: {
+      status: 'ready', execution_status: 'partial_failed', total_rule_count: 82, failed_rule_count: 1,
+      status_counts: { compliant: 80, data_gap: 1, not_executed: 1 },
+    } })
+    const shown = resolveResultPresentation(record.latestQcSummary, 'ready', { confirmedOnly })
+    expect(shown.resultStatus).toBe('partial')
+    expect(shown.issueSummary).toContain('质控已结束：82/83 项结果已保存，1 项未能判定。')
+    expect(shown.issueSummary.includes('待核实')).toBe(!confirmedOnly)
+  })
+
+  it.each([
+    [{}, '部分结果已保存。'],
+    [{ total_rule_count: 0 }, '尚无已保存结果。'],
+    [{ completed_rule_count: 6 }, '6 项结果已保存。'],
+  ])('缺少计数或明确为零时保留原始语义', (counts, expected) => {
+    const record = normalizeRecord({ latest_qc_summary: {
+      status: 'ready', execution_status: 'partial_failed', ...counts,
+    } })
+    const shown = resolveResultPresentation(record.latestQcSummary)
+    expect(shown.issueSummary).toContain(expected)
+    expect(shown.issueSummary).not.toContain('/')
   })
 
   it.each(['material_capture', 'material_preparation'])('以 %s 识别本轮资料准备失败', (stage) => {

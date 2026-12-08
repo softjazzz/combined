@@ -152,8 +152,8 @@ describe('QCRecordResultComparisonDrawer', () => {
     const partial = {
       ...readyResult,
       job_id: 'latest-partial-full',
-      expected_rule_count: 76,
-      result_rule_count: 75,
+      expected_rule_count: 83,
+      result_rule_count: 82,
       is_complete: false,
       execution_status: 'partial_failed',
       failed_rule_count: 1,
@@ -161,10 +161,16 @@ describe('QCRecordResultComparisonDrawer', () => {
     }
     getLatestLuxian0609RecordResult.mockResolvedValue({ success: true, data: partial })
     getSichuanWorkspaceBatchJob.mockResolvedValue({
-      success: true, data: { status: 'failed', finished_at: '2026-10-25T09:16:48' },
+      success: true, data: { status: 'failed', finished_at: '2026-10-25T09:16:48', failed_records: [
+        { rule_id: 'LX0609-01-02-02', record_ref: partial.record_ref, error_category: 'model_timeout' },
+        { rule_id: 'LX0609-01-02-02', record_ref: 'another-case', error_category: 'material' },
+      ] },
     })
     const wrapper = mountDrawer()
     await flushPromises()
+    expect(wrapper.text()).toContain('质控已结束：82/83 项结果已保存，1 项未能判定。')
+    expect(wrapper.get('details').text()).toContain('LX0609-01-02-02 · 模型请求超时')
+    expect(wrapper.get('details').text()).not.toContain('病历资料准备失败')
     expect(workbenchProps?.jobId).toBe('latest-partial-full')
     expect(workbenchProps?.singleRecordItems).toEqual(partial.items)
     expect(workbenchProps?.feedbackAvailable).toBe(false)

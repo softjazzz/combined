@@ -202,10 +202,35 @@ describe('RecordPoolQcTaskStatusBar', () => {
     expect(wrapper.emitted('results-updated')).toHaveLength(1)
     expect(wrapper.emitted('completed')).toBeUndefined()
     expect(wrapper.text()).toContain('不适合自动补跑')
-    expect(wrapper.text()).toContain('质控任务部分执行失败')
-    expect(wrapper.text()).toContain('已保留 151 项有效结果')
-    expect(wrapper.text()).toContain('1 项未完成')
+    expect(wrapper.text()).toContain('质控已结束：151/152 项结果已保存，1 项未能判定。')
     expect(wrapper.classes()).not.toContain('is-active')
+    wrapper.unmount()
+  })
+
+  it('83 项处理完毕后显示已保存数，点击进入本次结果并能展开受控失败原因', async () => {
+    const partial = job({
+      status: 'failed',
+      total_records: 1,
+      failed_records: [{ rule_id: 'QC-83', error_category: 'model_timeout' }],
+      summary: {
+        total_records: 1, success_count: 0, failed_count: 1, issue_records: 0,
+        compliant_records: 0, total_tokens: 0, total_processing_time: 0,
+        progress: { processed_records: 1, processed_rule_count: 83, rule_count: 83 },
+        completed_rule_count: 82, failed_rule_count: 1, execution_status: 'partial_failed',
+        status_breakdown: { compliant: 80, data_gap: 1, not_executed: 1 },
+      },
+    })
+    const wrapper = mount(RecordPoolQcTaskStatusBar, {
+      props: { job: partial, inlineResultViewer: true },
+    })
+    expect(wrapper.text()).toContain('质控已结束：82/83 项结果已保存，1 项未能判定。')
+    expect(wrapper.text()).not.toMatch(/质控任务执行失败|补跑计划/)
+    expect(wrapper.get('[data-testid="record-pool-qc-details-panel"]').isVisible()).toBe(false)
+    await wrapper.get('[data-testid="record-pool-qc-details-toggle"]').trigger('click')
+    expect(wrapper.get('[data-testid="record-pool-qc-details-panel"]').text()).toContain('QC-83 · 模型请求超时')
+    expect(wrapper.get('[data-stage-key="result"]').classes()).toContain('is-complete')
+    await wrapper.get('[data-testid="qc-task-detail-link"]').trigger('click')
+    expect(wrapper.emitted('view-results')).toEqual([[partial]])
     wrapper.unmount()
   })
 

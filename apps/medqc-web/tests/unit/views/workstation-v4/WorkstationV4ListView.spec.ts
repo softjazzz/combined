@@ -661,7 +661,7 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
     )
     expect(withConfirmed.resultStatus).toBe('priority')
     expect(withConfirmed.resultLabel).toBe('需优先复核')
-    expect(withConfirmed.issueSummary).toBe('有 3 项确定问题')
+    expect(withConfirmed.issueSummary).toBe('质控已结束：10/12 项结果已保存，2 项未能判定。 · 有 3 项确定问题')
     expect(withConfirmed.issueSummary).not.toContain('待核实')
     expect(withConfirmed.issueSummary).not.toContain('待判断')
     expect(withConfirmed.issueSummary).not.toContain('部分执行失败')

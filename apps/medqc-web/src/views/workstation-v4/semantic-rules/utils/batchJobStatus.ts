@@ -1,3 +1,5 @@
+import type { SichuanBatchFailedItem, SichuanBatchJob } from '../types'
+
 const CANCELABLE_BATCH_JOB_STATUSES = new Set([
   'queued',
   'pending',
@@ -90,6 +92,52 @@ export function getBatchJobAutoRetryRecoveredRecordCount(
   const retry = asRecord(summary.automatic_failed_rule_retry)
   const count = Number(retry.recovered_record_count ?? 0)
   return Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0
+}
+
+export function hasRecordLevelBatchFailure(job: SichuanBatchJob) {
+  return Boolean(
+    job.summary?.material_failure ||
+    job.summary?.material_failed_record_count ||
+    job.failed_records?.some((failure) => !failure.rule_id || failure.error_phase === 'material_capture'),
+  )
+}
+
+export function getBatchJobPartialOutcome(job?: SichuanBatchJob | null) {
+  if (job?.status !== 'failed' || isBatchJobPollingActive(job) || isBatchJobAutoRetryRecovered(job))
+    return null
+  // 整份病历取材失败不等于一个质控点失败，不能参与规则项分母计算。
+  if (hasRecordLevelBatchFailure(job)) return null
+  return describePartialRuleOutcome(
+    job.summary?.completed_rule_count ?? job.summary?.result_count,
+    job.summary?.failed_rule_count,
+  )
+}
+
+// 完成数包含已保存的数据缺口和未执行等结果。
+export function describePartialRuleOutcome(saved?: number, failed?: number) {
+  if (typeof saved !== 'number' || !Number.isSafeInteger(saved) || saved <= 0) return null
+  if (typeof failed !== 'number' || !Number.isSafeInteger(failed) || failed <= 0) return null
+  return { saved, failed, text: `质控已结束：${saved}/${saved + failed} 项结果已保存，${failed} 项未能判定。` }
+}
+
+const failureCategoryLabels: Record<string, string> = {
+  execution_contract: '任务冻结合同不满足', execution_timeout: '规则执行超时',
+  model_timeout: '模型请求超时', model_connection: '模型连接失败',
+  model_rate_limit: '模型服务限流', model_unavailable: '模型服务暂不可用',
+  model_request: '模型请求被拒绝', model_configuration: '模型配置不可用',
+  model_output: '模型响应不符合合同', privacy_guard: '隐私保护检查未通过',
+  model_context: '模型输入超出上下文限制', material: '病历资料准备失败',
+}
+
+export function getBatchFailureCategoryLabel(category?: string) {
+  return category && Object.prototype.hasOwnProperty.call(failureCategoryLabels, category)
+    ? failureCategoryLabels[category]
+    : '执行未完成'
+}
+
+export function getBatchFailedRuleReason(failure: SichuanBatchFailedItem) {
+  if (!failure.error_category && failure.reason_code === 'model_transport_error') return '模型请求失败'
+  return getBatchFailureCategoryLabel(failure.error_category)
 }
 
 /** 只转述后台自动补跑计划，不从失败原因或规则编号推断重试策略。 */

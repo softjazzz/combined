@@ -116,6 +116,7 @@ import { useAuthStore } from '@/stores/auth'
 import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import { formatCaseSceneAdmissionError } from '../../utils/sceneAdmissionError'
 import {
+  getBatchJobPartialOutcome,
   getBatchJobRetryMessage,
   isBatchJobFinished,
   isBatchJobPollingActive,
@@ -316,6 +317,13 @@ async function pollJob(jobId: string, generation = sessionGeneration, key = stor
       state.value = 'completed'
       progressMessage.value = '所选病历质控已完成，当前结果页已刷新。'
       emit('completed')
+      return
+    }
+    if (getBatchJobPartialOutcome(taskJob.value)) {
+      clearPollTimer()
+      clearPersistedJob(key)
+      state.value = 'idle'
+      progressMessage.value = ''
       return
     }
     if (['failed', 'canceled', 'cancelled'].includes(status)) {

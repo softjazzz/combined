@@ -21,6 +21,12 @@ function asNumber(value: unknown): number {
   return Number.isFinite(num) ? num : 0
 }
 
+function optionalRuleCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined
+  const count = Number(value)
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined
+}
+
 function asBoolean(value: unknown): boolean {
   if (typeof value === 'boolean') return value
   if (typeof value === 'number') return value !== 0
@@ -296,13 +302,13 @@ export function normalizeRecordLatestQcSummary(raw: unknown): RecordLatestQcSumm
     return {
       status,
       completedAt: pickString(source, ['completedAt', 'completed_at']) || null,
-      totalRuleCount: asNumber(source.totalRuleCount ?? source.total_rule_count),
+      totalRuleCount: optionalRuleCount(source.totalRuleCount ?? source.total_rule_count),
       statusCounts: normalizeStatusCounts(source.statusCounts ?? source.status_counts),
       ...(executionStatus === 'partial_failed' || executionStatus === 'failed'
         ? {
             executionStatus,
-            completedRuleCount: asNumber(source.completedRuleCount ?? source.completed_rule_count),
-            failedRuleCount: asNumber(source.failedRuleCount ?? source.failed_rule_count),
+            completedRuleCount: optionalRuleCount(source.completedRuleCount ?? source.completed_rule_count),
+            failedRuleCount: optionalRuleCount(source.failedRuleCount ?? source.failed_rule_count),
             failedRuleIds: Array.isArray(failedIds)
               ? failedIds.filter((value): value is string => typeof value === 'string')
               : [],

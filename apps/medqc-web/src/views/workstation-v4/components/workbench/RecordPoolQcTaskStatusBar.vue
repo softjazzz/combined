@@ -56,7 +56,7 @@
         </p>
 
         <div class="record-pool-qc-status__metrics">
-          <span v-if="ruleProgressText">{{ ruleProgressText }}</span>
+          <span v-if="!partialOutcome && ruleProgressText">{{ ruleProgressText }}</span>
           <span v-if="terminalSummary">{{ terminalSummary }}</span>
           <span class="record-pool-qc-status__record-count">{{ recordProgressText }}</span>
         </div>
@@ -112,7 +112,7 @@
             data-testid="qc-task-detail-link"
             @click="emit('view-results', currentJob)"
           >
-            {{ confirmedResultsOnly ? '查看本次质控结果' : '查看本次结果与失败原因' }}
+            {{ partialOutcome ? '查看已保存结果' : confirmedResultsOnly ? '查看本次质控结果' : '查看本次结果与失败原因' }}
           </button>
           <RouterLink
             v-else-if="canViewResults"
@@ -120,7 +120,7 @@
             class="record-pool-qc-status__detail-link"
             data-testid="qc-task-detail-link"
           >
-            {{ confirmedResultsOnly ? '查看本次质控结果' : '查看本次结果与失败原因' }}
+            {{ partialOutcome ? '查看已保存结果' : confirmedResultsOnly ? '查看本次质控结果' : '查看本次结果与失败原因' }}
           </RouterLink>
           <button
             v-if="currentJob.status === 'completed' && !confirmedResultsOnly"
@@ -168,7 +168,7 @@
       处理进度已达 100%，正在等待任务最终确认；完成汇总与保存后将更新任务状态。
     </p>
     <p
-      v-if="!isActive && currentJob.status !== 'completed' && !isCanceledStatus"
+      v-if="!isActive && stageText && currentJob.status !== 'completed' && !isCanceledStatus"
       class="record-pool-qc-status__refresh-note"
     >
       {{ stageText }}
@@ -196,6 +196,12 @@
         <span class="is-complete">已完成 <strong>{{ multiRecordRuntime.completed }}</strong> 份</span>
         <span>排队 <strong>{{ multiRecordRuntime.queued }}</strong> 份</span>
       </div>
+
+      <ul v-if="partialOutcome && currentJob.failed_records?.length">
+        <li v-for="(failure, index) in currentJob.failed_records" :key="index">
+          {{ failure.rule_id || '质控项' }} · {{ getBatchFailedRuleReason(failure) }}
+        </li>
+      </ul>
 
       <ol
         class="record-pool-qc-status__stages"
@@ -243,8 +249,11 @@ import {
 } from '@/services/sichuan-rule-workspace-service'
 import type { SichuanBatchJob } from '../../semantic-rules/types'
 import {
+  getBatchFailedRuleReason,
+  getBatchJobPartialOutcome,
   getBatchJobAutoRetryRecoveredRecordCount,
   getBatchJobRetryMessage,
+  hasRecordLevelBatchFailure,
   isBatchJobAutoRetryRecovered,
   isBatchJobFinished,
   isBatchJobPollingActive,
@@ -361,6 +370,7 @@ const canceledSubnote = computed(() =>
     ? '已完成结果已保留，其余不再继续'
     : '未完成的病历不会继续执行',
 )
+const partialOutcome = computed(() => getBatchJobPartialOutcome(currentJob.value))
 const automaticRetrying = computed(() => isActive.value && currentJob.value?.status === 'failed')
 const autoRetryRecovered = computed(() => isBatchJobAutoRetryRecovered(currentJob.value))
 const recoveredRecordCount = computed(() =>
@@ -509,6 +519,7 @@ const statusTitle = computed(() => {
   if (resultReadError.value) return '质控结果暂不可查看'
   if (automaticRetrying.value) return '正在自动补跑失败项'
   if (autoRetryRecovered.value) return '质控任务已完成（已补跑）'
+  if (partialOutcome.value) return partialOutcome.value.text
   if (status === 'queued') return '质控任务已进入队列'
   if (status === 'running') return '正在执行质控'
   if (status === 'completed') return '质控任务已完成'
@@ -562,6 +573,7 @@ const workflowStages = computed<WorkflowStageItem[]>(() => {
     !autoRetryRecovered.value &&
     (status === 'failed' || status === 'canceled')
   const stateFor = (index: number): WorkflowStageState => {
+    if (partialOutcome.value) return index === 2 ? 'error' : 'complete'
     if (terminalCompleted) return 'complete'
     if (index < activeStageIndex) return 'complete'
     if (index === activeStageIndex) return terminalError ? 'error' : 'active'
@@ -596,11 +608,11 @@ const workflowStages = computed<WorkflowStageItem[]>(() => {
     {
       key: 'result',
       label: '汇总并保存结果',
-      detail: terminalCompleted
+      detail: partialOutcome.value?.text || (terminalCompleted
         ? '结果已保存'
         : stateFor(3) === 'active'
           ? '正在生成最终结果'
-          : '等待规则执行完成',
+          : '等待规则执行完成'),
       state: stateFor(3),
     },
   ]
@@ -609,6 +621,7 @@ const workflowStages = computed<WorkflowStageItem[]>(() => {
 const stageText = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return resultReadError.value
+  if (partialOutcome.value && !currentJob.value?.summary?.automatic_failed_rule_retry) return ''
   if (status === 'failed') return getBatchJobRetryMessage(currentJob.value)
   if (status === 'queued') return '系统正在分配执行资源，开始后将自动更新病历和质控点进度。'
   if (status === 'completed') return '质控结果已生成，请前往运行病历质控或终末病历质控查看。'
@@ -624,6 +637,7 @@ const stageText = computed(() => {
 })
 
 const terminalSummary = computed(() => {
+  if (partialOutcome.value) return ''
   if (currentJob.value?.status === 'completed') {
     return `成功 ${successRecords.value} 份 · 失败 ${failedRecords.value} 份`
   }
@@ -637,6 +651,7 @@ const terminalSummary = computed(() => {
   if (summary?.material_failure) {
     return `${summary.material_failed_record_count ?? 0} 份病历资料准备失败，已保存的结果保留`
   }
+  if (currentJob.value && hasRecordLevelBatchFailure(currentJob.value)) return '查看详情了解未完成原因'
   const completed = finiteCount(summary?.completed_rule_count)
   const failed = finiteCount(summary?.failed_rule_count)
   if (completed === null || failed === null) return ''
@@ -651,6 +666,7 @@ const tone = computed(() => {
   if (status === 'completed' || autoRetryRecovered.value) return 'success'
   if (automaticRetrying.value) return 'active'
   if (status === 'canceled') return 'muted'
+  if (partialOutcome.value) return 'warning'
   if (status === 'failed') return 'danger'
   return 'active'
 })
@@ -775,6 +791,16 @@ onBeforeUnmount(() => {
 .record-pool-qc-status--success .record-pool-qc-status__indicator {
   background: color-mix(in srgb, var(--mq-success-icon) 12%, transparent);
   color: var(--mq-success-text);
+}
+
+.record-pool-qc-status--warning .record-pool-qc-status__heading {
+  flex-shrink: 1;
+  white-space: normal;
+}
+
+.record-pool-qc-status--warning .record-pool-qc-status__indicator {
+  background: color-mix(in srgb, var(--mq-warning-icon) 12%, transparent);
+  color: var(--mq-warning-text);
 }
 
 .record-pool-qc-status--muted .record-pool-qc-status__indicator {

@@ -5,7 +5,9 @@ import type {
 } from '@/views/workstation-v4/semantic-rules/types'
 import {
   getBatchJobAutoRetryRecoveredRecordCount,
+  getBatchJobPartialOutcome,
   getBatchJobRetryMessage,
+  hasRecordLevelBatchFailure,
   isBatchJobAutoRetryRecovered,
   isBatchJobPollingActive,
 } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
@@ -398,7 +400,9 @@ export function buildBatchJobPresentation(
   const automaticRetrying = isRunning && normalizedStatus === 'failed'
   const autoRetryRecovered = isBatchJobAutoRetryRecovered(job)
   const recoveredRecordCount = getBatchJobAutoRetryRecoveredRecordCount(job)
-  const retryMessage = getBatchJobRetryMessage(job)
+  const partialOutcome = getBatchJobPartialOutcome(job)
+  const retryMessage = (partialOutcome || summary.execution_status === 'partial_failed') &&
+    !summary.automatic_failed_rule_retry && !summary.material_failure ? '' : getBatchJobRetryMessage(job)
   const ruleIds = selectedRuleIds(job)
   const customerRuleCount = resolveCustomerRuleCount(job, ruleIds)
   const recordCount = resolveRecordCount(job)
@@ -426,7 +430,7 @@ export function buildBatchJobPresentation(
     0,
   )
   const resultCount =
-    persistedCount(summary.completed_rule_count) ??
+    persistedCount(summary.completed_rule_count) ?? persistedCount(summary.result_count) ??
     (resultCountFromStatuses > 0
       ? resultCountFromStatuses
       : numeric(summary.total_results || job.items?.length))
@@ -449,8 +453,8 @@ export function buildBatchJobPresentation(
   const partialFailure =
     normalizedStatus === 'failed' &&
     !autoRetryRecovered &&
-    summary.execution_status === 'partial_failed'
-  const failedRuleCount = numeric(summary.failed_rule_count)
+    (Boolean(partialOutcome) || summary.execution_status === 'partial_failed')
+  const failedRuleCount = hasRecordLevelBatchFailure(job) ? 0 : numeric(summary.failed_rule_count)
   const executionFailureText =
     normalizedStatus === 'failed' && !autoRetryRecovered && failedRuleCount > 0
       ? partialFailure
@@ -462,13 +466,13 @@ export function buildBatchJobPresentation(
     : autoRetryRecovered
       ? '已完成（已补跑）'
       : partialFailure
-        ? '部分执行失败'
+        ? '部分结果已保存'
         : getBatchJobStatusText(job.status)
   const statusClass = automaticRetrying
     ? 'is-running'
     : autoRetryRecovered
       ? 'is-success'
-      : getBatchJobStatusClass(job.status)
+      : partialOutcome ? 'is-warning' : getBatchJobStatusClass(job.status)
   const ruleSetText = String(
     job.rule_set_name || summary.rule_set_name || job.rule_name || '质控任务',
   )
@@ -505,19 +509,20 @@ export function buildBatchJobPresentation(
         : resultCount > 0
           ? `结果回写：已返回 ${resultCount} 条`
           : '结果回写：等待结果'
-  const resultProgressText =
+  const resultProgressText = partialOutcome?.text ?? (
     autoRetryRecovered && failedRuleCount > 0
       ? `${resultProgressBase}（首次失败 ${failedRuleCount} 项，均已自动补跑恢复）`
       : failedRuleCount > 0
         ? `${resultProgressBase}（${resultCount} 项有效结果，${failedRuleCount} 项失败）`
-        : resultProgressBase
+        : resultProgressBase)
 
   let phaseText = '任务状态待返回。'
   if (normalizedStatus === 'queued') phaseText = '等待后台领取任务，请勿重复发起。'
   else if (automaticRetrying || autoRetryRecovered) phaseText = retryMessage
+  else if (partialOutcome) phaseText = [partialOutcome.text, retryMessage].filter(Boolean).join(' ')
   else if (normalizedStatus === 'failed')
     phaseText = [
-      executionFailureText || job.error_message || '本次任务执行失败。',
+      executionFailureText || (partialFailure ? '部分结果已保存，请查看详情。' : job.error_message || '本次任务执行失败。'),
       retryMessage,
     ].join(' ')
   else if (normalizedStatus === 'canceled') phaseText = '本次任务已取消，已返回结果仍可查看。'

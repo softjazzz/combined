@@ -1,3 +1,4 @@
+import type { QcRecordResultRow } from '../components/qc/QcRecordResultTable.vue'
 import { ApiService } from '@/services/apiService'
 import { normalizeRecord, normalizeRecordLatestQcSummary } from '../normalize'
 import type { PatientRecord, RecordLatestQcSummary } from '../types'
@@ -26,14 +27,7 @@ export interface BatchResultRecordItem {
   dischargeDate?: string
   hospitalizationStatus?: 'inpatient' | 'discharged' | 'unknown'
   confirmedIssueCount: number
-  resultStatus:
-    | 'priority'
-    | 'completed'
-    | 'data-gap'
-    | 'uncertain'
-    | 'technical-error'
-    | 'not-run'
-    | 'unknown'
+  resultStatus: QcRecordResultRow['resultStatus']
   resultLabel: string
   issueSummary: string
   latestQcTime: string
@@ -87,6 +81,7 @@ function statusSortRank(status: BatchResultRecordItem['resultStatus']): number {
       return 0
     case 'technical-error':
       return 1
+    case 'partial':
     case 'data-gap':
       return 2
     case 'uncertain':
