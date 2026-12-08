@@ -37,7 +37,7 @@ sudo -H -u medqc-business env -C "$UPGRADE_DIR" \
 同时由管理员按现有权限**只读**核对现场运行状态与当前库版本（不改任何配置或数据）：
 
 ```bash
-# 查看当前运行版本（预期为旧版如 3693e271a）
+# 查看当前运行版本（预期为现场实测旧版 c764c9f34 / medqc-web-customer-20261203-105500）
 curl --fail http://127.0.0.1:8001/api/v1/runtime-build
 readlink -f /data/medqc/business/current /data/medqc/business/venv
 
@@ -170,7 +170,7 @@ curl --fail http://127.0.0.1:8001/api/v1/runtime-build
 
 ### 场景 B：已执行数据库迁移（业务库已推进到 `066` 或 `067`）—— 应用回滚 + 恢复 065 数据库备份
 
-**关键说明**：现场旧版应用 `3693e271a` 的 `app/core/server_startup.py` 严格校验 `alembic_version == ['20261112_000065']`。一旦业务库已升至 `066`/`067`，**仅回切 `current` 符号链接会导致旧版应用启动失败**（报 `server_business_migration_065_required`）。若必须回退至 `3693e271a`，需在确认无新产生业务结果需保留的前提下，同时执行应用回切与 `medqc_business` 数据库恢复（严禁操作 `medqc_sync_*` 库）：
+**关键说明**：现场实测旧版应用 `c764c9f34`（`/data/medqc/business/releases/medqc-web-customer-20261203-105500`）的 `app/core/server_startup.py` 严格校验 `alembic_version == ['20261112_000065']`。一旦业务库已升至 `066`/`067`，**仅回切 `current` 符号链接会导致旧版应用启动失败**（报 `server_business_migration_065_required`）。若必须回退至 `c764c9f34 / medqc-web-customer-20261203-105500`，需在确认无新产生业务结果需保留的前提下，同时执行应用回切与 `medqc_business` 数据库恢复（严禁操作 `medqc_sync_*` 库）：
 
 ```bash
 set -euo pipefail
@@ -200,7 +200,9 @@ sudo -H -u medqc-business bash -c '
   /data/medqc/business/tools/pg16/pg_restore --no-owner --no-privileges --exit-on-error -d "$URL" "'"$BACKUP_DUMP"'"
 '
 
-# 5) 核对已恢复到 20261112_000065 后，回切应用并重启旧版服务
+# 5) 还原 public schema 属主与现场一致，核对已恢复到 20261112_000065 后回切应用并重启旧版服务
+sudo docker exec -i medqc-postgres16 psql -U postgres -d medqc_business -v ON_ERROR_STOP=1 -c \
+  "ALTER SCHEMA public OWNER TO pg_database_owner;"
 sudo docker exec -i medqc-postgres16 psql -U postgres -d medqc_business -Atc \
   "SELECT version_num FROM public.alembic_version;"
 sudo -u medqc-business ln -sfn "$OLD_APP" /data/medqc/business/current
