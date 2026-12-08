@@ -47,6 +47,11 @@ on:
       - 'apps/medqc-web/tests/unit/views/workstation-v4/components/qc/QcRecordReviewPreview.spec.ts'
       - 'apps/medqc-web/src/views/workstation-v4/QcRecordResultListView.vue'
       - 'apps/medqc-web/src/views/workstation/QCOverviewView.vue'
+      - 'apps/medqc-web/src/views/workstation/types.ts'
+      - 'apps/medqc-web/src/views/workstation/components/QcHomePeriodStatsCard.vue'
+      - 'apps/medqc-web/src/views/workstation/styles/qc-home-period-stats.css'
+      - 'apps/medqc-web/src/views/workstation/__tests__/QCOverviewView.spec.ts'
+      - 'apps/medqc-web/src/views/workstation/__tests__/QCOverviewPeriodStats.spec.ts'
       - 'apps/medqc-web/src/router/index.ts'
       - 'apps/medqc-web/src/router/index.spec.ts'
       - 'apps/medqc-web/tests/unit/views/workstation-v4/latestQcFailureSummary.spec.ts'
@@ -115,6 +120,11 @@ on:
       - 'apps/medqc-web/tests/unit/views/workstation-v4/components/qc/QcRecordReviewPreview.spec.ts'
       - 'apps/medqc-web/src/views/workstation-v4/QcRecordResultListView.vue'
       - 'apps/medqc-web/src/views/workstation/QCOverviewView.vue'
+      - 'apps/medqc-web/src/views/workstation/types.ts'
+      - 'apps/medqc-web/src/views/workstation/components/QcHomePeriodStatsCard.vue'
+      - 'apps/medqc-web/src/views/workstation/styles/qc-home-period-stats.css'
+      - 'apps/medqc-web/src/views/workstation/__tests__/QCOverviewView.spec.ts'
+      - 'apps/medqc-web/src/views/workstation/__tests__/QCOverviewPeriodStats.spec.ts'
       - 'apps/medqc-web/src/router/index.ts'
       - 'apps/medqc-web/src/router/index.spec.ts'
       - 'apps/medqc-web/tests/unit/views/workstation-v4/latestQcFailureSummary.spec.ts'
@@ -166,9 +176,9 @@ jobs:
         run: npm run type-check
       - name: Focused task status and presentation tests
         # 依赖已安装；测试及其子进程使用独立网络命名空间，不能访问模型或业务库。
-        run: sudo --preserve-env=NODE_OPTIONS unshare --net -- "$(command -v node)" node_modules/vitest/vitest.mjs run tests/unit/views/workstation-v4/customer-sample-validation/CustomerSampleQcTaskStatusBar.spec.ts tests/unit/views/workstation-v4/customer-sample-validation/batchJobPresentation.spec.ts tests/unit/views/workstation-v4/semantic-rules/useSichuanBatchJobs.f08.spec.ts tests/unit/views/workstation-v4/latestQcFailureSummary.spec.ts tests/unit/views/workstation-v4/QcRecordResultListView.spec.ts tests/unit/views/workstation-v4/components/qc/QcRecordReviewPreview.spec.ts tests/unit/views/workstation-v4/usePatientRecords.spec.ts tests/unit/views/workstation/QCOverviewView.spec.ts --maxWorkers=1 --minWorkers=1
+        run: sudo --preserve-env=NODE_OPTIONS unshare --net -- "$(command -v node)" node_modules/vitest/vitest.mjs run tests/unit/views/workstation-v4/customer-sample-validation/CustomerSampleQcTaskStatusBar.spec.ts tests/unit/views/workstation-v4/customer-sample-validation/batchJobPresentation.spec.ts tests/unit/views/workstation-v4/semantic-rules/useSichuanBatchJobs.f08.spec.ts tests/unit/views/workstation-v4/latestQcFailureSummary.spec.ts tests/unit/views/workstation-v4/QcRecordResultListView.spec.ts tests/unit/views/workstation-v4/components/qc/QcRecordReviewPreview.spec.ts tests/unit/views/workstation-v4/usePatientRecords.spec.ts tests/unit/views/workstation/QCOverviewView.spec.ts src/views/workstation/__tests__/QCOverviewView.spec.ts src/views/workstation/__tests__/QCOverviewPeriodStats.spec.ts --maxWorkers=1 --minWorkers=1
       - name: Read-only lint of changed frontend scope
-        run: npx eslint src/views/workstation-v4/customer-sample-validation/CustomerSampleQcTaskStatusBar.vue src/views/workstation-v4/customer-sample-validation/batchJobPresentation.ts src/views/workstation-v4/semantic-rules/types.ts src/views/workstation-v4/normalize.ts src/views/workstation-v4/types.ts src/views/workstation-v4/components/qc/latestQcSummaryPresentation.ts src/views/workstation-v4/components/qc/QcRecordReviewPreview.vue src/views/workstation-v4/QcRecordResultListView.vue src/views/workstation/QCOverviewView.vue
+        run: npx eslint src/views/workstation-v4/customer-sample-validation/CustomerSampleQcTaskStatusBar.vue src/views/workstation-v4/customer-sample-validation/batchJobPresentation.ts src/views/workstation-v4/semantic-rules/types.ts src/views/workstation-v4/normalize.ts src/views/workstation-v4/types.ts src/views/workstation-v4/components/qc/latestQcSummaryPresentation.ts src/views/workstation-v4/components/qc/QcRecordReviewPreview.vue src/views/workstation-v4/QcRecordResultListView.vue src/views/workstation/QCOverviewView.vue src/views/workstation/components/QcHomePeriodStatsCard.vue src/views/workstation/types.ts
       - name: Frontpage presentation, export races and preserved navigation
         run: sudo --preserve-env=NODE_OPTIONS unshare --net -- "$(command -v node)" node_modules/vitest/vitest.mjs run src/views/workstation-v4/frontpage-qc/__tests__ src/components/layout/__tests__/workstationNav.spec.ts src/router/index.spec.ts --maxWorkers=1 --minWorkers=1
       - name: Read-only frontpage lint

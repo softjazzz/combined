@@ -77,3 +77,62 @@ export interface ClinicalQcHomePayload {
   scope: ClinicalQcHomeScope
   clinical_qc: ClinicalQcHomeProjection
 }
+
+export type QcHomePeriodType = 'today' | 'last_7d'
+
+export interface QcHomePeriodStatsScope {
+  period: QcHomePeriodType
+  time_basis: 'qc_completed_at' | string
+  timezone: string
+  date_from: string
+  date_to: string
+  window_start?: string | null
+  window_end?: string | null
+  department: string | null
+  hospital_scope: 'all' | 'institute' | 'doctor' | string
+  rule_set_key: string
+  rule_set_version: string
+  generated_at: string
+}
+
+export interface QcHomePeriodStatsKpis {
+  qc_record_total: number
+  qc_completed_total: number
+  qc_partial_failed_total: number
+  completed_event_total: number
+  problem_record_total: number
+  problem_rate: number
+  defect_total: number
+  average_defect_count: number
+  without_confirmed_problem_total: number
+}
+
+export interface QcHomePeriodTrendItem {
+  bucket: string
+  label: string
+  latest_record_total: number
+  completed_event_total: number
+  problem_record_total: number
+  defect_total: number
+  is_today: boolean
+  is_future: boolean
+}
+
+export interface QcHomePeriodDepartmentItem {
+  department: string
+  record_total: number
+  completed_record_total: number
+  partial_failed_record_total: number
+  problem_record_total: number
+  defect_total: number
+  average_defect_count: number
+}
+
+/** GET /api/v1/workstation/qc-home/period-stats 返回的管理员近期质控统计数据。 */
+export interface QcHomePeriodStatsPayload {
+  scope: QcHomePeriodStatsScope
+  kpis: QcHomePeriodStatsKpis
+  trend_granularity: 'day' | 'hour_4' | string
+  trend: QcHomePeriodTrendItem[]
+  department_distribution: QcHomePeriodDepartmentItem[]
+}

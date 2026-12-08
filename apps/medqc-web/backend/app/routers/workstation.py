@@ -350,6 +350,37 @@ def _is_restricted_demo_account(current_user: dict | None) -> bool:
     return bool(email and email in DEFAULT_DEMO_USER_EMAILS)
 
 
+def _trim_luxian_period_stats_for_demo(data: Any) -> Any:
+    """演示账号统一隐藏部分失败计数，并对齐已完成数与总数，避免通过差值反推隐藏数。"""
+
+    if not isinstance(data, dict):
+        return data
+    trimmed = dict(data)
+    kpis = trimmed.get("kpis")
+    if isinstance(kpis, dict):
+        patched_kpis = dict(kpis)
+        if "qc_record_total" in patched_kpis and "qc_completed_total" in patched_kpis:
+            patched_kpis["qc_completed_total"] = int(patched_kpis.get("qc_record_total") or 0)
+        if "qc_partial_failed_total" in patched_kpis:
+            patched_kpis["qc_partial_failed_total"] = 0
+        trimmed["kpis"] = patched_kpis
+    dept_dist = trimmed.get("department_distribution")
+    if isinstance(dept_dist, list):
+        patched_depts = []
+        for item in dept_dist:
+            if not isinstance(item, dict):
+                patched_depts.append(item)
+                continue
+            row = dict(item)
+            if "record_total" in row and "completed_record_total" in row:
+                row["completed_record_total"] = int(row.get("record_total") or 0)
+            if "partial_failed_record_total" in row:
+                row["partial_failed_record_total"] = 0
+            patched_depts.append(row)
+        trimmed["department_distribution"] = patched_depts
+    return trimmed
+
+
 def _trim_luxian_analytics_for_demo(data: Any) -> Any:
     """演示账号只展示确定问题统计，清零非确定计数与数据健康排障数字。"""
 
@@ -665,6 +696,61 @@ async def get_luxian_0609_home(
             **kwargs,
         )
         data = _filter_home_payload(data, inst_scope)
+        return success_response(data=data, trace_id=get_trace_id(request))
+    except Exception as exc:
+        _raise_workstation_http_error(exc)
+
+
+@router.get("/qc-home/period-stats")
+async def get_luxian_0609_home_period_stats(
+    request: Request,
+    period: Literal["today", "last_7d"] = Query("last_7d", description="统计窗口：today（今日）/ last_7d（近7天）"),
+    department: Optional[str] = Query(None, description="科室筛选"),
+    current_user: dict = Depends(require_roles(*_WORKSTATION_ANALYTICS_ROLES)),
+):
+    """管理员质控首页「今日 / 近7天」周期统计（按质控完成时间，复用首页权威摘要口径）。"""
+
+    try:
+        inst_scope = resolve_non_global_institute_scope(current_user)
+        kwargs: dict[str, Any] = {
+            "period": period,
+            "department": department,
+        }
+        if inst_scope is not None:
+            scope_kwargs: dict[str, Any] = {"institute_id": inst_scope}
+            try:
+                params = inspect.signature(
+                    default_workstation_aggregation_service.get_luxian_0609_home_period_stats
+                ).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "case_scope" in params and "institute_id" not in params:
+                scope_kwargs = {"case_scope": InstituteCaseScope(inst_scope)}
+            try:
+                data = await run_in_threadpool(
+                    default_workstation_aggregation_service.get_luxian_0609_home_period_stats,
+                    **kwargs,
+                    **scope_kwargs,
+                )
+            except TypeError as exc:
+                if not _is_unexpected_kwarg_type_error(exc, ("institute_id", "case_scope")):
+                    raise
+                if await run_in_threadpool(_has_other_institute_records, inst_scope):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="多院区环境下当前统计接口未开启分院隔离，无权跨院读取",
+                    )
+                data = await run_in_threadpool(
+                    default_workstation_aggregation_service.get_luxian_0609_home_period_stats,
+                    **kwargs,
+                )
+        else:
+            data = await run_in_threadpool(
+                default_workstation_aggregation_service.get_luxian_0609_home_period_stats,
+                **kwargs,
+            )
+        if _is_restricted_demo_account(current_user):
+            data = _trim_luxian_period_stats_for_demo(data)
         return success_response(data=data, trace_id=get_trace_id(request))
     except Exception as exc:
         _raise_workstation_http_error(exc)
