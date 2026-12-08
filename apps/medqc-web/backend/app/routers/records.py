@@ -287,14 +287,14 @@ def _verify_case_identity_in_cdm(institute_id: str, patient_id: str, visit_id: s
                 eng = clinical_connection.get_engine()
                 if eng is None:
                     return False
-                inspector = sa_inspect(eng)
                 metadata = MetaData()
                 with eng.connect() as conn:
+                    inspector = sa_inspect(conn)
                     for table_name in ("mr", "admission_record", "discharge_record", "inpat_registration"):
                         if not inspector.has_table(table_name, schema="cdm"):
                             continue
                         try:
-                            tbl = Table(table_name, metadata, schema="cdm", autoload_with=eng)
+                            tbl = Table(table_name, metadata, schema="cdm", autoload_with=conn)
                             if not {"institute_id", "patient_id", "visit_id"} <= set(tbl.c.keys()):
                                 continue
                             hit = conn.execute(

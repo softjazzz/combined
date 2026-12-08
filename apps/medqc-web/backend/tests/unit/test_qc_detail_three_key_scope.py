@@ -520,3 +520,72 @@ def test_qc_detail_independent_cdm_accepts_frontpage_only_and_discharge_only_hom
         headers={"Authorization": "Bearer manager-a"},
     )
     assert dc_foreign.status_code == 403
+
+
+def test_qc_detail_independent_cdm_reuses_single_pool_connection_under_contention(
+    qc_detail_env, monkeypatch, tmp_path,
+):
+    """P2 回归：独立 CDM 连接池仅剩 1 条空闲连接时，三键核验复用当前连接，合法本院病例仍返回 200。"""
+    from sqlalchemy import event
+    from sqlalchemy.pool import QueuePool
+    from app.database import clinical_connection
+
+    client = qc_detail_env["client"]
+    main_db = tmp_path / "main.db"
+    cdm_db = tmp_path / "cdm.db"
+
+    cdm_engine = create_engine(
+        f"sqlite:///{main_db.as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=QueuePool,
+        pool_size=5,
+        max_overflow=0,
+        pool_timeout=0.5,
+    )
+
+    @event.listens_for(cdm_engine, "connect")
+    def _attach_cdm(dbapi_conn, _conn_record):
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute(f"ATTACH DATABASE '{cdm_db.as_posix()}' AS cdm")
+        finally:
+            cur.close()
+
+    held_conns = []
+    try:
+        MR.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+        AdmissionRecord.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+        DischargeRecord.__table__.to_metadata(MetaData(), schema="cdm").create(cdm_engine)
+        with cdm_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.discharge_record(institute_id, patient_id, visit_id) "
+                    "VALUES ('H-A', 'P-pool-home', 'V-pool'), "
+                    "('H-B', 'P-pool-foreign', 'V-pool')"
+                )
+            )
+
+        monkeypatch.setattr(records, "SessionLocal", records._INITIAL_SESSION_LOCAL)
+        monkeypatch.setattr(clinical_connection, "configured", lambda: True)
+        monkeypatch.setattr(clinical_connection, "get_engine", lambda: cdm_engine)
+
+        # 占满 5 条连接中的 4 条，仅留最后 1 条空闲连接给 _verify_case_identity_in_cdm。
+        held_conns = [cdm_engine.connect() for _ in range(4)]
+
+        ok = client.get(
+            "/api/v1/records/V-pool/qc-detail",
+            params={"institute_id": "H-A", "patient_id": "P-pool-home", "visit_id": "V-pool"},
+            headers={"Authorization": "Bearer manager-a"},
+        )
+        assert ok.status_code == 200, ok.text
+
+        foreign = client.get(
+            "/api/v1/records/V-pool/qc-detail",
+            params={"institute_id": "H-B", "patient_id": "P-pool-foreign", "visit_id": "V-pool"},
+            headers={"Authorization": "Bearer manager-a"},
+        )
+        assert foreign.status_code == 403
+    finally:
+        for conn in held_conns:
+            conn.close()
+        cdm_engine.dispose()
