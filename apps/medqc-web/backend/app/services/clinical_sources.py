@@ -238,6 +238,9 @@ def prepare_request(request: Request) -> None:
     )
     # 样本集和其它业务API仍属业务库，不让全局默认改变1026或管理操作。
     path = request.url.path
+    is_record_review_current = (
+        request.method == "GET" and path == "/api/v1/record-reviews/current"
+    )
     if request.method == "POST" and path == "/api/v1/qc/sichuan/workspace/batch-jobs" and getattr(request.state, "registered_pdf_task_source", None):
         request.state.clinical_source = request.state.registered_pdf_task_source
         return
@@ -258,7 +261,7 @@ def prepare_request(request: Request) -> None:
         request.state.clinical_source = legacy_snapshot()
         return
     job_detail = "/workspace/batch-jobs/" in path
-    if job_detail or not path.startswith(paths):
+    if job_detail or (not path.startswith(paths) and not is_record_review_current):
         request.state.clinical_source = legacy_snapshot()
         return
     # 停用旧普通病例入口不能让已登记的1026副本/历史展示不可读。
@@ -276,7 +279,7 @@ def prepare_request(request: Request) -> None:
         job_id = request.query_params.get("job_id") if path.startswith("/api/v1/emr/") else None
         if not all(identity.values()):
             raise HTTPException(422, "clinical_material_identity_unavailable")
-        if not job_id:
+        if not job_id and not is_record_review_current:
             try:
                 material_source_schema(default_schema="cdm", **identity)
             except Exception:
@@ -314,7 +317,7 @@ def prepare_request(request: Request) -> None:
                 if (header or query) not in (None, INDEPENDENT_CDM):
                     raise PipelineError("ordinary_source_fixed_donghua_cdm",409)
                 if (
-                    path.startswith(cdm_fallback_prefixes)
+                    (path.startswith(cdm_fallback_prefixes) or is_record_review_current)
                     and not (header or query)
                     and not settings.cdm.enabled
                 ):
@@ -326,6 +329,7 @@ def prepare_request(request: Request) -> None:
                     settings.default_source
                     if path.endswith("/workstation")
                     or path.startswith(cdm_fallback_prefixes)
+                    or is_record_review_current
                     or request.method == "POST"
                     else LEGACY_PG
                 )

@@ -219,6 +219,63 @@ def test_prepare_request_binds_frontpage_qc_and_quality_reports_with_safe_fallba
         assert clinical.configured() is False
 
 
+def test_prepare_request_binds_record_reviews_current_only_with_safe_fallback_and_pdf_compat(
+    cdm_profile, monkeypatch
+):
+    from starlette.requests import Request
+
+    def make_req(path: str, *, method: str = "GET", query: str = "", header: str | None = None):
+        headers = []
+        if header is not None:
+            headers.append((b"x-clinical-source", header.encode("utf-8")))
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "query_string": query.encode("utf-8"),
+                "headers": headers,
+            }
+        )
+
+    # 1) fixed_cdm + CDM disabled -> GET /current 安全回退到 legacy_pg
+    disabled = sources.SourceSettings()
+    disabled.cdm.enabled = False
+    monkeypatch.setattr(sources, "configuration", lambda: disabled)
+    monkeypatch.setattr(sources, "fixed_cdm", lambda: True)
+    req_fallback = make_req("/api/v1/record-reviews/current")
+    sources.prepare_request(req_fallback)
+    assert req_fallback.state.clinical_source["id"] == "legacy_pg"
+
+    # 2) fixed_cdm + CDM enabled -> GET /current 绑定 independent_cdm，显式 legacy_pg 仍 409
+    monkeypatch.setattr(sources, "configuration", lambda: cdm_profile)
+    req_cdm = make_req("/api/v1/record-reviews/current")
+    sources.prepare_request(req_cdm)
+    assert req_cdm.state.clinical_source["id"] == "independent_cdm"
+
+    with pytest.raises(HTTPException) as exc_legacy:
+        sources.prepare_request(make_req("/api/v1/record-reviews/current", header="legacy_pg"))
+    assert exc_legacy.value.status_code == 409
+
+    # 3) GET /current 携带 PDF 副本三键时走 legacy_pg，不在 prepare_request 阶段误报 422
+    req_pdf = make_req(
+        "/api/v1/record-reviews/current",
+        query="institute_id=H&patient_id=pdfp_syn&visit_id=pdfv_syn",
+    )
+    sources.prepare_request(req_pdf)
+    assert req_pdf.state.clinical_source["id"] == "legacy_pg"
+
+    # 4) 写入 POST、列表 GET、历史 GET /{id} 均保持原有 legacy_pg 来源不变
+    for method, other_path in (
+        ("POST", "/api/v1/record-reviews"),
+        ("GET", "/api/v1/record-reviews"),
+        ("GET", "/api/v1/record-reviews/review-123"),
+    ):
+        req_other = make_req(other_path, method=method)
+        sources.prepare_request(req_other)
+        assert req_other.state.clinical_source["id"] == "legacy_pg"
+
+
 # ============================================================================
 # 2 & 3. Independent CDM analytics drilldown + comma-separated status & parity
 # ============================================================================

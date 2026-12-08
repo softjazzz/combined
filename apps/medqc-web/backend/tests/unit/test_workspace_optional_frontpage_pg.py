@@ -834,3 +834,474 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
         assert revoked_analytics["kpis"]["completed_event_total"] == 0
         assert qc_detail(home).status_code == 403
         assert qc_detail(discharge_only).status_code == 403
+
+
+@pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
+def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_jobs, monkeypatch):
+    """隔离 PG 验证 GET /api/v1/record-reviews/current 逐病例归属与逐轮冻结来源核验及写/历史入口不变。"""
+    from datetime import date, datetime
+    from app.core import clinical_defaults
+    from app.core.security import get_password_hash
+    from app.database import connection
+    from app.database.models.v36_reports import SysUser
+    from app.routers import record_reviews
+    from app.services import (
+        case_material_snapshot,
+        clinical_sources,
+        custom_qc_workspace_service as workspace_mod,
+    )
+    from app.services.cdm_publication_evidence import target_hash
+    from app.services.luxian_0609_rule_catalog import LUXIAN_0609_RULE_SET_KEY
+    from app.services.medical_records.query_service import MedicalRecordFrontpage
+    from app.services.qc_workspace import canonical_result_store
+    from app.services.record_review_workflow_service import QCRecordReview, RecordReviewWorkflowService
+
+    app, home, foreign, unknown, owner, source = ordinary_owner_app
+    service, save_result, business, jobs = saved_jobs
+    envelopes = service._record_result_envelope_table
+    hospital = clinical_defaults.get_clinical_defaults().hospital_name
+    epoch = clinical_defaults.get_clinical_defaults().saved_result_epoch
+
+    QCRecordReview.__table__.create(business)
+    MedicalRecordFrontpage.__table__.create(business)
+
+    pdf_home = (hospital, "pdfp_syn_rr_01", "pdfv_syn_rr_01")
+    pdf_placeholder = (home[0], "pdfp_syn_rr_02", "pdfv_syn_rr_02")
+    home_no_dept = (home[0], "SYN-P-NODEPT", "SYN-V-NODEPT")
+
+    with connection.SessionLocal.begin() as s:
+        s.add(
+            SysUser(
+                id="synthetic-home-doctor",
+                username="synthetic-home-doctor",
+                email="doctor@example.com",
+                password_hash=get_password_hash("synthetic-doctor-password"),
+                display_name="合成医生",
+                institute_id=hospital,
+                role="doctor",
+                is_active=True,
+            )
+        )
+        s.add(
+            SysUser(
+                id="synthetic-global-rr",
+                username="synthetic-global-rr",
+                email="global-rr@example.com",
+                password_hash=get_password_hash("synthetic-global-password"),
+                display_name="合成全局管理员",
+                institute_id=None,
+                role="sync_admin",
+                is_active=True,
+            )
+        )
+
+    # 补齐 CDM 科室列并写入可信科室，以及一条有有效回执但缺可信科室的对照病例。
+    with owner.begin() as db:
+        db.exec_driver_sql("ALTER TABLE cdm.admission_record ADD COLUMN IF NOT EXISTS dept_name text")
+        db.exec_driver_sql("ALTER TABLE cdm.discharge_record ADD COLUMN IF NOT EXISTS dept_name text")
+        db.execute(
+            text("UPDATE cdm.admission_record SET dept_name = '合成内科'"),
+        )
+        db.execute(
+            text("UPDATE cdm.discharge_record SET dept_name = '合成内科'"),
+        )
+        db.execute(
+            text(
+                "INSERT INTO cdm.admission_record(institute_id,patient_id,visit_id,admission_datetime,document_id,record_content,dept_name) "
+                "VALUES (:i,:p,:v,:dt,'ADM-ND','合成无科室正文',NULL)"
+            ),
+            {"i": home_no_dept[0], "p": home_no_dept[1], "v": home_no_dept[2], "dt": date.today()},
+        )
+        db.execute(
+            text(
+                "INSERT INTO sync_delivery.receipt VALUES ('web.admission_record',:digest,:epoch,1,'mapping',1)"
+            ),
+            {"epoch": epoch, "digest": target_hash(dict(zip(catalog.KEYS, home_no_dept)))},
+        )
+    catalog.catalog.cache_clear()
+
+    # 配置与现网一致的独立 CDM 启用状态、Canonical 投影密钥、冻结材料快照与审核服务。
+    home_digest = target_hash(dict(zip(catalog.KEYS, home)))
+    home_nodept_digest = target_hash(dict(zip(catalog.KEYS, home_no_dept)))
+    other_url = URL.create(
+        "postgresql+psycopg2",
+        username="other_cdm_ro",
+        host="127.0.0.1",
+        port=55999,
+        database="other_cdm_db",
+    )
+    other_cdm_binding = clinical.build_source_binding(
+        other_url.host, other_url.port, other_url.database, other_url.username
+    )
+    other_cdm_source = {
+        "id": "independent_cdm",
+        "binding": other_cdm_binding,
+        "version": 1,
+        "name": "合成另一CDM来源",
+        "url": other_url.render_as_string(),
+    }
+    frozen_bindings = {
+        "synthetic-owner-1": source["binding"],
+        "synthetic-older-verified-job": source["binding"],
+        "synthetic-older-other-binding-job": other_cdm_binding,
+        "synthetic-rr-home-nodept": source["binding"],
+    }
+
+    def _load_frozen(job_id: str, identity: tuple):
+        ident = tuple(identity)
+        binding_val = frozen_bindings.get(job_id)
+        if not binding_val:
+            return None
+        if job_id in {
+            "synthetic-owner-1",
+            "synthetic-older-verified-job",
+            "synthetic-older-other-binding-job",
+        } and ident == home:
+            digest = home_digest
+        elif job_id == "synthetic-rr-home-nodept" and ident == home_no_dept:
+            digest = home_nodept_digest
+        else:
+            return None
+        return {
+            "schema": "cdm",
+            "binding": binding_val,
+            "identity": list(ident),
+            "automatic_material": {
+                "publication": {
+                    "status": "metadata_available",
+                    "rows": {
+                        "admission_record": [
+                            {
+                                "status": "receipt_verified",
+                                "target_key_hash": digest,
+                                "receipt": {
+                                    "target_key_hash": digest,
+                                    "source_epoch": epoch,
+                                },
+                                "operation": {
+                                    "source_epoch": epoch,
+                                    "interface_name": "web.admission_record",
+                                },
+                            }
+                        ],
+                        "discharge_record": [],
+                    },
+                }
+            },
+        }
+
+    monkeypatch.setattr(case_material_snapshot, "load", _load_frozen)
+    monkeypatch.setattr(
+        clinical_sources,
+        "configuration",
+        lambda: clinical_sources.SourceSettings(cdm=clinical_sources.CDMProfile(enabled=True)),
+    )
+    monkeypatch.setattr(workspace_mod, "CustomQCWorkspaceService", lambda *a, **kw: service)
+    monkeypatch.setattr(canonical_result_store, "customer_safe_projection_key", lambda: "test-latest-full-result")
+    monkeypatch.setattr(record_reviews, "service", RecordReviewWorkflowService(sessions=connection.SessionLocal))
+    app.include_router(record_reviews.router)
+
+    def bind_job_and_source(
+        job_id: str,
+        identity: tuple[str, str, str],
+        *,
+        is_legacy: bool = False,
+        source_override: dict | None = None,
+    ) -> dict[str, str]:
+        with business.begin() as db:
+            raw_filters = db.execute(select(jobs.c.filters_json).where(jobs.c.id == job_id)).scalar_one()
+            filters = json.loads(raw_filters)
+            filters["query_scope"] = "final"
+            filters[clinical_sources.TASK_KEY] = (
+                source_override
+                if source_override is not None
+                else (clinical_sources.legacy_snapshot() if is_legacy else source)
+            )
+            db.execute(
+                jobs.update()
+                .where(jobs.c.id == job_id)
+                .values(scene="final", scope="final", filters_json=json.dumps(filters, ensure_ascii=False))
+            )
+            env_id = db.execute(select(envelopes.c.id).where(envelopes.c.root_job_id == job_id)).scalar_one()
+        return {
+            "institute_id": identity[0],
+            "patient_id": identity[1],
+            "visit_id": identity[2],
+            "scene": "final",
+            "root_job_id": job_id,
+            "envelope_id": env_id,
+            "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+            "rule_set_version": "2026-06-09",
+        }
+
+    # 先准备三条旧任务（旧 legacy 来源、任务与快照彼此一致但属另一 CDM 绑定、以及本院可核验东华 CDM 任务）。
+    save_result("synthetic-older-legacy-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
+    src_older_legacy = bind_job_and_source("synthetic-older-legacy-job", home, is_legacy=True)
+    save_result("synthetic-older-other-binding-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
+    src_older_other_binding = bind_job_and_source(
+        "synthetic-older-other-binding-job", home, source_override=other_cdm_source
+    )
+    save_result("synthetic-older-verified-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
+    src_older_verified = bind_job_and_source("synthetic-older-verified-job", home, is_legacy=False)
+
+    src_home = bind_job_and_source("synthetic-owner-1", home)
+    src_foreign = bind_job_and_source("synthetic-owner-2", foreign)
+    src_unknown = bind_job_and_source("synthetic-owner-3", unknown)
+
+    for job_id, hour, identity, is_legacy in (
+        ("synthetic-rr-pdf-home", 10, pdf_home, True),
+        ("synthetic-rr-pdf-placeholder", 11, pdf_placeholder, True),
+        ("synthetic-rr-home-nodept", 12, home_no_dept, False),
+    ):
+        save_result(job_id, hour, RULES, identity=dict(zip(catalog.KEYS, identity)))
+    src_pdf_home = bind_job_and_source("synthetic-rr-pdf-home", pdf_home, is_legacy=True)
+    src_pdf_placeholder = bind_job_and_source("synthetic-rr-pdf-placeholder", pdf_placeholder, is_legacy=True)
+    src_home_nodept = bind_job_and_source("synthetic-rr-home-nodept", home_no_dept, is_legacy=False)
+
+    # 先仅写入三条不可核验旧审核（无任务、旧 legacy、以及任务与快照彼此一致但属于另一 CDM 绑定），均不得进入 history 或触发 pending_recheck。
+    unverified_missing_review_id = str(uuid4())
+    unverified_legacy_review_id = str(uuid4())
+    unverified_other_binding_review_id = str(uuid4())
+    with connection.SessionLocal.begin() as s:
+        s.add(
+            QCRecordReview(
+                id=unverified_missing_review_id,
+                request_id=str(uuid4()),
+                institute_id=home[0],
+                patient_id=home[1],
+                visit_id=home[2],
+                scene="final",
+                job_id="synthetic-unverified-missing-job",
+                envelope_id=str(uuid4()),
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version="2026-06-09",
+                review_context="workspace",
+                task_id=None,
+                task_record_id=None,
+                run_number=None,
+                stage="initial",
+                decision="doubtful",
+                reason="合成无任务归属旧审核",
+                reviewer_id="synthetic-global-rr",
+                created_at=datetime(2026, 10, 25, 0, 10, 0),
+                defect_snapshot={"case_department": "合成内科"},
+            )
+        )
+        s.add(
+            QCRecordReview(
+                id=unverified_legacy_review_id,
+                request_id=str(uuid4()),
+                institute_id=home[0],
+                patient_id=home[1],
+                visit_id=home[2],
+                scene="final",
+                job_id=src_older_legacy["root_job_id"],
+                envelope_id=src_older_legacy["envelope_id"],
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version="2026-06-09",
+                review_context="workspace",
+                task_id=None,
+                task_record_id=None,
+                run_number=None,
+                stage="initial",
+                decision="doubtful",
+                reason="合成旧来源不可核验审核",
+                reviewer_id="synthetic-global-rr",
+                created_at=datetime(2026, 10, 25, 0, 20, 0),
+                defect_snapshot={"case_department": "合成内科"},
+            )
+        )
+        s.add(
+            QCRecordReview(
+                id=unverified_other_binding_review_id,
+                request_id=str(uuid4()),
+                institute_id=home[0],
+                patient_id=home[1],
+                visit_id=home[2],
+                scene="final",
+                job_id=src_older_other_binding["root_job_id"],
+                envelope_id=src_older_other_binding["envelope_id"],
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version="2026-06-09",
+                review_context="workspace",
+                task_id=None,
+                task_record_id=None,
+                run_number=None,
+                stage="initial",
+                decision="doubtful",
+                reason="合成另一绑定旧审核",
+                reviewer_id="synthetic-global-rr",
+                created_at=datetime(2026, 10, 25, 0, 25, 0),
+                defect_snapshot={"case_department": "合成内科"},
+            )
+        )
+
+    with TestClient(app) as client:
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-owner", "password": "synthetic-owner-password"},
+        )
+        assert login.status_code == 200, login.text
+        home_token = "Bearer " + login.json()["data"]["access_token"]
+        client.headers["Authorization"] = home_token
+
+        # 1a) 当前轮次可核验、旧审核均不可核验：只读详情仍返回 200，但不可核验旧审核不进入 history 也不触发 pending_recheck。
+        ok_clean = client.get("/api/v1/record-reviews/current", params=src_home)
+        assert ok_clean.status_code == 200, ok_clean.text
+        ok_clean_body = ok_clean.json()
+        assert ok_clean_body["institute_id"] == "机构号"
+        assert ok_clean_body["patient_id"] == home[1]
+        assert ok_clean_body["visit_id"] == home[2]
+        assert ok_clean_body["case_department"] == "合成内科"
+        assert ok_clean_body["envelope_id"] == src_home["envelope_id"]
+        assert ok_clean_body["state"] == "pending_review"
+        assert ok_clean_body["stage"] == "initial"
+        assert ok_clean_body["history"] == []
+        assert ok_clean_body["can_submit"] is False
+
+        # 1b) 补入一条所属轮次冻结材料可核验的旧审核：仅该条进入 history 并触发 pending_recheck，不可核验旧审核仍被剔除。
+        verified_old_review_id = str(uuid4())
+        with connection.SessionLocal.begin() as s:
+            s.add(
+                QCRecordReview(
+                    id=verified_old_review_id,
+                    request_id=str(uuid4()),
+                    institute_id=home[0],
+                    patient_id=home[1],
+                    visit_id=home[2],
+                    scene="final",
+                    job_id=src_older_verified["root_job_id"],
+                    envelope_id=src_older_verified["envelope_id"],
+                    rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                    rule_set_version="2026-06-09",
+                    review_context="workspace",
+                    task_id=None,
+                    task_record_id=None,
+                    run_number=None,
+                    stage="initial",
+                    decision="doubtful",
+                    reason="合成已核验上轮审核",
+                    reviewer_id="synthetic-global-rr",
+                    created_at=datetime(2026, 10, 25, 0, 30, 0),
+                    defect_snapshot={"case_department": "合成内科"},
+                )
+            )
+        ok_verified = client.get("/api/v1/record-reviews/current", params=src_home)
+        assert ok_verified.status_code == 200, ok_verified.text
+        ok_verified_body = ok_verified.json()
+        assert ok_verified_body["state"] == "pending_recheck"
+        assert ok_verified_body["stage"] == "recheck"
+        assert ok_verified_body["can_submit"] is False
+        assert [row["id"] for row in ok_verified_body["history"]] == [verified_old_review_id]
+
+        # 1c) 当前选中轮次冻结材料来源漂移/缺失，或选中任务与快照虽彼此一致但属于另一 CDM 绑定时，均拒绝 403。
+        other_selected = client.get(
+            "/api/v1/record-reviews/current", params=src_older_other_binding
+        )
+        assert other_selected.status_code == 403, other_selected.text
+        frozen_bindings["synthetic-owner-1"] = "drifted-frozen-binding"
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+        frozen_bindings["synthetic-owner-1"] = ""
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+        frozen_bindings["synthetic-owner-1"] = source["binding"]
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 200
+
+        # 1d) 全局角色沿用原合同：不走普通 CDM 冻结来源过滤，完整读取历史并保留 can_submit=True。
+        global_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-global-rr", "password": "synthetic-global-password"},
+        )
+        assert global_login.status_code == 200, global_login.text
+        client.headers["Authorization"] = "Bearer " + global_login.json()["data"]["access_token"]
+        global_ok = client.get("/api/v1/record-reviews/current", params=src_home)
+        assert global_ok.status_code == 200, global_ok.text
+        global_body = global_ok.json()
+        assert len(global_body["history"]) == 4
+        assert global_body["can_submit"] is True
+        client.headers["Authorization"] = home_token
+
+        # 2) 缺失回执（同“机构号”同就诊号不同患者）：拒绝 403，证明不是机构别名。
+        missing = client.get("/api/v1/record-reviews/current", params=src_unknown)
+        assert missing.status_code == 403, missing.text
+
+        # 3) 外院同就诊号（即便外院自身有回执和信封）：本院账号访问仍返回 403。
+        foreign_resp = client.get("/api/v1/record-reviews/current", params=src_foreign)
+        assert foreign_resp.status_code == 403, foreign_resp.text
+
+        # 4) PDF 缺可信科室返回 409，占位机构键 PDF 返回 403，有回执和冻结证明但无科室 CDM 返回 409。
+        pdf_resp = client.get("/api/v1/record-reviews/current", params=src_pdf_home)
+        assert pdf_resp.status_code == 409, pdf_resp.text
+        assert "缺少可信病例科室" in pdf_resp.text
+        pdf_ph_resp = client.get("/api/v1/record-reviews/current", params=src_pdf_placeholder)
+        assert pdf_ph_resp.status_code == 403, pdf_ph_resp.text
+        nodept_resp = client.get("/api/v1/record-reviews/current", params=src_home_nodept)
+        assert nodept_resp.status_code == 409, nodept_resp.text
+
+        # 5) 保留信封校验与角色校验：信封不匹配 409，本院医生角色 403。
+        bad_env = client.get(
+            "/api/v1/record-reviews/current",
+            params={**src_home, "envelope_id": str(uuid4())},
+        )
+        assert bad_env.status_code == 409, bad_env.text
+
+        doc_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-home-doctor", "password": "synthetic-doctor-password"},
+        )
+        assert doc_login.status_code == 200
+        client.headers["Authorization"] = "Bearer " + doc_login.json()["data"]["access_token"]
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+
+        # 外院质控主管访问本院有效回执“机构号”病例仍返回 403。
+        foreign_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-foreign", "password": "synthetic-foreign-password"},
+        )
+        assert foreign_login.status_code == 200
+        client.headers["Authorization"] = "Bearer " + foreign_login.json()["data"]["access_token"]
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+
+        # 6) 审核写入 POST 与历史读取 GET /{review_id} 权限保持原样（403），且无新增写入。
+        client.headers["Authorization"] = home_token
+        post_resp = client.post(
+            "/api/v1/record-reviews",
+            json={
+                "source": src_home,
+                "expected_state": "pending_recheck",
+                "decision": "approved",
+                "reason": "合成尝试提交",
+                "request_id": str(uuid4()),
+            },
+        )
+        assert post_resp.status_code == 403, post_resp.text
+        hist_resp = client.get(f"/api/v1/record-reviews/{verified_old_review_id}")
+        assert hist_resp.status_code == 403, hist_resp.text
+        with connection.SessionLocal() as s:
+            assert len(s.scalars(select(QCRecordReview)).all()) == 4
+
+        # 7) 撤销回执（generation=0 或删除回执）或来源绑定漂移后，GET /current 立即退回 403。
+        with owner.begin() as db:
+            db.execute(
+                text("UPDATE sync_delivery.receipt SET generation = 0 WHERE target_key_hash = :d"),
+                {"d": home_digest},
+            )
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+        with owner.begin() as db:
+            db.execute(
+                text("UPDATE sync_delivery.receipt SET generation = 1 WHERE target_key_hash = :d"),
+                {"d": home_digest},
+            )
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 200
+
+        original_binding = source["binding"]
+        source["binding"] = "other-source-binding"
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+        source["binding"] = original_binding
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 200
+
+        with owner.begin() as db:
+            db.execute(
+                text("DELETE FROM sync_delivery.receipt WHERE target_key_hash = :d"),
+                {"d": home_digest},
+            )
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403

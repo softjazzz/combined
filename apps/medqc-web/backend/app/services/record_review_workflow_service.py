@@ -101,6 +101,81 @@ def _authorized(actor, institute_id):
         raise RectificationError("无权访问该机构病历审核", 403)
 
 
+def _authorize_current(actor, source) -> tuple[bool, str | None]:
+    """只读联审状态校验：保留角色与机构边界，仅对本院普通 CDM 病例复用逐病例回执核验。
+
+    返回 (can_write, expected_binding)：
+    - (True, None) 表示具备直接机构或全局审核写权；
+    - (False, expected_binding) 表示仅通过普通 CDM 只读回执放行，并携带刚获准的本院来源绑定。
+    """
+    if not actor["roles"] & REVIEWERS:
+        raise RectificationError("仅持久质控账号可审核病历", 403)
+    if _is_global_scope(actor):
+        return True, None
+    actor_institute = actor["institute_id"]
+    if not actor_institute:
+        raise RectificationError("无权访问该机构病历审核", 403)
+    if actor_institute == source["institute_id"]:
+        return True, None
+    from fastapi import HTTPException
+
+    from ..database import clinical_connection as clinical
+    from .ordinary_case_owner import verified_current_institute
+    from .validation_material_source import is_material_copy
+
+    if is_material_copy(source["patient_id"], source["visit_id"]):
+        raise RectificationError("无权访问该机构病历审核", 403)
+    try:
+        verified_current_institute(
+            actor,
+            actor_institute,
+            source["institute_id"],
+            source["patient_id"],
+            source["visit_id"],
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise RectificationError("无权访问该机构病历审核", 403) from None
+        raise RectificationError(
+            str(exc.detail or "普通病历机构归属暂不可核验"), exc.status_code
+        ) from None
+    selection = clinical.current_selection()
+    expected_binding = (
+        str(selection.get("binding") or "").strip()
+        if isinstance(selection, dict) and selection.get("id") == "independent_cdm"
+        else ""
+    )
+    if not expected_binding:
+        raise RectificationError("无权访问该机构病历审核", 403)
+    return False, expected_binding
+
+
+def _verify_ordinary_job_proof(session, job_id, identity, *, expected_binding):
+    """核验普通 CDM 回执路径下该任务冻结材料来自刚获准的本院 CDM 来源。"""
+    from fastapi import HTTPException
+
+    from .custom_qc_workspace_service import _batch_jobs_table
+    from .saved_result_access import require_selected_donghua_job
+
+    jobs = _batch_jobs_table(readonly=True)
+    try:
+        require_selected_donghua_job(
+            session,
+            jobs,
+            job_id,
+            identity,
+            expected_binding=expected_binding,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise RectificationError(
+                str(exc.detail or "缺少可核验的历史结果机构归属"), 403
+            ) from None
+        raise RectificationError(
+            str(exc.detail or "机构归属回执暂不可核验"), exc.status_code
+        ) from None
+
+
 def _case_rows(session, identity, *, scene=None):
     conditions = [
         *(
@@ -370,6 +445,7 @@ class RecordReviewWorkflowService:
         department_loader=None,
         snapshot_loader=None,
         candidates_loader=None,
+        ordinary_job_verifier=None,
     ):
         self.sessions = sessions or SessionLocal
         self.person = person_loader or _person
@@ -377,9 +453,11 @@ class RecordReviewWorkflowService:
         self.department = department_loader or _department
         self.snapshot = snapshot_loader or _capture_snapshot
         self.candidates = candidates_loader or _candidate_sources
+        self.ordinary_job_verifier = (
+            ordinary_job_verifier or _verify_ordinary_job_proof
+        )
 
-    def _resolve(self, session, actor, source):
-        _authorized(actor, source["institute_id"])
+    def _resolve_verified_case(self, session, source):
         identity = tuple(source[key] for key in SOURCE_FIELDS[:3])
         department = self.department(session, identity)
         if not isinstance(department, str) or not department.strip():
@@ -391,16 +469,68 @@ class RecordReviewWorkflowService:
             raise RectificationError("当前保存结果来源或版本已变化，请刷新核对", 409)
         return current, department
 
+    def _resolve(self, session, actor, source):
+        _authorized(actor, source["institute_id"])
+        return self._resolve_verified_case(session, source)
+
+    def _filter_verified_ordinary_rows(
+        self, session, rows, identity, *, verified_job_id, expected_binding
+    ):
+        """普通 CDM 回执只读路径下逐轮核验历史审核所属任务，剔除不可核验轮次。"""
+        verified_cache = {verified_job_id: True}
+        verified_rows = []
+        for item in rows:
+            job_id = item.job_id
+            if not job_id:
+                continue
+            allowed = verified_cache.get(job_id)
+            if allowed is None:
+                try:
+                    self.ordinary_job_verifier(
+                        session,
+                        job_id,
+                        identity,
+                        expected_binding=expected_binding,
+                    )
+                    allowed = True
+                except RectificationError as exc:
+                    if exc.status == 403:
+                        allowed = False
+                    else:
+                        raise
+                verified_cache[job_id] = allowed
+            if allowed:
+                verified_rows.append(item)
+        return verified_rows
+
     def current(self, actor_id, *, source):
         source = _source(source)
         with self.sessions() as session:
             actor = self.person(session, actor_id)
-            _, department = self._resolve(session, actor, source)
+        can_write, expected_binding = _authorize_current(actor, source)
+        identity = tuple(source[key] for key in SOURCE_FIELDS[:3])
+        with self.sessions() as session:
+            if not can_write:
+                self.ordinary_job_verifier(
+                    session,
+                    source["root_job_id"],
+                    identity,
+                    expected_binding=expected_binding,
+                )
+            _, department = self._resolve_verified_case(session, source)
             rows = _case_rows(
                 session,
-                tuple(source[key] for key in SOURCE_FIELDS[:3]),
+                identity,
                 scene=source["scene"],
             )
+            if not can_write:
+                rows = self._filter_verified_ordinary_rows(
+                    session,
+                    rows,
+                    identity,
+                    verified_job_id=source["root_job_id"],
+                    expected_binding=expected_binding,
+                )
             state, stage, row = _derive_state(
                 rows,
                 source["root_job_id"],
@@ -414,7 +544,7 @@ class RecordReviewWorkflowService:
                 "stage": stage,
                 "current_review": _row_view(row) if row else None,
                 "history": [_row_view(item) for item in rows],
-                "can_submit": row is None,
+                "can_submit": row is None and can_write,
             }
 
     def history(self, actor_id, review_id):
