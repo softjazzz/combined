@@ -660,7 +660,7 @@ function handleSubmitFeedback(ruleId: string, input: SaveQcResultFeedbackInput) 
   void qcFeedback.save(ruleId, input)
 }
 
-type LocationState = 'matched' | 'section' | 'document' | 'missing' | 'idle'
+type LocationState = 'matched' | 'section' | 'document' | 'unlocated' | 'missing' | 'idle'
 
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const pdfDocumentDirectory = computed(() => groupPdfDocumentVersions(documents.value))
@@ -821,6 +821,7 @@ const locationMessage = computed(() => {
   if (contentLoadError.value) return '当前文书读取失败'
   if (loadError.value) return '原文读取失败'
   if (locationState.value === 'matched') return '已定位到证据段落'
+  if (locationState.value === 'unlocated') return '证据位置无法精确定位'
   if (locationState.value === 'section') {
     const section = selectedDocument.value?.sections?.find(
       (item) => item.key === matchedSectionKey.value,
@@ -957,6 +958,103 @@ function buildQuoteCandidates(value: string) {
       (left, right) =>
         buildNormalizedText(right).normalized.length - buildNormalizedText(left).normalized.length,
     )
+}
+
+const RECORD_CONTENT_SPAN_PREFIX = /^record_content_span_/iu
+const RECORD_CONTENT_SPAN_PATTERN = /^record_content_span_(\d+)_(\d+)$/iu
+
+type ParsedRecordContentSpan =
+  | { kind: 'none' }
+  | { kind: 'valid'; start: number; end: number }
+  | { kind: 'invalid' }
+
+function parseEvidenceContentSpan(evidence: QCRecordCompareEvidence): ParsedRecordContentSpan {
+  const raw = [evidence.section_field_path, evidence.field_path]
+    .map((value) => String(value || '').trim())
+    .find((value) => RECORD_CONTENT_SPAN_PREFIX.test(value))
+  if (!raw) return { kind: 'none' }
+  const match = raw.match(RECORD_CONTENT_SPAN_PATTERN)
+  if (!match) return { kind: 'invalid' }
+  const start = Number(match[1])
+  const end = Number(match[2])
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) {
+    return { kind: 'invalid' }
+  }
+  return { kind: 'valid', start, end }
+}
+
+function resolveRecordContentSpanBase(document: EditableMedicalRecordDocument): {
+  offset: number
+  length: number
+  text: string
+} {
+  const fullContent = document.content || ''
+  const sections = deduplicateMedicalDocumentSections(document.sections || [])
+  if (sections.length) {
+    let cursor = 0
+    const matches: Array<{ offset: number; text: string }> = []
+    for (const section of sections) {
+      const text = displayMedicalDocumentSectionText(section)
+      const sectionStart = fullContent.indexOf(text, cursor)
+      if (sectionStart >= 0) cursor = sectionStart + text.length
+      const isRecordContent = [section.source_field, section.key]
+        .map(normalizeReference)
+        .includes('record_content')
+      if (isRecordContent && sectionStart >= 0) {
+        matches.push({ offset: sectionStart, text })
+      }
+    }
+    if (matches.length === 1) {
+      return {
+        offset: matches[0]!.offset,
+        length: matches[0]!.text.length,
+        text: matches[0]!.text,
+      }
+    }
+  }
+  return { offset: 0, length: fullContent.length, text: fullContent }
+}
+
+function resolveSpanQuoteRange(
+  document: EditableMedicalRecordDocument,
+  quote: string,
+  span: Extract<ParsedRecordContentSpan, { kind: 'valid' }>,
+): { start: number; end: number } | null {
+  const base = resolveRecordContentSpanBase(document)
+  if (span.start < 0 || span.end <= span.start || span.end > base.length) {
+    return null
+  }
+  const slice = base.text.slice(span.start, span.end)
+  const normalizedSlice = buildNormalizedText(slice)
+  if (!normalizedSlice.normalized) {
+    return null
+  }
+  const trimmedQuote = String(quote || '').trim()
+  if (trimmedQuote) {
+    const normalizedQuote = buildNormalizedText(trimmedQuote).normalized
+    const isTruncatedQuote = /(?:\.{3,}|…+)$/u.test(trimmedQuote)
+    const normalizedTruncatedQuote = isTruncatedQuote
+      ? buildNormalizedText(trimmedQuote.replace(/(?:\.{3,}|…+)$/u, '')).normalized
+      : ''
+    const matchesQuote =
+      normalizedSlice.normalized === normalizedQuote ||
+      (isTruncatedQuote &&
+        normalizedTruncatedQuote.length > 0 &&
+        normalizedSlice.normalized.startsWith(normalizedTruncatedQuote))
+    if (!matchesQuote) {
+      return null
+    }
+  }
+  const firstPos = normalizedSlice.positions[0]
+  const lastPos = normalizedSlice.positions[normalizedSlice.positions.length - 1]
+  if (firstPos === undefined || lastPos === undefined) {
+    return null
+  }
+  const trailingCharacter = Array.from(slice.slice(lastPos))[0] || ''
+  return {
+    start: base.offset + span.start + firstPos,
+    end: base.offset + span.start + lastPos + trailingCharacter.length,
+  }
 }
 
 function findQuoteRange(
@@ -1382,6 +1480,7 @@ async function applyLocatedDocument(
   range: { start: number; end: number } | null,
   sectionKey = '',
   sequence?: number,
+  options?: { requireExactSpan?: boolean },
 ) {
   selectedDocumentKey.value = document.key
   contentLoadError.value = ''
@@ -1407,13 +1506,16 @@ async function applyLocatedDocument(
     matchedRange.value = null
   }
 
-  const effectiveSectionKey = hasVisibleQuoteHighlight ? '' : sectionKey
+  const effectiveSectionKey =
+    hasVisibleQuoteHighlight || options?.requireExactSpan ? '' : sectionKey
   matchedSectionKey.value = effectiveSectionKey
   locationState.value = hasVisibleQuoteHighlight
     ? 'matched'
-    : effectiveSectionKey
-      ? 'section'
-      : 'document'
+    : options?.requireExactSpan
+      ? 'unlocated'
+      : effectiveSectionKey
+        ? 'section'
+        : 'document'
   mobileTab.value = 'record'
   await nextTick()
   if (sequence !== undefined && sequence !== documentSelectionSequence) return
@@ -1446,6 +1548,8 @@ async function tryLocateEvidence(
   allowMetadataFallback: boolean,
   sequence = documentSelectionSequence,
 ) {
+  const contentSpan = parseEvidenceContentSpan(evidence)
+  const hasExplicitSpan = contentSpan.kind !== 'none'
   const exactMatch = matchDocumentByIdWithOverride(evidence)
   if (exactMatch) {
     const exactSummary = exactMatch.document
@@ -1463,29 +1567,36 @@ async function tryLocateEvidence(
         : undefined,
     )
     if (!exactDocument || sequence !== documentSelectionSequence) return false
-    const range = findQuoteRange(exactDocument, evidence.quote)
+    const range = hasExplicitSpan
+      ? contentSpan.kind === 'valid'
+        ? resolveSpanQuoteRange(exactDocument, evidence.quote, contentSpan)
+        : null
+      : findQuoteRange(exactDocument, evidence.quote)
     await applyLocatedDocument(
       exactDocument,
       range,
-      findSectionKey(exactDocument, evidence.section_field_path),
+      hasExplicitSpan ? '' : findSectionKey(exactDocument, evidence.section_field_path),
       sequence,
+      hasExplicitSpan ? { requireExactSpan: true } : undefined,
     )
     return true
   }
   // 安全引用是精确定位合同；存在但未命中时不得再猜测其他文书。
   if (normalizeReference(evidence.source_ref)) return false
-  const quoteDocument = documents.value
-    .filter(isDocumentLoaded)
-    .map((document) => ({ document, range: findQuoteRange(document, evidence.quote) }))
-    .find((item) => item.range)
-  if (quoteDocument) {
-    await applyLocatedDocument(
-      quoteDocument.document,
-      quoteDocument.range,
-      findSectionKey(quoteDocument.document, evidence.section_field_path),
-      sequence,
-    )
-    return true
+  if (!hasExplicitSpan) {
+    const quoteDocument = documents.value
+      .filter(isDocumentLoaded)
+      .map((document) => ({ document, range: findQuoteRange(document, evidence.quote) }))
+      .find((item) => item.range)
+    if (quoteDocument) {
+      await applyLocatedDocument(
+        quoteDocument.document,
+        quoteDocument.range,
+        findSectionKey(quoteDocument.document, evidence.section_field_path),
+        sequence,
+      )
+      return true
+    }
   }
   if (allowMetadataFallback) {
     const metadataSummary = matchDocumentByMetadata(evidence)
@@ -1499,8 +1610,9 @@ async function tryLocateEvidence(
       await applyLocatedDocument(
         metadataDocument,
         null,
-        findSectionKey(metadataDocument, evidence.section_field_path),
+        hasExplicitSpan ? '' : findSectionKey(metadataDocument, evidence.section_field_path),
         sequence,
+        hasExplicitSpan ? { requireExactSpan: true } : undefined,
       )
       return true
     }
@@ -1856,6 +1968,7 @@ async function locateSelectedIssue() {
   if (referencedEvidences.length) {
     const orderedReferencedEvidences = [...referencedEvidences].sort((left, right) => {
       const priority = (evidence: QCRecordCompareEvidence) => {
+        if (parseEvidenceContentSpan(evidence).kind !== 'none') return 3
         if (buildQuoteCandidates(evidence.quote).length) return 3
         if (normalizeReference(evidence.section_field_path)) return 2
         return 1
@@ -2410,7 +2523,8 @@ defineExpose({
   background: rgba(16, 185, 129, 0.1);
   color: #047857 !important;
 }
-.record-location-chip.is-document {
+.record-location-chip.is-document,
+.record-location-chip.is-unlocated {
   background: rgba(245, 158, 11, 0.12);
   color: #a16207 !important;
 }

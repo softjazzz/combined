@@ -1978,3 +1978,297 @@ describe('P1-14/15/16 robustness regressions', () => {
     wrapper.unmount()
   })
 })
+
+describe('证据字符区间 span 定位', () => {
+  it('同文书存在两段相同引文且证据携带第二段 span 时，点击定位应高亮第二段而非第一段', async () => {
+    const duplicateQuote = '主任医师查房：患者恢复良好，同意今日出院。'
+    const firstPrefix = '2026-07-10 首次查房记录：\n'
+    const middleText = '\n2026-07-12 再次查房复评，复查指标平稳后再次确认：\n'
+    const suffix = '\n已向患者及家属交代出院注意事项。'
+    const courseContent = `${firstPrefix}${duplicateQuote}${middleText}${duplicateQuote}${suffix}`
+    const firstStart = courseContent.indexOf(duplicateQuote)
+    const secondStart = courseContent.indexOf(duplicateQuote, firstStart + duplicateQuote.length)
+    const secondEnd = secondStart + duplicateQuote.length
+    expect(secondStart).toBeGreaterThan(firstStart)
+
+    getDocumentsMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        visit_id: 'visit-span-dup',
+        documents: [
+          {
+            key: 'senior-course-dup',
+            source_document_id: 'doc-senior-dup',
+            source_ref: 'src_course_dup_001',
+            source_table: 'senior_course_record',
+            document_type: 'senior_course_record',
+            title: '上级医师查房记录',
+            record_time: '2026-07-12 10:00:00',
+            content: courseContent,
+            sections: [
+              {
+                key: 'record_content',
+                label: '正文',
+                text: courseContent,
+                source_field: 'record_content',
+                order_index: 0,
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-span-dup',
+        jobId: 'job-span-dup',
+        recordRef: 'rec_1234567890abcdef12345678',
+        issues: [],
+        singleRecordItems: [
+          {
+            rule_id: 'LX0609-08-02-02',
+            rule_name: '出院前上级医师同意出院记录',
+            status: 'compliant',
+            conclusion: '出院前已有上级医师同意出院记录。',
+            evidence: [
+              {
+                source_ref: 'src_course_dup_001',
+                source_type: 'senior_course_record',
+                source_label: '上级医师查房记录',
+                field_path: `record_content_span_${secondStart}_${secondEnd}`,
+                evidence_excerpt: duplicateQuote,
+                excerpt_kind: '字段级依据',
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-testid="single-record-result-tab-compliant"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="single-record-quick-locate"]').trigger('click')
+    await flushPromises()
+
+    const sectionParagraph = wrapper.get('.record-content-section-text')
+    const spans = sectionParagraph.findAll('span')
+    const mark = sectionParagraph.get('mark')
+    expect(mark.element.textContent).toBe(duplicateQuote)
+    expect(spans[0]!.element.textContent).toBe(courseContent.slice(0, secondStart))
+    expect(spans[1]!.element.textContent).toBe(courseContent.slice(secondEnd))
+    expect(wrapper.get('.record-location-chip').text()).toBe('已定位到证据段落')
+    expect(wrapper.get('.record-location-chip').classes()).toContain('is-matched')
+    wrapper.unmount()
+  })
+
+  it('无分节纯正文文书携带指向第二处重复引文的 span（含空白归一）时，精确高亮第二处起止范围', async () => {
+    const rawSecondPassage = '主任医师查房：\n患者恢复良好，同意今日出院。'
+    const compactQuote = '主任医师查房： 患者恢复良好，同意今日出院。'
+    const firstPrefix = '前次病程：\n'
+    const middleText = '\n后续病程复核：\n'
+    const suffix = '\n交代出院随访。'
+    const courseContent = `${firstPrefix}${rawSecondPassage}${middleText}${rawSecondPassage}${suffix}`
+    const firstStart = courseContent.indexOf(rawSecondPassage)
+    const secondStart = courseContent.indexOf(rawSecondPassage, firstStart + rawSecondPassage.length)
+    const secondEnd = secondStart + rawSecondPassage.length
+
+    getDocumentsMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        visit_id: 'visit-span-plain',
+        documents: [
+          {
+            key: 'daily-course-plain',
+            source_document_id: 'doc-daily-plain',
+            source_ref: 'src_course_plain_001',
+            source_table: 'daily_course_record',
+            document_type: 'daily_course_record',
+            title: '日常病程记录',
+            record_time: '2026-07-12 10:00:00',
+            content: courseContent,
+          },
+        ],
+      },
+    })
+
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-span-plain',
+        issues: [
+          {
+            ...issues[1]!,
+            key: 'issue-span-plain',
+            rule_code: 'LX0609-08-02-02',
+            evidences: [
+              {
+                key: 'ev-span-plain',
+                source_ref: 'src_course_plain_001',
+                source_document_type: 'daily_course_record',
+                field_path: `record_content_span_${secondStart}_${secondEnd}`,
+                quote: compactQuote,
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    await flushPromises()
+    const pre = wrapper.get('.record-content-text')
+    const spans = pre.findAll('span')
+    expect(pre.get('mark').element.textContent).toBe(rawSecondPassage)
+    expect(spans[0]!.element.textContent).toBe(courseContent.slice(0, secondStart))
+    expect(spans[1]!.element.textContent).toBe(courseContent.slice(secondEnd))
+    expect(wrapper.get('.record-location-chip').text()).toBe('已定位到证据段落')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['span 指向与引文不一致的正文区间', 'record_content_span_0_12'],
+    ['span 超出正文长度边界', 'record_content_span_10_9999'],
+    ['span 起止区间非法倒置', 'record_content_span_50_20'],
+  ])('证据携带异常 span（%s）时不静默高亮第一处并提示“证据位置无法精确定位”', async (_label, invalidSpan) => {
+    const duplicateQuote = '主任医师查房：患者恢复良好，同意今日出院。'
+    const courseContent = `2026-07-10 首次查房记录：\n${duplicateQuote}\n2026-07-12 复核：\n${duplicateQuote}`
+
+    getDocumentsMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        visit_id: 'visit-span-mismatch',
+        documents: [
+          {
+            key: 'senior-course-mismatch',
+            source_document_id: 'doc-senior-mismatch',
+            source_ref: 'src_course_mismatch_001',
+            source_table: 'senior_course_record',
+            document_type: 'senior_course_record',
+            title: '上级医师查房记录',
+            record_time: '2026-07-12 10:00:00',
+            content: courseContent,
+            sections: [
+              {
+                key: 'record_content',
+                label: '正文',
+                text: courseContent,
+                source_field: 'record_content',
+                order_index: 0,
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-span-mismatch',
+        jobId: 'job-span-mismatch',
+        recordRef: 'rec_1234567890abcdef12345678',
+        issues: [],
+        singleRecordItems: [
+          {
+            rule_id: 'LX0609-08-02-02',
+            rule_name: '出院前上级医师同意出院记录',
+            status: 'non_compliant',
+            conclusion: '需核对出院同意原文。',
+            evidence: [
+              {
+                source_ref: 'src_course_mismatch_001',
+                source_type: 'senior_course_record',
+                source_label: '上级医师查房记录',
+                field_path: invalidSpan,
+                evidence_excerpt: duplicateQuote,
+                excerpt_kind: '字段级依据',
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-testid="single-record-quick-locate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('mark').exists()).toBe(false)
+    expect(wrapper.get('.record-location-chip').text()).toBe('证据位置无法精确定位')
+    expect(wrapper.get('.record-location-chip').classes()).toContain('is-unlocated')
+    expect(wrapper.find('.record-content-section').classes()).not.toContain('is-evidence-target')
+    wrapper.unmount()
+  })
+
+  it('未携带 span 的常规证据仍按引文正常定位并高亮', async () => {
+    const targetQuote = '患者入院后第九小时完成首次病程记录'
+    const courseContent = `入院评估记录：\n${targetQuote}，已超过规定时限。`
+    const expectedStart = courseContent.indexOf(targetQuote)
+    const expectedEnd = expectedStart + targetQuote.length
+
+    getDocumentsMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        visit_id: 'visit-no-span',
+        documents: [
+          {
+            key: 'first-course-no-span',
+            source_document_id: 'doc-first-no-span',
+            source_ref: 'src_first_no_span_001',
+            source_table: 'first_course_record',
+            document_type: 'first_course_record',
+            title: '首次病程记录',
+            record_time: '2026-07-24 11:00:00',
+            content: courseContent,
+            sections: [
+              {
+                key: 'record_content',
+                label: '正文',
+                text: courseContent,
+                source_field: 'record_content',
+                order_index: 0,
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-no-span',
+        jobId: 'job-no-span',
+        recordRef: 'rec_1234567890abcdef12345678',
+        issues: [],
+        singleRecordItems: [
+          {
+            rule_id: 'LX0609-01-01-01',
+            rule_name: '首次病程记录及时性',
+            status: 'non_compliant',
+            conclusion: '首次病程记录超过时限。',
+            evidence: [
+              {
+                source_ref: 'src_first_no_span_001',
+                source_type: 'first_course_record',
+                source_label: '首次病程记录',
+                evidence_excerpt: targetQuote,
+                excerpt_kind: '文书级依据',
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-testid="single-record-quick-locate"]').trigger('click')
+    await flushPromises()
+
+    const sectionParagraph = wrapper.get('.record-content-section-text')
+    const spans = sectionParagraph.findAll('span')
+    expect(sectionParagraph.get('mark').element.textContent).toBe(targetQuote)
+    expect(spans[0]!.element.textContent).toBe(courseContent.slice(0, expectedStart))
+    expect(spans[1]!.element.textContent).toBe(courseContent.slice(expectedEnd))
+    expect(wrapper.get('.record-location-chip').text()).toBe('已定位到证据段落')
+    wrapper.unmount()
+  })
+})
