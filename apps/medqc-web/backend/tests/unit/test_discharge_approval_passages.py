@@ -169,7 +169,9 @@ async def test_passage_schema_and_parser_bind_evidence_to_document(fields, accep
         {"local_doc_id": "doc_02", "opinion": "unknown", "role": "unknown", "passage_id": ""},
     ])
     result = await approval.extract_discharge_approval(docs, client, numbered_passages=True)
-    assert len(client.calls) == 1 and "张测试" not in client.calls[0]
+    needs_repair = not accepted and fields.get("passage_id") == ""
+    assert len(client.calls) == (2 if needs_repair else 1)
+    assert all("张测试" not in prompt for prompt in client.calls)
     payload = {"schema_version": approval.PASSAGE_SCHEMA_VERSION, "items": client.reply}
     validator = jsonschema.Draft202012Validator(client.schemas[0])
     assert validator.is_valid(payload) is accepted
@@ -177,7 +179,8 @@ async def test_passage_schema_and_parser_bind_evidence_to_document(fields, accep
         assert result.state == "ready"
         assert (result.assertions[0].source_span is None) is (fields["passage_id"] == "")
     else:
-        assert result.reason_code == "model_invalid_output" and not result.assertions
+        assert result.reason_code == "model_invalid_output"
+        assert [a.local_doc_id for a in result.assertions] == (["doc_02"] if needs_repair else [])
     if not accepted and "passage_id" in fields:
         ref = fields["passage_id"]
         detail = {"": "reference_missing", "doc_02:1": "other_document", "doc_01:99": "reference_outside_catalog"}[ref]
@@ -185,3 +188,79 @@ async def test_passage_schema_and_parser_bind_evidence_to_document(fields, accep
         if ref:
             assert ref not in caplog.text
     assert "张测试" not in caplog.text
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("repaired_role", "repaired_opinion", "reference", "state", "unresolved"), [
+    ("senior", "approved", "doc_01:1", "ready", ()),
+    ("unknown", "unknown", "", "ready", ("doc_01",)),
+    ("senior", "approved", "doc_03:1", "technical_error", ()),
+])
+async def test_missing_reference_shares_condition_recheck_and_preserves_verified_rows(
+    repaired_role, repaired_opinion, reference, state, unresolved,
+):
+    def row(doc_id, role, opinion, passage_id):
+        return dict(local_doc_id=doc_id, role=role, opinion=opinion, passage_id=passage_id)
+
+    documents = (
+        approval.DischargeApprovalInput("doc_01", "senior_course_record", "主任医师同意今日出院。"),
+        approval.DischargeApprovalInput("doc_02", "senior_course_record", "主任医师表示复查后可出院。"),
+        approval.DischargeApprovalInput("doc_03", "senior_course_record", "主任医师不同意出院。"),
+    )
+
+    class RecheckingClient(PassageClient):
+        async def generate(self, prompt, **options):
+            if self.calls:
+                self.reply = [
+                    row("doc_02", "senior", "conditional", "doc_02:1"),
+                    row("doc_01", repaired_role, repaired_opinion, reference),
+                ]
+            return await super().generate(prompt, **options)
+
+    client = RecheckingClient([
+        row("doc_01", "senior", "unknown", ""),
+        row("doc_02", "senior", "approved", "doc_02:1"),
+        row("doc_03", "senior", "denied", "doc_03:1"),
+    ])
+    result = await approval.extract_discharge_approval(documents, client, numbered_passages=True)
+    assert result.state == state
+    assert result.unresolved_doc_ids == unresolved
+    assert result.llm_call_count == len(client.calls) == 2
+    assert result.total_tokens == 20
+    assert "doc_03" not in client.calls[1]
+    assert "doc_03" not in json.dumps(client.schemas[1])
+    assert "补核处置完成情况" in client.calls[1]
+    by_id = {a.local_doc_id: a for a in result.assertions}
+    assert by_id["doc_02"].opinion == "conditional"
+    assert by_id["doc_03"].opinion == "denied"
+    if state == "technical_error":
+        assert result.failed_doc_ids == ("doc_01",)
+        assert "doc_01" not in by_id
+    else:
+        assert by_id["doc_01"].opinion == repaired_opinion
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source_type", "quote"), [
+    ("senior_course_record", "主任医师表示复查后可出院。"),
+    ("daily_course_record", "患者要求出院，主任医师今日查房，家属同意出院。"),
+])
+async def test_newly_located_reference_with_unreviewed_semantics_stays_unresolved(source_type, quote):
+    documents = (
+        approval.DischargeApprovalInput("doc_01", source_type, quote),
+        approval.DischargeApprovalInput("doc_02", "senior_course_record", "主任医师明确同意出院。"),
+    )
+    first = {"local_doc_id": "doc_01", "opinion": "approved", "role": "senior", "passage_id": ""}
+    verified = {**first, "local_doc_id": "doc_02", "passage_id": "doc_02:1"}
+
+    class RecheckingClient(PassageClient):
+        async def generate(self, prompt, **options):
+            if self.calls:
+                self.reply = [{**first, "passage_id": "doc_01:1"}]
+            return await super().generate(prompt, **options)
+
+    client = RecheckingClient([first, verified])
+    result = await approval.extract_discharge_approval(documents, client, numbered_passages=True)
+    assert result.state == "ready"
+    assert result.unresolved_doc_ids == ("doc_01",)
+    assert result.llm_call_count == len(client.calls) == 2
+    assert [(a.local_doc_id, a.opinion) for a in result.assertions] == [("doc_02", "approved")]
