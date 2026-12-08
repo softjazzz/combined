@@ -838,14 +838,18 @@ def test_ordinary_owner_pool_overview_and_qc_detail_full_chain(
 
 @pytest.mark.parametrize("cdm", ["missing_table"], indirect=True)
 def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_jobs, monkeypatch):
-    """隔离 PG 验证 GET /api/v1/record-reviews/current 逐病例归属核验及写/历史入口不变。"""
+    """隔离 PG 验证 GET /api/v1/record-reviews/current 逐病例归属与逐轮冻结来源核验及写/历史入口不变。"""
     from datetime import date, datetime
     from app.core import clinical_defaults
     from app.core.security import get_password_hash
     from app.database import connection
     from app.database.models.v36_reports import SysUser
     from app.routers import record_reviews
-    from app.services import clinical_sources, custom_qc_workspace_service as workspace_mod
+    from app.services import (
+        case_material_snapshot,
+        clinical_sources,
+        custom_qc_workspace_service as workspace_mod,
+    )
     from app.services.cdm_publication_evidence import target_hash
     from app.services.luxian_0609_rule_catalog import LUXIAN_0609_RULE_SET_KEY
     from app.services.medical_records.query_service import MedicalRecordFrontpage
@@ -878,6 +882,18 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
                 is_active=True,
             )
         )
+        s.add(
+            SysUser(
+                id="synthetic-global-rr",
+                username="synthetic-global-rr",
+                email="global-rr@example.com",
+                password_hash=get_password_hash("synthetic-global-password"),
+                display_name="合成全局管理员",
+                institute_id=None,
+                role="sync_admin",
+                is_active=True,
+            )
+        )
 
     # 补齐 CDM 科室列并写入可信科室，以及一条有有效回执但缺可信科室的对照病例。
     with owner.begin() as db:
@@ -904,7 +920,55 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         )
     catalog.catalog.cache_clear()
 
-    # 配置与现网一致的独立 CDM 启用状态、Canonical 投影密钥与审核服务。
+    # 配置与现网一致的独立 CDM 启用状态、Canonical 投影密钥、冻结材料快照与审核服务。
+    home_digest = target_hash(dict(zip(catalog.KEYS, home)))
+    home_nodept_digest = target_hash(dict(zip(catalog.KEYS, home_no_dept)))
+    frozen_bindings = {
+        "synthetic-owner-1": source["binding"],
+        "synthetic-older-verified-job": source["binding"],
+        "synthetic-rr-home-nodept": source["binding"],
+    }
+
+    def _load_frozen(job_id: str, identity: tuple):
+        ident = tuple(identity)
+        binding_val = frozen_bindings.get(job_id)
+        if not binding_val:
+            return None
+        if job_id in {"synthetic-owner-1", "synthetic-older-verified-job"} and ident == home:
+            digest = home_digest
+        elif job_id == "synthetic-rr-home-nodept" and ident == home_no_dept:
+            digest = home_nodept_digest
+        else:
+            return None
+        return {
+            "schema": "cdm",
+            "binding": binding_val,
+            "identity": list(ident),
+            "automatic_material": {
+                "publication": {
+                    "status": "metadata_available",
+                    "rows": {
+                        "admission_record": [
+                            {
+                                "status": "receipt_verified",
+                                "target_key_hash": digest,
+                                "receipt": {
+                                    "target_key_hash": digest,
+                                    "source_epoch": epoch,
+                                },
+                                "operation": {
+                                    "source_epoch": epoch,
+                                    "interface_name": "web.admission_record",
+                                },
+                            }
+                        ],
+                        "discharge_record": [],
+                    },
+                }
+            },
+        }
+
+    monkeypatch.setattr(case_material_snapshot, "load", _load_frozen)
     monkeypatch.setattr(
         clinical_sources,
         "configuration",
@@ -938,6 +1002,12 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
             "rule_set_version": "2026-06-09",
         }
 
+    # 先准备两条旧任务（1 条旧来源 legacy 任务，1 条更早的可核验东华 CDM 任务），时间戳早于当前轮 synthetic-owner-1。
+    save_result("synthetic-older-legacy-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
+    src_older_legacy = bind_job_and_source("synthetic-older-legacy-job", home, is_legacy=True)
+    save_result("synthetic-older-verified-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
+    src_older_verified = bind_job_and_source("synthetic-older-verified-job", home, is_legacy=False)
+
     src_home = bind_job_and_source("synthetic-owner-1", home)
     src_foreign = bind_job_and_source("synthetic-owner-2", foreign)
     src_unknown = bind_job_and_source("synthetic-owner-3", unknown)
@@ -952,18 +1022,19 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
     src_pdf_placeholder = bind_job_and_source("synthetic-rr-pdf-placeholder", pdf_placeholder, is_legacy=True)
     src_home_nodept = bind_job_and_source("synthetic-rr-home-nodept", home_no_dept, is_legacy=False)
 
-    # 预先写入一条占位机构键历史审核，用于验证 GET /api/v1/record-reviews/{id} 权限不变。
-    existing_review_id = str(uuid4())
+    # 先仅写入两条不可核验的旧审核（1 条无对应任务，1 条旧 legacy 来源任务），验证不会混入 history 或触发 pending_recheck。
+    unverified_missing_review_id = str(uuid4())
+    unverified_legacy_review_id = str(uuid4())
     with connection.SessionLocal.begin() as s:
         s.add(
             QCRecordReview(
-                id=existing_review_id,
+                id=unverified_missing_review_id,
                 request_id=str(uuid4()),
                 institute_id=home[0],
                 patient_id=home[1],
                 visit_id=home[2],
                 scene="final",
-                job_id="synthetic-older-job",
+                job_id="synthetic-unverified-missing-job",
                 envelope_id=str(uuid4()),
                 rule_set_key=LUXIAN_0609_RULE_SET_KEY,
                 rule_set_version="2026-06-09",
@@ -973,9 +1044,33 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
                 run_number=None,
                 stage="initial",
                 decision="doubtful",
-                reason="合成上轮历史审核",
-                reviewer_id="synthetic-global",
-                created_at=datetime(2026, 10, 25, 0, 30, 0),
+                reason="合成无任务归属旧审核",
+                reviewer_id="synthetic-global-rr",
+                created_at=datetime(2026, 10, 25, 0, 10, 0),
+                defect_snapshot={"case_department": "合成内科"},
+            )
+        )
+        s.add(
+            QCRecordReview(
+                id=unverified_legacy_review_id,
+                request_id=str(uuid4()),
+                institute_id=home[0],
+                patient_id=home[1],
+                visit_id=home[2],
+                scene="final",
+                job_id=src_older_legacy["root_job_id"],
+                envelope_id=src_older_legacy["envelope_id"],
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version="2026-06-09",
+                review_context="workspace",
+                task_id=None,
+                task_record_id=None,
+                run_number=None,
+                stage="initial",
+                decision="doubtful",
+                reason="合成旧来源不可核验审核",
+                reviewer_id="synthetic-global-rr",
+                created_at=datetime(2026, 10, 25, 0, 20, 0),
                 defect_snapshot={"case_department": "合成内科"},
             )
         )
@@ -989,18 +1084,76 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         home_token = "Bearer " + login.json()["data"]["access_token"]
         client.headers["Authorization"] = home_token
 
-        # 1) 有效回执 + 可信科室 + 匹配信封：只读联审状态返回 200，保留原始三键且不伪造写权限。
-        ok = client.get("/api/v1/record-reviews/current", params=src_home)
-        assert ok.status_code == 200, ok.text
-        ok_body = ok.json()
-        assert ok_body["institute_id"] == "机构号"
-        assert ok_body["patient_id"] == home[1]
-        assert ok_body["visit_id"] == home[2]
-        assert ok_body["case_department"] == "合成内科"
-        assert ok_body["envelope_id"] == src_home["envelope_id"]
-        assert ok_body["state"] == "pending_recheck"
-        assert ok_body["can_submit"] is False
-        assert len(ok_body["history"]) == 1
+        # 1a) 当前轮次可核验、旧审核均不可核验：只读详情仍返回 200，但不可核验旧审核不进入 history 也不触发 pending_recheck。
+        ok_clean = client.get("/api/v1/record-reviews/current", params=src_home)
+        assert ok_clean.status_code == 200, ok_clean.text
+        ok_clean_body = ok_clean.json()
+        assert ok_clean_body["institute_id"] == "机构号"
+        assert ok_clean_body["patient_id"] == home[1]
+        assert ok_clean_body["visit_id"] == home[2]
+        assert ok_clean_body["case_department"] == "合成内科"
+        assert ok_clean_body["envelope_id"] == src_home["envelope_id"]
+        assert ok_clean_body["state"] == "pending_review"
+        assert ok_clean_body["stage"] == "initial"
+        assert ok_clean_body["history"] == []
+        assert ok_clean_body["can_submit"] is False
+
+        # 1b) 补入一条所属轮次冻结材料可核验的旧审核：仅该条进入 history 并触发 pending_recheck，不可核验旧审核仍被剔除。
+        verified_old_review_id = str(uuid4())
+        with connection.SessionLocal.begin() as s:
+            s.add(
+                QCRecordReview(
+                    id=verified_old_review_id,
+                    request_id=str(uuid4()),
+                    institute_id=home[0],
+                    patient_id=home[1],
+                    visit_id=home[2],
+                    scene="final",
+                    job_id=src_older_verified["root_job_id"],
+                    envelope_id=src_older_verified["envelope_id"],
+                    rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                    rule_set_version="2026-06-09",
+                    review_context="workspace",
+                    task_id=None,
+                    task_record_id=None,
+                    run_number=None,
+                    stage="initial",
+                    decision="doubtful",
+                    reason="合成已核验上轮审核",
+                    reviewer_id="synthetic-global-rr",
+                    created_at=datetime(2026, 10, 25, 0, 30, 0),
+                    defect_snapshot={"case_department": "合成内科"},
+                )
+            )
+        ok_verified = client.get("/api/v1/record-reviews/current", params=src_home)
+        assert ok_verified.status_code == 200, ok_verified.text
+        ok_verified_body = ok_verified.json()
+        assert ok_verified_body["state"] == "pending_recheck"
+        assert ok_verified_body["stage"] == "recheck"
+        assert ok_verified_body["can_submit"] is False
+        assert [row["id"] for row in ok_verified_body["history"]] == [verified_old_review_id]
+
+        # 1c) 当前选中轮次的冻结材料来源漂移/缺失时，即使实时回执有效也拒绝 403。
+        frozen_bindings["synthetic-owner-1"] = "drifted-frozen-binding"
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+        frozen_bindings["synthetic-owner-1"] = ""
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
+        frozen_bindings["synthetic-owner-1"] = source["binding"]
+        assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 200
+
+        # 1d) 全局角色沿用原合同：不走普通 CDM 冻结来源过滤，完整读取历史并保留 can_submit=True。
+        global_login = client.post(
+            "/api/v1/auth/login",
+            json={"account": "synthetic-global-rr", "password": "synthetic-global-password"},
+        )
+        assert global_login.status_code == 200, global_login.text
+        client.headers["Authorization"] = "Bearer " + global_login.json()["data"]["access_token"]
+        global_ok = client.get("/api/v1/record-reviews/current", params=src_home)
+        assert global_ok.status_code == 200, global_ok.text
+        global_body = global_ok.json()
+        assert len(global_body["history"]) == 3
+        assert global_body["can_submit"] is True
+        client.headers["Authorization"] = home_token
 
         # 2) 缺失回执（同“机构号”同就诊号不同患者）：拒绝 403，证明不是机构别名。
         missing = client.get("/api/v1/record-reviews/current", params=src_unknown)
@@ -1010,7 +1163,7 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         foreign_resp = client.get("/api/v1/record-reviews/current", params=src_foreign)
         assert foreign_resp.status_code == 403, foreign_resp.text
 
-        # 4) PDF 缺可信科室返回 409，占位机构键 PDF 返回 403，有回执但无科室 CDM 返回 409。
+        # 4) PDF 缺可信科室返回 409，占位机构键 PDF 返回 403，有回执和冻结证明但无科室 CDM 返回 409。
         pdf_resp = client.get("/api/v1/record-reviews/current", params=src_pdf_home)
         assert pdf_resp.status_code == 409, pdf_resp.text
         assert "缺少可信病例科室" in pdf_resp.text
@@ -1056,13 +1209,12 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
             },
         )
         assert post_resp.status_code == 403, post_resp.text
-        hist_resp = client.get(f"/api/v1/record-reviews/{existing_review_id}")
+        hist_resp = client.get(f"/api/v1/record-reviews/{verified_old_review_id}")
         assert hist_resp.status_code == 403, hist_resp.text
         with connection.SessionLocal() as s:
-            assert len(s.scalars(select(QCRecordReview)).all()) == 1
+            assert len(s.scalars(select(QCRecordReview)).all()) == 3
 
         # 7) 撤销回执（generation=0 或删除回执）或来源绑定漂移后，GET /current 立即退回 403。
-        home_digest = target_hash(dict(zip(catalog.KEYS, home)))
         with owner.begin() as db:
             db.execute(
                 text("UPDATE sync_delivery.receipt SET generation = 0 WHERE target_key_hash = :d"),

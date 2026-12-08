@@ -139,6 +139,26 @@ def _authorize_current(actor, source) -> bool:
     return False
 
 
+def _verify_ordinary_job_proof(session, job_id, identity):
+    """核验普通 CDM 回执路径下该任务冻结材料来自本院获准来源。"""
+    from fastapi import HTTPException
+
+    from .custom_qc_workspace_service import _batch_jobs_table
+    from .saved_result_access import require_selected_donghua_job
+
+    jobs = _batch_jobs_table(readonly=True)
+    try:
+        require_selected_donghua_job(session, jobs, job_id, identity)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise RectificationError(
+                str(exc.detail or "缺少可核验的历史结果机构归属"), 403
+            ) from None
+        raise RectificationError(
+            str(exc.detail or "机构归属回执暂不可核验"), exc.status_code
+        ) from None
+
+
 def _case_rows(session, identity, *, scene=None):
     conditions = [
         *(
@@ -408,6 +428,7 @@ class RecordReviewWorkflowService:
         department_loader=None,
         snapshot_loader=None,
         candidates_loader=None,
+        ordinary_job_verifier=None,
     ):
         self.sessions = sessions or SessionLocal
         self.person = person_loader or _person
@@ -415,6 +436,9 @@ class RecordReviewWorkflowService:
         self.department = department_loader or _department
         self.snapshot = snapshot_loader or _capture_snapshot
         self.candidates = candidates_loader or _candidate_sources
+        self.ordinary_job_verifier = (
+            ordinary_job_verifier or _verify_ordinary_job_proof
+        )
 
     def _resolve_verified_case(self, session, source):
         identity = tuple(source[key] for key in SOURCE_FIELDS[:3])
@@ -432,18 +456,53 @@ class RecordReviewWorkflowService:
         _authorized(actor, source["institute_id"])
         return self._resolve_verified_case(session, source)
 
+    def _filter_verified_ordinary_rows(
+        self, session, rows, identity, *, verified_job_id
+    ):
+        """普通 CDM 回执只读路径下逐轮核验历史审核所属任务，剔除不可核验轮次。"""
+        verified_cache = {verified_job_id: True}
+        verified_rows = []
+        for item in rows:
+            job_id = item.job_id
+            if not job_id:
+                continue
+            allowed = verified_cache.get(job_id)
+            if allowed is None:
+                try:
+                    self.ordinary_job_verifier(session, job_id, identity)
+                    allowed = True
+                except RectificationError as exc:
+                    if exc.status == 403:
+                        allowed = False
+                    else:
+                        raise
+                verified_cache[job_id] = allowed
+            if allowed:
+                verified_rows.append(item)
+        return verified_rows
+
     def current(self, actor_id, *, source):
         source = _source(source)
         with self.sessions() as session:
             actor = self.person(session, actor_id)
         can_write = _authorize_current(actor, source)
+        identity = tuple(source[key] for key in SOURCE_FIELDS[:3])
         with self.sessions() as session:
+            if not can_write:
+                self.ordinary_job_verifier(session, source["root_job_id"], identity)
             _, department = self._resolve_verified_case(session, source)
             rows = _case_rows(
                 session,
-                tuple(source[key] for key in SOURCE_FIELDS[:3]),
+                identity,
                 scene=source["scene"],
             )
+            if not can_write:
+                rows = self._filter_verified_ordinary_rows(
+                    session,
+                    rows,
+                    identity,
+                    verified_job_id=source["root_job_id"],
+                )
             state, stage, row = _derive_state(
                 rows,
                 source["root_job_id"],
