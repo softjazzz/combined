@@ -127,6 +127,42 @@ def require_batch_case_institutes(institute, refs, verified_aliases):
             raise HTTPException(403, "所选病历超出账号质控范围或机构归属无法核验")
 
 
+def verified_ordinary_identities(
+    scope: OrdinaryBrowseScope,
+    identities,
+) -> frozenset[tuple[str, str, str]]:
+    """批量核验命中原始占位机构键的病历三坐标是否具备有效投递回执。"""
+    from .validation_material_source import is_material_copy
+
+    candidates = [
+        ident
+        for ident in dict.fromkeys(identities)
+        if len(ident) == 3 and all(ident) and ident[0] == scope.raw_institute
+        and not is_material_copy(ident[1], ident[2])
+    ]
+    if not candidates:
+        return frozenset()
+    engine = clinical.get_engine()
+    if engine is None or engine.dialect.name != "postgresql":
+        return frozenset()
+    proof = scope.receipt_keys().subquery()
+    columns = (proof.c.institute_id, proof.c.patient_id, proof.c.visit_id)
+    query = select(*columns).distinct()
+    if len(candidates) <= 500:
+        query = query.where(tuple_(*columns).in_(candidates))
+    try:
+        with engine.connect() as conn:
+            verified = frozenset(
+                (str(row[0]), str(row[1]), str(row[2]))
+                for row in conn.execute(query)
+                if not is_material_copy(str(row[1]), str(row[2]))
+            )
+    except SQLAlchemyError:
+        raise HTTPException(503, "普通病历机构归属暂不可核验") from None
+    candidate_set = set(candidates)
+    return frozenset(ident for ident in verified if ident in candidate_set)
+
+
 def verified_current_institute(actor, institute, requested, patient, visit):
     scope = ordinary_scope_for_actor(actor, institute)
     if scope and requested == scope.raw_institute and patient and visit:
