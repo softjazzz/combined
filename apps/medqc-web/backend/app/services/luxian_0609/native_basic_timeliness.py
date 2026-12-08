@@ -752,9 +752,10 @@ def _typed_basic_decisions(
             return anchor_fact.anchor_time, anchor_fact.anchor_date, anchor_fact.source_key, None
         return None, None, "", gap(rule_id, "authoritative_time_missing")
 
-    def timely_sources(
+    def consumed_timeliness_sources(
         rule_id: str, anchor_source: str, document_source: str,
     ) -> tuple[str, ...] | None:
+        """返回本次时限判定实际消费的来源；未用备选源仅在正常空表时可排除。"""
         from ..automatic_material_scope import source_scope
 
         used = tuple(dict.fromkeys((anchor_source, document_source, EVALUATION_HORIZON_SOURCE_KEY)))
@@ -1039,7 +1040,9 @@ def _typed_basic_decisions(
             if timely_events:
                 # 住院登记或入院记录提供精确锚点、首次病程证明按时完成时，
                 # 仅在未参与判定的备选锚点来源无读取异常或截断时排除该备选来源。
-                sources = timely_sources(rule_id, anchor_source, "first_course_record")
+                sources = consumed_timeliness_sources(
+                    rule_id, anchor_source, "first_course_record",
+                )
                 observed, source_document_id, selected_row = min(timely_events, key=lambda item: item[0])
                 decision = attach_selected_row(
                     conclusive(
@@ -1080,12 +1083,23 @@ def _typed_basic_decisions(
                     )
                 )
             elif complete_events:
+                # 业务已确认：备选住院登记正常零行不会改写入院记录已确认的入院时间；
+                # 超时同样排除正常空表的未用备选锚点，异常/截断/缺表仍失败关闭，
+                # 是否漏取更早首次病程交由自动取材门控检查 first_course_record 自身覆盖。
+                sources = consumed_timeliness_sources(
+                    rule_id, anchor_source, "first_course_record",
+                )
                 observed, source_document_id, selected_row = min(
                     complete_events,
                     key=lambda item: item[0],
                 )
                 decision = attach_selected_row(
-                    conclusive(rule_id, QcDirection.DEFECT, "threshold_exceeded"),
+                    conclusive(
+                        rule_id,
+                        QcDirection.DEFECT,
+                        "threshold_exceeded",
+                        sources=sources,
+                    ),
                     source_key="first_course_record",
                     row=selected_row,
                 )
@@ -1509,7 +1523,9 @@ def _typed_basic_decisions(
                             rule_id,
                             QcDirection.SATISFIED,
                             "requirement_within_threshold",
-                            sources=timely_sources(rule_id, anchor_source, "admission_record"),
+                            sources=consumed_timeliness_sources(
+                                rule_id, anchor_source, "admission_record",
+                            ),
                         ),
                         source_key="admission_record",
                         row=selected_row,
@@ -1661,7 +1677,9 @@ def _typed_basic_decisions(
                         rule_id,
                         QcDirection.SATISFIED,
                         "requirement_within_threshold",
-                        sources=timely_sources(rule_id, anchor_source, selected_source_key),
+                        sources=consumed_timeliness_sources(
+                            rule_id, anchor_source, selected_source_key,
+                        ),
                     ),
                     source_key=selected_source_key,
                     row=selected_row,

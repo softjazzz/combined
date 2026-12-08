@@ -872,21 +872,71 @@ def test_001_002_accept_the_localized_customer_record_time_and_document_identity
     )
 
 
-def _reduce_with_automatic_scope(session, rows, rule, *, source_statuses=None):
+def _reduce_with_automatic_scope(
+    session, rows, rule, *, source_statuses=None, scope_overrides=None,
+):
     from app.services import case_material_snapshot as material
     from app.services.automatic_material_scope import describe_source
 
     source_statuses = source_statuses or {}
+    scope_overrides = scope_overrides or {}
+    sources = {
+        source_key: {
+            **describe_source(
+                (),
+                source_rows,
+                source_statuses.get(source_key, "structure_ready"),
+            ),
+            **scope_overrides.get(source_key, {}),
+        }
+        for source_key, source_rows in rows.items()
+    }
     with material.activate({
         "automatic_material": {
-            "sources": {
-                source_key: describe_source((), source_rows, source_statuses.get(source_key, "structure_ready"))
-                for source_key, source_rows in rows.items()
-            },
+            "sources": sources,
             "publication": {"status": "metadata_permission_unconfirmed"},
         },
     }):
         return _reduce_typed_basic(session, (rule,))
+
+
+def _finalize_with_automatic_scope(
+    session, rows, rule, *, source_statuses=None, scope_overrides=None,
+):
+    from app.services import case_material_snapshot as material
+    from app.services.automatic_material_scope import describe_source
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        finalize_luxian_0609_reduced_customer_result,
+    )
+
+    source_statuses = source_statuses or {}
+    scope_overrides = scope_overrides or {}
+    sources = {
+        source_key: {
+            **describe_source(
+                (),
+                source_rows,
+                source_statuses.get(source_key, "structure_ready"),
+            ),
+            **scope_overrides.get(source_key, {}),
+        }
+        for source_key, source_rows in rows.items()
+    }
+    with material.activate({
+        "automatic_material": {
+            "sources": sources,
+            "publication": {"status": "metadata_permission_unconfirmed"},
+        },
+    }):
+        execution, reduced = _reduce_typed_basic(session, (rule,))
+        raw_facts = dict(execution.customer_display_facts).get(rule)
+        finalized = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced[0],
+            raw_customer_display_facts=raw_facts,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+        return execution, reduced, finalized
 
 
 @pytest.mark.unit
@@ -896,6 +946,9 @@ def _reduce_with_automatic_scope(session, rows, rule, *, source_statuses=None):
         ("record_time", "16:00:00", True, CustomerFinalState.COMPLIANT),
         ("record_datetime", "10:00:00", True, CustomerFinalState.COMPLIANT),
         ("submit_datetime", "10:56:00", True, CustomerFinalState.COMPLIANT),
+        # 16:00:01 超时场景在默认 describe_source 下仍为 DATA_GAP / source_readiness_unproven，
+        # 原因已修正为 first_course_record 自身覆盖未知（can_judge_clinical_absence=False，
+        # 无法排除漏取更早首次病程），而非未使用的空 inpat_registration 阻断。
         ("submit_datetime", "16:00:01", True, CustomerFinalState.DATA_GAP),
         ("record_time", "16:00:01", True, CustomerFinalState.DATA_GAP),
         ("record_time", "10:00:00", False, CustomerFinalState.DATA_GAP),
@@ -919,6 +972,22 @@ def test_002_automatic_scope_binds_recorded_first_course(field, time, has_body, 
     session = _typed_basic_session(rows, selected_rule_ids=(rule,))
     execution, reduced = _reduce_with_automatic_scope(session, rows, rule)
     assert reduced[0].final_state is expected
+    if time == "16:00:01" and has_body:
+        assert execution.decisions[0].reason_code == "threshold_exceeded"
+        assert reduced[0].reason_code == "source_readiness_unproven"
+        assert reduced[0].guard_origin_reason_code == "threshold_exceeded"
+        refs = execution.decisions[0].fact_refs
+        consumed_sources = {
+            item.source_key
+            for item in session.snapshot.observations
+            if item.snapshot_ref.removeprefix("sha256:") in refs
+        }
+        assert "inpat_registration" not in consumed_sources
+        assert consumed_sources == {
+            "admission_record",
+            "first_course_record",
+            source_evidence_reader.EVALUATION_HORIZON_SOURCE_KEY,
+        }
     if expected is CustomerFinalState.COMPLIANT:
         _assert_selected_document_ref(
             execution, session, rule_id=rule, source_key="first_course_record",
@@ -935,6 +1004,320 @@ def test_002_automatic_scope_binds_recorded_first_course(field, time, has_body, 
             assert validate_published_first_course_timeliness_facts(facts) == facts
         else:
             assert "observed_time_basis" not in facts
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    (
+        "first_course_confirmed",
+        "registration_rows",
+        "registration_scope_override",
+        "first_course_time",
+        "expected_state",
+        "expected_reason",
+        "expect_registration_consumed",
+    ),
+    [
+        (
+            True,
+            [],
+            {},
+            "2026-07-15 20:00:00",
+            CustomerFinalState.NON_COMPLIANT,
+            "threshold_exceeded",
+            False,
+        ),
+        (
+            True,
+            [],
+            {"status": "empty_confirmed", "coverage": "complete", "can_judge_clinical_absence": True},
+            "2026-07-15 20:00:00",
+            CustomerFinalState.NON_COMPLIANT,
+            "threshold_exceeded",
+            False,
+        ),
+        (
+            False,
+            [{"admission_datetime": "2026-07-15 08:00:00"}],
+            {"coverage": "complete", "can_judge_clinical_absence": True},
+            "2026-07-15 20:00:00",
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+            True,
+        ),
+        (
+            True,
+            [],
+            {},
+            "2026-07-15 12:00:00",
+            CustomerFinalState.COMPLIANT,
+            "requirement_within_threshold",
+            False,
+        ),
+    ],
+    ids=(
+        "scenario1_first_course_confirmed_empty_unconfirmed_registration_overdue_non_compliant",
+        "scenario2_first_course_confirmed_empty_confirmed_registration_overdue_non_compliant",
+        "scenario3_first_course_unknown_coverage_matching_registration_overdue_data_gap",
+        "scenario4_first_course_confirmed_empty_unconfirmed_registration_timely_compliant",
+    ),
+)
+def test_002_automatic_scope_four_scenario_matrix_full_chain(
+    first_course_confirmed: bool,
+    registration_rows: list[dict],
+    registration_scope_override: dict,
+    first_course_time: str,
+    expected_state: CustomerFinalState,
+    expected_reason: str,
+    expect_registration_consumed: bool,
+) -> None:
+    """按确认口径验证 01-02-01 四场景全链路（执行器 -> 绑定门控 -> 归并 -> Finalizer）。"""
+
+    rule = "LX0609-01-02-01"
+    rows = {
+        "inpat_registration": registration_rows,
+        "admission_record": [{"admission_datetime": "2026-07-15 08:00:00"}],
+        "first_course_record": [{
+            "document_id": "synthetic-first-course",
+            "record_time": first_course_time,
+            "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+        }],
+    }
+    scope_overrides = {
+        "admission_record": {
+            "coverage": "complete",
+            "can_judge_clinical_absence": True,
+        },
+        "first_course_record": (
+            {"coverage": "complete", "can_judge_clinical_absence": True}
+            if first_course_confirmed
+            else {"coverage": "unknown", "can_judge_clinical_absence": False}
+        ),
+        "inpat_registration": registration_scope_override,
+    }
+    session = _typed_basic_session(
+        rows, selected_rule_ids=(rule,), evaluation_as_of_date="2026-07-17",
+    )
+    execution, reduced, finalized = _finalize_with_automatic_scope(
+        session, rows, rule, scope_overrides=scope_overrides,
+    )
+
+    assert reduced[0].final_state is expected_state
+    assert reduced[0].reason_code == expected_reason
+    assert finalized["status"] == expected_state.value
+    assert finalized["reason_code"] == expected_reason
+
+    refs = execution.decisions[0].fact_refs
+    consumed_sources = {
+        item.source_key
+        for item in session.snapshot.observations
+        if item.snapshot_ref.removeprefix("sha256:") in refs
+    }
+    assert ("inpat_registration" in consumed_sources) is expect_registration_consumed
+
+    if expected_state is CustomerFinalState.DATA_GAP:
+        assert execution.decisions[0].reason_code == "threshold_exceeded"
+        assert reduced[0].guard_origin_reason_code == "threshold_exceeded"
+        assert finalized["data_gap_details"]["trigger_reason_code"] == "threshold_exceeded"
+        assert "首次病程记录" in finalized["data_gap_details"]["required_document_types"]
+    else:
+        _assert_selected_document_ref(
+            execution,
+            session,
+            rule_id=rule,
+            source_key="first_course_record",
+            document_id="synthetic-first-course",
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    (
+        "registration_rows",
+        "first_course_rows",
+        "failures",
+        "truncated",
+        "source_statuses",
+        "expected_state",
+        "expected_reason",
+        "expect_registration_in_refs",
+    ),
+    [
+        (
+            [],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            None,
+            frozenset({"first_course_record"}),
+            {},
+            CustomerFinalState.DATA_GAP,
+            "source_truncated",
+            True,
+        ),
+        (
+            [],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            {"first_course_record": SourceEvidenceQueryError},
+            frozenset(),
+            {},
+            CustomerFinalState.TECHNICAL_ERROR,
+            "source_query_error",
+            True,
+        ),
+        (
+            [],
+            [],
+            None,
+            frozenset(),
+            {"first_course_record": "table_missing"},
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+            True,
+        ),
+        (
+            [],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            None,
+            frozenset(),
+            {"inpat_registration": "table_missing"},
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+            True,
+        ),
+        (
+            [],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            None,
+            frozenset(),
+            {"inpat_registration": "columns_missing"},
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+            True,
+        ),
+        (
+            [],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            {"inpat_registration": SourceEvidenceUnavailable},
+            frozenset(),
+            {"inpat_registration": "table_missing"},
+            CustomerFinalState.DATA_GAP,
+            "source_readiness_unproven",
+            True,
+        ),
+        (
+            [{"admission_datetime": None}],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            None,
+            frozenset({"inpat_registration"}),
+            {},
+            CustomerFinalState.DATA_GAP,
+            "source_truncated",
+            True,
+        ),
+        (
+            [],
+            [{
+                "document_id": "synthetic-first-course",
+                "record_time": "2026-07-15 20:00:00",
+                "record_content": "患者入院后完成病史采集、体格检查和诊疗计划。",
+            }],
+            {"inpat_registration": SourceEvidenceQueryError},
+            frozenset(),
+            {},
+            CustomerFinalState.TECHNICAL_ERROR,
+            "source_query_error",
+            True,
+        ),
+    ],
+    ids=(
+        "first_course_truncated_stays_data_gap",
+        "first_course_query_error_stays_technical_error",
+        "first_course_table_missing_stays_data_gap",
+        "unused_registration_table_missing_stays_data_gap",
+        "unused_registration_columns_missing_stays_data_gap",
+        "unused_registration_unavailable_stays_data_gap",
+        "unused_registration_truncated_stays_data_gap",
+        "unused_registration_query_error_stays_technical_error",
+    ),
+)
+def test_002_automatic_scope_overdue_preserves_incomplete_and_error_source_guards(
+    registration_rows: list[dict],
+    first_course_rows: list[dict],
+    failures: dict | None,
+    truncated: frozenset[str],
+    source_statuses: dict[str, str],
+    expected_state: CustomerFinalState,
+    expected_reason: str,
+    expect_registration_in_refs: bool,
+) -> None:
+    """真正来源截断、读取异常、缺表/缺列在超时路径下继续失败关闭。"""
+
+    rule = "LX0609-01-02-01"
+    rows = {
+        "inpat_registration": registration_rows,
+        "admission_record": [{"admission_datetime": "2026-07-15 08:00:00"}],
+        "first_course_record": first_course_rows,
+    }
+    scope_overrides = {
+        "admission_record": {
+            "coverage": "complete",
+            "can_judge_clinical_absence": True,
+        },
+        "first_course_record": (
+            {"coverage": "complete", "can_judge_clinical_absence": True}
+            if source_statuses.get("first_course_record") != "table_missing"
+            else {}
+        ),
+    }
+    session = _typed_basic_session(
+        rows,
+        selected_rule_ids=(rule,),
+        evaluation_as_of_date="2026-07-17",
+        failures={k: err() for k, err in failures.items()} if failures else None,
+        truncated_sources=truncated,
+    )
+    execution, reduced, finalized = _finalize_with_automatic_scope(
+        session,
+        rows,
+        rule,
+        source_statuses=source_statuses,
+        scope_overrides=scope_overrides,
+    )
+
+    assert reduced[0].final_state is expected_state
+    assert reduced[0].reason_code == expected_reason
+    assert finalized["status"] == expected_state.value
+    assert finalized["reason_code"] == expected_reason
+    refs = execution.decisions[0].fact_refs
+    consumed_sources = {
+        item.source_key
+        for item in session.snapshot.observations
+        if item.snapshot_ref.removeprefix("sha256:") in refs
+    }
+    assert ("inpat_registration" in consumed_sources) is expect_registration_in_refs
 
 
 @pytest.mark.unit

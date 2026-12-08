@@ -106,9 +106,14 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         or decision.evidence_state is EvidenceState.TECHNICAL_ERROR
     ):
         return decision
-    scopes = [scope for key in source_keys if (scope := source_scope(key)) is not None]
-    if not scopes:
+    scoped_sources = [
+        (key, scope)
+        for key in source_keys
+        if (scope := source_scope(key)) is not None
+    ]
+    if not scoped_sources:
         return decision
+    scopes = [scope for _, scope in scoped_sources]
     if decision.evidence_state is EvidenceState.DATA_GAP and decision.reason_code in SPECIFIC_DATA_GAPS:
         if any(item.query_state.value == "error" for item in consumed_observations):
             return replace(
@@ -147,7 +152,23 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
     unknown_coverage = any(
         not scope.get("can_judge_clinical_absence", False) for scope in scopes
     )
-    if not gap and not (absence_dependent and unknown_coverage):
+    # 01-02-01 超时缺陷依赖“未漏取更早首次病程”，须由首次病程自身覆盖状态把关，
+    # 不扩大到其余超阈值规则，也不要求入院锚点来源具备判缺覆盖。
+    first_course_overdue_coverage_unproven = (
+        not decision.affirmative_applicability
+        and decision.rule_id == "LX0609-01-02-01"
+        and decision.reason_code == "threshold_exceeded"
+        and any(
+            key.split(".")[0] == "first_course_record"
+            and not scope.get("can_judge_clinical_absence", False)
+            for key, scope in scoped_sources
+        )
+    )
+    if (
+        not gap
+        and not (absence_dependent and unknown_coverage)
+        and not first_course_overdue_coverage_unproven
+    ):
         return decision
     origin_reason = (
         decision.guard_origin_reason_code
