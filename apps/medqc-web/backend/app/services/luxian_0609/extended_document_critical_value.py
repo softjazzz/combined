@@ -614,6 +614,26 @@ def evaluate_critical_value_rules(
                     item["outcome"] == "unhandled" for item in event_results
                 ):
                     final_state, reason_code = "non_compliant", "required_document_missing"
+                # 06-04-01：每份报告均有可区分业务键、全部处置均可归属到已知报告、且某报告自身
+                # 报告时间与处置时间完整并已确认超过6小时时限，另一报告的处置时间问题不能掩盖
+                # 该已确认超时；时间待核报告在 event_results 中保持原状单列。
+                elif (
+                    rule_id == "LX0609-06-04-01"
+                    and not event_association_unproven
+                    and not unmatched_dispositions
+                    and all(event.event_key is not None for event in events)
+                    and len({event.event_key for event in events}) == len(events)
+                    and all(
+                        disposition.event_key in keyed_events
+                        for disposition in inputs.dispositions
+                    )
+                    and any(
+                        event.report_time is not None
+                        and item["outcome"] == "overdue"
+                        for event, item in zip(events, event_results)
+                    )
+                ):
+                    final_state, reason_code = "non_compliant", "threshold_exceeded"
             elif rule_id == "LX0609-06-04-02":
                 event_results = tuple(
                     _event_display(

@@ -3733,21 +3733,32 @@ def customer_finding_from_controlled_facts(
             for item in event_results
         ):
             return "处置记录存在，但无法与各次危急值报告唯一对应，暂无法核对。"
-        if rule_id == "LX0609-06-04-02" and isinstance(event_results, list) and any(
-            isinstance(item, Mapping) and item.get("outcome") == "unhandled" for item in event_results
-        ) and any(
+        if isinstance(event_results, list) and any(
             isinstance(item, Mapping) and item.get("outcome") in {
                 "authoritative_time_missing", "authoritative_time_conflict",
             } for item in event_results
+        ) and (
+            (rule_id == "LX0609-06-04-02" and any(
+                isinstance(item, Mapping) and item.get("outcome") == "unhandled" for item in event_results
+            ))
+            or (rule_id == "LX0609-06-04-01" and any(
+                isinstance(item, Mapping) and item.get("outcome") == "overdue" for item in event_results
+            ))
         ):
-            # 确定未处置的报告与处置时间待核的报告分开写，待核项不列为未处置。
+            # 已确认问题的报告与处置时间待核的报告分开写，待核项不列为确定问题。
             def _names(item):
                 return "、".join(str(name) for name in item.get("critical_item_names", ()) if name) or "危急值项目"
-            failures = "".join(
-                _names(item) + "：报告后未找到对应处置记录。"
-                for item in event_results if isinstance(item, Mapping) and item.get("outcome") == "unhandled"
+            confirmed_outcome = "overdue" if rule_id == "LX0609-06-04-01" else "unhandled"
+            failure_suffix = (
+                "：处置已超过报告后6小时时限。"
+                if rule_id == "LX0609-06-04-01"
+                else "：报告后未找到对应处置记录。"
             )
-            pending = "；".join(
+            failures = "".join(
+                _names(item) + failure_suffix
+                for item in event_results if isinstance(item, Mapping) and item.get("outcome") == confirmed_outcome
+            )
+            pending_parts = [
                 _names(item) + (
                     "的处置时间早于报告时间" if item.get("outcome") == "authoritative_time_conflict"
                     else "的处置时间缺失或无法解析"
@@ -3755,8 +3766,19 @@ def customer_finding_from_controlled_facts(
                 for item in event_results
                 if isinstance(item, Mapping)
                 and item.get("outcome") in {"authoritative_time_missing", "authoritative_time_conflict"}
-            )
-            return "已确认问题：" + failures + "另有" + pending + "，暂无法核对这些项目的报告后处置。"
+            ]
+            gaps = facts.get("report_time_gaps")
+            if isinstance(gaps, list):
+                pending_parts.extend(
+                    _names(item) + (
+                        "的危急值标志冲突" if item.get("issue") == "critical_flag_conflict"
+                        else "的报告时间字段冲突" if item.get("issue") == "authoritative_time_conflict"
+                        else "的报告时间缺失或无法解析"
+                    )
+                    for item in gaps
+                    if isinstance(item, Mapping)
+                )
+            return "已确认问题：" + failures + "另有" + "；".join(pending_parts) + "，暂无法核对这些项目的报告后处置。"
         if isinstance(event_results, list) and any(
             isinstance(item, Mapping) and item.get("outcome") in {
                 "authoritative_time_missing", "authoritative_time_conflict",
