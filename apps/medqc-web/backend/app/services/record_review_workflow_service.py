@@ -101,6 +101,44 @@ def _authorized(actor, institute_id):
         raise RectificationError("无权访问该机构病历审核", 403)
 
 
+def _authorize_current(actor, source) -> bool:
+    """只读联审状态校验：保留角色与机构边界，仅对本院普通 CDM 病例复用逐病例回执核验。
+
+    返回 True 表示具备直接机构/全局审核写权，返回 False 表示仅通过普通 CDM 只读回执放行。
+    """
+    if not actor["roles"] & REVIEWERS:
+        raise RectificationError("仅持久质控账号可审核病历", 403)
+    if _is_global_scope(actor):
+        return True
+    actor_institute = actor["institute_id"]
+    if not actor_institute:
+        raise RectificationError("无权访问该机构病历审核", 403)
+    if actor_institute == source["institute_id"]:
+        return True
+    from fastapi import HTTPException
+
+    from .ordinary_case_owner import verified_current_institute
+    from .validation_material_source import is_material_copy
+
+    if is_material_copy(source["patient_id"], source["visit_id"]):
+        raise RectificationError("无权访问该机构病历审核", 403)
+    try:
+        verified_current_institute(
+            actor,
+            actor_institute,
+            source["institute_id"],
+            source["patient_id"],
+            source["visit_id"],
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise RectificationError("无权访问该机构病历审核", 403) from None
+        raise RectificationError(
+            str(exc.detail or "普通病历机构归属暂不可核验"), exc.status_code
+        ) from None
+    return False
+
+
 def _case_rows(session, identity, *, scene=None):
     conditions = [
         *(
@@ -378,8 +416,7 @@ class RecordReviewWorkflowService:
         self.snapshot = snapshot_loader or _capture_snapshot
         self.candidates = candidates_loader or _candidate_sources
 
-    def _resolve(self, session, actor, source):
-        _authorized(actor, source["institute_id"])
+    def _resolve_verified_case(self, session, source):
         identity = tuple(source[key] for key in SOURCE_FIELDS[:3])
         department = self.department(session, identity)
         if not isinstance(department, str) or not department.strip():
@@ -391,11 +428,17 @@ class RecordReviewWorkflowService:
             raise RectificationError("当前保存结果来源或版本已变化，请刷新核对", 409)
         return current, department
 
+    def _resolve(self, session, actor, source):
+        _authorized(actor, source["institute_id"])
+        return self._resolve_verified_case(session, source)
+
     def current(self, actor_id, *, source):
         source = _source(source)
         with self.sessions() as session:
             actor = self.person(session, actor_id)
-            _, department = self._resolve(session, actor, source)
+        can_write = _authorize_current(actor, source)
+        with self.sessions() as session:
+            _, department = self._resolve_verified_case(session, source)
             rows = _case_rows(
                 session,
                 tuple(source[key] for key in SOURCE_FIELDS[:3]),
@@ -414,7 +457,7 @@ class RecordReviewWorkflowService:
                 "stage": stage,
                 "current_review": _row_view(row) if row else None,
                 "history": [_row_view(item) for item in rows],
-                "can_submit": row is None,
+                "can_submit": row is None and can_write,
             }
 
     def history(self, actor_id, review_id):

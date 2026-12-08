@@ -492,3 +492,166 @@ def test_manual_snapshot_requires_explicit_creation_envelope_even_when_job_is_sa
         with sessions() as session:
             assert session.scalar(select(func.count()).select_from(QCRecordReview)) == 0
             assert session.get(QCDefect, "D").manual_review_status == "approved"
+
+
+def test_current_reuses_per_case_ordinary_owner_without_opening_write_or_history(
+    setup, monkeypatch
+):
+    from fastapi import HTTPException
+    from app.services import ordinary_case_owner
+
+    service, sessions, source, people = setup
+    source["institute_id"] = "机构号"
+    people["staff"]["institute_id"] = "泸县人民医院"
+
+    verified_calls = []
+
+    def fake_verify(actor, institute, requested, patient, visit):
+        verified_calls.append((actor["id"], institute, requested, patient, visit))
+        if (requested, patient, visit) == ("机构号", source["patient_id"], source["visit_id"]):
+            return requested
+        raise HTTPException(403, "无权访问其他机构病历数据")
+
+    monkeypatch.setattr(ordinary_case_owner, "verified_current_institute", fake_verify)
+
+    # 1) 只读 current 复用逐病例核验并通过，保留原始三键且不授予写权限 can_submit。
+    result = service.current("staff", source=source)
+    assert result["institute_id"] == "机构号"
+    assert result["patient_id"] == source["patient_id"]
+    assert result["visit_id"] == source["visit_id"]
+    assert result["case_department"] == "内科"
+    assert result["state"] == "pending_review"
+    assert result["can_submit"] is False
+    assert verified_calls == [("staff", "泸县人民医院", "机构号", "P", "V")]
+
+    # 2) 写入口 submit、列表 list、历史读取 history 仍走严格 _authorized，保持 403。
+    with pytest.raises(RectificationError) as submit_err:
+        submit(service, source)
+    assert submit_err.value.status == 403
+    with pytest.raises(RectificationError) as list_err:
+        service.list("staff")
+    assert list_err.value.status == 403
+
+    review_id = str(uuid4())
+    with sessions.begin() as session:
+        session.add(
+            QCRecordReview(
+                id=review_id,
+                request_id=str(uuid4()),
+                institute_id="机构号",
+                patient_id="P",
+                visit_id="V",
+                scene="running",
+                job_id="J",
+                envelope_id="E",
+                rule_set_key=source["rule_set_key"],
+                rule_set_version="1",
+                review_context="workspace",
+                task_id=None,
+                task_record_id=None,
+                run_number=None,
+                stage="initial",
+                decision="approved",
+                reason="合成历史",
+                reviewer_id="global-admin",
+                created_at=datetime(2026, 12, 8, 10, 0, 0),
+                defect_snapshot={"case_department": "内科"},
+            )
+        )
+    with pytest.raises(RectificationError) as history_err:
+        service.history("staff", review_id)
+    assert history_err.value.status == 403
+
+    # 3) PDF 副本不可走普通 CDM 逐病例回执放行；非 reviewer 角色先被 403 拦截。
+    pdf_source = {**source, "patient_id": "pdfp_syn", "visit_id": "pdfv_syn"}
+    with pytest.raises(RectificationError) as pdf_err:
+        service.current("staff", source=pdf_source)
+    assert pdf_err.value.status == 403
+
+    people["doctor"]["institute_id"] = "泸县人民医院"
+    with pytest.raises(RectificationError) as doc_err:
+        service.current("doctor", source=source)
+    assert doc_err.value.status == 403
+
+    # 4) 缺失可信科室与信封校验仍严格生效。
+    orig_dept = service.department
+    service.department = lambda *args: ""
+    with pytest.raises(RectificationError) as dept_err:
+        service.current("staff", source=source)
+    assert dept_err.value.status == 409
+    service.department = orig_dept
+
+    with pytest.raises(RectificationError) as env_err:
+        service.current("staff", source={**source, "envelope_id": "OTHER-ENV"})
+    assert env_err.value.status == 409
+
+    # 5) 核验依赖 503 错误映射为 503 RectificationError，不伪装 200 或 403。
+    def fail_503(*args):
+        raise HTTPException(503, "普通病历机构归属暂不可核验")
+
+    monkeypatch.setattr(ordinary_case_owner, "verified_current_institute", fail_503)
+    with pytest.raises(RectificationError) as unavailable_err:
+        service.current("staff", source=source)
+    assert unavailable_err.value.status == 503
+
+
+def test_current_releases_business_session_before_ordinary_owner_check(
+    tmp_path, monkeypatch
+):
+    from sqlalchemy.pool import QueuePool
+    from app.services import ordinary_case_owner
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'pool.sqlite3'}",
+        poolclass=QueuePool,
+        pool_size=5,
+        max_overflow=0,
+        pool_timeout=1,
+        connect_args={"check_same_thread": False},
+        execution_options={"schema_translate_map": {"qc": None}},
+    )
+    ReportReview.__table__.create(engine)
+    sessions = sessionmaker(bind=engine)
+    source = dict(
+        institute_id="机构号",
+        patient_id="P",
+        visit_id="V",
+        scene="running",
+        root_job_id="J",
+        envelope_id="E",
+        rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version="1",
+    )
+
+    def verify_borrowing_same_pool(actor, institute, requested, patient, visit):
+        # 模拟 ordinary_scope_for_actor 再次向业务连接池借用连接核对持久账号。
+        with sessions() as check_session:
+            check_session.execute(select(1)).scalar_one()
+        return requested
+
+    monkeypatch.setattr(
+        ordinary_case_owner, "verified_current_institute", verify_borrowing_same_pool
+    )
+    service = RecordReviewWorkflowService(
+        sessions,
+        person_loader=lambda session, actor: dict(
+            id="staff",
+            name="合成质控员",
+            roles={"qc_manager"},
+            institute_id="泸县人民医院",
+            department="内科",
+        ),
+        source_loader=lambda session, identity, job, envelope: (
+            deepcopy(source) | {"items": [{"rule_id": "R", "is_confirmed_issue": True}]}
+        ),
+        department_loader=lambda session, identity: "内科",
+    )
+    held = [engine.connect() for _ in range(4)]
+    try:
+        result = service.current("staff", source=source)
+        assert result["institute_id"] == "机构号"
+        assert result["can_submit"] is False
+    finally:
+        for conn in held:
+            conn.close()
+        engine.dispose()
