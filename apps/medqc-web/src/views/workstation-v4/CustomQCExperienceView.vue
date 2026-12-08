@@ -534,7 +534,9 @@ async function fetchRecords() {
     records.value = (response.data.items || []).map((item: AdminRecordItem) => ({
       id: item.id,
       record_id: item.record_id,
-      visit_id: (item as AdminRecordItem & { visit_id?: string }).visit_id || item.record_id,
+      institute_id: item.institute_id,
+      patient_id: item.patient_id,
+      visit_id: item.visit_id || item.record_id,
       patient_name: item.patient_name,
       department: item.department,
       discharge_date: item.discharge_date,
@@ -682,7 +684,11 @@ async function fetchSelectedRecordPayloads(recordIds: string[]): Promise<CustomQ
   const payloads = await Promise.all(
     recordIds.map(async (recordId) => {
       const baseRecord = records.value.find((item) => item.record_id === recordId)
-      const response = await getRecordDetail(recordId)
+      const response = await getRecordDetail(recordId, {
+        institute_id: baseRecord?.institute_id,
+        patient_id: baseRecord?.patient_id,
+        visit_id: baseRecord?.visit_id,
+      })
       if (!response.success || !response.data) throw new Error(`获取病历 ${recordId} 详情失败`)
       return {
         record_id: recordId,

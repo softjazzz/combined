@@ -844,6 +844,9 @@ import {
 interface RecordData {
   id: string
   record_id: string
+  institute_id?: string
+  patient_id?: string
+  visit_id?: string
   patient_name?: string
   department?: string
   discharge_date?: string
@@ -2556,7 +2559,11 @@ const loadRecordDetail = async () => {
   if (!props.record?.record_id) return
   docLoading.value = true
   try {
-    const res = await getRecordDetail(props.record.record_id)
+    const res = await getRecordDetail(props.record.record_id, {
+      institute_id: props.record.institute_id,
+      patient_id: props.record.patient_id,
+      visit_id: props.record.visit_id,
+    })
     if (res.success && res.data) {
       const detail = res.data as Record<string, unknown>
       recordDetail.value = detail

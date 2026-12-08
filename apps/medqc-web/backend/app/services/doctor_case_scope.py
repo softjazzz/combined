@@ -546,9 +546,29 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         )
         return
     if path.startswith("/api/v1/records/") and path.endswith("/qc-detail") and request.method == "GET":
-        request.state.doctor_case_identity = await run_in_threadpool(
-            resolve_record_identity, scope, str(request.path_params.get("record_id") or ""),
-        )
+        record_id = str(request.path_params.get("record_id") or "")
+        provided: dict[str, str] = {}
+        for key in ("institute_id", "patient_id", "visit_id"):
+            if key in request.query_params:
+                raw_value = str(request.query_params.get(key) or "")
+                if raw_value != raw_value.strip():
+                    raise HTTPException(403, "病历三坐标参数无效")
+                provided[key] = raw_value
+        if provided.get("visit_id") and provided["visit_id"] != record_id:
+            raise HTTPException(403, "病历路径与三坐标不符")
+        if provided.get("institute_id") and provided.get("patient_id") and record_id:
+            identity = await run_in_threadpool(
+                scope.require_case,
+                provided["institute_id"],
+                provided["patient_id"],
+                record_id,
+            )
+        else:
+            identity = await run_in_threadpool(resolve_record_identity, scope, record_id)
+            for key, value in identity.items():
+                if provided.get(key) and provided[key] != value:
+                    raise HTTPException(403, "病历三坐标与授权范围不符")
+        request.state.doctor_case_identity = identity
         return
     if path.startswith("/api/medical-records/") and request.method == "GET":
         parameters = request.path_params

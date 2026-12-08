@@ -97,6 +97,9 @@ export interface AdminRecordItem {
   id: string
   task_id: string
   record_id: string
+  institute_id?: string
+  patient_id?: string
+  visit_id?: string
   visit_type?: string
   patient_name?: string
   department?: string
@@ -390,11 +393,29 @@ export async function reAnalyzeQCTask(taskId: string) {
   return request<any>({ method: 'POST', url: `${TASKS_URL}/${taskId}/re-analyze` })
 }
 
+export interface RecordDetailCoordinates {
+  institute_id?: string
+  patient_id?: string
+  visit_id?: string
+}
+
 /** 获取单病历详情（文书内容，用于联审 Drawer） */
-export async function getRecordDetail(recordId: string) {
+export async function getRecordDetail(
+  recordId: string,
+  coordinates?: RecordDetailCoordinates,
+) {
+  const queryParams = new URLSearchParams()
+  const instituteId = String(coordinates?.institute_id || '').trim()
+  const patientId = String(coordinates?.patient_id || '').trim()
+  const visitId = String(coordinates?.visit_id || '').trim()
+  if (instituteId) queryParams.append('institute_id', instituteId)
+  if (patientId) queryParams.append('patient_id', patientId)
+  if (visitId) queryParams.append('visit_id', visitId)
+  const query = queryParams.toString()
+  const detailUrl = `${RECORDS_URL}/${recordId}/qc-detail${query ? `?${query}` : ''}`
   const detailRes = await request<any>({
     method: 'GET',
-    url: `${RECORDS_URL}/${recordId}/qc-detail`,
+    url: detailUrl,
   })
   if (detailRes.success) {
     return detailRes

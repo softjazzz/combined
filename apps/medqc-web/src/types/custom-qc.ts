@@ -28,6 +28,8 @@ export interface CustomQcPromptGenerationResult {
 export interface CustomQcCandidateRecord {
   id?: string
   record_id: string
+  institute_id?: string
+  patient_id?: string
   visit_id?: string
   patient_name?: string
   department?: string
