@@ -79,7 +79,7 @@
             :class="{ 'is-refreshing': isRefreshing }"
             aria-label="刷新首页数据"
             :disabled="loading"
-            @click="void fetchHome()"
+            @click="refreshHome"
           >
             <MqIcon
               name="sync"
@@ -344,6 +344,16 @@
             </div>
           </div>
         </section>
+
+        <!-- 管理员专属：今日 / 近7天质控统计 -->
+        <QcHomePeriodStatsCard
+          v-if="canViewAdminPeriodStats"
+          :department="departmentFilter"
+          :refresh-tick="periodRefreshTick"
+          :confirmed-results-only="confirmedResultsOnly"
+          @select-department="selectDepartment"
+          @open-record-pool="openRecordPool"
+        />
 
         <section
           class="qc-home-analysis"
@@ -717,6 +727,7 @@ import dayjs from 'dayjs'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import QcHomePeriodStatsCard from './components/QcHomePeriodStatsCard.vue'
 import { type MqIconName, type MqIconTone } from '@/components/icons/mqIcons'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { ApiService } from '@/services/apiService'
@@ -797,6 +808,12 @@ const QC_STAGE_RECORD_LIST_ROLES = new Set([
   'dept_director',
   'sync_admin',
 ])
+const QC_HOME_ADMIN_PERIOD_ROLES = new Set([
+  'admin',
+  'super_admin',
+  'qc_manager',
+  'sync_admin',
+])
 const CONFIRMED_CONCLUSION_STATUSES = new Set(['non_compliant', 'compliant'])
 const SOURCE_SYNC_STATUS_LABELS: Record<string, string> = {
   synced: '已同步',
@@ -846,6 +863,15 @@ const currentUserRoles = computed<string[]>(() => {
 const canAccessStageRecordLists = computed(() =>
   currentUserRoles.value.some((role) => QC_STAGE_RECORD_LIST_ROLES.has(role)),
 )
+const canViewAdminPeriodStats = computed(() =>
+  currentUserRoles.value.some((role) => QC_HOME_ADMIN_PERIOD_ROLES.has(role)),
+)
+const periodRefreshTick = ref(0)
+
+function refreshHome() {
+  periodRefreshTick.value += 1
+  void fetchHome()
+}
 const isDepartmentReadonly = computed(() => isDepartmentReadonlyRoles(currentUserRoles.value))
 const lockedDepartment = computed(() =>
   isDepartmentReadonly.value

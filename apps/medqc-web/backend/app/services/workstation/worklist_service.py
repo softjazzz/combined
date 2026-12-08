@@ -8,7 +8,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from threading import RLock
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import MetaData, Table, and_, desc, func, or_, select, tuple_
@@ -1558,6 +1558,564 @@ class WorkstationAggregationService:
                 )
         return events, invalid_total
 
+    def _aggregate_luxian_0609_summary_records(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        summaries: Mapping[tuple[str, str, str], Mapping[str, Any]],
+        *,
+        priority_limit: int = 0,
+        completed_from_utc: Optional[datetime] = None,
+        completed_to_utc: Optional[datetime] = None,
+        bucket_resolver: Optional[Callable[[datetime], Optional[str]]] = None,
+    ) -> Dict[str, Any]:
+        """首页累计与周期统计共用的逐病历权威摘要聚合逻辑，保证同源同口径。"""
+
+        time_window_active = completed_from_utc is not None or completed_to_utc is not None
+        canonical_status_counts: Dict[str, int] = {}
+        technical_error_total = 0
+        qc_completed_total = 0
+        qc_pending_total = 0
+        qc_partial_failed_total = 0
+        qc_failed_total = 0
+        high_risk_review_total = 0
+        defect_total = 0
+        last_successful_qc_at: Optional[str] = None
+        priority_items: List[Dict[str, Any]] = []
+        department_distribution: Dict[str, Dict[str, int]] = {}
+        physician_distribution: Dict[str, Dict[str, int]] = {}
+        bucket_stats: Dict[str, Dict[str, int]] = {}
+
+        for record in records:
+            identity = (
+                _safe_text(record.get("institute_id")).strip(),
+                _safe_text(record.get("patient_id")).strip(),
+                _safe_text(record.get("visit_id")).strip(),
+            )
+            summary = summaries.get(identity) or {"status": "not_run"}
+            summary_status = _safe_text(summary.get("status"), "not_run").strip()
+            department_name = _normalized_department_label(record.get("department"))
+            physician_name = (
+                _safe_text(record.get("attending_physician")).strip()
+                or "未登记主治医师"
+            )
+
+            if not time_window_active:
+                department_bucket = department_distribution.setdefault(
+                    department_name,
+                    {
+                        "records_total": 0,
+                        "completed_record_total": 0,
+                        "high_risk_review_total": 0,
+                        "data_gap_record_total": 0,
+                        "uncertain_record_total": 0,
+                        "defect_total": 0,
+                    },
+                )
+                department_bucket["records_total"] += 1
+                physician_bucket = physician_distribution.setdefault(
+                    physician_name,
+                    {
+                        "records_total": 0,
+                        "completed_record_total": 0,
+                        "high_risk_review_total": 0,
+                        "data_gap_record_total": 0,
+                        "uncertain_record_total": 0,
+                        "defect_total": 0,
+                    },
+                )
+                physician_bucket["records_total"] += 1
+            else:
+                department_bucket = None
+                physician_bucket = None
+
+            if summary_status == "technical_error":
+                technical_error_total += 1
+                continue
+            if summary_status == "failed" or summary.get("execution_status") == "failed":
+                qc_failed_total += 1
+                continue
+            if summary_status != "ready":
+                qc_pending_total += 1
+                continue
+
+            completed_at = _safe_text(summary.get("completed_at")).strip() or None
+            completed_dt_utc = _to_utc_datetime(completed_at) if completed_at else None
+            if time_window_active:
+                if completed_dt_utc is None:
+                    continue
+                if completed_from_utc is not None and completed_dt_utc < completed_from_utc:
+                    continue
+                if completed_to_utc is not None and completed_dt_utc >= completed_to_utc:
+                    continue
+                department_bucket = department_distribution.setdefault(
+                    department_name,
+                    {
+                        "records_total": 0,
+                        "completed_record_total": 0,
+                        "partial_failed_record_total": 0,
+                        "high_risk_review_total": 0,
+                        "data_gap_record_total": 0,
+                        "uncertain_record_total": 0,
+                        "defect_total": 0,
+                    },
+                )
+                department_bucket["records_total"] += 1
+                physician_bucket = physician_distribution.setdefault(
+                    physician_name,
+                    {
+                        "records_total": 0,
+                        "completed_record_total": 0,
+                        "partial_failed_record_total": 0,
+                        "high_risk_review_total": 0,
+                        "data_gap_record_total": 0,
+                        "uncertain_record_total": 0,
+                        "defect_total": 0,
+                    },
+                )
+                physician_bucket["records_total"] += 1
+
+            is_partial = summary.get("execution_status") == "partial_failed"
+            if is_partial:
+                qc_partial_failed_total += 1
+                for bucket in (department_bucket, physician_bucket):
+                    if bucket is not None:
+                        bucket["partial_failed_record_total"] = bucket.get("partial_failed_record_total", 0) + 1
+            else:
+                qc_completed_total += 1
+                if department_bucket is not None:
+                    department_bucket["completed_record_total"] += 1
+                if physician_bucket is not None:
+                    physician_bucket["completed_record_total"] += 1
+
+            raw_counts = summary.get("status_counts")
+            status_counts = raw_counts if isinstance(raw_counts, dict) else {}
+            normalized_counts: Dict[str, int] = {}
+            for raw_status, raw_count in status_counts.items():
+                try:
+                    count = int(raw_count)
+                except (TypeError, ValueError):
+                    continue
+                status = _safe_text(raw_status).strip()
+                if count > 0 and status:
+                    normalized_counts[status] = count
+                    canonical_status_counts[status] = canonical_status_counts.get(status, 0) + count
+
+            if not is_partial and completed_at and (
+                last_successful_qc_at is None
+                or _datetime_sort_number(completed_at) > _datetime_sort_number(last_successful_qc_at)
+            ):
+                last_successful_qc_at = completed_at
+
+            non_compliant_count = normalized_counts.get("non_compliant", 0)
+            data_gap_count = normalized_counts.get("data_gap", 0)
+            uncertain_count = normalized_counts.get("uncertain", 0)
+            defect_total += non_compliant_count
+            if department_bucket is not None:
+                department_bucket["defect_total"] += non_compliant_count
+            if physician_bucket is not None:
+                physician_bucket["defect_total"] += non_compliant_count
+            if non_compliant_count:
+                high_risk_review_total += 1
+                if department_bucket is not None:
+                    department_bucket["high_risk_review_total"] += 1
+                if physician_bucket is not None:
+                    physician_bucket["high_risk_review_total"] += 1
+            if data_gap_count:
+                if department_bucket is not None:
+                    department_bucket["data_gap_record_total"] += 1
+                if physician_bucket is not None:
+                    physician_bucket["data_gap_record_total"] += 1
+            if uncertain_count:
+                if department_bucket is not None:
+                    department_bucket["uncertain_record_total"] += 1
+                if physician_bucket is not None:
+                    physician_bucket["uncertain_record_total"] += 1
+
+            if bucket_resolver is not None and completed_dt_utc is not None:
+                bucket_key = bucket_resolver(completed_dt_utc)
+                if bucket_key:
+                    b = bucket_stats.setdefault(
+                        bucket_key,
+                        {
+                            "latest_record_total": 0,
+                            "problem_record_total": 0,
+                            "defect_total": 0,
+                        },
+                    )
+                    b["latest_record_total"] += 1
+                    if non_compliant_count:
+                        b["problem_record_total"] += 1
+                    b["defect_total"] += non_compliant_count
+
+            if non_compliant_count:
+                priority_kind = "non_compliant"
+                priority_rank = 0
+            elif data_gap_count:
+                priority_kind = "data_gap"
+                priority_rank = 1
+            elif uncertain_count:
+                priority_kind = "uncertain"
+                priority_rank = 2
+            else:
+                continue
+
+            if priority_limit <= 0:
+                continue
+            priority_items.append(
+                {
+                    "record_key": self._luxian_home_record_key(identity),
+                    "institute_id": identity[0],
+                    "patient_id": identity[1],
+                    "visit_id": identity[2],
+                    "patient_name": _safe_text(record.get("patient_name")),
+                    "department": department_name,
+                    "priority_kind": priority_kind,
+                    "status_counts": normalized_counts,
+                    "completed_at": completed_at,
+                    "_priority_rank": priority_rank,
+                }
+            )
+
+        priority_items.sort(
+            key=lambda item: (
+                int(item.get("_priority_rank", 9)),
+                -int(dict(item.get("status_counts") or {}).get("non_compliant", 0)),
+                -int(dict(item.get("status_counts") or {}).get("data_gap", 0)),
+                -_datetime_sort_number(item.get("completed_at")),
+                _safe_text(item.get("record_key")),
+            )
+        )
+        for item in priority_items:
+            item.pop("_priority_rank", None)
+
+        return {
+            "canonical_status_counts": canonical_status_counts,
+            "technical_error_total": technical_error_total,
+            "qc_completed_total": qc_completed_total,
+            "qc_pending_total": qc_pending_total,
+            "qc_partial_failed_total": qc_partial_failed_total,
+            "qc_failed_total": qc_failed_total,
+            "high_risk_review_total": high_risk_review_total,
+            "defect_total": defect_total,
+            "last_successful_qc_at": last_successful_qc_at,
+            "priority_items": priority_items[: max(0, priority_limit)],
+            "department_distribution": department_distribution,
+            "physician_distribution": physician_distribution,
+            "bucket_stats": bucket_stats,
+        }
+
+    def get_luxian_0609_home_period_stats(
+        self,
+        *,
+        period: Literal["today", "last_7d"] = "last_7d",
+        department: Optional[str] = None,
+        institute_id: Optional[str] = None,
+        case_scope=None,
+        now: Optional[datetime] = None,
+        completed_from: Optional[datetime] = None,
+        completed_to: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """管理员质控首页「今日 / 近7天」周期统计，复用首页权威摘要链与分析事件作业量。"""
+
+        if period not in {"today", "last_7d"}:
+            raise ValueError("period 仅支持 today 或 last_7d")
+        normalized_department = _normalized_department_filter(department)
+        normalized_institute_id = _safe_text(institute_id).strip() or None
+        from ..medical_records.query_service import SYNTHETIC_TEST_INSTITUTE_IDS
+
+        if case_scope is not None and hasattr(case_scope, "require_filters"):
+            case_scope.require_filters(normalized_department, None)
+
+        now_utc = _to_utc_datetime(now) if now is not None else datetime.now(timezone.utc)
+        now_shanghai = now_utc.astimezone(_ASIA_SHANGHAI)
+        today_date = now_shanghai.date()
+        next_day_start = datetime(
+            today_date.year, today_date.month, today_date.day, tzinfo=_ASIA_SHANGHAI
+        ) + timedelta(days=1)
+
+        if completed_from is not None or completed_to is not None:
+            start_utc = _bound_to_utc(completed_from) if completed_from is not None else None
+            end_utc = _bound_to_utc(completed_to) if completed_to is not None else None
+            if start_utc is not None and end_utc is not None and start_utc >= end_utc:
+                raise ValueError("completed_from 必须早于 completed_to")
+            start_shanghai = start_utc.astimezone(_ASIA_SHANGHAI) if start_utc is not None else None
+            end_shanghai = end_utc.astimezone(_ASIA_SHANGHAI) if end_utc is not None else None
+        elif period == "today":
+            start_shanghai = datetime(
+                today_date.year, today_date.month, today_date.day, tzinfo=_ASIA_SHANGHAI
+            )
+            end_shanghai = next_day_start
+            start_utc = start_shanghai.astimezone(timezone.utc)
+            end_utc = end_shanghai.astimezone(timezone.utc)
+        else:
+            start_date = today_date - timedelta(days=6)
+            start_shanghai = datetime(
+                start_date.year, start_date.month, start_date.day, tzinfo=_ASIA_SHANGHAI
+            )
+            end_shanghai = next_day_start
+            start_utc = start_shanghai.astimezone(timezone.utc)
+            end_utc = end_shanghai.astimezone(timezone.utc)
+
+        if period == "today":
+            trend_granularity = "hour_4"
+            bucket_defs = [
+                {
+                    "bucket": f"{slot * 4:02d}-{(slot + 1) * 4:02d}",
+                    "label": f"{slot * 4:02d}:00",
+                    "is_today": True,
+                    "is_future": (slot * 4) > now_shanghai.hour,
+                }
+                for slot in range(6)
+            ]
+
+            def _resolve_bucket(dt_utc: datetime) -> Optional[str]:
+                local_dt = dt_utc.astimezone(_ASIA_SHANGHAI)
+                if local_dt.date() != today_date:
+                    return None
+                slot = min(5, max(0, local_dt.hour // 4))
+                return f"{slot * 4:02d}-{(slot + 1) * 4:02d}"
+
+        else:
+            trend_granularity = "day"
+            start_date = today_date - timedelta(days=6)
+            bucket_defs = []
+            for offset in range(7):
+                day_val = start_date + timedelta(days=offset)
+                bucket_defs.append(
+                    {
+                        "bucket": day_val.isoformat(),
+                        "label": f"{day_val.month:02d}/{day_val.day:02d}",
+                        "is_today": day_val == today_date,
+                        "is_future": False,
+                    }
+                )
+            valid_day_buckets = {item["bucket"] for item in bucket_defs}
+
+            def _resolve_bucket(dt_utc: datetime) -> Optional[str]:
+                day_key = dt_utc.astimezone(_ASIA_SHANGHAI).date().isoformat()
+                return day_key if day_key in valid_day_buckets else None
+
+        session: Session = self._session_factory()
+        try:
+            load_kwargs: Dict[str, Any] = {
+                "department": None,
+                "keyword": None,
+            }
+            if case_scope is not None:
+                load_kwargs["case_scope"] = case_scope
+            if normalized_institute_id is not None:
+                load_kwargs["institute_id"] = normalized_institute_id
+
+            scoped_records = self._load_luxian_home_records(session, **load_kwargs)
+            if normalized_institute_id is not None:
+                scoped_records = [
+                    record
+                    for record in scoped_records
+                    if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
+                ]
+            if case_scope is not None:
+                scoped_records = [
+                    record
+                    for record in scoped_records
+                    if _matches_case_scope_identity(
+                        (
+                            _safe_text(record.get("institute_id")).strip(),
+                            _safe_text(record.get("patient_id")).strip(),
+                            _safe_text(record.get("visit_id")).strip(),
+                        ),
+                        case_scope,
+                        department=record.get("department"),
+                    )
+                ]
+            if normalized_institute_id is None and case_scope is None:
+                scoped_records = [
+                    record
+                    for record in scoped_records
+                    if _safe_text(record.get("institute_id")).strip()
+                    not in SYNTHETIC_TEST_INSTITUTE_IDS
+                ]
+
+            if normalized_department is not None:
+                records = [
+                    record
+                    for record in scoped_records
+                    if _normalized_department_label(record.get("department"))
+                    == normalized_department
+                ]
+            else:
+                records = scoped_records
+
+            record_refs = [
+                {
+                    "institute_id": _safe_text(record.get("institute_id")).strip(),
+                    "patient_id": _safe_text(record.get("patient_id")).strip(),
+                    "visit_id": _safe_text(record.get("visit_id")).strip(),
+                }
+                for record in records
+            ]
+            summaries = self._load_luxian_0609_summaries(record_refs)
+            aggregated = self._aggregate_luxian_0609_summary_records(
+                records,
+                summaries,
+                priority_limit=0,
+                completed_from_utc=start_utc,
+                completed_to_utc=end_utc,
+                bucket_resolver=_resolve_bucket,
+            )
+
+            records_by_identity = {
+                (
+                    _safe_text(record.get("institute_id")).strip(),
+                    _safe_text(record.get("patient_id")).strip(),
+                    _safe_text(record.get("visit_id")).strip(),
+                ): record
+                for record in records
+                if all(
+                    _safe_text(record.get(key)).strip()
+                    for key in ("institute_id", "patient_id", "visit_id")
+                )
+            }
+            scoped_filter_active = bool(
+                normalized_institute_id or case_scope is not None or normalized_department
+            )
+            events, _ = self.load_cached_luxian_0609_analytics_events(
+                session,
+                records_by_identity=records_by_identity,
+                completed_from=start_shanghai,
+                completed_to=end_shanghai,
+                scoped_filter_active=scoped_filter_active,
+                case_scope=case_scope,
+                institute_id=normalized_institute_id,
+            )
+            event_identities: set[tuple[str, str, str, str]] = set()
+            event_bucket_counts: Dict[str, int] = {}
+            for event in events:
+                identity = event.get("identity")
+                root_job_id = _safe_text(event.get("root_job_id")).strip()
+                if not root_job_id or not isinstance(identity, tuple) or len(identity) != 3:
+                    continue
+                if identity not in records_by_identity:
+                    continue
+                finished_utc = _to_utc_datetime(event.get("finished_at"))
+                if finished_utc is None:
+                    continue
+                if start_utc is not None and finished_utc < start_utc:
+                    continue
+                if end_utc is not None and finished_utc >= end_utc:
+                    continue
+                event_key = (root_job_id, *identity)
+                if event_key in event_identities:
+                    continue
+                event_identities.add(event_key)
+                b_key = _resolve_bucket(finished_utc)
+                if b_key:
+                    event_bucket_counts[b_key] = event_bucket_counts.get(b_key, 0) + 1
+        finally:
+            session.close()
+
+        qc_completed_total = aggregated["qc_completed_total"]
+        qc_partial_failed_total = aggregated["qc_partial_failed_total"]
+        qc_record_total = qc_completed_total + qc_partial_failed_total
+        problem_record_total = aggregated["high_risk_review_total"]
+        defect_total = aggregated["defect_total"]
+        without_confirmed_problem_total = max(0, qc_record_total - problem_record_total)
+        problem_rate = (
+            round((problem_record_total / qc_record_total) * 100.0, 1)
+            if qc_record_total
+            else 0.0
+        )
+        average_defect_count = (
+            round(defect_total / qc_record_total, 2) if qc_record_total else 0.0
+        )
+
+        bucket_stats = aggregated["bucket_stats"]
+        trend = []
+        for bdef in bucket_defs:
+            key = bdef["bucket"]
+            stats = bucket_stats.get(key) or {}
+            trend.append(
+                {
+                    "bucket": key,
+                    "label": bdef["label"],
+                    "latest_record_total": int(stats.get("latest_record_total", 0)),
+                    "completed_event_total": int(event_bucket_counts.get(key, 0)),
+                    "problem_record_total": int(stats.get("problem_record_total", 0)),
+                    "defect_total": int(stats.get("defect_total", 0)),
+                    "is_today": bool(bdef["is_today"]),
+                    "is_future": bool(bdef["is_future"]),
+                }
+            )
+
+        department_distribution = []
+        for dept_name, counts in aggregated["department_distribution"].items():
+            completed_cnt = int(counts.get("completed_record_total", 0))
+            partial_cnt = int(counts.get("partial_failed_record_total", 0))
+            rec_total = completed_cnt + partial_cnt
+            dept_defects = int(counts.get("defect_total", 0))
+            department_distribution.append(
+                {
+                    "department": dept_name,
+                    "record_total": rec_total,
+                    "completed_record_total": completed_cnt,
+                    "partial_failed_record_total": partial_cnt,
+                    "problem_record_total": int(counts.get("high_risk_review_total", 0)),
+                    "defect_total": dept_defects,
+                    "average_defect_count": round(dept_defects / rec_total, 2) if rec_total else 0.0,
+                }
+            )
+        department_distribution.sort(
+            key=lambda item: (
+                -item["defect_total"],
+                -item["problem_record_total"],
+                -item["record_total"],
+                item["department"],
+            )
+        )
+
+        date_from_str = (
+            start_shanghai.date().isoformat()
+            if start_shanghai is not None
+            else (today_date if period == "today" else today_date - timedelta(days=6)).isoformat()
+        )
+        date_to_str = (
+            (end_shanghai - timedelta(microseconds=1)).date().isoformat()
+            if end_shanghai is not None
+            else today_date.isoformat()
+        )
+        return {
+            "scope": {
+                "period": period,
+                "time_basis": "qc_completed_at",
+                "timezone": "Asia/Shanghai",
+                "date_from": date_from_str,
+                "date_to": date_to_str,
+                "window_start": start_shanghai.isoformat() if start_shanghai is not None else None,
+                "window_end": end_shanghai.isoformat() if end_shanghai is not None else None,
+                "department": normalized_department,
+                "hospital_scope": _resolve_hospital_scope(
+                    case_scope=case_scope,
+                    institute_id=normalized_institute_id,
+                ),
+                "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                "rule_set_version": LUXIAN_0609_RULE_SET_VERSION,
+                "generated_at": datetime.now().astimezone().isoformat(),
+            },
+            "kpis": {
+                "qc_record_total": qc_record_total,
+                "qc_completed_total": qc_completed_total,
+                "qc_partial_failed_total": qc_partial_failed_total,
+                "completed_event_total": len(event_identities),
+                "problem_record_total": problem_record_total,
+                "problem_rate": problem_rate,
+                "defect_total": defect_total,
+                "average_defect_count": average_defect_count,
+                "without_confirmed_problem_total": without_confirmed_problem_total,
+            },
+            "trend_granularity": trend_granularity,
+            "trend": trend,
+            "department_distribution": department_distribution,
+        }
+
     def _build_luxian_0609_home_projection(
         self,
         session: Session,
@@ -1644,152 +2202,22 @@ class WorkstationAggregationService:
             for record in records
         ]
         summaries = self._load_luxian_0609_summaries(record_refs)
-
-        canonical_status_counts: Dict[str, int] = {}
-        technical_error_total = 0
-        qc_completed_total = 0
-        qc_pending_total = 0
-        qc_partial_failed_total = 0
-        qc_failed_total = 0
-        high_risk_review_total = 0
-        last_successful_qc_at: Optional[str] = None
-        priority_items: List[Dict[str, Any]] = []
-        department_distribution: Dict[str, Dict[str, int]] = {}
-        physician_distribution: Dict[str, Dict[str, int]] = {}
-
-        for record in records:
-            identity = (
-                _safe_text(record.get("institute_id")).strip(),
-                _safe_text(record.get("patient_id")).strip(),
-                _safe_text(record.get("visit_id")).strip(),
-            )
-            summary = summaries.get(identity) or {"status": "not_run"}
-            summary_status = _safe_text(summary.get("status"), "not_run").strip()
-            department_name = _normalized_department_label(record.get("department"))
-            department_bucket = department_distribution.setdefault(
-                department_name,
-                {
-                    "records_total": 0,
-                    "completed_record_total": 0,
-                    "high_risk_review_total": 0,
-                    "data_gap_record_total": 0,
-                    "uncertain_record_total": 0,
-                    "defect_total": 0,
-                },
-            )
-            department_bucket["records_total"] += 1
-            physician_name = (
-                _safe_text(record.get("attending_physician")).strip()
-                or "未登记主治医师"
-            )
-            physician_bucket = physician_distribution.setdefault(
-                physician_name,
-                {
-                    "records_total": 0,
-                    "completed_record_total": 0,
-                    "high_risk_review_total": 0,
-                    "data_gap_record_total": 0,
-                    "uncertain_record_total": 0,
-                    "defect_total": 0,
-                },
-            )
-            physician_bucket["records_total"] += 1
-
-            if summary_status == "technical_error":
-                technical_error_total += 1
-                continue
-            if summary_status == "failed" or summary.get("execution_status") == "failed":
-                qc_failed_total += 1
-                continue
-            if summary_status != "ready":
-                qc_pending_total += 1
-                continue
-
-            is_partial = summary.get("execution_status") == "partial_failed"
-            if is_partial:
-                qc_partial_failed_total += 1
-                for bucket in (department_bucket, physician_bucket):
-                    bucket["partial_failed_record_total"] = bucket.get("partial_failed_record_total", 0) + 1
-            else:
-                qc_completed_total += 1
-                department_bucket["completed_record_total"] += 1
-                physician_bucket["completed_record_total"] += 1
-            raw_counts = summary.get("status_counts")
-            status_counts = raw_counts if isinstance(raw_counts, dict) else {}
-            normalized_counts: Dict[str, int] = {}
-            for raw_status, raw_count in status_counts.items():
-                try:
-                    count = int(raw_count)
-                except (TypeError, ValueError):
-                    continue
-                status = _safe_text(raw_status).strip()
-                if count > 0 and status:
-                    normalized_counts[status] = count
-                    canonical_status_counts[status] = canonical_status_counts.get(status, 0) + count
-
-            completed_at = _safe_text(summary.get("completed_at")).strip() or None
-            if not is_partial and completed_at and (
-                last_successful_qc_at is None
-                or _datetime_sort_number(completed_at) > _datetime_sort_number(last_successful_qc_at)
-            ):
-                last_successful_qc_at = completed_at
-
-            non_compliant_count = normalized_counts.get("non_compliant", 0)
-            data_gap_count = normalized_counts.get("data_gap", 0)
-            uncertain_count = normalized_counts.get("uncertain", 0)
-            department_bucket["defect_total"] += non_compliant_count
-            physician_bucket["defect_total"] += non_compliant_count
-            if non_compliant_count:
-                high_risk_review_total += 1
-                department_bucket["high_risk_review_total"] += 1
-                physician_bucket["high_risk_review_total"] += 1
-            if data_gap_count:
-                department_bucket["data_gap_record_total"] += 1
-                physician_bucket["data_gap_record_total"] += 1
-            if uncertain_count:
-                department_bucket["uncertain_record_total"] += 1
-                physician_bucket["uncertain_record_total"] += 1
-
-            if non_compliant_count:
-                priority_kind = "non_compliant"
-                priority_rank = 0
-            elif data_gap_count:
-                priority_kind = "data_gap"
-                priority_rank = 1
-            elif uncertain_count:
-                priority_kind = "uncertain"
-                priority_rank = 2
-            else:
-                continue
-
-            if priority_limit <= 0:
-                continue
-            priority_items.append(
-                {
-                    "record_key": self._luxian_home_record_key(identity),
-                    "institute_id": identity[0],
-                    "patient_id": identity[1],
-                    "visit_id": identity[2],
-                    "patient_name": _safe_text(record.get("patient_name")),
-                    "department": department_name,
-                    "priority_kind": priority_kind,
-                    "status_counts": normalized_counts,
-                    "completed_at": completed_at,
-                    "_priority_rank": priority_rank,
-                }
-            )
-
-        priority_items.sort(
-            key=lambda item: (
-                int(item.get("_priority_rank", 9)),
-                -int(dict(item.get("status_counts") or {}).get("non_compliant", 0)),
-                -int(dict(item.get("status_counts") or {}).get("data_gap", 0)),
-                -_datetime_sort_number(item.get("completed_at")),
-                _safe_text(item.get("record_key")),
-            )
+        aggregated = self._aggregate_luxian_0609_summary_records(
+            records,
+            summaries,
+            priority_limit=priority_limit,
         )
-        for item in priority_items:
-            item.pop("_priority_rank", None)
+        canonical_status_counts = aggregated["canonical_status_counts"]
+        technical_error_total = aggregated["technical_error_total"]
+        qc_completed_total = aggregated["qc_completed_total"]
+        qc_pending_total = aggregated["qc_pending_total"]
+        qc_partial_failed_total = aggregated["qc_partial_failed_total"]
+        qc_failed_total = aggregated["qc_failed_total"]
+        high_risk_review_total = aggregated["high_risk_review_total"]
+        last_successful_qc_at = aggregated["last_successful_qc_at"]
+        priority_items = aggregated["priority_items"]
+        department_distribution = aggregated["department_distribution"]
+        physician_distribution = aggregated["physician_distribution"]
 
         generated_at = datetime.now().astimezone().isoformat()
         return {

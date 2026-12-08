@@ -95,6 +95,7 @@ function mountOverview() {
       stubs: {
         MqIcon: true,
         MqIconTile: true,
+        QcHomePeriodStatsCard: true,
         'a-spin': { template: '<div><slot /></div>' },
         'a-alert': { template: '<div><slot /></div>' },
         'a-empty': { template: '<div><slot /></div>' },
