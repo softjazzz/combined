@@ -923,9 +923,27 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
     # 配置与现网一致的独立 CDM 启用状态、Canonical 投影密钥、冻结材料快照与审核服务。
     home_digest = target_hash(dict(zip(catalog.KEYS, home)))
     home_nodept_digest = target_hash(dict(zip(catalog.KEYS, home_no_dept)))
+    other_url = URL.create(
+        "postgresql+psycopg2",
+        username="other_cdm_ro",
+        host="127.0.0.1",
+        port=55999,
+        database="other_cdm_db",
+    )
+    other_cdm_binding = clinical.build_source_binding(
+        other_url.host, other_url.port, other_url.database, other_url.username
+    )
+    other_cdm_source = {
+        "id": "independent_cdm",
+        "binding": other_cdm_binding,
+        "version": 1,
+        "name": "合成另一CDM来源",
+        "url": other_url.render_as_string(),
+    }
     frozen_bindings = {
         "synthetic-owner-1": source["binding"],
         "synthetic-older-verified-job": source["binding"],
+        "synthetic-older-other-binding-job": other_cdm_binding,
         "synthetic-rr-home-nodept": source["binding"],
     }
 
@@ -934,7 +952,11 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         binding_val = frozen_bindings.get(job_id)
         if not binding_val:
             return None
-        if job_id in {"synthetic-owner-1", "synthetic-older-verified-job"} and ident == home:
+        if job_id in {
+            "synthetic-owner-1",
+            "synthetic-older-verified-job",
+            "synthetic-older-other-binding-job",
+        } and ident == home:
             digest = home_digest
         elif job_id == "synthetic-rr-home-nodept" and ident == home_no_dept:
             digest = home_nodept_digest
@@ -979,12 +1001,22 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
     monkeypatch.setattr(record_reviews, "service", RecordReviewWorkflowService(sessions=connection.SessionLocal))
     app.include_router(record_reviews.router)
 
-    def bind_job_and_source(job_id: str, identity: tuple[str, str, str], *, is_legacy: bool = False) -> dict[str, str]:
+    def bind_job_and_source(
+        job_id: str,
+        identity: tuple[str, str, str],
+        *,
+        is_legacy: bool = False,
+        source_override: dict | None = None,
+    ) -> dict[str, str]:
         with business.begin() as db:
             raw_filters = db.execute(select(jobs.c.filters_json).where(jobs.c.id == job_id)).scalar_one()
             filters = json.loads(raw_filters)
             filters["query_scope"] = "final"
-            filters[clinical_sources.TASK_KEY] = clinical_sources.legacy_snapshot() if is_legacy else source
+            filters[clinical_sources.TASK_KEY] = (
+                source_override
+                if source_override is not None
+                else (clinical_sources.legacy_snapshot() if is_legacy else source)
+            )
             db.execute(
                 jobs.update()
                 .where(jobs.c.id == job_id)
@@ -1002,9 +1034,13 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
             "rule_set_version": "2026-06-09",
         }
 
-    # 先准备两条旧任务（1 条旧来源 legacy 任务，1 条更早的可核验东华 CDM 任务），时间戳早于当前轮 synthetic-owner-1。
+    # 先准备三条旧任务（旧 legacy 来源、任务与快照彼此一致但属另一 CDM 绑定、以及本院可核验东华 CDM 任务）。
     save_result("synthetic-older-legacy-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
     src_older_legacy = bind_job_and_source("synthetic-older-legacy-job", home, is_legacy=True)
+    save_result("synthetic-older-other-binding-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
+    src_older_other_binding = bind_job_and_source(
+        "synthetic-older-other-binding-job", home, source_override=other_cdm_source
+    )
     save_result("synthetic-older-verified-job", 0, RULES, identity=dict(zip(catalog.KEYS, home)))
     src_older_verified = bind_job_and_source("synthetic-older-verified-job", home, is_legacy=False)
 
@@ -1022,9 +1058,10 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
     src_pdf_placeholder = bind_job_and_source("synthetic-rr-pdf-placeholder", pdf_placeholder, is_legacy=True)
     src_home_nodept = bind_job_and_source("synthetic-rr-home-nodept", home_no_dept, is_legacy=False)
 
-    # 先仅写入两条不可核验的旧审核（1 条无对应任务，1 条旧 legacy 来源任务），验证不会混入 history 或触发 pending_recheck。
+    # 先仅写入三条不可核验旧审核（无任务、旧 legacy、以及任务与快照彼此一致但属于另一 CDM 绑定），均不得进入 history 或触发 pending_recheck。
     unverified_missing_review_id = str(uuid4())
     unverified_legacy_review_id = str(uuid4())
+    unverified_other_binding_review_id = str(uuid4())
     with connection.SessionLocal.begin() as s:
         s.add(
             QCRecordReview(
@@ -1071,6 +1108,30 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
                 reason="合成旧来源不可核验审核",
                 reviewer_id="synthetic-global-rr",
                 created_at=datetime(2026, 10, 25, 0, 20, 0),
+                defect_snapshot={"case_department": "合成内科"},
+            )
+        )
+        s.add(
+            QCRecordReview(
+                id=unverified_other_binding_review_id,
+                request_id=str(uuid4()),
+                institute_id=home[0],
+                patient_id=home[1],
+                visit_id=home[2],
+                scene="final",
+                job_id=src_older_other_binding["root_job_id"],
+                envelope_id=src_older_other_binding["envelope_id"],
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version="2026-06-09",
+                review_context="workspace",
+                task_id=None,
+                task_record_id=None,
+                run_number=None,
+                stage="initial",
+                decision="doubtful",
+                reason="合成另一绑定旧审核",
+                reviewer_id="synthetic-global-rr",
+                created_at=datetime(2026, 10, 25, 0, 25, 0),
                 defect_snapshot={"case_department": "合成内科"},
             )
         )
@@ -1133,7 +1194,11 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         assert ok_verified_body["can_submit"] is False
         assert [row["id"] for row in ok_verified_body["history"]] == [verified_old_review_id]
 
-        # 1c) 当前选中轮次的冻结材料来源漂移/缺失时，即使实时回执有效也拒绝 403。
+        # 1c) 当前选中轮次冻结材料来源漂移/缺失，或选中任务与快照虽彼此一致但属于另一 CDM 绑定时，均拒绝 403。
+        other_selected = client.get(
+            "/api/v1/record-reviews/current", params=src_older_other_binding
+        )
+        assert other_selected.status_code == 403, other_selected.text
         frozen_bindings["synthetic-owner-1"] = "drifted-frozen-binding"
         assert client.get("/api/v1/record-reviews/current", params=src_home).status_code == 403
         frozen_bindings["synthetic-owner-1"] = ""
@@ -1151,7 +1216,7 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         global_ok = client.get("/api/v1/record-reviews/current", params=src_home)
         assert global_ok.status_code == 200, global_ok.text
         global_body = global_ok.json()
-        assert len(global_body["history"]) == 3
+        assert len(global_body["history"]) == 4
         assert global_body["can_submit"] is True
         client.headers["Authorization"] = home_token
 
@@ -1212,7 +1277,7 @@ def test_record_reviews_current_ordinary_cdm_owner_pg(ordinary_owner_app, saved_
         hist_resp = client.get(f"/api/v1/record-reviews/{verified_old_review_id}")
         assert hist_resp.status_code == 403, hist_resp.text
         with connection.SessionLocal() as s:
-            assert len(s.scalars(select(QCRecordReview)).all()) == 3
+            assert len(s.scalars(select(QCRecordReview)).all()) == 4
 
         # 7) 撤销回执（generation=0 或删除回执）或来源绑定漂移后，GET /current 立即退回 403。
         with owner.begin() as db:

@@ -498,6 +498,7 @@ def test_current_reuses_per_case_ordinary_owner_without_opening_write_or_history
     setup, monkeypatch
 ):
     from fastapi import HTTPException
+    from app.database import clinical_connection as clinical
     from app.services import (
         custom_qc_workspace_service,
         ordinary_case_owner,
@@ -507,6 +508,7 @@ def test_current_reuses_per_case_ordinary_owner_without_opening_write_or_history
     service, sessions, source, people = setup
     source["institute_id"] = "机构号"
     people["staff"]["institute_id"] = "泸县人民医院"
+    home_binding = "cdm-read-v1:syn-home"
 
     verified_calls = []
 
@@ -519,11 +521,15 @@ def test_current_reuses_per_case_ordinary_owner_without_opening_write_or_history
     verified_jobs = {"J", "J-VERIFIED-OLD"}
     job_proof_calls = []
 
-    def fake_require_donghua(session, jobs, job_id, identity):
-        job_proof_calls.append((job_id, identity))
+    def fake_require_donghua(session, jobs, job_id, identity, *, expected_binding=None):
+        job_proof_calls.append((job_id, identity, expected_binding))
         if job_id == "J-UNAVAILABLE":
             raise HTTPException(503, "机构归属回执暂不可核验")
-        if job_id in verified_jobs and identity == ("机构号", "P", "V"):
+        if (
+            job_id in verified_jobs
+            and identity == ("机构号", "P", "V")
+            and expected_binding == home_binding
+        ):
             return {"schema": "cdm"}
         raise HTTPException(403, "缺少可核验的历史结果机构归属")
 
@@ -533,169 +539,224 @@ def test_current_reuses_per_case_ordinary_owner_without_opening_write_or_history
         saved_result_access, "require_selected_donghua_job", fake_require_donghua
     )
 
-    # 1) 只读 current 复用逐病例核验与当前轮次冻结来源核验，保留原始三键且不授予写权限 can_submit。
-    result = service.current("staff", source=source)
-    assert result["institute_id"] == "机构号"
-    assert result["patient_id"] == source["patient_id"]
-    assert result["visit_id"] == source["visit_id"]
-    assert result["case_department"] == "内科"
-    assert result["state"] == "pending_review"
-    assert result["can_submit"] is False
-    assert verified_calls == [("staff", "泸县人民医院", "机构号", "P", "V")]
-    assert job_proof_calls == [("J", ("机构号", "P", "V"))]
+    with clinical.selected({"id": "independent_cdm", "binding": home_binding}):
+        # 1) 只读 current 复用逐病例核验与当前轮次冻结来源核验，透传刚获准的本院绑定，保留原始三键且不授予写权限。
+        result = service.current("staff", source=source)
+        assert result["institute_id"] == "机构号"
+        assert result["patient_id"] == source["patient_id"]
+        assert result["visit_id"] == source["visit_id"]
+        assert result["case_department"] == "内科"
+        assert result["state"] == "pending_review"
+        assert result["can_submit"] is False
+        assert verified_calls == [("staff", "泸县人民医院", "机构号", "P", "V")]
+        assert job_proof_calls == [("J", ("机构号", "P", "V"), home_binding)]
 
-    # 1b) 当前选中轮次冻结来源不可核验时，即使实时回执通过也拒绝 403。
-    verified_jobs.remove("J")
-    with pytest.raises(RectificationError) as current_proof_err:
-        service.current("staff", source=source)
-    assert current_proof_err.value.status == 403
-    verified_jobs.add("J")
+        # 1b) 当前选中轮次冻结来源不可核验时，即使实时回执通过也拒绝 403。
+        verified_jobs.remove("J")
+        with pytest.raises(RectificationError) as current_proof_err:
+            service.current("staff", source=source)
+        assert current_proof_err.value.status == 403
+        verified_jobs.add("J")
 
-    # 2) 写入口 submit、列表 list、历史读取 history 仍走严格 _authorized，保持 403。
-    with pytest.raises(RectificationError) as submit_err:
-        submit(service, source)
-    assert submit_err.value.status == 403
-    with pytest.raises(RectificationError) as list_err:
-        service.list("staff")
-    assert list_err.value.status == 403
+        # 2) 写入口 submit、列表 list、历史读取 history 仍走严格 _authorized，保持 403。
+        with pytest.raises(RectificationError) as submit_err:
+            submit(service, source)
+        assert submit_err.value.status == 403
+        with pytest.raises(RectificationError) as list_err:
+            service.list("staff")
+        assert list_err.value.status == 403
 
-    # 2b) 逐轮历史审核核验：不可核验旧审核被剔除且不触发 pending_recheck；可核验旧审核进入 history 并触发 pending_recheck。
-    unverified_review_id = str(uuid4())
-    with sessions.begin() as session:
-        session.add(
-            QCRecordReview(
-                id=unverified_review_id,
-                request_id=str(uuid4()),
-                institute_id="机构号",
-                patient_id="P",
-                visit_id="V",
-                scene="running",
-                job_id="J-UNVERIFIED-OLD",
-                envelope_id="E-OLD-1",
-                rule_set_key=source["rule_set_key"],
-                rule_set_version="1",
-                review_context="workspace",
-                task_id=None,
-                task_record_id=None,
-                run_number=None,
-                stage="initial",
-                decision="doubtful",
-                reason="合成不可核验旧历史",
-                reviewer_id="global-admin",
-                created_at=datetime(2026, 12, 8, 9, 0, 0),
-                defect_snapshot={"case_department": "内科"},
+        # 2b) 逐轮历史审核核验：不可核验旧审核被剔除且不触发 pending_recheck；可核验旧审核进入 history 并触发 pending_recheck。
+        unverified_review_id = str(uuid4())
+        with sessions.begin() as session:
+            session.add(
+                QCRecordReview(
+                    id=unverified_review_id,
+                    request_id=str(uuid4()),
+                    institute_id="机构号",
+                    patient_id="P",
+                    visit_id="V",
+                    scene="running",
+                    job_id="J-UNVERIFIED-OLD",
+                    envelope_id="E-OLD-1",
+                    rule_set_key=source["rule_set_key"],
+                    rule_set_version="1",
+                    review_context="workspace",
+                    task_id=None,
+                    task_record_id=None,
+                    run_number=None,
+                    stage="initial",
+                    decision="doubtful",
+                    reason="合成不可核验旧历史",
+                    reviewer_id="global-admin",
+                    created_at=datetime(2026, 12, 8, 9, 0, 0),
+                    defect_snapshot={"case_department": "内科"},
+                )
             )
-        )
-    filtered_res = service.current("staff", source=source)
-    assert filtered_res["state"] == "pending_review"
-    assert filtered_res["stage"] == "initial"
-    assert filtered_res["history"] == []
+        filtered_res = service.current("staff", source=source)
+        assert filtered_res["state"] == "pending_review"
+        assert filtered_res["stage"] == "initial"
+        assert filtered_res["history"] == []
 
-    verified_old_review_id = str(uuid4())
-    with sessions.begin() as session:
-        session.add(
-            QCRecordReview(
-                id=verified_old_review_id,
-                request_id=str(uuid4()),
-                institute_id="机构号",
-                patient_id="P",
-                visit_id="V",
-                scene="running",
-                job_id="J-VERIFIED-OLD",
-                envelope_id="E-OLD-2",
-                rule_set_key=source["rule_set_key"],
-                rule_set_version="1",
-                review_context="workspace",
-                task_id=None,
-                task_record_id=None,
-                run_number=None,
-                stage="initial",
-                decision="doubtful",
-                reason="合成已核验旧历史",
-                reviewer_id="global-admin",
-                created_at=datetime(2026, 12, 8, 9, 30, 0),
-                defect_snapshot={"case_department": "内科"},
+        verified_old_review_id = str(uuid4())
+        with sessions.begin() as session:
+            session.add(
+                QCRecordReview(
+                    id=verified_old_review_id,
+                    request_id=str(uuid4()),
+                    institute_id="机构号",
+                    patient_id="P",
+                    visit_id="V",
+                    scene="running",
+                    job_id="J-VERIFIED-OLD",
+                    envelope_id="E-OLD-2",
+                    rule_set_key=source["rule_set_key"],
+                    rule_set_version="1",
+                    review_context="workspace",
+                    task_id=None,
+                    task_record_id=None,
+                    run_number=None,
+                    stage="initial",
+                    decision="doubtful",
+                    reason="合成已核验旧历史",
+                    reviewer_id="global-admin",
+                    created_at=datetime(2026, 12, 8, 9, 30, 0),
+                    defect_snapshot={"case_department": "内科"},
+                )
             )
-        )
-    mixed_res = service.current("staff", source=source)
-    assert mixed_res["state"] == "pending_recheck"
-    assert mixed_res["stage"] == "recheck"
-    assert [row["id"] for row in mixed_res["history"]] == [verified_old_review_id]
+        mixed_res = service.current("staff", source=source)
+        assert mixed_res["state"] == "pending_recheck"
+        assert mixed_res["stage"] == "recheck"
+        assert [row["id"] for row in mixed_res["history"]] == [verified_old_review_id]
 
-    with pytest.raises(RectificationError) as history_err:
-        service.history("staff", verified_old_review_id)
-    assert history_err.value.status == 403
+        with pytest.raises(RectificationError) as history_err:
+            service.history("staff", verified_old_review_id)
+        assert history_err.value.status == 403
 
-    # 2c) 历史轮次核验遇到 503 时失败关闭（不静默丢弃历史导致状态漂移）。
-    transient_review_id = str(uuid4())
-    with sessions.begin() as session:
-        session.add(
-            QCRecordReview(
-                id=transient_review_id,
-                request_id=str(uuid4()),
-                institute_id="机构号",
-                patient_id="P",
-                visit_id="V",
-                scene="running",
-                job_id="J-UNAVAILABLE",
-                envelope_id="E-OLD-3",
-                rule_set_key=source["rule_set_key"],
-                rule_set_version="1",
-                review_context="workspace",
-                task_id=None,
-                task_record_id=None,
-                run_number=None,
-                stage="initial",
-                decision="doubtful",
-                reason="合成暂不可核验历史",
-                reviewer_id="global-admin",
-                created_at=datetime(2026, 12, 8, 9, 45, 0),
-                defect_snapshot={"case_department": "内科"},
+        # 2c) 历史轮次核验遇到 503 时失败关闭（不静默丢弃历史导致状态漂移）。
+        transient_review_id = str(uuid4())
+        with sessions.begin() as session:
+            session.add(
+                QCRecordReview(
+                    id=transient_review_id,
+                    request_id=str(uuid4()),
+                    institute_id="机构号",
+                    patient_id="P",
+                    visit_id="V",
+                    scene="running",
+                    job_id="J-UNAVAILABLE",
+                    envelope_id="E-OLD-3",
+                    rule_set_key=source["rule_set_key"],
+                    rule_set_version="1",
+                    review_context="workspace",
+                    task_id=None,
+                    task_record_id=None,
+                    run_number=None,
+                    stage="initial",
+                    decision="doubtful",
+                    reason="合成暂不可核验历史",
+                    reviewer_id="global-admin",
+                    created_at=datetime(2026, 12, 8, 9, 45, 0),
+                    defect_snapshot={"case_department": "内科"},
+                )
             )
+        with pytest.raises(RectificationError) as hist_503_err:
+            service.current("staff", source=source)
+        assert hist_503_err.value.status == 503
+        with sessions.begin() as session:
+            session.delete(session.get(QCRecordReview, transient_review_id))
+
+        # 3) PDF 副本不可走普通 CDM 逐病例回执放行；非 reviewer 角色先被 403 拦截。
+        pdf_source = {**source, "patient_id": "pdfp_syn", "visit_id": "pdfv_syn"}
+        with pytest.raises(RectificationError) as pdf_err:
+            service.current("staff", source=pdf_source)
+        assert pdf_err.value.status == 403
+
+        people["doctor"]["institute_id"] = "泸县人民医院"
+        with pytest.raises(RectificationError) as doc_err:
+            service.current("doctor", source=source)
+        assert doc_err.value.status == 403
+
+        # 4) 缺失可信科室与信封校验仍严格生效。
+        orig_dept = service.department
+        service.department = lambda *args: ""
+        with pytest.raises(RectificationError) as dept_err:
+            service.current("staff", source=source)
+        assert dept_err.value.status == 409
+        service.department = orig_dept
+
+        with pytest.raises(RectificationError) as env_err:
+            service.current("staff", source={**source, "envelope_id": "OTHER-ENV"})
+        assert env_err.value.status == 409
+
+        # 5) 核验依赖 503 错误映射为 503 RectificationError，不伪装 200 或 403。
+        def fail_503(*args):
+            raise HTTPException(503, "普通病历机构归属暂不可核验")
+
+        monkeypatch.setattr(ordinary_case_owner, "verified_current_institute", fail_503)
+        with pytest.raises(RectificationError) as unavailable_err:
+            service.current("staff", source=source)
+        assert unavailable_err.value.status == 503
+
+
+def test_require_selected_donghua_job_enforces_expected_binding_before_switching_source(
+    monkeypatch,
+):
+    from fastapi import HTTPException
+    from app.database import clinical_connection as clinical
+    from app.services import saved_result_access
+
+    other_source = {"id": "independent_cdm", "binding": "cdm-read-v1:other-binding"}
+    home_binding = "cdm-read-v1:home-binding"
+    frozen_calls = []
+
+    monkeypatch.setattr(
+        saved_result_access,
+        "_saved_job_material_owner",
+        lambda session, jobs, job_id, identity: (other_source, job_id),
+    )
+
+    def fake_frozen(material_job, identity, binding):
+        frozen_calls.append((material_job, identity, binding, clinical.current_selection()))
+        return {"schema": "cdm", "binding": binding}
+
+    monkeypatch.setattr(
+        saved_result_access, "require_donghua_frozen_result", fake_frozen
+    )
+
+    # 期望绑定与历史任务来源不符时，必须在切换到历史来源之前拒绝 403，不调用冻结检查。
+    with pytest.raises(HTTPException) as mismatch_err:
+        saved_result_access.require_selected_donghua_job(
+            None, None, "J-OTHER", ("机构号", "P", "V"), expected_binding=home_binding
         )
-    with pytest.raises(RectificationError) as hist_503_err:
-        service.current("staff", source=source)
-    assert hist_503_err.value.status == 503
-    with sessions.begin() as session:
-        session.delete(session.get(QCRecordReview, transient_review_id))
+    assert mismatch_err.value.status_code == 403
+    assert frozen_calls == []
 
-    # 3) PDF 副本不可走普通 CDM 逐病例回执放行；非 reviewer 角色先被 403 拦截。
-    pdf_source = {**source, "patient_id": "pdfp_syn", "visit_id": "pdfv_syn"}
-    with pytest.raises(RectificationError) as pdf_err:
-        service.current("staff", source=pdf_source)
-    assert pdf_err.value.status == 403
+    # 空期望绑定同样失败关闭。
+    with pytest.raises(HTTPException) as empty_err:
+        saved_result_access.require_selected_donghua_job(
+            None, None, "J-OTHER", ("机构号", "P", "V"), expected_binding=""
+        )
+    assert empty_err.value.status_code == 403
+    assert frozen_calls == []
 
-    people["doctor"]["institute_id"] = "泸县人民医院"
-    with pytest.raises(RectificationError) as doc_err:
-        service.current("doctor", source=source)
-    assert doc_err.value.status == 403
-
-    # 4) 缺失可信科室与信封校验仍严格生效。
-    orig_dept = service.department
-    service.department = lambda *args: ""
-    with pytest.raises(RectificationError) as dept_err:
-        service.current("staff", source=source)
-    assert dept_err.value.status == 409
-    service.department = orig_dept
-
-    with pytest.raises(RectificationError) as env_err:
-        service.current("staff", source={**source, "envelope_id": "OTHER-ENV"})
-    assert env_err.value.status == 409
-
-    # 5) 核验依赖 503 错误映射为 503 RectificationError，不伪装 200 或 403。
-    def fail_503(*args):
-        raise HTTPException(503, "普通病历机构归属暂不可核验")
-
-    monkeypatch.setattr(ordinary_case_owner, "verified_current_institute", fail_503)
-    with pytest.raises(RectificationError) as unavailable_err:
-        service.current("staff", source=source)
-    assert unavailable_err.value.status == 503
+    # 绑定一致时正常进入冻结检查。
+    ok = saved_result_access.require_selected_donghua_job(
+        None,
+        None,
+        "J-OTHER",
+        ("机构号", "P", "V"),
+        expected_binding=other_source["binding"],
+    )
+    assert ok["binding"] == other_source["binding"]
+    assert len(frozen_calls) == 1
 
 
 def test_current_releases_business_session_before_ordinary_owner_check(
     tmp_path, monkeypatch
 ):
     from sqlalchemy.pool import QueuePool
+    from app.database import clinical_connection as clinical
     from app.services import ordinary_case_owner
 
     engine = create_engine(
@@ -742,11 +803,12 @@ def test_current_releases_business_session_before_ordinary_owner_check(
             deepcopy(source) | {"items": [{"rule_id": "R", "is_confirmed_issue": True}]}
         ),
         department_loader=lambda session, identity: "内科",
-        ordinary_job_verifier=lambda session, job_id, identity: None,
+        ordinary_job_verifier=lambda session, job_id, identity, *, expected_binding: None,
     )
     held = [engine.connect() for _ in range(4)]
     try:
-        result = service.current("staff", source=source)
+        with clinical.selected({"id": "independent_cdm", "binding": "cdm-read-v1:syn-home"}):
+            result = service.current("staff", source=source)
         assert result["institute_id"] == "机构号"
         assert result["can_submit"] is False
     finally:

@@ -175,11 +175,17 @@ def _saved_job_material_owner(session, jobs, job_id, identity):
         raise HTTPException(403, "缺少可核验的历史结果机构归属") from None
 
 
-def require_selected_donghua_job(session, jobs, job_id, identity):
+def require_selected_donghua_job(
+    session, jobs, job_id, identity, *, expected_binding: str | None = None
+):
     from ..database import clinical_connection as clinical
 
     source, material_job = _saved_job_material_owner(session, jobs, job_id, identity)
     if source["id"] != "independent_cdm":
+        raise HTTPException(403, "缺少可核验的历史结果机构归属")
+    if expected_binding is not None and (
+        not expected_binding or source.get("binding") != expected_binding
+    ):
         raise HTTPException(403, "缺少可核验的历史结果机构归属")
     with clinical.selected(source):
         return require_donghua_frozen_result(material_job, identity, source["binding"])
