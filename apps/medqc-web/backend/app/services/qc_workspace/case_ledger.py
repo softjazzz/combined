@@ -460,6 +460,7 @@ def reconcile_batch_accounting(
     expected_rules: Sequence[str] = (),
     expected_rules_by_case: Mapping[str, Sequence[str]] | None = None,
     strict_per_case: bool = False,
+    invalid_record_keys: Sequence[str] = (),
     status_counts_fallback: Mapping[str, Any] | None = None,
     item_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
     failure_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
@@ -547,10 +548,18 @@ def reconcile_batch_accounting(
             if normalized_key:
                 per_case_expected[normalized_key] = _normalize_expected_rule_set(rules)
 
+    invalid_keys = {
+        str(key or "").strip()
+        for key in invalid_record_keys
+        if str(key or "").strip()
+    }
     candidate_complete_keys = item_record_keys - failed_any_keys
     complete_keys_set: set[str] = set()
     unreconciled_keys_set: set[str] = set()
     for key in candidate_complete_keys:
+        if key in invalid_keys:
+            unreconciled_keys_set.add(key)
+            continue
         if strict_per_case:
             case_expected = per_case_expected.get(key, frozenset())
             if not case_expected:

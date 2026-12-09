@@ -1001,6 +1001,73 @@ def iter_unique_customer_result_source_items(
     return [item for _, item in unique_by_rule.values()]
 
 
+def _duplicate_case_rule_record_refs_in_leaf_job(
+    job: Mapping[str, Any],
+    *,
+    hmac_key: str,
+) -> frozenset[str]:
+    """在展示去重前识别同一叶任务内重复的（病例+规则）条目，返回冲突病例的 record_ref。
+
+    仅作用于单叶任务；父子任务聚合与不同补跑轮次继续沿用展示去重。
+    """
+
+    children = [
+        child
+        for child in list(job.get("child_jobs") or job.get("children") or [])
+        if isinstance(child, Mapping)
+    ]
+    if children or _safe_text(job.get("job_kind")).lower() == "parent":
+        return frozenset()
+    raw_leaf_items = [
+        item for item in list(job.get("items") or []) if isinstance(item, Mapping)
+    ]
+    if not raw_leaf_items:
+        summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
+        for rule_result in list(summary.get("rule_results") or job.get("rule_results") or []):
+            if isinstance(rule_result, Mapping):
+                raw_leaf_items.extend(
+                    item
+                    for item in list(rule_result.get("items") or [])
+                    if isinstance(item, Mapping)
+                )
+    if not raw_leaf_items:
+        return frozenset()
+
+    seen_ref_pairs: set[tuple[str, str]] = set()
+    seen_case_pairs: set[tuple[CaseRef, str]] = set()
+    record_refs_by_case: Dict[CaseRef, set[str]] = {}
+    conflicting_record_refs: set[str] = set()
+    conflicting_cases: set[CaseRef] = set()
+    for item in raw_leaf_items:
+        rule_id = _safe_text(
+            item.get("customer_rule_id")
+            or item.get("qc_point_id")
+            or item.get("rule_id")
+            or item.get("rule_code")
+        ).upper()
+        if not rule_id:
+            continue
+        record_ref = _customer_record_ref(dict(item), hmac_key=hmac_key)
+        if not record_ref:
+            continue
+        ref_pair = (record_ref, rule_id)
+        if ref_pair in seen_ref_pairs:
+            conflicting_record_refs.add(record_ref)
+        else:
+            seen_ref_pairs.add(ref_pair)
+        case_ref = CaseRef.from_mapping(item)
+        if all(case_ref):
+            record_refs_by_case.setdefault(case_ref, set()).add(record_ref)
+            case_pair = (case_ref, rule_id)
+            if case_pair in seen_case_pairs:
+                conflicting_cases.add(case_ref)
+            else:
+                seen_case_pairs.add(case_pair)
+    for case_ref in conflicting_cases:
+        conflicting_record_refs.update(record_refs_by_case.get(case_ref, ()))
+    return frozenset(conflicting_record_refs)
+
+
 def flatten_customer_safe_result_items(
     job: Dict[str, Any],
     *,
@@ -1489,12 +1556,19 @@ def project_customer_safe_batch_job(
         except ValueError:
             has_frozen_scope = False
 
+    leaf_duplicate_record_refs = (
+        _duplicate_case_rule_record_refs_in_leaf_job(job, hmac_key=hmac_key)
+        if validate_luxian and items
+        else frozenset()
+    )
+
     ledger = reconcile_batch_accounting(
         batch_items=items,
         batch_failures=raw_failed_records,
         expected_rules=projected_expected_rules,
         expected_rules_by_case=projected_expected_by_case,
         strict_per_case=projected_strict_per_case,
+        invalid_record_keys=leaf_duplicate_record_refs,
         status_counts_fallback=raw_status_counts if has_raw_status_counts else None,
         item_key_fn=lambda item: _safe_text(item.get("record_ref")),
         failure_key_fn=lambda row: (
@@ -1579,12 +1653,13 @@ def project_customer_safe_batch_job(
         safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
     elif (
         has_frozen_scope
+        or bool(leaf_duplicate_record_refs)
         or material_failed_count > 0
         or safe_summary.get("partial_record_count", 0) > 0
     ):
         safe_summary["complete_record_count"] = (
             ledger.complete_record_count
-            if has_frozen_scope
+            if (has_frozen_scope or leaf_duplicate_record_refs)
             else safe_summary["success_count"]
         )
     raw_retry_material_failure = raw_summary.get("failed_rule_retry_material_failure")

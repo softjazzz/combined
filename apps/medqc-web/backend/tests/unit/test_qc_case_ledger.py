@@ -619,3 +619,93 @@ def test_p2_customer_projection_with_record_rule_map_does_not_inflate_missing_ru
         mixed_job, hmac_key="synthetic-hmac-key"
     )
     assert mixed_safe["summary"]["complete_record_count"] == 1
+
+
+def test_p2_conflicting_duplicate_case_rule_in_leaf_job_excluded_from_customer_summary_complete_count() -> None:
+    """P2 验收：同一叶任务为 A/R1 保存两条矛盾结果（合规与不合规）时，单病例拒绝，批次核账与客户摘要均报 0 份完整。"""
+    from app.services import custom_qc_workspace_service as workspace
+
+    filters = {
+        "rule_set_key": "luxian_0609_qc_v1",
+        "rule_ids": [_R1],
+        "scoped_customer_rule_ids": [_R1],
+        "record_refs": [_REF_A.as_dict()],
+    }
+    contradictory_items = [
+        _item(_REF_A, _R1, "compliant"),
+        _item(_REF_A, _R1, "non_compliant"),
+    ]
+
+    # 1. 单病例读回按原约定拒绝。
+    with pytest.raises(ValueError, match="saved_partial_result_invalid"):
+        reconcile_case_scope(
+            items=contradictory_items,
+            failures=[],
+            ref=_REF_A,
+            expected_rules=[_R1],
+            allow_complete_without_failures=True,
+        )
+
+    # 2. 批次核账报 0 份完整。
+    batch_ledger = reconcile_batch_accounting(
+        batch_items=contradictory_items,
+        batch_failures=[],
+        execution_rule_count=1,
+        customer_rule_count=1,
+        expected_rules=[_R1],
+    )
+    assert batch_ledger.complete_record_count == 0
+    assert _REF_A.as_key() in batch_ledger.unreconciled_record_keys
+
+    # 3. 客户任务摘要（旧摘要缺 complete_record_count）在展示去重前识别叶任务内重复冲突，同样报 0 份完整。
+    leaf_job = {
+        "id": "syn-leaf-duplicate-conflict",
+        "job_kind": "leaf",
+        "status": "completed",
+        "scene": "final",
+        "scope": "all",
+        "total_records": 1,
+        "success_count": 1,
+        "failed_count": 0,
+        "filters": filters,
+        "summary": {
+            "total_records": 1,
+            "success_count": 1,
+            "failed_count": 0,
+        },
+        "items": contradictory_items,
+        "failed_records": [],
+    }
+    leaf_safe = workspace.project_customer_safe_batch_job(
+        leaf_job, hmac_key="synthetic-hmac-key"
+    )
+    assert leaf_safe["summary"]["complete_record_count"] == 0
+
+    # 4. 父子任务聚合（不同子任务/轮次）继续沿用展示去重，不受单叶重复校验误伤。
+    parent_job = {
+        "id": "syn-parent-dedup-control",
+        "job_kind": "parent",
+        "status": "completed",
+        "scene": "final",
+        "scope": "all",
+        "total_records": 1,
+        "success_count": 1,
+        "failed_count": 0,
+        "filters": filters,
+        "summary": {
+            "total_records": 1,
+            "success_count": 1,
+            "failed_count": 0,
+        },
+        "items": [],
+        "child_jobs": [
+            {"id": "syn-child-1", "items": [contradictory_items[0]]},
+            {"id": "syn-child-2", "items": [contradictory_items[1]]},
+        ],
+        "failed_records": [],
+    }
+    parent_safe = workspace.project_customer_safe_batch_job(
+        parent_job, hmac_key="synthetic-hmac-key"
+    )
+    assert parent_safe["summary"]["complete_record_count"] == 1
+
