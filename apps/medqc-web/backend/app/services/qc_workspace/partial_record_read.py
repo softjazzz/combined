@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -10,30 +10,16 @@ from typing import Any
 from ..case_identity import CaseRef
 from ..luxian_0609.phase_scope import frozen_luxian_0609_delivery_scope
 from .canonical_result_store import (
-    canonical_envelope_items_are_consistent, keyed_ref, validated_customer_explanation,
+    keyed_ref, validated_customer_explanation,
 )
-
-
-# Worker 也曾以 material_capture 保存装配失败，装配专属码不属于取材失败。
-MATERIAL_PREPARATION_FAILURE_CODES = frozenset({
-    "material_capture_failed",
-    "material_source_contract_incomplete",
-    "material_source_contract_unavailable",
-    "material_source_unavailable",
-    "original_task_material_not_retained",
-    "material_retry_lineage_invalid",
-    "material_integrity_failed",
-    "material_reference_corrupt",
-    "material_object_unavailable",
-    "material_identity_or_source_mismatch",
-    "material_publication_identity_conflict",
-    "material_publication_version_conflict",
-    "cdm_publication_window_unconfirmed",
-})
-MATERIAL_PREPARATION_FAILURE_STAGES = frozenset({"material_capture", "material_preparation"})
-_LEGACY_PREPARATION_CODES = frozenset({
-    "material_source_contract_incomplete", "material_identity_or_source_mismatch",
-})
+from .case_ledger import (
+    MATERIAL_PREPARATION_FAILURE_CODES,
+    MATERIAL_PREPARATION_FAILURE_STAGES,
+    has_exact_case_identity,
+    is_valid_material_preparation_failure_row,
+    reconcile_case_scope,
+    record_material_preparation_failure,
+)
 
 
 def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[str]:
@@ -54,43 +40,59 @@ def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[st
     return scoped
 
 
-def _record_material_preparation_failure(
-    items: list[dict[str, Any]], failures: list[Mapping[str, Any]], ref: CaseRef,
-) -> dict[str, str]:
-    """只认 Worker 保存的同病例、无规则身份且零项的资料准备失败。"""
-    if items or len(failures) != 1:
-        return {}
-    failure = failures[0]
-    reason = failure.get("reason_code", failure.get("error"))
-    stage = failure.get("material_failure_stage")
-    if (
-        failure.get("error_phase") != "material_capture"
-        or not isinstance(reason, str) or reason not in MATERIAL_PREPARATION_FAILURE_CODES
-        or stage not in (None, "capture")
-        or failure.get("record_key", ref.as_key()) != ref.as_key()
-        or failure.get("rule_id") or failure.get("rule_code")
-    ):
-        return {}
-    # 旧任务没有子阶段，部分原因也可能在装配阶段产生。
-    failure_stage = (
-        "material_preparation" if stage is None and reason in _LEGACY_PREPARATION_CODES
-        else "material_capture"
-    )
-    return {"reason_code": reason, "failure_stage": failure_stage}
+@dataclass(frozen=True)
+class FrozenBatchRuleScopes:
+    """按原任务冻结范围解析出的整批与逐病例应交付规则清单。"""
+
+    default_rules: tuple[str, ...]
+    expected_rules_by_case: dict[str, tuple[str, ...]]
+    strict_per_case: bool
 
 
-def _is_valid_material_capture_failure(entry: Any) -> bool:
-    if not isinstance(entry, Mapping):
-        return False
-    reason = entry.get("reason_code", entry.get("error"))
-    stage = entry.get("material_failure_stage")
-    return bool(
-        entry.get("error_phase") == "material_capture"
-        and isinstance(reason, str)
-        and reason in MATERIAL_PREPARATION_FAILURE_CODES
-        and stage in (None, "capture")
-        and not entry.get("rule_id")
-        and not entry.get("rule_code")
+def resolve_frozen_batch_rule_scopes(
+    filters: Mapping[str, Any],
+    *,
+    verified_refs: Sequence[CaseRef],
+    case_keys_by_ref: Mapping[CaseRef, Sequence[str]] | None = None,
+) -> FrozenBatchRuleScopes:
+    """复用单病例冻结范围解析（saved_record_rule_scope），按原任务已核验病例解析逐例应交付规则。
+
+    - 无 ``record_rule_map`` 时：返回整批冻结规则，``strict_per_case=False``。
+    - 存在 ``record_rule_map`` 时：仅对 ``verified_refs`` 中的原任务已核验病例调用
+      ``saved_record_rule_scope``（兼容旧任务 ``visit_id`` 键且不外溢到未核验病例），
+      并将 ``strict_per_case=True`` 交给 ``reconcile_batch_accounting``，确保未核验或
+      映射无效的病例不会误计为完整。
+    """
+
+    default_scope = tuple(frozen_luxian_0609_delivery_scope(filters))
+    mapping = filters.get("record_rule_map")
+    if not isinstance(mapping, Mapping) or not mapping:
+        return FrozenBatchRuleScopes(
+            default_rules=default_scope,
+            expected_rules_by_case={},
+            strict_per_case=False,
+        )
+
+    per_case: dict[str, tuple[str, ...]] = {}
+    for ref in verified_refs:
+        if not all(ref):
+            continue
+        try:
+            scoped: tuple[str, ...] = tuple(saved_record_rule_scope(filters, ref))
+        except ValueError:
+            scoped = ()
+        if case_keys_by_ref is not None:
+            for key in case_keys_by_ref.get(ref, ()):
+                cleaned_key = str(key or "").strip()
+                if cleaned_key:
+                    per_case[cleaned_key] = scoped
+        else:
+            per_case[ref.as_key()] = scoped
+
+    return FrozenBatchRuleScopes(
+        default_rules=default_scope,
+        expected_rules_by_case=per_case,
+        strict_per_case=True,
     )
 
 
@@ -104,14 +106,7 @@ def _is_material_failure_terminated(summary: Any, failures: list[Any]) -> bool:
     code = material_failure.get("code")
     if not isinstance(code, str) or code not in MATERIAL_PREPARATION_FAILURE_CODES:
         return False
-    return any(_is_valid_material_capture_failure(entry) for entry in failures)
-
-
-def _has_exact_preparation_identity(entry: Mapping[str, Any]) -> bool:
-    return all(
-        isinstance(entry.get(key), str) and entry[key] and entry[key] == entry[key].strip()
-        for key in CaseRef._fields
-    ) and entry.get("record_id", entry["visit_id"]) == entry["visit_id"]
+    return any(is_valid_material_preparation_failure_row(entry) for entry in failures)
 
 
 @dataclass
@@ -144,12 +139,12 @@ class SavedPartialRecordBatch:
             if not isinstance(item, dict):
                 raise ValueError("saved_partial_result_invalid")
             items_by_ref.setdefault(CaseRef.from_mapping(item), []).append(item)
-            exact_identities = exact_identities and _has_exact_preparation_identity(item)
+            exact_identities = exact_identities and has_exact_case_identity(item)
         for failure in failures:
             if not isinstance(failure, Mapping) or not all(ref := CaseRef.from_mapping(failure)):
                 raise ValueError("saved_partial_failure_invalid")
             failures_by_ref.setdefault(ref, []).append(failure)
-            exact_identities = exact_identities and _has_exact_preparation_identity(failure)
+            exact_identities = exact_identities and has_exact_case_identity(failure)
         return cls(
             isinstance(summary.get("rule_results"), list),
             items_by_ref,
@@ -167,7 +162,7 @@ class SavedPartialRecordBatch:
         items = self.items.get(ref, [])
         failures = self.failures.get(ref, [])
         if self.preparation_identities_valid:
-            preparation_failure = _record_material_preparation_failure(items, failures, ref)
+            preparation_failure = record_material_preparation_failure(items, failures, ref)
             if preparation_failure:
                 return {**preparation_failure, "items": []}
         material_failure_recovery = bool(
@@ -220,14 +215,14 @@ def read_saved_partial_record(
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("saved_partial_result_invalid")
-        exact_identities = exact_identities and _has_exact_preparation_identity(item)
+        exact_identities = exact_identities and has_exact_case_identity(item)
         if CaseRef.from_mapping(item) == ref:
             rows.append(item)
     matching_failures = []
     for failure in failures:
         if not isinstance(failure, Mapping) or not all(CaseRef.from_mapping(failure)):
             raise ValueError("saved_partial_failure_invalid")
-        exact_identities = exact_identities and _has_exact_preparation_identity(failure)
+        exact_identities = exact_identities and has_exact_case_identity(failure)
         if CaseRef.from_mapping(failure) == ref:
             matching_failures.append(failure)
     material_failure_recovery = bool(
@@ -262,35 +257,17 @@ def _project_saved_partial_record(
     projector: Callable[[dict[str, Any]], dict[str, Any]],
     allow_complete_stale_record: bool = False,
 ) -> dict[str, Any]:
-    for item in items:
-        rule_id = str(item.get("rule_id") or item.get("rule_code") or "").strip().upper()
-        if not all(ref) or not rule_id or rule_id not in expected_rules:
-            raise ValueError("saved_partial_result_invalid")
-        if item.get("schema_version") not in {"lx0609-customer-result-v2", "customer-qc-result-v1"}:
-            raise ValueError("saved_partial_result_invalid")
-    if not canonical_envelope_items_are_consistent(items):
-        raise ValueError("saved_partial_result_invalid")
-    failed_rules: list[str] = []
-    safe_failures: list[dict[str, str]] = []
-    for failure in failures:
-        rule_id = str(failure.get("rule_id") or failure.get("rule_code") or "").strip().upper()
-        if rule_id not in expected_rules or rule_id in failed_rules:
-            raise ValueError("saved_partial_failure_invalid")
-        failed_rules.append(rule_id)
-        # 失败详情只暴露规则身份，不输出原始异常或患者坐标。
-        safe_failures.append({"rule_id": rule_id})
-    delivered = {str(item.get("rule_id") or item.get("rule_code")) for item in items}
-    is_complete_stale_record = (
-        allow_complete_stale_record
-        and not failed_rules
-        and delivered == set(expected_rules)
+    reconciled = reconcile_case_scope(
+        items=items,
+        failures=failures,
+        ref=ref,
+        expected_rules=expected_rules,
+        allow_complete_without_failures=allow_complete_stale_record,
+        preparation_identities_valid=False,
     )
-    if not is_complete_stale_record and (
-        not failed_rules
-        or delivered & set(failed_rules)
-        or delivered | set(failed_rules) != set(expected_rules)
-    ):
-        raise ValueError("saved_partial_scope_invalid")
+    failed_rules = list(reconciled.failed_rule_ids)
+    # 失败详情只暴露规则身份，不输出原始异常或患者坐标。
+    safe_failures = [{"rule_id": rule_id} for rule_id in failed_rules]
     record_ref = keyed_ref("rec", ref.as_key(), hmac_key=projection_key)
     projected = []
     for item in items:
@@ -304,8 +281,7 @@ def _project_saved_partial_record(
     return {
         "record_ref": record_ref, "items": projected,
         "execution_status": (
-            "completed" if is_complete_stale_record
-            else ("partial_failed" if items else "failed")
+            "completed" if reconciled.status == "complete" else reconciled.status
         ),
         "failed_rule_ids": failed_rules, "failed_rule_count": len(failed_rules),
         "failed_rules": safe_failures, "completed_rule_count": len(items),
