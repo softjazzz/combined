@@ -1028,3 +1028,322 @@ async def test_unprocessed_resume_material_failure_batch_job_detail_returns_200_
     assert c_dto["reason_code"] == "original_task_material_not_retained"
     assert c_dto["items"] == []
 
+
+@pytest.mark.asyncio
+async def test_ordinary_custom_rule_all_compliant_reports_success_1_compliant_1_with_0_items(
+    isolated_storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 验收：普通自定义规则（仅保存问题项、合规省略明细）1 份病例全合规时，明细 0 条且成功 1、合规 1。"""
+    service, engine, jobs, _envelopes = isolated_storage
+    qc_service = _ServiceStub()
+    qc_service.client.max_parallel_records = 1
+    base_settings = vars(_luxian_native_settings())
+    base_settings["LUXIAN_0609_NATIVE_EXECUTION_ENABLED"] = False
+    settings = Settings(
+        _env_file=None,
+        JWT_SECRET="synthetic-custom-rule-compliant-secret-0123456789",
+        **base_settings,
+    )
+    monkeypatch.setattr(batch_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        batch_worker,
+        "get_product_activation_service",
+        lambda: SimpleNamespace(enforce=lambda: None),
+    )
+    monkeypatch.setattr(
+        material_assembly,
+        "engine",
+        SimpleNamespace(dialect=SimpleNamespace(name="sqlite")),
+    )
+    monkeypatch.setattr(material_clinical, "configured", lambda: False)
+
+    custom_rule_id = "CUSTOM-RULE-001"
+    custom_ref = {
+        "institute_id": _REF_05["institute_id"],
+        "patient_id": "syn_custom_p01",
+        "visit_id": "syn_custom_v01",
+    }
+    monkeypatch.setattr(
+        qc_service,
+        "get_rule_by_id",
+        lambda rule_id: (
+            {
+                "id": custom_rule_id,
+                "rule_id": custom_rule_id,
+                "rule_code": custom_rule_id,
+                "name": "普通自定义合规测试规则",
+                "rule_name": "普通自定义合规测试规则",
+                "target_document_type": "admission_record",
+                "rule_type": "llm",
+                "enabled": True,
+            }
+            if str(rule_id or "").strip().upper() == custom_rule_id
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "collect_records",
+        lambda **_kwargs: [
+            {
+                **custom_ref,
+                "record_id": custom_ref["visit_id"],
+                "scope": "final",
+                "medical_text": "synthetic-custom-text",
+            }
+        ],
+    )
+    monkeypatch.setattr(service, "hydrate_records_with_medical_text", lambda records: records)
+    monkeypatch.setattr(
+        batch_worker,
+        "load_running_final_bundle",
+        lambda **kwargs: {
+            "institute_id": kwargs.get("institute_id", ""),
+            "patient_id": kwargs.get("patient_id", ""),
+            "visit_id": kwargs.get("visit_id", ""),
+            "medical_text": "synthetic-custom-text",
+            "document_inventory": [{"document_type": "admission_record", "title": "入院记录"}],
+        },
+    )
+
+    async def _eval_compliant(**_kwargs):
+        return {
+            "evaluation_results": [
+                {
+                    "rule_id": custom_rule_id,
+                    "rule_code": custom_rule_id,
+                    "rule_name": "普通自定义合规测试规则",
+                    "status": "compliant",
+                    "result_status": "compliant",
+                    "conclusion": "符合普通规则要求",
+                    "evidence": "synthetic-evidence",
+                    "metadata": {"executor_type": "program", "tokens_used": 0, "api_time": 0.01},
+                }
+            ],
+            "failed_records": [],
+        }
+
+    qc_service.evaluate_running_final_bundle_input = _eval_compliant
+    qc_service.evaluate_document_with_rules = _eval_compliant
+
+    job_id = str(uuid.uuid4())
+    now = datetime(2026, 12, 8, 16, 0, 0)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.insert().values(
+                id=job_id,
+                draft_id="custom-rule-draft",
+                created_by="tester",
+                status="queued",
+                job_kind="leaf",
+                rule_code=custom_rule_id,
+                rule_name="普通自定义规则全合规",
+                scope="final",
+                created_at=now,
+                updated_at=now,
+                total_records=1,
+                record_ids_json=json.dumps([custom_ref["visit_id"]]),
+                filters_json=json.dumps(
+                    {
+                        "rule_ids": [custom_rule_id],
+                        "selected_rule_ids": [custom_rule_id],
+                        "record_refs": [custom_ref],
+                        "clinical_source": clinical_sources.legacy_snapshot(),
+                        "run_mode": "parallel",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+    async def _provider():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        job_id,
+        workspace=service,
+        qc_service_provider=_provider,
+    )
+
+    saved_job = service.get_batch_job(job_id=job_id)
+    assert saved_job is not None
+    assert saved_job["status"] == "completed"
+    assert saved_job["items"] == []
+    rule_results = saved_job["summary"]["rule_results"]
+    assert len(rule_results) == 1
+    rr = rule_results[0]
+    assert rr["rule_code"] == custom_rule_id
+    assert rr["items"] == []
+    assert rr["total_records"] == 1
+    assert rr["success_count"] == 1
+    assert rr["compliant_records"] == 1
+    assert rr["issue_records"] == 0
+    assert rr["failed_count"] == 0
+    assert rr["material_blocked_records"] == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_rule_retry_material_failure_counts_blocked_case_and_preserves_old_results(
+    isolated_storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 验收：同 ID 失败规则补跑（merge_retry_history）遇到取材失败时，取材失败计为 1 且旧结果仍可读。"""
+    from app.services.qc_workspace.failed_rule_retry import (
+        FAILED_RULE_RETRY_FILTER_KEY,
+        FAILED_RULE_RETRY_SCHEMA_VERSION,
+    )
+
+    service, engine, jobs, _envelopes = isolated_storage
+    qc_service = _ServiceStub()
+    qc_service.client.max_parallel_records = 1
+    base_settings = vars(_luxian_native_settings())
+    base_settings["LUXIAN_0609_NATIVE_EXECUTION_ENABLED"] = False
+    settings = Settings(
+        _env_file=None,
+        JWT_SECRET="synthetic-failed-retry-material-secret-0123456789",
+        **base_settings,
+    )
+    monkeypatch.setattr(batch_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        batch_worker,
+        "get_product_activation_service",
+        lambda: SimpleNamespace(enforce=lambda: None),
+    )
+    monkeypatch.setattr(
+        material_assembly,
+        "engine",
+        SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+    )
+    monkeypatch.setattr(material_clinical, "configured", lambda: False)
+
+    ref_a = {
+        "institute_id": _REF_05["institute_id"],
+        "patient_id": "syn_fr_p01",
+        "visit_id": "syn_fr_v01",
+    }
+    case_key_a = CaseRef.from_mapping(ref_a).as_key()
+    monkeypatch.setattr(
+        service,
+        "collect_records",
+        lambda **_kwargs: [
+            {**ref_a, "record_id": ref_a["visit_id"], "scope": "final", "medical_text": "synthetic"}
+        ],
+    )
+    monkeypatch.setattr(service, "hydrate_records_with_medical_text", lambda records: records)
+
+    async def _fail_capture(*_args, **_kwargs):
+        raise case_material_snapshot.MaterialSnapshotError("material_capture_failed")
+
+    monkeypatch.setattr(case_material_capture, "obtain_for_batch", _fail_capture)
+
+    prev_items = [
+        _make_item(ref_a, _R1, "non_compliant"),
+        _make_item(ref_a, _R3_PAUSED, "not_executed"),
+    ]
+    prev_failures = [
+        {
+            **ref_a,
+            "record_id": ref_a["visit_id"],
+            "record_key": case_key_a,
+            "rule_id": _R2,
+            "rule_code": _R2,
+            "error_phase": "result_status",
+            "reason_code": "llm_timeout",
+            "error": "previous_attempt_timeout",
+        }
+    ]
+    job_id = str(uuid.uuid4())
+    now = datetime(2026, 12, 8, 16, 10, 0)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.insert().values(
+                id=job_id,
+                draft_id="sichuan-rule-library",
+                created_by="tester",
+                status="queued",
+                job_kind="leaf",
+                rule_code="LX0609",
+                rule_name="失败规则同ID补跑-取材失败",
+                scope="final",
+                created_at=now,
+                updated_at=now,
+                total_records=1,
+                record_ids_json=json.dumps([ref_a["visit_id"]]),
+                filters_json=json.dumps(
+                    {
+                        "rule_set_key": workspace.LUXIAN_0609_RULE_SET_KEY,
+                        "rule_set_version": workspace.RULE_SET_VERSION,
+                        "rule_ids": list(_ENABLED_RULES),
+                        "selected_rule_ids": list(_ENABLED_RULES),
+                        "scoped_customer_rule_ids": list(_ALL_RULES),
+                        "paused_customer_rule_ids": [_R3_PAUSED],
+                        "customer_rule_count": len(_ALL_RULES),
+                        "execution_rule_count": len(_ENABLED_RULES),
+                        "record_refs": [ref_a],
+                        "clinical_source": clinical_sources.legacy_snapshot(),
+                        "validation_mode": "programmatic",
+                        "run_mode": "parallel",
+                        FAILED_RULE_RETRY_FILTER_KEY: {
+                            "schema_version": FAILED_RULE_RETRY_SCHEMA_VERSION,
+                            "attempt": 1,
+                            "max_attempts": 3,
+                            "record_refs": [ref_a],
+                            "rule_ids": [_R2],
+                            "record_rule_map": {case_key_a: [_R2]},
+                        },
+                        LX0609_TASK_SETTINGS_FILTER_KEY: capture_luxian_0609_task_settings(
+                            resolve_mainline_rule_decision_settings(settings)
+                        ),
+                        LX0609_TASK_RUNTIME_FILTER_KEY: capture_luxian_0609_task_runtime(qc_service),
+                    },
+                    ensure_ascii=False,
+                ),
+                items_json=json.dumps(prev_items, ensure_ascii=False),
+                failed_records_json=json.dumps(prev_failures, ensure_ascii=False),
+                summary_json=json.dumps(
+                    {
+                        "total_records": 1,
+                        "execution_status": "partial_failed",
+                        "rule_results": [
+                            {"rule_code": _R1, "rule_name": f"合成规则-{_R1}", "total_records": 1},
+                            {"rule_code": _R2, "rule_name": f"合成规则-{_R2}", "total_records": 1},
+                            {"rule_code": _R3_PAUSED, "rule_name": f"合成规则-{_R3_PAUSED}", "total_records": 1},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+    async def _provider():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        job_id,
+        workspace=service,
+        qc_service_provider=_provider,
+    )
+
+    saved_job = service.get_batch_job(job_id=job_id)
+    assert saved_job is not None
+    assert saved_job["status"] == "failed"
+    summary = saved_job["summary"]
+    assert summary["material_failure"]["code"] == "material_capture_failed"
+    assert summary["material_failed_record_count"] == 1
+    assert summary["failed_rule_count"] == 1
+    assert len(saved_job["items"]) == 2
+    assert len(saved_job["failed_records"]) == 1
+    assert saved_job["failed_records"][0]["rule_id"] == _R2
+
+    # 旧结果与失败规则原因对医生端依然可读。
+    a_dto = service.build_latest_single_record_result_dto(
+        **ref_a,
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+        expected_rule_ids=_ALL_RULES,
+    )
+    assert a_dto["state"] == "ready"
+    assert a_dto["job_id"] == job_id
+    assert a_dto["is_complete"] is False
+    assert len(a_dto["items"]) == 2
+    assert a_dto["failed_rule_ids"] == [_R2]
+
