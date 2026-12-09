@@ -293,17 +293,86 @@ def run_gate_subprocess(
     )
 
 
+_EXTENDED_GATE_NAME = "extended_regression"
+_VALID_GATE_GROUPS = frozenset({"all", "core", "extended"})
+
+
+def _select_pr_no_model_gates(
+    *,
+    gate_group: str = "all",
+    shard_index: int = 1,
+    shard_count: int = 1,
+) -> tuple[GateSpec, ...] | str:
+    normalized_group = str(gate_group or "all").strip().lower()
+    if normalized_group not in _VALID_GATE_GROUPS:
+        return "unknown_gate_group"
+    if (
+        isinstance(shard_count, bool)
+        or isinstance(shard_index, bool)
+        or shard_count < 1
+        or shard_index < 1
+        or shard_index > shard_count
+    ):
+        return "invalid_shard"
+    if shard_count > 1 and normalized_group == "core":
+        return "invalid_shard"
+
+    selected: list[GateSpec] = []
+    for gate in _PR_NO_MODEL_GATES:
+        # core 自动覆盖全量 pr-no-model 清单中除 extended_regression 以外的全部常规门，避免新增门禁静默漏跑。
+        if normalized_group == "core" and gate.name == _EXTENDED_GATE_NAME:
+            continue
+        if normalized_group == "extended" and gate.name != _EXTENDED_GATE_NAME:
+            continue
+        if gate.name == _EXTENDED_GATE_NAME and shard_count > 1:
+            files = tuple(arg for arg in gate.args if arg.endswith(".py"))
+            sharded_files = tuple(
+                path for index, path in enumerate(files) if index % shard_count == shard_index - 1
+            )
+            if not sharded_files:
+                return "empty_shard"
+            selected.append(
+                GateSpec(
+                    name=f"{gate.name}_shard_{shard_index}_of_{shard_count}",
+                    args=(
+                        *_PYTEST_PREFIX,
+                        *_parallel_args(),
+                        *sharded_files,
+                        "-k",
+                        "not endpoint",
+                    ),
+                    timeout_seconds=gate.timeout_seconds,
+                )
+            )
+            continue
+        selected.append(gate)
+    return tuple(selected)
+
+
 def run_luxian_0609_quality_gate(
     *,
     profile: str,
     command_runner: CommandRunner,
+    gate_group: str = "all",
+    shard_index: int = 1,
+    shard_count: int = 1,
+    fail_fast: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """运行一个质量门 profile，返回仅含安全指标的摘要和进程退出码。"""
 
     normalized = str(profile or "").strip().lower()
     if normalized == PROFILE_PR_NO_MODEL:
-        selected_gates = _PR_NO_MODEL_GATES
+        resolved = _select_pr_no_model_gates(
+            gate_group=gate_group,
+            shard_index=shard_index,
+            shard_count=shard_count,
+        )
+        if isinstance(resolved, str):
+            return _configuration_error(normalized, resolved)
+        selected_gates = resolved
     elif normalized == PROFILE_ACCEPTED_GOLDEN:
+        if str(gate_group or "all").strip().lower() != "all" or shard_count != 1 or shard_index != 1:
+            return _configuration_error(normalized, "unsupported_profile_options")
         selected_gates = _ACCEPTED_GOLDEN_GATES
     else:
         return _configuration_error(normalized, "unknown_profile")
@@ -352,6 +421,8 @@ def run_luxian_0609_quality_gate(
                 },
             }
         )
+        if fail_fast and not passed:
+            break
 
     if environment_unavailable:
         exit_code = EXIT_ENVIRONMENT_UNAVAILABLE
@@ -387,9 +458,38 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="显式选择零模型快速门；等价于 pr-no-model profile",
     )
+    parser.add_argument(
+        "--gate-group",
+        default="all",
+        choices=("all", "core", "extended"),
+        help="选择 pr-no-model 门禁分组：all（默认全量）、core（核心快速门）或 extended（扩展回归）",
+    )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=1,
+        help="扩展回归分片序号（从 1 开始），需与 --shard-count 搭配使用",
+    )
+    parser.add_argument(
+        "--shard-count",
+        type=int,
+        default=1,
+        help="扩展回归分片总数（默认 1 不分片）",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="首个门禁失败后立即终止，避免继续消耗 runner 时间",
+    )
     args = parser.parse_args(argv)
-    if (args.changed or args.no_model) and args.profile != PROFILE_PR_NO_MODEL:
-        parser.error("--changed/--no-model only support pr-no-model profile")
+    if (
+        args.changed
+        or args.no_model
+        or args.gate_group != "all"
+        or args.shard_count != 1
+        or args.shard_index != 1
+    ) and args.profile != PROFILE_PR_NO_MODEL:
+        parser.error("pr-no-model options only support pr-no-model profile")
     return args
 
 
@@ -398,6 +498,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary, exit_code = run_luxian_0609_quality_gate(
         profile=args.profile,
         command_runner=run_gate_subprocess,
+        gate_group=args.gate_group,
+        shard_index=args.shard_index,
+        shard_count=args.shard_count,
+        fail_fast=args.fail_fast,
     )
     print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     return exit_code

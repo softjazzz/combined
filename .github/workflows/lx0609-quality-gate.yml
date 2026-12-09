@@ -6,21 +6,31 @@ name: LX0609 Quality Gate - medqc-web
 # 且其触发分支（main/develop）在本仓库远端不存在。
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [master, push-fix-clean, codex/business-agent-integration]
     paths:
       - 'apps/medqc-web/backend/**'
       - '.github/workflows/lx0609-quality-gate.yml'
   push:
-    branches: [master, push-fix-clean, 'codex/**']
+    # 仅集成基线分支监听 push；codex/* 开发分支由 pull_request 事件负责，避免草稿期跑重门禁或 Ready 后双跑。
+    branches: [master, push-fix-clean, codex/business-agent-integration]
     paths:
       - 'apps/medqc-web/backend/**'
       - '.github/workflows/lx0609-quality-gate.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
-  lx0609-quality-gate:
+  # 快层门禁（~1 分钟）：Draft 与 Ready PR 每次推送均运行，先跑核心合同/执行器/聚合门并快速失败。
+  lx0609-core-gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: apps/medqc-web/backend
@@ -33,15 +43,46 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: apps/medqc-web/backend/requirements.txt
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-xdist==3.5.0
+        run: python -m pip install -r requirements.txt pytest pytest-xdist==3.5.0
 
-      - name: LX0609 no-model quality gate
+      - name: LX0609 no-model core gates (fast fail)
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         # OS 层隔离覆盖 Python/native libpq 及子进程；门禁仍强制使用临时 SQLite。
-        run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" scripts/run_luxian_0609_quality_gate.py --profile pr-no-model
+        run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" scripts/run_luxian_0609_quality_gate.py --profile pr-no-model --gate-group core --fail-fast
+
+  # 全量扩展回归（3 分片并行，~1.5-2 分钟）：Draft PR 跳过，点击 Ready for review 或合并前必跑。
+  lx0609-extended-regression:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3]
+    defaults:
+      run:
+        working-directory: apps/medqc-web/backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: apps/medqc-web/backend/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest pytest-xdist==3.5.0
+
+      - name: LX0609 no-model extended regression (shard ${{ matrix.shard }}/3)
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" scripts/run_luxian_0609_quality_gate.py --profile pr-no-model --gate-group extended --shard-index ${{ matrix.shard }} --shard-count 3 --fail-fast

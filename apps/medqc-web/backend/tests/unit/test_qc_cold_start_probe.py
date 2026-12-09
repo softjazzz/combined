@@ -125,7 +125,10 @@ def test_ci_runs_request_audit_in_offline_mode_for_review_branch():
         "codex/strata-review-base-20261031"
         in workflow["on"]["pull_request"]["branches"]
     )
-    assert "codex/**" in workflow["on"]["push"]["branches"]
+    push_branches = workflow["on"]["push"]["branches"]
+    assert "codex/business-agent-integration" in push_branches
+    assert "codex/strata-review-base-20261031" in push_branches
+    assert "codex/**" not in push_branches
     job = workflow["jobs"]["qc-scheduler-isolation"]
     assert job["env"]["MEDQC_ALLOW_REAL_LLM"] == "0"
     steps = [
