@@ -770,7 +770,9 @@ def parse_opinions(
                     "unexpected role text",
                     position,
                     "",
-                    "非 ordinary 且 present 时 opinion_quotes 与 feedback_quotes 均须为空数组",
+                    "请先根据这篇原文重新核对 scope 和 suggestion_state。"
+                    "仅当 scope=ordinary 且 suggestion_state=present 时，填写本篇的意见引文，并按原文填写反馈引文。"
+                    "其他组合的两个引文数组都必须是 []。",
                 ))
         output[ref] = item
     for ref in sources:
@@ -1105,7 +1107,15 @@ async def _check_disposition_chunk(
                 stage == "opinion"
                 and isinstance(error, _ReviewViolation)
                 and allow_split_fallback
-                and len(documents) >= _SPLIT_FALLBACK_MIN_DOCS
+                and (
+                    len(documents) >= _SPLIT_FALLBACK_MIN_DOCS
+                    or (
+                        len(documents) == 2
+                        and calls >= _OPINION_ATTEMPTS
+                        and bool(error.issues)
+                        and all(issue.reason == "unexpected role text" for issue in error.issues)
+                    )
+                )
                 and follow_up_fits(llm_client)
             ):
                 return await split_isolate(calls)
