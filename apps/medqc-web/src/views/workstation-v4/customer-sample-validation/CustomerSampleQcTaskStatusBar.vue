@@ -15,10 +15,7 @@
       <div class="qc-task-status__layout">
         <div class="qc-task-status__header">
           <div class="qc-task-status__heading">
-            <span
-              class="qc-task-status__indicator"
-              aria-hidden="true"
-            />
+            <span class="qc-task-status__indicator" aria-hidden="true" />
             <div class="qc-task-status__title">
               <div>
                 <strong>{{ presentation?.statusTitle }}</strong>
@@ -56,16 +53,8 @@
             >
               停止质控
             </a-button>
-            <a-dropdown
-              v-if="task.status === 'completed' && !task.read_only"
-              placement="topRight"
-            >
-              <a-button
-                size="small"
-                data-testid="qc-task-more-actions"
-              >
-                更多
-              </a-button>
+            <a-dropdown v-if="task.status === 'completed' && !task.read_only" placement="topRight">
+              <a-button size="small" data-testid="qc-task-more-actions"> 更多 </a-button>
               <template #overlay>
                 <a-menu>
                   <a-menu-item
@@ -132,10 +121,7 @@
             <i :style="{ width: `${presentation.progressPercent}%` }" />
           </div>
 
-          <div
-            v-if="presentation?.isRunning"
-            class="qc-task-status__progress-detail"
-          >
+          <div v-if="presentation?.isRunning" class="qc-task-status__progress-detail">
             <strong>
               {{
                 presentation.progressPercent > 0
@@ -163,10 +149,7 @@
               }}
             </div>
             <div class="qc-task-status__live-result-content">
-              <Transition
-                name="qc-live-result"
-                mode="out-in"
-              >
+              <Transition name="qc-live-result" mode="out-in">
                 <div
                   v-if="currentLiveResult"
                   :key="currentLiveResult.key"
@@ -190,9 +173,9 @@
                 >
                   {{
                     presentation.liveExecutionPhase?.text ||
-                      (confirmedResultsOnly && presentation.resultCount > 0
-                        ? `质控执行中，已回写 ${presentation.resultCount} 条结果`
-                        : '等待首条质控结果回写…')
+                    (confirmedResultsOnly && presentation.resultCount > 0
+                      ? `质控执行中，已回写 ${presentation.resultCount} 条结果`
+                      : '等待首条质控结果回写…')
                   }}
                 </div>
               </Transition>
@@ -209,6 +192,13 @@
               <span>{{ presentation?.recordProgressText }}</span>
               <span>{{ presentation?.resultProgressText }}</span>
               <span>{{ presentation?.scopeText }}</span>
+              <span
+                v-if="presentation?.retryMaterialFailureText"
+                class="qc-task-status__diagnostic-warning"
+                data-testid="qc-task-retry-material-failure"
+              >
+                {{ presentation.retryMaterialFailureText }}
+              </span>
               <span
                 v-if="presentation?.diagnosticRuleFailureCount"
                 class="qc-task-status__diagnostic-warning"
@@ -228,11 +218,7 @@
                 class="qc-task-status__chips qc-task-status__chips--attention"
                 data-testid="qc-task-attention-statuses"
               >
-                <span
-                  v-for="chip in attentionStatusChips"
-                  :key="chip.key"
-                  :class="chip.className"
-                >
+                <span v-for="chip in attentionStatusChips" :key="chip.key" :class="chip.className">
                   {{ chip.label }} <strong>{{ chip.value }}</strong>
                 </span>
               </div>
@@ -242,11 +228,7 @@
                 data-testid="qc-task-other-statuses"
               >
                 <span>其他结果</span>
-                <span
-                  v-for="chip in neutralStatusChips"
-                  :key="chip.key"
-                  :class="chip.className"
-                >
+                <span v-for="chip in neutralStatusChips" :key="chip.key" :class="chip.className">
                   {{ chip.label }} <strong>{{ chip.value }}</strong>
                 </span>
               </div>

@@ -54,6 +54,7 @@ export type BatchJobPresentation = {
   statusCounts: Record<string, number>
   statusChips: BatchJobStatusChip[]
   diagnosticRuleFailureCount: number
+  retryMaterialFailureText: string
   liveResultLines: BatchJobLiveResult[]
   liveExecutionPhase: BatchJobExecutionPhase | null
   overviewText: string
@@ -479,23 +480,43 @@ export function buildBatchJobPresentation(
   const hasMixedRecordBreakdown =
     (materialFailedRecordCount ?? 0) > 0 || (partialRecordCount ?? 0) > 0
 
+  const retryMaterialFailure =
+    summary.failed_rule_retry_material_failure &&
+    typeof summary.failed_rule_retry_material_failure === 'object'
+      ? (summary.failed_rule_retry_material_failure as Record<string, unknown>)
+      : null
+  const retryMaterialAttemptedCount = numeric(retryMaterialFailure?.attempted_item_count)
+  const isRetryMaterialFailureWithPreservedResults = Boolean(
+    retryMaterialFailure &&
+      retryMaterialFailure.preserved_results_readable !== false &&
+      (retryMaterialAttemptedCount > 0 || (materialFailedRecordCount ?? 0) > 0),
+  )
+
   const partialFailure =
     normalizedStatus === 'failed' &&
     !autoRetryRecovered &&
     (summary.execution_status === 'partial_failed' ||
       ((materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0))
   const failedRuleCount = numeric(summary.failed_rule_count)
+  const retryMaterialFailureText =
+    normalizedStatus === 'failed' &&
+    !autoRetryRecovered &&
+    isRetryMaterialFailureWithPreservedResults
+      ? `本次补跑 ${retryMaterialAttemptedCount || failedRuleCount || 1} 项，取材失败，原有结果可查看。`
+      : ''
   const executionFailureText =
     normalizedStatus === 'failed' &&
     !autoRetryRecovered &&
     (failedRuleCount > 0 || (materialFailedRecordCount ?? 0) > 0)
-      ? (materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0
-        ? `${materialFailedRecordCount} 份病历取材失败${failedRuleCount > 0 ? `，另有 ${failedRuleCount} 项规则执行未完成` : ''}，已完成的 ${executableResultCount ?? resultCount} 项结果仍可查看。`
-        : partialFailure
-          ? `${failedRuleCount} 项质控执行未完成，已完成的 ${numeric(summary.completed_rule_count)} 条结果仍可查看。`
-          : failedRuleCount > 0
-            ? `${failedRuleCount} 项质控执行未完成，本次未形成可交付的判定。`
-            : `${materialFailedRecordCount} 份病历取材失败，本次未形成可交付的判定。`
+      ? retryMaterialFailureText
+        ? retryMaterialFailureText
+        : (materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0
+          ? `${materialFailedRecordCount} 份病历取材失败${failedRuleCount > 0 ? `，另有 ${failedRuleCount} 项规则执行未完成` : ''}，已完成的 ${executableResultCount ?? resultCount} 项结果仍可查看。`
+          : partialFailure
+            ? `${failedRuleCount} 项质控执行未完成，已完成的 ${numeric(summary.completed_rule_count)} 条结果仍可查看。`
+            : failedRuleCount > 0
+              ? `${failedRuleCount} 项质控执行未完成，本次未形成可交付的判定。`
+              : `${materialFailedRecordCount} 份病历取材失败，本次未形成可交付的判定。`
       : ''
   const statusLabel = automaticRetrying
     ? '自动补跑中'
@@ -539,9 +560,11 @@ export function buildBatchJobPresentation(
   const recordText = recordCount > 0 ? `${recordCount} 份病历` : '病历数未返回'
   const mixedRecordParts: string[] = []
   if (hasMixedRecordBreakdown) {
-    mixedRecordParts.push(`完整 ${Math.min(completeRecordCount, recordCount)} 份`)
+    if (!isRetryMaterialFailureWithPreservedResults || completeRecordCount > 0) {
+      mixedRecordParts.push(`完整 ${Math.min(completeRecordCount, recordCount)} 份`)
+    }
     if ((partialRecordCount ?? 0) > 0) mixedRecordParts.push(`部分完成 ${partialRecordCount} 份`)
-    if ((materialFailedRecordCount ?? 0) > 0) {
+    if (!isRetryMaterialFailureWithPreservedResults && (materialFailedRecordCount ?? 0) > 0) {
       mixedRecordParts.push(`取材失败 ${materialFailedRecordCount} 份`)
     }
   }
@@ -647,6 +670,7 @@ export function buildBatchJobPresentation(
     statusCounts,
     statusChips,
     diagnosticRuleFailureCount,
+    retryMaterialFailureText,
     liveResultLines: resolveLiveResultLines(job, options),
     liveExecutionPhase: resolveLiveExecutionPhase(job),
     overviewText,

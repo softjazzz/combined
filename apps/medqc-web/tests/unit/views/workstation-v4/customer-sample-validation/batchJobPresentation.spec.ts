@@ -668,4 +668,52 @@ describe('batchJobPresentation', () => {
     expect(formatBatchJobDateTime(undefined)).toBe('未返回时间')
     expect(formatBatchJobDateTime('not-a-date')).toBe('not-a-date')
   })
+
+  it('同任务失败规则补跑遇取材失败时将合并病例结果与本次补跑失败分行展示，不用1条补跑作分母也不重复计数', () => {
+    const model = buildBatchJobPresentation(
+      buildJob({
+        status: 'failed',
+        total_records: 1,
+        customer_rule_count: 3,
+        execution_rule_count: 2,
+        record_ids: ['syn_fr_v01'],
+        progress: { processed_records: 1, total_records: 1, step_key: 'failed' },
+        summary: {
+          ...buildJob().summary!,
+          total_records: 1,
+          success_count: 0,
+          failed_count: 1,
+          complete_record_count: 0,
+          partial_record_count: 1,
+          material_failed_record_count: 1,
+          customer_rule_count: 3,
+          execution_rule_count: 2,
+          completed_rule_count: 2,
+          executable_result_count: 1,
+          confirmed_issue_count: 1,
+          failed_rule_count: 1,
+          execution_status: 'partial_failed',
+          material_failure: {
+            code: 'material_capture_failed',
+            stage: 'material_capture',
+            message: '病历资料准备失败。',
+          },
+          failed_rule_retry_material_failure: {
+            attempted_item_count: 1,
+            material_failed_record_count: 1,
+            preserved_results_readable: true,
+          },
+          progress: { processed_records: 1, total_records: 1, step_key: 'failed' },
+        },
+      }),
+    )
+
+    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.recordProgressText).toBe('病历进度：已处理 1 / 1 份（部分完成 1 份）')
+    expect(model.recordProgressText).not.toContain('取材失败')
+    expect(model.resultProgressText).toContain('正式启用 2 条：已返回 1 / 2 项')
+    expect(model.resultProgressText).not.toContain('2 / 1')
+    expect(model.resultProgressText).not.toContain('2/1')
+    expect(model.phaseText).toContain('本次补跑 1 项，取材失败，原有结果可查看。')
+  })
 })

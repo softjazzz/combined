@@ -185,6 +185,11 @@ export interface SichuanBatchJobSummary {
   execution_error?: { reason_code: string; error_category: string; retryable: boolean }
   material_failure?: { code: string; stage: 'material_capture'; message: string }
   material_failed_record_count?: number
+  failed_rule_retry_material_failure?: {
+    attempted_item_count?: number
+    material_failed_record_count?: number
+    preserved_results_readable?: boolean
+  }
   result_count?: number
   first_result_latency?: number
   total_records: number

@@ -4667,6 +4667,34 @@ async def run_sichuan_workspace_batch_job(
                 preserved_failures,
                 extra_material_failures=material_failures if merge_retry_history else (),
             )
+            if merge_retry_history:
+                # 合并结果分母使用原任务冻结规则范围，不拿本次补跑子集作分母；
+                # 另附本次补跑取材失败结构，供前端与病例合并结果分行展示。
+                original_customer_rule_count = (
+                    len(filters.get("scoped_customer_rule_ids") or [])
+                    or int(filters.get("customer_rule_count") or 0)
+                    or len(output_rule_ids)
+                )
+                original_execution_rule_count = (
+                    len(filters.get("rule_ids") or [])
+                    or int(filters.get("execution_rule_count") or 0)
+                    or len(rule_ids)
+                )
+                retry_attempted_item_count = sum(
+                    len(rules)
+                    for rules in (failed_rule_retry_scope.get("record_rule_map") or {}).values()
+                    if isinstance(rules, (list, tuple))
+                ) or len(rule_ids)
+                material_failure_extra_summary = {
+                    **material_failure_extra_summary,
+                    "customer_rule_count": original_customer_rule_count,
+                    "execution_rule_count": original_execution_rule_count,
+                    "failed_rule_retry_material_failure": {
+                        "attempted_item_count": retry_attempted_item_count,
+                        "material_failed_record_count": accounting["material_failed_record_count"],
+                        "preserved_results_readable": bool(preserved_items),
+                    },
+                }
             material_failure_progress = {
                 **_record_runtime_progress(total_records),
                 "step_key": "failed",

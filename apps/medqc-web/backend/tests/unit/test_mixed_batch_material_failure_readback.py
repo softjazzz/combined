@@ -1330,6 +1330,16 @@ async def test_failed_rule_retry_material_failure_counts_blocked_case_and_preser
     assert summary["material_failure"]["code"] == "material_capture_failed"
     assert summary["material_failed_record_count"] == 1
     assert summary["failed_rule_count"] == 1
+    # 合并结果分母保留原任务冻结范围（清单 3 条、可执行 2 条），不用本次 1 条补跑作分母。
+    assert summary["customer_rule_count"] == 3
+    assert summary["execution_rule_count"] == 2
+    assert summary["completed_rule_count"] == 2
+    assert summary["executable_result_count"] == 1
+    assert summary["failed_rule_retry_material_failure"] == {
+        "attempted_item_count": 1,
+        "material_failed_record_count": 1,
+        "preserved_results_readable": True,
+    }
     assert len(saved_job["items"]) == 2
     assert len(saved_job["failed_records"]) == 1
     assert saved_job["failed_records"][0]["rule_id"] == _R2
