@@ -2406,8 +2406,14 @@ async def run_sichuan_workspace_batch_job(
             *,
             processed_records_count: int,
             final: bool = False,
+            material_blocked_record_ids: Sequence[str] = (),
         ) -> List[Dict[str, Any]]:
             effective_total_records = total_records if final else max(0, processed_records_count)
+            normalized_material_blocked = {
+                str(key or "").strip()
+                for key in material_blocked_record_ids
+                if str(key or "").strip()
+            }
             rule_results_snapshot: List[Dict[str, Any]] = []
             for rule_index, rule_id in enumerate(output_rule_ids):
                 state = output_rule_states[rule_id]
@@ -2418,6 +2424,14 @@ async def run_sichuan_workspace_batch_job(
                     for item in rule_failed
                     if str(item.get("record_key") or item.get("record_id") or "").strip()
                 }
+                saved_record_ids_for_rule = {
+                    str(item.get("record_key") or item.get("record_id") or "").strip()
+                    for item in rule_items
+                    if str(item.get("record_key") or item.get("record_id") or "").strip()
+                } - rule_failed_record_ids
+                blocked_record_ids_for_rule = (
+                    normalized_material_blocked - saved_record_ids_for_rule - rule_failed_record_ids
+                )
                 confirmed_record_ids = {
                     str(item.get("record_key") or item.get("record_id") or "")
                     for item in rule_items
@@ -2461,26 +2475,45 @@ async def run_sichuan_workspace_batch_job(
                     data_gap_record_ids_for_rule, rejected_record_ids_for_rule,
                     not_applicable_record_ids_for_rule, rule_failed_record_ids,
                 )
-                rule_summary = {
-                    "total_records": effective_total_records,
-                    "success_count": max(0, effective_total_records - len(rule_failed)),
-                    "failed_count": len(rule_failed),
-                    "issue_records": len(confirmed_record_ids),
-                    "uncertain_records": len(uncertain_record_ids_for_rule),
-                    "data_quality_gap_records": len(data_gap_record_ids_for_rule),
-                    "rejected_by_system_records": len(rejected_record_ids_for_rule),
-                    "not_applicable_records": len(not_applicable_record_ids_for_rule),
-                    "compliant_records": max(
+                if use_luxian_customer_results:
+                    # LX0609 全量保存模式：逐规则成功与合规严格按本规则实际保存的病例结果统计，取材阻断（零结果）不计入。
+                    rule_success_count = len(saved_record_ids_for_rule)
+                    compliant_count = len(
+                        saved_record_ids_for_rule
+                        - confirmed_record_ids
+                        - uncertain_record_ids_for_rule
+                        - data_gap_record_ids_for_rule
+                        - rejected_record_ids_for_rule
+                        - not_applicable_record_ids_for_rule
+                        - not_executed_record_ids_for_rule
+                    )
+                else:
+                    # 普通自定义规则仅保存问题与状态项、合规明细可省略：按实际执行病例数扣除规则失败与取材阻断计算。
+                    rule_success_count = max(
                         0,
-                        effective_total_records
-                        - len(rule_failed)
+                        effective_total_records - len(rule_failed) - len(blocked_record_ids_for_rule),
+                    )
+                    compliant_count = max(
+                        0,
+                        rule_success_count
                         - len(confirmed_record_ids)
                         - len(uncertain_record_ids_for_rule)
                         - len(data_gap_record_ids_for_rule)
                         - len(rejected_record_ids_for_rule)
                         - len(not_applicable_record_ids_for_rule)
                         - len(not_executed_record_ids_for_rule),
-                    ),
+                    )
+                rule_summary = {
+                    "total_records": effective_total_records,
+                    "success_count": rule_success_count,
+                    "failed_count": len(rule_failed),
+                    "material_blocked_records": len(blocked_record_ids_for_rule),
+                    "issue_records": len(confirmed_record_ids),
+                    "uncertain_records": len(uncertain_record_ids_for_rule),
+                    "data_quality_gap_records": len(data_gap_record_ids_for_rule),
+                    "rejected_by_system_records": len(rejected_record_ids_for_rule),
+                    "not_applicable_records": len(not_applicable_record_ids_for_rule),
+                    "compliant_records": compliant_count,
                     "total_tokens": int(state.get("total_tokens") or 0),
                     "total_processing_time": float(state.get("total_processing_time") or 0.0),
                 }
@@ -2503,6 +2536,7 @@ async def run_sichuan_workspace_batch_job(
                         "total_records": rule_summary["total_records"],
                         "success_count": rule_summary["success_count"],
                         "failed_count": rule_summary["failed_count"],
+                        "material_blocked_records": rule_summary["material_blocked_records"],
                         "issue_records": rule_summary["issue_records"],
                         "uncertain_records": rule_summary["uncertain_records"],
                         "data_quality_gap_records": rule_summary["data_quality_gap_records"],
@@ -4485,16 +4519,112 @@ async def run_sichuan_workspace_batch_job(
         await progress_writer.drain()
         await progress_writer.close_and_drain(drop_pending=True)
 
+        def _build_batch_accounting_counts(
+            batch_items: Sequence[Dict[str, Any]],
+            batch_failures: Sequence[Dict[str, Any]],
+            *,
+            extra_material_failures: Sequence[Dict[str, Any]] = (),
+        ) -> Dict[str, int]:
+            item_record_keys: set[str] = set()
+            executable_result_count = 0
+            confirmed_issue_count = 0
+            for item in batch_items:
+                if not isinstance(item, dict):
+                    continue
+                ref = CaseRef.from_mapping(item)
+                key = ref.as_key() if all(ref) else str(item.get("record_key") or item.get("record_id") or "").strip()
+                if key:
+                    item_record_keys.add(key)
+                status = str(
+                    item.get("status")
+                    or item.get("result_status")
+                    or item.get("display_status")
+                    or ""
+                ).strip().lower()
+                if status and status != "not_executed":
+                    executable_result_count += 1
+                if status == "non_compliant":
+                    confirmed_issue_count += 1
+
+            rule_failed_record_keys: set[str] = set()
+            material_failed_record_keys: set[str] = set()
+            keyless_material_failures = 0
+            rule_failure_count = 0
+            for row in batch_failures:
+                if not isinstance(row, dict):
+                    continue
+                ref = CaseRef.from_mapping(row)
+                key = ref.as_key() if all(ref) else str(row.get("record_key") or row.get("record_id") or "").strip()
+                is_material = row.get("error_phase") == "material_capture" and not row.get("rule_id")
+                if is_material:
+                    if key:
+                        material_failed_record_keys.add(key)
+                    else:
+                        keyless_material_failures += 1
+                else:
+                    if row.get("rule_id"):
+                        rule_failure_count += 1
+                    if key:
+                        rule_failed_record_keys.add(key)
+
+            for row in extra_material_failures:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("error_phase") != "material_capture" or row.get("rule_id"):
+                    continue
+                ref = CaseRef.from_mapping(row)
+                key = ref.as_key() if all(ref) else str(row.get("record_key") or row.get("record_id") or "").strip()
+                if key:
+                    material_failed_record_keys.add(key)
+                else:
+                    keyless_material_failures += 1
+
+            failed_any_keys = rule_failed_record_keys | material_failed_record_keys
+            complete_record_count = len(item_record_keys - failed_any_keys)
+            partial_record_count = len(item_record_keys & rule_failed_record_keys)
+            return {
+                "complete_record_count": complete_record_count,
+                "partial_record_count": partial_record_count,
+                "material_failed_record_count": len(material_failed_record_keys) + keyless_material_failures,
+                "executable_result_count": executable_result_count,
+                "confirmed_issue_count": confirmed_issue_count,
+                "failed_rule_count": rule_failure_count,
+                "completed_rule_count": len(batch_items),
+                "execution_rule_count": len(rule_ids),
+                "customer_rule_count": len(output_rule_ids),
+            }
+
         if material_failures:
             from .material_admission import safe_material_failure
             failure = safe_material_failure(material_failures[0]["error"])
             preserved_items, preserved_failures = all_items, all_failed_records
             material_failure_total_records = total_records
             material_failure_extra_summary: Dict[str, Any] = {}
+            material_blocked_keys = [
+                str(row.get("record_key") or row.get("record_id") or "").strip()
+                for row in material_failures
+                if isinstance(row, dict)
+            ]
             if merge_retry_history:
                 preserved_items, preserved_failures = merge_failed_rule_retry_results(
                     base_items=retry_base_items, base_failures=retry_base_failures,
                     retry_items=all_items, retry_failures=[row for row in all_failed_records if row.get("error_phase") != "material_capture"])
+                material_failure_total_records = int(
+                    retry_base_summary.get("total_records")
+                    or current.get("total_records")
+                    or total_records
+                )
+                material_failure_rule_results = merge_failed_rule_retry_rule_results(
+                    base_rule_results=list(retry_base_summary.get("rule_results") or []),
+                    retry_rule_results=_build_rule_results_snapshot(
+                        processed_records_count=total_records,
+                        final=True,
+                        material_blocked_record_ids=material_blocked_keys,
+                    ),
+                    merged_items=preserved_items,
+                    merged_failures=[*preserved_failures, *material_failures],
+                    total_records=material_failure_total_records,
+                )
             elif is_unprocessed_record_retry:
                 preserved_items = [*unprocessed_base_items, *all_items]
                 preserved_failures = [*unprocessed_base_failures, *all_failed_records]
@@ -4504,13 +4634,13 @@ async def run_sichuan_workspace_batch_job(
                     retry_rule_results=_build_rule_results_snapshot(
                         processed_records_count=total_records,
                         final=True,
+                        material_blocked_record_ids=material_blocked_keys,
                     ),
                     merged_items=preserved_items,
                     merged_failures=preserved_failures,
                     total_records=material_failure_total_records,
                 )
                 material_failure_extra_summary = {
-                    "rule_results": material_failure_rule_results,
                     "total_records": material_failure_total_records,
                     "execution_record_count": total_records,
                     "result_record_count": material_failure_total_records,
@@ -4525,19 +4655,99 @@ async def run_sichuan_workspace_batch_job(
                 }
                 if case_material_provenance:
                     material_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
+            else:
+                material_failure_rule_results = _build_rule_results_snapshot(
+                    processed_records_count=total_records,
+                    final=True,
+                    material_blocked_record_ids=material_blocked_keys,
+                )
+
+            accounting = _build_batch_accounting_counts(
+                preserved_items,
+                preserved_failures,
+                extra_material_failures=material_failures if merge_retry_history else (),
+            )
+            if merge_retry_history:
+                # 合并结果分母使用原任务冻结规则范围，不拿本次补跑子集作分母；
+                # 另附本次补跑取材失败结构，供前端与病例合并结果分行展示。
+                original_customer_rule_count = (
+                    len(filters.get("scoped_customer_rule_ids") or [])
+                    or int(filters.get("customer_rule_count") or 0)
+                    or len(output_rule_ids)
+                )
+                original_execution_rule_count = (
+                    len(filters.get("rule_ids") or [])
+                    or int(filters.get("execution_rule_count") or 0)
+                    or len(rule_ids)
+                )
+                retry_attempted_item_count = sum(
+                    len(rules)
+                    for rules in (failed_rule_retry_scope.get("record_rule_map") or {}).values()
+                    if isinstance(rules, (list, tuple))
+                ) or len(rule_ids)
+                material_failure_extra_summary = {
+                    **material_failure_extra_summary,
+                    "customer_rule_count": original_customer_rule_count,
+                    "execution_rule_count": original_execution_rule_count,
+                    "failed_rule_retry_material_failure": {
+                        "attempted_item_count": retry_attempted_item_count,
+                        "material_failed_record_count": accounting["material_failed_record_count"],
+                        "preserved_results_readable": bool(preserved_items),
+                    },
+                }
+            material_failure_progress = {
+                **_record_runtime_progress(total_records),
+                "step_key": "failed",
+                "rule_index": len(material_executed_rules),
+                "rule_count": total_rules,
+                "processed_rule_count": len(material_executed_rules),
+                "processed_records": total_records,
+                "total_records": material_failure_total_records,
+            }
+            material_failure_summary = {
+                **_build_progress_patch(total_records),
+                "total_records": material_failure_total_records,
+                "success_count": accounting["complete_record_count"],
+                "failed_count": max(
+                    0,
+                    material_failure_total_records - accounting["complete_record_count"],
+                ),
+                "rule_results": material_failure_rule_results,
+                "material_failure": failure,
+                "processed_rule_count": len(material_executed_rules),
+                "execution_status": "partial_failed" if preserved_items else "failed",
+                "failed_rule_ids": sorted({
+                    str(row.get("rule_id") or "").strip().upper()
+                    for row in preserved_failures
+                    if isinstance(row, dict)
+                    and row.get("rule_id")
+                    and row.get("error_phase") != "material_capture"
+                }),
+                "automatic_failed_rule_retry": {"status": "not_retryable", "should_retry": False},
+                "progress": material_failure_progress,
+                **accounting,
+                **material_failure_extra_summary,
+            }
+            if use_luxian_customer_results and preserved_items and not merge_retry_history:
+                # 混合批次按病例粒度为本批完整病例落 Canonical 信封，同时保留
+                # 失败任务状态、取材失败标记与已保存部分结果，不连累同批已完成病例。
+                with diagnostic_capture.result_scope() if diagnostic_capture else nullcontext():
+                    workspace.complete_batch_job(
+                        job_id=job_id,
+                        **attempt_kwargs,
+                        summary=material_failure_summary,
+                        items=preserved_items,
+                        failed_records=preserved_failures,
+                        error_message=failure["code"],
+                    )
+                return
             workspace.update_batch_job_progress(
                 job_id=job_id, **attempt_kwargs, step_key="failed",
                 rule_index=len(material_executed_rules), rule_count=total_rules,
                 processed_records=total_records, total_records=material_failure_total_records,
                 items=preserved_items, failed_records=preserved_failures,
-                summary_patch={**_build_progress_patch(total_records),
-                    "material_failure": failure, "material_failed_record_count": len(material_failures),
-                    "processed_rule_count": len(material_executed_rules),
-                    "failed_rule_count": sum(bool(row.get("rule_id")) for row in preserved_failures),
-                    "automatic_failed_rule_retry": {"status": "not_retryable", "should_retry": False},
-                    **material_failure_extra_summary},
-                progress_patch={**_record_runtime_progress(total_records),
-                                "processed_rule_count": len(material_executed_rules)})
+                summary_patch=material_failure_summary,
+                progress_patch=material_failure_progress)
             raise SafeExecutionError(failure["code"]) from None
 
         rule_results = _build_rule_results_snapshot(
@@ -4871,12 +5081,19 @@ async def run_sichuan_workspace_batch_job(
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         if use_luxian_customer_results:
+            normal_accounting = _build_batch_accounting_counts(all_items, all_failed_records)
             summary.update({
                 "execution_status": (
                     "partial_failed" if all_items else "failed"
                 ) if all_failed_records else "completed",
                 "completed_rule_count": len(all_items),
                 "failed_rule_count": len(all_failed_records),
+                "complete_record_count": normal_accounting["complete_record_count"],
+                "partial_record_count": normal_accounting["partial_record_count"],
+                "material_failed_record_count": normal_accounting["material_failed_record_count"],
+                "executable_result_count": normal_accounting["executable_result_count"],
+                "confirmed_issue_count": normal_accounting["confirmed_issue_count"],
+                "customer_rule_count": normal_accounting["customer_rule_count"],
                 "failed_rule_ids": sorted({
                     str(item.get("rule_id") or "").strip().upper()
                     for item in all_failed_records

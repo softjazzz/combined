@@ -79,6 +79,34 @@ def _record_material_preparation_failure(
     return {"reason_code": reason, "failure_stage": failure_stage}
 
 
+def _is_valid_material_capture_failure(entry: Any) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    reason = entry.get("reason_code", entry.get("error"))
+    stage = entry.get("material_failure_stage")
+    return bool(
+        entry.get("error_phase") == "material_capture"
+        and isinstance(reason, str)
+        and reason in MATERIAL_PREPARATION_FAILURE_CODES
+        and stage in (None, "capture")
+        and not entry.get("rule_id")
+        and not entry.get("rule_code")
+    )
+
+
+def _is_material_failure_terminated(summary: Any, failures: list[Any]) -> bool:
+    """仅认 Worker 因同批病例取材失败而终结的失败任务，不放行任意缺摘要任务。"""
+    if not isinstance(summary, Mapping):
+        return False
+    material_failure = summary.get("material_failure")
+    if not isinstance(material_failure, Mapping):
+        return False
+    code = material_failure.get("code")
+    if not isinstance(code, str) or code not in MATERIAL_PREPARATION_FAILURE_CODES:
+        return False
+    return any(_is_valid_material_capture_failure(entry) for entry in failures)
+
+
 def _has_exact_preparation_identity(entry: Mapping[str, Any]) -> bool:
     return all(
         isinstance(entry.get(key), str) and entry[key] and entry[key] == entry[key].strip()
@@ -96,6 +124,7 @@ class SavedPartialRecordBatch:
     preparation_identities_valid: bool
     stale_interrupted: bool = False
     preserved_complete_allowed: bool = False
+    material_failure_terminated: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> SavedPartialRecordBatch:
@@ -128,6 +157,7 @@ class SavedPartialRecordBatch:
             exact_identities,
             bool(summary.get("stale_attempt")),
             isinstance(summary.get("unprocessed_record_retry"), Mapping),
+            _is_material_failure_terminated(summary, failures),
         )
 
     def read(
@@ -140,10 +170,19 @@ class SavedPartialRecordBatch:
             preparation_failure = _record_material_preparation_failure(items, failures, ref)
             if preparation_failure:
                 return {**preparation_failure, "items": []}
-        allow_complete_preserved = bool(
-            (self.stale_interrupted or self.preserved_complete_allowed) and items and not failures
+        material_failure_recovery = bool(
+            self.material_failure_terminated and self.preparation_identities_valid
         )
-        if not self.has_rule_results and not (self.stale_interrupted and items and not failures):
+        allow_complete_preserved = bool(
+            (self.stale_interrupted or self.preserved_complete_allowed or material_failure_recovery)
+            and items
+            and not failures
+        )
+        if (
+            not self.has_rule_results
+            and not (self.stale_interrupted and items and not failures)
+            and not material_failure_recovery
+        ):
             raise ValueError("saved_partial_result_invalid")
         return _project_saved_partial_record(
             items=items, failures=failures, ref=ref, expected_rules=expected_rules,
@@ -172,30 +211,43 @@ def read_saved_partial_record(
     stale_interrupted = isinstance(summary, Mapping) and bool(summary.get("stale_attempt"))
     if (
         not isinstance(summary, Mapping)
-        or (not isinstance(summary.get("rule_results"), list) and not stale_interrupted)
         or not isinstance(items, list)
         or not isinstance(failures, list)
     ):
         raise ValueError("saved_partial_result_invalid")
     rows: list[dict[str, Any]] = []
+    exact_identities = True
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("saved_partial_result_invalid")
+        exact_identities = exact_identities and _has_exact_preparation_identity(item)
         if CaseRef.from_mapping(item) == ref:
             rows.append(item)
     matching_failures = []
     for failure in failures:
         if not isinstance(failure, Mapping) or not all(CaseRef.from_mapping(failure)):
             raise ValueError("saved_partial_failure_invalid")
+        exact_identities = exact_identities and _has_exact_preparation_identity(failure)
         if CaseRef.from_mapping(failure) == ref:
             matching_failures.append(failure)
+    material_failure_recovery = bool(
+        exact_identities and _is_material_failure_terminated(summary, failures)
+    )
     allow_complete_stale = bool(stale_interrupted and rows and not matching_failures)
     allow_complete_preserved = bool(
-        (stale_interrupted or isinstance(summary.get("unprocessed_record_retry"), Mapping))
+        (
+            stale_interrupted
+            or isinstance(summary.get("unprocessed_record_retry"), Mapping)
+            or material_failure_recovery
+        )
         and rows
         and not matching_failures
     )
-    if not isinstance(summary.get("rule_results"), list) and not allow_complete_stale:
+    if (
+        not isinstance(summary.get("rule_results"), list)
+        and not allow_complete_stale
+        and not material_failure_recovery
+    ):
         raise ValueError("saved_partial_result_invalid")
     return _project_saved_partial_record(
         items=rows, failures=matching_failures, ref=ref, expected_rules=expected_rules,

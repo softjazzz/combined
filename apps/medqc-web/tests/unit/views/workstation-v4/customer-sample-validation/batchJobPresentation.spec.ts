@@ -133,7 +133,8 @@ describe('batchJobPresentation', () => {
   it('全量76条0609任务在无显式筛选且仅返回42条draft_ids时不误标为选定42个质控点', () => {
     const draftIds = Array.from(
       { length: 42 },
-      (_, index) => `LX0609-01-${String(Math.floor(index / 9) + 1).padStart(2, '0')}-${String((index % 9) + 1).padStart(2, '0')}`,
+      (_, index) =>
+        `LX0609-01-${String(Math.floor(index / 9) + 1).padStart(2, '0')}-${String((index % 9) + 1).padStart(2, '0')}`,
     )
     const job = buildJob({
       status: 'completed',
@@ -153,6 +154,80 @@ describe('batchJobPresentation', () => {
     expect(model.resultProgressText).toBe('结果回写：76 / 76 条')
     expect(model.scopeText).toBe('全部 76 个质控点')
     expect(model.scopeText).not.toContain('选定 42')
+  })
+
+  it('混合取材失败批次拆分展示病例完成度、正式启用52条已返回718项与87项确定问题，不再显示87/1660', () => {
+    const job = buildJob({
+      status: 'failed',
+      total_records: 20,
+      customer_rule_count: 83,
+      execution_rule_count: 52,
+      progress: { processed_records: 20, total_records: 20, step_key: 'failed' },
+      summary: {
+        ...buildJob().summary!,
+        total_records: 20,
+        success_count: 7,
+        failed_count: 13,
+        complete_record_count: 7,
+        partial_record_count: 7,
+        material_failed_record_count: 6,
+        customer_rule_count: 83,
+        execution_rule_count: 52,
+        completed_rule_count: 1152,
+        executable_result_count: 718,
+        confirmed_issue_count: 87,
+        failed_rule_count: 10,
+        display_status_counts: { non_compliant: 87 },
+        status_breakdown: { non_compliant: 87 },
+        progress: { processed_records: 20, total_records: 20, step_key: 'failed' },
+      },
+    })
+
+    const model = buildBatchJobPresentation(job)
+
+    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.recordProgressText).toBe(
+      '病历进度：已处理 20 / 20 份（完整 7 份，部分完成 7 份，取材失败 6 份）',
+    )
+    expect(model.resultProgressText).toBe(
+      '正式启用 52 条：已返回 718 / 1040 项（确定问题 87 项，规则失败 10 项）',
+    )
+    expect(model.scopeText).toBe('正式启用 52 条（清单 83 个质控点）')
+    expect(model.resultProgressText).not.toContain('87 / 1660')
+    expect(model.resultCount).toBe(1152)
+  })
+
+  it('显式选择待验收规则与暂停规则时展示本次可执行并单列待验收数，不误标为正式启用', () => {
+    const job = buildJob({
+      status: 'completed',
+      total_records: 1,
+      customer_rule_count: 2,
+      execution_rule_count: 1,
+      acceptance_only_rule_ids: ['LX0609-06-02-01'],
+      filters: {
+        selected_rule_ids: ['LX0609-06-02-01', 'LX0609-09-01-03'],
+      },
+      summary: {
+        ...buildJob().summary!,
+        total_records: 1,
+        success_count: 1,
+        failed_count: 0,
+        customer_rule_count: 2,
+        execution_rule_count: 1,
+        completed_rule_count: 2,
+        executable_result_count: 1,
+        confirmed_issue_count: 0,
+        failed_rule_count: 0,
+      },
+    })
+
+    const model = buildBatchJobPresentation(job)
+
+    expect(model.resultProgressText).toBe(
+      '本次可执行 1 条（含待验收 1 条）：已返回 1 / 1 项（确定问题 0 项）',
+    )
+    expect(model.resultProgressText).not.toContain('正式启用')
+    expect(model.scopeText).toBe('选定 2 个质控点 · 待验收 1 条')
   })
 
   it('自动补跑排队期间保持运行态，不展示最终失败', () => {
@@ -592,5 +667,53 @@ describe('batchJobPresentation', () => {
     expect(getBatchJobStatusClass(undefined)).toBe('is-muted')
     expect(formatBatchJobDateTime(undefined)).toBe('未返回时间')
     expect(formatBatchJobDateTime('not-a-date')).toBe('not-a-date')
+  })
+
+  it('同任务失败规则补跑遇取材失败时将合并病例结果与本次补跑失败分行展示，不用1条补跑作分母也不重复计数', () => {
+    const model = buildBatchJobPresentation(
+      buildJob({
+        status: 'failed',
+        total_records: 1,
+        customer_rule_count: 3,
+        execution_rule_count: 2,
+        record_ids: ['syn_fr_v01'],
+        progress: { processed_records: 1, total_records: 1, step_key: 'failed' },
+        summary: {
+          ...buildJob().summary!,
+          total_records: 1,
+          success_count: 0,
+          failed_count: 1,
+          complete_record_count: 0,
+          partial_record_count: 1,
+          material_failed_record_count: 1,
+          customer_rule_count: 3,
+          execution_rule_count: 2,
+          completed_rule_count: 2,
+          executable_result_count: 1,
+          confirmed_issue_count: 1,
+          failed_rule_count: 1,
+          execution_status: 'partial_failed',
+          material_failure: {
+            code: 'material_capture_failed',
+            stage: 'material_capture',
+            message: '病历资料准备失败。',
+          },
+          failed_rule_retry_material_failure: {
+            attempted_item_count: 1,
+            material_failed_record_count: 1,
+            preserved_results_readable: true,
+          },
+          progress: { processed_records: 1, total_records: 1, step_key: 'failed' },
+        },
+      }),
+    )
+
+    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.recordProgressText).toBe('病历进度：已处理 1 / 1 份（部分完成 1 份）')
+    expect(model.recordProgressText).not.toContain('取材失败')
+    expect(model.resultProgressText).toContain('正式启用 2 条：已返回 1 / 2 项')
+    expect(model.resultProgressText).not.toContain('2 / 1')
+    expect(model.resultProgressText).not.toContain('2/1')
+    expect(model.phaseText).toContain('本次补跑 1 项，取材失败，原有结果可查看。')
   })
 })

@@ -281,12 +281,19 @@ def merge_failed_rule_retry_rule_results(
 
     items_by_rule: dict[str, list[dict[str, Any]]] = {}
     failures_by_rule: dict[str, list[dict[str, Any]]] = {}
+    material_blocked_keys: set[tuple[str, str, str]] = set()
     for raw in merged_items:
         item = dict(raw)
         items_by_rule.setdefault(_rule_id(item), []).append(item)
     for raw in merged_failures:
         failure = dict(raw)
-        failures_by_rule.setdefault(_rule_id(failure), []).append(failure)
+        rule_id_for_failure = _rule_id(failure)
+        if failure.get("error_phase") == "material_capture" and not rule_id_for_failure:
+            case_key = _case_ref(failure)
+            if any(case_key):
+                material_blocked_keys.add(case_key)
+            continue
+        failures_by_rule.setdefault(rule_id_for_failure, []).append(failure)
 
     rebuilt: list[dict[str, Any]] = []
     for rule_id in ordered_rule_ids:
@@ -294,6 +301,8 @@ def merge_failed_rule_retry_rule_results(
         items = items_by_rule.get(rule_id, [])
         failures = failures_by_rule.get(rule_id, [])
         failed_record_keys = {_case_ref(value) for value in failures}
+        saved_record_keys = {_case_ref(value) for value in items if any(_case_ref(value))} - failed_record_keys
+        blocked_for_rule = material_blocked_keys - saved_record_keys - failed_record_keys
         issue_record_keys = {
             _case_ref(value)
             for value in items
@@ -314,8 +323,9 @@ def merge_failed_rule_retry_rule_results(
                 "items": items,
                 "failed_records": failures,
                 "total_records": max(0, int(total_records)),
-                "success_count": max(0, int(total_records) - len(failed_record_keys)),
+                "success_count": len(saved_record_keys),
                 "failed_count": len(failures),
+                "material_blocked_records": len(blocked_for_rule),
                 "issue_records": len(issue_record_keys),
                 "compliant_records": len(compliant_record_keys),
             }

@@ -538,4 +538,110 @@ describe('CustomerSampleQcTaskStatusBar', () => {
     expect(wrapper.text()).toContain(label)
     expect(wrapper.text()).toContain('查看结果')
   })
+
+  it('混合取材失败批次在演示口径下清晰展示20份拆分与52条启用规则718项返回，不把87项确定问题当进度分子', () => {
+    const job = buildJob({
+      status: 'failed',
+      total_records: 20,
+      customer_rule_count: 83,
+      execution_rule_count: 52,
+      progress: { processed_records: 20, total_records: 20, step_key: 'failed' },
+      summary: {
+        ...buildJob().summary!,
+        total_records: 20,
+        success_count: 7,
+        failed_count: 13,
+        complete_record_count: 7,
+        partial_record_count: 7,
+        material_failed_record_count: 6,
+        customer_rule_count: 83,
+        execution_rule_count: 52,
+        completed_rule_count: 1152,
+        executable_result_count: 718,
+        confirmed_issue_count: 87,
+        failed_rule_count: 10,
+        display_status_counts: { non_compliant: 87 },
+        status_breakdown: { non_compliant: 87 },
+        progress: { processed_records: 20, total_records: 20, step_key: 'failed' },
+      },
+    })
+    const wrapper = mount(CustomerSampleQcTaskStatusBar, {
+      props: { task: job },
+      global: { stubs },
+    })
+    const text = wrapper.text()
+    expect(text).toContain('部分执行失败')
+    expect(text).toContain('病历进度：已处理 20 / 20 份（完整 7 份，部分完成 7 份，取材失败 6 份）')
+    expect(text).toContain('正式启用 52 条：已返回 718 / 1040 项（确定问题 87 项，规则失败 10 项）')
+    expect(text).toContain('正式启用 52 条（清单 83 个质控点）')
+    expect(text).not.toContain('87 / 1660')
+    wrapper.unmount()
+  })
+
+  it('同任务失败规则补跑遇取材失败时状态栏在客户投影与演示裁剪口径下均不出现2/1也不把1份病历算成2份', () => {
+    const projectedSafeSummary = {
+      ...buildJob().summary!,
+      total_records: 1,
+      success_count: 0,
+      failed_count: 1,
+      complete_record_count: 0,
+      partial_record_count: 1,
+      material_failed_record_count: 1,
+      customer_rule_count: 3,
+      execution_rule_count: 2,
+      completed_rule_count: 2,
+      executable_result_count: 1,
+      confirmed_issue_count: 1,
+      failed_rule_count: 1,
+      execution_status: 'partial_failed' as const,
+      material_failure: {
+        code: 'material_capture_failed',
+        stage: 'material_capture' as const,
+        message: '病历资料准备失败。',
+      },
+      failed_rule_retry_material_failure: {
+        attempted_item_count: 1,
+        material_failed_record_count: 1,
+        preserved_results_readable: true,
+      },
+      progress: { processed_records: 1, total_records: 1, step_key: 'failed' },
+    }
+    const { material_failure: _strippedForDemo, ...demoTrimmedSummary } = projectedSafeSummary
+
+    for (const [label, summary, failedRecords] of [
+      [
+        'customer_safe',
+        projectedSafeSummary,
+        [{ record_ref: 'rec_01', status: 'technical_error', rule_id: 'LX0609-01-02-02' }],
+      ],
+      [
+        'demo_trimmed',
+        { ...demoTrimmedSummary, result_count: 1, display_status_counts: { non_compliant: 1 } },
+        [],
+      ],
+    ] as const) {
+      const job = buildJob({
+        status: 'failed',
+        total_records: 1,
+        customer_rule_count: 3,
+        execution_rule_count: 2,
+        record_ids: [],
+        failed_records: [...failedRecords],
+        progress: { processed_records: 1, total_records: 1, step_key: 'failed' },
+        summary,
+      })
+      const wrapper = mount(CustomerSampleQcTaskStatusBar, {
+        props: { task: job },
+        global: { stubs },
+      })
+      const text = wrapper.text()
+      expect(text, label).toContain('病历进度：已处理 1 / 1 份（部分完成 1 份）')
+      expect(text, label).not.toContain('取材失败 1 份')
+      expect(text, label).toContain('正式启用 2 条：已返回 1 / 2 项')
+      expect(text, label).toContain('本次补跑 1 项，取材失败，原有结果可查看。')
+      expect(text, label).not.toContain('2 / 1')
+      expect(text, label).not.toContain('2/1')
+      wrapper.unmount()
+    }
+  })
 })

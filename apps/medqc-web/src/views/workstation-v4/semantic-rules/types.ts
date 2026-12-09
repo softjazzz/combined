@@ -185,6 +185,11 @@ export interface SichuanBatchJobSummary {
   execution_error?: { reason_code: string; error_category: string; retryable: boolean }
   material_failure?: { code: string; stage: 'material_capture'; message: string }
   material_failed_record_count?: number
+  failed_rule_retry_material_failure?: {
+    attempted_item_count?: number
+    material_failed_record_count?: number
+    preserved_results_readable?: boolean
+  }
   result_count?: number
   first_result_latency?: number
   total_records: number
@@ -194,6 +199,10 @@ export interface SichuanBatchJobSummary {
   execution_status?: 'completed' | 'completed_with_record_failures' | 'partial_failed' | 'failed'
   completed_rule_count?: number
   failed_rule_count?: number
+  complete_record_count?: number
+  partial_record_count?: number
+  executable_result_count?: number
+  confirmed_issue_count?: number
   diagnostic_rule_failure_count?: number
   issue_records: number
   uncertain_records?: number

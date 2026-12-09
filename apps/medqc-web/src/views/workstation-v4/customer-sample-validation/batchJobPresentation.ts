@@ -54,6 +54,7 @@ export type BatchJobPresentation = {
   statusCounts: Record<string, number>
   statusChips: BatchJobStatusChip[]
   diagnosticRuleFailureCount: number
+  retryMaterialFailureText: string
   liveResultLines: BatchJobLiveResult[]
   liveExecutionPhase: BatchJobExecutionPhase | null
   overviewText: string
@@ -73,22 +74,42 @@ const STATUS_META: Array<{
   className: string
   attention: boolean
 }> = [
-  { key: 'technical_error', label: QC_RESULT_STATUS_LABELS.technical_error, className: 'is-danger', attention: true },
-  { key: 'non_compliant', label: QC_RESULT_STATUS_LABELS.non_compliant, className: 'is-danger', attention: true },
+  {
+    key: 'technical_error',
+    label: QC_RESULT_STATUS_LABELS.technical_error,
+    className: 'is-danger',
+    attention: true,
+  },
+  {
+    key: 'non_compliant',
+    label: QC_RESULT_STATUS_LABELS.non_compliant,
+    className: 'is-danger',
+    attention: true,
+  },
   {
     key: 'ai_suggested_non_compliant',
     label: 'AI建议复核',
     className: 'is-review',
     attention: true,
   },
-  { key: 'data_gap', label: QC_RESULT_STATUS_LABELS.data_gap, className: 'is-warning', attention: true },
+  {
+    key: 'data_gap',
+    label: QC_RESULT_STATUS_LABELS.data_gap,
+    className: 'is-warning',
+    attention: true,
+  },
   {
     key: 'data_quality_gap',
     label: '资料待核实',
     className: 'is-warning',
     attention: true,
   },
-  { key: 'uncertain', label: QC_RESULT_STATUS_LABELS.uncertain, className: 'is-review', attention: true },
+  {
+    key: 'uncertain',
+    label: QC_RESULT_STATUS_LABELS.uncertain,
+    className: 'is-review',
+    attention: true,
+  },
   { key: 'not_executed', label: '未执行', className: 'is-muted', attention: true },
   {
     key: 'ai_suggested_compliant',
@@ -446,16 +467,56 @@ export function buildBatchJobPresentation(
             ? Math.min(100, Math.round((resultCount / expectedResultCount) * 100))
             : 0
 
+  const executionRuleCount = numeric(summary.execution_rule_count || job.execution_rule_count)
+  const executableResultCount = persistedCount(summary.executable_result_count)
+  const confirmedIssueCount = persistedCount(summary.confirmed_issue_count)
+  const materialFailedRecordCount = persistedCount(summary.material_failed_record_count)
+  const partialRecordCount = persistedCount(summary.partial_record_count)
+  const completeRecordCount = persistedCount(summary.complete_record_count) ?? completedRecordCount
+  const hasExecutableSplit =
+    executionRuleCount > 0 &&
+    customerRuleCount > executionRuleCount &&
+    executableResultCount !== null
+  const hasMixedRecordBreakdown =
+    (materialFailedRecordCount ?? 0) > 0 || (partialRecordCount ?? 0) > 0
+
+  const retryMaterialFailure =
+    summary.failed_rule_retry_material_failure &&
+    typeof summary.failed_rule_retry_material_failure === 'object'
+      ? (summary.failed_rule_retry_material_failure as Record<string, unknown>)
+      : null
+  const retryMaterialAttemptedCount = numeric(retryMaterialFailure?.attempted_item_count)
+  const isRetryMaterialFailureWithPreservedResults = Boolean(
+    retryMaterialFailure &&
+      retryMaterialFailure.preserved_results_readable !== false &&
+      (retryMaterialAttemptedCount > 0 || (materialFailedRecordCount ?? 0) > 0),
+  )
+
   const partialFailure =
     normalizedStatus === 'failed' &&
     !autoRetryRecovered &&
-    summary.execution_status === 'partial_failed'
+    (summary.execution_status === 'partial_failed' ||
+      ((materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0))
   const failedRuleCount = numeric(summary.failed_rule_count)
+  const retryMaterialFailureText =
+    normalizedStatus === 'failed' &&
+    !autoRetryRecovered &&
+    isRetryMaterialFailureWithPreservedResults
+      ? `本次补跑 ${retryMaterialAttemptedCount || failedRuleCount || 1} 项，取材失败，原有结果可查看。`
+      : ''
   const executionFailureText =
-    normalizedStatus === 'failed' && !autoRetryRecovered && failedRuleCount > 0
-      ? partialFailure
-        ? `${failedRuleCount} 项质控执行未完成，已完成的 ${numeric(summary.completed_rule_count)} 条结果仍可查看。`
-        : `${failedRuleCount} 项质控执行未完成，本次未形成可交付的判定。`
+    normalizedStatus === 'failed' &&
+    !autoRetryRecovered &&
+    (failedRuleCount > 0 || (materialFailedRecordCount ?? 0) > 0)
+      ? retryMaterialFailureText
+        ? retryMaterialFailureText
+        : (materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0
+          ? `${materialFailedRecordCount} 份病历取材失败${failedRuleCount > 0 ? `，另有 ${failedRuleCount} 项规则执行未完成` : ''}，已完成的 ${executableResultCount ?? resultCount} 项结果仍可查看。`
+          : partialFailure
+            ? `${failedRuleCount} 项质控执行未完成，已完成的 ${numeric(summary.completed_rule_count)} 条结果仍可查看。`
+            : failedRuleCount > 0
+              ? `${failedRuleCount} 项质控执行未完成，本次未形成可交付的判定。`
+              : `${materialFailedRecordCount} 份病历取材失败，本次未形成可交付的判定。`
       : ''
   const statusLabel = automaticRetrying
     ? '自动补跑中'
@@ -472,41 +533,82 @@ export function buildBatchJobPresentation(
   const ruleSetText = String(
     job.rule_set_name || summary.rule_set_name || job.rule_name || '质控任务',
   )
-  const baseScopeText = ruleIds.length
-    ? `选定 ${ruleIds.length} 个质控点`
-    : customerRuleCount > 0
-      ? `全部 ${customerRuleCount} 个质控点`
-      : '质控范围未返回'
   const acceptanceRules = job.acceptance_only_rule_ids
   const acceptanceCount = Array.isArray(acceptanceRules) ? acceptanceRules.length : 0
-  const scopeText = acceptanceCount
-    ? `${baseScopeText} · 待验收 ${acceptanceCount} 条`
-    : baseScopeText
+  const executableScopeLabel =
+    acceptanceCount > 0
+      ? `本次可执行 ${executionRuleCount} 条（含待验收 ${acceptanceCount} 条）`
+      : `正式启用 ${executionRuleCount} 条`
+  const baseScopeText = ruleIds.length
+    ? `选定 ${ruleIds.length} 个质控点`
+    : hasExecutableSplit
+      ? acceptanceCount > 0
+        ? `本次可执行 ${executionRuleCount} 条（清单 ${customerRuleCount} 个质控点，含待验收 ${acceptanceCount} 条）`
+        : `正式启用 ${executionRuleCount} 条（清单 ${customerRuleCount} 个质控点）`
+      : customerRuleCount > 0
+        ? `全部 ${customerRuleCount} 个质控点`
+        : '质控范围未返回'
+  const scopeText =
+    acceptanceCount && (ruleIds.length > 0 || !hasExecutableSplit)
+      ? `${baseScopeText} · 待验收 ${acceptanceCount} 条`
+      : baseScopeText
   const compactRuleIdsText = ruleIds.length
     ? `${customerRuleCount || ruleIds.length} 个 ${resolveRulePrefix(ruleIds)} 质控点：${ruleIds.slice(0, 3).join('、')}${ruleIds.length > 3 ? ` +${ruleIds.length - 3}` : ''}`
     : customerRuleCount > 0
       ? `${customerRuleCount} 个客户质控点`
       : '未返回质控点范围'
   const recordText = recordCount > 0 ? `${recordCount} 份病历` : '病历数未返回'
+  const mixedRecordParts: string[] = []
+  if (hasMixedRecordBreakdown) {
+    if (!isRetryMaterialFailureWithPreservedResults || completeRecordCount > 0) {
+      mixedRecordParts.push(`完整 ${Math.min(completeRecordCount, recordCount)} 份`)
+    }
+    if ((partialRecordCount ?? 0) > 0) mixedRecordParts.push(`部分完成 ${partialRecordCount} 份`)
+    if (!isRetryMaterialFailureWithPreservedResults && (materialFailedRecordCount ?? 0) > 0) {
+      mixedRecordParts.push(`取材失败 ${materialFailedRecordCount} 份`)
+    }
+  }
   const recordProgressText =
     recordCount > 0
       ? autoRetryRecovered && recoveredRecordCount > 0
         ? `病历进度：已完成 ${Math.min(effectiveCompletedRecordCount, recordCount)} / ${recordCount} 份（首次成功 ${Math.min(completedRecordCount, recordCount)} 份，自动补跑恢复 ${recoveredRecordCount} 份）`
-        : recordProgressCount > completedRecordCount
-          ? `病历进度：已处理 ${recordProgressCount} / ${recordCount} 份（全部成功 ${Math.min(completedRecordCount, recordCount)} 份）`
-          : `病历进度：已完成 ${Math.min(completedRecordCount, recordCount)} / ${recordCount} 份`
+        : hasMixedRecordBreakdown
+          ? `病历进度：已处理 ${recordProgressCount} / ${recordCount} 份（${mixedRecordParts.join('，')}）`
+          : recordProgressCount > completedRecordCount
+            ? `病历进度：已处理 ${recordProgressCount} / ${recordCount} 份（全部成功 ${Math.min(completedRecordCount, recordCount)} 份）`
+            : `病历进度：已完成 ${Math.min(completedRecordCount, recordCount)} / ${recordCount} 份`
       : '病历进度：未返回'
   const resultCountText = resultCount > 0 ? `${resultCount} 条结果` : '结果数待返回'
+  const expectedExecutableCount =
+    hasExecutableSplit && recordCount > 0 ? recordCount * executionRuleCount : 0
   const resultProgressBase =
-    isRunning && resultCount <= 0
+    isRunning && (hasExecutableSplit ? (executableResultCount ?? 0) : resultCount) <= 0
       ? '结果回写：等待结果'
-      : expectedResultCount > 0
-        ? `结果回写：${resultCount} / ${expectedResultCount} 条`
-        : resultCount > 0
-          ? `结果回写：已返回 ${resultCount} 条`
-          : '结果回写：等待结果'
-  const resultProgressText =
-    autoRetryRecovered && failedRuleCount > 0
+      : hasExecutableSplit
+        ? expectedExecutableCount > 0
+          ? `${executableScopeLabel}：已返回 ${executableResultCount} / ${expectedExecutableCount} 项`
+          : `${executableScopeLabel}：已返回 ${executableResultCount} 项`
+        : expectedResultCount > 0
+          ? `结果回写：${resultCount} / ${expectedResultCount} 条`
+          : resultCount > 0
+            ? `结果回写：已返回 ${resultCount} 条`
+            : '结果回写：等待结果'
+  const executableDetailParts: string[] = []
+  if (hasExecutableSplit) {
+    if (confirmedIssueCount !== null) {
+      executableDetailParts.push(`确定问题 ${confirmedIssueCount} 项`)
+    }
+    if (autoRetryRecovered && failedRuleCount > 0) {
+      executableDetailParts.push(`首次失败 ${failedRuleCount} 项，均已自动补跑恢复`)
+    } else if (failedRuleCount > 0) {
+      executableDetailParts.push(`规则失败 ${failedRuleCount} 项`)
+    }
+  }
+  const resultProgressText = hasExecutableSplit
+    ? executableDetailParts.length
+      ? `${resultProgressBase}（${executableDetailParts.join('，')}）`
+      : resultProgressBase
+    : autoRetryRecovered && failedRuleCount > 0
       ? `${resultProgressBase}（首次失败 ${failedRuleCount} 项，均已自动补跑恢复）`
       : failedRuleCount > 0
         ? `${resultProgressBase}（${resultCount} 项有效结果，${failedRuleCount} 项失败）`
@@ -568,6 +670,7 @@ export function buildBatchJobPresentation(
     statusCounts,
     statusChips,
     diagnosticRuleFailureCount,
+    retryMaterialFailureText,
     liveResultLines: resolveLiveResultLines(job, options),
     liveExecutionPhase: resolveLiveExecutionPhase(job),
     overviewText,

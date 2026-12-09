@@ -1401,6 +1401,149 @@ def project_customer_safe_batch_job(
             for rule_id in (raw_summary.get("failed_rule_ids") or [])
             if re.fullmatch(r"LX0609-(?!00)\d{2}-(?!00)\d{2}-(?!00)\d{2}", _safe_text(rule_id).upper())
         })
+    # 聚合进度计数在演示裁剪之前计算并保留，避免演示账号仅见确定问题时把确定问题数误当结果回写分子。
+    raw_failed_records = [
+        row for row in list(job.get("failed_records") or []) if isinstance(row, dict)
+    ]
+    raw_status_counts = (
+        raw_summary.get("status_counts")
+        if isinstance(raw_summary.get("status_counts"), dict)
+        else {}
+    )
+    has_raw_status_counts = bool(raw_status_counts)
+    derived_completed_rule_count = (
+        len(items)
+        if items
+        else sum(max(0, _to_int(v)) for v in raw_status_counts.values())
+    )
+    derived_executable_result_count = (
+        sum(
+            1
+            for item in items
+            if _safe_text(item.get("status")).lower() != "not_executed"
+        )
+        if items
+        else sum(
+            max(0, _to_int(v))
+            for k, v in raw_status_counts.items()
+            if _safe_text(k).lower() != "not_executed"
+        )
+    )
+    derived_confirmed_issue_count = (
+        sum(
+            1
+            for item in items
+            if _safe_text(item.get("status")).lower() == "non_compliant"
+        )
+        if items
+        else max(0, _to_int(raw_status_counts.get("non_compliant")))
+    )
+    derived_material_failed_count = sum(
+        1
+        for row in raw_failed_records
+        if row.get("error_phase") == "material_capture" and not row.get("rule_id")
+    )
+    derived_failed_rule_count = sum(
+        1
+        for row in raw_failed_records
+        if row.get("rule_id") and row.get("error_phase") != "material_capture"
+    )
+    if "completed_rule_count" not in safe_summary and (
+        isinstance(raw_summary.get("completed_rule_count"), int)
+        and not isinstance(raw_summary.get("completed_rule_count"), bool)
+    ):
+        safe_summary["completed_rule_count"] = max(0, int(raw_summary["completed_rule_count"]))
+    elif "completed_rule_count" not in safe_summary and (
+        items or has_raw_status_counts or isinstance(raw_summary.get("material_failure"), dict)
+    ):
+        safe_summary["completed_rule_count"] = max(0, derived_completed_rule_count)
+
+    if (
+        isinstance(raw_summary.get("executable_result_count"), int)
+        and not isinstance(raw_summary.get("executable_result_count"), bool)
+    ):
+        safe_summary["executable_result_count"] = max(0, int(raw_summary["executable_result_count"]))
+    elif items or has_raw_status_counts:
+        safe_summary["executable_result_count"] = max(0, derived_executable_result_count)
+
+    if (
+        isinstance(raw_summary.get("confirmed_issue_count"), int)
+        and not isinstance(raw_summary.get("confirmed_issue_count"), bool)
+    ):
+        safe_summary["confirmed_issue_count"] = max(0, int(raw_summary["confirmed_issue_count"]))
+    elif items or has_raw_status_counts:
+        safe_summary["confirmed_issue_count"] = max(0, derived_confirmed_issue_count)
+
+    if "failed_rule_count" not in safe_summary and derived_failed_rule_count > 0:
+        safe_summary["failed_rule_count"] = derived_failed_rule_count
+
+    material_failed_count = (
+        max(0, int(raw_summary["material_failed_record_count"]))
+        if isinstance(raw_summary.get("material_failed_record_count"), int)
+        and not isinstance(raw_summary.get("material_failed_record_count"), bool)
+        else derived_material_failed_count
+    )
+    if material_failed_count > 0 or "material_failed_record_count" in safe_summary:
+        safe_summary["material_failed_record_count"] = material_failed_count
+
+    rule_failed_refs = {
+        _customer_record_ref(row, hmac_key=hmac_key)
+        for row in raw_failed_records
+        if row.get("rule_id")
+        and row.get("error_phase") != "material_capture"
+        and all(CaseRef.from_mapping(row))
+    }
+    item_record_refs = {
+        _safe_text(item.get("record_ref"))
+        for item in items
+        if _safe_text(item.get("record_ref"))
+    }
+    derived_partial_record_count = len(item_record_refs & rule_failed_refs)
+    if (
+        derived_partial_record_count == 0
+        and not items
+        and _safe_text(job.get("status")).lower() == "failed"
+        and max(0, _to_int(safe_summary.get("failed_rule_count"))) > 0
+        and safe_summary["total_records"] > safe_summary["success_count"] + material_failed_count
+    ):
+        derived_partial_record_count = max(
+            0,
+            safe_summary["total_records"] - safe_summary["success_count"] - material_failed_count,
+        )
+    if (
+        isinstance(raw_summary.get("partial_record_count"), int)
+        and not isinstance(raw_summary.get("partial_record_count"), bool)
+    ):
+        safe_summary["partial_record_count"] = max(0, int(raw_summary["partial_record_count"]))
+    elif derived_partial_record_count > 0 or material_failed_count > 0:
+        safe_summary["partial_record_count"] = derived_partial_record_count
+
+    if (
+        isinstance(raw_summary.get("complete_record_count"), int)
+        and not isinstance(raw_summary.get("complete_record_count"), bool)
+    ):
+        safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
+    elif material_failed_count > 0 or safe_summary.get("partial_record_count", 0) > 0:
+        safe_summary["complete_record_count"] = safe_summary["success_count"]
+    raw_retry_material_failure = raw_summary.get("failed_rule_retry_material_failure")
+    if isinstance(raw_retry_material_failure, dict):
+        attempted_item_count = raw_retry_material_failure.get("attempted_item_count")
+        retry_material_failed_count = raw_retry_material_failure.get("material_failed_record_count")
+        preserved_results_readable = raw_retry_material_failure.get("preserved_results_readable")
+        if (
+            isinstance(attempted_item_count, int)
+            and not isinstance(attempted_item_count, bool)
+            and attempted_item_count >= 0
+            and isinstance(retry_material_failed_count, int)
+            and not isinstance(retry_material_failed_count, bool)
+            and retry_material_failed_count >= 0
+            and isinstance(preserved_results_readable, bool)
+        ):
+            safe_summary["failed_rule_retry_material_failure"] = {
+                "attempted_item_count": attempted_item_count,
+                "material_failed_record_count": retry_material_failed_count,
+                "preserved_results_readable": preserved_results_readable,
+            }
     raw_automatic_retry = (
         raw_summary.get("automatic_failed_rule_retry")
         if isinstance(raw_summary.get("automatic_failed_rule_retry"), dict)
@@ -5049,7 +5192,11 @@ class CustomQCWorkspaceService:
             "items": projected_items,
             "expected_rule_count": len(resolved_expected_rule_ids),
             "result_rule_count": len(items),
-            "is_complete": not partial_details and not missing_rule_ids and not conflicting_rule_ids,
+            "is_complete": (
+                (not partial_details or partial_details.get("execution_status") == "completed")
+                and not missing_rule_ids
+                and not conflicting_rule_ids
+            ),
             "missing_rule_ids": missing_rule_ids,
             "conflicting_rule_ids": sorted(conflicting_rule_ids),
             **{key: value for key, value in partial_details.items() if key not in {"items", "record_ref"}},
@@ -5813,7 +5960,9 @@ class CustomQCWorkspaceService:
                             ),
                             **partial,
                             "execution_status": (
-                                "partial_failed" if visible_partial_items else "failed"
+                                "completed"
+                                if partial.get("execution_status") == "completed" and visible_partial_items
+                                else ("partial_failed" if visible_partial_items else "failed")
                             ),
                             "completed_rule_count": len(visible_partial_items),
                             "items": visible_partial_items,
@@ -6138,7 +6287,10 @@ class CustomQCWorkspaceService:
                 "items": items,
                 "expected_rule_count": len(selected_expected_rule_ids),
                 "result_rule_count": len(items),
-                "is_complete": not is_partial and not missing_rule_ids,
+                "is_complete": (
+                    (not is_partial or _safe_text(projection.get("execution_status")) == "completed")
+                    and not missing_rule_ids
+                ),
                 "missing_rule_ids": missing_rule_ids,
                 **(
                     {
@@ -7748,6 +7900,7 @@ class CustomQCWorkspaceService:
         attempt_filters_json: str | None = None,
         recovery_baseline: Dict[str, Any] | None = None,
         merged_record_refs: Optional[Sequence[CaseRef]] = None,
+        error_message: Optional[str] = None,
     ) -> bool | None:
         session = _session()
         try:
@@ -7827,6 +7980,8 @@ class CustomQCWorkspaceService:
                 finished_at=now,
                 updated_at=now,
             )
+            if error_message is not None:
+                completion_values["error_message"] = _safe_text(error_message)
             if merged_record_refs is not None:
                 completion_values["record_ids_json"] = _safe_json_dumps(
                     [ref.visit_id for ref in merged_record_refs]
