@@ -836,6 +836,55 @@ class CanonicalResultStore:
         return envelope
 
     @staticmethod
+    def _frozen_result_record_refs(filters: Mapping[str, Any]) -> List[CaseRef]:
+        """区分执行范围 record_refs 与断点续跑已核验的合并结果范围 result_record_refs。"""
+
+        execution_refs: List[CaseRef] = []
+        for raw_ref in list(filters.get("record_refs") or []):
+            ref = CaseRef.from_mapping(raw_ref) if isinstance(raw_ref, Mapping) else None
+            if ref is not None and all(ref) and ref not in execution_refs:
+                execution_refs.append(ref)
+
+        unprocessed_scope = filters.get("unprocessed_record_retry")
+        raw_result_refs = filters.get("result_record_refs")
+        if (
+            isinstance(unprocessed_scope, Mapping)
+            and _safe_text(unprocessed_scope.get("schema_version")) == "unprocessed-record-retry-v1"
+            and isinstance(raw_result_refs, list)
+            and raw_result_refs
+        ):
+            result_refs: List[CaseRef] = []
+            all_valid = True
+            for raw_ref in raw_result_refs:
+                ref = CaseRef.from_mapping(raw_ref) if isinstance(raw_ref, Mapping) else None
+                if ref is None or not all(ref):
+                    all_valid = False
+                    break
+                if ref not in result_refs:
+                    result_refs.append(ref)
+            raw_original_refs = unprocessed_scope.get("original_record_refs")
+            original_refs: Optional[List[CaseRef]] = None
+            if isinstance(raw_original_refs, list) and raw_original_refs:
+                parsed_original: List[CaseRef] = []
+                for raw_ref in raw_original_refs:
+                    ref = CaseRef.from_mapping(raw_ref) if isinstance(raw_ref, Mapping) else None
+                    if ref is None or not all(ref):
+                        all_valid = False
+                        break
+                    if ref not in parsed_original:
+                        parsed_original.append(ref)
+                original_refs = parsed_original
+            if (
+                all_valid
+                and result_refs
+                and original_refs is not None
+                and set(execution_refs).issubset(set(result_refs))
+                and set(result_refs) == set(original_refs)
+            ):
+                return result_refs
+        return execution_refs
+
+    @staticmethod
     def load_saved_partial_items(
         *,
         job: Dict[str, Any],
@@ -860,11 +909,7 @@ class CanonicalResultStore:
         filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
         items = job.get("items") if isinstance(job.get("items"), list) else []
         delivered = {CaseRef.from_mapping(item) for item in delivered_items}
-        frozen_refs: List[CaseRef] = []
-        for raw_ref in list(filters.get("record_refs") or []):
-            ref = CaseRef.from_mapping(raw_ref) if isinstance(raw_ref, Mapping) else None
-            if ref is not None and all(ref) and ref not in frozen_refs:
-                frozen_refs.append(ref)
+        frozen_refs = CanonicalResultStore._frozen_result_record_refs(filters)
         undelivered_refs = [ref for ref in frozen_refs if ref not in delivered]
         if not undelivered_refs:
             # 冻结范围全部已由 Envelope 交付：保持完整病例既有边界，不读取顶层条目。
@@ -922,11 +967,7 @@ class CanonicalResultStore:
         filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
         rule_set_key = _safe_text(filters.get("rule_set_key"), LUXIAN_0609_RULE_SET_KEY)
         rule_set_version = _safe_text(filters.get("rule_set_version"), RULE_SET_VERSION)
-        expected_refs = {
-            CaseRef.from_mapping(ref)
-            for ref in list(filters.get("record_refs") or [])
-            if isinstance(ref, Mapping) and all(CaseRef.from_mapping(ref))
-        }
+        expected_refs = set(CanonicalResultStore._frozen_result_record_refs(filters))
         total_records = _to_int(job.get("total_records"))
         if total_records > 0 and (not expected_refs or len(expected_refs) != total_records):
             raise ValueError("批量质控任务缺少完整的冻结病历范围")

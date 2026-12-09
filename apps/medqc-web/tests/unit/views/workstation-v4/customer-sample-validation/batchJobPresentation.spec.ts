@@ -197,6 +197,39 @@ describe('batchJobPresentation', () => {
     expect(model.resultCount).toBe(1152)
   })
 
+  it('显式选择待验收规则与暂停规则时展示本次可执行并单列待验收数，不误标为正式启用', () => {
+    const job = buildJob({
+      status: 'completed',
+      total_records: 1,
+      customer_rule_count: 2,
+      execution_rule_count: 1,
+      acceptance_only_rule_ids: ['LX0609-06-02-01'],
+      filters: {
+        selected_rule_ids: ['LX0609-06-02-01', 'LX0609-09-01-03'],
+      },
+      summary: {
+        ...buildJob().summary!,
+        total_records: 1,
+        success_count: 1,
+        failed_count: 0,
+        customer_rule_count: 2,
+        execution_rule_count: 1,
+        completed_rule_count: 2,
+        executable_result_count: 1,
+        confirmed_issue_count: 0,
+        failed_rule_count: 0,
+      },
+    })
+
+    const model = buildBatchJobPresentation(job)
+
+    expect(model.resultProgressText).toBe(
+      '本次可执行 1 条（含待验收 1 条）：已返回 1 / 1 项（确定问题 0 项）',
+    )
+    expect(model.resultProgressText).not.toContain('正式启用')
+    expect(model.scopeText).toBe('选定 2 个质控点 · 待验收 1 条')
+  })
+
   it('自动补跑排队期间保持运行态，不展示最终失败', () => {
     const job = buildJob({ status: 'failed' })
     job.summary = {

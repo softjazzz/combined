@@ -512,18 +512,25 @@ export function buildBatchJobPresentation(
   const ruleSetText = String(
     job.rule_set_name || summary.rule_set_name || job.rule_name || '质控任务',
   )
+  const acceptanceRules = job.acceptance_only_rule_ids
+  const acceptanceCount = Array.isArray(acceptanceRules) ? acceptanceRules.length : 0
+  const executableScopeLabel =
+    acceptanceCount > 0
+      ? `本次可执行 ${executionRuleCount} 条（含待验收 ${acceptanceCount} 条）`
+      : `正式启用 ${executionRuleCount} 条`
   const baseScopeText = ruleIds.length
     ? `选定 ${ruleIds.length} 个质控点`
     : hasExecutableSplit
-      ? `正式启用 ${executionRuleCount} 条（清单 ${customerRuleCount} 个质控点）`
+      ? acceptanceCount > 0
+        ? `本次可执行 ${executionRuleCount} 条（清单 ${customerRuleCount} 个质控点，含待验收 ${acceptanceCount} 条）`
+        : `正式启用 ${executionRuleCount} 条（清单 ${customerRuleCount} 个质控点）`
       : customerRuleCount > 0
         ? `全部 ${customerRuleCount} 个质控点`
         : '质控范围未返回'
-  const acceptanceRules = job.acceptance_only_rule_ids
-  const acceptanceCount = Array.isArray(acceptanceRules) ? acceptanceRules.length : 0
-  const scopeText = acceptanceCount
-    ? `${baseScopeText} · 待验收 ${acceptanceCount} 条`
-    : baseScopeText
+  const scopeText =
+    acceptanceCount && (ruleIds.length > 0 || !hasExecutableSplit)
+      ? `${baseScopeText} · 待验收 ${acceptanceCount} 条`
+      : baseScopeText
   const compactRuleIdsText = ruleIds.length
     ? `${customerRuleCount || ruleIds.length} 个 ${resolveRulePrefix(ruleIds)} 质控点：${ruleIds.slice(0, 3).join('、')}${ruleIds.length > 3 ? ` +${ruleIds.length - 3}` : ''}`
     : customerRuleCount > 0
@@ -556,8 +563,8 @@ export function buildBatchJobPresentation(
       ? '结果回写：等待结果'
       : hasExecutableSplit
         ? expectedExecutableCount > 0
-          ? `正式启用 ${executionRuleCount} 条：已返回 ${executableResultCount} / ${expectedExecutableCount} 项`
-          : `正式启用 ${executionRuleCount} 条：已返回 ${executableResultCount} 项`
+          ? `${executableScopeLabel}：已返回 ${executableResultCount} / ${expectedExecutableCount} 项`
+          : `${executableScopeLabel}：已返回 ${executableResultCount} 项`
         : expectedResultCount > 0
           ? `结果回写：${resultCount} / ${expectedResultCount} 条`
           : resultCount > 0

@@ -2406,8 +2406,14 @@ async def run_sichuan_workspace_batch_job(
             *,
             processed_records_count: int,
             final: bool = False,
+            material_blocked_record_ids: Sequence[str] = (),
         ) -> List[Dict[str, Any]]:
             effective_total_records = total_records if final else max(0, processed_records_count)
+            normalized_material_blocked = {
+                str(key or "").strip()
+                for key in material_blocked_record_ids
+                if str(key or "").strip()
+            }
             rule_results_snapshot: List[Dict[str, Any]] = []
             for rule_index, rule_id in enumerate(output_rule_ids):
                 state = output_rule_states[rule_id]
@@ -2418,6 +2424,14 @@ async def run_sichuan_workspace_batch_job(
                     for item in rule_failed
                     if str(item.get("record_key") or item.get("record_id") or "").strip()
                 }
+                saved_record_ids_for_rule = {
+                    str(item.get("record_key") or item.get("record_id") or "").strip()
+                    for item in rule_items
+                    if str(item.get("record_key") or item.get("record_id") or "").strip()
+                } - rule_failed_record_ids
+                blocked_record_ids_for_rule = (
+                    normalized_material_blocked - saved_record_ids_for_rule - rule_failed_record_ids
+                )
                 confirmed_record_ids = {
                     str(item.get("record_key") or item.get("record_id") or "")
                     for item in rule_items
@@ -2461,26 +2475,27 @@ async def run_sichuan_workspace_batch_job(
                     data_gap_record_ids_for_rule, rejected_record_ids_for_rule,
                     not_applicable_record_ids_for_rule, rule_failed_record_ids,
                 )
+                compliant_record_ids_for_rule = (
+                    saved_record_ids_for_rule
+                    - confirmed_record_ids
+                    - uncertain_record_ids_for_rule
+                    - data_gap_record_ids_for_rule
+                    - rejected_record_ids_for_rule
+                    - not_applicable_record_ids_for_rule
+                    - not_executed_record_ids_for_rule
+                )
+                # 逐规则成功与合规严格按本规则实际保存的病例结果统计，取材阻断（零结果）不计入。
                 rule_summary = {
                     "total_records": effective_total_records,
-                    "success_count": max(0, effective_total_records - len(rule_failed)),
+                    "success_count": len(saved_record_ids_for_rule),
                     "failed_count": len(rule_failed),
+                    "material_blocked_records": len(blocked_record_ids_for_rule),
                     "issue_records": len(confirmed_record_ids),
                     "uncertain_records": len(uncertain_record_ids_for_rule),
                     "data_quality_gap_records": len(data_gap_record_ids_for_rule),
                     "rejected_by_system_records": len(rejected_record_ids_for_rule),
                     "not_applicable_records": len(not_applicable_record_ids_for_rule),
-                    "compliant_records": max(
-                        0,
-                        effective_total_records
-                        - len(rule_failed)
-                        - len(confirmed_record_ids)
-                        - len(uncertain_record_ids_for_rule)
-                        - len(data_gap_record_ids_for_rule)
-                        - len(rejected_record_ids_for_rule)
-                        - len(not_applicable_record_ids_for_rule)
-                        - len(not_executed_record_ids_for_rule),
-                    ),
+                    "compliant_records": len(compliant_record_ids_for_rule),
                     "total_tokens": int(state.get("total_tokens") or 0),
                     "total_processing_time": float(state.get("total_processing_time") or 0.0),
                 }
@@ -2503,6 +2518,7 @@ async def run_sichuan_workspace_batch_job(
                         "total_records": rule_summary["total_records"],
                         "success_count": rule_summary["success_count"],
                         "failed_count": rule_summary["failed_count"],
+                        "material_blocked_records": rule_summary["material_blocked_records"],
                         "issue_records": rule_summary["issue_records"],
                         "uncertain_records": rule_summary["uncertain_records"],
                         "data_quality_gap_records": rule_summary["data_quality_gap_records"],
@@ -4558,6 +4574,11 @@ async def run_sichuan_workspace_batch_job(
             preserved_items, preserved_failures = all_items, all_failed_records
             material_failure_total_records = total_records
             material_failure_extra_summary: Dict[str, Any] = {}
+            material_blocked_keys = [
+                str(row.get("record_key") or row.get("record_id") or "").strip()
+                for row in material_failures
+                if isinstance(row, dict)
+            ]
             if merge_retry_history:
                 preserved_items, preserved_failures = merge_failed_rule_retry_results(
                     base_items=retry_base_items, base_failures=retry_base_failures,
@@ -4567,6 +4588,7 @@ async def run_sichuan_workspace_batch_job(
                     retry_rule_results=_build_rule_results_snapshot(
                         processed_records_count=total_records,
                         final=True,
+                        material_blocked_record_ids=material_blocked_keys,
                     ),
                     merged_items=preserved_items,
                     merged_failures=preserved_failures,
@@ -4581,6 +4603,7 @@ async def run_sichuan_workspace_batch_job(
                     retry_rule_results=_build_rule_results_snapshot(
                         processed_records_count=total_records,
                         final=True,
+                        material_blocked_record_ids=material_blocked_keys,
                     ),
                     merged_items=preserved_items,
                     merged_failures=preserved_failures,
@@ -4605,6 +4628,7 @@ async def run_sichuan_workspace_batch_job(
                 material_failure_rule_results = _build_rule_results_snapshot(
                     processed_records_count=total_records,
                     final=True,
+                    material_blocked_record_ids=material_blocked_keys,
                 )
 
             accounting = _build_batch_accounting_counts(preserved_items, preserved_failures)

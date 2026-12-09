@@ -621,6 +621,31 @@ async def test_real_worker_mixed_batch_writes_complete_envelopes_and_reads_back_
     assert summary["confirmed_issue_count"] == 2
     assert summary["completed_rule_count"] == 5
 
+    # P1 验收：逐规则统计严格按本规则实际保存的病例结果计算，取材失败（零结果）病例贡献为 0，并单列取材阻断。
+    by_rule = {
+        str(rr.get("rule_code") or rr.get("rule_id") or "").strip().upper(): rr
+        for rr in summary["rule_results"]
+    }
+    assert by_rule[_R1]["total_records"] == 3
+    assert by_rule[_R1]["success_count"] == 2
+    assert by_rule[_R1]["failed_count"] == 0
+    assert by_rule[_R1]["material_blocked_records"] == 1
+    assert by_rule[_R1]["issue_records"] == 2
+    assert by_rule[_R1]["compliant_records"] == 0
+
+    assert by_rule[_R2]["total_records"] == 3
+    assert by_rule[_R2]["success_count"] == 1
+    assert by_rule[_R2]["failed_count"] == 1
+    assert by_rule[_R2]["material_blocked_records"] == 1
+    assert by_rule[_R2]["issue_records"] == 0
+    assert by_rule[_R2]["compliant_records"] == 1
+
+    assert by_rule[_R3_PAUSED]["total_records"] == 3
+    assert by_rule[_R3_PAUSED]["success_count"] == 2
+    assert by_rule[_R3_PAUSED]["failed_count"] == 0
+    assert by_rule[_R3_PAUSED]["material_blocked_records"] == 1
+    assert by_rule[_R3_PAUSED]["compliant_records"] == 0
+
     # 关键验收：仅完整病例 05 写入 Canonical 信封；01 和 02 不写信封。
     with engine.connect() as conn:
         env_visits = [
@@ -683,3 +708,323 @@ async def test_real_worker_mixed_batch_writes_complete_envelopes_and_reads_back_
     assert demo["summary"]["complete_record_count"] == 1
     assert demo["summary"]["partial_record_count"] == 1
     assert demo["summary"]["material_failed_record_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_unprocessed_resume_material_failure_batch_job_detail_returns_200_not_409(
+    isolated_storage, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """P1 验收：断点续跑（A 已保存，续跑仅执行 B/C 且 C 取材失败）后任务详情接口返回 200 而非 409。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.core.security import get_current_user
+    from app.services.qc_workspace.unprocessed_record_retry import UNPROCESSED_RECORD_RETRY_FILTER_KEY
+    from app.services.sample_programmatic_evidence import programmatic_source_tables
+
+    service, engine, jobs, envelopes = isolated_storage
+    qc_service = _ServiceStub()
+    qc_service.client.max_parallel_records = 2
+    base_settings = vars(_luxian_native_settings())
+    base_settings["LUXIAN_0609_NATIVE_EXECUTION_ENABLED"] = False
+    settings = Settings(
+        _env_file=None,
+        JWT_SECRET="synthetic-resume-detail-test-secret-0123456789",
+        **base_settings,
+    )
+    monkeypatch.setattr(batch_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        batch_worker,
+        "get_product_activation_service",
+        lambda: SimpleNamespace(enforce=lambda: None),
+    )
+    monkeypatch.setattr(
+        material_assembly,
+        "engine",
+        SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+    )
+    monkeypatch.setattr(
+        material_assembly,
+        "_assemble_scene_bundle",
+        lambda **_kwargs: {"medical_text": "synthetic-bundle-text"},
+    )
+    monkeypatch.setattr(
+        batch_worker,
+        "load_running_final_bundle",
+        lambda **kwargs: {
+            "institute_id": kwargs.get("institute_id", ""),
+            "patient_id": kwargs.get("patient_id", ""),
+            "visit_id": kwargs.get("visit_id", ""),
+            "medical_text": "synthetic-bundle-text",
+            "document_inventory": [{"document_type": "admission_record", "title": "入院记录"}],
+        },
+    )
+    inst = _REF_05["institute_id"]
+    ref_a = {"institute_id": inst, "patient_id": "syn_resume_p01", "visit_id": "syn_resume_v01"}
+    ref_b = {"institute_id": inst, "patient_id": "syn_resume_p02", "visit_id": "syn_resume_v02"}
+    ref_c = {"institute_id": inst, "patient_id": "syn_resume_p03", "visit_id": "syn_resume_v03"}
+    all_resume_refs = [ref_a, ref_b, ref_c]
+
+    monkeypatch.setenv("QC_CASE_MATERIAL_DIR", str(tmp_path / "materials"))
+    monkeypatch.setattr(material_clinical, "configured", lambda: False)
+    monkeypatch.setattr(
+        service,
+        "collect_records",
+        lambda **kwargs: [
+            {**ref, "record_id": ref["visit_id"], "scope": "final", "medical_text": "synthetic"}
+            for ref in (kwargs.get("record_refs") or [ref_b, ref_c])
+        ],
+    )
+    monkeypatch.setattr(service, "hydrate_records_with_medical_text", lambda records: records)
+
+    # 原任务已保存病例 A 的完整 3 项，且仅为 A、B 保留了快照，C 缺少快照触发取材失败。
+    origin_job_id = str(uuid.uuid4())
+    origin_time = datetime(2026, 12, 8, 14, 0, 0)
+    empty_programmatic = {
+        table: {"rows": []}
+        for table in (*programmatic_source_tables(), "inpat_registration")
+    }
+    fingerprints: dict[str, str] = {}
+    with material_clinical.selected(clinical_sources.legacy_snapshot()):
+        for ref in (ref_a, ref_b):
+            identity = (ref["institute_id"], ref["patient_id"], ref["visit_id"])
+            persisted = case_material_snapshot.persist(
+                origin_job_id,
+                {
+                    "protocol": case_material_snapshot.PROTOCOL,
+                    "identity": list(identity),
+                    "schema": "public",
+                    "binding": case_material_snapshot.source_binding(identity),
+                    "tables": {},
+                    "queries": {},
+                    "programmatic_sources": empty_programmatic,
+                    "domain_names": [],
+                    "validation_material": {
+                        "identity": list(identity),
+                        "schema": "public",
+                        "original_document_ids": [],
+                        "documents": [],
+                        "excluded_document_ids": {},
+                    },
+                },
+            )
+            fingerprints[ref["visit_id"]] = persisted["fingerprint"]
+
+    origin_items_a = [
+        {**_make_item(ref_a, _R1, "non_compliant"), "case_material_fingerprint": fingerprints[ref_a["visit_id"]]},
+        {**_make_item(ref_a, _R2, "compliant"), "case_material_fingerprint": fingerprints[ref_a["visit_id"]]},
+        {**_make_item(ref_a, _R3_PAUSED, "not_executed"), "case_material_fingerprint": fingerprints[ref_a["visit_id"]]},
+    ]
+    common_rule_filters = {
+        "rule_set_key": workspace.LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": workspace.RULE_SET_VERSION,
+        "rule_ids": list(_ENABLED_RULES),
+        "selected_rule_ids": list(_ENABLED_RULES),
+        "scoped_customer_rule_ids": list(_ALL_RULES),
+        "paused_customer_rule_ids": [_R3_PAUSED],
+        "customer_rule_count": len(_ALL_RULES),
+        "execution_rule_count": len(_ENABLED_RULES),
+        "clinical_source": clinical_sources.legacy_snapshot(),
+        "validation_mode": "programmatic",
+        "run_mode": "parallel",
+        LX0609_TASK_SETTINGS_FILTER_KEY: capture_luxian_0609_task_settings(
+            resolve_mainline_rule_decision_settings(settings)
+        ),
+        LX0609_TASK_RUNTIME_FILTER_KEY: capture_luxian_0609_task_runtime(qc_service),
+    }
+
+    import hashlib
+
+    origin_filters_raw = json.dumps(
+        {**common_rule_filters, "record_refs": list(all_resume_refs)},
+        ensure_ascii=False,
+    )
+    origin_filters_sha256 = hashlib.sha256(origin_filters_raw.encode("utf-8")).hexdigest()
+    retry_job_id = str(
+        uuid.uuid5(uuid.NAMESPACE_URL, f"medqc:retry:v1:{origin_job_id}:{origin_filters_sha256}")
+    )
+    retry_time = datetime(2026, 12, 8, 15, 10, 0)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.insert().values(
+                id=origin_job_id,
+                draft_id="sichuan-rule-library",
+                created_by="tester",
+                status="failed",
+                job_kind="leaf",
+                rule_code="LX0609",
+                rule_name="原任务",
+                scope="final",
+                created_at=origin_time,
+                updated_at=origin_time,
+                finished_at=origin_time,
+                total_records=3,
+                record_ids_json=json.dumps([r["visit_id"] for r in all_resume_refs]),
+                filters_json=origin_filters_raw,
+                items_json=json.dumps(origin_items_a, ensure_ascii=False),
+                failed_records_json="[]",
+                summary_json=json.dumps({"total_records": 3, "stale_attempt": True}),
+            )
+        )
+        conn.execute(
+            jobs.insert().values(
+                id=retry_job_id,
+                draft_id="sichuan-rule-library",
+                created_by="tester",
+                status="queued",
+                job_kind="leaf",
+                rule_code="LX0609",
+                rule_name="续跑任务-BC执行",
+                scope="final",
+                created_at=retry_time,
+                updated_at=retry_time,
+                total_records=2,
+                # 执行范围仅 B/C；合并结果范围登记在 result_record_refs 与 original_record_refs（A/B/C）。
+                record_ids_json=json.dumps([ref_b["visit_id"], ref_c["visit_id"]]),
+                filters_json=json.dumps(
+                    {
+                        **common_rule_filters,
+                        "record_refs": [ref_b, ref_c],
+                        "result_record_refs": list(all_resume_refs),
+                        "retry_lineage": {
+                            "schema_version": "qc-retry-lineage-v1",
+                            "source_job_id": origin_job_id,
+                            "source_filters_sha256": origin_filters_sha256,
+                            "source_attempt": "",
+                            "root_job_id": origin_job_id,
+                            "material_job_id": origin_job_id,
+                            "attempt": 1,
+                        },
+                        UNPROCESSED_RECORD_RETRY_FILTER_KEY: {
+                            "schema_version": "unprocessed-record-retry-v1",
+                            "source_job_id": origin_job_id,
+                            "attempt": 1,
+                            "max_attempts": 3,
+                            "preserved_count": 1,
+                            "remaining_count": 2,
+                            "preserved_record_refs": [ref_a],
+                            "failed_record_refs": [],
+                            "unprocessed_record_refs": [ref_b, ref_c],
+                            "record_refs": [ref_b, ref_c],
+                            "original_record_refs": list(all_resume_refs),
+                            "retryable_partial_count": 0,
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+    async def _fake_eval_b(**kwargs):
+        raw_rules = kwargs.get("rules") or ()
+        rule_ids = [
+            str(rule.get("rule_id") or rule.get("rule_code") or "").strip().upper()
+            for rule in raw_rules
+            if isinstance(rule, dict) and str(rule.get("rule_id") or rule.get("rule_code") or "").strip()
+        ] or list(_ENABLED_RULES)
+        results = []
+        for rule_id in rule_ids:
+            if rule_id == _R2:
+                results.append(
+                    {
+                        "rule_id": rule_id,
+                        "rule_name": f"合成规则-{rule_id}",
+                        "status": "technical_error",
+                        "result_status": "technical_error",
+                        "reason_code": "llm_timeout",
+                        "error": "synthetic_rule_timeout",
+                    }
+                )
+            else:
+                results.append(_make_item(ref_b, rule_id, "non_compliant"))
+        return {"evaluation_results": results, "failed_records": []}
+
+    qc_service.evaluate_running_final_bundle_input = _fake_eval_b
+    qc_service.evaluate_document_with_rules = _fake_eval_b
+
+    async def _provider():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        retry_job_id,
+        workspace=service,
+        qc_service_provider=_provider,
+    )
+
+    saved_retry = service.get_batch_job(job_id=retry_job_id)
+    assert saved_retry is not None
+    assert saved_retry["status"] == "failed"
+    assert saved_retry["total_records"] == 3
+    # 执行范围保持 B/C，未扩大重跑 A。
+    assert saved_retry["record_ids"] == [ref_b["visit_id"], ref_c["visit_id"]]
+    assert saved_retry["filters"]["record_refs"] == [ref_b, ref_c]
+    assert saved_retry["filters"]["result_record_refs"] == list(all_resume_refs)
+
+    # 逐规则统计同样不计入取材失败的 C（贡献均为 0）。
+    retry_by_rule = {
+        str(rr.get("rule_code") or rr.get("rule_id") or "").strip().upper(): rr
+        for rr in saved_retry["summary"]["rule_results"]
+    }
+    assert retry_by_rule[_R1]["success_count"] == 2
+    assert retry_by_rule[_R1]["compliant_records"] == 0
+    assert retry_by_rule[_R1]["material_blocked_records"] == 1
+    assert retry_by_rule[_R2]["success_count"] == 1
+    assert retry_by_rule[_R2]["failed_count"] == 1
+    assert retry_by_rule[_R2]["compliant_records"] == 1
+    assert retry_by_rule[_R2]["material_blocked_records"] == 1
+
+    # 真实任务详情 HTTP 接口返回 200（不再因 2 != 3 报 409）。
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
+    monkeypatch.setattr(qc_sichuan, "_resolve_batch_job_institute_scope_sync", lambda _u: None)
+    app = FastAPI()
+    app.include_router(qc_sichuan.router)
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "tester",
+        "roles": ["sync_admin"],
+    }
+    with TestClient(app) as client:
+        resp = client.get(f"/api/v1/qc/sichuan/workspace/batch-jobs/{retry_job_id}")
+    assert resp.status_code == 200, resp.text
+    detail_data = resp.json()["data"]
+    assert len(detail_data["items"]) == 5
+    assert detail_data["summary"]["complete_record_count"] == 1
+    assert detail_data["summary"]["partial_record_count"] == 1
+    assert detail_data["summary"]["material_failed_record_count"] == 1
+
+    # 单病历读回：A 保留完整原结果，B 可读部分项与失败规则，C 展示取材失败。
+    a_dto = service.build_latest_single_record_result_dto(
+        **ref_a,
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+        expected_rule_ids=_ALL_RULES,
+    )
+    assert a_dto["state"] == "ready"
+    assert a_dto["job_id"] == retry_job_id
+    assert a_dto["data_origin"] == "canonical_result_envelope"
+    assert a_dto["is_complete"] is True
+    assert len(a_dto["items"]) == 3
+
+    b_dto = service.build_latest_single_record_result_dto(
+        **ref_b,
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+        expected_rule_ids=_ALL_RULES,
+    )
+    assert b_dto["state"] == "ready"
+    assert b_dto["job_id"] == retry_job_id
+    assert b_dto["is_complete"] is False
+    assert len(b_dto["items"]) == 2
+    assert b_dto["failed_rule_ids"] == [_R2]
+
+    c_dto = service.build_latest_single_record_result_dto(
+        **ref_c,
+        rule_set_key=workspace.LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=workspace.RULE_SET_VERSION,
+        expected_rule_ids=_ALL_RULES,
+    )
+    assert c_dto["state"] == "technical_error"
+    assert c_dto["job_id"] == retry_job_id
+    assert c_dto["failure_stage"] == "material_capture"
+    assert c_dto["reason_code"] == "original_task_material_not_retained"
+    assert c_dto["items"] == []
+
