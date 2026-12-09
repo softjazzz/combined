@@ -1357,3 +1357,40 @@ async def test_failed_rule_retry_material_failure_counts_blocked_case_and_preser
     assert len(a_dto["items"]) == 2
     assert a_dto["failed_rule_ids"] == [_R2]
 
+    # 客户安全投影与演示账号裁剪均须保留 failed_rule_retry_material_failure 与原冻结规则分母。
+    safe = workspace.project_customer_safe_batch_job(saved_job, hmac_key="synthetic-hmac-key")
+    demo = qc_sichuan._trim_batch_job_for_demo_account(safe)
+    for projected_name, projected in (("safe", safe), ("demo", demo)):
+        proj_summary = projected["summary"]
+        assert proj_summary["total_records"] == 1, projected_name
+        assert proj_summary["complete_record_count"] == 0, projected_name
+        assert proj_summary["partial_record_count"] == 1, projected_name
+        assert proj_summary["material_failed_record_count"] == 1, projected_name
+        assert proj_summary["customer_rule_count"] == 3, projected_name
+        assert proj_summary["execution_rule_count"] == 2, projected_name
+        assert proj_summary["executable_result_count"] == 1, projected_name
+        assert proj_summary["failed_rule_count"] == 1, projected_name
+        assert proj_summary["failed_rule_retry_material_failure"] == {
+            "attempted_item_count": 1,
+            "material_failed_record_count": 1,
+            "preserved_results_readable": True,
+        }, projected_name
+    assert len(demo["items"]) == 1
+    assert demo["failed_records"] == []
+    assert "material_failure" not in demo["summary"]
+
+    # 类型异常字段按 fail-closed 丢弃，不透传给客户接口。
+    tampered = {
+        **saved_job,
+        "summary": {
+            **saved_job["summary"],
+            "failed_rule_retry_material_failure": {
+                "attempted_item_count": True,
+                "material_failed_record_count": 1,
+                "preserved_results_readable": "yes",
+            },
+        },
+    }
+    tampered_safe = workspace.project_customer_safe_batch_job(tampered, hmac_key="synthetic-hmac-key")
+    assert "failed_rule_retry_material_failure" not in tampered_safe["summary"]
+

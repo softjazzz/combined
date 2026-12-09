@@ -1525,6 +1525,25 @@ def project_customer_safe_batch_job(
         safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
     elif material_failed_count > 0 or safe_summary.get("partial_record_count", 0) > 0:
         safe_summary["complete_record_count"] = safe_summary["success_count"]
+    raw_retry_material_failure = raw_summary.get("failed_rule_retry_material_failure")
+    if isinstance(raw_retry_material_failure, dict):
+        attempted_item_count = raw_retry_material_failure.get("attempted_item_count")
+        retry_material_failed_count = raw_retry_material_failure.get("material_failed_record_count")
+        preserved_results_readable = raw_retry_material_failure.get("preserved_results_readable")
+        if (
+            isinstance(attempted_item_count, int)
+            and not isinstance(attempted_item_count, bool)
+            and attempted_item_count >= 0
+            and isinstance(retry_material_failed_count, int)
+            and not isinstance(retry_material_failed_count, bool)
+            and retry_material_failed_count >= 0
+            and isinstance(preserved_results_readable, bool)
+        ):
+            safe_summary["failed_rule_retry_material_failure"] = {
+                "attempted_item_count": attempted_item_count,
+                "material_failed_record_count": retry_material_failed_count,
+                "preserved_results_readable": preserved_results_readable,
+            }
     raw_automatic_retry = (
         raw_summary.get("automatic_failed_rule_retry")
         if isinstance(raw_summary.get("automatic_failed_rule_retry"), dict)
