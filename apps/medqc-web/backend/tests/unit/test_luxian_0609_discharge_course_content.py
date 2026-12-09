@@ -26,10 +26,33 @@ def atom(state="present", span=1):
             "conflict_kind": "meaning" if state == "uncertain" else "none"}
 
 
+_DEFAULT_BASIS = {
+    "treatment": {
+        "present": "已写明具体抗感染药物治疗方案",
+        "missing": "诊疗经过未交代具体诊疗措施",
+        "uncertain": "治疗措施表述存在歧义",
+    },
+    "evolution": {
+        "present": "已写明发热消退及咳嗽减轻等病情演变",
+        "missing": "诊疗经过仅罗列用药与检查，未交代症状体征或病情走向演变",
+        "uncertain": "病情演变前后表述存在冲突",
+    },
+    "outcome": {
+        "present": "已写明出院时体温正常及活动恢复等转归情况",
+        "missing": "未交代住院治疗后的疗效或转归情况",
+        "uncertain": "疗效转归表述存在冲突",
+    },
+}
+
+
+def field_atom(field, state="present", span=1, basis=None):
+    return {**atom(state, span), "basis": _DEFAULT_BASIS[field][state] if basis is None else basis}
+
+
 def payload(*, missing=None, uncertain=None, surgery=False, event_state="present"):
     return {
         "A": {"schema_version": SCHEMA + "-A", "discharges": [{"document_index": 1, "fields": {
-            f: atom("missing" if missing == f else "uncertain" if uncertain == f else "present", i)
+            f: field_atom(f, "missing" if missing == f else "uncertain" if uncertain == f else "present", i)
             for i, f in enumerate(stages.FIELDS, 1)}}]},
         "C": {"schema_version": SCHEMA + "-C", "events": ([{"event_id": 1, "matches": [
             {"document_index": 1, **atom(event_state, 4 if event_state == "present" else 1)}]}] if surgery else [])},
@@ -330,7 +353,7 @@ async def test_prompt_budget_never_silently_truncates_or_counts_non_calls(monkey
 @pytest.mark.asyncio
 async def test_multiple_discharges_cannot_share_missing_coverage():
     response = payload(surgery=True)
-    response["A"]["discharges"].append({"document_index": 2, "fields": {f: atom(span=i) for i, f in enumerate(stages.FIELDS, 1)}})
+    response["A"]["discharges"].append({"document_index": 2, "fields": {f: field_atom(f, span=i) for i, f in enumerate(stages.FIELDS, 1)}})
     response["C"]["events"][0]["matches"] = [
         {"document_index": 1, **atom(span=4)}, {"document_index": 2, **atom("missing")}]
     snapshot, materials = _session({"discharge_record": [
@@ -362,3 +385,54 @@ async def test_structured_temperature_and_response_time_are_forwarded():
     assert client.calls[0][1]["temperature"] == 0.0
     assert client.calls[0][1]["enable_thinking"] is False
     assert result.api_time == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_judgment_basis_and_excerpts_surface_for_doctor_review():
+    result, final, _ = await run(payload(missing="evolution", surgery=True, event_state="missing"), surgery=True)
+    assert final["status"] == "non_compliant"
+    facts = final["customer_display_facts"]
+    by_field = {c["field"]: c for c in facts["checks"]}
+    assert by_field["evolution"]["basis"] == _DEFAULT_BASIS["evolution"]["missing"]
+    assert "excerpt" not in by_field["evolution"]
+    assert "头孢曲松" in by_field["treatment"]["excerpt"]
+    assert "腹腔镜胆囊切除术" in facts["events"][0]["excerpt"]
+    # 主结论保持精炼一句，不拼成长段；详细条理化依据落在 evidence 与 customer_display_facts。
+    assert "未明确记录：第1份出院记录的病情演变" in final["findings"]
+    assert "判断依据：" not in final["findings"]
+    assert final["evidence"].startswith("判断依据：\n")
+    assert "- 病情演变（缺失）：诊疗经过仅罗列用药与检查，未交代症状体征或病情走向演变" in final["evidence"]
+    assert "- 具体诊疗措施（已记录）" in final["evidence"]
+    assert "- 未提及重要事件：实际手术（「腹腔镜胆囊切除术。」）" in final["evidence"]
+
+    # 缺失状态不得夹带 excerpt，超长 basis 也必须被白名单拒收。
+    bad_missing = copy.deepcopy(facts)
+    bad_missing["checks"][1]["excerpt"] = "伪造摘录"
+    assert validate_published_discharge_facts(rule_id=RULE_ID, raw=bad_missing) is None
+    bad_basis = copy.deepcopy(facts)
+    bad_basis["checks"][1]["basis"] = "长" * 121
+    assert validate_published_discharge_facts(rule_id=RULE_ID, raw=bad_basis) is None
+
+
+@pytest.mark.asyncio
+async def test_blank_basis_triggers_retry_and_legacy_facts_without_basis_still_render():
+    response = payload(missing="evolution")
+    response["A"]["discharges"][0]["fields"]["evolution"]["basis"] = "   "
+    _, final, client = await run(response)
+    assert final["status"] == "data_gap"
+    assert len(client.calls) == 2
+    assert "basis" in client.calls[-1][0]
+
+    _, good_final, _ = await run(payload(missing="evolution"))
+    legacy = copy.deepcopy(good_final["customer_display_facts"])
+    for check in legacy["checks"]:
+        check.pop("basis", None)
+        check.pop("excerpt", None)
+    assert validate_published_discharge_facts(rule_id=RULE_ID, raw=legacy) == legacy
+    from app.services.luxian_0609.customer_renderer import (
+        _discharge_course_judgment_basis,
+        customer_finding_from_controlled_facts,
+    )
+    rendered = customer_finding_from_controlled_facts(rule_id=RULE_ID, facts=legacy)
+    assert "未明确记录：第1份出院记录的病情演变" in rendered
+    assert "- 病情演变（缺失）：出院记录未见明确描述" in _discharge_course_judgment_basis(legacy)

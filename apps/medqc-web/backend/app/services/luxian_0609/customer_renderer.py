@@ -2077,6 +2077,64 @@ def _pending_discharge_medication_text(facts: Mapping[str, Any]) -> str:
     return "".join(pending_parts)
 
 
+def _discharge_course_judgment_basis(facts: Mapping[str, Any]) -> str:
+    """将 LX0609-08-01-05 的受控核对事实组织为分行条理化的判断依据。"""
+    if facts.get("verification_kind") != "discharge_course_content":
+        return ""
+    labels = {"treatment": "具体诊疗措施", "evolution": "病情演变", "outcome": "疗效及转归"}
+    checks = [c for c in facts.get("checks", ()) if isinstance(c, Mapping)]
+    discharge_doc_ids = {c.get("document_index") for c in checks if c.get("document_index") is not None}
+    multi_doc = len(discharge_doc_ids) > 1
+    sources = {d["document_index"]: d["source"] for d in facts.get("documents", ()) if isinstance(d, Mapping)}
+    # 优先呈现缺失/待复核项及其判断依据，再呈现同文书已核实的依据与遗漏事件。
+    order = {"missing": 0, "uncertain": 1, "present": 2}
+    ordered_checks = sorted(
+        checks,
+        key=lambda c: (
+            order.get(str(c.get("state") or ""), 3),
+            int(c.get("document_index") or 0),
+            ("treatment", "evolution", "outcome").index(c["field"]) if c.get("field") in labels else 9,
+        ),
+    )
+    lines: list[str] = []
+    for c in ordered_checks:
+        label = labels.get(str(c.get("field") or ""), "")
+        if not label:
+            continue
+        prefix = f"第{c['document_index']}份" if multi_doc else ""
+        state = str(c.get("state") or "")
+        basis = str(c.get("basis") or "").strip().rstrip("。；;")
+        excerpt = str(c.get("excerpt") or "").strip()
+        if state == "missing":
+            detail = basis or "出院记录未见明确描述"
+            lines.append(f"- {prefix}{label}（缺失）：{detail}")
+        elif state == "uncertain":
+            detail = basis or "存在表述冲突，需人工复核"
+            lines.append(f"- {prefix}{label}（待复核）：{detail}")
+        elif state == "present":
+            if basis and excerpt and excerpt not in basis:
+                lines.append(f"- {prefix}{label}（已记录）：{basis}（原文：「{excerpt}」）")
+            elif excerpt:
+                lines.append(f"- {prefix}{label}（已记录）：「{excerpt}」")
+            elif basis:
+                lines.append(f"- {prefix}{label}（已记录）：{basis}")
+            else:
+                lines.append(f"- {prefix}{label}（已记录）")
+    omitted_event_details: list[str] = []
+    for e in facts.get("events", ()):
+        if not isinstance(e, Mapping):
+            continue
+        if any(isinstance(m, Mapping) and m.get("state") == "missing" for m in e.get("matches", ())):
+            ev_label = _DISCHARGE_EVENT_LABELS.get(sources.get(e.get("document_index")), "重要住院事件")
+            ev_excerpt = str(e.get("excerpt") or "").strip()
+            entry = f"{ev_label}（「{ev_excerpt}」）" if ev_excerpt else ev_label
+            if entry not in omitted_event_details:
+                omitted_event_details.append(entry)
+    if omitted_event_details:
+        lines.append("- 未提及重要事件：" + "、".join(omitted_event_details))
+    return "\n".join(lines)
+
+
 def customer_finding_from_controlled_facts(
     *, rule_id: str, facts: Mapping[str, Any] | None, status: str | None = None
 ) -> str:
@@ -5083,6 +5141,14 @@ def render_luxian_0609_customer_result(
             criterion_results=decision.criterion_results,
             safe_customer_display_facts=safe_customer_display_facts,
         )
+        if (
+            decision.rule_id == "LX0609-08-01-05"
+            and isinstance(safe_customer_display_facts, Mapping)
+            and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
+        ):
+            basis_text = _discharge_course_judgment_basis(safe_customer_display_facts)
+            if basis_text:
+                evidence = f"判断依据：\n{basis_text}"
     elif decision.final_state is CustomerFinalState.DATA_GAP:
         reason_specific_gap = _RULE_DATA_GAP_REASON_MESSAGES.get(
             (decision.rule_id, decision.reason_code)
@@ -5240,6 +5306,20 @@ def render_luxian_0609_customer_result(
             )
         elif reason_specific_gap is not None:
             findings, evidence, suggestion = reason_specific_gap
+        elif (
+            decision.rule_id == "LX0609-08-01-05"
+            and isinstance(safe_customer_display_facts, Mapping)
+            and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
+        ):
+            controlled_finding = customer_finding_from_controlled_facts(
+                rule_id=decision.rule_id,
+                facts=safe_customer_display_facts,
+            )
+            if controlled_finding:
+                findings = controlled_finding
+            basis_text = _discharge_course_judgment_basis(safe_customer_display_facts)
+            if basis_text:
+                evidence = f"判断依据：\n{basis_text}"
         elif exam_lab_gap is not None:
             findings, evidence, suggestion = exam_lab_gap
         elif evaluation_window_gap is not None:
@@ -5273,6 +5353,20 @@ def render_luxian_0609_customer_result(
             if controlled_finding:
                 findings = controlled_finding
                 evidence = controlled_finding
+        if (
+            decision.rule_id == "LX0609-08-01-05"
+            and isinstance(safe_customer_display_facts, Mapping)
+            and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
+        ):
+            controlled_finding = customer_finding_from_controlled_facts(
+                rule_id=decision.rule_id,
+                facts=safe_customer_display_facts,
+            )
+            if controlled_finding:
+                findings = controlled_finding
+            basis_text = _discharge_course_judgment_basis(safe_customer_display_facts)
+            if basis_text:
+                evidence = f"判断依据：\n{basis_text}"
         if (
             decision.rule_id == "LX0609-04-02-02"
             and isinstance(safe_customer_display_facts, Mapping)

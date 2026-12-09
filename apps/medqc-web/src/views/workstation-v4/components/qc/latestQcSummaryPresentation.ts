@@ -55,6 +55,16 @@ export function resolveResultPresentation(
     }
   }
 
+  // 资料准备失败是客户也会在预览、抽屉和历史视图看到的客观状态，列表不能改写成“未质控”。
+  if (summary.status === 'technical_error' && summary.failureStage) {
+    return {
+      resultStatus: 'technical-error',
+      resultLabel: MATERIAL_PREPARATION_FAILED_LABEL,
+      issueSummary: CAPTURE_FAILED_NOTICE,
+      latestQcTime: formatQcCompletedAt(summary.completedAt),
+    }
+  }
+
   if (confirmedOnly) {
     if (summary.status === 'not_run' || !summary.status) {
       return {
@@ -97,14 +107,6 @@ export function resolveResultPresentation(
     }
   }
   if (summary.status === 'technical_error') {
-    if (summary.failureStage) {
-      return {
-        resultStatus: 'technical-error',
-        resultLabel: MATERIAL_PREPARATION_FAILED_LABEL,
-        issueSummary: CAPTURE_FAILED_NOTICE,
-        latestQcTime: formatQcCompletedAt(summary.completedAt),
-      }
-    }
     return {
       resultStatus: 'technical-error',
       resultLabel: QC_RESULT_STATUS_LABELS.technical_error,

@@ -102,8 +102,14 @@
         v-show="!showLoading"
         class="result-history-nav mq-soft"
       >
-        <strong>{{ latestResult && historyView.anchorJobId ? '上一次有效质控结果' : '历史质控结果' }}</strong>
-        <span v-if="historyView.anchorJobId">最近一次资料准备失败</span>
+        <MqIconTile name="history" tone="neutral" :size="30" :icon-size="17" />
+        <span class="result-history-nav__copy">
+          <strong
+            >{{ latestResult && historyView.anchorJobId ? '上一次有效质控结果' : '历史质控结果' }} ·
+            只读</strong
+          >
+          <span v-if="historyView.anchorJobId">最近一次病历资料准备失败，未生成质控结果</span>
+        </span>
         <button
           type="button"
           class="mq-btn"
@@ -189,6 +195,7 @@ import { message } from 'ant-design-vue'
 import { computed, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, ShieldCheck } from 'lucide-vue-next'
 import RecordViewCloseIcon from '../components/RecordViewCloseIcon.vue'
+import MqIconTile from '@/components/icons/MqIconTile.vue'
 import MedicalRecordContextBanner from './MedicalRecordContextBanner.vue'
 import QcDiagnosticExport from '@/components/qc/QcDiagnosticExport.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
@@ -628,7 +635,20 @@ watch(
   align-items: center;
   gap: 12px;
   margin: 8px 16px;
-  padding: 8px 16px;
+  padding: 10px 14px;
+}
+.result-history-nav__copy {
+  display: grid;
+  gap: 2px;
+}
+.result-history-nav__copy strong {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
+  font-weight: 600;
+}
+.result-history-nav__copy span {
+  color: var(--mq-warning-text);
+  font-size: var(--mq-font-12);
 }
 .result-history-nav button { margin-inline-start: auto; }
 .customer-record-result-warning {

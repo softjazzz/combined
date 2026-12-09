@@ -587,9 +587,13 @@
   opacity: 1;
   box-shadow: none;
 }
+/* 页签计数只用浅色数字，不再套小底块 */
 :global(.customer-record-result-drawer .result-tab b) {
-  background: var(--mq-bg-muted);
+  min-width: 0;
+  padding: 0;
+  background: transparent;
   color: var(--mq-text-tertiary);
+  font-weight: 500;
 }
 :global(.customer-record-result-drawer .result-tab.is-active) {
   background: var(--mq-bg-surface) !important;
@@ -598,8 +602,8 @@
   box-shadow: 0 2px 6px rgba(10, 55, 115, 0.12);
 }
 :global(.customer-record-result-drawer .result-tab.is-active b) {
-  background: var(--mq-info-bg);
-  color: var(--mq-info-text);
+  background: transparent;
+  color: var(--mq-brand-700);
 }
 
 /* 由抽屉实际剩余高度分配阅读区，去掉固定视口扣减留下的底部空白。 */

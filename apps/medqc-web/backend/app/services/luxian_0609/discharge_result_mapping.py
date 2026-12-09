@@ -63,19 +63,37 @@ def _safe_course_content(raw: Mapping[str, Any]) -> dict[str, Any] | None:
                 if item["state"] == "present" else start is None and end is None)
 
     seen = set()
+    check_required = {"document_index", "field", "state", "start", "end"}
+    check_optional = {"basis", "excerpt"}
     for check in checks:
-        if not isinstance(check, dict) or set(check) != {"document_index", "field", "state", "start", "end"}:
+        if (not isinstance(check, dict)
+                or not check_required.issubset(check)
+                or not set(check).issubset(check_required | check_optional)):
             return None
         index, field = check["document_index"], check["field"]
         if (type(index) is not int or index not in discharge_ids or not isinstance(field, str)
                 or field not in FIELDS or (index, field) in seen or not valid_span(check, index)):
             return None
+        if "basis" in check and (not isinstance(check["basis"], str) or not 1 <= len(check["basis"].strip()) <= 120):
+            return None
+        if "excerpt" in check and (
+            check["state"] != "present"
+            or not isinstance(check["excerpt"], str)
+            or not 1 <= len(check["excerpt"].strip()) <= 120
+        ):
+            return None
         seen.add((index, field))
     if seen != {(i, f) for i in discharge_ids for f in FIELDS}:
         return None
     surgery_checked = set()
+    event_required = {"document_index", "kind", "start", "end", "matches"}
+    event_optional = {"excerpt"}
     for event in events:
-        if not isinstance(event, dict) or set(event) != {"document_index", "kind", "start", "end", "matches"}:
+        if (not isinstance(event, dict)
+                or not event_required.issubset(event)
+                or not set(event).issubset(event_required | event_optional)):
+            return None
+        if "excerpt" in event and (not isinstance(event["excerpt"], str) or not 1 <= len(event["excerpt"].strip()) <= 120):
             return None
         index = event["document_index"]
         if (type(index) is not int or index not in lookup or index in discharge_ids

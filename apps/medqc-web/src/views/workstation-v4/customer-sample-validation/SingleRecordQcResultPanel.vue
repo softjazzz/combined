@@ -1,30 +1,50 @@
 <template>
   <aside class="single-record-result-panel" aria-label="质控结果">
     <header class="result-toolbar" data-testid="single-record-result-toolbar">
-      <div class="toolbar-top">
-        <div class="toolbar-summary">
-          <strong class="result-section-title"
-            ><ClipboardCheck :size="18" aria-hidden="true" />质控结果</strong
-          >
-          <span
-            class="toolbar-count-chip"
-            :class="{ 'is-confirmed': confirmedResultsOnly && viewItems.length > 0 }"
-            data-testid="single-record-result-summary"
-            >{{ resultExecutionSummary }}</span
-          >
+      <section
+        class="result-conclusion mq-card"
+        :class="{ 'is-clear': conclusionCount === 0 }"
+        data-testid="single-record-conclusion"
+      >
+        <div class="result-conclusion__num">
+          <b>{{ conclusionCount }}</b><small>确定问题</small>
         </div>
-        <div class="toolbar-progress">
-          <QcRemediationCopyToggle variant="compact" />
-          <span
-            v-if="renderedItems.length > 0"
-            class="toolbar-review-progress"
-            :class="{ 'is-complete': reviewedVisibleCount === renderedItems.length }"
-            data-testid="single-record-review-progress"
+        <div class="result-conclusion__body">
+          <div class="result-conclusion__line">
+            <strong class="result-section-title">{{ conclusionHeadline }}</strong>
+            <span
+              v-if="renderedItems.length > 0"
+              class="toolbar-review-progress"
+              :class="{ 'is-complete': reviewedVisibleCount === renderedItems.length }"
+              data-testid="single-record-review-progress"
+            >
+              已看 {{ reviewedVisibleCount }}/{{ renderedItems.length }}
+            </span>
+          </div>
+          <div
+            v-if="conclusionStats.length"
+            class="result-conclusion__stats"
+            data-testid="single-record-conclusion-stats"
           >
-            已看 {{ reviewedVisibleCount }}/{{ renderedItems.length }}
-          </span>
+            <span
+              v-for="stat in conclusionStats"
+              :key="stat.key"
+              class="mq-status"
+              :class="stat.tone ? `mq-status--${stat.tone}` : ''"
+              >{{ stat.label }} {{ stat.count }}</span
+            >
+          </div>
+          <div class="result-conclusion__foot">
+            <span
+              class="toolbar-count-chip"
+              :class="{ 'is-confirmed': confirmedResultsOnly && viewItems.length > 0 }"
+              data-testid="single-record-result-summary"
+              >{{ resultExecutionSummary }}</span
+            >
+            <QcRemediationCopyToggle variant="compact" />
+          </div>
         </div>
-      </div>
+      </section>
       <template v-if="viewItems.length">
         <div
           v-if="!isGroupedPresentation && statusTabs.length > 1"
@@ -43,7 +63,7 @@
             :data-testid="`single-record-result-tab-${tab.key}`"
             @click="activeTab = tab.key"
           >
-            <ListFilter :size="14" aria-hidden="true" /><span>{{ tab.label }}</span>
+            <span>{{ tab.label }}</span>
             <b>{{ tab.count }}</b>
           </button>
         </div>
@@ -64,25 +84,39 @@
             :data-testid="`single-record-report-tab-${tab.key}`"
             @click="activeReportTab = tab.key"
           >
-            <ListFilter :size="14" aria-hidden="true" /><span>{{ tab.label }}</span>
+            <span>{{ tab.label }}</span>
             <b>{{ tab.count }}</b>
           </button>
         </div>
         <p
-          v-if="!confirmedResultsOnly && isGroupedPresentation && presentation.counts.technicalError"
+          v-if="
+            !confirmedResultsOnly && isGroupedPresentation && presentation.counts.technicalError
+          "
           class="result-system-status"
           data-testid="single-record-system-status"
         >
-          系统状态：{{ presentation.counts.technicalError }} 条{{ QC_RESULT_STATUS_LABELS.technical_error }}，仅在全部规则中展示
+          另有 {{ presentation.counts.technicalError }} 条{{
+            QC_RESULT_STATUS_LABELS.technical_error
+          }}，未能完成判定，不计入合规；只在“全部规则”中列出
         </p>
       </template>
-      <p v-if="confirmedResultsOnly && technicalFailureCount" class="result-system-status" data-testid="single-record-execution-failure">
+      <p
+        v-if="confirmedResultsOnly && technicalFailureCount"
+        class="result-system-status"
+        data-testid="single-record-execution-failure"
+      >
         有 {{ technicalFailureCount }} 项未能完成判定，请查看任务状态。
       </p>
     </header>
 
     <div v-if="!hasVisibleResults" class="empty-state">
-      {{ confirmedResultsOnly ? '当前没有可展示的确定问题' : viewItems.length ? '当前分类下没有质控结果' : '当前没有可展示的质控结果' }}
+      {{
+        confirmedResultsOnly
+          ? '当前没有可展示的确定问题'
+          : viewItems.length
+            ? '当前分类下没有质控结果'
+            : '当前没有可展示的质控结果'
+      }}
     </div>
 
     <div v-else class="result-list" :class="{ 'is-grouped': isGroupedPresentation }">
@@ -123,6 +157,12 @@
             @click="toggleDocumentGroup(documentGroupForItem(item.key)?.key || '')"
           >
             <span>
+              <MqIconTile
+                name="doc"
+                :tone="documentGroupTone(documentGroupForItem(item.key)?.key || '')"
+                :size="26"
+                :icon-size="15"
+              />
               <strong>{{ documentGroupForItem(item.key)?.sourceDocument }}</strong>
               <small>{{ documentGroupForItem(item.key)?.count }} 个质控点</small>
             </span>
@@ -163,8 +203,8 @@
                   class="result-reviewed-badge"
                   data-testid="single-record-reviewed-badge"
                 >
-                  <Check :size="13" :stroke-width="2.4" aria-hidden="true" />
-                  已查看
+                  <Check :size="12" :stroke-width="2.2" aria-hidden="true" />
+                  已看
                 </span>
                 <span
                   v-if="!isCompliantResult(item) && !isSingleConfirmedView"
@@ -178,21 +218,26 @@
               <span v-if="isCompliantResult(item)" class="status-cell compliant-dot">
                 <span class="visually-hidden">合规</span>
               </span>
-              <strong class="rule-name" :title="displayRuleName(item)">{{ cardHeadlineTitle(item) }}</strong>
+              <strong class="rule-name" :title="displayRuleName(item)">{{
+                cardHeadlineTitle(item)
+              }}</strong>
             </span>
             <span
-              v-if="(!isCompliantResult(item) || expandedKey === item.key) && !copyMatchHeadline(item)"
+              v-if="
+                (!isCompliantResult(item) || expandedKey === item.key) && !copyMatchHeadline(item)
+              "
               class="result-row-header"
               data-testid="single-record-result-row-header"
             >
-              <span
-                class="rule-conclusion"
-                data-testid="single-record-result-conclusion"
-              >
+              <span class="rule-conclusion" data-testid="single-record-result-conclusion">
                 <template
                   v-for="(segment, segIdx) in conclusionSegments(resultHeadline(item))"
                   :key="segIdx"
-                ><strong v-if="segment.isDate" class="rule-conclusion-date">{{ segment.text }}</strong><template v-else>{{ segment.text }}</template></template>
+                  ><strong v-if="segment.isDate" class="rule-conclusion-date">{{
+                    segment.text
+                  }}</strong
+                  ><template v-else>{{ segment.text }}</template></template
+                >
               </span>
             </span>
             <span
@@ -229,10 +274,7 @@
             </span>
           </span>
         </button>
-        <div
-          v-if="isDocumentGroupExpandedForItem(item.key)"
-          class="result-footer"
-        >
+        <div v-if="isDocumentGroupExpandedForItem(item.key)" class="result-footer">
           <div
             v-if="isDischarge080102Rule(item.rule_id)"
             class="result-footer-actions"
@@ -282,6 +324,11 @@
         </div>
 
         <template v-if="isDocumentGroupExpandedForItem(item.key) && expandedKey === item.key">
+          <DischargeCourseBasisBlock
+            v-if="dischargeCoursePresentation(item)"
+            :presentation="dischargeCoursePresentation(item)!"
+          />
+
           <ConsultationRecommendationSummary
             v-if="consultationRecommendationPresentation(item)"
             :presentation="consultationRecommendationPresentation(item)!"
@@ -295,11 +342,15 @@
 
           <section class="result-detail">
             <p
-              v-if="item.status === 'not_applicable' && item.audit_evidence_status === 'not_retained'"
+              v-if="
+                item.status === 'not_applicable' && item.audit_evidence_status === 'not_retained'
+              "
               class="audit-evidence-note"
               data-testid="single-record-audit-evidence-not-retained"
             >
-              {{ item.audit_evidence_message || '本次不适用判定的审计依据当时未保留，原结论未改写。' }}
+              {{
+                item.audit_evidence_message || '本次不适用判定的审计依据当时未保留，原结论未改写。'
+              }}
             </p>
             <div
               v-if="
@@ -463,31 +514,38 @@
 
               <div
                 v-if="displayEvidence(item).length"
-                class="evidence-chips"
+                class="evidence-chips evidence-excerpts"
                 data-testid="single-record-evidence-disclosure"
               >
-                <span class="evidence-chips-label">关键证据</span>
+                <span class="evidence-chips-label">依据原文</span>
                 <button
                   v-for="(evidence, evIndex) in displayEvidence(item)"
                   :key="`${evidence.source_ref}-${evidence.recommendation_index ?? ''}-${evidence.evidence_role ?? ''}-${evIndex}`"
                   type="button"
-                  class="evidence-chip"
-                  :class="{ 'is-active': activeEvidenceKey === evidenceIdentity(item.key, evidence) }"
+                  class="evidence-chip evidence-excerpt"
+                  :class="{
+                    'is-active': activeEvidenceKey === evidenceIdentity(item.key, evidence),
+                  }"
                   data-testid="single-record-evidence"
                   :title="evidenceHint(evidence)"
                   @click="locateEvidenceItem(item, evidence)"
                 >
-                  {{ evidenceLabel(evidence) }}
+                  <MqIconTile name="doc" tone="brand" :size="28" :icon-size="16" />
+                  <span class="evidence-excerpt__body">
+                    <small>{{ evidenceLabel(evidence) }}<template v-if="evidence.excerpt_kind">
+                        · {{ evidence.excerpt_kind }}</template
+                      ></small>
+                    <span v-if="evidenceExcerptText(evidence)" class="evidence-excerpt__text">{{
+                      evidenceExcerptText(evidence)
+                    }}</span>
+                  </span>
+                  <span class="evidence-excerpt__go">定位原文</span>
                 </button>
               </div>
               <p v-else class="empty-evidence-note" data-testid="single-record-empty-evidence">
                 暂无可定位证据<span>{{ emptyEvidenceText(item) }}</span>
               </p>
 
-              <details v-if="item.model_analysis" class="medical-analysis model-analysis">
-                <summary>查看模型分析</summary>
-                <p>{{ item.model_analysis }}</p>
-              </details>
             </div>
           </section>
 
@@ -506,6 +564,14 @@
               :record-context="debugContext"
               @locate-evidence="locateEvidenceItem(item, $event)"
             />
+          </details>
+
+          <details
+            v-if="item.model_analysis"
+            class="medical-analysis model-analysis result-model-analysis"
+          >
+            <summary>分析过程（模型生成，仅供参考）</summary>
+            <p>{{ item.model_analysis }}</p>
           </details>
 
           <section
@@ -556,8 +622,8 @@
               规则全文
             </button>
             <button
-              type="button"
               v-if="!confirmedResultsOnly"
+              type="button"
               class="result-row-debug-copy"
               data-testid="copy-single-qc-debug-result"
               title="复制本条脱敏调试信息"
@@ -588,10 +654,11 @@ import {
   ChevronUp,
   ClipboardCheck,
   FileText,
-  ListFilter,
 } from 'lucide-vue-next'
 import { computed, defineComponent, h, ref, watch } from 'vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import MqIconTile from '@/components/icons/MqIconTile.vue'
+import type { MqIconTone } from '@/components/icons/mqIcons'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import QcResultFeedbackControl from './QcResultFeedbackControl.vue'
 import type {
@@ -600,6 +667,7 @@ import type {
 } from '@/api/qc-result-feedback-demo'
 import CriterionResultBlock from './CriterionResultBlock.vue'
 import ConsultationRecommendationSummary from './ConsultationRecommendationSummary.vue'
+import DischargeCourseBasisBlock from './DischargeCourseBasisBlock.vue'
 import ExamLabEventResultBlock from './ExamLabEventResultBlock.vue'
 import TimelinessResultBlock from './TimelinessResultBlock.vue'
 import QcRemediationCopyToggle from '@/views/workstation-v4/components/qc/QcRemediationCopyToggle.vue'
@@ -608,6 +676,7 @@ import { buildExamLabEventPresentation } from './examLabEventPresentation'
 import { customerFactValueLabel } from './customerFactValuePresentation'
 import {
   buildConsultationRecommendationPresentation,
+  buildDischargeCoursePresentation,
   buildSingleRecordQcPresentation,
   buildSingleRecordQcResultItems,
   buildSingleRecordQcStatusTabs,
@@ -835,6 +904,10 @@ function consultationRecommendationPresentation(item: SingleRecordQcResultItem) 
   return buildConsultationRecommendationPresentation(item)
 }
 
+function dischargeCoursePresentation(item: SingleRecordQcResultItem) {
+  return buildDischargeCoursePresentation(item)
+}
+
 interface ConclusionSegment {
   text: string
   isDate: boolean
@@ -881,6 +954,13 @@ function resultHeadline(item: SingleRecordQcResultViewItem) {
       return `${conclusion.split(marker, 1)[0]}${marker.replace('：', '')}。`
     }
   }
+  if (
+    item.rule_id === 'LX0609-08-01-05' &&
+    dischargeCoursePresentation(item) &&
+    item.conclusionText.includes('判断依据：')
+  ) {
+    return item.conclusionText.split('判断依据：', 1)[0].trim()
+  }
   return item.conclusionText
 }
 
@@ -898,6 +978,13 @@ function remainingDisplayFactRows(item: SingleRecordQcResultItem) {
     displayedKeys.add('specific_execution_count')
     displayedKeys.add('generic_execution_count')
     displayedKeys.add('missing_execution_count')
+  }
+  if (dischargeCoursePresentation(item)) {
+    displayedKeys.add('verification_kind')
+    displayedKeys.add('checks')
+    displayedKeys.add('events')
+    displayedKeys.add('documents')
+    displayedKeys.add('review')
   }
   return displayFactRows(item).filter((row) => !displayedKeys.has(row.key))
 }
@@ -1059,6 +1146,36 @@ const resultExecutionSummary = computed(() => {
     ? `${total} 个质控点 · 已执行 ${executed} · 未执行 ${notExecuted}`
     : `${total} 个质控点 · 已执行 ${executed}`
 })
+/** 结论卡：数字块只数确定问题；未能判定的状态单独列出，不并入合规。 */
+const conclusionCount = computed(() =>
+  confirmedResultsOnly.value ? viewItems.value.length : presentation.value.counts.nonCompliant,
+)
+const conclusionHeadline = computed(() => {
+  if (conclusionCount.value === 0) return '未发现确定问题'
+  const documents = presentation.value.sectionsByTab.non_compliant
+    .map((group) => group.sourceDocument)
+    // 无文书归属的兜底分组名不进入结论句
+    .filter((name) => Boolean(name) && name !== '其他质控点')
+  const unique = [...new Set(documents)]
+  if (!unique.length) return '本次质控发现确定问题'
+  return `集中在${unique.slice(0, 2).join('、')}${unique.length > 2 ? '等' : ''}`
+})
+const conclusionStats = computed(() => {
+  if (confirmedResultsOnly.value) return []
+  const counts = presentation.value.counts
+  return [
+    { key: 'data_gap', label: QC_RESULT_STATUS_LABELS.data_gap, count: counts.dataGap, tone: 'warning' },
+    { key: 'uncertain', label: QC_RESULT_STATUS_LABELS.uncertain, count: counts.uncertain, tone: 'info' },
+    {
+      key: 'technical_error',
+      label: QC_RESULT_STATUS_LABELS.technical_error,
+      count: counts.technicalError,
+      tone: 'warning',
+    },
+    { key: 'compliant', label: '合规', count: counts.compliant, tone: 'success' },
+    { key: 'not_applicable', label: '不适用', count: counts.notApplicable, tone: '' },
+  ].filter((stat) => stat.count > 0)
+})
 const statusTabs = computed(() =>
   buildSingleRecordQcStatusTabs(viewItems.value).filter(
     (tab) => !confirmedResultsOnly.value || tab.key === 'non_compliant',
@@ -1066,22 +1183,32 @@ const statusTabs = computed(() =>
 )
 const activeTab = ref<SingleRecordQcResultTabKey>('non_compliant')
 const activeReportTab = ref<SingleRecordQcResultReportTab>('all')
-const reportTabs = computed(() => [
-  {
-    key: 'non_compliant' as const,
-    label: QC_RESULT_STATUS_LABELS.non_compliant,
-    count: presentation.value.counts.nonCompliant,
-  },
-  { key: 'data_gap' as const, label: QC_RESULT_STATUS_LABELS.data_gap, count: presentation.value.counts.dataGap },
-  { key: 'uncertain' as const, label: QC_RESULT_STATUS_LABELS.uncertain, count: presentation.value.counts.uncertain },
-  { key: 'compliant' as const, label: '合规', count: presentation.value.counts.compliant },
-  {
-    key: 'not_applicable' as const,
-    label: '不适用',
-    count: presentation.value.counts.notApplicable,
-  },
-  { key: 'all' as const, label: '全部规则', count: viewItems.value.length },
-].filter((tab) => !confirmedResultsOnly.value || tab.key === 'non_compliant'))
+const reportTabs = computed(() =>
+  [
+    {
+      key: 'non_compliant' as const,
+      label: QC_RESULT_STATUS_LABELS.non_compliant,
+      count: presentation.value.counts.nonCompliant,
+    },
+    {
+      key: 'data_gap' as const,
+      label: QC_RESULT_STATUS_LABELS.data_gap,
+      count: presentation.value.counts.dataGap,
+    },
+    {
+      key: 'uncertain' as const,
+      label: QC_RESULT_STATUS_LABELS.uncertain,
+      count: presentation.value.counts.uncertain,
+    },
+    { key: 'compliant' as const, label: '合规', count: presentation.value.counts.compliant },
+    {
+      key: 'not_applicable' as const,
+      label: '不适用',
+      count: presentation.value.counts.notApplicable,
+    },
+    { key: 'all' as const, label: '全部规则', count: viewItems.value.length },
+  ].filter((tab) => !confirmedResultsOnly.value || tab.key === 'non_compliant'),
+)
 const visibleItems = computed(() =>
   activeTab.value === 'all'
     ? viewItems.value
@@ -1089,7 +1216,9 @@ const visibleItems = computed(() =>
 )
 const visibleGroups = computed(() => {
   if (isGroupedPresentation.value) {
-    return presentation.value.sectionsByTab[confirmedResultsOnly.value ? 'non_compliant' : activeReportTab.value]
+    return presentation.value.sectionsByTab[
+      confirmedResultsOnly.value ? 'non_compliant' : activeReportTab.value
+    ]
   }
   return visibleItems.value.length
     ? [{ key: 'flat-results', sourceDocument: '', items: visibleItems.value }]
@@ -1159,6 +1288,12 @@ function splitRuleDocumentPrefix(item: SingleRecordQcResultViewItem): {
   return { docTag: sourceDoc || copyDoc, title: full }
 }
 
+/** 分组图标块：组内有确定问题时用危险色，其余中性。 */
+function documentGroupTone(groupKey: string): MqIconTone {
+  const group = visibleGroups.value.find((entry) => entry.key === groupKey)
+  return group?.items.some((entry) => entry.status === 'non_compliant') ? 'danger' : 'neutral'
+}
+
 function cardDocumentTag(item: SingleRecordQcResultViewItem): string {
   return splitRuleDocumentPrefix(item).docTag
 }
@@ -1201,9 +1336,7 @@ function openDischargeRecord(item: SingleRecordQcResultViewItem) {
   const dischargeEvidence =
     displayEvidence(item).find((entry) => entry.source_type === 'discharge_record') ||
     primaryEvidence(item)
-  activeEvidenceKey.value = dischargeEvidence
-    ? evidenceIdentity(item.key, dischargeEvidence)
-    : ''
+  activeEvidenceKey.value = dischargeEvidence ? evidenceIdentity(item.key, dischargeEvidence) : ''
   markReviewed(item.key)
   emit('open-discharge-record', item)
 }
@@ -1331,7 +1464,9 @@ function toggleRuleText(key: string) {
   ruleTextOpenKey.value = ruleTextOpenKey.value === key ? '' : key
 }
 
-function displayRuleName(item: Pick<SingleRecordQcResultViewItem, 'rule_name' | 'rule_id'>): string {
+function displayRuleName(
+  item: Pick<SingleRecordQcResultViewItem, 'rule_name' | 'rule_id'>,
+): string {
   return displayQcRuleName(item.rule_name, item.rule_id)
 }
 
@@ -1346,6 +1481,13 @@ function evidenceHint(evidence: SingleRecordQcEvidence): string {
     return `${evidence.excerpt_kind || '病历原文依据'}：${evidence.evidence_excerpt}`
   }
   return '在病历中定位相关文书'
+}
+
+/** 摘录块只显示原文片段；文书级依据没有片段，不伪造摘录。 */
+function evidenceExcerptText(evidence: SingleRecordQcEvidence): string {
+  if (evidence.excerpt_kind === '文书级依据') return ''
+  const text = String(evidence.evidence_excerpt || '').trim()
+  return text.length > 80 ? `${text.slice(0, 80)}…` : text
 }
 
 function evidenceLabel(evidence: SingleRecordQcEvidence) {
@@ -1417,7 +1559,7 @@ function isPendingEvidenceStatus(item: SingleRecordQcResultItem) {
 
 function detailTitle(item: SingleRecordQcResultItem) {
   if (isCompliantResult(item)) return '核对说明'
-  return isPendingEvidenceStatus(item) ? '缺口说明' : '完整判定说明'
+  return isPendingEvidenceStatus(item) ? '缺口说明' : '判定说明'
 }
 
 function actualTitle(item: SingleRecordQcResultItem) {
@@ -1452,7 +1594,8 @@ watch(
 watch(
   reportTabs,
   (tabs) => {
-    if (!tabs.some((tab) => tab.key === activeReportTab.value)) activeReportTab.value = 'non_compliant'
+    if (!tabs.some((tab) => tab.key === activeReportTab.value))
+      activeReportTab.value = 'non_compliant'
   },
   { immediate: true },
 )

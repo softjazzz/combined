@@ -646,7 +646,7 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
     })
   })
 
-  it('confirmedOnly hides non-confirmed and internal failure labels and shows only confirmed issues or neutral copy', () => {
+  it('confirmedOnly hides non-confirmed and internal failure labels but keeps material preparation failure consistent with preview', () => {
     const withConfirmed = resolveResultPresentation(
       {
         status: 'ready',
@@ -688,10 +688,23 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
       'ready',
       { confirmedOnly: true },
     )
-    expect(failedNoConfirmed.resultStatus).toBe('not-run')
-    expect(failedNoConfirmed.resultLabel).toBe('未质控')
-    expect(failedNoConfirmed.issueSummary).not.toContain('资料准备失败')
-    expect(failedNoConfirmed.issueSummary).not.toContain('结果校验异常')
+    // 资料准备失败与预览、抽屉口径一致：客户可见，且可进入上一次有效结果
+    expect(failedNoConfirmed).toEqual({
+      resultStatus: 'technical-error',
+      resultLabel: '病历资料准备失败',
+      issueSummary: '最近一次病历资料准备失败，未生成质控结果。',
+      latestQcTime: '2026-08-08 09:20',
+    })
+
+    // 没有资料准备失败标记的内部异常仍不向客户展示
+    const internalError = resolveResultPresentation(
+      { status: 'technical_error', completedAt: '2026-08-08T01:20:00Z' },
+      'ready',
+      { confirmedOnly: true },
+    )
+    expect(internalError.resultStatus).toBe('not-run')
+    expect(internalError.resultLabel).toBe('未质控')
+    expect(internalError.issueSummary).not.toContain('结果校验异常')
   })
 
   it('P0-1: runRecordPoolFilterQc refuses unknown hospital status and active analytics drilldown instead of falling back to all', async () => {

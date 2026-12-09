@@ -38,7 +38,7 @@
               {{ timeColumnLabel }}
             </th>
             <th scope="col">
-              问题摘要
+              质控结论
             </th>
             <th scope="col">
               最近质控
@@ -133,11 +133,16 @@
               :title="row.issueSummary"
             >
               <span
+                class="qc-record-result-table__conclusion mq-status"
+                :class="conclusionToneClass(row)"
+                data-testid="qc-record-conclusion-status"
+              >{{ row.resultLabel }}</span>
+              <span
                 v-if="carePhase === 'inpatient' || compactReview"
                 class="qc-record-result-table__summary-items"
               >
                 <template
-                  v-for="(part, index) in row.issueSummary.split(' · ')"
+                  v-for="(part, index) in conclusionDetailParts(row)"
                   :key="index"
                 >
                   <span
@@ -154,9 +159,10 @@
                   >{{ part }}</span>
                 </template>
               </span>
-              <template v-else>
-                {{ row.issueSummary }}
-              </template>
+              <span
+                v-else
+                class="qc-record-result-table__summary-text"
+              >{{ row.issueSummary }}</span>
             </td>
             <td
               class="qc-record-result-table__latest-qc-cell"
@@ -285,6 +291,23 @@ const somePageRowsSelected = computed(
     !allPageRowsSelected.value &&
     props.rows.some((row) => props.selectedRecordKeys.includes(row.recordKey)),
 )
+
+/** 结论列次要说明：去掉与状态标签重复的首段，其余原样保留。 */
+function conclusionDetailParts(row: QcRecordResultRow): string[] {
+  return row.issueSummary.split(' · ').filter((part) => part !== row.resultLabel)
+}
+
+/** 质控结论标签：只按已有 resultStatus 上色，红色只给确定问题。 */
+function conclusionToneClass(row: QcRecordResultRow): string {
+  const tones: Partial<Record<QcRecordResultRow['resultStatus'], string>> = {
+    priority: 'mq-status--danger',
+    'data-gap': 'mq-status--warning',
+    'technical-error': 'mq-status--warning',
+    uncertain: 'mq-status--info',
+    completed: 'mq-status--success',
+  }
+  return tones[row.resultStatus] || ''
+}
 
 function displayTime(row: QcRecordResultRow): string {
   return formatDisplayTime(props.carePhase === 'inpatient' ? row.admissionTime : row.dischargeTime)
@@ -573,23 +596,32 @@ function togglePageSelection(event: Event) {
   white-space: normal;
 }
 
+/* 质控结论列：上行状态标签，下行次要说明 */
+.qc-record-result-table__summary .qc-record-result-table__conclusion {
+  margin-bottom: 4px;
+}
+
+.qc-record-result-table__summary-text,
+.qc-record-result-table__summary-items {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  line-height: 18px;
+}
+
 .qc-record-result-table__summary-items {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 0 10px;
 }
 .qc-record-result-table__summary-separator {
   display: none;
 }
 .qc-record-result-table__summary-item {
   display: inline-block;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: #f2f5f9;
-  color: #52647b;
-  font-size: 12px;
-  line-height: 20px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  line-height: 18px;
   overflow-wrap: anywhere;
 }
 .qc-record-result-table--inpatient .qc-record-result-table__table input[type='checkbox'] {
@@ -698,13 +730,14 @@ function togglePageSelection(event: Event) {
 }
 .qc-record-result-table--compact-review th:nth-child(2) {
   width: auto;
-  min-width: 180px;
+  min-width: 160px;
 }
 .qc-record-result-table--compact-review th:nth-child(3) {
   width: 108px;
 }
+/* 质控结论列放宽，避免中文逐字换行 */
 .qc-record-result-table--compact-review th:nth-child(4) {
-  width: 148px;
+  width: 240px;
 }
 .qc-record-result-table--compact-review th:nth-child(5) {
   width: 126px;
@@ -765,6 +798,7 @@ function togglePageSelection(event: Event) {
   font-size: 12px;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__summary {
+  min-width: 220px;
   text-align: left;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__summary-items {
@@ -772,8 +806,8 @@ function togglePageSelection(event: Event) {
 }
 
 .qc-record-result-table--compact-review .qc-record-result-table__summary-item {
-  font-size: 13px;
-  color: #667487;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
   background: transparent;
   padding: 0;
   max-width: 100%;
@@ -786,7 +820,7 @@ function togglePageSelection(event: Event) {
   color: var(--mq-danger-text);
 }
 .qc-record-result-table--compact-review .qc-record-result-table__row td:nth-child(n) {
-  height: 58px;
+  height: 64px;
   padding-top: 8px;
   padding-bottom: 8px;
 }
@@ -795,8 +829,8 @@ function togglePageSelection(event: Event) {
   overflow: hidden;
   padding-right: 8px;
   padding-left: 8px;
-  color: #727b87;
-  font-size: 12.5px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;

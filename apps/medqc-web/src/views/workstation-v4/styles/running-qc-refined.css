@@ -1233,8 +1233,9 @@
   width: 104px;
 }
 
+/* 质控结论列：状态标签 + 次要说明两行，放宽避免中文逐字换行 */
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-  width: 138px;
+  width: 220px;
 }
 
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
@@ -1401,7 +1402,7 @@
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 130px;
+    width: 200px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
@@ -1455,7 +1456,7 @@
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 122px;
+    width: 174px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
@@ -1534,7 +1535,7 @@
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 108px;
+    width: 118px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__summary-item) {
