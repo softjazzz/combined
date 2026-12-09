@@ -1374,3 +1374,399 @@ async def test_two_doc_mixed_proven_defect_and_persistent_duplicate_action_prese
         "non_compliant", "requirement_violated", 3,
     )
     assert outcome.fact_refs == ("consultation_record-1",)
+
+
+@pytest.mark.asyncio
+async def test_two_doc_opinion_persistent_unexpected_role_text_splits_and_recovers():
+    """两篇文书第一阶段连续两次只报 unexpected_role_text 时，先给出明确补核提示，仍失败才拆篇并按本篇证据恢复。"""
+    docs = (
+        {"ref": "consultation_record-1", "text": "普通会诊：建议复查胸部CT。处理：暂未复查。"},
+        {"ref": "consultation_record-2", "text": "麻醉科术前评估：无绝对禁忌症。"},
+    )
+    contradictory_two_doc = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查胸部CT"],
+                        "feedback_quotes": ["暂未复查"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "non_target",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": ["无绝对禁忌症"],
+                        "feedback_quotes": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    class SplitRecoveryClient:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def generate(self, prompt: str, **_kwargs):
+            self.prompts.append(prompt)
+            if "DOCUMENTS_JSON=" in prompt:
+                payload = json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])
+                if len(payload) == 2:
+                    return contradictory_two_doc
+                ref = payload[0]["ref"]
+                if ref == "consultation_record-1":
+                    return {
+                        "content": json.dumps(
+                            {
+                                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                                "documents": [
+                                    {
+                                        "ref": "consultation_record-1",
+                                        "scope": "ordinary",
+                                        "suggestion_state": "present",
+                                        "opinion_quotes": ["建议复查胸部CT"],
+                                        "feedback_quotes": ["暂未复查"],
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                return {
+                    "content": json.dumps(
+                        {
+                            "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                            "documents": [
+                                {
+                                    "ref": "consultation_record-2",
+                                    "scope": "non_target",
+                                    "suggestion_state": "no_action",
+                                    "opinion_quotes": [],
+                                    "feedback_quotes": [],
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            return response(examinations=[item("复查胸部CT", "", "missing")])
+
+    client = SplitRecoveryClient()
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason) == ("non_compliant", "requirement_violated")
+    assert outcome.fact_refs == ("consultation_record-1",)
+    # 2 次两篇合抽 + 第1篇(opinion+action=2次) + 第2篇(opinion=1次) = 5 次实际调用。
+    assert outcome.llm_call_count == 5
+    # 第二次合抽补核提示须明确要求先核对 scope 与 suggestion_state，再决定是否留空引文数组。
+    assert "请先根据这篇原文重新核对 scope 和 suggestion_state。" in client.prompts[1]
+    assert "仅当 scope=ordinary 且 suggestion_state=present 时，填写本篇的意见引文，并按原文填写反馈引文。" in client.prompts[1]
+    assert "其他组合的两个引文数组都必须是 []。" in client.prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_two_doc_opinion_does_not_split_when_retry_recovers_or_other_violation_occurs():
+    """两篇文书在第二次补核通过时不拆篇；第二次报其他校验错时也不触发两篇专属拆篇。"""
+    docs = (
+        {"ref": "consultation_record-1", "text": "普通会诊：建议复查胸部CT。处理：已复查胸部CT。"},
+        {"ref": "consultation_record-2", "text": "麻醉科术前评估：无绝对禁忌症。"},
+    )
+    contradictory = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查胸部CT"],
+                        "feedback_quotes": ["已复查胸部CT"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "non_target",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": ["无绝对禁忌症"],
+                        "feedback_quotes": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    recovered = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查胸部CT"],
+                        "feedback_quotes": ["已复查胸部CT"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "non_target",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": [],
+                        "feedback_quotes": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    action_ok = {
+        "content": json.dumps(
+            {
+                "schema_version": record.SCHEMA_VERSION,
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "medications": [],
+                        "examinations": [item("复查胸部CT", "已复查胸部CT", "performed")],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "medications": [],
+                        "examinations": [],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    # 首次即通过：不补核、不拆篇（2次调用：opinion + action）。
+    client_first = Client(recovered, action_ok)
+    outcome_first = await record.check_disposition_record(documents=docs, llm_client=client_first)
+    assert (outcome_first.status, outcome_first.reason, outcome_first.llm_call_count) == (
+        "compliant", "requirement_satisfied", 2,
+    )
+
+    # 第二次补核通过：不拆篇（3次调用：opinion×2 + action）。
+    client_ok = Client(contradictory, recovered, action_ok)
+    outcome_ok = await record.check_disposition_record(documents=docs, llm_client=client_ok)
+
+    assert (outcome_ok.status, outcome_ok.reason, outcome_ok.llm_call_count) == (
+        "compliant", "requirement_satisfied", 3,
+    )
+    # 全程未出现单篇 DOCUMENTS_JSON 拆篇调用。
+    for prompt in client_ok.prompts:
+        if "DOCUMENTS_JSON=" in prompt:
+            assert len(json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])) == 2
+
+    # 非 unexpected_role_text（如引文未落地）连续两次失败时，两篇文书不触发拆篇，直接 fail-closed。
+    ungrounded = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["不存在于原文的建议"],
+                        "feedback_quotes": [],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "non_target",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": [],
+                        "feedback_quotes": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    client_other = Client(ungrounded, ungrounded)
+    outcome_other = await record.check_disposition_record(documents=docs, llm_client=client_other)
+    assert (outcome_other.status, outcome_other.reason, outcome_other.llm_call_count) == (
+        "technical_error", "model_invalid_output", 2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_doc_opinion_split_fails_closed_when_budget_exhausted_or_evidence_still_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """预算不足或拆篇后单篇证据仍不成立时，绝不凭空报合规或医生漏写，统一 fail-closed。"""
+    docs = (
+        {"ref": "consultation_record-1", "text": "普通会诊：建议复查胸部CT。处理：已复查胸部CT。"},
+        {"ref": "consultation_record-2", "text": "麻醉科术前评估：无绝对禁忌症。"},
+    )
+    contradictory_two = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查胸部CT"],
+                        "feedback_quotes": ["已复查胸部CT"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "non_target",
+                        "suggestion_state": "no_action",
+                        "opinion_quotes": ["无绝对禁忌症"],
+                        "feedback_quotes": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    # 1. 第二次合抽后剩余时间预算不足 -> 阻止拆篇，fail-closed 返回 technical_error。
+    budget_answers = iter([True, False])
+    monkeypatch.setattr(record, "follow_up_fits", lambda _client: next(budget_answers))
+    budget_client = Client(contradictory_two, contradictory_two)
+    budget_outcome = await record.check_disposition_record(documents=docs, llm_client=budget_client)
+    assert (budget_outcome.status, budget_outcome.reason, budget_outcome.llm_call_count) == (
+        "technical_error", "model_invalid_output", 2,
+    )
+    assert budget_outcome.fact_refs == ()
+
+    # 2. 预算充足进入拆篇，但第2篇单篇仍持续矛盾（且无已证实缺陷）-> 不递归拆篇、不误报合规或漏写。
+    monkeypatch.setattr(record, "follow_up_fits", lambda _client: True)
+
+    class PersistentConflictAfterSplitClient:
+        async def generate(self, prompt: str, **_kwargs):
+            if "DOCUMENTS_JSON=" in prompt:
+                payload = json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])
+                if len(payload) == 2:
+                    return contradictory_two
+                ref = payload[0]["ref"]
+                if ref == "consultation_record-1":
+                    return {
+                        "content": json.dumps(
+                            {
+                                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                                "documents": [
+                                    {
+                                        "ref": "consultation_record-1",
+                                        "scope": "ordinary",
+                                        "suggestion_state": "present",
+                                        "opinion_quotes": ["建议复查胸部CT"],
+                                        "feedback_quotes": ["已复查胸部CT"],
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                return {
+                    "content": json.dumps(
+                        {
+                            "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                            "documents": [
+                                {
+                                    "ref": "consultation_record-2",
+                                    "scope": "non_target",
+                                    "suggestion_state": "no_action",
+                                    "opinion_quotes": ["无绝对禁忌症"],
+                                    "feedback_quotes": [],
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            return response(examinations=[item("复查胸部CT", "已复查胸部CT", "performed")])
+
+    still_bad_outcome = await record.check_disposition_record(
+        documents=docs, llm_client=PersistentConflictAfterSplitClient()
+    )
+    assert (still_bad_outcome.status, still_bad_outcome.reason) == (
+        "technical_error", "model_invalid_output",
+    )
+    assert still_bad_outcome.fact_refs == ()
+    # 2次两篇合抽 + 第1篇(opinion+action=2次) + 第2篇(opinion重试=2次，单篇不递归) = 6次。
+    assert still_bad_outcome.llm_call_count == 6
+
+
+@pytest.mark.asyncio
+async def test_two_doc_action_stage_behavior_remains_unchanged_without_splitting():
+    """两篇文书第二阶段（action）行为不变：共享阈值保持 3，持续重复动作不触发拆篇，按原约定 fail-closed。"""
+    assert record._SPLIT_FALLBACK_MIN_DOCS == 3
+    docs = (
+        {"ref": "consultation_record-1", "text": "建议复查胸部CT。处理：已复查胸部CT。"},
+        {"ref": "consultation_record-2", "text": "建议复查头颅CT。处理：已复查头颅CT。"},
+    )
+    two_doc_opinions = {
+        "content": json.dumps(
+            {
+                "schema_version": f"{record.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查胸部CT"],
+                        "feedback_quotes": ["已复查胸部CT"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议复查头颅CT"],
+                        "feedback_quotes": ["已复查头颅CT"],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    action_dup = {
+        "content": json.dumps(
+            {
+                "schema_version": record.SCHEMA_VERSION,
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "medications": [],
+                        "examinations": [item("复查胸部CT", "已复查胸部CT", "performed")],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "medications": [],
+                        "examinations": [
+                            item("复查头颅CT", "已复查头颅CT", "performed"),
+                            item("复查头颅CT", "已复查头颅CT", "performed"),
+                        ],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    client = Client(two_doc_opinions, action_dup, action_dup)
+    outcome = await record.check_disposition_record(documents=docs, llm_client=client)
+
+    assert (outcome.status, outcome.reason, outcome.llm_call_count) == (
+        "technical_error", "model_invalid_output", 3,
+    )
+    for prompt in client.prompts:
+        if "DOCUMENTS_JSON=" in prompt:
+            assert len(json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])) == 2
+
