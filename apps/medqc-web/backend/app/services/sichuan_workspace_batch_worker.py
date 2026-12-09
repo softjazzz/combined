@@ -11,7 +11,7 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 import uuid
 
 from fastapi import HTTPException
@@ -4452,12 +4452,34 @@ async def run_sichuan_workspace_batch_job(
             *,
             extra_material_failures: Sequence[Dict[str, Any]] = (),
         ) -> Dict[str, int]:
+            expected_rules_for_accounting: Sequence[str] = ()
+            expected_by_case_for_accounting: Optional[Mapping[str, Sequence[str]]] = None
+            if use_luxian_customer_results:
+                if merge_retry_history:
+                    expected_rules_for_accounting = (
+                        list(filters.get("scoped_customer_rule_ids") or []) or list(output_rule_ids)
+                    )
+                else:
+                    expected_rules_for_accounting = list(output_rule_ids)
+                    raw_case_rule_map = filters.get("record_rule_map")
+                    if isinstance(raw_case_rule_map, Mapping) and raw_case_rule_map:
+                        paused_and_gate = [
+                            *list(filters.get("paused_customer_rule_ids") or []),
+                            *list(filters.get("gate_only_customer_rule_ids") or []),
+                        ]
+                        expected_by_case_for_accounting = {
+                            str(k).strip(): [*list(v), *paused_and_gate]
+                            for k, v in raw_case_rule_map.items()
+                            if str(k).strip() and isinstance(v, (list, tuple)) and v
+                        }
             return reconcile_batch_accounting(
                 batch_items=batch_items,
                 batch_failures=batch_failures,
                 extra_material_failures=extra_material_failures,
                 execution_rule_count=len(rule_ids),
                 customer_rule_count=len(output_rule_ids),
+                expected_rules=expected_rules_for_accounting,
+                expected_rules_by_case=expected_by_case_for_accounting,
             ).as_summary_counts()
 
         if material_failures:

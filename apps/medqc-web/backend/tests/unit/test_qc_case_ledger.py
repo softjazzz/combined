@@ -289,3 +289,134 @@ def test_reconcile_batch_accounting_deduplicates_capture_failures_and_matches_cu
     assert safe_summary["confirmed_issue_count"] == ledger.confirmed_issue_count
     assert safe_summary["failed_rule_count"] == ledger.failed_rule_count
     assert safe_summary["completed_rule_count"] == ledger.completed_rule_count
+
+
+def test_p1_batch_complete_count_matches_single_case_scope_on_missing_rule() -> None:
+    """P1 验收：LX0609 病例应交付 2 条规则但仅存 1 条且无失败记录时，单例拒绝且批次不计完整。"""
+    two_rules = [_R1, _R2]
+    incomplete_items = [_item(_REF_A, _R1, "compliant")]
+
+    with pytest.raises(ValueError, match="saved_partial_scope_invalid"):
+        reconcile_case_scope(
+            items=incomplete_items,
+            failures=[],
+            ref=_REF_A,
+            expected_rules=two_rules,
+            allow_complete_without_failures=True,
+        )
+
+    batch_ledger = reconcile_batch_accounting(
+        batch_items=incomplete_items,
+        batch_failures=[],
+        execution_rule_count=2,
+        customer_rule_count=2,
+        expected_rules=two_rules,
+    )
+    assert batch_ledger.complete_record_count == 0
+    assert _REF_A.as_key() in batch_ledger.unreconciled_record_keys
+
+    # 普通自定义规则（未传 expected_rules，允许省略合规明细）仍保留既有合同。
+    custom_batch = reconcile_batch_accounting(
+        batch_items=[_item(_REF_A, "CUSTOM-01", "non_compliant")],
+        batch_failures=[],
+        execution_rule_count=2,
+        customer_rule_count=2,
+    )
+    assert custom_batch.complete_record_count == 1
+
+
+def test_p2_failed_rule_retry_merge_writes_back_all_status_counts_for_preserved_cases() -> None:
+    """P2 验收：病例 A 原为 data_gap、病例 B 补跑后为 compliant，合并后必须完整回写所有状态计数。"""
+    from app.services.qc_workspace.failed_rule_retry import merge_failed_rule_retry_rule_results
+
+    case_a_data_gap = _item(_REF_A, _R1, "data_gap")
+    case_b_compliant = _item(_REF_B, _R1, "compliant")
+    # 模拟本次仅补跑 B 后生成的模板：data_quality_gap_records 为 0，不应沿用旧模板覆盖 A 的 data_gap。
+    rebuilt = merge_failed_rule_retry_rule_results(
+        base_rule_results=[
+            {
+                "rule_code": _R1,
+                "rule_name": f"合成规则-{_R1}",
+                "total_records": 2,
+                "data_quality_gap_records": 1,
+                "uncertain_records": 0,
+                "not_applicable_records": 0,
+                "rejected_by_system_records": 0,
+            }
+        ],
+        retry_rule_results=[
+            {
+                "rule_code": _R1,
+                "rule_name": f"合成规则-{_R1}",
+                "total_records": 1,
+                "data_quality_gap_records": 0,
+                "uncertain_records": 0,
+                "not_applicable_records": 0,
+                "rejected_by_system_records": 0,
+            }
+        ],
+        merged_items=[case_a_data_gap, case_b_compliant],
+        merged_failures=[],
+        total_records=2,
+    )
+    assert len(rebuilt) == 1
+    row = rebuilt[0]
+    assert row["success_count"] == 2
+    assert row["compliant_records"] == 1
+    assert row["data_quality_gap_records"] == 1
+    assert row["issue_records"] == 0
+    assert row["uncertain_records"] == 0
+    assert row["not_applicable_records"] == 0
+    assert row["rejected_by_system_records"] == 0
+
+    # 覆盖待复核、不适用与系统拒判的合并回写。
+    rebuilt_other = merge_failed_rule_retry_rule_results(
+        base_rule_results=[{"rule_code": _R2, "rule_name": f"合成规则-{_R2}"}],
+        retry_rule_results=[{"rule_code": _R2, "rule_name": f"合成规则-{_R2}", "uncertain_records": 0, "not_applicable_records": 0, "rejected_by_system_records": 0}],
+        merged_items=[
+            _item(_REF_A, _R2, "uncertain"),
+            _item(_REF_B, _R2, "not_applicable"),
+            {**_item(_REF_C, _R2, "non_compliant"), "display_status": "rejected_by_system"},
+        ],
+        merged_failures=[],
+        total_records=3,
+    )
+    other = rebuilt_other[0]
+    assert other["success_count"] == 3
+    assert other["issue_records"] == 0
+    assert other["uncertain_records"] == 1
+    assert other["not_applicable_records"] == 1
+    assert other["rejected_by_system_records"] == 1
+    assert other["compliant_records"] == 0
+
+
+def test_p2_reconcile_case_scope_rejects_items_and_failures_belonging_to_another_case() -> None:
+    """P2 验收：公共单病例函数必须校验所有条目与失败记录的三键归属等于 ref（含取材失败早返回分支）。"""
+    # 传入病例 A 的合法合规结果，但 ref 为病例 B -> 必须拒绝，绝不返回 complete。
+    with pytest.raises(ValueError, match="saved_partial_result_invalid"):
+        reconcile_case_scope(
+            items=[_item(_REF_A, _R1, "compliant")],
+            failures=[],
+            ref=_REF_B,
+            expected_rules=[_R1],
+            allow_complete_without_failures=True,
+        )
+
+    # 传入病例 A 的取材失败记录，但 ref 为病例 B -> 早返回分支也必须拒绝。
+    with pytest.raises(ValueError, match="saved_partial_failure_invalid"):
+        reconcile_case_scope(
+            items=[],
+            failures=[_capture_failure(_REF_A)],
+            ref=_REF_B,
+            expected_rules=[_R1],
+            allow_complete_without_failures=True,
+        )
+
+    # 传入病例 A 的规则失败记录，但 ref 为病例 B -> 拒绝。
+    with pytest.raises(ValueError, match="saved_partial_failure_invalid"):
+        reconcile_case_scope(
+            items=[_item(_REF_B, _R1, "compliant")],
+            failures=[_rule_failure(_REF_A, _R2)],
+            ref=_REF_B,
+            expected_rules=[_R1, _R2],
+        )

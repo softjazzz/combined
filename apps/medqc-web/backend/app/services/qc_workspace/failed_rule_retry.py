@@ -271,7 +271,6 @@ def merge_failed_rule_retry_rule_results(
     from .case_ledger import (
         case_key_from_mapping,
         is_material_capture_failure_row,
-        normalized_item_status,
         reconcile_rule_counts,
     )
 
@@ -312,8 +311,6 @@ def merge_failed_rule_retry_rule_results(
             total_records=total_records,
             full_item_mode=True,
             material_blocked_record_keys=material_blocked_keys,
-            is_confirmed_defect=lambda v: normalized_item_status(v)
-            in {"non_compliant", "ai_suggested_non_compliant"},
         )
         rebuilt.append(
             {
@@ -327,6 +324,10 @@ def merge_failed_rule_retry_rule_results(
                 "failed_count": ledger.failed_count,
                 "material_blocked_records": ledger.material_blocked_records,
                 "issue_records": ledger.issue_records,
+                "uncertain_records": ledger.uncertain_records,
+                "data_quality_gap_records": ledger.data_quality_gap_records,
+                "rejected_by_system_records": ledger.rejected_by_system_records,
+                "not_applicable_records": ledger.not_applicable_records,
                 "compliant_records": ledger.compliant_records,
             }
         )

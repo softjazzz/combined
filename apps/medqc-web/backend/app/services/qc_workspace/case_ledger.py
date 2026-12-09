@@ -119,10 +119,12 @@ def record_material_preparation_failure(
 ) -> dict[str, str]:
     """只认 Worker 保存的同病例、无规则身份且零项的资料准备失败。"""
 
-    if items or len(failures) != 1:
+    if not all(ref) or items or len(failures) != 1:
         return {}
     failure = failures[0]
     if not is_valid_material_preparation_failure_row(failure):
+        return {}
+    if CaseRef.from_mapping(failure) != ref:
         return {}
     if failure.get("record_key", ref.as_key()) != ref.as_key():
         return {}
@@ -156,7 +158,16 @@ def reconcile_case_scope(
     allow_complete_without_failures: bool = False,
     preparation_identities_valid: bool = True,
 ) -> CaseScopeReconciliation:
-    """按冻结规则清单逐条核平单病例已存结果与失败项；证据冲突时 fail-closed 抛错。"""
+    """按冻结规则清单逐条核平单病例已存结果与失败项；结果归属不符或证据冲突时 fail-closed 抛错。"""
+
+    if not all(ref):
+        raise ValueError("saved_partial_result_invalid")
+    for item in items:
+        if not isinstance(item, Mapping) or CaseRef.from_mapping(item) != ref:
+            raise ValueError("saved_partial_result_invalid")
+    for failure in failures:
+        if not isinstance(failure, Mapping) or CaseRef.from_mapping(failure) != ref:
+            raise ValueError("saved_partial_failure_invalid")
 
     if preparation_identities_valid:
         material_failure = record_material_preparation_failure(items, failures, ref)
@@ -172,7 +183,7 @@ def reconcile_case_scope(
     delivered_list: list[str] = []
     for item in items:
         rule_id = rule_id_from_mapping(item)
-        if not all(ref) or not rule_id or rule_id not in expected_set:
+        if not rule_id or rule_id not in expected_set:
             raise ValueError("saved_partial_result_invalid")
         if item.get("schema_version") not in _SAVED_PARTIAL_ITEM_SCHEMAS:
             raise ValueError("saved_partial_result_invalid")
@@ -233,19 +244,33 @@ class RuleAccountingLedger:
 
 
 def _default_is_confirmed_defect(item: Mapping[str, Any]) -> bool:
+    display_status = str(item.get("display_status") or "").strip().lower()
+    if display_status in {"rejected_by_system", "data_quality_gap", "needs_review"}:
+        return False
+    if display_status == "confirmed_defect":
+        return True
     return normalized_item_status(item) == "non_compliant"
 
 
 def _default_needs_review(item: Mapping[str, Any]) -> bool:
-    return normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant"}
+    display_status = str(item.get("display_status") or "").strip().lower()
+    if display_status in {"rejected_by_system", "data_quality_gap"}:
+        return False
+    return (
+        normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant"}
+        or display_status == "needs_review"
+    )
 
 
 def _default_is_data_gap(item: Mapping[str, Any]) -> bool:
-    return normalized_item_status(item) == "data_gap"
+    return (
+        normalized_item_status(item) == "data_gap"
+        or str(item.get("display_status") or "").strip().lower() == "data_quality_gap"
+    )
 
 
 def _default_is_rejected(item: Mapping[str, Any]) -> bool:
-    return False
+    return str(item.get("display_status") or "").strip().lower() == "rejected_by_system"
 
 
 def _default_is_explicit_compliant(item: Mapping[str, Any]) -> bool:
@@ -399,6 +424,7 @@ class BatchAccountingLedger:
     complete_record_keys: frozenset[str]
     partial_record_keys: frozenset[str]
     material_failed_record_keys: frozenset[str]
+    unreconciled_record_keys: frozenset[str] = frozenset()
 
     def as_summary_counts(self) -> dict[str, int]:
         return {
@@ -414,6 +440,16 @@ class BatchAccountingLedger:
         }
 
 
+def _normalize_expected_rule_set(raw_rules: Sequence[str] | None) -> frozenset[str]:
+    if not raw_rules:
+        return frozenset()
+    return frozenset(
+        str(rule_id or "").strip().upper()
+        for rule_id in raw_rules
+        if str(rule_id or "").strip()
+    )
+
+
 def reconcile_batch_accounting(
     *,
     batch_items: Sequence[Mapping[str, Any]],
@@ -421,13 +457,22 @@ def reconcile_batch_accounting(
     extra_material_failures: Sequence[Mapping[str, Any]] = (),
     execution_rule_count: int = 0,
     customer_rule_count: int = 0,
+    expected_rules: Sequence[str] = (),
+    expected_rules_by_case: Mapping[str, Sequence[str]] | None = None,
     status_counts_fallback: Mapping[str, Any] | None = None,
     item_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
     failure_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
 ) -> BatchAccountingLedger:
-    """按病例三键汇总整批交付情况，供 Worker 落盘与客户响应投影共用。"""
+    """按病例三键汇总整批交付情况，供 Worker 落盘与客户响应投影共用。
+
+    当提供 ``expected_rules`` 或 ``expected_rules_by_case``（LX0609 全量保存模式）时，
+    批次层的“完整”结论与 ``reconcile_case_scope`` 严格一致：只有本病例已存规则与冻结清单逐条吻合且无重复、无缺漏，
+    才计入 ``complete_record_count``；残缺且无失败记录的病例归入 ``unreconciled_record_keys``，不计完整。
+    未提供冻结规则清单时（普通自定义规则合规明细可省略模式），保留按“有条目且无失败”统计。
+    """
 
     item_record_keys: set[str] = set()
+    delivered_rules_by_case: dict[str, list[str]] = {}
     executable_result_count = 0
     confirmed_issue_count = 0
     valid_item_count = 0
@@ -438,6 +483,8 @@ def reconcile_batch_accounting(
         key = item_key_fn(item)
         if key:
             item_record_keys.add(key)
+            rule_id = rule_id_from_mapping(item)
+            delivered_rules_by_case.setdefault(key, []).append(rule_id)
         status = normalized_item_status(item)
         if status and status != "not_executed":
             executable_result_count += 1
@@ -491,7 +538,34 @@ def reconcile_batch_accounting(
             keyless_material_failures += 1
 
     failed_any_keys = rule_failed_record_keys | material_failed_record_keys
-    complete_keys = frozenset(item_record_keys - failed_any_keys)
+    default_expected_set = _normalize_expected_rule_set(expected_rules)
+    per_case_expected: dict[str, frozenset[str]] = {}
+    if isinstance(expected_rules_by_case, Mapping):
+        for case_key, rules in expected_rules_by_case.items():
+            normalized_key = str(case_key or "").strip()
+            normalized_set = _normalize_expected_rule_set(rules)
+            if normalized_key and normalized_set:
+                per_case_expected[normalized_key] = normalized_set
+
+    candidate_complete_keys = item_record_keys - failed_any_keys
+    complete_keys_set: set[str] = set()
+    unreconciled_keys_set: set[str] = set()
+    for key in candidate_complete_keys:
+        case_expected = per_case_expected.get(key, default_expected_set)
+        if not case_expected:
+            complete_keys_set.add(key)
+            continue
+        delivered_rules = delivered_rules_by_case.get(key, ())
+        if (
+            all(delivered_rules)
+            and len(delivered_rules) == len(set(delivered_rules))
+            and set(delivered_rules) == case_expected
+        ):
+            complete_keys_set.add(key)
+        else:
+            unreconciled_keys_set.add(key)
+
+    complete_keys = frozenset(complete_keys_set)
     partial_keys = frozenset(item_record_keys & rule_failed_record_keys)
     return BatchAccountingLedger(
         complete_record_count=len(complete_keys),
@@ -506,4 +580,5 @@ def reconcile_batch_accounting(
         complete_record_keys=complete_keys,
         partial_record_keys=partial_keys,
         material_failed_record_keys=frozenset(material_failed_record_keys),
+        unreconciled_record_keys=frozenset(unreconciled_keys_set),
     )

@@ -1423,9 +1423,24 @@ def project_customer_safe_batch_job(
     has_raw_status_counts = bool(raw_status_counts)
     from .qc_workspace.case_ledger import reconcile_batch_accounting
 
+    projected_expected_rules: Sequence[str] = ()
+    if (
+        validate_luxian
+        and items
+        and isinstance(filters.get("scoped_customer_rule_ids"), list)
+        and filters.get("scoped_customer_rule_ids")
+        and not filters.get("record_rule_map")
+    ):
+        projected_expected_rules = [
+            str(rule_id or "").strip().upper()
+            for rule_id in filters["scoped_customer_rule_ids"]
+            if str(rule_id or "").strip()
+        ]
+
     ledger = reconcile_batch_accounting(
         batch_items=items,
         batch_failures=raw_failed_records,
+        expected_rules=projected_expected_rules,
         status_counts_fallback=raw_status_counts if has_raw_status_counts else None,
         item_key_fn=lambda item: _safe_text(item.get("record_ref")),
         failure_key_fn=lambda row: (
@@ -1509,7 +1524,11 @@ def project_customer_safe_batch_job(
     ):
         safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
     elif material_failed_count > 0 or safe_summary.get("partial_record_count", 0) > 0:
-        safe_summary["complete_record_count"] = safe_summary["success_count"]
+        safe_summary["complete_record_count"] = (
+            ledger.complete_record_count
+            if projected_expected_rules
+            else safe_summary["success_count"]
+        )
     raw_retry_material_failure = raw_summary.get("failed_rule_retry_material_failure")
     if isinstance(raw_retry_material_failure, dict):
         attempted_item_count = raw_retry_material_failure.get("attempted_item_count")
