@@ -225,7 +225,9 @@
 .result-row.is-active {
   border-color: var(--mq-brand-600, #0a6cff);
   background: #ffffff;
-  box-shadow: 0 0 0 3px rgba(10, 108, 255, 0.11), 0 4px 14px rgba(10, 55, 115, 0.08);
+  box-shadow:
+    0 0 0 3px rgba(10, 108, 255, 0.11),
+    0 4px 14px rgba(10, 55, 115, 0.08);
 }
 
 .result-title-row {
@@ -541,7 +543,8 @@
 .result-row.is-expanded > .result-feedback-panel,
 .result-row.is-expanded > .rule-fulltext,
 .result-row.is-expanded > .result-event-overview,
-.result-row.is-expanded > :deep(.consultation-summary) {
+.result-row.is-expanded > :deep(.consultation-summary),
+.result-row.is-expanded > :deep(.discharge-course-basis) {
   margin-bottom: 12px;
 }
 

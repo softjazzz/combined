@@ -69,20 +69,34 @@
           </button>
         </div>
         <p
-          v-if="!confirmedResultsOnly && isGroupedPresentation && presentation.counts.technicalError"
+          v-if="
+            !confirmedResultsOnly && isGroupedPresentation && presentation.counts.technicalError
+          "
           class="result-system-status"
           data-testid="single-record-system-status"
         >
-          系统状态：{{ presentation.counts.technicalError }} 条{{ QC_RESULT_STATUS_LABELS.technical_error }}，仅在全部规则中展示
+          系统状态：{{ presentation.counts.technicalError }} 条{{
+            QC_RESULT_STATUS_LABELS.technical_error
+          }}，仅在全部规则中展示
         </p>
       </template>
-      <p v-if="confirmedResultsOnly && technicalFailureCount" class="result-system-status" data-testid="single-record-execution-failure">
+      <p
+        v-if="confirmedResultsOnly && technicalFailureCount"
+        class="result-system-status"
+        data-testid="single-record-execution-failure"
+      >
         有 {{ technicalFailureCount }} 项未能完成判定，请查看任务状态。
       </p>
     </header>
 
     <div v-if="!hasVisibleResults" class="empty-state">
-      {{ confirmedResultsOnly ? '当前没有可展示的确定问题' : viewItems.length ? '当前分类下没有质控结果' : '当前没有可展示的质控结果' }}
+      {{
+        confirmedResultsOnly
+          ? '当前没有可展示的确定问题'
+          : viewItems.length
+            ? '当前分类下没有质控结果'
+            : '当前没有可展示的质控结果'
+      }}
     </div>
 
     <div v-else class="result-list" :class="{ 'is-grouped': isGroupedPresentation }">
@@ -178,21 +192,26 @@
               <span v-if="isCompliantResult(item)" class="status-cell compliant-dot">
                 <span class="visually-hidden">合规</span>
               </span>
-              <strong class="rule-name" :title="displayRuleName(item)">{{ cardHeadlineTitle(item) }}</strong>
+              <strong class="rule-name" :title="displayRuleName(item)">{{
+                cardHeadlineTitle(item)
+              }}</strong>
             </span>
             <span
-              v-if="(!isCompliantResult(item) || expandedKey === item.key) && !copyMatchHeadline(item)"
+              v-if="
+                (!isCompliantResult(item) || expandedKey === item.key) && !copyMatchHeadline(item)
+              "
               class="result-row-header"
               data-testid="single-record-result-row-header"
             >
-              <span
-                class="rule-conclusion"
-                data-testid="single-record-result-conclusion"
-              >
+              <span class="rule-conclusion" data-testid="single-record-result-conclusion">
                 <template
                   v-for="(segment, segIdx) in conclusionSegments(resultHeadline(item))"
                   :key="segIdx"
-                ><strong v-if="segment.isDate" class="rule-conclusion-date">{{ segment.text }}</strong><template v-else>{{ segment.text }}</template></template>
+                  ><strong v-if="segment.isDate" class="rule-conclusion-date">{{
+                    segment.text
+                  }}</strong
+                  ><template v-else>{{ segment.text }}</template></template
+                >
               </span>
             </span>
             <span
@@ -229,10 +248,7 @@
             </span>
           </span>
         </button>
-        <div
-          v-if="isDocumentGroupExpandedForItem(item.key)"
-          class="result-footer"
-        >
+        <div v-if="isDocumentGroupExpandedForItem(item.key)" class="result-footer">
           <div
             v-if="isDischarge080102Rule(item.rule_id)"
             class="result-footer-actions"
@@ -282,6 +298,11 @@
         </div>
 
         <template v-if="isDocumentGroupExpandedForItem(item.key) && expandedKey === item.key">
+          <DischargeCourseBasisBlock
+            v-if="dischargeCoursePresentation(item)"
+            :presentation="dischargeCoursePresentation(item)!"
+          />
+
           <ConsultationRecommendationSummary
             v-if="consultationRecommendationPresentation(item)"
             :presentation="consultationRecommendationPresentation(item)!"
@@ -295,11 +316,15 @@
 
           <section class="result-detail">
             <p
-              v-if="item.status === 'not_applicable' && item.audit_evidence_status === 'not_retained'"
+              v-if="
+                item.status === 'not_applicable' && item.audit_evidence_status === 'not_retained'
+              "
               class="audit-evidence-note"
               data-testid="single-record-audit-evidence-not-retained"
             >
-              {{ item.audit_evidence_message || '本次不适用判定的审计依据当时未保留，原结论未改写。' }}
+              {{
+                item.audit_evidence_message || '本次不适用判定的审计依据当时未保留，原结论未改写。'
+              }}
             </p>
             <div
               v-if="
@@ -472,7 +497,9 @@
                   :key="`${evidence.source_ref}-${evidence.recommendation_index ?? ''}-${evidence.evidence_role ?? ''}-${evIndex}`"
                   type="button"
                   class="evidence-chip"
-                  :class="{ 'is-active': activeEvidenceKey === evidenceIdentity(item.key, evidence) }"
+                  :class="{
+                    'is-active': activeEvidenceKey === evidenceIdentity(item.key, evidence),
+                  }"
                   data-testid="single-record-evidence"
                   :title="evidenceHint(evidence)"
                   @click="locateEvidenceItem(item, evidence)"
@@ -556,8 +583,8 @@
               规则全文
             </button>
             <button
-              type="button"
               v-if="!confirmedResultsOnly"
+              type="button"
               class="result-row-debug-copy"
               data-testid="copy-single-qc-debug-result"
               title="复制本条脱敏调试信息"
@@ -600,6 +627,7 @@ import type {
 } from '@/api/qc-result-feedback-demo'
 import CriterionResultBlock from './CriterionResultBlock.vue'
 import ConsultationRecommendationSummary from './ConsultationRecommendationSummary.vue'
+import DischargeCourseBasisBlock from './DischargeCourseBasisBlock.vue'
 import ExamLabEventResultBlock from './ExamLabEventResultBlock.vue'
 import TimelinessResultBlock from './TimelinessResultBlock.vue'
 import QcRemediationCopyToggle from '@/views/workstation-v4/components/qc/QcRemediationCopyToggle.vue'
@@ -608,6 +636,7 @@ import { buildExamLabEventPresentation } from './examLabEventPresentation'
 import { customerFactValueLabel } from './customerFactValuePresentation'
 import {
   buildConsultationRecommendationPresentation,
+  buildDischargeCoursePresentation,
   buildSingleRecordQcPresentation,
   buildSingleRecordQcResultItems,
   buildSingleRecordQcStatusTabs,
@@ -835,6 +864,10 @@ function consultationRecommendationPresentation(item: SingleRecordQcResultItem) 
   return buildConsultationRecommendationPresentation(item)
 }
 
+function dischargeCoursePresentation(item: SingleRecordQcResultItem) {
+  return buildDischargeCoursePresentation(item)
+}
+
 interface ConclusionSegment {
   text: string
   isDate: boolean
@@ -881,6 +914,13 @@ function resultHeadline(item: SingleRecordQcResultViewItem) {
       return `${conclusion.split(marker, 1)[0]}${marker.replace('：', '')}。`
     }
   }
+  if (
+    item.rule_id === 'LX0609-08-01-05' &&
+    dischargeCoursePresentation(item) &&
+    item.conclusionText.includes('判断依据：')
+  ) {
+    return item.conclusionText.split('判断依据：', 1)[0].trim()
+  }
   return item.conclusionText
 }
 
@@ -898,6 +938,13 @@ function remainingDisplayFactRows(item: SingleRecordQcResultItem) {
     displayedKeys.add('specific_execution_count')
     displayedKeys.add('generic_execution_count')
     displayedKeys.add('missing_execution_count')
+  }
+  if (dischargeCoursePresentation(item)) {
+    displayedKeys.add('verification_kind')
+    displayedKeys.add('checks')
+    displayedKeys.add('events')
+    displayedKeys.add('documents')
+    displayedKeys.add('review')
   }
   return displayFactRows(item).filter((row) => !displayedKeys.has(row.key))
 }
@@ -1066,22 +1113,32 @@ const statusTabs = computed(() =>
 )
 const activeTab = ref<SingleRecordQcResultTabKey>('non_compliant')
 const activeReportTab = ref<SingleRecordQcResultReportTab>('all')
-const reportTabs = computed(() => [
-  {
-    key: 'non_compliant' as const,
-    label: QC_RESULT_STATUS_LABELS.non_compliant,
-    count: presentation.value.counts.nonCompliant,
-  },
-  { key: 'data_gap' as const, label: QC_RESULT_STATUS_LABELS.data_gap, count: presentation.value.counts.dataGap },
-  { key: 'uncertain' as const, label: QC_RESULT_STATUS_LABELS.uncertain, count: presentation.value.counts.uncertain },
-  { key: 'compliant' as const, label: '合规', count: presentation.value.counts.compliant },
-  {
-    key: 'not_applicable' as const,
-    label: '不适用',
-    count: presentation.value.counts.notApplicable,
-  },
-  { key: 'all' as const, label: '全部规则', count: viewItems.value.length },
-].filter((tab) => !confirmedResultsOnly.value || tab.key === 'non_compliant'))
+const reportTabs = computed(() =>
+  [
+    {
+      key: 'non_compliant' as const,
+      label: QC_RESULT_STATUS_LABELS.non_compliant,
+      count: presentation.value.counts.nonCompliant,
+    },
+    {
+      key: 'data_gap' as const,
+      label: QC_RESULT_STATUS_LABELS.data_gap,
+      count: presentation.value.counts.dataGap,
+    },
+    {
+      key: 'uncertain' as const,
+      label: QC_RESULT_STATUS_LABELS.uncertain,
+      count: presentation.value.counts.uncertain,
+    },
+    { key: 'compliant' as const, label: '合规', count: presentation.value.counts.compliant },
+    {
+      key: 'not_applicable' as const,
+      label: '不适用',
+      count: presentation.value.counts.notApplicable,
+    },
+    { key: 'all' as const, label: '全部规则', count: viewItems.value.length },
+  ].filter((tab) => !confirmedResultsOnly.value || tab.key === 'non_compliant'),
+)
 const visibleItems = computed(() =>
   activeTab.value === 'all'
     ? viewItems.value
@@ -1089,7 +1146,9 @@ const visibleItems = computed(() =>
 )
 const visibleGroups = computed(() => {
   if (isGroupedPresentation.value) {
-    return presentation.value.sectionsByTab[confirmedResultsOnly.value ? 'non_compliant' : activeReportTab.value]
+    return presentation.value.sectionsByTab[
+      confirmedResultsOnly.value ? 'non_compliant' : activeReportTab.value
+    ]
   }
   return visibleItems.value.length
     ? [{ key: 'flat-results', sourceDocument: '', items: visibleItems.value }]
@@ -1201,9 +1260,7 @@ function openDischargeRecord(item: SingleRecordQcResultViewItem) {
   const dischargeEvidence =
     displayEvidence(item).find((entry) => entry.source_type === 'discharge_record') ||
     primaryEvidence(item)
-  activeEvidenceKey.value = dischargeEvidence
-    ? evidenceIdentity(item.key, dischargeEvidence)
-    : ''
+  activeEvidenceKey.value = dischargeEvidence ? evidenceIdentity(item.key, dischargeEvidence) : ''
   markReviewed(item.key)
   emit('open-discharge-record', item)
 }
@@ -1331,7 +1388,9 @@ function toggleRuleText(key: string) {
   ruleTextOpenKey.value = ruleTextOpenKey.value === key ? '' : key
 }
 
-function displayRuleName(item: Pick<SingleRecordQcResultViewItem, 'rule_name' | 'rule_id'>): string {
+function displayRuleName(
+  item: Pick<SingleRecordQcResultViewItem, 'rule_name' | 'rule_id'>,
+): string {
   return displayQcRuleName(item.rule_name, item.rule_id)
 }
 
@@ -1452,7 +1511,8 @@ watch(
 watch(
   reportTabs,
   (tabs) => {
-    if (!tabs.some((tab) => tab.key === activeReportTab.value)) activeReportTab.value = 'non_compliant'
+    if (!tabs.some((tab) => tab.key === activeReportTab.value))
+      activeReportTab.value = 'non_compliant'
   },
   { immediate: true },
 )

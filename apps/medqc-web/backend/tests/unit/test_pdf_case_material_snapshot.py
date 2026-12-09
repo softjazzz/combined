@@ -296,3 +296,113 @@ def test_pdf_retry_restores_private_identity_only_from_frozen_full_rows(wrong_id
     else:
         _capture_frozen_pdf_identities(collector, IDENTITY, state)
         assert {"合成姓名", "合成联系人", "合成地址"}.issubset(collector.provider_for_case(CaseRef(*IDENTITY))())
+
+
+@pytest.mark.asyncio
+async def test_pdf_batch_capture_is_bounded_to_four_and_isolated_from_cdm_pool(monkeypatch, business_source):
+    import asyncio
+    from threading import Event, Lock
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import QueuePool
+    from app.services import case_material_capture as capture
+    from app.services.bundles import assembly
+
+    engine = create_engine("sqlite:///:memory:", poolclass=QueuePool, pool_size=4, max_overflow=1)
+    monkeypatch.setattr(business, "engine", engine)
+    monkeypatch.setattr(assembly, "engine", engine)
+    monkeypatch.setattr(clinical, "submit_capture", lambda *a, **k: pytest.fail("PDF 副本不得借用 CDM 取材池"))
+
+    active, peak = 0, 0
+    lock = Lock()
+    full, release = Event(), Event()
+
+    def fake_tx(source, identity, cancellation_check, after_table_read=None):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 4:
+                full.set()
+        release.wait(2)
+        with lock:
+            active -= 1
+        return {
+            "protocol": material.PROTOCOL, "identity": list(identity),
+            "binding": material.source_binding(identity), "schema": "pdfmat_012345abcdef",
+            "tables": {},
+        }
+
+    monkeypatch.setattr(capture, "_capture_transaction", fake_tx)
+    identities = [("SYNTHETIC-I", f"pdfp_S{i}", f"pdfv_S{i}") for i in range(12)]
+    try:
+        with clinical.selected({"id": "legacy_pg", "binding": ""}):
+            task = asyncio.gather(*(capture.obtain_for_batch("pdf-bounded-job", ident) for ident in identities))
+            assert await asyncio.wait_for(asyncio.to_thread(full.wait, 2), 3)
+            await asyncio.sleep(0.05)
+            assert peak == 4
+            release.set()
+            results = await task
+        assert len(results) == 12
+        assert peak == 4
+    finally:
+        release.set()
+        engine.dispose()
+
+
+def test_capture_timeout_starts_after_connection_acquisition(monkeypatch, business_source):
+    from app.services import case_material_capture as capture, validation_material_source as registry
+    from app.services import sample_programmatic_evidence as evidence, daily_material_projection as daily
+    from app.services.bundles import assembly, current_view
+    from app.services.luxian_0609 import source_evidence_reader as reader
+    from app.services.sichuan_qc_service import SichuanQCService  # noqa: F401
+
+    clock = [0.0]
+    monkeypatch.setattr(capture.time, "monotonic", lambda: clock[0])
+
+    class SlowConnectConnection:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execution_options(self, **options):
+            return self
+        def begin(self):
+            return nullcontext()
+        def exec_driver_sql(self, sql):
+            return None
+
+    def slow_connect():
+        clock[0] += 75.0  # 模拟连接池等待超过60秒，不得消耗事务预算。
+        return SlowConnectConnection()
+
+    business_source.connect = slow_connect
+    monkeypatch.setattr(assembly, "engine", business_source)
+    monkeypatch.setattr(assembly, "_material_limits_for_variants", lambda **_: {"daily_course_record": 10})
+    monkeypatch.setattr(registry, "capture_validation_material", lambda conn, ident: {
+        "identity": list(ident), "schema": "pdfmat_012345abcdef", "original_document_ids": [],
+    }, raising=False)
+    monkeypatch.setattr(capture, "inspect", lambda conn: SimpleNamespace(
+        has_table=lambda table, schema: False, get_columns=lambda table, schema: [],
+    ))
+    monkeypatch.setattr(assembly, "_select_records", lambda **kwargs: [])
+    monkeypatch.setattr(evidence, "capture_programmatic_sources", lambda state, check: {})
+    monkeypatch.setattr(current_view, "_assemble_current_documents", lambda **_: {"documents": []})
+    monkeypatch.setattr(daily, "enabled", lambda: False)
+    for name in ("read_luxian_0609_course_round_timeline", "has_luxian_0609_current_visit_unstable_order",
+                 "read_luxian_0609_severity_order_rows", "read_luxian_0609_exam_lab_order_rows",
+                 "read_luxian_0609_rescue_order_rows", "read_luxian_0609_discharge_horizon_rows",
+                 "read_luxian_0609_snapshot_source_rows", "read_luxian_0609_native_source_rows",
+                 "read_luxian_0609_runtime_source_rows"):
+        monkeypatch.setattr(reader, name, lambda **_: [])
+    monkeypatch.setattr(SichuanQCService, "_resolve_primary_diagnosis_context", lambda **_: None)
+
+    state = capture.capture(identity=IDENTITY)
+    assert state["schema"] == "pdfmat_012345abcdef"
+
+    # 但事务内真实读取耗时超过60秒时，仍须触发 material_capture_timeout。
+    def slow_select(**kwargs):
+        clock[0] += 61.0
+        return []
+    monkeypatch.setattr(assembly, "_select_records", slow_select)
+    with pytest.raises(material.MaterialSnapshotError, match="material_capture_timeout"):
+        capture.capture(identity=IDENTITY)

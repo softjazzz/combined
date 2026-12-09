@@ -20,6 +20,38 @@ KINDS = ("surgery", "test", "treatment", "change")
 IMPORTANCE = ("actual_procedure", "diagnostic_basis", "key_differential", "severity_outcome",
               "treatment_decision", "major_treatment", "major_change", "uncertain")
 CONFLICTS = ("none", "meaning", "event_identity", "site", "time")
+MAX_BASIS_CHARS = 120
+MAX_EXCERPT_CHARS = 80
+_FIELD_PREFIX_RE = re.compile(
+    r"^(?:treatment_course|record_content|discharge_condition|discharge_sympton_condition|"
+    r"admission_condition|positive_assist_exam|condition_transform|discharge_order|"
+    r"surgery_name|surgery_process|specimen_name|diagnosis|microscope_findings|"
+    r"order_name|document_title)\s*[：:]\s*"
+)
+
+
+def compact_excerpt(text: str, limit: int = MAX_EXCERPT_CHARS) -> str:
+    """从已脱敏原文截取简短定位摘录，去除内部字段前缀并折叠空白。"""
+    cleaned = _FIELD_PREFIX_RE.sub("", str(text or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def clean_basis(value: Any, limit: int = MAX_BASIS_CHARS) -> str:
+    """规范化并脱敏模型给出的判断依据，不保留空白或超长内容。"""
+    if not isinstance(value, str):
+        return ""
+    cleaned = redact_luxian_0609_patient_privacy(value)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
 
 
 def segments(text: str) -> list[dict[str, Any]]:
@@ -53,11 +85,16 @@ def atom_schema(doc: dict) -> dict:
                 "conflict_span_id": enum([*span_ids, None]), "conflict_kind": enum(CONFLICTS)})
 
 
+def field_atom_schema(doc: dict) -> dict:
+    base = atom_schema(doc)
+    return obj({**base["properties"], "basis": {"type": "string", "minLength": 1, "maxLength": MAX_BASIS_CHARS}})
+
+
 def schema(stage: str, docs: list[dict], events: list[dict]) -> dict:
     discharge = [d for d in docs if d["source"] == "discharge_record"]
     if stage == "A":
         fields = {"discharges": array(choice([obj({"document_index": enum([d["document_index"]]),
-                  "fields": obj({f: atom_schema(d) for f in FIELDS})}) for d in discharge]),
+                  "fields": obj({f: field_atom_schema(d) for f in FIELDS})}) for d in discharge]),
                   len(discharge), len(discharge))}
     else:
         matches = choice([obj({"document_index": enum([d["document_index"]]), **atom_schema(d)["properties"]})
@@ -86,7 +123,11 @@ def prompt(stage: str, docs: list[dict], events: list[dict]) -> str:
     task = {
         "A": "A仅检查出院记录自身，不生成跨文书遗漏事件。每份返回treatment具体诊疗思路及措施、"
              "evolution病情演变（包括明确平稳）、outcome疗效及转归。仅完善辅查、对症治疗不能证明具体措施。"
-             "疗效可在出院情况等相关栏目取证，阅读所有栏目。",
+             "疗效可在出院情况等相关栏目取证，阅读所有栏目。"
+             "每项均须填写简明客观的basis（1至120字，供医生复核的判断依据）："
+             "present说明引用片段具体体现了哪项内容；missing说明出院记录实际写了什么、为何不足以证明该要素"
+             "（如仅罗列检查、用药或手术操作，未交代住院期间症状、体征或病情走向变化）；"
+             "uncertain说明具体冲突点。basis必须基于原文事实，不得编造未出现的信息，不得输出最终质控结论。",
         "C": "C只匹配输入中固定event_id，不新增或删除事件，不判断事件是否重要：事件已由程序从手术、病理、输血、"
              "抢救、转科、危急值等结构化记录确定。每个事件逐份核对出院记录是否提到该事件。"
              "只要出院记录以名称、同义简称或概括性表述提到该次手术、该病理结果、输血、抢救、转科或危急值及其处理，即为present；"
@@ -113,6 +154,7 @@ RETRY_HINTS = {
     "uncertain needs concrete conflict": ("uncertain必须同时给出候选span_id、冲突依据conflict_span_id和具体conflict_kind；"
                                           "找不到具体冲突依据时，应按原文判为present或missing"),
     "incomplete or duplicate coverage": "每份出院记录、每个固定事件必须且只能输出一次",
+    "missing field basis": "每项必须填写1至120字的非空客观判断依据basis",
 }
 
 
@@ -235,11 +277,21 @@ def validate_response(stage: str, payload: Any, docs: list[dict], events: list[d
         for d in payload["discharges"]:
             for field in FIELDS:
                 location = f"document_index={d['document_index']}.fields.{field}"
-                checked = checked_atom(d["fields"][field], d["document_index"], location)
+                raw_field = d["fields"][field]
+                checked = checked_atom(raw_field, d["document_index"], location)
                 if checked is None:
                     continue
                 fact, conflict = checked
-                checks.append({"document_index": d["document_index"], "field": field, **fact})
+                basis = clean_basis(raw_field.get("basis"))
+                if not basis:
+                    fail(ValueError("missing field basis"), location + ".basis", raw_field.get("basis"))
+                    continue
+                item = {"document_index": d["document_index"], "field": field, **fact, "basis": basis}
+                if fact["state"] == "present" and fact["start"] is not None and fact["end"] is not None:
+                    excerpt = compact_excerpt(lookup[d["document_index"]]["text"][fact["start"]:fact["end"]])
+                    if excerpt:
+                        item["excerpt"] = excerpt
+                checks.append(item)
                 if conflict:
                     conflicts.append({"check_index": len(checks) - 1, "event_index": None,
                                       "document_index": d["document_index"], **conflict})

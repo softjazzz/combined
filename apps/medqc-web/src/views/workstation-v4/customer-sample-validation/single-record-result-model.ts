@@ -223,16 +223,21 @@ export interface PreviousResultRequest {
 }
 
 /** 已核实的本轮零项失败可以作为时间锚点。403 时只能发起独立的授权查询。 */
-export function previousResultRequest(
-  response: { success: boolean; status?: number; data?: SingleRecordQcResultPayload },
-): PreviousResultRequest | undefined {
+export function previousResultRequest(response: {
+  success: boolean
+  status?: number
+  data?: SingleRecordQcResultPayload
+}): PreviousResultRequest | undefined {
   if (!response.success && response.status === 403) return { resultView: 'previous_valid' }
   const data = response.data
   if (
-    response.success && data?.state === 'technical_error' &&
+    response.success &&
+    data?.state === 'technical_error' &&
     (data.failure_stage === 'material_capture' || data.failure_stage === 'material_preparation') &&
     data.job_id &&
-    data.result_rule_count === 0 && Array.isArray(data.items) && data.items.length === 0
+    data.result_rule_count === 0 &&
+    Array.isArray(data.items) &&
+    data.items.length === 0
   ) {
     return { resultView: 'previous_valid', anchorJobId: data.job_id }
   }
@@ -308,7 +313,11 @@ const STATUS_PRESENTATION: Record<
 > = {
   non_compliant: { label: QC_RESULT_STATUS_LABELS.non_compliant, tone: 'danger', sortOrder: 10 },
   ai_suggested_non_compliant: { label: '建议复核', tone: 'warning', sortOrder: 20 },
-  technical_error: { label: QC_RESULT_STATUS_LABELS.technical_error, tone: 'warning', sortOrder: 30 },
+  technical_error: {
+    label: QC_RESULT_STATUS_LABELS.technical_error,
+    tone: 'warning',
+    sortOrder: 30,
+  },
   evaluation_unknown: { label: '待确认', tone: 'warning', sortOrder: 40 },
   uncertain: { label: QC_RESULT_STATUS_LABELS.uncertain, tone: 'warning', sortOrder: 40 },
   data_gap: { label: QC_RESULT_STATUS_LABELS.data_gap, tone: 'warning', sortOrder: 50 },
@@ -680,6 +689,188 @@ export function buildSingleRecordQcStatusTabs(
       label: '合规',
       count: items.filter((item) => resolveSingleRecordQcResultTab(item) === 'compliant').length,
     },
-    { key: 'all', label: '全部', count: items.length },
+    {
+      key: 'all',
+      label: '全部',
+      count: items.length,
+    },
   ]
+}
+
+export type DischargeCourseCheckState = 'missing' | 'uncertain' | 'present'
+
+export interface DischargeCourseCheckRow {
+  key: string
+  documentIndex: number
+  multiDoc: boolean
+  field: 'treatment' | 'evolution' | 'outcome'
+  label: string
+  state: DischargeCourseCheckState
+  statusLabel: string
+  basis: string
+  excerpt: string
+}
+
+export interface DischargeCourseEventRow {
+  key: string
+  sourceLabel: string
+  state: DischargeCourseCheckState
+  statusLabel: string
+  excerpt: string
+}
+
+export interface DischargeCoursePresentation {
+  checkRows: DischargeCourseCheckRow[]
+  eventRows: DischargeCourseEventRow[]
+  missingCount: number
+  uncertainCount: number
+  presentCount: number
+  omittedEventCount: number
+  totalEvents: number
+}
+
+const DISCHARGE_COURSE_FIELD_LABELS: Record<DischargeCourseCheckRow['field'], string> = {
+  treatment: '具体诊疗措施',
+  evolution: '病情演变',
+  outcome: '疗效及转归',
+}
+
+const DISCHARGE_COURSE_FIELD_ORDER: Record<string, number> = {
+  treatment: 0,
+  evolution: 1,
+  outcome: 2,
+}
+
+const DISCHARGE_COURSE_STATE_ORDER: Record<DischargeCourseCheckState, number> = {
+  missing: 0,
+  uncertain: 1,
+  present: 2,
+}
+
+const DISCHARGE_COURSE_EVENT_SOURCE_LABELS: Record<string, string> = {
+  surgery_record: '手术记录',
+  pathology_exam_report: '病理报告',
+  bloodtrans_record: '输血记录',
+  rescue_record: '抢救记录',
+  inpat_nondrug_order: '转科医嘱',
+  transfer_out_record: '转出记录',
+  transfer_in_record: '转入记录',
+  crisis_value_record: '危急值记录',
+}
+
+function normalizeDischargeCourseState(value: unknown): DischargeCourseCheckState | null {
+  const raw = text(value)
+  if (raw === 'missing' || raw === 'uncertain' || raw === 'present') return raw
+  return null
+}
+
+export function buildDischargeCoursePresentation(
+  item: Pick<SingleRecordQcResultItem, 'rule_id' | 'customer_display_facts'>,
+): DischargeCoursePresentation | null {
+  if (text(item.rule_id).toUpperCase() !== 'LX0609-08-01-05') return null
+  const facts = item.customer_display_facts
+  if (!facts || typeof facts !== 'object' || Array.isArray(facts)) return null
+  const record = facts as Record<string, unknown>
+  if (text(record.verification_kind) !== 'discharge_course_content') return null
+
+  const rawChecks = Array.isArray(record.checks) ? record.checks : []
+  const rawDocs = Array.isArray(record.documents) ? record.documents : []
+  const rawEvents = Array.isArray(record.events) ? record.events : []
+
+  const docSources = new Map<number, string>()
+  for (const entry of rawDocs) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const doc = entry as Record<string, unknown>
+    const idx = positiveInteger(doc.document_index)
+    const src = text(doc.source)
+    if (idx && src) docSources.set(idx, src)
+  }
+
+  const dischargeDocIndices = new Set<number>()
+  for (const entry of rawChecks) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const idx = positiveInteger((entry as Record<string, unknown>).document_index)
+    if (idx) dischargeDocIndices.add(idx)
+  }
+  const multiDoc = dischargeDocIndices.size > 1
+
+  const checkRows: DischargeCourseCheckRow[] = []
+  for (const entry of rawChecks) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const c = entry as Record<string, unknown>
+    const idx = positiveInteger(c.document_index)
+    const fieldRaw = text(c.field)
+    if (fieldRaw !== 'treatment' && fieldRaw !== 'evolution' && fieldRaw !== 'outcome') continue
+    const state = normalizeDischargeCourseState(c.state)
+    if (!idx || !state) continue
+    const basis =
+      text(c.basis) ||
+      (state === 'missing'
+        ? '出院记录未见明确描述'
+        : state === 'uncertain'
+          ? '存在表述冲突，需人工复核'
+          : '')
+    checkRows.push({
+      key: `check-${idx}-${fieldRaw}`,
+      documentIndex: idx,
+      multiDoc,
+      field: fieldRaw,
+      label: DISCHARGE_COURSE_FIELD_LABELS[fieldRaw],
+      state,
+      statusLabel: state === 'missing' ? '缺失' : state === 'uncertain' ? '待复核' : '已记录',
+      basis,
+      excerpt: state === 'present' ? text(c.excerpt) : '',
+    })
+  }
+
+  checkRows.sort(
+    (a, b) =>
+      DISCHARGE_COURSE_STATE_ORDER[a.state] - DISCHARGE_COURSE_STATE_ORDER[b.state] ||
+      a.documentIndex - b.documentIndex ||
+      (DISCHARGE_COURSE_FIELD_ORDER[a.field] ?? 9) - (DISCHARGE_COURSE_FIELD_ORDER[b.field] ?? 9),
+  )
+
+  const eventRows: DischargeCourseEventRow[] = []
+  for (const [index, entry] of rawEvents.entries()) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const ev = entry as Record<string, unknown>
+    const docIdx = positiveInteger(ev.document_index)
+    const matches = Array.isArray(ev.matches) ? ev.matches : []
+    const states = matches
+      .map((m) =>
+        m && typeof m === 'object' && !Array.isArray(m)
+          ? normalizeDischargeCourseState((m as Record<string, unknown>).state)
+          : null,
+      )
+      .filter((s): s is DischargeCourseCheckState => s !== null)
+    const state: DischargeCourseCheckState = states.includes('missing')
+      ? 'missing'
+      : states.includes('uncertain')
+        ? 'uncertain'
+        : 'present'
+    const sourceKey = docIdx ? docSources.get(docIdx) || '' : ''
+    eventRows.push({
+      key: `event-${index}-${docIdx ?? 0}`,
+      sourceLabel: DISCHARGE_COURSE_EVENT_SOURCE_LABELS[sourceKey] || '重要住院事件',
+      state,
+      statusLabel: state === 'missing' ? '未提及' : state === 'uncertain' ? '待复核' : '已提及',
+      excerpt: text(ev.excerpt),
+    })
+  }
+
+  eventRows.sort(
+    (a, b) => DISCHARGE_COURSE_STATE_ORDER[a.state] - DISCHARGE_COURSE_STATE_ORDER[b.state],
+  )
+
+  if (!checkRows.length && !eventRows.length) return null
+
+  return {
+    checkRows,
+    eventRows,
+    missingCount: checkRows.filter((row) => row.state === 'missing').length,
+    uncertainCount: checkRows.filter((row) => row.state === 'uncertain').length,
+    presentCount: checkRows.filter((row) => row.state === 'present').length,
+    omittedEventCount: eventRows.filter((row) => row.state === 'missing').length,
+    totalEvents: eventRows.length,
+  }
 }

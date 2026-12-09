@@ -221,11 +221,26 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     matches, c_conflicts = c if c is not None else ([
         [{"document_index": d["document_index"], "state": "uncertain", "start": None, "end": None}
          for d in discharges] for _ in events], [])
+    docs_by_index = {d["document_index"]: d for d in docs}
+    published_events = []
+    for i, e in enumerate(events):
+        event_entry = {
+            "document_index": e["document_index"],
+            "kind": e["kind"],
+            "start": e["start"],
+            "end": e["end"],
+            "matches": matches[i],
+        }
+        source_doc = docs_by_index.get(e["document_index"])
+        if source_doc is not None:
+            excerpt = stages.compact_excerpt(source_doc["text"][e["start"]:e["end"]])
+            if excerpt:
+                event_entry["excerpt"] = excerpt
+        published_events.append(event_entry)
     facts = {
         "verification_kind": "discharge_course_content",
         "checks": checks,
-        "events": [{"document_index": e["document_index"], "kind": e["kind"],
-                    "start": e["start"], "end": e["end"], "matches": matches[i]} for i, e in enumerate(events)],
+        "events": published_events,
         "documents": [{"document_index": d["document_index"], "source": d["source"],
                        **({"parent_document_index": d["parent_document_index"]} if "parent_document_index" in d else {}),
                        "document_ref": d["document_ref"], "text_length": len(d["text"])} for d in docs],

@@ -20,7 +20,8 @@ function makeConfirmedItems(): SingleRecordQcResultItem[] {
       rule_id: 'LX0609-02-01-05',
       rule_name: '查房记录：病危（下了病危医嘱）患者未每天记录查房病程，或病情变化时未记录病程',
       status: 'non_compliant',
-      conclusion: '病危观察期 2026-05-31 至 2026-06-21，共 22 天；每日病程已记录 15/22 天，缺少 2026-06-08、2026-06-10。',
+      conclusion:
+        '病危观察期 2026-05-31 至 2026-06-21，共 22 天；每日病程已记录 15/22 天，缺少 2026-06-08、2026-06-10。',
       evidence: [
         {
           source_ref: 'daily_course_record:doc-1',
@@ -88,7 +89,9 @@ describe('SingleRecordQcResultPanel clinician UX refinements', () => {
     expect(docBadges[0].text()).toContain('查房记录')
     // Title strips redundant document prefix
     const titles = wrapper.findAll('.rule-name')
-    expect(titles[0].text()).toBe('病危（下了病危医嘱）患者未每天记录查房病程，或病情变化时未记录病程')
+    expect(titles[0].text()).toBe(
+      '病危（下了病危医嘱）患者未每天记录查房病程，或病情变化时未记录病程',
+    )
     // Review progress shows 0/2 initially
     expect(wrapper.find('[data-testid="single-record-review-progress"]').text()).toBe('已看 0/2')
     // Dates in conclusion text are highlighted and bolded without altering surrounding prose
@@ -327,11 +330,15 @@ describe('SingleRecordQcResultPanel clinician UX refinements', () => {
         ],
       })
 
-      expect(wrapper.get('[data-testid="single-record-result-toggle"]').attributes('aria-expanded')).toBe('false')
+      expect(
+        wrapper.get('[data-testid="single-record-result-toggle"]').attributes('aria-expanded'),
+      ).toBe('false')
       expect(wrapper.find('[data-testid="single-record-feedback-disclosure"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="single-record-rule-fulltext"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="single-record-review-progress"]').text()).toBe('已看 0/1')
-      expect(wrapper.findAll('[data-testid="single-record-result-row"]')[0].classes()).not.toContain('is-active')
+      expect(
+        wrapper.findAll('[data-testid="single-record-result-row"]')[0].classes(),
+      ).not.toContain('is-active')
       wrapper.unmount()
     },
   )
@@ -409,7 +416,9 @@ describe('SingleRecordQcResultPanel clinician UX refinements', () => {
     expect(chips[1].text()).toContain('第2条建议')
 
     await wrapper.get('[data-testid="single-record-feedback-entry-hint"]').trigger('click')
-    expect(wrapper.get('[data-testid="qc-result-feedback-error"]').text()).toContain('仅规则1保存失败')
+    expect(wrapper.get('[data-testid="qc-result-feedback-error"]').text()).toContain(
+      '仅规则1保存失败',
+    )
 
     // 切换到第二条规则后，不应显示第一条规则的保存错误
     await toggles[1].trigger('click')
@@ -457,13 +466,17 @@ describe('SingleRecordQcResultPanel clinician UX refinements', () => {
     expect(secondComparedId).toBeTruthy()
     expect(firstComparedId).not.toBe(secondComparedId)
     expect(first.get('.consultation-compared').attributes('aria-labelledby')).toBe(firstComparedId)
-    expect(second.get('.consultation-compared').attributes('aria-labelledby')).toBe(secondComparedId)
+    expect(second.get('.consultation-compared').attributes('aria-labelledby')).toBe(
+      secondComparedId,
+    )
 
     expect(firstExcludedId).toBeTruthy()
     expect(secondExcludedId).toBeTruthy()
     expect(firstExcludedId).not.toBe(secondExcludedId)
     expect(first.get('.consultation-excluded').attributes('aria-labelledby')).toBe(firstExcludedId)
-    expect(second.get('.consultation-excluded').attributes('aria-labelledby')).toBe(secondExcludedId)
+    expect(second.get('.consultation-excluded').attributes('aria-labelledby')).toBe(
+      secondExcludedId,
+    )
 
     first.unmount()
     second.unmount()
@@ -550,6 +563,116 @@ describe('SingleRecordQcResultPanel clinician UX refinements', () => {
       '04',
       '05',
     ])
+
+    wrapper.unmount()
+  })
+
+  it('renders structured discharge course basis card and concise headline for LX0609-08-01-05', async () => {
+    const items: SingleRecordQcResultItem[] = [
+      {
+        rule_id: 'LX0609-08-01-05',
+        rule_name: '出院记录：诊疗经过不全面或不详细',
+        status: 'non_compliant',
+        conclusion: '未明确记录：第1份出院记录的病情演变。判断依据：旧版拼接长文案',
+        customer_display_facts: {
+          verification_kind: 'discharge_course_content',
+          documents: [
+            {
+              document_index: 1,
+              source: 'discharge_record',
+              document_ref: 'a'.repeat(64),
+              text_length: 200,
+            },
+            {
+              document_index: 2,
+              source: 'surgery_record',
+              document_ref: 'b'.repeat(64),
+              text_length: 40,
+            },
+          ],
+          checks: [
+            {
+              document_index: 1,
+              field: 'treatment',
+              state: 'present',
+              start: 0,
+              end: 18,
+              basis: '已写明抗血小板与康复治疗方案',
+              excerpt: '予抗血小板聚集及患肢康复训练。',
+            },
+            {
+              document_index: 1,
+              field: 'evolution',
+              state: 'missing',
+              start: null,
+              end: null,
+              basis: '诊疗经过仅罗列用药和检查，未描述住院期间症状体征演变',
+            },
+            {
+              document_index: 1,
+              field: 'outcome',
+              state: 'present',
+              start: 20,
+              end: 30,
+              basis: '出院情况明确写明好转',
+              excerpt: '病情转归情况：好转',
+            },
+          ],
+          events: [
+            {
+              document_index: 2,
+              kind: 'surgery',
+              start: 0,
+              end: 10,
+              excerpt: '腹腔镜胆囊切除术',
+              matches: [{ document_index: 1, state: 'missing', start: null, end: null }],
+            },
+          ],
+        },
+        evidence: [],
+      },
+    ]
+
+    const wrapper = mount(SingleRecordQcResultPanel, {
+      props: { items, presentationMode: 'flat' },
+      global: {
+        stubs: {
+          MqIcon: true,
+          QcResultFeedbackControl: true,
+          QcRemediationSuggestion: true,
+          CriterionResultBlock: true,
+          ConsultationRecommendationSummary: true,
+          ExamLabEventResultBlock: true,
+          TimelinessResultBlock: true,
+        },
+      },
+    })
+
+    // 顶部主结论自动保持精炼一句，不混入冗长拼接依据，收起态保持 v7.1 精简不堆叠彩色标签
+    const headline = wrapper.get('[data-testid="single-record-result-toggle"]').text()
+    expect(headline).toContain('未明确记录：第1份出院记录的病情演变。')
+    expect(headline).not.toContain('旧版拼接长文案')
+    expect(wrapper.find('[data-testid="discharge-course-headline-pills"]').exists()).toBe(false)
+
+    // 展开后渲染完整结构化核对依据区块
+    await wrapper.get('[data-testid="single-record-result-toggle"]').trigger('click')
+    const basisBlock = wrapper.get('[data-testid="discharge-course-basis-block"]')
+    expect(basisBlock.text()).toContain('缺失 1 项')
+    expect(basisBlock.text()).toContain('已记录 2 项')
+    expect(basisBlock.text()).toContain('遗漏事件 1 项')
+    const checkRows = basisBlock.findAll('[data-testid="discharge-course-check-row"]')
+    expect(checkRows).toHaveLength(3)
+    expect(checkRows[0].text()).toContain('病情演变')
+    expect(checkRows[0].text()).toContain('缺失')
+    expect(checkRows[0].text()).toContain('诊疗经过仅罗列用药和检查，未描述住院期间症状体征演变')
+    expect(checkRows[1].text()).toContain('具体诊疗措施')
+    expect(checkRows[1].text()).toContain('予抗血小板聚集及患肢康复训练。')
+
+    const eventRows = basisBlock.findAll('[data-testid="discharge-course-event-row"]')
+    expect(eventRows).toHaveLength(1)
+    expect(eventRows[0].text()).toContain('手术记录')
+    expect(eventRows[0].text()).toContain('未提及')
+    expect(eventRows[0].text()).toContain('腹腔镜胆囊切除术')
 
     wrapper.unmount()
   })

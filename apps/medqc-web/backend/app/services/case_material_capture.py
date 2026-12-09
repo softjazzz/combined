@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 import logging
-from threading import Event
+from threading import Event, Lock
 import time
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import exc as sqlalchemy_errors, inspect
 
@@ -13,6 +16,8 @@ from . import case_material_snapshot as material
 from ..database import clinical_connection as clinical
 
 logger = logging.getLogger(__name__)
+_business_capture_executors: WeakKeyDictionary[object, ThreadPoolExecutor] = WeakKeyDictionary()
+_business_capture_executors_lock = Lock()
 
 _CAPTURE_LOG_CODES = frozenset({
     "material_capture_timeout",
@@ -63,12 +68,32 @@ def _capture_source(identity):
     return engine, schema, pdf_copy
 
 
-def capture(*, identity, cancellation_check=None, after_table_read=None):
-    source = _capture_source(identity)
+def _submit_business_capture(engine, operation, *args, **kwargs):
+    """业务库/PDF副本按连接池限流至最多四路取材，避免高并发批量任务挤爆连接池与超时。"""
+    pool = engine.pool
+    with _business_capture_executors_lock:
+        executor = _business_capture_executors.get(pool)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="medqc-business-capture")
+            _business_capture_executors[pool] = executor
+    return executor.submit(copy_context().run, operation, *args, **kwargs)
+
+
+def _select_capture_submitter(source):
     engine, schema, pdf_copy = source
     if not pdf_copy and schema == "cdm" and clinical.configured():
-        return clinical.submit_capture(
-            engine, _capture_transaction, source, identity, cancellation_check, after_table_read,
+        return clinical.submit_capture
+    if getattr(engine, "pool", None) is not None:
+        return _submit_business_capture
+    return None
+
+
+def capture(*, identity, cancellation_check=None, after_table_read=None):
+    source = _capture_source(identity)
+    submitter = _select_capture_submitter(source)
+    if submitter is not None:
+        return submitter(
+            source[0], _capture_transaction, source, identity, cancellation_check, after_table_read,
         ).result()
     return _capture_transaction(source, identity, cancellation_check, after_table_read)
 
@@ -84,7 +109,7 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
     state = {"protocol": material.PROTOCOL, "identity": list(identity), "binding": material.source_binding(identity),
              "schema": schema, "columns": {}, "tables": {}, "queries": {},
              "clinical_material_policy": CLINICAL_MATERIAL_POLICY_VERSION}
-    started = time.monotonic()
+    started: float | None = None
     last_cancel_check = 0.0
 
     def check():
@@ -93,14 +118,16 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
             last_cancel_check = time.monotonic()
             if cancellation_check():
                 raise material.MaterialSnapshotError("material_capture_cancelled")
-        if time.monotonic() - started > 60:
+        if started is not None and time.monotonic() - started > 60:
             raise material.MaterialSnapshotError("material_capture_timeout")
 
-    if not pdf_copy and schema == "cdm" and clinical.configured():
-        check()  # 等待取材席位不消耗事务预算，进入事务前核对任务取消状态。
+    # 等待取材席位与获取数据库连接不消耗60秒事务预算，进入连接前先核对任务取消状态。
+    check()
     with engine.connect() as connection:
         connection = connection.execution_options(isolation_level="REPEATABLE READ")
         with connection.begin():
+            started = time.monotonic()
+            check()
             connection.exec_driver_sql("SET TRANSACTION READ ONLY")
             connection.exec_driver_sql("SET LOCAL statement_timeout=10000")
             state.update(engine=engine, connection=connection)
@@ -254,11 +281,13 @@ def obtain(job_id, identity, *, retry=False, cancellation_check=None):
         return material.persist(job_id, captured)
 
 
-async def obtain_for_batch(job_id, identity, *, retry=False, cancellation_check=None):
-    """批任务异步等待 CDM 池的取材席位，快照落盘和后续执行均在席位之外。"""
-    from .validation_material_source import is_material_copy
+_DEFAULT_CAPTURE = capture
+_DEFAULT_OBTAIN = obtain
 
-    if retry or is_material_copy(identity[1], identity[2]) or not clinical.configured():
+
+async def obtain_for_batch(job_id, identity, *, retry=False, cancellation_check=None):
+    """批任务异步等待来源池的取材席位，快照落盘和后续执行均在席位之外。"""
+    if retry or obtain is not _DEFAULT_OBTAIN or capture is not _DEFAULT_CAPTURE:
         return await asyncio.to_thread(obtain, job_id, identity, retry=retry, cancellation_check=cancellation_check)
     existing = await asyncio.to_thread(material.load, job_id, identity)
     if existing is not None:
@@ -270,13 +299,17 @@ async def obtain_for_batch(job_id, identity, *, retry=False, cancellation_check=
 
     with _capture_failure("source_read"):
         source = await asyncio.to_thread(_capture_source, identity)
-        queued = clinical.submit_capture(source[0], _capture_transaction, source, identity, check_cancelled)
-        try:
-            captured = await asyncio.wrap_future(queued)
-        except asyncio.CancelledError:
-            cancelled.set()
-            queued.cancel()
-            raise
+        submitter = _select_capture_submitter(source)
+        if submitter is not None:
+            queued = submitter(source[0], _capture_transaction, source, identity, check_cancelled)
+            try:
+                captured = await asyncio.wrap_future(queued)
+            except asyncio.CancelledError:
+                cancelled.set()
+                queued.cancel()
+                raise
+        else:
+            captured = await asyncio.to_thread(_capture_transaction, source, identity, check_cancelled)
     with _capture_failure("snapshot_persist"):
         return await asyncio.to_thread(material.persist, job_id, captured)
 
