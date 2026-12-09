@@ -1,0 +1,291 @@
+"""单一逐病例核账模块 case_ledger 的契约与跨入口一致性测试。"""
+
+from __future__ import annotations
+
+import pytest
+
+from app.services import custom_qc_workspace_service as workspace
+from app.services.case_identity import CaseRef
+from app.services.luxian_0609.customer_explanation_contract import CRITERION_KINDS
+from app.services.qc_workspace.case_ledger import (
+    reconcile_batch_accounting,
+    reconcile_case_scope,
+    reconcile_rule_counts,
+)
+
+
+_INST = "SYN-INST-LEDGER"
+_REF_A = CaseRef(_INST, "syn_lp_a", "syn_lv_a")
+_REF_B = CaseRef(_INST, "syn_lp_b", "syn_lv_b")
+_REF_C = CaseRef(_INST, "syn_lp_c", "syn_lv_c")
+_SYN_CRITERION = {
+    "criterion_id": "syn_criterion_1",
+    "kind": sorted(CRITERION_KINDS)[0],
+    "status": "failed",
+    "reason_code": "synthetic_defect",
+}
+
+
+def _item(ref: CaseRef, rule_id: str, status: str) -> dict:
+    rule_meta = workspace.get_luxian_0609_rule(rule_id) or {}
+    item = {
+        "schema_version": "lx0609-customer-result-v2",
+        "institute_id": ref.institute_id,
+        "patient_id": ref.patient_id,
+        "visit_id": ref.visit_id,
+        "record_id": ref.visit_id,
+        "record_key": ref.as_key(),
+        "rule_id": rule_id,
+        "rule_code": rule_id,
+        "rule_version": str(rule_meta.get("rule_version") or ""),
+        "rule_name": f"合成规则-{rule_id}",
+        "status": status,
+        "result_status": status,
+        "display_status": status,
+        "is_compliant": True if status == "compliant" else (False if status == "non_compliant" else None),
+        "reason_code": (
+            "requirement_satisfied"
+            if status == "compliant"
+            else ("not_executed_placeholder" if status == "not_executed" else "requirement_violated")
+        ),
+        "conclusion": f"合成结论-{status}",
+        "customer_display_facts": {},
+    }
+    if status == "non_compliant":
+        item["criterion_results"] = [dict(_SYN_CRITERION)]
+    return item
+
+
+def _pick_rules() -> tuple[str, str, str]:
+    picked: list[str] = []
+    for rule_id in sorted(workspace._luxian_0609_catalog_rule_ids()):
+        ok = True
+        for st in ("non_compliant", "compliant", "not_executed"):
+            try:
+                workspace.project_customer_safe_result_item(
+                    _item(_REF_A, rule_id, st),
+                    hmac_key="synthetic-hmac-key",
+                )
+            except Exception:
+                ok = False
+                break
+        if ok:
+            picked.append(rule_id)
+            if len(picked) == 3:
+                break
+    assert len(picked) == 3
+    return picked[0], picked[1], picked[2]
+
+
+_R1, _R2, _R3 = _pick_rules()
+_EXPECTED = [_R1, _R2, _R3]
+
+
+def _rule_failure(ref: CaseRef, rule_id: str) -> dict:
+    return {
+        "institute_id": ref.institute_id,
+        "patient_id": ref.patient_id,
+        "visit_id": ref.visit_id,
+        "record_id": ref.visit_id,
+        "record_key": ref.as_key(),
+        "rule_id": rule_id,
+        "rule_code": rule_id,
+        "error_phase": "result_status",
+        "reason_code": "llm_timeout",
+        "error": "synthetic_timeout",
+    }
+
+
+def _capture_failure(ref: CaseRef, reason: str = "material_capture_failed") -> dict:
+    return {
+        "institute_id": ref.institute_id,
+        "patient_id": ref.patient_id,
+        "visit_id": ref.visit_id,
+        "record_id": ref.visit_id,
+        "record_key": ref.as_key(),
+        "error_phase": "material_capture",
+        "material_failure_stage": "capture",
+        "reason_code": reason,
+        "error": reason,
+    }
+
+
+def test_reconcile_case_scope_covers_complete_partial_and_material_failed() -> None:
+    complete = reconcile_case_scope(
+        items=[_item(_REF_A, _R1, "non_compliant"), _item(_REF_A, _R2, "compliant"), _item(_REF_A, _R3, "not_executed")],
+        failures=[],
+        ref=_REF_A,
+        expected_rules=_EXPECTED,
+        allow_complete_without_failures=True,
+    )
+    assert complete.status == "complete"
+    assert complete.delivered_rule_ids == (_R1, _R2, _R3)
+    assert complete.failed_rule_ids == ()
+
+    partial = reconcile_case_scope(
+        items=[_item(_REF_B, _R1, "compliant"), _item(_REF_B, _R3, "not_executed")],
+        failures=[_rule_failure(_REF_B, _R2)],
+        ref=_REF_B,
+        expected_rules=_EXPECTED,
+        allow_complete_without_failures=True,
+    )
+    assert partial.status == "partial_failed"
+    assert partial.delivered_rule_ids == (_R1, _R3)
+    assert partial.failed_rule_ids == (_R2,)
+
+    blocked = reconcile_case_scope(
+        items=[],
+        failures=[_capture_failure(_REF_C)],
+        ref=_REF_C,
+        expected_rules=_EXPECTED,
+        allow_complete_without_failures=True,
+    )
+    assert blocked.status == "material_failed"
+    assert blocked.material_failure == {
+        "reason_code": "material_capture_failed",
+        "failure_stage": "material_capture",
+    }
+
+
+def test_reconcile_case_scope_fails_closed_on_conflicts_and_gaps() -> None:
+    # 同一规则同时出现在成功与失败中 -> 拒绝。
+    with pytest.raises(ValueError, match="saved_partial_scope_invalid"):
+        reconcile_case_scope(
+            items=[_item(_REF_A, _R1, "compliant"), _item(_REF_A, _R2, "compliant"), _item(_REF_A, _R3, "not_executed")],
+            failures=[_rule_failure(_REF_A, _R2)],
+            ref=_REF_A,
+            expected_rules=_EXPECTED,
+        )
+
+    # 缺规则且无失败记录 -> 拒绝。
+    with pytest.raises(ValueError, match="saved_partial_scope_invalid"):
+        reconcile_case_scope(
+            items=[_item(_REF_A, _R1, "compliant"), _item(_REF_A, _R2, "compliant")],
+            failures=[],
+            ref=_REF_A,
+            expected_rules=_EXPECTED,
+            allow_complete_without_failures=True,
+        )
+
+    # 既有保存项又有取材失败 -> 拒绝。
+    with pytest.raises(ValueError, match="saved_partial_failure_invalid"):
+        reconcile_case_scope(
+            items=[_item(_REF_C, _R1, "compliant")],
+            failures=[_capture_failure(_REF_C)],
+            ref=_REF_C,
+            expected_rules=_EXPECTED,
+        )
+
+
+def test_reconcile_rule_counts_explicit_compliant_in_full_mode_and_omitted_compliant_in_custom_mode() -> None:
+    # LX0609 全量保存模式：未知状态不会被减法误算成合规，取材失败零结果贡献为 0。
+    full_ledger = reconcile_rule_counts(
+        rule_items=[
+            _item(_REF_A, _R1, "compliant"),
+            {**_item(_REF_B, _R1, "unknown_future_status")},
+        ],
+        rule_failures=[],
+        total_records=3,
+        full_item_mode=True,
+        material_blocked_record_keys=[_REF_C.as_key()],
+    )
+    assert full_ledger.success_count == 2
+    assert full_ledger.compliant_records == 1
+    assert full_ledger.material_blocked_records == 1
+
+    # 普通自定义规则仅保存问题项：全合规（0 明细）记成功 1、合规 1；取材阻断病例不计入成功或合规。
+    custom_all_ok = reconcile_rule_counts(
+        rule_items=[],
+        rule_failures=[],
+        total_records=1,
+        full_item_mode=False,
+    )
+    assert custom_all_ok.success_count == 1
+    assert custom_all_ok.compliant_records == 1
+    assert custom_all_ok.material_blocked_records == 0
+
+    custom_mixed = reconcile_rule_counts(
+        rule_items=[_item(_REF_B, "CUSTOM-01", "non_compliant")],
+        rule_failures=[],
+        total_records=3,
+        full_item_mode=False,
+        material_blocked_record_keys=[_REF_C.as_key()],
+    )
+    assert custom_mixed.success_count == 2
+    assert custom_mixed.issue_records == 1
+    assert custom_mixed.compliant_records == 1
+    assert custom_mixed.material_blocked_records == 1
+
+
+def test_reconcile_batch_accounting_deduplicates_capture_failures_and_matches_customer_projection() -> None:
+    items = [
+        _item(_REF_A, _R1, "non_compliant"),
+        _item(_REF_A, _R2, "compliant"),
+        _item(_REF_A, _R3, "not_executed"),
+        _item(_REF_B, _R1, "non_compliant"),
+        _item(_REF_B, _R3, "not_executed"),
+    ]
+    failures = [
+        _rule_failure(_REF_B, _R2),
+        _capture_failure(_REF_C),
+        _capture_failure(_REF_C),  # 同一病例重复取材失败按三键去重只计 1 份
+    ]
+    ledger = reconcile_batch_accounting(
+        batch_items=items,
+        batch_failures=failures,
+        execution_rule_count=2,
+        customer_rule_count=3,
+    )
+    assert ledger.complete_record_count == 1
+    assert ledger.partial_record_count == 1
+    assert ledger.material_failed_record_count == 1
+    assert ledger.executable_result_count == 3
+    assert ledger.confirmed_issue_count == 2
+    assert ledger.failed_rule_count == 1
+    assert ledger.completed_rule_count == 5
+
+    # 同一病例既有旧部分结果又有本次补跑取材失败（extra_material_failures）：合并算 1 份部分完成，本次取材失败也计 1 份。
+    retry_ledger = reconcile_batch_accounting(
+        batch_items=[_item(_REF_B, _R1, "non_compliant"), _item(_REF_B, _R3, "not_executed")],
+        batch_failures=[_rule_failure(_REF_B, _R2)],
+        extra_material_failures=[_capture_failure(_REF_B)],
+        execution_rule_count=2,
+        customer_rule_count=3,
+    )
+    assert retry_ledger.complete_record_count == 0
+    assert retry_ledger.partial_record_count == 1
+    assert retry_ledger.material_failed_record_count == 1
+
+    # 客户安全投影从无预设摘要的原始条目推导时，与 case_ledger 汇总完全一致。
+    raw_job = {
+        "id": "job-ledger-parity",
+        "status": "failed",
+        "total_records": 3,
+        "success_count": 1,
+        "failed_count": 2,
+        "filters": {
+            "rule_set_key": workspace.LUXIAN_0609_RULE_SET_KEY,
+            "rule_ids": [_R1, _R2],
+            "scoped_customer_rule_ids": _EXPECTED,
+            "paused_customer_rule_ids": [_R3],
+            "customer_rule_count": 3,
+            "execution_rule_count": 2,
+        },
+        "summary": {
+            "total_records": 3,
+            "success_count": 1,
+            "failed_count": 2,
+            "execution_status": "partial_failed",
+        },
+        "items": items,
+        "failed_records": failures,
+    }
+    safe = workspace.project_customer_safe_batch_job(raw_job, hmac_key="synthetic-hmac-key")
+    safe_summary = safe["summary"]
+    assert safe_summary["complete_record_count"] == ledger.complete_record_count
+    assert safe_summary["partial_record_count"] == ledger.partial_record_count
+    assert safe_summary["material_failed_record_count"] == ledger.material_failed_record_count
+    assert safe_summary["executable_result_count"] == ledger.executable_result_count
+    assert safe_summary["confirmed_issue_count"] == ledger.confirmed_issue_count
+    assert safe_summary["failed_rule_count"] == ledger.failed_rule_count
+    assert safe_summary["completed_rule_count"] == ledger.completed_rule_count

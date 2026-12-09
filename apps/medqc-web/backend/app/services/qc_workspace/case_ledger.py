@@ -1,0 +1,509 @@
+"""单一逐病例核账模型：统一单病例交付判定、逐规则计数与批次汇总。
+
+职责边界：
+- 本模块只回答“本病例本轮交付了什么、这些结果如何按规则和批次汇总”；
+- 账号授权、临床来源和跨轮次访问控制继续由访问控制层负责；
+- 补跑尝试的自身执行元数据（如 failed_rule_retry_material_failure）保持独立，
+  同一病例允许同时处于“已有部分结果可读”和“本次补跑取材失败”，病例数始终按三键去重只计一份。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from ..case_identity import CaseRef
+from .canonical_result_store import canonical_envelope_items_are_consistent
+
+
+# Worker 也曾以 material_capture 保存装配失败，装配专属码不属于取材失败。
+MATERIAL_PREPARATION_FAILURE_CODES = frozenset({
+    "material_capture_failed",
+    "material_source_contract_incomplete",
+    "material_source_contract_unavailable",
+    "material_source_unavailable",
+    "original_task_material_not_retained",
+    "material_retry_lineage_invalid",
+    "material_integrity_failed",
+    "material_reference_corrupt",
+    "material_object_unavailable",
+    "material_identity_or_source_mismatch",
+    "material_publication_identity_conflict",
+    "material_publication_version_conflict",
+    "cdm_publication_window_unconfirmed",
+})
+MATERIAL_PREPARATION_FAILURE_STAGES = frozenset({"material_capture", "material_preparation"})
+_LEGACY_PREPARATION_CODES = frozenset({
+    "material_source_contract_incomplete",
+    "material_identity_or_source_mismatch",
+})
+EXPLICIT_COMPLIANT_STATUSES = frozenset({"compliant", "ai_suggested_compliant"})
+_SAVED_PARTIAL_ITEM_SCHEMAS = frozenset({"lx0609-customer-result-v2", "customer-qc-result-v1"})
+
+
+def case_key_from_mapping(entry: Mapping[str, Any]) -> str:
+    """优先使用完整三键，缺失时按 record_key / record_id / record_ref 稳定退化。"""
+
+    ref = CaseRef.from_mapping(entry)
+    if all(ref):
+        return ref.as_key()
+    for field in ("record_key", "record_id", "record_ref"):
+        value = str(entry.get(field) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def rule_id_from_mapping(entry: Mapping[str, Any]) -> str:
+    return str(entry.get("rule_id") or entry.get("rule_code") or "").strip().upper()
+
+
+def normalized_item_status(entry: Mapping[str, Any]) -> str:
+    return str(
+        entry.get("status")
+        or entry.get("result_status")
+        or entry.get("display_status")
+        or ""
+    ).strip().lower()
+
+
+def is_material_capture_failure_row(entry: Any) -> bool:
+    """是否为无规则身份的病例级取材/资料准备失败记录。"""
+
+    return bool(
+        isinstance(entry, Mapping)
+        and entry.get("error_phase") == "material_capture"
+        and not entry.get("rule_id")
+        and not entry.get("rule_code")
+    )
+
+
+def is_valid_material_preparation_failure_row(entry: Any) -> bool:
+    """严格核验病例级资料准备失败码与子阶段，供只读恢复 fail-closed 判定。"""
+
+    if not is_material_capture_failure_row(entry):
+        return False
+    reason = entry.get("reason_code", entry.get("error"))
+    stage = entry.get("material_failure_stage")
+    return bool(
+        isinstance(reason, str)
+        and reason in MATERIAL_PREPARATION_FAILURE_CODES
+        and stage in (None, "capture")
+    )
+
+
+def is_rule_failure_row(entry: Any) -> bool:
+    """是否为规则级执行失败记录（排除病例级 material_capture）。"""
+
+    return bool(
+        isinstance(entry, Mapping)
+        and (entry.get("rule_id") or entry.get("rule_code"))
+        and entry.get("error_phase") != "material_capture"
+    )
+
+
+def has_exact_case_identity(entry: Mapping[str, Any]) -> bool:
+    """校验病例三坐标均非空且无前后空白，且 record_id 若存在必等于 visit_id。"""
+
+    return all(
+        isinstance(entry.get(key), str) and entry[key] and entry[key] == entry[key].strip()
+        for key in CaseRef._fields
+    ) and entry.get("record_id", entry["visit_id"]) == entry["visit_id"]
+
+
+def record_material_preparation_failure(
+    items: Sequence[Mapping[str, Any]],
+    failures: Sequence[Mapping[str, Any]],
+    ref: CaseRef,
+) -> dict[str, str]:
+    """只认 Worker 保存的同病例、无规则身份且零项的资料准备失败。"""
+
+    if items or len(failures) != 1:
+        return {}
+    failure = failures[0]
+    if not is_valid_material_preparation_failure_row(failure):
+        return {}
+    if failure.get("record_key", ref.as_key()) != ref.as_key():
+        return {}
+    reason = str(failure.get("reason_code", failure.get("error")))
+    stage = failure.get("material_failure_stage")
+    # 旧任务没有子阶段，部分原因也可能在装配阶段产生。
+    failure_stage = (
+        "material_preparation"
+        if stage is None and reason in _LEGACY_PREPARATION_CODES
+        else "material_capture"
+    )
+    return {"reason_code": reason, "failure_stage": failure_stage}
+
+
+@dataclass(frozen=True)
+class CaseScopeReconciliation:
+    """单一病例按冻结规则清单核账后的确定性结论。"""
+
+    status: str  # "complete" | "partial_failed" | "failed" | "material_failed"
+    delivered_rule_ids: tuple[str, ...]
+    failed_rule_ids: tuple[str, ...]
+    material_failure: Mapping[str, str]
+
+
+def reconcile_case_scope(
+    *,
+    items: Sequence[dict[str, Any]],
+    failures: Sequence[Mapping[str, Any]],
+    ref: CaseRef,
+    expected_rules: Sequence[str],
+    allow_complete_without_failures: bool = False,
+    preparation_identities_valid: bool = True,
+) -> CaseScopeReconciliation:
+    """按冻结规则清单逐条核平单病例已存结果与失败项；证据冲突时 fail-closed 抛错。"""
+
+    if preparation_identities_valid:
+        material_failure = record_material_preparation_failure(items, failures, ref)
+        if material_failure:
+            return CaseScopeReconciliation(
+                status="material_failed",
+                delivered_rule_ids=(),
+                failed_rule_ids=(),
+                material_failure=material_failure,
+            )
+
+    expected_set = set(expected_rules)
+    delivered_list: list[str] = []
+    for item in items:
+        rule_id = rule_id_from_mapping(item)
+        if not all(ref) or not rule_id or rule_id not in expected_set:
+            raise ValueError("saved_partial_result_invalid")
+        if item.get("schema_version") not in _SAVED_PARTIAL_ITEM_SCHEMAS:
+            raise ValueError("saved_partial_result_invalid")
+        delivered_list.append(rule_id)
+    if not canonical_envelope_items_are_consistent(list(items)):
+        raise ValueError("saved_partial_result_invalid")
+
+    failed_rules: list[str] = []
+    for failure in failures:
+        rule_id = rule_id_from_mapping(failure)
+        if rule_id not in expected_set or rule_id in failed_rules:
+            raise ValueError("saved_partial_failure_invalid")
+        failed_rules.append(rule_id)
+
+    delivered_set = set(delivered_list)
+    failed_set = set(failed_rules)
+    if (
+        allow_complete_without_failures
+        and not failed_rules
+        and delivered_set == expected_set
+    ):
+        return CaseScopeReconciliation(
+            status="complete",
+            delivered_rule_ids=tuple(delivered_list),
+            failed_rule_ids=(),
+            material_failure={},
+        )
+    if (
+        not failed_rules
+        or (delivered_set & failed_set)
+        or (delivered_set | failed_set) != expected_set
+    ):
+        raise ValueError("saved_partial_scope_invalid")
+
+    return CaseScopeReconciliation(
+        status="partial_failed" if items else "failed",
+        delivered_rule_ids=tuple(delivered_list),
+        failed_rule_ids=tuple(failed_rules),
+        material_failure={},
+    )
+
+
+@dataclass(frozen=True)
+class RuleAccountingLedger:
+    """单条规则的统一核账计数。"""
+
+    total_records: int
+    success_count: int
+    failed_count: int
+    material_blocked_records: int
+    issue_records: int
+    uncertain_records: int
+    data_quality_gap_records: int
+    rejected_by_system_records: int
+    not_applicable_records: int
+    not_executed_records: int
+    compliant_records: int
+
+
+def _default_is_confirmed_defect(item: Mapping[str, Any]) -> bool:
+    return normalized_item_status(item) == "non_compliant"
+
+
+def _default_needs_review(item: Mapping[str, Any]) -> bool:
+    return normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant"}
+
+
+def _default_is_data_gap(item: Mapping[str, Any]) -> bool:
+    return normalized_item_status(item) == "data_gap"
+
+
+def _default_is_rejected(item: Mapping[str, Any]) -> bool:
+    return False
+
+
+def _default_is_explicit_compliant(item: Mapping[str, Any]) -> bool:
+    return normalized_item_status(item) in EXPLICIT_COMPLIANT_STATUSES
+
+
+def reconcile_rule_counts(
+    *,
+    rule_items: Sequence[Mapping[str, Any]],
+    rule_failures: Sequence[Mapping[str, Any]],
+    total_records: int,
+    full_item_mode: bool,
+    material_blocked_record_keys: Sequence[str] = (),
+    key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
+    is_confirmed_defect: Callable[[Mapping[str, Any]], bool] = _default_is_confirmed_defect,
+    is_needs_review: Callable[[Mapping[str, Any]], bool] = _default_needs_review,
+    is_data_gap: Callable[[Mapping[str, Any]], bool] = _default_is_data_gap,
+    is_rejected: Callable[[Mapping[str, Any]], bool] = _default_is_rejected,
+    is_explicit_compliant: Callable[[Mapping[str, Any]], bool] = _default_is_explicit_compliant,
+) -> RuleAccountingLedger:
+    """统一逐规则核账：
+
+    - ``full_item_mode=True``（LX0609 全量保存模式）：
+      成功数严格按实际保存的病例数计，合规数严格按显式 ``compliant`` 条目计，不通过减法补出合规；
+      取材失败（零结果）病例对成功和合规的贡献均为 0，单列 ``material_blocked_records``。
+    - ``full_item_mode=False``（普通自定义规则仅保存问题与状态项、省略合规明细）：
+      成功数按实际执行病例数扣除规则失败与取材阻断计，合规数扣除已保存的非合规/中性状态项。
+    """
+
+    effective_total = max(0, int(total_records))
+    failed_keys = {
+        key for row in rule_failures if isinstance(row, Mapping) and (key := key_fn(row))
+    }
+    saved_keys = {
+        key for item in rule_items if isinstance(item, Mapping) and (key := key_fn(item))
+    } - failed_keys
+    normalized_blocked = {
+        str(key or "").strip()
+        for key in material_blocked_record_keys
+        if str(key or "").strip()
+    }
+    blocked_keys = normalized_blocked - saved_keys - failed_keys
+
+    confirmed_keys = {
+        key
+        for item in rule_items
+        if isinstance(item, Mapping) and (key := key_fn(item)) and is_confirmed_defect(item)
+    }
+    uncertain_keys = {
+        key
+        for item in rule_items
+        if isinstance(item, Mapping) and (key := key_fn(item)) and is_needs_review(item)
+    }
+    data_gap_keys = {
+        key
+        for item in rule_items
+        if isinstance(item, Mapping) and (key := key_fn(item)) and is_data_gap(item)
+    }
+    rejected_keys = {
+        key
+        for item in rule_items
+        if isinstance(item, Mapping) and (key := key_fn(item)) and is_rejected(item)
+    }
+    not_applicable_keys = {
+        key
+        for item in rule_items
+        if isinstance(item, Mapping)
+        and (key := key_fn(item))
+        and normalized_item_status(item) == "not_applicable"
+    }
+    not_applicable_keys.difference_update(
+        confirmed_keys, uncertain_keys, data_gap_keys, rejected_keys, failed_keys,
+    )
+    not_executed_keys = {
+        key
+        for item in rule_items
+        if isinstance(item, Mapping)
+        and (key := key_fn(item))
+        and normalized_item_status(item) == "not_executed"
+    }
+    not_executed_keys.difference_update(
+        confirmed_keys,
+        uncertain_keys,
+        data_gap_keys,
+        rejected_keys,
+        not_applicable_keys,
+        failed_keys,
+    )
+
+    if full_item_mode:
+        success_count = len(saved_keys)
+        explicit_compliant_keys = {
+            key
+            for item in rule_items
+            if isinstance(item, Mapping)
+            and (key := key_fn(item))
+            and key in saved_keys
+            and is_explicit_compliant(item)
+        }
+        explicit_compliant_keys.difference_update(
+            confirmed_keys,
+            uncertain_keys,
+            data_gap_keys,
+            rejected_keys,
+            not_applicable_keys,
+            not_executed_keys,
+            failed_keys,
+        )
+        compliant_count = len(explicit_compliant_keys)
+    else:
+        success_count = max(0, effective_total - len(rule_failures) - len(blocked_keys))
+        compliant_count = max(
+            0,
+            success_count
+            - len(confirmed_keys)
+            - len(uncertain_keys)
+            - len(data_gap_keys)
+            - len(rejected_keys)
+            - len(not_applicable_keys)
+            - len(not_executed_keys),
+        )
+
+    return RuleAccountingLedger(
+        total_records=effective_total,
+        success_count=success_count,
+        failed_count=len(rule_failures),
+        material_blocked_records=len(blocked_keys),
+        issue_records=len(confirmed_keys),
+        uncertain_records=len(uncertain_keys),
+        data_quality_gap_records=len(data_gap_keys),
+        rejected_by_system_records=len(rejected_keys),
+        not_applicable_records=len(not_applicable_keys),
+        not_executed_records=len(not_executed_keys),
+        compliant_records=compliant_count,
+    )
+
+
+@dataclass(frozen=True)
+class BatchAccountingLedger:
+    """整批任务的逐病例与逐条目统一汇总。"""
+
+    complete_record_count: int
+    partial_record_count: int
+    material_failed_record_count: int
+    executable_result_count: int
+    confirmed_issue_count: int
+    failed_rule_count: int
+    completed_rule_count: int
+    execution_rule_count: int
+    customer_rule_count: int
+    complete_record_keys: frozenset[str]
+    partial_record_keys: frozenset[str]
+    material_failed_record_keys: frozenset[str]
+
+    def as_summary_counts(self) -> dict[str, int]:
+        return {
+            "complete_record_count": self.complete_record_count,
+            "partial_record_count": self.partial_record_count,
+            "material_failed_record_count": self.material_failed_record_count,
+            "executable_result_count": self.executable_result_count,
+            "confirmed_issue_count": self.confirmed_issue_count,
+            "failed_rule_count": self.failed_rule_count,
+            "completed_rule_count": self.completed_rule_count,
+            "execution_rule_count": self.execution_rule_count,
+            "customer_rule_count": self.customer_rule_count,
+        }
+
+
+def reconcile_batch_accounting(
+    *,
+    batch_items: Sequence[Mapping[str, Any]],
+    batch_failures: Sequence[Mapping[str, Any]],
+    extra_material_failures: Sequence[Mapping[str, Any]] = (),
+    execution_rule_count: int = 0,
+    customer_rule_count: int = 0,
+    status_counts_fallback: Mapping[str, Any] | None = None,
+    item_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
+    failure_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
+) -> BatchAccountingLedger:
+    """按病例三键汇总整批交付情况，供 Worker 落盘与客户响应投影共用。"""
+
+    item_record_keys: set[str] = set()
+    executable_result_count = 0
+    confirmed_issue_count = 0
+    valid_item_count = 0
+    for item in batch_items:
+        if not isinstance(item, Mapping):
+            continue
+        valid_item_count += 1
+        key = item_key_fn(item)
+        if key:
+            item_record_keys.add(key)
+        status = normalized_item_status(item)
+        if status and status != "not_executed":
+            executable_result_count += 1
+        if status == "non_compliant":
+            confirmed_issue_count += 1
+
+    completed_rule_count = valid_item_count
+    if valid_item_count == 0 and isinstance(status_counts_fallback, Mapping) and status_counts_fallback:
+        completed_rule_count = 0
+        executable_result_count = 0
+        confirmed_issue_count = 0
+        for raw_status, raw_val in status_counts_fallback.items():
+            try:
+                count = max(0, int(raw_val))
+            except (TypeError, ValueError):
+                continue
+            status = str(raw_status or "").strip().lower()
+            completed_rule_count += count
+            if status and status != "not_executed":
+                executable_result_count += count
+            if status == "non_compliant":
+                confirmed_issue_count += count
+
+    rule_failed_record_keys: set[str] = set()
+    material_failed_record_keys: set[str] = set()
+    keyless_material_failures = 0
+    rule_failure_count = 0
+    for row in batch_failures:
+        if not isinstance(row, Mapping):
+            continue
+        key = failure_key_fn(row)
+        if is_material_capture_failure_row(row):
+            if key:
+                material_failed_record_keys.add(key)
+            else:
+                keyless_material_failures += 1
+        elif is_rule_failure_row(row):
+            rule_failure_count += 1
+            if key:
+                rule_failed_record_keys.add(key)
+        elif key:
+            rule_failed_record_keys.add(key)
+
+    for row in extra_material_failures:
+        if not is_material_capture_failure_row(row):
+            continue
+        key = failure_key_fn(row)
+        if key:
+            material_failed_record_keys.add(key)
+        else:
+            keyless_material_failures += 1
+
+    failed_any_keys = rule_failed_record_keys | material_failed_record_keys
+    complete_keys = frozenset(item_record_keys - failed_any_keys)
+    partial_keys = frozenset(item_record_keys & rule_failed_record_keys)
+    return BatchAccountingLedger(
+        complete_record_count=len(complete_keys),
+        partial_record_count=len(partial_keys),
+        material_failed_record_count=len(material_failed_record_keys) + keyless_material_failures,
+        executable_result_count=executable_result_count,
+        confirmed_issue_count=confirmed_issue_count,
+        failed_rule_count=rule_failure_count,
+        completed_rule_count=completed_rule_count,
+        execution_rule_count=max(0, int(execution_rule_count)),
+        customer_rule_count=max(0, int(customer_rule_count)),
+        complete_record_keys=complete_keys,
+        partial_record_keys=partial_keys,
+        material_failed_record_keys=frozenset(material_failed_record_keys),
+    )

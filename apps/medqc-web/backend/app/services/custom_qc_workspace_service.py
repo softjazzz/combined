@@ -1384,8 +1384,16 @@ def project_customer_safe_batch_job(
     if isinstance(raw_summary.get("material_failure"), dict):
         from .material_admission import safe_material_failure
         safe_summary["material_failure"] = safe_material_failure(raw_summary["material_failure"].get("code"))
-        safe_summary["material_failed_record_count"] = _to_int(raw_summary.get("material_failed_record_count"))
-        safe_summary["failed_rule_count"] = _to_int(raw_summary.get("failed_rule_count"))
+        if (
+            isinstance(raw_summary.get("material_failed_record_count"), int)
+            and not isinstance(raw_summary.get("material_failed_record_count"), bool)
+        ):
+            safe_summary["material_failed_record_count"] = max(0, int(raw_summary["material_failed_record_count"]))
+        if (
+            isinstance(raw_summary.get("failed_rule_count"), int)
+            and not isinstance(raw_summary.get("failed_rule_count"), bool)
+        ):
+            safe_summary["failed_rule_count"] = max(0, int(raw_summary["failed_rule_count"]))
     live_state = _safe_live_execution_state(raw_summary.get("stream_state"))
     if live_state:
         safe_summary["stream_state"] = live_state
@@ -1395,7 +1403,9 @@ def project_customer_safe_batch_job(
     if raw_summary.get("execution_status") in {"completed", "partial_failed", "failed"}:
         safe_summary["execution_status"] = raw_summary["execution_status"]
         for count_key in ("completed_rule_count", "failed_rule_count"):
-            safe_summary[count_key] = max(0, _to_int(raw_summary.get(count_key)))
+            raw_count = raw_summary.get(count_key)
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+                safe_summary[count_key] = max(0, raw_count)
         safe_summary["failed_rule_ids"] = sorted({
             _safe_text(rule_id).upper()
             for rule_id in (raw_summary.get("failed_rule_ids") or [])
@@ -1411,42 +1421,18 @@ def project_customer_safe_batch_job(
         else {}
     )
     has_raw_status_counts = bool(raw_status_counts)
-    derived_completed_rule_count = (
-        len(items)
-        if items
-        else sum(max(0, _to_int(v)) for v in raw_status_counts.values())
-    )
-    derived_executable_result_count = (
-        sum(
-            1
-            for item in items
-            if _safe_text(item.get("status")).lower() != "not_executed"
-        )
-        if items
-        else sum(
-            max(0, _to_int(v))
-            for k, v in raw_status_counts.items()
-            if _safe_text(k).lower() != "not_executed"
-        )
-    )
-    derived_confirmed_issue_count = (
-        sum(
-            1
-            for item in items
-            if _safe_text(item.get("status")).lower() == "non_compliant"
-        )
-        if items
-        else max(0, _to_int(raw_status_counts.get("non_compliant")))
-    )
-    derived_material_failed_count = sum(
-        1
-        for row in raw_failed_records
-        if row.get("error_phase") == "material_capture" and not row.get("rule_id")
-    )
-    derived_failed_rule_count = sum(
-        1
-        for row in raw_failed_records
-        if row.get("rule_id") and row.get("error_phase") != "material_capture"
+    from .qc_workspace.case_ledger import reconcile_batch_accounting
+
+    ledger = reconcile_batch_accounting(
+        batch_items=items,
+        batch_failures=raw_failed_records,
+        status_counts_fallback=raw_status_counts if has_raw_status_counts else None,
+        item_key_fn=lambda item: _safe_text(item.get("record_ref")),
+        failure_key_fn=lambda row: (
+            _customer_record_ref(row, hmac_key=hmac_key)
+            if all(CaseRef.from_mapping(row))
+            else ""
+        ),
     )
     if "completed_rule_count" not in safe_summary and (
         isinstance(raw_summary.get("completed_rule_count"), int)
@@ -1454,9 +1440,12 @@ def project_customer_safe_batch_job(
     ):
         safe_summary["completed_rule_count"] = max(0, int(raw_summary["completed_rule_count"]))
     elif "completed_rule_count" not in safe_summary and (
-        items or has_raw_status_counts or isinstance(raw_summary.get("material_failure"), dict)
+        items
+        or has_raw_status_counts
+        or isinstance(raw_summary.get("material_failure"), dict)
+        or "execution_status" in safe_summary
     ):
-        safe_summary["completed_rule_count"] = max(0, derived_completed_rule_count)
+        safe_summary["completed_rule_count"] = max(0, ledger.completed_rule_count)
 
     if (
         isinstance(raw_summary.get("executable_result_count"), int)
@@ -1464,7 +1453,7 @@ def project_customer_safe_batch_job(
     ):
         safe_summary["executable_result_count"] = max(0, int(raw_summary["executable_result_count"]))
     elif items or has_raw_status_counts:
-        safe_summary["executable_result_count"] = max(0, derived_executable_result_count)
+        safe_summary["executable_result_count"] = max(0, ledger.executable_result_count)
 
     if (
         isinstance(raw_summary.get("confirmed_issue_count"), int)
@@ -1472,33 +1461,29 @@ def project_customer_safe_batch_job(
     ):
         safe_summary["confirmed_issue_count"] = max(0, int(raw_summary["confirmed_issue_count"]))
     elif items or has_raw_status_counts:
-        safe_summary["confirmed_issue_count"] = max(0, derived_confirmed_issue_count)
+        safe_summary["confirmed_issue_count"] = max(0, ledger.confirmed_issue_count)
 
-    if "failed_rule_count" not in safe_summary and derived_failed_rule_count > 0:
-        safe_summary["failed_rule_count"] = derived_failed_rule_count
+    if "failed_rule_count" not in safe_summary and (
+        ledger.failed_rule_count > 0
+        or isinstance(raw_summary.get("material_failure"), dict)
+        or "execution_status" in safe_summary
+    ):
+        safe_summary["failed_rule_count"] = ledger.failed_rule_count
 
     material_failed_count = (
         max(0, int(raw_summary["material_failed_record_count"]))
         if isinstance(raw_summary.get("material_failed_record_count"), int)
         and not isinstance(raw_summary.get("material_failed_record_count"), bool)
-        else derived_material_failed_count
+        else ledger.material_failed_record_count
     )
-    if material_failed_count > 0 or "material_failed_record_count" in safe_summary:
+    if (
+        material_failed_count > 0
+        or "material_failed_record_count" in safe_summary
+        or isinstance(raw_summary.get("material_failure"), dict)
+    ):
         safe_summary["material_failed_record_count"] = material_failed_count
 
-    rule_failed_refs = {
-        _customer_record_ref(row, hmac_key=hmac_key)
-        for row in raw_failed_records
-        if row.get("rule_id")
-        and row.get("error_phase") != "material_capture"
-        and all(CaseRef.from_mapping(row))
-    }
-    item_record_refs = {
-        _safe_text(item.get("record_ref"))
-        for item in items
-        if _safe_text(item.get("record_ref"))
-    }
-    derived_partial_record_count = len(item_record_refs & rule_failed_refs)
+    derived_partial_record_count = ledger.partial_record_count
     if (
         derived_partial_record_count == 0
         and not items
