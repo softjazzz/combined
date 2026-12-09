@@ -1649,6 +1649,7 @@ def project_customer_safe_batch_job(
     if (
         isinstance(raw_summary.get("complete_record_count"), int)
         and not isinstance(raw_summary.get("complete_record_count"), bool)
+        and not leaf_duplicate_record_refs
     ):
         safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
     elif (

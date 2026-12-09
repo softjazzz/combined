@@ -657,9 +657,38 @@ def test_p2_conflicting_duplicate_case_rule_in_leaf_job_excluded_from_customer_s
     assert batch_ledger.complete_record_count == 0
     assert _REF_A.as_key() in batch_ledger.unreconciled_record_keys
 
-    # 3. 客户任务摘要（旧摘要缺 complete_record_count）在展示去重前识别叶任务内重复冲突，同样报 0 份完整。
-    leaf_job = {
-        "id": "syn-leaf-duplicate-conflict",
+    # 3. 客户任务摘要：无论旧摘要中 complete_record_count 为缺失、0 还是 1，
+    #    只要叶任务明细已检出同病例同规则冲突，客户摘要都必须采用本次核账结果 0。
+    for persisted_complete in (None, 0, 1):
+        raw_summary: dict[str, Any] = {
+            "total_records": 1,
+            "success_count": 1,
+            "failed_count": 0,
+        }
+        if persisted_complete is not None:
+            raw_summary["complete_record_count"] = persisted_complete
+        leaf_job = {
+            "id": f"syn-leaf-duplicate-conflict-{persisted_complete}",
+            "job_kind": "leaf",
+            "status": "completed",
+            "scene": "final",
+            "scope": "all",
+            "total_records": 1,
+            "success_count": 1,
+            "failed_count": 0,
+            "filters": filters,
+            "summary": raw_summary,
+            "items": contradictory_items,
+            "failed_records": [],
+        }
+        leaf_safe = workspace.project_customer_safe_batch_job(
+            leaf_job, hmac_key="synthetic-hmac-key"
+        )
+        assert leaf_safe["summary"]["complete_record_count"] == 0, persisted_complete
+
+    # 3b. 仅有摘要（未加载明细）时，继续保留持久化的 complete_record_count。
+    summary_only_job = {
+        "id": "syn-leaf-summary-only-control",
         "job_kind": "leaf",
         "status": "completed",
         "scene": "final",
@@ -672,14 +701,15 @@ def test_p2_conflicting_duplicate_case_rule_in_leaf_job_excluded_from_customer_s
             "total_records": 1,
             "success_count": 1,
             "failed_count": 0,
+            "complete_record_count": 1,
         },
-        "items": contradictory_items,
+        "items": [],
         "failed_records": [],
     }
-    leaf_safe = workspace.project_customer_safe_batch_job(
-        leaf_job, hmac_key="synthetic-hmac-key"
+    summary_only_safe = workspace.project_customer_safe_batch_job(
+        summary_only_job, hmac_key="synthetic-hmac-key"
     )
-    assert leaf_safe["summary"]["complete_record_count"] == 0
+    assert summary_only_safe["summary"]["complete_record_count"] == 1
 
     # 4. 父子任务聚合（不同子任务/轮次）继续沿用展示去重，不受单叶重复校验误伤。
     parent_job = {
