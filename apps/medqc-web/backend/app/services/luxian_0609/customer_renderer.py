@@ -163,6 +163,8 @@ _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
     ("LX0609-03-01-05", "semantic_extraction_unresolved"): "会诊意见原文是否明确、包含哪些建议尚未形成可靠的抽取结果，暂时无法完成本项核对。",
     ("LX0609-04-04-02", "semantic_extraction_unresolved"):
         "现有访视正文的必填内容尚未形成可靠抽取结果，暂时无法判定填写是否完整。",
+    ("LX0609-09-01-02", "semantic_extraction_unresolved"):
+        "现有抢救记录正文的六类内容尚未形成可验证的抽取结果，暂时无法确认是否完整。",
     (
         "LX0609-04-02-07",
         "source_unavailable",
@@ -668,6 +670,11 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
         _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-03-01-04", "semantic_extraction_unresolved")],
         "请复核会诊建议与后续医嘱、病程，或重试质控；不要据此补写或改写记录。",
     ),
+    ("LX0609-09-01-02", "semantic_extraction_unresolved"): (
+        "抢救记录内容抽取待确认",
+        _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-09-01-02", "semantic_extraction_unresolved")],
+        "请复核原始抢救记录或重试质控；不要据此倒推补写内容。",
+    ),
     ("LX0609-04-05-02", "semantic_extraction_unresolved"): (
         "上级医师查房正文暂无法确认",
         _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-04-05-02", "semantic_extraction_unresolved")],
@@ -947,9 +954,9 @@ _RULE_NON_COMPLIANT_MESSAGES = {
         "请核实迟记原因并按规范处理，保留真实死亡及文书完成时刻。",
     ),
     "LX0609-03-01-05": (
-        "会诊意见的处置记录不具体：存在建议仅作笼统遵嘱回应，或未记载对应处置情况。",
-        "已逐条核对正文中引用的会诊建议及本科室反馈；会诊建议本身不作为处置反馈，医嘱与实际执行情况不参与本项判定。",
-        "请依据实际情况逐条说明采取的具体处理、检查安排，或不采纳、暂缓的具体事项及原因；不要仅写遵照执行，不得补造已执行事实。",
+        "请会诊执行记录的处置记录不具体：存在建议仅作笼统遵嘱回应，或未记载对应处置情况。",
+        "已逐条核对请会诊执行记录正文中引用的会诊建议及本科室反馈；会诊建议本身不作为处置反馈，后续病程与医嘱暂不参与本项判定。",
+        "请依据实际情况在请会诊执行记录中逐条说明采取的具体处理、检查安排，或不采纳、暂缓的具体事项及原因；不要仅写遵照执行，不得补造已执行事实。",
     ),
     "LX0609-08-01-05": (
         "出院记录诊疗经过不全面或不详细",
@@ -2075,6 +2082,69 @@ def _pending_discharge_medication_text(facts: Mapping[str, Any]) -> str:
     if names:
         pending_parts.append("出院医嘱提到" + "、".join(names) + "，用药详情待核对。")
     return "".join(pending_parts)
+
+
+def _consultation_disposition_finding_and_evidence(
+    facts: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    """将 LX0609-03-01-05 的两类问题计数与逐篇依据组织为医生可读文案。"""
+    if facts.get("failure_kind") != "consultation_disposition_unspecific":
+        return None
+    doc_issues = facts.get("document_issues")
+    generic_cnt = facts.get("generic_feedback_document_count")
+    missing_cnt = facts.get("missing_feedback_document_count")
+    total_cnt = facts.get("unspecific_document_count")
+    if (
+        not isinstance(doc_issues, (list, tuple))
+        or not doc_issues
+        or type(generic_cnt) is not int
+        or type(missing_cnt) is not int
+        or type(total_cnt) is not int
+    ):
+        return None
+
+    if generic_cnt > 0 and missing_cnt > 0:
+        finding = (
+            f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
+            f"其中 {generic_cnt} 篇仅写笼统回应（如遵嘱/遵照执行），"
+            f"{missing_cnt} 篇未记载申请科室处置反馈。"
+        )
+    elif generic_cnt > 0:
+        finding = (
+            f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
+            "均仅写笼统回应（如遵嘱/遵照执行），未逐条说明具体处置。"
+        )
+    else:
+        finding = (
+            f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
+            "均未记载申请科室处置反馈。"
+        )
+
+    lines = ["逐篇核对依据（仅核对请会诊执行记录，不含后续病程与医嘱）："]
+    for item in doc_issues:
+        if not isinstance(item, Mapping):
+            continue
+        idx = item.get("document_index")
+        title = str(item.get("document_title") or "请会诊执行记录").strip()
+        rec_time = str(item.get("record_time") or "").strip()
+        kind = str(item.get("issue_kind") or "missing_feedback")
+        kind_label = "仅写笼统回应" if kind == "generic_feedback" else "未记载处置反馈"
+        suggestions = [str(s).strip() for s in (item.get("unspecific_suggestions") or ()) if str(s).strip()]
+        fb_excerpt = str(item.get("feedback_excerpt") or "").strip()
+
+        head = f"{idx}. {title}" + (f"（{rec_time}）" if rec_time else "") + f"[{kind_label}]"
+        detail_parts = []
+        if suggestions:
+            detail_parts.append("未具体处置建议：「" + "；".join(suggestions) + "」")
+        if fb_excerpt and kind == "generic_feedback":
+            detail_parts.append(f"原文回应：「{fb_excerpt}」")
+        if detail_parts:
+            lines.append(head + "：" + "；".join(detail_parts))
+        else:
+            lines.append(head)
+    if total_cnt > len(doc_issues):
+        lines.append(f"其余 {total_cnt - len(doc_issues)} 篇同类问题请结合原文核对。")
+    return finding, "\n".join(lines)
 
 
 def _discharge_course_judgment_basis(facts: Mapping[str, Any]) -> str:
@@ -3914,23 +3984,34 @@ def customer_finding_from_controlled_facts(
         if facts.get("association_ambiguous") is True:
             return f"已核对抗菌药物 {medicines}；现有{window_label}未明确关联到具体药物计划开始/启用事件，暂无法逐项核对 48～72 小时评价。"
         if separate_dimensions:
-            missing = []
-            for key, label in (
-                ("unmatched_effect_antimicrobials", "疗效评价"),
-                ("unmatched_safety_antimicrobials", "安全性评价"),
-            ):
-                names = joined(key)
-                if names:
-                    missing.append(f"{names} 缺少{label}")
-            if missing:
+            unmatched_effect_names = joined("unmatched_effect_antimicrobials")
+            unmatched_safety_names = joined("unmatched_safety_antimicrobials")
+            if unmatched_effect_names:
+                safety_note = (
+                    f"（附带提醒：{unmatched_safety_names} 亦未见明确用药安全性评价记录，不作为本项否决条件。）"
+                    if unmatched_safety_names
+                    else ""
+                )
                 return (
                     f"已核对抗菌药物 {medicines} 计划开始/启用后48～72小时内的评价记录；"
-                    + "；".join(missing) + "。"
+                    f"{unmatched_effect_names} 缺少疗效评价。{safety_note}"
+                )
+            if unmatched and unmatched_safety_names:
+                # 兼容历史已落盘的旧口径不合规结果
+                return (
+                    f"已核对抗菌药物 {medicines} 计划开始/启用后48～72小时内的评价记录；"
+                    f"{unmatched_safety_names} 缺少安全性评价。"
+                )
+            if unmatched_safety_names:
+                return (
+                    f"已核对抗菌药物 {medicines}；疗效评价距计划开始/启用 "
+                    f"{joined('effect_evaluation_intervals')} 小时，已符合 48～72 小时疗效评价要求。"
+                    f"附带提醒：{unmatched_safety_names} 未见明确的用药安全性/不良反应评价记录，建议酌情补充。"
                 )
             return (
                 f"已核对抗菌药物 {medicines}；疗效评价距计划开始/启用 "
                 f"{joined('effect_evaluation_intervals')} 小时，安全性评价距计划开始/启用 "
-                f"{joined('safety_evaluation_intervals')} 小时，要求两项均在48～72小时内完成。"
+                f"{joined('safety_evaluation_intervals')} 小时，均已在48～72小时内完成。"
             )
         if unmatched:
             return f"已核对抗菌药物 {medicines}；其中 {unmatched} 未找到计划开始/启用后 48～72 小时内的效果评价记录。"
@@ -5108,6 +5189,18 @@ def handbook_customer_message(
             f"修改对象：对应抢救记录\n需要补充：{missing_text}\n推荐写法：请依据实际抢救过程补充相关时间、措施、结果及参加人员信息。\n注意事项：不得补造未发生的抢救事实。",
         )
     if normalized_status == "data_gap":
+        failure_kind = str(facts.get("failure_kind") or "").strip()
+        if failure_kind in {
+            "model_invalid_output",
+            "model_transport_error",
+            "model_unavailable",
+            "privacy_guard_blocked",
+        }:
+            return (
+                "抢救记录六类内容自动抽取未完成，暂无法确认是否完整。",
+                "本次未能对抢救记录正文形成可验证的自动抽取结果；这属于分析待确认，不代表病历缺项。",
+                "请重试本项质控或人工核对原始抢救记录；不得据此倒推补写内容。",
+            )
         return (
             "当前资料不足以确认抢救记录六类内容是否完整。",
             "抢救记录正文范围、原子事实抽取或来源同步未形成可验证的完整结论；资料不足不代表记录缺项。",
@@ -5141,6 +5234,15 @@ def render_luxian_0609_customer_result(
             criterion_results=decision.criterion_results,
             safe_customer_display_facts=safe_customer_display_facts,
         )
+        if (
+            decision.rule_id == "LX0609-03-01-05"
+            and isinstance(safe_customer_display_facts, Mapping)
+        ):
+            consult_rendered = _consultation_disposition_finding_and_evidence(
+                safe_customer_display_facts
+            )
+            if consult_rendered is not None:
+                findings, evidence = consult_rendered
         if (
             decision.rule_id == "LX0609-08-01-05"
             and isinstance(safe_customer_display_facts, Mapping)
@@ -5353,6 +5455,15 @@ def render_luxian_0609_customer_result(
             if controlled_finding:
                 findings = controlled_finding
                 evidence = controlled_finding
+        if (
+            decision.rule_id == "LX0609-03-01-05"
+            and isinstance(safe_customer_display_facts, Mapping)
+        ):
+            consult_rendered = _consultation_disposition_finding_and_evidence(
+                safe_customer_display_facts
+            )
+            if consult_rendered is not None:
+                findings, evidence = consult_rendered
         if (
             decision.rule_id == "LX0609-08-01-05"
             and isinstance(safe_customer_display_facts, Mapping)

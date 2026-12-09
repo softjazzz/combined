@@ -1116,6 +1116,7 @@ def _documents(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, str], ...]:
         projected.append(({
             "ref": f"{_SOURCE_KEY}-{index}",
             "document_id": document_id,
+            "document_title": _clean(row.get("document_title")),
             "material_ref": _clean(row.get("_material_document_ref")),
             "time": _clean(authoritative_document_time_value(row)),
             "text": text,
@@ -6948,9 +6949,60 @@ async def _execute_disposition_rule(
             scope = source_scope(_SOURCE_KEY)
             if scope is not None and not scope.get("can_judge_clinical_absence", False):
                 # 笼统回应可独立证明缺陷，但未获覆盖证明的其他文书不能一并计入缺陷。
-                outcome = replace(outcome, fact_refs=outcome.generic_feedback_refs)
+                kept_refs = frozenset(outcome.generic_feedback_refs)
+                outcome = replace(
+                    outcome,
+                    fact_refs=outcome.generic_feedback_refs,
+                    document_issues=tuple(
+                        issue for issue in outcome.document_issues
+                        if str(issue.get("ref") or "") in kept_refs
+                    ),
+                )
         # 计数来自已核验的文书条目；一份文书可能映射到多个材料引用。
         unspecific_document_count = len(outcome.fact_refs)
+        published_doc_issues: list[dict[str, Any]] = []
+        generic_doc_count = 0
+        missing_doc_count = 0
+        if outcome.status == "non_compliant" and outcome.document_issues:
+            from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
+
+            docs_by_ref = {doc["ref"]: doc for doc in documents}
+            raw_issue_by_ref = {
+                str(issue.get("ref") or ""): issue for issue in outcome.document_issues
+            }
+            ordered_issues = [
+                raw_issue_by_ref[ref] for ref in outcome.fact_refs if ref in raw_issue_by_ref
+            ]
+            if len(ordered_issues) == unspecific_document_count:
+                for idx, issue in enumerate(ordered_issues, start=1):
+                    iref = str(issue.get("ref") or "")
+                    doc_meta = docs_by_ref.get(iref) or {}
+                    raw_title = _clean(doc_meta.get("document_title")) or "请会诊执行记录"
+                    safe_title = redact_luxian_0609_patient_privacy(raw_title)[:32].strip() or "请会诊执行记录"
+                    kind = str(issue.get("issue_kind") or "missing_feedback")
+                    if kind == "generic_feedback":
+                        generic_doc_count += 1
+                    else:
+                        kind = "missing_feedback"
+                        missing_doc_count += 1
+                    if len(published_doc_issues) < 20:
+                        entry: dict[str, Any] = {
+                            "document_index": idx,
+                            "document_title": safe_title,
+                            "issue_kind": kind,
+                            "unspecific_suggestions": [
+                                str(s).strip()[:80]
+                                for s in (issue.get("unspecific_suggestions") or ())
+                                if str(s).strip()
+                            ][:4],
+                        }
+                        rec_time = _clean(doc_meta.get("time"))[:16]
+                        if rec_time:
+                            entry["record_time"] = rec_time
+                        fb_ex = _clean(issue.get("feedback_excerpt"))[:60]
+                        if fb_ex and kind == "generic_feedback":
+                            entry["feedback_excerpt"] = fb_ex
+                        published_doc_issues.append(entry)
         if DISPOSITION_RECORD_RULE_ID in typed and outcome.status == "not_applicable" and not outcome.fact_refs:
             # 全部文书已核验为非适用，保留实际文书；零行只保留来源观察。
             if documents:
@@ -6986,15 +7038,28 @@ async def _execute_disposition_rule(
         positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: positive_document_refs},
         calls=outcome.llm_call_count, prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens, total_tokens=outcome.total_tokens, api_time=outcome.api_time)
+    disposition_display_facts: dict[str, Any] = {
+        "failure_kind": "consultation_disposition_unspecific",
+        "unspecific_document_count": unspecific_document_count,
+    }
+    if (
+        outcome.status == "non_compliant"
+        and published_doc_issues
+        and generic_doc_count + missing_doc_count == unspecific_document_count
+    ):
+        disposition_display_facts.update({
+            "generic_feedback_document_count": generic_doc_count,
+            "missing_feedback_document_count": missing_doc_count,
+            "document_issues": published_doc_issues,
+        })
     return NativeConsultationEpisodeExecutionResult(
         results=new.results,
         planned_rule_ids=new.planned_rule_ids,
         decisions=new.decisions,
         customer_display_facts=new.customer_display_facts + (
-            ((DISPOSITION_RECORD_RULE_ID, {
-                "failure_kind": "consultation_disposition_unspecific",
-                "unspecific_document_count": unspecific_document_count,
-            }),) if outcome.status == "non_compliant" else ()
+            ((DISPOSITION_RECORD_RULE_ID, disposition_display_facts),)
+            if outcome.status == "non_compliant"
+            else ()
         ),
         llm_call_count=new.llm_call_count, prompt_tokens=new.prompt_tokens,
         completion_tokens=new.completion_tokens, total_tokens=new.total_tokens, api_time=new.api_time)

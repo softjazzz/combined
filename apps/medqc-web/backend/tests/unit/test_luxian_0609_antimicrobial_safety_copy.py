@@ -31,7 +31,28 @@ def test_antimicrobial_copy_names_only_the_missing_evaluation_dimension(
     assert expected in finding
     assert unexpected not in finding
     if missing_effect and missing_safety:
-        assert "缺少安全性评价" in finding
+        assert "附带提醒" in finding
+        assert "不作为本项否决条件" in finding
+
+
+def test_antimicrobial_compliant_copy_includes_safety_reminder_when_effect_satisfied():
+    finding = customer_finding_from_controlled_facts(
+        rule_id="LX0609-05-01-03",
+        facts={
+            "verification_kind": "antimicrobial_effect_evaluation_check",
+            "antimicrobials": ["合成抗菌药"],
+            "evaluation_resolution": "ready",
+            "evaluation_intervals": [52.0],
+            "effect_evaluation_intervals": [52.0],
+            "safety_evaluation_intervals": [],
+            "unmatched_antimicrobials": [],
+            "unmatched_effect_antimicrobials": [],
+            "unmatched_safety_antimicrobials": ["合成抗菌药"],
+        },
+    )
+    assert "已符合 48～72 小时疗效评价要求" in finding
+    assert "附带提醒" in finding
+    assert "安全性" in finding
 
 
 @pytest.mark.parametrize("missing", [("effect",), ("safety",), ("effect", "safety"), ()])

@@ -273,7 +273,7 @@ def _055_dimension_facts(*events: dict[str, object]) -> dict[str, object]:
     return facts
 
 
-def test_055_dual_dimension_facts_require_effect_and_safety_for_compliance() -> None:
+def test_055_dual_dimension_facts_require_effect_and_downgrade_safety_to_reminder() -> None:
     raw = _055_dimension_facts(deepcopy(_MATURE_EVENT))
     raw["evaluation_intervals"] = raw["effect_evaluation_intervals"] = [48.0]
     raw["safety_evaluation_intervals"] = [48.0]
@@ -285,7 +285,19 @@ def test_055_dual_dimension_facts_require_effect_and_safety_for_compliance() -> 
     assert antimicrobial_customer_fact_status_is_valid(
         rule_id="LX0609-05-01-03", status="compliant", safe_facts=safe
     )
-    safe["safety_evaluation_intervals"] = []
+    # 疗效已达标、仅缺安全性评价时，按新口径降为附带提醒，仍合法为 compliant
+    safe_with_safety_reminder = deepcopy(raw)
+    safe_with_safety_reminder["safety_evaluation_intervals"] = []
+    safe_with_safety_reminder["unmatched_safety_antimicrobials"] = ["美罗培南"]
+    safe_reminder = safe_antimicrobial_customer_display_facts(
+        rule_id="LX0609-05-01-03", raw=safe_with_safety_reminder
+    )
+    assert safe_reminder == safe_with_safety_reminder
+    assert antimicrobial_customer_fact_status_is_valid(
+        rule_id="LX0609-05-01-03", status="compliant", safe_facts=safe_reminder
+    )
+    # 缺少疗效评价时，绝不能判 compliant
+    safe["evaluation_intervals"] = safe["effect_evaluation_intervals"] = []
     assert not antimicrobial_customer_fact_status_is_valid(
         rule_id="LX0609-05-01-03", status="compliant", safe_facts=safe
     )
