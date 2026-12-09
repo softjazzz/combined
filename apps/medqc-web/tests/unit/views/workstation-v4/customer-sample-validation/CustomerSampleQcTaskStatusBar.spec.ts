@@ -538,4 +538,43 @@ describe('CustomerSampleQcTaskStatusBar', () => {
     expect(wrapper.text()).toContain(label)
     expect(wrapper.text()).toContain('查看结果')
   })
+
+  it('混合取材失败批次在演示口径下清晰展示20份拆分与52条启用规则718项返回，不把87项确定问题当进度分子', () => {
+    const job = buildJob({
+      status: 'failed',
+      total_records: 20,
+      customer_rule_count: 83,
+      execution_rule_count: 52,
+      progress: { processed_records: 20, total_records: 20, step_key: 'failed' },
+      summary: {
+        ...buildJob().summary!,
+        total_records: 20,
+        success_count: 7,
+        failed_count: 13,
+        complete_record_count: 7,
+        partial_record_count: 7,
+        material_failed_record_count: 6,
+        customer_rule_count: 83,
+        execution_rule_count: 52,
+        completed_rule_count: 1152,
+        executable_result_count: 718,
+        confirmed_issue_count: 87,
+        failed_rule_count: 10,
+        display_status_counts: { non_compliant: 87 },
+        status_breakdown: { non_compliant: 87 },
+        progress: { processed_records: 20, total_records: 20, step_key: 'failed' },
+      },
+    })
+    const wrapper = mount(CustomerSampleQcTaskStatusBar, {
+      props: { task: job },
+      global: { stubs },
+    })
+    const text = wrapper.text()
+    expect(text).toContain('部分执行失败')
+    expect(text).toContain('病历进度：已处理 20 / 20 份（完整 7 份，部分完成 7 份，取材失败 6 份）')
+    expect(text).toContain('正式启用 52 条：已返回 718 / 1040 项（确定问题 87 项，规则失败 10 项）')
+    expect(text).toContain('正式启用 52 条（清单 83 个质控点）')
+    expect(text).not.toContain('87 / 1660')
+    wrapper.unmount()
+  })
 })

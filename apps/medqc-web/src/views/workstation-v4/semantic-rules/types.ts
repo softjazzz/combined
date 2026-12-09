@@ -194,6 +194,10 @@ export interface SichuanBatchJobSummary {
   execution_status?: 'completed' | 'completed_with_record_failures' | 'partial_failed' | 'failed'
   completed_rule_count?: number
   failed_rule_count?: number
+  complete_record_count?: number
+  partial_record_count?: number
+  executable_result_count?: number
+  confirmed_issue_count?: number
   diagnostic_rule_failure_count?: number
   issue_records: number
   uncertain_records?: number

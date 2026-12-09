@@ -166,7 +166,21 @@ def validate_failed_task_items(summary: dict, items: list, failures: list) -> No
         raise ValueError("执行失败任务必须保留失败清单")
     if summary.get("execution_status") != ("partial_failed" if items else "failed"):
         raise ValueError("执行失败任务状态与有效条目不一致")
-    if summary.get("completed_rule_count") != len(items) or summary.get("failed_rule_count") != len(failures):
+    if summary.get("completed_rule_count") != len(items):
+        raise ValueError("执行失败任务计数与条目不一致")
+    material_failures = [
+        row
+        for row in failures
+        if row.get("error_phase") == "material_capture" and not row.get("rule_id")
+    ]
+    if material_failures:
+        rule_failure_count = len(failures) - len(material_failures)
+        if (
+            summary.get("failed_rule_count") != rule_failure_count
+            or summary.get("material_failed_record_count") != len(material_failures)
+        ):
+            raise ValueError("执行失败任务计数与条目不一致")
+    elif summary.get("failed_rule_count") != len(failures):
         raise ValueError("执行失败任务计数与条目不一致")
     grouped: dict[tuple, list] = {}
     for item in items:
