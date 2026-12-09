@@ -22,8 +22,8 @@ permissions:
   contents: read
 
 jobs:
-  # 快层隔离与兼容性门禁（Draft 与 Ready PR 均运行，按耗时由短到长快速失败）。
-  qc-scheduler-isolation-fast:
+  # 快层隔离与兼容性门禁（保留原 job 名兼容既有契约校验；Draft 与 Ready PR 均运行，按耗时由短到长快速失败）。
+  qc-scheduler-isolation:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
