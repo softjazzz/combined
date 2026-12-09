@@ -2,7 +2,8 @@ name: QC M2 Disposable Infrastructure
 
 on:
   push:
-    branches: ['codex/qc-gateway-*']
+    # 仅集成基线分支监听 push；开发分支由 pull_request 事件负责，避免草稿期误触发重型基础设施测试。
+    branches: [codex/business-agent-integration]
     paths:
       - 'apps/medqc-web/backend/**'
       - '.github/workflows/qc-m2-real-infrastructure.yml'

@@ -76,7 +76,8 @@ on:
       - 'apps/medqc-web/vitest.clinical-sources.config.mts'
       - '.github/workflows/qc-workstation-frontend-validation.yml'
   push:
-    branches: ['codex/**']
+    # 仅集成基线分支监听 push；codex/* 开发分支由 pull_request 事件负责，避免草稿期跑重门禁或 Ready 后双跑。
+    branches: [codex/business-agent-integration]
     paths:
       - 'apps/medqc-web/src/views/workstation-v4/components/system-config/DailyQcSchedulePanel.vue'
       - 'apps/medqc-web/src/services/dailyQcScheduleService.ts'

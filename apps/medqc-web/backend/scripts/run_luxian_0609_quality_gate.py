@@ -293,7 +293,6 @@ def run_gate_subprocess(
     )
 
 
-_CORE_GATE_NAMES = frozenset({"rule_contract", "native_executors", "mainline_aggregation"})
 _EXTENDED_GATE_NAME = "extended_regression"
 _VALID_GATE_GROUPS = frozenset({"all", "core", "extended"})
 
@@ -320,7 +319,8 @@ def _select_pr_no_model_gates(
 
     selected: list[GateSpec] = []
     for gate in _PR_NO_MODEL_GATES:
-        if normalized_group == "core" and gate.name not in _CORE_GATE_NAMES:
+        # core 自动覆盖全量 pr-no-model 清单中除 extended_regression 以外的全部常规门，避免新增门禁静默漏跑。
+        if normalized_group == "core" and gate.name == _EXTENDED_GATE_NAME:
             continue
         if normalized_group == "extended" and gate.name != _EXTENDED_GATE_NAME:
             continue

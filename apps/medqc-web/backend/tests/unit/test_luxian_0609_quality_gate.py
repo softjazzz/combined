@@ -310,11 +310,23 @@ def test_core_and_sharded_extended_groups_cover_exact_full_pr_no_model_scope() -
     )
 
     assert (code_core, code_s1, code_s2) == (0, 0, 0)
-    assert [gate.name for gate in core_executed] == [
+    core_names = [gate.name for gate in core_executed]
+    assert core_names == [
         "rule_contract",
         "native_executors",
         "mainline_aggregation",
     ]
+    # 强制校验 core 与 extended 恰好构成 _PR_NO_MODEL_GATES 的互斥全覆盖划分，防止新增门禁静默漏跑。
+    extended_unsharded: list[GateSpec] = []
+    _, code_ext_full = run_luxian_0609_quality_gate(
+        profile="pr-no-model",
+        gate_group="extended",
+        command_runner=_ok(extended_unsharded),
+    )
+    assert code_ext_full == 0
+    extended_names = [gate.name for gate in extended_unsharded]
+    assert not (set(core_names) & set(extended_names))
+    assert [*core_names, *extended_names] == [gate.name for gate in _PR_NO_MODEL_GATES]
     assert [gate.name for gate in shard1_executed] == ["extended_regression_shard_1_of_2"]
     assert [gate.name for gate in shard2_executed] == ["extended_regression_shard_2_of_2"]
 
@@ -380,3 +392,24 @@ def test_invalid_shard_options_fail_closed_with_configuration_error() -> None:
     assert parsed.shard_index == 2
     assert parsed.shard_count == 2
     assert parsed.fail_fast is True
+
+
+@pytest.mark.unit
+def test_core_group_automatically_picks_up_any_new_non_extended_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.run_luxian_0609_quality_gate as gate_mod
+
+    extra_gate = GateSpec(name="future_contract_gate", args=("-m", "pytest", "tests/unit/test_future.py"))
+    monkeypatch.setattr(gate_mod, "_PR_NO_MODEL_GATES", (*gate_mod._PR_NO_MODEL_GATES, extra_gate))
+    executed: list[str] = []
+
+    _, exit_code = run_luxian_0609_quality_gate(
+        profile="pr-no-model",
+        gate_group="core",
+        command_runner=lambda g: (executed.append(g.name), GateExecution(return_code=0, duration_ms=1))[1],
+    )
+
+    assert exit_code == 0
+    assert "future_contract_gate" in executed
+    assert "extended_regression" not in executed

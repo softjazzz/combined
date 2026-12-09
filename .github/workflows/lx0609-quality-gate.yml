@@ -12,7 +12,8 @@ on:
       - 'apps/medqc-web/backend/**'
       - '.github/workflows/lx0609-quality-gate.yml'
   push:
-    branches: [master, push-fix-clean, 'codex/**']
+    # 仅集成基线分支监听 push；codex/* 开发分支由 pull_request 事件负责，避免草稿期跑重门禁或 Ready 后双跑。
+    branches: [master, push-fix-clean, codex/business-agent-integration]
     paths:
       - 'apps/medqc-web/backend/**'
       - '.github/workflows/lx0609-quality-gate.yml'
