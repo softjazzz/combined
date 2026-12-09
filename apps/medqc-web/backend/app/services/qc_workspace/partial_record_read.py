@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -38,6 +38,62 @@ def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[st
     if not scoped or not set(scoped) <= set(scope):
         raise ValueError("saved_record_scope_invalid")
     return scoped
+
+
+@dataclass(frozen=True)
+class FrozenBatchRuleScopes:
+    """按原任务冻结范围解析出的整批与逐病例应交付规则清单。"""
+
+    default_rules: tuple[str, ...]
+    expected_rules_by_case: dict[str, tuple[str, ...]]
+    strict_per_case: bool
+
+
+def resolve_frozen_batch_rule_scopes(
+    filters: Mapping[str, Any],
+    *,
+    verified_refs: Sequence[CaseRef],
+    case_keys_by_ref: Mapping[CaseRef, Sequence[str]] | None = None,
+) -> FrozenBatchRuleScopes:
+    """复用单病例冻结范围解析（saved_record_rule_scope），按原任务已核验病例解析逐例应交付规则。
+
+    - 无 ``record_rule_map`` 时：返回整批冻结规则，``strict_per_case=False``。
+    - 存在 ``record_rule_map`` 时：仅对 ``verified_refs`` 中的原任务已核验病例调用
+      ``saved_record_rule_scope``（兼容旧任务 ``visit_id`` 键且不外溢到未核验病例），
+      并将 ``strict_per_case=True`` 交给 ``reconcile_batch_accounting``，确保未核验或
+      映射无效的病例不会误计为完整。
+    """
+
+    default_scope = tuple(frozen_luxian_0609_delivery_scope(filters))
+    mapping = filters.get("record_rule_map")
+    if not isinstance(mapping, Mapping) or not mapping:
+        return FrozenBatchRuleScopes(
+            default_rules=default_scope,
+            expected_rules_by_case={},
+            strict_per_case=False,
+        )
+
+    per_case: dict[str, tuple[str, ...]] = {}
+    for ref in verified_refs:
+        if not all(ref):
+            continue
+        try:
+            scoped: tuple[str, ...] = tuple(saved_record_rule_scope(filters, ref))
+        except ValueError:
+            scoped = ()
+        if case_keys_by_ref is not None:
+            for key in case_keys_by_ref.get(ref, ()):
+                cleaned_key = str(key or "").strip()
+                if cleaned_key:
+                    per_case[cleaned_key] = scoped
+        else:
+            per_case[ref.as_key()] = scoped
+
+    return FrozenBatchRuleScopes(
+        default_rules=default_scope,
+        expected_rules_by_case=per_case,
+        strict_per_case=True,
+    )
 
 
 def _is_material_failure_terminated(summary: Any, failures: list[Any]) -> bool:

@@ -1290,11 +1290,17 @@ def project_customer_safe_batch_job(
     )
     if validate_luxian:
         _validate_luxian_batch_rule_ids(job)
-    items = flatten_customer_safe_result_items(
-        job,
-        hmac_key=hmac_key,
-        _validate_luxian=validate_luxian,
+    raw_source_items = list(
+        iter_unique_customer_result_source_items(
+            job,
+            hmac_key=hmac_key,
+            _validate_luxian=validate_luxian,
+        )
     )
+    items = [
+        project_customer_safe_result_item(item, hmac_key=hmac_key)
+        for item in raw_source_items
+    ]
     status_counts: Dict[str, int] = {}
     for item in items:
         status = _safe_text(item.get("status"), "uncertain")
@@ -1422,25 +1428,73 @@ def project_customer_safe_batch_job(
     )
     has_raw_status_counts = bool(raw_status_counts)
     from .qc_workspace.case_ledger import reconcile_batch_accounting
+    from .qc_workspace.partial_record_read import resolve_frozen_batch_rule_scopes
 
     projected_expected_rules: Sequence[str] = ()
-    if (
-        validate_luxian
-        and items
-        and isinstance(filters.get("scoped_customer_rule_ids"), list)
-        and filters.get("scoped_customer_rule_ids")
-        and not filters.get("record_rule_map")
-    ):
-        projected_expected_rules = [
-            str(rule_id or "").strip().upper()
-            for rule_id in filters["scoped_customer_rule_ids"]
-            if str(rule_id or "").strip()
-        ]
+    projected_expected_by_case: Optional[Mapping[str, Sequence[str]]] = None
+    projected_strict_per_case = False
+    has_frozen_scope = False
+    if validate_luxian and items:
+        case_keys_by_ref: Dict[CaseRef, List[str]] = {}
+        for raw_item, projected_item in zip(raw_source_items, items):
+            if not isinstance(raw_item, Mapping):
+                continue
+            ref = CaseRef.from_mapping(raw_item)
+            record_ref = _safe_text(projected_item.get("record_ref"))
+            if all(ref) and record_ref:
+                bucket = case_keys_by_ref.setdefault(ref, [])
+                if record_ref not in bucket:
+                    bucket.append(record_ref)
+
+        unprocessed_scope = filters.get("unprocessed_record_retry")
+        raw_verified_refs: Any = (
+            unprocessed_scope.get("original_record_refs")
+            if isinstance(unprocessed_scope, Mapping)
+            and isinstance(unprocessed_scope.get("original_record_refs"), (list, tuple))
+            else filters.get("record_refs")
+        )
+        verified_refs: List[CaseRef] = []
+        if isinstance(raw_verified_refs, (list, tuple)):
+            seen_verified: set[CaseRef] = set()
+            for entry in raw_verified_refs:
+                if isinstance(entry, Mapping):
+                    ref = CaseRef.from_mapping(entry)
+                    if all(ref) and ref not in seen_verified:
+                        seen_verified.add(ref)
+                        verified_refs.append(ref)
+        raw_case_rule_map = filters.get("record_rule_map")
+        if (
+            not verified_refs
+            and isinstance(raw_case_rule_map, Mapping)
+            and raw_case_rule_map
+        ):
+            # 未冻结 record_refs 的旧任务只接受精确三键命中的条目，禁止仅凭 visit_id 跨院放行。
+            verified_refs = [
+                ref for ref in case_keys_by_ref if ref.as_key() in raw_case_rule_map
+            ]
+        try:
+            resolved_scopes = resolve_frozen_batch_rule_scopes(
+                filters,
+                verified_refs=verified_refs,
+                case_keys_by_ref=case_keys_by_ref,
+            )
+            projected_expected_rules = resolved_scopes.default_rules
+            projected_expected_by_case = (
+                resolved_scopes.expected_rules_by_case
+                if resolved_scopes.strict_per_case
+                else None
+            )
+            projected_strict_per_case = resolved_scopes.strict_per_case
+            has_frozen_scope = True
+        except ValueError:
+            has_frozen_scope = False
 
     ledger = reconcile_batch_accounting(
         batch_items=items,
         batch_failures=raw_failed_records,
         expected_rules=projected_expected_rules,
+        expected_rules_by_case=projected_expected_by_case,
+        strict_per_case=projected_strict_per_case,
         status_counts_fallback=raw_status_counts if has_raw_status_counts else None,
         item_key_fn=lambda item: _safe_text(item.get("record_ref")),
         failure_key_fn=lambda row: (
@@ -1523,10 +1577,14 @@ def project_customer_safe_batch_job(
         and not isinstance(raw_summary.get("complete_record_count"), bool)
     ):
         safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
-    elif material_failed_count > 0 or safe_summary.get("partial_record_count", 0) > 0:
+    elif (
+        has_frozen_scope
+        or material_failed_count > 0
+        or safe_summary.get("partial_record_count", 0) > 0
+    ):
         safe_summary["complete_record_count"] = (
             ledger.complete_record_count
-            if projected_expected_rules
+            if has_frozen_scope
             else safe_summary["success_count"]
         )
     raw_retry_material_failure = raw_summary.get("failed_rule_retry_material_failure")

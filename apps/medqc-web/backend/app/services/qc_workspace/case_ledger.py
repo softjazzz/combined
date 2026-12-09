@@ -459,6 +459,7 @@ def reconcile_batch_accounting(
     customer_rule_count: int = 0,
     expected_rules: Sequence[str] = (),
     expected_rules_by_case: Mapping[str, Sequence[str]] | None = None,
+    strict_per_case: bool = False,
     status_counts_fallback: Mapping[str, Any] | None = None,
     item_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
     failure_key_fn: Callable[[Mapping[str, Any]], str] = case_key_from_mapping,
@@ -543,18 +544,28 @@ def reconcile_batch_accounting(
     if isinstance(expected_rules_by_case, Mapping):
         for case_key, rules in expected_rules_by_case.items():
             normalized_key = str(case_key or "").strip()
-            normalized_set = _normalize_expected_rule_set(rules)
-            if normalized_key and normalized_set:
-                per_case_expected[normalized_key] = normalized_set
+            if normalized_key:
+                per_case_expected[normalized_key] = _normalize_expected_rule_set(rules)
 
     candidate_complete_keys = item_record_keys - failed_any_keys
     complete_keys_set: set[str] = set()
     unreconciled_keys_set: set[str] = set()
     for key in candidate_complete_keys:
-        case_expected = per_case_expected.get(key, default_expected_set)
-        if not case_expected:
-            complete_keys_set.add(key)
-            continue
+        if strict_per_case:
+            case_expected = per_case_expected.get(key, frozenset())
+            if not case_expected:
+                unreconciled_keys_set.add(key)
+                continue
+        elif key in per_case_expected:
+            case_expected = per_case_expected[key]
+            if not case_expected:
+                unreconciled_keys_set.add(key)
+                continue
+        else:
+            case_expected = default_expected_set
+            if not case_expected:
+                complete_keys_set.add(key)
+                continue
         delivered_rules = delivered_rules_by_case.get(key, ())
         if (
             all(delivered_rules)

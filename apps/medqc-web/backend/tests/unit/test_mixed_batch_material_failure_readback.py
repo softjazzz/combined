@@ -1394,3 +1394,266 @@ async def test_failed_rule_retry_material_failure_counts_blocked_case_and_preser
     tampered_safe = workspace.project_customer_safe_batch_job(tampered, hmac_key="synthetic-hmac-key")
     assert "failed_rule_retry_material_failure" not in tampered_safe["summary"]
 
+
+@pytest.mark.asyncio
+async def test_real_worker_legacy_visit_id_record_rule_map_counts_both_cases_complete(
+    isolated_storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 真实 worker 端到端验收：旧格式 visit_id 键的 record_rule_map（A=R1、B=R2）各自交齐时，worker 与客户投影均报 2 份完整。"""
+    service, engine, jobs, _envelopes = isolated_storage
+    qc_service = _ServiceStub()
+    qc_service.client.max_parallel_records = 2
+    base_settings = vars(_luxian_native_settings())
+    base_settings["LUXIAN_0609_NATIVE_EXECUTION_ENABLED"] = False
+    settings = Settings(
+        _env_file=None,
+        JWT_SECRET="synthetic-legacy-map-worker-secret-0123456789",
+        **base_settings,
+    )
+    monkeypatch.setattr(batch_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        batch_worker,
+        "get_product_activation_service",
+        lambda: SimpleNamespace(enforce=lambda: None),
+    )
+    monkeypatch.setattr(
+        material_assembly,
+        "engine",
+        SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+    )
+    monkeypatch.setattr(
+        material_assembly,
+        "_assemble_scene_bundle",
+        lambda **_kwargs: {"medical_text": "synthetic-bundle-text"},
+    )
+    monkeypatch.setattr(
+        batch_worker,
+        "load_running_final_bundle",
+        lambda **kwargs: {
+            "institute_id": kwargs.get("institute_id", ""),
+            "patient_id": kwargs.get("patient_id", ""),
+            "visit_id": kwargs.get("visit_id", ""),
+            "medical_text": "synthetic-bundle-text",
+            "document_inventory": [{"document_type": "admission_record", "title": "入院记录"}],
+        },
+    )
+    monkeypatch.setattr(material_clinical, "configured", lambda: False)
+
+    from app.services.sample_programmatic_evidence import programmatic_source_tables
+
+    empty_programmatic = {
+        table: {"rows": []}
+        for table in (*programmatic_source_tables(), "inpat_registration")
+    }
+
+    async def _fake_obtain_for_batch(job_id, identity, **_kwargs):
+        return {
+            "protocol": case_material_snapshot.PROTOCOL,
+            "identity": list(identity),
+            "schema": "pdfmat_012345abcdef",
+            "binding": case_material_snapshot.source_binding(identity),
+            "fingerprint": "c" * 64,
+            "tables": {},
+            "queries": {},
+            "programmatic_sources": empty_programmatic,
+            "domain_names": [],
+            "validation_material": {
+                "identity": list(identity),
+                "schema": "pdfmat_012345abcdef",
+                "original_document_ids": [],
+                "documents": [],
+                "excluded_document_ids": {},
+            },
+        }
+
+    ref_a = {
+        "institute_id": _REF_05["institute_id"],
+        "patient_id": "syn_legacy_p01",
+        "visit_id": "syn_legacy_v01",
+    }
+    ref_b = {
+        "institute_id": _REF_05["institute_id"],
+        "patient_id": "syn_legacy_p02",
+        "visit_id": "syn_legacy_v02",
+    }
+    ref_c = {
+        "institute_id": _REF_05["institute_id"],
+        "patient_id": "syn_legacy_p03",
+        "visit_id": "syn_legacy_v03",
+    }
+    three_refs = [ref_a, ref_b, ref_c]
+
+    async def _fake_obtain_for_batch_with_c(job_id, identity, **_kwargs):
+        if identity[2] == ref_c["visit_id"]:
+            raise case_material_snapshot.MaterialSnapshotError("material_capture_failed")
+        return await _fake_obtain_for_batch(job_id, identity, **_kwargs)
+
+    monkeypatch.setattr(case_material_capture, "obtain_for_batch", _fake_obtain_for_batch_with_c)
+    monkeypatch.setattr(
+        service,
+        "collect_records",
+        lambda **kwargs: [
+            {**ref, "record_id": ref["visit_id"], "scope": "final", "medical_text": "synthetic"}
+            for ref in (kwargs.get("record_refs") or three_refs)
+        ],
+    )
+    monkeypatch.setattr(service, "hydrate_records_with_medical_text", lambda records: records)
+
+    def _build_eval_results(visit_id: str, rule_ids: list[str]) -> dict:
+        ref = ref_a if visit_id == ref_a["visit_id"] else ref_b
+        return {
+            "evaluation_results": [_make_item(ref, rule_id, "compliant") for rule_id in rule_ids],
+            "failed_records": [],
+        }
+
+    async def _fake_evaluate_bundle(**kwargs):
+        bundle = kwargs.get("bundle") or {}
+        visit_id = str(bundle.get("visit_id") or kwargs.get("visit_id") or "")
+        return _build_eval_results(visit_id, list(kwargs.get("rule_ids") or _ENABLED_RULES))
+
+    async def _fake_evaluate_document_with_rules(**kwargs):
+        visit_id = str(kwargs.get("source_visit_id") or kwargs.get("document_id") or "")
+        raw_rules = kwargs.get("rules") or ()
+        rule_ids = [
+            str(rule.get("rule_id") or rule.get("rule_code") or "").strip().upper()
+            for rule in raw_rules
+            if isinstance(rule, dict) and str(rule.get("rule_id") or rule.get("rule_code") or "").strip()
+        ] or list(_ENABLED_RULES)
+        return _build_eval_results(visit_id, rule_ids)
+
+    qc_service.evaluate_running_final_bundle_input = _fake_evaluate_bundle
+    qc_service.evaluate_document_with_rules = _fake_evaluate_document_with_rules
+
+    job_id = str(uuid.uuid4())
+    now = datetime(2026, 12, 8, 16, 0, 0)
+    from app.services.qc_workspace.failed_rule_retry import (
+        FAILED_RULE_RETRY_FILTER_KEY,
+        FAILED_RULE_RETRY_SCHEMA_VERSION,
+    )
+
+    filters = {
+        "rule_set_key": workspace.LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": workspace.RULE_SET_VERSION,
+        "rule_ids": [_R1, _R2],
+        "selected_rule_ids": [_R1, _R2],
+        "scoped_customer_rule_ids": [_R1, _R2],
+        "customer_rule_count": 2,
+        "execution_rule_count": 2,
+        "record_refs": list(three_refs),
+        # 旧格式：以 visit_id 作为 record_rule_map 键，A 只配 R1、B 只配 R2、C 配 R1（取材失败）。
+        "record_rule_map": {
+            ref_a["visit_id"]: [_R1],
+            ref_b["visit_id"]: [_R2],
+            ref_c["visit_id"]: [_R1],
+        },
+        FAILED_RULE_RETRY_FILTER_KEY: {
+            "schema_version": FAILED_RULE_RETRY_SCHEMA_VERSION,
+            "attempt": 1,
+            "max_attempts": 3,
+            "rule_ids": [_R1, _R2],
+            "record_refs": list(three_refs),
+            "record_rule_map": {
+                ref_a["visit_id"]: [_R1],
+                ref_b["visit_id"]: [_R2],
+                ref_c["visit_id"]: [_R1],
+            },
+        },
+        "clinical_source": clinical_sources.legacy_snapshot(),
+        "validation_mode": "programmatic",
+        "run_mode": "parallel",
+        LX0609_TASK_SETTINGS_FILTER_KEY: capture_luxian_0609_task_settings(
+            resolve_mainline_rule_decision_settings(settings)
+        ),
+        LX0609_TASK_RUNTIME_FILTER_KEY: capture_luxian_0609_task_runtime(qc_service),
+    }
+    prev_failures = [
+        {
+            **ref_a,
+            "record_id": ref_a["visit_id"],
+            "record_key": CaseRef.from_mapping(ref_a).as_key(),
+            "rule_id": _R1,
+            "rule_code": _R1,
+            "error_phase": "result_status",
+            "reason_code": "llm_timeout",
+            "error": "synthetic_rule_timeout",
+        },
+        {
+            **ref_b,
+            "record_id": ref_b["visit_id"],
+            "record_key": CaseRef.from_mapping(ref_b).as_key(),
+            "rule_id": _R2,
+            "rule_code": _R2,
+            "error_phase": "result_status",
+            "reason_code": "llm_timeout",
+            "error": "synthetic_rule_timeout",
+        },
+        {
+            **ref_c,
+            "record_id": ref_c["visit_id"],
+            "record_key": CaseRef.from_mapping(ref_c).as_key(),
+            "rule_id": _R1,
+            "rule_code": _R1,
+            "error_phase": "result_status",
+            "reason_code": "llm_timeout",
+            "error": "synthetic_rule_timeout",
+        },
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            jobs.insert().values(
+                id=job_id,
+                draft_id="sichuan-rule-library",
+                created_by="tester",
+                status="queued",
+                job_kind="leaf",
+                rule_code="LX0609",
+                rule_name="合成旧格式逐例规则映射-真实Worker",
+                scope="final",
+                created_at=now,
+                updated_at=now,
+                total_records=3,
+                record_ids_json=json.dumps([r["visit_id"] for r in three_refs]),
+                filters_json=json.dumps(filters, ensure_ascii=False),
+                items_json=json.dumps([], ensure_ascii=False),
+                failed_records_json=json.dumps(prev_failures, ensure_ascii=False),
+                summary_json=json.dumps(
+                    {
+                        "total_records": 3,
+                        "execution_status": "failed",
+                        "rule_results": [
+                            {"rule_code": _R1, "rule_name": f"合成规则-{_R1}", "total_records": 3},
+                            {"rule_code": _R2, "rule_name": f"合成规则-{_R2}", "total_records": 3},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+    async def _provider():
+        return qc_service
+
+    await batch_worker.run_sichuan_workspace_batch_job(
+        job_id,
+        workspace=service,
+        qc_service_provider=_provider,
+    )
+
+    saved_job = service.get_batch_job(job_id=job_id)
+    assert saved_job is not None
+    assert saved_job["status"] == "failed"
+    assert saved_job["summary"]["complete_record_count"] == 2
+    assert saved_job["summary"]["material_failed_record_count"] == 1
+    assert len(saved_job["items"]) == 2
+
+    # 客户安全投影（即使旧摘要缺失 complete_record_count）也同样报 2 份完整。
+    legacy_summary = {
+        k: v for k, v in saved_job["summary"].items() if k != "complete_record_count"
+    }
+    projected = workspace.project_customer_safe_batch_job(
+        {**saved_job, "summary": legacy_summary},
+        hmac_key="synthetic-hmac-key",
+    )
+    assert projected["summary"]["complete_record_count"] == 2
+
+

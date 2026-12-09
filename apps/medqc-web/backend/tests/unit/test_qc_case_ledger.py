@@ -420,3 +420,202 @@ def test_p2_reconcile_case_scope_rejects_items_and_failures_belonging_to_another
             ref=_REF_B,
             expected_rules=[_R1, _R2],
         )
+
+
+def test_p2_legacy_visit_id_record_rule_map_agrees_across_single_batch_and_projection() -> None:
+    """P2 验收：旧任务用 visit_id 保存逐例规则（A=R1、B=R2），两例交齐时单病例、批次与客户摘要均报 2 份完整。"""
+    from app.services import custom_qc_workspace_service as workspace
+    from app.services.qc_workspace.partial_record_read import (
+        resolve_frozen_batch_rule_scopes,
+        saved_record_rule_scope,
+    )
+
+    filters = {
+        "rule_set_key": "luxian_0609_qc_v1",
+        "rule_ids": [_R1, _R2],
+        "scoped_customer_rule_ids": [_R1, _R2],
+        "record_refs": [_REF_A.as_dict(), _REF_B.as_dict()],
+        "record_rule_map": {
+            _REF_A.visit_id: [_R1],
+            _REF_B.visit_id: [_R2],
+        },
+    }
+    items = [_item(_REF_A, _R1, "compliant"), _item(_REF_B, _R2, "compliant")]
+
+    # 1. 单病例读回：分别解析 A=[R1]、B=[R2] 并均判完整。
+    scope_a = saved_record_rule_scope(filters, _REF_A)
+    scope_b = saved_record_rule_scope(filters, _REF_B)
+    assert scope_a == [_R1]
+    assert scope_b == [_R2]
+    assert reconcile_case_scope(
+        items=[items[0]],
+        failures=[],
+        ref=_REF_A,
+        expected_rules=scope_a,
+        allow_complete_without_failures=True,
+    ).status == "complete"
+    assert reconcile_case_scope(
+        items=[items[1]],
+        failures=[],
+        ref=_REF_B,
+        expected_rules=scope_b,
+        allow_complete_without_failures=True,
+    ).status == "complete"
+
+    # 2. Worker / 批次核账：复用 resolve_frozen_batch_rule_scopes 后准确报 2 份完整、0 份无法核平。
+    resolved = resolve_frozen_batch_rule_scopes(filters, verified_refs=[_REF_A, _REF_B])
+    assert resolved.strict_per_case is True
+    batch_ledger = reconcile_batch_accounting(
+        batch_items=items,
+        batch_failures=[],
+        execution_rule_count=2,
+        customer_rule_count=2,
+        expected_rules=resolved.default_rules,
+        expected_rules_by_case=resolved.expected_rules_by_case,
+        strict_per_case=resolved.strict_per_case,
+    )
+    assert batch_ledger.complete_record_count == 2
+    assert batch_ledger.unreconciled_record_keys == frozenset()
+
+    # 3. 客户任务摘要投影（旧摘要不含 complete_record_count）：同样报 2 份完整。
+    raw_job = {
+        "id": "syn-legacy-visit-map-job",
+        "status": "completed",
+        "scene": "final",
+        "scope": "all",
+        "total_records": 2,
+        "success_count": 2,
+        "failed_count": 0,
+        "filters": filters,
+        "summary": {
+            "total_records": 2,
+            "success_count": 2,
+            "failed_count": 0,
+        },
+        "items": items,
+        "failed_records": [],
+    }
+    safe_job = workspace.project_customer_safe_batch_job(
+        raw_job, hmac_key="synthetic-hmac-key"
+    )
+    assert safe_job["summary"]["complete_record_count"] == 2
+
+    # 4. 越界反例：外院同 visit_id 病例不在原任务 verified_refs 中，不得借旧格式 visit_id 键混入完整数。
+    foreign_ref = CaseRef("SYN-INST-OTHER", "syn_p99", _REF_A.visit_id)
+    foreign_item = _item(foreign_ref, _R1, "compliant")
+    mixed_ledger = reconcile_batch_accounting(
+        batch_items=[*items, foreign_item],
+        batch_failures=[],
+        execution_rule_count=2,
+        customer_rule_count=2,
+        expected_rules=resolved.default_rules,
+        expected_rules_by_case=resolved.expected_rules_by_case,
+        strict_per_case=resolved.strict_per_case,
+    )
+    assert mixed_ledger.complete_record_count == 2
+    assert foreign_ref.as_key() in mixed_ledger.unreconciled_record_keys
+
+
+def test_p2_customer_projection_with_record_rule_map_does_not_inflate_missing_rule_case() -> None:
+    """P2 验收：含 record_rule_map 且旧摘要缺 complete_record_count 时，A 应有 R1/R2 却只存 R1 不得计为完整。"""
+    from app.services import custom_qc_workspace_service as workspace
+    from app.services.qc_workspace.partial_record_read import (
+        resolve_frozen_batch_rule_scopes,
+        saved_record_rule_scope,
+    )
+
+    for include_record_refs in (True, False):
+        filters: dict[str, Any] = {
+            "rule_set_key": "luxian_0609_qc_v1",
+            "rule_ids": [_R1, _R2],
+            "scoped_customer_rule_ids": [_R1, _R2],
+            "record_rule_map": {
+                _REF_A.as_key(): [_R1, _R2],
+            },
+        }
+        if include_record_refs:
+            filters["record_refs"] = [_REF_A.as_dict()]
+
+        incomplete_items = [_item(_REF_A, _R1, "compliant")]
+
+        # 单病例读回拒绝将缺规则的 A 计为完整。
+        expected_a = saved_record_rule_scope(filters, _REF_A)
+        assert expected_a == [_R1, _R2]
+        with pytest.raises(ValueError, match="saved_partial_scope_invalid"):
+            reconcile_case_scope(
+                items=incomplete_items,
+                failures=[],
+                ref=_REF_A,
+                expected_rules=expected_a,
+                allow_complete_without_failures=True,
+            )
+
+        # 批次核账同样不计完整。
+        resolved = resolve_frozen_batch_rule_scopes(filters, verified_refs=[_REF_A])
+        batch_ledger = reconcile_batch_accounting(
+            batch_items=incomplete_items,
+            batch_failures=[],
+            execution_rule_count=2,
+            customer_rule_count=2,
+            expected_rules=resolved.default_rules,
+            expected_rules_by_case=resolved.expected_rules_by_case,
+            strict_per_case=resolved.strict_per_case,
+        )
+        assert batch_ledger.complete_record_count == 0
+        assert _REF_A.as_key() in batch_ledger.unreconciled_record_keys
+
+        # 客户投影在旧摘要 success_count=1 且缺 complete_record_count 时，不得回退高估为 1 份完整。
+        raw_job = {
+            "id": f"syn-missing-rule-job-{include_record_refs}",
+            "status": "completed",
+            "scene": "final",
+            "scope": "all",
+            "total_records": 1,
+            "success_count": 1,
+            "failed_count": 0,
+            "filters": filters,
+            "summary": {
+                "total_records": 1,
+                "success_count": 1,
+                "failed_count": 0,
+            },
+            "items": incomplete_items,
+            "failed_records": [],
+        }
+        safe_job = workspace.project_customer_safe_batch_job(
+            raw_job, hmac_key="synthetic-hmac-key"
+        )
+        assert safe_job["summary"]["complete_record_count"] == 0, include_record_refs
+
+    # 混合对照：A 缺 R2、B 交齐 R2，旧摘要 success_count=2 且无 complete_record_count -> 客户摘要只报 1 份完整。
+    mixed_filters = {
+        "rule_set_key": "luxian_0609_qc_v1",
+        "rule_ids": [_R1, _R2],
+        "scoped_customer_rule_ids": [_R1, _R2],
+        "record_refs": [_REF_A.as_dict(), _REF_B.as_dict()],
+        "record_rule_map": {
+            _REF_A.as_key(): [_R1, _R2],
+            _REF_B.as_key(): [_R2],
+        },
+    }
+    mixed_job = {
+        "id": "syn-mixed-map-missing-one",
+        "status": "completed",
+        "scene": "final",
+        "scope": "all",
+        "total_records": 2,
+        "success_count": 2,
+        "failed_count": 0,
+        "filters": mixed_filters,
+        "summary": {
+            "total_records": 2,
+            "success_count": 2,
+            "failed_count": 0,
+        },
+        "items": [_item(_REF_A, _R1, "compliant"), _item(_REF_B, _R2, "compliant")],
+        "failed_records": [],
+    }
+    mixed_safe = workspace.project_customer_safe_batch_job(
+        mixed_job, hmac_key="synthetic-hmac-key"
+    )
+    assert mixed_safe["summary"]["complete_record_count"] == 1

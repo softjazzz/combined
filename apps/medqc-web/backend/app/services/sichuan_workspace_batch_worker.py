@@ -4454,24 +4454,70 @@ async def run_sichuan_workspace_batch_job(
         ) -> Dict[str, int]:
             expected_rules_for_accounting: Sequence[str] = ()
             expected_by_case_for_accounting: Optional[Mapping[str, Sequence[str]]] = None
+            strict_per_case_for_accounting = False
             if use_luxian_customer_results:
-                if merge_retry_history:
-                    expected_rules_for_accounting = (
-                        list(filters.get("scoped_customer_rule_ids") or []) or list(output_rule_ids)
+                from .qc_workspace.partial_record_read import resolve_frozen_batch_rule_scopes
+
+                def _valid_case_refs(rows: Sequence[Any]) -> List[CaseRef]:
+                    seen_refs: Dict[CaseRef, None] = {}
+                    for row in rows:
+                        if isinstance(row, CaseRef):
+                            if all(row):
+                                seen_refs.setdefault(row, None)
+                        elif isinstance(row, Mapping):
+                            ref = CaseRef.from_mapping(row)
+                            if all(ref):
+                                seen_refs.setdefault(ref, None)
+                    return list(seen_refs)
+
+                if is_unprocessed_record_retry:
+                    verified_refs = _valid_case_refs(unprocessed_original_case_refs)
+                    scope_filters: Mapping[str, Any] = filters
+                elif merge_retry_history:
+                    verified_refs = (
+                        _valid_case_refs(filters["record_refs"])
+                        if isinstance(filters.get("record_refs"), (list, tuple))
+                        and filters.get("record_refs")
+                        else _valid_case_refs(
+                            [*hydrated_records, *retry_base_items, *retry_base_failures]
+                        )
                     )
+                    scope_filters = filters
+                elif is_failed_rule_retry:
+                    verified_refs = _valid_case_refs(hydrated_records)
+                    retry_case_map = (
+                        failed_rule_retry_scope.get("record_rule_map")
+                        if isinstance(failed_rule_retry_scope.get("record_rule_map"), Mapping)
+                        and failed_rule_retry_scope.get("record_rule_map")
+                        else {}
+                    )
+                    scope_filters = {
+                        **filters,
+                        "scoped_customer_rule_ids": list(output_rule_ids),
+                        "record_rule_map": retry_case_map,
+                    }
                 else:
+                    verified_refs = (
+                        _valid_case_refs(filters["record_refs"])
+                        if isinstance(filters.get("record_refs"), (list, tuple))
+                        and filters.get("record_refs")
+                        else _valid_case_refs(hydrated_records)
+                    )
+                    scope_filters = filters
+                try:
+                    resolved_scopes = resolve_frozen_batch_rule_scopes(
+                        scope_filters,
+                        verified_refs=verified_refs,
+                    )
+                    expected_rules_for_accounting = resolved_scopes.default_rules
+                    expected_by_case_for_accounting = (
+                        resolved_scopes.expected_rules_by_case
+                        if resolved_scopes.strict_per_case
+                        else None
+                    )
+                    strict_per_case_for_accounting = resolved_scopes.strict_per_case
+                except ValueError:
                     expected_rules_for_accounting = list(output_rule_ids)
-                    raw_case_rule_map = filters.get("record_rule_map")
-                    if isinstance(raw_case_rule_map, Mapping) and raw_case_rule_map:
-                        paused_and_gate = [
-                            *list(filters.get("paused_customer_rule_ids") or []),
-                            *list(filters.get("gate_only_customer_rule_ids") or []),
-                        ]
-                        expected_by_case_for_accounting = {
-                            str(k).strip(): [*list(v), *paused_and_gate]
-                            for k, v in raw_case_rule_map.items()
-                            if str(k).strip() and isinstance(v, (list, tuple)) and v
-                        }
             return reconcile_batch_accounting(
                 batch_items=batch_items,
                 batch_failures=batch_failures,
@@ -4480,6 +4526,7 @@ async def run_sichuan_workspace_batch_job(
                 customer_rule_count=len(output_rule_ids),
                 expected_rules=expected_rules_for_accounting,
                 expected_rules_by_case=expected_by_case_for_accounting,
+                strict_per_case=strict_per_case_for_accounting,
             ).as_summary_counts()
 
         if material_failures:
