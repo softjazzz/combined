@@ -856,6 +856,35 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
     {"failure_kind": "consultation_disposition_unspecific", "unspecific_document_count": True},
     {"failure_kind": "consultation_disposition_unspecific", "unspecific_document_count": 0},
     {"failure_kind": "consultation_disposition_unspecific", "unspecific_document_count": 1, "patient_name": "合成患者"},
+    {
+        "failure_kind": "consultation_disposition_unspecific",
+        "unspecific_document_count": 2,
+        "generic_feedback_document_count": 1,
+        "missing_feedback_document_count": 0,
+        "document_issues": [
+            {
+                "document_index": 1,
+                "document_title": "请会诊执行记录",
+                "issue_kind": "generic_feedback",
+                "unspecific_suggestions": ["复查血常规"],
+            }
+        ],
+    },
+    {
+        "failure_kind": "consultation_disposition_unspecific",
+        "unspecific_document_count": 1,
+        "generic_feedback_document_count": 1,
+        "missing_feedback_document_count": 0,
+        "document_issues": [
+            {
+                "ref": "consultation_record-1",
+                "document_index": 1,
+                "document_title": "请会诊执行记录",
+                "issue_kind": "generic_feedback",
+                "unspecific_suggestions": ["复查血常规"],
+            }
+        ],
+    },
 ])
 def test_disposition_explanation_rejects_invalid_counts_and_extra_fields(raw):
     from app.services.luxian_0609.canonical_result_finalizer import validate_luxian_0609_published_customer_display_facts
@@ -1770,3 +1799,137 @@ async def test_two_doc_action_stage_behavior_remains_unchanged_without_splitting
         if "DOCUMENTS_JSON=" in prompt:
             assert len(json.loads(prompt.split("DOCUMENTS_JSON=", 1)[1])) == 2
 
+
+@pytest.mark.asyncio
+async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_document_basis():
+    from app.services.luxian_0609.decision_binding import (
+        bind_and_reduce_luxian_0609_rule_decisions,
+    )
+    from app.services.luxian_0609.evidence_snapshot_provider import (
+        SnapshotSourceRows,
+        build_luxian_0609_evidence_read_session,
+    )
+
+    rows = [
+        {
+            "document_id": "SYNTHETIC-DOC-1",
+            "document_title": "请会诊执行记录",
+            "record_time": "2026-08-10 09:30:00",
+            "record_content": "会诊意见：建议给予头孢曲松抗感染，复查血常规。本科室反馈：以上已遵嘱执行。",
+        },
+        {
+            "document_id": "SYNTHETIC-DOC-2",
+            "document_title": "请会诊执行记录",
+            "record_time": "2026-08-12 14:20:00",
+            "record_content": "会诊意见：建议完善头颅MRI检查，监测血压变化。",
+        },
+    ]
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(record.RULE_ID,),
+        institute_id="SYNTHETIC-INST",
+        patient_id="SYNTHETIC-PAT",
+        visit_id="SYNTHETIC-VISIT",
+        source_schema=None,
+        created_at="2026-08-15T10:00:00+08:00",
+        row_reader=lambda **_: SnapshotSourceRows.create(
+            source_key="consultation_record",
+            rows=rows,
+            truncated=False,
+            limit_rows=48,
+        ),
+    )
+    opinions = {
+        "content": json.dumps(
+            {
+                "schema_version": record.SCHEMA_VERSION + "-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议给予头孢曲松抗感染，复查血常规"],
+                        "feedback_quotes": ["以上已遵嘱执行"],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议完善头颅MRI检查，监测血压变化"],
+                        "feedback_quotes": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    actions = {
+        "content": json.dumps(
+            {
+                "schema_version": record.SCHEMA_VERSION,
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "medications": [item("给予头孢曲松抗感染", "以上已遵嘱执行", "generic")],
+                        "examinations": [item("复查血常规", "以上已遵嘱执行", "generic")],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                    {
+                        "ref": "consultation_record-2",
+                        "medications": [],
+                        "examinations": [item("完善头颅MRI检查", "", "missing")],
+                        "therapies": [],
+                        "other_actions": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+    }
+    outcome = await episode.execute_luxian_0609_native_consultation_episode_rules(
+        rule_ids=(record.RULE_ID,),
+        institute_id="SYNTHETIC-INST",
+        patient_id="SYNTHETIC-PAT",
+        visit_id="SYNTHETIC-VISIT",
+        source_schema=None,
+        llm_client=Client(opinions, actions),
+        evidence_materials=session.materials,
+        evidence_snapshot=session.snapshot,
+        decision_rule_ids=(record.RULE_ID,),
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=outcome.decisions,
+        expected_rule_ids=(record.RULE_ID,),
+        snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        finalize_luxian_0609_reduced_customer_result,
+    )
+
+    result = finalize_luxian_0609_reduced_customer_result(
+        decision=reduced[0],
+        raw_customer_display_facts=dict(outcome.customer_display_facts).get(record.RULE_ID),
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )
+    facts = result["customer_display_facts"]
+    assert facts["unspecific_document_count"] == 2
+    assert facts["generic_feedback_document_count"] == 1
+    assert facts["missing_feedback_document_count"] == 1
+    assert len(facts["document_issues"]) == 2
+    assert facts["document_issues"][0]["issue_kind"] == "generic_feedback"
+    assert "给予头孢曲松抗感染" in facts["document_issues"][0]["unspecific_suggestions"]
+    assert facts["document_issues"][0]["feedback_excerpt"] == "以上已遵嘱执行"
+    assert facts["document_issues"][1]["issue_kind"] == "missing_feedback"
+    assert "完善头颅MRI检查" in facts["document_issues"][1]["unspecific_suggestions"]
+    assert "请会诊执行记录" in result["findings"]
+    assert "1 篇仅写笼统回应" in result["findings"]
+    assert "1 篇未记载申请科室处置反馈" in result["findings"]
+    assert "逐篇核对依据（仅核对请会诊执行记录" in result["evidence"]
+    assert "给予头孢曲松抗感染" in result["evidence"]
+    assert "完善头颅MRI检查" in result["evidence"]
+    assert "SYNTHETIC-DOC" not in json.dumps(facts, ensure_ascii=False)
+    assert "consultation_record-" not in json.dumps(facts, ensure_ascii=False)
+    assert "SYNTHETIC-DOC" not in result["findings"]
+    assert "SYNTHETIC-DOC" not in result["evidence"]

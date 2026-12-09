@@ -1252,7 +1252,7 @@ async def execute_antimicrobial_family(
                                 elif state == "unknown":
                                     unknown_rows_by_name.setdefault(name, []).append(row)
                 # 同药多个疗程时按评价窗归属：只有同一份病程同时落入两个同药疗程的
-                # 评价窗（或缺时无法定位）才无法归属。
+                # 疗效评价窗（或缺时无法定位）才无法归属；安全性评价仅作附带提醒，不阻断主判定。
                 ambiguous_evaluation = any(
                     not _linked_order_id(row)
                     and sum(
@@ -1262,8 +1262,7 @@ async def execute_antimicrobial_family(
                         )
                         for _, event_name, start in mature_events
                     ) > 1
-                    for rows_by_name in (effect_rows_by_name, safety_rows_by_name)
-                    for name, rows in rows_by_name.items() for row in rows
+                    for name, rows in effect_rows_by_name.items() for row in rows
                 )
                 effect_intervals: list[float] = []
                 safety_intervals: list[float] = []
@@ -1281,13 +1280,15 @@ async def execute_antimicrobial_family(
                     for order, name, start in mature_events:
                         order_ids = order.order_ids
                         for (
+                            is_primary_dimension,
                             rows_by_name,
                             unknown_rows_by_name,
                             unassigned_rows,
                             dimension_intervals,
-                            unmatched_names,
+                            dimension_unmatched,
                         ) in (
                             (
+                                True,
                                 effect_rows_by_name,
                                 unknown_effect_rows_by_name,
                                 unassigned_effect_rows,
@@ -1295,6 +1296,7 @@ async def execute_antimicrobial_family(
                                 unmatched_effect_names,
                             ),
                             (
+                                False,
                                 safety_rows_by_name,
                                 unknown_safety_rows_by_name,
                                 unassigned_safety_rows,
@@ -1320,6 +1322,10 @@ async def execute_antimicrobial_family(
                             )
                             dimension_intervals.extend(event_intervals)
                             if not any(48 <= value <= 72 for value in event_intervals):
+                                if not is_primary_dimension:
+                                    # 安全性评价仅作附带提醒，不阻断合规判定也不拖成 data_gap。
+                                    dimension_unmatched.append(name)
+                                    continue
                                 matching_unknown_rows = tuple(
                                     row for row in unknown_rows_by_name.get(name, ())
                                     if not _linked_order_id(row)
@@ -1340,13 +1346,12 @@ async def execute_antimicrobial_family(
                                 elif unassigned_is_relevant:
                                     has_unassigned_regimen = True
                                 else:
-                                    unmatched_names.append(name)
+                                    dimension_unmatched.append(name)
                                     has_untimed_match = has_untimed_match or any(
                                         _row_time(row) is None for row in matching_rows
                                     )
-                    unmatched_names = list(dict.fromkeys(
-                        (*unmatched_effect_names, *unmatched_safety_names)
-                    ))
+                    # 口径调整（2026-12-09）：仅疗效评价作为合规否决条件；安全性评价缺失降为附带提醒。
+                    unmatched_names = list(dict.fromkeys(unmatched_effect_names))
                     # 已有药物确定缺评价（有权威时间、窗口内无评价）时直接判不合规，不因其他药物
                     # 评价不确定而降为资料不足；与054“缺失优先于不明”一致（2026-10-23，C08）。
                     confirmed_missing = bool(unmatched_names) and not has_untimed_match and daily_scope_complete

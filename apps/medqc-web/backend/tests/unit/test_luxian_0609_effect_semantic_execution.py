@@ -92,7 +92,7 @@ async def test_unresolved_fact_never_becomes_missing_or_complete(mode, expected,
 
 
 @pytest.mark.asyncio
-async def test_effect_without_safety_is_non_compliant():
+async def test_effect_without_safety_is_compliant_with_safety_reminder():
     effect_only = "美罗培南抗感染治疗效果评价：体温下降。"
     client = Client({(0, 0): fact(("present", effect_only, "美罗培南"))})
     snapshot, materials, result, reduced = await _evaluate_selected(
@@ -102,10 +102,12 @@ async def test_effect_without_safety_is_non_compliant():
         rule_id=RULE, snapshot=snapshot, materials=materials,
         result=result, reduced=reduced,
     )
-    assert final["status"] == "non_compliant"
+    assert final["status"] == "compliant"
     facts = final["customer_display_facts"]
     assert facts["unmatched_effect_antimicrobials"] == []
     assert facts["unmatched_safety_antimicrobials"] == ["美罗培南"]
+    assert "附带提醒" in final.get("findings", "")
+    assert "安全性/不良反应评价" in final.get("findings", "")
 
 
 @pytest.mark.asyncio

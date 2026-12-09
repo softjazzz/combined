@@ -258,7 +258,10 @@ def _safe_055(raw: Mapping[str, Any]) -> dict[str, Any] | None:
                 or len(set(unmatched_safety)) != len(unmatched_safety)
                 or any(name not in antimicrobials for name in unmatched_effect)
                 or any(name not in antimicrobials for name in unmatched_safety)
-                or set(unmatched) != set(unmatched_effect).union(unmatched_safety)
+                or set(unmatched) not in (
+                    set(unmatched_effect),
+                    set(unmatched_effect).union(unmatched_safety),
+                )
             )
         )
     ):
@@ -475,18 +478,12 @@ def antimicrobial_customer_fact_status_is_valid(
             effect_count = sum(
                 48 <= float(value) <= 72 for value in effect_intervals
             ) if has_dimension_facts else in_window_interval_count
-            safety_count = sum(
-                48 <= float(value) <= 72 for value in safety_intervals
-            ) if has_dimension_facts else in_window_interval_count
             return (
                 unmatched == []
-                and (not has_dimension_facts or (
-                    unmatched_effect == [] and unmatched_safety == []
-                ))
+                and (not has_dimension_facts or unmatched_effect == [])
                 and bool(events)
                 and all(state == "mature" for state in event_states)
                 and effect_count >= len(events)
-                and safety_count >= len(events)
                 and window_state is None
             )
         if normalized_status == "non_compliant":
@@ -497,7 +494,10 @@ def antimicrobial_customer_fact_status_is_valid(
                 and (
                     not has_dimension_facts
                     or (
-                        set(unmatched) == set(unmatched_effect).union(unmatched_safety)
+                        set(unmatched) in (
+                            set(unmatched_effect),
+                            set(unmatched_effect).union(unmatched_safety),
+                        )
                         and all(name in mature_names for name in unmatched_effect)
                         and all(name in mature_names for name in unmatched_safety)
                     )
@@ -520,18 +520,12 @@ def antimicrobial_customer_fact_status_is_valid(
             effect_count = sum(
                 48 <= float(value) <= 72 for value in effect_intervals
             ) if has_dimension_facts else in_window_interval_count
-            safety_count = sum(
-                48 <= float(value) <= 72 for value in safety_intervals
-            ) if has_dimension_facts else in_window_interval_count
             return (
                 unmatched == []
-                and (not has_dimension_facts or (
-                    unmatched_effect == [] and unmatched_safety == []
-                ))
+                and (not has_dimension_facts or unmatched_effect == [])
                 and bool(immature_states.intersection(event_states))
                 and set(event_states) <= {"mature", *immature_states}
                 and effect_count >= mature_count
-                and safety_count >= mature_count
                 and window_state == expected_window_state
             )
         # 时间缺失/冲突等 data_gap 可合法携带空或部分窗口；只接受已验证形状，

@@ -588,3 +588,155 @@ def test_redacted_patient_name_quote_remaps_and_fabricated_placeholder_is_reject
     bad_result = _execute(clean_session, FakeLLM(bad_payload))
     assert _state(bad_result) == "data_gap"
     assert _facts(bad_result)["failure_kind"] == "model_invalid_output"
+    assert bad_result.decisions[0].reason_code == "semantic_extraction_unresolved"
+
+
+def test_unique_verbatim_quote_with_end_past_body_length_and_long_sentence_relocates():
+    long_change = "病情变化：" + ("突发呼吸困难伴血氧饱和度下降并予持续监护处理，" * 8) + "随后意识转清。"
+    assert 160 < len(long_change) <= 400
+    custom_snippets = {**SNIPPETS, "condition_change": long_change}
+    body = "\n".join(custom_snippets.values())
+    session = _session([_row(body=body)])
+    ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
+    fields = {}
+    for key, quote in custom_snippets.items():
+        start = body.index(quote)
+        fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
+    # 模拟模型对文末字段高估 end > len(body)，以及超过 160 字但 <= 400 字的逐字长句引文
+    fields["participant_titles"]["end"] = len(body) + 12
+    fields["condition_change"]["start"] = 1
+    fields["condition_change"]["end"] = len(long_change) - 2
+    payload = {
+        "schema_version": "lx0609-rescue-content-v1",
+        "documents": [{"document_ref": ref, "fields": fields}],
+    }
+
+    llm = FakeLLM(payload)
+    result = _execute(session, llm)
+    assert _state(result) == "compliant"
+    assert result.llm_call_count == len(llm.calls) == 1
+    out_fields = _facts(result)["rescue_content_events"][0]["field_facts"]
+    assert body[out_fields["participant_titles"]["start"]:out_fields["participant_titles"]["end"]] == SNIPPETS["participant_titles"]
+    assert body[out_fields["condition_change"]["start"]:out_fields["condition_change"]["end"]] == long_change
+
+
+def test_repeated_verbatim_quote_triggers_single_disambiguation_retry_and_recovers():
+    repeated = "立即给予吸氧并监测生命体征，同时开放静脉通路持续观察。"
+    body = (
+        f"病情变化：突发呼吸困难，{repeated}\n"
+        f"{SNIPPETS['rescue_time']}\n"
+        f"抢救措施：{repeated}\n"
+        f"{SNIPPETS['rescue_outcome']}\n"
+        f"{SNIPPETS['participant_names']}\n"
+        f"{SNIPPETS['participant_titles']}"
+    )
+    session = _session([_row(body=body)])
+    ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
+
+    def build_payload(measures_quote: str, *, offset_shift: int = 0) -> dict:
+        fields = {}
+        for key, default_quote in SNIPPETS.items():
+            quote = (
+                f"病情变化：突发呼吸困难，{repeated}" if key == "condition_change"
+                else measures_quote if key == "rescue_measures"
+                else default_quote
+            )
+            start = body.index(quote)
+            fields[key] = {
+                "state": "present",
+                "start": start + offset_shift if key == "rescue_measures" else start,
+                "end": start + len(quote) + offset_shift if key == "rescue_measures" else start + len(quote),
+                "quote": quote,
+            }
+        return {
+            "schema_version": "lx0609-rescue-content-v1",
+            "documents": [{"document_ref": ref, "fields": fields}],
+        }
+
+    first_payload = build_payload(repeated, offset_shift=3)
+    second_payload = build_payload(f"抢救措施：{repeated}", offset_shift=0)
+
+    class SequenceLLM(FakeLLM):
+        def __init__(self, payloads):
+            super().__init__(payloads[0])
+            self.payloads = list(payloads)
+
+        async def generate(self, prompt, **kwargs):
+            self.calls.append((prompt, kwargs))
+            current = self.payloads.pop(0)
+            return {
+                "content": json.dumps(current, ensure_ascii=False),
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                "response_time": 0.2,
+            }
+
+    llm = SequenceLLM([first_payload, second_payload])
+    result = _execute(session, llm)
+    assert _state(result) == "compliant"
+    assert result.llm_call_count == len(llm.calls) == 2
+    assert result.total_tokens == 240
+    assert f"{ref}.rescue_measures" in llm.calls[1][0]
+
+    # 重试后仍重复且坐标不对，最多只重试一次并按 semantic_extraction_unresolved 收口
+    fail_llm = SequenceLLM([first_payload, first_payload])
+    fail_result = _execute(session, fail_llm)
+    assert _state(fail_result) == "data_gap"
+    assert fail_result.llm_call_count == len(fail_llm.calls) == 2
+    assert fail_result.decisions[0].reason_code == "semantic_extraction_unresolved"
+    assert _facts(fail_result)["failure_kind"] == "model_invalid_output"
+
+
+def test_mixed_repeated_and_forged_quote_does_not_retry_and_uses_semantic_reason_code():
+    repeated = "立即给予吸氧并监测生命体征。"
+    custom_snippets = {
+        **SNIPPETS,
+        "condition_change": f"病情变化：{repeated}",
+        "rescue_measures": f"抢救措施：{repeated}",
+    }
+    body = "\n".join(custom_snippets.values())
+    session = _session([_row(body=body)])
+    ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
+    fields = {}
+    for key, quote in custom_snippets.items():
+        start = body.index(quote)
+        fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
+    fields["rescue_measures"] = {"state": "present", "start": 1, "end": 10, "quote": repeated}
+    fields["rescue_outcome"] = {"state": "present", "start": 0, "end": 5, "quote": "编造的抢救结果"}
+    payload = {
+        "schema_version": "lx0609-rescue-content-v1",
+        "documents": [{"document_ref": ref, "fields": fields}],
+    }
+    llm = FakeLLM(payload)
+    result = _execute(session, llm)
+    assert _state(result) == "data_gap"
+    assert result.llm_call_count == len(llm.calls) == 1
+    assert result.decisions[0].reason_code == "semantic_extraction_unresolved"
+    assert _facts(result)["failure_kind"] == "model_invalid_output"
+
+
+def test_model_failure_renders_semantic_extraction_message_not_missing_field():
+    from app.services.luxian_0609.customer_renderer import render_luxian_0609_customer_result
+
+    session = _session([_row()])
+    result = _execute(session, FakeLLM(failure=True))
+    decision = result.decisions[0]
+    assert decision.reason_code == "semantic_extraction_unresolved"
+    reduced = reduce_luxian_0609_rule_decision(decision)
+    rendered = render_luxian_0609_customer_result(
+        decision=reduced,
+        safe_customer_display_facts=_facts(result),
+    )
+    assert "自动抽取未完成" in rendered["findings"]
+    assert "不代表病历缺项" in rendered["evidence"]
+
+
+def test_whitespace_only_difference_relocates_uniquely_to_original_slice():
+    body = "病情变化：突发呼吸\n困难，立即抢 救。\n抢救时间：2026-07-16 09:00。"
+    parsed = _parse(_atom_payload(body, "突发呼吸困难，立即抢救。", 0, 12), (_atom_document(body),))
+    atom = parsed["bound-ref"]["condition_change"]
+    assert body[atom["start"]:atom["end"]] == atom["quote"] == "突发呼吸\n困难，立即抢 救。"
+
+    # 仅空白不同的重复片段仍必须拒绝，不能择一
+    dup_body = "突发呼吸\n困难。突发呼吸 困难。"
+    with pytest.raises(ValueError):
+        _parse(_atom_payload(dup_body, "突发呼吸困难", 0, 6), (_atom_document(dup_body),))

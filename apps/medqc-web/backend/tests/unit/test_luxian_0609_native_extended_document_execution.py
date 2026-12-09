@@ -6715,8 +6715,8 @@ async def test_055_non_antimicrobial_treatment_effect_is_not_antibiotic_evaluati
 
 
 @pytest.mark.asyncio
-async def test_055_effect_present_but_safety_absent_is_non_compliant() -> None:
-    """完整抽取确认疗效存在但安全性缺失时，055 必须判为不合规。"""
+async def test_055_effect_present_but_safety_absent_is_compliant_with_safety_reminder() -> None:
+    """新口径（2026-12-09）：疗效明确、安全性缺失时判合规，并保留未记录安全性的附带提醒。"""
     execution, reduced = await _evaluate(
         "LX0609-05-01-03",
         {
@@ -6731,7 +6731,7 @@ async def test_055_effect_present_but_safety_absent_is_non_compliant() -> None:
         },
     )
 
-    assert reduced.final_state is CustomerFinalState.NON_COMPLIANT
+    assert reduced.final_state is CustomerFinalState.COMPLIANT
     facts = dict(execution.customer_display_facts)["LX0609-05-01-03"]
     assert facts["unmatched_effect_antimicrobials"] == []
     assert facts["unmatched_safety_antimicrobials"] == ["美罗培南"]
@@ -6782,7 +6782,8 @@ async def test_055_effect_and_safety_both_in_window_are_compliant() -> None:
 
 
 @pytest.mark.asyncio
-async def test_055_unresolved_safety_attribution_remains_data_gap() -> None:
+async def test_055_unresolved_safety_attribution_surfaces_advisory_reminder() -> None:
+    """疗效明确但安全性归属不明时，不拖成 data_gap，而是保守保留安全性附带提醒。"""
     execution, reduced = await _evaluate(
         "LX0609-05-01-03",
         {
@@ -6793,6 +6794,30 @@ async def test_055_unresolved_safety_attribution_remains_data_gap() -> None:
             "daily_course_record": ({
                 "record_time": "2026-06-03 10:00:00",
                 "record_content": "美罗培南疗效评价：有效；该药安全性评价归属不明确。",
+            },),
+        },
+    )
+
+    assert reduced.final_state is CustomerFinalState.COMPLIANT
+    assert reduced.reason_code == "requirement_within_threshold"
+    facts = dict(execution.customer_display_facts)["LX0609-05-01-03"]
+    assert facts["unmatched_effect_antimicrobials"] == []
+    assert facts["unmatched_safety_antimicrobials"] == ["美罗培南"]
+
+
+@pytest.mark.asyncio
+async def test_055_unresolved_effect_attribution_remains_data_gap() -> None:
+    """主判定维度（疗效评价）归属不明时，仍必须保持 data_gap，不得显示为合规。"""
+    execution, reduced = await _evaluate(
+        "LX0609-05-01-03",
+        {
+            "inpat_drug_order": ({
+                "generic_name": "美罗培南",
+                "planned_start_datetime": "2026-06-01 10:00:00",
+            },),
+            "daily_course_record": ({
+                "record_time": "2026-06-03 10:00:00",
+                "record_content": "美罗培南疗效评价归属不明确；安全性评价：未见药物不良反应。",
             },),
         },
     )

@@ -74,6 +74,16 @@ class DispositionRecordOutcome:
     total_tokens: int = 0
     api_time: float = 0.0
     generic_feedback_refs: tuple[str, ...] = ()
+    document_issues: tuple[Mapping[str, Any], ...] = ()
+
+
+def _compact_safe_excerpt(text: str, *, limit: int = 60) -> str:
+    cleaned = re.sub(r"\s+", " ", redact_luxian_0609_patient_privacy(str(text or ""))).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
 
 
 def _normalized(value: str) -> str:
@@ -446,6 +456,9 @@ def _parse_facts(
         return DispositionRecordOutcome(
             "non_compliant", "requirement_violated", defects,
             generic_feedback_refs=tuple(ref for item in outcomes for ref in item.generic_feedback_refs),
+            document_issues=tuple(
+                issue for item in outcomes if item.status == "non_compliant" for issue in item.document_issues
+            ),
         )
     if invalid:
         if review_issues and not non_reviewable_invalid:
@@ -477,6 +490,7 @@ def _parse_document_facts(
     seen: set[str] = set()
     defects: list[str] = []
     generic_feedback_refs: list[str] = []
+    doc_issues_by_ref: dict[str, dict[str, Any]] = {}
     applicable: list[str] = []
     unresolved = False
     for document in payload["documents"]:
@@ -522,6 +536,9 @@ def _parse_document_facts(
         actions: set[str] = set()
         required_followups = _required_followups(role["opinion_quotes"])
         covered_followups: set[str] = set()
+        doc_generic_actions: list[str] = []
+        doc_missing_actions: list[str] = []
+        doc_generic_feedbacks: list[str] = []
         for item_index, (group, item) in enumerate(items, 1):
             if (
                 not isinstance(item, dict)
@@ -610,6 +627,10 @@ def _parse_document_facts(
                     # 模型自己判为未具体处置，原话又确是套话：缺陷，referent 不能借此升级。
                     defects.append(ref)
                     generic_feedback_refs.append(ref)
+                    if excerpt := _compact_safe_excerpt(action, limit=60):
+                        doc_generic_actions.append(excerpt)
+                    if fb_excerpt := _compact_safe_excerpt(feedback, limit=40):
+                        doc_generic_feedbacks.append(fb_excerpt)
                     continue
                 if not rechecked:
                     # 模型判为具体处置时，笼统回应词表只触发一次补核，不推翻模型判定
@@ -633,9 +654,26 @@ def _parse_document_facts(
                 continue
             if kind in {"generic", "missing"}:
                 defects.append(ref)
+                if excerpt := _compact_safe_excerpt(action, limit=60):
+                    if kind == "generic":
+                        doc_generic_actions.append(excerpt)
+                    else:
+                        doc_missing_actions.append(excerpt)
             if kind == "generic":
                 generic_feedback_refs.append(ref)
+                if fb_excerpt := _compact_safe_excerpt(feedback, limit=40):
+                    doc_generic_feedbacks.append(fb_excerpt)
             unresolved |= kind == "unknown"
+        if doc_generic_actions or doc_missing_actions:
+            combined_suggestions = list(dict.fromkeys((*doc_generic_actions, *doc_missing_actions)))[:4]
+            issue_kind = "generic_feedback" if doc_generic_actions else "missing_feedback"
+            fb_text = doc_generic_feedbacks[0] if (issue_kind == "generic_feedback" and doc_generic_feedbacks) else ""
+            doc_issues_by_ref[ref] = {
+                "ref": ref,
+                "issue_kind": issue_kind,
+                "unspecific_suggestions": combined_suggestions,
+                "feedback_excerpt": fb_text,
+            }
         if review_issues is not None and set(required_followups) != covered_followups:
             for target in set(required_followups) - covered_followups:
                 review_issues.append(_ReviewIssue("incomplete action coverage", f"ref={ref}.examinations", target,
@@ -645,11 +683,15 @@ def _parse_document_facts(
     if seen != set(sources):
         raise _ReviewViolation([_ReviewIssue("incomplete document coverage", "documents.ref", "", "每个输入ref恰好返回一次，补齐遗漏并删除重复或越界ref")])
     if defects:
+        unique_defects = tuple(dict.fromkeys(defects))
         return DispositionRecordOutcome(
-            "non_compliant", "requirement_violated", tuple(dict.fromkeys(defects)),
+            "non_compliant", "requirement_violated", unique_defects,
             generic_feedback_refs=tuple(
                 ref for ref in dict.fromkeys(generic_feedback_refs)
                 if _has_complete_generic_feedback(sources[ref], roles[ref])
+            ),
+            document_issues=tuple(
+                doc_issues_by_ref[ref] for ref in unique_defects if ref in doc_issues_by_ref
             ),
         )
     if unresolved:
@@ -935,10 +977,19 @@ def _merge_outcomes(
     defects = tuple(dict.fromkeys(ref for item in outcomes if item.status == "non_compliant" for ref in item.fact_refs))
     if defects:
         generic_refs = tuple(dict.fromkeys(ref for item in outcomes for ref in item.generic_feedback_refs))
+        merged_issues: dict[str, Mapping[str, Any]] = {}
+        for item in outcomes:
+            if item.status != "non_compliant":
+                continue
+            for issue in item.document_issues:
+                iref = str(issue.get("ref") or "")
+                if iref and iref not in merged_issues:
+                    merged_issues[iref] = issue
         return DispositionRecordOutcome(
             "non_compliant", "requirement_violated", defects,
             calls, pt, ct, tt, elapsed,
             generic_feedback_refs=generic_refs,
+            document_issues=tuple(merged_issues[ref] for ref in defects if ref in merged_issues),
         )
     for item in outcomes:
         if item.status == "technical_error":
@@ -979,10 +1030,25 @@ async def _check_disposition_chunk(
                      and role["feedback_quotes"] and all(
                          _GENERIC.fullmatch(_normalized(quote))
                          for quote in role["feedback_quotes"]))
+        fallback_issues = tuple(
+            {
+                "ref": ref,
+                "issue_kind": "generic_feedback",
+                "unspecific_suggestions": [
+                    ex for q in frozen[ref].get("opinion_quotes", ())[:4]
+                    if (ex := _compact_safe_excerpt(q, limit=60))
+                ],
+                "feedback_excerpt": _compact_safe_excerpt(
+                    frozen[ref]["feedback_quotes"][0], limit=40
+                ),
+            }
+            for ref in refs
+        )
         return DispositionRecordOutcome(
             "non_compliant" if refs else "technical_error",
             "requirement_violated" if refs else reason,
             refs, calls, *totals, elapsed,
+            document_issues=fallback_issues,
         )
 
     async def split_isolate(calls: int) -> DispositionRecordOutcome:
@@ -1083,13 +1149,17 @@ async def _check_disposition_chunk(
                     ))
                 raise _ReviewViolation(
                     issues,
-                    fallback=(outcome.status, outcome.reason, outcome.fact_refs),
+                    fallback=(outcome.status, outcome.reason, outcome.fact_refs, outcome.document_issues),
                 )
             if issues and outcome.status == "data_gap":
-                raise _ReviewViolation(issues, fallback=(outcome.status, outcome.reason, outcome.fact_refs))
+                raise _ReviewViolation(
+                    issues,
+                    fallback=(outcome.status, outcome.reason, outcome.fact_refs, outcome.document_issues),
+                )
             return DispositionRecordOutcome(
                 outcome.status, outcome.reason, outcome.fact_refs, calls, *totals, elapsed,
                 generic_feedback_refs=outcome.generic_feedback_refs,
+                document_issues=outcome.document_issues,
             )
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
             logger.warning(
@@ -1133,7 +1203,12 @@ async def _check_disposition_chunk(
                     return await split_isolate(calls)
                 fallback = error.fallback or action_fallback
                 if fallback is not None:
-                    return DispositionRecordOutcome(*fallback, calls, *totals, elapsed)
+                    fb_status, fb_reason, fb_refs = fallback[0], fallback[1], fallback[2]
+                    fb_doc_issues = fallback[3] if len(fallback) > 3 else ()
+                    return DispositionRecordOutcome(
+                        fb_status, fb_reason, fb_refs, calls, *totals, elapsed,
+                        document_issues=fb_doc_issues,
+                    )
             return extraction_failure(calls, "model_invalid_output")
 
 
@@ -1159,12 +1234,103 @@ async def check_disposition_record(
     )
     return _merge_outcomes(outcomes)
 
+_DISPOSITION_ISSUE_KINDS = frozenset({"generic_feedback", "missing_feedback"})
+_DISPOSITION_ISSUE_ALLOWED_KEYS = frozenset({
+    "document_index",
+    "document_title",
+    "record_time",
+    "issue_kind",
+    "unspecific_suggestions",
+    "feedback_excerpt",
+})
+
+
+def _safe_disposition_document_issue(raw: Any) -> dict[str, Any] | None:
+    if (
+        not isinstance(raw, Mapping)
+        or not {"document_index", "document_title", "issue_kind", "unspecific_suggestions"} <= frozenset(raw) <= _DISPOSITION_ISSUE_ALLOWED_KEYS
+    ):
+        return None
+    doc_index = raw.get("document_index")
+    doc_title = raw.get("document_title")
+    issue_kind = raw.get("issue_kind")
+    suggestions = raw.get("unspecific_suggestions")
+    record_time = raw.get("record_time")
+    feedback_excerpt = raw.get("feedback_excerpt")
+    if (
+        type(doc_index) is not int
+        or not 1 <= doc_index <= 10000
+        or not isinstance(doc_title, str)
+        or not 1 <= len(doc_title.strip()) <= 40
+        or issue_kind not in _DISPOSITION_ISSUE_KINDS
+        or not isinstance(suggestions, (list, tuple))
+        or len(suggestions) > 6
+        or any(not isinstance(s, str) or not 1 <= len(s.strip()) <= 80 for s in suggestions)
+    ):
+        return None
+    cleaned: dict[str, Any] = {
+        "document_index": doc_index,
+        "document_title": doc_title.strip(),
+        "issue_kind": issue_kind,
+        "unspecific_suggestions": [s.strip() for s in suggestions],
+    }
+    if record_time is not None:
+        if not isinstance(record_time, str) or not 1 <= len(record_time.strip()) <= 32:
+            return None
+        cleaned["record_time"] = record_time.strip()
+    if feedback_excerpt is not None:
+        if not isinstance(feedback_excerpt, str) or len(feedback_excerpt.strip()) > 60:
+            return None
+        if feedback_excerpt.strip():
+            cleaned["feedback_excerpt"] = feedback_excerpt.strip()
+    return cleaned
+
+
 def safe_disposition_display_facts(raw: Any) -> dict[str, Any] | None:
-    """只发布已核验的不具体处置文书数量，不携带原文或身份。"""
-    if (not isinstance(raw, Mapping)
-        or set(raw) != {"failure_kind", "unspecific_document_count"}
+    """只发布已核验的请会诊执行记录处置计数与脱敏逐篇依据，不携带身份或内部 ID。"""
+    if (
+        not isinstance(raw, Mapping)
         or raw.get("failure_kind") != "consultation_disposition_unspecific"
         or type(raw.get("unspecific_document_count")) is not int
-        or not 1 <= raw["unspecific_document_count"] <= 10000):
+        or not 1 <= raw["unspecific_document_count"] <= 10000
+    ):
         return None
-    return dict(raw)
+    keys = frozenset(raw)
+    if keys == {"failure_kind", "unspecific_document_count"}:
+        return dict(raw)
+    expected_extended = frozenset({
+        "failure_kind",
+        "unspecific_document_count",
+        "generic_feedback_document_count",
+        "missing_feedback_document_count",
+        "document_issues",
+    })
+    if keys != expected_extended:
+        return None
+    generic_cnt = raw.get("generic_feedback_document_count")
+    missing_cnt = raw.get("missing_feedback_document_count")
+    raw_issues = raw.get("document_issues")
+    if (
+        type(generic_cnt) is not int
+        or type(missing_cnt) is not int
+        or generic_cnt < 0
+        or missing_cnt < 0
+        or generic_cnt + missing_cnt != raw["unspecific_document_count"]
+        or not isinstance(raw_issues, (list, tuple))
+        or not 1 <= len(raw_issues) <= 20
+        or len(raw_issues) > raw["unspecific_document_count"]
+    ):
+        return None
+    safe_issues: list[dict[str, Any]] = []
+    for item in raw_issues:
+        safe_item = _safe_disposition_document_issue(item)
+        if safe_item is None:
+            return None
+        safe_issues.append(safe_item)
+    return {
+        "failure_kind": "consultation_disposition_unspecific",
+        "unspecific_document_count": raw["unspecific_document_count"],
+        "generic_feedback_document_count": generic_cnt,
+        "missing_feedback_document_count": missing_cnt,
+        "document_issues": safe_issues,
+    }

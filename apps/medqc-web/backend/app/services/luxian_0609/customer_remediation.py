@@ -384,17 +384,21 @@ def build_customer_remediation_suggestion(
         if personalized is not None:
             target, required = personalized
         if normalized_rule_id == "LX0609-05-01-03" and isinstance(facts, Mapping):
-            missing_dimensions = [
-                label for key, label in (
-                    ("unmatched_effect_antimicrobials", "疗效评价"),
-                    ("unmatched_safety_antimicrobials", "安全性评价"),
-                ) if facts.get(key)
-            ]
-            if missing_dimensions:
-                target = "结果中指出的抗菌药物48至72小时评价记录"
-                required = "、".join(missing_dimensions)
+            has_effect_gap = bool(facts.get("unmatched_effect_antimicrobials"))
+            has_safety_gap = bool(facts.get("unmatched_safety_antimicrobials"))
+            if has_effect_gap:
+                target = "结果中指出的抗菌药物48至72小时疗效评价记录"
+                required = "疗效评价"
+                safety_hint = "可酌情补充安全性评价（附带提醒，不作为否决条件）；" if has_safety_gap else ""
                 recommendation = (
-                    f"请核对结果指出的药物和缺项，依据实际诊疗情况完善{required}，"
+                    f"请核对结果指出的药物，依据实际诊疗情况完善48至72小时疗效评价；{safety_hint}"
+                    "已记录的内容无需重复补写，不得补造评价或倒签。"
+                )
+            elif has_safety_gap:
+                target = "结果中指出的抗菌药物48至72小时评价记录"
+                required = "安全性评价"
+                recommendation = (
+                    "请核对结果指出的药物和缺项，依据实际诊疗情况完善安全性评价，"
                     "已记录的内容无需重复补写；不得补造评价或倒签。"
                 )
         if normalized_rule_id == "LX0609-06-01-05":

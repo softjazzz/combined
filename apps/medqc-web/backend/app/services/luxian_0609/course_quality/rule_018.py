@@ -111,12 +111,23 @@ def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
     return ""
 
 
+def _lx018_effective_complaint_length(complaint: str) -> int:
+    """按最新口径统计主诉有效字数：排除标点、符号、空白与控制字符。"""
+    return sum(
+        1
+        for ch in complaint
+        if not ch.isspace()
+        and not unicodedata.category(ch).startswith(("P", "S", "Z", "C"))
+    )
+
+
 def _lx018_length_criterion_result(
     documents: Mapping[str, Any],
 ) -> CriterionResult:
     criterion, _ = _lx018_criteria()
     complaint = _lx018_complaint_text(documents)
-    if not complaint:
+    actual = _lx018_effective_complaint_length(complaint) if complaint else 0
+    if not complaint or actual == 0:
         return CriterionResult(
             criterion_id=criterion.criterion_id,
             status=CriterionStatus.UNKNOWN,
@@ -125,8 +136,7 @@ def _lx018_length_criterion_result(
             unit=criterion.unit,
             expected_value=criterion.expected,
         )
-    # 客户已确认“≤20字”为长度合规边界；标点和内部空白均计入。
-    actual = len(complaint)
+    # 口径调整（2026-12-09）：排除标点、符号与空白后 <=20 字为长度合规边界。
     passed = actual <= int(criterion.expected)
     return CriterionResult(
         criterion_id=criterion.criterion_id,
