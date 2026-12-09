@@ -274,3 +274,109 @@ def test_subprocess_gate_counts_only_final_pytest_summary_line() -> None:
 
     assert result.passed_tests == 8207
     assert result.failed_tests == 7
+
+
+@pytest.mark.unit
+def test_core_and_sharded_extended_groups_cover_exact_full_pr_no_model_scope() -> None:
+    core_executed: list[GateSpec] = []
+    shard1_executed: list[GateSpec] = []
+    shard2_executed: list[GateSpec] = []
+
+    def _ok(bucket: list[GateSpec]):
+        def _runner(gate: GateSpec) -> GateExecution:
+            bucket.append(gate)
+            return GateExecution(return_code=0, duration_ms=10, passed_tests=5)
+
+        return _runner
+
+    _, code_core = run_luxian_0609_quality_gate(
+        profile="pr-no-model",
+        gate_group="core",
+        command_runner=_ok(core_executed),
+    )
+    _, code_s1 = run_luxian_0609_quality_gate(
+        profile="pr-no-model",
+        gate_group="extended",
+        shard_index=1,
+        shard_count=2,
+        command_runner=_ok(shard1_executed),
+    )
+    _, code_s2 = run_luxian_0609_quality_gate(
+        profile="pr-no-model",
+        gate_group="extended",
+        shard_index=2,
+        shard_count=2,
+        command_runner=_ok(shard2_executed),
+    )
+
+    assert (code_core, code_s1, code_s2) == (0, 0, 0)
+    assert [gate.name for gate in core_executed] == [
+        "rule_contract",
+        "native_executors",
+        "mainline_aggregation",
+    ]
+    assert [gate.name for gate in shard1_executed] == ["extended_regression_shard_1_of_2"]
+    assert [gate.name for gate in shard2_executed] == ["extended_regression_shard_2_of_2"]
+
+    shard1_files = [arg for arg in shard1_executed[0].args if arg.endswith(".py")]
+    shard2_files = [arg for arg in shard2_executed[0].args if arg.endswith(".py")]
+    full_extended = next(gate for gate in _PR_NO_MODEL_GATES if gate.name == "extended_regression")
+    expected_extended = [arg for arg in full_extended.args if arg.endswith(".py")]
+    assert shard1_files and shard2_files
+    assert not (set(shard1_files) & set(shard2_files))
+    assert set(shard1_files) | set(shard2_files) == set(expected_extended)
+    assert len(shard1_files) + len(shard2_files) == len(expected_extended)
+    assert shard1_executed[0].args[-2:] == ("-k", "not endpoint")
+    assert shard2_executed[0].args[-2:] == ("-k", "not endpoint")
+
+
+@pytest.mark.unit
+def test_fail_fast_stops_immediately_on_first_failed_gate() -> None:
+    executed: list[str] = []
+
+    def runner(gate: GateSpec) -> GateExecution:
+        executed.append(gate.name)
+        return GateExecution(
+            return_code=1 if gate.name == "rule_contract" else 0,
+            duration_ms=10,
+            failed_tests=1 if gate.name == "rule_contract" else 0,
+        )
+
+    summary, exit_code = run_luxian_0609_quality_gate(
+        profile="pr-no-model",
+        gate_group="core",
+        fail_fast=True,
+        command_runner=runner,
+    )
+
+    assert exit_code == 1
+    assert executed == ["rule_contract"]
+    assert summary["failures"] == [{"gate": "rule_contract", "failure_kind": "test_failure"}]
+
+
+@pytest.mark.unit
+def test_invalid_shard_options_fail_closed_with_configuration_error() -> None:
+    for kwargs in (
+        {"gate_group": "extended", "shard_index": 0, "shard_count": 2},
+        {"gate_group": "extended", "shard_index": 3, "shard_count": 2},
+        {"gate_group": "core", "shard_index": 1, "shard_count": 2},
+    ):
+        summary, exit_code = run_luxian_0609_quality_gate(
+            profile="pr-no-model",
+            command_runner=lambda _g: (_ for _ in ()).throw(AssertionError("should not run")),
+            **kwargs,
+        )
+        assert exit_code == 2
+        assert summary["failures"] == [{"gate": "configuration", "failure_kind": "invalid_shard"}]
+
+    parsed = _parse_args([
+        "--profile", "pr-no-model",
+        "--gate-group", "extended",
+        "--shard-index", "2",
+        "--shard-count", "2",
+        "--fail-fast",
+    ])
+    assert parsed.gate_group == "extended"
+    assert parsed.shard_index == 2
+    assert parsed.shard_count == 2
+    assert parsed.fail_fast is True

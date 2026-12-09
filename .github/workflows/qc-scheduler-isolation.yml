@@ -2,6 +2,7 @@ name: QC Scheduler Isolation - medqc-web
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [master, push-fix-clean, codex/business-agent-integration, codex/strata-review-base-20261031]
     paths:
       - 'apps/medqc-web/backend/**'
@@ -13,11 +14,16 @@ on:
       - '.github/workflows/qc-scheduler-isolation.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  qc-scheduler-isolation:
+  # 快层隔离与兼容性门禁（Draft 与 Ready PR 均运行，按耗时由短到长快速失败）。
+  qc-scheduler-isolation-fast:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -37,6 +43,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: |
+            apps/medqc-web/backend/requirements.txt
+            apps/medqc-web/backend/requirements-qc-worker.txt
       - name: Install locked application and Worker dependencies
         run: python -m pip install -r requirements.txt -r requirements-qc-worker.txt
       - name: Formal release runtime identity and wrapped-function proof (offline)
@@ -47,16 +57,85 @@ jobs:
           tests/unit/test_verify_release_source.py tests/unit/test_qc_diagnostic_runtime_build.py
       - name: M0 isolation and M1 Gateway admission
         run: python -B scripts/run_qc_scheduler_tests.py --profile offline --suite m1-admission tests/unit/test_qc_scheduler_isolation.py
+      - name: M2 synthetic Outbox and Worker delivery
+        run: python -B scripts/run_qc_scheduler_tests.py --profile m2-synthetic --suite m2-release
+      - name: P5-B final context admission and safe exam batches (offline)
+        run: python -B scripts/run_qc_scheduler_tests.py --profile offline --suite context-budget-p5b
       - name: Request attribution and A0-A1 freeze isolation (offline)
         run: python -B scripts/run_qc_scheduler_tests.py --profile offline --suite llm-request-audit
       - name: Allowlisted dual-model exam route and outer freeze (offline)
         run: python -B scripts/run_qc_scheduler_tests.py --profile offline --suite dual-model-exam
-      - name: P5-B final context admission and safe exam batches (offline)
-        run: python -B scripts/run_qc_scheduler_tests.py --profile offline --suite context-budget-p5b
       - name: Result, cancellation, retry and privacy compatibility
         run: python -B scripts/run_qc_scheduler_tests.py --profile offline --suite compatibility
+
+  # 模型目录与配置权限回归（Ready PR / 合并前并行运行；Draft PR 跳过）。
+  qc-scheduler-isolation-catalog:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/medqc-web/backend
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      DATABASE_URL: ''
+      REMOTE_DB_URL: ''
+      MEDQC_ALLOW_REAL_LLM: '0'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: |
+            apps/medqc-web/backend/requirements.txt
+            apps/medqc-web/backend/requirements-qc-worker.txt
+      - name: Install locked application and Worker dependencies
+        run: python -m pip install -r requirements.txt -r requirements-qc-worker.txt
+      - name: Settings snapshot and source lookup responsiveness (offline)
+        run: >-
+          sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)"
+          -B scripts/run_qc_scheduler_tests.py --profile offline
+          tests/unit/test_settings_snapshot.py tests/unit/test_settings_llm_env_alias.py
+          tests/unit/test_sync_departments_async.py
+          tests/unit/test_sync_router.py::TestSyncRouter::test_departments_value_error_maps_422
+          tests/unit/test_sync_router.py::TestSyncRouter::test_read_permission_matrix
+          tests/unit/test_sync_router.py::TestSyncRouter::test_write_permission_matrix
       - name: Local model catalog, selection and permissions (offline)
         run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" -B scripts/run_qc_scheduler_tests.py --profile offline tests/unit/test_strata_admin_configuration.py tests/unit/test_llm_config_permissions.py tests/unit/test_llm_config_loader.py
+
+  # 双管道、临床源权限与调度恢复回归（Ready PR / 合并前并行运行；Draft PR 跳过）。
+  qc-scheduler-isolation-pipelines:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/medqc-web/backend
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      DATABASE_URL: ''
+      REMOTE_DB_URL: ''
+      MEDQC_ALLOW_REAL_LLM: '0'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: |
+            apps/medqc-web/backend/requirements.txt
+            apps/medqc-web/backend/requirements-qc-worker.txt
+      - name: Install locked application and Worker dependencies
+        run: python -m pip install -r requirements.txt -r requirements-qc-worker.txt
+      - name: Daily QC plans, admission, crash recovery and Outbox (offline)
+        run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" -B scripts/run_qc_scheduler_tests.py --profile offline tests/unit/test_daily_qc_schedules.py tests/unit/test_qc_dispatch_entrypoints.py
       - name: Dual data pipelines, persistent authorization and CDM isolation (offline)
         run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" -B scripts/run_qc_scheduler_tests.py --profile offline --suite data-pipelines
       - name: Clinical source case scope and saved result regression (offline)
@@ -68,20 +147,5 @@ jobs:
           tests/unit/test_workstation_qc_home_period_stats.py
           tests/unit/test_current_document_view.py tests/unit/test_current_frontpage_view.py
           tests/unit/test_workspace_metadata_readonly.py
-      - name: M2 synthetic Outbox and Worker delivery
-        run: python -B scripts/run_qc_scheduler_tests.py --profile m2-synthetic --suite m2-release
-      - name: Settings snapshot and source lookup responsiveness (offline)
-        run: >-
-          sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)"
-          -B scripts/run_qc_scheduler_tests.py --profile offline
-          tests/unit/test_settings_snapshot.py tests/unit/test_settings_llm_env_alias.py
-          tests/unit/test_sync_departments_async.py
-          tests/unit/test_sync_router.py::TestSyncRouter::test_departments_value_error_maps_422
-          tests/unit/test_sync_router.py::TestSyncRouter::test_read_permission_matrix
-          tests/unit/test_sync_router.py::TestSyncRouter::test_write_permission_matrix
-
       - name: Task role selection, effective requests and freeze partition (offline)
         run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" -B scripts/run_qc_scheduler_tests.py --profile offline tests/unit/test_llm_task_roles.py tests/unit/test_business_closeout_configuration.py tests/unit/test_strata_client_binding.py
-
-      - name: Daily QC plans, admission, crash recovery and Outbox (offline)
-        run: sudo --preserve-env=PYTHONDONTWRITEBYTECODE unshare --net -- "$(command -v python)" -B scripts/run_qc_scheduler_tests.py --profile offline tests/unit/test_daily_qc_schedules.py tests/unit/test_qc_dispatch_entrypoints.py
