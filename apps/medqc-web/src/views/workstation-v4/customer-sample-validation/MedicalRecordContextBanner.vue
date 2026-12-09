@@ -149,13 +149,14 @@ const recordContextAriaLabel = computed(() =>
   gap: 3px;
   min-width: 0;
 }
+/* 标签降为三级文字，时间本身才是要读的内容 */
 .patient-context-time-label {
-  color: var(--mq-brand-700, #0a5fd6);
-  font-weight: 700;
-  letter-spacing: 0.04em;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 400;
 }
 .patient-context-time-entry strong {
-  color: var(--mq-text-secondary, #515154);
+  color: var(--mq-text-primary);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }

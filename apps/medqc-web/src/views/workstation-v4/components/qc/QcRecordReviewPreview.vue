@@ -128,6 +128,32 @@
         {{ row.resultStatus === 'unknown' ? row.resultLabel : '暂无已保存质控结果，请先运行质控' }}
       </div>
       <template v-else>
+        <section
+          class="preview-conclusion mq-inset"
+          :class="{ 'is-clear': previewIssueCount === 0 }"
+          data-testid="preview-conclusion"
+        >
+          <div class="preview-conclusion__num">
+            <b>{{ previewIssueCount }}</b><small>确定问题</small>
+          </div>
+          <div
+            v-if="previewStats.length"
+            class="preview-conclusion__stats"
+          >
+            <span
+              v-for="stat in previewStats"
+              :key="stat.key"
+              class="mq-status"
+              :class="stat.tone ? `mq-status--${stat.tone}` : ''"
+            >{{ stat.label }} {{ stat.count }}</span>
+          </div>
+          <p
+            v-else
+            class="preview-conclusion__note"
+          >
+            {{ previewIssueCount ? '请逐项复核确定问题' : '未发现确定问题' }}
+          </p>
+        </section>
         <div class="status-tabs">
           <span>问题预览</span>
           <div class="status-select">
@@ -326,6 +352,26 @@ const tabs = computed(() =>
     (tab) => !confirmedResultsOnly.value || tab.key === 'non_compliant',
   ),
 )
+/** 预览结论卡：数字块只数确定问题，其余分类只在非客户视图列出。 */
+const previewIssueCount = computed(
+  () => tabs.value.find((tab) => tab.key === 'non_compliant')?.count || 0,
+)
+const PREVIEW_STAT_TONES: Record<string, string> = {
+  pending: 'warning',
+  compliant: 'success',
+}
+const previewStats = computed(() =>
+  confirmedResultsOnly.value
+    ? []
+    : tabs.value
+        .filter((tab) => tab.key !== 'non_compliant' && tab.key !== 'all' && tab.count > 0)
+        .map((tab) => ({
+          key: tab.key,
+          label: tab.label,
+          count: tab.count,
+          tone: PREVIEW_STAT_TONES[tab.key] || '',
+        })),
+)
 const filteredItems = computed(() =>
   confirmedResultsOnly.value
     ? viewItems.value
@@ -485,9 +531,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .qc-review-preview {
   min-width: 0;
-  border-left: 1px solid #e5ebf3;
+  border-left: 1px solid var(--mq-border);
   color: var(--ws-text-primary, #1d1d1f);
-  background: #f5f8fc;
+  background: var(--mq-bg-muted);
   border-radius: 12px;
   padding-bottom: 4px;
   font-size: 14px;
@@ -542,9 +588,9 @@ onBeforeUnmount(() => {
 .patient-context {
   margin: 0 16px 16px;
   padding: 16px;
-  border: 1px solid #e1eaf4;
+  border: 1px solid var(--mq-border);
   border-radius: 10px;
-  background: #fff;
+  background: #ffffff;
   box-shadow: 0 2px 6px rgba(36, 65, 100, 0.025);
 }
 .patient-context h3 {
@@ -552,7 +598,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   margin: 0 0 12px;
-  color: #253247;
+  color: var(--mq-text-primary);
   font-size: 16px;
   font-weight: 600;
 }
@@ -561,7 +607,7 @@ onBeforeUnmount(() => {
   height: 28px;
   flex: 0 0 28px;
   border-radius: 50%;
-  background: #eaf2ff;
+  background: var(--mq-brand-tint-10);
   object-fit: cover;
 }
 dl {
@@ -602,10 +648,10 @@ button {
   width: 100%;
   min-height: 36px;
   padding: 6px 34px 6px 12px;
-  border: 1px solid #b9cfe9;
+  border: 1px solid var(--mq-info-border);
   border-radius: 7px;
-  background: #f5f9ff;
-  color: #285b8f;
+  background: var(--mq-brand-tint-6);
+  color: var(--mq-brand-700);
   cursor: pointer;
   font: inherit;
   font-size: 12px;
@@ -621,23 +667,23 @@ button {
   top: 13px;
   width: 7px;
   height: 7px;
-  border-right: 2px solid #396f9f;
-  border-bottom: 2px solid #396f9f;
+  border-right: 2px solid var(--mq-brand-700);
+  border-bottom: 2px solid var(--mq-brand-700);
   transform: rotate(45deg);
   pointer-events: none;
 }
 .status-tabs select:hover {
-  border-color: #6a9dd2;
-  background: #edf5ff;
+  border-color: var(--mq-info-border);
+  background: var(--mq-brand-tint-10);
 }
 .status-tabs select:focus-visible {
-  outline: 2px solid #0a6cff;
+  outline: 2px solid var(--mq-brand-600);
   outline-offset: 2px;
 }
 .status-tabs > span {
   font-size: 14px;
   font-weight: 600;
-  color: #38465a;
+  color: var(--mq-text-secondary);
 }
 .preview-results {
   display: grid;
@@ -647,9 +693,9 @@ button {
 .preview-item {
   min-width: 0;
   padding: 18px;
-  border: 1px solid #dce6f1;
+  border: 1px solid var(--mq-border);
   border-radius: 10px;
-  background: #fff;
+  background: #ffffff;
   box-shadow: 0 3px 10px rgba(36, 65, 100, 0.045);
 }
 .item-heading {
@@ -657,13 +703,13 @@ button {
   gap: 8px;
   align-items: baseline;
   padding-bottom: 12px;
-  border-bottom: 1px solid #edf1f6;
+  border-bottom: 1px solid var(--mq-border);
 }
 .item-heading h3 {
   margin: 0;
   font-size: 16px;
   line-height: 1.55;
-  color: #253247;
+  color: var(--mq-text-primary);
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -676,21 +722,21 @@ button {
   font-weight: 400;
 }
 .item-source {
-  color: #7b8796;
+  color: var(--mq-text-tertiary);
 }
 .status-label {
   flex: none;
   font-size: 12px;
-  color: #686870;
+  color: var(--mq-text-tertiary);
 }
 .status-label[data-tone='danger'] {
-  color: #c43d3d;
+  color: var(--mq-danger-text);
 }
 .status-label[data-tone='warning'] {
-  color: #9d6412;
+  color: var(--mq-warning-text);
 }
 .status-label[data-tone='success'] {
-  color: #12805f;
+  color: var(--mq-success-text);
 }
 .item-summary {
   margin: 8px 0;
@@ -700,7 +746,7 @@ button {
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: pre-line;
-  color: #465366;
+  color: var(--mq-text-secondary);
   font-size: 13px;
   line-height: 1.8;
   font-weight: 400;
@@ -713,13 +759,13 @@ button {
   margin: 12px 0 0;
   font-size: 13px;
   font-weight: 600;
-  color: #465366;
+  color: var(--mq-text-secondary);
 }
 .expand-button {
   padding: 0;
   border: 0;
   background: transparent;
-  color: #0a6cff;
+  color: var(--mq-brand-600);
   font-size: 12px;
 }
 .document-label {
@@ -736,7 +782,7 @@ button {
 summary {
   cursor: pointer;
   font-size: 12px;
-  color: #0a6cff;
+  color: var(--mq-brand-600);
 }
 .full-text {
   white-space: pre-wrap;
@@ -748,7 +794,7 @@ summary {
   gap: 4px;
   margin-top: 10px;
   padding: 0;
-  color: #0a6cff;
+  color: var(--mq-brand-600);
   border: 0;
   background: transparent;
   font-size: 13px;
@@ -777,8 +823,8 @@ summary {
   padding: 5px 12px;
   border: 1px solid transparent;
   border-radius: 8px;
-  background: #eaf2fc;
-  color: #245788;
+  background: var(--mq-brand-tint-10);
+  color: var(--mq-brand-700);
   font-size: 12px;
   line-height: 1.2;
   font-weight: 600;
@@ -789,7 +835,7 @@ summary {
   transition: background-color 160ms ease;
 }
 .full-result-button:hover {
-  background: #dfeafb;
+  background: var(--mq-brand-tint-10);
 }
 .full-result-label {
   display: inline-flex;
@@ -802,11 +848,11 @@ summary {
   flex-shrink: 0;
 }
 .full-result-button > svg {
-  color: #527da7;
+  color: var(--mq-text-tertiary);
 }
 button:focus-visible,
 summary:focus-visible {
-  outline: 2px solid #0a6cff;
+  outline: 2px solid var(--mq-brand-600);
   outline-offset: 3px;
 }
 </style>
@@ -817,14 +863,14 @@ summary:focus-visible {
 }
 .preview-status-select :deep(.ant-select-selector) {
   border-radius: 8px !important;
-  border-color: #dce3ed !important;
+  border-color: var(--mq-border) !important;
   background: rgba(255, 255, 255, 0.85) !important;
   font-size: 13px;
   font-weight: 400;
 }
 :global(.preview-status-popup) {
   padding: 5px;
-  border: 1px solid #e8edf3;
+  border: 1px solid var(--mq-border);
   border-radius: 10px;
   box-shadow: 0 8px 28px rgba(38, 58, 86, 0.14);
   font-family: 'Source Han Sans SC', 'Microsoft YaHei UI', sans-serif;
@@ -836,8 +882,59 @@ summary:focus-visible {
   font-size: 13px;
 }
 :global(.preview-status-popup .ant-select-item-option-selected) {
-  color: #0a6cff;
-  background: #eaf3ff;
+  color: var(--mq-brand-600);
+  background: var(--mq-brand-tint-10);
   font-weight: 500;
+}
+/* 预览结论卡：与结果抽屉一致的蓝色数字块 */
+.preview-conclusion {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 10px;
+}
+.preview-conclusion__num {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 64px;
+  height: 64px;
+  border-radius: 14px;
+  background: var(--mq-brand-hero);
+  box-shadow: var(--mq-brand-shadow);
+  color: #ffffff;
+}
+.preview-conclusion__num b {
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-24);
+  font-weight: 700;
+  line-height: 1;
+}
+.preview-conclusion__num small {
+  font-size: var(--mq-font-12);
+  opacity: 0.9;
+}
+.preview-conclusion.is-clear .preview-conclusion__num {
+  background: var(--mq-bg-muted);
+  box-shadow: none;
+  color: var(--mq-text-primary);
+}
+.preview-conclusion.is-clear .preview-conclusion__num small {
+  color: var(--mq-text-tertiary);
+  opacity: 1;
+}
+.preview-conclusion__stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.preview-conclusion__note {
+  margin: 0;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
 }
 </style>

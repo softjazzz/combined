@@ -371,7 +371,7 @@ describe('SingleRecordQcResultPanel', () => {
     expect(wrapper.text()).toContain(items[0]!.conclusion)
     expect(wrapper.find('.result-detail').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('完整判定说明')
-    expect(wrapper.text()).not.toContain('关键证据')
+    expect(wrapper.text()).not.toContain('依据原文')
     // 侧栏收起时只看摘要；修改建议随详情一起展开，避免多条结果时整栏过长
     expect(wrapper.find('[data-testid="qc-remediation-suggestion"]').exists()).toBe(false)
 
@@ -380,8 +380,8 @@ describe('SingleRecordQcResultPanel', () => {
     expect(trigger.attributes('aria-expanded')).toBe('true')
     expect(detailsHint.text()).toBe('收起详情')
     expect(wrapper.find('.result-detail').exists()).toBe(true)
-    expect(wrapper.text()).toContain('完整判定说明')
-    expect(wrapper.text()).toContain('关键证据')
+    expect(wrapper.text()).toContain('判定说明')
+    expect(wrapper.text()).toContain('依据原文')
     expect(wrapper.text()).toContain('修改建议')
     // 修改建议默认折叠，点标题行展开
     const suggestionDisclosure = wrapper.get('[data-testid="single-record-suggestion-disclosure"]')
@@ -926,8 +926,8 @@ describe('SingleRecordQcResultPanel', () => {
     )
     const detailGrid = wrapper.get('[data-testid="single-record-detail-grid"]')
     const evidence = detailGrid.get('[data-testid="single-record-evidence-disclosure"]')
-    expect(evidence.text()).toContain('关键证据')
-    expect(evidence.get('[data-testid="single-record-evidence"]').text()).toBe('输血病程记录')
+    expect(evidence.text()).toContain('依据原文')
+    expect(evidence.get('[data-testid="single-record-evidence"] .evidence-excerpt__body small').text()).toBe('输血病程记录')
   })
 
   it('展示输血医嘱触发事实，不将医嘱显示为已实施输血', async () => {
@@ -1097,16 +1097,16 @@ describe('SingleRecordQcResultPanel', () => {
     expect(wrapper.findAllComponents(CriterionResultBlock)).toHaveLength(1)
     expect(wrapper.findAll('.criterion-row')).toHaveLength(2)
     expect(wrapper.emitted('select')).toEqual([['LX0609-01-01-02-0']])
-    expect(wrapper.text()).toContain('完整判定说明')
+    expect(wrapper.text()).toContain('判定说明')
     expect(wrapper.text()).toContain('逐项判定')
     expect(wrapper.text()).toContain('主诉书写规范性')
     expect(wrapper.text()).toContain('主诉共 14 字；标准为不超过 20 字。')
     expect(wrapper.text()).toContain('诊断指向性')
     expect(wrapper.text()).toContain('实际情况')
     expect(wrapper.text()).toContain('核对标准')
-    expect(wrapper.text()).toContain('关键证据')
+    expect(wrapper.text()).toContain('依据原文')
     expect(wrapper.text()).toContain('查看医学分析')
-    expect(wrapper.text()).toContain('查看模型分析')
+    expect(wrapper.text()).toContain('分析过程（模型生成，仅供参考）')
     expect(wrapper.text()).toContain('当前主诉缺少可区分第一诊断的特异性线索')
     expect(wrapper.text()).toContain('修改建议')
     expect(wrapper.text()).toContain(items[0]!.suggestion)
@@ -1114,7 +1114,7 @@ describe('SingleRecordQcResultPanel', () => {
     // 证据以胶囊展示文书名，规则级入口不宣称能定位到某一次检查
     const evidence = wrapper.get('[data-testid="single-record-evidence"]')
     expect(evidence.classes()).toContain('evidence-chip')
-    expect(evidence.text()).toBe('入院记录—主诉')
+    expect(evidence.get('.evidence-excerpt__body small').text()).toContain('入院记录—主诉')
     expect(evidence.attributes('title')).toBe('在病历中定位相关文书')
   })
 
@@ -1194,7 +1194,7 @@ describe('SingleRecordQcResultPanel', () => {
 
     await wrapper.get('[data-testid="single-record-result-row"] button').trigger('click')
 
-    expect(wrapper.get('details.model-analysis summary').text()).toBe('查看模型分析')
+    expect(wrapper.get('details.model-analysis summary').text()).toBe('分析过程（模型生成，仅供参考）')
     expect(wrapper.text()).toContain('缺少提示急性下呼吸道感染的特异性线索')
     expect(wrapper.text()).not.toContain('本次保存结果缺少具体判定说明')
   })
@@ -1702,7 +1702,7 @@ describe('SingleRecordQcResultPanel', () => {
     expect(wrapper.text()).toContain(explainedCompliantItem.actual)
     expect(wrapper.text()).toContain('合规标准')
     expect(wrapper.text()).toContain(explainedCompliantItem.standard)
-    expect(wrapper.text()).toContain('查看模型分析')
+    expect(wrapper.text()).toContain('分析过程（模型生成，仅供参考）')
     expect(wrapper.text()).not.toContain('无需处理。')
   })
 
@@ -1756,7 +1756,7 @@ describe('SingleRecordQcResultPanel', () => {
     expect(wrapper.text()).not.toContain('历史数据不足结果未保存缺少的受控来源、字段或核对条件')
   })
 
-  it('字段级摘录放在证据胶囊的悬停提示中，文书级依据只提示定位到文书', async () => {
+  it('字段级依据在摘录块中显示原文片段，文书级依据只提示定位到文书', async () => {
     const item = {
       ...items[2]!,
       evidence: [
@@ -1773,7 +1773,8 @@ describe('SingleRecordQcResultPanel', () => {
     await wrapper.get('[data-testid="single-record-result-row"] button').trigger('click')
 
     const evidence = wrapper.get('[data-testid="single-record-evidence"]')
-    expect(evidence.text()).toBe('手术记录')
+    expect(evidence.get('.evidence-excerpt__body small').text()).toBe('手术记录 · 文书级依据')
+    expect(evidence.text()).not.toContain('置入人工关节假体')
     expect(evidence.attributes('title')).toBe('已定位到文书，未定位到具体片段')
     expect(evidence.attributes('title')).not.toContain('置入人工关节假体')
     await evidence.trigger('click')
@@ -1794,6 +1795,8 @@ describe('SingleRecordQcResultPanel', () => {
     expect(fieldWrapper.get('[data-testid="single-record-evidence"]').attributes('title')).toBe(
       '病历原文依据：植入物：钛网 1 块。',
     )
+    // 字段级依据直接在摘录块里显示原文片段
+    expect(fieldWrapper.get('.evidence-excerpt__text').text()).toBe('植入物：钛网 1 块。')
   })
 
   it('会诊执行问题将会诊证据显示为会诊记录而不是泛化来源文书', async () => {

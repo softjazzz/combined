@@ -33,7 +33,7 @@ describe('QcRecordResultTable', () => {
       '',
       '患者 / 住院号',
       '科室',
-      '问题摘要',
+      '质控结论',
       '最近质控',
       '操作',
     ])
@@ -112,7 +112,12 @@ describe('QcRecordResultTable', () => {
       props: { carePhase: 'discharged', rows: [{ ...rows[0], issueSummary }] },
     })
     expect(finalView.find('.qc-record-result-table__summary-item').exists()).toBe(false)
-    expect(finalView.get('.qc-record-result-table__summary').text()).toBe(issueSummary)
+    expect(finalView.get('.qc-record-result-table__summary-text').text()).toBe(issueSummary)
+    // 结论列上行是按 resultStatus 上色的状态标签
+    expect(finalView.get('[data-testid="qc-record-conclusion-status"]').text()).toBe('需优先复核')
+    expect(finalView.get('[data-testid="qc-record-conclusion-status"]').classes()).toContain(
+      'mq-status--danger',
+    )
   })
 
   it('每份病历只渲染一行并使用后端三坐标 recordKey', () => {
@@ -140,7 +145,7 @@ describe('QcRecordResultTable', () => {
     expect(wrapper.get('.qc-record-result-table__visit-id').attributes('title')).toBe(
       'LONG-VISIT-ID-202608090001',
     )
-    expect(wrapper.get('.qc-record-result-table__summary').text()).toBe(rows[0].issueSummary)
+    expect(wrapper.get('.qc-record-result-table__summary-items').text()).toBe(rows[0].issueSummary)
   })
 
   it('出院病历保留头像、住院号标签及已有结果按钮样式钩子', () => {
