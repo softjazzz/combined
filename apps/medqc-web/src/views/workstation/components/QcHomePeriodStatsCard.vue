@@ -185,37 +185,145 @@
 
       <div
         v-else
-        class="qc-period-grid"
+        class="qc-period-trend"
+        data-testid="period-trend-block"
       >
-        <div
-          class="qc-period-block"
-          data-testid="period-trend-block"
-        >
-          <div class="qc-period-block__head">
-            <h3 class="qc-period-block__title">
-              {{ period === 'today' ? '今日时段趋势' : '近7天日趋势' }}
-            </h3>
-            <div class="qc-period-legend">
-              <span class="qc-period-legend__item">
-                <i class="qc-period-legend__swatch qc-period-legend__swatch--records" />
-                最新完成病历
-              </span>
-              <span class="qc-period-legend__item">
-                <i class="qc-period-legend__swatch qc-period-legend__swatch--problem" />
-                确定问题
-              </span>
-              <span
-                v-if="hasRerunDelta"
-                class="qc-period-legend__item"
-              >
-                <i class="qc-period-legend__swatch qc-period-legend__swatch--events" />
-                完成份次
-              </span>
-            </div>
+        <div class="qc-period-trend__head">
+          <h3 class="qc-period-trend__title">
+            {{ period === 'today' ? '今日时段趋势' : '近7天日趋势' }}
+          </h3>
+          <div class="qc-period-legend">
+            <span class="qc-period-legend__item">
+              <i class="qc-period-legend__swatch qc-period-legend__swatch--records" />
+              最新完成病历
+            </span>
+            <span class="qc-period-legend__item">
+              <i class="qc-period-legend__swatch qc-period-legend__swatch--problem" />
+              确定问题
+            </span>
+            <span
+              v-if="hasRerunDelta"
+              class="qc-period-legend__item"
+            >
+              <i class="qc-period-legend__swatch qc-period-legend__swatch--events" />
+              完成份次
+            </span>
           </div>
+        </div>
+
+        <!-- 平滑面积曲线：蓝色为最新完成病历，红线为确定问题病历；未到的时段不画线 -->
+        <div class="qc-period-chart">
+          <svg
+            class="qc-period-chart__svg"
+            :viewBox="`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient
+                :id="`${chartId}-area`"
+                x1="0"
+                y1="0"
+                x2="0"
+                y2="1"
+              >
+                <stop
+                  offset="0"
+                  stop-color="#0a6cff"
+                  stop-opacity="0.26"
+                />
+                <stop
+                  offset="1"
+                  stop-color="#0a6cff"
+                  stop-opacity="0"
+                />
+              </linearGradient>
+              <linearGradient
+                :id="`${chartId}-line`"
+                x1="0"
+                y1="0"
+                x2="1"
+                y2="0"
+              >
+                <stop
+                  offset="0"
+                  stop-color="#5aa2ff"
+                />
+                <stop
+                  offset="1"
+                  stop-color="#0a6cff"
+                />
+              </linearGradient>
+            </defs>
+            <g class="qc-period-chart__grid">
+              <line
+                v-for="y in CHART_GRID_LINES"
+                :key="y"
+                x1="0"
+                :x2="CHART_WIDTH"
+                :y1="y"
+                :y2="y"
+                vector-effect="non-scaling-stroke"
+              />
+            </g>
+            <path
+              v-if="chartPaths.area"
+              :d="chartPaths.area"
+              :fill="`url(#${chartId}-area)`"
+            />
+            <path
+              v-if="chartPaths.events"
+              class="qc-period-chart__events"
+              :d="chartPaths.events"
+              fill="none"
+              vector-effect="non-scaling-stroke"
+            />
+            <path
+              v-if="chartPaths.records"
+              :d="chartPaths.records"
+              fill="none"
+              :stroke="`url(#${chartId}-line)`"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              vector-effect="non-scaling-stroke"
+            />
+            <path
+              v-if="chartPaths.problems"
+              class="qc-period-chart__problems"
+              :d="chartPaths.problems"
+              fill="none"
+              vector-effect="non-scaling-stroke"
+            />
+          </svg>
+
+          <span
+            v-for="point in chartProblemPoints"
+            :key="`p-${point.bucket}`"
+            class="qc-period-chart__dot qc-period-chart__dot--problem"
+            :style="{ left: `${point.left}%`, top: `${point.top}px` }"
+            aria-hidden="true"
+          />
+          <template v-if="selectedChartPoint">
+            <span
+              class="qc-period-chart__guide"
+              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
+              aria-hidden="true"
+            />
+            <span
+              class="qc-period-chart__dot qc-period-chart__dot--active"
+              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
+              aria-hidden="true"
+            />
+            <span
+              class="qc-period-chart__bubble"
+              :class="{ 'is-edge-end': selectedChartPoint.left > 80, 'is-edge-start': selectedChartPoint.left < 20 }"
+              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
+              aria-hidden="true"
+            ><b>{{ selectedChartPoint.records }}</b> 份 · 问题 {{ selectedChartPoint.problems }}</span>
+          </template>
 
           <div
-            class="qc-period-bars"
+            class="qc-period-chart__cols"
             role="list"
             :aria-label="period === 'today' ? '今日各时段质控分布' : '近7天每日质控分布'"
           >
@@ -224,7 +332,7 @@
               :key="item.bucket"
               type="button"
               role="listitem"
-              class="qc-period-bar"
+              class="qc-period-col"
               :class="{
                 'is-today': period === 'last_7d' && item.is_today,
                 'is-future': item.is_future,
@@ -232,123 +340,28 @@
               }"
               :disabled="item.is_future"
               :data-testid="`period-trend-bucket-${item.bucket}`"
+              :aria-label="item.is_future ? `${item.label} 未到` : trendDetailText(item)"
               @mouseenter="!item.is_future && (activeTrendBucket = item.bucket)"
               @focus="!item.is_future && (activeTrendBucket = item.bucket)"
               @click="!item.is_future && (activeTrendBucket = item.bucket)"
             >
               <span
-                class="qc-period-bar__count"
-                :class="{ 'is-zero': item.is_future || item.latest_record_total === 0 }"
-              >
-                {{ item.is_future ? '未到' : item.latest_record_total }}
-              </span>
-
-              <div
-                class="qc-period-bar__stage"
-                aria-hidden="true"
-              >
-                <div
-                  v-if="item.is_future"
-                  class="qc-period-bar__future-box"
-                />
-                <template v-else>
-                  <div
-                    class="qc-period-bar__pillar"
-                    :class="{ 'is-zero': item.latest_record_total === 0 }"
-                    :style="{ height: `${barHeightPercent(item.latest_record_total)}%` }"
-                  >
-                    <div
-                      v-if="item.problem_record_total > 0"
-                      class="qc-period-bar__problem"
-                      :style="{ height: `${problemRatioPercent(item)}%` }"
-                    />
-                  </div>
-                  <span
-                    v-if="hasRerunDelta && item.completed_event_total > 0"
-                    class="qc-period-bar__event-marker"
-                    :style="{ bottom: `${barHeightPercent(item.completed_event_total)}%` }"
-                  />
-                </template>
-              </div>
-
-              <span class="qc-period-bar__label">
+                v-if="item.is_future"
+                class="qc-period-col__future"
+              >未到</span>
+              <span class="qc-period-col__label">
                 {{ period === 'last_7d' && item.is_today ? '今日' : item.label }}
               </span>
             </button>
           </div>
-
-          <div
-            v-if="selectedTrendItem"
-            class="qc-period-bar-detail"
-            data-testid="period-trend-detail"
-          >
-            {{ trendDetailText(selectedTrendItem) }}
-          </div>
         </div>
 
         <div
-          class="qc-period-block"
-          data-testid="period-dept-block"
+          v-if="selectedTrendItem"
+          class="qc-period-bar-detail"
+          data-testid="period-trend-detail"
         >
-          <div class="qc-period-block__head">
-            <h3 class="qc-period-block__title">
-              科室分布
-            </h3>
-            <span class="qc-period-legend">按确定缺陷数排序</span>
-          </div>
-
-          <div
-            v-if="visibleDepartments.length"
-            class="qc-period-depts"
-          >
-            <button
-              v-for="item in visibleDepartments"
-              :key="item.department"
-              type="button"
-              class="qc-period-dept-row"
-              :class="{ 'is-active': activeDepartment === item.department }"
-              data-testid="period-dept-row"
-              :aria-pressed="activeDepartment === item.department"
-              @click="emit('select-department', item.department)"
-            >
-              <div class="qc-period-dept-row__name">
-                <strong :title="item.department">{{ item.department }}</strong>
-                <span>质控 {{ item.record_total }} 份</span>
-              </div>
-              <div
-                class="qc-period-dept-row__bar"
-                aria-hidden="true"
-              >
-                <i
-                  :class="{ 'is-nonzero': item.defect_total > 0 }"
-                  :style="{ width: `${deptDefectPercent(item.defect_total)}%` }"
-                />
-              </div>
-              <div class="qc-period-dept-row__stats">
-                <span
-                  class="qc-period-dept-row__defects"
-                  :class="{ 'is-zero': item.defect_total === 0 }"
-                >
-                  {{ item.defect_total }} 处
-                </span>
-                <span class="qc-period-dept-row__problems">
-                  问题 {{ item.problem_record_total }} 份
-                </span>
-              </div>
-            </button>
-            <p
-              v-if="hiddenDepartmentCount > 0"
-              class="qc-period-depts__note"
-            >
-              仅展示前 {{ MAX_DEPARTMENTS }} 个科室，其余 {{ hiddenDepartmentCount }} 个已收起。
-            </p>
-          </div>
-          <p
-            v-else
-            class="qc-period-depts__note"
-          >
-            当前周期暂无科室质控分布。
-          </p>
+          {{ trendDetailText(selectedTrendItem) }}
         </div>
       </div>
     </template>
@@ -356,17 +369,27 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiService } from '@/services/apiService'
 import type {
-  QcHomePeriodDepartmentItem,
   QcHomePeriodStatsPayload,
   QcHomePeriodTrendItem,
   QcHomePeriodType,
 } from '../types'
 
-const MAX_DEPARTMENTS = 6
+// 曲线画布：viewBox 坐标，按容器拉伸；线宽用 non-scaling-stroke 保持不变形
+const CHART_WIDTH = 600
+const CHART_HEIGHT = 200
+const CHART_TOP = 26
+const CHART_BOTTOM = 192
+const CHART_GRID_LINES = [CHART_TOP, (CHART_TOP + CHART_BOTTOM) / 2, CHART_BOTTOM]
+
+interface ChartPoint {
+  bucket: string
+  x: number
+  y: number
+}
 
 const props = withDefaults(
   defineProps<{
@@ -382,11 +405,11 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  'select-department': [department: string]
   'open-record-pool': []
 }>()
 
 const router = useRouter()
+const chartId = `qc-period-${useId()}`
 const period = ref<QcHomePeriodType>('last_7d')
 const loading = ref(true)
 const loadError = ref(false)
@@ -465,36 +488,86 @@ const selectedTrendItem = computed<QcHomePeriodTrendItem | null>(() => {
   return todayItem ?? nonFuture[nonFuture.length - 1]
 })
 
-const visibleDepartments = computed<QcHomePeriodDepartmentItem[]>(() =>
-  (stats.value?.department_distribution ?? []).slice(0, MAX_DEPARTMENTS),
+function chartX(index: number): number {
+  const count = Math.max(1, stats.value?.trend?.length ?? 1)
+  return ((index + 0.5) / count) * CHART_WIDTH
+}
+
+function chartY(value: number): number {
+  const ratio = Math.max(0, value) / trendMaxValue.value
+  return CHART_BOTTOM - ratio * (CHART_BOTTOM - CHART_TOP)
+}
+
+function chartPoints(pick: (item: QcHomePeriodTrendItem) => number): ChartPoint[] {
+  const trend = stats.value?.trend ?? []
+  return trend.flatMap((item, index) =>
+    item.is_future ? [] : [{ bucket: item.bucket, x: chartX(index), y: chartY(pick(item)) }],
+  )
+}
+
+// Catmull-Rom 转三次贝塞尔得到平滑曲线；控制点夹在画布内，避免零值附近下穿基线
+function smoothPath(points: ChartPoint[]): string {
+  if (!points.length) return ''
+  if (points.length === 1) {
+    const [only] = points
+    return `M${only.x - 6},${only.y} L${only.x + 6},${only.y}`
+  }
+  const clampY = (y: number) => Math.min(CHART_BOTTOM, Math.max(CHART_TOP - 12, y))
+  let d = `M${points[0].x},${points[0].y}`
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[i - 1] ?? points[i]
+    const p1 = points[i]
+    const p2 = points[i + 1]
+    const p3 = points[i + 2] ?? p2
+    const c1x = p1.x + (p2.x - p0.x) / 6
+    const c1y = clampY(p1.y + (p2.y - p0.y) / 6)
+    const c2x = p2.x - (p3.x - p1.x) / 6
+    const c2y = clampY(p2.y - (p3.y - p1.y) / 6)
+    d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`
+  }
+  return d
+}
+
+const chartPaths = computed(() => {
+  const records = chartPoints((item) => item.latest_record_total)
+  const recordsPath = smoothPath(records)
+  const last = records[records.length - 1]
+  const first = records[0]
+  return {
+    records: recordsPath,
+    area:
+      records.length > 1
+        ? `${recordsPath} L${last.x},${CHART_HEIGHT} L${first.x},${CHART_HEIGHT} Z`
+        : '',
+    problems: smoothPath(chartPoints((item) => item.problem_record_total)),
+    events: hasRerunDelta.value ? smoothPath(chartPoints((item) => item.completed_event_total)) : '',
+  }
+})
+
+function toChartPosition(point: ChartPoint) {
+  return { left: Number(((point.x / CHART_WIDTH) * 100).toFixed(2)), top: Number(point.y.toFixed(1)) }
+}
+
+const chartProblemPoints = computed(() =>
+  chartPoints((item) => item.problem_record_total)
+    .filter((point) => point.bucket !== selectedTrendItem.value?.bucket)
+    .map((point) => ({ bucket: point.bucket, ...toChartPosition(point) })),
 )
 
-const hiddenDepartmentCount = computed(() =>
-  Math.max(0, (stats.value?.department_distribution?.length ?? 0) - visibleDepartments.value.length),
-)
-
-const maxDepartmentDefects = computed(() => {
-  const maxVal = Math.max(0, ...visibleDepartments.value.map((item) => item.defect_total))
-  return maxVal > 0 ? maxVal : 1
+const selectedChartPoint = computed(() => {
+  const item = selectedTrendItem.value
+  if (!item) return null
+  const index = (stats.value?.trend ?? []).findIndex((entry) => entry.bucket === item.bucket)
+  if (index < 0) return null
+  return {
+    ...toChartPosition({ bucket: item.bucket, x: chartX(index), y: chartY(item.latest_record_total) }),
+    records: item.latest_record_total,
+    problems: item.problem_record_total,
+  }
 })
 
 function formatOneDecimal(value: number): string {
   return String(Math.round(value * 10) / 10)
-}
-
-function barHeightPercent(value: number): number {
-  if (value <= 0) return 0
-  return Math.max(10, Math.round((value / trendMaxValue.value) * 100))
-}
-
-function problemRatioPercent(item: QcHomePeriodTrendItem): number {
-  if (item.latest_record_total <= 0 || item.problem_record_total <= 0) return 0
-  return Math.min(100, Math.max(12, Math.round((item.problem_record_total / item.latest_record_total) * 100)))
-}
-
-function deptDefectPercent(defects: number): number {
-  if (defects <= 0) return 0
-  return Math.max(6, Math.round((defects / maxDepartmentDefects.value) * 100))
 }
 
 function trendDetailText(item: QcHomePeriodTrendItem): string {

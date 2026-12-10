@@ -63,13 +63,30 @@
 
 /* ---------- 玻璃卡片 ---------- */
 .mq-card {
+  position: relative;
   min-width: 0;
-  border: 1px solid var(--mq-glass-border);
+  border: 1px solid rgba(255, 255, 255, 0.5);
   border-radius: var(--mq-radius-card);
-  background: var(--mq-glass-bg);
+  background: var(--mq-glass-fill);
   -webkit-backdrop-filter: var(--mq-glass-blur);
   backdrop-filter: var(--mq-glass-blur);
   box-shadow: var(--mq-glass-shadow);
+}
+
+/* 高光描边叠在边框上；只占 1px 环，不挡点击 */
+.mq-card::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--mq-glass-rim);
+  pointer-events: none;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
 }
 
 .mq-card--padded {

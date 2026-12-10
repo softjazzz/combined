@@ -253,123 +253,249 @@ button.qc-home-defect-analysis__row:focus-visible {
 }
 
 /* 主卡 + 进度卡：紧凑布局，蓝卡左数字、右进度与入口；进度卡浅色玻璃 */
-.qc-home-overview {
+/* ---------- 总览卡（甲）：蓝色数字块 + 进度 + 确定问题 + 工作入口 ---------- */
+.qc-home-summary {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
   gap: 16px;
+  padding: 20px 24px 16px 20px;
 }
 
-.qc-home-hero {
-  position: relative;
-  display: grid;
-  grid-template-areas:
-    'label progress'
-    'value progress'
-    'value nav';
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  column-gap: 28px;
-  row-gap: 8px;
-  overflow: hidden;
-  padding: 18px 24px;
-  border-radius: var(--mq-radius-card);
-  background: linear-gradient(135deg, #1b6de8 0%, #125dd4 52%, #0949b8 100%);
-  box-shadow:
-    0 12px 28px rgba(10, 74, 185, 0.24),
-    inset 0 1px 0 rgba(255, 255, 255, 0.32);
-  color: #ffffff;
-}
-
-.qc-home-hero__glow {
-  position: absolute;
-  top: -80px;
-  right: -70px;
-  width: 240px;
-  height: 240px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.22), transparent 65%);
-  pointer-events: none;
-}
-
-.qc-home-hero__label {
-  position: relative;
-  grid-area: label;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: #ffffff;
-  font-size: var(--mq-font-14);
-  font-weight: 600;
-}
-
-.qc-home-hero__value {
-  position: relative;
-  grid-area: value;
-  align-self: start;
+.qc-home-summary__main {
   display: flex;
-  align-items: flex-end;
-  gap: 12px;
-  white-space: nowrap;
+  align-items: stretch;
+  gap: 28px;
 }
 
-.qc-home-hero__value strong {
-  font-family: var(--mq-font-display);
-  font-size: 48px;
+.qc-home-summary__kpis {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: stretch;
+  gap: 28px;
+  min-width: 0;
+}
+
+/* 蓝色玻璃数字块：首页唯一的主色块（规范允许首页蓝色主卡），带顶部高光与柔投影 */
+.qc-home-tile {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  width: 184px;
+  min-height: 156px;
+  padding: 0 22px;
+  overflow: hidden;
+  border-radius: 22px;
+  background:
+    radial-gradient(120% 90% at 18% 0%, rgba(255, 255, 255, 0.38), transparent 52%),
+    linear-gradient(150deg, #4b98ff 0%, #1c74ff 46%, #0a58d6 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    inset 0 -10px 24px rgba(4, 50, 140, 0.25),
+    0 18px 36px -14px rgba(10, 95, 224, 0.65);
+  color: #ffffff;
+}
+
+.qc-home-tile__label {
+  font-size: var(--mq-font-13);
   font-weight: 600;
-  letter-spacing: -0.04em;
-  line-height: 0.9;
-  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
 }
 
-.qc-home-hero__value span {
-  padding-bottom: 4px;
-  color: rgba(255, 255, 255, 0.92);
-  font-size: var(--mq-font-14);
+.qc-home-tile__value {
+  margin-top: 6px;
+  font-family: var(--mq-font-display);
+  font-size: 56px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.045em;
+  line-height: 1;
+}
+
+.qc-home-tile__sub {
+  margin-top: 8px;
+  font-size: var(--mq-font-13);
+  opacity: 0.88;
+}
+
+.qc-home-progress {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+}
+
+.qc-home-progress__kicker,
+.qc-home-risk__label {
+  margin: 0;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-13);
+  font-weight: 600;
+}
+
+.qc-home-progress__big {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.qc-home-progress__big strong {
+  font-family: var(--mq-font-display);
+  font-size: 44px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+}
+
+.qc-home-progress__big small {
+  color: var(--mq-text-secondary);
+  font-size: 18px;
   font-weight: 500;
 }
 
-.qc-home-hero__progress {
-  position: relative;
-  grid-area: progress;
-  align-self: end;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  color: rgba(255, 255, 255, 0.95);
+.qc-home-progress__big span {
+  margin-left: 12px;
+  color: var(--mq-text-tertiary);
   font-size: var(--mq-font-13);
 }
 
-.qc-home-hero__track {
-  display: block;
-  height: 6px;
-  overflow: hidden;
+.qc-home-progress__track {
+  display: flex;
+  gap: 3px;
+  height: 12px;
+  margin-top: 12px;
+  padding: 2px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.24);
+  background: rgba(118, 128, 160, 0.12);
+  box-shadow: inset 0 1px 2px rgba(10, 45, 90, 0.08);
 }
 
-.qc-home-hero__track i {
+.qc-home-progress__track i {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #ffffff, #d6e8ff);
+  transition: width 250ms ease;
 }
 
-.qc-home-shortcuts {
-  position: relative;
-  grid-area: nav;
+.qc-home-progress__track i[style*='width: 0%'] {
+  display: none;
+}
+
+.qc-home-progress .is-completed {
+  background: linear-gradient(90deg, #5aa2ff, #0a6cff);
+  box-shadow: 0 2px 8px -2px rgba(10, 108, 255, 0.6);
+}
+
+.qc-home-progress .is-partial {
+  background: linear-gradient(90deg, #f0b25c, #d98a2b);
+}
+
+.qc-home-progress .is-failed {
+  background: linear-gradient(90deg, #ef8a96, #d6455a);
+}
+
+/* 待质控用斜纹，与未着色的底轨（技术异常等）区分 */
+.qc-home-progress .is-pending {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(118, 128, 160, 0.42) 0 4px,
+    rgba(118, 128, 160, 0.24) 4px 8px
+  );
+}
+
+.qc-home-progress__legend {
   display: flex;
   flex-wrap: wrap;
+  gap: 8px 28px;
+  margin: 12px 0 0;
+}
+
+.qc-home-progress__legend dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.qc-home-progress__legend dt i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: none;
+}
+
+.qc-home-progress__legend dd {
+  margin: 2px 0 0 14px;
+  font-size: var(--mq-font-20);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.qc-home-risk {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  width: 188px;
+  padding-left: 28px;
+  border-left: 1px solid rgba(10, 45, 90, 0.08);
+}
+
+.qc-home-risk__value {
+  margin-top: 2px;
+  color: var(--qc-danger-text);
+  font-family: var(--mq-font-display);
+  font-size: 44px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.04em;
+  line-height: 1.15;
+}
+
+.qc-home-risk__value small {
+  margin-left: 4px;
+  color: var(--mq-text-tertiary);
+  font-family: var(--mq-font-family);
+  font-size: var(--mq-font-13);
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.qc-home-risk__rate {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.qc-home-risk.is-zero .qc-home-risk__value {
+  color: var(--mq-text-primary);
+}
+
+/* 工作入口：竖排胶囊按钮，主入口为品牌蓝 */
+.qc-home-shortcuts {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
   gap: 8px;
+  width: 168px;
 }
 
 .qc-home-shortcuts button {
-  height: 32px;
-  padding: 0 14px;
-  border: 1px solid rgba(255, 255, 255, 0.48);
+  height: 38px;
+  padding: 0 18px;
+  border: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
+  background: rgba(255, 255, 255, 0.62);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 0 0 1px rgba(10, 45, 90, 0.06),
+    0 4px 12px -6px rgba(20, 70, 160, 0.25);
+  color: var(--mq-text-primary);
   font: inherit;
   font-size: var(--mq-font-13);
   font-weight: 500;
@@ -377,14 +503,12 @@ button.qc-home-defect-analysis__row:focus-visible {
   cursor: pointer;
   transition:
     background-color 140ms ease,
-    border-color 140ms ease,
     box-shadow 140ms ease,
     transform 140ms ease;
 }
 
 .qc-home-shortcuts button:hover {
-  border-color: rgba(255, 255, 255, 0.75);
-  background: rgba(255, 255, 255, 0.26);
+  background: #ffffff;
   transform: translateY(-1px);
 }
 
@@ -393,233 +517,114 @@ button.qc-home-defect-analysis__row:focus-visible {
 }
 
 .qc-home-shortcuts button:focus-visible {
-  outline: 2px solid #ffffff;
+  outline: 2px solid var(--mq-brand-600);
   outline-offset: 2px;
 }
 
 .qc-home-shortcuts .qc-home-shortcuts__primary {
-  border-color: transparent;
-  background: #ffffff;
-  box-shadow: 0 4px 12px rgba(10, 40, 90, 0.18);
-  color: var(--qc-brand-text);
+  background: linear-gradient(180deg, #3a8dff, #0a6cff);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 8px 20px -8px rgba(10, 108, 255, 0.7);
+  color: #ffffff;
   font-weight: 600;
 }
 
 .qc-home-shortcuts .qc-home-shortcuts__primary:hover {
-  border-color: transparent;
-  background: #f2f7ff;
-  box-shadow: 0 6px 16px rgba(10, 40, 90, 0.26);
-  color: #0848a8;
-  transform: translateY(-1px);
+  background: linear-gradient(180deg, #4b98ff, #0a64f0);
 }
 
-.qc-home-shortcuts .qc-home-shortcuts__primary:active {
-  box-shadow: 0 2px 6px rgba(10, 40, 90, 0.16);
-  transform: translateY(0);
-}
-
-.qc-home-rings {
+/* 数据与服务状态：总览卡底部一行，用于判断数据与任务是否可用，不代表医疗结论 */
+.qc-home-health {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-  padding: 18px 24px;
-  border: 1px solid var(--mq-glass-border);
-  border-radius: var(--mq-radius-card);
-  background: var(--mq-glass-bg);
-  -webkit-backdrop-filter: var(--mq-glass-blur);
-  backdrop-filter: var(--mq-glass-blur);
-  box-shadow: var(--mq-glass-shadow);
-  color: var(--mq-text-primary);
-}
-
-.qc-home-rings__title {
-  color: var(--mq-text-primary);
-  font-size: var(--mq-font-14);
-  font-weight: 600;
-}
-
-.qc-home-rings__body {
-  display: flex;
-  flex-grow: 1;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 16px 20px;
-}
-
-.qc-home-rings__body svg {
-  flex-shrink: 0;
-}
-
-.qc-home-rings__legend {
-  display: flex;
-  flex: 1 1 160px;
-  flex-direction: row;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  min-width: 0;
+  gap: 6px 28px;
   margin: 0;
-}
-
-.qc-home-rings__legend dt {
-  font-size: var(--mq-font-12);
-  font-weight: 600;
-}
-
-.qc-home-rings__legend dd {
-  margin: 0;
-  font-family: var(--mq-font-display);
-  font-size: var(--mq-font-20);
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.2;
-  font-variant-numeric: tabular-nums;
-}
-
-.qc-home-rings__legend small {
-  color: var(--mq-text-tertiary);
-  font-size: var(--mq-font-13);
-}
-
-/* 三栏指标卡 */
-.qc-home-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  overflow: hidden;
-}
-
-.qc-home-metric {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-  padding: 16px 22px;
-}
-
-.qc-home-metric + .qc-home-metric::before {
-  position: absolute;
-  top: 22px;
-  bottom: 22px;
-  left: 0;
-  width: 0.5px;
-  background: rgba(0, 0, 0, 0.1);
-  content: '';
-}
-
-.qc-home-metric__head {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  line-height: 18px;
-}
-
-.qc-home-metric__titles {
-  min-width: 0;
-}
-
-.qc-home-metric__label {
-  display: block;
-  font-size: var(--mq-font-14);
-  font-weight: 600;
-}
-
-.qc-home-metric__helper {
-  margin: 2px 0 0;
-  color: var(--mq-text-tertiary);
+  padding-top: 12px;
+  border-top: 1px solid rgba(10, 45, 90, 0.07);
   font-size: var(--mq-font-12);
 }
 
-.qc-home-metric__foot {
-  position: relative;
+.qc-home-health > div {
   display: flex;
-  align-items: flex-end;
-  gap: 12px;
-  min-width: 0;
+  align-items: center;
+  gap: 8px;
 }
 
-.qc-home-metric__value {
-  flex-shrink: 0;
-  font-family: var(--mq-font-display);
-  font-size: 32px;
-  font-weight: 600;
-  letter-spacing: -0.035em;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.qc-home-metric__value small {
-  margin-left: 6px;
-  color: var(--mq-text-tertiary);
-  font-size: var(--mq-font-13);
-  font-weight: 500;
-  letter-spacing: 0;
-}
-
-.qc-home-metric__rate {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
+.qc-home-health dt {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
-  min-width: 0;
-  padding-bottom: 5px;
-}
-
-.qc-home-metric__rate em {
-  align-self: flex-end;
-  max-width: 100%;
-  overflow: hidden;
-  font-size: var(--mq-font-12);
-  font-style: normal;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.qc-home-metric__track {
-  display: block;
-  height: 5px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--mq-bg-muted);
-}
-
-.qc-home-metric__track i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-}
-
-/* 零值完全中性化：图标、标题、数字、比例均无告警色倾向 */
-.qc-home-metric.is-zero .qc-home-metric__label,
-.qc-home-metric.is-zero .qc-home-metric__value {
-  color: var(--mq-text-secondary);
-}
-
-.qc-home-metric.is-zero .qc-home-metric__rate em {
   color: var(--mq-text-tertiary);
 }
 
-/* 分析区 */
+.qc-home-health dd {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.qc-home-health dd.is-danger {
+  color: var(--qc-warning-text);
+  font-weight: 600;
+}
+
+.qc-home-health__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.qc-home-health__dot.is-brand {
+  background: var(--mq-brand-600);
+  box-shadow: 0 0 0 3px rgba(10, 108, 255, 0.16);
+}
+
+.qc-home-health__dot.is-warning {
+  background: var(--mq-warning-icon);
+  box-shadow: 0 0 0 3px rgba(255, 149, 0, 0.16);
+}
+
+.qc-home-health__dot.is-success {
+  background: #22b45e;
+  box-shadow: 0 0 0 3px rgba(34, 180, 94, 0.16);
+}
+
+/* ---------- 分析区：近期统计 + 高频问题，缺陷分析通栏；无近期统计时缺陷分析与高频问题并排 ---------- */
 .qc-home-analysis {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 32%, 420px);
+  grid-template-areas: 'defect top';
   gap: 20px;
+  align-items: stretch;
+}
+
+.qc-home-analysis:not(.has-period) {
   align-items: start;
 }
 
-.qc-home-side {
-  display: grid;
-  gap: 20px;
-  min-width: 0;
+.qc-home-analysis.has-period {
+  grid-template-areas:
+    'period top'
+    'defect defect';
+}
+
+.qc-home-analysis__period {
+  grid-area: period;
+}
+
+.qc-home-top {
+  grid-area: top;
+}
+
+.qc-home-defect-analysis {
+  grid-area: defect;
 }
 
 .qc-home-panel {
   min-width: 0;
-  padding: 20px 24px;
+  padding: 22px 24px 18px;
 }
 
 .qc-home-panel__head {
@@ -632,6 +637,137 @@ button.qc-home-defect-analysis__row:focus-visible {
   font-size: var(--mq-font-13);
 }
 
+/* 高频问题 */
+.qc-home-top {
+  display: flex;
+  flex-direction: column;
+}
+
+.qc-home-top__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.qc-home-top__list li {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 16px;
+}
+
+.qc-home-top__list li:first-child {
+  background: rgba(255, 255, 255, 0.6);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 6px 16px -10px rgba(20, 70, 160, 0.35);
+}
+
+.qc-home-top__list em {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border-radius: 9px;
+  background: rgba(118, 128, 160, 0.1);
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-13);
+  font-style: normal;
+  font-weight: 600;
+}
+
+.qc-home-top__list em.is-lead {
+  background: linear-gradient(150deg, #e86a7c, #c81e32);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 4px 10px -4px rgba(200, 30, 50, 0.55);
+  color: #ffffff;
+}
+
+.qc-home-top__main {
+  min-width: 0;
+}
+
+.qc-home-top__main strong {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: var(--mq-font-13);
+  font-weight: 500;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.qc-home-top__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.qc-home-top__doc {
+  flex: none;
+  max-width: 50%;
+  height: 18px;
+  overflow: hidden;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(118, 128, 160, 0.1);
+  color: var(--mq-text-tertiary);
+  font-size: 11px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qc-home-top__bar {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(118, 128, 160, 0.12);
+}
+
+.qc-home-top__bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(214, 69, 90, 0.4), #d6455a);
+}
+
+.qc-home-top__num {
+  min-width: 56px;
+  text-align: right;
+}
+
+.qc-home-top__num strong {
+  display: block;
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-20);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+
+.qc-home-top__num small {
+  color: var(--mq-text-tertiary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.qc-home-top__note {
+  margin: 8px 12px 0;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+/* 缺陷分析：排名 + 渐变细条 */
 .qc-home-defect-analysis {
   display: grid;
   gap: 12px;
@@ -659,12 +795,12 @@ button.qc-home-defect-analysis__row:focus-visible {
 
 .qc-home-defect-analysis__row {
   display: grid;
-  grid-template-columns: minmax(120px, 0.9fr) minmax(140px, 1.35fr) auto 16px;
+  grid-template-columns: 28px minmax(120px, 0.9fr) minmax(140px, 1.35fr) auto 16px;
   align-items: center;
   gap: 14px;
   width: 100%;
   min-height: 54px;
-  padding: 6px 10px;
+  padding: 6px 14px;
   border: 0;
   border-radius: 14px;
   background: transparent;
@@ -674,7 +810,21 @@ button.qc-home-defect-analysis__row:focus-visible {
 }
 
 .qc-home-defect-analysis__row.is-physician {
-  grid-template-columns: minmax(120px, 0.9fr) minmax(140px, 1.35fr) auto;
+  grid-template-columns: 28px minmax(120px, 0.9fr) minmax(140px, 1.35fr) auto;
+}
+
+.qc-home-defect-analysis__row:first-child {
+  background: rgba(255, 255, 255, 0.6);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 6px 16px -10px rgba(20, 70, 160, 0.35);
+}
+
+.qc-home-defect-analysis__rank {
+  color: var(--mq-text-disabled);
+  font-family: var(--mq-font-mono);
+  font-size: var(--mq-font-12);
+  font-style: normal;
 }
 
 button.qc-home-defect-analysis__row {
@@ -747,7 +897,7 @@ button.qc-home-defect-analysis__row.is-active:hover {
 }
 
 .qc-home-defect-analysis__track {
-  height: 10px;
+  height: 8px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--mq-bg-muted);
@@ -757,7 +907,7 @@ button.qc-home-defect-analysis__row.is-active:hover {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #7fb2ff, #3d7bff);
+  background: linear-gradient(90deg, rgba(214, 69, 90, 0.35), #d6455a);
   transition: width 250ms ease;
 }
 
@@ -811,147 +961,6 @@ button.qc-home-defect-analysis__row.is-active:hover {
   font-size: var(--mq-font-13);
 }
 
-/* 结论结构（SVG 圆环，无白色贴纸遮罩） */
-.qc-home-conclusion__content {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 18px 22px;
-}
-
-.qc-home-conclusion__ring {
-  display: grid;
-  flex-shrink: 0;
-  width: 120px;
-  height: 120px;
-  place-items: center;
-}
-
-.qc-home-conclusion__svg,
-.qc-home-conclusion__center {
-  grid-area: 1 / 1;
-}
-
-.qc-home-conclusion__svg {
-  display: block;
-}
-
-.qc-home-conclusion__center {
-  display: grid;
-  place-content: center;
-  text-align: center;
-  pointer-events: none;
-}
-
-.qc-home-conclusion__center strong {
-  color: var(--mq-text-primary);
-  font-family: var(--mq-font-display);
-  font-size: var(--mq-font-20);
-  line-height: 26px;
-  font-variant-numeric: tabular-nums;
-}
-
-.qc-home-conclusion__center span {
-  color: var(--mq-text-tertiary);
-  font-size: var(--mq-font-12);
-}
-
-.qc-home-conclusion__legend {
-  display: grid;
-  flex: 1 1 170px;
-  gap: 8px;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-variant-numeric: tabular-nums;
-}
-
-.qc-home-conclusion__legend li {
-  display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) minmax(44px, auto);
-  align-items: center;
-  gap: 8px;
-  color: var(--mq-text-secondary);
-  font-size: var(--mq-font-13);
-}
-
-.qc-home-conclusion__legend i {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-}
-
-.qc-home-conclusion__item-main {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.qc-home-conclusion__label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.qc-home-conclusion__count {
-  color: var(--mq-text-primary);
-  font-weight: 600;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.qc-home-conclusion__percent {
-  color: var(--mq-text-tertiary);
-  font-size: var(--mq-font-12);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-/* 数据与服务 */
-.qc-home-health-list {
-  display: grid;
-  margin: 0;
-}
-
-.qc-home-health-list > div {
-  display: grid;
-  grid-template-columns: 34px minmax(84px, auto) minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-  min-height: 52px;
-  padding: 8px 0;
-  border-bottom: 0.5px solid var(--mq-border);
-}
-
-.qc-home-health-list > div:last-child {
-  border-bottom: 0;
-}
-
-.qc-home-health-list dt {
-  color: var(--mq-text-primary);
-  font-size: var(--mq-font-14);
-  white-space: nowrap;
-}
-
-.qc-home-health-list dd {
-  margin: 0;
-  color: var(--mq-text-secondary);
-  font-size: var(--mq-font-13);
-  line-height: 1.45;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-
-.qc-home-health-list .is-danger {
-  color: var(--qc-danger-text);
-  font-weight: 600;
-}
-
-/* 空、加载、错误 */
 .qc-home-shell :deep(.ant-empty-description) {
   color: var(--mq-text-secondary);
 }
@@ -1067,35 +1076,68 @@ button.qc-home-defect-analysis__row.is-active:hover {
   filter: brightness(0.98);
 }
 
-/* 响应式断点：1280px 紧凑桌面 / 1024px 平板 / 860px 窄屏 / 600px 移动 */
-@media (max-width: 1280px) {
-  .qc-home-overview {
-    grid-template-columns: minmax(0, 1.25fr) minmax(290px, 1fr);
+/* 响应式断点：1360px 紧凑桌面 / 1180px 分析区单列 / 960px 总览卡折行 / 600px 移动 */
+@media (max-width: 1360px) {
+  .qc-home-summary__main,
+  .qc-home-summary__kpis {
+    gap: 20px;
   }
 
-  .qc-home-hero {
-    grid-template-areas:
-      'label'
-      'value'
-      'progress'
-      'nav';
+  .qc-home-tile {
+    width: 164px;
+  }
+
+  .qc-home-tile__value {
+    font-size: 48px;
+  }
+
+  .qc-home-risk {
+    width: 164px;
+    padding-left: 20px;
+  }
+
+  .qc-home-progress__big span {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 1180px) {
+  .qc-home-analysis,
+  .qc-home-analysis.has-period {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'period'
+      'top'
+      'defect';
   }
 
-  .qc-home-defect-analysis__row {
-    grid-template-columns: minmax(0, 1fr) auto 16px;
+  .qc-home-analysis:not(.has-period) {
     grid-template-areas:
-      'meta meta chevron'
-      'metric counts chevron';
+      'top'
+      'defect';
+  }
+}
+
+@media (max-width: 960px) {
+  .qc-home-defect-analysis__row {
+    grid-template-columns: 28px minmax(0, 1fr) auto 16px;
+    grid-template-areas:
+      'rank meta meta chevron'
+      'rank metric counts chevron';
     gap: 6px 12px;
-    padding: 10px 12px;
+    padding: 10px 14px;
   }
 
   .qc-home-defect-analysis__row.is-physician {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
     grid-template-areas:
-      'meta meta'
-      'metric counts';
+      'rank meta meta'
+      'rank metric counts';
+  }
+
+  .qc-home-defect-analysis__rank {
+    grid-area: rank;
   }
 
   .qc-home-defect-analysis__meta {
@@ -1113,62 +1155,33 @@ button.qc-home-defect-analysis__row.is-active:hover {
   .qc-home-defect-analysis__chevron {
     grid-area: chevron;
   }
-}
 
-@media (max-width: 1279px) {
-  .qc-home-analysis {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 1120px) {
-  .qc-home-metric__foot {
+  .qc-home-summary__main {
     flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
   }
 
-  .qc-home-metric__rate {
-    padding-bottom: 0;
-  }
-
-  .qc-home-metric__rate em {
-    align-self: flex-start;
-  }
-}
-
-@media (max-width: 1024px) {
-  .qc-home-overview {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 860px) {
-  .qc-home-metrics {
-    grid-template-columns: 1fr;
-  }
-
-  .qc-home-metric__foot {
+  .qc-home-shortcuts {
     flex-direction: row;
-    align-items: flex-end;
-    gap: 12px;
-  }
-
-  .qc-home-metric__rate {
-    padding-bottom: 5px;
-  }
-
-  .qc-home-metric__rate em {
-    align-self: flex-end;
-  }
-
-  .qc-home-metric + .qc-home-metric::before {
-    top: 0;
-    right: 24px;
-    bottom: auto;
-    left: 24px;
+    flex-wrap: wrap;
     width: auto;
-    height: 0.5px;
+  }
+}
+
+@media (max-width: 720px) {
+  .qc-home-summary__kpis {
+    flex-direction: column;
+  }
+
+  .qc-home-tile {
+    width: auto;
+    min-height: 120px;
+  }
+
+  .qc-home-risk {
+    width: auto;
+    padding: 12px 0 0;
+    border-top: 1px solid rgba(10, 45, 90, 0.08);
+    border-left: 0;
   }
 }
 
@@ -1178,40 +1191,29 @@ button.qc-home-defect-analysis__row.is-active:hover {
   }
 
   .qc-home-panel,
-  .qc-home-hero,
-  .qc-home-rings {
+  .qc-home-summary {
     padding: 16px;
   }
 
   .qc-home-defect-analysis__row {
-    grid-template-columns: minmax(0, 1fr) 16px;
+    grid-template-columns: 28px minmax(0, 1fr) 16px;
     grid-template-areas:
-      'meta chevron'
-      'metric chevron'
-      'counts chevron';
+      'rank meta chevron'
+      'rank metric chevron'
+      'rank counts chevron';
   }
 
   .qc-home-defect-analysis__row.is-physician {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: 28px minmax(0, 1fr);
     grid-template-areas:
-      'meta'
-      'metric'
-      'counts';
+      'rank meta'
+      'rank metric'
+      'rank counts';
   }
 
   .qc-home-defect-analysis__counts {
     justify-content: flex-start;
     flex-wrap: wrap;
-  }
-
-  .qc-home-health-list > div {
-    grid-template-columns: 34px minmax(0, 1fr);
-    gap: 2px 12px;
-  }
-
-  .qc-home-health-list dd {
-    grid-column: 2;
-    text-align: left;
   }
 }
 
@@ -1223,6 +1225,7 @@ button.qc-home-defect-analysis__row.is-active:hover {
   .qc-home-icon-button,
   .qc-home-shortcuts button,
   .qc-home-button,
+  .qc-home-progress__track i,
   button.qc-home-defect-analysis__row,
   .qc-home-defect-analysis__track i,
   .qc-home-defect-analysis__chevron {
@@ -1234,7 +1237,6 @@ button.qc-home-defect-analysis__row.is-active:hover {
   }
 
   .qc-home-shortcuts button:hover,
-  .qc-home-shortcuts .qc-home-shortcuts__primary:hover,
   .qc-home-button:hover,
   .qc-home-icon-button:active:not(:disabled),
   button.qc-home-defect-analysis__row:hover .qc-home-defect-analysis__chevron {
