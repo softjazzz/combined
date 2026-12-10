@@ -157,7 +157,25 @@
   line-height: 1.35;
 }
 
-/* 趋势：平滑面积曲线，列按钮叠在图上负责悬停、聚焦与选中 */
+.qc-period-kpi__chip {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(118, 128, 160, 0.1);
+  color: var(--mq-text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.qc-period-kpi__chip.is-danger {
+  background: rgba(242, 115, 106, 0.12);
+  color: #c43a43;
+}
+
+/* 趋势：光晕曲线，列按钮叠在图上负责悬停、聚焦与选中（选中列显示为玻璃竖胶囊） */
 .qc-period-trend {
   display: grid;
   gap: 10px;
@@ -195,21 +213,25 @@
 }
 
 .qc-period-legend__swatch {
-  width: 14px;
-  height: 3px;
-  border-radius: 2px;
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
 }
 
 .qc-period-legend__swatch--records {
-  background: var(--mq-brand-600);
+  background: linear-gradient(180deg, #7db5ff, #2f80ff);
 }
 
 .qc-period-legend__swatch--problem {
-  background: #d6455a;
+  background: linear-gradient(180deg, #ffa79c, #f2736a);
 }
 
 .qc-period-legend__swatch--events {
-  background: repeating-linear-gradient(90deg, #7a8bb0 0 4px, transparent 4px 7px);
+  height: 0;
+  border-top: 2px dashed #7a8bb0;
+  border-radius: 0;
 }
 
 .qc-period-chart {
@@ -219,6 +241,8 @@
 
 .qc-period-chart__svg {
   position: absolute;
+  z-index: 1;
+  pointer-events: none;
   top: 0;
   left: 0;
   width: 100%;
@@ -227,15 +251,14 @@
 }
 
 .qc-period-chart__grid line {
-  stroke: rgba(10, 45, 90, 0.07);
-  stroke-dasharray: 3 5;
+  stroke: rgba(10, 45, 90, 0.06);
+  stroke-dasharray: 2 6;
 }
 
 .qc-period-chart__problems {
-  stroke: #d6455a;
-  stroke-width: 2;
-  stroke-linecap: round;
-  opacity: 0.85;
+  stroke: #f2736a;
+  stroke-width: 1.5;
+  stroke-opacity: 0.7;
 }
 
 .qc-period-chart__events {
@@ -244,73 +267,86 @@
   stroke-dasharray: 4 4;
 }
 
+.qc-period-chart__halo {
+  stroke: rgba(10, 108, 255, 0.13);
+  stroke-width: 7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .qc-period-chart__dot,
-.qc-period-chart__guide,
-.qc-period-chart__bubble {
+.qc-period-chart__tip {
   position: absolute;
+  z-index: 2;
   pointer-events: none;
 }
 
 .qc-period-chart__dot {
-  width: 8px;
-  height: 8px;
-  margin: -4px 0 0 -4px;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border: 2px solid #2f80ff;
   border-radius: 50%;
-}
-
-.qc-period-chart__dot--problem {
-  border: 1.6px solid #d6455a;
   background: #ffffff;
 }
 
 .qc-period-chart__dot--active {
-  z-index: 2;
+  z-index: 3;
   width: 14px;
   height: 14px;
   margin: -7px 0 0 -7px;
-  border: 3px solid #ffffff;
-  background: var(--mq-brand-600);
+  border: 2.5px solid #ffffff;
+  background: #0a6cff;
   box-shadow:
-    0 0 0 6px rgba(10, 108, 255, 0.18),
-    0 4px 10px rgba(10, 108, 255, 0.5);
+    0 0 0 7px rgba(47, 128, 255, 0.16),
+    0 4px 10px rgba(10, 108, 255, 0.45);
 }
 
-.qc-period-chart__guide {
-  bottom: 30px;
-  width: 1px;
-  margin-left: -0.5px;
-  background: linear-gradient(180deg, rgba(10, 108, 255, 0), rgba(10, 108, 255, 0.45));
-}
-
-.qc-period-chart__bubble {
-  z-index: 3;
-  padding: 5px 12px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.88);
-  -webkit-backdrop-filter: blur(16px);
-  backdrop-filter: blur(16px);
+.qc-period-chart__tip {
+  z-index: 4;
+  min-width: 150px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.84);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
   box-shadow:
     inset 0 1px 0 #ffffff,
     0 0 0 1px rgba(255, 255, 255, 0.7),
-    0 8px 20px -8px rgba(20, 70, 160, 0.35);
+    0 14px 30px -12px rgba(20, 70, 160, 0.4);
   color: var(--mq-text-secondary);
   font-size: 12px;
   white-space: nowrap;
-  transform: translate(-50%, calc(-100% - 14px));
+  transform: translateX(26px);
 }
 
-.qc-period-chart__bubble.is-edge-end {
-  transform: translate(calc(-100% + 18px), calc(-100% - 14px));
+.qc-period-chart__tip.is-flip {
+  transform: translateX(calc(-100% - 26px));
 }
 
-.qc-period-chart__bubble.is-edge-start {
-  transform: translate(-18px, calc(-100% - 14px));
+.qc-period-chart__tip small {
+  color: var(--mq-text-tertiary);
+  font-size: 12px;
 }
 
-.qc-period-chart__bubble b {
+.qc-period-chart__tip-main b {
   color: var(--mq-text-primary);
-  font-size: 16px;
+  font-family: var(--mq-font-display);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
+}
+
+.qc-period-chart__tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.qc-period-chart__tip-row--muted {
+  color: var(--mq-text-tertiary);
 }
 
 .qc-period-chart__cols {
@@ -339,9 +375,35 @@
   transition: background-color 140ms ease;
 }
 
-.qc-period-col:hover:not(:disabled),
-.qc-period-col.is-selected {
-  background: linear-gradient(180deg, rgba(10, 108, 255, 0), rgba(10, 108, 255, 0.05));
+/* 选中列：窄玻璃竖胶囊，垫在曲线下方 */
+.qc-period-col::before {
+  position: absolute;
+  top: 6px;
+  bottom: 0;
+  left: 50%;
+  width: min(52px, 80%);
+  border-radius: 999px;
+  content: '';
+  opacity: 0;
+  transform: translateX(-50%);
+  transition: opacity 140ms ease;
+}
+
+.qc-period-col:hover:not(:disabled)::before {
+  background: rgba(255, 255, 255, 0.32);
+  opacity: 1;
+}
+
+.qc-period-col.is-selected::before {
+  background: rgba(255, 255, 255, 0.5);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.9),
+    0 8px 16px -8px rgba(20, 70, 160, 0.22);
+  opacity: 1;
+}
+
+.qc-period-col > span {
+  position: relative;
 }
 
 .qc-period-col:focus-visible {
@@ -370,12 +432,6 @@
 
 .qc-period-col__label {
   white-space: nowrap;
-}
-
-.qc-period-bar-detail {
-  color: var(--mq-text-tertiary);
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 .qc-period-state {

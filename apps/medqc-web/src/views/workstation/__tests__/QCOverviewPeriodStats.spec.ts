@@ -476,6 +476,37 @@ describe('QCOverviewView admin period stats integration', () => {
     wrapper.unmount()
   })
 
+  it('selects the latest bucket with completed records by default instead of an empty today', async () => {
+    const sparseTrend: QcHomePeriodStatsPayload['trend'] = [
+      { bucket: '2026-12-06', label: '12-06', latest_record_total: 0, completed_event_total: 0, problem_record_total: 0, defect_total: 0, is_today: false, is_future: false },
+      { bucket: '2026-12-07', label: '12-07', latest_record_total: 5, completed_event_total: 5, problem_record_total: 5, defect_total: 14, is_today: false, is_future: false },
+      { bucket: '2026-12-08', label: '12-08', latest_record_total: 0, completed_event_total: 0, problem_record_total: 0, defect_total: 0, is_today: false, is_future: false },
+      { bucket: '2026-12-10', label: '12-10', latest_record_total: 0, completed_event_total: 0, problem_record_total: 0, defect_total: 0, is_today: true, is_future: false },
+    ]
+    apiGetMock.mockImplementation((url: string) => {
+      if (url === '/api/v1/workstation/qc-home') return Promise.resolve(makeHomePayload())
+      if (url === '/api/v1/workstation/qc-home/period-stats') {
+        return Promise.resolve(makePeriodPayload('last_7d', { trend: sparseTrend }))
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    const wrapper = mountOverview()
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="period-trend-bucket-2026-12-07"]').classes()).toContain('is-selected')
+    expect(wrapper.get('[data-testid="period-trend-bucket-2026-12-10"]').classes()).not.toContain('is-selected')
+    const tip = wrapper.get('[data-testid="period-trend-detail"]').text()
+    expect(tip).toContain('5')
+    expect(tip).toContain('问题 5 份')
+    expect(tip).toContain('缺陷 14 处')
+
+    await wrapper.get('[data-testid="period-trend-bucket-2026-12-10"]').trigger('click')
+    expect(wrapper.get('[data-testid="period-trend-bucket-2026-12-10"]').classes()).toContain('is-selected')
+    expect(wrapper.get('[data-testid="period-trend-detail"]').text()).toContain('今日 2026-12-10')
+    wrapper.unmount()
+  })
+
   it('hides partial-failed note for restricted demo accounts', async () => {
     authState.user = { id: 'u-demo', roles: ['admin'], is_demo_account: true }
     authState.userRoles = ['admin']
