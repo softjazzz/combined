@@ -44,6 +44,14 @@ export interface ClinicalQcHomePhysicianItem {
   average_defect_count: number
 }
 
+/** 首页“高频问题”：单条规则判出确定问题的病历数（同一病历同一规则只计一次），按病历数降序。 */
+export interface ClinicalQcHomeRuleItem {
+  rule_id: string
+  rule_name: string
+  source_document: string
+  non_compliant_record_total: number
+}
+
 export interface ClinicalQcHomeProjection {
   scope: ClinicalQcHomeScope
   kpis: {
@@ -66,7 +74,7 @@ export interface ClinicalQcHomeProjection {
   priority_items: ClinicalQcHomePriorityItem[]
   department_distribution: ClinicalQcHomeDepartmentItem[]
   physician_distribution: ClinicalQcHomePhysicianItem[]
-  rule_family_distribution: unknown[]
+  rule_family_distribution: ClinicalQcHomeRuleItem[]
   trend: unknown | null
   comparison: unknown | null
 }

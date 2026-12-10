@@ -377,3 +377,63 @@ def test_home_record_loader_explicitly_uses_all_hospital_status(monkeypatch):
             "department": "内科",
         }
     ]
+
+
+def test_home_rule_distribution_counts_records_per_non_compliant_rule(monkeypatch):
+    """高频问题：同一病历同一规则只计一次；资料不足、未完成与技术异常不计入。"""
+
+    records = [_record(index) for index in range(1, 6)]
+    summaries = {
+        ("hospital-a", "patient-1", "visit-1"): {
+            **_ready(non_compliant=2),
+            "non_compliant_rule_ids": ["LX0609-01-01-01", "LX0609-01-02-01"],
+        },
+        ("hospital-a", "patient-2", "visit-2"): {
+            **_ready(non_compliant=1, data_gap=1),
+            "non_compliant_rule_ids": ["LX0609-01-01-01"],
+        },
+        # 只有资料不足，没有确定问题
+        ("hospital-a", "patient-3", "visit-3"): {**_ready(data_gap=2), "non_compliant_rule_ids": []},
+        ("hospital-a", "patient-4", "visit-4"): {"status": "technical_error"},
+        ("hospital-a", "patient-5", "visit-5"): {"status": "not_run"},
+    }
+    service = _service(monkeypatch, records, summaries)
+
+    distribution = service.get_home()["clinical_qc"]["rule_family_distribution"]
+
+    assert [(item["rule_id"], item["non_compliant_record_total"]) for item in distribution] == [
+        ("LX0609-01-01-01", 2),
+        ("LX0609-01-02-01", 1),
+    ]
+    first = distribution[0]
+    assert first["rule_name"] and first["rule_name"] != first["rule_id"]
+    assert first["source_document"]
+    assert "：" not in first["rule_name"]
+
+
+def test_home_rule_distribution_is_empty_without_rule_ids(monkeypatch):
+    """旧缓存摘要没有规则编号时返回空列表，不伪造数据。"""
+
+    service = _service(
+        monkeypatch,
+        [_record(1)],
+        {("hospital-a", "patient-1", "visit-1"): _ready(non_compliant=1)},
+    )
+
+    assert service.get_home()["clinical_qc"]["rule_family_distribution"] == []
+
+
+def test_summary_non_compliant_rule_ids_keep_only_confirmed_issues():
+    from app.services.custom_qc_workspace_service import _non_compliant_rule_ids
+
+    items = [
+        {"rule_id": "lx0609-01-01-01", "status": "non_compliant"},
+        {"rule_code": "LX0609-01-02-01", "status": "non_compliant"},
+        {"rule_id": "LX0609-01-01-01", "status": "non_compliant"},
+        {"rule_id": "LX0609-04-02-01", "status": "data_gap"},
+        {"rule_id": "LX0609-09-01-01", "status": "compliant"},
+        {"rule_id": "", "status": "non_compliant"},
+        "not-a-mapping",
+    ]
+
+    assert _non_compliant_rule_ids(items) == ["LX0609-01-01-01", "LX0609-01-02-01"]

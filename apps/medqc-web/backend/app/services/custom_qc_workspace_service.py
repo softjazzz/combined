@@ -2879,6 +2879,18 @@ class PreviousRecordResultConflict(Exception):
     """当前账号可核验的历史候选无法选出唯一轮次。"""
 
 
+def _non_compliant_rule_ids(items: Sequence[Any]) -> List[str]:
+    """摘要只保留判为确定问题的规则编号，供首页按规则统计病历数；不带结果正文。"""
+
+    return sorted({
+        _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+        for item in items
+        if isinstance(item, Mapping)
+        and _safe_text(item.get("status")) == "non_compliant"
+        and _safe_text(item.get("rule_id") or item.get("rule_code"))
+    })
+
+
 def _record_result_completed_at(job: Mapping[str, Any]) -> Optional[str]:
     value = job.get("finished_at")
     if isinstance(value, datetime):
@@ -6090,6 +6102,7 @@ class CustomQCWorkspaceService:
                             ),
                             "total_rule_count": len(visible_partial_items),
                             "status_counts": dict(sorted(status_counts.items())),
+                            "non_compliant_rule_ids": _non_compliant_rule_ids(visible_partial_items),
                             "data_origin": "saved_partial_task",
                             "job_id": selected_job_id,
                             "result_rule_scope": list(selected_job["result_rule_scope"]),
@@ -6314,6 +6327,7 @@ class CustomQCWorkspaceService:
             "completed_at": completed_at_value or None,
             "total_rule_count": len(visible_items),
             "status_counts": dict(sorted(status_counts.items())),
+            "non_compliant_rule_ids": _non_compliant_rule_ids(visible_items),
         }
         if include_items:
             rule_master_by_id = {
