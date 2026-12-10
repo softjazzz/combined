@@ -25,33 +25,28 @@
         }}</span>
       </div>
       <div class="record-compare-head-actions">
-        <div
-          v-if="canShowBuiltInPanoramaToggle"
-          class="record-compare-view-switch"
-          role="tablist"
-          aria-label="病历查看模式"
-        >
+        <template v-if="canShowBuiltInPanoramaToggle">
           <button
+            v-if="!panoramaMode"
             type="button"
-            role="tab"
-            :aria-selected="!panoramaMode"
-            :class="{ 'is-active': !panoramaMode }"
-            data-testid="workbench-tab-documents"
-            @click="panoramaMode = false"
-          >
-            文书原文对比
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="panoramaMode"
-            :class="{ 'is-active': panoramaMode }"
+            class="mq-btn mq-btn--primary record-compare-brief-btn"
             data-testid="workbench-tab-panorama"
             @click="panoramaMode = true"
           >
+            <MqIcon name="ai_brief" :size="16" />
             AI 速读
           </button>
-        </div>
+          <button
+            v-else
+            type="button"
+            class="mq-btn record-compare-brief-btn"
+            data-testid="workbench-tab-documents"
+            @click="panoramaMode = false"
+          >
+            <MqIcon name="back" :size="16" />
+            返回文书对比
+          </button>
+        </template>
         <div
           v-if="!documentOnly && !panoramaMode"
           class="record-compare-mobile-tabs"
@@ -622,6 +617,7 @@ import ReadonlyDischargePrescriptionTable, {
 } from '@/views/workstation-v4/customer-sample-validation/ReadonlyDischargePrescriptionTable.vue'
 import SingleRecordQcResultPanel from '@/views/workstation-v4/customer-sample-validation/SingleRecordQcResultPanel.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import MqIcon from '@/components/icons/MqIcon.vue'
 import {
   DISCHARGE_PRESCRIPTION_DOC_KEY,
   extractDischarge080102CompareContext,
@@ -2549,30 +2545,10 @@ defineExpose({
   gap: 8px;
   flex-wrap: wrap;
 }
-.record-compare-view-switch {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px;
-  border-radius: 11px;
-  background: rgba(118, 128, 160, 0.12);
-  gap: 2px;
-}
-.record-compare-view-switch button {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--mq-text-secondary);
-  font-size: 12.5px;
-  font-weight: 600;
-  padding: 5px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-.record-compare-view-switch button.is-active {
-  background: #ffffff;
-  color: var(--mq-text-primary);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
+.record-compare-brief-btn {
+  flex-shrink: 0;
+  height: 36px;
+  gap: 6px;
 }
 .record-compare-panorama-body {
   flex: 1 1 auto;

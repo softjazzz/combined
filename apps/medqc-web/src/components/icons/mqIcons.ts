@@ -167,6 +167,11 @@ export const MQ_ICONS = {
     { kind: 'stroke', d: 'M12 7.8v5' },
     { kind: 'dot', cx: 12, cy: 15.9, r: 0.95 },
   ],
+  /** AI 速读：四角星主体 + 右下小十字（模型生成内容的入口） */
+  ai_brief: [
+    { kind: 'body', d: 'M12 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z' },
+    { kind: 'line', d: 'M18.5 15.5v4M16.5 17.5h4' },
+  ],
   doc: [...PAPER],
   issue: [...PAPER, { kind: 'badge', mark: 'bang' }],
   data_gap: [...PAPER, { kind: 'badge', mark: 'question' }],

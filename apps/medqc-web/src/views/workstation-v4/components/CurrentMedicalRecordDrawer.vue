@@ -13,35 +13,28 @@
     <template #title>
       <div class="current-medical-record-drawer__title-bar">
         <ReadonlyMedicalRecordHeader :context="recordContext" />
-        <div
-          v-if="canOpenPanorama"
-          class="current-medical-record-drawer__mode-switch"
-          role="tablist"
-          aria-label="病历查看模式"
-        >
+        <template v-if="canOpenPanorama">
           <button
+            v-if="activeDrawerTab === 'documents'"
             type="button"
-            role="tab"
-            class="current-medical-record-drawer__mode-btn"
-            :class="{ 'is-active': activeDrawerTab === 'documents' }"
-            :aria-selected="activeDrawerTab === 'documents'"
-            data-testid="drawer-tab-documents"
-            @click="activeDrawerTab = 'documents'"
-          >
-            文书原文对比
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="current-medical-record-drawer__mode-btn"
-            :class="{ 'is-active': activeDrawerTab === 'panorama' }"
-            :aria-selected="activeDrawerTab === 'panorama'"
+            class="mq-btn mq-btn--primary current-medical-record-drawer__brief-btn"
             data-testid="drawer-tab-panorama"
             @click="activeDrawerTab = 'panorama'"
           >
+            <MqIcon name="ai_brief" :size="16" />
             AI 速读
           </button>
-        </div>
+          <button
+            v-else
+            type="button"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            data-testid="drawer-tab-documents"
+            @click="activeDrawerTab = 'documents'"
+          >
+            <MqIcon name="back" :size="16" />
+            返回文书对比
+          </button>
+        </template>
       </div>
     </template>
     <div
@@ -100,6 +93,7 @@
 import { Alert, Button, Drawer } from 'ant-design-vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import MqIcon from '@/components/icons/MqIcon.vue'
 import { useMinimumLoading } from '@/composables/useMinimumLoading'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
 import {
@@ -209,33 +203,10 @@ watch(
   min-width: 0;
 }
 
-.current-medical-record-drawer__mode-switch {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px;
-  border-radius: 12px;
-  background: rgba(118, 128, 160, 0.12);
-  gap: 2px;
+.current-medical-record-drawer__brief-btn {
   flex-shrink: 0;
-}
-
-.current-medical-record-drawer__mode-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--mq-text-secondary);
-  font-size: 13px;
-  font-weight: 600;
-  padding: 5px 13px;
-  border-radius: 9px;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.current-medical-record-drawer__mode-btn.is-active {
-  background: #ffffff;
-  color: var(--mq-text-primary);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
+  height: 36px;
+  gap: 6px;
 }
 
 .current-medical-record-drawer__panorama {
