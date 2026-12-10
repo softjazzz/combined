@@ -18,7 +18,7 @@ describe('失败任务的已保存结果和原因', () => {
     expect(wrapper.text()).toContain(retryLabel)
     expect(wrapper.text()).not.toContain('SECRET')
   })
-  it('无通知或信封也展示部分结果数量和模型传输错误', () => {
+  it('旧任务缺少权威计数时不以 items.length 推算已保存总数，仍保留失败明细', () => {
     const wrapper = mount(Summary, {
       props: {
         job: {
@@ -39,11 +39,104 @@ describe('失败任务的已保存结果和原因', () => {
         },
       },
     })
-    expect(wrapper.text()).toContain('已保存 1 条结果')
+    expect(wrapper.text()).toContain('任务执行失败')
+    expect(wrapper.text()).not.toContain('已保存 1 条结果')
     expect(wrapper.text()).toContain('model_transport_error')
     expect(wrapper.text()).toContain('R2')
     expect(wrapper.text()).toContain('evaluate_document')
     expect(wrapper.text()).not.toContain('合规 1')
+  })
+  it('94 份部分完成任务按权威计数分开展示病历、启用规则与确定问题，不误把 25 当总结果', () => {
+    const wrapper = mount(Summary, {
+      props: {
+        job: {
+          id: 'partial-94',
+          status: 'failed',
+          rule_code: 'LX0609',
+          rule_name: '合成',
+          scope: 'all',
+          total_records: 94,
+          items: Array.from({ length: 25 }, (_, i) => ({
+            rule_id: `LX0609-01-01-0${(i % 2) + 1}`,
+            status: 'non_compliant',
+            is_compliant: false,
+          })),
+          failed_records: Array.from({ length: 22 }, (_, i) => ({
+            rule_id: i < 16 ? 'LX0609-08-02-02' : 'LX0609-08-02-01',
+            reason_code: 'model_invalid_output',
+            error_category: 'model_output',
+            error_phase: 'evaluate_document',
+            retryable: false,
+          })),
+          summary: {
+            total_records: 94,
+            success_count: 74,
+            failed_count: 20,
+            issue_records: 21,
+            compliant_records: 0,
+            total_tokens: 0,
+            total_processing_time: 0,
+            execution_status: 'partial_failed',
+            complete_record_count: 74,
+            partial_record_count: 20,
+            customer_rule_count: 83,
+            execution_rule_count: 52,
+            executable_result_count: 4866,
+            completed_rule_count: 7780,
+            failed_rule_count: 22,
+            confirmed_issue_count: 25,
+            progress: { processed_records: 94, total_records: 94 },
+          },
+        },
+      },
+    })
+    expect(wrapper.text()).toContain('质控部分完成')
+    expect(wrapper.text()).toContain('已处理 94/94 份')
+    expect(wrapper.text()).toContain('74 份结果齐全')
+    expect(wrapper.text()).toContain('20 份部分完成')
+    expect(wrapper.text()).toContain('正式启用 52 条规则')
+    expect(wrapper.text()).toContain('应返回 4,888 个规则项')
+    expect(wrapper.text()).toContain('正式启用规则已返回 4,866 项')
+    expect(wrapper.text()).toContain('22 项未完成')
+    expect(wrapper.text()).toContain('确定问题 25 条')
+    expect(wrapper.text()).not.toContain('已保存 25 条结果')
+    expect(wrapper.text()).not.toContain('任务未完成，已保存的结果保留')
+    expect(wrapper.text()).not.toContain('7,780')
+  })
+  it('仅有暂停占位且 executable_result_count=0 时仍显示任务执行失败与 0 项有效结果', () => {
+    const wrapper = mount(Summary, {
+      props: {
+        job: {
+          id: 'paused-only',
+          status: 'failed',
+          rule_code: 'LX0609',
+          rule_name: '合成',
+          scope: 'all',
+          total_records: 1,
+          summary: {
+            total_records: 1,
+            success_count: 0,
+            failed_count: 1,
+            issue_records: 0,
+            compliant_records: 0,
+            total_tokens: 0,
+            total_processing_time: 0,
+            execution_status: 'partial_failed',
+            complete_record_count: 0,
+            partial_record_count: 1,
+            execution_rule_count: 52,
+            executable_result_count: 0,
+            completed_rule_count: 31,
+            failed_rule_count: 52,
+          },
+        },
+      },
+    })
+    expect(wrapper.text()).toContain('任务执行失败')
+    expect(wrapper.text()).toContain('正式启用规则已返回 0 项，尚无有效结果')
+    expect(wrapper.text()).toContain('52 项未完成')
+    expect(wrapper.text()).not.toContain('质控部分完成')
+    expect(wrapper.text()).not.toContain('31')
   })
   it('没有规则结果时展示取材错误，不伪装模型错误', () => {
     const wrapper = mount(Summary, {
@@ -74,7 +167,7 @@ describe('失败任务的已保存结果和原因', () => {
     })
     expect(wrapper.text()).toContain('uncaptured_material_columns')
     expect(wrapper.text()).toContain('材料列信息缺失')
-    expect(wrapper.text()).toContain('已保存 0 条结果')
+    expect(wrapper.text()).toContain('任务执行失败')
   })
   it('不展示原始异常文本或推断未知根因', () => {
     const wrapper = mount(Summary, { props: { job: { id: 'unknown', status: 'failed',

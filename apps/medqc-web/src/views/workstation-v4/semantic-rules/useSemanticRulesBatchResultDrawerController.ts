@@ -17,8 +17,10 @@ import type {
 import {
   evaluateSichuanRuleForVisit,
   getSichuanWorkspaceBatchJobRecordIdentities,
+  getSichuanWorkspaceBatchJobRecordResult,
   getSichuanWorkspaceBatchJobResultTrace,
   type BatchJobRecordIdentity,
+  type BatchJobRecordResultPayload,
 } from '@/services/sichuan-rule-workspace-service'
 import {
   buildReviewRecords,
@@ -39,10 +41,15 @@ import {
   mapBatchJobToStructuredQC,
 } from '@/views/workstation-v4/utils/structuredQc'
 import {
+  formatBatchCount,
+  getBatchJobPartialCompletionMessage,
   isBatchJobAutoRetryRecovered,
   isBatchJobCancelable,
+  isBatchJobPartialCompleted,
   isBatchJobPollingActive,
   getBatchJobRetryMessage,
+  resolveBatchJobDisplayStatus,
+  resolveBatchJobSummaryCounts,
 } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 import BatchResultOverview from '@/views/workstation-v4/semantic-rules/components/BatchResultOverview.vue'
 import BatchResultTraceModal from '@/views/workstation-v4/semantic-rules/components/BatchResultTraceModal.vue'
@@ -2007,6 +2014,9 @@ export function useSemanticRulesBatchResultDrawerController(
       : `${entries.length} 份病历映射到 ${uniqueRules.size} 条底层执行规则。${sample}${suffix}`
   })
 
+  const batchJobSummaryCounts = computed(() => resolveBatchJobSummaryCounts(props.batchJobDetail))
+  const batchJobDisplayStatus = computed(() => resolveBatchJobDisplayStatus(props.batchJobDetail))
+
   const luxianStatusDistribution = computed(() => {
     const counts = new Map<string, number>()
     const sourceItems = canonicalLuxianIssueSourceItems.value
@@ -2015,6 +2025,10 @@ export function useSemanticRulesBatchResultDrawerController(
       if (!key) return
       counts.set(key, Number(counts.get(key) || 0) + 1)
     })
+    const authoritativeIssues = batchJobSummaryCounts.value.confirmedIssueCount
+    if (authoritativeIssues !== null) {
+      counts.set('non_compliant', authoritativeIssues)
+    }
     return LUXIAN_0609_STATUS_ORDER
       .filter((key) => !confirmedResultsOnly.value || key === 'non_compliant')
       .map((key) => ({
@@ -2111,12 +2125,24 @@ export function useSemanticRulesBatchResultDrawerController(
 
   const resultReviewOverviewModel = computed(() => {
     if (!showResultReviewOverview.value) return null
-    const status = props.batchJobDetail?.status || 'queued'
+    const detail = props.batchJobDetail
+    const status = detail?.status || 'queued'
+    const normalized = String(status).trim().toLowerCase()
+    const displayStatus = batchJobDisplayStatus.value
+    const useDerivedStatus =
+      normalized === 'failed' &&
+      (isBatchJobPartialCompleted(detail) ||
+        isBatchJobAutoRetryRecovered(detail) ||
+        isBatchJobPollingActive(detail))
     return {
       title: resultReviewOverviewTitle.value,
       confirmedResultsOnly: confirmedResultsOnly.value,
-      statusClass: props.getBatchJobStatusTagClass(status),
-      statusText: props.getBatchJobStatusText(status),
+      statusClass: useDerivedStatus
+        ? displayStatus.className
+        : props.getBatchJobStatusTagClass(status),
+      statusText: useDerivedStatus
+        ? displayStatus.label
+        : props.getBatchJobStatusText(status),
       createdAtText: props.batchJobDetail?.created_at
         ? props.formatDateTime(props.batchJobDetail.created_at)
         : '',
@@ -2136,6 +2162,84 @@ export function useSemanticRulesBatchResultDrawerController(
   })
 
   // ---- 客户视图（2026-10-23 改版）：病历标识回查 + 按病历、按章节的结果模型 ----
+  type LoadedBatchRecordResult = BatchJobRecordResultPayload & {
+    reviewItems: ReviewItem[]
+  }
+  const activeCustomerRecordRef = ref('')
+  const loadedBatchRecordResults = ref<Map<string, LoadedBatchRecordResult>>(new Map())
+  const activeBatchRecordLoading = ref(false)
+  const activeBatchRecordError = ref('')
+  let recordResultRequestSeq = 0
+
+  const activeBatchRecordResult = computed<LoadedBatchRecordResult | null>(() => {
+    const jobId = String(props.batchJobDetail?.id || '').trim()
+    const recordRef = activeCustomerRecordRef.value
+    if (!jobId || !recordRef) return null
+    const loaded = loadedBatchRecordResults.value.get(`${jobId}|${recordRef}`) || null
+    if (!loaded || loaded.job_id !== jobId || loaded.record_ref !== recordRef) return null
+    return loaded
+  })
+
+  async function handleSelectCustomerReviewRecord(recordKey: string) {
+    const normalizedRecordRef = String(recordKey || '').trim()
+    const jobId = String(props.batchJobDetail?.id || '').trim()
+    activeCustomerRecordRef.value = normalizedRecordRef
+    activeBatchRecordError.value = ''
+    if (!normalizedRecordRef || !jobId || !isLuxian0609BatchJob.value) {
+      activeBatchRecordLoading.value = false
+      return
+    }
+    const cacheKey = `${jobId}|${normalizedRecordRef}`
+    if (loadedBatchRecordResults.value.has(cacheKey)) {
+      activeBatchRecordLoading.value = false
+      return
+    }
+    const seq = ++recordResultRequestSeq
+    activeBatchRecordLoading.value = true
+    try {
+      const response = await getSichuanWorkspaceBatchJobRecordResult(jobId, normalizedRecordRef)
+      if (
+        seq !== recordResultRequestSeq ||
+        String(props.batchJobDetail?.id || '').trim() !== jobId ||
+        activeCustomerRecordRef.value !== normalizedRecordRef
+      ) {
+        return
+      }
+      if (!response.success || !response.data) {
+        activeBatchRecordError.value = response.message || '当前任务的单病历结果读取失败'
+        return
+      }
+      const payload = response.data
+      if (payload.job_id !== jobId || payload.record_ref !== normalizedRecordRef) {
+        activeBatchRecordError.value = '返回结果与所选病例或当前任务不一致'
+        return
+      }
+      const reviewItems = (payload.items || [])
+        .filter((item) => item.internal_only !== true)
+        .filter(visibleForResultViewer)
+        .map(toCustomerReviewItem)
+      const next = new Map(loadedBatchRecordResults.value)
+      next.set(cacheKey, {
+        ...payload,
+        reviewItems,
+      })
+      loadedBatchRecordResults.value = next
+    } catch (error) {
+      if (
+        seq === recordResultRequestSeq &&
+        String(props.batchJobDetail?.id || '').trim() === jobId &&
+        activeCustomerRecordRef.value === normalizedRecordRef
+      ) {
+        activeBatchRecordError.value =
+          error instanceof Error ? error.message : '当前任务的单病历结果读取失败'
+      }
+    } finally {
+      if (seq === recordResultRequestSeq) {
+        activeBatchRecordLoading.value = false
+      }
+    }
+  }
+
   let recordIdentityJobId = ''
   watch(
     () => [props.open, props.batchJobDetail?.id, isLuxian0609BatchJob.value] as const,
@@ -2143,6 +2247,11 @@ export function useSemanticRulesBatchResultDrawerController(
       const normalizedJobId = String(jobId || '')
       if (!open || !normalizedJobId || !isLuxian || recordIdentityJobId === normalizedJobId) return
       recordIdentityJobId = normalizedJobId
+      recordResultRequestSeq += 1
+      activeCustomerRecordRef.value = ''
+      activeBatchRecordLoading.value = false
+      activeBatchRecordError.value = ''
+      loadedBatchRecordResults.value = new Map()
       recordIdentities.value = new Map()
       const result = await getSichuanWorkspaceBatchJobRecordIdentities(normalizedJobId)
       if (recordIdentityJobId !== normalizedJobId) return
@@ -2183,6 +2292,9 @@ export function useSemanticRulesBatchResultDrawerController(
             recordKey: resolveIssueRecordKey,
             toReviewItem: toCustomerReviewItem,
             identities: recordIdentities.value,
+            failedRecordRefs: (props.batchJobDetail?.failed_records || [])
+              .map((failure) => String(failure.record_ref || '').trim())
+              .filter(Boolean),
           },
         )
       : [],
@@ -2463,35 +2575,40 @@ export function useSemanticRulesBatchResultDrawerController(
       }
     }
     if (status === 'failed') {
+      const counts = batchJobSummaryCounts.value
       if (isBatchJobAutoRetryRecovered(detail)) {
-        const completedCount = Number(
-          detail.summary?.completed_rule_count || detail.items?.length || 0,
-        )
-        const failedCount = Number(
-          detail.summary?.failed_rule_count || detail.failed_records?.length || 0,
-        )
+        const returnedCount = counts.executableResultCount ?? counts.completedRuleCount
+        const failedCount = counts.failedRuleCount ?? detail.failed_records?.length ?? 0
+        const returnedDesc =
+          returnedCount !== null
+            ? `首次执行保留 ${formatBatchCount(returnedCount)} 项规则结果，`
+            : '首次执行结果已保留，'
         return {
           tone: 'completed',
           title: '任务已完成（失败项已自动补跑恢复）',
-          description: `首次执行保留 ${completedCount} 项有效结果，另有 ${failedCount} 项已自动补跑完成。${getBatchJobRetryMessage(detail)}`,
+          description: `${returnedDesc}另有 ${formatBatchCount(failedCount)} 项已自动补跑完成。${getBatchJobRetryMessage(detail)}`,
           meta,
           pulse: false,
         }
       }
-      const executionStatus = String(detail.summary?.execution_status || '')
-        .trim()
-        .toLowerCase()
-      if (executionStatus === 'partial_failed') {
-        const completedCount = Number(
-          detail.summary?.completed_rule_count || detail.items?.length || 0,
-        )
-        const failedCount = Number(
-          detail.summary?.failed_rule_count || detail.failed_records?.length || 0,
-        )
+      if (isBatchJobPartialCompleted(detail)) {
+        return {
+          tone: 'warning',
+          title: '质控部分完成',
+          description: getBatchJobPartialCompletionMessage(detail),
+          meta,
+          pulse: false,
+        }
+      }
+      if (counts.executableResultCount === 0) {
+        const failedPart =
+          counts.failedRuleCount !== null && counts.failedRuleCount > 0
+            ? `，${formatBatchCount(counts.failedRuleCount)} 项未完成`
+            : ''
         return {
           tone: 'failed',
-          title: '任务部分执行失败，有效结果已保留',
-          description: `已保留 ${completedCount} 项有效结果，另有 ${failedCount} 项模型执行失败。${getBatchJobRetryMessage(detail)}`,
+          title: '任务执行失败',
+          description: `正式启用规则已返回 0 项，尚无有效结果${failedPart}。`,
           meta,
           pulse: false,
         }
@@ -2528,18 +2645,22 @@ export function useSemanticRulesBatchResultDrawerController(
     return Array.isArray(detail?.failed_records) ? detail.failed_records : []
   })
 
-  const partialFailureSummary = computed(() => ({
-    completedCount: Number(
-      props.batchJobDetail?.summary?.completed_rule_count ||
-        props.batchJobDetail?.items?.length ||
-        0,
-    ),
-    failedCount: Number(
-      props.batchJobDetail?.summary?.failed_rule_count || partialFailureItems.value.length || 0,
-    ),
-  }))
+  const partialFailureSummary = computed(() => {
+    const counts = batchJobSummaryCounts.value
+    return {
+      executableResultCount: counts.executableResultCount,
+      completedCount: counts.executableResultCount ?? counts.completedRuleCount,
+      failedCount: counts.failedRuleCount ?? partialFailureItems.value.length,
+    }
+  })
 
-  const failedRuleRetryMessage = computed(() => getBatchJobRetryMessage(props.batchJobDetail))
+  const failedRuleRetryMessage = computed(() => {
+    const detail = props.batchJobDetail
+    if (isBatchJobPartialCompleted(detail) && !detail?.summary?.automatic_failed_rule_retry) {
+      return '未返回自动补跑计划，请查看失败原因。'
+    }
+    return getBatchJobRetryMessage(detail)
+  })
 
   const primarySummaryCards = computed(() => {
     const summary = props.batchJobDetail?.summary
@@ -3367,9 +3488,15 @@ export function useSemanticRulesBatchResultDrawerController(
   })
 
   return {
+    activeBatchRecordError,
+    activeBatchRecordLoading,
+    activeBatchRecordResult,
+    batchJobDisplayStatus,
     confirmedResultsOnly,
     failureRecordLabel,
+    formatBatchCount,
     handleMoreMenuClick,
+    handleSelectCustomerReviewRecord,
     customerReviewRecords,
     customerTopIssueRules,
     recordIdentities,

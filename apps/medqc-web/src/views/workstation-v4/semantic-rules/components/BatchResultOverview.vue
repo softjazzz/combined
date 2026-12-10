@@ -77,13 +77,13 @@ const props = defineProps<{
   model: BatchResultOverviewModel | null
 }>()
 
-// 任务状态类名沿用父组件旧的 tailwind 取值；这里只映射为 v7.1 状态胶囊色调。
+// 任务状态类名兼容旧 tailwind 与 v7.1 is-* 取值，统一映射为状态胶囊色调。
 const statusTone = computed(() => {
   const value = props.model?.statusClass || ''
-  if (/emerald|completed/.test(value)) return 'success'
-  if (/rose|failed/.test(value)) return 'danger'
-  if (/blue|running/.test(value)) return 'info'
-  if (/slate|canceled/.test(value)) return 'neutral'
+  if (/emerald|completed|success/.test(value)) return 'success'
+  if (/rose|failed|danger/.test(value)) return 'danger'
+  if (/blue|running|info/.test(value)) return 'info'
+  if (/slate|canceled|muted|neutral/.test(value)) return 'neutral'
   return 'warning'
 })
 

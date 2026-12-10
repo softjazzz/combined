@@ -50,9 +50,10 @@ def build_batch_job_record_identities(
     ``case_refs`` 优先取自正式结果信封（生成 record_ref 的同一来源）；缺省时退回任务筛选条件。
     """
 
-    case_refs = list(dict.fromkeys(case_refs or ()))[:MAX_IDENTITY_RECORDS] or _job_case_refs(job)
-    if not case_refs:
+    merged_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))[:MAX_IDENTITY_RECORDS]
+    if not merged_refs:
         return []
+    case_refs = merged_refs
     key = hmac_key or customer_safe_projection_key()
     records = collect_records(
         scope="all", department=None, doctor=None, date_field="admission", start_date=None,

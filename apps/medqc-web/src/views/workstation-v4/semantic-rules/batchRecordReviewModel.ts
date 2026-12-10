@@ -81,6 +81,7 @@ export type ReviewRecord = {
   admissionDate: string
   dischargeDate: string
   counts: Record<ReviewStatusKey, number>
+  failedCount: number
   items: ReviewItem[]
 }
 
@@ -127,9 +128,22 @@ export function buildReviewRecords<T>(
     recordKey: (item: T) => string
     toReviewItem: (item: T) => ReviewItem
     identities: Map<string, BatchJobRecordIdentity>
+    failedRecordRefs?: readonly string[]
   },
 ): ReviewRecord[] {
   const grouped = new Map<string, ReviewItem[]>()
+  // 先用本轮已授权病例范围建立完整入口，避免仅含确定问题的 items 投影挡住零问题病例。
+  for (const recordRef of options.identities.keys()) {
+    const key = String(recordRef || '').trim()
+    if (key && !grouped.has(key)) grouped.set(key, [])
+  }
+  const failedCounts = new Map<string, number>()
+  for (const rawRef of options.failedRecordRefs || []) {
+    const key = String(rawRef || '').trim()
+    if (!key) continue
+    if (!grouped.has(key)) grouped.set(key, [])
+    failedCounts.set(key, (failedCounts.get(key) || 0) + 1)
+  }
   for (const item of items) {
     const key = options.recordKey(item)
     if (!grouped.has(key)) grouped.set(key, [])
@@ -150,6 +164,7 @@ export function buildReviewRecords<T>(
       admissionDate: formatDate(identity?.admission_date || ''),
       dischargeDate: formatDate(identity?.discharge_date || ''),
       counts,
+      failedCount: failedCounts.get(key) || 0,
       items: reviewItems,
     }
   })

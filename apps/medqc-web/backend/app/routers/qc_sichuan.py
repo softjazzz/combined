@@ -4560,7 +4560,7 @@ async def get_workspace_batch_job_record_identities(
         case_refs=case_refs,
     )
     if _is_batch_job_super_admin(current_user):
-        resolved_refs = list(dict.fromkeys(case_refs or ())) or _job_case_refs(job)
+        resolved_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))
         projection_key = customer_safe_projection_key()
         coords_by_record_ref = {
             keyed_ref("rec", ref.as_key(), hmac_key=projection_key): ref.as_dict()
@@ -4576,6 +4576,90 @@ async def get_workspace_batch_job_record_identities(
     return success_response(
         data={"items": identities},
         message="获取病历标识成功",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.get("/workspace/batch-jobs/{job_id}/records/{record_ref}/result")
+async def get_workspace_batch_job_record_result(
+    request: Request,
+    job_id: str,
+    record_ref: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """按指定历史批量任务与安全病例引用读取本轮单病历已保存结果，绝不静默回退其他轮次。"""
+    from ..services.qc_workspace.batch_record_identity import (
+        MAX_IDENTITY_RECORDS,
+        _job_case_refs,
+    )
+    from ..services.qc_workspace.canonical_result_store import keyed_ref
+
+    normalized_record_ref = str(record_ref or "").strip()
+    if not normalized_record_ref:
+        raise HTTPException(status_code=404, detail="该任务中不存在指定病历")
+
+    workspace = _sichuan_workspace_service()
+    owner_filter = _batch_job_owner_filter(current_user)
+    job = await run_in_threadpool(
+        workspace.get_batch_job,
+        job_id=job_id,
+        created_by=owner_filter,
+    )
+    if not job:
+        job = await run_in_threadpool(
+            _resolve_shared_sample_pool_latest_job,
+            workspace=workspace,
+            job_id=job_id,
+            current_user=current_user,
+        )
+    if not _is_workspace_batch_job(job):
+        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
+
+    resolved_job_id = str(job.get("id") or job_id)
+    case_refs = await run_in_threadpool(
+        workspace.list_record_result_case_refs,
+        job_id=resolved_job_id,
+    )
+    merged_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))[
+        :MAX_IDENTITY_RECORDS
+    ]
+    projection_key = customer_safe_projection_key()
+    matched_ref = next(
+        (
+            ref
+            for ref in merged_refs
+            if keyed_ref("rec", ref.as_key(), hmac_key=projection_key) == normalized_record_ref
+        ),
+        None,
+    )
+    if matched_ref is None:
+        raise HTTPException(status_code=404, detail="该任务中不存在指定病历")
+
+    try:
+        result = await run_in_threadpool(
+            workspace.get_batch_job_luxian_0609_record_result,
+            job=job,
+            ref=matched_ref,
+            projection_key=projection_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="批量质控单病历结果不完整，无法安全展示",
+        ) from exc
+
+    if str(result.get("state") or "") != "ready":
+        raise HTTPException(status_code=404, detail="该病历在当前任务中暂无可查看的已保存结果")
+
+    if _is_restricted_demo_account(current_user):
+        result = {
+            **result,
+            "items": [item for item in (result.get("items") or []) if _is_confirmed_issue_item(item)],
+        }
+
+    return success_response(
+        data=result,
+        message="获取当前任务的单病历质控结果成功",
         trace_id=get_trace_id(request),
     )
 

@@ -6686,6 +6686,227 @@ class CustomQCWorkspaceService:
             require_donghua_proof=require_donghua_proof,
         )
 
+    def get_batch_job_luxian_0609_record_result(
+        self,
+        *,
+        job: Dict[str, Any],
+        ref: CaseRef,
+        projection_key: Optional[str] = None,
+        session_factory: Optional[Callable[[], Session]] = None,
+    ) -> Dict[str, Any]:
+        """严格按指定 batch job 与病例三键只读返回本轮已保存结果，绝不回退到其他轮次。"""
+
+        from .qc_workspace.canonical_result_store import (
+            CanonicalResultStore,
+            activate_task_reference_catalogs,
+            envelope_item_from_rule_result,
+            keyed_ref,
+        )
+        from .qc_workspace.case_ledger import normalized_item_status
+        from .qc_workspace.partial_record_read import (
+            read_saved_partial_record,
+            saved_record_rule_scope,
+        )
+
+        resolved_job_id = _safe_text(job.get("id"))
+        if not resolved_job_id or not all(ref):
+            return {"state": "not_found"}
+
+        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+        summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
+        rule_set_key = (
+            _safe_text(
+                filters.get("rule_set_key")
+                or summary.get("rule_set_key")
+                or job.get("rule_set_key")
+                or LUXIAN_0609_RULE_SET_KEY
+            )
+            or LUXIAN_0609_RULE_SET_KEY
+        )
+        rule_set_version = (
+            _safe_text(
+                filters.get("rule_set_version")
+                or summary.get("rule_set_version")
+                or job.get("rule_set_version")
+                or RULE_SET_VERSION
+            )
+            or RULE_SET_VERSION
+        )
+        key = projection_key or customer_safe_projection_key()
+        record_ref = keyed_ref("rec", ref.as_key(), hmac_key=key)
+
+        try:
+            expected_rules = [
+                _safe_text(rule_id).upper()
+                for rule_id in saved_record_rule_scope(filters, ref)
+                if _safe_text(rule_id)
+                and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            ]
+        except ValueError:
+            expected_rules = []
+
+        paused_or_gate_ids = {
+            _safe_text(rule_id).upper()
+            for rule_id in (
+                *(filters.get("paused_customer_rule_ids") or ()),
+                *(filters.get("gate_only_customer_rule_ids") or ()),
+            )
+            if _safe_text(rule_id)
+        }
+
+        envelope: Dict[str, Any] = {}
+        if getattr(self, "_record_result_envelope_table", None) is not None:
+            session = (session_factory or _session)()
+            try:
+                envelope = CanonicalResultStore(self._record_result_envelope_table).load_selected(
+                    session,
+                    root_job_id=resolved_job_id,
+                    institute_id=ref.institute_id,
+                    patient_id=ref.patient_id,
+                    visit_id=ref.visit_id,
+                    rule_set_key=rule_set_key,
+                    rule_set_version=rule_set_version,
+                )
+            finally:
+                session.close()
+
+        items: List[Dict[str, Any]] = []
+        failed_rule_ids: List[str] = []
+        failed_rules: List[Dict[str, Any]] = []
+        data_origin = ""
+        execution_status = ""
+
+        if envelope:
+            data_origin = "canonical_result_envelope"
+            execution_status = "completed"
+            items = [
+                {**dict(item), "record_ref": record_ref}
+                for item in (envelope.get("items") or [])
+                if isinstance(item, dict)
+                and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            ]
+        else:
+            job_status = _safe_text(job.get("status")).lower()
+            job_execution_status = _safe_text(summary.get("execution_status")).lower()
+            if job_status != "failed" or job_execution_status != "partial_failed":
+                return {"state": "not_found"}
+            raw_items = job.get("items") if isinstance(job.get("items"), list) else []
+            raw_failures = job.get("failed_records") if isinstance(job.get("failed_records"), list) else []
+            has_case_items = any(
+                isinstance(item, Mapping) and CaseRef.from_mapping(item) == ref
+                for item in raw_items
+            )
+            has_case_failures = any(
+                isinstance(failure, Mapping) and CaseRef.from_mapping(failure) == ref
+                for failure in raw_failures
+            )
+            if not has_case_items and not has_case_failures:
+                return {"state": "not_found"}
+            strict_expected_rules = saved_record_rule_scope(filters, ref)
+            expected_rules = [
+                _safe_text(rule_id).upper()
+                for rule_id in strict_expected_rules
+                if _safe_text(rule_id)
+                and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            ]
+            with activate_task_reference_catalogs(filters, ref.institute_id):
+                partial = read_saved_partial_record(
+                    summary=summary,
+                    items=raw_items,
+                    failures=raw_failures,
+                    ref=ref,
+                    expected_rules=strict_expected_rules,
+                    projection_key=key,
+                    projector=lambda item: envelope_item_from_rule_result(item, hmac_key=key),
+                )
+            data_origin = "saved_partial_task"
+            execution_status = _safe_text(partial.get("execution_status")) or "partial_failed"
+            items = [
+                {**dict(item), "record_ref": record_ref}
+                for item in (partial.get("items") or [])
+                if isinstance(item, dict)
+                and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            ]
+            failed_rule_ids = [
+                _safe_text(rule_id).upper()
+                for rule_id in (partial.get("failed_rule_ids") or [])
+                if _safe_text(rule_id)
+            ]
+            failure_by_rule: Dict[str, Dict[str, Any]] = {}
+            for row in raw_failures:
+                if not isinstance(row, dict) or CaseRef.from_mapping(row) != ref:
+                    continue
+                rid = _safe_text(row.get("rule_id") or row.get("rule_code")).upper()
+                if rid and rid not in failure_by_rule:
+                    failure_by_rule[rid] = row
+            failed_rules = [
+                {
+                    "rule_id": rule_id,
+                    **(_safe_failed_task_diagnostic(failure_by_rule[rule_id]) if rule_id in failure_by_rule else {}),
+                }
+                for rule_id in failed_rule_ids
+            ]
+
+        delivered_rule_ids = {
+            _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+            for item in items
+            if _safe_text(item.get("rule_id") or item.get("rule_code"))
+        }
+        missing_rule_ids = [
+            rule_id for rule_id in expected_rules if rule_id not in delivered_rule_ids
+        ]
+        expected_rule_count = len(expected_rules) if expected_rules else (len(items) + len(failed_rule_ids))
+        executable_result_count = sum(
+            1 for item in items if normalized_item_status(item) not in {"", "not_executed"}
+        )
+        paused_placeholder_count = sum(
+            1 for item in items if normalized_item_status(item) == "not_executed"
+        )
+        confirmed_issue_count = sum(
+            1 for item in items if normalized_item_status(item) == "non_compliant"
+        )
+        if expected_rules and paused_or_gate_ids:
+            execution_rule_count = sum(1 for rule_id in expected_rules if rule_id not in paused_or_gate_ids)
+        else:
+            execution_rule_count = (
+                _to_int(
+                    summary.get("execution_rule_count")
+                    or filters.get("execution_rule_count")
+                    or job.get("execution_rule_count")
+                )
+                or max(0, expected_rule_count - paused_placeholder_count)
+            )
+        is_complete = (
+            execution_status == "completed"
+            and not failed_rule_ids
+            and not missing_rule_ids
+        )
+        return {
+            "schema_version": "lx0609-single-record-result-v1",
+            "state": "ready",
+            "data_origin": data_origin,
+            "record_ref": record_ref,
+            "job_id": resolved_job_id,
+            "rule_set_key": rule_set_key,
+            "rule_set_version": rule_set_version,
+            "items": items,
+            "expected_rule_count": expected_rule_count,
+            "execution_rule_count": execution_rule_count,
+            "result_rule_count": len(items),
+            "completed_rule_count": len(items),
+            "executable_result_count": executable_result_count,
+            "paused_placeholder_count": paused_placeholder_count,
+            "confirmed_issue_count": confirmed_issue_count,
+            "is_complete": is_complete,
+            "execution_status": execution_status,
+            "missing_rule_ids": missing_rule_ids,
+            "failed_rule_ids": failed_rule_ids,
+            "failed_rule_count": len(failed_rule_ids),
+            "failed_rules": failed_rules,
+        }
+
     @staticmethod
     def _result_item_belongs_to_record(item: Dict[str, Any], record_id: str) -> bool:
         """只接受原始结果明确携带的病历标识，禁止按文本或相似内容关联。"""
