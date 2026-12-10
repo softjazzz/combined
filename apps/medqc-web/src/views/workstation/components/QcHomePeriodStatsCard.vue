@@ -121,9 +121,15 @@
           <strong class="qc-period-kpi__value">
             {{ stats.kpis.problem_record_total }}<small>份</small>
           </strong>
-          <span class="qc-period-kpi__meta">
-            {{ stats.kpis.qc_record_total > 0 ? `问题率 ${formatOneDecimal(stats.kpis.problem_rate)}%` : '暂无完成病历' }}
-          </span>
+          <span
+            v-if="stats.kpis.qc_record_total > 0"
+            class="qc-period-kpi__chip"
+            :class="{ 'is-danger': stats.kpis.problem_record_total > 0 }"
+          >问题率 {{ formatOneDecimal(stats.kpis.problem_rate) }}%</span>
+          <span
+            v-else
+            class="qc-period-kpi__meta"
+          >暂无完成病历</span>
         </div>
 
         <div
@@ -195,11 +201,11 @@
           <div class="qc-period-legend">
             <span class="qc-period-legend__item">
               <i class="qc-period-legend__swatch qc-period-legend__swatch--records" />
-              最新完成病历
+              完成病历
             </span>
             <span class="qc-period-legend__item">
               <i class="qc-period-legend__swatch qc-period-legend__swatch--problem" />
-              确定问题
+              其中确定问题
             </span>
             <span
               v-if="hasRerunDelta"
@@ -211,7 +217,7 @@
           </div>
         </div>
 
-        <!-- 平滑面积曲线：蓝色为最新完成病历，红线为确定问题病历；未到的时段不画线 -->
+        <!-- 光晕曲线：蓝色为最新完成病历，其下珊瑚色面积为其中的确定问题病历；未到的时段不画线 -->
         <div class="qc-period-chart">
           <svg
             class="qc-period-chart__svg"
@@ -229,13 +235,36 @@
               >
                 <stop
                   offset="0"
-                  stop-color="#0a6cff"
-                  stop-opacity="0.26"
+                  stop-color="#3a8dff"
+                  stop-opacity="0.32"
+                />
+                <stop
+                  offset="0.7"
+                  stop-color="#3a8dff"
+                  stop-opacity="0.06"
                 />
                 <stop
                   offset="1"
-                  stop-color="#0a6cff"
+                  stop-color="#3a8dff"
                   stop-opacity="0"
+                />
+              </linearGradient>
+              <linearGradient
+                :id="`${chartId}-problem`"
+                x1="0"
+                y1="0"
+                x2="0"
+                y2="1"
+              >
+                <stop
+                  offset="0"
+                  stop-color="#ff8a7e"
+                  stop-opacity="0.55"
+                />
+                <stop
+                  offset="1"
+                  stop-color="#ff8a7e"
+                  stop-opacity="0.08"
                 />
               </linearGradient>
               <linearGradient
@@ -247,7 +276,7 @@
               >
                 <stop
                   offset="0"
-                  stop-color="#5aa2ff"
+                  stop-color="#7fb8ff"
                 />
                 <stop
                   offset="1"
@@ -272,20 +301,9 @@
               :fill="`url(#${chartId}-area)`"
             />
             <path
-              v-if="chartPaths.events"
-              class="qc-period-chart__events"
-              :d="chartPaths.events"
-              fill="none"
-              vector-effect="non-scaling-stroke"
-            />
-            <path
-              v-if="chartPaths.records"
-              :d="chartPaths.records"
-              fill="none"
-              :stroke="`url(#${chartId}-line)`"
-              stroke-width="2.5"
-              stroke-linecap="round"
-              vector-effect="non-scaling-stroke"
+              v-if="chartPaths.problemArea"
+              :d="chartPaths.problemArea"
+              :fill="`url(#${chartId}-problem)`"
             />
             <path
               v-if="chartPaths.problems"
@@ -294,33 +312,31 @@
               fill="none"
               vector-effect="non-scaling-stroke"
             />
+            <path
+              v-if="chartPaths.events"
+              class="qc-period-chart__events"
+              :d="chartPaths.events"
+              fill="none"
+              vector-effect="non-scaling-stroke"
+            />
+            <!-- 光晕：同一路径的宽半透明描边，随画布拉伸不变形 -->
+            <path
+              v-if="chartPaths.records"
+              class="qc-period-chart__halo"
+              :d="chartPaths.records"
+              fill="none"
+              vector-effect="non-scaling-stroke"
+            />
+            <path
+              v-if="chartPaths.records"
+              :d="chartPaths.records"
+              fill="none"
+              :stroke="`url(#${chartId}-line)`"
+              stroke-width="3"
+              stroke-linecap="round"
+              vector-effect="non-scaling-stroke"
+            />
           </svg>
-
-          <span
-            v-for="point in chartProblemPoints"
-            :key="`p-${point.bucket}`"
-            class="qc-period-chart__dot qc-period-chart__dot--problem"
-            :style="{ left: `${point.left}%`, top: `${point.top}px` }"
-            aria-hidden="true"
-          />
-          <template v-if="selectedChartPoint">
-            <span
-              class="qc-period-chart__guide"
-              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
-              aria-hidden="true"
-            />
-            <span
-              class="qc-period-chart__dot qc-period-chart__dot--active"
-              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
-              aria-hidden="true"
-            />
-            <span
-              class="qc-period-chart__bubble"
-              :class="{ 'is-edge-end': selectedChartPoint.left > 80, 'is-edge-start': selectedChartPoint.left < 20 }"
-              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
-              aria-hidden="true"
-            ><b>{{ selectedChartPoint.records }}</b> 份 · 问题 {{ selectedChartPoint.problems }}</span>
-          </template>
 
           <div
             class="qc-period-chart__cols"
@@ -336,7 +352,7 @@
               :class="{
                 'is-today': period === 'last_7d' && item.is_today,
                 'is-future': item.is_future,
-                'is-selected': activeTrendBucket === item.bucket && !item.is_future,
+                'is-selected': selectedTrendItem?.bucket === item.bucket,
               }"
               :disabled="item.is_future"
               :data-testid="`period-trend-bucket-${item.bucket}`"
@@ -354,14 +370,43 @@
               </span>
             </button>
           </div>
-        </div>
 
-        <div
-          v-if="selectedTrendItem"
-          class="qc-period-bar-detail"
-          data-testid="period-trend-detail"
-        >
-          {{ trendDetailText(selectedTrendItem) }}
+          <span
+            v-for="point in chartRecordPoints"
+            :key="`r-${point.bucket}`"
+            class="qc-period-chart__dot"
+            :style="{ left: `${point.left}%`, top: `${point.top}px` }"
+            aria-hidden="true"
+          />
+          <template v-if="selectedChartPoint && selectedTrendItem">
+            <span
+              class="qc-period-chart__dot qc-period-chart__dot--active"
+              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.top}px` }"
+              aria-hidden="true"
+            />
+            <div
+              class="qc-period-chart__tip"
+              :class="{ 'is-flip': selectedChartPoint.left > 66 }"
+              :style="{ left: `${selectedChartPoint.left}%`, top: `${selectedChartPoint.tipTop}px` }"
+              data-testid="period-trend-detail"
+              aria-hidden="true"
+            >
+              <small>{{ trendTipTitle(selectedTrendItem) }}</small>
+              <div class="qc-period-chart__tip-main">
+                <b>{{ selectedTrendItem.latest_record_total }}</b> 份完成
+              </div>
+              <div class="qc-period-chart__tip-row">
+                <i class="qc-period-legend__swatch qc-period-legend__swatch--problem" />
+                问题 {{ selectedTrendItem.problem_record_total }} 份 · 缺陷 {{ selectedTrendItem.defect_total }} 处
+              </div>
+              <div
+                v-if="selectedTrendItem.completed_event_total > selectedTrendItem.latest_record_total"
+                class="qc-period-chart__tip-row qc-period-chart__tip-row--muted"
+              >
+                含重跑共 {{ selectedTrendItem.completed_event_total }} 份次
+              </div>
+            </div>
+          </template>
         </div>
       </div>
     </template>
@@ -381,7 +426,7 @@ import type {
 // 曲线画布：viewBox 坐标，按容器拉伸；线宽用 non-scaling-stroke 保持不变形
 const CHART_WIDTH = 600
 const CHART_HEIGHT = 200
-const CHART_TOP = 26
+const CHART_TOP = 30
 const CHART_BOTTOM = 192
 const CHART_GRID_LINES = [CHART_TOP, (CHART_TOP + CHART_BOTTOM) / 2, CHART_BOTTOM]
 
@@ -482,11 +527,18 @@ const selectedTrendItem = computed<QcHomePeriodTrendItem | null>(() => {
     const matched = trend.find((item) => item.bucket === activeTrendBucket.value && !item.is_future)
     if (matched) return matched
   }
+  return defaultTrendItem(trend)
+})
+
+// 默认落在最近一个有完成病历的时段，避免默认停在空的“今日”只显示 0 份
+function defaultTrendItem(trend: QcHomePeriodTrendItem[]): QcHomePeriodTrendItem | null {
   const nonFuture = trend.filter((item) => !item.is_future)
   if (!nonFuture.length) return null
-  const todayItem = nonFuture.find((item) => item.is_today)
-  return todayItem ?? nonFuture[nonFuture.length - 1]
-})
+  for (let i = nonFuture.length - 1; i >= 0; i -= 1) {
+    if (nonFuture[i].latest_record_total > 0) return nonFuture[i]
+  }
+  return nonFuture.find((item) => item.is_today) ?? nonFuture[nonFuture.length - 1]
+}
 
 function chartX(index: number): number {
   const count = Math.max(1, stats.value?.trend?.length ?? 1)
@@ -505,41 +557,72 @@ function chartPoints(pick: (item: QcHomePeriodTrendItem) => number): ChartPoint[
   )
 }
 
-// Catmull-Rom 转三次贝塞尔得到平滑曲线；控制点夹在画布内，避免零值附近下穿基线
+// 单调三次插值（Fritsch–Carlson）：相邻零值之间保持贴底，不会凭空鼓包或下穿基线；
+// 只依赖 x、y 的线性关系，画布按容器横向拉伸时形状不变
 function smoothPath(points: ChartPoint[]): string {
   if (!points.length) return ''
   if (points.length === 1) {
     const [only] = points
     return `M${only.x - 6},${only.y} L${only.x + 6},${only.y}`
   }
-  const clampY = (y: number) => Math.min(CHART_BOTTOM, Math.max(CHART_TOP - 12, y))
-  let d = `M${points[0].x},${points[0].y}`
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const p0 = points[i - 1] ?? points[i]
+  const n = points.length
+  const dx: number[] = []
+  const slope: number[] = []
+  for (let i = 0; i < n - 1; i += 1) {
+    dx.push(points[i + 1].x - points[i].x)
+    slope.push((points[i + 1].y - points[i].y) / dx[i])
+  }
+  const tangent = [slope[0]]
+  for (let i = 1; i < n - 1; i += 1) {
+    tangent.push(slope[i - 1] * slope[i] <= 0 ? 0 : (slope[i - 1] + slope[i]) / 2)
+  }
+  tangent.push(slope[n - 2])
+  for (let i = 0; i < n - 1; i += 1) {
+    if (slope[i] === 0) {
+      tangent[i] = 0
+      tangent[i + 1] = 0
+      continue
+    }
+    const a = tangent[i] / slope[i]
+    const b = tangent[i + 1] / slope[i]
+    const h = a * a + b * b
+    if (h > 9) {
+      const t = 3 / Math.sqrt(h)
+      tangent[i] = t * a * slope[i]
+      tangent[i + 1] = t * b * slope[i]
+    }
+  }
+  let d = `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`
+  for (let i = 0; i < n - 1; i += 1) {
     const p1 = points[i]
     const p2 = points[i + 1]
-    const p3 = points[i + 2] ?? p2
-    const c1x = p1.x + (p2.x - p0.x) / 6
-    const c1y = clampY(p1.y + (p2.y - p0.y) / 6)
-    const c2x = p2.x - (p3.x - p1.x) / 6
-    const c2y = clampY(p2.y - (p3.y - p1.y) / 6)
+    const c1x = p1.x + dx[i] / 3
+    const c1y = p1.y + (tangent[i] * dx[i]) / 3
+    const c2x = p2.x - dx[i] / 3
+    const c2y = p2.y - (tangent[i + 1] * dx[i]) / 3
     d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`
   }
   return d
 }
 
+function closeArea(path: string, points: ChartPoint[]): string {
+  if (points.length < 2) return ''
+  const last = points[points.length - 1]
+  const first = points[0]
+  return `${path} L${last.x},${CHART_BOTTOM} L${first.x},${CHART_BOTTOM} Z`
+}
+
 const chartPaths = computed(() => {
   const records = chartPoints((item) => item.latest_record_total)
+  const problems = chartPoints((item) => item.problem_record_total)
   const recordsPath = smoothPath(records)
-  const last = records[records.length - 1]
-  const first = records[0]
+  const problemsPath = smoothPath(problems)
+  const hasProblems = (stats.value?.trend ?? []).some((item) => !item.is_future && item.problem_record_total > 0)
   return {
     records: recordsPath,
-    area:
-      records.length > 1
-        ? `${recordsPath} L${last.x},${CHART_HEIGHT} L${first.x},${CHART_HEIGHT} Z`
-        : '',
-    problems: smoothPath(chartPoints((item) => item.problem_record_total)),
+    area: closeArea(recordsPath, records),
+    problems: hasProblems ? problemsPath : '',
+    problemArea: hasProblems ? closeArea(problemsPath, problems) : '',
     events: hasRerunDelta.value ? smoothPath(chartPoints((item) => item.completed_event_total)) : '',
   }
 })
@@ -548,23 +631,32 @@ function toChartPosition(point: ChartPoint) {
   return { left: Number(((point.x / CHART_WIDTH) * 100).toFixed(2)), top: Number(point.y.toFixed(1)) }
 }
 
-const chartProblemPoints = computed(() =>
-  chartPoints((item) => item.problem_record_total)
+// 有完成病历的时段画空心点；选中的时段另画实心点
+const chartRecordPoints = computed(() => {
+  const trend = stats.value?.trend ?? []
+  return chartPoints((item) => item.latest_record_total)
     .filter((point) => point.bucket !== selectedTrendItem.value?.bucket)
-    .map((point) => ({ bucket: point.bucket, ...toChartPosition(point) })),
-)
+    .filter((point) => (trend.find((item) => item.bucket === point.bucket)?.latest_record_total ?? 0) > 0)
+    .map((point) => ({ bucket: point.bucket, ...toChartPosition(point) }))
+})
+
+// 提示框贴在选中点侧边，纵向夹在画布内
+const TIP_HEIGHT = 78
 
 const selectedChartPoint = computed(() => {
   const item = selectedTrendItem.value
   if (!item) return null
   const index = (stats.value?.trend ?? []).findIndex((entry) => entry.bucket === item.bucket)
   if (index < 0) return null
-  return {
-    ...toChartPosition({ bucket: item.bucket, x: chartX(index), y: chartY(item.latest_record_total) }),
-    records: item.latest_record_total,
-    problems: item.problem_record_total,
-  }
+  const position = toChartPosition({ bucket: item.bucket, x: chartX(index), y: chartY(item.latest_record_total) })
+  const tipTop = Math.min(CHART_BOTTOM - TIP_HEIGHT, Math.max(0, position.top - TIP_HEIGHT / 2))
+  return { ...position, tipTop }
 })
+
+function trendTipTitle(item: QcHomePeriodTrendItem): string {
+  if (period.value === 'today') return `今日 ${item.label}`
+  return item.is_today ? `今日 ${item.bucket}` : item.bucket
+}
 
 function formatOneDecimal(value: number): string {
   return String(Math.round(value * 10) / 10)
@@ -637,9 +729,7 @@ async function fetchPeriodStats() {
       throw new Error(String(res.error || '近期质控统计未返回'))
     }
     stats.value = res.data
-    const nonFuture = (res.data.trend ?? []).filter((item) => !item.is_future)
-    const todayItem = nonFuture.find((item) => item.is_today)
-    activeTrendBucket.value = (todayItem ?? nonFuture[nonFuture.length - 1])?.bucket ?? null
+    activeTrendBucket.value = defaultTrendItem(res.data.trend ?? [])?.bucket ?? null
   } catch {
     if (seq !== fetchSeq || controller.signal.aborted) return
     loadError.value = true
