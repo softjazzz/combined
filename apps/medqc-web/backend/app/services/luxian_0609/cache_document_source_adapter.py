@@ -131,8 +131,12 @@ def matches_document_diagnoses(
         return True
     from .source_evidence_reader import canonical_source_evidence
 
-    return sorted(canonical_source_evidence(dict(row)) for row in rows) == sorted(
-        canonical_source_evidence(dict(row)) for row in expected
+    return sorted(
+        (dict(row) for row in rows),
+        key=canonical_source_evidence,
+    ) == sorted(
+        (dict(row) for row in expected),
+        key=canonical_source_evidence,
     )
 
 

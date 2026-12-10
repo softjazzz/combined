@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 import json
 from typing import Any, Mapping, Sequence
 
@@ -377,6 +378,13 @@ def test_matches_document_diagnoses_rejects_swapped_numbers_multiplicity_generic
     }
     multi_sec_rows = document_diagnoses("discharge_record_diagnosis", (multi_sec_doc,))
     assert matches_document_diagnoses("discharge_record_diagnosis", multi_sec_doc, multi_sec_rows) is False
+    # 6) 值类型不同（如 "1" 改为 Decimal("1") 或 int(1)），即使行序相同或调换顺序也必须拒绝
+    decimal_same_order = ({**derived[0], "diagnosis_no": Decimal("1")}, derived[1])
+    decimal_reordered = (derived[1], {**derived[0], "diagnosis_no": Decimal("1")})
+    int_same_order = ({**derived[0], "diagnosis_no": 1}, derived[1])
+    assert matches_document_diagnoses("discharge_record_diagnosis", doc, decimal_same_order) is False
+    assert matches_document_diagnoses("discharge_record_diagnosis", doc, decimal_reordered) is False
+    assert matches_document_diagnoses("discharge_record_diagnosis", doc, int_same_order) is False
 
 
 @pytest.mark.asyncio
@@ -458,7 +466,7 @@ async def test_08_01_05_multi_diagnosis_reordered_by_material_store_is_not_block
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tamper_kind", ["swapped_no", "missing_row", "generic_source", "multi_section"])
+@pytest.mark.parametrize("tamper_kind", ["swapped_no", "missing_row", "generic_source", "multi_section", "decimal_no"])
 async def test_08_01_05_multi_diagnosis_negative_controls_remain_data_gap(tamper_kind):
     if tamper_kind == "multi_section":
         record_content = "入院情况：头晕。诊疗经过：好转。出院诊断：1. 高血压病3级。\n死亡诊断：1. 呼吸衰竭。"
@@ -477,6 +485,8 @@ async def test_08_01_05_multi_diagnosis_negative_controls_remain_data_gap(tamper
         child_rows = derived[:1]
     elif tamper_kind == "generic_source":
         child_rows = tuple({**row, "source_table": "diagnosis"} for row in derived)
+    elif tamper_kind == "decimal_no":
+        child_rows = ({**derived[0], "diagnosis_no": Decimal("1")}, derived[1])
     else:
         child_rows = derived
 
@@ -588,6 +598,46 @@ async def test_01_02_02_multi_diagnosis_first_course_inherits_parent_ref_despite
     (parent_ref, _), = materials.document_rows("first_course_record", snapshot=snapshot)
     assert execution.decision.fact_refs == (parent_ref,)
     assert (reduced.final_state.value, reduced.reason_code) == ("compliant", "requirement_satisfied")
+
+
+@pytest.mark.parametrize("mode,expect_bound", [("reordered_same_rows", True), ("decimal_diagnosis_no", False)])
+def test_01_01_02_admission_diagnosis_parent_binding_handles_order_and_rejects_type_drift(
+    mode,
+    expect_bound,
+):
+    """第三处调用方 01-01-02（_lx018_frozen_diagnosis_parent）：调换顺序放行，Decimal 类型漂移拒绝。"""
+    from app.services.luxian_0609.native_course_quality_execution import _lx018_frozen_diagnosis_parent
+
+    admission_row = {
+        "document_id": "ADM-MULTI-01",
+        "document_title": "入院记录",
+        "chief_complaint": "头晕3天",
+        "record_content": "主诉：头晕3天。\n入院诊断：1. 高血压病3级；2. 2型糖尿病。",
+    }
+    derived = document_diagnoses("admission_record_diagnosis", (admission_row,))
+    assert len(derived) == 2
+    if mode == "reordered_same_rows":
+        child_rows = (derived[1], derived[0])
+    else:
+        child_rows = ({**derived[0], "diagnosis_no": Decimal("1")}, derived[1])
+
+    scopes = {
+        "admission_record": _scope_entry(status="available", can_judge_clinical_absence=False, row_count=1),
+        "admission_record_diagnosis": _scope_entry(status="table_missing", can_judge_clinical_absence=False, row_count=0),
+        "diagnosis": _scope_entry(status="empty_unconfirmed", can_judge_clinical_absence=False, row_count=0),
+    }
+    snapshot, materials = _build_session(
+        source_keys=("admission_record", "admission_record_diagnosis", "diagnosis"),
+        rows_by_source={
+            "admission_record": (admission_row,),
+            "admission_record_diagnosis": child_rows,
+            "diagnosis": (),
+        },
+        scopes_by_source=scopes,
+    )
+    (parent_ref, _), = materials.document_rows("admission_record", snapshot=snapshot)
+    bound_ref = _lx018_frozen_diagnosis_parent(snapshot, materials)
+    assert bound_ref == (parent_ref if expect_bound else "")
 
 
 # ---------------------------------------------------------------------------
