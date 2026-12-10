@@ -1,0 +1,494 @@
+"""患者全病程「30 秒诊疗全景时间轴」只读路由。
+
+- GET  /api/v1/patient-panorama/{visit_id}/skeleton：纯确定性按天骨架（0 LLM，缓存命中直接内嵌 ai_summary）；
+- POST /api/v1/patient-panorama/{visit_id}/summary：单次受控轻量 LLM 提炼 + 两级哈希缓存 + 出站隐私门禁。
+
+严格遵守三坐标权限、医生/科室作用域、东华结果回执隔离与只读原则，不写任何业务/质控表。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, Mapping, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import text as sql_text
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from ..core.response import get_trace_id, success_response
+from ..core.security import get_current_user
+from ..database.connection import engine
+from ..database.models.cdm import MedicalRecordFrontpage
+from ..services.clinical_read import clinical_query, clinical_table_sql
+from ..services.doctor_case_scope import (
+    DEPARTMENT_READONLY_ROLES,
+    get_case_access_scope,
+    get_doctor_case_scope,
+    is_department_case_scope,
+    resolve_department_case_scope,
+    resolve_doctor_case_scope,
+    resolve_saved_result_department_scope,
+)
+from ..services.medical_records.detail_service import (
+    _GLOBAL_INSTITUTE_ROLES,
+    _normalize_user_roles,
+    enforce_institute_access,
+    resolve_non_global_institute_scope,
+)
+from ..services.patient_panorama_cache import get_patient_panorama_cache
+from ..services.patient_panorama_service import (
+    build_panorama_skeleton,
+    collect_case_identity_values,
+    generate_panorama_summary,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/patient-panorama", tags=["patient-panorama"])
+
+# 与 emr_render.py 一致：仅允许有权查阅病历原文的角色，拒绝独立 qc_staff / coder / reviewer
+_PANORAMA_READ_ROLES = frozenset(
+    {
+        "admin",
+        "super_admin",
+        "sync_admin",
+        "qc_manager",
+        "dept_qc",
+        "dept_director",
+        "doctor",
+    }
+)
+_PANORAMA_FORCE_REFRESH_ROLES = frozenset(
+    {
+        "admin",
+        "super_admin",
+        "sync_admin",
+        "qc_manager",
+    }
+)
+_FULL_SAVED_RESULT_ROLES = frozenset(
+    {
+        "admin",
+        "super_admin",
+        "sync_admin",
+        "qc_manager",
+    }
+)
+
+
+class PanoramaSummaryRequest(BaseModel):
+    institute_id: str = Field(default="", max_length=128, description="机构标识")
+    patient_id: str = Field(default="", max_length=128, description="患者标识")
+    force_refresh: bool = Field(default=False, description="是否忽略缓存重新提炼（仅管理角色可用）")
+
+
+def _actor_id(current_user: Mapping[str, Any]) -> str:
+    return str(current_user.get("id") or current_user.get("user_id") or "").strip()
+
+
+def _resolve_authorized_tri_key(
+    request: Request,
+    current_user: Dict[str, Any],
+    *,
+    visit_id: str,
+    patient_id: str = "",
+    institute_id: str = "",
+    require_force_refresh: bool = False,
+) -> tuple[str, str, str, set[str]]:
+    """校验角色、机构范围与医生/科室作用域，返回完整非空三坐标 (institute_id, patient_id, visit_id) 与角色集合。"""
+    if not isinstance(current_user, dict):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    roles = _normalize_user_roles(current_user)
+    if not (roles & _PANORAMA_READ_ROLES):
+        raise HTTPException(status_code=403, detail="当前角色无权查看诊疗全景时间轴")
+
+    if require_force_refresh and not (roles & _PANORAMA_FORCE_REFRESH_ROLES):
+        raise HTTPException(status_code=403, detail="仅质控管理角色可强制刷新 AI 提炼缓存")
+
+    vid = str(visit_id or "").strip()
+    pid = str(patient_id or "").strip()
+    iid = str(institute_id or "").strip()
+    if not vid:
+        raise HTTPException(status_code=400, detail="visit_id 不能为空")
+
+    # 若中间件已核验并写入 doctor_case_identity，确保参数与之一致
+    own_identity = getattr(request.state, "doctor_case_identity", None)
+    if isinstance(own_identity, Mapping):
+        if iid and iid != own_identity.get("institute_id"):
+            raise HTTPException(status_code=403, detail="病历三坐标与授权范围不符")
+        if pid and pid != own_identity.get("patient_id"):
+            raise HTTPException(status_code=403, detail="病历三坐标与授权范围不符")
+        if vid != own_identity.get("visit_id"):
+            raise HTTPException(status_code=403, detail="病历路径与三坐标不符")
+        iid = str(own_identity.get("institute_id") or "").strip()
+        pid = str(own_identity.get("patient_id") or "").strip()
+        vid = str(own_identity.get("visit_id") or "").strip()
+
+    is_global = bool(roles & _GLOBAL_INSTITUTE_ROLES)
+    inst_scope: Optional[str] = None
+    if not is_global:
+        inst_scope = resolve_non_global_institute_scope(current_user)
+        if not inst_scope:
+            raise HTTPException(status_code=403, detail="账号缺少可信机构范围")
+        if iid:
+            enforce_institute_access(inst_scope, iid, visit_id=vid, patient_id=pid)
+        else:
+            iid = inst_scope
+
+    # 缺省三坐标时在授权院区内唯一解析，多院/多患者重号 fail-closed 409
+    if not (iid and pid):
+        if engine is None:
+            raise HTTPException(
+                status_code=400,
+                detail="缺少完整病例三坐标 (institute_id, patient_id, visit_id)",
+            )
+        with Session(engine) as session:
+            q = clinical_query(
+                session,
+                MedicalRecordFrontpage.institute_id,
+                MedicalRecordFrontpage.patient_id,
+                MedicalRecordFrontpage.visit_id,
+            ).filter(MedicalRecordFrontpage.visit_id == vid)
+            if iid:
+                q = q.filter(MedicalRecordFrontpage.institute_id == iid)
+            if pid:
+                q = q.filter(MedicalRecordFrontpage.patient_id == pid)
+            rows = q.distinct().limit(2).all()
+            if len(rows) > 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="同一 visit_id 存在多院区或多患者重号，请显式传入 institute_id 和 patient_id",
+                )
+            if len(rows) == 1:
+                iid = str(rows[0][0] or "").strip()
+                pid = str(rows[0][1] or "").strip()
+            else:
+                clauses = ["visit_id = :vid"]
+                params: Dict[str, Any] = {"vid": vid}
+                if iid:
+                    clauses.append("institute_id = :iid")
+                    params["iid"] = iid
+                if pid:
+                    clauses.append("patient_id = :pid")
+                    params["pid"] = pid
+                try:
+                    reg_rows = (
+                        session.execute(
+                            sql_text(
+                                f"SELECT DISTINCT institute_id, patient_id, visit_id "
+                                f"FROM {clinical_table_sql('inpat_registration')} "
+                                f"WHERE {' AND '.join(clauses)} LIMIT 2"
+                            ),
+                            params,
+                        )
+                        .mappings()
+                        .all()
+                    )
+                except Exception:
+                    reg_rows = []
+                if len(reg_rows) > 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="同一 visit_id 存在多院区或多患者重号，请显式传入 institute_id 和 patient_id",
+                    )
+                if len(reg_rows) == 1:
+                    iid = str(reg_rows[0].get("institute_id") or "").strip()
+                    pid = str(reg_rows[0].get("patient_id") or "").strip()
+
+    if not (iid and pid and vid):
+        raise HTTPException(
+            status_code=400,
+            detail="无法唯一确定完整病例三坐标 (institute_id, patient_id, visit_id)",
+        )
+
+    if not is_global and inst_scope:
+        enforce_institute_access(inst_scope, iid, visit_id=vid, patient_id=pid)
+
+    # 纵深防御：科室只读角色与医生角色强制校验逐病例范围（含 qc_staff + dept_qc 兼任）
+    case_scope = get_case_access_scope(request) or get_doctor_case_scope(request)
+    is_full_mgmt = bool(roles & _FULL_SAVED_RESULT_ROLES)
+    is_dept_readonly = bool(roles & DEPARTMENT_READONLY_ROLES)
+    if case_scope is None and not is_full_mgmt:
+        uid = _actor_id(current_user)
+        if not uid:
+            raise HTTPException(status_code=403, detail="缺少可信账号身份")
+        if is_dept_readonly:
+            if "qc_staff" in roles:
+                case_scope = resolve_saved_result_department_scope(uid)
+            else:
+                case_scope = resolve_department_case_scope(uid)
+        elif "doctor" in roles:
+            case_scope = resolve_doctor_case_scope(uid)
+    if case_scope is not None:
+        case_scope.require_case(iid, pid, vid)
+
+    return iid, pid, vid, roles
+
+
+def _load_case_documents_and_registration(
+    *,
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """只读加载病例全套文书与登记基础信息（兼容主 CDM 与样本池 bundle）。"""
+    from .emr_render import _load_documents_from_bundle
+    from ..services.bundles.current_view import load_current_documents
+
+    documents: list[dict[str, Any]] = []
+    try:
+        payload = _load_documents_from_bundle(
+            record_id=visit_id,
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            allow_current_fallback=False,
+        )
+        raw_docs = payload.get("documents") if isinstance(payload, Mapping) else None
+        if isinstance(raw_docs, list):
+            documents = [dict(d) for d in raw_docs if isinstance(d, Mapping)]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("诊疗全景读取 bundle 文书失败，尝试回退当前文书: error=%s", type(exc).__name__)
+
+    if not documents:
+        try:
+            current_payload = load_current_documents(
+                institute_id=institute_id,
+                patient_id=patient_id,
+                visit_id=visit_id,
+            )
+            raw_docs = current_payload.get("documents") if isinstance(current_payload, Mapping) else None
+            if isinstance(raw_docs, list):
+                documents = [dict(d) for d in raw_docs if isinstance(d, Mapping)]
+        except Exception as exc:
+            logger.warning("诊疗全景回退读取当前文书失败: error=%s", type(exc).__name__)
+
+    registration: dict[str, Any] = {}
+    if engine is not None:
+        try:
+            with Session(engine) as session:
+                reg_row = (
+                    session.execute(
+                        sql_text(
+                            f"SELECT * FROM {clinical_table_sql('inpat_registration')} "
+                            "WHERE institute_id = :iid AND patient_id = :pid AND visit_id = :vid LIMIT 1"
+                        ),
+                        {"iid": institute_id, "pid": patient_id, "vid": visit_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if reg_row:
+                    registration.update(dict(reg_row))
+        except Exception:
+            pass
+
+        if not registration:
+            try:
+                with Session(engine) as session:
+                    fp_row = (
+                        session.execute(
+                            sql_text(
+                                f"SELECT institute_id, patient_id, visit_id, name, mr_no, inpat_no, "
+                                f"id_card_no, contact_number, contact_telephone, contact_name, currentaddress, "
+                                f"admission_datetime, discharge_datetime, admission_dept_name, discharge_dept_name "
+                                f"FROM {clinical_table_sql('mr')} "
+                                "WHERE institute_id = :iid AND patient_id = :pid AND visit_id = :vid LIMIT 1"
+                            ),
+                            {"iid": institute_id, "pid": patient_id, "vid": visit_id},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if fp_row:
+                        registration.update(dict(fp_row))
+            except Exception:
+                pass
+
+        # 兼容样本池病例（pdfv_*）：补充基础科室及脱敏身份字段，不对外回传患者姓名
+        if visit_id.startswith("pdfv_") and (
+            not registration.get("name")
+            or not (
+                registration.get("discharge_dept_name")
+                or registration.get("admission_dept_name")
+                or registration.get("department")
+            )
+        ):
+            try:
+                with Session(engine) as session:
+                    sample_row = (
+                        session.execute(
+                            sql_text(
+                                "SELECT patient_name, mr_no, department "
+                                "FROM qc.manual_problem_sample_pool_items "
+                                "WHERE matched_institute_id = :iid "
+                                "AND matched_patient_id = :pid "
+                                "AND matched_visit_id = :vid LIMIT 1"
+                            ),
+                            {"iid": institute_id, "pid": patient_id, "vid": visit_id},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if sample_row:
+                        if sample_row.get("patient_name") and not registration.get("name"):
+                            registration["name"] = sample_row["patient_name"]
+                        if sample_row.get("mr_no") and not registration.get("mr_no"):
+                            registration["mr_no"] = sample_row["mr_no"]
+                        if sample_row.get("department") and not registration.get("department"):
+                            registration["department"] = sample_row["department"]
+            except Exception:
+                pass
+
+    return documents, registration
+
+
+def _load_authorized_qc_result(
+    *,
+    current_user: Mapping[str, Any],
+    roles: set[str],
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+) -> dict[str, Any] | None:
+    """只读读取当前病例最新客户安全质控结果（严格复用东华回执证明校验，无权或缺失返回 None）。"""
+    from ..services.custom_qc_workspace_service import CustomQCWorkspaceService
+    from ..services.saved_result_access import result_view_needs_donghua_proof
+
+    allowed_qc_roles = _FULL_SAVED_RESULT_ROLES | DEPARTMENT_READONLY_ROLES | {"doctor"}
+    if not (roles & allowed_qc_roles):
+        return None
+    try:
+        needs_proof = result_view_needs_donghua_proof(
+            _actor_id(current_user),
+            institute_id,
+            visit_id=visit_id,
+            patient_id=patient_id,
+        )
+        workspace = CustomQCWorkspaceService(readonly=True)
+        latest = workspace.get_latest_luxian_0609_record_result(
+            institute_id=institute_id,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            require_donghua_proof=needs_proof,
+        )
+        return dict(latest) if isinstance(latest, Mapping) else None
+    except HTTPException:
+        return None
+    except Exception as exc:
+        logger.warning("诊疗全景读取已保存质控结果失败，已降级忽略: error=%s", type(exc).__name__)
+        return None
+
+
+def _try_build_llm_client() -> Any | None:
+    try:
+        from ..services.qc_llm_client import SichuanQCLLMClient
+
+        client = SichuanQCLLMClient()
+        if not getattr(client, "api_endpoint", None) and not getattr(client, "allow_mock_when_unconfigured", False):
+            return None
+        return client
+    except Exception:
+        return None
+
+
+@router.get("/{visit_id}/skeleton")
+async def get_patient_panorama_skeleton(
+    request: Request,
+    visit_id: str,
+    institute_id: str = Query("", description="机构标识"),
+    patient_id: str = Query("", description="患者标识"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """返回患者全病程确定性时间轴骨架（0 LLM）；若内容哈希命中缓存则直接内嵌 ai_summary。"""
+    iid, pid, vid, roles = await run_in_threadpool(
+        _resolve_authorized_tri_key,
+        request,
+        current_user,
+        visit_id=visit_id,
+        patient_id=patient_id,
+        institute_id=institute_id,
+        require_force_refresh=False,
+    )
+    documents, registration = await run_in_threadpool(
+        _load_case_documents_and_registration,
+        institute_id=iid,
+        patient_id=pid,
+        visit_id=vid,
+    )
+    qc_result = await run_in_threadpool(
+        _load_authorized_qc_result,
+        current_user=current_user,
+        roles=roles,
+        institute_id=iid,
+        patient_id=pid,
+        visit_id=vid,
+    )
+    llm_client = await run_in_threadpool(_try_build_llm_client)
+    skeleton = build_panorama_skeleton(
+        institute_id=iid,
+        patient_id=pid,
+        visit_id=vid,
+        documents=documents,
+        registration=registration,
+        qc_result=qc_result,
+        can_force_refresh=bool(roles & _PANORAMA_FORCE_REFRESH_ROLES),
+        llm_available=llm_client is not None,
+        cache=get_patient_panorama_cache(),
+    )
+    return success_response(
+        data=skeleton,
+        message="已加载诊疗全景时间轴骨架",
+        trace_id=get_trace_id(request),
+    )
+
+
+@router.post("/{visit_id}/summary")
+async def generate_patient_panorama_summary_api(
+    request: Request,
+    visit_id: str,
+    payload: PanoramaSummaryRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """按内容哈希命中缓存或执行一次受控脱敏 LLM 提炼，返回 30 秒总览、诊断演变与三角色视角。"""
+    iid, pid, vid, _roles = await run_in_threadpool(
+        _resolve_authorized_tri_key,
+        request,
+        current_user,
+        visit_id=visit_id,
+        patient_id=payload.patient_id,
+        institute_id=payload.institute_id,
+        require_force_refresh=bool(payload.force_refresh),
+    )
+    documents, registration = await run_in_threadpool(
+        _load_case_documents_and_registration,
+        institute_id=iid,
+        patient_id=pid,
+        visit_id=vid,
+    )
+    llm_client = await run_in_threadpool(_try_build_llm_client)
+    summary_payload = await generate_panorama_summary(
+        institute_id=iid,
+        patient_id=pid,
+        visit_id=vid,
+        documents=documents,
+        registration=registration,
+        llm_client=llm_client,
+        identity_provider=lambda: collect_case_identity_values(
+            patient_id=pid,
+            visit_id=vid,
+            registration=registration,
+            documents=documents,
+        ),
+        force_refresh=bool(payload.force_refresh),
+        cache=get_patient_panorama_cache(),
+    )
+    return success_response(
+        data=summary_payload,
+        message="已生成诊疗全景摘要",
+        trace_id=get_trace_id(request),
+    )
