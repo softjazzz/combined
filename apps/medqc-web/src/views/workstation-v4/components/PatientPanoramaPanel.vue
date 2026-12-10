@@ -557,8 +557,8 @@
                 >
                   <div class="pp-defect-row__line">
                     <i class="pp-defect-row__mark" aria-hidden="true" />
-                    <b class="pp-defect-row__title">{{ defect.shortTitle }}</b>
-                    <span class="pp-defect-row__brief">{{ expandedDefectKeys.has(defect.key) ? '' : defect.brief }}</span>
+                    <b class="pp-defect-row__title" :title="defect.shortTitle">{{ defect.shortTitle }}</b>
+                    <span class="pp-defect-row__brief" :title="defect.brief">{{ expandedDefectKeys.has(defect.key) ? '' : defect.brief }}</span>
                     <button
                       v-if="!defect.isMissing && defect.primaryDocId"
                       type="button"
@@ -953,6 +953,20 @@ const usingAiDiagnosis = computed(
   () => Boolean(aiSummary.value && aiSummary.value.diagnosis_evolution.length > 0),
 )
 
+function deterministicTone(stageLabel: string): string {
+  if (stageLabel.includes('排除')) return 'ruled'
+  if (stageLabel.includes('确诊') || stageLabel.includes('出院')) return 'confirm'
+  if (stageLabel.includes('拟诊') || stageLabel.includes('初步') || stageLabel.includes('疑似')) return 'suspect'
+  return 'neutral'
+}
+
+// 去掉诊断前的列表序号，如「1.」「2、」「(3)」
+function normalizeDiagnosisName(name: string): string {
+  return String(name || '')
+    .replace(/^\s*[（(]?\d{1,2}\s*[.、．)）]\s*/, '')
+    .trim()
+}
+
 // 同一条目里标题相同的来源文书只保留一个（如多份“日常病程记录”）
 function dedupeDocIds(ids: string[] | undefined, limit = 3): string[] {
   const seenTitles = new Set<string>()
@@ -1000,19 +1014,43 @@ const diagnosisNodes = computed<DisplayDiagnosisNode[]>(() => {
       })),
     )
   }
-  return sortByDate(
-    (skeleton.value?.deterministic_diagnoses || []).slice(0, 6).map((item) => ({
-      tone: 'neutral',
+  // 结构化诊断没有状态字段，按后端阶段标签推断样式；去掉序号后同名同状态的合并为一条
+  const merged: DisplayDiagnosisNode[] = []
+  const byKey = new Map<string, { node: DisplayDiagnosisNode; docIds: string[] }>()
+  for (const item of skeleton.value?.deterministic_diagnoses || []) {
+    const stageLabel = item.label || DETERMINISTIC_STAGE_LABELS[item.stage] || '结构化诊断'
+    const tone = deterministicTone(stageLabel)
+    const diagnosis = normalizeDiagnosisName(item.diagnosis)
+    if (!diagnosis) continue
+    const key = `${tone}::${diagnosis}`
+    const existing = byKey.get(key)
+    if (existing) {
+      existing.docIds.push(...(item.source_doc_ids || []))
+      existing.node.sourceDocIds = dedupeDocIds(existing.docIds, 2)
+      const date = String(item.date || '').slice(0, 10)
+      if (date && (!existing.node.sortDate || date < existing.node.sortDate)) {
+        existing.node.sortDate = date
+        existing.node.shortDate = formatShortMonthDay(item.date)
+      }
+      continue
+    }
+    const docIds = [...(item.source_doc_ids || [])]
+    const node: DisplayDiagnosisNode = {
+      tone,
       sortDate: String(item.date || '').slice(0, 10),
-      stageLabel: item.label || DETERMINISTIC_STAGE_LABELS[item.stage] || '结构化诊断',
-      diagnosis: item.diagnosis,
+      stageLabel,
+      diagnosis,
       status: '',
       statusLabel: '',
       reasoning: '',
       shortDate: formatShortMonthDay(item.date),
-      sourceDocIds: dedupeDocIds(item.source_doc_ids, 2),
-    })),
-  )
+      sourceDocIds: dedupeDocIds(docIds, 2),
+    }
+    byKey.set(key, { node, docIds })
+    merged.push(node)
+  }
+  // 后端最多给 12 条；全部显示，保证出院诊断不被截掉
+  return sortByDate(merged)
 })
 
 const diagnosisMetaText = computed(() => {
