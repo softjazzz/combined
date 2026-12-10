@@ -642,12 +642,13 @@ const terminalSummary = computed(() => {
   if (summary?.material_failure) {
     return `${summary.material_failed_record_count ?? 0} 份病历资料准备失败，已保存的结果保留`
   }
-  const completed = finiteCount(summary?.completed_rule_count)
+  const executable = finiteCount(summary?.executable_result_count)
+  const returned = executable ?? finiteCount(summary?.completed_rule_count)
   const failed = finiteCount(summary?.failed_rule_count)
-  if (completed === null || failed === null) return ''
-  return completed > 0
-    ? `已保留 ${completed} 项有效结果 · ${failed} 项未完成`
-    : `尚无有效结果 · ${failed} 项未完成`
+  if (returned === null || failed === null) return ''
+  return returned > 0
+    ? `已返回 ${returned} 个规则项，${failed} 项未完成`
+    : `尚无有效结果，${failed} 项未完成`
 })
 
 const tone = computed(() => {

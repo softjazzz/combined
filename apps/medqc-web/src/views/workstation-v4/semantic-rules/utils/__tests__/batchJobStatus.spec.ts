@@ -294,8 +294,22 @@ describe('医生端部分完成提示语义', () => {
     )
   })
 
-  it('缺少可靠逐病例分类时仅展示后端可证实的数字，不臆造病例数', () => {
-    const ruleOnlyPartial = {
+  it('缺少可靠逐病例分类时优先使用 executable_result_count，旧任务缺字段时兼容已返回规则项', () => {
+    const withExecutable = {
+      status: 'failed',
+      summary: {
+        execution_status: 'partial_failed',
+        completed_rule_count: 7780,
+        executable_result_count: 4866,
+        failed_rule_count: 22,
+      },
+    }
+    expect(isBatchJobPartialCompleted(withExecutable)).toBe(true)
+    expect(getBatchJobPartialCompletionMessage(withExecutable)).toBe(
+      '质控部分完成。已返回 4866 个规则项，22 个规则项未完成。可查看已保存结果。',
+    )
+
+    const legacyRuleOnlyPartial = {
       status: 'failed',
       summary: {
         execution_status: 'partial_failed',
@@ -303,9 +317,9 @@ describe('医生端部分完成提示语义', () => {
         failed_rule_count: 2,
       },
     }
-    expect(isBatchJobPartialCompleted(ruleOnlyPartial)).toBe(true)
-    expect(getBatchJobPartialCompletionMessage(ruleOnlyPartial)).toBe(
-      '质控部分完成。已保留 2050 个规则项结果，2 个规则项未完成。可查看已保存结果。',
+    expect(isBatchJobPartialCompleted(legacyRuleOnlyPartial)).toBe(true)
+    expect(getBatchJobPartialCompletionMessage(legacyRuleOnlyPartial)).toBe(
+      '质控部分完成。已返回 2050 个规则项，2 个规则项未完成。可查看已保存结果。',
     )
   })
 

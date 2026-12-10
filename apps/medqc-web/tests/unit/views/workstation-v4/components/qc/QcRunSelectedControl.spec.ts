@@ -132,7 +132,7 @@ describe('QcRunSelectedControl', () => {
       expect(wrapper.emitted('results-updated')).toHaveLength(1)
       expect(wrapper.emitted('completed')).toBeUndefined()
       expect(wrapper.text()).toContain('质控部分完成')
-      expect(wrapper.text()).toContain('已保留 2050 个规则项结果')
+      expect(wrapper.text()).toContain('已返回 2050 个规则项')
       expect(wrapper.text()).toContain('2 个规则项未完成')
       expect(wrapper.text()).not.toContain('任务失败')
       expect(wrapper.find('.qc-run-selected-control__inline-message.is-failed').exists()).toBe(false)

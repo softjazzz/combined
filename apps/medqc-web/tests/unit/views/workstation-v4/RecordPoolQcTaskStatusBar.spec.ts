@@ -209,7 +209,7 @@ describe('RecordPoolQcTaskStatusBar', () => {
     expect(wrapper.text()).toContain('质控部分完成')
     expect(wrapper.text()).toContain('可查看已保存结果')
     expect(wrapper.text()).not.toContain('任务失败')
-    expect(wrapper.text()).toContain('已保留 151 项有效结果')
+    expect(wrapper.text()).toContain('已返回 151 个规则项')
     expect(wrapper.text()).toContain('1 项未完成')
     expect(wrapper.classes()).not.toContain('is-active')
     wrapper.unmount()
@@ -569,7 +569,8 @@ it('94 份部分完成场景统一标题与底部说明为 74/20/22，保留详�
       failed_record_count: 20,
       complete_record_count: 74,
       partial_record_count: 20,
-      completed_rule_count: 4866,
+      completed_rule_count: 7780,
+      executable_result_count: 4866,
       failed_rule_count: 22,
       execution_status: 'partial_failed',
       issue_records: 18,
@@ -591,6 +592,8 @@ it('94 份部分完成场景统一标题与底部说明为 74/20/22，保留详�
   expect(wrapper.get('.record-pool-qc-status__refresh-note').text()).toBe(
     '质控部分完成。74 份结果齐全，20 份部分完成，22 个规则项未完成。可查看已保存结果。',
   )
+  expect(wrapper.text()).toContain('已返回 4866 个规则项，22 项未完成')
+  expect(wrapper.text()).not.toContain('7780')
   expect(wrapper.text()).not.toContain('任务失败')
   expect(wrapper.classes()).toContain('record-pool-qc-status--warning')
 
@@ -671,6 +674,8 @@ it('全批无结果走原有失败提示，整批成功走原有完成提示', (
   })
   expect(pausedOnlyFailed.get('.record-pool-qc-status__heading strong').text()).toBe('质控任务执行失败')
   expect(pausedOnlyFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务失败')
+  expect(pausedOnlyFailed.text()).toContain('尚无有效结果，52 项未完成')
+  expect(pausedOnlyFailed.text()).not.toContain('31')
   expect(pausedOnlyFailed.text()).not.toContain('1 份部分完成')
   expect(pausedOnlyFailed.text()).not.toContain('可查看已保存结果')
   expect(pausedOnlyFailed.classes()).toContain('record-pool-qc-status--danger')

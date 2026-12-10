@@ -142,7 +142,8 @@ export function getBatchJobPartialCompletionMessage(job?: BatchJobPollingState |
   const summary = asRecord(job?.summary)
   const completeRecords = finiteNonNegativeInt(summary.complete_record_count)
   const partialRecords = finiteNonNegativeInt(summary.partial_record_count)
-  const completedRules = finiteNonNegativeInt(summary.completed_rule_count)
+  const executableRules = finiteNonNegativeInt(summary.executable_result_count)
+  const returnedRules = executableRules ?? finiteNonNegativeInt(summary.completed_rule_count)
   const failedRules = finiteNonNegativeInt(summary.failed_rule_count)
   const materialFailure = asRecord(summary.material_failure)
   const materialFailedRecords =
@@ -158,8 +159,8 @@ export function getBatchJobPartialCompletionMessage(job?: BatchJobPollingState |
     if (partialRecords !== null && partialRecords > 0) {
       parts.push(`${partialRecords} 份部分完成`)
     }
-  } else if (completedRules !== null && completedRules > 0) {
-    parts.push(`已保留 ${completedRules} 个规则项结果`)
+  } else if (returnedRules !== null && returnedRules > 0) {
+    parts.push(`已返回 ${returnedRules} 个规则项`)
   }
   if (materialFailedRecords !== null && materialFailedRecords > 0) {
     parts.push(`${materialFailedRecords} 份病历资料准备失败`)
