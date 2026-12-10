@@ -14,7 +14,11 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
-from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
+from .evidence_material import (
+    EvidenceMaterialTruncated,
+    EvidenceMaterialUnavailable,
+    Luxian0609EvidenceMaterialStore,
+)
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .exam_order_linkage import resolve_exam_master_order_ids
 from .exam_lab_fact_extraction import (
@@ -238,6 +242,8 @@ def _formal_report(row: Mapping[str, Any]) -> bool:
 class SourceRows:
     rows: tuple[tuple[str, Mapping[str, Any]], ...]
     complete: bool
+    truncated: bool = False
+    unavailable: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -264,7 +270,7 @@ class HandbookLedger:
     events: Mapping[str, tuple[HandbookEvent, ...]]
     overflow: frozenset[str]
 
-    def complete(self, rule_id: str) -> bool:
+    def _required_sources(self, rule_id: str) -> tuple[str, ...]:
         family = REPORT_RULES[rule_id]
         # 影像报告完整性以 PACS 检查与报告为依据，HIS 医嘱不是必需来源。
         required = FAMILY_SOURCES[family] if family == "exam" else RULE_SOURCES[rule_id]
@@ -274,7 +280,21 @@ class HandbookLedger:
             # 已有正式报告独立成事件，不要求另一系统的检查主表已接入。
             # 仅报告观察范围可用，不声明未见报告的检查已经完整。
             required = ("exam_item_report",)
+        return required
+
+    def complete(self, rule_id: str) -> bool:
+        family = REPORT_RULES[rule_id]
+        required = self._required_sources(rule_id)
         return family not in self.overflow and all(self.sources[key].complete for key in required)
+
+    def incomplete_reason(self, rule_id: str) -> str:
+        family = REPORT_RULES[rule_id]
+        required = self._required_sources(rule_id)
+        if family in self.overflow or any(self.sources[key].truncated for key in required):
+            return "source_truncated"
+        if any(self.sources[key].unavailable for key in required):
+            return "source_unavailable"
+        return "source_readiness_unproven"
 
 
 @dataclass(frozen=True)
@@ -297,12 +317,18 @@ class HandbookEvaluation:
 
 def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore, key: str) -> SourceRows:
     observation = next((item for item in snapshot.observations if item.source_key == key), None)
-    if observation is None or observation.completeness is not SourceCompleteness.COMPLETE:
+    if observation is None or observation.query_state.value not in {"available", "empty"}:
+        return SourceRows((), False, unavailable=True)
+    if observation.completeness is SourceCompleteness.TRUNCATED:
+        return SourceRows((), False, truncated=True)
+    if observation.completeness is not SourceCompleteness.COMPLETE:
         return SourceRows((), False)
     try:
         return SourceRows(materials.document_rows(key, snapshot=snapshot), materials.permits_absence(key))
+    except EvidenceMaterialTruncated:
+        return SourceRows((), False, truncated=True)
     except (EvidenceMaterialUnavailable, ValueError):
-        return SourceRows((), False)
+        return SourceRows((), False, unavailable=True)
 
 
 def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tuple[HandbookEvent, ...]:
@@ -415,7 +441,13 @@ def evaluation_horizon(
     return (basis, moment) if basis else ("", None)
 
 
-def finish_evaluation(rule_id: str, findings: Sequence[HandbookFinding], *, complete: bool) -> HandbookEvaluation:
+def finish_evaluation(
+    rule_id: str,
+    findings: Sequence[HandbookFinding],
+    *,
+    complete: bool,
+    incomplete_reason: str = "source_truncated",
+) -> HandbookEvaluation:
     findings = tuple(findings)
     if not complete and len(findings) < MAX_EVENTS:
         findings += (HandbookFinding("data_gap", "source_scope_incomplete"),)
@@ -433,7 +465,7 @@ def finish_evaluation(rule_id: str, findings: Sequence[HandbookFinding], *, comp
             if any(item.issue == "report_not_yet_due" for item in findings)
             else "performed_event_absent"
         ), "data_gap": (
-            "source_truncated" if not complete else "association_failed" if issue == "association_unresolved"
+            (incomplete_reason or "source_readiness_unproven") if not complete else "association_failed" if issue == "association_unresolved"
             else "target_report_missing" if issue in {"report_missing", "report_content_unavailable"}
             else "source_readiness_unproven" if issue in {"course_without_order", "executed_order_without_course"}
             else "required_field_missing"
@@ -488,7 +520,13 @@ def evaluate_report_completeness(
             # 无评价截止依据时不能区分同步缺口与临床漏报告。
             status, issue = "data_gap", "report_missing"
         findings.append(HandbookFinding(status, issue, event.refs, event.name))
-    return finish_evaluation(rule_id, findings, complete=ledger.complete(rule_id))
+    complete = ledger.complete(rule_id)
+    return finish_evaluation(
+        rule_id,
+        findings,
+        complete=complete,
+        incomplete_reason="" if complete else ledger.incomplete_reason(rule_id),
+    )
 
 
 def safe_handbook_display_facts(rule_id: str, raw: Any) -> dict[str, Any] | None:
