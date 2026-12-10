@@ -31,6 +31,7 @@ class StageSummaryOutcome:
     display_facts: Mapping[str, Any] | None = None
     document_refs: tuple[Mapping[str, str], ...] = ()
     consumed_rows: tuple[tuple[str, Mapping[str, Any]], ...] = ()
+    anchor_source: str = ""
 
 
 def _gap(reason: str) -> StageSummaryOutcome:
@@ -158,4 +159,5 @@ def evaluate_stage_summary_timeliness(
         "not_applicable": "trigger_absent_complete",
     }[status], facts, tuple({"source_type": source, "source_document_id": document_id}
                            for _, source, document_id in events),
-        tuple((event[1], consumed[event]) for event in events))
+        tuple((event[1], consumed[event]) for event in events),
+        anchor_source=anchor.source_key or "")

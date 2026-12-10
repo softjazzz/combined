@@ -10,6 +10,7 @@ import jsonschema
 
 from . import discharge_course_stages as stages
 from .transfer_documentation import select_transfer_order_rows
+from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
@@ -121,6 +122,38 @@ def content_state(facts: Mapping[str, Any]) -> str:
     return "data_gap" if "uncertain" in states or incomplete else "compliant"
 
 
+def _derived_discharge_diagnoses_from_parents(
+    *,
+    materials: Any,
+    discharge_rows: list[tuple[Any, Mapping[str, Any]]] | tuple[tuple[Any, Mapping[str, Any]], ...],
+    diagnosis_rows: list[tuple[Any, Mapping[str, Any]]] | tuple[tuple[Any, Mapping[str, Any]], ...],
+) -> bool:
+    """确认诊断子表未独立供给且逐行均可由已绑定的同一冻结出院记录复算。"""
+    if not diagnosis_rows:
+        return False
+    child_scope = materials.scope("discharge_record_diagnosis") if hasattr(materials, "scope") else None
+    parent_scope = materials.scope("discharge_record") if hasattr(materials, "scope") else None
+    if (
+        (child_scope or {}).get("status") not in {"table_missing", "empty_unconfirmed"}
+        or (parent_scope or {}).get("status") not in {"available", "body_empty"}
+    ):
+        return False
+    grouped: dict[int, list[Mapping[str, Any]]] = {}
+    for _, row in diagnosis_rows:
+        parents = [
+            i
+            for i, (_, discharge) in enumerate(discharge_rows)
+            if row.get("document_id") and row.get("document_id") == discharge.get("document_id")
+        ]
+        if len(parents) != 1:
+            return False
+        grouped.setdefault(parents[0], []).append(row)
+    return bool(grouped) and all(
+        matches_document_diagnoses("discharge_record_diagnosis", discharge_rows[idx][1], child_rows)
+        for idx, child_rows in grouped.items()
+    )
+
+
 async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, llm_client: Any) -> CourseOutcome:
     docs, refs = [], []
     try:
@@ -135,6 +168,14 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                 continue
             else:
                 rows = discharge_rows if source == "discharge_record" else materials.document_rows(source, snapshot=snapshot)
+            derived_from_discharge = (
+                source == "discharge_record_diagnosis"
+                and _derived_discharge_diagnoses_from_parents(
+                    materials=materials,
+                    discharge_rows=discharge_rows,
+                    diagnosis_rows=rows,
+                )
+            )
             for ref, row in rows:
                 if not _event_row(row, source):
                     continue
@@ -148,7 +189,8 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                 text = redact_luxian_0609_patient_privacy(_text(row, source))
                 if not text.strip():
                     return CourseOutcome("data_gap", "source_readiness_unproven")
-                refs.append(ref)
+                if not derived_from_discharge:
+                    refs.append(ref)
                 docs.append({"document_index": len(docs) + 1, "source": source,
                              **({"parent_document_index": parent} if parent is not None else {}),
                              "document_ref": ref, "text": text})
