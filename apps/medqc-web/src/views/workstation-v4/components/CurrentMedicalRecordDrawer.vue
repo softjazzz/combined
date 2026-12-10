@@ -108,7 +108,14 @@ import RecordViewCloseIcon from './RecordViewCloseIcon.vue'
 import ReadonlyMedicalRecordHeader from './ReadonlyMedicalRecordHeader.vue'
 import type { PatientRecord } from '../types'
 
-const props = defineProps<{ record: PatientRecord | null }>()
+const props = withDefaults(
+  defineProps<{
+    record: PatientRecord | null
+    /** 打开时的初始视图；无速读权限或缺就诊号时回退到文书 */
+    initialTab?: 'documents' | 'panorama'
+  }>(),
+  { initialTab: 'documents' },
+)
 const emit = defineEmits<{ close: [] }>()
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const loading = ref(false)
@@ -166,7 +173,8 @@ watch(
     documents.value = []
     loadError.value = ''
     loading.value = false
-    activeDrawerTab.value = 'documents'
+    activeDrawerTab.value =
+      props.initialTab === 'panorama' && canOpenPanorama.value ? 'panorama' : 'documents'
     pendingPanoramaDoc.value = null
     if (!record) return
     if (!record.visitId || !recordKey.value) {

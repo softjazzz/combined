@@ -191,6 +191,17 @@
                 查看结果
               </button>
               <button
+                v-if="compactReview && showBriefAction && row.visitId"
+                class="qc-record-result-table__view-button qc-record-result-table__view-button--brief"
+                data-testid="open-ai-brief"
+                type="button"
+                :aria-label="`查看${row.patientName || row.visitId || '当前病历'}AI 速读`"
+                @click.stop="emit('open-brief', row.recordKey)"
+              >
+                <MqIcon name="ai_brief" :size="14" />
+                AI 速读
+              </button>
+              <button
                 v-if="!compactReview"
                 class="qc-record-result-table__result-button"
                 :class="{
@@ -225,6 +236,8 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+
+import MqIcon from '@/components/icons/MqIcon.vue'
 
 import { patientAvatarSrc } from './patient-avatar'
 
@@ -263,12 +276,15 @@ const props = withDefaults(
     selectedRecordKeys?: string[]
     emptyMessage?: string
     compactReview?: boolean
+    /** 紧凑列表是否显示「AI 速读」入口（由宿主按权限决定） */
+    showBriefAction?: boolean
     activeRecordKey?: string
   }>(),
   {
     selectedRecordKeys: () => [],
     emptyMessage: '暂无符合当前范围的病历',
     compactReview: false,
+    showBriefAction: false,
   },
 )
 
@@ -276,6 +292,7 @@ const emit = defineEmits<{
   'open-result': [recordKey: string]
   'open-full': [recordKey: string]
   'open-record': [recordKey: string]
+  'open-brief': [recordKey: string]
   'update:selectedRecordKeys': [recordKeys: string[]]
 }>()
 
@@ -745,7 +762,7 @@ function togglePageSelection(event: Event) {
 .qc-record-result-table--compact-review .qc-record-result-table__action-heading,
 .qc-record-result-table--compact-review .qc-record-result-table__action-cell,
 .qc-record-result-table--compact-review th:nth-child(6) {
-  width: 148px;
+  width: 232px;
   padding-left: 6px;
   padding-right: 8px;
 }
@@ -864,6 +881,21 @@ function togglePageSelection(event: Event) {
 }
 .qc-record-result-table__view-button + .qc-record-result-table__view-button {
   margin-left: 4px;
+}
+/* AI 速读入口：品牌蓝浅底，与普通「查看」按钮区分 */
+.qc-record-result-table__view-button--brief {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: middle;
+  background: var(--mq-brand-tint-10);
+  color: var(--mq-brand-600);
+  font-weight: 600;
+}
+.qc-record-result-table__view-button--brief:hover,
+.qc-record-result-table__row--active .qc-record-result-table__view-button--brief {
+  background: var(--mq-brand-gradient);
+  color: #ffffff;
 }
 .qc-record-result-table__view-button:focus-visible {
   outline: 2px solid var(--mq-brand-600);
