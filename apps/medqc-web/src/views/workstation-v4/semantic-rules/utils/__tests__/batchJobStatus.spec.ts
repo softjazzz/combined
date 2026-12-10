@@ -309,6 +309,23 @@ describe('医生端部分完成提示语义', () => {
     )
   })
 
+  it('仅有暂停占位且正式启用规则全部失败（executable_result_count=0）时不判为部分完成', () => {
+    const pausedOnlyJob = {
+      status: 'failed',
+      has_results: true,
+      summary: {
+        execution_status: 'partial_failed',
+        complete_record_count: 0,
+        partial_record_count: 1,
+        completed_rule_count: 31,
+        failed_rule_count: 52,
+        executable_result_count: 0,
+      },
+    }
+    expect(isBatchJobPartialCompleted(pausedOnlyJob)).toBe(false)
+    expect(getBatchJobPartialCompletionMessage(pausedOnlyJob)).toBe('')
+  })
+
   it('全批无结果、整批成功、已取消和补跑进行中不误判为部分完成', () => {
     expect(
       isBatchJobPartialCompleted({

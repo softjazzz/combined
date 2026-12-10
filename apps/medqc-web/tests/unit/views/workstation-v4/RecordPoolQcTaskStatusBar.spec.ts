@@ -640,6 +640,42 @@ it('全批无结果走原有失败提示，整批成功走原有完成提示', (
   expect(allFailed.classes()).toContain('record-pool-qc-status--danger')
   allFailed.unmount()
 
+  const pausedOnlyFailed = mount(RecordPoolQcTaskStatusBar, {
+    props: {
+      autoPoll: false,
+      job: job({
+        id: 'batch-paused-only',
+        status: 'failed',
+        total_records: 1,
+        success_count: 0,
+        failed_count: 1,
+        has_results: true,
+        summary: {
+          total_records: 1,
+          success_count: 0,
+          failed_count: 1,
+          failed_record_count: 1,
+          complete_record_count: 0,
+          partial_record_count: 1,
+          completed_rule_count: 31,
+          failed_rule_count: 52,
+          executable_result_count: 0,
+          execution_status: 'partial_failed',
+          issue_records: 0,
+          compliant_records: 0,
+          total_tokens: 0,
+          total_processing_time: 10,
+        },
+      }),
+    },
+  })
+  expect(pausedOnlyFailed.get('.record-pool-qc-status__heading strong').text()).toBe('质控任务执行失败')
+  expect(pausedOnlyFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务失败')
+  expect(pausedOnlyFailed.text()).not.toContain('1 份部分完成')
+  expect(pausedOnlyFailed.text()).not.toContain('可查看已保存结果')
+  expect(pausedOnlyFailed.classes()).toContain('record-pool-qc-status--danger')
+  pausedOnlyFailed.unmount()
+
   const allCompleted = mount(RecordPoolQcTaskStatusBar, {
     props: {
       autoPoll: false,

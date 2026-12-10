@@ -1089,72 +1089,106 @@ async def extract_discharge_approval(
             total_tokens,
             total_time,
         )
-    if not recovery_used:
-        instruction_ids = {
+    instruction_ids = {
+        assertion.local_doc_id for assertion in result.assertions
+        if assertion.opinion == "approved"
+        and "出院医嘱" in assertion.quote
+        and "出院" not in assertion.quote.replace("出院医嘱", "")
+    }
+    if numbered_passages:
+        instruction_ids.update(
             assertion.local_doc_id for assertion in result.assertions
-            if assertion.opinion == "approved"
-            and "出院医嘱" in assertion.quote
-            and "出院" not in assertion.quote.replace("出院医嘱", "")
-        }
-        if numbered_passages:
-            instruction_ids.update(
-                assertion.local_doc_id for assertion in result.assertions
-                if _approval_passage_lacks_disposition(assertion)
+            if _approval_passage_lacks_disposition(assertion)
+        )
+    documents_by_id = {item.local_doc_id: item for item in documents}
+    role_ids = {
+        assertion.local_doc_id for assertion in result.assertions
+        if assertion.opinion in {"approved", "patient_request"}
+        and documents_by_id[assertion.local_doc_id].source_type == "daily_course_record"
+        and assertion.quote.count("出院") > 1
+        and _SENIOR_ROLE_PATTERN.search(assertion.quote)
+    }
+    # 正则只用于挑出需补核的文书，补核结果以模型为准，不再被正则推翻。
+    condition_ids = {
+        assertion.local_doc_id for assertion in result.assertions
+        if assertion.opinion == "approved"
+        and (
+            re.search(r"(?:复查|检查|治疗|换药).{0,12}后.{0,8}出院", assertion.quote)
+            or (
+                _SENIOR_CONSULT_TARGET_PATTERN.search(assertion.quote)
+                and not _COMPLETED_SENIOR_APPROVAL_PATTERN.search(assertion.quote)
             )
-        documents_by_id = {item.local_doc_id: item for item in documents}
-        role_ids = {
-            assertion.local_doc_id for assertion in result.assertions
-            if assertion.opinion in {"approved", "patient_request"}
-            and documents_by_id[assertion.local_doc_id].source_type == "daily_course_record"
-            and assertion.quote.count("出院") > 1
-            and _SENIOR_ROLE_PATTERN.search(assertion.quote)
-        }
-        # 正则只用于挑出需补核的文书，补核结果以模型为准，不再被正则推翻。
-        condition_ids = {
-            assertion.local_doc_id for assertion in result.assertions
-            if assertion.opinion == "approved"
-            and (
-                re.search(r"(?:复查|检查|治疗|换药).{0,12}后.{0,8}出院", assertion.quote)
-                or (
-                    _SENIOR_CONSULT_TARGET_PATTERN.search(assertion.quote)
-                    and not _COMPLETED_SENIOR_APPROVAL_PATTERN.search(assertion.quote)
-                )
+        )
+    }
+    pending_ids = instruction_ids | role_ids | condition_ids
+    if pending_ids:
+        if recovery_used:
+            # 共享补核预算（最多 2 次调用）已耗尽；合并结果仍触发主体/条件/处置语义补核时，
+            # 不得跳过检查放行，须维持未完成状态交由既有失败合同处理。
+            if numbered_passages:
+                lacks_disposition_ids = {
+                    assertion.local_doc_id
+                    for assertion in result.assertions
+                    if _approval_passage_lacks_disposition(assertion)
+                }
+                for assertion in result.assertions:
+                    if assertion.local_doc_id in lacks_disposition_ids:
+                        logger.warning(
+                            "LX0609 discharge_approval_rejected reason=approval_passage_lacks_disposition local_doc_id=%s",
+                            assertion.local_doc_id,
+                        )
+            logger.warning(
+                "LX0609 discharge_approval_rejected reason=semantic_recheck_budget_exhausted local_doc_id=- "
+                "pending_count=%d instruction=%d role=%d condition=%d",
+                len(pending_ids),
+                len(instruction_ids),
+                len(role_ids),
+                len(condition_ids),
             )
-        }
-        pending_ids = instruction_ids | role_ids | condition_ids
-        if pending_ids:
-            # 标题或混合主体不能直接反推“未同意”；其他已核验文书不重复抽取。
-            pending_documents = tuple(item for item in documents if item.local_doc_id in pending_ids)
-            repaired = await _extract_discharge_approval_once(
-                pending_documents,
-                llm_client, instruction_correction=bool(instruction_ids),
-                role_correction=bool(role_ids), condition_correction=bool(condition_ids), numbered_passages=numbered_passages,
-                allow_recovery_plan=False,
-            )
-            if repaired.state == "ready":
-                by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
-                merged_assertions = tuple(
-                    by_id.get(assertion.local_doc_id, assertion) for assertion in result.assertions
-                )
-                failed_doc_ids: tuple[str, ...] = ()
-            else:
-                # 补核失败时保留首轮已核验（不在 pending_ids 内）的断言，并显式记录补核失败文书，
-                # 让下游能明确区分“已核验文书”与“补核失败文书”，同时不把未通过复核的文书混入已核验断言。
-                merged_assertions = tuple(
+            return replace(
+                result,
+                state="technical_error",
+                reason_code="model_invalid_output",
+                assertions=tuple(
                     assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
-                )
-                failed_doc_ids = tuple(item.local_doc_id for item in pending_documents)
-            result = replace(
-                repaired,
-                assertions=merged_assertions,
-                failed_doc_ids=failed_doc_ids,
-                llm_call_count=result.llm_call_count + repaired.llm_call_count,
-                prompt_tokens=result.prompt_tokens + repaired.prompt_tokens,
-                completion_tokens=result.completion_tokens + repaired.completion_tokens,
-                total_tokens=result.total_tokens + repaired.total_tokens,
-                api_time=result.api_time + repaired.api_time,
+                ),
+                failed_doc_ids=tuple(
+                    item.local_doc_id for item in documents if item.local_doc_id in pending_ids
+                ),
                 recovery_plan=None,
             )
+        # 标题或混合主体不能直接反推“未同意”；其他已核验文书不重复抽取。
+        pending_documents = tuple(item for item in documents if item.local_doc_id in pending_ids)
+        repaired = await _extract_discharge_approval_once(
+            pending_documents,
+            llm_client, instruction_correction=bool(instruction_ids),
+            role_correction=bool(role_ids), condition_correction=bool(condition_ids), numbered_passages=numbered_passages,
+            allow_recovery_plan=False,
+        )
+        if repaired.state == "ready":
+            by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
+            merged_assertions = tuple(
+                by_id.get(assertion.local_doc_id, assertion) for assertion in result.assertions
+            )
+            failed_doc_ids: tuple[str, ...] = ()
+        else:
+            # 补核失败时保留首轮已核验（不在 pending_ids 内）的断言，并显式记录补核失败文书，
+            # 让下游能明确区分“已核验文书”与“补核失败文书”，同时不把未通过复核的文书混入已核验断言。
+            merged_assertions = tuple(
+                assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
+            )
+            failed_doc_ids = tuple(item.local_doc_id for item in pending_documents)
+        result = replace(
+            repaired,
+            assertions=merged_assertions,
+            failed_doc_ids=failed_doc_ids,
+            llm_call_count=result.llm_call_count + repaired.llm_call_count,
+            prompt_tokens=result.prompt_tokens + repaired.prompt_tokens,
+            completion_tokens=result.completion_tokens + repaired.completion_tokens,
+            total_tokens=result.total_tokens + repaired.total_tokens,
+            api_time=result.api_time + repaired.api_time,
+            recovery_plan=None,
+        )
     if numbered_passages and result.state == "ready":
         invalid_ids = {
             assertion.local_doc_id

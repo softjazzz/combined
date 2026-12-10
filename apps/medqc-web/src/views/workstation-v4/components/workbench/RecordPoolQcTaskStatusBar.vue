@@ -789,8 +789,8 @@ onBeforeUnmount(() => {
 }
 
 .record-pool-qc-status--warning .record-pool-qc-status__indicator {
-  background: color-mix(in srgb, var(--mq-warning-icon, #d97706) 14%, transparent);
-  color: var(--mq-warning-text, #b45309);
+  background: color-mix(in srgb, var(--mq-warning-icon) 12%, transparent);
+  color: var(--mq-warning-text);
 }
 
 .record-pool-qc-status--danger .record-pool-qc-status__indicator {

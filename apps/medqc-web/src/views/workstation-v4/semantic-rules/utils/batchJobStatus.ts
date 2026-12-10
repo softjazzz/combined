@@ -121,6 +121,10 @@ export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): b
   if (executionStatus !== 'partial_failed') {
     return false
   }
+  const executableResultCount = finiteNonNegativeInt(summary.executable_result_count)
+  if (executableResultCount !== null) {
+    return executableResultCount > 0
+  }
   const savedSignals = [
     finiteNonNegativeInt(summary.complete_record_count),
     finiteNonNegativeInt(summary.partial_record_count),

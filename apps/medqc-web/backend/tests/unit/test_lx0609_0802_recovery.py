@@ -343,24 +343,57 @@ async def test_08_02_02_strict_contract_rejections_and_shared_budget(
 
 
 @pytest.mark.asyncio
-async def test_08_02_02_shared_recovery_budget_never_chains_third_call():
-    docs = (
-        approval.DischargeApprovalInput("doc_01", "daily_course_record", "生命体征平稳，继续观察。"),
-        approval.DischargeApprovalInput("doc_02", "senior_course_record", "主任医师查房：复查正常后出院。"),
-    )
+@pytest.mark.parametrize(
+    "first_reply",
+    [
+        # 场景 A：首轮漏掉 doc_02 映射，次轮补齐后命中含前提条件的批准意见
+        [
+            {"local_doc_id": "doc_01", "opinion": "unknown", "role": "unknown", "passage_id": ""},
+        ],
+        # 场景 B：首轮 doc_02 漏掉段落引用，次轮补齐后命中含前提条件的批准意见
+        [
+            {"local_doc_id": "doc_01", "opinion": "unknown", "role": "unknown", "passage_id": ""},
+            {"local_doc_id": "doc_02", "opinion": "approved", "role": "senior", "passage_id": ""},
+        ],
+    ],
+    ids=["mapping-recovery-then-conditional", "passage-ref-recovery-then-conditional"],
+)
+async def test_08_02_02_shared_recovery_budget_blocks_unrechecked_conditional_approval(first_reply, caplog):
+    rows = {
+        "inpat_registration": ({"patient_status": "出院", "discharge_datetime": "2026-07-03 12:00:00"},),
+        "daily_course_record": (
+            {
+                "document_id": "d1",
+                "source_version_key": "d1-v1",
+                "record_time": "2026-07-02 09:00:00",
+                "record_content": "生命体征平稳，继续观察。",
+            },
+        ),
+        "senior_course_record": (
+            {
+                "document_id": "s1",
+                "source_version_key": "s1-v1",
+                "record_time": "2026-07-03 08:30:00",
+                "record_content": "主任医师查房：复查正常后可办理出院。",
+            },
+        ),
+    }
     client = _ScriptedApprovalClient(
         [
-            [
-                {"local_doc_id": "doc_01", "opinion": "unknown", "role": "unknown", "passage_id": ""},
-            ],
+            first_reply,
             [
                 {"local_doc_id": "doc_02", "opinion": "approved", "role": "senior", "passage_id": "doc_02:1"},
             ],
         ]
     )
-    result = await approval.extract_discharge_approval(docs, client, numbered_passages=True)
-    # 共享预算上限为 1 次补核（总计最多 2 次调用），不会在映射补缺后再串联语义补核。
+    _snapshot, _materials, result, reduced = await _evaluate_selected(
+        ("LX0609-08-02-02",), rows, llm_client=client
+    )
+    # 共享预算上限保持最多 2 次调用，且不得跳过条件/主体语义补核把有条件出院判为合规。
     assert result.llm_call_count == len(client.calls) == 2
+    assert reduced[0].final_state.value == "technical_error"
+    assert reduced[0].reason_code == "model_invalid_output"
+    assert "semantic_recheck_budget_exhausted" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -374,17 +407,17 @@ async def test_08_02_02_shared_recovery_budget_never_chains_third_call():
         (
             "患者一般情况可，无发热，双肺呼吸音清。",
             "患者一般情况可,无发热,双肺呼吸音清.",
-            "患者一般情况可，无发热，双肺呼吸音清",
+            "患者一般情况可，无发热，双肺呼吸音清。",
         ),
         (
             "查体：T 36.5℃，P 78次/分，双肺未闻及干湿啰音。",
             "查体: T 36.5℃, P 78次/分, 双肺未闻及干湿啰音。",
-            "查体：T 36.5℃，P 78次/分，双肺未闻及干湿啰音",
+            "查体：T 36.5℃，P 78次/分，双肺未闻及干湿啰音。",
         ),
         (
             "查房记录：症状较前明显缓解（无胸闷气促）；明日可出院。",
-            "查房记录:症状较前明显缓解(无胸闷气促),明日可出院",
-            "查房记录：症状较前明显缓解（无胸闷气促）；明日可出院",
+            "查房记录:症状较前明显缓解(无胸闷气促);明日可出院.",
+            "查房记录：症状较前明显缓解（无胸闷气促）；明日可出院。",
         ),
     ],
 )
@@ -398,6 +431,14 @@ def test_08_02_01_pure_punctuation_diff_locates_unique_verbatim_span(body, quote
 @pytest.mark.parametrize(
     ("body", "quote"),
     [
+        # 断句与否定范围变化（句号改顿号/逗号）
+        ("未见胸痛。气促", "未见胸痛、气促"),
+        ("未见胸痛。气促", "未见胸痛，气促"),
+        # 跨类标点替换（逗号改分号、分号改逗号）
+        ("患者无发热，无咳嗽。", "患者无发热；无咳嗽。"),
+        ("查房记录：症状缓解；明日出院。", "查房记录：症状缓解，明日出院。"),
+        # 删去或新增标点
+        ("患者一般情况可，无发热。", "患者一般情况可无发热。"),
         # 拼接片段（跳字）
         ("患者一般情况可，精神尚可，饮食睡眠正常，无发热。", "患者一般情况可，无发热。"),
         # 正文中找不到
@@ -418,6 +459,11 @@ def test_08_02_01_pure_punctuation_diff_locates_unique_verbatim_span(body, quote
         ("肺部感染？继续抗感染治疗。", "肺部感染，继续抗感染治疗。"),
     ],
     ids=[
+        "sentence-boundary-to-enumeration-comma",
+        "sentence-boundary-to-comma",
+        "comma-to-semicolon",
+        "semicolon-to-comma",
+        "comma-deleted",
         "spliced-fragments",
         "not-in-body",
         "multiple-hits",
@@ -478,6 +524,8 @@ async def test_08_02_01_end_to_end_pure_punctuation_diff_recovers_in_single_call
 @pytest.mark.parametrize(
     ("doc_bodies", "bad_quote"),
     [
+        # 断句与否定范围改变（句号改顿号）
+        (("未见胸痛。气促",), "未见胸痛、气促"),
         # 拼接片段
         (("患者一般情况可，精神尚可，饮食睡眠正常，无发热。",), "患者一般情况可，无发热。"),
         # 正文中找不到
@@ -487,7 +535,7 @@ async def test_08_02_01_end_to_end_pure_punctuation_diff_recovers_in_single_call
         # 跨文书引用
         (("今日查房无特殊不适。", "患者体温恢复正常，可准备出院。"), "患者体温恢复正常,可准备出院"),
     ],
-    ids=["spliced", "not-found", "multiple-hits", "cross-document"],
+    ids=["clause-boundary-changed", "spliced", "not-found", "multiple-hits", "cross-document"],
 )
 async def test_08_02_01_invalid_quotes_stay_strictly_rejected_after_retry_budget(
     doc_bodies, bad_quote
