@@ -242,9 +242,16 @@ describe('PatientPanoramaPanel', () => {
     await flushPromises()
 
     expect(apiPost).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="panorama-status-pill"]').text()).toContain('已缓存 · 12-09 20:40')
+    expect(wrapper.get('[data-testid="panorama-status-pill"]').text()).toContain('已生成 · 12-09 20:40')
     expect(wrapper.find('[data-testid="panorama-force-refresh-btn"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="panorama-one-line-summary"]').text()).toContain('合成测试病例')
+    // 生成后：汇报稿紧跟主卡，分区导航带各区计数
+    expect(wrapper.find('[data-testid="panorama-role-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="panorama-anchor-role"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="panorama-anchor-qc"]').text()).toContain('质控断链')
+    // 断链按规则名前缀分组，首条默认展开
+    expect(wrapper.get('[data-testid="panorama-qc-card"]').text()).toContain('会诊记录')
+    expect(wrapper.get('[data-testid="qc-defect-card-LX0609-04-02-01"]').classes()).toContain('is-open')
 
     // Missing-record defect has no locate button; anchored defect has locate button and expands all-days when clicked
     expect(wrapper.find('[data-testid="locate-defect-LX0609-05-03-02"]').exists()).toBe(false)
@@ -317,8 +324,10 @@ describe('PatientPanoramaPanel', () => {
     // Skeleton loaded with 0 LLM calls: manual trigger button is shown and QC defects are already usable
     expect(apiPost).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="panorama-generate-btn"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="panorama-status-pill"]').text()).toContain('未提炼')
-    expect(wrapper.get('[data-testid="panorama-role-pending"]').text()).toContain('生成 AI 速读')
+    expect(wrapper.get('[data-testid="panorama-status-pill"]').text()).toContain('AI 速读未生成')
+    // 未生成时不渲染汇报卡，导航也不出现「汇报稿」
+    expect(wrapper.find('[data-testid="panorama-role-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="panorama-anchor-role"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="locate-defect-LX0609-04-02-01"]').exists()).toBe(true)
 
     // User clicks "生成 AI 速读" -> returns failed degraded state

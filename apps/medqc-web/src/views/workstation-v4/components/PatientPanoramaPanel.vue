@@ -48,29 +48,13 @@
 
     <!-- 主内容 -->
     <template v-else-if="skeleton">
-      <!-- 1. 顶部纯蓝玻璃 Hero 速览卡 -->
+      <!-- 1. 蓝色主卡：状态行 + 一句话总览（或生成入口）+ 四个核心指标 -->
       <header class="pp-hero" data-testid="panorama-hero">
         <div class="pp-hero__top">
-          <div class="pp-hero__identity">
-            <span class="pp-hero__badge">
-              <Sparkles :size="13" aria-hidden="true" />
-              AI 病历速读
-            </span>
-            <span v-if="skeleton.header.department">{{ skeleton.header.department }}</span>
-            <template v-if="dateSpanText">
-              <span class="pp-hero__sep">/</span>
-              <span>{{ dateSpanText }}</span>
-            </template>
-            <template v-if="!isDegradedState">
-              <span class="pp-hero__sep">/</span>
-              <span>{{ hospitalizationStatusText }}</span>
-            </template>
-            <template v-else>
-              <span class="pp-hero__sep">/</span>
-              <span>{{ degradedMetricsLine }}</span>
-            </template>
-          </div>
-
+          <span class="pp-hero__badge">
+            <Sparkles :size="13" aria-hidden="true" />
+            AI 病历速读
+          </span>
           <div class="pp-hero__controls">
             <span class="pp-status-pill" data-testid="panorama-status-pill">
               <span
@@ -86,7 +70,6 @@
               />
               {{ statusPillText }}
             </span>
-
             <button
               v-if="showForceRefreshBtn"
               type="button"
@@ -100,457 +83,158 @@
           </div>
         </div>
 
-        <!-- 降级提示条：failed / privacy_blocked / unavailable -->
-        <div
-          v-if="isDegradedState"
-          class="pp-hero__degraded-bar"
-          data-testid="panorama-degraded-bar"
-        >
-          <span>{{ degradedMessage }}</span>
-          <button
-            v-if="effectiveSummaryStatus === 'failed'"
-            type="button"
-            class="pp-hero__action-btn pp-hero__action-btn--solid"
-            :disabled="summaryLoading"
-            data-testid="panorama-retry-summary-btn"
-            @click="triggerSummary(false)"
-          >
-            重试提炼
-          </button>
-        </div>
-
-        <!-- 正常态 / 待手动生成态 / 生成中态 -->
-        <div v-else class="pp-hero__body">
-          <p
-            v-if="aiSummary?.one_line_summary && !summaryLoading"
-            class="pp-hero__summary"
-            data-testid="panorama-one-line-summary"
-          >
-            {{ aiSummary.one_line_summary }}
-          </p>
-          <div
-            v-else-if="isPendingManualTrigger"
-            class="pp-hero__manual-trigger"
-            data-testid="panorama-manual-trigger"
-          >
-            <div class="pp-hero__manual-copy">
-              <p class="pp-hero__manual-title">
-                病历骨架、结构化诊断与质控断链已就绪
-              </p>
-              <p class="pp-hero__manual-desc">
-                按需点击生成 30 秒 AI 病历总览、诊断演变与 3 类角色汇报卡（单次提炼约 10–25 秒，生成后同内容自动缓存复用）
-              </p>
-            </div>
-            <button
-              type="button"
-              class="pp-hero__generate-btn"
-              :disabled="summaryLoading"
-              data-testid="panorama-generate-btn"
-              @click="triggerSummary(false)"
+        <div class="pp-hero__main">
+          <div class="pp-hero__lead">
+            <!-- 降级提示条：failed / privacy_blocked / unavailable -->
+            <div
+              v-if="isDegradedState"
+              class="pp-hero__degraded-bar"
+              data-testid="panorama-degraded-bar"
             >
-              <Sparkles :size="15" aria-hidden="true" />
-              <span>生成 AI 速读</span>
-            </button>
-          </div>
-          <div v-else class="pp-hero__skeleton-lines" data-testid="panorama-summary-shimmer">
-            <div class="pp-hero__shimmer pp-hero__shimmer--lg" />
-            <div class="pp-hero__shimmer pp-hero__shimmer--md" />
-            <div class="pp-hero__shimmer pp-hero__shimmer--sm" />
-            <p v-if="showSlowHint" class="pp-hero__slow-hint">
-              文书较多，AI 仍在提炼中，可先浏览下方结构化诊断、关键节点与质控断链。
+              <span>{{ degradedMessage }}</span>
+              <button
+                v-if="effectiveSummaryStatus === 'failed'"
+                type="button"
+                class="pp-hero__action-btn pp-hero__action-btn--solid"
+                :disabled="summaryLoading"
+                data-testid="panorama-retry-summary-btn"
+                @click="triggerSummary(false)"
+              >
+                重试提炼
+              </button>
+            </div>
+            <p
+              v-else-if="aiSummary?.one_line_summary && !summaryLoading"
+              class="pp-hero__summary"
+              data-testid="panorama-one-line-summary"
+            >
+              {{ aiSummary.one_line_summary }}
             </p>
+            <div
+              v-else-if="isPendingManualTrigger"
+              class="pp-hero__manual-trigger"
+              data-testid="panorama-manual-trigger"
+            >
+              <div class="pp-hero__manual-copy">
+                <p class="pp-hero__manual-title">病历骨架与质控断链已就绪</p>
+                <p class="pp-hero__manual-desc">生成后可看一句话总览、诊断依据和三类角色汇报稿</p>
+              </div>
+              <button
+                type="button"
+                class="pp-hero__generate-btn"
+                :disabled="summaryLoading"
+                data-testid="panorama-generate-btn"
+                @click="triggerSummary(false)"
+              >
+                <Sparkles :size="15" aria-hidden="true" />
+                <span>生成 AI 速读</span>
+                <small>约 15 秒</small>
+              </button>
+            </div>
+            <div v-else class="pp-hero__skeleton-lines" data-testid="panorama-summary-shimmer">
+              <div class="pp-hero__shimmer pp-hero__shimmer--lg" />
+              <div class="pp-hero__shimmer pp-hero__shimmer--md" />
+              <div class="pp-hero__shimmer pp-hero__shimmer--sm" />
+              <p v-if="showSlowHint" class="pp-hero__slow-hint">
+                文书较多，AI 仍在提炼中，可先浏览下方结构化诊断、关键节点与质控断链。
+              </p>
+            </div>
           </div>
 
-          <div class="pp-hero__metrics" aria-label="病历核心指标">
+          <dl class="pp-hero__metrics" aria-label="病历核心指标">
             <div class="pp-hero__metric">
-              <span class="pp-hero__metric-label">住院</span>
-              <span class="pp-hero__metric-value">
+              <dt class="pp-hero__metric-label">住院</dt>
+              <dd class="pp-hero__metric-value">
                 {{ skeleton.header.hospitalization_days }}<span class="pp-hero__metric-unit">天</span>
-              </span>
+              </dd>
             </div>
             <div class="pp-hero__metric">
-              <span class="pp-hero__metric-label">文书</span>
-              <span class="pp-hero__metric-value">
+              <dt class="pp-hero__metric-label">文书</dt>
+              <dd class="pp-hero__metric-value">
                 {{ skeleton.header.document_count }}<span class="pp-hero__metric-unit">份</span>
-              </span>
+              </dd>
+            </div>
+            <div class="pp-hero__metric">
+              <dt class="pp-hero__metric-label">诊断</dt>
+              <dd class="pp-hero__metric-value">
+                {{ diagnosisNodes.length }}<span class="pp-hero__metric-unit">个</span>
+              </dd>
             </div>
             <div class="pp-hero__metric" data-testid="panorama-metric-defects">
-              <span class="pp-hero__metric-label">
+              <dt class="pp-hero__metric-label">
                 <span
                   v-if="confirmedDefectCount !== null && confirmedDefectCount > 0"
                   class="pp-hero__defect-dot"
                   aria-hidden="true"
                 />
                 质控断链
-              </span>
-              <span class="pp-hero__metric-value">
+              </dt>
+              <dd class="pp-hero__metric-value">
                 <template v-if="confirmedDefectCount === null">—</template>
                 <template v-else>
                   {{ confirmedDefectCount }}<span class="pp-hero__metric-unit">项</span>
                 </template>
-              </span>
+              </dd>
             </div>
-          </div>
-        </div>
-
-        <div v-if="!isDegradedState" class="pp-hero__notice">
-          <Info :size="13" aria-hidden="true" />
-          <span>{{ noticeText }}</span>
+          </dl>
         </div>
       </header>
 
-      <!-- 2. 诊断演变轨道卡 -->
-      <section class="pp-glass-card" data-testid="panorama-diagnosis-card">
-        <div class="pp-section-head">
-          <h3 class="pp-section-title">诊断演变</h3>
-          <span class="pp-section-meta">{{ diagnosisMetaText }}</span>
-        </div>
-
-        <div
-          v-if="diagnosisNodes.length > 0"
-          class="pp-diag-track"
-          :class="diagnosisNodes.length <= 4 ? 'pp-diag-track--rail' : 'pp-diag-track--grid'"
-          :style="diagnosisNodes.length <= 4 ? { '--pp-diag-cols': String(Math.max(diagnosisNodes.length, 2)) } : undefined"
+      <!-- 2. 吸顶分区导航 -->
+      <nav class="pp-anchors" aria-label="速读分区" data-testid="panorama-anchor-nav">
+        <button
+          v-for="anchor in anchorItems"
+          :key="anchor.key"
+          type="button"
+          class="pp-anchor"
+          :class="{ 'is-active': activeAnchor === anchor.key }"
+          :data-testid="`panorama-anchor-${anchor.key}`"
+          @click="scrollToSection(anchor.key)"
         >
-          <article
-            v-for="(node, idx) in diagnosisNodes"
-            :key="`${node.stageLabel}-${node.diagnosis}-${idx}`"
-            class="pp-diag-node"
-          >
-            <span
-              class="pp-diag-dot"
-              :class="node.status ? `pp-diag-dot--${node.status}` : ''"
-              aria-hidden="true"
-            />
-            <div class="pp-diag-stage-row">
-              <span class="pp-diag-stage-label">{{ node.stageLabel }}</span>
-              <span
-                v-if="node.statusLabel"
-                class="pp-status-tag"
-                :class="`pp-status-tag--${node.status}`"
-              >
-                {{ node.statusLabel }}
-              </span>
-            </div>
-            <h4 class="pp-diag-name">{{ node.diagnosis }}</h4>
-            <p v-if="node.reasoning" class="pp-diag-reasoning">{{ node.reasoning }}</p>
-            <div class="pp-diag-footer">
-              <span v-if="node.shortDate" class="pp-date-token">{{ node.shortDate }}</span>
-              <button
-                v-for="docId in node.sourceDocIds"
-                :key="docId"
-                type="button"
-                class="pp-doc-pill"
-                @click="openSourceDocument(docId)"
-              >
-                <span>{{ resolveDocTitle(docId) }}</span>
-                <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
-              </button>
-            </div>
-          </article>
-        </div>
-        <div v-else class="pp-diag-empty">
-          暂未从当前病历文书中提取到结构化诊断线索。
-        </div>
-      </section>
+          {{ anchor.label }}
+          <em
+            v-if="anchor.count !== null"
+            class="pp-anchor__count"
+            :class="{ 'is-alert': anchor.alert }"
+          >{{ anchor.count }}</em>
+        </button>
+        <span class="pp-anchors__notice">
+          <Info :size="12" aria-hidden="true" />
+          {{ noticeText }}
+        </span>
+      </nav>
 
-      <!-- 3. 双栏主体：左「关键诊疗转折」 + 右「质控断链」 -->
-      <div class="pp-main-grid">
-        <!-- 左栏：关键诊疗转折 -->
-        <section class="pp-glass-card" data-testid="panorama-turning-card">
-          <div class="pp-section-head">
-            <h3 class="pp-section-title">关键诊疗转折</h3>
-            <span class="pp-section-meta">{{ turningMetaText }}</span>
-          </div>
-
-          <div v-if="turningDays.length > 0" class="pp-turning-list">
-            <div
-              v-for="item in turningDays"
-              :key="item.dayKey"
-              class="pp-turning-row"
-              :data-day-key="item.dayKey"
-            >
-              <div class="pp-day-rail">
-                <span class="pp-day-rail__kicker">{{ item.isUntimed ? '无日期' : 'DAY' }}</span>
-                <span class="pp-day-rail__num">{{ item.dayNumberLabel }}</span>
-                <span class="pp-day-rail__line" aria-hidden="true" />
-              </div>
-
-              <article
-                class="pp-turning-card"
-                :class="{ 'is-linked': linkedDayKey === item.dayKey }"
-              >
-                <div class="pp-turning-card__head">
-                  <div>
-                    <div class="pp-turning-card__date">{{ item.dateLabel }}</div>
-                    <h4 v-if="item.headline" class="pp-turning-card__headline">
-                      {{ item.headline }}
-                    </h4>
-                  </div>
-
-                  <button
-                    v-if="item.defectCount > 0"
-                    type="button"
-                    class="pp-defect-badge"
-                    :class="{ 'is-active': linkedDayKey === item.dayKey }"
-                    :data-testid="`day-defect-badge-${item.dayKey}`"
-                    @click="toggleLinkByDay(item.dayKey)"
-                  >
-                    <span class="pp-defect-badge__dot" aria-hidden="true" />
-                    {{ item.defectCount }} 项质控断链
-                  </button>
-                </div>
-
-                <!-- AI 就绪态：关键变化 + 溯源胶囊 -->
-                <template v-if="item.mode === 'ai'">
-                  <ul v-if="item.keyChanges.length > 0" class="pp-change-list">
-                    <li v-for="(change, cIdx) in item.keyChanges" :key="cIdx">{{ change }}</li>
-                  </ul>
-                  <div v-if="item.sourceDocIds.length > 0" class="pp-doc-pills">
-                    <button
-                      v-for="docId in item.sourceDocIds"
-                      :key="docId"
-                      type="button"
-                      class="pp-doc-pill"
-                      @click="openSourceDocument(docId)"
-                    >
-                      <span>{{ resolveDocTitle(docId) }}</span>
-                      <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
-                    </button>
-                  </div>
-                </template>
-
-                <!-- AI 加载中 / 降级态：骨架关键事件 -->
-                <template v-else>
-                  <div
-                    v-if="isAiGenerating"
-                    class="pp-skeleton-bar"
-                    style="width: 58%"
-                    aria-hidden="true"
-                  />
-                  <div class="pp-skeleton-events">
-                    <span
-                      v-for="ev in item.skeletonEvents"
-                      :key="ev.event_id"
-                      class="pp-event-chip"
-                    >
-                      <span
-                        class="pp-cat-tag"
-                        :class="{ 'pp-cat-tag--urgent': isHighlightCategory(ev.category) }"
-                      >
-                        {{ ev.category_label }}
-                      </span>
-                      <button
-                        type="button"
-                        class="pp-doc-pill"
-                        @click="openSourceDocument(ev.document_id, ev.document_type)"
-                      >
-                        <span>{{ formatEventChipLabel(ev) }}</span>
-                        <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
-                      </button>
-                    </span>
-                  </div>
-                </template>
-              </article>
-            </div>
-          </div>
-          <div v-else class="pp-diag-empty">
-            当前病历暂无可展示的时间节点。
-          </div>
-
-          <!-- 展开全部日期索引（含未标注时间） -->
-          <button
-            v-if="skeleton.days.length > 0"
-            type="button"
-            class="pp-all-days-toggle"
-            data-testid="panorama-all-days-toggle"
-            @click="showAllDays = !showAllDays"
-          >
-            <span>{{ showAllDays ? '收起全部日期索引' : '展开全部日期索引（含未标注时间）' }}</span>
-            <ChevronUp v-if="showAllDays" :size="14" aria-hidden="true" />
-            <ChevronDown v-else :size="14" aria-hidden="true" />
-          </button>
-
-          <div
-            v-if="showAllDays"
-            class="pp-all-days-index"
-            data-testid="panorama-all-days-index"
-          >
-            <div
-              v-for="day in skeleton.days"
-              :key="day.day_key"
-              class="pp-index-day"
-              :class="{ 'is-linked': linkedDayKey === day.day_key }"
-              :data-index-day-key="day.day_key"
-            >
-              <div class="pp-index-day__head">
-                <span>{{ day.label }}（{{ day.events.length }} 份文书）</span>
-                <button
-                  v-if="getDayDefectCount(day.day_key) > 0"
-                  type="button"
-                  class="pp-defect-badge"
-                  :class="{ 'is-active': linkedDayKey === day.day_key }"
-                  @click="toggleLinkByDay(day.day_key)"
-                >
-                  <span class="pp-defect-badge__dot" aria-hidden="true" />
-                  {{ getDayDefectCount(day.day_key) }} 项质控断链
-                </button>
-              </div>
-              <div class="pp-doc-pills">
-                <button
-                  v-for="ev in day.events"
-                  :key="ev.event_id"
-                  type="button"
-                  class="pp-doc-pill"
-                  @click="openSourceDocument(ev.document_id, ev.document_type)"
-                >
-                  <span>{{ ev.title || ev.category_label }}</span>
-                  <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 右栏：质控断链 -->
-        <section class="pp-glass-card" data-testid="panorama-qc-card">
-          <div class="pp-section-head">
-            <h3 class="pp-section-title">质控断链</h3>
-            <span v-if="skeleton.qc_summary" class="pp-section-meta">已保存结果 · 只读</span>
-          </div>
-
-          <!-- 无已授权质控结果（绝不伪装成 0 缺陷） -->
-          <div
-            v-if="!skeleton.qc_summary"
-            class="pp-qc-empty"
-            data-testid="panorama-qc-unavailable"
-          >
-            <div class="pp-qc-empty__icon" aria-hidden="true">
-              <ShieldAlert :size="20" />
-            </div>
-            <h4 class="pp-qc-empty__title">当前暂无已授权质控结果</h4>
-            <p class="pp-qc-empty__desc">
-              无权查看或尚未执行质控，不代表本病例没有问题
-            </p>
-          </div>
-
-          <!-- 已执行质控且已确认断链为 0 -->
-          <div
-            v-else-if="qcDefects.length === 0"
-            class="pp-qc-empty"
-            data-testid="panorama-qc-zero"
-          >
-            <div class="pp-qc-empty__icon pp-qc-empty__icon--pass" aria-hidden="true">
-              <ShieldCheck :size="20" />
-            </div>
-            <h4 class="pp-qc-empty__title">已完成质控 · 未发现已确认断链</h4>
-            <p class="pp-qc-empty__desc">
-              仅基于最近一次已保存质控结果，仍请结合临床人工复核
-            </p>
-          </div>
-
-          <!-- 有质控断链 -->
-          <template v-else>
-            <div class="pp-qc-bar" aria-hidden="true">
-              <div
-                v-if="anchoredDefectCount > 0"
-                class="pp-qc-bar__anchored"
-                :style="{ flex: anchoredDefectCount }"
-              />
-              <div
-                v-if="missingDefectCount > 0"
-                class="pp-qc-bar__missing"
-                :style="{ flex: missingDefectCount }"
-              />
-            </div>
-
-            <div class="pp-qc-summary-row">
-              <span class="pp-qc-total">{{ skeleton.qc_summary.confirmed_defect_count }}</span>
-              <span class="pp-qc-breakdown">
-                {{ anchoredDefectCount }} 项 · 锚定到文书
-                <template v-if="missingDefectCount > 0">
-                  &nbsp;&nbsp;{{ missingDefectCount }} 项 · 缺失记录
-                </template>
-              </span>
-            </div>
-
-            <div class="pp-defect-list">
-              <article
-                v-for="(defect, idx) in qcDefects"
-                :key="`${defect.rule_id}-${idx}`"
-                class="pp-defect-card"
-                :class="{
-                  'pp-defect-card--missing': defect.isMissing,
-                  'is-linked': isDefectHighlighted(defect),
-                }"
-                :data-testid="`qc-defect-card-${defect.rule_id}`"
-                @click="handleDefectCardClick(defect)"
-              >
-                <div class="pp-defect-card__top">
-                  <span class="pp-rule-id">{{ defect.rule_id }}</span>
-                  <span v-if="defect.isMissing" class="pp-missing-pill">缺失记录类</span>
-                  <span v-else class="pp-defect-anchor">{{ defect.anchorLabel }}</span>
-                </div>
-
-                <h4 class="pp-defect-title">{{ defect.rule_name || defect.rule_id }}</h4>
-
-                <div class="pp-defect-bottom">
-                  <p class="pp-defect-finding">
-                    {{ defect.finding || (defect.isMissing ? '无对应文书可定位' : '详见关联文书原文') }}
-                  </p>
-                  <button
-                    v-if="!defect.isMissing && defect.primaryDocId"
-                    type="button"
-                    class="pp-locate-btn"
-                    :data-testid="`locate-defect-${defect.rule_id}`"
-                    @click.stop="openSourceDocument(defect.primaryDocId)"
-                  >
-                    定位原文
-                  </button>
-                </div>
-              </article>
-            </div>
-          </template>
-        </section>
-      </div>
-
-      <!-- 4. 底部角色汇报卡 -->
-      <section class="pp-glass-card" data-testid="panorama-role-card">
+      <!-- 3. 角色汇报卡：生成后紧跟主卡；未生成时不渲染 -->
+      <section
+        v-if="showRoleCard"
+        ref="roleSectionRef"
+        class="pp-glass-card pp-role-card"
+        data-testid="panorama-role-card"
+      >
         <div class="pp-role-head">
-          <div class="pp-role-head__left">
-            <h3 class="pp-section-title">角色汇报卡</h3>
-            <div class="pp-role-tabs" role="tablist" aria-label="临床角色视角">
-              <button
-                v-for="tab in ROLE_TABS"
-                :key="tab.key"
-                type="button"
-                role="tab"
-                class="pp-role-tab"
-                :class="{ 'is-active': activeRole === tab.key }"
-                :aria-selected="activeRole === tab.key"
-                :disabled="isDegradedState || isPendingManualTrigger"
-                :data-testid="`role-tab-${tab.key}`"
-                @click="activeRole = tab.key"
-              >
-                {{ tab.label }}
-              </button>
-            </div>
-            <span
-              v-if="isDegradedState"
-              class="pp-role-unavailable-hint"
-              data-testid="panorama-role-unavailable"
+          <div class="pp-role-tabs" role="tablist" aria-label="临床角色视角">
+            <button
+              v-for="tab in ROLE_TABS"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              class="pp-role-tab"
+              :class="{ 'is-active': activeRole === tab.key }"
+              :aria-selected="activeRole === tab.key"
+              :disabled="isDegradedState"
+              :data-testid="`role-tab-${tab.key}`"
+              @click="activeRole = tab.key"
             >
-              角色汇报卡需 AI 提炼，当前不可用
-            </span>
-            <span
-              v-else-if="isPendingManualTrigger"
-              class="pp-role-unavailable-hint"
-              data-testid="panorama-role-pending"
-            >
-              点击上方「生成 AI 速读」后生成三视角汇报稿
-            </span>
+              {{ tab.label }}
+            </button>
           </div>
-
+          <span
+            v-if="isDegradedState"
+            class="pp-role-unavailable-hint"
+            data-testid="panorama-role-unavailable"
+          >
+            角色汇报卡需 AI 提炼，当前不可用
+          </span>
           <button
             type="button"
             class="pp-copy-btn"
@@ -560,47 +244,48 @@
           >
             <Check v-if="copied" :size="14" aria-hidden="true" />
             <Copy v-else :size="14" aria-hidden="true" />
-            <span>{{ copied ? '已复制纯文本' : '一键复制纯文本' }}</span>
+            <span>{{ copied ? '已复制纯文本' : '复制纯文本' }}</span>
           </button>
         </div>
 
-        <!-- 正常态：3 列角色视角 -->
         <div v-if="activeRoleColumns" class="pp-role-cols" data-testid="panorama-role-columns">
           <div
             v-for="col in activeRoleColumns"
             :key="col.label"
             class="pp-role-col"
+            :class="{ 'pp-role-col--risk': col.risk }"
           >
-            <span class="pp-role-col__label">{{ col.label }}</span>
+            <span class="pp-role-col__label">
+              <i v-if="col.risk" class="pp-role-col__dot" aria-hidden="true" />
+              {{ col.label }}
+            </span>
             <p v-if="col.kind === 'text'" class="pp-role-col__text">
               {{ col.text || '暂无内容' }}
             </p>
-            <div v-else class="pp-role-points">
-              <div
+            <ul v-else class="pp-role-points">
+              <li
                 v-for="(pt, pIdx) in col.points"
                 :key="pIdx"
                 class="pp-role-point"
               >
-                <p class="pp-role-point__text">{{ pt.text }}</p>
-                <div v-if="pt.source_doc_ids.length > 0" class="pp-doc-pills">
-                  <button
-                    v-for="docId in pt.source_doc_ids"
-                    :key="docId"
-                    type="button"
-                    class="pp-doc-pill"
-                    @click="openSourceDocument(docId)"
-                  >
-                    <span>{{ resolveDocTitle(docId) }}</span>
-                    <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
-                  </button>
-                </div>
-              </div>
-              <p v-if="col.points.length === 0" class="pp-role-col__text">暂无内容</p>
-            </div>
+                <span class="pp-role-point__text">{{ pt.text }}</span>
+                <button
+                  v-for="docId in dedupeDocIds(pt.source_doc_ids)"
+                  :key="docId"
+                  type="button"
+                  class="pp-doc-pill"
+                  :class="docCategoryClass(docId)"
+                  @click="openSourceDocument(docId)"
+                >
+                  <span>{{ resolveDocTitle(docId) }}</span>
+                  <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
+                </button>
+              </li>
+              <li v-if="col.points.length === 0" class="pp-role-col__text">暂无内容</li>
+            </ul>
           </div>
         </div>
 
-        <!-- AI 生成中：3 列骨架占位 -->
         <div v-else-if="isAiGenerating" class="pp-role-cols" data-testid="panorama-role-shimmer">
           <div v-for="n in 3" :key="n" class="pp-role-col">
             <div class="pp-skeleton-bar" style="width: 34%" />
@@ -609,6 +294,296 @@
           </div>
         </div>
       </section>
+
+      <!-- 4. 两栏：左「诊断演变 + 关键转折」，右「质控断链」（宽屏吸顶） -->
+      <div class="pp-split">
+        <div class="pp-split__main">
+          <section
+            ref="diagnosisSectionRef"
+            class="pp-glass-card"
+            data-testid="panorama-diagnosis-card"
+          >
+            <div class="pp-section-head">
+              <h3 class="pp-section-title">诊断演变</h3>
+              <span class="pp-section-meta">{{ diagnosisMetaText }}</span>
+            </div>
+
+            <ol v-if="diagnosisNodes.length > 0" class="pp-diag-list">
+              <li
+                v-for="(node, idx) in diagnosisNodes"
+                :key="`${node.stageLabel}-${node.diagnosis}-${idx}`"
+                class="pp-diag-item"
+                :class="`is-${node.tone}`"
+              >
+                <span class="pp-diag-item__date">{{ node.shortDate || '—' }}</span>
+                <span class="pp-diag-item__rail" aria-hidden="true"><i /></span>
+                <div class="pp-diag-item__main">
+                  <div class="pp-diag-item__line">
+                    <span class="pp-diag-tag">{{ node.statusLabel || node.stageLabel }}</span>
+                    <b class="pp-diag-item__name">{{ node.diagnosis }}</b>
+                    <button
+                      v-for="docId in node.sourceDocIds"
+                      :key="docId"
+                      type="button"
+                      class="pp-doc-pill"
+                      :class="docCategoryClass(docId)"
+                      @click="openSourceDocument(docId)"
+                    >
+                      <span>{{ resolveDocTitle(docId) }}</span>
+                      <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
+                    </button>
+                  </div>
+                  <p v-if="node.reasoning" class="pp-diag-item__reason">{{ node.reasoning }}</p>
+                </div>
+              </li>
+            </ol>
+            <div v-else class="pp-diag-empty">
+              暂未从当前病历文书中提取到结构化诊断线索。
+            </div>
+          </section>
+
+          <section
+            ref="turningSectionRef"
+            class="pp-glass-card"
+            data-testid="panorama-turning-card"
+          >
+            <div class="pp-section-head">
+              <h3 class="pp-section-title">关键转折</h3>
+              <span class="pp-section-meta">{{ turningMetaText }}</span>
+            </div>
+
+            <ol v-if="turningDays.length > 0" class="pp-turning-list">
+              <li
+                v-for="item in turningDays"
+                :key="item.dayKey"
+                class="pp-turning-row"
+                :class="{ 'has-defect': item.defectCount > 0, 'is-linked': linkedDayKey === item.dayKey }"
+                :data-day-key="item.dayKey"
+              >
+                <div class="pp-day-block">
+                  <small>{{ item.isUntimed ? '无日期' : 'DAY' }}</small>
+                  <b>{{ item.dayNumberLabel }}</b>
+                </div>
+                <article class="pp-turning-card">
+                  <div class="pp-turning-card__head">
+                    <span class="pp-turning-card__date">{{ item.dateLabel }}</span>
+                    <h4 v-if="item.headline" class="pp-turning-card__headline">
+                      {{ item.headline }}
+                    </h4>
+                    <button
+                      v-if="item.defectCount > 0"
+                      type="button"
+                      class="pp-defect-badge"
+                      :class="{ 'is-active': linkedDayKey === item.dayKey }"
+                      :data-testid="`day-defect-badge-${item.dayKey}`"
+                      @click="toggleLinkByDay(item.dayKey)"
+                    >
+                      断链 {{ item.defectCount }}
+                    </button>
+                  </div>
+
+                  <template v-if="item.mode === 'ai'">
+                    <ul v-if="item.keyChanges.length > 0" class="pp-change-list">
+                      <li v-for="(change, cIdx) in item.keyChanges" :key="cIdx">{{ change }}</li>
+                    </ul>
+                    <div v-if="item.sourceDocIds.length > 0" class="pp-doc-pills">
+                      <button
+                        v-for="docId in item.sourceDocIds"
+                        :key="docId"
+                        type="button"
+                        class="pp-doc-pill"
+                        :class="docCategoryClass(docId)"
+                        @click="openSourceDocument(docId)"
+                      >
+                        <i class="pp-doc-pill__dot" aria-hidden="true" />
+                        <span>{{ resolveDocTitle(docId) }}</span>
+                        <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
+                      </button>
+                    </div>
+                  </template>
+
+                  <template v-else>
+                    <div
+                      v-if="isAiGenerating"
+                      class="pp-skeleton-bar"
+                      style="width: 58%"
+                      aria-hidden="true"
+                    />
+                    <div class="pp-doc-pills">
+                      <button
+                        v-for="ev in item.skeletonEvents"
+                        :key="ev.event_id"
+                        type="button"
+                        class="pp-doc-pill"
+                        :class="`pp-cat--${categoryTone(ev.category)}`"
+                        :title="ev.category_label"
+                        @click="openSourceDocument(ev.document_id, ev.document_type)"
+                      >
+                        <i class="pp-doc-pill__dot" aria-hidden="true" />
+                        <span>{{ formatEventChipLabel(ev) }}</span>
+                        <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
+                      </button>
+                    </div>
+                  </template>
+                </article>
+              </li>
+            </ol>
+            <div v-else class="pp-diag-empty">
+              当前病历暂无可展示的时间节点。
+            </div>
+
+            <button
+              v-if="skeleton.days.length > 0"
+              type="button"
+              class="pp-all-days-toggle"
+              data-testid="panorama-all-days-toggle"
+              @click="showAllDays = !showAllDays"
+            >
+              <span>{{ showAllDays ? '收起全部日期索引' : `展开全部 ${skeleton.days.length} 天索引（含未标注时间）` }}</span>
+              <ChevronUp v-if="showAllDays" :size="14" aria-hidden="true" />
+              <ChevronDown v-else :size="14" aria-hidden="true" />
+            </button>
+
+            <div
+              v-if="showAllDays"
+              class="pp-all-days-index"
+              data-testid="panorama-all-days-index"
+            >
+              <div
+                v-for="day in skeleton.days"
+                :key="day.day_key"
+                class="pp-index-day"
+                :class="{ 'is-linked': linkedDayKey === day.day_key }"
+                :data-index-day-key="day.day_key"
+              >
+                <div class="pp-index-day__head">
+                  <span>{{ day.label }}（{{ day.events.length }} 份文书）</span>
+                  <button
+                    v-if="getDayDefectCount(day.day_key) > 0"
+                    type="button"
+                    class="pp-defect-badge"
+                    :class="{ 'is-active': linkedDayKey === day.day_key }"
+                    @click="toggleLinkByDay(day.day_key)"
+                  >
+                    断链 {{ getDayDefectCount(day.day_key) }}
+                  </button>
+                </div>
+                <div class="pp-doc-pills">
+                  <button
+                    v-for="ev in day.events"
+                    :key="ev.event_id"
+                    type="button"
+                    class="pp-doc-pill"
+                    :class="`pp-cat--${categoryTone(ev.category)}`"
+                    @click="openSourceDocument(ev.document_id, ev.document_type)"
+                  >
+                    <i class="pp-doc-pill__dot" aria-hidden="true" />
+                    <span>{{ ev.title || ev.category_label }}</span>
+                    <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="pp-split__side">
+          <section
+            ref="qcSectionRef"
+            class="pp-glass-card pp-qc-card"
+            data-testid="panorama-qc-card"
+          >
+            <div class="pp-section-head">
+              <h3 class="pp-section-title">质控断链</h3>
+              <div v-if="skeleton.qc_summary && qcDefects.length > 0" class="pp-qc-chips">
+                <span class="pp-qc-chip pp-qc-chip--alert">确定问题 {{ skeleton.qc_summary.confirmed_defect_count }} 项</span>
+                <span class="pp-qc-chip">已定位文书 {{ anchoredDefectCount }}</span>
+                <span class="pp-qc-chip">未定位到文书 {{ missingDefectCount }}</span>
+              </div>
+              <span v-else-if="skeleton.qc_summary" class="pp-section-meta">已保存结果 · 只读</span>
+            </div>
+
+            <!-- 无已授权质控结果（绝不伪装成 0 缺陷） -->
+            <div
+              v-if="!skeleton.qc_summary"
+              class="pp-qc-empty"
+              data-testid="panorama-qc-unavailable"
+            >
+              <div class="pp-qc-empty__icon" aria-hidden="true">
+                <ShieldAlert :size="20" />
+              </div>
+              <h4 class="pp-qc-empty__title">当前暂无已授权质控结果</h4>
+              <p class="pp-qc-empty__desc">
+                无权查看或尚未执行质控，不代表本病例没有问题
+              </p>
+            </div>
+
+            <!-- 已执行质控且已确认断链为 0 -->
+            <div
+              v-else-if="qcDefects.length === 0"
+              class="pp-qc-empty"
+              data-testid="panorama-qc-zero"
+            >
+              <div class="pp-qc-empty__icon pp-qc-empty__icon--pass" aria-hidden="true">
+                <ShieldCheck :size="20" />
+              </div>
+              <h4 class="pp-qc-empty__title">已完成质控 · 未发现已确认断链</h4>
+              <p class="pp-qc-empty__desc">
+                仅基于最近一次已保存质控结果，仍请结合临床人工复核
+              </p>
+            </div>
+
+            <!-- 有质控断链：按文书类型分组，每项一行，点开看证据 -->
+            <template v-else>
+              <div
+                v-for="group in defectGroups"
+                :key="group.name"
+                class="pp-qc-group"
+              >
+                <div class="pp-qc-group__head">
+                  <b>{{ group.name }}</b>
+                  <em>{{ group.items.length }}</em>
+                </div>
+                <article
+                  v-for="defect in group.items"
+                  :key="defect.key"
+                  class="pp-defect-row"
+                  :class="{
+                    'is-open': expandedDefectKeys.has(defect.key),
+                    'is-linked': isDefectHighlighted(defect),
+                  }"
+                  :data-testid="`qc-defect-card-${defect.rule_id}`"
+                  @click="handleDefectCardClick(defect)"
+                >
+                  <div class="pp-defect-row__line">
+                    <i class="pp-defect-row__mark" aria-hidden="true" />
+                    <b class="pp-defect-row__title">{{ defect.shortTitle }}</b>
+                    <span class="pp-defect-row__brief">{{ expandedDefectKeys.has(defect.key) ? '' : defect.brief }}</span>
+                    <button
+                      v-if="!defect.isMissing && defect.primaryDocId"
+                      type="button"
+                      class="pp-doc-pill pp-defect-row__locate"
+                      :data-testid="`locate-defect-${defect.rule_id}`"
+                      @click.stop="openSourceDocument(defect.primaryDocId)"
+                    >
+                      <span>定位原文</span>
+                      <span class="pp-doc-pill__arrow" aria-hidden="true">›</span>
+                    </button>
+                    <ChevronUp v-if="expandedDefectKeys.has(defect.key)" class="pp-defect-row__caret" :size="14" aria-hidden="true" />
+                    <ChevronDown v-else class="pp-defect-row__caret" :size="14" aria-hidden="true" />
+                  </div>
+                  <div v-if="expandedDefectKeys.has(defect.key)" class="pp-defect-row__detail">
+                    <p>{{ defect.finding || (defect.isMissing ? '无对应文书可定位' : '详见关联文书原文') }}</p>
+                    <span class="pp-defect-row__meta">
+                      规则 {{ defect.rule_id }} · {{ defect.isMissing ? '未定位到文书' : defect.anchorLabel }}
+                    </span>
+                  </div>
+                </article>
+              </div>
+            </template>
+          </section>
+        </aside>
+      </div>
     </template>
   </section>
 </template>
@@ -663,9 +638,9 @@ const emit = defineEmits<{
 }>()
 
 const ROLE_TABS: Array<{ key: PanoramaRoleKey; label: string }> = [
-  { key: 'handover', label: '交接班 1 分钟速览' },
-  { key: 'chief_round', label: '主任查房摘要' },
-  { key: 'mdt', label: 'MDT 会诊汇报稿' },
+  { key: 'handover', label: '交接班 · 1 分钟' },
+  { key: 'chief_round', label: '主任查房' },
+  { key: 'mdt', label: 'MDT 会诊' },
 ]
 
 const KEY_EVENT_CATEGORIES = new Set([
@@ -676,6 +651,27 @@ const KEY_EVENT_CATEGORIES = new Set([
   'transfer',
   'discharge',
 ])
+
+// 文书类别 → 来源标签前的小色块色调
+const CATEGORY_TONES: Record<string, string> = {
+  admission: 'admit',
+  discharge: 'admit',
+  surgery: 'op',
+  rescue: 'rescue',
+  transfer: 'transfer',
+  consultation: 'consult',
+  exam_lab: 'lab',
+}
+
+// 诊断状态 → 时间线样式：确诊/并发症实心蓝点，疑似空心点，已排除灰色删除线
+const DIAG_STATUS_TONES: Record<string, string> = {
+  confirmed: 'confirm',
+  complication: 'confirm',
+  suspected: 'suspect',
+  ruled_out: 'ruled',
+}
+
+type AnchorKey = 'role' | 'diagnosis' | 'turning' | 'qc'
 
 const DIAG_STATUS_LABELS: Record<string, string> = {
   suspected: '疑似',
@@ -691,6 +687,10 @@ const DETERMINISTIC_STAGE_LABELS: Record<string, string> = {
 }
 
 const panelRootRef = ref<HTMLElement | null>(null)
+const roleSectionRef = ref<HTMLElement | null>(null)
+const diagnosisSectionRef = ref<HTMLElement | null>(null)
+const turningSectionRef = ref<HTMLElement | null>(null)
+const qcSectionRef = ref<HTMLElement | null>(null)
 const skeleton = ref<PanoramaSkeletonData | null>(null)
 const skeletonLoading = ref(false)
 const skeletonError = ref('')
@@ -708,6 +708,8 @@ const linkedDayKey = ref<string | null>(null)
 const linkedDefectKey = ref<string | null>(null)
 const copied = ref(false)
 const showSlowHint = ref(false)
+const expandedDefectKeys = ref(new Set<string>())
+const activeAnchor = ref<AnchorKey>('diagnosis')
 
 let activeAbortController: AbortController | null = null
 let requestEpoch = 0
@@ -740,6 +742,7 @@ function abortInFlight() {
 onBeforeUnmount(() => {
   abortInFlight()
   clearTimers()
+  detachScrollSpy()
 })
 
 interface DocIndexEntry {
@@ -748,6 +751,7 @@ interface DocIndexEntry {
   dayKey: string
   dayIndex: number | null
   isUntimed: boolean
+  category: string
   categoryLabel: string
 }
 
@@ -763,6 +767,7 @@ const docIndexMap = computed(() => {
         dayKey: day.day_key,
         dayIndex: day.day_index,
         isUntimed: day.is_untimed,
+        category: ev.category || '',
         categoryLabel: ev.category_label || '',
       })
     }
@@ -785,6 +790,19 @@ interface EnrichedDefect extends PanoramaQcDefect {
   dayKeys: string[]
   primaryDayKey: string | null
   anchorLabel: string
+  groupName: string
+  shortTitle: string
+  brief: string
+}
+
+// 规则名形如「CT/MRI 检查记录：CT/MRI检查前有无病程记录」，冒号前作为文书分组，冒号后作为短标题
+function splitRuleName(ruleName: string, ruleId: string): { groupName: string; shortTitle: string } {
+  const name = String(ruleName || '').trim()
+  const match = name.match(/^([^：:]{2,24})[：:]\s*(.+)$/)
+  if (match) {
+    return { groupName: match[1].trim(), shortTitle: match[2].trim().replace(/[。；;]+$/, '') }
+  }
+  return { groupName: '其他', shortTitle: name || ruleId }
 }
 
 const qcDefects = computed<EnrichedDefect[]>(() => {
@@ -810,8 +828,13 @@ const qcDefects = computed<EnrichedDefect[]>(() => {
       : primaryDocId
         ? '关联文书'
         : ''
+    const { groupName, shortTitle } = splitRuleName(defect.rule_name, defect.rule_id)
+    const finding = String(defect.finding || '').replace(/\s+/g, ' ').trim()
     return {
       ...defect,
+      groupName,
+      shortTitle,
+      brief: finding || (docIds.length === 0 ? '未定位到文书' : '详见关联文书原文'),
       key: `${defect.rule_id}::${idx}`,
       isMissing: docIds.length === 0,
       primaryDocId,
@@ -820,6 +843,19 @@ const qcDefects = computed<EnrichedDefect[]>(() => {
       anchorLabel,
     }
   })
+})
+
+const defectGroups = computed(() => {
+  const groups: Array<{ name: string; items: EnrichedDefect[] }> = []
+  for (const defect of qcDefects.value) {
+    let group = groups.find((g) => g.name === defect.groupName)
+    if (!group) {
+      group = { name: defect.groupName, items: [] }
+      groups.push(group)
+    }
+    group.items.push(defect)
+  }
+  return groups
 })
 
 const anchoredDefectCount = computed(() => qcDefects.value.filter((d) => !d.isMissing).length)
@@ -868,40 +904,6 @@ const showForceRefreshBtn = computed(
     (effectiveSummaryStatus.value === 'cached' || effectiveSummaryStatus.value === 'ready'),
 )
 
-const dateSpanText = computed(() => {
-  const header = skeleton.value?.header
-  if (!header) return ''
-  const adm = header.admission_date
-  const dis = header.discharge_date
-  if (adm && dis) {
-    const shortDis = adm.slice(0, 4) === dis.slice(0, 4) ? dis.slice(5) : dis
-    return `${adm} → ${shortDis}`
-  }
-  if (adm) {
-    return header.hospitalization_status === 'in_hospital' ? `${adm} → 至今` : adm
-  }
-  return ''
-})
-
-const hospitalizationStatusText = computed(() => {
-  const status = skeleton.value?.header.hospitalization_status
-  if (status === 'in_hospital') return '在院'
-  if (status === 'discharged') return '已出院'
-  return '住院病例'
-})
-
-const degradedMetricsLine = computed(() => {
-  const header = skeleton.value?.header
-  if (!header) return ''
-  const parts = [`住院 ${header.hospitalization_days} 天`, `${header.document_count} 份文书`]
-  if (confirmedDefectCount.value === null) {
-    parts.push('质控结果暂无')
-  } else {
-    parts.push(`${confirmedDefectCount.value} 项质控断链`)
-  }
-  return parts.join(' · ')
-})
-
 const statusDotClass = computed(() => {
   if (effectiveSummaryStatus.value === 'cached' || effectiveSummaryStatus.value === 'ready') {
     return 'pp-status-dot--ok'
@@ -914,13 +916,10 @@ const statusDotClass = computed(() => {
 
 const statusPillText = computed(() => {
   if (isAiGenerating.value) return 'AI 提炼中 · 约 10–25 秒'
-  if (isPendingManualTrigger.value) return '未提炼 · 仅骨架'
+  if (isPendingManualTrigger.value) return 'AI 速读未生成'
   const ts = formatPanoramaTimestamp(generatedAt.value)
-  if (effectiveSummaryStatus.value === 'cached') {
-    return ts ? `已缓存 · ${ts}` : '已缓存'
-  }
-  if (effectiveSummaryStatus.value === 'ready') {
-    return ts ? `刚刚提炼 · ${ts}` : '已提炼'
+  if (effectiveSummaryStatus.value === 'cached' || effectiveSummaryStatus.value === 'ready') {
+    return ts ? `已生成 · ${ts}` : '已生成'
   }
   if (effectiveSummaryStatus.value === 'failed') return '降级'
   if (effectiveSummaryStatus.value === 'privacy_blocked') return '已阻断外发'
@@ -939,6 +938,8 @@ const degradedMessage = computed(() => {
 })
 
 interface DisplayDiagnosisNode {
+  tone: string
+  sortDate: string
   stageLabel: string
   diagnosis: string
   status: string
@@ -952,38 +953,77 @@ const usingAiDiagnosis = computed(
   () => Boolean(aiSummary.value && aiSummary.value.diagnosis_evolution.length > 0),
 )
 
+// 同一条目里标题相同的来源文书只保留一个（如多份“日常病程记录”）
+function dedupeDocIds(ids: string[] | undefined, limit = 3): string[] {
+  const seenTitles = new Set<string>()
+  const result: string[] = []
+  for (const raw of ids || []) {
+    const id = String(raw || '').trim()
+    if (!id) continue
+    const title = resolveDocTitle(id)
+    if (seenTitles.has(title)) continue
+    seenTitles.add(title)
+    result.push(id)
+    if (result.length >= limit) break
+  }
+  return result
+}
+
+// 按首次出现日期排序；无日期的排在最后，同日期保持原顺序
+function sortByDate(nodes: DisplayDiagnosisNode[]): DisplayDiagnosisNode[] {
+  return nodes
+    .map((node, idx) => ({ node, idx }))
+    .sort((a, b) => {
+      const da = a.node.sortDate
+      const db = b.node.sortDate
+      if (da && db && da !== db) return da < db ? -1 : 1
+      if (da && !db) return -1
+      if (!da && db) return 1
+      return a.idx - b.idx
+    })
+    .map((entry) => entry.node)
+}
+
 const diagnosisNodes = computed<DisplayDiagnosisNode[]>(() => {
   if (usingAiDiagnosis.value && aiSummary.value) {
-    return aiSummary.value.diagnosis_evolution.map((item) => ({
-      stageLabel: item.stage_label || '阶段诊断',
-      diagnosis: item.diagnosis,
-      status: item.status || '',
-      statusLabel: DIAG_STATUS_LABELS[item.status] || '',
-      reasoning: item.reasoning || '',
-      shortDate: formatShortMonthDay(item.date),
-      sourceDocIds: (item.source_doc_ids || []).slice(0, 2),
-    }))
+    return sortByDate(
+      aiSummary.value.diagnosis_evolution.map((item) => ({
+        tone: DIAG_STATUS_TONES[item.status] || 'neutral',
+        sortDate: String(item.date || '').slice(0, 10),
+        stageLabel: item.stage_label || '阶段诊断',
+        diagnosis: item.diagnosis,
+        status: item.status || '',
+        statusLabel: DIAG_STATUS_LABELS[item.status] || '',
+        reasoning: item.reasoning || '',
+        shortDate: formatShortMonthDay(item.date),
+        sourceDocIds: dedupeDocIds(item.source_doc_ids, 2),
+      })),
+    )
   }
-  return (skeleton.value?.deterministic_diagnoses || []).slice(0, 6).map((item) => ({
-    stageLabel: item.label || DETERMINISTIC_STAGE_LABELS[item.stage] || '结构化诊断',
-    diagnosis: item.diagnosis,
-    status: '',
-    statusLabel: '',
-    reasoning: '',
-    shortDate: formatShortMonthDay(item.date),
-    sourceDocIds: (item.source_doc_ids || []).slice(0, 2),
-  }))
+  return sortByDate(
+    (skeleton.value?.deterministic_diagnoses || []).slice(0, 6).map((item) => ({
+      tone: 'neutral',
+      sortDate: String(item.date || '').slice(0, 10),
+      stageLabel: item.label || DETERMINISTIC_STAGE_LABELS[item.stage] || '结构化诊断',
+      diagnosis: item.diagnosis,
+      status: '',
+      statusLabel: '',
+      reasoning: '',
+      shortDate: formatShortMonthDay(item.date),
+      sourceDocIds: dedupeDocIds(item.source_doc_ids, 2),
+    })),
+  )
 })
 
 const diagnosisMetaText = computed(() => {
   if (usingAiDiagnosis.value) {
-    return `${diagnosisNodes.value.length} 个阶段 · 点来源可回到原文`
+    return '按首次出现日期排序 · 点来源回到原文'
   }
   if (isAiGenerating.value) {
     return '结构化诊断 · AI 完成后补充状态与依据'
   }
   if (isPendingManualTrigger.value) {
-    return '结构化诊断 · 点击「生成 AI 速读」补充演变状态与依据'
+    return '结构化诊断 · 生成后补充状态与依据'
   }
   return '结构化诊断 · 点来源可回到原文'
 })
@@ -1023,7 +1063,7 @@ const turningDays = computed<TurningDayItem[]>(() => {
         dateLabel: bucket?.date || (isUntimed ? '未标注时间' : hl.day_key),
         headline: hl.headline,
         keyChanges: hl.key_changes || [],
-        sourceDocIds: (hl.source_doc_ids || []).slice(0, 3),
+        sourceDocIds: dedupeDocIds(hl.source_doc_ids, 3),
         skeletonEvents: [],
         defectCount: getDayDefectCount(hl.day_key),
       }
@@ -1037,7 +1077,7 @@ const turningDays = computed<TurningDayItem[]>(() => {
       getDayDefectCount(d.day_key) > 0 ||
       d.events.some((ev) => KEY_EVENT_CATEGORIES.has(ev.category)),
   )
-  const chosen = (keyDays.length > 0 ? keyDays : timedDays).slice(0, 8)
+  const chosen = (keyDays.length > 0 ? keyDays : timedDays).slice(0, 6)
   return chosen.map((bucket) => {
     const importantEvents = bucket.events.filter(
       (ev) => KEY_EVENT_CATEGORIES.has(ev.category) || ev.defect_count > 0,
@@ -1060,17 +1100,17 @@ const turningDays = computed<TurningDayItem[]>(() => {
 const turningMetaText = computed(() => {
   const totalDays = skeleton.value?.header.hospitalization_days || 0
   if (aiSummary.value && aiSummary.value.day_highlights.length > 0 && !summaryLoading.value) {
-    return `${totalDays} 天中筛出 ${turningDays.value.length} 个转折日`
+    return `${totalDays} 天中选出 ${turningDays.value.length} 个关键日`
   }
   if (isPendingManualTrigger.value) {
-    return '尚未生成 AI 速读 · 先列含关键事件的日期'
+    return '先列含关键事件的日期'
   }
   return 'AI 未就绪 · 先列含关键事件的日期'
 })
 
 type RoleColumn =
-  | { kind: 'text'; label: string; text: string }
-  | { kind: 'points'; label: string; points: PanoramaSourcedPoint[] }
+  | { kind: 'text'; label: string; text: string; risk?: boolean }
+  | { kind: 'points'; label: string; points: PanoramaSourcedPoint[]; risk?: boolean }
 
 const activeRoleColumns = computed<RoleColumn[] | null>(() => {
   const views = aiSummary.value?.role_views
@@ -1086,7 +1126,7 @@ const activeRoleColumns = computed<RoleColumn[] | null>(() => {
     return [
       { kind: 'text', label: '病情走向', text: views.chief_round?.course_trajectory || '' },
       { kind: 'text', label: '治疗反应', text: views.chief_round?.treatment_response || '' },
-      { kind: 'points', label: '风险警示', points: views.chief_round?.risk_alerts || [] },
+      { kind: 'points', label: '风险警示', points: views.chief_round?.risk_alerts || [], risk: true },
     ]
   }
   return [
@@ -1096,16 +1136,127 @@ const activeRoleColumns = computed<RoleColumn[] | null>(() => {
   ]
 })
 
+// 未生成时不渲染汇报卡；生成中显示占位，降级时保留不可用提示
+const showRoleCard = computed(
+  () =>
+    !isPendingManualTrigger.value &&
+    (Boolean(activeRoleColumns.value) || isAiGenerating.value || isDegradedState.value),
+)
+
+const anchorItems = computed(() => {
+  const items: Array<{ key: AnchorKey; label: string; count: number | null; alert: boolean }> = []
+  if (showRoleCard.value && activeRoleColumns.value) {
+    items.push({ key: 'role', label: '汇报稿', count: null, alert: false })
+  }
+  items.push({ key: 'diagnosis', label: '诊断', count: diagnosisNodes.value.length, alert: false })
+  items.push({ key: 'turning', label: '关键转折', count: turningDays.value.length, alert: false })
+  items.push({
+    key: 'qc',
+    label: '质控断链',
+    count: confirmedDefectCount.value,
+    alert: (confirmedDefectCount.value || 0) > 0,
+  })
+  return items
+})
+
+function sectionElement(key: AnchorKey): HTMLElement | null {
+  if (key === 'role') return roleSectionRef.value
+  if (key === 'diagnosis') return diagnosisSectionRef.value
+  if (key === 'turning') return turningSectionRef.value
+  return qcSectionRef.value
+}
+
+// 点击锚点后平滑滚动期间不让滚动监听改写高亮
+let spyPausedUntil = 0
+let spyDeferTimer: ReturnType<typeof setTimeout> | null = null
+
+function scrollToSection(key: AnchorKey) {
+  activeAnchor.value = key
+  spyPausedUntil = Date.now() + 900
+  const target = sectionElement(key)
+  if (target && typeof target.scrollIntoView === 'function') {
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+}
+
+// 滚动时高亮当前区块：找到最近的可滚动祖先，取顶部已越过导航线的最后一个区块
+let scrollHost: HTMLElement | Window | null = null
+
+function findScrollHost(el: HTMLElement | null): HTMLElement | Window {
+  let node = el?.parentElement || null
+  while (node) {
+    const style = getComputedStyle(node)
+    if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight) return node
+    node = node.parentElement
+  }
+  return window
+}
+
+function updateActiveAnchor() {
+  const host = scrollHost
+  if (!host) return
+  const pausedFor = spyPausedUntil - Date.now()
+  if (pausedFor > 0) {
+    // 暂停期间有滚动：暂停结束后补算一次
+    if (!spyDeferTimer) {
+      spyDeferTimer = setTimeout(() => {
+        spyDeferTimer = null
+        updateActiveAnchor()
+      }, pausedFor + 20)
+    }
+    return
+  }
+  const hostTop = 'getBoundingClientRect' in host ? host.getBoundingClientRect().top : 0
+  const line = hostTop + 96
+  // 宽屏两栏时质控断链在右侧吸顶，顶边总在导航线之上，不参与滚动判断
+  const qcEl = qcSectionRef.value
+  const mainEl = diagnosisSectionRef.value
+  const qcIsSideColumn = Boolean(
+    qcEl && mainEl && qcEl.getBoundingClientRect().left > mainEl.getBoundingClientRect().right,
+  )
+  let current: AnchorKey | null = null
+  for (const item of anchorItems.value) {
+    if (item.key === 'qc' && qcIsSideColumn) continue
+    const el = sectionElement(item.key)
+    if (el && el.getBoundingClientRect().top <= line) current = item.key
+  }
+  activeAnchor.value = current || anchorItems.value[0]?.key || 'diagnosis'
+}
+
+function detachScrollSpy() {
+  if (spyDeferTimer) {
+    clearTimeout(spyDeferTimer)
+    spyDeferTimer = null
+  }
+  if (scrollHost) {
+    scrollHost.removeEventListener('scroll', updateActiveAnchor)
+    scrollHost = null
+  }
+}
+
+async function attachScrollSpy() {
+  detachScrollSpy()
+  await nextTick()
+  if (!panelRootRef.value || typeof window === 'undefined') return
+  scrollHost = findScrollHost(panelRootRef.value)
+  scrollHost.addEventListener('scroll', updateActiveAnchor, { passive: true })
+  updateActiveAnchor()
+}
+
+function categoryTone(category: string): string {
+  return CATEGORY_TONES[category] || 'course'
+}
+
+function docCategoryClass(docId: string): string {
+  return `pp-cat--${categoryTone(docIndexMap.value.get(docId)?.category || '')}`
+}
+
 const canCopyRoleReport = computed(
   () => Boolean(aiSummary.value?.role_views) && !summaryLoading.value && !isDegradedState.value,
 )
 
 function resolveDocTitle(docId: string): string {
   return docIndexMap.value.get(docId)?.title || '查看原文'
-}
-
-function isHighlightCategory(category: string): boolean {
-  return category === 'surgery' || category === 'rescue' || category === 'consultation' || category === 'transfer'
 }
 
 function formatEventChipLabel(ev: PanoramaEvent): string {
@@ -1139,7 +1290,15 @@ function isDefectHighlighted(defect: EnrichedDefect): boolean {
   return false
 }
 
+function toggleDefectExpanded(key: string) {
+  const next = new Set(expandedDefectKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedDefectKeys.value = next
+}
+
 async function handleDefectCardClick(defect: EnrichedDefect) {
+  toggleDefectExpanded(defect.key)
   if (defect.isMissing) return
   if (linkedDefectKey.value === defect.key) {
     linkedDefectKey.value = null
@@ -1262,6 +1421,7 @@ async function loadCasePanorama() {
   linkedDefectKey.value = null
   showAllDays.value = false
   copied.value = false
+  expandedDefectKeys.value = new Set()
 
   const visitId = String(props.visitId || '').trim()
   if (!visitId) {
@@ -1294,6 +1454,10 @@ async function loadCasePanorama() {
   summaryStatus.value = res.data.summary_status
   aiSummary.value = res.data.ai_summary
   generatedAt.value = res.data.generated_at || null
+  // 默认展开第一条断链，给出证据样例
+  const firstDefect = qcDefects.value[0]
+  expandedDefectKeys.value = firstDefect ? new Set([firstDefect.key]) : new Set()
+  void attachScrollSpy()
 }
 
 function reloadAll() {
