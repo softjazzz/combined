@@ -452,9 +452,29 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         path == "/api/v1/qc/sichuan/workspace/remediation-copy"
         and request.method == "POST"
     )
+    is_patient_panorama_skeleton_read = (
+        path.startswith("/api/v1/patient-panorama/")
+        and path.endswith("/skeleton")
+        and request.method == "GET"
+    )
+    is_patient_panorama_summary_read = (
+        path.startswith("/api/v1/patient-panorama/")
+        and path.endswith("/summary")
+        and request.method == "POST"
+    )
     if user_roles & _MANAGEMENT_ROLES:
-        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result 或 remediation-copy 仍须按本科室核验。
-        if (is_latest_result_read or (is_dept_readonly and is_remediation_copy_read)) and not (
+        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result / remediation-copy / patient-panorama 仍须按本科室核验。
+        if (
+            is_latest_result_read
+            or (
+                is_dept_readonly
+                and (
+                    is_remediation_copy_read
+                    or is_patient_panorama_skeleton_read
+                    or is_patient_panorama_summary_read
+                )
+            )
+        ) and not (
             user_roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES
         ):
             scope = await run_in_threadpool(
@@ -462,7 +482,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
             )
             request.state.doctor_case_scope = scope
             request.state.case_access_scope = scope
-            if scope is not None and is_latest_result_read:
+            if scope is not None and (is_latest_result_read or is_patient_panorama_skeleton_read):
                 parts = path.strip("/").split("/")
                 visit_id = parts[-2] if len(parts) >= 2 else ""
                 institute_id = str(request.query_params.get("institute_id") or "").strip()
@@ -510,6 +530,8 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or (path.startswith("/api/v1/emr/") and request.method == "GET")
         or is_latest_result_read
         or is_remediation_copy_read
+        or is_patient_panorama_skeleton_read
+        or is_patient_panorama_summary_read
     )
     if not is_eligible_path:
         if is_dept_readonly:
@@ -523,8 +545,30 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     if scope is None:
         return
 
-    if is_remediation_copy_read:
+    if is_remediation_copy_read or is_patient_panorama_summary_read:
         # 逐病历三坐标位于 JSON 请求体中，由路由解析后在任何结果或材料读取前立即调用 scope.require_case 校验。
+        return
+
+    if is_patient_panorama_skeleton_read:
+        parts = path.strip("/").split("/")
+        visit_id = str(request.path_params.get("visit_id") or (parts[-2] if len(parts) >= 2 else "")).strip()
+        provided = {
+            "institute_id": str(request.query_params.get("institute_id") or "").strip(),
+            "patient_id": str(request.query_params.get("patient_id") or "").strip(),
+        }
+        if all((provided["institute_id"], provided["patient_id"], visit_id)):
+            identity = await run_in_threadpool(
+                scope.require_case,
+                provided["institute_id"],
+                provided["patient_id"],
+                visit_id,
+            )
+        else:
+            identity = await run_in_threadpool(resolve_record_identity, scope, visit_id)
+            for key, value in provided.items():
+                if value and identity.get(key) != value:
+                    raise HTTPException(403, "病历三坐标与授权范围不符")
+        request.state.doctor_case_identity = identity
         return
 
     is_dept_scope = is_department_case_scope(scope)

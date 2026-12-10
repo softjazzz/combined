@@ -72,6 +72,11 @@ vi.mock('../customer-sample-validation/batchExport', () => ({
   downloadBlob: vi.fn(),
 }))
 
+vi.mock('@/services/patient-panorama-service', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/patient-panorama-service')>()),
+  canActiveUserViewPatientPanorama: () => true,
+}))
+
 const analysisMounts = vi.fn()
 const previewLoads = vi.fn()
 const runSelectedMounts = vi.fn()
@@ -105,8 +110,8 @@ function deferred<T>() {
 
 const QcRecordResultTableStub = {
   name: 'QcRecordResultTable',
-  props: ['rows', 'activeRecordKey', 'selectedRecordKeys'],
-  emits: ['open-result', 'open-full', 'open-record', 'update:selectedRecordKeys'],
+  props: ['rows', 'activeRecordKey', 'selectedRecordKeys', 'showBriefAction'],
+  emits: ['open-result', 'open-full', 'open-record', 'open-brief', 'update:selectedRecordKeys'],
   template: `
     <div data-testid="table-stub">
       <div v-for="row in rows" :key="row.recordKey" data-testid="table-row" :data-key="row.recordKey">
@@ -155,6 +160,12 @@ const QcRunSelectedControlStub = {
   template: '<button data-testid="trigger-results-updated" @click="$emit(\'results-updated\')">done</button>',
 }
 
+const MedicalRecordDrawerStub = {
+  name: 'CurrentMedicalRecordDrawer',
+  props: ['record', 'initialTab'],
+  template: '<div data-testid="medical-record-drawer" />',
+}
+
 const ComparisonDrawerStub = {
   name: 'QCRecordResultComparisonDrawer',
   props: ['open', 'focus'],
@@ -171,7 +182,7 @@ function mountView(carePhase: 'inpatient' | 'discharged' = 'inpatient') {
         QcRecordResultAnalysisPanel: QcRecordResultAnalysisPanelStub,
         QcRunSelectedControl: QcRunSelectedControlStub,
         QCRecordResultComparisonDrawer: ComparisonDrawerStub,
-        CurrentMedicalRecordDrawer: true,
+        CurrentMedicalRecordDrawer: MedicalRecordDrawerStub,
         MqIconTile: true,
         Alert: true,
         Button: { template: '<button type="button" @click="$emit(\'click\')"><slot /></button>' },
@@ -295,6 +306,30 @@ describe('QcRecordResultListView P2-G2 回归测试', () => {
     await flushPromises()
     expect(wrapper2.find('[data-testid="comparison-drawer"]').exists()).toBe(false)
     wrapper2.unmount()
+  })
+
+  it('列表行「AI 速读」打开病历抽屉并直达速读视图，「查看病历」仍进入文书', async () => {
+    mockRecordsState.fetchData.mockImplementation(async () => {
+      mockRecordsState.allRecords.value = [makeRecord('1')]
+      mockRecordsState.serverTotal.value = 1
+      mockRecordsState.qcSummaryState.value = 'ready'
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const table = wrapper.getComponent({ name: 'QcRecordResultTable' })
+    expect(table.props('showBriefAction')).toBe(true)
+
+    table.vm.$emit('open-brief', 'H1|P-1|V-1')
+    await flushPromises()
+    const drawer = wrapper.getComponent({ name: 'CurrentMedicalRecordDrawer' })
+    expect(drawer.props('record')?.visitId).toBe('V-1')
+    expect(drawer.props('initialTab')).toBe('panorama')
+
+    table.vm.$emit('open-record', 'H1|P-1|V-1')
+    await flushPromises()
+    expect(drawer.props('initialTab')).toBe('documents')
+    wrapper.unmount()
   })
 
   it('@results-updated 同步刷新结果分析视图并刷新病历列表', async () => {

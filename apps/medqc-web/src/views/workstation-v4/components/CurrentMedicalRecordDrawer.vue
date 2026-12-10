@@ -11,65 +11,139 @@
       <RecordViewCloseIcon label="关闭病历" />
     </template>
     <template #title>
-      <ReadonlyMedicalRecordHeader :context="recordContext" />
-    </template>
-    <HospitalLoading v-if="showLoading" label="正在读取病历文书" fill />
-    <div v-else-if="loadError" class="current-medical-record-drawer__error">
-      <Alert
-        type="error"
-        class="current-medical-record-drawer__alert"
-        show-icon
-        :message="loadError"
-      >
-        <template #action>
-          <Button
-            size="small"
-            data-testid="retry-current-medical-record"
-            @click="retryLoad"
+      <div class="current-medical-record-drawer__title-bar">
+        <ReadonlyMedicalRecordHeader :context="recordContext" />
+        <template v-if="canOpenPanorama">
+          <button
+            v-if="activeDrawerTab === 'documents'"
+            type="button"
+            class="mq-btn mq-btn--primary current-medical-record-drawer__brief-btn"
+            data-testid="drawer-tab-panorama"
+            @click="activeDrawerTab = 'panorama'"
           >
-            重试
-          </Button>
+            <MqIcon name="ai_brief" :size="16" />
+            AI 速读
+          </button>
+          <button
+            v-else
+            type="button"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            data-testid="drawer-tab-documents"
+            @click="activeDrawerTab = 'documents'"
+          >
+            <MqIcon name="back" :size="16" />
+            返回文书对比
+          </button>
         </template>
-      </Alert>
+      </div>
+    </template>
+    <div
+      v-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"
+      class="current-medical-record-drawer__panorama"
+    >
+      <PatientPanoramaPanel
+        :visit-id="record.visitId || ''"
+        :institute-id="record.instituteId"
+        :patient-id="record.patientId"
+        @open-document="handleOpenPanoramaDocument"
+      />
     </div>
-    <QCRecordCompareWorkbench
-      v-else
-      :provided-documents="documents"
-      :key="recordKey"
-      :visit-id="record.visitId || ''"
-      :institute-id="record.instituteId"
-      :patient-id="record.patientId"
-      :admission-time="record.admissionDate"
-      :discharge-time="record.dischargeDate"
-      :issues="[]"
-      :feedback-available="false"
-      source-view="current"
-      document-only
-      fill-available-height
-    />
+    <template v-else>
+      <HospitalLoading v-if="showLoading" label="正在读取病历文书" fill />
+      <div v-else-if="loadError" class="current-medical-record-drawer__error">
+        <Alert
+          type="error"
+          class="current-medical-record-drawer__alert"
+          show-icon
+          :message="loadError"
+        >
+          <template #action>
+            <Button
+              size="small"
+              data-testid="retry-current-medical-record"
+              @click="retryLoad"
+            >
+              重试
+            </Button>
+          </template>
+        </Alert>
+      </div>
+      <QCRecordCompareWorkbench
+        v-else
+        ref="workbenchRef"
+        :provided-documents="documents"
+        :key="recordKey"
+        :visit-id="record.visitId || ''"
+        :institute-id="record.instituteId"
+        :patient-id="record.patientId"
+        :admission-time="record.admissionDate"
+        :discharge-time="record.dischargeDate"
+        :issues="[]"
+        :feedback-available="false"
+        source-view="current"
+        document-only
+        hide-panorama-toggle
+        fill-available-height
+      />
+    </template>
   </Drawer>
 </template>
 
 <script setup lang="ts">
 import { Alert, Button, Drawer } from 'ant-design-vue'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
+import MqIcon from '@/components/icons/MqIcon.vue'
 import { useMinimumLoading } from '@/composables/useMinimumLoading'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
+import {
+  canActiveUserViewPatientPanorama,
+  type PanoramaOpenDocumentPayload,
+} from '@/services/patient-panorama-service'
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
 import QCRecordCompareWorkbench from '../semantic-rules/components/QCRecordCompareWorkbench.vue'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
+import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
 import RecordViewCloseIcon from './RecordViewCloseIcon.vue'
 import ReadonlyMedicalRecordHeader from './ReadonlyMedicalRecordHeader.vue'
 import type { PatientRecord } from '../types'
 
-const props = defineProps<{ record: PatientRecord | null }>()
+const props = withDefaults(
+  defineProps<{
+    record: PatientRecord | null
+    /** 打开时的初始视图；无速读权限或缺就诊号时回退到文书 */
+    initialTab?: 'documents' | 'panorama'
+  }>(),
+  { initialTab: 'documents' },
+)
 const emit = defineEmits<{ close: [] }>()
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const loading = ref(false)
 const showLoading = useMinimumLoading(() => loading.value, () => Boolean(props.record))
 const loadError = ref('')
 const loadAttempt = ref(0)
+const activeDrawerTab = ref<'documents' | 'panorama'>('documents')
+const workbenchRef = ref<{
+  focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
+} | null>(null)
+const pendingPanoramaDoc = ref<PanoramaOpenDocumentPayload | null>(null)
+
+const canOpenPanorama = computed(
+  () => Boolean(props.record?.visitId) && canActiveUserViewPatientPanorama(),
+)
+
+async function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
+  pendingPanoramaDoc.value = payload
+  activeDrawerTab.value = 'documents'
+  await nextTick()
+  if (!loading.value && workbenchRef.value?.focusDocumentById) {
+    const focused = await workbenchRef.value.focusDocumentById(
+      payload.documentId,
+      payload.documentType,
+    )
+    if (focused) pendingPanoramaDoc.value = null
+  }
+}
 
 function retryLoad() {
   loadAttempt.value += 1
@@ -99,6 +173,9 @@ watch(
     documents.value = []
     loadError.value = ''
     loading.value = false
+    activeDrawerTab.value =
+      props.initialTab === 'panorama' && canOpenPanorama.value ? 'panorama' : 'documents'
+    pendingPanoramaDoc.value = null
     if (!record) return
     if (!record.visitId || !recordKey.value) {
       loadError.value = '无法确认当前病历身份，已停止读取病历文书'
@@ -108,14 +185,44 @@ watch(
     const result = await loadCurrentMedicalRecord(record.visitId, record, true)
     if (!active) return
     loading.value = false
-    if (result.success && result.data) documents.value = result.data.documents
-    else loadError.value = result.message || '读取病历文书失败'
+    if (result.success && result.data) {
+      documents.value = result.data.documents
+      if (pendingPanoramaDoc.value && activeDrawerTab.value === 'documents') {
+        await nextTick()
+        const target = pendingPanoramaDoc.value
+        pendingPanoramaDoc.value = null
+        await workbenchRef.value?.focusDocumentById?.(target.documentId, target.documentType)
+      }
+    } else {
+      loadError.value = result.message || '读取病历文书失败'
+    }
   },
   { immediate: true },
 )
 </script>
 
 <style scoped>
+.current-medical-record-drawer__title-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.current-medical-record-drawer__brief-btn {
+  flex-shrink: 0;
+  height: 36px;
+  gap: 6px;
+}
+
+.current-medical-record-drawer__panorama {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .current-medical-record-drawer__error {
   padding: 4px 20px 20px;
 }

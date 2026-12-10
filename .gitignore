@@ -211,6 +211,7 @@ node_modules/
 # Local QC experiment artifacts
 apps/medqc-web/backend/data/manual_qc_runs/
 apps/medqc-web/backend/data/sample_pool_uploads/
+apps/medqc-web/backend/data/panorama-cache/
 apps/medqc-web/backend/release-gate-artifacts/
 apps/medqc-web/backend/backend/data/manual_qc_runs/
 

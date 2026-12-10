@@ -334,6 +334,8 @@
               @open-result="handleSelectPreview"
               @open-full="handleOpenResult"
               @open-record="handleOpenMedicalRecord"
+              @open-brief="handleOpenRecordBrief"
+              :show-brief-action="canOpenRecordBrief"
               @update:selected-record-keys="updateSelectedRecordKeys"
             />
             <Empty
@@ -382,6 +384,7 @@
 
     <CurrentMedicalRecordDrawer
       :record="medicalRecordFocus"
+      :initial-tab="medicalRecordInitialTab"
       @close="medicalRecordFocus = null"
     />
     <QCRecordResultComparisonDrawer
@@ -423,6 +426,7 @@ import QcRecordResultTable, {
 import QcRecordResultAnalysisPanel from './components/qc/QcRecordResultAnalysisPanel.vue'
 import QcRecordReviewPreview from './components/qc/QcRecordReviewPreview.vue'
 import CurrentMedicalRecordDrawer from './components/CurrentMedicalRecordDrawer.vue'
+import { canActiveUserViewPatientPanorama } from '@/services/patient-panorama-service'
 import QcRunSelectedControl, {
   type SelectedQcRecordRef,
 } from './components/qc/QcRunSelectedControl.vue'
@@ -1023,9 +1027,17 @@ function routeQueryText(name: string): string {
 }
 
 const medicalRecordFocus = ref<PatientRecord | null>(null)
+const medicalRecordInitialTab = ref<'documents' | 'panorama'>('documents')
+const canOpenRecordBrief = canActiveUserViewPatientPanorama()
 
-function handleOpenMedicalRecord(recordKey: string) {
+/** 列表行「AI 速读」：打开同一病历抽屉并直接进入速读视图 */
+function handleOpenRecordBrief(recordKey: string) {
+  handleOpenMedicalRecord(recordKey, 'panorama')
+}
+
+function handleOpenMedicalRecord(recordKey: string, initialTab: 'documents' | 'panorama' = 'documents') {
   cancelPendingDeepLink()
+  medicalRecordInitialTab.value = initialTab
   medicalRecordFocus.value = null
   closeResultDrawer()
   const record = allRecords.value.find(

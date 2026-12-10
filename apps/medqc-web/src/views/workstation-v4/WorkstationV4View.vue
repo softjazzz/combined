@@ -1260,7 +1260,7 @@ const fullDocumentsVisitKey = ref('')
 let fullDocumentsRequest: Promise<void> | null = null
 
 // ========== 详情主 Tab ==========
-type DetailMainTab = 'records' | 'frontpage' | 'settlement' | 'completeness'
+type DetailMainTab = 'records' | 'panorama' | 'frontpage' | 'settlement' | 'completeness'
 const detailMainTab = ref<DetailMainTab>('records')
 const pendingDetailMainTab = ref<DetailMainTab | null>(null)
 const emrRenderState = ref<'idle' | 'loading' | 'ready' | 'fallback'>('idle')
