@@ -87,6 +87,19 @@ class DischargeApprovalAssertion:
 
 
 @dataclass(frozen=True)
+class _RecoveryPlan:
+    kind: Literal["passage_reference_missing", "document_mapping_missing"]
+    target_ids: tuple[str, ...]
+    verified_assertions: Mapping[str, DischargeApprovalAssertion] = field(repr=False)
+
+
+class _RecoverableParseFailure(ValueError):
+    def __init__(self, detail: str, plan: _RecoveryPlan) -> None:
+        super().__init__(detail)
+        self.plan = plan
+
+
+@dataclass(frozen=True)
 class DischargeApprovalExtraction:
     state: Literal["ready", "data_gap", "technical_error"]
     reason_code: str
@@ -97,6 +110,7 @@ class DischargeApprovalExtraction:
     total_tokens: int = 0
     api_time: float = 0.0
     failed_doc_ids: tuple[str, ...] = ()
+    recovery_plan: _RecoveryPlan | None = field(default=None, repr=False)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -496,10 +510,148 @@ def _log_json_rejection(error: json.JSONDecodeError, content: str) -> None:
     )
 
 
+def _parse_single_item(
+    item: Mapping[str, Any],
+    *,
+    document: DischargeApprovalInput,
+    documents: Sequence[DischargeApprovalInput],
+    passages: Mapping[str, tuple[_Passage, ...]] | None,
+) -> DischargeApprovalAssertion:
+    local_doc_id = document.local_doc_id
+    opinion = item["opinion"]
+    if passages is not None:
+        role, ref = item["role"], item["passage_id"]
+        if opinion not in _OPINIONS or role not in {"senior", "other", "unknown"} or not isinstance(ref, str):
+            raise ValueError("invalid assertion value")
+        selected = next((part for part in passages[local_doc_id] if part.reference == ref), None)
+        if selected is None and (ref or opinion != "unknown" or role != "unknown"):
+            if not ref:
+                detail = "reference_missing"
+            elif any(part.reference == ref for parts in passages.values() for part in parts):
+                detail = "other_document"
+            else:
+                detail = "reference_outside_catalog"
+            _reject_output(
+                "invalid passage reference",
+                "passage_reference_invalid",
+                local_doc_id,
+                boundary="kind=" + detail,
+            )
+        quote = selected.safe_text if selected else ""
+        if (role == "senior" and document.source_type == "daily_course_record"
+                and ("出院" not in quote or not _SENIOR_ROLE_PATTERN.search(quote))):
+            role = "unknown"
+        return DischargeApprovalAssertion(
+            local_doc_id, role, opinion, quote,
+            source_span=(selected.start, selected.end) if selected else None,
+        )
+    quote = item["quote"]
+    if (
+        not isinstance(opinion, str)
+        or opinion not in _OPINIONS
+        or not isinstance(quote, str)
+    ):
+        raise ValueError("invalid assertion value")
+    quote = _restore_unique_whitespace_quote(quote, document, opinion)
+    if opinion == "unknown":
+        if quote != "":
+            if not quote.strip() or quote not in document.text:
+                _reject_output(
+                    "unverified opinion quote",
+                    _quote_rejection_reason(quote, document, documents), local_doc_id,
+                )
+    elif not quote.strip() or quote not in document.text:
+        _reject_output(
+            "unverified opinion quote",
+            _quote_rejection_reason(quote, document, documents), local_doc_id,
+        )
+    elif opinion == "approved":
+        # 同意是无条件证据：逐字命中也须核对否定与前/后置条件边界（空白还原路径已同样核对）。
+        _check_verbatim_approval_boundaries(quote, document)
+    role: Literal["senior", "other", "unknown"] = (
+        "senior" if document.source_type == "senior_course_record" else "unknown"
+    )
+    # 角色只核对身份：日常病程的引文须写明上级医师称谓；同意与否以模型意见为准，
+    # 不再用关键词正则判断否定、条件或主体语义（用户口径 2026-10-22，1022 C15）。
+    # 只按句子结构核对身份：引文中仅一句提到出院、该句只出现一次“出院”且写明上级称谓；
+    # 跨句或同句多次“出院”可能拼接了不同主体，身份未定。
+    discharge_sentences = [part for part in _QUOTE_SENTENCE_SPLIT.split(quote) if "出院" in part]
+    if (
+        document.source_type == "daily_course_record"
+        and len(discharge_sentences) == 1
+        and discharge_sentences[0].count("出院") == 1
+        and _SENIOR_ROLE_PATTERN.search(discharge_sentences[0])
+    ):
+        role = "senior"
+    return DischargeApprovalAssertion(
+        local_doc_id=local_doc_id,
+        role=role,
+        opinion=opinion,
+        quote=quote,
+        role_quote=None,
+    )
+
+
+def _validate_merged_assertions(
+    assertions_by_id: Mapping[str, DischargeApprovalAssertion],
+    documents: Sequence[DischargeApprovalInput],
+    passages: Mapping[str, tuple[_Passage, ...]] | None,
+) -> tuple[DischargeApprovalAssertion, ...]:
+    """合并已核验项与定向补核项后，重新运行整份严格校验。"""
+    expected_ids = tuple(doc.local_doc_id for doc in documents)
+    if set(assertions_by_id) != set(expected_ids) or len(assertions_by_id) != len(documents):
+        _reject_output("incomplete extraction mapping", "document_mapping_incomplete")
+    validated: list[DischargeApprovalAssertion] = []
+    for doc in documents:
+        assertion = assertions_by_id[doc.local_doc_id]
+        if (
+            assertion.local_doc_id != doc.local_doc_id
+            or assertion.opinion not in _OPINIONS
+            or assertion.role not in {"senior", "other", "unknown"}
+            or not isinstance(assertion.quote, str)
+        ):
+            raise ValueError("invalid assertion value")
+        if passages is not None:
+            if assertion.source_span is None:
+                if assertion.opinion != "unknown" or assertion.role != "unknown" or assertion.quote != "":
+                    _reject_output(
+                        "invalid passage reference",
+                        "passage_reference_invalid",
+                        doc.local_doc_id,
+                        boundary="kind=reference_missing",
+                    )
+            else:
+                matched = next(
+                    (
+                        part for part in passages[doc.local_doc_id]
+                        if (part.start, part.end) == assertion.source_span
+                        and part.safe_text == assertion.quote
+                    ),
+                    None,
+                )
+                if matched is None:
+                    _reject_output(
+                        "invalid passage reference",
+                        "passage_reference_invalid",
+                        doc.local_doc_id,
+                        boundary="kind=reference_outside_catalog",
+                    )
+            if (
+                assertion.role == "senior"
+                and doc.source_type == "daily_course_record"
+                and ("出院" not in assertion.quote or not _SENIOR_ROLE_PATTERN.search(assertion.quote))
+            ):
+                assertion = replace(assertion, role="unknown")
+        validated.append(assertion)
+    return tuple(validated)
+
+
 def _parse(
     content: str,
     documents: Sequence[DischargeApprovalInput],
     passages: Mapping[str, tuple[_Passage, ...]] | None = None,
+    *,
+    allow_recovery_plan: bool = False,
 ) -> tuple[DischargeApprovalAssertion, ...]:
     raw = content
     fenced = _COMPLETE_CODE_FENCE.fullmatch(content)
@@ -516,91 +668,134 @@ def _parse(
     if payload["schema_version"] != version or not isinstance(payload["items"], list):
         raise ValueError("invalid extraction schema")
     items = payload["items"]
-    if len(items) != len(documents):
-        _reject_output("incomplete extraction mapping", "document_mapping_count_mismatch")
     documents_by_id = {item.local_doc_id: item for item in documents}
-    assertions: dict[str, DischargeApprovalAssertion] = {}
     fields = {"local_doc_id", "opinion", "quote"} if passages is None else {
         "local_doc_id", "opinion", "role", "passage_id",
     }
+
+    # 先校验每项结构并区分缺项、重复、越界与身份不明，避免将重复/越界误当缺项补核。
+    seen_ids: set[str] = set()
+    duplicate_ids: list[str] = []
+    out_of_bounds_count = 0
+    unidentified_count = 0
     for item in items:
         if not isinstance(item, dict) or set(item) != fields:
             raise ValueError("invalid assertion fields")
         local_doc_id = item["local_doc_id"]
-        opinion = item["opinion"]
-        if not isinstance(local_doc_id, str) or local_doc_id not in documents_by_id:
-            _reject_output("invalid assertion value", "document_reference_unknown")
-        if local_doc_id in assertions:
-            _reject_output("invalid assertion value", "document_reference_duplicate", local_doc_id)
+        if not isinstance(local_doc_id, str) or not local_doc_id.strip():
+            unidentified_count += 1
+        elif local_doc_id not in documents_by_id:
+            out_of_bounds_count += 1
+        elif local_doc_id in seen_ids:
+            duplicate_ids.append(local_doc_id)
+        else:
+            seen_ids.add(local_doc_id)
+
+    missing_ids = tuple(doc.local_doc_id for doc in documents if doc.local_doc_id not in seen_ids)
+    mapping_boundary = (
+        f"expected={len(documents)} returned={len(items)} missing={len(missing_ids)} "
+        f"duplicate={len(duplicate_ids)} out_of_bounds={out_of_bounds_count} unidentified={unidentified_count}"
+    )
+    if unidentified_count or out_of_bounds_count:
+        kind = "unidentified" if unidentified_count else "out_of_bounds"
+        _reject_output(
+            "invalid assertion value",
+            "document_reference_unknown",
+            boundary=f"kind={kind} {mapping_boundary}",
+        )
+    if duplicate_ids:
+        _reject_output(
+            "invalid assertion value",
+            "document_reference_duplicate",
+            duplicate_ids[0],
+            boundary=f"kind=duplicate {mapping_boundary}",
+        )
+
+    if len(items) != len(documents):
+        # 仅当缺失文书可唯一定位且所有已返回条目均通过严格校验时，才允许定向补缺。
+        if not allow_recovery_plan or not items or not missing_ids:
+            _reject_output(
+                "incomplete extraction mapping",
+                "document_mapping_count_mismatch",
+                boundary=f"kind=missing {mapping_boundary}",
+            )
+        verified_assertions: dict[str, DischargeApprovalAssertion] = {}
+        try:
+            for item in items:
+                local_doc_id = item["local_doc_id"]
+                assertion = _parse_single_item(
+                    item,
+                    document=documents_by_id[local_doc_id],
+                    documents=documents,
+                    passages=passages,
+                )
+                if passages is not None and _approval_passage_lacks_disposition(assertion):
+                    raise ValueError("verified item lacks disposition")
+                verified_assertions[local_doc_id] = assertion
+        except ValueError:
+            _reject_output(
+                "incomplete extraction mapping",
+                "document_mapping_count_mismatch",
+                boundary=f"kind=missing_with_invalid_peer {mapping_boundary}",
+            )
+        logger.warning(
+            "LX0609 discharge_approval_rejected reason=document_mapping_count_mismatch local_doc_id=- kind=missing %s",
+            mapping_boundary,
+        )
+        raise _RecoverableParseFailure(
+            "incomplete extraction mapping",
+            _RecoveryPlan(
+                kind="document_mapping_missing",
+                target_ids=missing_ids,
+                verified_assertions=verified_assertions,
+            ),
+        )
+
+    assertions: dict[str, DischargeApprovalAssertion] = {}
+    missing_ref_ids: list[str] = []
+    for item in items:
+        local_doc_id = item["local_doc_id"]
+        document = documents_by_id[local_doc_id]
         if passages is not None:
-            document = documents_by_id[local_doc_id]
-            role, ref = item["role"], item["passage_id"]
+            opinion, role, ref = item["opinion"], item["role"], item["passage_id"]
             if opinion not in _OPINIONS or role not in {"senior", "other", "unknown"} or not isinstance(ref, str):
                 raise ValueError("invalid assertion value")
             selected = next((part for part in passages[local_doc_id] if part.reference == ref), None)
-            if selected is None and (ref or opinion != "unknown" or role != "unknown"):
-                if not ref:
-                    detail = "reference_missing"
-                elif any(part.reference == ref for parts in passages.values() for part in parts):
-                    detail = "other_document"
-                else:
-                    detail = "reference_outside_catalog"
-                _reject_output("invalid passage reference", "passage_reference_invalid", boundary="kind=" + detail)
-            quote = selected.safe_text if selected else ""
-            if (role == "senior" and document.source_type == "daily_course_record"
-                    and ("出院" not in quote or not _SENIOR_ROLE_PATTERN.search(quote))):
-                role = "unknown"
-            assertions[local_doc_id] = DischargeApprovalAssertion(
-                local_doc_id, role, opinion, quote,
-                source_span=(selected.start, selected.end) if selected else None,
-            )
-            continue
-        quote = item["quote"]
-        if (
-            not isinstance(opinion, str)
-            or opinion not in _OPINIONS
-            or not isinstance(quote, str)
-        ):
-            raise ValueError("invalid assertion value")
-        document = documents_by_id[local_doc_id]
-        quote = _restore_unique_whitespace_quote(quote, document, opinion)
-        if opinion == "unknown":
-            if quote != "":
-                if not quote.strip() or quote not in document.text:
-                    _reject_output(
-                        "unverified opinion quote",
-                        _quote_rejection_reason(quote, document, documents), local_doc_id,
-                    )
-        elif not quote.strip() or quote not in document.text:
-            _reject_output(
-                "unverified opinion quote",
-                _quote_rejection_reason(quote, document, documents), local_doc_id,
-            )
-        elif opinion == "approved":
-            # 同意是无条件证据：逐字命中也须核对否定与前/后置条件边界（空白还原路径已同样核对）。
-            _check_verbatim_approval_boundaries(quote, document)
-        role: Literal["senior", "other", "unknown"] = (
-            "senior" if document.source_type == "senior_course_record" else "unknown"
+            if selected is None and not ref and (opinion != "unknown" or role != "unknown"):
+                missing_ref_ids.append(local_doc_id)
+                continue
+        assertions[local_doc_id] = _parse_single_item(
+            item,
+            document=document,
+            documents=documents,
+            passages=passages,
         )
-        # 角色只核对身份：日常病程的引文须写明上级医师称谓；同意与否以模型意见为准，
-        # 不再用关键词正则判断否定、条件或主体语义（用户口径 2026-10-22，1022 C15）。
-        # 只按句子结构核对身份：引文中仅一句提到出院、该句只出现一次“出院”且写明上级称谓；
-        # 跨句或同句多次“出院”可能拼接了不同主体，身份未定。
-        discharge_sentences = [part for part in _QUOTE_SENTENCE_SPLIT.split(quote) if "出院" in part]
-        if (
-            document.source_type == "daily_course_record"
-            and len(discharge_sentences) == 1
-            and discharge_sentences[0].count("出院") == 1
-            and _SENIOR_ROLE_PATTERN.search(discharge_sentences[0])
-        ):
-            role = "senior"
-        assertions[local_doc_id] = DischargeApprovalAssertion(
-            local_doc_id=local_doc_id,
-            role=role,
-            opinion=opinion,
-            quote=quote,
-            role_quote=None,
+
+    if missing_ref_ids:
+        target_id = missing_ref_ids[0] if len(missing_ref_ids) == 1 else None
+        logger.warning(
+            "LX0609 discharge_approval_rejected reason=passage_reference_invalid local_doc_id=%s "
+            "kind=reference_missing count=%d",
+            target_id if target_id is not None else "-",
+            len(missing_ref_ids),
         )
+        if (
+            allow_recovery_plan
+            and passages is not None
+            and target_id is not None
+            and bool(passages[target_id])
+            and not any(_approval_passage_lacks_disposition(item) for item in assertions.values())
+        ):
+            raise _RecoverableParseFailure(
+                "invalid passage reference",
+                _RecoveryPlan(
+                    kind="passage_reference_missing",
+                    target_ids=(target_id,),
+                    verified_assertions=assertions,
+                ),
+            )
+        raise ValueError("invalid passage reference")
+
     if set(assertions) != set(documents_by_id):
         _reject_output("incomplete extraction mapping", "document_mapping_incomplete")
     return tuple(assertions[item.local_doc_id] for item in documents)
@@ -632,7 +827,10 @@ async def _extract_discharge_approval_once(
     *, instruction_correction: bool = False,
     role_correction: bool = False,
     condition_correction: bool = False,
+    passage_reference_correction: bool = False,
+    missing_mapping_correction: bool = False,
     numbered_passages: bool = False,
+    allow_recovery_plan: bool = False,
 ) -> DischargeApprovalExtraction:
     try:
         validated = _validated_documents(documents)
@@ -695,6 +893,15 @@ async def _extract_discharge_approval_once(
                 "只有本份文书明确证明前提已完成且已批准出院才可approved；"
                 "尚需完成处置的用conditional，无法判断的用unknown，不能因已经出院推定完成。"
                 if condition_correction else ""
+            ) + (
+                "\n补核段落引用：上一轮对该文书返回了非unknown意见或非unknown角色，但未填写passage_id。"
+                "请仅从本篇passages[].id中原样选择一个明确支持该意见与角色的段落编号；"
+                "若本篇无可定位的出院意见，opinion和role必须同时为unknown且passage_id填空字符串。"
+                if passage_reference_correction and numbered_passages else ""
+            ) + (
+                "\n补核遗漏文书：请仅针对本次给出的文书逐篇返回对应local_doc_id的抽取结果，"
+                "不得遗漏、重复或返回其他文书编号。"
+                if missing_mapping_correction else ""
             ),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
@@ -740,7 +947,26 @@ async def _extract_discharge_approval_once(
         content = choice["message"]["content"]
         if not isinstance(content, str):
             raise ValueError("invalid extraction content")
-        assertions = _parse(content, safe_documents, passages)
+        assertions = _parse(
+            content,
+            safe_documents,
+            passages,
+            allow_recovery_plan=allow_recovery_plan,
+        )
+    except _RecoverableParseFailure as error:
+        logger.warning("LX0609 discharge_approval_invalid %s",
+                       describe_luxian_0609_llm_parse_failure(error, response))
+        return DischargeApprovalExtraction(
+            "technical_error",
+            "model_invalid_output",
+            llm_call_count=1,
+            prompt_tokens=usage_values[0],
+            completion_tokens=usage_values[1],
+            total_tokens=usage_values[2],
+            api_time=api_time,
+            failed_doc_ids=error.plan.target_ids,
+            recovery_plan=error.plan,
+        )
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as error:
         logger.warning("LX0609 discharge_approval_invalid %s",
                        describe_luxian_0609_llm_parse_failure(error, response))
@@ -776,73 +1002,159 @@ async def extract_discharge_approval(
     llm_client: DischargeApprovalLLMClient | None,
     *, numbered_passages: bool = False,
 ) -> DischargeApprovalExtraction:
-    """一般一次抽取；标题、主体或处置完成情况需补核时，仅重读相关文书一次。"""
-    result = await _extract_discharge_approval_once(documents, llm_client, numbered_passages=numbered_passages)
+    """一般一次抽取；引用缺失、映射缺项或语义补核共享 1 次定向补核预算（最多 2 次调用）。"""
+    result = await _extract_discharge_approval_once(
+        documents,
+        llm_client,
+        numbered_passages=numbered_passages,
+        allow_recovery_plan=True,
+    )
+    recovery_used = False
     if result.state != "ready":
-        return result
-    instruction_ids = {
-        assertion.local_doc_id for assertion in result.assertions
-        if assertion.opinion == "approved"
-        and "出院医嘱" in assertion.quote
-        and "出院" not in assertion.quote.replace("出院医嘱", "")
-    }
-    if numbered_passages:
-        instruction_ids.update(
-            assertion.local_doc_id for assertion in result.assertions
-            if _approval_passage_lacks_disposition(assertion)
+        plan = result.recovery_plan
+        if plan is None:
+            return result
+        recovery_used = True
+        target_id_set = set(plan.target_ids)
+        target_documents = tuple(item for item in documents if item.local_doc_id in target_id_set)
+        logger.info(
+            "LX0609 discharge_approval_recovery_start kind=%s target_count=%d verified_count=%d",
+            plan.kind,
+            len(target_documents),
+            len(plan.verified_assertions),
         )
-    documents_by_id = {item.local_doc_id: item for item in documents}
-    role_ids = {
-        assertion.local_doc_id for assertion in result.assertions
-        if assertion.opinion in {"approved", "patient_request"}
-        and documents_by_id[assertion.local_doc_id].source_type == "daily_course_record"
-        and assertion.quote.count("出院") > 1
-        and _SENIOR_ROLE_PATTERN.search(assertion.quote)
-    }
-    # 正则只用于挑出需补核的文书，补核结果以模型为准，不再被正则推翻。
-    condition_ids = {
-        assertion.local_doc_id for assertion in result.assertions
-        if assertion.opinion == "approved"
-        and (
-            re.search(r"(?:复查|检查|治疗|换药).{0,12}后.{0,8}出院", assertion.quote)
-            or (
-                _SENIOR_CONSULT_TARGET_PATTERN.search(assertion.quote)
-                and not _COMPLETED_SENIOR_APPROVAL_PATTERN.search(assertion.quote)
-            )
-        )
-    }
-    pending_ids = instruction_ids | role_ids | condition_ids
-    if pending_ids:
-        # 标题或混合主体不能直接反推“未同意”；其他已核验文书不重复抽取。
-        pending_documents = tuple(item for item in documents if item.local_doc_id in pending_ids)
         repaired = await _extract_discharge_approval_once(
-            pending_documents,
-            llm_client, instruction_correction=bool(instruction_ids),
-            role_correction=bool(role_ids), condition_correction=bool(condition_ids), numbered_passages=numbered_passages,
+            target_documents,
+            llm_client,
+            passage_reference_correction=plan.kind == "passage_reference_missing",
+            missing_mapping_correction=plan.kind == "document_mapping_missing",
+            numbered_passages=numbered_passages,
+            allow_recovery_plan=False,
         )
-        if repaired.state == "ready":
-            by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
-            merged_assertions = tuple(
-                by_id.get(assertion.local_doc_id, assertion) for assertion in result.assertions
+        total_calls = result.llm_call_count + repaired.llm_call_count
+        total_prompt = result.prompt_tokens + repaired.prompt_tokens
+        total_completion = result.completion_tokens + repaired.completion_tokens
+        total_tokens = result.total_tokens + repaired.total_tokens
+        total_time = result.api_time + repaired.api_time
+        if repaired.state != "ready":
+            return DischargeApprovalExtraction(
+                repaired.state,
+                repaired.reason_code,
+                assertions=(),
+                llm_call_count=total_calls,
+                prompt_tokens=total_prompt,
+                completion_tokens=total_completion,
+                total_tokens=total_tokens,
+                api_time=total_time,
+                failed_doc_ids=plan.target_ids,
             )
-            failed_doc_ids: tuple[str, ...] = ()
-        else:
-            # 补核失败时保留首轮已核验（不在 pending_ids 内）的断言，并显式记录补核失败文书，
-            # 让下游能明确区分“已核验文书”与“补核失败文书”，同时不把未通过复核的文书混入已核验断言。
-            merged_assertions = tuple(
-                assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
+        merged_by_id = dict(plan.verified_assertions)
+        for assertion in repaired.assertions:
+            if assertion.local_doc_id in target_id_set:
+                merged_by_id[assertion.local_doc_id] = assertion
+        try:
+            validated_docs = _validated_documents(documents)
+            safe_docs = tuple(
+                DischargeApprovalInput(
+                    item.local_doc_id,
+                    item.source_type,
+                    redact_luxian_0609_patient_privacy(item.text),
+                )
+                for item in validated_docs
             )
-            failed_doc_ids = tuple(item.local_doc_id for item in pending_documents)
-        result = replace(
-            repaired,
-            assertions=merged_assertions,
-            failed_doc_ids=failed_doc_ids,
-            llm_call_count=result.llm_call_count + repaired.llm_call_count,
-            prompt_tokens=result.prompt_tokens + repaired.prompt_tokens,
-            completion_tokens=result.completion_tokens + repaired.completion_tokens,
-            total_tokens=result.total_tokens + repaired.total_tokens,
-            api_time=result.api_time + repaired.api_time,
+            full_passages = (
+                {doc.local_doc_id: _passages(doc, safe) for doc, safe in zip(validated_docs, safe_docs)}
+                if numbered_passages else None
+            )
+            merged_assertions = _validate_merged_assertions(merged_by_id, safe_docs, full_passages)
+        except ValueError:
+            return DischargeApprovalExtraction(
+                "technical_error",
+                "model_invalid_output",
+                assertions=(),
+                llm_call_count=total_calls,
+                prompt_tokens=total_prompt,
+                completion_tokens=total_completion,
+                total_tokens=total_tokens,
+                api_time=total_time,
+                failed_doc_ids=plan.target_ids,
+            )
+        result = DischargeApprovalExtraction(
+            "ready",
+            "discharge_approval_extracted",
+            merged_assertions,
+            total_calls,
+            total_prompt,
+            total_completion,
+            total_tokens,
+            total_time,
         )
+    if not recovery_used:
+        instruction_ids = {
+            assertion.local_doc_id for assertion in result.assertions
+            if assertion.opinion == "approved"
+            and "出院医嘱" in assertion.quote
+            and "出院" not in assertion.quote.replace("出院医嘱", "")
+        }
+        if numbered_passages:
+            instruction_ids.update(
+                assertion.local_doc_id for assertion in result.assertions
+                if _approval_passage_lacks_disposition(assertion)
+            )
+        documents_by_id = {item.local_doc_id: item for item in documents}
+        role_ids = {
+            assertion.local_doc_id for assertion in result.assertions
+            if assertion.opinion in {"approved", "patient_request"}
+            and documents_by_id[assertion.local_doc_id].source_type == "daily_course_record"
+            and assertion.quote.count("出院") > 1
+            and _SENIOR_ROLE_PATTERN.search(assertion.quote)
+        }
+        # 正则只用于挑出需补核的文书，补核结果以模型为准，不再被正则推翻。
+        condition_ids = {
+            assertion.local_doc_id for assertion in result.assertions
+            if assertion.opinion == "approved"
+            and (
+                re.search(r"(?:复查|检查|治疗|换药).{0,12}后.{0,8}出院", assertion.quote)
+                or (
+                    _SENIOR_CONSULT_TARGET_PATTERN.search(assertion.quote)
+                    and not _COMPLETED_SENIOR_APPROVAL_PATTERN.search(assertion.quote)
+                )
+            )
+        }
+        pending_ids = instruction_ids | role_ids | condition_ids
+        if pending_ids:
+            # 标题或混合主体不能直接反推“未同意”；其他已核验文书不重复抽取。
+            pending_documents = tuple(item for item in documents if item.local_doc_id in pending_ids)
+            repaired = await _extract_discharge_approval_once(
+                pending_documents,
+                llm_client, instruction_correction=bool(instruction_ids),
+                role_correction=bool(role_ids), condition_correction=bool(condition_ids), numbered_passages=numbered_passages,
+                allow_recovery_plan=False,
+            )
+            if repaired.state == "ready":
+                by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
+                merged_assertions = tuple(
+                    by_id.get(assertion.local_doc_id, assertion) for assertion in result.assertions
+                )
+                failed_doc_ids: tuple[str, ...] = ()
+            else:
+                # 补核失败时保留首轮已核验（不在 pending_ids 内）的断言，并显式记录补核失败文书，
+                # 让下游能明确区分“已核验文书”与“补核失败文书”，同时不把未通过复核的文书混入已核验断言。
+                merged_assertions = tuple(
+                    assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
+                )
+                failed_doc_ids = tuple(item.local_doc_id for item in pending_documents)
+            result = replace(
+                repaired,
+                assertions=merged_assertions,
+                failed_doc_ids=failed_doc_ids,
+                llm_call_count=result.llm_call_count + repaired.llm_call_count,
+                prompt_tokens=result.prompt_tokens + repaired.prompt_tokens,
+                completion_tokens=result.completion_tokens + repaired.completion_tokens,
+                total_tokens=result.total_tokens + repaired.total_tokens,
+                api_time=result.api_time + repaired.api_time,
+                recovery_plan=None,
+            )
     if numbered_passages and result.state == "ready":
         invalid_ids = {
             assertion.local_doc_id

@@ -131,10 +131,51 @@ describe('QcRunSelectedControl', () => {
       await clickAndConfirmRunSelected(wrapper)
       expect(wrapper.emitted('results-updated')).toHaveLength(1)
       expect(wrapper.emitted('completed')).toBeUndefined()
-      expect(wrapper.text()).toContain('不适合自动补跑')
+      expect(wrapper.text()).toContain('质控部分完成')
+      expect(wrapper.text()).toContain('已保留 2050 个规则项结果')
+      expect(wrapper.text()).toContain('2 个规则项未完成')
+      expect(wrapper.text()).not.toContain('任务失败')
+      expect(wrapper.find('.qc-run-selected-control__inline-message.is-failed').exists()).toBe(false)
       expect(mocks.createJob).toHaveBeenCalledTimes(1)
     },
   )
+
+  it('94 份部分完成场景不重复弹出红色任务失败提示，正确显示 74/20/22 与可点击入口', async () => {
+    mocks.createJob.mockResolvedValue({
+      success: true,
+      data: { id: 'batch-94', status: 'queued' },
+    })
+    mocks.getJob.mockResolvedValue({
+      success: true,
+      data: {
+        id: 'batch-94',
+        status: 'failed',
+        total_records: 94,
+        success_count: 74,
+        failed_count: 20,
+        summary: {
+          total_records: 94,
+          success_count: 74,
+          failed_count: 20,
+          complete_record_count: 74,
+          partial_record_count: 20,
+          completed_rule_count: 4866,
+          failed_rule_count: 22,
+          execution_status: 'partial_failed',
+        },
+      },
+    })
+    const wrapper = mount(QcRunSelectedControl, {
+      props: { carePhase: 'discharged', recordRefs, inlineResultViewer: true },
+    })
+    await clickAndConfirmRunSelected(wrapper)
+
+    expect(wrapper.find('.qc-run-selected-control__inline-message.is-failed').exists()).toBe(false)
+    expect(wrapper.text()).toContain('质控部分完成。74 份结果齐全，20 份部分完成，22 个规则项未完成。可查看已保存结果。')
+    expect(wrapper.text()).not.toContain('任务失败')
+    await wrapper.get('[data-testid="qc-task-detail-link"]').trigger('click')
+    expect(wrapper.emitted('view-results')).toHaveLength(1)
+  })
 
   it.each(['queued', 'running'])(
     '失败首轮的自动补跑 %s 时继续轮询，最终只刷新一次',

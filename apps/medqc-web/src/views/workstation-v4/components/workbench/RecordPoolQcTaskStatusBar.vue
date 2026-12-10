@@ -244,9 +244,11 @@ import {
 import type { SichuanBatchJob } from '../../semantic-rules/types'
 import {
   getBatchJobAutoRetryRecoveredRecordCount,
+  getBatchJobPartialCompletionMessage,
   getBatchJobRetryMessage,
   isBatchJobAutoRetryRecovered,
   isBatchJobFinished,
+  isBatchJobPartialCompleted,
   isBatchJobPollingActive,
 } from '../../semantic-rules/utils/batchJobStatus'
 import {
@@ -363,6 +365,7 @@ const canceledSubnote = computed(() =>
 )
 const automaticRetrying = computed(() => isActive.value && currentJob.value?.status === 'failed')
 const autoRetryRecovered = computed(() => isBatchJobAutoRetryRecovered(currentJob.value))
+const isPartialCompleted = computed(() => isBatchJobPartialCompleted(currentJob.value))
 const recoveredRecordCount = computed(() =>
   getBatchJobAutoRetryRecoveredRecordCount(currentJob.value),
 )
@@ -513,9 +516,7 @@ const statusTitle = computed(() => {
   if (status === 'running') return '正在执行质控'
   if (status === 'completed') return '质控任务已完成'
   if (status === 'failed') {
-    return currentJob.value?.summary?.execution_status === 'partial_failed'
-      ? '质控任务部分执行失败'
-      : '质控任务执行失败'
+    return isPartialCompleted.value ? '质控部分完成' : '质控任务执行失败'
   }
   if (status === 'canceled') return '质控任务已停止'
   return '正在准备质控任务'
@@ -609,7 +610,11 @@ const workflowStages = computed<WorkflowStageItem[]>(() => {
 const stageText = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return resultReadError.value
-  if (status === 'failed') return getBatchJobRetryMessage(currentJob.value)
+  if (status === 'failed') {
+    return isPartialCompleted.value
+      ? getBatchJobPartialCompletionMessage(currentJob.value)
+      : getBatchJobRetryMessage(currentJob.value)
+  }
   if (status === 'queued') return '系统正在分配执行资源，开始后将自动更新病历和质控点进度。'
   if (status === 'completed') return '质控结果已生成，请前往运行病历质控或终末病历质控查看。'
   if (status === 'canceled') return '任务已停止，未完成的病历不会继续执行。'
@@ -651,7 +656,7 @@ const tone = computed(() => {
   if (status === 'completed' || autoRetryRecovered.value) return 'success'
   if (automaticRetrying.value) return 'active'
   if (status === 'canceled') return 'muted'
-  if (status === 'failed') return 'danger'
+  if (status === 'failed') return isPartialCompleted.value ? 'warning' : 'danger'
   return 'active'
 })
 
@@ -738,6 +743,7 @@ onBeforeUnmount(() => {
 
 .record-pool-qc-status--success,
 .record-pool-qc-status--muted,
+.record-pool-qc-status--warning,
 .record-pool-qc-status--danger {
   border-color: rgba(226, 232, 240, 0.95);
   background: #f8fafc;
@@ -780,6 +786,11 @@ onBeforeUnmount(() => {
 .record-pool-qc-status--muted .record-pool-qc-status__indicator {
   background: rgba(100, 116, 139, 0.12);
   color: var(--mq-text-secondary);
+}
+
+.record-pool-qc-status--warning .record-pool-qc-status__indicator {
+  background: color-mix(in srgb, var(--mq-warning-icon, #d97706) 14%, transparent);
+  color: var(--mq-warning-text, #b45309);
 }
 
 .record-pool-qc-status--danger .record-pool-qc-status__indicator {

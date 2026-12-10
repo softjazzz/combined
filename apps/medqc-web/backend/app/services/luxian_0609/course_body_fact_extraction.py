@@ -168,12 +168,96 @@ class CourseBodyExtraction:
 
 
 _TOKEN_MARKS = ".．,，+-−﹣－/／％%‰≤≥<>=±eE_＿"
+# 仅允许不改变语义的纯表层标点在同篇送审正文中唯一定位原文片段；
+# 问号（?？）、正负/比较/比例符号（+-/%<>=±）与脱敏占位定界符（[]）严格排除，必须逐字匹配。
+_SAFE_SURFACE_PUNCT = frozenset("，,、。．.；;：:！!“”\"'‘’（）()【】《》—…\u00b7")
 
 
 def _token_char(char: str) -> bool:
     han = unicodedata.name(char, "").startswith(("CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH"))
     return (char.isnumeric() or char.isalpha() and not han
             or unicodedata.category(char).startswith("M") or char in _TOKEN_MARKS)
+
+
+def _is_safe_surface_punct(text: str, index: int) -> bool:
+    char = text[index]
+    if char not in _SAFE_SURFACE_PUNCT:
+        return False
+    left = text[index - 1] if index > 0 else ""
+    right = text[index + 1] if index + 1 < len(text) else ""
+    if char in ".．" and (left.isdecimal() or right.isdecimal()):
+        return False
+    if char in ",，:：" and left.isdecimal() and right.isdecimal():
+        return False
+    if char in ".'" and left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
+        return False
+    return True
+
+
+def _restore_punctuation_quote(quote: str, body: str) -> str | None:
+    """仅纯表层标点（及非词元边界空白）差异时，在同篇送审正文中唯一定位连续原文片段。
+
+    排除问号、算术/比例/正负符号、数字内小数点/冒号/千分位与脱敏占位括号，避免改变医学语义。
+    拼接片段、未命中或命中多处一律返回 None，继续按严格拒绝处理。
+    """
+    if quote in body:
+        return quote
+    source_positions = [
+        index for index, char in enumerate(body)
+        if not char.isspace() and not _is_safe_surface_punct(body, index)
+    ]
+    quote_positions = [
+        index for index, char in enumerate(quote)
+        if not char.isspace() and not _is_safe_surface_punct(quote, index)
+    ]
+    candidate = "".join(quote[index] for index in quote_positions)
+    if len(candidate) < 2:
+        return None
+    source = "".join(body[index] for index in source_positions)
+    start = source.find(candidate)
+    if start < 0 or source.find(candidate, start + 1) >= 0:
+        return None
+    for offset in range(1, len(candidate)):
+        left, right = candidate[offset - 1], candidate[offset]
+        orig_gap = body[source_positions[start + offset - 1] + 1 : source_positions[start + offset]]
+        prop_gap = quote[quote_positions[offset - 1] + 1 : quote_positions[offset]]
+        orig_has_space = any(ch.isspace() for ch in orig_gap)
+        prop_has_space = any(ch.isspace() for ch in prop_gap)
+        boundary = (
+            left.isascii() and right.isascii() and (left.isalnum() or right.isalnum())
+            or _token_char(left) and _token_char(right)
+        )
+        if orig_has_space != prop_has_space and boundary:
+            return None
+        if (
+            bool(orig_gap) != bool(prop_gap)
+            and left.isascii() and right.isascii()
+            and left.isalnum() and right.isalnum()
+        ):
+            return None
+    original_start = source_positions[start]
+    original_end = source_positions[start + len(candidate) - 1] + 1
+    quote_trailing = quote[quote_positions[-1] + 1 :].strip()
+    body_following = body[original_end:].lstrip()
+    if quote_trailing and any(ch in "。．.!！" for ch in quote_trailing) and body_following[:1] in {"?", "？"}:
+        return None
+    restored = body[original_start:original_end]
+    return restored if restored in body else None
+
+
+def _restore_course_body_quote(quote: Any, body: str) -> tuple[str | None, str]:
+    """统一引文定位入口：先精确命中，再排版空白定位，最后安全纯标点定位；均返回原文片段。"""
+    if not isinstance(quote, str) or not quote.strip():
+        return None, ""
+    if quote in body:
+        return quote, "exact"
+    whitespace_restored = _restore_whitespace_quote(quote, body)
+    if whitespace_restored is not None:
+        return whitespace_restored, "whitespace"
+    punct_restored = _restore_punctuation_quote(quote, body)
+    if punct_restored is not None:
+        return punct_restored, "punctuation"
+    return None, ""
 
 
 def _restore_whitespace_quote(quote: str, body: str) -> str | None:
@@ -291,12 +375,25 @@ def _parse_states(response: Mapping[str, Any], inputs: Sequence[Mapping[str, Any
         doc = expected[ref]
         state, quote = atom["state"], atom["quote"]
         if state == "present":
-            # 引用须出自该份材料实际发送正文（仅排版空白可按唯一连续片段还原），并能唯一回到同一份原文。
-            restored = _restore_whitespace_quote(quote, doc["body"]) if isinstance(quote, str) and quote.strip() else None
-            if restored is None or not _quote_grounded_in_original(restored, doc["original_body"]):
+            # 引用须出自该份材料实际发送正文（仅排版空白或安全纯标点差异可按唯一连续片段还原），
+            # 还原后以原文片段作为证据重新校验正文归属与原文回映。
+            restored, restore_kind = _restore_course_body_quote(quote, doc["body"])
+            if (
+                restored is None
+                or restored not in doc["body"]
+                or not _quote_grounded_in_original(restored, doc["original_body"])
+            ):
                 issues.append(("invalid same-material quotation", location + ".clinical_body.quote", quote))
                 quote_kinds.append((_quote_mismatch_kind(quote, doc, inputs),
                                     len(quote) if isinstance(quote, str) else 0))
+            elif restore_kind in {"whitespace", "punctuation"}:
+                logger.info(
+                    "course_body quote_restored kind=%s doc_ref=%s quote_chars=%d restored_chars=%d",
+                    restore_kind,
+                    ref,
+                    len(quote),
+                    len(restored),
+                )
         elif quote is not None:
             issues.append(("absent or unknown must not quote", location + ".clinical_body.quote", quote))
         result[ref] = state

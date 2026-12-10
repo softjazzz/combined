@@ -8,11 +8,15 @@ const mocks = vi.hoisted(() => ({
   downloadBlob: vi.fn(),
   exportSichuanWorkspaceBatchJob: vi.fn(),
   getSichuanWorkspaceBatchJob: vi.fn(),
+  confirmedResultsOnly: false,
 }))
 
-vi.mock('@/composables/useQcResultVisibility', () => ({
-  useQcResultVisibility: () => ({ confirmedResultsOnly: ref(false) }),
-}))
+vi.mock('@/composables/useQcResultVisibility', async () => {
+  const { ref: vueRef } = await import('vue')
+  return {
+    useQcResultVisibility: () => ({ confirmedResultsOnly: vueRef(mocks.confirmedResultsOnly) }),
+  }
+})
 
 vi.mock('@/services/sichuan-rule-workspace-service', () => ({
   cancelSichuanWorkspaceBatchJob: mocks.cancelSichuanWorkspaceBatchJob,
@@ -57,6 +61,7 @@ describe('RecordPoolQcTaskStatusBar', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.confirmedResultsOnly = false
   })
 
   it('completed task downloads the exact batch HTML instead of current filters', async () => {
@@ -201,8 +206,9 @@ describe('RecordPoolQcTaskStatusBar', () => {
     await flushPromises()
     expect(wrapper.emitted('results-updated')).toHaveLength(1)
     expect(wrapper.emitted('completed')).toBeUndefined()
-    expect(wrapper.text()).toContain('不适合自动补跑')
-    expect(wrapper.text()).toContain('质控任务部分执行失败')
+    expect(wrapper.text()).toContain('质控部分完成')
+    expect(wrapper.text()).toContain('可查看已保存结果')
+    expect(wrapper.text()).not.toContain('任务失败')
     expect(wrapper.text()).toContain('已保留 151 项有效结果')
     expect(wrapper.text()).toContain('1 项未完成')
     expect(wrapper.classes()).not.toContain('is-active')
@@ -546,4 +552,108 @@ it('已停止但已有完成病历时保留查看本次质控结果入口', () =
   expect(wrapper.find('[data-testid="qc-task-detail-link"]').exists()).toBe(true)
   expect(wrapper.text()).toContain('已完成结果已保留，其余不再继续')
   wrapper.unmount()
+})
+
+it('94 份部分完成场景统一标题与底部说明为 74/20/22，保留详情与查看本次质控结果入口', async () => {
+  mocks.confirmedResultsOnly = true
+  const partialBatch = job({
+    id: 'batch-94-partial',
+    status: 'failed',
+    total_records: 94,
+    success_count: 74,
+    failed_count: 20,
+    summary: {
+      total_records: 94,
+      success_count: 74,
+      failed_count: 20,
+      failed_record_count: 20,
+      complete_record_count: 74,
+      partial_record_count: 20,
+      completed_rule_count: 4866,
+      failed_rule_count: 22,
+      execution_status: 'partial_failed',
+      issue_records: 18,
+      compliant_records: 56,
+      total_tokens: 10000,
+      total_processing_time: 120,
+      progress: {
+        step_key: 'failed',
+        processed_records: 94,
+        total_records: 94,
+      },
+    },
+  })
+  const wrapper = mount(RecordPoolQcTaskStatusBar, {
+    props: { job: partialBatch, autoPoll: false, inlineResultViewer: true },
+  })
+
+  expect(wrapper.get('.record-pool-qc-status__heading strong').text()).toBe('质控部分完成')
+  expect(wrapper.get('.record-pool-qc-status__refresh-note').text()).toBe(
+    '质控部分完成。74 份结果齐全，20 份部分完成，22 个规则项未完成。可查看已保存结果。',
+  )
+  expect(wrapper.text()).not.toContain('任务失败')
+  expect(wrapper.classes()).toContain('record-pool-qc-status--warning')
+
+  const detailsToggle = wrapper.get('[data-testid="record-pool-qc-details-toggle"]')
+  expect(detailsToggle.text()).toContain('详情')
+  await detailsToggle.trigger('click')
+  expect(detailsToggle.attributes('aria-expanded')).toBe('true')
+
+  const detailLink = wrapper.get('[data-testid="qc-task-detail-link"]')
+  expect(detailLink.text()).toBe('查看本次质控结果')
+  await detailLink.trigger('click')
+  expect(wrapper.emitted('view-results')).toEqual([[partialBatch]])
+  wrapper.unmount()
+})
+
+it('全批无结果走原有失败提示，整批成功走原有完成提示', () => {
+  mocks.confirmedResultsOnly = true
+  const allFailed = mount(RecordPoolQcTaskStatusBar, {
+    props: {
+      autoPoll: false,
+      job: job({
+        id: 'batch-all-failed',
+        status: 'failed',
+        total_records: 94,
+        success_count: 0,
+        failed_count: 94,
+        summary: {
+          total_records: 94,
+          success_count: 0,
+          failed_count: 94,
+          failed_record_count: 94,
+          complete_record_count: 0,
+          partial_record_count: 0,
+          completed_rule_count: 0,
+          failed_rule_count: 94,
+          execution_status: 'failed',
+          issue_records: 0,
+          compliant_records: 0,
+          total_tokens: 0,
+          total_processing_time: 10,
+        },
+      }),
+    },
+  })
+  expect(allFailed.get('.record-pool-qc-status__heading strong').text()).toBe('质控任务执行失败')
+  expect(allFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务失败')
+  expect(allFailed.classes()).toContain('record-pool-qc-status--danger')
+  allFailed.unmount()
+
+  const allCompleted = mount(RecordPoolQcTaskStatusBar, {
+    props: {
+      autoPoll: false,
+      job: job({
+        id: 'batch-all-ok',
+        status: 'completed',
+        total_records: 94,
+        success_count: 94,
+        failed_count: 0,
+      }),
+    },
+  })
+  expect(allCompleted.get('.record-pool-qc-status__heading strong').text()).toBe('质控任务已完成')
+  expect(allCompleted.text()).toContain('成功 94 份')
+  expect(allCompleted.classes()).toContain('record-pool-qc-status--success')
+  allCompleted.unmount()
 })

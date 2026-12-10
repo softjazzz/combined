@@ -10,6 +10,8 @@ const ACTIVE_AUTO_RETRY_STATUSES = new Set(['queued', 'running'])
 
 type BatchJobPollingState = {
   status?: string | null
+  success_count?: number | null
+  has_results?: boolean | null
   summary?: unknown
 }
 
@@ -17,6 +19,14 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+function finiteNonNegativeInt(value: unknown): number | null {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null
+  }
+  const num = Number(value)
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null
 }
 
 export function isBatchJobCancelable(status?: string | null): boolean {
@@ -90,6 +100,72 @@ export function getBatchJobAutoRetryRecoveredRecordCount(
   const retry = asRecord(summary.automatic_failed_rule_retry)
   const count = Number(retry.recovered_record_count ?? 0)
   return Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0
+}
+
+/** 仅当任务处于终态 failed、execution_status=partial_failed 且后端证实已有保存结果时为部分完成。 */
+export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): boolean {
+  if (
+    String(job?.status || '')
+      .trim()
+      .toLowerCase() !== 'failed'
+  ) {
+    return false
+  }
+  if (isBatchJobPollingActive(job) || isBatchJobAutoRetryRecovered(job)) {
+    return false
+  }
+  const summary = asRecord(job?.summary)
+  const executionStatus = String(summary.execution_status || '')
+    .trim()
+    .toLowerCase()
+  if (executionStatus !== 'partial_failed') {
+    return false
+  }
+  const savedSignals = [
+    finiteNonNegativeInt(summary.complete_record_count),
+    finiteNonNegativeInt(summary.partial_record_count),
+    finiteNonNegativeInt(summary.completed_rule_count),
+    finiteNonNegativeInt(summary.result_count),
+    finiteNonNegativeInt(summary.success_count),
+    finiteNonNegativeInt(job?.success_count),
+  ]
+  return job?.has_results === true || savedSignals.some((count) => count !== null && count > 0)
+}
+
+/** 基于后端可证实的逐病例完成数、部分完成数和规则失败数生成部分完成提示，不臆造缺失分类。 */
+export function getBatchJobPartialCompletionMessage(job?: BatchJobPollingState | null): string {
+  if (!isBatchJobPartialCompleted(job)) return ''
+  const summary = asRecord(job?.summary)
+  const completeRecords = finiteNonNegativeInt(summary.complete_record_count)
+  const partialRecords = finiteNonNegativeInt(summary.partial_record_count)
+  const completedRules = finiteNonNegativeInt(summary.completed_rule_count)
+  const failedRules = finiteNonNegativeInt(summary.failed_rule_count)
+  const materialFailure = asRecord(summary.material_failure)
+  const materialFailedRecords =
+    materialFailure.stage === 'material_capture'
+      ? finiteNonNegativeInt(summary.material_failed_record_count)
+      : null
+
+  const parts: string[] = []
+  if (completeRecords !== null || (partialRecords !== null && partialRecords > 0)) {
+    if (completeRecords !== null) {
+      parts.push(`${completeRecords} 份结果齐全`)
+    }
+    if (partialRecords !== null && partialRecords > 0) {
+      parts.push(`${partialRecords} 份部分完成`)
+    }
+  } else if (completedRules !== null && completedRules > 0) {
+    parts.push(`已保留 ${completedRules} 个规则项结果`)
+  }
+  if (materialFailedRecords !== null && materialFailedRecords > 0) {
+    parts.push(`${materialFailedRecords} 份病历资料准备失败`)
+  }
+  if (failedRules !== null && failedRules > 0) {
+    parts.push(`${failedRules} 个规则项未完成`)
+  }
+  return parts.length > 0
+    ? `质控部分完成。${parts.join('，')}。可查看已保存结果。`
+    : '质控部分完成。可查看已保存结果。'
 }
 
 /** 只转述后台自动补跑计划，不从失败原因或规则编号推断重试策略。 */

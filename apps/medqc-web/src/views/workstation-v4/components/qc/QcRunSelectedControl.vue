@@ -118,6 +118,7 @@ import { formatCaseSceneAdmissionError } from '../../utils/sceneAdmissionError'
 import {
   getBatchJobRetryMessage,
   isBatchJobFinished,
+  isBatchJobPartialCompleted,
   isBatchJobPollingActive,
 } from '../../semantic-rules/utils/batchJobStatus'
 import RecordPoolQcTaskStatusBar from '../workbench/RecordPoolQcTaskStatusBar.vue'
@@ -319,6 +320,13 @@ async function pollJob(jobId: string, generation = sessionGeneration, key = stor
       return
     }
     if (['failed', 'canceled', 'cancelled'].includes(status)) {
+      if (isBatchJobPartialCompleted(response.data)) {
+        clearPollTimer()
+        clearPersistedJob(key)
+        state.value = 'idle'
+        progressMessage.value = ''
+        return
+      }
       fail(
         localDataFailureMessage(
           getBatchJobRetryMessage(response.data) ||
