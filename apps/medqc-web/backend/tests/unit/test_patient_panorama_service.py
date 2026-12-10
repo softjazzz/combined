@@ -16,6 +16,8 @@ from app.services.patient_panorama_cache import (
 )
 from app.services.patient_panorama_service import (
     PANORAMA_SCHEMA_VERSION,
+    _normalize_documents,
+    _select_budgeted_prompt_documents,
     build_panorama_skeleton,
     collect_case_identity_values,
     compute_panorama_content_hash,
@@ -263,6 +265,7 @@ def test_build_panorama_skeleton_groups_days_untimed_defects_and_cache(tmp_path)
 
     assert skeleton["schema_version"] == PANORAMA_SCHEMA_VERSION
     assert skeleton["summary_status"] == "pending"
+    assert skeleton["generated_at"] is None
     assert skeleton["ai_summary"] is None
     assert skeleton["can_force_refresh"] is True
     assert skeleton["header"]["department"] == "呼吸内科"
@@ -317,7 +320,13 @@ def test_build_panorama_skeleton_groups_days_untimed_defects_and_cache(tmp_path)
         visit_id="V-1",
         content_hash=skeleton["content_hash"],
     )
-    cache.set(cache_key, {"ai_summary": {"one_line_summary": "缓存命中摘要"}})
+    cache.set(
+        cache_key,
+        {
+            "generated_at": "2026-12-09T20:40:00+08:00",
+            "ai_summary": {"one_line_summary": "缓存命中摘要"},
+        },
+    )
     hit_skeleton = build_panorama_skeleton(
         institute_id="H-A",
         patient_id="P-1",
@@ -327,6 +336,7 @@ def test_build_panorama_skeleton_groups_days_untimed_defects_and_cache(tmp_path)
         cache=cache,
     )
     assert hit_skeleton["summary_status"] == "cached"
+    assert hit_skeleton["generated_at"] == "2026-12-09T20:40:00+08:00"
     assert hit_skeleton["ai_summary"]["one_line_summary"] == "缓存命中摘要"
 
 
@@ -495,3 +505,83 @@ def test_collect_case_identity_values_includes_cdm_fields():
     assert "MR-888" in vals
     assert "510521199001011234" in vals
     assert "13900001111" in vals
+
+
+def test_select_budgeted_prompt_documents_covers_middle_course_in_long_surgical_stay():
+    """25 天复杂手术病例：第 4 天集中 6 份长手术文书，绝不能饿死第 5-24 天中段病程。"""
+    long_body = "合成临床记录内容，" * 150
+    raw_docs: list[dict[str, Any]] = [
+        {
+            "document_id": "d-adm",
+            "document_type": "admission_record",
+            "document_title": "入院记录",
+            "record_time": "2026-06-28 08:00:00",
+            "content": long_body,
+        },
+    ]
+    # 第 4 天集中 6 份手术/麻醉/术后长文书
+    for idx in range(6):
+        raw_docs.append(
+            {
+                "document_id": f"d-surg-{idx}",
+                "document_type": "surgery_record",
+                "document_title": f"手术相关记录{idx}",
+                "record_time": f"2026-07-01 0{idx}:30:00",
+                "content": long_body,
+            }
+        )
+    # 中段第 7/11/15/19/22 天分别有转科、会诊、阶段小结、上级查房
+    middle_specs = [
+        ("d-d7", "transfer_record", "ICU转出记录", "2026-07-04 10:00:00"),
+        ("d-d11", "consultation_record", "感染科会诊记录", "2026-07-08 14:00:00"),
+        ("d-d15", "daily_course_record", "主任医师查房记录", "2026-07-12 09:00:00"),
+        ("d-d19", "daily_course_record", "阶段小结", "2026-07-16 11:00:00"),
+        ("d-d22", "daily_course_record", "主治医师查房记录", "2026-07-19 09:30:00"),
+    ]
+    for did, dtype, title, ts in middle_specs:
+        raw_docs.append(
+            {
+                "document_id": did,
+                "document_type": dtype,
+                "document_title": title,
+                "record_time": ts,
+                "content": long_body,
+            }
+        )
+    raw_docs.append(
+        {
+            "document_id": "d-dis",
+            "document_type": "discharge_record",
+            "document_title": "出院记录",
+            "record_time": "2026-07-22 10:00:00",
+            "content": long_body,
+        }
+    )
+
+    normalized = _normalize_documents(raw_docs)
+    skel = build_panorama_skeleton(
+        institute_id="H-A",
+        patient_id="P-LONG",
+        visit_id="V-LONG",
+        documents=raw_docs,
+        registration={
+            "admission_datetime": "2026-06-28 08:00:00",
+            "discharge_datetime": "2026-07-22 10:00:00",
+        },
+        llm_available=True,
+    )
+    day_key_by_doc_id = {
+        ev["document_id"]: day["day_key"]
+        for day in skel["days"]
+        for ev in day["events"]
+    }
+    selected = _select_budgeted_prompt_documents(normalized, day_key_by_doc_id)
+    selected_days = {item["day_key"] for item in selected}
+
+    # 必须覆盖入院、手术、中段关键日及出院，不能只有第 1/4/25 天
+    assert "day-1" in selected_days
+    assert "day-4" in selected_days
+    assert "day-25" in selected_days
+    middle_covered = selected_days - {"day-1", "day-4", "day-25"}
+    assert len(middle_covered) >= 4
+    assert sum(len(item["body"]) for item in selected) <= 10000

@@ -5,50 +5,95 @@
     :data-mobile-tab="mobileTab"
   >
     <header
-      v-if="!documentOnly"
+      v-if="!documentOnly || canShowBuiltInPanoramaToggle"
       class="record-compare-head"
     >
       <div>
-        <strong>{{ documentOnly ? '病历文书' : '病历原文对照' }}</strong>
+        <strong>{{ documentOnly ? '病历查看' : '病历原文对照' }}</strong>
         <span>{{
-          documentOnly
-            ? '选择文书查看完整内容'
-            : fallbackToCurrentActive
-              ? '历史快照未保留，当前已自动展示病历最新文书用于核对'
-              : lazyResultDocuments
-                ? '按本次质控保存的原文核对'
-                : sourceView === 'current'
-                  ? '当前病历可能已更新，质控结果仍为执行时结果'
-                  : '点击质控结果，核对对应文书与证据片段'
+          panoramaMode
+            ? '30 秒 AI 病历速读与质控断链联动'
+            : documentOnly
+              ? '选择文书查看完整内容'
+              : fallbackToCurrentActive
+                ? '历史快照未保留，当前已自动展示病历最新文书用于核对'
+                : lazyResultDocuments
+                  ? '按本次质控保存的原文核对'
+                  : sourceView === 'current'
+                    ? '当前病历可能已更新，质控结果仍为执行时结果'
+                    : '点击质控结果，核对对应文书与证据片段'
         }}</span>
       </div>
-      <div
-        v-if="!documentOnly"
-        class="record-compare-mobile-tabs"
-        role="tablist"
-        aria-label="病历与结果切换"
-      >
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="mobileTab === 'record'"
-          :class="{ 'is-active': mobileTab === 'record' }"
-          @click="mobileTab = 'record'"
+      <div class="record-compare-head-actions">
+        <div
+          v-if="canShowBuiltInPanoramaToggle"
+          class="record-compare-view-switch"
+          role="tablist"
+          aria-label="病历查看模式"
         >
-          病历原文
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="mobileTab === 'result'"
-          :class="{ 'is-active': mobileTab === 'result' }"
-          @click="mobileTab = 'result'"
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="!panoramaMode"
+            :class="{ 'is-active': !panoramaMode }"
+            data-testid="workbench-tab-documents"
+            @click="panoramaMode = false"
+          >
+            文书原文对比
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="panoramaMode"
+            :class="{ 'is-active': panoramaMode }"
+            data-testid="workbench-tab-panorama"
+            @click="panoramaMode = true"
+          >
+            AI 速读
+          </button>
+        </div>
+        <div
+          v-if="!documentOnly && !panoramaMode"
+          class="record-compare-mobile-tabs"
+          role="tablist"
+          aria-label="病历与结果切换"
         >
-          质控结果
-        </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="mobileTab === 'record'"
+            :class="{ 'is-active': mobileTab === 'record' }"
+            @click="mobileTab = 'record'"
+          >
+            病历原文
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="mobileTab === 'result'"
+            :class="{ 'is-active': mobileTab === 'result' }"
+            @click="mobileTab = 'result'"
+          >
+            质控结果
+          </button>
+        </div>
       </div>
     </header>
 
+    <div
+      v-if="panoramaMode && canShowBuiltInPanoramaToggle"
+      class="record-compare-panorama-body"
+    >
+      <PatientPanoramaPanel
+        :visit-id="visitId"
+        :institute-id="instituteId"
+        :patient-id="patientId"
+        compact
+        @open-document="handleOpenPanoramaDocument"
+      />
+    </div>
+
+    <template v-else>
     <div
       v-if="fallbackToCurrentActive && fallbackNotice && (!documentOnly || showLocationFeedback)"
       class="record-compare-fallback-banner"
@@ -555,6 +600,7 @@
         </template>
       </aside>
     </div>
+    </template>
   </section>
 </template>
 
@@ -614,6 +660,11 @@ import type {
 } from '@/views/workstation-v4/semantic-rules/types'
 import type { SaveQcResultFeedbackInput } from '@/api/qc-result-feedback-demo'
 import type { QcResultDebugContext } from '@/views/workstation-v4/customer-sample-validation/qcResultDebugExport'
+import {
+  canActiveUserViewPatientPanorama,
+  type PanoramaOpenDocumentPayload,
+} from '@/services/patient-panorama-service'
+import PatientPanoramaPanel from '@/views/workstation-v4/components/PatientPanoramaPanel.vue'
 import { useQcResultFeedback } from '@/views/workstation-v4/customer-sample-validation/useQcResultFeedback'
 
 const { confirmedResultsOnly } = useQcResultVisibility()
@@ -644,8 +695,23 @@ const props = withDefaults(
     presentationMode?: 'flat' | 'grouped'
     debugContext?: QcResultDebugContext
     activeIssueKey?: string
+    /** 宿主已在抽屉顶栏提供 AI 速读切换时可隐藏工作台内置切换栏。 */
+    hidePanoramaToggle?: boolean
   }>(),
-  { presentationMode: 'flat', sourceView: 'saved', feedbackAvailable: true },
+  {
+    presentationMode: 'flat',
+    sourceView: 'saved',
+    feedbackAvailable: true,
+    hidePanoramaToggle: false,
+  },
+)
+
+const panoramaMode = ref(false)
+const canShowBuiltInPanoramaToggle = computed(
+  () =>
+    !props.hidePanoramaToggle &&
+    Boolean(String(props.visitId || '').trim()) &&
+    canActiveUserViewPatientPanorama(),
 )
 
 const emit = defineEmits<{
@@ -2389,11 +2455,57 @@ onBeforeUnmount(() => {
   documents.value = []
 })
 
+async function focusDocumentById(documentId: string, documentType?: string): Promise<boolean> {
+  const targetId = String(documentId || '').trim()
+  if (!targetId) return false
+  panoramaMode.value = false
+  mobileTab.value = 'record'
+  await nextTick()
+  if (documentsLoadPromise) {
+    try {
+      await documentsLoadPromise
+    } catch {
+      // ignore load failure, fall through to current documents
+    }
+  }
+  const exact = documents.value.find(
+    (doc) =>
+      doc.document_id === targetId ||
+      doc.source_document_id === targetId ||
+      doc.key === targetId,
+  )
+  const aliasMatch =
+    exact ||
+    documents.value.find((doc) =>
+      doc.source_document_aliases?.some((alias) => alias.source_document_id === targetId),
+    )
+  const typeFallback =
+    aliasMatch ||
+    (documentType
+      ? documents.value.find((doc) => doc.document_type === documentType)
+      : undefined)
+  if (!typeFallback) return false
+  await selectDocument(typeFallback.key)
+  return true
+}
+
+async function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
+  await focusDocumentById(payload.documentId, payload.documentType)
+}
+
+watch(
+  () => [props.visitId, props.instituteId, props.patientId],
+  () => {
+    panoramaMode.value = false
+  },
+)
+
 defineExpose({
   locateRuleItem: exposeLocateRuleItem,
   locateEvidence: exposeLocateEvidence,
   openDischargePrescription: exposeOpenDischargePrescription,
   openDischargeRecord: exposeOpenDischargeRecord,
+  focusDocumentById,
 })
 </script>
 
@@ -2430,6 +2542,48 @@ defineExpose({
 .record-column-head span {
   color: rgba(29, 29, 31, 0.58);
   font-size: 12px;
+}
+.record-compare-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.record-compare-view-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 11px;
+  background: rgba(118, 128, 160, 0.12);
+  gap: 2px;
+}
+.record-compare-view-switch button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--mq-text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.record-compare-view-switch button.is-active {
+  background: #ffffff;
+  color: var(--mq-text-primary);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
+}
+.record-compare-panorama-body {
+  flex: 1 1 auto;
+  min-height: 420px;
+  max-height: 78vh;
+  overflow-y: auto;
+  background: var(--mq-bg-mesh);
+}
+.record-compare-shell.fills-available-height .record-compare-panorama-body {
+  max-height: none;
+  min-height: 0;
 }
 .record-compare-fallback-banner {
   padding: 8px 14px;

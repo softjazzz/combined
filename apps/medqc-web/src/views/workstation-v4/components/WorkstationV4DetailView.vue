@@ -29,6 +29,18 @@
             </span>
           </button>
           <button
+            v-if="canViewPanorama"
+            :class="tabClass('panorama')"
+            data-testid="detail-tab-panorama"
+            @click="emit('update:detailMainTab', 'panorama')"
+          >
+            <span class="detail-workspace-tab__icon"><Sparkles :size="15" aria-hidden="true" /></span>
+            <span class="detail-workspace-tab__main">
+              <span class="detail-workspace-tab__title">AI 速读</span>
+              <span class="detail-workspace-tab__desc">30 秒速览与质控断链</span>
+            </span>
+          </button>
+          <button
             :class="tabClass('frontpage')"
             @click="emit('update:detailMainTab', 'frontpage')"
           >
@@ -99,6 +111,13 @@
               v-if="detailMainTab === 'records'"
               name="records"
             />
+            <PatientPanoramaPanel
+              v-else-if="detailMainTab === 'panorama' && canViewPanorama"
+              :visit-id="selectedRecord?.visitId || ''"
+              :institute-id="selectedRecord?.instituteId"
+              :patient-id="selectedRecord?.patientId"
+              @open-document="handleOpenPanoramaDocument"
+            />
             <slot
               v-else-if="detailMainTab === 'frontpage'"
               name="frontpage"
@@ -125,13 +144,24 @@ import {
   FileTextOutlined,
   MedicineBoxOutlined,
 } from '@ant-design/icons-vue'
+import { Sparkles } from 'lucide-vue-next'
+import { computed } from 'vue'
+import {
+  canActiveUserViewPatientPanorama,
+  type PanoramaOpenDocumentPayload,
+} from '@/services/patient-panorama-service'
 
 import ClinicalCompletenessPanel from './ClinicalCompletenessPanel.vue'
 import DetailHeader from './DetailHeader.vue'
 import DetailSidebar from './DetailSidebar.vue'
+import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
 import type { DocItem, DocTreeGroup, PatientRecord } from '../types'
 
-type DetailMainTab = 'records' | 'frontpage' | 'settlement' | 'completeness'
+type DetailMainTab = 'records' | 'panorama' | 'frontpage' | 'settlement' | 'completeness'
+
+const canViewPanorama = computed(
+  () => Boolean(props.selectedRecord?.visitId) && canActiveUserViewPatientPanorama(),
+)
 
 const props = defineProps<{
   selectedRecord?: PatientRecord
@@ -166,6 +196,27 @@ function tabClass(tab: DetailMainTab) {
     'detail-workspace-tab',
     props.detailMainTab === tab ? 'detail-workspace-tab--active' : 'detail-workspace-tab--idle',
   ]
+}
+
+function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
+  emit('update:detailMainTab', 'records')
+  const targetId = String(payload.documentId || '').trim()
+  const matched =
+    props.documentsList.find(
+      (doc) =>
+        doc.document_id === targetId ||
+        doc.doc_id === targetId ||
+        doc.id === targetId ||
+        doc.doc_key === targetId,
+    ) ||
+    (payload.documentType
+      ? props.documentsList.find(
+          (doc) => doc.doc_type === payload.documentType || doc.type === payload.documentType,
+        )
+      : undefined)
+  if (matched) {
+    emit('preview-doc', matched)
+  }
 }
 </script>
 

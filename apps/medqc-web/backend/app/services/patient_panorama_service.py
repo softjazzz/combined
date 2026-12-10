@@ -34,8 +34,8 @@ logger = logging.getLogger(__name__)
 
 PANORAMA_SCHEMA_VERSION = "patient-panorama-v1"
 PANORAMA_NOTICE = "AI 辅助提炼，仅供参考，请以原始病历为准"
-MAX_PROMPT_BODY_CHARS = 6000
-MAX_DOC_PROMPT_CHARS = 1000
+MAX_PROMPT_BODY_CHARS = 10000
+MAX_DOC_PROMPT_CHARS = 650
 MAX_COMPLETION_TOKENS = 4096
 MAX_SNIPPET_CHARS = 80
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -511,9 +511,12 @@ def build_panorama_skeleton(
 
     cached_entry = cache_store.get(cache_key)
     ai_summary = None
+    generated_at = None
     if cached_entry and isinstance(cached_entry.get("ai_summary"), dict):
         summary_status = "cached"
         ai_summary = cached_entry["ai_summary"]
+        raw_generated_at = cached_entry.get("generated_at")
+        generated_at = str(raw_generated_at).strip() or None if raw_generated_at else None
     elif not normalized_docs or not any(doc["content"] for doc in normalized_docs):
         summary_status = "unavailable"
     elif not llm_available:
@@ -550,6 +553,7 @@ def build_panorama_skeleton(
         },
         "content_hash": content_hash,
         "summary_status": summary_status,
+        "generated_at": generated_at,
         "can_force_refresh": bool(can_force_refresh),
         "days": days,
         "deterministic_diagnoses": deterministic_diagnoses,
@@ -558,45 +562,135 @@ def build_panorama_skeleton(
     }
 
 
+_MIDDLE_COURSE_BONUS_KEYWORDS = (
+    "转入",
+    "转出",
+    "转科",
+    "交班",
+    "接班",
+    "阶段小结",
+    "抢救",
+    "危急值",
+    "疑难",
+    "讨论",
+    "主任",
+    "副主任",
+    "主治",
+    "上级",
+    "术后",
+    "会诊",
+    "拔管",
+    "ICU",
+    "重症",
+)
+
+
+def _doc_prompt_rank(doc: Mapping[str, Any]) -> tuple[int, int, datetime, str]:
+    title = str(doc.get("title") or "")
+    has_bonus = 0 if any(kw in title for kw in _MIDDLE_COURSE_BONUS_KEYWORDS) else 1
+    return (
+        _PRIORITY_ORDER.get(str(doc.get("category") or "other"), 9),
+        has_bonus,
+        doc["dt"] or datetime.max,
+        str(doc.get("document_id") or ""),
+    )
+
+
 def _select_budgeted_prompt_documents(
     normalized_docs: Sequence[Mapping[str, Any]],
     day_key_by_doc_id: Mapping[str, str],
 ) -> list[dict[str, str]]:
-    """按临床重要性优先级裁剪送模文书，总正文控制在 MAX_PROMPT_BODY_CHARS 内。"""
+    """按「天级全病程覆盖优先 + 临床重要性」裁剪送模文书，防止单日多份手术文书饿死中段病程。"""
     with_content = [doc for doc in normalized_docs if doc["content"]]
     if not with_content:
         return []
 
-    prioritized: list[Mapping[str, Any]] = []
-    routine: list[Mapping[str, Any]] = []
+    by_day: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    day_order: list[str] = []
     for doc in with_content:
-        if doc["category"] in _KEY_EVENT_CATEGORIES:
-            prioritized.append(doc)
-        else:
-            routine.append(doc)
+        dk = day_key_by_doc_id.get(doc["document_id"], "untimed")
+        if dk not in by_day:
+            day_order.append(dk)
+        by_day[dk].append(doc)
 
-    # 常规病程/检验检查较多时按首/中/尾均匀抽样
-    sampled_routine: list[Mapping[str, Any]]
-    if len(routine) <= 8:
-        sampled_routine = routine
+    for dk in by_day:
+        by_day[dk].sort(key=_doc_prompt_rank)
+
+    timed_day_keys = [dk for dk in day_order if dk != "untimed"]
+    key_event_days = [
+        dk
+        for dk in timed_day_keys
+        if any(doc["category"] in _KEY_EVENT_CATEGORIES for doc in by_day[dk])
+    ]
+
+    # 1. 首轮：先保证所有关键事件日各拿 1 份最具代表性的文书（若超过 10 天，保留首/尾并按重要度与时间均匀抽样）
+    chosen_primary_days: list[str] = []
+    if len(key_event_days) <= 10:
+        chosen_primary_days.extend(key_event_days)
     else:
-        indices = sorted(
-            {
-                0,
-                1,
-                len(routine) // 4,
-                len(routine) // 2,
-                (3 * len(routine)) // 4,
-                len(routine) - 2,
-                len(routine) - 1,
-            }
-        )
-        sampled_routine = [routine[i] for i in indices]
+        step = (len(key_event_days) - 1) / 9.0
+        picked_idx = sorted({round(i * step) for i in range(10)})
+        chosen_primary_days.extend(key_event_days[i] for i in picked_idx)
 
-    ordered_candidates = sorted(
-        [*prioritized, *sampled_routine],
-        key=lambda d: (_PRIORITY_ORDER.get(d["category"], 9), d["dt"] or datetime.max, d["document_id"]),
-    )
+    # 2. 补齐时间跨度空窗：对住院天数较长的病例，从非关键事件日中均匀补采阶段小结/上级查房/重要检查日
+    chosen_set = set(chosen_primary_days)
+    if len(timed_day_keys) >= 5:
+        target_day_count = min(len(timed_day_keys), max(8, min(12, len(timed_day_keys))))
+        if len(chosen_set) < target_day_count:
+            # 优先填补相邻已选日期之间跨度最大的空窗
+            day_pos = {dk: idx for idx, dk in enumerate(timed_day_keys)}
+            remaining_days = [dk for dk in timed_day_keys if dk not in chosen_set]
+            while remaining_days and len(chosen_set) < target_day_count:
+                if not chosen_set:
+                    pick = remaining_days[0]
+                else:
+                    chosen_positions = sorted(day_pos[dk] for dk in chosen_set)
+                    # 选距离已选日期最远且拥有高价值文书（如阶段小结/上级查房/危急值）的日期
+                    def _gap_score(dk: str) -> tuple[int, int, int]:
+                        pos = day_pos[dk]
+                        nearest = min(abs(pos - cp) for cp in chosen_positions)
+                        top_rank = _doc_prompt_rank(by_day[dk][0])
+                        # 优先选最大间隔；间隔相近时优先选高价值标题/类别
+                        return (nearest, -top_rank[1], -top_rank[0])
+
+                    pick = max(remaining_days, key=_gap_score)
+                chosen_set.add(pick)
+                chosen_primary_days.append(pick)
+                remaining_days.remove(pick)
+
+    # 若没有任何 timed day（极端全 untimed 病例），从 untimed 兜底
+    if not chosen_primary_days and "untimed" in by_day:
+        chosen_primary_days.append("untimed")
+
+    # 按时间顺序排好主覆盖日，每轮每覆盖日最多取 1 份
+    chosen_day_order = [dk for dk in day_order if dk in set(chosen_primary_days)]
+
+    ordered_candidates: list[Mapping[str, Any]] = []
+    seen_doc_ids: set[str] = set()
+
+    def _enqueue(doc: Mapping[str, Any]) -> None:
+        did = doc["document_id"]
+        if did in seen_doc_ids:
+            return
+        seen_doc_ids.add(did)
+        ordered_candidates.append(doc)
+
+    # Pass 1：每个覆盖日先取第 1 份代表文书（确保全病程首、中、尾全部可见）
+    for dk in chosen_day_order:
+        _enqueue(by_day[dk][0])
+
+    # Pass 2：仍有预算时，再给关键事件日补充第 2 份高优先文书（例如手术日的术后首程+麻醉记录）
+    for dk in chosen_day_order:
+        if len(by_day[dk]) > 1 and dk in key_event_days:
+            _enqueue(by_day[dk][1])
+
+    # Pass 3：仍有预算时，再补充 untimed 或其他覆盖日的第 2 份文书
+    if "untimed" in by_day:
+        for doc in by_day["untimed"][:2]:
+            _enqueue(doc)
+    for dk in chosen_day_order:
+        if len(by_day[dk]) > 1:
+            _enqueue(by_day[dk][1])
 
     selected: list[dict[str, str]] = []
     used_chars = 0
@@ -604,7 +698,10 @@ def _select_budgeted_prompt_documents(
         remaining = MAX_PROMPT_BODY_CHARS - used_chars
         if remaining < 120:
             break
-        per_doc_cap = min(MAX_DOC_PROMPT_CHARS, remaining)
+        per_doc_cap = min(
+            850 if doc["category"] in {"admission", "discharge"} else MAX_DOC_PROMPT_CHARS,
+            remaining,
+        )
         excerpt = doc["content"][:per_doc_cap]
         used_chars += len(excerpt)
         selected.append(
@@ -662,7 +759,7 @@ def _build_summary_prompt(
         "请保持极度精炼、直奔临床要点，只返回紧凑单行严格 JSON，顶层包含：\n"
         "1. one_line_summary：1 句话总览（<=80字）；\n"
         "2. diagnosis_evolution：最多 6 个核心诊断演变节点，每项含 stage_label/diagnosis/status(suspected|confirmed|ruled_out|complication)/reasoning(<=35字)/date/source_doc_ids；\n"
-        f"3. day_highlights：最多 8 个关键诊疗日（跳过无重要变化的常规日），day_key 必须取自 {json.dumps(list(day_keys), ensure_ascii=False)}，每项含 day_key/headline(<=28字)/key_changes(1-2条、每条<=30字)/source_doc_ids；\n"
+        f"3. day_highlights：4-8 个关键诊疗日（短病程可少于 4 个；住院 >=7 天时务必覆盖入院、手术/抢救、术后转科/会诊/并发症处置、关键阶段转折及出院，避免中间大段病程完全空白），day_key 必须取自 {json.dumps(list(day_keys), ensure_ascii=False)}，每项含 day_key/headline(<=28字)/key_changes(1-2条、每条<=30字)/source_doc_ids；\n"
         "4. role_views：含 handover{title,current_status(<=100字),watch_points,pending_actions}、"
         "mdt{title,case_brief(<=120字),key_dilemmas,discussion_points}、"
         "chief_round{title,course_trajectory(<=120字),treatment_response(<=100字),risk_alerts}，"
