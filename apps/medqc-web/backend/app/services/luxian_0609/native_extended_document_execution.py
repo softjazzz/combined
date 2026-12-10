@@ -1472,9 +1472,54 @@ async def _execute_extended_document_group(
                     continue
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
-                decisions.append(_decision(rule_id=rule_id, snapshot=evidence_snapshot, source_keys=all_sources,
+                affirmative_stage_not_applicable = False
+                decision_sources = all_sources
+                decision_refs = selected_refs
+                decision_exact_refs = bool(selected_refs)
+                if (
+                    outcome.final_state == "not_applicable"
+                    and outcome.reason_code == "trigger_absent_complete"
+                    and outcome.anchor_source in {"inpat_registration", "admission_record"}
+                ):
+                    from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+
+                    anchor_rows = (
+                        registration_rows
+                        if outcome.anchor_source == "inpat_registration"
+                        else admission_rows
+                    )
+                    anchor_scope = evidence_materials.scope(outcome.anchor_source) or source_scope(
+                        outcome.anchor_source
+                    )
+                    horizon_scope = evidence_materials.scope("evaluation_context.horizon") or source_scope(
+                        "evaluation_context.horizon"
+                    )
+                    if (
+                        anchor_rows
+                        and (anchor_scope is None or anchor_scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
+                        and (horizon_scope is None or horizon_scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
+                    ):
+                        anchor_binding = bind_consumed_continuity_document_rows(
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                            consumed_rows=tuple((outcome.anchor_source, row) for row in anchor_rows),
+                        )
+                        horizon_refs = _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
+                        if (
+                            not anchor_binding.binding_failed
+                            and anchor_binding.document_refs
+                            and horizon_refs
+                        ):
+                            decision_sources = ()
+                            decision_refs = (*anchor_binding.document_refs, *horizon_refs)
+                            decision_exact_refs = True
+                            affirmative_stage_not_applicable = True
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot, source_keys=decision_sources,
                     final_state=outcome.final_state, reason_code=outcome.reason_code,
-                    document_refs=selected_refs, exact_document_refs=bool(selected_refs)))
+                    document_refs=decision_refs, exact_document_refs=decision_exact_refs,
+                    affirmative_applicability=affirmative_stage_not_applicable,
+                ))
                 continue
 
             if rule_id == "LX0609-04-02-09":
