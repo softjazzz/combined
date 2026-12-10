@@ -167,37 +167,75 @@
           </div>
         </section>
 
+        <!-- 总览卡：蓝色数字块（待质控）+ 进度 + 确定问题 + 工作入口；底部一行数据与服务状态 -->
         <section
-          class="qc-home-overview"
+          class="mq-card qc-home-summary"
           aria-label="质控总览"
           data-testid="home-overview"
         >
-          <!-- 主卡：待质控 + 工作入口 -->
-          <div class="qc-home-hero">
-            <span
-              class="qc-home-hero__glow"
-              aria-hidden="true"
-            />
-            <span class="qc-home-hero__label">
-              <MqIcon
-                name="task"
-                :size="18"
-                color="#FFFFFF"
-              />待质控
-            </span>
-            <div class="qc-home-hero__value">
-              <strong>{{ pendingKpi.value }}</strong>
-              <span>/ {{ recordsTotal }} 份</span>
-            </div>
-            <div class="qc-home-hero__progress">
-              <span
-                class="qc-home-hero__track"
-                aria-hidden="true"
+          <div class="qc-home-summary__main">
+            <div
+              class="qc-home-summary__kpis"
+              data-testid="home-kpis"
+              aria-label="质控指标汇总"
+            >
+              <div
+                class="qc-home-tile"
+                :class="{ 'is-zero': pendingTotal === 0 }"
               >
-                <i :style="{ width: `${rates.pending}%` }" />
-              </span>
-              <span>占纳入病历 {{ formatRate(rates.pending) }}%，尚未生成最终结果。</span>
+                <small class="qc-home-tile__label">待质控</small>
+                <strong class="qc-home-tile__value">{{ pendingTotal }}</strong>
+                <span class="qc-home-tile__sub">/ {{ recordsTotal }} 份纳入病历</span>
+              </div>
+
+              <div
+                class="qc-home-progress"
+                aria-label="质控进度"
+              >
+                <p class="qc-home-progress__kicker">
+                  质控进度
+                </p>
+                <div class="qc-home-progress__big">
+                  <strong>{{ formatRate(rates.completion) }}</strong><small>%</small>
+                  <span>完成率 · 已完成 {{ completedTotal }} 份，待质控 {{ pendingTotal }} 份，占 {{ formatRate(rates.pending) }}%</span>
+                </div>
+                <div
+                  class="qc-home-progress__track"
+                  role="img"
+                  :aria-label="progressAriaLabel"
+                >
+                  <i
+                    v-for="segment in progressSegments"
+                    :key="segment.key"
+                    :class="`is-${segment.key}`"
+                    :style="{ width: `${segment.percent}%` }"
+                  />
+                </div>
+                <dl
+                  class="qc-home-progress__legend"
+                  :data-testid="hasExecutionFailures ? 'qc-execution-failures' : undefined"
+                >
+                  <div
+                    v-for="segment in progressSegments"
+                    :key="segment.key"
+                  >
+                    <dt><i :class="`is-${segment.key}`" />{{ segment.label }}</dt>
+                    <dd>{{ segment.value }}</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div
+                class="qc-home-risk"
+                :class="{ 'is-zero': riskTotal === 0 }"
+                data-testid="home-risk"
+              >
+                <small class="qc-home-risk__label">有确定问题的病历</small>
+                <strong class="qc-home-risk__value">{{ riskTotal }}<small>份</small></strong>
+                <span class="qc-home-risk__rate">{{ riskRateLabel }}</span>
+              </div>
             </div>
+
             <nav
               class="qc-home-shortcuts"
               data-testid="home-workspace"
@@ -227,138 +265,109 @@
             </nav>
           </div>
 
-          <!-- 质控进度圆环卡（浅色玻璃，比例均由现有 KPI 计算） -->
-          <div
-            class="qc-home-rings"
-            aria-label="质控进度"
+          <dl
+            class="qc-home-health"
+            data-testid="data-health"
+            aria-label="数据与服务状态（不代表医疗结论）"
           >
-            <span class="qc-home-rings__title">质控进度</span>
-            <div class="qc-home-rings__body">
-              <svg
-                width="96"
-                height="96"
-                viewBox="0 0 200 200"
-                aria-hidden="true"
-              >
-                <defs>
-                  <linearGradient
-                    v-for="ring in ringDefs"
-                    :id="ring.gradient"
-                    :key="ring.gradient"
-                    x1="0"
-                    y1="0"
-                    x2="1"
-                    y2="1"
-                  >
-                    <stop
-                      offset="0"
-                      :stop-color="ring.from"
-                    />
-                    <stop
-                      offset="1"
-                      :stop-color="ring.to"
-                    />
-                  </linearGradient>
-                </defs>
-                <g
-                  v-for="ring in ringDefs"
-                  :key="ring.key"
-                >
-                  <circle
-                    cx="100"
-                    cy="100"
-                    :r="ring.r"
-                    fill="none"
-                    :stroke="`url(#${ring.gradient})`"
-                    stroke-opacity="0.14"
-                    stroke-width="20"
-                  />
-                  <!-- 零值不画进度弧，避免圆角端点残留成一个点 -->
-                  <circle
-                    v-if="ring.rate > 0"
-                    cx="100"
-                    cy="100"
-                    :r="ring.r"
-                    fill="none"
-                    :stroke="`url(#${ring.gradient})`"
-                    stroke-width="20"
-                    stroke-linecap="round"
-                    :stroke-dasharray="ringDash(ring.r, ring.rate)"
-                    transform="rotate(-90 100 100)"
-                  />
-                </g>
-              </svg>
-              <dl class="qc-home-rings__legend">
-                <div
-                  v-for="ring in ringDefs"
-                  :key="ring.key"
-                >
-                  <dt :style="{ color: ring.textColor }">
-                    {{ ring.label }}
-                  </dt>
-                  <dd>{{ formatRate(ring.rate) }}<small> %</small></dd>
-                </div>
-              </dl>
+            <div data-testid="health-status-item">
+              <dt><i class="qc-home-health__dot is-brand" />资料同步</dt>
+              <dd>{{ sourceStateText }}</dd>
             </div>
-          </div>
+            <div data-testid="health-status-item">
+              <dt><i class="qc-home-health__dot is-brand" />质控任务</dt>
+              <dd>{{ runningTaskText }}</dd>
+            </div>
+            <div
+              v-if="!confirmedResultsOnly"
+              data-testid="health-status-item"
+            >
+              <dt><i class="qc-home-health__dot is-warning" />技术异常</dt>
+              <dd :class="{ 'is-danger': clinicalQc.data_health.technical_error_total > 0 }">
+                {{ clinicalQc.data_health.technical_error_total }} 份
+              </dd>
+            </div>
+            <div data-testid="health-status-item">
+              <dt><i class="qc-home-health__dot is-success" />最近成功质控</dt>
+              <dd>{{ formatDateTime(clinicalQc.data_health.last_successful_qc_at) }}</dd>
+            </div>
+          </dl>
         </section>
-
-        <!-- 三栏指标卡 -->
-        <section
-          class="mq-card qc-home-metrics"
-          data-testid="home-kpis"
-          aria-label="质控指标汇总"
-        >
-          <div
-            v-for="card in metricCards"
-            :key="card.key"
-            :class="['qc-home-metric', `qc-home-metric--${card.key}`, { 'is-zero': card.value === 0 }]"
-          >
-            <div class="qc-home-metric__head">
-              <MqIconTile
-                :name="card.icon"
-                :tone="card.value === 0 ? 'neutral' : card.tone"
-                :size="40"
-              />
-              <div class="qc-home-metric__titles">
-                <span class="qc-home-metric__label">{{ card.label }}</span>
-                <p class="qc-home-metric__helper">
-                  {{ card.helper }}
-                </p>
-              </div>
-            </div>
-            <div class="qc-home-metric__foot">
-              <strong class="qc-home-metric__value">{{ card.value }}<small>份</small></strong>
-              <span class="qc-home-metric__rate">
-                <em
-                  :style="{ color: card.value === 0 ? undefined : toneTextColor(card.tone) }"
-                  :title="card.rateLabel"
-                >{{ card.rateLabel }}</em>
-                <span
-                  class="qc-home-metric__track"
-                  aria-hidden="true"
-                >
-                  <i :style="{ width: `${card.rate}%`, background: card.value === 0 ? 'transparent' : toneGradient(card.tone) }" />
-                </span>
-              </span>
-            </div>
-          </div>
-        </section>
-
-        <!-- 管理员专属：今日 / 近7天质控统计 -->
-        <QcHomePeriodStatsCard
-          v-if="canViewAdminPeriodStats"
-          :department="departmentFilter"
-          :refresh-tick="periodRefreshTick"
-          :confirmed-results-only="confirmedResultsOnly"
-          @select-department="selectDepartment"
-          @open-record-pool="openRecordPool"
-        />
 
         <section
           class="qc-home-analysis"
+          :class="{ 'has-period': canViewAdminPeriodStats }"
           data-testid="home-analysis"
         >
+          <!-- 管理员专属：今日 / 近7天质控统计 -->
+          <QcHomePeriodStatsCard
+            v-if="canViewAdminPeriodStats"
+            class="qc-home-analysis__period"
+            :department="departmentFilter"
+            :refresh-tick="periodRefreshTick"
+            :confirmed-results-only="confirmedResultsOnly"
+            @open-record-pool="openRecordPool"
+          />
+
+          <!-- 高频问题：哪些质控点最常判出确定问题（同一病历同一规则只计一次） -->
+          <section
+            class="mq-card qc-home-panel qc-home-top"
+            data-testid="home-top-rules"
+            aria-labelledby="top-rules-title"
+          >
+            <header class="qc-home-panel__head qc-home-top__head">
+              <div>
+                <h2
+                  id="top-rules-title"
+                  class="mq-card__title"
+                >
+                  高频问题
+                </h2>
+                <p>按涉及病历数排序，只统计确定问题。</p>
+              </div>
+            </header>
+            <ol
+              v-if="topRuleItems.length"
+              class="qc-home-top__list"
+            >
+              <li
+                v-for="(item, index) in topRuleItems"
+                :key="item.ruleId"
+                data-testid="top-rule-row"
+              >
+                <em :class="{ 'is-lead': index < 3 }">{{ index + 1 }}</em>
+                <div class="qc-home-top__main">
+                  <strong :title="`${item.ruleName}（${item.ruleId}）`">{{ item.ruleName }}</strong>
+                  <div class="qc-home-top__meta">
+                    <span
+                      v-if="item.sourceDocument"
+                      class="qc-home-top__doc"
+                    >{{ item.sourceDocument }}</span>
+                    <span
+                      class="qc-home-top__bar"
+                      aria-hidden="true"
+                    ><i :style="{ width: `${item.barPercent}%` }" /></span>
+                  </div>
+                </div>
+                <div class="qc-home-top__num">
+                  <strong>{{ item.recordTotal }}</strong>
+                  <small>份<template v-if="item.sharePercent !== null"> · {{ item.sharePercent }}%</template></small>
+                </div>
+              </li>
+            </ol>
+            <p
+              v-if="hiddenTopRuleCount"
+              class="qc-home-top__note"
+            >
+              仅展示前 {{ TOP_RULE_LIMIT }} 项；其余 {{ hiddenTopRuleCount }} 个质控点已收起。
+            </p>
+            <a-empty
+              v-if="!topRuleItems.length"
+              :description="riskTotal > 0 ? '暂无按质控点的问题分布' : '当前范围内暂无确定问题'"
+              :image-style="{ height: '52px' }"
+            />
+          </section>
+
           <section
             class="mq-card qc-home-panel qc-home-defect-analysis"
             data-testid="defect-analysis-chart"
@@ -462,7 +471,7 @@
             >
               <component
                 :is="analysisObject === 'department' ? 'button' : 'div'"
-                v-for="item in defectAnalysisItems"
+                v-for="(item, index) in defectAnalysisItems"
                 :key="item.name"
                 :type="analysisObject === 'department' ? 'button' : undefined"
                 :class="[
@@ -485,6 +494,7 @@
                 "
                 @click="analysisObject === 'department' && selectDepartment(item.name)"
               >
+                <em class="qc-home-defect-analysis__rank">{{ String(index + 1).padStart(2, '0') }}</em>
                 <div class="qc-home-defect-analysis__meta">
                   <strong :title="item.name">{{ item.name }}</strong>
                   <span>纳入 {{ item.recordsTotal }} 份 · 完成 {{ item.completedRecordTotal }} 份<template v-if="!confirmedResultsOnly && item.partialFailedRecordTotal > 0"> · 未全部完成 {{ item.partialFailedRecordTotal }} 份</template></span>
@@ -537,163 +547,6 @@
               :image-style="{ height: '58px' }"
             />
           </section>
-
-          <div class="qc-home-side">
-            <section
-              class="mq-card qc-home-panel qc-home-conclusion"
-              data-testid="qc-conclusion-chart"
-              aria-labelledby="qc-conclusion-title"
-            >
-              <header class="qc-home-panel__head">
-                <div>
-                  <h2
-                    id="qc-conclusion-title"
-                    class="mq-card__title"
-                  >
-                    结论结构
-                  </h2>
-                  <p>{{ hasPartialFailedConclusion ? '已回写的有效规则结论，含未全部完成病历。' : '已完成病历中的规则结论。' }}</p>
-                </div>
-              </header>
-              <div
-                v-if="conclusionSegments.length"
-                class="qc-home-conclusion__content"
-              >
-                <div
-                  class="qc-home-conclusion__ring"
-                  role="img"
-                  :aria-label="conclusionRingAriaLabel"
-                >
-                  <svg
-                    class="qc-home-conclusion__svg"
-                    width="120"
-                    height="120"
-                    viewBox="0 0 120 120"
-                    aria-hidden="true"
-                  >
-                    <circle
-                      cx="60"
-                      cy="60"
-                      :r="CONCLUSION_RING_RADIUS"
-                      fill="none"
-                      stroke="rgba(118, 128, 160, 0.12)"
-                      stroke-width="14"
-                    />
-                    <circle
-                      v-for="arc in conclusionRingArcs"
-                      :key="arc.status"
-                      cx="60"
-                      cy="60"
-                      :r="CONCLUSION_RING_RADIUS"
-                      fill="none"
-                      :stroke="arc.color"
-                      stroke-width="14"
-                      stroke-linecap="butt"
-                      :stroke-dasharray="arc.dashArray"
-                      :stroke-dashoffset="arc.dashOffset"
-                      transform="rotate(-90 60 60)"
-                    />
-                  </svg>
-                  <div class="qc-home-conclusion__center">
-                    <strong>{{ conclusionTotal }}</strong>
-                    <span>规则结论</span>
-                  </div>
-                </div>
-                <ul
-                  class="qc-home-conclusion__legend"
-                  :aria-label="hasPartialFailedConclusion ? '已回写有效规则结论图例' : '已完成病历中的规则结论图例'"
-                >
-                  <li
-                    v-for="segment in conclusionSegments"
-                    :key="segment.status"
-                  >
-                    <i
-                      :style="{ background: segment.color }"
-                      aria-hidden="true"
-                    />
-                    <span class="qc-home-conclusion__item-main">
-                      <span class="qc-home-conclusion__label">{{ segment.label }}</span>{{ ' ' }}<strong class="qc-home-conclusion__count">{{ segment.value }}</strong>
-                    </span>
-                    <small class="qc-home-conclusion__percent">{{ segment.percent.toFixed(1) }}%</small>
-                  </li>
-                </ul>
-              </div>
-              <a-empty
-                v-else
-                description="暂无已完成质控结论"
-                :image-style="{ height: '52px' }"
-              />
-            </section>
-
-            <section
-              class="mq-card qc-home-panel qc-home-panel--health"
-              data-testid="data-health"
-            >
-              <header class="qc-home-panel__head">
-                <div>
-                  <h2 class="mq-card__title">
-                    数据与服务状态
-                  </h2>
-                  <p>用于判断数据与任务是否可正常使用，不代表医疗结论。</p>
-                </div>
-              </header>
-              <dl class="qc-home-health-list">
-                <div data-testid="health-status-item">
-                  <MqIconTile
-                    name="sync"
-                    tone="brand"
-                    :size="34"
-                  />
-                  <dt>资料同步</dt>
-                  <dd>{{ sourceStateText }}</dd>
-                </div>
-                <div data-testid="health-status-item">
-                  <MqIconTile
-                    name="task"
-                    tone="brand"
-                    :size="34"
-                  />
-                  <dt>质控任务</dt>
-                  <dd>{{ runningTaskText }}</dd>
-                </div>
-                <div
-                  v-if="!confirmedResultsOnly"
-                  data-testid="health-status-item"
-                >
-                  <MqIconTile
-                    name="tech_error"
-                    tone="warning"
-                    :size="34"
-                  />
-                  <dt>技术异常</dt>
-                  <dd :class="{ 'is-danger': clinicalQc.data_health.technical_error_total > 0 }">
-                    {{ clinicalQc.data_health.technical_error_total }} 份
-                  </dd>
-                </div>
-                <div data-testid="health-status-item">
-                  <MqIconTile
-                    name="success"
-                    tone="success"
-                    :size="34"
-                  />
-                  <dt>最近成功质控</dt>
-                  <dd>{{ formatDateTime(clinicalQc.data_health.last_successful_qc_at) }}</dd>
-                </div>
-                <div
-                  v-if="!confirmedResultsOnly && (clinicalQc.kpis.qc_partial_failed_total || clinicalQc.kpis.qc_failed_total)"
-                  data-testid="qc-execution-failures"
-                >
-                  <MqIconTile
-                    name="failed"
-                    tone="warning"
-                    :size="34"
-                  />
-                  <dt>未全部完成</dt>
-                  <dd>部分失败 {{ clinicalQc.kpis.qc_partial_failed_total || 0 }} 份、执行失败 {{ clinicalQc.kpis.qc_failed_total || 0 }} 份</dd>
-                </div>
-              </dl>
-            </section>
-          </div>
         </section>
       </div>
 
@@ -728,12 +581,10 @@ import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import QcHomePeriodStatsCard from './components/QcHomePeriodStatsCard.vue'
-import { type MqIconName, type MqIconTone } from '@/components/icons/mqIcons'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { ApiService } from '@/services/apiService'
 import { useAuthStore } from '@/stores/auth'
 import { isDepartmentReadonlyRoles } from '@/utils/departmentScope'
-import { QC_RESULT_STATUS_LABELS } from '../workstation-v4/utils/qcResultStatusLabels'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../workstation-v4/utils/qcTaskTime'
 import type {
   ClinicalQcHomeDepartmentItem,
@@ -741,40 +592,23 @@ import type {
   ClinicalQcHomePayload,
 } from './types'
 
-interface KpiCard {
-  key: string
+interface ProgressSegment {
+  key: 'completed' | 'partial' | 'failed' | 'pending'
   label: string
   value: number
-  helper: string
-  icon: MqIconName
-  tone: MqIconTone
-}
-
-interface MetricCard extends KpiCard {
-  /** 进度条比例（0-100） */
-  rate: number
-  rateLabel: string
-}
-
-interface ConclusionSegment {
-  status: string
-  label: string
-  value: number
-  color: string
   percent: number
 }
 
-interface ConclusionRingArc {
-  status: string
-  color: string
-  dashArray: string
-  dashOffset: string
+interface TopRuleItem {
+  ruleId: string
+  ruleName: string
+  sourceDocument: string
+  recordTotal: number
+  barPercent: number
+  sharePercent: number | null
 }
 
-const CONCLUSION_RING_RADIUS = 46
-const CONCLUSION_RING_CIRCUMFERENCE = 2 * Math.PI * CONCLUSION_RING_RADIUS
-const CONCLUSION_RING_GAP = 1.5
-const CONCLUSION_RING_MIN_ARC = 6
+const TOP_RULE_LIMIT = 5
 
 type AnalysisObject = 'department' | 'physician'
 type AnalysisMetric = 'total' | 'average'
@@ -791,16 +625,6 @@ interface DefectAnalysisItem {
   averageDefectCount: number
 }
 
-const CONCLUSION_STATUS_META = [
-  { status: 'non_compliant', label: QC_RESULT_STATUS_LABELS.non_compliant, color: '#ef4444' },
-  { status: 'data_gap', label: QC_RESULT_STATUS_LABELS.data_gap, color: '#f59e0b' },
-  { status: 'uncertain', label: QC_RESULT_STATUS_LABELS.uncertain, color: '#64748b' },
-  { status: 'compliant', label: '合规', color: '#10b981' },
-  // 与质控分析页保持同一套语义色，避免同一状态在不同首页模块变色。
-  { status: 'not_applicable', label: '不适用', color: '#94a3b8' },
-  { status: 'not_executed', label: '未执行', color: '#cbd5e1' },
-] as const
-
 const QC_STAGE_RECORD_LIST_ROLES = new Set([
   'admin',
   'qc_manager',
@@ -814,7 +638,6 @@ const QC_HOME_ADMIN_PERIOD_ROLES = new Set([
   'qc_manager',
   'sync_admin',
 ])
-const CONFIRMED_CONCLUSION_STATUSES = new Set(['non_compliant', 'compliant'])
 const SOURCE_SYNC_STATUS_LABELS: Record<string, string> = {
   synced: '已同步',
   healthy: '正常',
@@ -949,49 +772,13 @@ const scopeRuleSetText = computed(() =>
   ),
 )
 
-const kpiCards = computed<KpiCard[]>(() => {
-  const kpis = clinicalQc.value?.kpis
-  return [
-    {
-      key: 'risk',
-      label: '有确定问题的病历',
-      value: Number(kpis?.high_risk_review_total || 0),
-      helper: '含确定问题的病历',
-      icon: 'issue',
-      tone: 'danger',
-    },
-    {
-      key: 'pending',
-      label: '待质控',
-      value: Number(kpis?.qc_pending_total || 0),
-      helper: '尚未生成最终结果',
-      icon: 'task',
-      tone: 'warning',
-    },
-    {
-      key: 'completed',
-      label: '已完成',
-      value: Number(kpis?.qc_completed_total || 0),
-      helper: '已生成正式质控结果',
-      icon: 'fp_qc',
-      tone: 'success',
-    },
-    {
-      key: 'records',
-      label: '纳入病历',
-      value: Number(kpis?.records_total || 0),
-      helper: '当前筛选范围',
-      icon: 'stack',
-      tone: 'brand',
-    },
-  ]
-})
-
-const kpiByKey = computed(() =>
-  Object.fromEntries(kpiCards.value.map((card) => [card.key, card])),
-)
-const pendingKpi = computed(() => kpiByKey.value.pending)
-const recordsTotal = computed(() => kpiByKey.value.records.value)
+const kpis = computed(() => clinicalQc.value?.kpis)
+const recordsTotal = computed(() => Math.max(0, Number(kpis.value?.records_total || 0)))
+const pendingTotal = computed(() => Math.max(0, Number(kpis.value?.qc_pending_total || 0)))
+const completedTotal = computed(() => Math.max(0, Number(kpis.value?.qc_completed_total || 0)))
+const partialFailedTotal = computed(() => Math.max(0, Number(kpis.value?.qc_partial_failed_total || 0)))
+const failedTotal = computed(() => Math.max(0, Number(kpis.value?.qc_failed_total || 0)))
+const riskTotal = computed(() => Math.max(0, Number(kpis.value?.high_risk_review_total || 0)))
 
 function ratio(part: number, whole: number): number {
   return whole > 0 ? Math.min(100, (part / whole) * 100) : 0
@@ -1003,92 +790,73 @@ function formatRate(value: number): string {
 
 // 进度比例全部由现有 KPI 计算，不引入新口径
 const rates = computed(() => ({
-  pending: ratio(kpiByKey.value.pending.value, recordsTotal.value),
-  completion: ratio(kpiByKey.value.completed.value, recordsTotal.value),
-  issue: ratio(kpiByKey.value.risk.value, kpiByKey.value.completed.value + (clinicalQc.value?.kpis.qc_partial_failed_total || 0)),
+  pending: ratio(pendingTotal.value, recordsTotal.value),
+  completion: ratio(completedTotal.value, recordsTotal.value),
+  issue: ratio(riskTotal.value, completedTotal.value + partialFailedTotal.value),
 }))
 
-const metricCards = computed<MetricCard[]>(() => [
-  {
-    ...kpiByKey.value.risk,
-    rate: rates.value.issue,
-    rateLabel: `占${clinicalQc.value?.kpis.qc_partial_failed_total ? '有结果病历' : '已完成'} ${formatRate(rates.value.issue)}%`,
-  },
-  {
-    ...kpiByKey.value.completed,
-    rate: rates.value.completion,
-    rateLabel: `完成率 ${formatRate(rates.value.completion)}%`,
-  },
-  {
-    ...kpiByKey.value.records,
-    rate: recordsTotal.value > 0 ? 100 : 0,
-    rateLabel: activeDepartmentLabel.value
-      ? `${scopeHospitalText.value} · ${activeDepartmentLabel.value}`
-      : scopeHospitalText.value,
-  },
-])
+const riskRateLabel = computed(
+  () => `占${partialFailedTotal.value ? '有结果病历' : '已完成'} ${formatRate(rates.value.issue)}%`,
+)
 
-const ringDefs = computed(() => [
-  {
-    key: 'issue',
-    label: '问题率',
-    r: 84,
-    rate: rates.value.issue,
-    gradient: 'qcRingRed',
-    from: '#FF6B61',
-    to: '#FF3B30',
-    textColor: 'var(--qc-danger-text, #c81e32)',
-  },
-  {
-    key: 'completion',
-    label: '完成率',
-    r: 60,
-    rate: rates.value.completion,
-    gradient: 'qcRingGreen',
-    from: '#5FD97E',
-    to: '#34C759',
-    textColor: 'var(--qc-success-text, #147a36)',
-  },
-  {
-    key: 'pending',
-    label: '待质控',
-    r: 36,
-    rate: rates.value.pending,
-    gradient: 'qcRingAmber',
-    from: '#FFB340',
-    to: '#FF9500',
-    textColor: 'var(--qc-warning-text, #a64d00)',
-  },
-])
+// 进度条分段：完成、部分失败、执行失败、待质控各自成段；技术异常不在医疗进度里，留作底色。
+// 演示账号只看已完成与待质控，不展示未全部完成与执行失败。
+const progressSegments = computed<ProgressSegment[]>(() => {
+  const segments: Omit<ProgressSegment, 'percent'>[] = [
+    { key: 'completed', label: '已完成', value: completedTotal.value },
+  ]
+  if (!confirmedResultsOnly.value) {
+    if (partialFailedTotal.value) {
+      segments.push({ key: 'partial', label: '部分失败', value: partialFailedTotal.value })
+    }
+    if (failedTotal.value) {
+      segments.push({ key: 'failed', label: '执行失败', value: failedTotal.value })
+    }
+  }
+  segments.push({ key: 'pending', label: '待质控', value: pendingTotal.value })
+  return segments.map((segment) => ({
+    ...segment,
+    percent: Number(ratio(segment.value, recordsTotal.value).toFixed(2)),
+  }))
+})
 
-function ringDash(radius: number, rate: number): string {
-  const circumference = 2 * Math.PI * radius
-  return `${((circumference * rate) / 100).toFixed(1)} ${circumference.toFixed(1)}`
-}
+const hasExecutionFailures = computed(
+  () => !confirmedResultsOnly.value && Boolean(partialFailedTotal.value || failedTotal.value),
+)
 
-const TONE_GRADIENTS: Record<MqIconTone, string> = {
-  neutral: 'linear-gradient(90deg, #A1A7B3, #6E7585)',
-  brand: 'linear-gradient(90deg, #6FB0FF, #0A6CFF)',
-  success: 'linear-gradient(90deg, #6EE08E, #34C759)',
-  warning: 'linear-gradient(90deg, #FFC36B, #FF9500)',
-  danger: 'linear-gradient(90deg, #FF7A70, #FF3B30)',
-}
+const progressAriaLabel = computed(
+  () =>
+    `纳入 ${recordsTotal.value} 份：` +
+    progressSegments.value.map((segment) => `${segment.label} ${segment.value} 份`).join('，'),
+)
 
-const TONE_TEXT_COLORS: Record<MqIconTone, string> = {
-  neutral: 'var(--mq-text-tertiary)',
-  brand: 'var(--qc-brand-text, #0a58cc)',
-  success: 'var(--qc-success-text, #147a36)',
-  warning: 'var(--qc-warning-text, #a64d00)',
-  danger: 'var(--qc-danger-text, #c81e32)',
-}
+const allTopRules = computed(() =>
+  (clinicalQc.value?.rule_family_distribution ?? []).filter(
+    (item) => Number(item?.non_compliant_record_total || 0) > 0 && String(item?.rule_id || '').trim(),
+  ),
+)
 
-function toneTextColor(tone: MqIconTone): string {
-  return TONE_TEXT_COLORS[tone]
-}
+// 占比分母为“有确定问题的病历”，与左侧确定问题数一致
+const topRuleItems = computed<TopRuleItem[]>(() => {
+  const items = allTopRules.value.slice(0, TOP_RULE_LIMIT)
+  const lead = Math.max(1, ...items.map((item) => Number(item.non_compliant_record_total || 0)))
+  return items.map((item) => {
+    const recordTotal = Math.max(0, Number(item.non_compliant_record_total || 0))
+    const ruleId = String(item.rule_id).trim()
+    return {
+      ruleId,
+      ruleName: String(item.rule_name || '').trim() || ruleId,
+      sourceDocument: String(item.source_document || '').trim(),
+      recordTotal,
+      barPercent: Number(((recordTotal / lead) * 100).toFixed(1)),
+      sharePercent: riskTotal.value > 0 ? Math.round((recordTotal / riskTotal.value) * 100) : null,
+    }
+  })
+})
 
-function toneGradient(tone: MqIconTone): string {
-  return TONE_GRADIENTS[tone]
-}
+const hiddenTopRuleCount = computed(() =>
+  Math.max(0, allTopRules.value.length - topRuleItems.value.length),
+)
 
 const todayLabel = computed(() => dayjs().format('M月D日 dddd'))
 
@@ -1104,145 +872,6 @@ const scopeLine = computed(() => {
   }
   parts.push(scopeRuleSetText.value)
   return parts.join(' · ')
-})
-
-const hasPartialFailedConclusion = computed(
-  () => !confirmedResultsOnly.value && Boolean(clinicalQc.value?.kpis.qc_partial_failed_total),
-)
-
-const conclusionSegments = computed<ConclusionSegment[]>(() => {
-  const counts = clinicalQc.value?.canonical_status_counts || {}
-  const visibleMeta = confirmedResultsOnly.value
-    ? CONCLUSION_STATUS_META.filter((meta) => CONFIRMED_CONCLUSION_STATUSES.has(meta.status))
-    : CONCLUSION_STATUS_META
-  const values = visibleMeta
-    .map((meta) => ({
-      ...meta,
-      value: Math.max(0, Number(counts[meta.status] || 0)),
-    }))
-    .filter((segment) => segment.value > 0)
-  const total = values.reduce((sum, segment) => sum + segment.value, 0)
-  if (!total || !values.length) return []
-
-  // 最大余额法归一化到精确 100.0%（十分之一百分位总和 = 1000），非零项至少 0.1%
-  const raw = values.map((segment, index) => {
-    const exactTenths = (segment.value / total) * 1000
-    const floorTenths = Math.floor(exactTenths)
-    return {
-      index,
-      value: segment.value,
-      tenths: Math.max(1, floorTenths),
-      remainder: exactTenths - floorTenths,
-    }
-  })
-
-  let diff = 1000 - raw.reduce((sum, entry) => sum + entry.tenths, 0)
-  if (diff > 0) {
-    const order = [...raw].sort(
-      (a, b) => b.remainder - a.remainder || b.value - a.value || a.index - b.index,
-    )
-    for (let i = 0; i < diff; i += 1) {
-      order[i % order.length].tenths += 1
-    }
-  } else if (diff < 0) {
-    const order = [...raw]
-      .filter((entry) => entry.tenths > 1)
-      .sort((a, b) => a.remainder - b.remainder || b.value - a.value || b.index - a.index)
-    let cursor = 0
-    while (diff < 0 && order.length) {
-      const target = order[cursor % order.length]
-      if (target.tenths > 1) {
-        target.tenths -= 1
-        diff += 1
-      }
-      cursor += 1
-      if (cursor > order.length * 10) break
-    }
-  }
-
-  return values.map((segment, index) => ({
-    ...segment,
-    percent: Number((raw[index].tenths / 10).toFixed(1)),
-  }))
-})
-
-const conclusionTotal = computed(() =>
-  conclusionSegments.value.reduce((sum, segment) => sum + segment.value, 0),
-)
-
-const conclusionRingAriaLabel = computed(() => {
-  const prefix = hasPartialFailedConclusion.value
-    ? `已回写有效规则结论共 ${conclusionTotal.value} 条（含未全部完成病历）`
-    : `已完成规则结论共 ${conclusionTotal.value} 条`
-  if (!conclusionSegments.value.length) return prefix
-  const details = conclusionSegments.value
-    .map((segment) => `${segment.label} ${segment.value} 条（${segment.percent.toFixed(1)}%）`)
-    .join('，')
-  return `${prefix}：${details}`
-})
-
-const conclusionRingArcs = computed<ConclusionRingArc[]>(() => {
-  const segments = conclusionSegments.value
-  const total = conclusionTotal.value
-  if (!segments.length || !total) return []
-
-  if (segments.length === 1) {
-    return [
-      {
-        status: segments[0].status,
-        color: segments[0].color,
-        dashArray: `${CONCLUSION_RING_CIRCUMFERENCE.toFixed(2)} 0`,
-        dashOffset: '0',
-      },
-    ]
-  }
-
-  const available = CONCLUSION_RING_CIRCUMFERENCE - segments.length * CONCLUSION_RING_GAP
-  const lengths = new Array<number>(segments.length).fill(0)
-  const clamped = new Array<boolean>(segments.length).fill(false)
-
-  // 迭代为极小非零切片保留最小可见弧长，其余切片按真实权重占满剩余周长
-  let changed = true
-  while (changed) {
-    changed = false
-    let clampedSum = 0
-    let freeWeight = 0
-    for (let i = 0; i < segments.length; i += 1) {
-      if (clamped[i]) {
-        clampedSum += CONCLUSION_RING_MIN_ARC
-      } else {
-        freeWeight += segments[i].value
-      }
-    }
-    const remaining = Math.max(0, available - clampedSum)
-    for (let i = 0; i < segments.length; i += 1) {
-      if (clamped[i]) {
-        lengths[i] = CONCLUSION_RING_MIN_ARC
-        continue
-      }
-      const share = freeWeight > 0 ? (segments[i].value / freeWeight) * remaining : 0
-      if (share < CONCLUSION_RING_MIN_ARC) {
-        clamped[i] = true
-        lengths[i] = CONCLUSION_RING_MIN_ARC
-        changed = true
-      } else {
-        lengths[i] = share
-      }
-    }
-  }
-
-  let cursor = 0
-  return segments.map((segment, index) => {
-    const length = lengths[index]
-    const arc: ConclusionRingArc = {
-      status: segment.status,
-      color: segment.color,
-      dashArray: `${length.toFixed(2)} ${(CONCLUSION_RING_CIRCUMFERENCE - length).toFixed(2)}`,
-      dashOffset: `${(-cursor).toFixed(2)}`,
-    }
-    cursor += length + CONCLUSION_RING_GAP
-    return arc
-  })
 })
 
 const sourceStateText = computed(() => {

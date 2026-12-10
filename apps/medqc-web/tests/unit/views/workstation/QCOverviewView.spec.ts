@@ -224,7 +224,11 @@ describe('QCOverviewView', () => {
     } })
     const wrapper = mountView()
     await flushHomeLoad()
-    expect(wrapper.text()).toContain('部分失败 1 份、执行失败 1 份')
+    const legend = wrapper.get('[data-testid="qc-execution-failures"]').text()
+    expect(legend).toContain('已完成11')
+    expect(legend).toContain('部分失败1')
+    expect(legend).toContain('执行失败1')
+    expect(legend).toContain('待质控3')
   })
 
   it('移除搜索栏后在范围行保留科室筛选和刷新', async () => {
@@ -323,40 +327,37 @@ describe('QCOverviewView', () => {
     })
   })
 
-  it('待质控作为主卡展示，其余三项 KPI 按运营顺序排列', async () => {
+  it('待质控作为蓝色数字块展示，确定问题与进度在同一张总览卡', async () => {
     const wrapper = mountView()
     await flushHomeLoad()
 
-    const hero = wrapper.get('.qc-home-hero')
-    expect(hero.get('.qc-home-hero__label').text()).toContain('待质控')
-    expect(hero.get('.qc-home-hero__value').text()).toBe('3/ 18 份')
+    const tile = wrapper.get('.qc-home-tile')
+    expect(tile.get('.qc-home-tile__label').text()).toBe('待质控')
+    expect(tile.get('.qc-home-tile__value').text()).toBe('3')
+    expect(tile.get('.qc-home-tile__sub').text()).toBe('/ 18 份纳入病历')
 
     expect(wrapper.get('[data-testid="home-kpis"]').attributes('aria-label')).toBe('质控指标汇总')
-    const cards = wrapper.findAll('.qc-home-metrics > .qc-home-metric')
-    expect(cards).toHaveLength(3)
-    expect(
-      cards.map((card) => ({
-        label: card.get('.qc-home-metric__label').text(),
-        value: card.get('.qc-home-metric__value').text(),
-        helper: card.get('.qc-home-metric__helper').text(),
-      })),
-    ).toEqual([
-      { label: '有确定问题的病历', value: '2份', helper: '含确定问题的病历' },
-      { label: '已完成', value: '13份', helper: '已生成正式质控结果' },
-      { label: '纳入病历', value: '18份', helper: '当前筛选范围' },
-    ])
+    const risk = wrapper.get('[data-testid="home-risk"]')
+    expect(risk.get('.qc-home-risk__label').text()).toBe('有确定问题的病历')
+    expect(risk.get('.qc-home-risk__value').text()).toBe('2份')
+    expect(wrapper.find('.qc-home-hero').exists()).toBe(false)
+    expect(wrapper.find('.qc-home-metrics').exists()).toBe(false)
   })
 
   it('进度比例全部由现有 KPI 计算', async () => {
     const wrapper = mountView()
     await flushHomeLoad()
 
-    // 待质控 3 / 纳入 18 = 16.7%；完成 13 / 18 = 72.2%；问题 2 / 已完成 13 = 15.4%
-    expect(wrapper.get('.qc-home-hero__progress').text()).toContain('占纳入病历 16.7%')
-    const legend = wrapper.get('.qc-home-rings__legend').text()
-    expect(legend).toContain('问题率15.4')
-    expect(legend).toContain('完成率72.2')
-    expect(legend).toContain('待质控16.7')
+    // 完成 13 / 18 = 72.2%；待质控 3 / 18 = 16.7%；问题 2 / 已完成 13 = 15.4%
+    const progress = wrapper.get('.qc-home-progress')
+    expect(progress.get('.qc-home-progress__big strong').text()).toBe('72.2')
+    expect(progress.text()).toContain('已完成 13 份，待质控 3 份，占 16.7%')
+    expect(wrapper.get('.qc-home-risk__rate').text()).toBe('占已完成 15.4%')
+    const segments = progress.findAll('.qc-home-progress__track i')
+    expect(segments.map((node) => node.attributes('style'))).toEqual([
+      'width: 72.22%;',
+      'width: 16.67%;',
+    ])
   })
 
   it('将技术异常和未知资料状态放入数据运行状态，不计入高风险队列', async () => {
@@ -546,62 +547,71 @@ describe('QCOverviewView', () => {
     ).toBe('当前范围内暂无主治医师统计')
   })
 
-  it('将完成态 Canonical 结论以可读图例展示，技术异常不进入结论结构', async () => {
+  it('高频问题按涉及病历数展示质控点、文书归属与占确定问题病历的比例', async () => {
     apiGet.mockResolvedValue({
       success: true,
       data: {
         ...clinicalQcPayload,
         clinical_qc: {
           ...clinicalQcPayload.clinical_qc,
-          canonical_status_counts: {
-            non_compliant: 33,
-            data_gap: 70,
-            uncertain: 5,
-            compliant: 72,
-            not_applicable: 139,
-            not_executed: 4,
-          },
+          kpis: { ...clinicalQcPayload.clinical_qc.kpis, high_risk_review_total: 20 },
+          rule_family_distribution: [
+            { rule_id: 'LX0609-01-01-01', rule_name: '入院后24小时内是否完成', source_document: '入院记录', non_compliant_record_total: 10 },
+            { rule_id: 'LX0609-01-02-01', rule_name: '', source_document: '', non_compliant_record_total: 5 },
+            { rule_id: 'LX0609-04-02-01', rule_name: '术后24小时内是否完成', source_document: '手术记录', non_compliant_record_total: 0 },
+            ...Array.from({ length: 5 }, (_, index) => ({
+              rule_id: `LX0609-09-0${index + 1}-01`,
+              rule_name: `出院记录质控点${index + 1}`,
+              source_document: '出院记录',
+              non_compliant_record_total: 4 - Math.min(index, 3),
+            })),
+          ],
         },
       },
     })
     const wrapper = mountView()
     await flushHomeLoad()
 
-    const conclusion = wrapper.get('[data-testid="qc-conclusion-chart"]').text()
-    expect(conclusion).toContain('已完成病历中的规则结论')
-    expect(conclusion).toContain('确定问题 33')
-    expect(conclusion).toContain('资料待核实 70')
-    expect(conclusion).toContain('待判断 5')
-    expect(conclusion).toContain('合规 72')
-    expect(conclusion).toContain('不适用 139')
-    expect(conclusion).toContain('未执行 4')
-    expect(conclusion).not.toContain('技术异常')
+    const rows = wrapper.findAll('[data-testid="top-rule-row"]')
+    expect(rows).toHaveLength(5)
+    expect(rows[0].text()).toContain('入院后24小时内是否完成')
+    expect(rows[0].text()).toContain('入院记录')
+    expect(rows[0].text()).toContain('10份 · 50%')
+    expect(rows[0].get('em').classes()).toContain('is-lead')
+    expect(rows[0].get('.qc-home-top__bar i').attributes('style')).toContain('width: 100%')
+    // 名称缺失时退回规则编号，不显示空文书标签；零计数规则不进入榜单
+    expect(rows[1].text()).toContain('LX0609-01-02-01')
+    expect(rows[1].find('.qc-home-top__doc').exists()).toBe(false)
+    expect(rows[1].get('.qc-home-top__bar i').attributes('style')).toContain('width: 50%')
+    expect(wrapper.text()).not.toContain('术后24小时内是否完成')
+    expect(rows[4].get('em').classes()).not.toContain('is-lead')
+    expect(wrapper.get('[data-testid="home-top-rules"]').text()).toContain('其余 2 个质控点已收起')
   })
 
-  it('为零结论提供空状态，且不再展示重复的质控覆盖比例', async () => {
+  it('高频问题无数据时区分“暂无确定问题”与“暂无按质控点分布”', async () => {
+    const wrapper = mountView()
+    await flushHomeLoad()
+    expect(
+      wrapper.get('[data-testid="home-top-rules"] a-empty-stub').attributes('description'),
+    ).toBe('暂无按质控点的问题分布')
+    wrapper.unmount()
+
     apiGet.mockResolvedValue({
       success: true,
       data: {
         ...clinicalQcPayload,
         clinical_qc: {
           ...clinicalQcPayload.clinical_qc,
-          kpis: {
-            ...clinicalQcPayload.clinical_qc.kpis,
-            records_total: 18,
-            qc_completed_total: 5,
-            qc_pending_total: 3,
-          },
-          canonical_status_counts: {},
+          kpis: { ...clinicalQcPayload.clinical_qc.kpis, high_risk_review_total: 0 },
         },
       },
     })
-    const wrapper = mountView()
+    const empty = mountView()
     await flushHomeLoad()
-
-    expect(wrapper.find('[data-testid="qc-coverage-chart"]').exists()).toBe(false)
     expect(
-      wrapper.get('[data-testid="qc-conclusion-chart"] a-empty-stub').attributes('description'),
-    ).toBe('暂无已完成质控结论')
+      empty.get('[data-testid="home-top-rules"] a-empty-stub').attributes('description'),
+    ).toBe('当前范围内暂无确定问题')
+    expect(empty.find('[data-testid="qc-conclusion-chart"]').exists()).toBe(false)
   })
 
   it('将工作入口与第二屏分析区分层展示', async () => {
@@ -616,7 +626,8 @@ describe('QCOverviewView', () => {
 
     const analysis = wrapper.get('[data-testid="home-analysis"]')
     expect(analysis.find('[data-testid="defect-analysis-chart"]').exists()).toBe(true)
-    expect(analysis.find('[data-testid="qc-conclusion-chart"]').exists()).toBe(true)
+    expect(analysis.find('[data-testid="home-top-rules"]').exists()).toBe(true)
+    expect(analysis.find('[data-testid="qc-conclusion-chart"]').exists()).toBe(false)
     expect(analysis.find('[data-testid="department-distribution"]').exists()).toBe(false)
   })
 
@@ -725,7 +736,7 @@ describe('QCOverviewView', () => {
     expect(scopeText).toContain('hospital_custom_qc v2')
     expect(scopeText).not.toContain('全院')
     expect(scopeText).not.toContain('泸县0609质控点')
-    expect(wrapper.get('[data-testid="home-kpis"]').text()).toContain('本人负责病历 · 心内科')
+    // 范围只在眉标展示一次，总览卡不再重复
 
     apiGet.mockResolvedValueOnce({
       success: true,
@@ -850,13 +861,10 @@ describe('QCOverviewView', () => {
     expect(health).not.toContain('未全部完成')
     expect(wrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(false)
 
-    const conclusion = wrapper.get('[data-testid="qc-conclusion-chart"]').text()
-    expect(conclusion).toContain('确定问题 12')
-    expect(conclusion).toContain('合规 30')
-    expect(conclusion).not.toContain('资料待核实')
-    expect(conclusion).not.toContain('待判断')
-    expect(conclusion).not.toContain('不适用')
-    expect(conclusion).not.toContain('未执行')
+    const progress = wrapper.get('.qc-home-progress').text()
+    expect(progress).not.toContain('部分失败')
+    expect(progress).not.toContain('执行失败')
+    expect(wrapper.findAll('.qc-home-progress__track i')).toHaveLength(2)
 
     const defects = wrapper.get('[data-testid="defect-analysis-chart"]').text()
     expect(defects).not.toContain('待核实')
@@ -872,7 +880,7 @@ describe('QCOverviewView', () => {
     await flushHomeLoad()
     expect(syncAdminWrapper.get('[data-testid="data-health"]').text()).toContain('技术异常')
     expect(syncAdminWrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(true)
-    expect(syncAdminWrapper.get('[data-testid="qc-conclusion-chart"]').text()).toContain('资料待核实 8')
+    expect(syncAdminWrapper.get('.qc-home-progress').text()).toContain('部分失败2')
     expect(syncAdminWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('待核实')
     syncAdminWrapper.unmount()
   })
@@ -941,9 +949,8 @@ describe('QCOverviewView', () => {
     expect(wrapper.find('div.mq-page').exists()).toBe(true)
     expect(wrapper.find('.qc-home-metric__watermark').exists()).toBe(false)
 
-    const riskCard = wrapper.get('.qc-home-metric--risk')
-    expect(riskCard.classes()).toContain('is-zero')
-    expect(riskCard.get('mq-icon-tile-stub').attributes('tone')).toBe('neutral')
+    expect(wrapper.get('[data-testid="home-risk"]').classes()).toContain('is-zero')
+    expect(wrapper.get('.qc-home-tile').classes()).toContain('is-zero')
   })
 
   it('支持再次点击已选中科室取消筛选，并正确设置 aria-pressed、is-physician、title 与 aria-hidden', async () => {
@@ -1038,46 +1045,6 @@ describe('QCOverviewView', () => {
     expect(bars[1].classes()).toContain('is-nonzero')
     expect(bars[2].attributes('style')).toContain('width: 0%')
     expect(bars[2].classes()).not.toContain('is-nonzero')
-  })
-
-  it('使用 SVG 圆环展示结论结构，百分比严格归一化至 100%，极小非零切片保留最小可见弧长，并反映部分失败态', async () => {
-    apiGet.mockResolvedValueOnce({
-      success: true,
-      data: {
-        ...clinicalQcPayload,
-        clinical_qc: {
-          ...clinicalQcPayload.clinical_qc,
-          kpis: {
-            ...clinicalQcPayload.clinical_qc.kpis,
-            qc_partial_failed_total: 2,
-          },
-          canonical_status_counts: {
-            non_compliant: 1,
-            data_gap: 1,
-            compliant: 1000,
-          },
-        },
-      },
-    })
-    const wrapper = mountView()
-    await flushHomeLoad()
-
-    const ring = wrapper.get('.qc-home-conclusion__ring')
-    expect(ring.attributes('role')).toBe('img')
-    expect(ring.attributes('aria-label')).toContain('含未全部完成病历')
-    expect(ring.find('svg.qc-home-conclusion__svg').exists()).toBe(true)
-
-    const circles = ring.findAll('svg.qc-home-conclusion__svg circle')
-    // 1 背景轨 + 3 切片弧
-    expect(circles).toHaveLength(4)
-    const firstDash = Number(circles[1].attributes('stroke-dasharray')?.split(' ')[0] || 0)
-    expect(firstDash).toBeGreaterThanOrEqual(6)
-
-    const percents = wrapper
-      .findAll('.qc-home-conclusion__percent')
-      .map((node) => Number(node.text().replace('%', '')))
-    const sumTenths = percents.reduce((acc, pct) => acc + Math.round(pct * 10), 0)
-    expect(sumTenths).toBe(1000)
   })
 
   it('当 records_total 为 0 时渲染清晰空态提示，并将关键词与清除按钮包裹为同一不拆行分组', async () => {

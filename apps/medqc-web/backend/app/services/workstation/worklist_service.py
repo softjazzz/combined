@@ -1642,6 +1642,8 @@ class WorkstationAggregationService:
         department_distribution: Dict[str, Dict[str, int]] = {}
         physician_distribution: Dict[str, Dict[str, int]] = {}
         bucket_stats: Dict[str, Dict[str, int]] = {}
+        # 按规则统计判出确定问题的病历数：同一病历同一规则只计一次，与上方逐病历口径一致
+        rule_record_counts: Dict[str, int] = {}
 
         for record in records:
             identity = (
@@ -1774,6 +1776,12 @@ class WorkstationAggregationService:
                 physician_bucket["defect_total"] += non_compliant_count
             if non_compliant_count:
                 high_risk_review_total += 1
+                for rule_id in summary.get("non_compliant_rule_ids") or ():
+                    normalized_rule_id = _safe_text(rule_id).strip().upper()
+                    if normalized_rule_id:
+                        rule_record_counts[normalized_rule_id] = (
+                            rule_record_counts.get(normalized_rule_id, 0) + 1
+                        )
                 if department_bucket is not None:
                     department_bucket["high_risk_review_total"] += 1
                 if physician_bucket is not None:
@@ -1860,6 +1868,7 @@ class WorkstationAggregationService:
             "department_distribution": department_distribution,
             "physician_distribution": physician_distribution,
             "bucket_stats": bucket_stats,
+            "rule_record_counts": rule_record_counts,
         }
 
     def _load_scoped_luxian_home_records(
@@ -2282,6 +2291,9 @@ class WorkstationAggregationService:
         priority_items = aggregated["priority_items"]
         department_distribution = aggregated["department_distribution"]
         physician_distribution = aggregated["physician_distribution"]
+        rule_distribution = self._build_luxian_home_rule_distribution(
+            aggregated["rule_record_counts"]
+        )
 
         generated_at = datetime.now().astimezone().isoformat()
         return {
@@ -2351,10 +2363,38 @@ class WorkstationAggregationService:
                     ),
                 )
             ],
-            "rule_family_distribution": [],
+            "rule_family_distribution": rule_distribution,
             "trend": None,
             "comparison": None,
         }
+
+    @staticmethod
+    def _build_luxian_home_rule_distribution(
+        rule_record_counts: Mapping[str, int],
+    ) -> List[Dict[str, Any]]:
+        """首页“高频问题”：每条规则判出确定问题的病历数，按病历数降序。
+
+        沿用预留字段 rule_family_distribution，粒度为单条规则；名称与文书归属取规则主数据。
+        """
+
+        from ..luxian_0609_rule_master import load_luxian_0609_rule_master
+
+        entries = {entry.rule_id: entry for entry in load_luxian_0609_rule_master()}
+        items: List[Dict[str, Any]] = []
+        for rule_id, count in rule_record_counts.items():
+            if count <= 0:
+                continue
+            entry = entries.get(rule_id)
+            items.append(
+                {
+                    "rule_id": rule_id,
+                    "rule_name": entry.qc_point if entry is not None else rule_id,
+                    "source_document": entry.source_document if entry is not None else "",
+                    "non_compliant_record_total": count,
+                }
+            )
+        items.sort(key=lambda item: (-item["non_compliant_record_total"], item["rule_id"]))
+        return items
 
     @staticmethod
     def _luxian_home_record_key(identity: tuple[str, str, str]) -> str:

@@ -426,7 +426,7 @@ describe('QCOverviewView admin period stats integration', () => {
     wrapper.unmount()
   })
 
-  it('syncs department one-way without watch loops, supports clicking a dept row, and isolates period errors', async () => {
+  it('syncs department one-way without watch loops, leaves dept distribution to full analytics, and isolates period errors', async () => {
     let failPeriod = false
     apiGetMock.mockImplementation((url: string, params?: Record<string, unknown>) => {
       if (url === '/api/v1/workstation/qc-home') {
@@ -455,13 +455,10 @@ describe('QCOverviewView admin period stats integration', () => {
     await flushPromises()
     expect(countPeriodCalls()).toBe(2)
 
-    // Clicking a department row inside the period card updates the homepage filter once
-    const deptRows = wrapper.findAll('[data-testid="period-dept-row"]')
-    expect(deptRows).toHaveLength(2)
-    await deptRows[1].trigger('click')
-    await flushPromises()
-    expect((wrapper.get('select.qc-home-department').element as HTMLSelectElement).value).toBe('呼吸内科')
-    expect(countPeriodCalls()).toBe(3)
+    // 近期科室分布已收进完整分析页，首页卡片只保留指标与曲线
+    expect(wrapper.find('[data-testid="period-dept-row"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="period-dept-block"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="period-trend-block"] svg path').exists()).toBe(true)
 
     // Period endpoint failure degrades only the period card, leaving homepage KPIs intact
     failPeriod = true
