@@ -25,16 +25,17 @@ def _job_case_refs(job: Mapping[str, Any]) -> List[CaseRef]:
     filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
     refs: List[CaseRef] = []
     seen: set[CaseRef] = set()
-    for raw in filters.get("record_refs") or ():
-        if not isinstance(raw, Mapping):
-            continue
-        ref = CaseRef(_text(raw.get("institute_id")), _text(raw.get("patient_id")), _text(raw.get("visit_id")))
-        if not all(ref) or ref in seen:
-            continue
-        seen.add(ref)
-        refs.append(ref)
-        if len(refs) >= MAX_IDENTITY_RECORDS:
-            break
+    for field in ("record_refs", "result_record_refs"):
+        for raw in filters.get(field) or ():
+            if not isinstance(raw, Mapping):
+                continue
+            ref = CaseRef(_text(raw.get("institute_id")), _text(raw.get("patient_id")), _text(raw.get("visit_id")))
+            if not all(ref) or ref in seen:
+                continue
+            seen.add(ref)
+            refs.append(ref)
+            if len(refs) >= MAX_IDENTITY_RECORDS:
+                return refs
     return refs
 
 

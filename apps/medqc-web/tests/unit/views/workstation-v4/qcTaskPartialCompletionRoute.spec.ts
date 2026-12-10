@@ -411,6 +411,8 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     mocks.getBatchJob.mockResolvedValue({ success: true, data: job })
     mocks.getRecordIdentities.mockResolvedValue({ success: true, data: { items: identities } })
     mocks.getRecordResult.mockImplementation(async (reqJobId: string, reqRecordRef: string) => {
+      // 模拟真实异步网络延迟，验证首次点击未缓存病例不会在首个 GET 返回前触发二次请求
+      await new Promise((resolve) => setTimeout(resolve, 10))
       const payload = caseResultsByRef[reqRecordRef]
       if (!payload || reqJobId !== jobId) {
         return { success: false, message: '未找到本轮病例结果' }
@@ -419,6 +421,8 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     })
 
     const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    await flushPromises()
 
     expect(mocks.getBatchJob).toHaveBeenCalledWith(jobId)
     expect(mocks.getRecordIdentities).toHaveBeenCalledWith(jobId)
@@ -449,9 +453,13 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     await wrapper.get('[data-testid="record-review-scope-all"]').trigger('click')
     await flushPromises()
 
-    // 2a. 点开第 30 份：零确定问题、83 项完整病例
+    // 2a. 点开第 30 份：零确定问题、83 项完整病例（断言首次点击只发一次 GET）
     await wrapper.get('[data-testid="record-review-record-30"]').trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 25))
     await flushPromises()
+    expect(
+      mocks.getRecordResult.mock.calls.filter(([, ref]) => ref === recordRefOf(30)),
+    ).toHaveLength(1)
     expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(30))
     const summary30 = wrapper.get('[data-testid="record-review-job-record-summary"]')
     expect(summary30.attributes('data-job-id')).toBe(jobId)
@@ -467,9 +475,13 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(wrapper.get('[data-testid="record-review-tab-data_gap"]').text()).toContain('需补资料 42')
     expect(wrapper.get('[data-testid="record-review-tab-pending"]').text()).toContain('未完成判定 31')
 
-    // 2b. 点开第 75 份：零确定问题、82 项且缺 1 条的部分完成病例
+    // 2b. 点开第 75 份：零确定问题、82 项且缺 1 条的部分完成病例（首次点击只发一次 GET）
     await wrapper.get('[data-testid="record-review-record-75"]').trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 25))
     await flushPromises()
+    expect(
+      mocks.getRecordResult.mock.calls.filter(([, ref]) => ref === recordRefOf(75)),
+    ).toHaveLength(1)
     expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(75))
     const summary75 = wrapper.get('[data-testid="record-review-job-record-summary"]')
     expect(summary75.attributes('data-job-id')).toBe(jobId)
@@ -484,9 +496,13 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(failed75.text()).toContain('模型响应不符合合同')
     expect(failed75.text()).toContain('model_invalid_output')
 
-    // 2c. 点开第 93 份：零确定问题、81 项且缺 2 条的部分完成病例
+    // 2c. 点开第 93 份：零确定问题、81 项且缺 2 条的部分完成病例（首次点击只发一次 GET）
     await wrapper.get('[data-testid="record-review-record-93"]').trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 25))
     await flushPromises()
+    expect(
+      mocks.getRecordResult.mock.calls.filter(([, ref]) => ref === recordRefOf(93)),
+    ).toHaveLength(1)
     expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(93))
     const summary93 = wrapper.get('[data-testid="record-review-job-record-summary"]')
     expect(summary93.attributes('data-job-id')).toBe(jobId)
@@ -524,15 +540,32 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     mocks.getRecordIdentities.mockResolvedValue({ success: true, data: { items: identities } })
     mocks.getRecordResult.mockImplementation(async (reqJobId: string, reqRecordRef: string) => ({
       success: true,
-      data: {
-        ...buildSyntheticCaseResult(reqJobId, reqRecordRef, {
-          enabledCount: 52,
-          pausedCount: 31,
-          confirmedIssues: 0,
-          failedRules: [],
-        }),
-        items: [],
-      },
+      data:
+        reqRecordRef === recordRefOf(93)
+          ? {
+              ...buildSyntheticCaseResult(reqJobId, reqRecordRef, {
+                enabledCount: 50,
+                pausedCount: 31,
+                confirmedIssues: 0,
+                failedRules: [],
+              }),
+              is_complete: false,
+              execution_status: 'partial_failed',
+              failed_rule_count: 2,
+              failed_rule_ids: [],
+              failed_rules: [],
+              missing_rule_ids: [],
+              items: [],
+            }
+          : {
+              ...buildSyntheticCaseResult(reqJobId, reqRecordRef, {
+                enabledCount: 52,
+                pausedCount: 31,
+                confirmedIssues: 0,
+                failedRules: [],
+              }),
+              items: [],
+            },
     }))
 
     const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
@@ -548,6 +581,114 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(wrapper.get('[data-testid="record-review-completeness-badge"]').text()).toBe('结果齐全')
     expect(wrapper.get('[data-testid="record-review-job-record-summary"]').text()).toContain('已保存 83/83 项')
     expect(wrapper.text()).toContain('当前无确定问题')
+
+    // 演示账号查看缺 2 项病例：保留授权计数“未完成 2 项”，但不展示逐规则诊断明细
+    await wrapper.get('[data-testid="record-review-record-93"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="record-review-job-record-summary"]').text()).toContain('未完成 2 项')
+    expect(wrapper.find('[data-testid="record-review-failed-rules"]').exists()).toBe(false)
+    wrapper.unmount()
+  }, 20_000)
+
+  it('对照：混批中单份病例全部规则失败或存在重复冲突时，不显示部分完成或结果齐全', async () => {
+    const jobId = 'syn-job-mixed-edge-cases'
+    const job = buildPartial94Job(jobId)
+    mocks.getBatchJob.mockResolvedValue({ success: true, data: job })
+    mocks.getRecordIdentities.mockResolvedValue({
+      success: true,
+      data: { items: buildSyntheticIdentities(94) },
+    })
+    mocks.getRecordResult.mockImplementation(async (reqJobId: string, reqRecordRef: string) => {
+      if (reqRecordRef === recordRefOf(80)) {
+        // 整批部分完成，但该病例全部正式启用规则均失败（零有效结果）
+        return {
+          success: true,
+          data: {
+            state: 'ready',
+            data_origin: 'saved_partial_task',
+            job_id: reqJobId,
+            record_ref: reqRecordRef,
+            items: [],
+            expected_rule_count: 83,
+            execution_rule_count: 52,
+            result_rule_count: 31,
+            completed_rule_count: 31,
+            executable_result_count: 0,
+            paused_placeholder_count: 31,
+            confirmed_issue_count: 0,
+            is_complete: false,
+            execution_status: 'failed',
+            failed_rule_count: 52,
+            failed_rule_ids: ['LX0609-08-02-02'],
+            failed_rules: [
+              {
+                rule_id: 'LX0609-08-02-02',
+                reason_code: 'model_timeout',
+                error_category: 'model_timeout',
+              },
+            ],
+          },
+        }
+      }
+      if (reqRecordRef === recordRefOf(81)) {
+        // 重复冲突规则校验失败，绝不能标为结果齐全
+        return {
+          success: true,
+          data: {
+            state: 'technical_error',
+            reason_code: 'canonical_result_envelope_invalid',
+            data_origin: 'canonical_result_envelope',
+            job_id: reqJobId,
+            record_ref: reqRecordRef,
+            items: [],
+            expected_rule_count: 83,
+            execution_rule_count: 52,
+            result_rule_count: 0,
+            completed_rule_count: 0,
+            executable_result_count: 0,
+            paused_placeholder_count: 0,
+            confirmed_issue_count: 0,
+            is_complete: false,
+            execution_status: 'failed',
+            conflicting_rule_ids: ['LX0609-01-01-01'],
+            failed_rule_count: 0,
+            failed_rules: [],
+          },
+        }
+      }
+      return {
+        success: true,
+        data: buildSyntheticCaseResult(reqJobId, reqRecordRef, {
+          enabledCount: 52,
+          pausedCount: 31,
+          confirmedIssues: 1,
+          failedRules: [],
+        }),
+      }
+    })
+
+    const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
+    expect(wrapper.find('.result-review-status-chip').text()).toBe('质控部分完成')
+
+    await wrapper.get('[data-testid="record-review-scope-all"]').trigger('click')
+    await flushPromises()
+
+    // 全部规则失败的病例：显示“未形成有效结果”，不显示“部分完成”
+    await wrapper.get('[data-testid="record-review-record-80"]').trigger('click')
+    await flushPromises()
+    const badge80 = wrapper.get('[data-testid="record-review-completeness-badge"]')
+    expect(badge80.text()).toBe('未形成有效结果')
+    expect(badge80.text()).not.toBe('部分完成')
+    expect(badge80.classes()).toContain('mq-status--danger')
+
+    // 重复冲突规则病例：显示“结果异常，待核验”，绝不标为“结果齐全”
+    await wrapper.get('[data-testid="record-review-record-81"]').trigger('click')
+    await flushPromises()
+    const badge81 = wrapper.get('[data-testid="record-review-completeness-badge"]')
+    expect(badge81.text()).toBe('结果异常，待核验')
+    expect(badge81.text()).not.toBe('结果齐全')
+    expect(badge81.classes()).toContain('mq-status--danger')
+
     wrapper.unmount()
   }, 20_000)
 

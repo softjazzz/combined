@@ -2170,6 +2170,7 @@ export function useSemanticRulesBatchResultDrawerController(
   const activeBatchRecordLoading = ref(false)
   const activeBatchRecordError = ref('')
   let recordResultRequestSeq = 0
+  const inFlightBatchRecordRequests = new Map<string, Promise<void>>()
 
   const activeBatchRecordResult = computed<LoadedBatchRecordResult | null>(() => {
     const jobId = String(props.batchJobDetail?.id || '').trim()
@@ -2194,50 +2195,64 @@ export function useSemanticRulesBatchResultDrawerController(
       activeBatchRecordLoading.value = false
       return
     }
+    const existingRequest = inFlightBatchRecordRequests.get(cacheKey)
+    if (existingRequest) {
+      activeBatchRecordLoading.value = true
+      await existingRequest
+      return
+    }
     const seq = ++recordResultRequestSeq
     activeBatchRecordLoading.value = true
-    try {
-      const response = await getSichuanWorkspaceBatchJobRecordResult(jobId, normalizedRecordRef)
-      if (
-        seq !== recordResultRequestSeq ||
-        String(props.batchJobDetail?.id || '').trim() !== jobId ||
-        activeCustomerRecordRef.value !== normalizedRecordRef
-      ) {
-        return
+    const requestPromise = (async () => {
+      try {
+        const response = await getSichuanWorkspaceBatchJobRecordResult(jobId, normalizedRecordRef)
+        if (String(props.batchJobDetail?.id || '').trim() !== jobId) {
+          return
+        }
+        const isCurrentSelection = activeCustomerRecordRef.value === normalizedRecordRef
+        if (!response.success || !response.data) {
+          if (isCurrentSelection) {
+            activeBatchRecordError.value = response.message || '当前任务的单病历结果读取失败'
+          }
+          return
+        }
+        const payload = response.data
+        if (payload.job_id !== jobId || payload.record_ref !== normalizedRecordRef) {
+          if (isCurrentSelection) {
+            activeBatchRecordError.value = '返回结果与所选病例或当前任务不一致'
+          }
+          return
+        }
+        const reviewItems = (payload.items || [])
+          .filter((item) => item.internal_only !== true)
+          .filter(visibleForResultViewer)
+          .map(toCustomerReviewItem)
+        const next = new Map(loadedBatchRecordResults.value)
+        next.set(cacheKey, {
+          ...payload,
+          reviewItems,
+        })
+        loadedBatchRecordResults.value = next
+      } catch (error) {
+        if (
+          String(props.batchJobDetail?.id || '').trim() === jobId &&
+          activeCustomerRecordRef.value === normalizedRecordRef
+        ) {
+          activeBatchRecordError.value =
+            error instanceof Error ? error.message : '当前任务的单病历结果读取失败'
+        }
+      } finally {
+        inFlightBatchRecordRequests.delete(cacheKey)
+        if (
+          seq === recordResultRequestSeq ||
+          activeCustomerRecordRef.value === normalizedRecordRef
+        ) {
+          activeBatchRecordLoading.value = false
+        }
       }
-      if (!response.success || !response.data) {
-        activeBatchRecordError.value = response.message || '当前任务的单病历结果读取失败'
-        return
-      }
-      const payload = response.data
-      if (payload.job_id !== jobId || payload.record_ref !== normalizedRecordRef) {
-        activeBatchRecordError.value = '返回结果与所选病例或当前任务不一致'
-        return
-      }
-      const reviewItems = (payload.items || [])
-        .filter((item) => item.internal_only !== true)
-        .filter(visibleForResultViewer)
-        .map(toCustomerReviewItem)
-      const next = new Map(loadedBatchRecordResults.value)
-      next.set(cacheKey, {
-        ...payload,
-        reviewItems,
-      })
-      loadedBatchRecordResults.value = next
-    } catch (error) {
-      if (
-        seq === recordResultRequestSeq &&
-        String(props.batchJobDetail?.id || '').trim() === jobId &&
-        activeCustomerRecordRef.value === normalizedRecordRef
-      ) {
-        activeBatchRecordError.value =
-          error instanceof Error ? error.message : '当前任务的单病历结果读取失败'
-      }
-    } finally {
-      if (seq === recordResultRequestSeq) {
-        activeBatchRecordLoading.value = false
-      }
-    }
+    })()
+    inFlightBatchRecordRequests.set(cacheKey, requestPromise)
+    await requestPromise
   }
 
   let recordIdentityJobId = ''
@@ -2248,6 +2263,7 @@ export function useSemanticRulesBatchResultDrawerController(
       if (!open || !normalizedJobId || !isLuxian || recordIdentityJobId === normalizedJobId) return
       recordIdentityJobId = normalizedJobId
       recordResultRequestSeq += 1
+      inFlightBatchRecordRequests.clear()
       activeCustomerRecordRef.value = ''
       activeBatchRecordLoading.value = false
       activeBatchRecordError.value = ''

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import MetaData, create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.routers import qc_sichuan
@@ -405,7 +405,7 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
     assert p2_data["failed_rule_count"] == 2
     assert {row["rule_id"] for row in p2_data["failed_rules"]} == {fail_rule_1, fail_rule_2}
 
-    # 4. 受限演示账号：裁剪 items 仅剩确定问题，同时保留权威计数与失败规则受控原因
+    # 4. 受限演示账号：裁剪 items 仅剩确定问题，保留授权计数，并在服务端裁去逐规则失败诊断
     demo = {"id": "manager-1", "roles": ["qc_manager"], "is_demo_account": True}
     demo_resp = await qc_sichuan.get_workspace_batch_job_record_result(
         request=_request("demo"), job_id="job-a", record_ref=rref_part1, current_user=demo,
@@ -415,6 +415,21 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
     assert demo_data["result_rule_count"] == 82
     assert demo_data["executable_result_count"] == 51
     assert demo_data["failed_rule_count"] == 1
+    assert demo_data["failed_rules"] == []
+    assert demo_data["failed_rule_ids"] == []
+    assert demo_data["missing_rule_ids"] == []
+    assert demo_data["conflicting_rule_ids"] == []
+
+    demo_p2_resp = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=_request("demo-p2"), job_id="job-a", record_ref=rref_part2, current_user=demo,
+    )
+    demo_p2_data = demo_p2_resp["data"]
+    assert demo_p2_data["items"] == []
+    assert demo_p2_data["failed_rule_count"] == 2
+    assert demo_p2_data["failed_rules"] == []
+    assert demo_p2_data["failed_rule_ids"] == []
+    assert demo_p2_data["missing_rule_ids"] == []
+    assert demo_p2_data["conflicting_rule_ids"] == []
 
     # 5. 非本轮病例或越权用户 -> 404
     with pytest.raises(HTTPException) as missing_ref:
@@ -430,3 +445,404 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
             current_user={"id": "intruder", "roles": ["qc_manager"]},
         )
     assert denied_user.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_batch_job_record_result_customer_text_filter_matches_latest_single_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """新按任务读取接口与既有 latest-result 复用同一 _customer_filtered_saved_text 客户文本过滤。"""
+    from app.services import custom_qc_workspace_service as workspace_mod
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'filter_parity.db'}")
+    metadata = MetaData()
+    jobs_table = workspace_mod._batch_jobs_table(readonly=True).to_metadata(metadata, schema=None)
+    envelopes_table = _record_result_envelopes_table().to_metadata(metadata, schema=None)
+    metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    monkeypatch.setattr(workspace_mod, "_session", SessionLocal)
+    monkeypatch.setattr(workspace_mod, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+    monkeypatch.setattr(qc_sichuan, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+
+    ref = CaseRef("SYN-HOSP", "P-FILTER-01", "V-FILTER-01")
+    rref = keyed_ref("rec", ref.as_key(), hmac_key=SYNTHETIC_KEY)
+    rule_id = "LX0609-08-01-05"
+    safe_fallback_conclusion = "入院记录一般项目书写规范，未见明确缺项。"
+    safe_fallback_suggestion = "继续保持现有病历书写规范。"
+
+    # 主 conclusion 含患者标识（受限文本），备用 summary_text 为安全文案；suggestion 含内部排障词
+    filtered_item = _make_rule_item(
+        ref=ref, rule_id=rule_id, status="non_compliant", record_ref=rref,
+    )
+    filtered_item.update(
+        {
+            "conclusion": f"患者 {ref.patient_id}（{ref.visit_id}）的内部受限描述",
+            "findings": f"包含患者号 {ref.patient_id} 的受限 findings",
+            "customer_summary": safe_fallback_conclusion,
+            "suggestion": f"请核查 patient_id={ref.patient_id} 的内部表字段",
+            "customer_recommendation": safe_fallback_suggestion,
+        }
+    )
+    envelope_payload = {
+        "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
+        "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+        "job_id": "job-filter",
+        "root_job_id": "job-filter",
+        "visit_id": ref.visit_id,
+        "record_id": ref.visit_id,
+        "record_ref": rref,
+        "items": [
+            {k: v for k, v in filtered_item.items() if k not in {"institute_id", "patient_id", "visit_id", "record_id"}}
+        ],
+    }
+    filters = {
+        "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": RULE_SET_VERSION,
+        "selected_rule_ids": [rule_id],
+        "record_refs": [
+            {"institute_id": ref.institute_id, "patient_id": ref.patient_id, "visit_id": ref.visit_id}
+        ],
+    }
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs_table.insert().values(
+                id="job-filter",
+                draft_id="sichuan-rule-library",
+                rule_code="LX0609",
+                rule_name="合成规则集",
+                created_by="manager-1",
+                job_kind="rule_set_batch",
+                status="completed",
+                total_records=1,
+                success_count=1,
+                failed_count=0,
+                record_ids_json=json.dumps([ref.visit_id]),
+                filters_json=json.dumps(filters, ensure_ascii=False),
+                summary_json=json.dumps({"execution_status": "completed"}, ensure_ascii=False),
+                items_json="[]",
+                failed_records_json="[]",
+                created_at=now,
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            envelopes_table.insert().values(
+                id="env-filter",
+                job_id="job-filter",
+                root_job_id="job-filter",
+                created_by="manager-1",
+                record_id=ref.visit_id,
+                institute_id=ref.institute_id,
+                patient_id=ref.patient_id,
+                visit_id=ref.visit_id,
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version=RULE_SET_VERSION,
+                envelope_json=json.dumps(envelope_payload, ensure_ascii=False),
+                result_count=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    service = CustomQCWorkspaceService.__new__(CustomQCWorkspaceService)
+    service._batch_job_table = jobs_table
+    service._record_result_envelope_table = envelopes_table
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
+
+    latest_dto = service.build_latest_single_record_result_dto(
+        institute_id=ref.institute_id,
+        patient_id=ref.patient_id,
+        visit_id=ref.visit_id,
+        rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+        rule_set_version=RULE_SET_VERSION,
+        expected_rule_ids=[rule_id],
+    )
+    job_resp = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=_request("filter-parity"),
+        job_id="job-filter",
+        record_ref=rref,
+        current_user={"id": "manager-1", "roles": ["qc_manager"], "is_demo_account": False},
+    )
+    latest_item = latest_dto["items"][0]
+    job_item = job_resp["data"]["items"][0]
+
+    for field in ("conclusion", "findings", "suggestion", "source_document", "qc_point"):
+        assert job_item.get(field) == latest_item.get(field)
+    assert ref.patient_id not in str(job_item.get("conclusion") or "")
+    assert ref.patient_id not in str(job_item.get("findings") or "")
+    assert ref.patient_id not in str(job_item.get("suggestion") or "")
+    assert job_item["conclusion"] == safe_fallback_conclusion
+    assert job_item["suggestion"] == safe_fallback_suggestion
+
+
+@pytest.mark.asyncio
+async def test_batch_job_record_result_reads_legacy_material_failure_mixed_batch_without_execution_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """历史混批缺 summary.execution_status（仅有 material_failure）时，完整/部分/取材失败三种病例均可读回。"""
+    from app.services import custom_qc_workspace_service as workspace_mod
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy_mixed.db'}")
+    metadata = MetaData()
+    jobs_table = workspace_mod._batch_jobs_table(readonly=True).to_metadata(metadata, schema=None)
+    envelopes_table = _record_result_envelopes_table().to_metadata(metadata, schema=None)
+    metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    monkeypatch.setattr(workspace_mod, "_session", SessionLocal)
+    monkeypatch.setattr(workspace_mod, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+    monkeypatch.setattr(qc_sichuan, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+
+    r1 = "LX0609-08-01-05"
+    r2 = "LX0609-01-01-02"
+    entries = [
+        entry
+        for entry in load_luxian_0609_phase_scope()
+        if entry.catalog_registered and entry.rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+    ]
+    _, paused_tuple = partition_luxian_0609_rule_scope(entry.rule_id for entry in entries)
+    r3_paused = paused_tuple[0]
+    all_rules = [r1, r2, r3_paused]
+
+    ref_complete = CaseRef("SYN-HOSP", "P-MIX-05", "V-MIX-05")
+    ref_partial = CaseRef("SYN-HOSP", "P-MIX-01", "V-MIX-01")
+    ref_material = CaseRef("SYN-HOSP", "P-MIX-02", "V-MIX-02")
+    rref_complete = keyed_ref("rec", ref_complete.as_key(), hmac_key=SYNTHETIC_KEY)
+    rref_partial = keyed_ref("rec", ref_partial.as_key(), hmac_key=SYNTHETIC_KEY)
+    rref_material = keyed_ref("rec", ref_material.as_key(), hmac_key=SYNTHETIC_KEY)
+
+    items = [
+        _make_rule_item(ref=ref_complete, rule_id=r1, status="non_compliant", record_ref=rref_complete),
+        _make_rule_item(ref=ref_complete, rule_id=r2, status="compliant", record_ref=rref_complete),
+        _make_rule_item(ref=ref_complete, rule_id=r3_paused, status="not_executed", record_ref=rref_complete),
+        _make_rule_item(ref=ref_partial, rule_id=r1, status="non_compliant", record_ref=rref_partial),
+        _make_rule_item(ref=ref_partial, rule_id=r3_paused, status="not_executed", record_ref=rref_partial),
+    ]
+    failures = [
+        {
+            "institute_id": ref_partial.institute_id,
+            "patient_id": ref_partial.patient_id,
+            "visit_id": ref_partial.visit_id,
+            "record_id": ref_partial.visit_id,
+            "rule_id": r2,
+            "reason_code": "model_transport_error",
+            "error_category": "model_connection",
+            "error_phase": "evaluate_document",
+            "retryable": True,
+        },
+        {
+            "institute_id": ref_material.institute_id,
+            "patient_id": ref_material.patient_id,
+            "visit_id": ref_material.visit_id,
+            "record_id": ref_material.visit_id,
+            "error_phase": "material_capture",
+            "material_failure_stage": "capture",
+            "reason_code": "material_capture_failed",
+        },
+    ]
+    # 故意不写 execution_status 与 rule_results，严格还原历史混批快照
+    legacy_summary = {
+        "total_records": 3,
+        "processed_records": 3,
+        "success_count": 1,
+        "failed_count": 2,
+        "customer_rule_count": 3,
+        "execution_rule_count": 2,
+        "failed_rule_count": 1,
+        "material_failed_record_count": 1,
+        "material_failure": {
+            "code": "material_capture_failed",
+            "stage": "material_capture",
+            "message": "病历材料捕获失败，未开始执行该病历的质控规则。",
+        },
+    }
+    filters = {
+        "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": RULE_SET_VERSION,
+        "rule_ids": [r1, r2],
+        "scoped_customer_rule_ids": list(all_rules),
+        "paused_customer_rule_ids": [r3_paused],
+        "gate_only_customer_rule_ids": [],
+        "record_refs": [
+            {"institute_id": r.institute_id, "patient_id": r.patient_id, "visit_id": r.visit_id}
+            for r in (ref_complete, ref_partial, ref_material)
+        ],
+    }
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs_table.insert().values(
+                id="job-legacy-mixed",
+                draft_id="sichuan-rule-library",
+                rule_code="LX0609",
+                rule_name="合成规则集",
+                created_by="manager-1",
+                job_kind="rule_set_batch",
+                status="failed",
+                total_records=3,
+                success_count=1,
+                failed_count=2,
+                record_ids_json=json.dumps([r.visit_id for r in (ref_complete, ref_partial, ref_material)]),
+                filters_json=json.dumps(filters, ensure_ascii=False),
+                summary_json=json.dumps(legacy_summary, ensure_ascii=False),
+                items_json=json.dumps(items, ensure_ascii=False),
+                failed_records_json=json.dumps(failures, ensure_ascii=False),
+                created_at=now,
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+
+    service = CustomQCWorkspaceService.__new__(CustomQCWorkspaceService)
+    service._batch_job_table = jobs_table
+    service._record_result_envelope_table = envelopes_table
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
+    manager = {"id": "manager-1", "roles": ["qc_manager"], "is_demo_account": False}
+
+    # 完整病例：不返回 404，is_complete=True，3/3 项可读
+    resp_complete = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=_request("mix-complete"), job_id="job-legacy-mixed", record_ref=rref_complete, current_user=manager,
+    )
+    d_complete = resp_complete["data"]
+    assert d_complete["state"] == "ready"
+    assert d_complete["data_origin"] == "saved_partial_task"
+    assert d_complete["is_complete"] is True
+    assert d_complete["result_rule_count"] == len(all_rules)
+    assert d_complete["failed_rules"] == []
+
+    # 部分完成病例：2/3 项 + 1 条明确失败规则
+    resp_partial = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=_request("mix-partial"), job_id="job-legacy-mixed", record_ref=rref_partial, current_user=manager,
+    )
+    d_partial = resp_partial["data"]
+    assert d_partial["state"] == "ready"
+    assert d_partial["data_origin"] == "saved_partial_task"
+    assert d_partial["is_complete"] is False
+    assert d_partial["result_rule_count"] == 2
+    assert d_partial["failed_rule_ids"] == [r2]
+    assert d_partial["failed_rule_count"] == 1
+
+    # 取材失败病例：返回结构化 technical_error / material_capture，0 项，非 404
+    resp_material = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=_request("mix-material"), job_id="job-legacy-mixed", record_ref=rref_material, current_user=manager,
+    )
+    d_material = resp_material["data"]
+    assert d_material["state"] == "technical_error"
+    assert d_material["failure_stage"] == "material_capture"
+    assert d_material["reason_code"] == "material_capture_failed"
+    assert d_material["is_complete"] is False
+    assert d_material["execution_status"] == "failed"
+    assert d_material["items"] == []
+    assert d_material["result_rule_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_batch_job_record_result_rejects_duplicate_conflicting_rule_as_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """预期规则全齐但同一规则同时存在合规与不合规冲突条目时，绝不能标记为 is_complete=True。"""
+    from app.services import custom_qc_workspace_service as workspace_mod
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'dup_conflict.db'}")
+    metadata = MetaData()
+    jobs_table = workspace_mod._batch_jobs_table(readonly=True).to_metadata(metadata, schema=None)
+    envelopes_table = _record_result_envelopes_table().to_metadata(metadata, schema=None)
+    metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    monkeypatch.setattr(workspace_mod, "_session", SessionLocal)
+    monkeypatch.setattr(workspace_mod, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+    monkeypatch.setattr(qc_sichuan, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+
+    ref = CaseRef("SYN-HOSP", "P-DUP-01", "V-DUP-01")
+    rref = keyed_ref("rec", ref.as_key(), hmac_key=SYNTHETIC_KEY)
+    rule_a = "LX0609-08-01-05"
+    rule_b = "LX0609-01-01-02"
+
+    # A 同时合规与不合规，B 合规（缺项为 0，但存在重复冲突）
+    dup_items = [
+        _make_rule_item(ref=ref, rule_id=rule_a, status="compliant", record_ref=rref),
+        _make_rule_item(ref=ref, rule_id=rule_a, status="non_compliant", record_ref=rref),
+        _make_rule_item(ref=ref, rule_id=rule_b, status="compliant", record_ref=rref),
+    ]
+    envelope_payload = {
+        "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
+        "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+        "job_id": "job-dup",
+        "root_job_id": "job-dup",
+        "visit_id": ref.visit_id,
+        "record_id": ref.visit_id,
+        "record_ref": rref,
+        "items": [
+            {k: v for k, v in item.items() if k not in {"institute_id", "patient_id", "visit_id", "record_id"}}
+            for item in dup_items
+        ],
+    }
+    filters = {
+        "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": RULE_SET_VERSION,
+        "selected_rule_ids": [rule_a, rule_b],
+        "record_refs": [
+            {"institute_id": ref.institute_id, "patient_id": ref.patient_id, "visit_id": ref.visit_id}
+        ],
+    }
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs_table.insert().values(
+                id="job-dup",
+                draft_id="sichuan-rule-library",
+                rule_code="LX0609",
+                rule_name="合成规则集",
+                created_by="manager-1",
+                job_kind="rule_set_batch",
+                status="completed",
+                total_records=1,
+                success_count=1,
+                failed_count=0,
+                record_ids_json=json.dumps([ref.visit_id]),
+                filters_json=json.dumps(filters, ensure_ascii=False),
+                summary_json=json.dumps({"execution_status": "completed"}, ensure_ascii=False),
+                items_json="[]",
+                failed_records_json="[]",
+                created_at=now,
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            envelopes_table.insert().values(
+                id="env-dup",
+                job_id="job-dup",
+                root_job_id="job-dup",
+                created_by="manager-1",
+                record_id=ref.visit_id,
+                institute_id=ref.institute_id,
+                patient_id=ref.patient_id,
+                visit_id=ref.visit_id,
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version=RULE_SET_VERSION,
+                envelope_json=json.dumps(envelope_payload, ensure_ascii=False),
+                result_count=len(dup_items),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    service = CustomQCWorkspaceService.__new__(CustomQCWorkspaceService)
+    service._batch_job_table = jobs_table
+    service._record_result_envelope_table = envelopes_table
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
+
+    resp = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=_request("dup-conflict"),
+        job_id="job-dup",
+        record_ref=rref,
+        current_user={"id": "manager-1", "roles": ["qc_manager"], "is_demo_account": False},
+    )
+    data = resp["data"]
+    assert data["state"] == "technical_error"
+    assert data["reason_code"] == "canonical_result_envelope_invalid"
+    assert data["is_complete"] is False
+    assert data["items"] == []
+    assert data["conflicting_rule_ids"] == [rule_a]

@@ -1294,6 +1294,21 @@ def _is_confirmed_issue_item(item: Any) -> bool:
     return status == "non_compliant"
 
 
+def _trim_batch_job_record_result_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """演示账号单病历结果裁剪：保留授权计数与确定问题明细，裁去逐规则失败诊断。"""
+    if not isinstance(payload, dict):
+        return payload
+    trimmed = dict(payload)
+    raw_items = trimmed.get("items")
+    if isinstance(raw_items, list):
+        trimmed["items"] = [item for item in raw_items if _is_confirmed_issue_item(item)]
+    trimmed["failed_rules"] = []
+    trimmed["failed_rule_ids"] = []
+    trimmed["missing_rule_ids"] = []
+    trimmed["conflicting_rule_ids"] = []
+    return trimmed
+
+
 def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
     """演示账号结果裁剪：仅保留确定问题，剥离非确定项与内部 review_report 排障字段，保持响应 schema 兼容。"""
     if not isinstance(payload, dict):
@@ -4648,14 +4663,11 @@ async def get_workspace_batch_job_record_result(
             detail="批量质控单病历结果不完整，无法安全展示",
         ) from exc
 
-    if str(result.get("state") or "") != "ready":
+    if str(result.get("state") or "") == "not_found":
         raise HTTPException(status_code=404, detail="该病历在当前任务中暂无可查看的已保存结果")
 
     if _is_restricted_demo_account(current_user):
-        result = {
-            **result,
-            "items": [item for item in (result.get("items") or []) if _is_confirmed_issue_item(item)],
-        }
+        result = _trim_batch_job_record_result_for_demo_account(result)
 
     return success_response(
         data=result,

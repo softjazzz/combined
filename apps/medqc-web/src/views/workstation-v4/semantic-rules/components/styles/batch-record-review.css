@@ -307,6 +307,11 @@
   background: var(--mq-warning-bg);
 }
 
+.record-review__job-summary--failed {
+  border-color: var(--mq-danger-border);
+  background: var(--mq-danger-bg);
+}
+
 .record-review__job-summary--error {
   border-color: var(--mq-danger-border);
   background: var(--mq-danger-bg);

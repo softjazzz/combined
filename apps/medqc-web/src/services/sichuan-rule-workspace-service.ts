@@ -192,6 +192,8 @@ export type BatchJobRecordResultFailedRule = {
 export type BatchJobRecordResultPayload = {
   schema_version?: string
   state: 'ready' | 'not_found' | 'technical_error'
+  reason_code?: string
+  failure_stage?: string
   data_origin?: string
   record_ref: string
   job_id: string
@@ -208,6 +210,7 @@ export type BatchJobRecordResultPayload = {
   is_complete: boolean
   execution_status?: string
   missing_rule_ids?: string[]
+  conflicting_rule_ids?: string[]
   failed_rule_ids?: string[]
   failed_rule_count?: number
   failed_rules?: BatchJobRecordResultFailedRule[]

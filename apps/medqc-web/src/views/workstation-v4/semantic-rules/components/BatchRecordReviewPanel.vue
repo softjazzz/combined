@@ -113,11 +113,7 @@
         <section
           v-else-if="matchedActiveRecordResult"
           class="record-review__job-summary mq-soft"
-          :class="
-            matchedActiveRecordResult.is_complete
-              ? 'record-review__job-summary--complete'
-              : 'record-review__job-summary--partial'
-          "
+          :class="activeRecordStatusBadge.cardClass"
           data-testid="record-review-job-record-summary"
           :data-job-id="matchedActiveRecordResult.job_id"
           :data-record-ref="matchedActiveRecordResult.record_ref"
@@ -125,10 +121,10 @@
           <div class="record-review__job-summary-head">
             <span
               class="mq-status"
-              :class="matchedActiveRecordResult.is_complete ? 'mq-status--success' : 'mq-status--warning'"
+              :class="activeRecordStatusBadge.statusClass"
               data-testid="record-review-completeness-badge"
             >
-              {{ matchedActiveRecordResult.is_complete ? '结果齐全' : '部分完成' }}
+              {{ activeRecordStatusBadge.label }}
             </span>
             <span class="record-review__job-summary-ref">
               本轮任务 <code class="mq-mono">{{ matchedActiveRecordResult.job_id }}</code>
@@ -406,6 +402,53 @@ const activeFailedCount = computed(() => {
   const r = matchedActiveRecordResult.value
   return finiteCount(r?.failed_rule_count) ?? activeFailedRules.value.length
 })
+const activeRecordStatusBadge = computed(() => {
+  const r = matchedActiveRecordResult.value
+  if (!r) {
+    return {
+      label: '状态待返回',
+      statusClass: '',
+      cardClass: '',
+    }
+  }
+  const state = String(r.state || '').trim().toLowerCase()
+  const failureStage = String(r.failure_stage || '').trim().toLowerCase()
+  const execStatus = String(r.execution_status || '').trim().toLowerCase()
+  const hasConflict = Array.isArray(r.conflicting_rule_ids) && r.conflicting_rule_ids.length > 0
+  if (state === 'technical_error' && failureStage === 'material_capture') {
+    return {
+      label: '资料准备失败',
+      statusClass: 'mq-status--danger',
+      cardClass: 'record-review__job-summary--failed',
+    }
+  }
+  if (state === 'technical_error' || hasConflict) {
+    return {
+      label: '结果异常，待核验',
+      statusClass: 'mq-status--danger',
+      cardClass: 'record-review__job-summary--failed',
+    }
+  }
+  if (r.is_complete) {
+    return {
+      label: '结果齐全',
+      statusClass: 'mq-status--success',
+      cardClass: 'record-review__job-summary--complete',
+    }
+  }
+  if (execStatus === 'failed' || activeExecutableCount.value === 0) {
+    return {
+      label: '未形成有效结果',
+      statusClass: 'mq-status--danger',
+      cardClass: 'record-review__job-summary--failed',
+    }
+  }
+  return {
+    label: '部分完成',
+    statusClass: 'mq-status--warning',
+    cardClass: 'record-review__job-summary--partial',
+  }
+})
 
 function failedRuleReasonLabel(failure: BatchJobRecordResultFailedRule): string {
   if (
@@ -441,10 +484,8 @@ function defaultStatus(counts: Record<ReviewStatusKey, number>): ReviewStatusKey
 }
 
 watch(
-  () => [selectedRecord.value?.key, matchedActiveRecordResult.value?.record_ref, props.confirmedOnly] as const,
-  ([recordKey]) => {
-    activeStatus.value = defaultStatus(effectiveCounts.value)
-    expandedKeys.value = new Set()
+  () => selectedRecord.value?.key,
+  (recordKey) => {
     if (recordKey && !matchedActiveRecordResult.value) {
       emit('select-record', recordKey)
     }
@@ -452,9 +493,23 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => [selectedRecord.value?.key, matchedActiveRecordResult.value?.record_ref, props.confirmedOnly] as const,
+  () => {
+    activeStatus.value = defaultStatus(effectiveCounts.value)
+    expandedKeys.value = new Set()
+  },
+  { immediate: true },
+)
+
 function selectRecord(key: string) {
+  if (selectedRecord.value?.key === key) {
+    if (props.activeRecordError && !matchedActiveRecordResult.value) {
+      emit('select-record', key)
+    }
+    return
+  }
   selectedKey.value = key
-  emit('select-record', key)
 }
 
 function toggleItem(key: string) {

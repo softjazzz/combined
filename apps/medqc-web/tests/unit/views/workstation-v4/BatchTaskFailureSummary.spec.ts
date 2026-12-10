@@ -175,6 +175,79 @@ describe('失败任务的已保存结果和原因', () => {
     expect(wrapper.text()).not.toContain('SECRET')
     expect(wrapper.text()).toContain('后台未提供具体错误原因')
   })
+  it('旧摘要缺 failed_rule_count 时按失败阶段分别计数，不把取材失败算成规则失败', () => {
+    const ruleFailures = Array.from({ length: 10 }, (_, i) => ({
+      record_ref: `rec_r_${i + 1}`,
+      rule_id: `LX0609-08-02-0${(i % 2) + 1}`,
+      reason_code: 'model_timeout',
+      error_category: 'model_timeout',
+      error_phase: 'evaluate_document',
+    }))
+    const materialFailures = Array.from({ length: 6 }, (_, i) => ({
+      record_ref: `rec_m_${i + 1}`,
+      reason_code: 'material_capture_failed',
+      error_category: 'material',
+      error_phase: 'material_capture',
+    }))
+    const wrapper = mount(Summary, {
+      props: {
+        job: {
+          id: 'legacy-mixed-stages',
+          status: 'failed',
+          rule_code: 'LX0609',
+          rule_name: '合成',
+          scope: 'all',
+          total_records: 20,
+          failed_records: [...ruleFailures, ...materialFailures],
+          summary: {
+            total_records: 20,
+            success_count: 10,
+            failed_count: 10,
+            issue_records: 0,
+            compliant_records: 0,
+            total_tokens: 0,
+            total_processing_time: 0,
+            execution_status: 'partial_failed',
+            executable_result_count: 500,
+          },
+        },
+      },
+    })
+    expect(wrapper.text()).toContain('6 份病历资料准备失败')
+    expect(wrapper.text()).toContain('10 项未完成')
+    expect(wrapper.text()).not.toContain('16 项未完成')
+  })
+  it('旧摘要缺 failed_rule_count 且失败明细不足以区分阶段时省略无法证实的规则失败数', () => {
+    const wrapper = mount(Summary, {
+      props: {
+        job: {
+          id: 'legacy-ambiguous',
+          status: 'failed',
+          rule_code: 'LX0609',
+          rule_name: '合成',
+          scope: 'all',
+          total_records: 10,
+          failed_records: [
+            { record_id: 'V-1', reason_code: 'unknown_error' },
+            { record_id: 'V-2', reason_code: 'unknown_error' },
+          ],
+          summary: {
+            total_records: 10,
+            success_count: 8,
+            failed_count: 2,
+            issue_records: 0,
+            compliant_records: 0,
+            total_tokens: 0,
+            total_processing_time: 0,
+            execution_status: 'partial_failed',
+            executable_result_count: 400,
+          },
+        },
+      },
+    })
+    expect(wrapper.text()).toContain('正式启用规则已返回 400 项')
+    expect(wrapper.text()).not.toContain('2 项未完成')
+  })
   it('成功的历史任务不显示失败提示', () => {
     const wrapper = mount(Summary, {
       props: {

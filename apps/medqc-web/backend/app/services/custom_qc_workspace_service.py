@@ -905,6 +905,31 @@ def _customer_filtered_saved_text(
     return filtered
 
 
+def _project_luxian_0609_single_record_items(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    identity: Mapping[str, Any],
+    record_ref: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """统一单病历读取路径的客户文本过滤与规则主表字段补齐。"""
+    rule_master_by_id = {
+        entry.rule_id: entry for entry in load_luxian_0609_rule_master()
+    }
+    projected_items: List[Dict[str, Any]] = []
+    for raw_item in items:
+        item = dict(raw_item)
+        rule_id = _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+        projected_item = _customer_filtered_saved_text(item, identity=identity)
+        master_entry = rule_master_by_id.get(rule_id)
+        if master_entry is not None:
+            projected_item["source_document"] = master_entry.source_document
+            projected_item["qc_point"] = master_entry.qc_point
+        if record_ref:
+            projected_item["record_ref"] = record_ref
+        projected_items.append(projected_item)
+    return projected_items
+
+
 def _is_current_rule_contract_result(item: Dict[str, Any]) -> bool:
     """带结构化 criteria 的规则只展示当前规则版本，旧结果需重新质控。"""
 
@@ -5306,10 +5331,6 @@ class CustomQCWorkspaceService:
             for rule_id in set(valid_rule_ids)
             if valid_rule_ids.count(rule_id) > 1
         )
-        rule_master_by_id = {
-            entry.rule_id: entry for entry in load_luxian_0609_rule_master()
-        }
-        projected_items = []
         # 单病历结果页面向客户展示结论与建议：沿用与批详情、导出相同的
         # 客户文本过滤合同；坐标仅用于比对，不写入响应。
         case_identity = {
@@ -5317,13 +5338,10 @@ class CustomQCWorkspaceService:
             "patient_id": normalized_patient_id,
             "visit_id": normalized_visit_id,
         }
-        for item, rule_id in zip(items, valid_rule_ids):
-            projected_item = _customer_filtered_saved_text(item, identity=case_identity)
-            master_entry = rule_master_by_id.get(rule_id)
-            if master_entry is not None:
-                projected_item["source_document"] = master_entry.source_document
-                projected_item["qc_point"] = master_entry.qc_point
-            projected_items.append(projected_item)
+        projected_items = _project_luxian_0609_single_record_items(
+            items,
+            identity=case_identity,
+        )
 
         missing_rule_ids = [
             rule_id for rule_id in resolved_expected_rule_ids if rule_id not in set(valid_rule_ids)
@@ -6704,7 +6722,7 @@ class CustomQCWorkspaceService:
         )
         from .qc_workspace.case_ledger import normalized_item_status
         from .qc_workspace.partial_record_read import (
-            read_saved_partial_record,
+            SavedPartialRecordBatch,
             saved_record_rule_scope,
         )
 
@@ -6712,8 +6730,8 @@ class CustomQCWorkspaceService:
         if not resolved_job_id or not all(ref):
             return {"state": "not_found"}
 
-        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
-        summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
+        filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
+        summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
         rule_set_key = (
             _safe_text(
                 filters.get("rule_set_key")
@@ -6734,6 +6752,11 @@ class CustomQCWorkspaceService:
         )
         key = projection_key or customer_safe_projection_key()
         record_ref = keyed_ref("rec", ref.as_key(), hmac_key=key)
+        case_identity = {
+            "institute_id": ref.institute_id,
+            "patient_id": ref.patient_id,
+            "visit_id": ref.visit_id,
+        }
 
         try:
             expected_rules = [
@@ -6754,6 +6777,67 @@ class CustomQCWorkspaceService:
             if _safe_text(rule_id)
         }
 
+        def _resolve_execution_rule_count(expected_count: int, paused_count: int) -> int:
+            if expected_rules and paused_or_gate_ids:
+                return sum(1 for rule_id in expected_rules if rule_id not in paused_or_gate_ids)
+            return (
+                _to_int(
+                    summary.get("execution_rule_count")
+                    or filters.get("execution_rule_count")
+                    or job.get("execution_rule_count")
+                )
+                or max(0, expected_count - paused_count)
+            )
+
+        def _technical_error_payload(
+            *,
+            reason_code: str,
+            data_origin: str,
+            failure_stage: str = "",
+            missing_ids: Optional[Sequence[str]] = None,
+            conflicting_ids: Optional[Sequence[str]] = None,
+        ) -> Dict[str, Any]:
+            expected_count = len(expected_rules)
+            payload: Dict[str, Any] = {
+                "schema_version": "lx0609-single-record-result-v1",
+                "state": "technical_error",
+                "reason_code": reason_code,
+                "data_origin": data_origin,
+                "record_ref": record_ref,
+                "job_id": resolved_job_id,
+                "rule_set_key": rule_set_key,
+                "rule_set_version": rule_set_version,
+                "items": [],
+                "expected_rule_count": expected_count,
+                "execution_rule_count": _resolve_execution_rule_count(expected_count, 0),
+                "result_rule_count": 0,
+                "completed_rule_count": 0,
+                "executable_result_count": 0,
+                "paused_placeholder_count": 0,
+                "confirmed_issue_count": 0,
+                "is_complete": False,
+                "execution_status": "failed",
+                "missing_rule_ids": list(missing_ids or ()),
+                "conflicting_rule_ids": sorted(set(conflicting_ids or ())),
+                "failed_rule_ids": [],
+                "failed_rule_count": 0,
+                "failed_rules": [],
+            }
+            if failure_stage:
+                payload["failure_stage"] = failure_stage
+            return payload
+
+        def _conflicting_ids_in_raw_items(raw_list: Any) -> List[str]:
+            if not isinstance(raw_list, list):
+                return []
+            ids = [
+                _safe_text(entry.get("rule_id") or entry.get("rule_code")).upper()
+                for entry in raw_list
+                if isinstance(entry, Mapping)
+                and _safe_text(entry.get("rule_id") or entry.get("rule_code"))
+            ]
+            return sorted(rule_id for rule_id in set(ids) if ids.count(rule_id) > 1)
+
         envelope: Dict[str, Any] = {}
         if getattr(self, "_record_result_envelope_table", None) is not None:
             session = (session_factory or _session)()
@@ -6770,7 +6854,7 @@ class CustomQCWorkspaceService:
             finally:
                 session.close()
 
-        items: List[Dict[str, Any]] = []
+        raw_items_to_project: List[Dict[str, Any]] = []
         failed_rule_ids: List[str] = []
         failed_rules: List[Dict[str, Any]] = []
         data_origin = ""
@@ -6779,17 +6863,36 @@ class CustomQCWorkspaceService:
         if envelope:
             data_origin = "canonical_result_envelope"
             execution_status = "completed"
-            items = [
-                {**dict(item), "record_ref": record_ref}
-                for item in (envelope.get("items") or [])
+            envelope_items = envelope.get("items")
+            if not _canonical_envelope_items_are_consistent(envelope_items):
+                return _technical_error_payload(
+                    reason_code="canonical_result_envelope_invalid",
+                    data_origin=data_origin,
+                    conflicting_ids=_conflicting_ids_in_raw_items(envelope_items),
+                )
+            raw_rule_ids = [
+                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                for item in envelope_items
+            ]
+            if rule_set_key == LUXIAN_0609_RULE_SET_KEY:
+                unexpected_rule_ids = sorted(
+                    set(raw_rule_ids) - _luxian_0609_catalog_rule_ids()
+                )
+                if unexpected_rule_ids:
+                    return _technical_error_payload(
+                        reason_code="canonical_result_envelope_invalid",
+                        data_origin=data_origin,
+                    )
+            raw_items_to_project = [
+                dict(item)
+                for item in envelope_items
                 if isinstance(item, dict)
                 and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
                 not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
         else:
             job_status = _safe_text(job.get("status")).lower()
-            job_execution_status = _safe_text(summary.get("execution_status")).lower()
-            if job_status != "failed" or job_execution_status != "partial_failed":
+            if job_status != "failed":
                 return {"state": "not_found"}
             raw_items = job.get("items") if isinstance(job.get("items"), list) else []
             raw_failures = job.get("failed_records") if isinstance(job.get("failed_records"), list) else []
@@ -6811,20 +6914,35 @@ class CustomQCWorkspaceService:
                 and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
             with activate_task_reference_catalogs(filters, ref.institute_id):
-                partial = read_saved_partial_record(
+                partial = SavedPartialRecordBatch.from_payload(
                     summary=summary,
                     items=raw_items,
                     failures=raw_failures,
+                ).read(
                     ref=ref,
                     expected_rules=strict_expected_rules,
                     projection_key=key,
                     projector=lambda item: envelope_item_from_rule_result(item, hmac_key=key),
                 )
             data_origin = "saved_partial_task"
+            if partial.get("failure_stage"):
+                return _technical_error_payload(
+                    reason_code=_safe_text(partial.get("reason_code")) or "material_capture_failed",
+                    data_origin=data_origin,
+                    failure_stage=_safe_text(partial.get("failure_stage")),
+                    missing_ids=expected_rules,
+                )
+            partial_items = partial.get("items")
+            if not _canonical_envelope_items_are_consistent(partial_items):
+                return _technical_error_payload(
+                    reason_code="saved_partial_result_invalid",
+                    data_origin=data_origin,
+                    conflicting_ids=_conflicting_ids_in_raw_items(partial_items),
+                )
             execution_status = _safe_text(partial.get("execution_status")) or "partial_failed"
-            items = [
-                {**dict(item), "record_ref": record_ref}
-                for item in (partial.get("items") or [])
+            raw_items_to_project = [
+                dict(item)
+                for item in partial_items
                 if isinstance(item, dict)
                 and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
                 not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
@@ -6849,11 +6967,22 @@ class CustomQCWorkspaceService:
                 for rule_id in failed_rule_ids
             ]
 
-        delivered_rule_ids = {
+        items = _project_luxian_0609_single_record_items(
+            raw_items_to_project,
+            identity=case_identity,
+            record_ref=record_ref,
+        )
+        delivered_rule_ids_list = [
             _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
             for item in items
             if _safe_text(item.get("rule_id") or item.get("rule_code"))
-        }
+        ]
+        conflicting_rule_ids = sorted(
+            rule_id
+            for rule_id in set(delivered_rule_ids_list)
+            if delivered_rule_ids_list.count(rule_id) > 1
+        )
+        delivered_rule_ids = set(delivered_rule_ids_list)
         missing_rule_ids = [
             rule_id for rule_id in expected_rules if rule_id not in delivered_rule_ids
         ]
@@ -6867,25 +6996,19 @@ class CustomQCWorkspaceService:
         confirmed_issue_count = sum(
             1 for item in items if normalized_item_status(item) == "non_compliant"
         )
-        if expected_rules and paused_or_gate_ids:
-            execution_rule_count = sum(1 for rule_id in expected_rules if rule_id not in paused_or_gate_ids)
-        else:
-            execution_rule_count = (
-                _to_int(
-                    summary.get("execution_rule_count")
-                    or filters.get("execution_rule_count")
-                    or job.get("execution_rule_count")
-                )
-                or max(0, expected_rule_count - paused_placeholder_count)
-            )
+        execution_rule_count = _resolve_execution_rule_count(
+            expected_rule_count, paused_placeholder_count
+        )
         is_complete = (
             execution_status == "completed"
             and not failed_rule_ids
             and not missing_rule_ids
+            and not conflicting_rule_ids
         )
         return {
             "schema_version": "lx0609-single-record-result-v1",
             "state": "ready",
+            "reason_code": "",
             "data_origin": data_origin,
             "record_ref": record_ref,
             "job_id": resolved_job_id,
@@ -6902,6 +7025,7 @@ class CustomQCWorkspaceService:
             "is_complete": is_complete,
             "execution_status": execution_status,
             "missing_rule_ids": missing_rule_ids,
+            "conflicting_rule_ids": conflicting_rule_ids,
             "failed_rule_ids": failed_rule_ids,
             "failed_rule_count": len(failed_rule_ids),
             "failed_rules": failed_rules,

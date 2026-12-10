@@ -64,7 +64,44 @@ export function resolveBatchJobSummaryCounts(
     finiteNonNegativeInt(filters.dedup_record_count)
   const completeRecords = finiteNonNegativeInt(summary.complete_record_count)
   const partialRecords = finiteNonNegativeInt(summary.partial_record_count)
-  const materialFailedRecords = finiteNonNegativeInt(summary.material_failed_record_count)
+  const rawFailedRecords = Array.isArray(job?.failed_records) ? job.failed_records : []
+  let classifiedRuleFailures = 0
+  let unkeyedMaterialFailures = 0
+  const materialFailureCaseKeys = new Set<string>()
+  let ambiguousFailures = 0
+  for (const entry of rawFailedRecords) {
+    const row = asRecord(entry)
+    const phase = String(row.error_phase || '')
+      .trim()
+      .toLowerCase()
+    const hasRuleId = Boolean(String(row.rule_id || row.rule_code || '').trim())
+    if (phase === 'material_capture' && !hasRuleId) {
+      const instituteId = String(row.institute_id || '').trim()
+      const patientId = String(row.patient_id || '').trim()
+      const visitId = String(row.visit_id || '').trim()
+      const caseKey =
+        (instituteId && patientId && visitId
+          ? `${instituteId}|${patientId}|${visitId}`
+          : String(row.record_ref || row.record_key || row.record_id || '').trim()) || ''
+      if (caseKey) {
+        materialFailureCaseKeys.add(caseKey)
+      } else {
+        unkeyedMaterialFailures += 1
+      }
+    } else if (hasRuleId && phase !== 'material_capture') {
+      classifiedRuleFailures += 1
+    } else {
+      ambiguousFailures += 1
+    }
+  }
+  const derivedMaterialFailedRecords =
+    rawFailedRecords.length > 0 &&
+    ambiguousFailures === 0 &&
+    materialFailureCaseKeys.size + unkeyedMaterialFailures > 0
+      ? materialFailureCaseKeys.size + unkeyedMaterialFailures
+      : null
+  const materialFailedRecords =
+    finiteNonNegativeInt(summary.material_failed_record_count) ?? derivedMaterialFailedRecords
   const explicitProcessed =
     finiteNonNegativeInt(progress.processed_records) ??
     finiteNonNegativeInt(summaryProgress.processed_records)
@@ -96,10 +133,11 @@ export function resolveBatchJobSummaryCounts(
 
   const executableResultCount = finiteNonNegativeInt(summary.executable_result_count)
   const completedRuleCount = finiteNonNegativeInt(summary.completed_rule_count)
-  const rawFailedRecords = Array.isArray(job?.failed_records) ? job.failed_records : []
   const failedRuleCount =
     finiteNonNegativeInt(summary.failed_rule_count) ??
-    (rawFailedRecords.length > 0 ? rawFailedRecords.length : null)
+    (rawFailedRecords.length > 0 && ambiguousFailures === 0 && classifiedRuleFailures > 0
+      ? classifiedRuleFailures
+      : null)
   const confirmedIssueCount =
     finiteNonNegativeInt(summary.confirmed_issue_count) ??
     finiteNonNegativeInt(statusCounts.non_compliant)
