@@ -169,7 +169,8 @@ async def test_passage_schema_and_parser_bind_evidence_to_document(fields, accep
         {"local_doc_id": "doc_02", "opinion": "unknown", "role": "unknown", "passage_id": ""},
     ])
     result = await approval.extract_discharge_approval(docs, client, numbered_passages=True)
-    assert len(client.calls) == 1 and "张测试" not in client.calls[0]
+    expected_calls = 2 if (not accepted and fields.get("passage_id") == "") else 1
+    assert len(client.calls) == expected_calls and all("张测试" not in prompt for prompt in client.calls)
     payload = {"schema_version": approval.PASSAGE_SCHEMA_VERSION, "items": client.reply}
     validator = jsonschema.Draft202012Validator(client.schemas[0])
     assert validator.is_valid(payload) is accepted

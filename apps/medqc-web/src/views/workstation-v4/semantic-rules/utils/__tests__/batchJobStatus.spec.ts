@@ -4,10 +4,12 @@ import { buildTaskHistoryRow } from '@/views/workstation-v4/customer-sample-vali
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
 import {
   getBatchJobAutoRetryRecoveredRecordCount,
+  getBatchJobPartialCompletionMessage,
   getBatchJobRetryMessage,
   isBatchJobAutoRetryRecovered,
   isBatchJobCancelable,
   isBatchJobFinished,
+  isBatchJobPartialCompleted,
   isBatchJobPollingActive,
 } from '../batchJobStatus'
 
@@ -265,5 +267,118 @@ describe('自动补跑后继任务完全恢复的只读展示', () => {
     expect(historyRow.statusTone).toBe('success')
     expect(historyRow.isCompleted).toBe(true)
     expect(historyRow.detailText).toContain('自动补跑完成')
+  })
+})
+
+describe('医生端部分完成提示语义', () => {
+  it('94 份样例按后端逐病例完成数、部分完成数和规则失败数生成统一部分完成说明', () => {
+    const partialJob = {
+      status: 'failed',
+      total_records: 94,
+      success_count: 74,
+      failed_count: 20,
+      summary: {
+        total_records: 94,
+        success_count: 74,
+        failed_count: 20,
+        complete_record_count: 74,
+        partial_record_count: 20,
+        failed_rule_count: 22,
+        completed_rule_count: 4866,
+        execution_status: 'partial_failed',
+      },
+    }
+    expect(isBatchJobPartialCompleted(partialJob)).toBe(true)
+    expect(getBatchJobPartialCompletionMessage(partialJob)).toBe(
+      '质控部分完成。74 份结果齐全，20 份部分完成，22 个规则项未完成。可查看已保存结果。',
+    )
+  })
+
+  it('缺少可靠逐病例分类时优先使用 executable_result_count，旧任务缺字段时兼容已返回规则项', () => {
+    const withExecutable = {
+      status: 'failed',
+      summary: {
+        execution_status: 'partial_failed',
+        completed_rule_count: 7780,
+        executable_result_count: 4866,
+        failed_rule_count: 22,
+      },
+    }
+    expect(isBatchJobPartialCompleted(withExecutable)).toBe(true)
+    expect(getBatchJobPartialCompletionMessage(withExecutable)).toBe(
+      '质控部分完成。已返回 4866 个规则项，22 个规则项未完成。可查看已保存结果。',
+    )
+
+    const legacyRuleOnlyPartial = {
+      status: 'failed',
+      summary: {
+        execution_status: 'partial_failed',
+        completed_rule_count: 2050,
+        failed_rule_count: 2,
+      },
+    }
+    expect(isBatchJobPartialCompleted(legacyRuleOnlyPartial)).toBe(true)
+    expect(getBatchJobPartialCompletionMessage(legacyRuleOnlyPartial)).toBe(
+      '质控部分完成。已返回 2050 个规则项，2 个规则项未完成。可查看已保存结果。',
+    )
+  })
+
+  it('仅有暂停占位且正式启用规则全部失败（executable_result_count=0）时不判为部分完成', () => {
+    const pausedOnlyJob = {
+      status: 'failed',
+      has_results: true,
+      summary: {
+        execution_status: 'partial_failed',
+        complete_record_count: 0,
+        partial_record_count: 1,
+        completed_rule_count: 31,
+        failed_rule_count: 52,
+        executable_result_count: 0,
+      },
+    }
+    expect(isBatchJobPartialCompleted(pausedOnlyJob)).toBe(false)
+    expect(getBatchJobPartialCompletionMessage(pausedOnlyJob)).toBe('')
+  })
+
+  it('全批无结果、整批成功、已取消和补跑进行中不误判为部分完成', () => {
+    expect(
+      isBatchJobPartialCompleted({
+        status: 'failed',
+        success_count: 0,
+        summary: {
+          execution_status: 'failed',
+          complete_record_count: 0,
+          partial_record_count: 0,
+          completed_rule_count: 0,
+          failed_rule_count: 94,
+        },
+      }),
+    ).toBe(false)
+    expect(
+      isBatchJobPartialCompleted({
+        status: 'failed',
+        success_count: 0,
+        summary: {
+          execution_status: 'partial_failed',
+          complete_record_count: 0,
+          partial_record_count: 0,
+          completed_rule_count: 0,
+          result_count: 0,
+        },
+      }),
+    ).toBe(false)
+    expect(isBatchJobPartialCompleted({ status: 'completed', summary: { execution_status: 'completed' } })).toBe(false)
+    expect(isBatchJobPartialCompleted({ status: 'canceled', summary: { execution_status: 'partial_failed' } })).toBe(false)
+    expect(
+      isBatchJobPartialCompleted({
+        status: 'failed',
+        summary: {
+          execution_status: 'partial_failed',
+          complete_record_count: 74,
+          partial_record_count: 20,
+          automatic_failed_rule_retry: { status: 'running', should_retry: true },
+        },
+      }),
+    ).toBe(false)
   })
 })

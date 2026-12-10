@@ -168,12 +168,110 @@ class CourseBodyExtraction:
 
 
 _TOKEN_MARKS = ".．,，+-−﹣－/／％%‰≤≥<>=±eE_＿"
+# 仅允许同一位置、同一类标点的排版等价替换（全半角互换）：
+# 绝不增删标点，也不允许跨类替换（如句号与顿号/逗号互换、问号与句号互换），防止改变断句与否定范围。
+_TYPOGRAPHIC_PUNCT_EQUIVALENTS: Mapping[str, str] = {
+    "，": ",",
+    ",": ",",
+    "。": ".",
+    "．": ".",
+    ".": ".",
+    "；": ";",
+    ";": ";",
+    "：": ":",
+    ":": ":",
+    "！": "!",
+    "!": "!",
+    "（": "(",
+    "(": "(",
+    "）": ")",
+    ")": ")",
+    "“": '"',
+    "”": '"',
+    '"': '"',
+    "‘": "'",
+    "’": "'",
+    "'": "'",
+}
 
 
 def _token_char(char: str) -> bool:
     han = unicodedata.name(char, "").startswith(("CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH"))
     return (char.isnumeric() or char.isalpha() and not han
             or unicodedata.category(char).startswith("M") or char in _TOKEN_MARKS)
+
+
+def _canonical_typographic_char(text: str, index: int) -> str:
+    """将同一类全半角标点折算到统一排版类；数字内/ASCII 词元内标点保持原样。"""
+    char = text[index]
+    mapped = _TYPOGRAPHIC_PUNCT_EQUIVALENTS.get(char)
+    if mapped is None:
+        return char
+    left = text[index - 1] if index > 0 else ""
+    right = text[index + 1] if index + 1 < len(text) else ""
+    if char in ".．。" and (left.isdecimal() or right.isdecimal()):
+        return char
+    if char in ",，:：" and left.isdecimal() and right.isdecimal():
+        return char
+    if char in ".'" and left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
+        return char
+    return mapped
+
+
+def _restore_punctuation_quote(quote: str, body: str) -> str | None:
+    """仅同一位置、同一类标点排版等价替换（及非词元边界排版空白）时定位唯一连续原文片段。
+
+    不增删任何标点，不允许跨类替换（例如句号与逗号/顿号/分号/问号互换），
+    避免改变断句边界或否定作用范围。拼接片段、未命中或命中多处一律返回 None。
+    """
+    if quote in body:
+        return quote
+    source_positions = [index for index, char in enumerate(body) if not char.isspace()]
+    quote_positions = [index for index, char in enumerate(quote) if not char.isspace()]
+    candidate = "".join(_canonical_typographic_char(quote, index) for index in quote_positions)
+    if len(candidate) < 2:
+        return None
+    source = "".join(_canonical_typographic_char(body, index) for index in source_positions)
+    start = source.find(candidate)
+    if start < 0 or source.find(candidate, start + 1) >= 0:
+        return None
+    for offset in range(1, len(candidate)):
+        left, right = candidate[offset - 1], candidate[offset]
+        prev_left = candidate[offset - 2] if offset >= 2 else ""
+        original_gap = source_positions[start + offset] - source_positions[start + offset - 1] > 1
+        proposed_gap = quote_positions[offset] - quote_positions[offset - 1] > 1
+        if original_gap == proposed_gap:
+            continue
+        # 非数字间的冒号/分号/逗号后增删排版空格（如 "查体: T 36.5℃, P 78"）不拆并词元。
+        if left in ":;。!":
+            continue
+        if left == "," and not (prev_left.isdecimal() and right.isdecimal()):
+            continue
+        boundary = (
+            left.isascii() and right.isascii() and (left.isalnum() or right.isalnum())
+            or _token_char(left) and _token_char(right)
+        )
+        if boundary:
+            return None
+    original_start = source_positions[start]
+    original_end = source_positions[start + len(candidate) - 1] + 1
+    restored = body[original_start:original_end]
+    return restored if restored in body else None
+
+
+def _restore_course_body_quote(quote: Any, body: str) -> tuple[str | None, str]:
+    """统一引文定位入口：先精确命中，再排版空白定位，最后安全纯标点定位；均返回原文片段。"""
+    if not isinstance(quote, str) or not quote.strip():
+        return None, ""
+    if quote in body:
+        return quote, "exact"
+    whitespace_restored = _restore_whitespace_quote(quote, body)
+    if whitespace_restored is not None:
+        return whitespace_restored, "whitespace"
+    punct_restored = _restore_punctuation_quote(quote, body)
+    if punct_restored is not None:
+        return punct_restored, "punctuation"
+    return None, ""
 
 
 def _restore_whitespace_quote(quote: str, body: str) -> str | None:
@@ -291,12 +389,25 @@ def _parse_states(response: Mapping[str, Any], inputs: Sequence[Mapping[str, Any
         doc = expected[ref]
         state, quote = atom["state"], atom["quote"]
         if state == "present":
-            # 引用须出自该份材料实际发送正文（仅排版空白可按唯一连续片段还原），并能唯一回到同一份原文。
-            restored = _restore_whitespace_quote(quote, doc["body"]) if isinstance(quote, str) and quote.strip() else None
-            if restored is None or not _quote_grounded_in_original(restored, doc["original_body"]):
+            # 引用须出自该份材料实际发送正文（仅排版空白或安全纯标点差异可按唯一连续片段还原），
+            # 还原后以原文片段作为证据重新校验正文归属与原文回映。
+            restored, restore_kind = _restore_course_body_quote(quote, doc["body"])
+            if (
+                restored is None
+                or restored not in doc["body"]
+                or not _quote_grounded_in_original(restored, doc["original_body"])
+            ):
                 issues.append(("invalid same-material quotation", location + ".clinical_body.quote", quote))
                 quote_kinds.append((_quote_mismatch_kind(quote, doc, inputs),
                                     len(quote) if isinstance(quote, str) else 0))
+            elif restore_kind in {"whitespace", "punctuation"}:
+                logger.info(
+                    "course_body quote_restored kind=%s doc_ref=%s quote_chars=%d restored_chars=%d",
+                    restore_kind,
+                    ref,
+                    len(quote),
+                    len(restored),
+                )
         elif quote is not None:
             issues.append(("absent or unknown must not quote", location + ".clinical_body.quote", quote))
         result[ref] = state
