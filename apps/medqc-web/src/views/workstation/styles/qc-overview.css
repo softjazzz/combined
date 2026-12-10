@@ -682,10 +682,10 @@ button.qc-home-defect-analysis__row:focus-visible {
 }
 
 .qc-home-top__list em.is-lead {
-  background: linear-gradient(150deg, #e86a7c, #c81e32);
+  background: linear-gradient(150deg, #5aa2ff, #0a58d6);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.35),
-    0 4px 10px -4px rgba(200, 30, 50, 0.55);
+    0 4px 10px -4px rgba(10, 95, 224, 0.5);
   color: #ffffff;
 }
 
@@ -737,7 +737,7 @@ button.qc-home-defect-analysis__row:focus-visible {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(214, 69, 90, 0.4), #d6455a);
+  background: linear-gradient(90deg, #a9cdff, #2f80ff);
 }
 
 .qc-home-top__num {
@@ -907,7 +907,7 @@ button.qc-home-defect-analysis__row.is-active:hover {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(214, 69, 90, 0.35), #d6455a);
+  background: linear-gradient(90deg, #a9cdff, #2f80ff);
   transition: width 250ms ease;
 }
 
