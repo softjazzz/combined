@@ -119,8 +119,25 @@ def matches_document_diagnoses(
     _, labels = DIAGNOSIS_PARENTS[source_key]
     if not rows or not str(document.get("document_id") or "").strip():
         return False
+    if any(not isinstance(row, Mapping) for row in rows):
+        return False
     found = [label for label, _ in explicit_sections(document.get("record_content")) if label in labels]
-    return len(found) == 1 and tuple(rows) == document_diagnoses(source_key, (document,))
+    if len(found) != 1:
+        return False
+    expected = document_diagnoses(source_key, (document,))
+    if len(rows) != len(expected):
+        return False
+    if tuple(rows) == expected:
+        return True
+    from .source_evidence_reader import canonical_source_evidence
+
+    return sorted(
+        (dict(row) for row in rows),
+        key=canonical_source_evidence,
+    ) == sorted(
+        (dict(row) for row in expected),
+        key=canonical_source_evidence,
+    )
 
 
 def homepage_diagnoses(diagnoses: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
