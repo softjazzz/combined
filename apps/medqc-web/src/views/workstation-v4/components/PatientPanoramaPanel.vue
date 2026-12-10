@@ -204,7 +204,22 @@
         </span>
       </nav>
 
-      <!-- 3. 角色汇报卡：生成后紧跟主卡；未生成时不渲染 -->
+      <!-- 3a. 未生成时的汇报稿占位条：告诉用户三类汇报稿在生成后可用 -->
+      <div
+        v-if="isPendingManualTrigger"
+        class="pp-role-pending"
+        data-testid="panorama-role-pending"
+      >
+        <span class="pp-role-pending__label">角色汇报稿</span>
+        <span
+          v-for="tab in ROLE_TABS"
+          :key="tab.key"
+          class="pp-role-pending__chip"
+        >{{ tab.label }}</span>
+        <span class="pp-role-pending__hint">生成 AI 速读后可用</span>
+      </div>
+
+      <!-- 3. 角色汇报卡：生成后紧跟主卡；未生成时只显示上面的占位条 -->
       <section
         v-if="showRoleCard"
         ref="roleSectionRef"

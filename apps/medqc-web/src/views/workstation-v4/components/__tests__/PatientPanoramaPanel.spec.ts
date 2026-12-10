@@ -325,8 +325,10 @@ describe('PatientPanoramaPanel', () => {
     expect(apiPost).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="panorama-generate-btn"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="panorama-status-pill"]').text()).toContain('AI 速读未生成')
-    // 未生成时不渲染汇报卡，导航也不出现「汇报稿」
+    // 未生成时不渲染汇报卡，只留占位条；导航也不出现「汇报稿」
     expect(wrapper.find('[data-testid="panorama-role-card"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="panorama-role-pending"]').text()).toContain('生成 AI 速读后可用')
+    expect(wrapper.get('[data-testid="panorama-role-pending"]').text()).toContain('MDT 会诊')
     expect(wrapper.find('[data-testid="panorama-anchor-role"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="locate-defect-LX0609-04-02-01"]').exists()).toBe(true)
 

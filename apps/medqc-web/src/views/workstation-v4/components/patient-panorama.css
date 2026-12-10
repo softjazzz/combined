@@ -653,6 +653,40 @@
   margin-left: 4px;
 }
 
+.pp-role-pending {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 16px;
+  border: 1px dashed rgba(10, 108, 255, 0.22);
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.pp-role-pending__label {
+  margin-right: 4px;
+  color: var(--mq-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pp-role-pending__chip {
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(118, 128, 160, 0.1);
+  color: var(--mq-text-tertiary);
+  font-size: 12px;
+  line-height: 22px;
+}
+
+.pp-role-pending__hint {
+  margin-left: auto;
+  color: var(--mq-text-tertiary);
+  font-size: 12px;
+}
+
 /* ==================== 4. 两栏骨架 ==================== */
 
 .pp-split {
