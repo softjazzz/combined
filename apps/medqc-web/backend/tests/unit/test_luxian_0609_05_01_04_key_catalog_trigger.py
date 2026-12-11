@@ -595,6 +595,130 @@ async def test_05_01_04_existing_general_key_combo_unchanged() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["legacy", "cdm_auto_v1"])
+async def test_05_01_04_unlinked_pathogen_item_without_matching_master_returns_data_gap(
+    protocol_mode: str,
+) -> None:
+    """Codex 复审反例：明细已识别血培养(test_id=CULTURE)，主表仅有血常规(test_id=OTHER)。
+
+    不能把无法确定采样时间的血培养判为“用药前未送检”，也不得生成 specimen_before_first_order=false。
+    """
+    rows = {
+        "inpat_registration": BASE_REG,
+        "inpat_drug_order": _linezolid_caspofungin_orders(),
+        "labtest_master": (
+            {
+                "test_id": "OTHER",
+                "labtest_subject": "血常规",
+                "request_datetime": "2026-06-02 08:00:00",
+                "sample_datetime": "2026-06-02 08:30:00",
+            },
+        ),
+        "labtest_item_report": (
+            {
+                "test_id": "CULTURE",
+                "lab_item_name": "血培养及药敏",
+                "result": "培养中",
+                "report_datetime": "2026-06-03 10:00:00",
+            },
+        ),
+        "evaluation_context.horizon": BASE_HORIZON,
+    }
+    raw, reduced, display = await _run_rule(RULE_056, rows, protocol_mode=protocol_mode)
+    assert raw.evidence_state.value == "data_gap"
+    assert raw.reason_code == "authoritative_time_missing"
+    assert reduced.final_state == "data_gap"
+    assert reduced.reason_code == "authoritative_time_missing"
+    assert display is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["legacy", "cdm_auto_v1"])
+async def test_05_01_04_unkeyed_pathogen_item_without_pre_specimen_returns_data_gap(
+    protocol_mode: str,
+) -> None:
+    """明细已识别血培养但缺 test_id 时，同样无法关联主表采样时间，返回受控待核且无缺陷展示。"""
+    rows = {
+        "inpat_registration": BASE_REG,
+        "inpat_drug_order": _linezolid_caspofungin_orders(),
+        "labtest_master": (
+            {
+                "test_id": "OTHER",
+                "labtest_subject": "血常规",
+                "request_datetime": "2026-06-02 08:00:00",
+                "sample_datetime": "2026-06-02 08:30:00",
+            },
+        ),
+        "labtest_item_report": (
+            {
+                "test_id": "",
+                "lab_item_name": "血培养及药敏",
+                "result": "阴性",
+                "report_datetime": "2026-06-03 10:00:00",
+            },
+        ),
+        "evaluation_context.horizon": BASE_HORIZON,
+    }
+    raw, reduced, display = await _run_rule(RULE_056, rows, protocol_mode=protocol_mode)
+    assert raw.evidence_state.value == "data_gap"
+    assert raw.reason_code == "authoritative_time_missing"
+    assert reduced.final_state == "data_gap"
+    assert reduced.reason_code == "authoritative_time_missing"
+    assert display is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["legacy", "cdm_auto_v1"])
+async def test_05_01_04_unlinked_pathogen_item_still_compliant_when_another_linked_pre_culture_exists(
+    protocol_mode: str,
+) -> None:
+    """正对照：即使有一条未关联主表的培养明细，只要另有一份明确在用药前采样的培养，仍应认可合规。"""
+    rows = {
+        "inpat_registration": BASE_REG,
+        "inpat_drug_order": _linezolid_caspofungin_orders(),
+        "labtest_master": (
+            {
+                "test_id": "OTHER",
+                "labtest_subject": "血常规",
+                "request_datetime": "2026-06-02 08:00:00",
+                "sample_datetime": "2026-06-02 08:30:00",
+            },
+            {
+                "test_id": "CULTURE-PRE",
+                "labtest_subject": "需氧血培养",
+                "request_datetime": "2026-06-02 08:10:00",
+                "sample_datetime": "2026-06-02 09:00:00",
+            },
+        ),
+        "labtest_item_report": (
+            {
+                "test_id": "CULTURE-UNLINKED",
+                "lab_item_name": "痰培养及药敏",
+                "result": "未见致病菌",
+                "report_datetime": "2026-06-04 10:00:00",
+            },
+            {
+                "test_id": "CULTURE-PRE",
+                "lab_item_name": "需氧血培养",
+                "result": "阴性",
+                "report_datetime": "2026-06-04 12:00:00",
+            },
+        ),
+        "evaluation_context.horizon": BASE_HORIZON,
+    }
+    raw, reduced, display = await _run_rule(RULE_056, rows, protocol_mode=protocol_mode)
+    assert raw.qc_direction.value == "satisfied"
+    assert raw.reason_code == "requirement_satisfied"
+    assert reduced.final_state == "compliant"
+    assert reduced.reason_code == "requirement_satisfied"
+    assert display == {
+        "verification_kind": "key_antimicrobial_specimen_check",
+        "key_drug_count": 2,
+        "specimen_before_first_order": True,
+    }
+
+
+@pytest.mark.asyncio
 async def test_05_01_06_control_remains_isolated_from_05_01_04_fix(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
