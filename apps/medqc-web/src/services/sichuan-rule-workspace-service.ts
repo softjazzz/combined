@@ -5,6 +5,7 @@ import {
 import { ApiService } from '@/services/apiService'
 import { extractApiErrorMessageFromError, normalizeApiSuccess } from '@/utils/api-envelope'
 import type {
+  SichuanBatchIssueItem,
   SichuanBatchJobDebugSnapshot,
   SichuanBatchJobResultTrace,
   SichuanBatchJob,
