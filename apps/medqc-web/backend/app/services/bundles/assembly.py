@@ -1852,6 +1852,7 @@ def _report_row_group_key(
     id_fields: tuple[str, ...],
     fallback_title_fields: tuple[str, ...],
     row_index: int,
+    ignore_generic_fallback_titles: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     for field_name in id_fields:
         value = _normalize_text(row.get(field_name))
@@ -1861,7 +1862,15 @@ def _report_row_group_key(
         row,
         fields=("report_time", "report_datetime", "record_time", "submit_datetime"),
     )
-    title = _first_report_value(row, fields=fallback_title_fields)
+    title = ""
+    if ignore_generic_fallback_titles:
+        for field_name in fallback_title_fields:
+            candidate = _normalize_text(row.get(field_name))
+            if candidate and candidate not in ignore_generic_fallback_titles:
+                title = candidate
+                break
+    if not title:
+        title = _first_report_value(row, fields=fallback_title_fields)
     if report_time or title:
         fallback_id = f"{report_time or 'unknown-time'}::{title or 'unknown-report'}"
         return f"fallback:{fallback_id}", fallback_id
@@ -1872,7 +1881,7 @@ def _report_row_group_key(
     return f"row:{row_id}", row_id
 
 
-def _report_item_sort_key(row: dict[str, Any]) -> tuple[int, str, str]:
+def _report_item_sort_key(row: dict[str, Any]) -> tuple[int, str, str, str]:
     item_no = _normalize_text(row.get("item_no"))
     try:
         numeric_item_no = int(float(item_no))
@@ -1882,6 +1891,7 @@ def _report_item_sort_key(row: dict[str, Any]) -> tuple[int, str, str]:
         numeric_item_no,
         item_no,
         _first_report_value(row, fields=("item_name", "exam_name", "exam_item_name")),
+        _first_report_value(row, fields=("item_id", "document_id")),
     )
 
 
@@ -2127,20 +2137,51 @@ def _infer_exam_report_subject_from_department(value: Any) -> str:
     return ""
 
 
-def _infer_exam_report_subject_from_items(rows: list[dict[str, Any]]) -> str:
-    item_names: list[str] = []
+_GENERIC_EXAM_REPORT_TITLES: frozenset[str] = frozenset({
+    "检查明细",
+    "检查结果",
+    "检查报告",
+    "检查",
+})
+
+
+def _first_concrete_exam_name(*rows: dict[str, Any], fields: tuple[str, ...]) -> str:
     for row in rows:
-        item_name = _first_report_value(
-            row,
+        for field_name in fields:
+            value = _normalize_text(row.get(field_name))
+            if value and value not in _GENERIC_EXAM_REPORT_TITLES:
+                return value
+    return ""
+
+
+def _format_exam_subject_names(names: list[str]) -> str:
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return f"{names[0]}等{len(names)}项"
+
+
+def _collect_concrete_exam_names(
+    rows: list[dict[str, Any]],
+    *,
+    fields: tuple[str, ...],
+) -> list[str]:
+    names: list[str] = []
+    for row in rows:
+        value = _first_concrete_exam_name(row, fields=fields)
+        if value and value not in names:
+            names.append(value)
+    return names
+
+
+def _infer_exam_report_subject_from_items(rows: list[dict[str, Any]]) -> str:
+    return _format_exam_subject_names(
+        _collect_concrete_exam_names(
+            rows,
             fields=("item_name", "exam_name", "exam_item_name"),
         )
-        if item_name and item_name not in item_names:
-            item_names.append(item_name)
-    if not item_names:
-        return ""
-    if len(item_names) == 1:
-        return item_names[0]
-    return f"{item_names[0]}等{len(item_names)}项"
+    )
 
 
 def _build_exam_report_title(subject: str) -> str:
@@ -2149,6 +2190,43 @@ def _build_exam_report_title(subject: str) -> str:
     if "检查" in subject or subject.endswith(("测试", "测定", "检测")):
         return f"{subject}报告"
     return "检查报告" if subject == "检查" else f"{subject}检查报告"
+
+
+def _resolve_grouped_exam_report_title(
+    rows: list[dict[str, Any]],
+    matched_master: dict[str, Any],
+    linked_exam_items: list[dict[str, Any]],
+) -> str:
+    # 1) 优先保留本报告已有的具体标题，避免同 exam_id 多份报告或同名通用项目覆盖具体报告名。
+    row_doc_titles = _collect_concrete_exam_names(rows, fields=("document_title",))
+    row_item_names = _collect_concrete_exam_names(
+        rows,
+        fields=("item_name", "exam_name", "exam_item_name"),
+    )
+    if row_doc_titles and (len(row_item_names) <= 1 or row_doc_titles[0] not in row_item_names):
+        return _format_exam_subject_names(row_doc_titles)
+    # 2) 使用本报告明细中的具体项目名（支持首行空续扫、重名去重与多项目汇总），不追加“检查报告”。
+    if row_item_names:
+        return _format_exam_subject_names(row_item_names)
+    # 3) 明细缺少具体项目名时，仅采用关联到本报告明细的 exam_item 补名。
+    linked_subject = _infer_exam_report_subject_from_items(linked_exam_items)
+    if linked_subject:
+        return linked_subject
+    # 4) 回退主表具体名称或检查类型/执行科室；整组均无具体名称时回退“检查报告”。
+    master_subject = _first_concrete_exam_name(
+        matched_master,
+        fields=("document_title", "exam_name", "exam_item_name", "item_name"),
+    )
+    if master_subject:
+        return master_subject
+    fallback_subject = _first_report_value(*rows, matched_master, fields=("exam_type",))
+    if not fallback_subject:
+        fallback_subject = _infer_exam_report_subject_from_department(
+            _first_report_value(*rows, matched_master, fields=("performed_dept",))
+        )
+    if not fallback_subject:
+        return "检查报告"
+    return _build_exam_report_title(fallback_subject)
 
 
 def _build_grouped_exam_reports(
@@ -2162,13 +2240,20 @@ def _build_grouped_exam_reports(
             row,
             # 与检验相同，exam_no 是报告级编号；exam_id 仅作为缺号回退。
             id_fields=("exam_no", "exam_id"),
-            fallback_title_fields=("document_title", "exam_name", "exam_item_name"),
+            # 保持具体报告标题优先于通用 item_name；跳过通用占位词后再回退到 item_name。
+            fallback_title_fields=("document_title", "exam_name", "exam_item_name", "item_name"),
+            ignore_generic_fallback_titles=_GENERIC_EXAM_REPORT_TITLES,
             row_index=row_index,
         )
         grouped.setdefault(group_key, (report_id, []))[1].append(row)
 
     master_index = _index_report_masters(master_rows, id_fields=("exam_id", "exam_no"))
     report_id_counts = Counter(report_id for report_id, _ in grouped.values())
+    exam_id_group_counts = Counter(
+        _first_report_value(*group_rows, fields=("exam_id", "exam_no"))
+        for _, group_rows in grouped.values()
+        if _first_report_value(*group_rows, fields=("exam_id", "exam_no"))
+    )
     master_link_counts = Counter(
         (field, _normalize_text(row[field]))
         for row in master_rows
@@ -2213,28 +2298,13 @@ def _build_grouped_exam_reports(
             fields=("exam_id", "exam_no"),
         )
         matched_exam_items = exam_items_by_exam_id.get(matched_exam_id, [])
-        subject = _first_report_value(
-            first,
-            matched_master,
-            fields=("document_title", "exam_name", "exam_item_name", "item_name"),
-        )
-        if not subject or subject in {"检查明细", "检查结果", "检查报告"}:
-            subject = _infer_exam_report_subject_from_items(matched_exam_items)
-        if not subject:
-            subject = _first_report_value(first, matched_master, fields=("exam_type",))
-        if not subject:
-            subject = _infer_exam_report_subject_from_department(
-                _first_report_value(first, matched_master, fields=("performed_dept",))
-            )
-        if not subject:
-            subject = "检查"
-        title = _build_exam_report_title(subject)
         report_time = _first_report_value(
             first,
             matched_master,
             fields=("report_time", "report_datetime", "record_time", "submit_datetime"),
         )
         report_items: list[dict[str, Any]] = []
+        linked_exam_items: list[dict[str, Any]] = []
         result_lines: list[str] = []
         for row in rows:
             row_exam_id = (
@@ -2243,8 +2313,15 @@ def _build_grouped_exam_reports(
             )
             row_item_id = _first_report_value(row, fields=("item_id", "item_no"))
             linked_exam_item = exam_items_by_identity.get((row_exam_id, row_item_id), {})
-            if not linked_exam_item and len(exam_items_by_exam_id.get(row_exam_id, [])) == 1:
+            if (
+                not linked_exam_item
+                and not row_item_id
+                and exam_id_group_counts.get(row_exam_id, 0) == 1
+                and len(exam_items_by_exam_id.get(row_exam_id, [])) == 1
+            ):
                 linked_exam_item = exam_items_by_exam_id[row_exam_id][0]
+            if linked_exam_item:
+                linked_exam_items.append(linked_exam_item)
             item = {
                 "item_no": _normalize_text(row.get("item_no")),
                 "item_id": _normalize_text(row.get("item_id")),
@@ -2253,10 +2330,17 @@ def _build_grouped_exam_reports(
                     linked_exam_item,
                     fields=("item_code",),
                 ),
-                "item_name": _first_report_value(
-                    row,
-                    linked_exam_item,
-                    fields=("exam_name", "exam_item_name", "item_name"),
+                "item_name": (
+                    _first_concrete_exam_name(
+                        row,
+                        linked_exam_item,
+                        fields=("item_name", "exam_name", "exam_item_name"),
+                    )
+                    or _first_report_value(
+                        row,
+                        linked_exam_item,
+                        fields=("item_name", "exam_name", "exam_item_name"),
+                    )
                 ),
                 "findings": _first_report_value(
                     row,
@@ -2277,6 +2361,24 @@ def _build_grouped_exam_reports(
                 result_lines.append(f"检查结论：{item['impression']}")
             if item["recommendation"]:
                 result_lines.append(f"检查建议：{item['recommendation']}")
+        # 仅将关联到本报告明细的 exam_item 用于补名；同 exam_id 存在多份独立报告或明细带明确项目键未命中时不借用。
+        has_explicit_row_item_keys = any(
+            _first_report_value(row, fields=("item_id", "item_no")) for row in rows
+        )
+        title_exam_items = (
+            linked_exam_items
+            if linked_exam_items
+            else (
+                sorted(matched_exam_items, key=_report_item_sort_key)
+                if (
+                    matched_exam_id
+                    and exam_id_group_counts[matched_exam_id] == 1
+                    and not has_explicit_row_item_keys
+                )
+                else []
+            )
+        )
+        title = _resolve_grouped_exam_report_title(rows, matched_master, title_exam_items)
         metadata = {
             "request_dept": _first_report_value(matched_master, fields=("request_dept",)),
             "request_physician": _first_report_value(

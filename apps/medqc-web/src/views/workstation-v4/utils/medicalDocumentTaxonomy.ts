@@ -428,6 +428,28 @@ export function resolveMedicalDocumentTypeLabel(
   return ''
 }
 
+const EXAM_REPORT_DOC_TYPES = new Set(['exam_item_report', 'exam_report'])
+const RAW_EXAM_REPORT_TYPE_NAMES = new Set(['exam_item_report', 'exam_report', 'exam_master'])
+
+function isExamReportDocument(document: MedicalDocumentLike): boolean {
+  const types = [document.doc_type, document.document_type, document.type, document.source_table]
+    .map(normalize)
+    .filter(Boolean)
+  return types.some((value) => EXAM_REPORT_DOC_TYPES.has(value))
+}
+
+function resolveExamReportTitle(document: MedicalDocumentLike): string {
+  const concreteTitle = [
+    document.document_title,
+    document.title,
+    document.doc_name,
+    document.label,
+  ]
+    .map((value) => String(value || '').trim())
+    .find((value) => Boolean(value) && !RAW_EXAM_REPORT_TYPE_NAMES.has(normalize(value)))
+  return concreteTitle || '检查报告'
+}
+
 export function resolveMedicalDocumentTitle(document: MedicalDocumentLike): string {
   if (document.pdf_source_file_id || document.source_file_id) {
     const originalTitle = String(
@@ -437,6 +459,9 @@ export function resolveMedicalDocumentTitle(document: MedicalDocumentLike): stri
   }
   const transfusionTitle = transfusionCourseTitle(document)
   if (transfusionTitle) return transfusionTitle
+  if (isExamReportDocument(document)) {
+    return resolveExamReportTitle(document)
+  }
   const group = resolveMedicalDocumentGroup(document)
   if (group.key === 'course.senior') return MEDICAL_DOCUMENT_GROUP_LABELS['course.senior']
   if (group.key === 'course.ordinary') {
