@@ -222,8 +222,9 @@ INDEPENDENT_DOCUMENT_FIELDS: dict[str, tuple[str, ...]] = {
 
 _SPECIAL_SELECT_FIELDS: dict[str, tuple[str, ...]] = {
     "exam_item_report": (
-        # 检查主记录与报告明细依赖 exam_id 合并；项目名称与其余字段由既有报告
+        # 检查主记录与报告明细依赖 exam_no/exam_id 合并；项目名称与其余字段由既有报告
         # 聚合器生成标题、检查所见、结论与元数据，不能在查询投影阶段丢失。
+        "exam_no",
         "exam_id",
         "item_id",
         "item_no",

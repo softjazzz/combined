@@ -1881,7 +1881,7 @@ def _report_row_group_key(
     return f"row:{row_id}", row_id
 
 
-def _report_item_sort_key(row: dict[str, Any]) -> tuple[int, str, str]:
+def _report_item_sort_key(row: dict[str, Any]) -> tuple[int, str, str, str]:
     item_no = _normalize_text(row.get("item_no"))
     try:
         numeric_item_no = int(float(item_no))
@@ -1891,6 +1891,7 @@ def _report_item_sort_key(row: dict[str, Any]) -> tuple[int, str, str]:
         numeric_item_no,
         item_no,
         _first_report_value(row, fields=("item_name", "exam_name", "exam_item_name")),
+        _first_report_value(row, fields=("item_id", "document_id")),
     )
 
 
@@ -2324,10 +2325,17 @@ def _build_grouped_exam_reports(
                     linked_exam_item,
                     fields=("item_code",),
                 ),
-                "item_name": _first_report_value(
-                    row,
-                    linked_exam_item,
-                    fields=("item_name", "exam_name", "exam_item_name"),
+                "item_name": (
+                    _first_concrete_exam_name(
+                        row,
+                        linked_exam_item,
+                        fields=("item_name", "exam_name", "exam_item_name"),
+                    )
+                    or _first_report_value(
+                        row,
+                        linked_exam_item,
+                        fields=("item_name", "exam_name", "exam_item_name"),
+                    )
                 ),
                 "findings": _first_report_value(
                     row,

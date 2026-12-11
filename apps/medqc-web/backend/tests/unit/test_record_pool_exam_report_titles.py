@@ -455,11 +455,68 @@ def test_missing_exam_ids_with_same_item_name_keep_distinct_document_titles_and_
     assert "脑动脉合成影像所见" not in renal_doc["content"]
 
 
-def test_shared_exam_id_with_distinct_report_numbers_preserves_own_title_and_linked_item_order_invariance():
-    """P2 回归：同 exam_id 下多份独立报告号，保留各自具体标题，仅借用关联到本报告明细的 exam_item 且不受行序影响。"""
+def test_missing_exam_ids_with_placeholder_item_name_keep_distinct_exam_names_and_bodies(
+    projected_record_pool,
+):
+    """P1 反例②：缺 exam_id/exam_no、同时间、item_name 均为占位词“检查明细”，按具体 exam_name 区分两份报告且不串正文。"""
+    rows, client = projected_record_pool
+    rows["exam_item_report"] = [
+        _make_exam_row(
+            document_id="SYN_DOC_PH_1",
+            exam_id="",
+            exam_no="",
+            item_id="ITEM_PH_1",
+            item_name="检查明细",
+            exam_name="胸部CT",
+            document_title="",
+            description="胸部CT合成所见：双肺纹理清晰。",
+            impression="胸部CT合成结论：未见明显实变。",
+            report_time="2026-12-01 10:30:00",
+        ),
+        _make_exam_row(
+            document_id="SYN_DOC_PH_2",
+            exam_id="",
+            exam_no="",
+            item_id="ITEM_PH_2",
+            item_name="检查明细",
+            exam_name="腰椎MRI",
+            document_title="",
+            description="腰椎MRI合成所见：椎间盘信号均匀。",
+            impression="腰椎MRI合成结论：未见明显突出。",
+            report_time="2026-12-01 10:30:00",
+        ),
+    ]
+
+    exam_docs, exam_tree_nodes = _fetch_current_exam_payload(client)
+
+    assert len(exam_docs) == 2
+    assert len(exam_tree_nodes) == 2
+    assert len({doc["doc_key"] for doc in exam_docs}) == 2
+    assert len({doc["document_id"] for doc in exam_docs}) == 2
+    assert len({node["doc_key"] for node in exam_tree_nodes}) == 2
+
+    by_title = {doc["document_title"]: doc for doc in exam_docs}
+    assert set(by_title) == {"胸部CT", "腰椎MRI"}
+    assert {node["title"] for node in exam_tree_nodes} == {"胸部CT", "腰椎MRI"}
+
+    ct_doc = by_title["胸部CT"]
+    mri_doc = by_title["腰椎MRI"]
+    assert ct_doc["label"] == "胸部CT"
+    assert mri_doc["label"] == "腰椎MRI"
+    assert "胸部CT合成所见" in ct_doc["content"]
+    assert "腰椎MRI合成所见" not in ct_doc["content"]
+    assert "腰椎MRI合成所见" in mri_doc["content"]
+    assert "胸部CT合成所见" not in mri_doc["content"]
+
+
+def test_shared_exam_id_with_distinct_report_numbers_preserves_own_title_and_linked_item_order_invariance(
+    projected_record_pool,
+):
+    """P2 回归（经真实 API 投影）：同 exam_id 下多份独立 exam_no，保留各自标题且仅用关联项目补名，交换行序结果一致。"""
+    rows, client = projected_record_pool
     exam_items_forward = [
-        {"exam_id": "SYN_SHARED_EXAM", "item_id": "ITEM_HEAD", "item_name": "头颅 CT"},
-        {"exam_id": "SYN_SHARED_EXAM", "item_id": "ITEM_CHEST", "item_name": "胸部 CT"},
+        {**IDENTITY, "exam_id": "SYN_SHARED_EXAM", "item_id": "ITEM_HEAD", "item_name": "头颅 CT"},
+        {**IDENTITY, "exam_id": "SYN_SHARED_EXAM", "item_id": "ITEM_CHEST", "item_name": "胸部 CT"},
     ]
     exam_items_reversed = list(reversed(exam_items_forward))
 
@@ -473,6 +530,7 @@ def test_shared_exam_id_with_distinct_report_numbers_preserves_own_title_and_lin
             item_name="",
             document_title="头颅 CT 报告",
             description="头颅合成所见",
+            impression="头颅合成结论",
         ),
         _make_exam_row(
             document_id="SYN_RPT_DOC_2",
@@ -482,24 +540,49 @@ def test_shared_exam_id_with_distinct_report_numbers_preserves_own_title_and_lin
             item_name="",
             document_title="胸部 CT 报告",
             description="胸部合成所见",
+            impression="胸部合成结论",
         ),
     ]
     for exam_items in (exam_items_forward, exam_items_reversed):
-        reports, _ = assembly._build_grouped_exam_reports([], exam_items, named_report_rows)
-        by_id = {report["document_id"]: report for report in reports}
-        assert set(by_id) == {"RPT_HEAD", "RPT_CHEST"}
-        assert by_id["RPT_HEAD"]["document_title"] == "头颅 CT 报告"
-        assert by_id["RPT_CHEST"]["document_title"] == "胸部 CT 报告"
-        assert "头颅合成所见" in by_id["RPT_HEAD"]["content"]
-        assert "胸部合成所见" not in by_id["RPT_HEAD"]["content"]
+        for report_rows in (named_report_rows, list(reversed(named_report_rows))):
+            rows["exam_item"] = list(exam_items)
+            rows["exam_item_report"] = list(report_rows)
+            exam_docs, exam_tree_nodes = _fetch_current_exam_payload(client)
+            assert len(exam_docs) == 2
+            assert len(exam_tree_nodes) == 2
+            by_id = {doc["document_id"]: doc for doc in exam_docs}
+            tree_by_id = {node["document_id"]: node for node in exam_tree_nodes}
+            assert set(by_id) == {"RPT_HEAD", "RPT_CHEST"}
+            assert by_id["RPT_HEAD"]["doc_key"] == "exam_item_report::RPT_HEAD"
+            assert by_id["RPT_CHEST"]["doc_key"] == "exam_item_report::RPT_CHEST"
+            assert by_id["RPT_HEAD"]["document_title"] == "头颅 CT 报告"
+            assert by_id["RPT_CHEST"]["document_title"] == "胸部 CT 报告"
+            assert tree_by_id["RPT_HEAD"]["title"] == "头颅 CT 报告"
+            assert tree_by_id["RPT_CHEST"]["title"] == "胸部 CT 报告"
+            assert "头颅合成所见" in by_id["RPT_HEAD"]["content"]
+            assert "胸部合成所见" not in by_id["RPT_HEAD"]["content"]
+            assert "胸部合成所见" in by_id["RPT_CHEST"]["content"]
+            assert "头颅合成所见" not in by_id["RPT_CHEST"]["content"]
 
     # 2b) 明细既缺 item_name 又缺 document_title -> 仅采用按 (exam_id, item_id) 关联到本报告的项目名。
     unnamed_report_rows = [
         {**row, "document_title": ""} for row in named_report_rows
     ]
     for exam_items in (exam_items_forward, exam_items_reversed):
-        reports, _ = assembly._build_grouped_exam_reports([], exam_items, unnamed_report_rows)
-        by_id = {report["document_id"]: report for report in reports}
-        assert set(by_id) == {"RPT_HEAD", "RPT_CHEST"}
-        assert by_id["RPT_HEAD"]["document_title"] == "头颅 CT"
-        assert by_id["RPT_CHEST"]["document_title"] == "胸部 CT"
+        for report_rows in (unnamed_report_rows, list(reversed(unnamed_report_rows))):
+            rows["exam_item"] = list(exam_items)
+            rows["exam_item_report"] = list(report_rows)
+            exam_docs, exam_tree_nodes = _fetch_current_exam_payload(client)
+            assert len(exam_docs) == 2
+            assert len(exam_tree_nodes) == 2
+            by_id = {doc["document_id"]: doc for doc in exam_docs}
+            tree_by_id = {node["document_id"]: node for node in exam_tree_nodes}
+            assert set(by_id) == {"RPT_HEAD", "RPT_CHEST"}
+            assert by_id["RPT_HEAD"]["document_title"] == "头颅 CT"
+            assert by_id["RPT_CHEST"]["document_title"] == "胸部 CT"
+            assert tree_by_id["RPT_HEAD"]["title"] == "头颅 CT"
+            assert tree_by_id["RPT_CHEST"]["title"] == "胸部 CT"
+            assert "头颅合成所见" in by_id["RPT_HEAD"]["content"]
+            assert "胸部合成所见" not in by_id["RPT_HEAD"]["content"]
+            assert "胸部合成所见" in by_id["RPT_CHEST"]["content"]
+            assert "头颅合成所见" not in by_id["RPT_CHEST"]["content"]

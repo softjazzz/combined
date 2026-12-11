@@ -157,4 +157,153 @@ describe('病历池检查报告目录与详情标题渲染', () => {
     expect(sidebarText).toContain('检查报告')
     sidebarWrapper.unmount()
   })
+
+  it('P1/P2 回归：独立报告保持各自目录节点、文书键与正文隔离，同报告多明细保持单节点且保留全部明细', async () => {
+    const apiResponse = {
+      data: {
+        documents: [
+          {
+            id: '2026-12-01 10:30:00::脑动脉CTA',
+            doc_id: '2026-12-01 10:30:00::脑动脉CTA',
+            doc_key: 'exam_item_report::2026-12-01 10:30:00::脑动脉CTA',
+            doc_type: 'exam_item_report',
+            type: 'exam_item_report',
+            source_table: 'exam_item_report',
+            document_id: '2026-12-01 10:30:00::脑动脉CTA',
+            document_title: '脑动脉CTA',
+            doc_name: '脑动脉CTA',
+            label: '脑动脉CTA',
+            record_time: '2026-12-01 10:30:00',
+            sort_time: '2026-12-01 10:30:00',
+            has_content: true,
+            content: '报告时间：2026-12-01 10:30:00\n检查项目：CTA\n检查所见：脑动脉合成所见。',
+          },
+          {
+            id: '2026-12-01 10:30:00::肾动脉CTA',
+            doc_id: '2026-12-01 10:30:00::肾动脉CTA',
+            doc_key: 'exam_item_report::2026-12-01 10:30:00::肾动脉CTA',
+            doc_type: 'exam_item_report',
+            type: 'exam_item_report',
+            source_table: 'exam_item_report',
+            document_id: '2026-12-01 10:30:00::肾动脉CTA',
+            document_title: '肾动脉CTA',
+            doc_name: '肾动脉CTA',
+            label: '肾动脉CTA',
+            record_time: '2026-12-01 10:30:00',
+            sort_time: '2026-12-01 10:30:00',
+            has_content: true,
+            content: '报告时间：2026-12-01 10:30:00\n检查项目：CTA\n检查所见：肾动脉合成所见。',
+          },
+          {
+            id: 'RPT_HEAD',
+            doc_id: 'RPT_HEAD',
+            doc_key: 'exam_item_report::RPT_HEAD',
+            doc_type: 'exam_item_report',
+            type: 'exam_item_report',
+            source_table: 'exam_item_report',
+            document_id: 'RPT_HEAD',
+            document_title: '头颅 CT 报告',
+            doc_name: '头颅 CT 报告',
+            label: '头颅 CT 报告',
+            record_time: '2026-12-02 09:00:00',
+            sort_time: '2026-12-02 09:00:00',
+            has_content: true,
+            content: '报告时间：2026-12-02 09:00:00\n检查项目：头颅 CT\n检查所见：头颅独立报告所见。',
+          },
+          {
+            id: 'RPT_CHEST',
+            doc_id: 'RPT_CHEST',
+            doc_key: 'exam_item_report::RPT_CHEST',
+            doc_type: 'exam_item_report',
+            type: 'exam_item_report',
+            source_table: 'exam_item_report',
+            document_id: 'RPT_CHEST',
+            document_title: '胸部 CT 报告',
+            doc_name: '胸部 CT 报告',
+            label: '胸部 CT 报告',
+            record_time: '2026-12-02 09:00:00',
+            sort_time: '2026-12-02 09:00:00',
+            has_content: true,
+            content: '报告时间：2026-12-02 09:00:00\n检查项目：胸部 CT\n检查所见：胸部独立报告所见。',
+          },
+          {
+            id: 'SYN_MULTI_1',
+            doc_id: 'SYN_MULTI_1',
+            doc_key: 'exam_item_report::SYN_MULTI_1',
+            doc_type: 'exam_item_report',
+            type: 'exam_item_report',
+            source_table: 'exam_item_report',
+            document_id: 'SYN_MULTI_1',
+            document_title: '胸部CT平扫等2项',
+            doc_name: '胸部CT平扫等2项',
+            label: '胸部CT平扫等2项',
+            record_time: '2026-12-03 10:00:00',
+            sort_time: '2026-12-03 10:00:00',
+            has_content: true,
+            content:
+              '报告时间：2026-12-03 10:00:00\n检查项目：胸部CT平扫\n检查所见：明细一胸部所见。\n检查项目：上腹部CT平扫\n检查所见：明细二上腹所见。',
+          },
+        ],
+      },
+    }
+
+    const normalized = normalizeEditableDocumentsResponse(apiResponse)
+    expect(new Set(normalized.documents.map((doc) => doc.key)).size).toBe(5)
+
+    const wrapper = mount(Workbench, {
+      props: {
+        providedDocuments: normalized.documents,
+        sourceView: 'current',
+        documentOnly: true,
+        issues: [],
+        visitId: 'SYN_VISIT_P1_P2',
+      },
+    })
+    await flushPromises()
+
+    const buttons = wrapper.findAll('button.record-document-item')
+    expect(buttons).toHaveLength(5)
+    expect(buttons.map((btn) => btn.get('strong').text().trim())).toEqual([
+      '脑动脉CTA',
+      '肾动脉CTA',
+      '头颅 CT 报告',
+      '胸部 CT 报告',
+      '胸部CT平扫等2项',
+    ])
+
+    // 逐一点开 P1 两份报告：各自只含本报告所见
+    await buttons[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-content-toolbar strong').text().trim()).toBe('脑动脉CTA')
+    expect(wrapper.get('.record-content-column').text()).toContain('脑动脉合成所见')
+    expect(wrapper.get('.record-content-column').text()).not.toContain('肾动脉合成所见')
+
+    await buttons[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-content-toolbar strong').text().trim()).toBe('肾动脉CTA')
+    expect(wrapper.get('.record-content-column').text()).toContain('肾动脉合成所见')
+    expect(wrapper.get('.record-content-column').text()).not.toContain('脑动脉合成所见')
+
+    // 逐一点开 P2 两份报告：各自只含本报告所见
+    await buttons[2].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-content-toolbar strong').text().trim()).toBe('头颅 CT 报告')
+    expect(wrapper.get('.record-content-column').text()).toContain('头颅独立报告所见')
+    expect(wrapper.get('.record-content-column').text()).not.toContain('胸部独立报告所见')
+
+    await buttons[3].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-content-toolbar strong').text().trim()).toBe('胸部 CT 报告')
+    expect(wrapper.get('.record-content-column').text()).toContain('胸部独立报告所见')
+    expect(wrapper.get('.record-content-column').text()).not.toContain('头颅独立报告所见')
+
+    // 同报告多明细保持单节点且保留全部明细所见
+    await buttons[4].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-content-toolbar strong').text().trim()).toBe('胸部CT平扫等2项')
+    expect(wrapper.get('.record-content-column').text()).toContain('明细一胸部所见')
+    expect(wrapper.get('.record-content-column').text()).toContain('明细二上腹所见')
+
+    wrapper.unmount()
+  })
 })

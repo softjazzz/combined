@@ -18,6 +18,7 @@ def test_exam_item_projection_preserves_report_linkage_and_display_name():
 
 def test_exam_item_report_projection_preserves_linkage_and_result_fields():
     available = {
+        "exam_no",
         "exam_id",
         "item_id",
         "item_no",
