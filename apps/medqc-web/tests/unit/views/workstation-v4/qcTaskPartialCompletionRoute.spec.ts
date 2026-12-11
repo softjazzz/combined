@@ -656,6 +656,31 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
           },
         }
       }
+      if (reqRecordRef === recordRefOf(82)) {
+        // 历史冻结规则范围缺失/损坏，展示受控“无法核验本轮规则范围”
+        return {
+          success: true,
+          data: {
+            state: 'technical_error',
+            reason_code: 'saved_record_scope_invalid',
+            data_origin: 'canonical_result_envelope',
+            job_id: reqJobId,
+            record_ref: reqRecordRef,
+            items: [],
+            expected_rule_count: 0,
+            execution_rule_count: 0,
+            result_rule_count: 0,
+            completed_rule_count: 0,
+            executable_result_count: 0,
+            paused_placeholder_count: 0,
+            confirmed_issue_count: 0,
+            is_complete: false,
+            execution_status: 'failed',
+            failed_rule_count: 0,
+            failed_rules: [],
+          },
+        }
+      }
       return {
         success: true,
         data: buildSyntheticCaseResult(reqJobId, reqRecordRef, {
@@ -688,6 +713,14 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(badge81.text()).toBe('结果异常，待核验')
     expect(badge81.text()).not.toBe('结果齐全')
     expect(badge81.classes()).toContain('mq-status--danger')
+
+    // 冻结规则范围缺失/损坏病例：显示“无法核验本轮规则范围”，绝不标为“结果齐全”
+    await wrapper.get('[data-testid="record-review-record-82"]').trigger('click')
+    await flushPromises()
+    const badge82 = wrapper.get('[data-testid="record-review-completeness-badge"]')
+    expect(badge82.text()).toBe('无法核验本轮规则范围')
+    expect(badge82.text()).not.toBe('结果齐全')
+    expect(badge82.classes()).toContain('mq-status--danger')
 
     wrapper.unmount()
   }, 20_000)

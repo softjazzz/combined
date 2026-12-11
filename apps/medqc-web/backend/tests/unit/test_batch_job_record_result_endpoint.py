@@ -498,7 +498,10 @@ async def test_batch_job_record_result_customer_text_filter_matches_latest_singl
     filters = {
         "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
         "rule_set_version": RULE_SET_VERSION,
-        "selected_rule_ids": [rule_id],
+        "rule_ids": [rule_id],
+        "scoped_customer_rule_ids": [rule_id],
+        "paused_customer_rule_ids": [],
+        "gate_only_customer_rule_ids": [],
         "record_refs": [
             {"institute_id": ref.institute_id, "patient_id": ref.patient_id, "visit_id": ref.visit_id}
         ],
@@ -781,7 +784,10 @@ async def test_batch_job_record_result_rejects_duplicate_conflicting_rule_as_inc
     filters = {
         "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
         "rule_set_version": RULE_SET_VERSION,
-        "selected_rule_ids": [rule_a, rule_b],
+        "rule_ids": [rule_a, rule_b],
+        "scoped_customer_rule_ids": [rule_a, rule_b],
+        "paused_customer_rule_ids": [],
+        "gate_only_customer_rule_ids": [],
         "record_refs": [
             {"institute_id": ref.institute_id, "patient_id": ref.patient_id, "visit_id": ref.visit_id}
         ],
@@ -987,6 +993,29 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
             filters={**base_filters, "record_rule_map": {ref.as_key(): allowed_1_enabled}},
             items=items_32,
         )
+        # 4. 历史冻结规则清单完全缺失（移除 scoped_customer_rule_ids / rule_ids / paused / gate_only）
+        _insert_case(
+            conn,
+            job_id="job-scope-missing-list",
+            filters={
+                "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                "rule_set_version": RULE_SET_VERSION,
+                "record_refs": base_filters["record_refs"],
+            },
+            items=items_83,
+        )
+        # 5. 顶层冻结规则清单类型非法（rule_ids 为非列表字符串）
+        _insert_case(
+            conn,
+            job_id="job-scope-corrupt-rule-ids",
+            filters={
+                "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                "rule_set_version": RULE_SET_VERSION,
+                "rule_ids": "LX0609-01-01-01",
+                "record_refs": base_filters["record_refs"],
+            },
+            items=items_83,
+        )
 
     service = CustomQCWorkspaceService.__new__(CustomQCWorkspaceService)
     service._batch_job_table = jobs_table
@@ -1023,6 +1052,18 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
     assert d_exact["expected_rule_count"] == 32
     assert d_exact["result_rule_count"] == 32
     assert d_exact["unexpected_rule_ids"] == []
+
+    # 缺失冻结规则清单与非法 rule_ids 类型均必须返回受控失败，绝不用当前目录补出 85
+    for bad_job_id in ("job-scope-missing-list", "job-scope-corrupt-rule-ids"):
+        resp_bad = await qc_sichuan.get_workspace_batch_job_record_result(
+            request=_request(bad_job_id), job_id=bad_job_id, record_ref=rref, current_user=manager,
+        )
+        d_bad = resp_bad["data"]
+        assert d_bad["state"] == "technical_error"
+        assert d_bad["reason_code"] == "saved_record_scope_invalid"
+        assert d_bad["is_complete"] is False
+        assert d_bad["expected_rule_count"] == 0
+        assert d_bad["items"] == []
 
 
 @pytest.mark.asyncio
@@ -1226,6 +1267,27 @@ async def test_batch_job_record_result_validates_resume_scope_and_reads_aggregat
     ]
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
     manager = {"id": "manager-1", "roles": ["qc_manager"], "is_demo_account": False}
+
+    # 按页面真实打开顺序：先读已完成聚合子任务的批任务详情返回 200（不再 409），再点开单病例
+    c1_detail = await qc_sichuan.get_workspace_batch_job(
+        request=_request("child-1-detail"), job_id="child-1", current_user=manager,
+    )
+    assert c1_detail["success"] is True
+    assert c1_detail["data"]["id"] == "child-1"
+    assert c1_detail["data"]["status"] == "completed"
+
+    c2_detail = await qc_sichuan.get_workspace_batch_job(
+        request=_request("child-2-detail"), job_id="child-2", current_user=manager,
+    )
+    assert c2_detail["success"] is True
+    assert c2_detail["data"]["id"] == "child-2"
+
+    # 父子归属错配的子任务在批详情入口同样被拒绝（409），避免越界展示
+    with pytest.raises(HTTPException) as bad_parent_detail:
+        await qc_sichuan.get_workspace_batch_job(
+            request=_request("child-bad-detail"), job_id="child-bad-parent", current_user=manager,
+        )
+    assert bad_parent_detail.value.status_code == 409
 
     # 同一父任务下两个子任务分别读回各自病例
     c1_resp = await qc_sichuan.get_workspace_batch_job_record_result(

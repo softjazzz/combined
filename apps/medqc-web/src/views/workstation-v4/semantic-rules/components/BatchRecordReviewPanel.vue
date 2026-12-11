@@ -412,12 +412,23 @@ const activeRecordStatusBadge = computed(() => {
     }
   }
   const state = String(r.state || '').trim().toLowerCase()
+  const reasonCode = String(r.reason_code || '').trim().toLowerCase()
   const failureStage = String(r.failure_stage || '').trim().toLowerCase()
   const execStatus = String(r.execution_status || '').trim().toLowerCase()
   const hasConflict = Array.isArray(r.conflicting_rule_ids) && r.conflicting_rule_ids.length > 0
   if (state === 'technical_error' && failureStage === 'material_capture') {
     return {
       label: '资料准备失败',
+      statusClass: 'mq-status--danger',
+      cardClass: 'record-review__job-summary--failed',
+    }
+  }
+  if (
+    state === 'technical_error' &&
+    (reasonCode === 'saved_record_scope_invalid' || reasonCode === 'saved_record_scope_mismatch')
+  ) {
+    return {
+      label: '无法核验本轮规则范围',
       statusClass: 'mq-status--danger',
       cardClass: 'record-review__job-summary--failed',
     }

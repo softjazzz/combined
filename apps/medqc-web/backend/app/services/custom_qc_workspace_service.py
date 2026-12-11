@@ -6766,10 +6766,11 @@ class CustomQCWorkspaceService:
                 if _safe_text(rule_id)
                 and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
-        except ValueError as exc:
+        except ValueError:
             expected_rules = []
-            if str(exc) == "saved_record_scope_invalid":
-                scope_error = "saved_record_scope_invalid"
+            scope_error = "saved_record_scope_invalid"
+        if not expected_rules and not scope_error:
+            scope_error = "saved_record_scope_invalid"
 
         paused_or_gate_ids = {
             _safe_text(rule_id).upper()
@@ -6986,15 +6987,6 @@ class CustomQCWorkspaceService:
                     **(_safe_failed_task_diagnostic(failure_by_rule[rule_id]) if rule_id in failure_by_rule else {}),
                 }
                 for rule_id in failed_rule_ids
-            ]
-
-        if not expected_rules:
-            expected_rules = [
-                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                for item in load_luxian_0609_rules()
-                if _safe_text(item.get("rule_id") or item.get("rule_code"))
-                and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
 
         items = _project_luxian_0609_single_record_items(
