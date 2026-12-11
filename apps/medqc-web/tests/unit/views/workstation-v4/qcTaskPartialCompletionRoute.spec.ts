@@ -997,6 +997,8 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
             rule_id: 'LX0609-08-02-02',
             reason_code: 'model_invalid_output',
             error_category: 'model_output',
+            error_phase: 'evaluate_document',
+            retryable: false,
           },
         ],
       }),
