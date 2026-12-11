@@ -1085,7 +1085,8 @@ async def execute_antimicrobial_family(
                 if outcome[2] is not None:
                     display.append((rule_id, outcome[2]))
                 selected_antimicrobial_evidence_rows.extend(outcome[3])
-            elif not rule_antimicrobial_orders:
+            elif rule_id != "LX0609-05-01-04" and not rule_antimicrobial_orders:
+                # 05-01-04 触发只认本轮有效的重点抗菌药专用目录，不得被通用 ANTIMICROBIALS 提前短路。
                 final_state, reason_code = "not_applicable", "trigger_absent_complete"
             elif rule_id == "LX0609-05-01-03":
                 # 客户确认口径（2026-10-20），基线055：按客户允许的计划开始/开医嘱时间起算，
