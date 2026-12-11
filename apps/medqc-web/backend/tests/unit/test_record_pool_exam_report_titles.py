@@ -586,3 +586,71 @@ def test_shared_exam_id_with_distinct_report_numbers_preserves_own_title_and_lin
             assert "胸部合成所见" not in by_id["RPT_HEAD"]["content"]
             assert "胸部合成所见" in by_id["RPT_CHEST"]["content"]
             assert "头颅合成所见" not in by_id["RPT_CHEST"]["content"]
+
+
+def test_shared_exam_id_with_partial_exam_items_does_not_borrow_mismatched_item_key(
+    projected_record_pool,
+):
+    """P2 补洞回归：同 exam_id 下项目表仅有一条 I1->Head CT 时，带明确项目键 I2 的 OTHER 报告不得借用 Head CT。"""
+    rows, client = projected_record_pool
+    rows["exam_item"] = [
+        {**IDENTITY, "exam_id": "SYN_SHARED_PARTIAL", "item_id": "I1", "item_name": "Head CT"},
+    ]
+    rows["exam_item_report"] = [
+        _make_exam_row(
+            document_id="SYN_PARTIAL_DOC_1",
+            exam_id="SYN_SHARED_PARTIAL",
+            exam_no="HEAD",
+            item_id="I1",
+            item_name="",
+            document_title="",
+            description="HEAD 报告合成所见",
+            impression="HEAD 报告合成结论",
+        ),
+        _make_exam_row(
+            document_id="SYN_PARTIAL_DOC_2",
+            exam_id="SYN_SHARED_PARTIAL",
+            exam_no="OTHER",
+            item_id="I2",
+            item_name="",
+            document_title="",
+            description="OTHER 报告合成所见",
+            impression="OTHER 报告合成结论",
+        ),
+    ]
+
+    exam_docs, exam_tree_nodes = _fetch_current_exam_payload(client)
+
+    assert len(exam_docs) == 2
+    assert len(exam_tree_nodes) == 2
+    by_id = {doc["document_id"]: doc for doc in exam_docs}
+    tree_by_id = {node["document_id"]: node for node in exam_tree_nodes}
+
+    assert set(by_id) == {"HEAD", "OTHER"}
+    assert by_id["HEAD"]["doc_key"] == "exam_item_report::HEAD"
+    assert by_id["OTHER"]["doc_key"] == "exam_item_report::OTHER"
+
+    assert by_id["HEAD"]["document_title"] == "Head CT"
+    assert by_id["HEAD"]["label"] == "Head CT"
+    assert tree_by_id["HEAD"]["title"] == "Head CT"
+    assert "检查项目：Head CT" in by_id["HEAD"]["content"]
+    assert "HEAD 报告合成所见" in by_id["HEAD"]["content"]
+
+    assert by_id["OTHER"]["document_title"] == "检查报告"
+    assert by_id["OTHER"]["label"] == "检查报告"
+    assert tree_by_id["OTHER"]["title"] == "检查报告"
+    assert by_id["OTHER"]["report_items"][0]["item_name"] == ""
+    assert "Head CT" not in by_id["OTHER"]["content"]
+    assert "OTHER 报告合成所见" in by_id["OTHER"]["content"]
+
+    # OTHER 自带具体标题但项目键 I2 仍未命中项目表时，保留本报告标题且正文不借用 Head CT。
+    rows["exam_item_report"][1]["document_title"] = "腹部超声报告"
+    docs_named, nodes_named = _fetch_current_exam_payload(client)
+    named_other = next(doc for doc in docs_named if doc["document_id"] == "OTHER")
+    named_other_node = next(node for node in nodes_named if node["document_id"] == "OTHER")
+    assert named_other["document_title"] == "腹部超声报告"
+    assert named_other["label"] == "腹部超声报告"
+    assert named_other_node["title"] == "腹部超声报告"
+    assert named_other["report_items"][0]["item_name"] == ""
+    assert "Head CT" not in named_other["content"]
+    assert "OTHER 报告合成所见" in named_other["content"]

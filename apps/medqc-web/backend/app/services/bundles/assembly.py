@@ -2313,7 +2313,12 @@ def _build_grouped_exam_reports(
             )
             row_item_id = _first_report_value(row, fields=("item_id", "item_no"))
             linked_exam_item = exam_items_by_identity.get((row_exam_id, row_item_id), {})
-            if not linked_exam_item and len(exam_items_by_exam_id.get(row_exam_id, [])) == 1:
+            if (
+                not linked_exam_item
+                and not row_item_id
+                and exam_id_group_counts.get(row_exam_id, 0) == 1
+                and len(exam_items_by_exam_id.get(row_exam_id, [])) == 1
+            ):
                 linked_exam_item = exam_items_by_exam_id[row_exam_id][0]
             if linked_exam_item:
                 linked_exam_items.append(linked_exam_item)
@@ -2356,13 +2361,20 @@ def _build_grouped_exam_reports(
                 result_lines.append(f"检查结论：{item['impression']}")
             if item["recommendation"]:
                 result_lines.append(f"检查建议：{item['recommendation']}")
-        # 仅将关联到本报告明细的 exam_item 用于补名；同 exam_id 存在多份独立报告时不跨报告借用全表项目。
+        # 仅将关联到本报告明细的 exam_item 用于补名；同 exam_id 存在多份独立报告或明细带明确项目键未命中时不借用。
+        has_explicit_row_item_keys = any(
+            _first_report_value(row, fields=("item_id", "item_no")) for row in rows
+        )
         title_exam_items = (
             linked_exam_items
             if linked_exam_items
             else (
                 sorted(matched_exam_items, key=_report_item_sort_key)
-                if matched_exam_id and exam_id_group_counts[matched_exam_id] == 1
+                if (
+                    matched_exam_id
+                    and exam_id_group_counts[matched_exam_id] == 1
+                    and not has_explicit_row_item_keys
+                )
                 else []
             )
         )
