@@ -1206,3 +1206,144 @@ async def test_06_03_02_all_formal_all_running_pending_and_discharge_gaps() -> N
     )
     assert (r_conf.final_state.value, r_conf.reason_code) == ("data_gap", "association_failed")
     assert "仍在待报" not in f_conf["findings"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("master_present", [True, False])
+async def test_06_01_03_same_modality_unlinked_ct_order_not_swallowed_by_ct_report(
+    master_present: bool,
+) -> None:
+    """Codex P1 反例：无医嘱关联键的胸部 CT 正式报告 + 独立编号状态为“执行”的腹部 CT 医嘱，不得因同属 CT 吞掉医嘱。"""
+    abdomen_ct_order = {
+        "order_id": "ORD-CT-ABD",
+        "order_name": "腹部CT平扫",
+        "order_status": "执行",
+        "prescribed_datetime": "2026-06-03 08:30:00",
+    }
+    chest_ct_report = _ct_report_1(order_id="")
+    rows: dict[str, tuple[dict[str, Any], ...]] = {
+        ORDER_SOURCE: (abdomen_ct_order,),
+        "exam_item_report": (chest_ct_report,),
+    }
+    unavailable: frozenset[str] = frozenset()
+    if master_present:
+        rows["exam_master"] = ({**_ct_master_1(), "order_id": ""},)
+    else:
+        unavailable = frozenset({"exam_master"})
+
+    reduced, final = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source=rows,
+        unavailable_sources=unavailable,
+    )
+    assert (reduced.final_state.value, reduced.reason_code) == ("data_gap", "required_field_missing")
+    assert (final["status"], final["reason_code"]) == ("data_gap", "required_field_missing")
+    event_results = final["customer_display_facts"]["event_results"]
+    assert [(ev["event_status"], ev["issue_kind"]) for ev in event_results] == [
+        ("compliant", "report_present"),
+        ("data_gap", "execution_unconfirmed"),
+    ]
+    assert "均找到" not in final["findings"]
+    assert "1次" not in final["findings"]
+    assert "2次" not in final["findings"]
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_exam_master_truncated_or_unproven_blocks_compliance_even_when_report_and_order_complete() -> None:
+    """Codex P1 反例：exam_master 真实截断（或覆盖未知）时，即使医嘱完整零行且报告完整有正式 CT 报告，也绝不得判合规。"""
+    rows = {
+        ORDER_SOURCE: (),
+        "exam_master": (_ct_master_1(),),
+        "exam_item_report": (_ct_report_1(),),
+    }
+    # 1. exam_master 真实截断 -> data_gap / source_truncated
+    r_trunc, f_trunc = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source=rows,
+        truncated_sources=frozenset({"exam_master"}),
+    )
+    assert (r_trunc.final_state.value, r_trunc.reason_code) == ("data_gap", "source_truncated")
+    assert (f_trunc["status"], f_trunc["reason_code"]) == ("data_gap", "source_truncated")
+    assert f_trunc["customer_display_facts"]["review_scope_complete"] is False
+    assert "均找到" not in f_trunc["findings"]
+
+    # 2. exam_master 存在但覆盖未知 -> data_gap / source_readiness_unproven
+    r_unk, f_unk = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source=rows,
+        scopes_by_source={
+            ORDER_SOURCE: _scope_entry(status="empty_unconfirmed", can_judge=True, row_count=0),
+            "exam_master": _scope_entry(status="available", can_judge=False, row_count=1),
+            "exam_item_report": _scope_entry(status="available", can_judge=True, row_count=1),
+        },
+    )
+    assert (r_unk.final_state.value, r_unk.reason_code) == ("data_gap", "source_readiness_unproven")
+    assert (f_unk["status"], f_unk["reason_code"]) == ("data_gap", "source_readiness_unproven")
+    assert f_unk["customer_display_facts"]["review_scope_complete"] is False
+    assert "均找到" not in f_unk["findings"]
+
+
+@pytest.mark.asyncio
+async def test_06_03_02_single_culture_order_with_two_distinct_test_ids_stays_compliant() -> None:
+    """Codex P2 对照：一条培养医嘱对应两个不同 test_id 且各有同键正式报告，保留原有整例合规结论，不受影像歧义判断影响。"""
+    rows = {
+        ORDER_SOURCE: (
+            {
+                "order_id": "ORD-CU-PAIR",
+                "order_name": "血培养套瓶+药敏",
+                "order_type": "检验",
+                "order_status": "已完成",
+                "performed_datetime": "2026-06-02 09:00:00",
+            },
+        ),
+        "labtest_master": (
+            {
+                "test_id": "LAB-CU-AEROBIC",
+                "order_id": "ORD-CU-PAIR",
+                "labtest_subject": "需氧血培养",
+                "specimen_collection_datetime": "2026-06-02 09:10:00",
+                "report_datetime": "2026-06-03 14:00:00",
+                "report_status": "已审核",
+            },
+            {
+                "test_id": "LAB-CU-ANAEROBIC",
+                "order_id": "ORD-CU-PAIR",
+                "labtest_subject": "厌氧血培养",
+                "specimen_collection_datetime": "2026-06-02 09:10:00",
+                "report_datetime": "2026-06-03 14:30:00",
+                "report_status": "已审核",
+            },
+        ),
+        "labtest_item_report": (
+            {
+                "test_id": "LAB-CU-AEROBIC",
+                "order_id": "ORD-CU-PAIR",
+                "labtest_subject": "需氧血培养",
+                "lab_item_name": "血培养",
+                "result": "未见致病菌生长",
+                "report_datetime": "2026-06-03 14:00:00",
+                "report_status": "已审核",
+            },
+            {
+                "test_id": "LAB-CU-ANAEROBIC",
+                "order_id": "ORD-CU-PAIR",
+                "labtest_subject": "厌氧血培养",
+                "lab_item_name": "血培养",
+                "result": "未见致病菌生长",
+                "report_datetime": "2026-06-03 14:30:00",
+                "report_status": "已审核",
+            },
+        ),
+    }
+    reduced, final = await _run_end_to_end(
+        CULTURE_RULE, rows_by_source=rows, horizon=HORIZON_DISCHARGE
+    )
+    assert (reduced.final_state.value, reduced.reason_code) == ("compliant", "requirement_satisfied")
+    assert (final["status"], final["reason_code"]) == ("compliant", "requirement_satisfied")
+    facts = final["customer_display_facts"]
+    assert facts["event_count"] == 2
+    assert [(ev["event_status"], ev["issue_kind"]) for ev in facts["event_results"]] == [
+        ("compliant", "report_present"),
+        ("compliant", "report_present"),
+    ]
+    assert final["findings"] == "已核对2次微生物培养检查，均找到可读取的对应报告。"

@@ -43,8 +43,6 @@ ISSUE_KINDS = frozenset({
 })
 HORIZON_SOURCE = "evaluation_context.horizon"
 _IMAGING = re.compile(r"(?<![A-Za-z])(?:CT|MRI)(?![A-Za-z])|计算机断层|磁共振|核磁", re.I)
-_CT_MODALITY = re.compile(r"(?<![A-Za-z])CT(?![A-Za-z])|计算机断层", re.I)
-_MRI_MODALITY = re.compile(r"(?<![A-Za-z])MRI(?![A-Za-z])|磁共振|核磁", re.I)
 _SUPPLY = re.compile(r"胶片|光盘|耗材|打印|刻录")
 _EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
 _PERFORMED = frozenset({"已执行", "已完成", "完成", "已报告", "已审核", "已发布", "performed", "completed", "final", "finalized", "reported", "released"})
@@ -132,22 +130,6 @@ def _identity_state(family: str, value: str) -> str:
 def _modality_identity(value: Any) -> str | None:
     """只归一化结构化模态整值；类别和未知值不作检查模态推断。"""
     return {"CT": "CT", "MR": "MRI", "MRI": "MRI", "US": "US", "DR": "DR"}.get(_norm(value).upper())
-
-
-def _exam_modalities(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> frozenset[str]:
-    """提取检查行明确声明的 CT/MRI 模态，仅用于区分不兼容模态，不用于猜配关联。"""
-    found: set[str] = set()
-    for _, row in rows:
-        for field in ("modality", "exam_type"):
-            modality = _modality_identity(row.get(field))
-            if modality in {"CT", "MRI"}:
-                found.add(modality)
-        text = _norm(_names(row))
-        if _CT_MODALITY.search(text):
-            found.add("CT")
-        if _MRI_MODALITY.search(text):
-            found.add("MRI")
-    return frozenset(found)
 
 
 def _identity_conflicts(
@@ -295,7 +277,8 @@ class HandbookLedger:
         required = FAMILY_SOURCES[family] if family == "exam" else RULE_SOURCES[rule_id]
         if (
             family == "exam"
-            and not self.sources["exam_master"].complete
+            and self.sources["exam_master"].unavailable
+            and not self.sources["exam_master"].truncated
             and self.sources["exam_item_report"].complete
             and self.sources[ORDER_SOURCE].complete
             and any(
@@ -427,42 +410,26 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             master_rows, linked, valid_reports, performed, formal_report_present, excluded,
             not key.startswith("missing:") and not unresolved,
         ))
-    ambiguous_order_ids = {oid for oid, keys in order_event_keys.items() if len(keys) > 1}
-    if ambiguous_order_ids:
-        events = [
-            HandbookEvent(
-                ev.family, ev.key, ev.name, ev.rows, ev.orders, ev.reports,
-                ev.performed, ev.formal_report_present, ev.excluded,
-                False if any(clean(row.get("order_id")) in ambiguous_order_ids for _, row in ev.orders) else ev.association_resolved,
-            )
-            for ev in events
-        ]
-    # 仅冻结循环前已由目标主表/报告生成的事件，避免非目标报告或循环内追加的医嘱吞掉后续医嘱。
+    if family == "exam":
+        ambiguous_order_ids = {oid for oid, keys in order_event_keys.items() if len(keys) > 1}
+        if ambiguous_order_ids:
+            events = [
+                HandbookEvent(
+                    ev.family, ev.key, ev.name, ev.rows, ev.orders, ev.reports,
+                    ev.performed, ev.formal_report_present, ev.excluded,
+                    False if any(clean(row.get("order_id")) in ambiguous_order_ids for _, row in ev.orders) else ev.association_resolved,
+                )
+                for ev in events
+            ]
+    # 仅冻结循环前已由目标主表/报告生成的事件，不凭模态/名称猜配或跳过无可信关联键的医嘱。
     target_record_events = tuple(events)
-    unlinked_target_exam_events = tuple(
-        ev for ev in target_record_events
-        if family == "exam" and not ev.orders and not ev.excluded
-    )
-    has_unlinked_exam_record = bool(unlinked_target_exam_events)
-    unlinked_exam_modalities = frozenset(
-        modality
-        for ev in unlinked_target_exam_events
-        for modality in _exam_modalities((*ev.rows, *ev.reports))
+    has_unlinked_exam_record = family == "exam" and any(
+        not ev.orders and not ev.excluded for ev in target_record_events
     )
     for order_id in sorted(set(orders) - used_orders):
         rows = tuple(orders[order_id])
         performed = any(_performed(row) for _, row in rows)
         excluded = all(_EXCLUDED.search(_status(row)) for _, row in rows) and not performed
-        if (
-            family == "exam"
-            and not performed
-            and not excluded
-            and unlinked_target_exam_events
-            and bool(_exam_modalities(rows) & unlinked_exam_modalities)
-        ):
-            # 两套系统没有已验证外键时，同模态且未证实执行的未配对医嘱不重复制造缺报告事件；
-            # 非目标报告（如彩超）不在 unlinked_target_exam_events 内，不同模态医嘱也不被跳过。
-            continue
         ambiguous_against_unlinked_record = family == "exam" and performed and has_unlinked_exam_record
         events.append(HandbookEvent(
             family, f"order:{order_id}", _names(rows[0][1])[:200], (), rows, (),

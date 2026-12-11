@@ -21,7 +21,7 @@ def _pacs_rows():
     }
 
 
-@pytest.mark.parametrize("order_state", ["complete", "unavailable", "error", "truncated"])
+@pytest.mark.parametrize("order_state", ["unavailable", "error", "truncated"])
 def test_pacs_report_does_not_require_available_his_order_source(order_state):
     result, _, _ = _evaluate(CT_RULE, rows=_pacs_rows(), source_states={ORDER: order_state})
     assert result.status == "compliant"
@@ -29,8 +29,18 @@ def test_pacs_report_does_not_require_available_his_order_source(order_state):
     assert result.display_facts["review_scope_complete"] is True
 
 
+def test_pacs_report_with_unlinked_his_order_preserves_both_facts():
+    result, _, _ = _evaluate(CT_RULE, rows=_pacs_rows(), source_states={ORDER: "complete"})
+    assert result.status == "data_gap"
+    assert [(item["event_status"], item["issue_kind"]) for item in result.display_facts["event_results"]] == [
+        ("compliant", "report_present"),
+        ("data_gap", "execution_unconfirmed"),
+    ]
+
+
 def test_distinct_repeated_pacs_reports_keep_separate_events():
     rows = _pacs_rows()
+    rows[ORDER] = ()
     rows["exam_master"] += ({"exam_id": "PACS-2", "order_id": "HIS-UNKNOWN", "exam_name": "头颅CT", "exam_time": "2026-09-02 09:00:00"},)
     rows["exam_item_report"] += ({"exam_id": "PACS-2", "item_name": "头颅CT", "report_time": "2026-09-02 10:00:00", "description": "检查报告内容。"},)
     result, _, _ = _evaluate(CT_RULE, rows=rows)
