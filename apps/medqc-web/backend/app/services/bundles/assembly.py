@@ -2127,10 +2127,27 @@ def _infer_exam_report_subject_from_department(value: Any) -> str:
     return ""
 
 
+_GENERIC_EXAM_REPORT_TITLES: frozenset[str] = frozenset({
+    "检查明细",
+    "检查结果",
+    "检查报告",
+    "检查",
+})
+
+
+def _first_concrete_exam_name(*rows: dict[str, Any], fields: tuple[str, ...]) -> str:
+    for row in rows:
+        for field_name in fields:
+            value = _normalize_text(row.get(field_name))
+            if value and value not in _GENERIC_EXAM_REPORT_TITLES:
+                return value
+    return ""
+
+
 def _infer_exam_report_subject_from_items(rows: list[dict[str, Any]]) -> str:
     item_names: list[str] = []
     for row in rows:
-        item_name = _first_report_value(
+        item_name = _first_concrete_exam_name(
             row,
             fields=("item_name", "exam_name", "exam_item_name"),
         )
@@ -2151,6 +2168,33 @@ def _build_exam_report_title(subject: str) -> str:
     return "检查报告" if subject == "检查" else f"{subject}检查报告"
 
 
+def _resolve_grouped_exam_report_title(
+    rows: list[dict[str, Any]],
+    matched_master: dict[str, Any],
+    matched_exam_items: list[dict[str, Any]],
+) -> str:
+    # 优先直接使用报告明细/项目表中的具体项目名（含多明细去重汇总），避免重复追加“检查报告”。
+    concrete_subject = (
+        _infer_exam_report_subject_from_items(rows)
+        or _infer_exam_report_subject_from_items(matched_exam_items)
+        or _first_concrete_exam_name(
+            *rows,
+            matched_master,
+            fields=("document_title", "exam_name", "exam_item_name", "item_name"),
+        )
+    )
+    if concrete_subject:
+        return concrete_subject
+    fallback_subject = _first_report_value(*rows, matched_master, fields=("exam_type",))
+    if not fallback_subject:
+        fallback_subject = _infer_exam_report_subject_from_department(
+            _first_report_value(*rows, matched_master, fields=("performed_dept",))
+        )
+    if not fallback_subject:
+        return "检查报告"
+    return _build_exam_report_title(fallback_subject)
+
+
 def _build_grouped_exam_reports(
     master_rows: list[dict[str, Any]],
     exam_item_rows: list[dict[str, Any]],
@@ -2162,7 +2206,7 @@ def _build_grouped_exam_reports(
             row,
             # 与检验相同，exam_no 是报告级编号；exam_id 仅作为缺号回退。
             id_fields=("exam_no", "exam_id"),
-            fallback_title_fields=("document_title", "exam_name", "exam_item_name"),
+            fallback_title_fields=("item_name", "exam_name", "exam_item_name", "document_title"),
             row_index=row_index,
         )
         grouped.setdefault(group_key, (report_id, []))[1].append(row)
@@ -2213,22 +2257,7 @@ def _build_grouped_exam_reports(
             fields=("exam_id", "exam_no"),
         )
         matched_exam_items = exam_items_by_exam_id.get(matched_exam_id, [])
-        subject = _first_report_value(
-            first,
-            matched_master,
-            fields=("document_title", "exam_name", "exam_item_name", "item_name"),
-        )
-        if not subject or subject in {"检查明细", "检查结果", "检查报告"}:
-            subject = _infer_exam_report_subject_from_items(matched_exam_items)
-        if not subject:
-            subject = _first_report_value(first, matched_master, fields=("exam_type",))
-        if not subject:
-            subject = _infer_exam_report_subject_from_department(
-                _first_report_value(first, matched_master, fields=("performed_dept",))
-            )
-        if not subject:
-            subject = "检查"
-        title = _build_exam_report_title(subject)
+        title = _resolve_grouped_exam_report_title(rows, matched_master, matched_exam_items)
         report_time = _first_report_value(
             first,
             matched_master,
@@ -2256,7 +2285,7 @@ def _build_grouped_exam_reports(
                 "item_name": _first_report_value(
                     row,
                     linked_exam_item,
-                    fields=("exam_name", "exam_item_name", "item_name"),
+                    fields=("item_name", "exam_name", "exam_item_name"),
                 ),
                 "findings": _first_report_value(
                     row,

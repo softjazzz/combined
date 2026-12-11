@@ -6,28 +6,54 @@ import {
 } from '../medicalDocumentTaxonomy'
 
 describe('resolveMedicalDocumentTitle', () => {
-  it.each(['CT检查报告', '核磁共振检查报告', '心电图检查报告'])(
-    '文书树保留检查报告的明确类型标题：%s',
+  it.each([
+    'CT检查报告',
+    '核磁共振检查报告',
+    '心电图检查报告',
+    '经皮动静脉造影术(检查)',
+    '腰椎MRI平扫',
+    '头颅MR平扫',
+    'CTA',
+    '胸部CT平扫等2项',
+  ])(
+    '文书树保留检查报告的具体项目标题：%s',
     (documentTitle) => {
       expect(
         resolveMedicalDocumentTitle({
+          doc_type: 'exam_item_report',
           document_type: 'exam_item_report',
           source_table: 'exam_item_report',
           document_title: documentTitle,
+          label: documentTitle,
         }),
       ).toBe(documentTitle)
     },
   )
 
-  it('普通检查报告仍使用既有类型名称', () => {
+  it('通用 exam_report 类型标签不覆盖具体检查项目标题', () => {
     expect(
       resolveMedicalDocumentTitle({
-        document_type: 'exam_item_report',
-        source_table: 'exam_item_report',
-        document_title: '检查报告',
+        type: 'exam_report',
+        doc_type: 'exam_item_report',
+        document_title: '经皮动静脉造影术(检查)',
+        label: '经皮动静脉造影术(检查)',
       }),
-    ).toBe('检查报告')
+    ).toBe('经皮动静脉造影术(检查)')
   })
+
+  it.each(['检查报告', '', '   ', 'exam_item_report'])(
+    '检查报告无具体项目名时回退为“检查报告”：%s',
+    (documentTitle) => {
+      expect(
+        resolveMedicalDocumentTitle({
+          doc_type: 'exam_item_report',
+          document_type: 'exam_item_report',
+          source_table: 'exam_item_report',
+          document_title: documentTitle,
+        }),
+      ).toBe('检查报告')
+    },
+  )
 })
 
 describe('结构化文书类型目录', () => {
