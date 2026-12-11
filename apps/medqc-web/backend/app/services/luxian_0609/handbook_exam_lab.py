@@ -272,14 +272,21 @@ class HandbookLedger:
 
     def _required_sources(self, rule_id: str) -> tuple[str, ...]:
         family = REPORT_RULES[rule_id]
-        # 影像报告完整性以 PACS 检查与报告为依据，HIS 医嘱不是必需来源。
+        # 影像报告完整性优先以 PACS 检查主表与报告为依据；主表缺失时仅在
+        # 报告表与检查医嘱表均完整、能列全已执行目标事件时，才不强制要求主表。
         required = FAMILY_SOURCES[family] if family == "exam" else RULE_SOURCES[rule_id]
-        if family == "exam" and self.sources["exam_item_report"].complete and any(
-            target_name("exam", _names(row)) for _, row in self.sources["exam_item_report"].rows
+        if (
+            family == "exam"
+            and self.sources["exam_master"].unavailable
+            and not self.sources["exam_master"].truncated
+            and self.sources["exam_item_report"].complete
+            and self.sources[ORDER_SOURCE].complete
+            and any(
+                target_name("exam", _names(row))
+                for _, row in self.sources["exam_item_report"].rows
+            )
         ):
-            # 已有正式报告独立成事件，不要求另一系统的检查主表已接入。
-            # 仅报告观察范围可用，不声明未见报告的检查已经完整。
-            required = ("exam_item_report",)
+            required = ("exam_item_report", ORDER_SOURCE)
         return required
 
     def complete(self, rule_id: str) -> bool:
@@ -344,13 +351,15 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
         for ref, row in sources[source].rows:
             destination.setdefault(clean(row.get(business_key)) or f"missing:{ref}", []).append((ref, row))
     used_orders: set[str] = set()
+    order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
     for key in sorted(set(masters) | set(reports)):
         master_rows = tuple(masters.get(key, ()))
         report_rows = tuple(reports.get(key, ()))
         linked_ids: set[str] = set()
         unresolved = False
-        for _, row in master_rows:
+        linkage_rows = (*master_rows, *report_rows) if family == "exam" else master_rows
+        for _, row in linkage_rows:
             if family == "exam":
                 ids = resolve_exam_master_order_ids(row, known_order_ids=tuple(orders))
             else:
@@ -370,10 +379,17 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             family, all_rows, report_refs=frozenset(ref for ref, _ in report_rows),
         )
         used_orders.update(linked_ids)
+        for oid in linked_ids:
+            order_event_keys.setdefault(oid, set()).add(key)
         # 一个业务键可以有多条明细和重复导入；不同检查仍由业务键分开。
         # 多个不相同的原始医嘱号不能被静默合并，显式 ^ 合并键由既有函数验证。
         raw_order_ids = {clean(row.get("order_id")) for _, row in master_rows if clean(row.get("order_id"))}
         if family != "exam" and len(raw_order_ids) > 1 and "^" not in key:
+            unresolved = True
+        raw_exam_order_ids = {clean(row.get("order_id")) for _, row in linkage_rows if clean(row.get("order_id"))}
+        if family == "exam" and "^" not in key and (
+            len(linked_ids) > 1 or (bool(linked_ids) and len(raw_exam_order_ids) > 1)
+        ):
             unresolved = True
         if any(len({_names(row) for _, row in orders[oid]}) > 1 for oid in linked_ids):
             unresolved = True
@@ -394,18 +410,33 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             master_rows, linked, valid_reports, performed, formal_report_present, excluded,
             not key.startswith("missing:") and not unresolved,
         ))
+    if family == "exam":
+        ambiguous_order_ids = {oid for oid, keys in order_event_keys.items() if len(keys) > 1}
+        if ambiguous_order_ids:
+            events = [
+                HandbookEvent(
+                    ev.family, ev.key, ev.name, ev.rows, ev.orders, ev.reports,
+                    ev.performed, ev.formal_report_present, ev.excluded,
+                    False if any(clean(row.get("order_id")) in ambiguous_order_ids for _, row in ev.orders) else ev.association_resolved,
+                )
+                for ev in events
+            ]
+    # 仅冻结循环前已由目标主表/报告生成的事件，不凭模态/名称猜配或跳过无可信关联键的医嘱。
+    target_record_events = tuple(events)
+    has_unlinked_exam_record = family == "exam" and any(
+        not ev.orders and not ev.excluded for ev in target_record_events
+    )
     for order_id in sorted(set(orders) - used_orders):
-        if family == "exam" and (masters or reports):
-            # 两套系统没有已验证外键时，不把未配对医嘱制造成额外的缺报告事件。
-            # 医嘱与病程一致性另行核查，不能据此声称这些医嘱已执行。
-            continue
         rows = tuple(orders[order_id])
         performed = any(_performed(row) for _, row in rows)
         excluded = all(_EXCLUDED.search(_status(row)) for _, row in rows) and not performed
+        ambiguous_against_unlinked_record = family == "exam" and performed and has_unlinked_exam_record
         events.append(HandbookEvent(
             family, f"order:{order_id}", _names(rows[0][1])[:200], (), rows, (),
             performed, False, excluded,
-            not order_id.startswith("missing:") and len({_names(row) for _, row in rows}) == 1
+            not order_id.startswith("missing:")
+            and not ambiguous_against_unlinked_record
+            and len({_names(row) for _, row in rows}) == 1
             and not _identity_conflicts(family, rows),
         ))
     return tuple(events)

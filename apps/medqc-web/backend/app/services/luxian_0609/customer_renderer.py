@@ -5113,8 +5113,31 @@ def handbook_customer_message(
         if type(event_count) is not int or event_count < 0:
             return None
         if normalized_status == "compliant":
+            event_results = [
+                item for item in facts.get("event_results", ())
+                if isinstance(item, Mapping)
+            ]
+            present_count = sum(
+                1 for item in event_results
+                if item.get("event_status") == "compliant"
+                and item.get("issue_kind") == "report_present"
+            )
+            pending_due_count = sum(
+                1 for item in event_results
+                if item.get("event_status") == "not_applicable"
+                and item.get("issue_kind") == "report_not_yet_due"
+            )
+            if normalized_rule_id == "LX0609-06-03-02" and pending_due_count > 0:
+                if present_count <= 0:
+                    return None
+                return (
+                    f"已找到 {present_count} 份正式培养报告，另 {pending_due_count} 次培养仍在待报。",
+                    "已按本次住院的检验业务键逐次核对培养事件；在院运行中尚未出具的培养报告留待后续或出院后复核。",
+                    "",
+                )
+            display_count = present_count or event_count
             return (
-                f"已核对{event_count}次{label}，均找到可读取的对应报告。",
+                f"已核对{display_count}次{label}，均找到可读取的对应报告。",
                 "系统已按本次住院的业务键逐次关联检查主记录与正式报告。",
                 "",
             )
