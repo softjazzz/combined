@@ -866,4 +866,127 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(wrapper.get('[data-testid="record-review-job-record-error"]').text()).toContain('不一致')
     wrapper.unmount()
   }, 20_000)
+
+  it.each(['queued', 'running'] as const)(
+    '对照：自动补跑 %s 时概览与失败摘要统一显示自动补跑中，不出现任务执行失败冲突文案',
+    async (retryStatus) => {
+      const jobId = `syn-job-auto-retry-${retryStatus}`
+      const job = buildPartial94Job(jobId)
+      job.summary = {
+        ...job.summary!,
+        automatic_failed_rule_retry: {
+          status: retryStatus,
+          should_retry: true,
+          completed_attempts: 0,
+          max_attempts: 2,
+          remaining_failure_count: 22,
+        },
+      }
+      mocks.getBatchJob.mockResolvedValue({ success: true, data: job })
+      mocks.getRecordIdentities.mockResolvedValue({
+        success: true,
+        data: { items: buildSyntheticIdentities(94) },
+      })
+
+      const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
+      expect(wrapper.find('.result-review-status-chip').text()).toBe('自动补跑中')
+      expect(wrapper.get('[data-testid="batch-task-failure"] h3').text()).toBe('自动补跑中')
+      expect(wrapper.text()).not.toContain('任务执行失败')
+      expect(wrapper.text()).not.toContain('执行失败')
+      wrapper.unmount()
+    },
+    20_000,
+  )
+
+  it('快切 A -> B -> A 且 B 先返回时，B 的结束不得提前清掉 A 的加载提示', async () => {
+    const jobId = 'syn-job-fast-switch-aba'
+    const job = buildPartial94Job(jobId)
+    mocks.getBatchJob.mockResolvedValue({ success: true, data: job })
+    mocks.getRecordIdentities.mockResolvedValue({
+      success: true,
+      data: { items: buildSyntheticIdentities(94) },
+    })
+
+    let resolveA!: (value: { success: boolean; data: BatchJobRecordResultPayload }) => void
+    let resolveB!: (value: { success: boolean; data: BatchJobRecordResultPayload }) => void
+    const promiseA = new Promise<{ success: boolean; data: BatchJobRecordResultPayload }>((r) => {
+      resolveA = r
+    })
+    const promiseB = new Promise<{ success: boolean; data: BatchJobRecordResultPayload }>((r) => {
+      resolveB = r
+    })
+
+    mocks.getRecordResult.mockImplementation(async (reqJobId: string, reqRecordRef: string) => {
+      if (reqRecordRef === recordRefOf(30)) return promiseA
+      if (reqRecordRef === recordRefOf(75)) return promiseB
+      return {
+        success: true,
+        data: buildSyntheticCaseResult(reqJobId, reqRecordRef, {
+          enabledCount: 52,
+          pausedCount: 31,
+          confirmedIssues: 1,
+          failedRules: [],
+        }),
+      }
+    })
+
+    const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
+    await wrapper.get('[data-testid="record-review-scope-all"]').trigger('click')
+    await flushPromises()
+
+    // 1. 点击 A（seq 30），进入加载态
+    await wrapper.get('[data-testid="record-review-record-30"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="record-review-job-record-loading"]').exists()).toBe(true)
+
+    // 2. 点击 B（seq 75），保持加载态
+    await wrapper.get('[data-testid="record-review-record-75"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="record-review-job-record-loading"]').exists()).toBe(true)
+
+    // 3. 迅速切回 A（seq 30）：复用在途请求（不发第二次 GET），仍处于加载态
+    await wrapper.get('[data-testid="record-review-record-30"]').trigger('click')
+    await flushPromises()
+    expect(
+      mocks.getRecordResult.mock.calls.filter(([, ref]) => ref === recordRefOf(30)),
+    ).toHaveLength(1)
+    expect(wrapper.find('[data-testid="record-review-job-record-loading"]').exists()).toBe(true)
+
+    // 4. B 先于 A 返回：A 的加载提示必须保留，不能被 B 的 finally 提前清掉
+    resolveB({
+      success: true,
+      data: buildSyntheticCaseResult(jobId, recordRefOf(75), {
+        enabledCount: 51,
+        pausedCount: 31,
+        confirmedIssues: 0,
+        failedRules: [
+          {
+            rule_id: 'LX0609-08-02-02',
+            reason_code: 'model_invalid_output',
+            error_category: 'model_output',
+          },
+        ],
+      }),
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="record-review-job-record-loading"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="record-review-job-record-summary"]').exists()).toBe(false)
+
+    // 5. A 返回后：加载提示消失，正确展示 A 的本轮完整摘要
+    resolveA({
+      success: true,
+      data: buildSyntheticCaseResult(jobId, recordRefOf(30), {
+        enabledCount: 52,
+        pausedCount: 31,
+        confirmedIssues: 0,
+        failedRules: [],
+      }),
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="record-review-job-record-loading"]').exists()).toBe(false)
+    const summaryA = wrapper.get('[data-testid="record-review-job-record-summary"]')
+    expect(summaryA.attributes('data-record-ref')).toBe(recordRefOf(30))
+    expect(wrapper.get('[data-testid="record-review-completeness-badge"]').text()).toBe('结果齐全')
+    wrapper.unmount()
+  }, 20_000)
 })

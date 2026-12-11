@@ -6758,6 +6758,7 @@ class CustomQCWorkspaceService:
             "visit_id": ref.visit_id,
         }
 
+        scope_error = ""
         try:
             expected_rules = [
                 _safe_text(rule_id).upper()
@@ -6765,8 +6766,10 @@ class CustomQCWorkspaceService:
                 if _safe_text(rule_id)
                 and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
-        except ValueError:
+        except ValueError as exc:
             expected_rules = []
+            if str(exc) == "saved_record_scope_invalid":
+                scope_error = "saved_record_scope_invalid"
 
         paused_or_gate_ids = {
             _safe_text(rule_id).upper()
@@ -6796,6 +6799,7 @@ class CustomQCWorkspaceService:
             failure_stage: str = "",
             missing_ids: Optional[Sequence[str]] = None,
             conflicting_ids: Optional[Sequence[str]] = None,
+            unexpected_ids: Optional[Sequence[str]] = None,
         ) -> Dict[str, Any]:
             expected_count = len(expected_rules)
             payload: Dict[str, Any] = {
@@ -6819,6 +6823,7 @@ class CustomQCWorkspaceService:
                 "execution_status": "failed",
                 "missing_rule_ids": list(missing_ids or ()),
                 "conflicting_rule_ids": sorted(set(conflicting_ids or ())),
+                "unexpected_rule_ids": sorted(set(unexpected_ids or ())),
                 "failed_rule_ids": [],
                 "failed_rule_count": 0,
                 "failed_rules": [],
@@ -6838,13 +6843,18 @@ class CustomQCWorkspaceService:
             ]
             return sorted(rule_id for rule_id in set(ids) if ids.count(rule_id) > 1)
 
+        parent_job_id = _safe_text(job.get("parent_job_id"))
+        envelope_root_job_id = parent_job_id or resolved_job_id
+        envelope_child_job_id = resolved_job_id if parent_job_id else None
+
         envelope: Dict[str, Any] = {}
         if getattr(self, "_record_result_envelope_table", None) is not None:
             session = (session_factory or _session)()
             try:
                 envelope = CanonicalResultStore(self._record_result_envelope_table).load_selected(
                     session,
-                    root_job_id=resolved_job_id,
+                    root_job_id=envelope_root_job_id,
+                    job_id=envelope_child_job_id,
                     institute_id=ref.institute_id,
                     patient_id=ref.patient_id,
                     visit_id=ref.visit_id,
@@ -6853,6 +6863,12 @@ class CustomQCWorkspaceService:
                 )
             finally:
                 session.close()
+
+        if envelope and scope_error:
+            return _technical_error_payload(
+                reason_code=scope_error,
+                data_origin="canonical_result_envelope",
+            )
 
         raw_items_to_project: List[Dict[str, Any]] = []
         failed_rule_ids: List[str] = []
@@ -6906,6 +6922,11 @@ class CustomQCWorkspaceService:
             )
             if not has_case_items and not has_case_failures:
                 return {"state": "not_found"}
+            if scope_error:
+                return _technical_error_payload(
+                    reason_code=scope_error,
+                    data_origin="saved_partial_task",
+                )
             strict_expected_rules = saved_record_rule_scope(filters, ref)
             expected_rules = [
                 _safe_text(rule_id).upper()
@@ -6967,6 +6988,15 @@ class CustomQCWorkspaceService:
                 for rule_id in failed_rule_ids
             ]
 
+        if not expected_rules:
+            expected_rules = [
+                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                for item in load_luxian_0609_rules()
+                if _safe_text(item.get("rule_id") or item.get("rule_code"))
+                and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+            ]
+
         items = _project_luxian_0609_single_record_items(
             raw_items_to_project,
             identity=case_identity,
@@ -6983,10 +7013,22 @@ class CustomQCWorkspaceService:
             if delivered_rule_ids_list.count(rule_id) > 1
         )
         delivered_rule_ids = set(delivered_rule_ids_list)
+        expected_rule_set = set(expected_rules)
         missing_rule_ids = [
             rule_id for rule_id in expected_rules if rule_id not in delivered_rule_ids
         ]
-        expected_rule_count = len(expected_rules) if expected_rules else (len(items) + len(failed_rule_ids))
+        unexpected_scope_rule_ids = sorted(
+            rule_id for rule_id in delivered_rule_ids if rule_id not in expected_rule_set
+        )
+        if unexpected_scope_rule_ids:
+            return _technical_error_payload(
+                reason_code="saved_record_scope_mismatch",
+                data_origin=data_origin,
+                missing_ids=missing_rule_ids,
+                conflicting_ids=conflicting_rule_ids,
+                unexpected_ids=unexpected_scope_rule_ids,
+            )
+        expected_rule_count = len(expected_rules)
         executable_result_count = sum(
             1 for item in items if normalized_item_status(item) not in {"", "not_executed"}
         )
@@ -7001,8 +7043,11 @@ class CustomQCWorkspaceService:
         )
         is_complete = (
             execution_status == "completed"
+            and bool(expected_rules)
+            and delivered_rule_ids == expected_rule_set
             and not failed_rule_ids
             and not missing_rule_ids
+            and not unexpected_scope_rule_ids
             and not conflicting_rule_ids
         )
         return {
@@ -7026,6 +7071,7 @@ class CustomQCWorkspaceService:
             "execution_status": execution_status,
             "missing_rule_ids": missing_rule_ids,
             "conflicting_rule_ids": conflicting_rule_ids,
+            "unexpected_rule_ids": [],
             "failed_rule_ids": failed_rule_ids,
             "failed_rule_count": len(failed_rule_ids),
             "failed_rules": failed_rules,

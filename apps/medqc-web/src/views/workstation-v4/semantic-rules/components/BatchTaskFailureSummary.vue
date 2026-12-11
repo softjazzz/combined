@@ -2,7 +2,7 @@
   <section
     v-if="showSummary"
     class="batch-task-failure mq-soft"
-    :class="isPartialCompleted ? 'batch-task-failure--partial' : 'batch-task-failure--failed'"
+    :class="summaryCardClass"
     role="status"
     data-testid="batch-task-failure"
   >
@@ -16,10 +16,10 @@
     <p v-else-if="job?.summary?.execution_error">
       {{ errorLabel(job.summary.execution_error.error_category) }}；{{ retryLabel(job.summary.execution_error.retryable) }}
     </p>
-    <p v-else-if="!isPartialCompleted && !job?.failed_records?.length">
+    <p v-else-if="!isPartialCompleted && !isAutoRetryActive && !job?.failed_records?.length">
       后台未提供具体错误原因，请保留任务 ID 供排查。
     </p>
-    <details v-if="job?.failed_records?.length" :open="!isPartialCompleted">
+    <details v-if="job?.failed_records?.length" :open="!isPartialCompleted && !isAutoRetryActive">
       <summary>失败原因（{{ job.failed_records.length }} 项）</summary>
       <ul>
         <li v-for="(failure, index) in job.failed_records" :key="index">
@@ -42,8 +42,11 @@ import { computed } from 'vue'
 import type { SichuanBatchJob } from '../types'
 import {
   formatBatchCount,
+  getBatchJobRetryMessage,
   isBatchJobAutoRetryRecovered,
   isBatchJobPartialCompleted,
+  isBatchJobPollingActive,
+  resolveBatchJobDisplayStatus,
   resolveBatchJobSummaryCounts,
 } from '../utils/batchJobStatus'
 
@@ -52,14 +55,27 @@ const props = defineProps<{ job?: SichuanBatchJob | null }>()
 const showSummary = computed(
   () => props.job?.status === 'failed' && !isBatchJobAutoRetryRecovered(props.job),
 )
+const isAutoRetryActive = computed(() => isBatchJobPollingActive(props.job))
 const isPartialCompleted = computed(() => isBatchJobPartialCompleted(props.job))
+const displayStatus = computed(() => resolveBatchJobDisplayStatus(props.job))
 const counts = computed(() => resolveBatchJobSummaryCounts(props.job))
 const materialFailure = computed(() => props.job?.summary?.material_failure)
 
-const headingText = computed(() => (isPartialCompleted.value ? '质控部分完成' : '任务执行失败'))
+const summaryCardClass = computed(() => {
+  if (isAutoRetryActive.value) return 'batch-task-failure--retrying'
+  return isPartialCompleted.value ? 'batch-task-failure--partial' : 'batch-task-failure--failed'
+})
+
+const headingText = computed(() => {
+  if (isAutoRetryActive.value) return displayStatus.value.label
+  return isPartialCompleted.value ? '质控部分完成' : '任务执行失败'
+})
 
 const recordSummaryLine = computed(() => {
   const c = counts.value
+  if (isAutoRetryActive.value) {
+    return getBatchJobRetryMessage(props.job) || '系统正在自动补跑失败项，已保存的结果不会被覆盖。'
+  }
   if (isPartialCompleted.value) {
     const parts: string[] = []
     if (c.totalRecords !== null && c.processedRecords !== null) {

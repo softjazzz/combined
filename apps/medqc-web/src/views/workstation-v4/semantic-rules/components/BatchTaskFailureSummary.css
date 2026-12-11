@@ -9,6 +9,10 @@
   border-color: var(--mq-warning-border);
   background: var(--mq-warning-bg);
 }
+.batch-task-failure--retrying {
+  border-color: var(--mq-info-border);
+  background: var(--mq-info-bg);
+}
 .batch-task-failure h3 {
   margin: 0 0 8px;
   font-size: 16px;
@@ -16,6 +20,9 @@
 }
 .batch-task-failure--partial h3 {
   color: var(--mq-warning-text);
+}
+.batch-task-failure--retrying h3 {
+  color: var(--mq-info-text);
 }
 .batch-task-failure p {
   margin: 8px 0;

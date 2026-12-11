@@ -10,7 +10,11 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..case_identity import CaseRef
-from .canonical_result_store import customer_safe_projection_key, keyed_ref
+from .canonical_result_store import (
+    CanonicalResultStore,
+    customer_safe_projection_key,
+    keyed_ref,
+)
 
 # 单个任务最多回查的病历数；超出时只回查前若干份，前端对未匹配的引用按序号展示。
 MAX_IDENTITY_RECORDS = 500
@@ -23,20 +27,7 @@ def _text(value: Any) -> str:
 
 def _job_case_refs(job: Mapping[str, Any]) -> List[CaseRef]:
     filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
-    refs: List[CaseRef] = []
-    seen: set[CaseRef] = set()
-    for field in ("record_refs", "result_record_refs"):
-        for raw in filters.get(field) or ():
-            if not isinstance(raw, Mapping):
-                continue
-            ref = CaseRef(_text(raw.get("institute_id")), _text(raw.get("patient_id")), _text(raw.get("visit_id")))
-            if not all(ref) or ref in seen:
-                continue
-            seen.add(ref)
-            refs.append(ref)
-            if len(refs) >= MAX_IDENTITY_RECORDS:
-                return refs
-    return refs
+    return CanonicalResultStore._frozen_result_record_refs(filters)[:MAX_IDENTITY_RECORDS]
 
 
 def build_batch_job_record_identities(

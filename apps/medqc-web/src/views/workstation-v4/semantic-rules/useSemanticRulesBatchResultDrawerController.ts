@@ -2244,7 +2244,7 @@ export function useSemanticRulesBatchResultDrawerController(
       } finally {
         inFlightBatchRecordRequests.delete(cacheKey)
         if (
-          seq === recordResultRequestSeq ||
+          String(props.batchJobDetail?.id || '').trim() === jobId &&
           activeCustomerRecordRef.value === normalizedRecordRef
         ) {
           activeBatchRecordLoading.value = false

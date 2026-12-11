@@ -1306,6 +1306,7 @@ def _trim_batch_job_record_result_for_demo_account(payload: Dict[str, Any]) -> D
     trimmed["failed_rule_ids"] = []
     trimmed["missing_rule_ids"] = []
     trimmed["conflicting_rule_ids"] = []
+    trimmed["unexpected_rule_ids"] = []
     return trimmed
 
 

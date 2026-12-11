@@ -211,6 +211,7 @@ export type BatchJobRecordResultPayload = {
   execution_status?: string
   missing_rule_ids?: string[]
   conflicting_rule_ids?: string[]
+  unexpected_rule_ids?: string[]
   failed_rule_ids?: string[]
   failed_rule_count?: number
   failed_rules?: BatchJobRecordResultFailedRule[]

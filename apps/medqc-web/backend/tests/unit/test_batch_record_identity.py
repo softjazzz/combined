@@ -80,3 +80,72 @@ def test_partial_failed_job_merges_envelope_refs_and_frozen_job_refs_without_dro
     assert items[0]["record_ref"] == keyed_ref("rec", CaseRef("院A", "P1", "V1").as_key(), hmac_key=KEY)
     assert items[93]["record_ref"] == keyed_ref("rec", CaseRef("院A", "P94", "V94").as_key(), hmac_key=KEY)
     assert items[93]["sequence"] == 94
+
+
+def test_identity_scope_preserves_valid_resume_cases_and_ignores_unverified_result_record_refs() -> None:
+    """合法断点续跑保留前序病例，无有效续跑合同的 result_record_refs 不得扩大临床身份查询范围。"""
+    ref_prior = {"institute_id": "院A", "patient_id": "P1", "visit_id": "V1"}
+    ref_exec = {"institute_id": "院A", "patient_id": "P2", "visit_id": "V2"}
+    ref_outsider = {"institute_id": "院A", "patient_id": "P99", "visit_id": "V99"}
+
+    captured: list[list[dict]] = []
+
+    def collect_records(**kwargs):
+        captured.append(kwargs["record_refs"])
+        return [
+            {**row, "mr_no": f"MR-{row['visit_id']}", "department": "合成科室"}
+            for row in kwargs["record_refs"]
+        ]
+
+    # 1. 合法 unprocessed-record-retry-v1 续跑合同：保留前序 P1 + 本次执行 P2
+    valid_resume_job = {
+        "filters": {
+            "record_refs": [ref_exec],
+            "result_record_refs": [ref_prior, ref_exec],
+            "unprocessed_record_retry": {
+                "schema_version": "unprocessed-record-retry-v1",
+                "original_record_refs": [ref_prior, ref_exec],
+            },
+        }
+    }
+    valid_items = build_batch_job_record_identities(
+        job=valid_resume_job,
+        collect_records=collect_records,
+        hmac_key=KEY,
+    )
+    assert [row["visit_id"] for row in captured[-1]] == ["V1", "V2"]
+    assert len(valid_items) == 2
+
+    # 2. 普通任务（无续跑合同）携带多余 result_record_refs：不得查询 P99
+    spoofed_ordinary_job = {
+        "filters": {
+            "record_refs": [ref_exec],
+            "result_record_refs": [ref_exec, ref_outsider],
+        }
+    }
+    spoofed_items = build_batch_job_record_identities(
+        job=spoofed_ordinary_job,
+        collect_records=collect_records,
+        hmac_key=KEY,
+    )
+    assert [row["visit_id"] for row in captured[-1]] == ["V2"]
+    assert len(spoofed_items) == 1
+
+    # 3. 续跑元数据不一致（original_record_refs 与 result_record_refs 不匹配）：不得扩大范围
+    mismatched_resume_job = {
+        "filters": {
+            "record_refs": [ref_exec],
+            "result_record_refs": [ref_exec, ref_outsider],
+            "unprocessed_record_retry": {
+                "schema_version": "unprocessed-record-retry-v1",
+                "original_record_refs": [ref_exec],
+            },
+        }
+    }
+    mismatched_items = build_batch_job_record_identities(
+        job=mismatched_resume_job,
+        collect_records=collect_records,
+        hmac_key=KEY,
+    )
+    assert [row["visit_id"] for row in captured[-1]] == ["V2"]
+    assert len(mismatched_items) == 1

@@ -786,23 +786,23 @@ class CanonicalResultStore:
         visit_id: str,
         rule_set_key: str,
         rule_set_version: str,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         table = self._require_table()
+        conditions = [
+            table.c.root_job_id == root_job_id,
+            table.c.record_id == visit_id,
+            table.c.institute_id == institute_id,
+            table.c.patient_id == patient_id,
+            table.c.visit_id == visit_id,
+            table.c.rule_set_key == rule_set_key,
+            table.c.rule_set_version == rule_set_version,
+        ]
+        if job_id is not None:
+            conditions.append(table.c.job_id == job_id)
         try:
             rows = (
-                session.execute(
-                    select(table).where(
-                        and_(
-                            table.c.root_job_id == root_job_id,
-                            table.c.record_id == visit_id,
-                            table.c.institute_id == institute_id,
-                            table.c.patient_id == patient_id,
-                            table.c.visit_id == visit_id,
-                            table.c.rule_set_key == rule_set_key,
-                            table.c.rule_set_version == rule_set_version,
-                        )
-                    )
-                )
+                session.execute(select(table).where(and_(*conditions)))
                 .mappings()
                 .all()
             )
