@@ -86,9 +86,11 @@ def _make_exam_row(**overrides):
 @pytest.fixture
 def projected_record_pool(monkeypatch):
     """模拟实际 SQL 列投影：只返回 source_projection_columns 选中的列。"""
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "legacy_compat")
     rows: dict[str, list[dict]] = {
         "inpat_registration": [{**IDENTITY, "admission_datetime": "2026-12-01 08:00:00"}],
         "exam_item_report": [],
+        "exam_item": [],
     }
 
     def _select_projected(*, schema, table, institute_id, patient_id, visit_id, limit=3):
@@ -398,3 +400,106 @@ def test_blank_group_falls_back_to_generic_exam_report_without_guessing(projecte
     assert doc["record_time"] == "2026-12-01 10:30:00"
     assert "胸部CT平扫：双肺纹理清晰。" in doc["content"]
     assert "无名称第二行所见" in doc["content"]
+
+
+def test_missing_exam_ids_with_same_item_name_keep_distinct_document_titles_and_bodies(
+    projected_record_pool,
+):
+    """P1 回归：缺 exam_id/exam_no、同时间、同 item_name='CTA' 但具体报告标题不同时，不得并组或串正文。"""
+    rows, client = projected_record_pool
+    rows["exam_item_report"] = [
+        _make_exam_row(
+            document_id="SYN_DOC_CTA_1",
+            exam_id="",
+            exam_no="",
+            item_id="ITEM_CTA_1",
+            item_name="CTA",
+            document_title="脑动脉 CTA",
+            description="脑动脉合成影像所见： Willis 环显影清晰。",
+            impression="脑动脉合成结论：未见明显动脉瘤。",
+            report_time="2026-12-01 10:30:00",
+        ),
+        _make_exam_row(
+            document_id="SYN_DOC_CTA_2",
+            exam_id="",
+            exam_no="",
+            item_id="ITEM_CTA_2",
+            item_name="CTA",
+            document_title="肾动脉 CTA",
+            description="肾动脉合成影像所见：双侧肾动脉走形自然。",
+            impression="肾动脉合成结论：未见明显狭窄。",
+            report_time="2026-12-01 10:30:00",
+        ),
+    ]
+
+    exam_docs, exam_tree_nodes = _fetch_current_exam_payload(client)
+
+    assert len(exam_docs) == 2
+    assert len(exam_tree_nodes) == 2
+    assert len({doc["doc_key"] for doc in exam_docs}) == 2
+    assert len({doc["document_id"] for doc in exam_docs}) == 2
+    assert len({node["doc_key"] for node in exam_tree_nodes}) == 2
+
+    by_title = {doc["document_title"]: doc for doc in exam_docs}
+    tree_titles = {node["title"] for node in exam_tree_nodes}
+    assert set(by_title) == {"脑动脉 CTA", "肾动脉 CTA"}
+    assert tree_titles == {"脑动脉 CTA", "肾动脉 CTA"}
+
+    brain_doc = by_title["脑动脉 CTA"]
+    renal_doc = by_title["肾动脉 CTA"]
+    assert brain_doc["label"] == "脑动脉 CTA"
+    assert renal_doc["label"] == "肾动脉 CTA"
+    assert "脑动脉合成影像所见" in brain_doc["content"]
+    assert "肾动脉合成影像所见" not in brain_doc["content"]
+    assert "肾动脉合成影像所见" in renal_doc["content"]
+    assert "脑动脉合成影像所见" not in renal_doc["content"]
+
+
+def test_shared_exam_id_with_distinct_report_numbers_preserves_own_title_and_linked_item_order_invariance():
+    """P2 回归：同 exam_id 下多份独立报告号，保留各自具体标题，仅借用关联到本报告明细的 exam_item 且不受行序影响。"""
+    exam_items_forward = [
+        {"exam_id": "SYN_SHARED_EXAM", "item_id": "ITEM_HEAD", "item_name": "头颅 CT"},
+        {"exam_id": "SYN_SHARED_EXAM", "item_id": "ITEM_CHEST", "item_name": "胸部 CT"},
+    ]
+    exam_items_reversed = list(reversed(exam_items_forward))
+
+    # 2a) 明细缺 item_name，但各自已有具体 document_title -> 保留各自标题，不被项目表汇总覆盖。
+    named_report_rows = [
+        _make_exam_row(
+            document_id="SYN_RPT_DOC_1",
+            exam_id="SYN_SHARED_EXAM",
+            exam_no="RPT_HEAD",
+            item_id="ITEM_HEAD",
+            item_name="",
+            document_title="头颅 CT 报告",
+            description="头颅合成所见",
+        ),
+        _make_exam_row(
+            document_id="SYN_RPT_DOC_2",
+            exam_id="SYN_SHARED_EXAM",
+            exam_no="RPT_CHEST",
+            item_id="ITEM_CHEST",
+            item_name="",
+            document_title="胸部 CT 报告",
+            description="胸部合成所见",
+        ),
+    ]
+    for exam_items in (exam_items_forward, exam_items_reversed):
+        reports, _ = assembly._build_grouped_exam_reports([], exam_items, named_report_rows)
+        by_id = {report["document_id"]: report for report in reports}
+        assert set(by_id) == {"RPT_HEAD", "RPT_CHEST"}
+        assert by_id["RPT_HEAD"]["document_title"] == "头颅 CT 报告"
+        assert by_id["RPT_CHEST"]["document_title"] == "胸部 CT 报告"
+        assert "头颅合成所见" in by_id["RPT_HEAD"]["content"]
+        assert "胸部合成所见" not in by_id["RPT_HEAD"]["content"]
+
+    # 2b) 明细既缺 item_name 又缺 document_title -> 仅采用按 (exam_id, item_id) 关联到本报告的项目名。
+    unnamed_report_rows = [
+        {**row, "document_title": ""} for row in named_report_rows
+    ]
+    for exam_items in (exam_items_forward, exam_items_reversed):
+        reports, _ = assembly._build_grouped_exam_reports([], exam_items, unnamed_report_rows)
+        by_id = {report["document_id"]: report for report in reports}
+        assert set(by_id) == {"RPT_HEAD", "RPT_CHEST"}
+        assert by_id["RPT_HEAD"]["document_title"] == "头颅 CT"
+        assert by_id["RPT_CHEST"]["document_title"] == "胸部 CT"

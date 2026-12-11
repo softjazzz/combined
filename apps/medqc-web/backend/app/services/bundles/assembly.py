@@ -1852,6 +1852,7 @@ def _report_row_group_key(
     id_fields: tuple[str, ...],
     fallback_title_fields: tuple[str, ...],
     row_index: int,
+    ignore_generic_fallback_titles: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     for field_name in id_fields:
         value = _normalize_text(row.get(field_name))
@@ -1861,7 +1862,15 @@ def _report_row_group_key(
         row,
         fields=("report_time", "report_datetime", "record_time", "submit_datetime"),
     )
-    title = _first_report_value(row, fields=fallback_title_fields)
+    title = ""
+    if ignore_generic_fallback_titles:
+        for field_name in fallback_title_fields:
+            candidate = _normalize_text(row.get(field_name))
+            if candidate and candidate not in ignore_generic_fallback_titles:
+                title = candidate
+                break
+    if not title:
+        title = _first_report_value(row, fields=fallback_title_fields)
     if report_time or title:
         fallback_id = f"{report_time or 'unknown-time'}::{title or 'unknown-report'}"
         return f"fallback:{fallback_id}", fallback_id
@@ -2144,20 +2153,34 @@ def _first_concrete_exam_name(*rows: dict[str, Any], fields: tuple[str, ...]) ->
     return ""
 
 
-def _infer_exam_report_subject_from_items(rows: list[dict[str, Any]]) -> str:
-    item_names: list[str] = []
+def _format_exam_subject_names(names: list[str]) -> str:
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return f"{names[0]}等{len(names)}项"
+
+
+def _collect_concrete_exam_names(
+    rows: list[dict[str, Any]],
+    *,
+    fields: tuple[str, ...],
+) -> list[str]:
+    names: list[str] = []
     for row in rows:
-        item_name = _first_concrete_exam_name(
-            row,
+        value = _first_concrete_exam_name(row, fields=fields)
+        if value and value not in names:
+            names.append(value)
+    return names
+
+
+def _infer_exam_report_subject_from_items(rows: list[dict[str, Any]]) -> str:
+    return _format_exam_subject_names(
+        _collect_concrete_exam_names(
+            rows,
             fields=("item_name", "exam_name", "exam_item_name"),
         )
-        if item_name and item_name not in item_names:
-            item_names.append(item_name)
-    if not item_names:
-        return ""
-    if len(item_names) == 1:
-        return item_names[0]
-    return f"{item_names[0]}等{len(item_names)}项"
+    )
 
 
 def _build_exam_report_title(subject: str) -> str:
@@ -2171,20 +2194,30 @@ def _build_exam_report_title(subject: str) -> str:
 def _resolve_grouped_exam_report_title(
     rows: list[dict[str, Any]],
     matched_master: dict[str, Any],
-    matched_exam_items: list[dict[str, Any]],
+    linked_exam_items: list[dict[str, Any]],
 ) -> str:
-    # 优先直接使用报告明细/项目表中的具体项目名（含多明细去重汇总），避免重复追加“检查报告”。
-    concrete_subject = (
-        _infer_exam_report_subject_from_items(rows)
-        or _infer_exam_report_subject_from_items(matched_exam_items)
-        or _first_concrete_exam_name(
-            *rows,
-            matched_master,
-            fields=("document_title", "exam_name", "exam_item_name", "item_name"),
-        )
+    # 1) 优先保留本报告已有的具体标题，避免同 exam_id 多份报告或同名通用项目覆盖具体报告名。
+    row_doc_titles = _collect_concrete_exam_names(rows, fields=("document_title",))
+    row_item_names = _collect_concrete_exam_names(
+        rows,
+        fields=("item_name", "exam_name", "exam_item_name"),
     )
-    if concrete_subject:
-        return concrete_subject
+    if row_doc_titles and (len(row_item_names) <= 1 or row_doc_titles[0] not in row_item_names):
+        return _format_exam_subject_names(row_doc_titles)
+    # 2) 使用本报告明细中的具体项目名（支持首行空续扫、重名去重与多项目汇总），不追加“检查报告”。
+    if row_item_names:
+        return _format_exam_subject_names(row_item_names)
+    # 3) 明细缺少具体项目名时，仅采用关联到本报告明细的 exam_item 补名。
+    linked_subject = _infer_exam_report_subject_from_items(linked_exam_items)
+    if linked_subject:
+        return linked_subject
+    # 4) 回退主表具体名称或检查类型/执行科室；整组均无具体名称时回退“检查报告”。
+    master_subject = _first_concrete_exam_name(
+        matched_master,
+        fields=("document_title", "exam_name", "exam_item_name", "item_name"),
+    )
+    if master_subject:
+        return master_subject
     fallback_subject = _first_report_value(*rows, matched_master, fields=("exam_type",))
     if not fallback_subject:
         fallback_subject = _infer_exam_report_subject_from_department(
@@ -2206,13 +2239,20 @@ def _build_grouped_exam_reports(
             row,
             # 与检验相同，exam_no 是报告级编号；exam_id 仅作为缺号回退。
             id_fields=("exam_no", "exam_id"),
-            fallback_title_fields=("item_name", "exam_name", "exam_item_name", "document_title"),
+            # 保持具体报告标题优先于通用 item_name；跳过通用占位词后再回退到 item_name。
+            fallback_title_fields=("document_title", "exam_name", "exam_item_name", "item_name"),
+            ignore_generic_fallback_titles=_GENERIC_EXAM_REPORT_TITLES,
             row_index=row_index,
         )
         grouped.setdefault(group_key, (report_id, []))[1].append(row)
 
     master_index = _index_report_masters(master_rows, id_fields=("exam_id", "exam_no"))
     report_id_counts = Counter(report_id for report_id, _ in grouped.values())
+    exam_id_group_counts = Counter(
+        _first_report_value(*group_rows, fields=("exam_id", "exam_no"))
+        for _, group_rows in grouped.values()
+        if _first_report_value(*group_rows, fields=("exam_id", "exam_no"))
+    )
     master_link_counts = Counter(
         (field, _normalize_text(row[field]))
         for row in master_rows
@@ -2257,13 +2297,13 @@ def _build_grouped_exam_reports(
             fields=("exam_id", "exam_no"),
         )
         matched_exam_items = exam_items_by_exam_id.get(matched_exam_id, [])
-        title = _resolve_grouped_exam_report_title(rows, matched_master, matched_exam_items)
         report_time = _first_report_value(
             first,
             matched_master,
             fields=("report_time", "report_datetime", "record_time", "submit_datetime"),
         )
         report_items: list[dict[str, Any]] = []
+        linked_exam_items: list[dict[str, Any]] = []
         result_lines: list[str] = []
         for row in rows:
             row_exam_id = (
@@ -2274,6 +2314,8 @@ def _build_grouped_exam_reports(
             linked_exam_item = exam_items_by_identity.get((row_exam_id, row_item_id), {})
             if not linked_exam_item and len(exam_items_by_exam_id.get(row_exam_id, [])) == 1:
                 linked_exam_item = exam_items_by_exam_id[row_exam_id][0]
+            if linked_exam_item:
+                linked_exam_items.append(linked_exam_item)
             item = {
                 "item_no": _normalize_text(row.get("item_no")),
                 "item_id": _normalize_text(row.get("item_id")),
@@ -2306,6 +2348,17 @@ def _build_grouped_exam_reports(
                 result_lines.append(f"检查结论：{item['impression']}")
             if item["recommendation"]:
                 result_lines.append(f"检查建议：{item['recommendation']}")
+        # 仅将关联到本报告明细的 exam_item 用于补名；同 exam_id 存在多份独立报告时不跨报告借用全表项目。
+        title_exam_items = (
+            linked_exam_items
+            if linked_exam_items
+            else (
+                sorted(matched_exam_items, key=_report_item_sort_key)
+                if matched_exam_id and exam_id_group_counts[matched_exam_id] == 1
+                else []
+            )
+        )
+        title = _resolve_grouped_exam_report_title(rows, matched_master, title_exam_items)
         metadata = {
             "request_dept": _first_report_value(matched_master, fields=("request_dept",)),
             "request_physician": _first_report_value(
