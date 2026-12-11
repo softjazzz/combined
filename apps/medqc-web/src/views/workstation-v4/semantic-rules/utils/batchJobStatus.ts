@@ -10,9 +10,185 @@ const ACTIVE_AUTO_RETRY_STATUSES = new Set(['queued', 'running'])
 
 type BatchJobPollingState = {
   status?: string | null
+  total_records?: number | null
   success_count?: number | null
+  failed_count?: number | null
+  customer_rule_count?: number | null
+  execution_rule_count?: number | null
   has_results?: boolean | null
+  progress?: unknown
+  filters?: unknown
+  failed_records?: unknown
   summary?: unknown
+}
+
+export type BatchJobSummaryCounts = {
+  totalRecords: number | null
+  processedRecords: number | null
+  completeRecords: number | null
+  partialRecords: number | null
+  materialFailedRecords: number | null
+  customerRuleCount: number | null
+  executionRuleCount: number | null
+  expectedExecutableRuleCount: number | null
+  executableResultCount: number | null
+  completedRuleCount: number | null
+  failedRuleCount: number | null
+  confirmedIssueCount: number | null
+}
+
+export type BatchJobDisplayStatus = {
+  label: string
+  tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral'
+  className: string
+}
+
+export function formatBatchCount(value: number): string {
+  return Math.trunc(value).toLocaleString('en-US')
+}
+
+export function resolveBatchJobSummaryCounts(
+  job?: BatchJobPollingState | null,
+): BatchJobSummaryCounts {
+  const summary = asRecord(job?.summary)
+  const progress = asRecord(job?.progress)
+  const summaryProgress = asRecord(summary.progress)
+  const filters = asRecord(job?.filters)
+  const statusCounts = asRecord(
+    summary.status_counts ?? summary.status_breakdown ?? summary.display_status_counts,
+  )
+
+  const totalRecords =
+    finiteNonNegativeInt(summary.total_records) ??
+    finiteNonNegativeInt(job?.total_records) ??
+    finiteNonNegativeInt(filters.dedup_record_count)
+  const completeRecords = finiteNonNegativeInt(summary.complete_record_count)
+  const partialRecords = finiteNonNegativeInt(summary.partial_record_count)
+  const rawFailedRecords = Array.isArray(job?.failed_records) ? job.failed_records : []
+  let classifiedRuleFailures = 0
+  let unkeyedMaterialFailures = 0
+  const materialFailureCaseKeys = new Set<string>()
+  let ambiguousFailures = 0
+  for (const entry of rawFailedRecords) {
+    const row = asRecord(entry)
+    const phase = String(row.error_phase || '')
+      .trim()
+      .toLowerCase()
+    const hasRuleId = Boolean(String(row.rule_id || row.rule_code || '').trim())
+    if (phase === 'material_capture' && !hasRuleId) {
+      const instituteId = String(row.institute_id || '').trim()
+      const patientId = String(row.patient_id || '').trim()
+      const visitId = String(row.visit_id || '').trim()
+      const caseKey =
+        (instituteId && patientId && visitId
+          ? `${instituteId}|${patientId}|${visitId}`
+          : String(row.record_ref || row.record_key || row.record_id || '').trim()) || ''
+      if (caseKey) {
+        materialFailureCaseKeys.add(caseKey)
+      } else {
+        unkeyedMaterialFailures += 1
+      }
+    } else if (hasRuleId && phase !== 'material_capture') {
+      classifiedRuleFailures += 1
+    } else {
+      ambiguousFailures += 1
+    }
+  }
+  const derivedMaterialFailedRecords =
+    rawFailedRecords.length > 0 &&
+    ambiguousFailures === 0 &&
+    materialFailureCaseKeys.size + unkeyedMaterialFailures > 0
+      ? materialFailureCaseKeys.size + unkeyedMaterialFailures
+      : null
+  const materialFailedRecords =
+    finiteNonNegativeInt(summary.material_failed_record_count) ?? derivedMaterialFailedRecords
+  const explicitProcessed =
+    finiteNonNegativeInt(progress.processed_records) ??
+    finiteNonNegativeInt(summaryProgress.processed_records)
+  const derivedProcessed =
+    completeRecords !== null && partialRecords !== null
+      ? completeRecords + partialRecords + (materialFailedRecords ?? 0)
+      : null
+  const processedRecords =
+    explicitProcessed ??
+    (derivedProcessed !== null && totalRecords !== null
+      ? Math.min(totalRecords, derivedProcessed)
+      : derivedProcessed)
+
+  const customerRuleCount =
+    finiteNonNegativeInt(summary.customer_rule_count) ??
+    finiteNonNegativeInt(job?.customer_rule_count) ??
+    finiteNonNegativeInt(filters.customer_rule_count)
+  const executionRuleCount =
+    finiteNonNegativeInt(summary.execution_rule_count) ??
+    finiteNonNegativeInt(job?.execution_rule_count) ??
+    finiteNonNegativeInt(filters.execution_rule_count)
+  const expectedExecutableRuleCount =
+    totalRecords !== null &&
+    totalRecords > 0 &&
+    executionRuleCount !== null &&
+    executionRuleCount > 0
+      ? totalRecords * executionRuleCount
+      : null
+
+  const executableResultCount = finiteNonNegativeInt(summary.executable_result_count)
+  const completedRuleCount = finiteNonNegativeInt(summary.completed_rule_count)
+  const failedRuleCount =
+    finiteNonNegativeInt(summary.failed_rule_count) ??
+    (rawFailedRecords.length > 0 && ambiguousFailures === 0 && classifiedRuleFailures > 0
+      ? classifiedRuleFailures
+      : null)
+  const confirmedIssueCount =
+    finiteNonNegativeInt(summary.confirmed_issue_count) ??
+    finiteNonNegativeInt(statusCounts.non_compliant)
+
+  return {
+    totalRecords,
+    processedRecords,
+    completeRecords,
+    partialRecords,
+    materialFailedRecords,
+    customerRuleCount,
+    executionRuleCount,
+    expectedExecutableRuleCount,
+    executableResultCount,
+    completedRuleCount,
+    failedRuleCount,
+    confirmedIssueCount,
+  }
+}
+
+export function resolveBatchJobDisplayStatus(
+  job?: BatchJobPollingState | null,
+): BatchJobDisplayStatus {
+  const normalized = String(job?.status || '')
+    .trim()
+    .toLowerCase()
+  if (normalized === 'failed') {
+    if (isBatchJobPollingActive(job)) {
+      return { label: '自动补跑中', tone: 'info', className: 'is-running' }
+    }
+    if (isBatchJobAutoRetryRecovered(job)) {
+      return { label: '已完成（已补跑）', tone: 'success', className: 'is-success' }
+    }
+    if (isBatchJobPartialCompleted(job)) {
+      return { label: '质控部分完成', tone: 'warning', className: 'is-warning' }
+    }
+    return { label: '执行失败', tone: 'danger', className: 'is-danger' }
+  }
+  if (normalized === 'completed') {
+    return { label: '已完成', tone: 'success', className: 'is-success' }
+  }
+  if (normalized === 'running') {
+    return { label: '执行中', tone: 'info', className: 'is-running' }
+  }
+  if (normalized === 'queued') {
+    return { label: '排队中', tone: 'info', className: 'is-running' }
+  }
+  if (normalized === 'canceled' || normalized === 'cancelled') {
+    return { label: '已取消', tone: 'neutral', className: 'is-muted' }
+  }
+  return { label: '状态待返回', tone: 'neutral', className: 'is-muted' }
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

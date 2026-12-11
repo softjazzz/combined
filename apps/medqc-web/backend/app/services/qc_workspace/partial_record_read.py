@@ -30,10 +30,19 @@ def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[st
     values = mapping.get(ref.as_key(), mapping.get(ref.visit_id))
     if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
         raise ValueError("saved_record_scope_invalid")
+    extra_scope_ids: list[str] = []
+    for extra_key in ("paused_customer_rule_ids", "gate_only_customer_rule_ids"):
+        extra_values = filters.get(extra_key)
+        if extra_values is None:
+            continue
+        if not isinstance(extra_values, (list, tuple)) or any(
+            not isinstance(item, str) for item in extra_values
+        ):
+            raise ValueError("saved_record_scope_invalid")
+        extra_scope_ids.extend(item.strip().upper() for item in extra_values if item.strip())
     scoped = list(dict.fromkeys([
         *(value.strip().upper() for value in values),
-        *filters.get("paused_customer_rule_ids", []),
-        *filters.get("gate_only_customer_rule_ids", []),
+        *extra_scope_ids,
     ]))
     if not scoped or not set(scoped) <= set(scope):
         raise ValueError("saved_record_scope_invalid")
@@ -122,15 +131,14 @@ class SavedPartialRecordBatch:
     material_failure_terminated: bool = False
 
     @classmethod
-    def from_row(cls, row: Mapping[str, Any]) -> SavedPartialRecordBatch:
-        try:
-            summary = json.loads(row["summary_json"])
-            items = json.loads(row["items_json"])
-            raw_failures = row.get("failed_records_json")
-            failures = json.loads(raw_failures) if raw_failures is not None else []
-        except (TypeError, ValueError):
-            raise ValueError("saved_partial_result_invalid") from None
-        if not (isinstance(summary, dict) and isinstance(items, list) and isinstance(failures, list)):
+    def from_payload(
+        cls,
+        *,
+        summary: Any,
+        items: Any,
+        failures: Any,
+    ) -> SavedPartialRecordBatch:
+        if not (isinstance(summary, Mapping) and isinstance(items, list) and isinstance(failures, list)):
             raise ValueError("saved_partial_result_invalid")
         items_by_ref: dict[CaseRef, list[dict[str, Any]]] = {}
         failures_by_ref: dict[CaseRef, list[Mapping[str, Any]]] = {}
@@ -154,6 +162,17 @@ class SavedPartialRecordBatch:
             isinstance(summary.get("unprocessed_record_retry"), Mapping),
             _is_material_failure_terminated(summary, failures),
         )
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> SavedPartialRecordBatch:
+        try:
+            summary = json.loads(row["summary_json"])
+            items = json.loads(row["items_json"])
+            raw_failures = row.get("failed_records_json")
+            failures = json.loads(raw_failures) if raw_failures is not None else []
+        except (TypeError, ValueError):
+            raise ValueError("saved_partial_result_invalid") from None
+        return cls.from_payload(summary=summary, items=items, failures=failures)
 
     def read(
         self, *, ref: CaseRef, expected_rules: list[str], projection_key: str,

@@ -181,6 +181,59 @@ export async function getSichuanWorkspaceBatchJobRecordIdentities(jobId: string)
   )
 }
 
+export type BatchJobRecordResultFailedRule = {
+  rule_id: string
+  reason_code?: string
+  error_category?: string
+  error_phase?: string
+  retryable?: boolean
+}
+
+export type BatchJobRecordResultPayload = {
+  schema_version?: string
+  state: 'ready' | 'not_found' | 'technical_error'
+  reason_code?: string
+  failure_stage?: string
+  data_origin?: string
+  record_ref: string
+  job_id: string
+  rule_set_key?: string
+  rule_set_version?: string
+  items: SichuanBatchIssueItem[]
+  expected_rule_count: number
+  execution_rule_count?: number
+  result_rule_count: number
+  completed_rule_count?: number
+  executable_result_count?: number
+  paused_placeholder_count?: number
+  confirmed_issue_count?: number
+  is_complete: boolean
+  execution_status?: string
+  missing_rule_ids?: string[]
+  conflicting_rule_ids?: string[]
+  unexpected_rule_ids?: string[]
+  failed_rule_ids?: string[]
+  failed_rule_count?: number
+  failed_rules?: BatchJobRecordResultFailedRule[]
+}
+
+/** 严格按本轮 job_id + record_ref 只读获取单病历已保存结果，绝不回退其他轮次。 */
+export async function getSichuanWorkspaceBatchJobRecordResult(
+  jobId: string,
+  recordRef: string,
+  options?: { signal?: AbortSignal },
+) {
+  return requestEnvelope<BatchJobRecordResultPayload>(
+    {
+      method: 'GET',
+      url: `/api/v1/qc/sichuan/workspace/batch-jobs/${encodeURIComponent(jobId)}/records/${encodeURIComponent(recordRef)}/result`,
+      timeout: SICHUAN_WORKSPACE_QUERY_TIMEOUT_MS,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+    '获取当前任务的单病历质控结果失败',
+  )
+}
+
 /** 单病历结果页唯一允许使用的三坐标结果读取接口。 */
 export async function getLatestLuxian0609RecordResult(
   record: {

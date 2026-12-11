@@ -786,23 +786,23 @@ class CanonicalResultStore:
         visit_id: str,
         rule_set_key: str,
         rule_set_version: str,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         table = self._require_table()
+        conditions = [
+            table.c.root_job_id == root_job_id,
+            table.c.record_id == visit_id,
+            table.c.institute_id == institute_id,
+            table.c.patient_id == patient_id,
+            table.c.visit_id == visit_id,
+            table.c.rule_set_key == rule_set_key,
+            table.c.rule_set_version == rule_set_version,
+        ]
+        if job_id is not None:
+            conditions.append(table.c.job_id == job_id)
         try:
             rows = (
-                session.execute(
-                    select(table).where(
-                        and_(
-                            table.c.root_job_id == root_job_id,
-                            table.c.record_id == visit_id,
-                            table.c.institute_id == institute_id,
-                            table.c.patient_id == patient_id,
-                            table.c.visit_id == visit_id,
-                            table.c.rule_set_key == rule_set_key,
-                            table.c.rule_set_version == rule_set_version,
-                        )
-                    )
-                )
+                session.execute(select(table).where(and_(*conditions)))
                 .mappings()
                 .all()
             )
@@ -815,6 +815,13 @@ class CanonicalResultStore:
             not isinstance(envelope, dict)
             or envelope.get("schema_version") != RECORD_RESULT_ENVELOPE_SCHEMA
             or envelope.get("delivery_mode") != CANONICAL_RESULT_DELIVERY_MODE
+            or (
+                job_id is not None
+                and (
+                    _safe_text(envelope.get("job_id")) != job_id
+                    or _safe_text(envelope.get("root_job_id")) != root_job_id
+                )
+            )
             or not isinstance(envelope.get("items"), list)
         ):
             return {}
@@ -954,6 +961,8 @@ class CanonicalResultStore:
         allow_partial: bool = False,
     ) -> List[Dict[str, Any]]:
         job_id = _safe_text(job.get("id"))
+        parent_job_id = _safe_text(job.get("parent_job_id"))
+        expected_root_job_id = parent_job_id or job_id
         created_by = _safe_text(job.get("created_by"))
         status = _safe_text(job.get("status"))
         summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
@@ -973,19 +982,18 @@ class CanonicalResultStore:
             raise ValueError("批量质控任务缺少完整的冻结病历范围")
 
         table = self._require_table()
+        where_conditions = [
+            table.c.root_job_id == expected_root_job_id,
+            table.c.created_by == created_by,
+            table.c.rule_set_key == rule_set_key,
+            table.c.rule_set_version == rule_set_version,
+        ]
+        if parent_job_id:
+            where_conditions.append(table.c.job_id == job_id)
         session = session_factory()
         try:
             envelope_rows = (
-                session.execute(
-                    select(table).where(
-                        and_(
-                            table.c.root_job_id == job_id,
-                            table.c.created_by == created_by,
-                            table.c.rule_set_key == rule_set_key,
-                            table.c.rule_set_version == rule_set_version,
-                        )
-                    )
-                )
+                session.execute(select(table).where(and_(*where_conditions)))
                 .mappings()
                 .all()
             )
@@ -1006,7 +1014,8 @@ class CanonicalResultStore:
                 not isinstance(envelope, dict)
                 or envelope.get("schema_version") != RECORD_RESULT_ENVELOPE_SCHEMA
                 or envelope.get("delivery_mode") != CANONICAL_RESULT_DELIVERY_MODE
-                or _safe_text(envelope.get("root_job_id")) != job_id
+                or _safe_text(envelope.get("root_job_id")) != expected_root_job_id
+                or (parent_job_id and _safe_text(envelope.get("job_id")) != job_id)
                 or not isinstance(envelope.get("items"), list)
             ):
                 raise ValueError("批量质控 Canonical Envelope 结构无效")

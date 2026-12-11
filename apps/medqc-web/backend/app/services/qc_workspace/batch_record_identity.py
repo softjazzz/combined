@@ -10,7 +10,11 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..case_identity import CaseRef
-from .canonical_result_store import customer_safe_projection_key, keyed_ref
+from .canonical_result_store import (
+    CanonicalResultStore,
+    customer_safe_projection_key,
+    keyed_ref,
+)
 
 # 单个任务最多回查的病历数；超出时只回查前若干份，前端对未匹配的引用按序号展示。
 MAX_IDENTITY_RECORDS = 500
@@ -23,19 +27,7 @@ def _text(value: Any) -> str:
 
 def _job_case_refs(job: Mapping[str, Any]) -> List[CaseRef]:
     filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
-    refs: List[CaseRef] = []
-    seen: set[CaseRef] = set()
-    for raw in filters.get("record_refs") or ():
-        if not isinstance(raw, Mapping):
-            continue
-        ref = CaseRef(_text(raw.get("institute_id")), _text(raw.get("patient_id")), _text(raw.get("visit_id")))
-        if not all(ref) or ref in seen:
-            continue
-        seen.add(ref)
-        refs.append(ref)
-        if len(refs) >= MAX_IDENTITY_RECORDS:
-            break
-    return refs
+    return CanonicalResultStore._frozen_result_record_refs(filters)[:MAX_IDENTITY_RECORDS]
 
 
 def build_batch_job_record_identities(
@@ -50,9 +42,10 @@ def build_batch_job_record_identities(
     ``case_refs`` 优先取自正式结果信封（生成 record_ref 的同一来源）；缺省时退回任务筛选条件。
     """
 
-    case_refs = list(dict.fromkeys(case_refs or ()))[:MAX_IDENTITY_RECORDS] or _job_case_refs(job)
-    if not case_refs:
+    merged_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))[:MAX_IDENTITY_RECORDS]
+    if not merged_refs:
         return []
+    case_refs = merged_refs
     key = hmac_key or customer_safe_projection_key()
     records = collect_records(
         scope="all", department=None, doctor=None, date_field="admission", start_date=None,

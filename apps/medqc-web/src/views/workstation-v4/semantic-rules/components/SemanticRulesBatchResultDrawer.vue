@@ -95,8 +95,19 @@
           data-testid="partial-failure-notice"
         >
           <p>
-            有 {{ partialFailureSummary.failedCount }} 项质控点本次未能完成判定， 已保留
-            {{ partialFailureSummary.completedCount }} 项有效结果。
+            有 {{ formatBatchCount(partialFailureSummary.failedCount) }} 项质控点本次未能完成判定，
+            <template v-if="partialFailureSummary.executableResultCount === 0">
+              正式启用规则已返回 0 项，尚无有效结果。
+            </template>
+            <template v-else-if="partialFailureSummary.executableResultCount !== null">
+              正式启用规则已返回 {{ formatBatchCount(partialFailureSummary.executableResultCount) }} 项。
+            </template>
+            <template v-else-if="partialFailureSummary.completedCount !== null">
+              已保存 {{ formatBatchCount(partialFailureSummary.completedCount) }} 条规则记录。
+            </template>
+            <template v-else>
+              其余已保存结果保留。
+            </template>
             {{ failedRuleRetryMessage }}
             <button type="button" @click="showFailureDetail = !showFailureDetail">
               {{ showFailureDetail ? '收起明细' : '查看明细' }}
@@ -116,10 +127,21 @@
         <section v-else-if="partialFailureItems.length" class="partial-failure-panel">
           <div class="partial-failure-head">
             <div>
-              <strong>部分执行失败</strong>
+              <strong>{{ partialFailureSummary.executableResultCount === 0 ? '任务执行失败' : '质控部分完成' }}</strong>
               <p>
-                已保留并可查看 {{ partialFailureSummary.completedCount }} 项有效结果；
-                {{ partialFailureSummary.failedCount }} 项执行失败未形成临床结论。
+                <template v-if="partialFailureSummary.executableResultCount === 0">
+                  正式启用规则已返回 0 项，尚无有效结果；
+                </template>
+                <template v-else-if="partialFailureSummary.executableResultCount !== null">
+                  正式启用规则已返回 {{ formatBatchCount(partialFailureSummary.executableResultCount) }} 项；
+                </template>
+                <template v-else-if="partialFailureSummary.completedCount !== null">
+                  已保存 {{ formatBatchCount(partialFailureSummary.completedCount) }} 条规则记录；
+                </template>
+                <template v-else>
+                  已保存结果保留；
+                </template>
+                {{ formatBatchCount(partialFailureSummary.failedCount) }} 项执行失败未形成临床结论。
               </p>
             </div>
             <span>{{ failedRuleRetryMessage }}</span>
@@ -151,9 +173,9 @@
                 <span class="status-hero-title">{{ statusHero.title }}</span>
                 <a-tag
                   class="status-hero-tag"
-                  :class="getBatchJobStatusTagClass(batchJobDetail.status)"
+                  :class="batchJobDisplayStatus.className"
                 >
-                  {{ getBatchJobStatusText(batchJobDetail.status) }}
+                  {{ batchJobDisplayStatus.label }}
                 </a-tag>
               </div>
               <div class="status-hero-jobline">
@@ -270,8 +292,13 @@
           />
           <BatchRecordReviewPanel
             :records="customerReviewRecords"
+            :job-id="batchJobDetail?.id || ''"
+            :active-record-result="activeBatchRecordResult"
+            :active-record-loading="activeBatchRecordLoading"
+            :active-record-error="activeBatchRecordError"
             :confirmed-only="confirmedResultsOnly"
             :enable-record-comparison="enableRecordComparison"
+            @select-record="handleSelectCustomerReviewRecord"
             @open-compare="openRecordCompareFromReview"
           />
         </template>
@@ -2084,11 +2111,17 @@ const props = defineProps<SemanticRulesBatchResultDrawerProps & { backLabel?: st
 const showFailureDetail = ref(false)
 
 const {
+  activeBatchRecordError,
+  activeBatchRecordLoading,
+  activeBatchRecordResult,
+  batchJobDisplayStatus,
   confirmedResultsOnly,
   customerReviewRecords,
   customerTopIssueRules,
   failureRecordLabel,
+  formatBatchCount,
   handleMoreMenuClick,
+  handleSelectCustomerReviewRecord,
   showCustomerReview,
   activeRuleFilterLabel,
   advancedSectionKeys,
