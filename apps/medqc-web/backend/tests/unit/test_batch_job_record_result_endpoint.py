@@ -1016,6 +1016,34 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
             },
             items=items_83,
         )
+        # 6. paused_customer_rule_ids 类型损坏为整数 1（不得抛出 TypeError 500）
+        _insert_case(
+            conn,
+            job_id="job-scope-corrupt-paused-int",
+            filters={
+                "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                "rule_set_version": RULE_SET_VERSION,
+                "rule_ids": enabled_rules,
+                "paused_customer_rule_ids": 1,
+                "gate_only_customer_rule_ids": [],
+                "record_refs": base_filters["record_refs"],
+            },
+            items=items_83,
+        )
+        # 7. gate_only_customer_rule_ids 类型损坏为整数 1（不得抛出 TypeError 500）
+        _insert_case(
+            conn,
+            job_id="job-scope-corrupt-gate-int",
+            filters={
+                "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                "rule_set_version": RULE_SET_VERSION,
+                "rule_ids": enabled_rules,
+                "paused_customer_rule_ids": paused_rules,
+                "gate_only_customer_rule_ids": 1,
+                "record_refs": base_filters["record_refs"],
+            },
+            items=items_83,
+        )
 
     service = CustomQCWorkspaceService.__new__(CustomQCWorkspaceService)
     service._batch_job_table = jobs_table
@@ -1053,8 +1081,13 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
     assert d_exact["result_rule_count"] == 32
     assert d_exact["unexpected_rule_ids"] == []
 
-    # 缺失冻结规则清单与非法 rule_ids 类型均必须返回受控失败，绝不用当前目录补出 85
-    for bad_job_id in ("job-scope-missing-list", "job-scope-corrupt-rule-ids"):
+    # 缺失冻结规则清单及 rule_ids / paused / gate_only 非法类型均必须返回受控失败，绝不报 500 或补出 85
+    for bad_job_id in (
+        "job-scope-missing-list",
+        "job-scope-corrupt-rule-ids",
+        "job-scope-corrupt-paused-int",
+        "job-scope-corrupt-gate-int",
+    ):
         resp_bad = await qc_sichuan.get_workspace_batch_job_record_result(
             request=_request(bad_job_id), job_id=bad_job_id, record_ref=rref, current_user=manager,
         )

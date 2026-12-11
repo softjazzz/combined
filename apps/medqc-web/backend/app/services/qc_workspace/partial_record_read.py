@@ -30,10 +30,19 @@ def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[st
     values = mapping.get(ref.as_key(), mapping.get(ref.visit_id))
     if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
         raise ValueError("saved_record_scope_invalid")
+    extra_scope_ids: list[str] = []
+    for extra_key in ("paused_customer_rule_ids", "gate_only_customer_rule_ids"):
+        extra_values = filters.get(extra_key)
+        if extra_values is None:
+            continue
+        if not isinstance(extra_values, (list, tuple)) or any(
+            not isinstance(item, str) for item in extra_values
+        ):
+            raise ValueError("saved_record_scope_invalid")
+        extra_scope_ids.extend(item.strip().upper() for item in extra_values if item.strip())
     scoped = list(dict.fromkeys([
         *(value.strip().upper() for value in values),
-        *filters.get("paused_customer_rule_ids", []),
-        *filters.get("gate_only_customer_rule_ids", []),
+        *extra_scope_ids,
     ]))
     if not scoped or not set(scoped) <= set(scope):
         raise ValueError("saved_record_scope_invalid")

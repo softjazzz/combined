@@ -6772,14 +6772,22 @@ class CustomQCWorkspaceService:
         if not expected_rules and not scope_error:
             scope_error = "saved_record_scope_invalid"
 
-        paused_or_gate_ids = {
-            _safe_text(rule_id).upper()
-            for rule_id in (
-                *(filters.get("paused_customer_rule_ids") or ()),
-                *(filters.get("gate_only_customer_rule_ids") or ()),
+        paused_or_gate_ids: set[str] = set()
+        for scope_field in ("paused_customer_rule_ids", "gate_only_customer_rule_ids"):
+            raw_ids = filters.get(scope_field)
+            if raw_ids is None:
+                continue
+            if not isinstance(raw_ids, (list, tuple)) or any(
+                not isinstance(rule_id, str) or not _safe_text(rule_id).upper().startswith("LX0609-")
+                for rule_id in raw_ids
+            ):
+                expected_rules = []
+                scope_error = "saved_record_scope_invalid"
+                paused_or_gate_ids = set()
+                break
+            paused_or_gate_ids.update(
+                _safe_text(rule_id).upper() for rule_id in raw_ids if _safe_text(rule_id)
             )
-            if _safe_text(rule_id)
-        }
 
         def _resolve_execution_rule_count(expected_count: int, paused_count: int) -> int:
             if expected_rules and paused_or_gate_ids:
