@@ -455,8 +455,543 @@ async def test_06_01_03_existing_protections_and_cancelled_or_scheduled_orders()
             unavailable_sources=frozenset({"exam_master"}),
         )
         assert (r_ok.final_state.value, r_ok.reason_code) == ("compliant", "requirement_satisfied")
-        assert f_ok["customer_display_facts"]["event_count"] == 1
+        event_results = f_ok["customer_display_facts"]["event_results"]
+        assert [(ev["event_status"], ev["issue_kind"]) for ev in event_results] == [
+            ("compliant", "report_present"),
+            ("not_applicable", "no_performed_event"),
+        ]
         assert f_ok["findings"] == "已核对1次CT/MRI检查，均找到可读取的对应报告。"
+
+
+def _unrelated_us_report() -> dict[str, Any]:
+    return {
+        "document_id": "DOC-US-1",
+        "exam_id": "EX-US-1",
+        "order_id": "ORD-US-999",
+        "modality": "US",
+        "exam_type": "US",
+        "item_name": "腹部彩超",
+        "exam_name": "腹部彩超",
+        "report_time": "2026-06-02 10:00:00",
+        "report_status": "已审核",
+        "description": "肝胆脾胰双肾未见明显异常。",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("order_extra", "expected_event_tuple", "expected_complete_case"),
+    [
+        (
+            {"order_status": "执行", "carried_datetime": "2026-06-02 09:00:00"},
+            ("data_gap", "execution_unconfirmed"),
+            ("data_gap", "required_field_missing"),
+        ),
+        (
+            {"order_status": "核实"},
+            ("data_gap", "execution_unconfirmed"),
+            ("data_gap", "required_field_missing"),
+        ),
+        (
+            {"order_status": "撤销"},
+            ("not_applicable", "no_performed_event"),
+            ("not_applicable", "trigger_absent_complete"),
+        ),
+        (
+            {"order_status": "已完成", "performed_datetime": "2026-06-02 09:00:00"},
+            ("data_gap", "report_missing"),
+            ("data_gap", "target_report_missing"),
+        ),
+    ],
+)
+async def test_06_01_03_unrelated_us_report_invariance_across_order_statuses(
+    order_extra: dict[str, Any],
+    expected_event_tuple: tuple[str, str],
+    expected_complete_case: tuple[str, str],
+) -> None:
+    """增删一份无关彩超报告，原有 MRI 医嘱的识别、执行状态、事件结果与医生端文案必须完全一致。"""
+    mri_order = {
+        "order_id": "ORD-MRI-1",
+        "order_name": "头颅MRI平扫",
+        "prescribed_datetime": "2026-06-02 08:30:00",
+        **order_extra,
+    }
+    # 1. exam_master 缺失（贴合现场 12 例形态）
+    r_with, f_with = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={ORDER_SOURCE: (mri_order,), "exam_item_report": (_unrelated_us_report(),)},
+        scopes_by_source={
+            ORDER_SOURCE: _scope_entry(status="available", can_judge=False, row_count=1),
+            "exam_item_report": _scope_entry(status="available", can_judge=False, row_count=1),
+        },
+        unavailable_sources=frozenset({"exam_master"}),
+    )
+    r_without, f_without = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={ORDER_SOURCE: (mri_order,), "exam_item_report": ()},
+        scopes_by_source={
+            ORDER_SOURCE: _scope_entry(status="available", can_judge=False, row_count=1),
+            "exam_item_report": _scope_entry(status="empty_unconfirmed", can_judge=False, row_count=0),
+        },
+        unavailable_sources=frozenset({"exam_master"}),
+    )
+    assert (r_with.final_state.value, r_with.reason_code) == (
+        r_without.final_state.value,
+        r_without.reason_code,
+    ) == ("data_gap", "source_unavailable")
+    assert f_with["customer_display_facts"]["event_results"] == f_without["customer_display_facts"]["event_results"]
+    assert f_with["findings"] == f_without["findings"]
+    assert (
+        f_with["customer_display_facts"]["event_results"][0]["event_status"],
+        f_with["customer_display_facts"]["event_results"][0]["issue_kind"],
+    ) == expected_event_tuple
+
+    # 2. exam_master 完整但空行：验证撤销排重后整例不适用、执行/核实仍待核、已完成缺报告仍待核
+    r_comp_with, f_comp_with = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={ORDER_SOURCE: (mri_order,), "exam_master": (), "exam_item_report": (_unrelated_us_report(),)},
+    )
+    r_comp_without, f_comp_without = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={ORDER_SOURCE: (mri_order,), "exam_master": (), "exam_item_report": ()},
+    )
+    assert (r_comp_with.final_state.value, r_comp_with.reason_code) == expected_complete_case
+    assert (r_comp_without.final_state.value, r_comp_without.reason_code) == expected_complete_case
+    assert f_comp_with["customer_display_facts"]["event_results"] == f_comp_without["customer_display_facts"]["event_results"]
+    assert f_comp_with["findings"] == f_comp_without["findings"]
+    if expected_complete_case[0] == "not_applicable":
+        assert f_comp_with["findings"] == "本次住院未发现需要核对报告完整性的CT/MRI检查事件。"
+    else:
+        assert "均找到" not in f_comp_with["findings"]
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_two_distinct_orders_with_unrelated_us_report_order_invariant() -> None:
+    """两条不同 MRI/CT 医嘱 + 一份无关彩超报告，循环中不得因首条医嘱吞掉次条；交换医嘱顺序输出完全一致。"""
+    mri_exec = {
+        "order_id": "ORD-MRI-1",
+        "order_name": "头颅MRI平扫",
+        "order_status": "执行",
+        "prescribed_datetime": "2026-06-02 08:30:00",
+    }
+    ct_verify = {
+        "order_id": "ORD-CT-2",
+        "order_name": "胸部CT平扫",
+        "order_status": "核实",
+        "prescribed_datetime": "2026-06-02 09:00:00",
+    }
+    r_ab, f_ab = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={
+            ORDER_SOURCE: (mri_exec, ct_verify),
+            "exam_item_report": (_unrelated_us_report(),),
+        },
+        unavailable_sources=frozenset({"exam_master"}),
+    )
+    r_ba, f_ba = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={
+            ORDER_SOURCE: (ct_verify, mri_exec),
+            "exam_item_report": (_unrelated_us_report(),),
+        },
+        unavailable_sources=frozenset({"exam_master"}),
+    )
+    assert (r_ab.final_state.value, r_ab.reason_code) == (r_ba.final_state.value, r_ba.reason_code)
+    assert f_ab["customer_display_facts"] == f_ba["customer_display_facts"]
+    assert f_ab["findings"] == f_ba["findings"]
+    target_events = [
+        (ev["event_status"], ev["issue_kind"], ev.get("event_name"))
+        for ev in f_ab["customer_display_facts"]["event_results"]
+        if ev["issue_kind"] != "source_scope_incomplete"
+    ]
+    assert target_events == [
+        ("data_gap", "execution_unconfirmed", "胸部CT平扫"),
+        ("data_gap", "execution_unconfirmed", "头颅MRI平扫"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ct_report_linked", [False, True])
+@pytest.mark.parametrize("mri_status", ["执行", "核实"])
+async def test_06_01_03_formal_ct_report_keeps_unlinked_mri_order_visible_without_counting_completed(
+    ct_report_linked: bool,
+    mri_status: str,
+) -> None:
+    """同例已有一份正式 CT 报告时，另一条不能可靠配对的 MRI 医嘱仍可见且记为执行未知，不算第二次已完成检查。"""
+    ct_report = _ct_report_1() if ct_report_linked else _ct_report_1(order_id="")
+    orders = (
+        (_ct_order_1(), {"order_id": "ORD-MRI-2", "order_name": "头颅MRI平扫", "order_status": mri_status})
+        if ct_report_linked
+        else ({"order_id": "ORD-MRI-2", "order_name": "头颅MRI平扫", "order_status": mri_status},)
+    )
+    reduced, final = await _run_end_to_end(
+        CT_RULE,
+        rows_by_source={
+            ORDER_SOURCE: orders,
+            "exam_master": (_ct_master_1() if ct_report_linked else {**_ct_master_1(), "order_id": ""},),
+            "exam_item_report": (ct_report,),
+        },
+    )
+    assert (reduced.final_state.value, reduced.reason_code) == ("data_gap", "required_field_missing")
+    assert (final["status"], final["reason_code"]) == ("data_gap", "required_field_missing")
+    event_results = final["customer_display_facts"]["event_results"]
+    assert [(ev["event_status"], ev["issue_kind"]) for ev in event_results] == [
+        ("compliant", "report_present"),
+        ("data_gap", "execution_unconfirmed"),
+    ]
+    assert "均找到" not in final["findings"]
+    assert "2次" not in final["findings"]
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_normal_capture_entry_multi_detail_multi_exam_and_unproven_report_order_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """从正常业务取材入口验证：
+    1. 生产 CDM 形态（exam_master 缺失，报告未批准投影 order_id）不猜配，保留已有正式报告与医嘱关联未确认两项事实；
+    2. 经获准 exam_master.order_id 关联时，一检查多明细只生成 1 个目标事件；一单多检查不误并，保留关联失败；
+    3. 正常取材下增删无关彩超报告且源表含 carried_datetime，不把执行或 carried_datetime 误判为已完成。
+    """
+    from sqlalchemy import create_engine, event as sa_event, inspect as sa_inspect, text as sa_text
+
+    from app.services.bundles import assembly as bundle_assembly
+    from app.services.luxian_0609 import source_evidence_reader as reader
+    from app.services.luxian_0609.evidence_snapshot_provider import (
+        build_luxian_0609_evidence_read_session,
+    )
+
+    inst, pat, vis = "SYN-CAP-INST", "SYN-CAP-PAT", "SYN-CAP-VIS"
+
+    async def _run_via_normal_capture(
+        *,
+        orders: Sequence[Mapping[str, Any]],
+        reports: Sequence[Mapping[str, Any]],
+        masters: Sequence[Mapping[str, Any]] | None,
+    ) -> tuple[Any, dict[str, Any]]:
+        engine = create_engine("sqlite:///:memory:")
+
+        @sa_event.listens_for(engine, "connect")
+        def _do_connect(dbapi_connection, _connection_record):
+            dbapi_connection.isolation_level = None
+
+        @sa_event.listens_for(engine, "begin")
+        def _do_begin(conn):
+            conn.exec_driver_sql("BEGIN")
+
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    sa_text(
+                        """
+                        CREATE TABLE inpat_nondrug_order (
+                            institute_id TEXT, patient_id TEXT, visit_id TEXT,
+                            order_id TEXT, order_name TEXT, order_status TEXT,
+                            start_time TEXT, order_time TEXT, prescribed_datetime TEXT,
+                            carried_datetime TEXT
+                        )
+                        """
+                    )
+                )
+                for row in orders:
+                    conn.execute(
+                        sa_text(
+                            """
+                            INSERT INTO inpat_nondrug_order VALUES (
+                                :inst, :pat, :vis, :order_id, :order_name, :order_status,
+                                :start_time, :order_time, :prescribed_datetime, :carried_datetime
+                            )
+                            """
+                        ),
+                        {
+                            "inst": inst,
+                            "pat": pat,
+                            "vis": vis,
+                            "order_id": row.get("order_id"),
+                            "order_name": row.get("order_name"),
+                            "order_status": row.get("order_status"),
+                            "start_time": row.get("start_time"),
+                            "order_time": row.get("order_time"),
+                            "prescribed_datetime": row.get("prescribed_datetime"),
+                            "carried_datetime": row.get("carried_datetime"),
+                        },
+                    )
+                conn.execute(
+                    sa_text(
+                        """
+                        CREATE TABLE exam_item_report (
+                            institute_id TEXT, patient_id TEXT, visit_id TEXT,
+                            document_id TEXT, exam_id TEXT, order_id TEXT,
+                            modality TEXT, exam_type TEXT, item_code TEXT,
+                            item_name TEXT, exam_name TEXT, exam_item_name TEXT,
+                            report_time TEXT, exam_impression TEXT, description TEXT,
+                            record_content TEXT
+                        )
+                        """
+                    )
+                )
+                for row in reports:
+                    conn.execute(
+                        sa_text(
+                            """
+                            INSERT INTO exam_item_report VALUES (
+                                :inst, :pat, :vis, :document_id, :exam_id, :order_id,
+                                :modality, :exam_type, :item_code, :item_name, :exam_name,
+                                :exam_item_name, :report_time, :exam_impression, :description,
+                                :record_content
+                            )
+                            """
+                        ),
+                        {
+                            "inst": inst,
+                            "pat": pat,
+                            "vis": vis,
+                            "document_id": row.get("document_id"),
+                            "exam_id": row.get("exam_id"),
+                            "order_id": row.get("order_id"),
+                            "modality": row.get("modality"),
+                            "exam_type": row.get("exam_type"),
+                            "item_code": row.get("item_code"),
+                            "item_name": row.get("item_name"),
+                            "exam_name": row.get("exam_name"),
+                            "exam_item_name": row.get("exam_item_name"),
+                            "report_time": row.get("report_time"),
+                            "exam_impression": row.get("exam_impression"),
+                            "description": row.get("description"),
+                            "record_content": row.get("record_content"),
+                        },
+                    )
+                if masters is not None:
+                    conn.execute(
+                        sa_text(
+                            """
+                            CREATE TABLE exam_master (
+                                institute_id TEXT, patient_id TEXT, visit_id TEXT,
+                                exam_id TEXT, order_id TEXT, modality TEXT,
+                                exam_type TEXT, exam_name TEXT, exam_time TEXT,
+                                report_time TEXT, exam_result_status TEXT, report_status TEXT
+                            )
+                            """
+                        )
+                    )
+                    for row in masters:
+                        conn.execute(
+                            sa_text(
+                                """
+                                INSERT INTO exam_master VALUES (
+                                    :inst, :pat, :vis, :exam_id, :order_id, :modality,
+                                    :exam_type, :exam_name, :exam_time, :report_time,
+                                    :exam_result_status, :report_status
+                                )
+                                """
+                            ),
+                            {
+                                "inst": inst,
+                                "pat": pat,
+                                "vis": vis,
+                                "exam_id": row.get("exam_id"),
+                                "order_id": row.get("order_id"),
+                                "modality": row.get("modality"),
+                                "exam_type": row.get("exam_type"),
+                                "exam_name": row.get("exam_name"),
+                                "exam_time": row.get("exam_time"),
+                                "report_time": row.get("report_time"),
+                                "exam_result_status": row.get("exam_result_status"),
+                                "report_status": row.get("report_status"),
+                            },
+                        )
+
+            inspector = sa_inspect(engine)
+            table_columns = {
+                t: (tuple(c["name"] for c in inspector.get_columns(t)) if inspector.has_table(t) else ())
+                for t in ("inpat_nondrug_order", "exam_master", "exam_item_report", "inpat_registration")
+            }
+            monkeypatch.setattr(bundle_assembly, "_source_engine", lambda _schema: engine)
+            monkeypatch.setattr(bundle_assembly, "_get_table_columns", lambda _s, t: list(table_columns.get(t, ())))
+            monkeypatch.setattr(bundle_assembly, "_default_source_schema", lambda: "main")
+            monkeypatch.setattr(bundle_assembly, "_qualified_table", lambda _s, t: bundle_assembly._quote_ident(t))
+            monkeypatch.setattr(reader, "_case_source_schema", lambda **_kw: "main")
+            monkeypatch.setattr(snapshot_context, "source_binding", lambda _identity: "synthetic-capture-binding")
+
+            with engine.begin() as conn:
+                state: dict[str, Any] = {
+                    "identity": [inst, pat, vis],
+                    "binding": "synthetic-capture-binding",
+                    "schema": "main",
+                    "engine": engine,
+                    "connection": conn,
+                    "columns": dict(table_columns),
+                    "tables": {},
+                    "queries": {},
+                }
+                args = {"institute_id": inst, "patient_id": pat, "visit_id": vis, "source_schema": "main"}
+                catalog = reader.capture_source_catalog()
+                with snapshot_context.recording(state):
+                    for fn in (
+                        reader.read_luxian_0609_exam_lab_order_rows,
+                        reader.read_luxian_0609_discharge_horizon_rows,
+                    ):
+                        try:
+                            fn(**args)
+                        except (
+                            reader.SourceEvidenceUnavailable,
+                            reader.SourceEvidenceQueryError,
+                            reader.SourceEvidenceTruncated,
+                        ):
+                            pass
+                    for key in catalog["snapshot_source_keys"]:
+                        try:
+                            reader.read_luxian_0609_snapshot_source_rows(source_key=key, **args)
+                        except (
+                            reader.SourceEvidenceUnavailable,
+                            reader.SourceEvidenceQueryError,
+                            reader.SourceEvidenceTruncated,
+                        ):
+                            pass
+
+            frozen_state = {k: v for k, v in state.items() if k not in {"engine", "connection"}}
+            with snapshot_context.activate(frozen_state):
+                session = build_luxian_0609_evidence_read_session(
+                    selected_rule_ids=(CT_RULE,),
+                    institute_id=inst,
+                    patient_id=pat,
+                    visit_id=vis,
+                    source_schema="main",
+                    created_at="2026-06-10T12:00:00+08:00",
+                    evaluation_as_of_date="2026-06-08",
+                )
+                wrapper_rules = [{"rule_id": CT_RULE, "rule_code": CT_RULE, "name": CT_RULE}]
+                execution = await execute_luxian_0609_native_exam_lab_rules(
+                    rule_ids=(CT_RULE,),
+                    wrapper_rules=wrapper_rules,
+                    evidence_payload={},
+                    llm_client=_ForbiddenClient(),
+                    evidence_snapshot=session.snapshot,
+                    evidence_materials=session.materials,
+                    decision_rule_ids=(CT_RULE,),
+                )
+                reduced_tuple = bind_and_reduce_luxian_0609_rule_decisions(
+                    decisions=execution.decisions,
+                    expected_rule_ids=(CT_RULE,),
+                    snapshot=session.snapshot,
+                    evidence_materials=session.materials,
+                )
+                aggregated = aggregate_luxian_0609_results(
+                    wrapper_rules=wrapper_rules,
+                    execution_results=list(execution.results),
+                    reduced_decisions=reduced_tuple,
+                    audit_context={
+                        "visit_id": vis,
+                        "model_name": "",
+                        "evidence_payload": None,
+                        "evidence_snapshot": session.snapshot,
+                        "evidence_materials": session.materials,
+                    },
+                    delivery_mode=CANONICAL_RESULT_DELIVERY_MODE,
+                    customer_display_facts=execution.customer_display_facts,
+                )
+            assert luxian_0609_customer_result_contract_holds(aggregated[0])
+            return reduced_tuple[0], aggregated[0]
+        finally:
+            engine.dispose()
+
+    mri_done_order = {
+        "order_id": "ORD-MRI-1",
+        "order_name": "头颅MRI平扫",
+        "order_status": "已完成",
+        "prescribed_datetime": "2026-06-02 08:30:00",
+    }
+    mri_detail_1 = {
+        "document_id": "DOC-MRI-1A",
+        "exam_id": "EX-MRI-1",
+        "order_id": "ORD-MRI-1",
+        "modality": "MRI",
+        "exam_type": "MRI",
+        "item_code": "T1",
+        "item_name": "头颅MRI平扫-T1",
+        "exam_name": "头颅MRI平扫",
+        "report_time": "2026-06-02 11:00:00",
+        "exam_impression": "脑实质未见异常信号。",
+    }
+    mri_detail_2 = {
+        **mri_detail_1,
+        "document_id": "DOC-MRI-1B",
+        "item_code": "T2",
+        "item_name": "头颅MRI平扫-T2",
+        "exam_impression": "脑室系统未见扩张。",
+    }
+    mri_master_1 = {
+        "exam_id": "EX-MRI-1",
+        "order_id": "ORD-MRI-1",
+        "modality": "MRI",
+        "exam_type": "MRI",
+        "exam_name": "头颅MRI平扫",
+        "exam_time": "2026-06-02 09:00:00",
+        "report_time": "2026-06-02 11:00:00",
+        "exam_result_status": "已完成",
+        "report_status": "已审核",
+    }
+
+    # 1. 正常取材 + 缺 exam_master：报告未获准投影 order_id，不按名称/日期猜配，保留已有正式报告与医嘱关联未确认两项事实
+    r_no_key, f_no_key = await _run_via_normal_capture(
+        orders=(mri_done_order,),
+        reports=(mri_detail_1, mri_detail_2),
+        masters=None,
+    )
+    assert (r_no_key.final_state.value, r_no_key.reason_code) == ("data_gap", "association_failed")
+    assert [(ev["event_status"], ev["issue_kind"]) for ev in f_no_key["customer_display_facts"]["event_results"]] == [
+        ("compliant", "report_present"),
+        ("data_gap", "association_unresolved"),
+    ]
+    assert "均找到" not in f_no_key["findings"]
+
+    # 2. 正常取材 + 获准 exam_master.order_id：一检查多明细（2 条报告明细）合并为 1 个唯一关联目标事件
+    r_multi_detail, f_multi_detail = await _run_via_normal_capture(
+        orders=(mri_done_order,),
+        reports=(mri_detail_1, mri_detail_2),
+        masters=(mri_master_1,),
+    )
+    assert (r_multi_detail.final_state.value, r_multi_detail.reason_code) == ("compliant", "requirement_satisfied")
+    assert f_multi_detail["customer_display_facts"]["event_count"] == 1
+    assert f_multi_detail["findings"] == "已核对1次CT/MRI检查，均找到可读取的对应报告。"
+
+    # 3. 正常取材 + 获准 exam_master.order_id：一单多检查（两项不同 exam_id 共享同一 order_id）不误并
+    r_multi_exam, f_multi_exam = await _run_via_normal_capture(
+        orders=(mri_done_order,),
+        reports=(mri_detail_1, {**mri_detail_1, "document_id": "DOC-MRI-2", "exam_id": "EX-MRI-2"}),
+        masters=(mri_master_1, {**mri_master_1, "exam_id": "EX-MRI-2"}),
+    )
+    assert (r_multi_exam.final_state.value, r_multi_exam.reason_code) == ("data_gap", "association_failed")
+    assert [(ev["event_status"], ev["issue_kind"]) for ev in f_multi_exam["customer_display_facts"]["event_results"]] == [
+        ("data_gap", "association_unresolved"),
+        ("data_gap", "association_unresolved"),
+    ]
+    assert "均找到" not in f_multi_exam["findings"]
+
+    # 4. 正常取材 + 裸值“执行”与 carried_datetime：不误判已完成，增删无关彩超输出完全一致
+    exec_order = {
+        "order_id": "ORD-MRI-EXEC",
+        "order_name": "头颅MRI平扫",
+        "order_status": "执行",
+        "prescribed_datetime": "2026-06-02 08:30:00",
+        "carried_datetime": "2026-06-02 09:00:00",
+    }
+    r_cap_with, f_cap_with = await _run_via_normal_capture(
+        orders=(exec_order,),
+        reports=(_unrelated_us_report(),),
+        masters=None,
+    )
+    r_cap_without, f_cap_without = await _run_via_normal_capture(
+        orders=(exec_order,),
+        reports=(),
+        masters=None,
+    )
+    assert (r_cap_with.final_state.value, r_cap_with.reason_code) == (
+        r_cap_without.final_state.value,
+        r_cap_without.reason_code,
+    ) == ("data_gap", "source_unavailable")
+    assert f_cap_with["customer_display_facts"] == f_cap_without["customer_display_facts"]
+    assert f_cap_with["findings"] == f_cap_without["findings"]
+    assert f_cap_with["customer_display_facts"]["event_results"][0]["issue_kind"] == "execution_unconfirmed"
 
 
 # ==================== 二、LX0609-06-03-02 回归 ====================
