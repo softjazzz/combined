@@ -144,18 +144,21 @@ async def test_report_comparison_with_date_and_exam_header_is_still_listing():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("detail_name,test_id", [
-    ("肿瘤细胞核酸检测", "synthetic-lab"),
-    ("细菌培养及药敏", "unrelated-lab"),
+@pytest.mark.parametrize("detail_name,test_id,expected_state", [
+    ("肿瘤细胞核酸检测", "synthetic-lab", "non_compliant"),
+    # 已识别病原学明细但主表缺少同 test_id 行时，既不能借用其他检验时间判合规，也不能在采样时间不明时判不合规。
+    ("细菌培养及药敏", "unrelated-lab", "data_gap"),
 ])
-async def test_non_pathogen_or_unlinked_detail_does_not_prove_specimen(detail_name, test_id):
+async def test_non_pathogen_or_unlinked_detail_does_not_prove_specimen(detail_name, test_id, expected_state):
     rows = _056_rows(("注射用美罗培南", "2026-06-02 10:00:00"),
                      ("利奈唑胺注射液", "2026-06-03 10:00:00"))
     rows["labtest_master"] = ({"test_id": "synthetic-lab",
                                "request_datetime": "2026-06-01 09:00:00"},)
     rows["labtest_item_report"] = ({"test_id": test_id, "lab_item_name": detail_name},)
     _, reduced = await _evaluate("LX0609-05-01-04", rows)
-    assert reduced.final_state.value == "non_compliant"
+    assert reduced.final_state.value == expected_state
+    if expected_state == "data_gap":
+        assert reduced.reason_code == "authoritative_time_missing"
 
 
 @pytest.mark.asyncio

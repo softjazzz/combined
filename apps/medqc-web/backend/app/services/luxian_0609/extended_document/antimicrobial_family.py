@@ -1085,7 +1085,8 @@ async def execute_antimicrobial_family(
                 if outcome[2] is not None:
                     display.append((rule_id, outcome[2]))
                 selected_antimicrobial_evidence_rows.extend(outcome[3])
-            elif not rule_antimicrobial_orders:
+            elif rule_id != "LX0609-05-01-04" and not rule_antimicrobial_orders:
+                # 05-01-04 触发只认本轮有效的重点抗菌药专用目录，不得被通用 ANTIMICROBIALS 提前短路。
                 final_state, reason_code = "not_applicable", "trigger_absent_complete"
             elif rule_id == "LX0609-05-01-03":
                 # 客户确认口径（2026-10-20），基线055：按客户允许的计划开始/开医嘱时间起算，
@@ -1437,24 +1438,47 @@ async def execute_antimicrobial_family(
                     )
                     # 项目身份常在明细、申请/采样时间在主表；只用同一 test_id
                     # 关联，不能把其他检验的时间借给病原学项目。
+                    pathogen_items = tuple(
+                        row for row in lab_item_rows if _is_pathogen_lab(row)
+                    )
                     pathogen_test_ids = {
-                        _clean(row.get("test_id"))
-                        for row in lab_item_rows
-                        if _clean(row.get("test_id"))
-                        and _is_pathogen_lab(row)
+                        test_id
+                        for row in pathogen_items
+                        if (test_id := _clean(row.get("test_id")))
                     }
-                    pathogen_rows = tuple(row for row in lab_master_rows if _is_pathogen_lab(row) or _clean(row.get("test_id")) in pathogen_test_ids)
+                    has_unkeyed_pathogen_item = any(
+                        not _clean(row.get("test_id")) for row in pathogen_items
+                    )
+                    pathogen_rows = tuple(
+                        row
+                        for row in lab_master_rows
+                        if _is_pathogen_lab(row)
+                        or _clean(row.get("test_id")) in pathogen_test_ids
+                    )
                     specimen_times = tuple(
                         value
-                        for row in lab_master_rows
-                        if (
-                            _is_pathogen_lab(row)
-                            or _clean(row.get("test_id")) in pathogen_test_ids
-                        )
-                        and (value := _precise_datetime(row.get("sample_datetime")))
+                        for row in pathogen_rows
+                        if (value := _precise_datetime(row.get("sample_datetime")))
                         is not None
                     )
-                    if first_order is None or ((pathogen_rows or pathogen_test_ids) and len(specimen_times) != len(pathogen_rows) and not any(value <= first_order for value in specimen_times)):
+                    matched_pathogen_test_ids = {
+                        test_id
+                        for row in pathogen_rows
+                        if (test_id := _clean(row.get("test_id")))
+                        and _precise_datetime(row.get("sample_datetime")) is not None
+                    }
+                    has_unlinked_pathogen_item = (
+                        has_unkeyed_pathogen_item
+                        or not pathogen_test_ids.issubset(matched_pathogen_test_ids)
+                    )
+                    if first_order is None or (
+                        (pathogen_rows or pathogen_items)
+                        and (
+                            len(specimen_times) != len(pathogen_rows)
+                            or has_unlinked_pathogen_item
+                        )
+                        and not any(value <= first_order for value in specimen_times)
+                    ):
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
                     elif not any(value <= first_order for value in specimen_times) and any(
                         (request := _precise_datetime(row.get("request_datetime"))) is not None
