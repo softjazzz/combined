@@ -12,6 +12,7 @@ from . import discharge_course_stages as stages
 from .transfer_documentation import select_transfer_order_rows
 from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
+from ..customer_evidence_enrichment import _IDENTITY_FIELDS
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from ..structured_output import structured_output_kwargs
@@ -54,6 +55,7 @@ class CourseOutcome:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    positive_refs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.facts is None:
@@ -154,8 +156,95 @@ def _derived_discharge_diagnoses_from_parents(
     )
 
 
-async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, llm_client: Any) -> CourseOutcome:
-    docs, refs = [], []
+_BLOCKED_SCOPE_STATES = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "not_supplied"})
+
+
+def _row_identity(row: Mapping[str, Any]) -> str:
+    for field in _IDENTITY_FIELDS:
+        value = str(row.get(field) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _source_scope_is_usable(materials: Any, source: str) -> bool:
+    if not hasattr(materials, "scope"):
+        return True
+    scope = materials.scope(source)
+    if scope is None:
+        return True
+    return scope.get("status") not in _BLOCKED_SCOPE_STATES
+
+
+def _positive_defect_refs(
+    *,
+    facts: Mapping[str, Any],
+    docs: list[dict[str, Any]],
+    refs: list[str],
+    bound_sources: set[str],
+    materials: Any,
+    is_empty_discharge_shell: Any = None,
+) -> tuple[str, ...]:
+    """仅当已取得且可唯一定位的非空壳出院记录（及阶段 C 对应事件文书）独立证成内容缺陷时返回正向引用。"""
+    if any(not _source_scope_is_usable(materials, source) for source in bound_sources):
+        return ()
+    refs_set = set(refs)
+    docs_by_index = {d["document_index"]: d for d in docs}
+    discharge_id_counts: dict[str, int] = {}
+    for d in docs:
+        if d["source"] == "discharge_record":
+            ident = _row_identity(d["row"])
+            if ident:
+                discharge_id_counts[ident] = discharge_id_counts.get(ident, 0) + 1
+
+    def _valid_discharge(doc: Mapping[str, Any] | None) -> bool:
+        if doc is None or doc["source"] != "discharge_record":
+            return False
+        if doc["document_ref"] not in refs_set:
+            return False
+        if not _source_scope_is_usable(materials, "discharge_record"):
+            return False
+        if callable(is_empty_discharge_shell) and is_empty_discharge_shell(doc["row"]):
+            return False
+        ident = _row_identity(doc["row"])
+        return bool(ident) and discharge_id_counts.get(ident) == 1
+
+    def _valid_event(doc: Mapping[str, Any] | None) -> bool:
+        if doc is None or doc["source"] not in EVENT_SOURCES:
+            return False
+        if doc["document_ref"] not in refs_set:
+            return False
+        if not _source_scope_is_usable(materials, doc["source"]):
+            return False
+        return bool(_row_identity(doc["row"]))
+
+    positive: list[str] = []
+    for check in facts.get("checks", ()):
+        if check.get("state") == "missing":
+            discharge_doc = docs_by_index.get(check.get("document_index"))
+            if _valid_discharge(discharge_doc):
+                positive.append(discharge_doc["document_ref"])
+    for event in facts.get("events", ()):
+        event_doc = docs_by_index.get(event.get("document_index"))
+        if not _valid_event(event_doc):
+            continue
+        for match in event.get("matches", ()):
+            if match.get("state") == "missing":
+                discharge_doc = docs_by_index.get(match.get("document_index"))
+                if _valid_discharge(discharge_doc):
+                    positive.append(discharge_doc["document_ref"])
+                    positive.append(event_doc["document_ref"])
+    return tuple(dict.fromkeys(positive))
+
+
+async def evaluate_discharge_course_content(
+    *,
+    snapshot: Any,
+    materials: Any,
+    llm_client: Any,
+    is_empty_discharge_shell: Any = None,
+) -> CourseOutcome:
+    docs, refs, bound_sources = [], [], set()
     try:
         discharge_rows = materials.document_rows("discharge_record", snapshot=snapshot)
         if not discharge_rows:
@@ -191,9 +280,10 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                     return CourseOutcome("data_gap", "source_readiness_unproven")
                 if not derived_from_discharge:
                     refs.append(ref)
+                    bound_sources.add(source)
                 docs.append({"document_index": len(docs) + 1, "source": source,
                              **({"parent_document_index": parent} if parent is not None else {}),
-                             "document_ref": ref, "text": text})
+                             "document_ref": ref, "text": text, "row": row})
     except EvidenceMaterialTruncated:
         return CourseOutcome("data_gap", "source_truncated")
     except (EvidenceMaterialUnavailable, ValueError):
@@ -294,4 +384,16 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     state = content_state(facts)
     reason = {"compliant": "requirement_satisfied", "non_compliant": "requirement_violated",
               "data_gap": "source_readiness_unproven"}[state]
-    return CourseOutcome(state, reason, tuple(refs), facts, **metrics)
+    positive_refs = (
+        _positive_defect_refs(
+            facts=facts,
+            docs=docs,
+            refs=refs,
+            bound_sources=bound_sources,
+            materials=materials,
+            is_empty_discharge_shell=is_empty_discharge_shell,
+        )
+        if state == "non_compliant"
+        else ()
+    )
+    return CourseOutcome(state, reason, tuple(refs), facts, positive_refs=positive_refs, **metrics)

@@ -1,0 +1,1099 @@
+"""LX0609 生产质控整改第一批：正向文书证据绑定全链路合成验收测试。
+
+覆盖范围：
+- LX0609-09-01-02（抢救记录内容完整性）：补齐单篇完备正文缺陷 positive_document_refs，且已有抢救记录时不绑定未消费的空抢救医嘱表。
+- LX0609-08-01-05（出院诊疗经过内容完整性）：补齐已取得非空壳出院记录（及阶段 C 对应正向事件文书）的 positive_document_refs。
+- LX0609-12-01-01（首次病程与入院记录不合理复制）：补齐唯一成对结构化栏目完全复制的 positive_document_refs。
+- LX0609-06-02-02（病理取材相关记录）：明确保持暂不可修，验证其在 cdm-auto-v1 下继续由覆盖门控保护为 data_gap。
+
+所有生产协议场景均使用真实 automatic_material_scope.describe_source 构造全部主备来源范围，
+激活 case-material-v1 + cdm-auto-v1 上下文，贯穿：
+  Snapshot + MaterialStore -> 原生执行入口 -> RuleDecision
+  -> bind_and_reduce_luxian_0609_rule_decisions -> aggregate_luxian_0609_results(canonical)
+  -> envelope_item_from_rule_result（医生端展示事实与脱敏 source_ref）。
+全部使用合成文书与模型替身，不访问数据库、不连接现场、不调用真实模型。
+"""
+
+from __future__ import annotations
+
+from inspect import isawaitable
+import json
+from typing import Any, Mapping, Sequence
+
+import pytest
+
+from app.services import automatic_material_scope as auto_scope
+from app.services import case_material_snapshot as snapshot_ctx
+from app.services.luxian_0609.cache_document_source_adapter import document_diagnoses
+from app.services.luxian_0609.canonical_result_finalizer import (
+    finalize_luxian_0609_reduced_customer_result,
+)
+from app.services.luxian_0609.decision_binding import (
+    bind_and_reduce_luxian_0609_rule_decisions,
+)
+from app.services.luxian_0609.evidence_material import (
+    EvidenceMaterialTruncated,
+    EvidenceMaterialUnavailable,
+    Luxian0609EvidenceMaterialStore,
+    build_material_document_refs,
+    build_material_snapshot_ref,
+)
+from app.services.luxian_0609.evidence_snapshot import (
+    EVIDENCE_SNAPSHOT_SCHEMA_VERSION,
+    Luxian0609EvidenceSnapshot,
+    SourceCompleteness,
+    SourceObservation,
+)
+from app.services.luxian_0609.extended_document import discharge_course_stages as dc_stages
+from app.services.luxian_0609.extended_document.discharge_course_content import (
+    RULE_ID as RULE_080105,
+    SCHEMA as DC_SCHEMA,
+    SOURCES as DC_SOURCES,
+)
+from app.services.luxian_0609.native_basic_timeliness import (
+    execute_luxian_0609_native_basic_timeliness,
+)
+from app.services.luxian_0609.native_course_quality_execution import (
+    execute_luxian_0609_native_course_quality_rules,
+)
+from app.services.luxian_0609.native_extended_document_execution import (
+    execute_luxian_0609_native_extended_document_rules,
+)
+from app.services.luxian_0609.native_tumor_pathology_execution import (
+    execute_luxian_0609_native_tumor_pathology_rules,
+)
+from app.services.luxian_0609.rescue_record_completeness import (
+    RESCUE_COMPLETENESS_RULE_ID as RULE_090102,
+    RESCUE_CONTENT_FIELDS,
+)
+from app.services.luxian_0609.source_evidence_reader import (
+    CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY as RESCUE_ORDER_KEY,
+    SnapshotSourceRows,
+)
+from app.services.luxian_0609.source_manifest import QueryStatus
+from app.services.luxian_0609.source_registry import (
+    SOURCE_REGISTRY_VERSION,
+    resolve_luxian_0609_physical_source_entry,
+)
+from app.services.luxian_0609_result_aggregator import (
+    CANONICAL_RESULT_DELIVERY_MODE,
+    aggregate_luxian_0609_results,
+)
+from app.services.luxian_0609_rule_catalog import get_luxian_0609_rule
+from app.services.qc_workspace.canonical_result_store import envelope_item_from_rule_result
+
+
+RULE_060202 = "LX0609-06-02-02"
+RULE_120101 = "LX0609-12-01-01"
+
+SOURCE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "rescue_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "record_time", "record_content"),
+    RESCUE_ORDER_KEY: ("institute_id", "patient_id", "visit_id", "order_id", "order_name", "order_status", "status_state"),
+    "discharge_record": (
+        "institute_id", "patient_id", "visit_id", "document_id", "document_title",
+        "treatment_course", "discharge_order", "record_content", "discharge_datetime",
+    ),
+    "discharge_record_diagnosis": ("institute_id", "patient_id", "visit_id", "document_id", "diagnosis_no", "diagnosis_type", "diagnosis_name"),
+    "surgery_record": ("institute_id", "patient_id", "visit_id", "document_id", "surgery_name", "surgery_process", "record_content"),
+    "pathology_exam_master": ("institute_id", "patient_id", "visit_id", "pathology_id", "specimen_name", "request_datetime"),
+    "pathology_exam_report": ("institute_id", "patient_id", "visit_id", "pathology_id", "specimen_name", "diagnosis", "microscope_findings", "record_content", "report_datetime"),
+    "bloodtrans_record": ("institute_id", "patient_id", "visit_id", "document_id", "record_time", "record_content"),
+    "transfer_out_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "submit_datetime", "record_content"),
+    "transfer_in_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "submit_datetime", "record_content"),
+    "crisis_value_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "record_datetime", "record_content"),
+    "inpat_nondrug_order": ("institute_id", "patient_id", "visit_id", "order_id", "order_name", "order_status", "prescribed_datetime"),
+    "death_record": ("institute_id", "patient_id", "visit_id", "document_id", "death_datetime", "record_content"),
+    "inpat_registration": ("institute_id", "patient_id", "visit_id", "admission_datetime", "discharge_datetime", "discharge_outcome"),
+    "admission_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "history_of_present_illness", "record_content"),
+    "first_course_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "case_characteristic", "record_content"),
+    "daily_course_record": ("institute_id", "patient_id", "visit_id", "document_id", "document_title", "record_time", "record_content"),
+    "postsurg_firstcourse_record": ("institute_id", "patient_id", "visit_id", "document_id", "record_content"),
+    "surgery_application": ("institute_id", "patient_id", "visit_id", "application_id", "surgery_name"),
+    "anesthesia_record": ("institute_id", "patient_id", "visit_id", "document_id", "record_content"),
+}
+
+
+def _describe_scopes(
+    source_keys: Sequence[str],
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    status_overrides: Mapping[str, str] | None = None,
+    protocol_mode: str = "cdm-auto-v1",
+) -> dict[str, dict[str, Any]] | None:
+    """使用真实 automatic_material_scope.describe_source 构造全量来源范围；legacy 返回 None。"""
+    if protocol_mode == "legacy":
+        return None
+    overrides = dict(status_overrides or {})
+    scopes: dict[str, dict[str, Any]] = {}
+    for key in source_keys:
+        rows = list(rows_by_source.get(key, ()))
+        base_status = overrides.get(key, "structure_ready")
+        # 若子表被显式标记 table_missing/columns_missing，真实 describe_source 按表状态返回
+        scope = auto_scope.describe_source(SOURCE_COLUMNS.get(key, ()), rows, status=base_status)
+        if protocol_mode == "counterfactual_complete":
+            # 反事实对照：仅用于验证下游门控差异，不代表生产可达
+            scope = {**scope, "coverage": "complete", "can_judge_clinical_absence": True}
+        scopes[key] = scope
+    return scopes
+
+
+def _build_session(
+    *,
+    source_keys: Sequence[str],
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+    protocol_mode: str = "cdm-auto-v1",
+    status_overrides: Mapping[str, str] | None = None,
+    truncated_sources: frozenset[str] = frozenset(),
+    unavailable_sources: frozenset[str] = frozenset(),
+) -> tuple[Luxian0609EvidenceSnapshot, Luxian0609EvidenceMaterialStore, dict[str, dict[str, Any]] | None]:
+    scopes = _describe_scopes(
+        source_keys,
+        rows_by_source,
+        status_overrides=status_overrides,
+        protocol_mode=protocol_mode,
+    )
+    observations: list[SourceObservation] = []
+    materials: dict[str, SnapshotSourceRows] = {}
+    all_refs: list[str] = []
+    for source_key in source_keys:
+        query_version = resolve_luxian_0609_physical_source_entry(source_key).query_version
+        if source_key in unavailable_sources:
+            observations.append(
+                SourceObservation.create(
+                    source_key=source_key,
+                    query_state=QueryStatus.UNAVAILABLE,
+                    completeness=SourceCompleteness.UNPROVEN,
+                    record_count=None,
+                    query_version=query_version,
+                    snapshot_ref=build_material_snapshot_ref(
+                        source_key=source_key,
+                        query_version=query_version,
+                        query_state=QueryStatus.UNAVAILABLE,
+                        completeness=SourceCompleteness.UNPROVEN,
+                        document_refs=(),
+                    ),
+                    reason_code="SOURCE_UNAVAILABLE",
+                )
+            )
+            continue
+        source_rows = tuple(dict(row) for row in rows_by_source.get(source_key, ()))
+        is_truncated = source_key in truncated_sources
+        if is_truncated and not source_rows:
+            source_rows = ({"document_id": f"TRUNC-{source_key}"},)
+        scope = None if scopes is None else scopes[source_key]
+        material_rows = SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=source_rows,
+            truncated=is_truncated,
+            limit_rows=200,
+            material_scope=dict(scope) if scope is not None else None,
+        )
+        materials[source_key] = material_rows
+        refs = build_material_document_refs(source_key, material_rows.rows)
+        all_refs.extend(refs)
+        query_state = QueryStatus.AVAILABLE if material_rows.rows else QueryStatus.EMPTY
+        completeness = SourceCompleteness.TRUNCATED if is_truncated else SourceCompleteness.COMPLETE
+        observations.append(
+            SourceObservation.create(
+                source_key=source_key,
+                query_state=query_state,
+                completeness=completeness,
+                record_count=len(material_rows.rows),
+                query_version=query_version,
+                snapshot_ref=build_material_snapshot_ref(
+                    source_key=source_key,
+                    query_version=query_version,
+                    query_state=query_state,
+                    completeness=completeness,
+                    document_refs=refs,
+                    material_scope=material_rows.material_scope,
+                ),
+            )
+        )
+    snapshot = Luxian0609EvidenceSnapshot.create(
+        institute_id="SYNTH-INST",
+        patient_id="SYNTH-PAT",
+        visit_id="SYNTH-VISIT",
+        snapshot_schema_version=EVIDENCE_SNAPSHOT_SCHEMA_VERSION,
+        source_registry_version=SOURCE_REGISTRY_VERSION,
+        observations=observations,
+        facts=(),
+        document_refs=tuple(all_refs),
+        created_at="2026-12-10T12:00:00+08:00",
+    )
+    store = Luxian0609EvidenceMaterialStore.create(snapshot=snapshot, sources=materials)
+    return snapshot, store, scopes
+
+
+def _activate_protocol(scopes: Mapping[str, Mapping[str, Any]] | None):
+    if scopes is None:
+        return snapshot_ctx.activate({"protocol": "case-material-v1", "schema": "public"})
+    return snapshot_ctx.activate(
+        {
+            "protocol": "case-material-v1",
+            "schema": "cdm",
+            "automatic_material": {
+                "protocol": auto_scope.PROTOCOL,
+                "sources": {k: dict(v) for k, v in scopes.items()},
+            },
+        }
+    )
+
+
+def _finalize_to_envelope(
+    *,
+    rule_id: str,
+    raw_decision,
+    customer_display_facts: Mapping[str, Any],
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+):
+    [reduced] = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=(raw_decision,),
+        expected_rule_ids=(rule_id,),
+        snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    finalized = finalize_luxian_0609_reduced_customer_result(
+        decision=reduced,
+        raw_customer_display_facts=customer_display_facts.get(rule_id),
+        evidence_snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    [canonical] = aggregate_luxian_0609_results(
+        wrapper_rules=[get_luxian_0609_rule(rule_id)],
+        execution_results=[],
+        reduced_decisions=(),
+        canonical_results=(finalized,),
+        delivery_mode=CANONICAL_RESULT_DELIVERY_MODE,
+    )
+    envelope = envelope_item_from_rule_result(
+        canonical,
+        hmac_key="synthetic-test-hmac-key",
+    )
+    return reduced, canonical, envelope
+
+
+# ===========================================================================
+# 1. LX0609-09-01-02 (抢救记录内容完整性)
+# ===========================================================================
+
+RESCUE_SNIPPETS = {
+    "condition_change": "病情变化：突发呼吸困难伴血氧下降。",
+    "rescue_time": "抢救时间：2026-12-05 09:15。",
+    "rescue_measures": "抢救措施：立即予高流量吸氧并建立静脉通路。",
+    "rescue_outcome": "抢救结果：血氧恢复至98%，生命体征平稳。",
+    "participant_names": "参加人员姓名：张测试医师。",
+    "participant_titles": "张测试医师专业技术职称：主治医师。",
+}
+
+
+def _rescue_row(document_id: str | None = "RES-001", *, missing: Sequence[str] = (), body: str | None = None, **extra):
+    content = (
+        body
+        if body is not None
+        else "\n".join(val for key, val in RESCUE_SNIPPETS.items() if key not in missing)
+    )
+    return {
+        "document_id": document_id,
+        "document_title": "抢救记录",
+        "record_time": "2026-12-05 10:00:00",
+        "record_content": content,
+        **extra,
+    }
+
+
+def _rescue_llm_payload(snapshot, materials, *, missing_by_id: Mapping[str, Sequence[str]] = ()):
+    items = []
+    missing_map = dict(missing_by_id or {})
+    try:
+        doc_rows = materials.document_rows("rescue_record", snapshot=snapshot)
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return {"schema_version": "lx0609-rescue-content-v1", "documents": []}
+    for ref, row in doc_rows:
+        body = row.get("record_content") or ""
+        if not body.strip() or row.get("content_truncated") or row.get("content_complete") is False:
+            continue
+        doc_id = row.get("document_id") or ""
+        fields = {}
+        for key, quote in RESCUE_SNIPPETS.items():
+            if key in missing_map.get(doc_id, ()):
+                fields[key] = {"state": "absent", "start": 0, "end": len(body), "quote": None}
+            elif quote in body:
+                start = body.index(quote)
+                fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
+            else:
+                fields[key] = {"state": "absent", "start": 0, "end": len(body), "quote": None}
+        items.append({"document_ref": ref, "fields": fields})
+    return {"schema_version": "lx0609-rescue-content-v1", "documents": items}
+
+
+class _RescueStubLLM:
+    def __init__(self, payload: Mapping[str, Any]):
+        self.payload = payload
+
+    def supports_strict_json_schema(self) -> bool:
+        return True
+
+    async def generate(self, _prompt: str, **_kwargs) -> dict[str, Any]:
+        return {
+            "content": json.dumps(self.payload, ensure_ascii=False),
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            "response_time": 0.1,
+        }
+
+
+async def _run_090102(
+    *,
+    rescue_rows: Sequence[Mapping[str, Any]] = (),
+    order_rows: Sequence[Mapping[str, Any]] = (),
+    missing_by_id: Mapping[str, Sequence[str]] | None = None,
+    protocol_mode: str = "cdm-auto-v1",
+    status_overrides: Mapping[str, str] | None = None,
+    truncated_sources: frozenset[str] = frozenset(),
+    unavailable_sources: frozenset[str] = frozenset(),
+):
+    sources = ("rescue_record", RESCUE_ORDER_KEY)
+    rows_by_source = {"rescue_record": list(rescue_rows), RESCUE_ORDER_KEY: list(order_rows)}
+    snapshot, materials, scopes = _build_session(
+        source_keys=sources,
+        rows_by_source=rows_by_source,
+        protocol_mode=protocol_mode,
+        status_overrides=status_overrides,
+        truncated_sources=truncated_sources,
+        unavailable_sources=unavailable_sources,
+    )
+    llm = _RescueStubLLM(_rescue_llm_payload(snapshot, materials, missing_by_id=missing_by_id or {}))
+    with _activate_protocol(scopes):
+        executed = execute_luxian_0609_native_basic_timeliness(
+            rule_ids=(RULE_090102,),
+            decision_rule_ids=(RULE_090102,),
+            evidence_payload=None,
+            evidence_snapshot=snapshot,
+            evidence_materials=materials,
+            llm_client=llm,
+        )
+        if isawaitable(executed):
+            executed = await executed
+        [raw] = executed.decisions
+        reduced, canonical, envelope = _finalize_to_envelope(
+            rule_id=RULE_090102,
+            raw_decision=raw,
+            customer_display_facts=dict(executed.customer_display_facts),
+            snapshot=snapshot,
+            materials=materials,
+        )
+    return snapshot, materials, raw, reduced, canonical, envelope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["cdm-auto-v1", "legacy"])
+async def test_090102_compliant_with_empty_rescue_orders_survives_cdm_auto(protocol_mode):
+    """场景 1/13/14：完整抢救记录且抢救医嘱表 0 行，不应因绑定未消费空医嘱表降级为 data_gap。"""
+    snapshot, materials, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[_rescue_row("RES-1")],
+        order_rows=[],
+        protocol_mode=protocol_mode,
+    )
+    assert raw.reason_code == "requirement_satisfied"
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "compliant"
+    assert canonical["status"] == "compliant"
+    assert envelope["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["cdm-auto-v1", "legacy"])
+async def test_090102_single_doc_missing_field_delivers_non_compliant_with_positive_ref(protocol_mode):
+    """场景 2/3/13/14：coverage=unknown 下单篇完备抢救记录缺参加人员职称，输出确定问题及脱敏 source_ref。"""
+    snapshot, materials, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[_rescue_row("RES-DEFECT", missing=("participant_titles",))],
+        order_rows=[],
+        missing_by_id={"RES-DEFECT": ("participant_titles",)},
+        protocol_mode=protocol_mode,
+    )
+    [(doc_ref, _)] = materials.document_rows("rescue_record", snapshot=snapshot)
+    assert raw.reason_code == "requirement_violated"
+    assert raw.positive_document_refs == (doc_ref,)
+    assert reduced.final_state.value == "non_compliant"
+    assert reduced.reason_code == "requirement_violated"
+    assert envelope["status"] == "non_compliant"
+    assert envelope["evidence"]
+    assert envelope["evidence"][0]["source_ref"].startswith("src_")
+
+
+@pytest.mark.asyncio
+async def test_090102_two_distinct_rescue_records_only_binds_defective_doc():
+    """场景 11：两份不同抢救记录，规范明确禁止跨篇拼接；仅缺陷篇进入 positive_document_refs。"""
+    snapshot, materials, raw, reduced, _canonical, envelope = await _run_090102(
+        rescue_rows=[
+            _rescue_row("RES-OK"),
+            _rescue_row("RES-BAD", missing=("rescue_outcome",)),
+        ],
+        missing_by_id={"RES-BAD": ("rescue_outcome",)},
+        protocol_mode="cdm-auto-v1",
+    )
+    by_id = {row["document_id"]: ref for ref, row in materials.document_rows("rescue_record", snapshot=snapshot)}
+    assert raw.positive_document_refs == (by_id["RES-BAD"],)
+    assert reduced.final_state.value == "non_compliant"
+    assert envelope["status"] == "non_compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,kwargs,expected_reason",
+    [
+        ("zero_rows_both_not_applicable_gap", {"rescue_rows": [], "order_rows": []}, "source_readiness_unproven"),
+        ("missing_record_after_order_gap", {"rescue_rows": [], "order_rows": [{"order_id": "O1", "status_state": "effective"}]}, "source_readiness_unproven"),
+        ("table_missing", {"rescue_rows": [], "status_overrides": {"rescue_record": "table_missing"}, "unavailable_sources": frozenset({"rescue_record"})}, "source_unavailable"),
+        ("columns_missing", {"rescue_rows": [_rescue_row("R1", missing=("participant_titles",))], "missing_by_id": {"R1": ("participant_titles",)}, "status_overrides": {"rescue_record": "columns_missing"}}, "source_readiness_unproven"),
+        ("truncated", {"rescue_rows": [_rescue_row("R1")], "truncated_sources": frozenset({"rescue_record"})}, "source_truncated"),
+        ("empty_body", {"rescue_rows": [_rescue_row("R1", body="")]}, "required_field_missing"),
+        ("missing_document_id", {"rescue_rows": [_rescue_row("", missing=("participant_titles",))], "missing_by_id": {"": ("participant_titles",)}}, "source_readiness_unproven"),
+        (
+            "duplicate_document_id_ambiguous",
+            {
+                "rescue_rows": [
+                    _rescue_row("DUP-1", missing=("participant_titles",)),
+                    _rescue_row("DUP-1"),
+                ],
+                "missing_by_id": {"DUP-1": ("participant_titles",)},
+            },
+            "source_readiness_unproven",
+        ),
+    ],
+)
+async def test_090102_missing_truncated_empty_unidentified_or_ambiguous_stays_data_gap(case_name, kwargs, expected_reason):
+    """场景 4/5/6/7/8/9/10/12：缺记录、缺表/缺列、截断、空正文、无身份、重复 document_id 均不得放行。"""
+    _snapshot, _materials, raw, reduced, _canonical, envelope = await _run_090102(
+        protocol_mode="cdm-auto-v1",
+        **kwargs,
+    )
+    assert raw.positive_document_refs == (), case_name
+    assert reduced.final_state.value == "data_gap", case_name
+    assert reduced.reason_code == expected_reason, case_name
+    assert envelope["status"] == "data_gap", case_name
+
+
+@pytest.mark.asyncio
+async def test_090102_legacy_empty_sources_stays_not_applicable():
+    """场景 12/13：旧协议零行保持 not_applicable，不改变旧协议语义。"""
+    _snapshot, _materials, _raw, reduced, _canonical, envelope = await _run_090102(
+        rescue_rows=[],
+        order_rows=[],
+        protocol_mode="legacy",
+    )
+    assert reduced.final_state.value == "not_applicable"
+    assert envelope["status"] == "not_applicable"
+
+
+# ===========================================================================
+# 2. LX0609-08-01-05 (出院诊疗经过内容完整性)
+# ===========================================================================
+
+DC_TEXT = "入院后予头孢曲松抗感染治疗。发热消退，咳嗽较前减轻。出院时体温正常、能自主活动。"
+DC_SURGERY = "腹腔镜胆囊切除术。"
+DC_BASIS = {
+    "treatment": {"present": "已写明抗感染方案", "missing": "未写明诊疗措施"},
+    "evolution": {"present": "已写明发热消退演变", "missing": "未写明病情演变"},
+    "outcome": {"present": "已写明出院转归", "missing": "未写明疗效转归"},
+}
+
+
+def _dc_atom(state: str = "present", span: int = 1):
+    return {
+        "state": state,
+        "span_id": span if state != "missing" else None,
+        "conflict_span_id": span if state == "uncertain" else None,
+        "conflict_kind": "meaning" if state == "uncertain" else "none",
+    }
+
+
+def _dc_payload(
+    *,
+    discharge_count: int = 1,
+    missing_by_doc: Mapping[int, str] | None = None,
+    event_count: int = 0,
+    event_missing_docs: Sequence[int] = (),
+):
+    missing_map = dict(missing_by_doc or {})
+    discharges = []
+    for doc_idx in range(1, discharge_count + 1):
+        miss = missing_map.get(doc_idx)
+        discharges.append(
+            {
+                "document_index": doc_idx,
+                "fields": {
+                    field: {
+                        **_dc_atom("missing" if miss == field else "present", span_idx),
+                        "basis": DC_BASIS[field]["missing" if miss == field else "present"],
+                    }
+                    for span_idx, field in enumerate(dc_stages.FIELDS, 1)
+                },
+            }
+        )
+    events = []
+    for ev_id in range(1, event_count + 1):
+        events.append(
+            {
+                "event_id": ev_id,
+                "matches": [
+                    {
+                        "document_index": doc_idx,
+                        **_dc_atom("missing" if doc_idx in event_missing_docs else "present", 1),
+                    }
+                    for doc_idx in range(1, discharge_count + 1)
+                ],
+            }
+        )
+    return {
+        "A": {"schema_version": f"{DC_SCHEMA}-A", "discharges": discharges},
+        "C": {"schema_version": f"{DC_SCHEMA}-C", "events": events},
+    }
+
+
+class _DCStubLLM:
+    def __init__(self, payloads: Mapping[str, Any]):
+        self.payloads = payloads
+
+    def supports_strict_json_schema(self) -> bool:
+        return True
+
+    async def generate(self, prompt: str, **_kwargs) -> dict[str, Any]:
+        stage = prompt.splitlines()[0][-1]
+        return {
+            "content": json.dumps(self.payloads[stage], ensure_ascii=False),
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            "response_time": 0.1,
+        }
+
+
+async def _run_080105(
+    *,
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+    llm_payload: Mapping[str, Any] | None = None,
+    protocol_mode: str = "cdm-auto-v1",
+    status_overrides: Mapping[str, str] | None = None,
+    truncated_sources: frozenset[str] = frozenset(),
+    unavailable_sources: frozenset[str] = frozenset(),
+):
+    all_sources = tuple(dict.fromkeys((*DC_SOURCES, "death_record", "inpat_registration")))
+    snapshot, materials, scopes = _build_session(
+        source_keys=all_sources,
+        rows_by_source=rows_by_source,
+        protocol_mode=protocol_mode,
+        status_overrides=status_overrides,
+        truncated_sources=truncated_sources,
+        unavailable_sources=unavailable_sources,
+    )
+    client = _DCStubLLM(llm_payload or _dc_payload())
+    with _activate_protocol(scopes):
+        executed = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=(RULE_080105,),
+            decision_rule_ids=(RULE_080105,),
+            evidence_snapshot=snapshot,
+            evidence_materials=materials,
+            llm_client=client,
+        )
+        [raw] = executed.decisions
+        reduced, canonical, envelope = _finalize_to_envelope(
+            rule_id=RULE_080105,
+            raw_decision=raw,
+            customer_display_facts=dict(executed.customer_display_facts),
+            snapshot=snapshot,
+            materials=materials,
+        )
+    return snapshot, materials, raw, reduced, canonical, envelope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["cdm-auto-v1", "legacy"])
+async def test_080105_compliant_with_derived_diagnosis_remains_compliant(protocol_mode):
+    """场景 1/13/14：完整出院记录 + 派生诊断在双协议下均保持 compliant。"""
+    discharge = {
+        "document_id": "DIS-OK",
+        "document_title": "出院记录",
+        "treatment_course": DC_TEXT,
+        "record_content": f"诊疗经过：{DC_TEXT}\n出院诊断：1. 社区获得性肺炎。",
+    }
+    derived = document_diagnoses("discharge_record_diagnosis", (discharge,))
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "discharge_record_diagnosis": derived},
+        status_overrides={"discharge_record_diagnosis": "table_missing"},
+        protocol_mode=protocol_mode,
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "compliant"
+    assert envelope["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["cdm-auto-v1", "legacy"])
+async def test_080105_stage_a_missing_field_delivers_non_compliant(protocol_mode):
+    """场景 2/3/13/14：阶段 A 缺病情演变在 cdm-auto-v1 下输出确定问题与出院记录 source_ref。"""
+    discharge = {
+        "document_id": "DIS-MISS-A",
+        "document_title": "出院记录",
+        "treatment_course": DC_TEXT,
+        "record_content": f"诊疗经过：{DC_TEXT}\n出院诊断：1. 社区获得性肺炎。",
+    }
+    derived = document_diagnoses("discharge_record_diagnosis", (discharge,))
+    snap, mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "discharge_record_diagnosis": derived},
+        llm_payload=_dc_payload(missing_by_doc={1: "evolution"}),
+        status_overrides={"discharge_record_diagnosis": "table_missing"},
+        protocol_mode=protocol_mode,
+    )
+    [(dis_ref, _)] = mat.document_rows("discharge_record", snapshot=snap)
+    assert raw.reason_code == "requirement_violated"
+    assert raw.positive_document_refs == (dis_ref,)
+    assert reduced.final_state.value == "non_compliant"
+    assert envelope["status"] == "non_compliant"
+    assert any(item["source_ref"].startswith("src_") for item in envelope["evidence"])
+
+
+@pytest.mark.asyncio
+async def test_080105_stage_c_omitted_surgery_event_binds_both_discharge_and_event_refs():
+    """场景 2/3/14：阶段 C 已取得实际手术但出院记录未提及，positive_document_refs 同时绑定出院与手术文书。"""
+    discharge = {"document_id": "DIS-C1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    surgery = {"document_id": "SURG-C1", "surgery_name": DC_SURGERY, "record_content": DC_SURGERY}
+    snap, mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "surgery_record": [surgery]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    [(dis_ref, _)] = mat.document_rows("discharge_record", snapshot=snap)
+    [(surg_ref, _)] = mat.document_rows("surgery_record", snapshot=snap)
+    assert raw.positive_document_refs == (dis_ref, surg_ref)
+    assert reduced.final_state.value == "non_compliant"
+    assert envelope["status"] == "non_compliant"
+    assert len(envelope["evidence"]) == 2
+    assert all(item["source_ref"].startswith("src_") for item in envelope["evidence"])
+
+
+@pytest.mark.asyncio
+async def test_080105_mixed_full_and_empty_shell_discharge_does_not_emit_defect_for_shell():
+    """场景 8：混合 1 份完整出院记录 + 1 份仅含模板出院医嘱的空壳行时，空壳行不得作为正向缺陷证据。"""
+    full_row = {"document_id": "DIS-FULL", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    shell_row = {"document_id": "DIS-SHELL", "treatment_course": "", "record_content": "", "discharge_order": "出院医嘱："}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [full_row, shell_row]},
+        llm_payload=_dc_payload(discharge_count=2, missing_by_doc={2: "evolution"}),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "data_gap"
+    assert reduced.reason_code == "source_readiness_unproven"
+    assert envelope["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_080105_corrupted_derived_diagnosis_under_table_missing_still_fails_closed():
+    """场景 6：诊断子表 table_missing 且行内容无法由父文书复算时，即使阶段 A 判缺失也不得绕过缺表门控。"""
+    discharge = {
+        "document_id": "DIS-TAMPER",
+        "treatment_course": DC_TEXT,
+        "record_content": f"诊疗经过：{DC_TEXT}\n出院诊断：1. 社区获得性肺炎。",
+    }
+    tampered_diag = [
+        {"document_id": "DIS-TAMPER", "diagnosis_no": "1", "diagnosis_type": "出院诊断", "diagnosis_name": "篡改诊断"}
+    ]
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "discharge_record_diagnosis": tampered_diag},
+        llm_payload=_dc_payload(missing_by_doc={1: "evolution"}),
+        status_overrides={"discharge_record_diagnosis": "table_missing"},
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "data_gap"
+    assert reduced.reason_code == "source_readiness_unproven"
+    assert envelope["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,rows_by_source,llm_payload,extra,expected_reason",
+    [
+        ("zero_discharge_rows", {}, None, {}, "source_readiness_unproven"),
+        (
+            "discharge_table_missing",
+            {},
+            None,
+            {"status_overrides": {"discharge_record": "table_missing"}, "unavailable_sources": frozenset({"discharge_record"})},
+            "source_unavailable",
+        ),
+        (
+            "discharge_truncated",
+            {"discharge_record": [{"document_id": "D1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}]},
+            None,
+            {"truncated_sources": frozenset({"discharge_record"})},
+            "source_truncated",
+        ),
+        (
+            "empty_shell_only",
+            {"discharge_record": [{"document_id": "D1", "treatment_course": "", "record_content": "", "discharge_order": "出院医嘱："}]},
+            None,
+            {},
+            "source_readiness_unproven",
+        ),
+        (
+            "foreign_diagnosis_parent_mismatch",
+            {
+                "discharge_record": [{"document_id": "D1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}],
+                "discharge_record_diagnosis": [{"document_id": "FOREIGN-DOC", "diagnosis_name": "肺炎"}],
+            },
+            None,
+            {},
+            "source_readiness_unproven",
+        ),
+        (
+            "event_without_identity",
+            {
+                "discharge_record": [{"document_id": "D1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}],
+                "surgery_record": [{"surgery_name": DC_SURGERY, "record_content": DC_SURGERY}],
+            },
+            _dc_payload(event_count=1, event_missing_docs=(1,)),
+            {},
+            "source_readiness_unproven",
+        ),
+        (
+            "duplicate_discharge_document_id_ambiguous",
+            {
+                "discharge_record": [
+                    {"document_id": "DUP-DIS", "treatment_course": DC_TEXT, "record_content": DC_TEXT},
+                    {"document_id": "DUP-DIS", "treatment_course": DC_TEXT + "补充", "record_content": DC_TEXT + "补充"},
+                ]
+            },
+            _dc_payload(discharge_count=2, missing_by_doc={1: "evolution"}),
+            {},
+            "source_readiness_unproven",
+        ),
+        (
+            "death_case_not_applicable_unproven_under_auto",
+            {
+                "discharge_record": [],
+                "death_record": [{"document_id": "DEATH-1", "death_datetime": "2026-12-08 10:00:00", "record_content": "死亡记录"}],
+            },
+            None,
+            {},
+            "source_readiness_unproven",
+        ),
+    ],
+)
+async def test_080105_gap_and_safety_boundaries(case_name, rows_by_source, llm_payload, extra, expected_reason):
+    """场景 4/5/6/7/8/9/10/12：零行、缺表、截断、空壳、跨文书错配、无身份事件、重复 ID、死亡不适用均守住边界。"""
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source=rows_by_source,
+        llm_payload=llm_payload,
+        protocol_mode="cdm-auto-v1",
+        **extra,
+    )
+    assert raw.positive_document_refs == (), case_name
+    assert reduced.final_state.value == "data_gap", case_name
+    assert reduced.reason_code == expected_reason, case_name
+    assert envelope["status"] == "data_gap", case_name
+
+
+@pytest.mark.asyncio
+async def test_080105_two_distinct_non_shell_discharges_binds_only_defective_doc():
+    """场景 11：两份不同编号非空壳出院记录，规范逐份核对；仅缺陷篇进入 positive_document_refs。"""
+    d1 = {"document_id": "DIS-1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    d2 = {"document_id": "DIS-2", "treatment_course": DC_TEXT + "补充说明。", "record_content": DC_TEXT + "补充说明。"}
+    snap, mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [d1, d2]},
+        llm_payload=_dc_payload(discharge_count=2, missing_by_doc={2: "outcome"}),
+        protocol_mode="cdm-auto-v1",
+    )
+    by_id = {row["document_id"]: ref for ref, row in mat.document_rows("discharge_record", snapshot=snap)}
+    assert raw.positive_document_refs == (by_id["DIS-2"],)
+    assert reduced.final_state.value == "non_compliant"
+    assert envelope["status"] == "non_compliant"
+
+
+# ===========================================================================
+# 3. LX0609-12-01-01 (首次病程与入院记录不合理复制)
+# ===========================================================================
+
+COPY_TEXT = "患者3天前无明显诱因出现咳嗽、咯痰伴发热，最高体温38.6度，外院抗感染效果欠佳，今来我院就诊收住入院。"
+DIFF_TEXT = "老年男性，急性起病，咳嗽发热3天，双肺闻及湿啰音，血常规提示白细胞升高，拟社区获得性肺炎收入院。"
+
+
+async def _run_120101(
+    *,
+    admission_rows: Sequence[Mapping[str, Any]] = (),
+    first_course_rows: Sequence[Mapping[str, Any]] = (),
+    protocol_mode: str = "cdm-auto-v1",
+    status_overrides: Mapping[str, str] | None = None,
+    truncated_sources: frozenset[str] = frozenset(),
+    unavailable_sources: frozenset[str] = frozenset(),
+):
+    sources = ("admission_record", "first_course_record")
+    rows_by_source = {
+        "admission_record": list(admission_rows),
+        "first_course_record": list(first_course_rows),
+    }
+    snapshot, materials, scopes = _build_session(
+        source_keys=sources,
+        rows_by_source=rows_by_source,
+        protocol_mode=protocol_mode,
+        status_overrides=status_overrides,
+        truncated_sources=truncated_sources,
+        unavailable_sources=unavailable_sources,
+    )
+    with _activate_protocol(scopes):
+        executed = await execute_luxian_0609_native_course_quality_rules(
+            rule_ids=(RULE_120101,),
+            decision_rule_ids=(RULE_120101,),
+            wrapper_rules=[get_luxian_0609_rule(RULE_120101)],
+            evidence_payload=None,
+            llm_client=None,
+            evidence_snapshot=snapshot,
+            evidence_materials=materials,
+        )
+        [raw] = executed.decisions
+        reduced, canonical, envelope = _finalize_to_envelope(
+            rule_id=RULE_120101,
+            raw_decision=raw,
+            customer_display_facts=dict(executed.customer_display_facts),
+            snapshot=snapshot,
+            materials=materials,
+        )
+    return snapshot, materials, raw, reduced, canonical, envelope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["cdm-auto-v1", "legacy"])
+async def test_120101_structured_columns_non_identical_is_compliant(protocol_mode):
+    """场景 1/13/14：结构化栏目不同内容在双协议下均为 compliant，不产生 positive_document_refs。"""
+    _snap, _mat, raw, reduced, _can, envelope = await _run_120101(
+        admission_rows=[{"document_id": "A1", "history_of_present_illness": COPY_TEXT, "record_content": f"现病史：{COPY_TEXT}"}],
+        first_course_rows=[{"document_id": "F1", "case_characteristic": DIFF_TEXT, "record_content": f"病例特点：{DIFF_TEXT}"}],
+        protocol_mode=protocol_mode,
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "compliant"
+    assert envelope["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_record_content", [True, False])
+async def test_120101_structured_columns_exact_copy_delivers_non_compliant_under_cdm_auto(with_record_content):
+    """场景 2/3/14：结构化栏目完全复制（含 record_content 有正文与 body_empty 两种真实 CDM 形态）均输出确定问题。"""
+    snap, mat, raw, reduced, _can, envelope = await _run_120101(
+        admission_rows=[{
+            "document_id": "A-STRUCT",
+            "history_of_present_illness": COPY_TEXT,
+            "record_content": f"现病史：{COPY_TEXT}" if with_record_content else "",
+        }],
+        first_course_rows=[{
+            "document_id": "F-STRUCT",
+            "case_characteristic": COPY_TEXT,
+            "record_content": f"病例特点：{COPY_TEXT}" if with_record_content else "",
+        }],
+        protocol_mode="cdm-auto-v1",
+    )
+    [(adm_ref, _)] = mat.document_rows("admission_record", snapshot=snap)
+    [(fc_ref, _)] = mat.document_rows("first_course_record", snapshot=snap)
+    assert raw.reason_code == "requirement_violated"
+    assert raw.positive_document_refs == (adm_ref, fc_ref)
+    assert reduced.final_state.value == "non_compliant"
+    assert envelope["status"] == "non_compliant"
+    assert len(envelope["evidence"]) == 2
+    assert all(item["source_ref"].startswith("src_") for item in envelope["evidence"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,adm_rows,fc_rows,extra,expected_reason",
+    [
+        ("zero_rows_missing_first_course", [{"document_id": "A1", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}], [], {}, "source_readiness_unproven"),
+        ("table_missing", [], [], {"status_overrides": {"admission_record": "table_missing"}, "unavailable_sources": frozenset({"admission_record"})}, "source_unavailable"),
+        ("columns_missing", [{"document_id": "A1", "history_of_present_illness": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": COPY_TEXT}], {"status_overrides": {"first_course_record": "columns_missing"}}, "source_readiness_unproven"),
+        ("truncated", [{"document_id": "A1", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": COPY_TEXT, "record_content": COPY_TEXT}], {"truncated_sources": frozenset({"first_course_record"})}, "source_truncated"),
+        ("empty_body_and_empty_structured", [{"document_id": "A1", "history_of_present_illness": "", "record_content": ""}], [{"document_id": "F1", "case_characteristic": "", "record_content": ""}], {}, "required_field_missing"),
+        ("placeholder_structured_value", [{"document_id": "A1", "history_of_present_illness": "待填写现病史", "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": "待填写现病史", "record_content": COPY_TEXT}], {}, "source_readiness_unproven"),
+        ("missing_document_id", [{"document_id": "", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": COPY_TEXT, "record_content": COPY_TEXT}], {}, "source_readiness_unproven"),
+        (
+            "multiple_first_course_records_non_unique_or_overturnable",
+            [{"document_id": "A1", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}],
+            [
+                {"document_id": "F1", "case_characteristic": COPY_TEXT, "record_content": COPY_TEXT},
+                {"document_id": "F2", "case_characteristic": DIFF_TEXT, "record_content": DIFF_TEXT},
+            ],
+            {},
+            "source_readiness_unproven",
+        ),
+    ],
+)
+async def test_120101_safety_boundaries_stay_data_gap_under_cdm_auto(case_name, adm_rows, fc_rows, extra, expected_reason):
+    """场景 4/5/6/7/8/9/10/11/12：缺文书、缺表/缺列、截断、空正文、占位词、空 ID、多份首程关联不唯一均守住待核。"""
+    _snap, _mat, raw, reduced, _can, envelope = await _run_120101(
+        admission_rows=adm_rows,
+        first_course_rows=fc_rows,
+        protocol_mode="cdm-auto-v1",
+        **extra,
+    )
+    assert raw.positive_document_refs == (), case_name
+    assert reduced.final_state.value == "data_gap", case_name
+    assert reduced.reason_code == expected_reason, case_name
+    assert envelope["status"] == "data_gap", case_name
+
+
+@pytest.mark.asyncio
+async def test_120101_legacy_counterpart_preserves_not_applicable_and_non_compliant():
+    """场景 12/13：旧协议对照保持零行 not_applicable 与结构化复制 non_compliant。"""
+    _, _, _, na_reduced, _, _ = await _run_120101(admission_rows=[], first_course_rows=[], protocol_mode="legacy")
+    assert na_reduced.final_state.value == "not_applicable"
+    _, _, _, nc_reduced, _, _ = await _run_120101(
+        admission_rows=[{"document_id": "A1", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}],
+        first_course_rows=[{"document_id": "F1", "case_characteristic": COPY_TEXT, "record_content": COPY_TEXT}],
+        protocol_mode="legacy",
+    )
+    assert nc_reduced.final_state.value == "non_compliant"
+
+
+# ===========================================================================
+# 4. LX0609-06-02-02 (病理取材相关记录) — 明确保持暂不可修（场景 B/C 保护对照）
+# ===========================================================================
+
+class _PathologyNotDocumentedLLM:
+    async def generate(self, prompt: str, **_kwargs) -> dict[str, Any]:
+        from app.services.luxian_0609.pathology_documentation_extraction import SCHEMA_VERSION
+        payload_in = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+        event_ids = [ev["event"] for ev in payload_in["pathology_events"]]
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "events": [
+                                    {"event": ev_id, "state": "not_documented", "document": None, "quote": None}
+                                    for ev_id in event_ids
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            "response_time": 0.1,
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "protocol_mode,expected_state",
+    [
+        ("cdm-auto-v1", "data_gap"),
+        ("legacy", "non_compliant"),
+        # 反事实：仅人工开启完整覆盖时才可判定全集未记录
+        ("counterfactual_complete", "non_compliant"),
+    ],
+)
+async def test_060202_remains_blocked_under_cdm_auto_because_unseen_surgery_can_overturn(
+    protocol_mode, expected_state
+):
+    """确认 LX0609-06-02-02 属场景 C（无外键证明病理来自当前唯一手术），在 cdm-auto-v1 下必须保持 data_gap。"""
+    sources = (
+        "pathology_exam_master",
+        "pathology_exam_report",
+        "surgery_record",
+        "daily_course_record",
+        "postsurg_firstcourse_record",
+        "surgery_application",
+        "anesthesia_record",
+    )
+    rows_by_source = {
+        "pathology_exam_master": [{"pathology_id": "PATH-1", "specimen_name": "胃窦黏膜活检", "request_datetime": "2026-12-03 10:00:00"}],
+        "pathology_exam_report": [{"pathology_id": "PATH-1", "specimen_name": "胃窦黏膜活检", "diagnosis": "慢性萎缩性胃炎", "report_datetime": "2026-12-05 15:00:00", "record_content": "胃窦黏膜慢性萎缩性胃炎。"}],
+        "surgery_record": [{"document_id": "SURG-1", "surgery_name": "腹腔镜胆囊切除术", "surgery_process": "常规切除胆囊，止血关腹。", "record_content": "常规切除胆囊，止血关腹。"}],
+        "daily_course_record": [],
+        "postsurg_firstcourse_record": [],
+        "surgery_application": [],
+        "anesthesia_record": [],
+    }
+    snapshot, materials, scopes = _build_session(
+        source_keys=sources,
+        rows_by_source=rows_by_source,
+        protocol_mode=protocol_mode,
+    )
+    with _activate_protocol(scopes):
+        executed = await execute_luxian_0609_native_tumor_pathology_rules(
+            rule_ids=(RULE_060202,),
+            decision_rule_ids=(RULE_060202,),
+            wrapper_rules=[get_luxian_0609_rule(RULE_060202)],
+            institute_id="SYNTH-INST",
+            patient_id="SYNTH-PAT",
+            visit_id="SYNTH-VISIT",
+            source_schema="cdm",
+            evidence_payload=None,
+            llm_client=_PathologyNotDocumentedLLM(),
+            evidence_snapshot=snapshot,
+            evidence_materials=materials,
+        )
+        [raw] = executed.decisions
+        reduced, _can, envelope = _finalize_to_envelope(
+            rule_id=RULE_060202,
+            raw_decision=raw,
+            customer_display_facts=dict(executed.customer_display_facts),
+            snapshot=snapshot,
+            materials=materials,
+        )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == expected_state
+    assert envelope["status"] == expected_state
+    if protocol_mode == "cdm-auto-v1":
+        assert reduced.reason_code == "source_readiness_unproven"
+
+
+@pytest.mark.asyncio
+async def test_mixed_valid_defective_doc_and_unidentified_companion_preserves_envelope_evidence():
+    """对抗回归：有效 ID 缺陷文书与无 ID 伴随文书同住院混排时，医生端仍保留有效脱敏 source_ref 证据。"""
+    _, _, raw_09, red_09, _, env_09 = await _run_090102(
+        rescue_rows=[_rescue_row("RES-VALID", missing=("participant_titles",)), _rescue_row("")],
+        missing_by_id={"RES-VALID": ("participant_titles",)},
+        protocol_mode="cdm-auto-v1",
+    )
+    assert red_09.final_state.value == "non_compliant"
+    assert len(raw_09.positive_document_refs) == 1
+    assert len(env_09["evidence"]) == 1
+    assert env_09["evidence"][0]["source_ref"].startswith("src_")
+
+    _, _, raw_08, red_08, _, env_08 = await _run_080105(
+        rows_by_source={
+            "discharge_record": [{"document_id": "DIS-VALID", "treatment_course": DC_TEXT, "record_content": DC_TEXT}],
+            "surgery_record": [{"surgery_name": DC_SURGERY, "record_content": DC_SURGERY}],
+        },
+        llm_payload=_dc_payload(missing_by_doc={1: "evolution"}, event_count=1, event_missing_docs=()),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert red_08.final_state.value == "non_compliant"
+    assert len(raw_08.positive_document_refs) == 1
+    assert len(env_08["evidence"]) == 1
+    assert env_08["evidence"][0]["source_ref"].startswith("src_")
+
+
+@pytest.mark.asyncio
+async def test_forged_or_cross_visit_positive_document_ref_is_rejected_by_binding():
+    """场景 9：伪造或跨住院文书引用作为 positive_document_refs 时，decision_binding 必须拒绝。"""
+    from dataclasses import replace
+
+    snapshot, materials, raw, _, _, _ = await _run_090102(
+        rescue_rows=[_rescue_row("RES-FORGE", missing=("participant_titles",))],
+        missing_by_id={"RES-FORGE": ("participant_titles",)},
+        protocol_mode="cdm-auto-v1",
+    )
+    forged_ref = "f" * 64
+    forged = replace(raw, fact_refs=(*raw.fact_refs, forged_ref), positive_document_refs=(forged_ref,))
+    [rejected] = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=(forged,),
+        expected_rule_ids=(RULE_090102,),
+        snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    assert rejected.final_state.value == "technical_error"
+    assert rejected.reason_code == "snapshot_mismatch"

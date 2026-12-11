@@ -364,6 +364,8 @@ def _result(
     reason: str = "",
     not_applicable: bool = False,
     usage: tuple[int, int, int, int, float] = (0, 0, 0, 0, 0.0),
+    materials: Luxian0609EvidenceMaterialStore | None = None,
+    include_order_source: bool = False,
 ) -> RescueContentExecution:
     events: list[dict[str, Any]] = []
     for index, doc in enumerate(documents, start=1):
@@ -399,17 +401,44 @@ def _result(
             finding_kind="source_data_gap", reason_code="source_unavailable",
         ),)
     else:
+        consumed_sources = _SOURCES if (include_order_source or (not documents and failure == "evidence_session_unavailable")) else ("rescue_record",)
+        rescue_scope_status = (
+            (materials.scope("rescue_record") or {}).get("status")
+            if materials is not None
+            else None
+        )
+        rescue_scope_valid = rescue_scope_status in {None, "available", "body_empty"}
+        doc_id_counts: dict[str, int] = {}
+        for event in events:
+            doc_id = str(event.get("source_document_id") or "").strip()
+            if doc_id:
+                doc_id_counts[doc_id] = doc_id_counts.get(doc_id, 0) + 1
+        positive_refs = (
+            tuple(
+                dict.fromkeys(
+                    event["document_ref"]
+                    for event in events
+                    if event["missing_fields"]
+                    and event["body_scope"] == "complete"
+                    and (doc_id := str(event.get("source_document_id") or "").strip())
+                    and doc_id_counts.get(doc_id) == 1
+                )
+            )
+            if defect and rescue_scope_valid
+            else ()
+        )
+        bound_doc_refs = positive_refs if positive_refs else tuple(doc.document_ref for doc in documents)
         refs = tuple(dict.fromkeys((
-            *(doc.document_ref for doc in documents),
-            *(item.snapshot_ref.removeprefix("sha256:") for item in snapshot.observations if item.source_key in _SOURCES),
+            *bound_doc_refs,
+            *(item.snapshot_ref.removeprefix("sha256:") for item in snapshot.observations if item.source_key in consumed_sources),
         )))
         decisions = (RuleDecision(
             rule_id=RESCUE_COMPLETENESS_RULE_ID, snapshot_hash=snapshot.snapshot_hash,
             applicability=ApplicabilityState.NOT_APPLICABLE if not_applicable else ApplicabilityState.APPLICABLE,
             evidence_state=EvidenceState.DATA_GAP if gap else EvidenceState.SUFFICIENT,
             qc_direction=QcDirection.UNKNOWN if gap or not_applicable else QcDirection.DEFECT if defect else QcDirection.SATISFIED,
-            reason_code=reason_code, fact_refs=refs, evaluator_version=_SCHEMA_VERSION,
-            confidence=None if gap else 1.0,
+            reason_code=reason_code, fact_refs=refs, positive_document_refs=positive_refs,
+            evaluator_version=_SCHEMA_VERSION, confidence=None if gap else 1.0,
         ),)
     calls, prompt, completion, total, elapsed = usage
     return RescueContentExecution(
@@ -438,15 +467,15 @@ def execute_rescue_record_completeness(
         if not document_rows:
             issue = _source_issue(snapshot, CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY)
             if issue:
-                return _result(snapshot, failure=issue, reason=issue)
+                return _result(snapshot, failure=issue, reason=issue, materials=materials, include_order_source=True)
             orders = materials.document_rows(CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY, snapshot=snapshot)
             if orders:
                 reason = ("rescue_record_missing_after_trigger" if any(row.get("status_state") == "effective" for _, row in orders)
                           else "applicability_source_gap")
-                return _result(snapshot, failure=reason, reason=reason)
-            return _result(snapshot, not_applicable=True)
+                return _result(snapshot, failure=reason, reason=reason, materials=materials, include_order_source=True)
+            return _result(snapshot, not_applicable=True, materials=materials, include_order_source=True)
     except (EvidenceMaterialUnavailable, TypeError, ValueError):
-        return _result(snapshot, failure="evidence_binding_failed", reason="source_readiness_unproven")
+        return _result(snapshot, failure="evidence_binding_failed", reason="source_readiness_unproven", materials=materials, include_order_source=True)
     documents = tuple(
         _Document(
             document_ref=ref, document_id=event.document.document_id or "",
@@ -541,7 +570,7 @@ def execute_rescue_record_completeness(
                     reason="semantic_extraction_unresolved",
                     usage=usage,
                 )
-            return _result(snapshot, documents=documents, resolved=resolved, usage=usage)
+            return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)
         except (KeyError, IndexError, AttributeError, TypeError, ValueError):
             return _result(
                 snapshot,
@@ -549,7 +578,8 @@ def execute_rescue_record_completeness(
                 failure="model_invalid_output",
                 reason="semantic_extraction_unresolved",
                 usage=usage,
+                materials=materials,
             )
-        return _result(snapshot, documents=documents, resolved=resolved, usage=usage)
+        return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)
 
     return resolve()

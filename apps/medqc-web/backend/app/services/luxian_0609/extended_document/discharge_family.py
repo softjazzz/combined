@@ -1028,6 +1028,7 @@ async def execute_discharge_family(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
                 llm_client=llm_client,
+                is_empty_discharge_shell=_is_empty_discharge_shell_for_course,
             )
             extractions.append(course_content_extraction)
             decisions.append(
@@ -1037,8 +1038,13 @@ async def execute_discharge_family(
                     source_keys=("discharge_record",),
                     final_state=course_content_extraction.state,
                     reason_code=course_content_extraction.reason,
-                    document_refs=course_content_extraction.refs,
+                    document_refs=(
+                        course_content_extraction.positive_refs
+                        if course_content_extraction.positive_refs
+                        else course_content_extraction.refs
+                    ),
                     exact_document_refs=bool(course_content_extraction.refs),
+                    positive_document_refs=course_content_extraction.positive_refs,
                 )
             )
             display.append((rule_id, course_content_extraction.facts))

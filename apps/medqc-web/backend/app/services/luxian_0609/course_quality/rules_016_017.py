@@ -193,10 +193,9 @@ def _normalized_for_exact_section_comparison(content: str) -> str:
 def _rule_016_frozen_sections(
     snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
 ) -> tuple[dict[str, Any], tuple[str, ...]] | None:
-    """只为自动冻结材料补读明确的整段栏目，结构化值始终优先。"""
+    """为自动冻结材料定位唯一成对的现病史与病例特点（结构化值优先，缺时补读明确整段栏目）。"""
     documents: dict[str, Any] = {}
     refs: list[str] = []
-    used_body_section = False
     for source_key, field, label, substantive_body in (
         ("admission_record", "history_of_present_illness", "现病史", _admission_body_text),
         ("first_course_record", "case_characteristic", "病例特点", _first_course_body_text),
@@ -227,10 +226,14 @@ def _rule_016_frozen_sections(
                 or _RULE_016_SECTION_PLACEHOLDER.fullmatch(re.sub(r"[\W_]+", "", value))
             ):
                 return None
-            used_body_section = True
+        elif (
+            not substantive_body({field: value})
+            or _RULE_016_SECTION_PLACEHOLDER.fullmatch(re.sub(r"[\W_]+", "", value))
+        ):
+            return None
         refs.append(ref)
         documents[source_key] = [{**row, field: value}]
-    return (documents, tuple(refs)) if used_body_section else None
+    return documents, tuple(refs)
 
 
 def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
