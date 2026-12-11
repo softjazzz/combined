@@ -198,10 +198,14 @@ async def test_discharge_body_drives_formal_medication_rule_without_inventing_pr
 @pytest.mark.asyncio
 async def test_report_completeness_runs_with_no_exam_master_and_preserves_repeated_exams(monkeypatch):
     from app.services.luxian_0609.native_exam_lab_execution import execute_luxian_0609_native_exam_lab_rules
-    install(monkeypatch, {"exam_item_report": [
-        {"document_id": "R1", "exam_id": "E1", "item_name": "胸部CT", "description": "明确所见甲", "report_time": "2026-10-28 09:00:00"},
-        {"document_id": "R2", "exam_id": "E2", "item_name": "胸部CT", "description": "明确所见乙", "report_time": "2026-10-28 15:00:00"},
-    ]})
+    # exam_master 缺失时仍须有完整的检查医嘱来源列全已执行事件，避免漏掉未出报告的已执行医嘱。
+    install(monkeypatch, {
+        "inpat_nondrug_order": [],
+        "exam_item_report": [
+            {"document_id": "R1", "exam_id": "E1", "item_name": "胸部CT", "description": "明确所见甲", "report_time": "2026-10-28 09:00:00"},
+            {"document_id": "R2", "exam_id": "E2", "item_name": "胸部CT", "description": "明确所见乙", "report_time": "2026-10-28 15:00:00"},
+        ],
+    })
     rule = "LX0609-06-01-03"
     context = session(rule)
     execution = await execute_luxian_0609_native_exam_lab_rules(
