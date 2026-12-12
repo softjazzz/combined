@@ -45,7 +45,7 @@ _INVALID_REGISTRATION_STATUS_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _TRUNCATION_MARKER = "[截断]"
-_DEATH_OUTCOME_MARKERS = ("死亡", "已故", "去世", "病故", "尸检", "death", "deceased")
+_DEATH_OUTCOMES = frozenset({"死亡", "死亡出院", "已故", "去世", "病故", "death", "deceased"})
 _NEUTRAL_PATIENT_LIFECYCLE_STATUSES = frozenset({"已出院", "出院", "离院", "出院结算"})
 _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
     r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
@@ -74,9 +74,9 @@ def _is_empty_template_discharge_order(value: Any) -> bool:
     return not stripped
 
 
-def _contains_death_marker(text: str) -> bool:
-    lowered = text.lower()
-    return any(marker in lowered for marker in _DEATH_OUTCOME_MARKERS)
+def _is_explicit_death_outcome(text: str) -> bool:
+    """仅核对明确转归值。自由文本、风险提示和否定句均不能消除转归冲突。"""
+    return text.casefold() in _DEATH_OUTCOMES
 
 
 def affirmative_row_validity_issue(
@@ -436,10 +436,7 @@ def _discharge_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
     """fail-closed 转归一致性：普通出院记录与死亡互斥，除非该行明确声明死亡或完全为空壳。"""
     condition = _clean(row.get("discharge_condition"))
     if condition:
-        return not _contains_death_marker(condition)
-    title = _clean(row.get("document_title") or row.get("title"))
-    if title and _contains_death_marker(title):
-        return False
+        return not _is_explicit_death_outcome(condition)
     if any(_clean(row.get(field)) for field in _DISCHARGE_NARRATIVE_FIELDS):
         return True
     return not _is_empty_template_discharge_order(row.get("discharge_order"))
@@ -449,12 +446,12 @@ def _registration_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
     """fail-closed 登记转归一致性：非空出院转归/方式若未明确表示死亡，一律视为冲突。"""
     for field in ("discharge_status", "discharge_type"):
         value = _clean(row.get(field))
-        if value and not _contains_death_marker(value):
+        if value and not _is_explicit_death_outcome(value):
             return True
     patient_status = _clean(row.get("patient_status"))
     if (
         patient_status
-        and not _contains_death_marker(patient_status)
+        and not _is_explicit_death_outcome(patient_status)
         and patient_status not in _NEUTRAL_PATIENT_LIFECYCLE_STATUSES
     ):
         return True

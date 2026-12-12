@@ -1290,6 +1290,18 @@ async def test_p1_1_short_stay_rejects_void_or_invalid_anchor_and_horizon_docume
     ("case_name", "death_extra", "reg_rows", "dis_rows", "expected_status", "expected_affirmative"),
     [
         ("valid_death_control", {}, (), (), "not_applicable", True),
+        ("explicit_death", {}, (), ({"document_id": "D", "discharge_condition": "死亡"},), "not_applicable", True),
+        ("negated_death", {}, (), ({"document_id": "D", "discharge_condition": "未死亡"},), "data_gap", False),
+        ("risk_only", {}, (), ({"document_id": "D", "discharge_condition": "已告知死亡风险，好转出院"},), "data_gap", False),
+        ("registration_negation", {}, ({"patient_status": "未死亡"},), (), "data_gap", False),
+        (
+            "title_is_not_outcome",
+            {},
+            (),
+            ({"document_id": "D", "document_title": "死亡风险告知", "treatment_course": "患者好转出院。"},),
+            "data_gap",
+            False,
+        ),
         ("void_death_title", {"document_title": "死亡记录（已作废）"}, (), (), "data_gap", False),
         ("draft_death_status", {"document_status": "草稿"}, (), (), "data_gap", False),
         (
