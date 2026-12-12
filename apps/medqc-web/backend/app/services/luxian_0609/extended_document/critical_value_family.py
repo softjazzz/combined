@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
@@ -1222,12 +1222,84 @@ def execute_critical_value_family(
                     "issue": course_gap_err,
                 },
             )
+        ref_outcome = outcome
+        coverage_gap_sources: tuple[str, ...] = ()
+        if rule_id == "LX0609-06-04-01" and outcome.final_state == "non_compliant":
+            from ...frozen_coverage_contract import describe_event_window_block
+
+            event_items = (outcome.display_facts or {}).get("event_results") or ()
+            affected_events = [
+                item for item in event_items
+                if isinstance(item, Mapping) and item.get("outcome") in {"overdue", "unhandled"}
+            ]
+            blocker_facts: dict[str, Any] | None = None
+            for item in affected_events:
+                report_dt = _parse_datetime(item.get("report_time"))
+                if report_dt is None:
+                    blocker_facts = {
+                        "failure_kind": "critical_value_coverage_unproven",
+                        "blocking_source": "crisis_value_record",
+                        "blocking_reason": "event_time_missing",
+                        "required_window_start": "",
+                        "required_window_end": "",
+                    }
+                    break
+                win_start, win_end = report_dt, report_dt + timedelta(hours=6)
+                for src_key in ("crisis_value_record", "daily_course_record", "senior_course_record"):
+                    info = describe_event_window_block(
+                        evidence_materials.scope(src_key),
+                        window_start=win_start,
+                        window_end=win_end,
+                        required_time_axis="disposition_time",
+                    )
+                    if not info["covered"]:
+                        blocker_facts = {
+                            "failure_kind": "critical_value_coverage_unproven",
+                            "blocking_source": src_key,
+                            "blocking_reason": str(info["reason"]),
+                            "required_window_start": str(info["required_window"]["start"]),
+                            "required_window_end": str(info["required_window"]["end"]),
+                            **({"covered_until": str(info["covered_until"])} if info.get("covered_until") else {}),
+                            **(
+                                {"trigger_reason_code": ref_outcome.reason_code}
+                                if ref_outcome.reason_code in {"threshold_exceeded", "required_document_missing"}
+                                else {}
+                            ),
+                        }
+                        break
+                if blocker_facts is not None:
+                    break
+            if blocker_facts is None:
+                blocker_facts = {
+                    "failure_kind": "critical_value_coverage_unproven",
+                    "blocking_source": "crisis_value_record",
+                    "blocking_reason": "event_time_missing" if not affected_events else "event_window_unproven",
+                    "required_window_start": "",
+                    "required_window_end": "",
+                    **(
+                        {"trigger_reason_code": ref_outcome.reason_code}
+                        if ref_outcome.reason_code in {"threshold_exceeded", "required_document_missing"}
+                        else {}
+                    ),
+                } if not affected_events else None
+            if blocker_facts is not None:
+                outcome = replace(
+                    outcome,
+                    final_state="data_gap",
+                    reason_code="source_readiness_unproven",
+                    display_facts=blocker_facts,
+                )
+                coverage_gap_sources = (
+                    "crisis_value_record",
+                    "daily_course_record",
+                    "senior_course_record",
+                )
         if outcome.display_facts is not None:
             display.append((rule_id, outcome.display_facts))
         document_refs = _critical_value_document_refs(
             snapshot=evidence_snapshot,
             materials=evidence_materials,
-            outcome=outcome,
+            outcome=ref_outcome,
             course_disposition_refs=course_crisis_disposition_refs,
         )
         horizon_refs = (
@@ -1240,7 +1312,7 @@ def execute_critical_value_family(
         )
         disposition_source_keys: tuple[str, ...] = ()
         if rule_id == "LX0609-06-04-01":
-            if outcome.final_state == "non_compliant":
+            if outcome.final_state == "non_compliant" or coverage_gap_sources:
                 disposition_source_keys = (
                     "crisis_value_record",
                     "daily_course_record",

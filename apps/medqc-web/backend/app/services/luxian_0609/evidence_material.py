@@ -277,8 +277,21 @@ class Luxian0609EvidenceMaterialStore:
         return material.material_scope if material is not None else None
 
     def permits_absence(self, source_key: str) -> bool:
-        value = self.scope(source_key)
-        return value is None or value.get("can_judge_clinical_absence") is True
+        from .. import case_material_snapshot as case_material
+
+        normalized = str(source_key or "").strip().lower()
+        value = self.scope(normalized)
+        if value is not None:
+            return value.get("can_judge_clinical_absence") is True
+        state = case_material.context()
+        automatic = state.get("automatic_material") if isinstance(state, Mapping) else None
+        if (
+            isinstance(automatic, Mapping)
+            and automatic.get("coverage_contract") is not None
+            and normalized != "evaluation_context.horizon"
+        ):
+            return False
+        return True
 
     def has_source(self, source_key: str) -> bool:
         return str(source_key or "").strip().lower() in self._sources

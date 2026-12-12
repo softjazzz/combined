@@ -88,17 +88,35 @@ def _select_capture_submitter(source):
     return None
 
 
-def capture(*, identity, cancellation_check=None, after_table_read=None):
+def capture(*, identity, cancellation_check=None, after_table_read=None, evaluation_as_of=None):
     source = _capture_source(identity)
     submitter = _select_capture_submitter(source)
     if submitter is not None:
         return submitter(
-            source[0], _capture_transaction, source, identity, cancellation_check, after_table_read,
+            source[0],
+            _capture_transaction,
+            source,
+            identity,
+            cancellation_check,
+            after_table_read,
+            evaluation_as_of,
         ).result()
-    return _capture_transaction(source, identity, cancellation_check, after_table_read)
+    return _capture_transaction(
+        source,
+        identity,
+        cancellation_check,
+        after_table_read,
+        evaluation_as_of,
+    )
 
 
-def _capture_transaction(source, identity, cancellation_check, after_table_read=None):
+def _capture_transaction(
+    source,
+    identity,
+    cancellation_check,
+    after_table_read=None,
+    evaluation_as_of=None,
+):
     from .bundles import assembly, current_view, emr_view
     from .luxian_0609 import source_evidence_reader as reader
     from .luxian_0609.clinical_material_policy import CLINICAL_MATERIAL_POLICY_VERSION, clinical_source_keys
@@ -109,6 +127,7 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
     state = {"protocol": material.PROTOCOL, "identity": list(identity), "binding": material.source_binding(identity),
              "schema": schema, "columns": {}, "tables": {}, "queries": {},
              "clinical_material_policy": CLINICAL_MATERIAL_POLICY_VERSION}
+    source_statuses: dict[str, str] = {}
     started: float | None = None
     last_cancel_check = 0.0
 
@@ -159,15 +178,23 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
                     raise material.MaterialSnapshotError("daily_material_independent_cdm_required")
                 state["daily_material_manifest"] = daily.read_manifest(connection, identity)
             with material.recording(state):
+                from .frozen_coverage_contract import VIRTUAL_SOURCE_KEYS
+
                 capture_catalog = reader.capture_source_catalog()
                 limits = assembly.capture_material_limits()
-                names = (
+                raw_names = (
                     set(limits)
                     | set(capture_catalog["native_source_keys"])
                     | set(programmatic_source_tables())
                     | {"mr", "mr_diagnosis", "mr_cost", "mr_surgery", "diagnosis", "inpat_registration"}
                 )
-                names = set(clinical_source_keys(names))
+                physical_names = {
+                    name.split(".")[0]
+                    for name in raw_names
+                    if str(name).strip().lower() not in VIRTUAL_SOURCE_KEYS
+                    and name.split(".")[0].strip().lower() != "evaluation_context"
+                }
+                names = set(clinical_source_keys(physical_names))
                 inspector = inspect(connection)
                 # 目录元数据也来自本事务；缺表不与权限错误混为一谈。
                 for table in sorted(names):
@@ -207,27 +234,71 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
                         state["read_contract"]["discharge_prescription_retained"] = True
                 if "automatic_material" in state:
                     from .cdm_publication_evidence import read_publication
+                    from .frozen_coverage_contract import (
+                        COVERAGE_CONTRACT_VERSION,
+                        current_coverage_provider,
+                        evaluate_source_coverage,
+                    )
+
                     publication = read_publication(connection, state["tables"])
                     state["automatic_material"]["publication"] = publication
-                    for table, scope in state["automatic_material"]["sources"].items():
+                    provider = current_coverage_provider()
+                    contract_sources = {}
+                    for table, scope in list(state["automatic_material"]["sources"].items()):
                         scope["publication_evidence"] = publication["rows"].get(table, [])
                         scope["publication_metadata_status"] = publication["status"]
+                        credential = provider(identity, table) if provider is not None else None
+                        read_status = (
+                            "table_missing"
+                            if not state["columns"].get(table)
+                            else (
+                                "columns_missing"
+                                if source_statuses.get(table) == "columns_missing"
+                                else "structure_ready"
+                            )
+                        )
+                        evaluated_scope, contract_entry = evaluate_source_coverage(
+                            identity=identity,
+                            source_key=table,
+                            columns=state["columns"].get(table, ()),
+                            rows=state["tables"].get(table, ()),
+                            base_scope=scope,
+                            read_status=read_status,
+                            tables=state["tables"],
+                            credential=credential,
+                            evaluation_as_of=evaluation_as_of,
+                        )
+                        state["automatic_material"]["sources"][table] = evaluated_scope
+                        contract_sources[table] = contract_entry
+                    state["automatic_material"]["coverage_contract"] = {
+                        "version": COVERAGE_CONTRACT_VERSION,
+                        "provider_mode": "controlled_supply" if provider is not None else "default_unissued",
+                        "sources": contract_sources,
+                    }
                 # 旧程序取证需要完整结构化行，不能以Bundle文本投影代替。
                 state["programmatic_sources"] = capture_programmatic_sources(state, check)
                 arguments = {**coordinates, "source_schema": schema}
+                query_error_tables: set[str] = set()
+                truncated_tables: set[str] = set()
                 functions = (
-                    reader.read_luxian_0609_course_round_timeline,
-                    reader.has_luxian_0609_current_visit_unstable_order,
-                    reader.read_luxian_0609_severity_order_rows,
-                    reader.read_luxian_0609_exam_lab_order_rows,
-                    reader.read_luxian_0609_rescue_order_rows,
-                    reader.read_luxian_0609_discharge_horizon_rows,
+                    (reader.read_luxian_0609_course_round_timeline, ("daily_course_record", "senior_course_record")),
+                    (reader.has_luxian_0609_current_visit_unstable_order, ("inpat_nondrug_order",)),
+                    (reader.read_luxian_0609_severity_order_rows, ("inpat_nondrug_order",)),
+                    (reader.read_luxian_0609_exam_lab_order_rows, ("inpat_nondrug_order",)),
+                    (reader.read_luxian_0609_rescue_order_rows, ("inpat_nondrug_order",)),
+                    (reader.read_luxian_0609_discharge_horizon_rows, ("discharge_record",)),
                 )
-                for function in functions:
+                for function, target_tables in functions:
                     check()
                     try:
-                        function(**arguments)
-                    except (reader.SourceEvidenceUnavailable, reader.SourceEvidenceQueryError, reader.SourceEvidenceTruncated):
+                        result = function(**arguments)
+                        if isinstance(result, reader.SnapshotSourceRows) and result.truncated:
+                            truncated_tables.update(target_tables)
+                    except reader.SourceEvidenceTruncated:
+                        truncated_tables.update(target_tables)
+                    except reader.SourceEvidenceQueryError:
+                        query_error_tables.update(target_tables)
+                    except reader.SourceEvidenceUnavailable:
                         pass
                 for function, keys in (
                     (reader.read_luxian_0609_snapshot_source_rows, capture_catalog["snapshot_source_keys"]),
@@ -235,11 +306,52 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
                     (reader.read_luxian_0609_runtime_source_rows, capture_catalog["runtime_source_keys"]),
                 ):
                     for key in clinical_source_keys(keys):
+                        if function is reader.read_luxian_0609_native_source_rows and "." in str(key):
+                            continue
                         check()
+                        base_table = str(key).split(".")[0]
                         try:
-                            function(source_key=key, **arguments)
-                        except (reader.SourceEvidenceUnavailable, reader.SourceEvidenceQueryError, reader.SourceEvidenceTruncated):
+                            result = function(source_key=key, **arguments)
+                            if isinstance(result, reader.SnapshotSourceRows) and result.truncated:
+                                truncated_tables.add(base_table)
+                        except reader.SourceEvidenceTruncated:
+                            truncated_tables.add(base_table)
+                        except reader.SourceEvidenceQueryError:
+                            query_error_tables.add(base_table)
+                        except reader.SourceEvidenceUnavailable:
                             pass
+                if "automatic_material" in state and (query_error_tables or truncated_tables):
+                    from .frozen_coverage_contract import current_coverage_provider, evaluate_source_coverage
+
+                    provider = current_coverage_provider()
+                    affected = (query_error_tables | truncated_tables) & set(state["automatic_material"]["sources"])
+                    for table in sorted(affected):
+                        read_status = "query_error" if table in query_error_tables else "truncated"
+                        credential = provider(identity, table) if provider is not None else None
+                        updated_scope, contract_entry = evaluate_source_coverage(
+                            identity=identity,
+                            source_key=table,
+                            columns=state["columns"].get(table, ()),
+                            rows=state["tables"].get(table, ()),
+                            base_scope=state["automatic_material"]["sources"][table],
+                            read_status=read_status,
+                            tables=state["tables"],
+                            credential=credential,
+                            evaluation_as_of=evaluation_as_of,
+                        )
+                        state["automatic_material"]["sources"][table] = updated_scope
+                        state["automatic_material"]["coverage_contract"]["sources"][table] = contract_entry
+                    encoded_scopes = {
+                        table: material.encode(state["automatic_material"]["sources"][table])
+                        for table in affected
+                    }
+                    for recorded in state["queries"].values():
+                        val = recorded.get("value") if isinstance(recorded, dict) else None
+                        src_rows = val.get("$source_rows") if isinstance(val, dict) else None
+                        if isinstance(src_rows, dict):
+                            base_table = str(src_rows.get("source_key") or "").split(".")[0]
+                            if base_table in encoded_scopes:
+                                src_rows["material_scope"] = encoded_scopes[base_table]
                 # 调用原投影owner，历史文书直接使用该固定渲染材料而非最新公共Bundle。
                 state["documents"] = current_view.assemble_current_documents(**coordinates)
                 from .sichuan_qc_service import SichuanQCService

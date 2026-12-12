@@ -211,7 +211,9 @@ _CUSTOMER_SOURCE_LABELS = {
     "presurg_summary": "术前小结",
     "summary_record": "阶段小结",
     "labtest_item_report": "检验结果明细",
+    "exam_master": "检查执行清单",
     "exam_item_report": "检查报告明细",
+    "crisis_value_record": "危急值处置记录",
     "consultation_record": "会诊记录",
     "inpat_drug_order": "药品医嘱",
     "inpat_nondrug_order": "非药品医嘱",
@@ -1450,7 +1452,13 @@ def finalize_luxian_0609_reduced_customer_result(
         )
     if (
         decision.final_state.value == "data_gap"
-        and decision.reason_code == "source_readiness_unproven"
+        and (
+            decision.reason_code == "source_readiness_unproven"
+            or (
+                decision.rule_id in {"LX0609-06-01-03", "LX0609-06-04-01"}
+                and decision.reason_code in {"source_unavailable", "source_truncated", "source_query_error"}
+            )
+        )
     ):
         _attach_safe_readiness_gap_context(
             result,
@@ -1492,7 +1500,233 @@ def _whitelisted_readiness_gap_facts(
         from .course_quality_result_mapping import safe_course_quality_customer_display_facts
 
         return safe_course_quality_customer_display_facts(rule_id=normalized, raw=raw)
+    if normalized == "LX0609-06-04-01" and kind == "critical_value_coverage_unproven":
+        from .critical_value_result_mapping import safe_critical_value_customer_display_facts
+
+        return safe_critical_value_customer_display_facts(rule_id=normalized, raw=raw)
     return None
+
+
+def _short_window_display(iso_str: str | None, *, peer_iso: str | None = None) -> str:
+    if not iso_str:
+        return ""
+    from datetime import datetime
+
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    except ValueError:
+        return iso_str
+    if peer_iso:
+        try:
+            peer_dt = datetime.fromisoformat(peer_iso.replace("Z", "+00:00"))
+            if dt.date() == peer_dt.date():
+                return dt.strftime("%H:%M")
+        except ValueError:
+            pass
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def _extract_covered_until(scope: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(scope, Mapping):
+        return None
+    cred = scope.get("coverage_credential")
+    if not isinstance(cred, Mapping):
+        return None
+    from ..frozen_coverage_contract import _parse_clinical_instant, DEFAULT_TIMEZONE
+    from zoneinfo import ZoneInfo
+
+    try:
+        tz = ZoneInfo(str(cred.get("timezone") or DEFAULT_TIMEZONE))
+    except Exception:
+        return None
+    eff_end = _parse_clinical_instant(cred.get("effective_end"), tz, is_end=True)
+    wm = _parse_clinical_instant(cred.get("watermark"), tz, is_end=True)
+    candidates = [item[0] for item in (eff_end, wm) if item is not None]
+    return min(candidates).isoformat() if candidates else None
+
+
+def _pilot_coverage_reason_message(
+    *,
+    rule_id: str,
+    source_key: str,
+    block_reason: str,
+    required_window: Mapping[str, str] | None,
+    covered_until: str | None,
+    existing_findings: str,
+) -> str:
+    base_key = source_key.split(".")[0]
+    label = _CUSTOMER_SOURCE_LABELS.get(source_key) or _CUSTOMER_SOURCE_LABELS.get(base_key) or source_key
+    is_cv = rule_id == "LX0609-06-04-01"
+    kind_prefix = "处置资料" if is_cv else "检查资料"
+    tail = (
+        "暂无法核对危急值是否在6小时内处置。"
+        if is_cv
+        else "当前无法完整确认CT/MRI检查报告是否齐全。"
+    )
+    req_end = required_window.get("end") if isinstance(required_window, Mapping) else None
+    if block_reason in {
+        "event_window_watermark_insufficient",
+        "event_window_outside_effective_window",
+        "watermark_insufficient",
+        "outside_effective_window",
+    }:
+        cov_txt = _short_window_display(covered_until, peer_iso=req_end)
+        req_txt = _short_window_display(req_end, peer_iso=covered_until)
+        if cov_txt and req_txt:
+            msg = f"{kind_prefix}（{label}）只覆盖至{cov_txt}，需核对至{req_txt}，{tail}"
+        elif cov_txt:
+            msg = f"{kind_prefix}（{label}）只覆盖至{cov_txt}，未完整覆盖所需核对时间窗，{tail}"
+        else:
+            msg = f"{kind_prefix}（{label}）未覆盖所需核对时间窗，{tail}"
+    elif block_reason == "time_axis_unmapped":
+        msg = f"{kind_prefix}（{label}）仅证明文书记录或提交时间，未确认与业务发生时间的映射关系，{tail}"
+    elif block_reason in {"date_gap", "event_window_date_gap"}:
+        msg = f"{kind_prefix}（{label}）在核对时间窗内存在同步缺口，{tail}"
+    elif block_reason in {"truncated", "source_truncated"}:
+        msg = f"{kind_prefix}（{label}）读取结果发生截断，{tail}"
+    elif block_reason in {"query_error", "source_query_error"}:
+        msg = f"{kind_prefix}（{label}）查询失败，{tail}"
+    elif block_reason == "unissued":
+        msg = f"{kind_prefix}（{label}）尚未签发覆盖凭据，{tail}"
+    elif block_reason in {"table_missing", "columns_missing", "business_time_column_missing"}:
+        msg = f"{kind_prefix}（{label}）缺表或缺必需字段，{tail}"
+    elif block_reason in {"business_time_field_mismatch", "business_time_semantic_unproven", "unsupported_contract_version"}:
+        msg = f"{kind_prefix}（{label}）覆盖凭据语义或版本未通过核验（{block_reason}），{tail}"
+    elif block_reason in {"visit_window_unproven", "visit_window_invalid", "clinical_anchor_conflict"}:
+        msg = f"{kind_prefix}（{label}）因临床住院时间锚点不足或冲突无法确认覆盖范围，{tail}"
+    else:
+        msg = f"{kind_prefix}（{label}）覆盖状态未确认（{block_reason}），{tail}"
+
+    if not is_cv and existing_findings.startswith("已找到 ") and "份正式CT/MRI检查报告" in existing_findings:
+        prefix = existing_findings.split("，", 1)[0]
+        return f"{prefix}，但{msg}"
+    return msg
+
+
+def _attach_pilot_coverage_traceability(
+    *,
+    result: dict[str, Any],
+    details: dict[str, Any],
+    decision: "ReducedRuleDecision",
+    safe_gap_facts: Mapping[str, Any] | None,
+    evidence_snapshot: Any,
+    evidence_materials: Any,
+    automatic_source_scope: Any,
+) -> None:
+    """仅为 06-01-03 / 06-04-01 在 data_gap_details 与安全文案保留首个阻断来源、原因与证据引用。"""
+    if decision.rule_id not in {"LX0609-06-01-03", "LX0609-06-04-01"}:
+        return
+    details["evidence_refs"] = list(decision.fact_refs)
+
+    first_source: str | None = None
+    block_reason: str | None = None
+    required_window: dict[str, str] | None = None
+    covered_until: str | None = None
+    has_new_contract = False
+
+    if isinstance(safe_gap_facts, Mapping) and safe_gap_facts.get("failure_kind") == "critical_value_coverage_unproven":
+        first_source = str(safe_gap_facts.get("blocking_source") or "")
+        block_reason = str(safe_gap_facts.get("blocking_reason") or "source_readiness_unproven")
+        req_s = str(safe_gap_facts.get("required_window_start") or "")
+        req_e = str(safe_gap_facts.get("required_window_end") or "")
+        if req_s or req_e:
+            required_window = {"start": req_s, "end": req_e}
+        covered_until = safe_gap_facts.get("covered_until") if isinstance(safe_gap_facts.get("covered_until"), str) else None
+        if not details.get("trigger_reason_code") and isinstance(safe_gap_facts.get("trigger_reason_code"), str):
+            details["trigger_reason_code"] = str(safe_gap_facts["trigger_reason_code"])
+        has_new_contract = True
+    else:
+        ordered_sources = (
+            ("crisis_value_record", "daily_course_record", "senior_course_record", "labtest_master", "labtest_item_report")
+            if decision.rule_id == "LX0609-06-04-01"
+            else ("exam_master", "exam_item_report", "inpat_nondrug_order.exam_lab_order")
+        )
+        for src_key in ordered_sources:
+            scope = evidence_materials.scope(src_key) if evidence_materials is not None and hasattr(evidence_materials, "scope") else None
+            if scope is None:
+                scope = automatic_source_scope(src_key)
+            if isinstance(scope, Mapping) and scope.get("coverage_contract_version"):
+                has_new_contract = True
+            if scope is None:
+                from .. import case_material_snapshot as case_material
+                state = case_material.context()
+                if isinstance(state, Mapping) and state.get("automatic_material") is not None:
+                    first_source = src_key
+                    block_reason = "scope_entry_missing"
+                    has_new_contract = bool(state["automatic_material"].get("coverage_contract"))
+                    break
+                continue
+            if (
+                scope.get("can_judge_clinical_absence") is not True
+                or scope.get("status") in {"empty_unconfirmed", "table_missing", "columns_missing", "not_supplied", "scope_missing"}
+            ):
+                first_source = src_key
+                block_reason = str(scope.get("coverage_reason") or scope.get("read_outcome") or scope.get("status") or "coverage_unproven")
+                covered_until = _extract_covered_until(scope)
+                break
+        if first_source is None and decision.rule_id == "LX0609-06-01-03" and evidence_materials is not None:
+            from ..frozen_coverage_contract import describe_event_window_block
+            from .extended_document.shared import _parse_datetime
+
+            for src_key, req_axis, time_fields in (
+                ("exam_master", "execution_time", ("exam_time", "exam_datetime")),
+                ("exam_item_report", "report_time", ("report_time", "report_datetime")),
+                ("inpat_nondrug_order.exam_lab_order", "order_time", ("prescribed_datetime", "order_time", "start_time")),
+            ):
+                scope = evidence_materials.scope(src_key) if hasattr(evidence_materials, "scope") else None
+                if not isinstance(scope, Mapping) or not scope.get("coverage_contract_version"):
+                    continue
+                has_new_contract = True
+                try:
+                    rows = evidence_materials.rows(src_key)
+                except Exception:
+                    rows = ()
+                parsed_times = [
+                    dt
+                    for row in rows
+                    for field in time_fields
+                    if (dt := _parse_datetime(row.get(field))) is not None
+                ]
+                if parsed_times:
+                    info = describe_event_window_block(
+                        scope,
+                        window_start=min(parsed_times),
+                        window_end=max(parsed_times),
+                        required_time_axis=req_axis,
+                    )
+                    if not info["covered"]:
+                        first_source = src_key
+                        block_reason = str(info["reason"])
+                        required_window = dict(info["required_window"])
+                        covered_until = info.get("covered_until")
+                        break
+                elif req_axis not in (scope.get("covered_time_axes") or ()):
+                    first_source = src_key
+                    block_reason = "time_axis_unmapped"
+                    covered_until = _extract_covered_until(scope)
+                    break
+
+    if first_source:
+        details["first_blocking_source"] = first_source
+    if block_reason:
+        details["coverage_block_reason"] = block_reason
+    if required_window:
+        details["required_window"] = required_window
+    if covered_until:
+        details["covered_until"] = covered_until
+
+    if has_new_contract and first_source and block_reason:
+        msg = _pilot_coverage_reason_message(
+            rule_id=decision.rule_id,
+            source_key=first_source,
+            block_reason=block_reason,
+            required_window=required_window,
+            covered_until=covered_until,
+            existing_findings=str(result.get("findings") or ""),
+        )
+        result["findings"] = msg
+        result["customer_message"] = msg
+        details["customer_message"] = msg
 
 
 def _attach_safe_readiness_gap_context(
@@ -1566,6 +1800,15 @@ def _attach_safe_readiness_gap_context(
     if doc_types:
         details["required_document_types"] = doc_types
     details["coverage_confirmed"] = False
+    _attach_pilot_coverage_traceability(
+        result=result,
+        details=details,
+        decision=decision,
+        safe_gap_facts=safe_gap_facts,
+        evidence_snapshot=evidence_snapshot,
+        evidence_materials=evidence_materials,
+        automatic_source_scope=automatic_source_scope,
+    )
     result["data_gap_details"] = details
 
 
