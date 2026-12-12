@@ -87,10 +87,6 @@ _DEATH_EXCLUSION_RULE_IDS = frozenset(
         "LX0609-08-02-02",
     }
 )
-_VOID_DEATH_STATUS_PATTERN = re.compile(
-    r"作废|撤销|取消|已删除|void|cancel|deleted",
-    re.IGNORECASE,
-)
 
 _DISCHARGE_MEDICATION_SIGNAL_PATTERN = re.compile(
     r"(?:药品|药物|用药|服药|服用|口服|停药|带药|注射|静滴|静脉滴注|"
@@ -259,65 +255,20 @@ def _affirmative_death_record_refs(
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
     registration_rows: Sequence[Mapping[str, Any]],
+    discharge_rows: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[tuple[str, ...], bool]:
-    """返回明确死亡证据及日期/时刻是否矛盾。"""
-    from ..basic_timeliness_facts import (
-        parse_authoritative_date,
-        parse_authoritative_datetime,
-    )
+    """返回明确死亡证据及日期/时刻是否矛盾（委托统一正向不适用证据校验模块）。"""
+    from ..affirmative_applicability_evidence import evaluate_affirmative_death_exclusion
 
-    try:
-        records = materials.document_rows("death_record", snapshot=snapshot)
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return (), False
-    dates: set[date] = set()
-    times: set[datetime] = set()
-    proof: list[str] = []
-    unparseable = False
-    invalid_identity = False
-    seen_death_docs: dict[str, dict[str, Any]] = {}
-    for ref, row in (*records, *(("", row) for row in registration_rows)):
-        if ref:
-            if row.get("validation_material_state") in {"held", "version_review"}:
-                invalid_identity = True
-                continue
-            status_text = _clean(row.get("document_status"))
-            if status_text and _VOID_DEATH_STATUS_PATTERN.search(status_text):
-                invalid_identity = True
-                continue
-            doc_id = _clean(row.get("document_id") or row.get("id"))
-            if doc_id:
-                normalized_row = dict(row)
-                previous = seen_death_docs.get(doc_id)
-                if previous is not None and previous != normalized_row:
-                    return (), True
-                seen_death_docs[doc_id] = normalized_row
-        row_times: list[datetime] = []
-        row_dates: list[date] = []
-        for field in ("death_datetime", "death_time"):
-            value = row.get(field)
-            if not _clean(value):
-                continue
-            if (moment := parse_authoritative_datetime(value)) is not None:
-                row_times.append(moment)
-            elif (day := parse_authoritative_date(value)) is not None:
-                row_dates.append(day)
-            else:
-                unparseable = True
-        if ref:
-            row_times.extend(
-                moment
-                for value in death_times_from_body(row)
-                if (moment := parse_authoritative_datetime(value)) is not None
-            )
-        times.update(row_times)
-        dates.update((*row_dates, *(moment.date() for moment in row_times)))
-        if ref and (row_times or row_dates):
-            proof.append(ref)
-    conflict = len(dates) > 1 or len(times) > 1
-    return (
-        () if conflict or unparseable or invalid_identity or len(proof) > 128 else tuple(proof)
-    ), conflict
+    check = evaluate_affirmative_death_exclusion(
+        snapshot=snapshot,
+        materials=materials,
+        registration_rows=registration_rows,
+        discharge_rows=discharge_rows,
+        death_times_from_body=death_times_from_body,
+        is_ghost_death_row=is_ghost_death_row,
+    )
+    return check.proof_refs, check.time_conflict
 
 
 def _registration_discharge_times(
@@ -970,25 +921,23 @@ async def execute_discharge_family(
     conflicting_death_time = False
     conflicting_discharge_outcome = False
     conflicting_discharge_condition = False
+    invalid_death_document = False
     if _DEATH_EXCLUSION_RULE_IDS.intersection(executable_set) and death_state == "present":
-        death_discharge_exclusion_refs, conflicting_death_time = (
-            _affirmative_death_record_refs(
-                evidence_snapshot, evidence_materials, registration_rows
-            )
+        from ..affirmative_applicability_evidence import evaluate_affirmative_death_exclusion
+
+        death_check = evaluate_affirmative_death_exclusion(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            registration_rows=registration_rows,
+            discharge_rows=discharge_rows,
+            death_times_from_body=death_times_from_body,
+            is_ghost_death_row=is_ghost_death_row,
         )
-        conflicting_discharge_outcome = bool(death_discharge_exclusion_refs) and any(
-            any(
-                marker in _clean(row.get(field))
-                for marker in EXPLICIT_ALIVE_DISCHARGE_MARKERS
-            )
-            and not any(marker in _clean(row.get(field)) for marker in DEATH_MARKERS)
-            for row in registration_rows
-            for field in ("patient_status", "discharge_status", "discharge_type")
-        )
-        conflicting_discharge_condition = bool(death_discharge_exclusion_refs) and any(
-            _clean(row.get("discharge_condition")) in {"治愈", "好转", "未愈", "存活"}
-            for row in discharge_rows
-        )
+        death_discharge_exclusion_refs = death_check.proof_refs
+        conflicting_death_time = death_check.time_conflict
+        conflicting_discharge_outcome = death_check.outcome_conflict
+        conflicting_discharge_condition = death_check.discharge_record_conflict
+        invalid_death_document = death_check.invalid_identity
     if (
         death_state == "unknown"
         and registration_rows
@@ -1031,6 +980,26 @@ async def execute_discharge_family(
                             if outcome_conflict
                             else "authoritative_time_conflict"
                         ),
+                    )
+                )
+                display.append(
+                    (
+                        rule_id,
+                        {
+                            "verification_kind": "discharge_course_pending",
+                            "state": "data_gap",
+                        },
+                    )
+                )
+                continue
+            if invalid_death_document:
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("death_record",),
+                        final_state="data_gap",
+                        reason_code="source_readiness_unproven",
                     )
                 )
                 display.append(
@@ -1379,6 +1348,17 @@ async def execute_discharge_family(
                             if outcome_conflict
                             else "authoritative_time_conflict"
                         ),
+                    )
+                )
+                continue
+            if invalid_death_document:
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("death_record",),
+                        final_state="data_gap",
+                        reason_code="source_readiness_unproven",
                     )
                 )
                 continue

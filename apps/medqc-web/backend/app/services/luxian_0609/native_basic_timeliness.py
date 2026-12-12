@@ -883,97 +883,25 @@ def _typed_basic_decisions(
             return gap(rule_id, "authoritative_time_missing")
         if maturity_state == "not_reached":
             if rule_id == "LX0609-02-01-02":
-                strictly_before_threshold = (
-                    (horizon_datetime is not None and horizon_datetime - anchor < threshold)
-                    or (
-                        horizon_datetime is None
-                        and horizon_date < (anchor + threshold).date()
-                    )
+                from .affirmative_applicability_evidence import (
+                    resolve_affirmative_short_stay_refs,
                 )
-                if strictly_before_threshold and anchor_source in {
-                    "inpat_registration",
-                    "admission_record",
-                    "discharge_record",
-                }:
-                    from ..automatic_material_scope import source_scope
-                    from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
 
-                    anchor_observation = observation_by_source.get(anchor_source)
-                    anchor_scope = materials.scope(anchor_source) or source_scope(
-                        anchor_source
+                short_stay_refs = resolve_affirmative_short_stay_refs(
+                    snapshot=snapshot,
+                    materials=materials,
+                    anchor_source=anchor_source,
+                    anchor_time=anchor,
+                    threshold=threshold,
+                    inclusive=False,
+                )
+                if short_stay_refs is not None:
+                    return not_applicable(
+                        rule_id,
+                        "evaluation_window_not_mature",
+                        fact_refs=short_stay_refs,
+                        affirmative_applicability=True,
                     )
-                    horizon_scope = materials.scope(
-                        EVALUATION_HORIZON_SOURCE_KEY
-                    ) or source_scope(EVALUATION_HORIZON_SOURCE_KEY)
-                    registration_scope = materials.scope(
-                        "inpat_registration"
-                    ) or source_scope("inpat_registration")
-                    if (
-                        anchor_observation is not None
-                        and anchor_observation.query_state.value == "available"
-                        and anchor_observation.completeness.value == "complete"
-                        and horizon_observation.completeness.value == "complete"
-                        and (
-                            anchor_scope is None
-                            or anchor_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
-                        )
-                        and (
-                            horizon_scope is None
-                            or horizon_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
-                        )
-                        and (
-                            anchor_source == "inpat_registration"
-                            or registration_scope is None
-                            or registration_scope.get("status")
-                            not in {"table_missing", "columns_missing"}
-                        )
-                    ):
-                        try:
-                            anchor_document_rows = materials.document_rows(
-                                anchor_source, snapshot=snapshot
-                            )
-                        except (
-                            EvidenceMaterialTruncated,
-                            EvidenceMaterialUnavailable,
-                            KeyError,
-                            TypeError,
-                            ValueError,
-                        ):
-                            anchor_document_rows = ()
-                        anchor_refs = tuple(
-                            dict.fromkeys(
-                                ref
-                                for ref, _ in anchor_document_rows
-                                if ref in snapshot.document_refs
-                            )
-                        )
-                        horizon_refs = tuple(
-                            dict.fromkeys(
-                                tuple(
-                                    fact.fact_id
-                                    for fact in snapshot.facts
-                                    if fact.source_key == EVALUATION_HORIZON_SOURCE_KEY
-                                )
-                                or (
-                                    horizon_observation.snapshot_ref.removeprefix(
-                                        "sha256:"
-                                    ),
-                                )
-                            )
-                        )
-                        if (
-                            anchor_refs
-                            and horizon_refs
-                            and len(anchor_refs) + len(horizon_refs) <= 128
-                        ):
-                            return not_applicable(
-                                rule_id,
-                                "evaluation_window_not_mature",
-                                fact_refs=tuple(
-                                    dict.fromkeys((*anchor_refs, *horizon_refs))
-                                ),
-                                affirmative_applicability=True,
-                            )
                 return not_applicable(rule_id, "evaluation_window_not_mature")
             return gap(rule_id, "evaluation_window_not_mature")
         if maturity_state == "conflict":
@@ -1717,11 +1645,17 @@ def _typed_basic_decisions(
         qualifying_missing_time = False
         ambiguous_round = False
         ambiguous_before_deadline = False
+        course_time_before_anchor = False
         threshold = timedelta(hours=48 if rule_id == "LX0609-02-01-01" else 72)
         for source_key, event in course_events:
             event_time = event.observed_time
             if not within_frozen_horizon(event_time):
                 continue
+            if event_time is not None and (
+                (anchor is not None and event_time < anchor)
+                or (anchor is None and anchor_date is not None and event_time.date() < anchor_date)
+            ):
+                course_time_before_anchor = True
             role = classify_course_round_role(event.row, source_key=source_key)
             # 客户确认：标准上级医师查房文书已能证明本次查房身份，
             # 006 不再要求正文额外提供姓名和具体职称。
@@ -1823,7 +1757,8 @@ def _typed_basic_decisions(
                 or (
                     not qualifying_missing_time
                     and not elapsed_states
-                    and not ambiguous_before_deadline
+                    and not ambiguous_round
+                    and not course_time_before_anchor
                 )
             )
             and (

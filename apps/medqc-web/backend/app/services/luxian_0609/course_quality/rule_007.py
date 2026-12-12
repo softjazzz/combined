@@ -492,64 +492,44 @@ def evaluate_rule_007_typed(
             )
 
     from ...automatic_material_scope import source_scope as automatic_source_scope
-    from ..applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+    from ..affirmative_applicability_evidence import (
+        resolve_affirmative_short_stay_refs,
+    )
 
     def _affirmative_immature_decision(
         *,
         admission_source: str,
+        admission_time: datetime | None,
         admission_rows: Sequence[Mapping[str, Any]],
         admission_document_refs: Mapping[int, str],
         horizon_fact: Any,
     ) -> RuleDecision | None:
-        if admission_source not in {_RULE_007_ADMISSION_SOURCE, "admission_record"}:
+        if horizon_fact is None or admission_time is None:
             return None
-        admission_observation = observation_by_source.get(admission_source)
-        horizon_observation = observations[EVALUATION_HORIZON_SOURCE_KEY]
-        if (
-            admission_observation is None
-            or horizon_observation is None
-            or admission_observation.query_state.value != "available"
-            or admission_observation.completeness.value != "complete"
-            or horizon_observation.query_state.value != "available"
-            or horizon_observation.completeness.value != "complete"
-            or horizon_fact is None
-        ):
-            return None
-        admission_scope = materials.scope(admission_source) or automatic_source_scope(
-            admission_source
-        )
-        horizon_scope = materials.scope(
-            EVALUATION_HORIZON_SOURCE_KEY
-        ) or automatic_source_scope(EVALUATION_HORIZON_SOURCE_KEY)
-        registration_scope = materials.scope(
-            _RULE_007_ADMISSION_SOURCE
-        ) or automatic_source_scope(_RULE_007_ADMISSION_SOURCE)
-        if (
-            (admission_scope is not None and admission_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES)
-            or (horizon_scope is not None and horizon_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES)
-            or (
-                admission_source != _RULE_007_ADMISSION_SOURCE
-                and registration_scope is not None
-                and registration_scope.get("status") in {"table_missing", "columns_missing"}
-            )
-        ):
-            return None
-        anchor_refs = tuple(
+        selected_anchor_refs = tuple(
             dict.fromkeys(
                 ref
                 for row in admission_rows
                 if (ref := admission_document_refs.get(id(row)))
-                and ref in snapshot.document_refs
             )
         )
-        if not anchor_refs or len(anchor_refs) + 1 > 128:
+        short_stay_refs = resolve_affirmative_short_stay_refs(
+            snapshot=snapshot,
+            materials=materials,
+            anchor_source=admission_source,
+            anchor_time=admission_time,
+            threshold=_MAX_INTERVAL,
+            inclusive=False,
+            selected_anchor_refs=selected_anchor_refs or None,
+        )
+        if short_stay_refs is None:
             return None
         return decision(
             applicability=ApplicabilityState.NOT_APPLICABLE,
             evidence_state=EvidenceState.SUFFICIENT,
             qc_direction=QcDirection.UNKNOWN,
             reason_code="evaluation_window_not_mature",
-            refs={*anchor_refs, horizon_fact.fact_id},
+            refs=set(short_stay_refs),
             confidence=1.0,
             affirmative_applicability=True,
         )
@@ -698,16 +678,8 @@ def evaluate_rule_007_typed(
                         for row in course_rows:
                             if not _is_round_record(row, source_key=source_key):
                                 continue
-                            parsed = _typed_course_time(
-                                authoritative_document_time_value(row)
-                            )
-                            if parsed is None:
-                                if row_text(row):
-                                    has_blocking_round = True
-                                    break
-                                continue
-                            # 只要可见任意带有效时间的查房记录（无论早于入院、窗口内、截止日当天或晚于截止时点），
-                            # 均不得在医嘱/病程覆盖未知下直接以“未满72h无查房”放行不适用。
+                            # 只要存在可识别的查房记录（无论缺时间/缺正文、早于入院、窗口内、截止日当天或晚于终点），
+                            # 均不得在覆盖未知下以“未满72h无查房”放行不适用，保留待核。
                             has_blocking_round = True
                             break
                         if has_blocking_round:
@@ -715,6 +687,7 @@ def evaluate_rule_007_typed(
                     if not has_blocking_round:
                         immature_decision = _affirmative_immature_decision(
                             admission_source=immature_admission_source,
+                            admission_time=immature_admission_time,
                             admission_rows=immature_admission_rows,
                             admission_document_refs=immature_admission_doc_refs,
                             horizon_fact=immature_horizon_fact,
@@ -852,6 +825,7 @@ def evaluate_rule_007_typed(
     missing_time_refs: set[str] = set()
     missing_time_count = 0
     substantive_record_without_time = False
+    any_round_without_time = False
     for source_key in RULE_007_RECORD_SOURCES:
         observation = observations[source_key]
         assert observation is not None
@@ -917,12 +891,14 @@ def evaluate_rule_007_typed(
                 document_ref = document_refs_by_row.get(id(row))
                 if document_ref:
                     record_refs_by_time.setdefault(parsed, set()).add(document_ref)
-            elif row_text(row):
-                substantive_record_without_time = True
-                missing_time_count += 1
-                document_ref = document_refs_by_row.get(id(row))
-                if document_ref:
-                    missing_time_refs.add(document_ref)
+            else:
+                any_round_without_time = True
+                if row_text(row):
+                    substantive_record_without_time = True
+                    missing_time_count += 1
+                    document_ref = document_refs_by_row.get(id(row))
+                    if document_ref:
+                        missing_time_refs.add(document_ref)
 
     bounded_record_refs_by_time = {
         record_time: document_refs
@@ -969,11 +945,10 @@ def evaluate_rule_007_typed(
     if not ordered_times and horizon_time is not None:
         elapsed = horizon_time - admission_time
         if elapsed < _MAX_INTERVAL:
-            if not substantive_record_without_time and not any(
-                record_time < admission_time for record_time in record_refs_by_time
-            ):
+            if not any_round_without_time and not record_refs_by_time:
                 affirmative_decision = _affirmative_immature_decision(
                     admission_source=admission_source,
+                    admission_time=admission_time,
                     admission_rows=admission_rows,
                     admission_document_refs=admission_document_refs,
                     horizon_fact=horizon_fact,
@@ -1034,11 +1009,10 @@ def evaluate_rule_007_typed(
         assert horizon_date is not None
         deadline_date = (admission_time + _MAX_INTERVAL).date()
         if horizon_date < deadline_date:
-            if not substantive_record_without_time and not any(
-                record_time < admission_time for record_time in record_refs_by_time
-            ):
+            if not any_round_without_time and not record_refs_by_time:
                 affirmative_decision = _affirmative_immature_decision(
                     admission_source=admission_source,
+                    admission_time=admission_time,
                     admission_rows=admission_rows,
                     admission_document_refs=admission_document_refs,
                     horizon_fact=horizon_fact,

@@ -111,10 +111,11 @@ def _auto_material_state(
         assert described["can_judge_clinical_absence"] is False
         sources[key] = described
     return {
+        "tables": {key: list(rows) for key, rows in rows_by_source.items()},
         "automatic_material": {
             "protocol": auto_scope.PROTOCOL,
             "sources": sources,
-        }
+        },
     }
 
 
@@ -1206,3 +1207,231 @@ async def test_excluded_g2_g5_death_rule_040209_remains_untouched_under_cdm_auto
     assert reduced.affirmative_applicability is False
     assert canonical["status"] == "data_gap"
     assert envelope["status"] == "data_gap"
+
+
+# ---------------------------------------------------------------------------
+# 6. Codex PR #184 首轮复审 4 项 P1（12 项独立反例 + 扩展变体）永久回归
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule_id",
+    [
+        "LX0609-06-03-05",
+        "LX0609-06-03-06",
+        "LX0609-02-01-02",
+        "LX0609-02-01-03",
+    ],
+)
+@pytest.mark.parametrize(
+    ("case_name", "adm_extra", "dis_rows", "expected_status", "expected_affirmative"),
+    [
+        ("valid_admission_control", {"document_title": "入院记录"}, (), "not_applicable", True),
+        ("void_admission_title", {"document_title": "入院记录（已作废）"}, (), "data_gap", False),
+        ("draft_admission_status", {"document_title": "入院记录", "document_status": "草稿"}, (), "data_gap", False),
+        ("cancelled_admission_status", {"document_title": "入院记录", "document_status": "已取消"}, (), "data_gap", False),
+        ("held_admission_version", {"document_title": "入院记录", "validation_material_state": "held"}, (), "data_gap", False),
+        (
+            "void_discharge_horizon_source",
+            {"document_title": "入院记录"},
+            (
+                {
+                    "document_id": "DIS-VOID",
+                    "document_title": "出院记录（已作废）",
+                    "discharge_datetime": "2026-06-03 08:00:00",
+                    "record_content": "患者好转出院。",
+                },
+            ),
+            "data_gap",
+            False,
+        ),
+    ],
+)
+async def test_p1_1_short_stay_rejects_void_or_invalid_anchor_and_horizon_documents(
+    rule_id, case_name, adm_extra, dis_rows, expected_status, expected_affirmative
+):
+    """P1-1 永久回归：作废/草稿/held 的入院记录或出院终点文书不得证明短住院不适用。"""
+    horizon_rows = (
+        {
+            "basis": "discharge_date",
+            "horizon_date": "2026-06-03",
+            "horizon_datetime": "2026-06-03 08:00:00",
+        },
+    )
+    rows_by_source: dict[str, list[dict[str, Any]]] = {
+        "admission_record": [
+            {
+                "document_id": "ADM-P1",
+                "admission_datetime": "2026-06-01 08:00:00",
+                "record_content": "入院记录正文",
+                **adm_extra,
+            }
+        ]
+    }
+    if dis_rows:
+        rows_by_source["discharge_record"] = [dict(item) for item in dis_rows]
+    _, reduced, canonical, envelope, _ = await _run_rule_under_cdm_auto(
+        rule_id=rule_id,
+        rows_by_source=rows_by_source,
+        horizon_rows=horizon_rows,
+    )
+    assert reduced.final_state.value == expected_status, (rule_id, case_name)
+    assert reduced.affirmative_applicability is expected_affirmative, (rule_id, case_name)
+    assert canonical["status"] == expected_status, (rule_id, case_name)
+    assert envelope["status"] == expected_status, (rule_id, case_name)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", ["LX0609-08-01-02", "LX0609-08-01-05"])
+@pytest.mark.parametrize(
+    ("case_name", "death_extra", "reg_rows", "dis_rows", "expected_status", "expected_affirmative"),
+    [
+        ("valid_death_control", {}, (), (), "not_applicable", True),
+        ("void_death_title", {"document_title": "死亡记录（已作废）"}, (), (), "data_gap", False),
+        ("draft_death_status", {"document_status": "草稿"}, (), (), "data_gap", False),
+        (
+            "death_before_registration_admission",
+            {},
+            ({"admission_datetime": "2026-06-04 08:00:00"},),
+            (),
+            "data_gap",
+            False,
+        ),
+        (
+            "discharge_condition_improved_discharge_phrase",
+            {},
+            (),
+            ({"document_id": "DD-1", "discharge_condition": "好转出院", "treatment_course": "患者治疗后好转出院。"},),
+            "data_gap",
+            False,
+        ),
+        (
+            "discharge_condition_signed_self_discharge",
+            {},
+            (),
+            ({"document_id": "DD-2", "discharge_condition": "自动出院", "treatment_course": "家属签字自动出院。"},),
+            "data_gap",
+            False,
+        ),
+        (
+            "substantive_ordinary_discharge_record_without_condition",
+            {},
+            (),
+            ({"document_id": "DD-3", "document_title": "出院记录", "treatment_course": "患者抗感染治疗后平稳出院。"},),
+            "data_gap",
+            False,
+        ),
+    ],
+)
+async def test_p1_2_death_exclusion_rejects_void_before_admission_and_alive_discharge_variants(
+    rule_id, case_name, death_extra, reg_rows, dis_rows, expected_status, expected_affirmative
+):
+    """P1-2 永久回归：作废死亡记录、死亡早于入院、非死亡出院转归（不依赖枚举）均保持 data_gap。"""
+    death_row = {
+        "document_id": "DEATH-P1",
+        "death_datetime": "2026-06-03 10:00:00",
+        "record_content": "患者临床死亡。",
+        **death_extra,
+    }
+    rows_by_source: dict[str, list[dict[str, Any]]] = {"death_record": [death_row]}
+    if reg_rows:
+        rows_by_source["inpat_registration"] = [dict(item) for item in reg_rows]
+    if dis_rows:
+        rows_by_source["discharge_record"] = [dict(item) for item in dis_rows]
+    _, reduced, canonical, envelope, _ = await _run_rule_under_cdm_auto(
+        rule_id=rule_id,
+        rows_by_source=rows_by_source,
+    )
+    assert reduced.final_state.value == expected_status, (rule_id, case_name)
+    assert reduced.affirmative_applicability is expected_affirmative, (rule_id, case_name)
+    assert canonical["status"] == expected_status, (rule_id, case_name)
+    assert envelope["status"] == expected_status, (rule_id, case_name)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_p1_3_020102_blocks_prior_ambiguous_round_and_keeps_valid_attending_round_na():
+    """P1-3 永久回归：早于入院时间的级别不明查房记录必须保留 data_gap；24h 正常主治查房仍可判 <72h 不适用。"""
+    short_horizon = (
+        {
+            "basis": "discharge_date",
+            "horizon_date": "2026-06-03",
+            "horizon_datetime": "2026-06-03 08:00:00",
+        },
+    )
+    # 1) Codex P1-3 原反例：级别不明查房记录时间早于入院时间 -> data_gap
+    _, reduced_prior, canonical_prior, envelope_prior, _ = await _run_rule_under_cdm_auto(
+        rule_id="LX0609-02-01-02",
+        rows_by_source={
+            "inpat_registration": [{"admission_datetime": "2026-06-01 08:00:00"}],
+            "daily_course_record": [
+                {
+                    "document_id": "D-PRIOR",
+                    "document_title": "查房记录",
+                    "record_time": "2026-05-31 10:00:00",
+                    "record_content": "今日查房：患者情况稳定。",
+                }
+            ],
+        },
+        horizon_rows=short_horizon,
+    )
+    assert reduced_prior.final_state.value == "data_gap"
+    assert reduced_prior.affirmative_applicability is False
+    assert canonical_prior["status"] == "data_gap"
+    assert envelope_prior["status"] == "data_gap"
+
+    # 2) 正对照：住院 48h 仅有合法 24h 主治医师查房（不满足最高级别且非异常时间）-> 仍可判 <72h 不适用
+    _, reduced_attending, canonical_attending, envelope_attending, _ = (
+        await _run_rule_under_cdm_auto(
+            rule_id="LX0609-02-01-02",
+            rows_by_source={
+                "inpat_registration": [{"admission_datetime": "2026-06-01 08:00:00"}],
+                "daily_course_record": [
+                    {
+                        "document_id": "D-ATTENDING",
+                        "document_title": "主治医师首次查房记录",
+                        "record_time": "2026-06-02 09:00:00",
+                        "record_content": "主治医师今日查房，病情平稳。",
+                    }
+                ],
+            },
+            horizon_rows=short_horizon,
+        )
+    )
+    assert reduced_attending.final_state.value == "not_applicable"
+    assert reduced_attending.affirmative_applicability is True
+    assert canonical_attending["status"] == "not_applicable"
+    assert envelope_attending["status"] == "not_applicable"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_p1_4_020103_blocks_identifiable_round_without_time_and_body():
+    """P1-4 永久回归：存在可识别查房记录但缺时间、缺正文时必须保留 data_gap，不得跳过。"""
+    short_horizon = (
+        {
+            "basis": "discharge_date",
+            "horizon_date": "2026-06-03",
+            "horizon_datetime": "2026-06-03 08:00:00",
+        },
+    )
+    for source_key, row in (
+        ("senior_course_record", {"document_id": "S1", "document_title": "主任医师查房记录"}),
+        ("daily_course_record", {"document_id": "D1", "document_title": "查房记录"}),
+    ):
+        _, reduced, canonical, envelope, _ = await _run_rule_under_cdm_auto(
+            rule_id="LX0609-02-01-03",
+            rows_by_source={
+                "inpat_registration": [{"admission_datetime": "2026-06-01 08:00:00"}],
+                source_key: [row],
+                CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY: [],
+            },
+            horizon_rows=short_horizon,
+        )
+        assert reduced.final_state.value == "data_gap", (source_key, row)
+        assert reduced.affirmative_applicability is False, (source_key, row)
+        assert canonical["status"] == "data_gap", (source_key, row)
+        assert envelope["status"] == "data_gap", (source_key, row)

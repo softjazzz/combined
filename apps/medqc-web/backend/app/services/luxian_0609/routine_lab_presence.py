@@ -138,6 +138,7 @@ class RoutineLabOutcome:
     facts: Mapping[str, Any] | None = None
     refs: tuple[str, ...] = ()
     anchor_source: str = ""
+    anchor_time: datetime | None = None
 
 
 def _text(value: Any) -> str:
@@ -325,6 +326,7 @@ def evaluate_routine_lab_presence(
             facts,
             refs=anchor_refs,
             anchor_source=anchor.source_key or "",
+            anchor_time=start,
         )
     if lower - start <= timedelta(hours=48):
         return _gap("authoritative_time_missing")
@@ -599,70 +601,24 @@ def routine_lab_decision(rule_id, outcome, snapshot, *, materials=None):
         outcome.status == "not_applicable"
         and outcome.reason == "trigger_absent_complete"
         and outcome.anchor_source in {"inpat_registration", "admission_record"}
+        and outcome.anchor_time is not None
         and materials is not None
     ):
-        from ..automatic_material_scope import source_scope
-        from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
-        from .evidence_snapshot import SourceCompleteness
-        from .source_manifest import QueryStatus
+        from .affirmative_applicability_evidence import (
+            resolve_affirmative_short_stay_refs,
+        )
 
-        observations = {obs.source_key: obs for obs in snapshot.observations}
-        anchor_obs = observations.get(outcome.anchor_source)
-        horizon_obs = observations.get("evaluation_context.horizon")
-        anchor_scope = materials.scope(outcome.anchor_source) or source_scope(
-            outcome.anchor_source
+        short_stay_refs = resolve_affirmative_short_stay_refs(
+            snapshot=snapshot,
+            materials=materials,
+            anchor_source=outcome.anchor_source,
+            anchor_time=outcome.anchor_time,
+            threshold=timedelta(hours=48),
+            inclusive=True,
+            selected_anchor_refs=outcome.refs,
         )
-        horizon_scope = materials.scope("evaluation_context.horizon") or source_scope(
-            "evaluation_context.horizon"
-        )
-        registration_scope = materials.scope("inpat_registration") or source_scope(
-            "inpat_registration"
-        )
-        anchor_refs = tuple(
-            dict.fromkeys(
-                ref for ref in outcome.refs if ref in snapshot.document_refs
-            )
-        )
-        horizon_refs = tuple(
-            dict.fromkeys(
-                tuple(
-                    fact.fact_id
-                    for fact in snapshot.facts
-                    if fact.source_key == "evaluation_context.horizon"
-                )
-                or (
-                    (horizon_obs.snapshot_ref.removeprefix("sha256:"),)
-                    if horizon_obs is not None
-                    else ()
-                )
-            )
-        )
-        if (
-            anchor_obs is not None
-            and horizon_obs is not None
-            and anchor_obs.query_state is QueryStatus.AVAILABLE
-            and anchor_obs.completeness is SourceCompleteness.COMPLETE
-            and horizon_obs.query_state is QueryStatus.AVAILABLE
-            and horizon_obs.completeness is SourceCompleteness.COMPLETE
-            and (
-                anchor_scope is None
-                or anchor_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
-            )
-            and (
-                horizon_scope is None
-                or horizon_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
-            )
-            and (
-                outcome.anchor_source == "inpat_registration"
-                or registration_scope is None
-                or registration_scope.get("status")
-                not in {"table_missing", "columns_missing"}
-            )
-            and anchor_refs
-            and horizon_refs
-            and len(anchor_refs) + len(horizon_refs) <= 128
-        ):
-            refs = tuple(dict.fromkeys((*anchor_refs, *horizon_refs)))
+        if short_stay_refs is not None:
+            refs = short_stay_refs
             affirmative = True
         else:
             refs = ()
