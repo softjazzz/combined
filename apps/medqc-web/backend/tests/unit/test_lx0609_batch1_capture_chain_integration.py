@@ -1,29 +1,20 @@
 """LX0609 生产形态取材链集成验收测试（隔离 SQLite `ATTACH ':memory:' AS cdm` + 真实 cdm-auto-v1）。
 
-本测试文件不直接向规则注入手工拼装的内存行字典，而是沿真实生产取材与执行链端到端验证三条修改规则
-（LX0609-09-01-02、LX0609-08-01-05、LX0609-12-01-01）：
+本测试文件严格对齐 `app/database/models/cdm.py` 真实 ORM 物理列集合（直接从 ORM 表定义派生，
+不含任何 D 类虚构列，且 `discharge_record_diagnosis` 与生产一致默认缺表），沿真实取材与执行链验证
+三条修改规则（LX0609-09-01-02、LX0609-08-01-05、LX0609-12-01-01）：
 
-  物理 cdm.* 表（SQLite ATTACH ':memory:' AS cdm，严格使用生产 CDM 列集合）
+  物理 cdm.* 表（SQLite ATTACH ':memory:' AS cdm）
     -> case_material_capture.capture (真实 bundles/assembly.select_capture_records + material_document_sql_filter)
-    -> case-material-v1 + cdm-auto-v1 (全部主备来源均由真实自动取材写入 coverage=unknown / can_judge_clinical_absence=False)
+    -> case-material-v1 + cdm-auto-v1 (全部主备来源 coverage=unknown / can_judge_clinical_absence=False)
     -> case_material_snapshot.activate (冻结快照激活，断绝实时查库)
-    -> build_luxian_0609_evidence_read_session (真实 source_evidence_reader.read_luxian_0609_snapshot_source_rows + _SNAPSHOT_SOURCE_FIELDS)
-    -> 原生规则执行器 (09-01-02 / 08-01-05 / 12-01-01)
+    -> build_luxian_0609_evidence_read_session (真实 source_evidence_reader.read_luxian_0609_snapshot_source_rows)
+    -> 原生规则执行器 (09-01-02 v2 / 08-01-05 阶段 A / 12-01-01)
     -> bind_and_reduce_luxian_0609_rule_decisions
     -> aggregate_luxian_0609_results(canonical)
     -> envelope_item_from_rule_result（医生端展示文案与脱敏 source_ref）
 
-覆盖要求中的 10 类生产形态场景：
-1. 真实有效正向内容缺陷；
-2. 无效/取消/未发生事件（区分 SQL 8 状态前置过滤 vs 透传规则层拦截）；
-3. 空壳或模板文书；
-4. 单篇内容截断（物理正文带 [截断]）；
-5. 查询层物理截断（超过 _DOMAIN_FETCH_LIMITS 触发 SnapshotSourceRows.truncated=True）；
-6. 正常合规；
-7. 可疑多版本或身份冲突（物理表同 document_id 多行）；
-8. coverage=unknown 且证据不足；
-9. 结构化字段存在但正文为空；
-10. 模型抽取失败或输出不合法的原有保护。
+注：本测试验证程序取材链、协议合同、引文校验与门控归约；不调用真实模型，不以模型替身证明真实 LLM 语义能力。
 """
 
 from __future__ import annotations
@@ -39,6 +30,7 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from app.database import clinical_connection as clinical
+from app.database.models import cdm as cdm_models
 from app.services import (
     automatic_material_scope as auto_scope,
     case_material_capture as capture,
@@ -88,115 +80,27 @@ from app.services.sichuan_qc_service import SichuanQCService
 RULE_120101 = "LX0609-12-01-01"
 IDENTITY = ("INST-INT", "PAT-INT", "VISIT-INT")
 
-# 严格对齐真实 CDM ORM (app/database/models/cdm.py) 的物理列集合，不添加任何 D 类虚构列！
-_DOC_COMMON_COLS = (
-    "institute_id",
-    "patient_id",
-    "visit_id",
-    "document_id",
-    "document_title",
-    "document_status",
-    "record_content",
-    "submit_datetime",
-    "submitter",
-    "submitter_id",
-    "last_modified_datetime",
-    "update_time",
+# 直接从生产 CDM ORM（app/database/models/cdm.py）生成真实物理列集合，确保 100% 列一致；
+# 注意：真实 CDM 中不存在 discharge_record_diagnosis 物理表（缺表由父出院记录正文派生诊断）。
+_ORM_TABLE_MODELS = (
+    cdm_models.PatientInformation,
+    cdm_models.InpatRegistration,
+    cdm_models.AdmissionRecord,
+    cdm_models.FirstCourseRecord,
+    cdm_models.DischargeRecord,
+    cdm_models.RescueRecord,
+    cdm_models.SurgeryRecord,
+    cdm_models.PathologyExamReport,
+    cdm_models.BloodtransRecord,
+    cdm_models.TransferOutRecord,
+    cdm_models.TransferInRecord,
+    cdm_models.CrisisValueRecord,
+    cdm_models.DeathRecord,
+    cdm_models.InpatNondrugOrder,
 )
-
 CDM_PHYSICAL_SCHEMAS: dict[str, tuple[str, ...]] = {
-    "patient_information": ("institute_id", "patient_id", "visit_id", "name", "sex"),
-    "inpat_registration": (
-        "institute_id",
-        "patient_id",
-        "visit_id",
-        "admission_datetime",
-        "discharge_datetime",
-        "discharge_outcome",
-        "inpat_no",
-        "update_time",
-    ),
-    "admission_record": _DOC_COMMON_COLS
-    + ("admission_datetime", "record_datetime", "chief_complaint", "history_of_present_illness"),
-    "first_course_record": _DOC_COMMON_COLS
-    + ("record_datetime", "case_characteristic", "diagnose_based_on", "differential_diagnosis", "treatment_plan"),
-    "discharge_record": _DOC_COMMON_COLS
-    + (
-        "admission_date",
-        "discharge_date",
-        "discharge_time",
-        "admission_condition",
-        "positive_assist_exam",
-        "treatment_course",
-        "discharge_condition",
-        "discharge_order",
-        "condition_transform",
-        "chief_physician_sign_datetime",
-        "v2_schema",
-    ),
-    "discharge_record_diagnosis": (
-        "institute_id",
-        "patient_id",
-        "visit_id",
-        "document_id",
-        "diagnosis_no",
-        "diagnosis_type",
-        "diagnosis_name",
-        "diagnosis_code",
-        "update_time",
-    ),
-    "rescue_record": _DOC_COMMON_COLS + ("record_datetime", "physician_sign", "physician_sign_datetime"),
-    "surgery_record": _DOC_COMMON_COLS
-    + (
-        "surgery_name",
-        "surgery_code",
-        "surgery_process",
-        "surgery_begin_time",
-        "surgery_end_time",
-        "surgeon",
-        "surgeon_sign",
-        "anesthesia_method",
-        "anesthesiologist",
-    ),
-    "pathology_exam_report": (
-        "institute_id",
-        "patient_id",
-        "visit_id",
-        "pathology_exam_id",
-        "pathology_id",
-        "specimen_name",
-        "eye_findings",
-        "microscope_findings",
-        "diagnosis",
-        "report_status",
-        "report_datetime",
-        "record_content",
-        "update_time",
-    ),
-    "bloodtrans_record": _DOC_COMMON_COLS + ("record_datetime",),
-    "transfer_out_record": _DOC_COMMON_COLS
-    + ("record_datetime", "transferout_department", "transferin_department", "transfer_purpose", "transfer_date", "physician_sign"),
-    "transfer_in_record": _DOC_COMMON_COLS
-    + ("record_datetime", "transferout_department", "transferin_department", "transfer_purpose", "transfer_date", "physician_sign", "transfer_treatment_plan"),
-    "crisis_value_record": _DOC_COMMON_COLS + ("record_datetime", "dept_name"),
-    "death_record": _DOC_COMMON_COLS + ("record_datetime", "death_datetime"),
-    "inpat_nondrug_order": (
-        "institute_id",
-        "patient_id",
-        "visit_id",
-        "order_id",
-        "order_name",
-        "order_status",
-        "order_type",
-        "prescribed_datetime",
-        "planned_start_datetime",
-        "planned_end_datetime",
-        "reviewed_datetime",
-        "carried_datetime",
-        "canceled_datetime",
-        "record_content",
-        "update_time",
-    ),
+    model.__tablename__: tuple(col.name for col in model.__table__.columns)
+    for model in _ORM_TABLE_MODELS
 }
 
 RESCUE_SNIPPETS = {
@@ -208,11 +112,13 @@ RESCUE_SNIPPETS = {
     "participant_titles": "参加医务人员专业技术职称：主治医师。",
 }
 DC_TEXT = "入院后予头孢曲松抗感染治疗。发热消退，咳嗽较前减轻。出院时体温正常、能自主活动。"
+# 正文真实缺少病情演变（仅记录抗感染治疗、完善辅助检查与出院转归），避免正例自相矛盾。
+DC_TEXT_NO_EVOLUTION = "入院后予头孢曲松2.0g静滴抗感染治疗5天。住院期间完善血常规、胸片及肝肾功能检查。出院时体温正常、能自主活动。"
 COPY_TEXT = "患者3天前无明显诱因出现咳嗽、咯痰伴发热，最高体温38.6度，外院抗感染效果欠佳，今来我院就诊收住入院。"
 DIFF_TEXT = "老年男性，急性起病，咳嗽发热3天，双肺闻及湿啰音，血常规提示白细胞升高，拟社区获得性肺炎收入院。"
 DC_BASIS = {
     "treatment": {"present": "已写明抗感染方案", "missing": "未写明诊疗措施"},
-    "evolution": {"present": "已写明发热消退演变", "missing": "未写明病情演变"},
+    "evolution": {"present": "已写明发热消退演变", "missing": "仅记录用药与辅助检查，未交代病情演变"},
     "outcome": {"present": "已写明出院转归", "missing": "未写明疗效转归"},
 }
 
@@ -263,7 +169,11 @@ class _SQLiteCompatEngine:
         return getattr(self._engine, name)
 
 
-def _create_cdm_sqlite(tables_data: Mapping[str, Sequence[Mapping[str, Any]]], *, missing_tables: frozenset[str] = frozenset()):
+def _create_cdm_sqlite(
+    tables_data: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    missing_tables: frozenset[str] = frozenset(),
+):
     eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, future=True)
     raw_conn = eng.connect()
     raw_conn.exec_driver_sql("ATTACH DATABASE ':memory:' AS cdm")
@@ -274,13 +184,16 @@ def _create_cdm_sqlite(tables_data: Mapping[str, Sequence[Mapping[str, Any]]], *
         present_tables.add(table_name)
         col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
         raw_conn.exec_driver_sql(f'CREATE TABLE cdm."{table_name}" ({col_defs})')
+        cols_set = set(cols)
         for row in tables_data.get(table_name, ()):
-            full = {
-                "institute_id": IDENTITY[0],
-                "patient_id": IDENTITY[1],
-                "visit_id": IDENTITY[2],
-                **row,
-            }
+            full: dict[str, Any] = {}
+            if "institute_id" in cols_set:
+                full["institute_id"] = IDENTITY[0]
+            if "patient_id" in cols_set:
+                full["patient_id"] = IDENTITY[1]
+            if "visit_id" in cols_set:
+                full["visit_id"] = IDENTITY[2]
+            full.update(row)
             present_cols = [c for c in cols if c in full]
             placeholders = ", ".join(f":{c}" for c in present_cols)
             col_sql = ", ".join(f'"{c}"' for c in present_cols)
@@ -305,7 +218,12 @@ def _make_fake_inspector(present_tables: set[str]):
     return _Inspector()
 
 
-def _dc_payload(*, missing_by_doc: Mapping[int, str] | None = None, event_count: int = 0, event_missing_docs: Sequence[int] = ()):
+def _dc_payload(
+    *,
+    missing_by_doc: Mapping[int, str] | None = None,
+    event_count: int = 0,
+    event_missing_docs: Sequence[int] = (),
+):
     missing_map = dict(missing_by_doc or {})
     discharges = [
         {
@@ -367,13 +285,45 @@ class _StubDCLLM:
         }
 
 
+def _build_rescue_occurrence(body: str, spec: tuple[str, str | None] | None) -> dict[str, Any]:
+    if spec is not None:
+        status, quote = spec
+        if status == "unknown":
+            return {"status": "unknown", "evidence": {"start": None, "end": None, "quote": None}}
+        if status == "not_occurred" and quote is None:
+            return {"status": "not_occurred", "evidence": {"start": 0, "end": len(body), "quote": None}}
+        assert quote is not None
+        start = body.index(quote) if quote in body else 0
+        return {"status": status, "evidence": {"start": start, "end": start + len(quote), "quote": quote}}
+    for key in ("rescue_measures", "condition_change", "rescue_outcome"):
+        snippet = RESCUE_SNIPPETS[key]
+        if snippet in body:
+            start = body.index(snippet)
+            return {"status": "occurred", "evidence": {"start": start, "end": start + len(snippet), "quote": snippet}}
+    return {"status": "unknown", "evidence": {"start": None, "end": None, "quote": None}}
+
+
 class _StubRescueLLM:
-    def __init__(self, snapshot, materials, *, missing_by_id: Mapping[str, Sequence[str]] = (), fail: bool = False, invalid_json: bool = False):
+    def __init__(
+        self,
+        snapshot,
+        materials,
+        *,
+        missing_by_id: Mapping[str, Sequence[str]] = (),
+        occurred_by_id: Mapping[str, tuple[str, str | None]] = (),
+        raw_payload: Mapping[str, Any] | None = None,
+        fail: bool = False,
+        invalid_json: bool = False,
+    ):
         self.fail = fail
         self.invalid_json = invalid_json
         self.calls: list[str] = []
+        if raw_payload is not None:
+            self.payload = raw_payload
+            return
         items = []
         missing_map = dict(missing_by_id or {})
+        occurred_map = dict(occurred_by_id or {})
         try:
             doc_rows = materials.document_rows("rescue_record", snapshot=snapshot)
         except Exception:
@@ -383,6 +333,7 @@ class _StubRescueLLM:
             doc_id = str(row.get("document_id") or "").strip()
             if not body.strip() or not doc_id:
                 continue
+            occurrence = _build_rescue_occurrence(body, occurred_map.get(doc_id))
             fields = {}
             for key, quote in RESCUE_SNIPPETS.items():
                 if key in missing_map.get(doc_id, ()):
@@ -392,8 +343,8 @@ class _StubRescueLLM:
                     fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
                 else:
                     fields[key] = {"state": "absent", "start": 0, "end": len(body), "quote": None}
-            items.append({"document_ref": ref, "fields": fields})
-        self.payload = {"schema_version": "lx0609-rescue-content-v1", "documents": items}
+            items.append({"document_ref": ref, "rescue_occurred": occurrence, "fields": fields})
+        self.payload = {"schema_version": "lx0609-rescue-content-v2", "documents": items}
 
     def supports_strict_json_schema(self) -> bool:
         return True
@@ -418,6 +369,8 @@ async def _run_production_capture_chain(
     missing_tables: frozenset[str] = frozenset(),
     dc_payload: Mapping[str, Any] | None = None,
     rescue_missing_by_id: Mapping[str, Sequence[str]] = (),
+    rescue_occurred_by_id: Mapping[str, tuple[str, str | None]] = (),
+    raw_rescue_payload: Mapping[str, Any] | None = None,
     llm_fail: bool = False,
     llm_invalid_json: bool = False,
 ):
@@ -428,7 +381,6 @@ async def _run_production_capture_chain(
             {
                 "admission_datetime": "2026-12-01 09:00:00",
                 "discharge_datetime": "2026-12-08 10:00:00",
-                "discharge_outcome": "好转",
                 "inpat_no": "INP-INT-01",
                 "update_time": "2026-12-08 10:00:00",
             }
@@ -491,7 +443,6 @@ async def _run_production_capture_chain(
                 assert src_meta["can_judge_clinical_absence"] is False
 
             with material.activate(captured):
-                # 验证真实激活的 cdm-auto-v1 范围严格保留 coverage=unknown 与 can_judge_clinical_absence=False
                 for checked_src in ("discharge_record", "rescue_record", "admission_record"):
                     active_meta = auto_scope.source_scope(checked_src)
                     assert active_meta is not None
@@ -516,6 +467,8 @@ async def _run_production_capture_chain(
                         snapshot,
                         materials,
                         missing_by_id=rescue_missing_by_id,
+                        occurred_by_id=rescue_occurred_by_id,
+                        raw_payload=raw_rescue_payload,
                         fail=llm_fail,
                         invalid_json=llm_invalid_json,
                     )
@@ -599,13 +552,13 @@ def _rescue_body(*, missing: Sequence[str] = ()) -> str:
 
 
 # ===========================================================================
-# A. LX0609-09-01-02 生产形态取材链全场景集成验收
+# A. LX0609-09-01-02 生产形态取材链全场景集成验收（含第四轮 3 反例 + 1 反向对照）
 # ===========================================================================
 
 
 @pytest.mark.asyncio
 async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
-    # 1. 真实有效正向内容缺陷
+    # 1. 真实有效正向内容缺陷（v2 单次调用，occurred + 缺专业技术职称）
     res_defect = await _run_production_capture_chain(
         rule_id=RULE_090102,
         tables_data={
@@ -620,15 +573,18 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
             ]
         },
         rescue_missing_by_id={"R-INT-DEF": ("participant_titles",)},
+        rescue_occurred_by_id={"R-INT-DEF": ("occurred", RESCUE_SNIPPETS["rescue_measures"])},
     )
+    assert res_defect["raw"].evaluator_version == "lx0609-rescue-content-v2"
     assert len(res_defect["raw"].positive_document_refs) == 1
     assert res_defect["reduced"].final_state.value == "non_compliant"
     assert res_defect["envelope"]["status"] == "non_compliant"
     assert len(res_defect["envelope"]["evidence"]) == 1
     assert res_defect["envelope"]["evidence"][0]["source_ref"].startswith("src_")
+    assert res_defect["llm_call_count"] == res_defect["stub_calls"] == 1
     assert "专业技术职称" in str(res_defect["envelope"].get("conclusion") or "")
 
-    # 2. 无效/取消/未发生事件（SQL 层拦截“已作废” + 规则层拦截“未进行抢救。”与“本次抢救已取消。”）
+    # 2a. SQL 层前置过滤 “已作废”
     res_sql_void = await _run_production_capture_chain(
         rule_id=RULE_090102,
         tables_data={
@@ -647,7 +603,14 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
     assert res_sql_void["envelope"]["status"] == "data_gap"
     assert res_sql_void["llm_call_count"] == 0
 
-    for cancel_body in ("未进行抢救。", "本次抢救已取消。"):
+    # 2b. 第三/四轮全部 5 项非发生抢救反例（经单次 LLM v2 返回 not_occurred 后均保持 data_gap，绝不报缺六项）
+    for cancel_body, quote in (
+        ("未进行抢救。", "未进行抢救。"),
+        ("本次抢救已取消。", "本次抢救已取消。"),
+        ("患者生命体征平稳。本次未抢救。", "本次未抢救。"),
+        ("未予肾上腺素。", "未予肾上腺素。"),
+        ("拟予心电监护。", "拟予心电监护。"),
+    ):
         res_cancel = await _run_production_capture_chain(
             rule_id=RULE_090102,
             tables_data={
@@ -662,13 +625,35 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
                 ]
             },
             rescue_missing_by_id={"R-INT-CAN": tuple(RESCUE_SNIPPETS)},
+            rescue_occurred_by_id={"R-INT-CAN": ("not_occurred", quote)},
         )
         assert res_cancel["raw"].positive_document_refs == ()
         assert res_cancel["envelope"]["status"] == "data_gap"
-        assert res_cancel["llm_call_count"] == res_cancel["stub_calls"] == 0
+        assert res_cancel["llm_call_count"] == res_cancel["stub_calls"] == 1
         assert "缺少" not in str(res_cancel["envelope"].get("conclusion") or "")
 
-    # 3. 空壳/模板文书
+    # 2c. 第四轮反向对照：“已实施抢救，抢救无效。”不被正则拦截，经单次 LLM v2 正常进入完整性判定
+    res_reverse = await _run_production_capture_chain(
+        rule_id=RULE_090102,
+        tables_data={
+            "rescue_record": [
+                {
+                    "document_id": "R-INT-REV",
+                    "document_title": "抢救记录",
+                    "document_status": "Save",
+                    "record_datetime": "2026-12-05 10:00:00",
+                    "record_content": "已实施抢救，抢救无效。",
+                }
+            ]
+        },
+        rescue_missing_by_id={"R-INT-REV": ("condition_change", "rescue_time", "rescue_measures", "participant_names", "participant_titles")},
+        rescue_occurred_by_id={"R-INT-REV": ("occurred", "已实施抢救")},
+    )
+    assert res_reverse["llm_call_count"] == res_reverse["stub_calls"] == 1
+    assert res_reverse["envelope"]["status"] == "non_compliant"
+    assert len(res_reverse["raw"].positive_document_refs) == 1
+
+    # 3. 空壳/模板文书（模型前终止，0 调用）
     res_tpl = await _run_production_capture_chain(
         rule_id=RULE_090102,
         tables_data={
@@ -680,7 +665,7 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
     assert res_tpl["envelope"]["status"] == "data_gap"
     assert res_tpl["llm_call_count"] == 0
 
-    # 4. 单篇正文截断（[截断]）
+    # 4. 单篇正文截断（[截断]，模型前终止，0 调用）
     res_single_trunc = await _run_production_capture_chain(
         rule_id=RULE_090102,
         tables_data={
@@ -765,8 +750,12 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
     assert res_empty_body["envelope"]["status"] == "data_gap"
     assert res_empty_body["llm_call_count"] == 0
 
-    # 10. 模型超时与非法 JSON 保护
-    for fail_kw in ({"llm_fail": True}, {"llm_invalid_json": True}):
+    # 10. 模型超时、非法 JSON 与伪造引文保护
+    for fail_kw in (
+        {"llm_fail": True},
+        {"llm_invalid_json": True},
+        {"raw_rescue_payload": {"schema_version": "lx0609-rescue-content-v1", "documents": []}},
+    ):
         res_llm_err = await _run_production_capture_chain(
             rule_id=RULE_090102,
             tables_data={
@@ -781,66 +770,85 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
 
 
 # ===========================================================================
-# B. LX0609-08-01-05 生产形态取材链全场景集成验收
+# B. LX0609-08-01-05 生产形态取材链全场景集成验收（真实缺少诊断子表 + 第四轮 8 反例）
 # ===========================================================================
 
 
 @pytest.mark.asyncio
 async def test_integration_080105_valid_defect_compliant_and_safety_scenarios():
-    base_discharge = {
-        "document_id": "DIS-INT-1",
+    # 注意：CDM_PHYSICAL_SCHEMAS 不含 discharge_record_diagnosis，与生产缺表形态完全一致！
+    base_complete_discharge = {
+        "document_id": "DIS-INT-OK",
         "document_title": "出院记录",
         "document_status": "Save",
         "treatment_course": DC_TEXT,
         "record_content": f"诊疗经过：{DC_TEXT}\n出院诊断：1. 社区获得性肺炎。",
     }
+    base_missing_evolution_discharge = {
+        "document_id": "DIS-INT-DEF",
+        "document_title": "出院记录",
+        "document_status": "Save",
+        "treatment_course": DC_TEXT_NO_EVOLUTION,
+        "record_content": f"诊疗经过：{DC_TEXT_NO_EVOLUTION}\n出院诊断：1. 社区获得性肺炎。",
+    }
 
-    # 1. 真实有效正向内容缺陷（阶段 A + 阶段 C 真实执行手术）
+    # 1a. 生产缺少 discharge_record_diagnosis 子表时，阶段 A 真实缺病情演变仍可独立放行 non_compliant
     res_stage_a = await _run_production_capture_chain(
         rule_id=RULE_080105,
-        tables_data={"discharge_record": [base_discharge]},
+        tables_data={"discharge_record": [base_missing_evolution_discharge]},
         dc_payload=_dc_payload(missing_by_doc={1: "evolution"}),
     )
+    assert res_stage_a["captured"]["automatic_material"]["sources"]["discharge_record_diagnosis"]["status"] == "table_missing"
     assert len(res_stage_a["raw"].positive_document_refs) == 1
     assert res_stage_a["envelope"]["status"] == "non_compliant"
     assert len(res_stage_a["envelope"]["evidence"]) == 1
+    assert "病情演变" in str(res_stage_a["envelope"].get("findings") or "")
 
-    res_stage_c = await _run_production_capture_chain(
+    # 1b. 阶段 A 缺陷 + 阶段 C 事件全部 present -> 阶段 A 独立成立且不混入阶段 C 指控
+    res_stage_a_with_c_present = await _run_production_capture_chain(
         rule_id=RULE_080105,
         tables_data={
-            "discharge_record": [base_discharge],
-            "surgery_record": [
-                {
-                    "document_id": "SURG-INT-1",
-                    "document_title": "手术记录",
-                    "document_status": "Save",
-                    "surgery_name": "腹腔镜胆囊切除术",
-                    "surgery_begin_time": "2026-12-02 09:00:00",
-                    "surgery_end_time": "2026-12-02 10:10:00",
-                    "surgery_process": "全麻下行腹腔镜胆囊切除术，术中未输血，术毕安返病房。",
-                    "record_content": "全麻下行腹腔镜胆囊切除术，术中未输血，术毕安返病房。",
-                }
-            ],
+            "discharge_record": [base_missing_evolution_discharge],
+            "surgery_record": [{"document_id": "S-PRESENT", "document_status": "Save", "record_content": "术前谈话：告知术中出血风险。"}],
         },
-        dc_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        dc_payload=_dc_payload(missing_by_doc={1: "evolution"}, event_count=1, event_missing_docs=()),
     )
-    assert len(res_stage_c["raw"].positive_document_refs) == 2
-    assert res_stage_c["envelope"]["status"] == "non_compliant"
-    assert len(res_stage_c["envelope"]["evidence"]) == 2
+    assert len(res_stage_a_with_c_present["raw"].positive_document_refs) == 1
+    assert res_stage_a_with_c_present["envelope"]["status"] == "non_compliant"
+    assert "未提及住院期间的实际手术" not in str(res_stage_a_with_c_present["envelope"].get("findings") or "")
 
-    # 2. 无效/取消/未发生事件（取消手术、计划输血、待定病理）
+    # 1c. 阶段 A 缺陷 + 阶段 C 同时存在 missing -> 整体 fail-closed 为 data_gap，不泄露未证实阶段 C 指控
+    res_stage_ac_mixed = await _run_production_capture_chain(
+        rule_id=RULE_080105,
+        tables_data={
+            "discharge_record": [base_missing_evolution_discharge],
+            "surgery_record": [{"document_id": "S-MIX", "document_status": "Save", "record_content": "术前谈话：告知术中出血风险。"}],
+        },
+        dc_payload=_dc_payload(missing_by_doc={1: "evolution"}, event_count=1, event_missing_docs=(1,)),
+    )
+    assert res_stage_ac_mixed["raw"].positive_document_refs == ()
+    assert res_stage_ac_mixed["envelope"]["status"] == "data_gap"
+    assert "未提及住院期间的实际手术" not in str(res_stage_ac_mixed["envelope"].get("findings") or "")
+
+    # 2. 第四轮全部 8 项 08-01-05 反例（均经真实 SQLite + cdm-auto-v1，全部保持 data_gap）
     for src, row in (
-        ("surgery_record", {"document_id": "S-CAN", "document_title": "手术记录", "surgery_name": "胆囊切除术", "record_content": "患者拒绝，取消原定手术。"}),
-        ("bloodtrans_record", {"document_id": "B-PLAN", "document_title": "输血记录", "record_content": "计划输血，尚未开始。"}),
-        ("pathology_exam_report", {"pathology_id": "P-PEND", "report_status": "待审", "record_content": "病理结果待定。"}),
+        ("surgery_record", {"document_id": "E1", "document_status": "Save", "record_content": "术前检查结束，患者安返病房。"}),
+        ("surgery_record", {"document_id": "E1", "document_status": "Save", "record_content": "术前谈话：告知术中出血风险。"}),
+        ("rescue_record", {"document_id": "E1", "document_status": "Save", "record_content": "患者生命体征平稳。本次未抢救。"}),
+        ("rescue_record", {"document_id": "E1", "document_status": "Save", "record_content": "拟予心电监护。"}),
+        ("pathology_exam_report", {"pathology_id": "P", "record_content": "送检目的：排除胃癌。"}),
+        ("pathology_exam_report", {"pathology_id": "P", "record_content": "临床诊断：胃癌。"}),
+        ("bloodtrans_record", {"document_id": "E1", "document_status": "Save", "record_content": "输血后注意事项已告知患者。"}),
+        ("crisis_value_record", {"document_id": "E1", "document_status": "Save", "record_content": "血钾 4.0 mmol/L，结果正常。"}),
     ):
         res_non_occ = await _run_production_capture_chain(
             rule_id=RULE_080105,
-            tables_data={"discharge_record": [base_discharge], src: [row]},
+            tables_data={"discharge_record": [base_complete_discharge], src: [row]},
             dc_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
         )
-        assert res_non_occ["raw"].positive_document_refs == ()
-        assert res_non_occ["envelope"]["status"] == "data_gap"
+        assert res_non_occ["raw"].positive_document_refs == (), (src, row)
+        assert res_non_occ["envelope"]["status"] == "data_gap", (src, row)
+        assert "出院记录未提及住院期间的" not in str(res_non_occ["envelope"].get("findings") or ""), (src, row)
 
     # 3. 模板出院记录空壳（0 次模型调用）
     for tpl in ("请输入病历内容", "暂无相关病历资料", "诊疗经过：待填写"):
@@ -882,11 +890,10 @@ async def test_integration_080105_valid_defect_compliant_and_safety_scenarios():
     assert res_query_trunc["envelope"]["status"] == "data_gap"
     assert res_query_trunc["llm_call_count"] == 0
 
-    # 6. 正常合规（含父文书派生诊断 + 诊断子表缺失）
+    # 6. 正常合规（生产缺诊断子表 + 父文书派生诊断）
     res_ok = await _run_production_capture_chain(
         rule_id=RULE_080105,
-        tables_data={"discharge_record": [base_discharge]},
-        missing_tables=frozenset({"discharge_record_diagnosis"}),
+        tables_data={"discharge_record": [base_complete_discharge]},
         dc_payload=_dc_payload(),
     )
     assert res_ok["envelope"]["status"] == "compliant"
@@ -895,29 +902,27 @@ async def test_integration_080105_valid_defect_compliant_and_safety_scenarios():
     res_dup = await _run_production_capture_chain(
         rule_id=RULE_080105,
         tables_data={
-            "discharge_record": [base_discharge],
-            "surgery_record": [
-                {"document_id": "SURG-DUP", "surgery_name": "腹腔镜胆囊切除术", "record_content": "全麻下行腹腔镜胆囊切除术，术毕安返病房。"},
-                {"document_id": "SURG-DUP", "surgery_name": "胆总管探查术", "record_content": "全麻下行胆总管探查术，术毕安返病房。"},
+            "discharge_record": [
+                base_missing_evolution_discharge,
+                {**base_missing_evolution_discharge, "record_content": f"诊疗经过：{DC_TEXT_NO_EVOLUTION}修订版。"},
             ],
         },
-        dc_payload=_dc_payload(event_count=2, event_missing_docs=(1,)),
+        dc_payload=_dc_payload(missing_by_doc={1: "evolution"}),
     )
     assert res_dup["raw"].positive_document_refs == ()
     assert res_dup["envelope"]["status"] == "data_gap"
 
-    # 8. coverage=unknown 且证据不足（零出院记录 / 仅含手术名称）
+    # 8. coverage=unknown 零出院记录
     res_zero = await _run_production_capture_chain(rule_id=RULE_080105, tables_data={"discharge_record": []})
     assert res_zero["envelope"]["status"] == "data_gap"
     assert res_zero["reduced"].reason_code == "source_readiness_unproven"
 
-    # 9. 结构化 treatment_course 存在但 record_content 为空：真实 cdm-auto-v1 标记 body_empty，
-    # 08-01-05 需全篇出院正文核对缺项，既有保护维持 data_gap / source_unavailable（0 次模型调用）。
+    # 9. 结构化 treatment_course 存在但 record_content 为空：真实 cdm-auto-v1 标记 body_empty，维持 data_gap / source_unavailable
     res_struct_only = await _run_production_capture_chain(
         rule_id=RULE_080105,
         tables_data={
             "discharge_record": [
-                {"document_id": "DIS-STR", "document_title": "出院记录", "treatment_course": DC_TEXT, "record_content": ""}
+                {"document_id": "DIS-STR", "document_title": "出院记录", "treatment_course": DC_TEXT_NO_EVOLUTION, "record_content": ""}
             ]
         },
         dc_payload=_dc_payload(missing_by_doc={1: "outcome"}),
@@ -932,7 +937,7 @@ async def test_integration_080105_valid_defect_compliant_and_safety_scenarios():
     for fail_kw in ({"llm_fail": True}, {"llm_invalid_json": True}):
         res_err = await _run_production_capture_chain(
             rule_id=RULE_080105,
-            tables_data={"discharge_record": [base_discharge]},
+            tables_data={"discharge_record": [base_complete_discharge]},
             **fail_kw,
         )
         assert res_err["envelope"]["status"] == "data_gap"
@@ -975,7 +980,7 @@ async def test_integration_120101_valid_defect_compliant_and_safety_scenarios():
     assert len(res_copy["envelope"]["evidence"]) == 2
     assert all(item["source_ref"].startswith("src_") for item in res_copy["envelope"]["evidence"])
 
-    # 2a. 无效状态（"已作废" 由 SQL material_document_sql_filter 前置过滤 -> cdm-auto-v1 下不误判 not_applicable，保持 data_gap）
+    # 2a. 无效状态（"已作废" 由 SQL material_document_sql_filter 前置过滤 -> cdm-auto-v1 下保持 data_gap）
     res_sql_void = await _run_production_capture_chain(
         rule_id=RULE_120101,
         tables_data={
@@ -991,7 +996,7 @@ async def test_integration_120101_valid_defect_compliant_and_safety_scenarios():
     assert res_sql_void["envelope"]["status"] == "data_gap"
     assert res_sql_void["reduced"].reason_code == "source_readiness_unproven"
 
-    # 2b. 透传过 SQL 的无效标题（"入院记录（已作废）"）及非 SQL 8 态无效状态（"草稿"）由规则层 document_validity_issue 拦截
+    # 2b. 透传过 SQL 的无效标题（"入院记录（已作废）"）及非 SQL 8 态无效状态（"草稿"）由规则层拦截
     for adm_extra in (
         {"document_title": "入院记录（已作废）", "document_status": "Save"},
         {"document_title": "入院记录", "document_status": "草稿"},

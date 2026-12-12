@@ -23,7 +23,6 @@ from ..positive_evidence_admission import (
     has_unique_business_identity,
     is_discharge_course_empty_or_template_shell,
     row_has_substantive_clinical_fields,
-    verify_positive_clinical_event,
 )
 from ..structured_output import structured_output_kwargs
 
@@ -187,7 +186,22 @@ def _positive_defect_refs(
     materials: Any,
     is_empty_discharge_shell: Any = None,
 ) -> tuple[str, ...]:
-    """仅当事实中全部缺失指控均通过统一正向文书证据准入（唯一身份、单篇完整、实质内容、事件成立）时返回正向引用。"""
+    """仅对阶段 A 出院记录自身三项缺陷返回正向文书引用；阶段 C 存在任意缺失指控时 fail-closed。
+
+    原因：
+    1. 本 PR 不以正文关键词正则推定外部事件表（手术/抢救/输血/病理/转科/危急值）是否实际发生；
+    2. 现有 discharge_course_content 已发布事实与 customer_renderer 合同会将 facts.events 中所有
+       missing 匹配渲染进 findings 与判断依据，因此当阶段 A 与阶段 C 同时存在 missing 时，
+       必须整体 fail-closed，避免未经语义协议证实的阶段 C 事件混入确定问题或医生端文案。
+    """
+    if any(
+        match.get("state") == "missing"
+        for event in facts.get("events", ())
+        for match in event.get("matches", ())
+    ):
+        return ()
+    if not _source_scope_is_usable(materials, "discharge_record"):
+        return ()
     if any(not _source_scope_is_usable(materials, source) for source in bound_sources):
         return ()
     refs_set = set(refs)
@@ -221,18 +235,6 @@ def _positive_defect_refs(
             return False
         return has_unique_business_identity("discharge_record", row, identity_counts)
 
-    def _valid_event(doc: Mapping[str, Any] | None) -> bool:
-        if doc is None or doc["source"] not in EVENT_SOURCES:
-            return False
-        if doc["document_ref"] not in refs_set:
-            return False
-        if not _source_scope_is_usable(materials, doc["source"]):
-            return False
-        row = doc["row"]
-        if not has_unique_business_identity(doc["source"], row, identity_counts):
-            return False
-        return verify_positive_clinical_event(doc["source"], row)
-
     positive: list[str] = []
     for check in facts.get("checks", ()):
         if check.get("state") == "missing":
@@ -240,15 +242,6 @@ def _positive_defect_refs(
             if not _valid_discharge(discharge_doc):
                 return ()
             positive.append(discharge_doc["document_ref"])
-    for event in facts.get("events", ()):
-        event_doc = docs_by_index.get(event.get("document_index"))
-        for match in event.get("matches", ()):
-            if match.get("state") == "missing":
-                discharge_doc = docs_by_index.get(match.get("document_index"))
-                if not (_valid_discharge(discharge_doc) and _valid_event(event_doc)):
-                    return ()
-                positive.append(discharge_doc["document_ref"])
-                positive.append(event_doc["document_ref"])
     return tuple(dict.fromkeys(positive))
 
 
