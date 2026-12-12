@@ -1248,6 +1248,30 @@ def test_corrupt_new_contract_snapshot_rejected_and_missing_scope_fail_closed(
     assert guarded.evidence_state.value == "data_gap"
     assert guarded.reason_code == "source_readiness_unproven"
 
+    # 非试点规则在无 coverage_contract 的旧 automatic_material 下仅缺其中一项来源条目时，保留原判
+    non_pilot_compliant = dc_replace(
+        _decision(synth_snap),
+        rule_id="LX0609-02-01-01",
+        qc_direction=QcDirection.SATISFIED,
+        reason_code="requirement_within_threshold",
+    )
+    legacy_partial = {
+        "automatic_material": {
+            "protocol": "cdm-auto-v1",
+            "sources": {
+                "admission_record": {"status": "available", "can_judge_clinical_absence": False},
+                "daily_course_record": {"status": "empty_unconfirmed", "can_judge_clinical_absence": False},
+            },
+        }
+    }
+    with material.activate(legacy_partial):
+        kept = scope_mod.guard_decision(
+            non_pilot_compliant,
+            ("admission_record", "senior_course_record"),
+        )
+    assert kept is non_pilot_compliant
+    assert kept.reason_code == "requirement_within_threshold"
+
 
 def _matrix_scenarios() -> list[tuple[str, str, dict[str, Any]]]:
     """构造覆盖 06-01-03 与 06-04-01 正反对照的场景定义。"""

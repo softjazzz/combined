@@ -113,6 +113,10 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
     ):
         return decision
     automatic = (material.context() or {}).get("automatic_material")
+    enforce_missing_scope = isinstance(automatic, Mapping) and (
+        automatic.get("coverage_contract") is not None
+        or decision.rule_id in {"LX0609-06-01-03", "LX0609-06-04-01"}
+    )
     scoped_sources = []
     for key in source_keys:
         if key in _VIRTUAL_SOURCE_KEYS:
@@ -120,7 +124,7 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         scope = source_scope(key)
         if (
             scope is None
-            and isinstance(automatic, Mapping)
+            and enforce_missing_scope
             and decision.evidence_state is not EvidenceState.DATA_GAP
         ):
             # 在新自动取材协议下，缺少必需来源范围条目视同未提供覆盖凭据（fail-closed）。
