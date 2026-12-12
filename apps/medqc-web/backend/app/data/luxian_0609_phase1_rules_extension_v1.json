@@ -759,7 +759,7 @@
     "dependency_type": "受控原子事实抽取",
     "executor_type": "program_then_optional_llm",
     "rule_version": "2026-09-22-handbook-v1",
-    "prompt_version": "lx0609-rescue-content-v3",
+    "prompt_version": "lx0609-rescue-content-v4",
     "mapped_rule_ids": ["LX0609-09-01-02"],
     "primary_execution_rule_id": "LX0609-09-01-02",
     "allowed_result_statuses": ["compliant", "non_compliant", "not_applicable", "data_gap"]

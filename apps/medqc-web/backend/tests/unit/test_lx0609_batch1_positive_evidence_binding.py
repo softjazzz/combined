@@ -65,10 +65,10 @@ from app.services.luxian_0609.native_tumor_pathology_execution import (
 from app.services.luxian_0609.positive_evidence_admission import (
     document_validity_issue,
 )
+from app.services.luxian_0609.llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from app.services.luxian_0609.rescue_record_completeness import (
     RESCUE_COMPLETENESS_RULE_ID as RULE_090102,
     RESCUE_CONTENT_FIELDS,
-    _eligible_body_sentence_spans,
 )
 from app.services.qc_execution_cache import build_execution_cache_key
 from app.services.luxian_0609.source_evidence_reader import (
@@ -308,49 +308,12 @@ def _rescue_row(document_id: str | None = "RES-001", *, missing: Sequence[str] =
     }
 
 
-def _rescue_sentence_id_for(body: str, fragment: str | None = None, *, doc_index: int = 1) -> str | None:
-    spans = _eligible_body_sentence_spans(body)
-    if not spans:
-        return None
-    if fragment is not None:
-        for sent_index, (_, _, text) in enumerate(spans, start=1):
-            if fragment in text:
-                return f"D{doc_index}-S{sent_index}"
-    for key in ("rescue_measures", "condition_change", "rescue_outcome"):
-        snippet = RESCUE_SNIPPETS[key]
-        for sent_index, (_, _, text) in enumerate(spans, start=1):
-            if snippet in text:
-                return f"D{doc_index}-S{sent_index}"
-    return f"D{doc_index}-S1"
-
-
-def _rescue_occurrence_payload(
-    body: str,
-    *,
-    spec: tuple[str, str | None] | None = None,
-    doc_index: int = 1,
-) -> dict[str, Any]:
-    """构造 lx0609-rescue-content-v3 的 rescue_occurred 字段（完整证据句编号协议）。
-
-    默认口径（不伪装自然语言语义理解）：
-    - 显式传入 spec=(status, fragment) 时按指定状态与匹配的本篇完整证据句 sentence_id 构造；
-    - 未传 spec 且正文包含标准合成抢救片段（RESCUE_SNIPPETS）时按 occurred + 对应完整句编号构造；
-    - 其他自由文本未显式指定 spec 时返回 unknown + []，明确区分替身合同测试与真实模型语义能力。
-    """
+def _rescue_occurrence_payload(body: str, spec: tuple[str, str | None] | None) -> dict[str, Any]:
     if spec is not None:
-        status, fragment = spec
-        if status == "unknown":
-            return {"status": "unknown", "evidence_sentence_ids": []}
-        if status == "not_occurred" and fragment is None:
-            return {"status": "not_occurred", "evidence_sentence_ids": []}
-        sid = _rescue_sentence_id_for(body, fragment, doc_index=doc_index)
-        return {"status": status, "evidence_sentence_ids": [sid] if sid else []}
-    for key in ("rescue_measures", "condition_change", "rescue_outcome"):
-        snippet = RESCUE_SNIPPETS[key]
-        if snippet in body:
-            sid = _rescue_sentence_id_for(body, snippet, doc_index=doc_index)
-            return {"status": "occurred", "evidence_sentence_ids": [sid] if sid else []}
-    return {"status": "unknown", "evidence_sentence_ids": []}
+        status = spec[0]
+    else:
+        status = "occurred" if any(q in body for q in RESCUE_SNIPPETS.values()) else "unknown"
+    return {"status": status, "quote": redact_luxian_0609_patient_privacy(body) if status == "occurred" else None}
 
 
 def _rescue_llm_payload(
@@ -366,13 +329,12 @@ def _rescue_llm_payload(
     try:
         doc_rows = materials.document_rows("rescue_record", snapshot=snapshot)
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return {"schema_version": "lx0609-rescue-content-v3", "documents": []}
+        return {"schema_version": "lx0609-rescue-content-v4", "documents": []}
     id_counts: dict[str, int] = {}
     for _, row in doc_rows:
         doc_id = str(row.get("document_id") or "").strip()
         if doc_id:
             id_counts[doc_id] = id_counts.get(doc_id, 0) + 1
-    candidate_index = 0
     for ref, row in doc_rows:
         body = row.get("record_content") or ""
         if (
@@ -380,17 +342,14 @@ def _rescue_llm_payload(
             or row.get("content_truncated")
             or row.get("content_complete") is False
             or document_validity_issue(row)
-            or not _eligible_body_sentence_spans(body)
         ):
             continue
         doc_id = str(row.get("document_id") or "").strip()
         if not doc_id or id_counts.get(doc_id) != 1:
             continue
-        candidate_index += 1
         occurrence = _rescue_occurrence_payload(
             body,
             spec=occurred_map.get(doc_id),
-            doc_index=candidate_index,
         )
         fields = {}
         for key, quote in RESCUE_SNIPPETS.items():
@@ -402,7 +361,7 @@ def _rescue_llm_payload(
             else:
                 fields[key] = {"state": "absent", "start": 0, "end": len(body), "quote": None}
         items.append({"document_ref": ref, "rescue_occurred": occurrence, "fields": fields})
-    return {"schema_version": "lx0609-rescue-content-v3", "documents": items}
+    return {"schema_version": "lx0609-rescue-content-v4", "documents": items}
 
 
 class _RescueStubLLM:
@@ -1765,8 +1724,8 @@ async def test_r4_p1_3_120101_save_status_remains_neutral(fc_text, expected_stat
 
 
 # ===========================================================================
-# 8. LX0609-09-01-02 单次 LLM 完整证据句协议（lx0609-rescue-content-v3）程序合同验证
-#    注：本节严格验证程序协议合同、完整句边界、sentence_id 归属与归约逻辑，不宣称替身代表真实模型语义能力。
+# 8. LX0609-09-01-02 单次 LLM 完整证据句协议（lx0609-rescue-content-v4）程序合同验证
+#    注：本节严格验证程序协议合同、完整句边界、引文归属与归约逻辑，不宣称替身代表真实模型语义能力。
 # ===========================================================================
 
 
@@ -1787,7 +1746,7 @@ async def test_r4_p1_3_120101_save_status_remains_neutral(fc_text, expected_stat
         ("R5_unknown_insufficient_evidence", "患者一般情况可，今日查房无特殊不适。", ("unknown", None)),
     ],
 )
-async def test_r5_090102_v3_not_occurred_and_unknown_stay_data_gap_single_call(
+async def test_r5_090102_v4_not_occurred_and_unknown_stay_data_gap_single_call(
     case_id, body, occ_spec
 ):
     """三/四/五轮非抢救反例：单次 LLM 返回 not_occurred/unknown 后，绝不输出缺六项、不误判不适用，保持 data_gap。"""
@@ -1799,7 +1758,7 @@ async def test_r5_090102_v3_not_occurred_and_unknown_stay_data_gap_single_call(
         protocol_mode="cdm-auto-v1",
         metrics_out=metrics,
     )
-    assert raw.evaluator_version == "lx0609-rescue-content-v3", case_id
+    assert raw.evaluator_version == "lx0609-rescue-content-v4", case_id
     assert raw.evidence_state.value == "data_gap", case_id
     assert raw.qc_direction.value == "unknown", case_id
     assert raw.positive_document_refs == (), case_id
@@ -1814,8 +1773,8 @@ async def test_r5_090102_v3_not_occurred_and_unknown_stay_data_gap_single_call(
 
 
 @pytest.mark.asyncio
-async def test_r5_090102_v3_reverse_contrast_rescue_performed_but_failed_outcome_is_not_blocked():
-    """第四轮反向对照：“已实施抢救，抢救无效。”不被正则拦截，经单次 LLM v3 凭完整句编号输出绑定缺项的 non_compliant。"""
+async def test_r5_090102_v4_reverse_contrast_rescue_performed_but_failed_outcome_is_not_blocked():
+    """第四轮反向对照：“已实施抢救，抢救无效。”不被正则拦截，经单次 LLM v4 凭完整引文输出绑定缺项的 non_compliant。"""
     body = "已实施抢救，抢救无效。"
     metrics: dict[str, Any] = {}
     snap, mat, raw, reduced, canonical, envelope = await _run_090102(
@@ -1836,7 +1795,7 @@ async def test_r5_090102_v3_reverse_contrast_rescue_performed_but_failed_outcome
 
 
 @pytest.mark.asyncio
-async def test_r5_090102_v3_mixed_occurred_defect_and_not_occurred_isolates_evidence():
+async def test_r5_090102_v4_mixed_occurred_defect_and_not_occurred_isolates_evidence():
     """多篇混合：有效缺职称抢救记录（occurred）+ 取消抢救记录（not_occurred）同批单次调用，仅绑定有效篇证据且不污染缺项。"""
     metrics: dict[str, Any] = {}
     snap, mat, raw, reduced, canonical, envelope = await _run_090102(
@@ -1868,14 +1827,17 @@ async def test_r5_090102_v3_mixed_occurred_defect_and_not_occurred_isolates_evid
 @pytest.mark.parametrize(
     "case_id,body,quote,start",
     [
+        ("newline_negation", "本次未\n实施抢救。", "实施抢救。", 4),
+        ("newline_refusal", "家属拒绝：\r\n实施心肺复苏。", "实施心肺复苏。", 7),
+        ("newline_condition", "如病情恶化，\n立即实施抢救。", "立即实施抢救。", 7),
         ("codex_r5_ce1_punctuation_quote", "拟予心电监护。", "。", 6),
         ("codex_r5_ce2_out_of_bounds_coord", "拟予心电监护。", "心电监护", 9000),
         ("codex_r5_ce3_cropped_negation_exact_offset", "本次未实施抢救。", "实施抢救", 3),
         ("codex_r5_ce4_cropped_negation_wrong_offset", "本次未实施抢救。", "实施抢救", 0),
     ],
 )
-async def test_r6_090102_codex_four_original_counterexamples_all_rejected(case_id, body, quote, start):
-    """Codex 第五轮 review182_dc18.py 全部 4 项原版反例及 v3 等价对抗均拒绝为 data_gap / semantic_extraction_unresolved。"""
+async def test_r6_090102_cropped_quotes_and_legacy_coordinates_all_rejected(case_id, body, quote, start):
+    """Codex 第五轮 review182_dc18.py 全部 4 项原版反例及 v4 等价对抗均拒绝为 data_gap / semantic_extraction_unresolved。"""
     row = _rescue_row("R", body=body)
     snap_tmp, mat_tmp, _ = _build_session(
         source_keys=("rescue_record", RESCUE_ORDER_KEY),
@@ -1892,9 +1854,9 @@ async def test_r6_090102_codex_four_original_counterexamples_all_rejected(case_i
             "fields": absent_fields,
         }],
     }
-    v3_bad_payloads = [
+    v4_bad_payloads = [
         {
-            "schema_version": "lx0609-rescue-content-v3",
+            "schema_version": "lx0609-rescue-content-v4",
             "documents": [{
                 "document_ref": doc_ref,
                 "rescue_occurred": {"status": "occurred", "evidence": {"start": start, "end": start + len(quote), "quote": quote}},
@@ -1902,15 +1864,15 @@ async def test_r6_090102_codex_four_original_counterexamples_all_rejected(case_i
             }],
         },
         {
-            "schema_version": "lx0609-rescue-content-v3",
+            "schema_version": "lx0609-rescue-content-v4",
             "documents": [{
                 "document_ref": doc_ref,
-                "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": [quote]},
+                "rescue_occurred": {"status": "occurred", "quote": quote},
                 "fields": absent_fields,
             }],
         },
         {
-            "schema_version": "lx0609-rescue-content-v3",
+            "schema_version": "lx0609-rescue-content-v4",
             "documents": [{
                 "document_ref": doc_ref,
                 "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": [f"D1-S{start}"]},
@@ -1918,7 +1880,7 @@ async def test_r6_090102_codex_four_original_counterexamples_all_rejected(case_i
             }],
         },
     ]
-    for bad_payload in (v2_payload, *v3_bad_payloads):
+    for bad_payload in (v2_payload, *v4_bad_payloads):
         metrics: dict[str, Any] = {}
         _s, _m, raw, reduced, _can, envelope = await _run_090102(
             rescue_rows=[row],
@@ -1939,19 +1901,27 @@ async def test_r6_090102_codex_four_original_counterexamples_all_rejected(case_i
     [
         ("legacy_v1_schema_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v1", "documents": [{"document_ref": doc_ref, "fields": fields}]}),
         ("legacy_v2_schema_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v2", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence": {"start": 0, "end": 5, "quote": body[:5]}}, "fields": fields}]}),
-        ("missing_rescue_occurred_key", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "fields": fields}]}),
-        ("occurred_empty_sentence_ids_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": []}, "fields": fields}]}),
-        ("occurred_nonexistent_sentence_id_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S99"]}, "fields": fields}]}),
-        ("occurred_punctuation_or_blank_id_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["。"]}, "fields": fields}]}),
-        ("occurred_whitespace_padded_id_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": [" D1-S1 "]}, "fields": fields}]}),
-        ("occurred_duplicate_sentence_id_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S1", "D1-S1"]}, "fields": fields}]}),
-        ("occurred_bool_sentence_id_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": [True]}, "fields": fields}]}),
-        ("unknown_with_sentence_id_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "unknown", "evidence_sentence_ids": ["D1-S1"]}, "fields": fields}]}),
-        ("invalid_occurrence_enum_rejected", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v3", "documents": [{"document_ref": doc_ref, "rescue_occurred": {"status": "likely", "evidence_sentence_ids": ["D1-S1"]}, "fields": fields}]}),
+        ("missing_rescue_occurred_key", lambda doc_ref, body, fields: {"schema_version": "lx0609-rescue-content-v4", "documents": [{"document_ref": doc_ref, "fields": fields}]}),
+        ("legacy_v3", lambda ref, body, fields: {
+            "schema_version": "lx0609-rescue-content-v3",
+            "documents": [{"document_ref": ref, "fields": fields,
+                           "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S1"]}}],
+        }),
+        *[(name, lambda ref, body, fields, value=value: {
+            "schema_version": "lx0609-rescue-content-v4",
+            "documents": [{"document_ref": ref, "fields": fields, "rescue_occurred": value}],
+        }) for name, value in (
+            ("null", {"status": "occurred", "quote": None}),
+            ("blank", {"status": "occurred", "quote": " "}),
+            ("bool", {"status": "occurred", "quote": True}),
+            ("invented", {"status": "occurred", "quote": "编造的抢救经过。"}),
+            ("unknown_with_quote", {"status": "unknown", "quote": "抢救。"}),
+            ("invalid_status", {"status": "likely", "quote": None}),
+        )],
     ],
 )
-async def test_r5_090102_v3_adversarial_model_outputs_fail_closed(case_id, mutator):
-    """对抗模型替身测试：旧版 v1/v2、缺字段、空编号、越界/不存在编号、纯标点、重复/非法类型、unknown带编号均降级 data_gap。"""
+async def test_r5_090102_v4_adversarial_model_outputs_fail_closed(case_id, mutator):
+    """对抗模型替身测试：旧版 v1/v2/v3、缺字段、空或伪造引文、非法类型、unknown 带引文均降级 data_gap。"""
     row = _rescue_row("R-ADV", missing=("participant_titles",))
     body = row["record_content"]
     snap_tmp, mat_tmp, _ = _build_session(
@@ -1984,18 +1954,10 @@ async def test_r5_090102_v3_adversarial_model_outputs_fail_closed(case_id, mutat
 
 
 @pytest.mark.asyncio
-async def test_r6_090102_v3_cross_document_sentence_id_rejected_and_cache_key_isolated():
-    """跨文书借用 sentence_id（即使同句文本相同）必须拒收；目录 prompt_version 升级至 v3 且缓存键与 v2 严格隔离。"""
+async def test_r6_090102_v4_cross_document_quote_rejected_and_cache_key_isolated():
+    """跨文书借用另一篇独有的原文必须拒收；目录 prompt_version 升级至 v4 且缓存键与 v3 严格隔离。"""
     rule_meta = get_luxian_0609_rule(RULE_090102)
-    assert rule_meta["prompt_version"] == "lx0609-rescue-content-v3"
-    key_v2 = build_execution_cache_key(
-        record_snapshot_hash="a" * 64,
-        rule_id=RULE_090102,
-        rule_version=rule_meta["rule_version"],
-        prompt_hash="b" * 64,
-        model_version="m1",
-        prompt_version="lx0609-rescue-content-v2",
-    )
+    assert rule_meta["prompt_version"] == "lx0609-rescue-content-v4"
     key_v3 = build_execution_cache_key(
         record_snapshot_hash="a" * 64,
         rule_id=RULE_090102,
@@ -2004,10 +1966,18 @@ async def test_r6_090102_v3_cross_document_sentence_id_rejected_and_cache_key_is
         model_version="m1",
         prompt_version="lx0609-rescue-content-v3",
     )
-    assert key_v2 != key_v3
+    key_v4 = build_execution_cache_key(
+        record_snapshot_hash="a" * 64,
+        rule_id=RULE_090102,
+        rule_version=rule_meta["rule_version"],
+        prompt_hash="b" * 64,
+        model_version="m1",
+        prompt_version="lx0609-rescue-content-v4",
+    )
+    assert key_v3 != key_v4
 
     r1 = _rescue_row("R-CROSS-1", body="已实施抢救，抢救无效。")
-    r2 = _rescue_row("R-CROSS-2", body="已实施抢救，抢救无效。")
+    r2 = _rescue_row("R-CROSS-2", body="本次已实施心肺复苏。")
     snap_tmp, mat_tmp, _ = _build_session(
         source_keys=("rescue_record", RESCUE_ORDER_KEY),
         rows_by_source={"rescue_record": [r1, r2], RESCUE_ORDER_KEY: []},
@@ -2016,16 +1986,16 @@ async def test_r6_090102_v3_cross_document_sentence_id_rejected_and_cache_key_is
     refs_by_id = {row["document_id"]: ref for ref, row in mat_tmp.document_rows("rescue_record", snapshot=snap_tmp)}
     unk_fields = {k: {"state": "unknown", "start": None, "end": None, "quote": None} for k in RESCUE_CONTENT_FIELDS}
     cross_payload = {
-        "schema_version": "lx0609-rescue-content-v3",
+        "schema_version": "lx0609-rescue-content-v4",
         "documents": [
             {
                 "document_ref": refs_by_id["R-CROSS-1"],
-                "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D2-S1"]},
+                "rescue_occurred": {"status": "occurred", "quote": "本次已实施心肺复苏。"},
                 "fields": unk_fields,
             },
             {
                 "document_ref": refs_by_id["R-CROSS-2"],
-                "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D2-S1"]},
+                "rescue_occurred": {"status": "occurred", "quote": "本次已实施心肺复苏。"},
                 "fields": unk_fields,
             },
         ],
@@ -2045,7 +2015,7 @@ async def test_r6_090102_v3_cross_document_sentence_id_rejected_and_cache_key_is
 
 
 @pytest.mark.asyncio
-async def test_r6_090102_v3_boundary_between_protocol_error_and_model_semantic_error():
+async def test_r6_090102_v4_boundary_between_protocol_error_and_model_semantic_error():
     """明确架构边界：程序严格阻断裁剪/标点/越界协议违规；若模型引用合法完整否定句仍误判 occurred，属模型语义风险而非正则拦截范围。"""
     body = "本次未实施抢救。"
     row = _rescue_row("R-BOUNDARY", body=body)
@@ -2058,10 +2028,10 @@ async def test_r6_090102_v3_boundary_between_protocol_error_and_model_semantic_e
     absent_fields = {k: {"state": "absent", "start": 0, "end": len(body), "quote": None} for k in RESCUE_CONTENT_FIELDS}
 
     protocol_bad = {
-        "schema_version": "lx0609-rescue-content-v3",
+        "schema_version": "lx0609-rescue-content-v4",
         "documents": [{
             "document_ref": doc_ref,
-            "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["实施抢救"]},
+            "rescue_occurred": {"status": "occurred", "quote": "实施抢救"},
             "fields": absent_fields,
         }],
     }
@@ -2075,12 +2045,11 @@ async def test_r6_090102_v3_boundary_between_protocol_error_and_model_semantic_e
     assert reduced_bad.reason_code == "semantic_extraction_unresolved"
     assert env_bad["status"] == "data_gap"
 
-    assert _eligible_body_sentence_spans(body) == ((0, len(body), "本次未实施抢救。"),)
     semantic_misjudge = {
-        "schema_version": "lx0609-rescue-content-v3",
+        "schema_version": "lx0609-rescue-content-v4",
         "documents": [{
             "document_ref": doc_ref,
-            "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S1"]},
+            "rescue_occurred": {"status": "occurred", "quote": body},
             "fields": absent_fields,
         }],
     }
@@ -2089,6 +2058,56 @@ async def test_r6_090102_v3_boundary_between_protocol_error_and_model_semantic_e
         raw_llm_payload=semantic_misjudge,
         protocol_mode="cdm-auto-v1",
     )
-    assert raw_sem.evaluator_version == "lx0609-rescue-content-v3"
+    assert raw_sem.evaluator_version == "lx0609-rescue-content-v4"
     assert reduced_sem.final_state.value == "non_compliant"
     assert env_sem["status"] == "non_compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_v4_repeated_occurrence_has_one_shared_retry(recover):
+    measure = RESCUE_SNIPPETS["rescue_measures"]
+    body = _rescue_row()["record_content"] + "\n" + measure
+    row = _rescue_row(body=body)
+    snap, mat, _ = _build_session(
+        source_keys=("rescue_record", RESCUE_ORDER_KEY),
+        rows_by_source={"rescue_record": [row], RESCUE_ORDER_KEY: []},
+        protocol_mode="cdm-auto-v1",
+    )
+    first = _rescue_llm_payload(snap, mat)
+    second = _rescue_llm_payload(snap, mat)
+    first["documents"][0]["rescue_occurred"]["quote"] = measure
+    second["documents"][0]["rescue_occurred"]["quote"] = (
+        measure + "\n" + RESCUE_SNIPPETS["rescue_outcome"] if recover else measure
+    )
+    metrics = {}
+    *_, envelope = await _run_090102(
+        rescue_rows=[row], raw_llm_payload=[first, second], metrics_out=metrics,
+    )
+    assert metrics["stub_calls"] == metrics["llm_call_count"] == 2
+    assert envelope["status"] == ("compliant" if recover else "data_gap")
+
+
+@pytest.mark.asyncio
+async def test_v4_unpunctuated_multiline_full_quote_can_prove_missing_title():
+    body = "病情变化：突发呼吸困难\n抢救时间：10:00\n已实施心肺复苏\n抢救结果：恢复自主心律\n参加人员：测试甲"
+    row = _rescue_row(body=body)
+    snap, mat, _ = _build_session(
+        source_keys=("rescue_record", RESCUE_ORDER_KEY),
+        rows_by_source={"rescue_record": [row], RESCUE_ORDER_KEY: []},
+        protocol_mode="cdm-auto-v1",
+    )
+    payload = _rescue_llm_payload(snap, mat)
+    doc = payload["documents"][0]
+    doc["rescue_occurred"] = {"status": "occurred", "quote": body}
+    for key, quote in zip(
+        ("condition_change", "rescue_time", "rescue_measures", "rescue_outcome", "participant_names"),
+        body.splitlines(),
+    ):
+        start = body.index(quote)
+        doc["fields"][key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
+    metrics = {}
+    *_, envelope = await _run_090102(rescue_rows=[row], raw_llm_payload=payload, metrics_out=metrics)
+    assert metrics["stub_calls"] == 1
+    assert envelope["status"] == "non_compliant"
+    assert "专业技术职称" in envelope["conclusion"]
