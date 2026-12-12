@@ -692,7 +692,7 @@ def evaluate_critical_value_rules(
                             "timely"
                             if any(
                                 (elapsed := effective_disposition_elapsed_seconds(value, event.report_time)) is not None
-                                and 0 <= elapsed / 3600 <= 6
+                                and 0 <= elapsed <= 6 * 3600
                                 for value in dispositions_by_event[event.event_key]
                             )
                             else "overdue"
@@ -741,7 +741,10 @@ def evaluate_critical_value_rules(
                             "issue": issue,
                         }
                     elif any(item[0] for item in maturity_checks):
-                        final_state, reason_code = "non_compliant", "threshold_exceeded"
+                        final_state, reason_code = (
+                            "non_compliant",
+                            "required_document_missing",
+                        )
                     else:
                         final_state, reason_code = (
                             "not_applicable",

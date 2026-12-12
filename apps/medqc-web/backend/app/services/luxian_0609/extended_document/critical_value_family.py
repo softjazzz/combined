@@ -1134,6 +1134,7 @@ def execute_critical_value_family(
         if disposition is not None
     )
     course_crisis_ref_rows: list[tuple[str, str, Mapping[str, Any]]] = []
+    course_errors: dict[str, str] = {}
     for course_source_key in ("daily_course_record", "senior_course_record"):
         try:
             course_crisis_ref_rows.extend(
@@ -1142,8 +1143,10 @@ def execute_critical_value_family(
                     course_source_key, snapshot=evidence_snapshot
                 )
             )
-        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-            continue
+        except EvidenceMaterialTruncated:
+            course_errors[course_source_key] = "source_truncated"
+        except EvidenceMaterialUnavailable:
+            course_errors[course_source_key] = "source_unavailable"
     course_crisis_matches = _course_critical_value_disposition_refs(
         lab_item_rows=lab_item_rows,
         course_ref_rows=course_crisis_ref_rows,
@@ -1190,12 +1193,34 @@ def execute_critical_value_family(
             outcome.reason_code == "evaluation_window_not_mature"
             and bool(lab_master_error)
         )
+        course_gap_key: str | None = None
         if blocked_pending_window:
             outcome = replace(
                 outcome,
                 final_state="data_gap",
                 reason_code=lab_master_error,
                 display_facts=None,
+            )
+        elif (
+            rule_id == "LX0609-06-04-01"
+            and outcome.final_state == "non_compliant"
+            and course_errors
+        ):
+            truncated_key = next(
+                (k for k, err in course_errors.items() if err == "source_truncated"),
+                None,
+            )
+            course_gap_key = truncated_key or next(iter(course_errors))
+            course_gap_err = course_errors[course_gap_key]
+            outcome = replace(
+                outcome,
+                final_state="data_gap",
+                reason_code=course_gap_err,
+                display_facts={
+                    "failure_kind": "critical_value_source_unavailable",
+                    "missing_source": course_gap_key,
+                    "issue": course_gap_err,
+                },
             )
         if outcome.display_facts is not None:
             display.append((rule_id, outcome.display_facts))
@@ -1213,19 +1238,36 @@ def execute_critical_value_family(
             and len(document_refs) < 128
             else ()
         )
+        disposition_source_keys: tuple[str, ...] = ()
+        if rule_id == "LX0609-06-04-01":
+            if outcome.final_state == "non_compliant":
+                disposition_source_keys = (
+                    "crisis_value_record",
+                    "daily_course_record",
+                    "senior_course_record",
+                )
+            elif course_gap_key is not None:
+                disposition_source_keys = (course_gap_key,)
+        if blocked_pending_window:
+            source_keys: tuple[str, ...] = ("labtest_master",)
+        elif not document_refs and outcome.final_state == "not_applicable":
+            source_keys = ("labtest_item_report",)
+        else:
+            source_keys = disposition_source_keys
+        if source_keys and document_refs:
+            extra_refs = _fact_refs(evidence_snapshot, source_keys)
+            if len(set(extra_refs) | set(document_refs)) > 128:
+                document_refs = _fact_refs(
+                    evidence_snapshot,
+                    ("labtest_item_report", "labtest_master"),
+                )
         decisions.append(
             _decision(
                 rule_id=rule_id,
                 snapshot=evidence_snapshot,
                 # 完整资料已读取但确无任何检验明细时，不适用结论仍需一个
                 # snapshot 级负向证据；它不会被投影为客户文书。
-                source_keys=(
-                    ("labtest_master",)
-                    if blocked_pending_window
-                    else ("labtest_item_report",)
-                    if not document_refs and outcome.final_state == "not_applicable"
-                    else ()
-                ),
+                source_keys=source_keys,
                 document_refs=(*document_refs, *horizon_refs),
                 final_state=outcome.final_state,
                 reason_code=outcome.reason_code,

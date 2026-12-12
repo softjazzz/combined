@@ -576,8 +576,8 @@ async def test_complete_coverage_control_cases_keep_existing_contract(
 
 
 @pytest.mark.asyncio
-async def test_ct_independent_complete_report_stays_compliant_when_exam_master_unavailable():
-    """已有完整 PACS 报告独立成事件时，exam_master 不可用不改变合规结论。"""
+async def test_ct_independent_complete_report_stays_data_gap_when_exam_master_unavailable():
+    """exam_master 不可用时，即使已有完整 PACS 报告也保留报告事实并将整例降级为待核。"""
     reduced, final = await _run_rule_end_to_end(
         CT_RULE,
         rows_by_source={"exam_item_report": _ct_rows(1)["exam_item_report"]},
@@ -585,13 +585,21 @@ async def test_ct_independent_complete_report_stays_compliant_when_exam_master_u
         unavailable_sources=frozenset({"exam_master"}),
     )
     assert (reduced.final_state.value, reduced.reason_code) == (
-        "compliant",
-        "requirement_satisfied",
+        "data_gap",
+        "source_unavailable",
     )
     assert (final["status"], final["reason_code"]) == (
-        "compliant",
-        "requirement_satisfied",
+        "data_gap",
+        "source_unavailable",
     )
+    facts = final["customer_display_facts"]
+    assert facts["review_scope_complete"] is False
+    assert [(ev["event_status"], ev["issue_kind"]) for ev in facts["event_results"]] == [
+        ("compliant", "report_present"),
+        ("data_gap", "source_scope_incomplete"),
+    ]
+    assert "均找到" not in final["findings"]
+    assert "已找到 1 份正式CT/MRI检查报告" in final["findings"]
 
 
 @pytest.mark.asyncio

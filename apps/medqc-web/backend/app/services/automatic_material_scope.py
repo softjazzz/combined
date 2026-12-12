@@ -152,8 +152,8 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
     unknown_coverage = any(
         not scope.get("can_judge_clinical_absence", False) for scope in scopes
     )
-    # 01-02-01 超时缺陷依赖“未漏取更早首次病程”，须由首次病程自身覆盖状态把关，
-    # 不扩大到其余超阈值规则，也不要求入院锚点来源具备判缺覆盖。
+    # 01-02-01 与 06-04-01 的超时缺陷均依赖“未漏取更早处置/病程”，
+    # 须由各自对应来源的覆盖状态把关，不扩大到其余规则。
     first_course_overdue_coverage_unproven = (
         not decision.affirmative_applicability
         and decision.rule_id == "LX0609-01-02-01"
@@ -164,10 +164,22 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
             for key, scope in scoped_sources
         )
     )
+    critical_value_overdue_coverage_unproven = (
+        not decision.affirmative_applicability
+        and decision.rule_id == "LX0609-06-04-01"
+        and decision.reason_code == "threshold_exceeded"
+        and any(
+            key.split(".")[0]
+            in {"crisis_value_record", "daily_course_record", "senior_course_record"}
+            and not scope.get("can_judge_clinical_absence", False)
+            for key, scope in scoped_sources
+        )
+    )
     if (
         not gap
         and not (absence_dependent and unknown_coverage)
         and not first_course_overdue_coverage_unproven
+        and not critical_value_overdue_coverage_unproven
     ):
         return decision
     origin_reason = (

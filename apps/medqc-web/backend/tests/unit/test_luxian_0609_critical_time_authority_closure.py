@@ -253,8 +253,12 @@ async def test_independent_confirmed_violation_survives_report_gap_and_input_ord
             assert "已确认问题" in result["findings"] and "血钾A" in result["findings"]
             assert "血钾B" in result["findings"] and "暂无法核对" in result["findings"]
             assert "不得据此认定处置缺失" in result["suggestion"]
-            assert result["reason_code"] == ("threshold_exceeded" if result["rule_id"] == RULES[0]
-                                             else "required_document_missing")
+            expected_01 = (
+                "required_document_missing" if time is False else "threshold_exceeded"
+            )
+            assert result["reason_code"] == (
+                expected_01 if result["rule_id"] == RULES[0] else "required_document_missing"
+            )
         else:
             assert result["reason_code"] == issue
             assert "report_time_gaps" not in result["customer_display_facts"]

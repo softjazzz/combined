@@ -272,22 +272,9 @@ class HandbookLedger:
 
     def _required_sources(self, rule_id: str) -> tuple[str, ...]:
         family = REPORT_RULES[rule_id]
-        # 影像报告完整性优先以 PACS 检查主表与报告为依据；主表缺失时仅在
-        # 报告表与检查医嘱表均完整、能列全已执行目标事件时，才不强制要求主表。
-        required = FAMILY_SOURCES[family] if family == "exam" else RULE_SOURCES[rule_id]
-        if (
-            family == "exam"
-            and self.sources["exam_master"].unavailable
-            and not self.sources["exam_master"].truncated
-            and self.sources["exam_item_report"].complete
-            and self.sources[ORDER_SOURCE].complete
-            and any(
-                target_name("exam", _names(row))
-                for _, row in self.sources["exam_item_report"].rows
-            )
-        ):
-            required = ("exam_item_report", ORDER_SOURCE)
-        return required
+        # 影像报告完整性必须有可信枚举该次住院已执行目标检查的主记录，
+        # 仅靠检查医嘱与报告表或已见单个报告，不足以证明整例报告齐全。
+        return FAMILY_SOURCES[family] if family == "exam" else RULE_SOURCES[rule_id]
 
     def complete(self, rule_id: str) -> bool:
         family = REPORT_RULES[rule_id]
@@ -552,11 +539,28 @@ def evaluate_report_completeness(
             status, issue = "data_gap", "report_missing"
         findings.append(HandbookFinding(status, issue, event.refs, event.name))
     complete = ledger.complete(rule_id)
+    incomplete_reason = "" if complete else ledger.incomplete_reason(rule_id)
+    # 声称完整的检查主记录仍须与已见目标正式报告相容：若有正式报告缺少对应主记录，
+    # 不得由报告自证执行清单完整，保留已见正式报告事实并降级整例待核。
+    if (
+        rule_id == "LX0609-06-01-03"
+        and complete
+        and not any(item.status in {"non_compliant", "data_gap"} for item in findings)
+        and any(
+            not event.rows
+            and event.reports
+            and event.formal_report_present
+            and not event.excluded
+            for event in ledger.events[REPORT_RULES[rule_id]]
+        )
+    ):
+        complete = False
+        incomplete_reason = "source_readiness_unproven"
     return finish_evaluation(
         rule_id,
         findings,
         complete=complete,
-        incomplete_reason="" if complete else ledger.incomplete_reason(rule_id),
+        incomplete_reason=incomplete_reason,
     )
 
 

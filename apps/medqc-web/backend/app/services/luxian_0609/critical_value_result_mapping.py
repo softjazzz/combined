@@ -173,7 +173,13 @@ def _safe_source_unavailable(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         set(raw) != {"failure_kind", "missing_source", "issue"}
         or raw.get("failure_kind") != "critical_value_source_unavailable"
         or type(raw.get("missing_source")) is not str
-        or raw["missing_source"] not in {"labtest_item_report", "crisis_value_record"}
+        or raw["missing_source"]
+        not in {
+            "labtest_item_report",
+            "crisis_value_record",
+            "daily_course_record",
+            "senior_course_record",
+        }
         or type(raw.get("issue")) is not str
         or raw["issue"] not in {"source_unavailable", "source_truncated"}
     ):

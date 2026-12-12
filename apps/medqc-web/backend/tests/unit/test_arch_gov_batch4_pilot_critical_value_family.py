@@ -116,7 +116,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 2),
+            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 5),
             "LX0609-06-04-02": ("applicable", "sufficient", "satisfied", "requirement_satisfied", 2),
         },
     ),
@@ -152,7 +152,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 1),
+            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "required_document_missing", 4),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 1),
         },
     ),
@@ -170,7 +170,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 1),
+            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "required_document_missing", 4),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 1),
         },
     ),
@@ -212,7 +212,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 3),
+            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "required_document_missing", 6),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 3),
         },
     ),
@@ -567,11 +567,21 @@ async def test_critical_value_cross_report_evidence_refs_bind_exact_documents() 
         for ref, row in materials.document_rows(source_key, snapshot=snapshot):
             ref_to_doc_id[ref] = str(row["document_id"])
 
+    disposition_snapshot_refs = set(
+        family_runtime.fact_refs(
+            snapshot, ("crisis_value_record", "daily_course_record", "senior_course_record")
+        )
+    )
     by_rule = {item.rule_id: item for item in res.decisions}
     for rule_id in CRITICAL_VALUE_RULE_IDS:
         decision = by_rule[rule_id]
         assert decision.qc_direction.value == "defect"
-        cited_doc_ids = {ref_to_doc_id[ref] for ref in decision.fact_refs}
+        cited_doc_ids = {ref_to_doc_id[ref] for ref in decision.fact_refs if ref in ref_to_doc_id}
         assert cited_doc_ids == {"lab-R7A", "lab-R7B", "C7-MATCH"}
         assert "C7-UNRELATED" not in cited_doc_ids
+        non_doc_refs = {ref for ref in decision.fact_refs if ref not in ref_to_doc_id}
+        if rule_id == "LX0609-06-04-01":
+            assert non_doc_refs == disposition_snapshot_refs
+        else:
+            assert non_doc_refs == set()
 
