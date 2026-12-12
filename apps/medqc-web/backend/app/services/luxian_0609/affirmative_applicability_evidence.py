@@ -47,18 +47,31 @@ _INVALID_REGISTRATION_STATUS_PATTERN = re.compile(
 _TRUNCATION_MARKER = "[截断]"
 _DEATH_OUTCOME_MARKERS = ("死亡", "已故", "去世", "病故", "尸检", "death", "deceased")
 _NEUTRAL_PATIENT_LIFECYCLE_STATUSES = frozenset({"已出院", "出院", "离院", "出院结算"})
+_EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
+    r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
+)
 _DISCHARGE_NARRATIVE_FIELDS = (
     "record_content",
     "treatment_course",
-    "discharge_order",
     "discharge_condition",
     "discharge_sympton_condition",
     "admission_condition",
+    "positive_assist_exam",
+    "condition_transform",
 )
 
 
 def _clean(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _is_empty_template_discharge_order(value: Any) -> bool:
+    cleaned = _clean(value)
+    if not cleaned:
+        return True
+    stripped = _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN.sub("", cleaned)
+    stripped = re.sub(r"[\s:：。，,;；、\-_/]+", "", stripped)
+    return not stripped
 
 
 def _contains_death_marker(text: str) -> bool:
@@ -427,10 +440,9 @@ def _discharge_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
     title = _clean(row.get("document_title") or row.get("title"))
     if title and _contains_death_marker(title):
         return False
-    has_substantive_discharge = any(
-        _clean(row.get(field)) for field in _DISCHARGE_NARRATIVE_FIELDS
-    )
-    return has_substantive_discharge
+    if any(_clean(row.get(field)) for field in _DISCHARGE_NARRATIVE_FIELDS):
+        return True
+    return not _is_empty_template_discharge_order(row.get("discharge_order"))
 
 
 def _registration_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
