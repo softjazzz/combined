@@ -15,7 +15,9 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-EXPECTED_MAPPING_DIGEST = "73eca86283fcce26521ed8dc86ceb2272a55af8ac4e7bb7575b148f02d60fd5b"
+# 含 LX0609-08-01-02 (death_record) 与 LX0609-08-01-05 (inpat_registration, death_record)
+# 确认死亡正向不适用 decision_support 依赖登记。
+EXPECTED_MAPPING_DIGEST = "13b2b51f39b0d8217bbc78ce56f84fb9e9105ba1570a33abfa2c4c0fe513e26b"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:

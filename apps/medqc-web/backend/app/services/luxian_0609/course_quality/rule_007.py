@@ -354,6 +354,7 @@ def evaluate_rule_007_typed(
         reason_code: str,
         refs: set[str],
         confidence: float | None,
+        affirmative_applicability: bool = False,
     ) -> RuleDecision:
         return RuleDecision(
             rule_id="LX0609-02-01-03",
@@ -365,6 +366,7 @@ def evaluate_rule_007_typed(
             fact_refs=tuple(refs),
             evaluator_version=evaluator_version,
             confidence=confidence,
+            affirmative_applicability=affirmative_applicability,
         )
 
     required_sources = (
@@ -490,6 +492,67 @@ def evaluate_rule_007_typed(
             )
 
     from ...automatic_material_scope import source_scope as automatic_source_scope
+    from ..applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+
+    def _affirmative_immature_decision(
+        *,
+        admission_source: str,
+        admission_rows: Sequence[Mapping[str, Any]],
+        admission_document_refs: Mapping[int, str],
+        horizon_fact: Any,
+    ) -> RuleDecision | None:
+        if admission_source not in {_RULE_007_ADMISSION_SOURCE, "admission_record"}:
+            return None
+        admission_observation = observation_by_source.get(admission_source)
+        horizon_observation = observations[EVALUATION_HORIZON_SOURCE_KEY]
+        if (
+            admission_observation is None
+            or horizon_observation is None
+            or admission_observation.query_state.value != "available"
+            or admission_observation.completeness.value != "complete"
+            or horizon_observation.query_state.value != "available"
+            or horizon_observation.completeness.value != "complete"
+            or horizon_fact is None
+        ):
+            return None
+        admission_scope = materials.scope(admission_source) or automatic_source_scope(
+            admission_source
+        )
+        horizon_scope = materials.scope(
+            EVALUATION_HORIZON_SOURCE_KEY
+        ) or automatic_source_scope(EVALUATION_HORIZON_SOURCE_KEY)
+        registration_scope = materials.scope(
+            _RULE_007_ADMISSION_SOURCE
+        ) or automatic_source_scope(_RULE_007_ADMISSION_SOURCE)
+        if (
+            (admission_scope is not None and admission_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES)
+            or (horizon_scope is not None and horizon_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES)
+            or (
+                admission_source != _RULE_007_ADMISSION_SOURCE
+                and registration_scope is not None
+                and registration_scope.get("status") in {"table_missing", "columns_missing"}
+            )
+        ):
+            return None
+        anchor_refs = tuple(
+            dict.fromkeys(
+                ref
+                for row in admission_rows
+                if (ref := admission_document_refs.get(id(row)))
+                and ref in snapshot.document_refs
+            )
+        )
+        if not anchor_refs or len(anchor_refs) + 1 > 128:
+            return None
+        return decision(
+            applicability=ApplicabilityState.NOT_APPLICABLE,
+            evidence_state=EvidenceState.SUFFICIENT,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="evaluation_window_not_mature",
+            refs={*anchor_refs, horizon_fact.fact_id},
+            confidence=1.0,
+            affirmative_applicability=True,
+        )
 
     unstable_scope = (
         materials.scope(unstable_source)
@@ -500,6 +563,164 @@ def evaluate_rule_007_typed(
         unstable_scope is not None
         and unstable_scope.get("can_judge_clinical_absence") is not True
     ):
+        if unstable_observation.completeness.value == "truncated":
+            return decision(
+                applicability=ApplicabilityState.UNKNOWN,
+                evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="source_truncated",
+                refs=refs,
+                confidence=None,
+            )
+        if any(
+            observations[key] is not None
+            and observations[key].completeness.value == "truncated"
+            for key in (
+                _RULE_007_ADMISSION_SOURCE,
+                EVALUATION_HORIZON_SOURCE_KEY,
+                *RULE_007_RECORD_SOURCES,
+            )
+        ):
+            return decision(
+                applicability=ApplicabilityState.UNKNOWN,
+                evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="source_truncated",
+                refs=refs,
+                confidence=None,
+            )
+        if (
+            unstable_scope.get("status") not in {"table_missing", "columns_missing"}
+            and observations[EVALUATION_HORIZON_SOURCE_KEY].query_state.value == "available"
+            and observations[_RULE_007_ADMISSION_SOURCE].query_state.value in {"available", "empty"}
+            and all(
+                observations[key].query_state.value in {"available", "empty"}
+                for key in RULE_007_RECORD_SOURCES
+            )
+        ):
+            try:
+                immature_anchor, immature_admission_rows = _admission_for_007(materials)
+                immature_admission_source = (
+                    immature_anchor.source_key or _RULE_007_ADMISSION_SOURCE
+                )
+                immature_horizon_rows = tuple(
+                    materials.rows(EVALUATION_HORIZON_SOURCE_KEY)
+                )
+                immature_admission_doc_refs = _material_document_refs_by_row(
+                    snapshot=snapshot,
+                    materials=materials,
+                    source_key=immature_admission_source,
+                )
+            except EvidenceMaterialTruncated:
+                return decision(
+                    applicability=ApplicabilityState.UNKNOWN,
+                    evidence_state=EvidenceState.DATA_GAP,
+                    qc_direction=QcDirection.UNKNOWN,
+                    reason_code="source_truncated",
+                    refs=refs,
+                    confidence=None,
+                )
+            except Exception:
+                immature_anchor = None
+                immature_admission_rows = ()
+                immature_admission_source = ""
+                immature_horizon_rows = ()
+                immature_admission_doc_refs = {}
+            immature_horizon_fact = next(
+                (
+                    fact
+                    for fact in snapshot.facts
+                    if fact.fact_type == "evaluation_horizon"
+                    and fact.source_key == EVALUATION_HORIZON_SOURCE_KEY
+                ),
+                None,
+            )
+            if (
+                immature_anchor is not None
+                and immature_anchor.state is AdmissionAnchorState.EXACT
+                and immature_anchor.anchor_time is not None
+                and len(immature_horizon_rows) == 1
+                and immature_horizon_fact is not None
+            ):
+                immature_admission_time = immature_anchor.anchor_time
+                raw_immature_horizon_time = immature_horizon_rows[0].get(
+                    "horizon_datetime"
+                )
+                immature_horizon_time = _typed_course_time(raw_immature_horizon_time)
+                immature_horizon_date = _evaluation_horizon_date(
+                    immature_horizon_rows[0].get("horizon_date")
+                )
+                horizon_time_valid = not (
+                    raw_immature_horizon_time is not None
+                    and str(raw_immature_horizon_time).strip()
+                    and immature_horizon_time is None
+                )
+                horizon_date_consistent = not (
+                    immature_horizon_time is not None
+                    and immature_horizon_date is not None
+                    and immature_horizon_time.date() != immature_horizon_date
+                )
+                strictly_immature = (
+                    horizon_time_valid
+                    and horizon_date_consistent
+                    and (
+                        (
+                            immature_horizon_time is not None
+                            and immature_admission_time <= immature_horizon_time
+                            and immature_horizon_time - immature_admission_time < _MAX_INTERVAL
+                        )
+                        or (
+                            immature_horizon_time is None
+                            and immature_horizon_date is not None
+                            and immature_admission_time.date() <= immature_horizon_date
+                            and immature_horizon_date
+                            < (immature_admission_time + _MAX_INTERVAL).date()
+                        )
+                    )
+                )
+                if strictly_immature:
+                    has_blocking_round = False
+                    for source_key in RULE_007_RECORD_SOURCES:
+                        try:
+                            course_rows = materials.rows(source_key)
+                        except EvidenceMaterialTruncated:
+                            return decision(
+                                applicability=ApplicabilityState.UNKNOWN,
+                                evidence_state=EvidenceState.DATA_GAP,
+                                qc_direction=QcDirection.UNKNOWN,
+                                reason_code="source_truncated",
+                                refs=refs,
+                                confidence=None,
+                            )
+                        except Exception:
+                            has_blocking_round = True
+                            break
+                        for row in course_rows:
+                            if not _is_round_record(row, source_key=source_key):
+                                continue
+                            parsed = _typed_course_time(
+                                authoritative_document_time_value(row)
+                            )
+                            if parsed is None:
+                                if row_text(row):
+                                    has_blocking_round = True
+                                    break
+                                continue
+                            # 只要可见任意带有效时间的查房记录（无论早于入院、窗口内、截止日当天或晚于截止时点），
+                            # 均不得在医嘱/病程覆盖未知下直接以“未满72h无查房”放行不适用。
+                            has_blocking_round = True
+                            break
+                        if has_blocking_round:
+                            break
+                    if not has_blocking_round:
+                        immature_decision = _affirmative_immature_decision(
+                            admission_source=immature_admission_source,
+                            admission_rows=immature_admission_rows,
+                            admission_document_refs=immature_admission_doc_refs,
+                            horizon_fact=immature_horizon_fact,
+                        )
+                        if immature_decision is not None:
+                            return immature_decision
         return decision(
             applicability=ApplicabilityState.UNKNOWN,
             evidence_state=EvidenceState.DATA_GAP,
@@ -748,6 +969,17 @@ def evaluate_rule_007_typed(
     if not ordered_times and horizon_time is not None:
         elapsed = horizon_time - admission_time
         if elapsed < _MAX_INTERVAL:
+            if not substantive_record_without_time and not any(
+                record_time < admission_time for record_time in record_refs_by_time
+            ):
+                affirmative_decision = _affirmative_immature_decision(
+                    admission_source=admission_source,
+                    admission_rows=admission_rows,
+                    admission_document_refs=admission_document_refs,
+                    horizon_fact=horizon_fact,
+                )
+                if affirmative_decision is not None:
+                    return affirmative_decision
             return decision(
                 applicability=ApplicabilityState.NOT_APPLICABLE,
                 evidence_state=EvidenceState.SUFFICIENT,
@@ -802,6 +1034,17 @@ def evaluate_rule_007_typed(
         assert horizon_date is not None
         deadline_date = (admission_time + _MAX_INTERVAL).date()
         if horizon_date < deadline_date:
+            if not substantive_record_without_time and not any(
+                record_time < admission_time for record_time in record_refs_by_time
+            ):
+                affirmative_decision = _affirmative_immature_decision(
+                    admission_source=admission_source,
+                    admission_rows=admission_rows,
+                    admission_document_refs=admission_document_refs,
+                    horizon_fact=horizon_fact,
+                )
+                if affirmative_decision is not None:
+                    return affirmative_decision
             return decision(
                 applicability=ApplicabilityState.NOT_APPLICABLE,
                 evidence_state=EvidenceState.SUFFICIENT,

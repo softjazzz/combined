@@ -437,11 +437,17 @@ def _typed_basic_decisions(
         confidence: float | None,
         sources: tuple[str, ...] | None = None,
         applicability: ApplicabilityState | None = None,
+        fact_refs: tuple[str, ...] | None = None,
+        affirmative_applicability: bool = False,
     ) -> RuleDecision:
-        refs = tuple(
-            observation_by_source[source_key].snapshot_ref.removeprefix("sha256:")
-            for source_key in (sources or allowed_sources[rule_id])
-            if source_key in observation_by_source
+        refs = (
+            fact_refs
+            if fact_refs is not None
+            else tuple(
+                observation_by_source[source_key].snapshot_ref.removeprefix("sha256:")
+                for source_key in (sources or allowed_sources[rule_id])
+                if source_key in observation_by_source
+            )
         )
         return RuleDecision(
             rule_id=rule_id,
@@ -461,6 +467,7 @@ def _typed_basic_decisions(
             fact_refs=refs,
             evaluator_version=evaluator_version,
             confidence=confidence,
+            affirmative_applicability=affirmative_applicability,
         )
 
     def gap(
@@ -788,7 +795,13 @@ def _typed_basic_decisions(
             sources=sources,
         )
 
-    def not_applicable(rule_id: str, reason_code: str) -> RuleDecision:
+    def not_applicable(
+        rule_id: str,
+        reason_code: str,
+        *,
+        fact_refs: tuple[str, ...] | None = None,
+        affirmative_applicability: bool = False,
+    ) -> RuleDecision:
         return make(
             rule_id,
             evidence_state=EvidenceState.SUFFICIENT,
@@ -796,6 +809,8 @@ def _typed_basic_decisions(
             reason_code=reason_code,
             confidence=1.0,
             applicability=ApplicabilityState.NOT_APPLICABLE,
+            fact_refs=fact_refs,
+            affirmative_applicability=affirmative_applicability,
         )
 
     def missing_target_decision(
@@ -803,6 +818,7 @@ def _typed_basic_decisions(
         *,
         anchor: datetime | None,
         threshold: timedelta,
+        anchor_source: str = "",
     ) -> RuleDecision | None:
         """仅在评价时点已越过时限时，将完整来源中的目标缺失判为缺陷。"""
 
@@ -866,11 +882,100 @@ def _typed_basic_decisions(
             # 日期级出院恰在截止日：无法证明出院早于或晚于截止时刻，不能当作“未到期”。
             return gap(rule_id, "authoritative_time_missing")
         if maturity_state == "not_reached":
-            return (
-                not_applicable(rule_id, "evaluation_window_not_mature")
-                if rule_id == "LX0609-02-01-02"
-                else gap(rule_id, "evaluation_window_not_mature")
-            )
+            if rule_id == "LX0609-02-01-02":
+                strictly_before_threshold = (
+                    (horizon_datetime is not None and horizon_datetime - anchor < threshold)
+                    or (
+                        horizon_datetime is None
+                        and horizon_date < (anchor + threshold).date()
+                    )
+                )
+                if strictly_before_threshold and anchor_source in {
+                    "inpat_registration",
+                    "admission_record",
+                    "discharge_record",
+                }:
+                    from ..automatic_material_scope import source_scope
+                    from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+
+                    anchor_observation = observation_by_source.get(anchor_source)
+                    anchor_scope = materials.scope(anchor_source) or source_scope(
+                        anchor_source
+                    )
+                    horizon_scope = materials.scope(
+                        EVALUATION_HORIZON_SOURCE_KEY
+                    ) or source_scope(EVALUATION_HORIZON_SOURCE_KEY)
+                    registration_scope = materials.scope(
+                        "inpat_registration"
+                    ) or source_scope("inpat_registration")
+                    if (
+                        anchor_observation is not None
+                        and anchor_observation.query_state.value == "available"
+                        and anchor_observation.completeness.value == "complete"
+                        and horizon_observation.completeness.value == "complete"
+                        and (
+                            anchor_scope is None
+                            or anchor_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
+                        )
+                        and (
+                            horizon_scope is None
+                            or horizon_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
+                        )
+                        and (
+                            anchor_source == "inpat_registration"
+                            or registration_scope is None
+                            or registration_scope.get("status")
+                            not in {"table_missing", "columns_missing"}
+                        )
+                    ):
+                        try:
+                            anchor_document_rows = materials.document_rows(
+                                anchor_source, snapshot=snapshot
+                            )
+                        except (
+                            EvidenceMaterialTruncated,
+                            EvidenceMaterialUnavailable,
+                            KeyError,
+                            TypeError,
+                            ValueError,
+                        ):
+                            anchor_document_rows = ()
+                        anchor_refs = tuple(
+                            dict.fromkeys(
+                                ref
+                                for ref, _ in anchor_document_rows
+                                if ref in snapshot.document_refs
+                            )
+                        )
+                        horizon_refs = tuple(
+                            dict.fromkeys(
+                                tuple(
+                                    fact.fact_id
+                                    for fact in snapshot.facts
+                                    if fact.source_key == EVALUATION_HORIZON_SOURCE_KEY
+                                )
+                                or (
+                                    horizon_observation.snapshot_ref.removeprefix(
+                                        "sha256:"
+                                    ),
+                                )
+                            )
+                        )
+                        if (
+                            anchor_refs
+                            and horizon_refs
+                            and len(anchor_refs) + len(horizon_refs) <= 128
+                        ):
+                            return not_applicable(
+                                rule_id,
+                                "evaluation_window_not_mature",
+                                fact_refs=tuple(
+                                    dict.fromkeys((*anchor_refs, *horizon_refs))
+                                ),
+                                affirmative_applicability=True,
+                            )
+                return not_applicable(rule_id, "evaluation_window_not_mature")
+            return gap(rule_id, "evaluation_window_not_mature")
         if maturity_state == "conflict":
             return conflict(rule_id)
         return gap(rule_id, "snapshot_mismatch", technical=True)
@@ -1584,8 +1689,7 @@ def _typed_basic_decisions(
             continue
         source_keys = ("daily_course_record", "senior_course_record")
         course_issue = source_issue(source_keys)
-        if course_issue is None and not materials.permits_absence("daily_course_record"):
-            course_issue = ("source_readiness_unproven", False)
+        course_coverage_unproven = not materials.permits_absence("daily_course_record")
         try:
             course_events = tuple(
                 (source_key, event)
@@ -1711,14 +1815,35 @@ def _typed_basic_decisions(
         elif course_issue is not None:
             reason, technical = course_issue
             decisions.append(gap(rule_id, reason, technical=technical))
-        elif rule_id == "LX0609-02-01-02" and anchor is not None and (
-            maturity_decision := missing_target_decision(
-                rule_id,
-                anchor=anchor,
-                threshold=threshold,
+        elif (
+            rule_id == "LX0609-02-01-02"
+            and anchor is not None
+            and (
+                not course_coverage_unproven
+                or (
+                    not qualifying_missing_time
+                    and not elapsed_states
+                    and not ambiguous_before_deadline
+                )
             )
-        ) is not None:
+            and (
+                maturity_decision := missing_target_decision(
+                    rule_id,
+                    anchor=anchor,
+                    threshold=threshold,
+                    anchor_source=anchor_source,
+                )
+            )
+            is not None
+            and (
+                not course_coverage_unproven
+                or maturity_decision.affirmative_applicability
+                or maturity_decision.applicability is not ApplicabilityState.NOT_APPLICABLE
+            )
+        ):
             decisions.append(maturity_decision)
+        elif course_coverage_unproven:
+            decisions.append(gap(rule_id, "source_readiness_unproven"))
         elif qualifying_missing_time:
             decisions.append(gap(rule_id, "authoritative_time_missing"))
         elif "before" in elapsed_states:

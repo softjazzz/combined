@@ -137,6 +137,7 @@ class RoutineLabOutcome:
     reason: str
     facts: Mapping[str, Any] | None = None
     refs: tuple[str, ...] = ()
+    anchor_source: str = ""
 
 
 def _text(value: Any) -> str:
@@ -311,7 +312,20 @@ def evaluate_routine_lab_presence(
         "required_item_count": len(required),
     }
     if upper - start <= timedelta(hours=48):
-        return RoutineLabOutcome("not_applicable", "trigger_absent_complete", facts)
+        anchor_refs = tuple(
+            dict.fromkeys(
+                ref
+                for ref, _ in sources.get(anchor.source_key or "", ())
+                if ref
+            )
+        )
+        return RoutineLabOutcome(
+            "not_applicable",
+            "trigger_absent_complete",
+            facts,
+            refs=anchor_refs,
+            anchor_source=anchor.source_key or "",
+        )
     if lower - start <= timedelta(hours=48):
         return _gap("authoritative_time_missing")
 
@@ -542,7 +556,7 @@ def safe_routine_lab_facts(rule_id: str, raw: Any) -> dict[str, Any] | None:
     return dict(raw)
 
 
-def routine_lab_decision(rule_id, outcome, snapshot):
+def routine_lab_decision(rule_id, outcome, snapshot, *, materials=None):
     """把本规则已裁决状态写入标准Decision，保留准确来源错误原因。"""
     from .decision_model import (
         ApplicabilityState,
@@ -579,7 +593,82 @@ def routine_lab_decision(rule_id, outcome, snapshot):
         ),
     }
     applicability, evidence, direction = dimensions[outcome.status]
-    refs = outcome.refs or tuple(
+    affirmative = False
+    refs = outcome.refs
+    if (
+        outcome.status == "not_applicable"
+        and outcome.reason == "trigger_absent_complete"
+        and outcome.anchor_source in {"inpat_registration", "admission_record"}
+        and materials is not None
+    ):
+        from ..automatic_material_scope import source_scope
+        from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+        from .evidence_snapshot import SourceCompleteness
+        from .source_manifest import QueryStatus
+
+        observations = {obs.source_key: obs for obs in snapshot.observations}
+        anchor_obs = observations.get(outcome.anchor_source)
+        horizon_obs = observations.get("evaluation_context.horizon")
+        anchor_scope = materials.scope(outcome.anchor_source) or source_scope(
+            outcome.anchor_source
+        )
+        horizon_scope = materials.scope("evaluation_context.horizon") or source_scope(
+            "evaluation_context.horizon"
+        )
+        registration_scope = materials.scope("inpat_registration") or source_scope(
+            "inpat_registration"
+        )
+        anchor_refs = tuple(
+            dict.fromkeys(
+                ref for ref in outcome.refs if ref in snapshot.document_refs
+            )
+        )
+        horizon_refs = tuple(
+            dict.fromkeys(
+                tuple(
+                    fact.fact_id
+                    for fact in snapshot.facts
+                    if fact.source_key == "evaluation_context.horizon"
+                )
+                or (
+                    (horizon_obs.snapshot_ref.removeprefix("sha256:"),)
+                    if horizon_obs is not None
+                    else ()
+                )
+            )
+        )
+        if (
+            anchor_obs is not None
+            and horizon_obs is not None
+            and anchor_obs.query_state is QueryStatus.AVAILABLE
+            and anchor_obs.completeness is SourceCompleteness.COMPLETE
+            and horizon_obs.query_state is QueryStatus.AVAILABLE
+            and horizon_obs.completeness is SourceCompleteness.COMPLETE
+            and (
+                anchor_scope is None
+                or anchor_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
+            )
+            and (
+                horizon_scope is None
+                or horizon_scope.get("status") in AFFIRMATIVE_SCOPE_STATES
+            )
+            and (
+                outcome.anchor_source == "inpat_registration"
+                or registration_scope is None
+                or registration_scope.get("status")
+                not in {"table_missing", "columns_missing"}
+            )
+            and anchor_refs
+            and horizon_refs
+            and len(anchor_refs) + len(horizon_refs) <= 128
+        ):
+            refs = tuple(dict.fromkeys((*anchor_refs, *horizon_refs)))
+            affirmative = True
+        else:
+            refs = ()
+    elif outcome.status == "not_applicable":
+        refs = ()
+    refs = refs or tuple(
         observation.snapshot_ref.removeprefix("sha256:")
         for observation in snapshot.observations
         if observation.source_key in SOURCE_KEYS
@@ -594,4 +683,5 @@ def routine_lab_decision(rule_id, outcome, snapshot):
         fact_refs=refs,
         evaluator_version="routine-lab-presence-v1",
         confidence=None,
+        affirmative_applicability=affirmative,
     )
