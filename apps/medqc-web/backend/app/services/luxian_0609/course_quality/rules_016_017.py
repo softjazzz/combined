@@ -88,8 +88,21 @@ _RULE_016_UNRESOLVED_HEADING = re.compile(
     r"|(?:^|[\r\n])[ \t]*[\u4e00-\u9fff]{2,12}[ \t]*(?=[\r\n]+[ \t]*\S)"
 )
 _RULE_016_SECTION_PLACEHOLDER = re.compile(
-    r"(?:请填写|待填写|未填写|待补充|请输入)(?:现病史|病例特点)?"
+    r"^(?:"
+    r"(?:请|待|未|暂未)(?:填写|输入|补充|完善|录入|记录|提供|描述)"
+    r"(?:的|相关|具体|详细|此项|本项|以上|病历|临床|现病史|病例特点|内容|信息|资料|记录|情况|描述|文字|文本|项目|模板)*"
+    r"|(?:暂无|尚无|无)(?:相关|具体|详细|明确|可提供|有效|此项|本项|病历|临床|现病史|病例特点)?"
+    r"(?:内容|信息|资料|记录|情况|描述|文字|文本|项目|模板)?"
+    r"|空模板|模板|空白|略|同上|同前|不详|(?:详)?见(?:入院记录|首次病程|病历|首页|上文|前文)|null|none|na"
+    r")$",
+    re.IGNORECASE,
 )
+
+
+def _is_rule_016_placeholder_section(value: str) -> bool:
+    """统一识别 016 结构化栏目与正文提取栏目的模板占位提示词。"""
+    compact = re.sub(r"[\W_]+", "", value)
+    return not compact or bool(_RULE_016_SECTION_PLACEHOLDER.fullmatch(compact))
 
 
 def _first_course_body_text(row: Mapping[str, Any]) -> str:
@@ -223,12 +236,12 @@ def _rule_016_frozen_sections(
             if (
                 not substantive_body({field: value})
                 or _RULE_016_UNRESOLVED_HEADING.search(value)
-                or _RULE_016_SECTION_PLACEHOLDER.fullmatch(re.sub(r"[\W_]+", "", value))
+                or _is_rule_016_placeholder_section(value)
             ):
                 return None
         elif (
             not substantive_body({field: value})
-            or _RULE_016_SECTION_PLACEHOLDER.fullmatch(re.sub(r"[\W_]+", "", value))
+            or _is_rule_016_placeholder_section(value)
         ):
             return None
         refs.append(ref)
@@ -240,14 +253,16 @@ def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
     """只比较已定位的现病史与病例特点；1.0仅表示规范化后完全相同。"""
 
     admission_texts = tuple(
-        _clean(row.get("history_of_present_illness"))
+        text
         for row in _source_rows(documents, "admission_record")
-        if _clean(row.get("history_of_present_illness"))
+        if (text := _clean(row.get("history_of_present_illness")))
+        and not _is_rule_016_placeholder_section(text)
     )
     first_course_texts = tuple(
-        _clean(row.get("case_characteristic"))
+        text
         for row in _source_rows(documents, "first_course_record")
-        if _clean(row.get("case_characteristic"))
+        if (text := _clean(row.get("case_characteristic")))
+        and not _is_rule_016_placeholder_section(text)
     )
     if not admission_texts or not first_course_texts:
         return None

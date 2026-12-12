@@ -355,6 +355,15 @@ def _parse(response: Mapping[str, Any], documents: tuple[_Document, ...]) -> dic
     return resolved
 
 
+def _unique_valid_document_ids(documents: tuple[_Document, ...]) -> frozenset[str]:
+    counts: dict[str, int] = {}
+    for doc in documents:
+        doc_id = str(doc.document_id or "").strip()
+        if doc_id:
+            counts[doc_id] = counts.get(doc_id, 0) + 1
+    return frozenset(doc_id for doc_id, count in counts.items() if count == 1)
+
+
 def _result(
     snapshot: Luxian0609EvidenceSnapshot | None,
     *,
@@ -367,11 +376,17 @@ def _result(
     materials: Luxian0609EvidenceMaterialStore | None = None,
     include_order_source: bool = False,
 ) -> RescueContentExecution:
+    valid_ids = _unique_valid_document_ids(documents)
     events: list[dict[str, Any]] = []
     for index, doc in enumerate(documents, start=1):
-        fields = dict((resolved or {}).get(doc.document_ref) or {key: _unknown() for key in RESCUE_CONTENT_FIELDS})
-        if doc.python_time is not None:
-            fields["rescue_time"] = dict(doc.python_time)
+        identity_valid = str(doc.document_id or "").strip() in valid_ids
+        if identity_valid:
+            fields = dict((resolved or {}).get(doc.document_ref) or {key: _unknown() for key in RESCUE_CONTENT_FIELDS})
+            if doc.python_time is not None:
+                fields["rescue_time"] = dict(doc.python_time)
+        else:
+            # 缺少唯一业务编号的抢救记录不可绑定为证据，既不能放行合规，也不能向确定问题注入未绑定缺项。
+            fields = {key: _unknown() for key in RESCUE_CONTENT_FIELDS}
         missing = [key for key in RESCUE_CONTENT_FIELDS if fields[key]["state"] == "absent"]
         unknown = [key for key in RESCUE_CONTENT_FIELDS if fields[key]["state"] == "unknown"]
         events.append({
@@ -408,11 +423,6 @@ def _result(
             else None
         )
         rescue_scope_valid = rescue_scope_status in {None, "available", "body_empty"}
-        doc_id_counts: dict[str, int] = {}
-        for event in events:
-            doc_id = str(event.get("source_document_id") or "").strip()
-            if doc_id:
-                doc_id_counts[doc_id] = doc_id_counts.get(doc_id, 0) + 1
         positive_refs = (
             tuple(
                 dict.fromkeys(
@@ -420,8 +430,7 @@ def _result(
                     for event in events
                     if event["missing_fields"]
                     and event["body_scope"] == "complete"
-                    and (doc_id := str(event.get("source_document_id") or "").strip())
-                    and doc_id_counts.get(doc_id) == 1
+                    and str(event.get("source_document_id") or "").strip() in valid_ids
                 )
             )
             if defect and rescue_scope_valid
@@ -488,9 +497,19 @@ def execute_rescue_record_completeness(
     )
     if len(documents) > MAX_DOCUMENTS or sum(len(doc.body) for doc in documents) > MAX_TOTAL_BODY_CHARS:
         return _result(snapshot, documents=documents[:MAX_DOCUMENTS], failure="candidate_limit_exceeded", reason="candidate_scope_incomplete")
-    candidates = tuple(doc for doc in documents if doc.scope == "complete")
+    valid_ids = _unique_valid_document_ids(documents)
+    complete_documents = tuple(doc for doc in documents if doc.scope == "complete")
+    if not complete_documents:
+        return _result(snapshot, documents=documents, failure="body_unavailable", materials=materials)
+    candidates = tuple(doc for doc in complete_documents if str(doc.document_id or "").strip() in valid_ids)
     if not candidates:
-        return _result(snapshot, documents=documents, failure="body_unavailable")
+        return _result(
+            snapshot,
+            documents=documents,
+            failure="evidence_binding_failed",
+            reason="source_readiness_unproven",
+            materials=materials,
+        )
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return _result(snapshot, documents=documents, failure="model_unavailable", reason="semantic_extraction_unresolved")
 

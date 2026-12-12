@@ -310,11 +310,18 @@ def _rescue_llm_payload(snapshot, materials, *, missing_by_id: Mapping[str, Sequ
         doc_rows = materials.document_rows("rescue_record", snapshot=snapshot)
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
         return {"schema_version": "lx0609-rescue-content-v1", "documents": []}
+    id_counts: dict[str, int] = {}
+    for _, row in doc_rows:
+        doc_id = str(row.get("document_id") or "").strip()
+        if doc_id:
+            id_counts[doc_id] = id_counts.get(doc_id, 0) + 1
     for ref, row in doc_rows:
         body = row.get("record_content") or ""
         if not body.strip() or row.get("content_truncated") or row.get("content_complete") is False:
             continue
-        doc_id = row.get("document_id") or ""
+        doc_id = str(row.get("document_id") or "").strip()
+        if not doc_id or id_counts.get(doc_id) != 1:
+            continue
         fields = {}
         for key, quote in RESCUE_SNIPPETS.items():
             if key in missing_map.get(doc_id, ()):
@@ -911,7 +918,7 @@ async def test_120101_structured_columns_exact_copy_delivers_non_compliant_under
         ("columns_missing", [{"document_id": "A1", "history_of_present_illness": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": COPY_TEXT}], {"status_overrides": {"first_course_record": "columns_missing"}}, "source_readiness_unproven"),
         ("truncated", [{"document_id": "A1", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": COPY_TEXT, "record_content": COPY_TEXT}], {"truncated_sources": frozenset({"first_course_record"})}, "source_truncated"),
         ("empty_body_and_empty_structured", [{"document_id": "A1", "history_of_present_illness": "", "record_content": ""}], [{"document_id": "F1", "case_characteristic": "", "record_content": ""}], {}, "required_field_missing"),
-        ("placeholder_structured_value", [{"document_id": "A1", "history_of_present_illness": "待填写现病史", "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": "待填写现病史", "record_content": COPY_TEXT}], {}, "source_readiness_unproven"),
+        ("placeholder_structured_value", [{"document_id": "A1", "history_of_present_illness": "待填写现病史", "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": "待填写现病史", "record_content": COPY_TEXT}], {}, "required_field_missing"),
         ("missing_document_id", [{"document_id": "", "history_of_present_illness": COPY_TEXT, "record_content": COPY_TEXT}], [{"document_id": "F1", "case_characteristic": COPY_TEXT, "record_content": COPY_TEXT}], {}, "source_readiness_unproven"),
         (
             "multiple_first_course_records_non_unique_or_overturnable",
@@ -1097,3 +1104,177 @@ async def test_forged_or_cross_visit_positive_document_ref_is_rejected_by_bindin
     )
     assert rejected.final_state.value == "technical_error"
     assert rejected.reason_code == "snapshot_mismatch"
+
+
+# ===========================================================================
+# 5. Codex PR #182 独立复审 5 项 P1 永久反例回归（全部验证到医生端文案与证据归属）
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", ["请输入病历内容", "暂无相关资料", "请填写相关内容"])
+@pytest.mark.parametrize("via_body", [False, True])
+async def test_p1_1_120101_template_placeholders_never_produce_copy_defect(placeholder, via_body):
+    """P1-1：结构化栏目与正文提取栏目的相同模板占位文本，在 cdm-auto-v1 下必须保持 data_gap。"""
+    if via_body:
+        adm_row = {"document_id": "A-PH", "history_of_present_illness": "", "record_content": f"现病史：{placeholder}\n既往史：体健。"}
+        fc_row = {"document_id": "F-PH", "case_characteristic": "", "record_content": f"病例特点：{placeholder}\n诊断依据：待查。"}
+    else:
+        adm_row = {"document_id": "A-PH", "history_of_present_illness": placeholder, "record_content": COPY_TEXT}
+        fc_row = {"document_id": "F-PH", "case_characteristic": placeholder, "record_content": DIFF_TEXT}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_120101(
+        admission_rows=[adm_row],
+        first_course_rows=[fc_row],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "data_gap"
+    assert reduced.reason_code == "required_field_missing"
+    assert envelope["status"] == "data_gap"
+    assert "缺少入院记录现病史或首次病程记录病例特点" in str(envelope.get("conclusion") or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,rows",
+    [
+        ("empty_document_id_complete_rescue", [_rescue_row("")]),
+        (
+            "duplicate_document_id_different_times_complete_rescue",
+            [
+                _rescue_row("RES-DUP", record_time="2026-12-05 09:30:00"),
+                _rescue_row("RES-DUP", record_time="2026-12-06 14:20:00"),
+            ],
+        ),
+    ],
+)
+async def test_p1_2_090102_missing_or_duplicate_document_id_never_outputs_compliant(case_name, rows):
+    """P1-2：抢救记录缺失或重复 document_id 时，不得输出 compliant（也不得出现无证据或证据数不符的合规结论）。"""
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=rows,
+        order_rows=[],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == (), case_name
+    assert reduced.final_state.value == "data_gap", case_name
+    assert reduced.reason_code == "source_readiness_unproven", case_name
+    assert canonical["status"] == "data_gap", case_name
+    assert envelope["status"] == "data_gap", case_name
+    assert "均有可验证记录" not in str(envelope.get("conclusion") or "")
+
+
+@pytest.mark.asyncio
+async def test_p1_2_090102_two_distinct_complete_rescues_compliant_with_matching_evidence_count():
+    """P1-2 正对照：两份编号唯一且完整的抢救记录正常合规，证据数量与核对份数严格一致。"""
+    _snap, _mat, _raw, reduced, _can, envelope = await _run_090102(
+        rescue_rows=[
+            _rescue_row("RES-OK-1", record_time="2026-12-05 09:30:00"),
+            _rescue_row("RES-OK-2", record_time="2026-12-06 14:20:00"),
+        ],
+        order_rows=[],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert reduced.final_state.value == "compliant"
+    assert envelope["status"] == "compliant"
+    assert len(envelope["evidence"]) == 2
+    assert all(item["source_ref"].startswith("src_") for item in envelope["evidence"])
+
+
+@pytest.mark.asyncio
+async def test_p1_3_090102_unbindable_rescue_defect_never_leaks_into_findings_or_missing_fields():
+    """P1-3：第一篇有效编号缺职称（含抢救措施），第二篇空编号缺抢救措施时，确定问题与文案绝不指控抢救措施缺失。"""
+    snap, mat, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[
+            _rescue_row("RES-VALID", missing=("participant_titles",)),
+            _rescue_row("", missing=("rescue_measures",)),
+        ],
+        missing_by_id={"RES-VALID": ("participant_titles",), "": ("rescue_measures",)},
+        protocol_mode="cdm-auto-v1",
+    )
+    valid_ref = next(ref for ref, row in mat.document_rows("rescue_record", snapshot=snap) if row["document_id"] == "RES-VALID")
+    assert raw.positive_document_refs == (valid_ref,)
+    assert reduced.final_state.value == "non_compliant"
+    assert canonical["customer_display_facts"]["missing_fields"] == ["participant_titles"]
+    assert envelope["status"] == "non_compliant"
+    assert len(envelope["evidence"]) == 1
+    assert envelope["evidence"][0]["source_ref"].startswith("src_")
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')} {envelope.get('suggestion', '')}"
+    assert "专业技术职称" in doctor_text
+    assert "抢救措施" not in str(envelope.get("conclusion") or "")
+    assert "抢救措施" not in str(envelope.get("findings") or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,surgery_row",
+    [
+        (
+            "time_only_surgery_shell",
+            {"document_id": "SURG-TIME-ONLY", "surgery_begin_time": "2026-12-03 09:00:00", "surgery_name": "", "surgery_process": "", "record_content": ""},
+        ),
+        (
+            "placeholder_name_surgery_shell",
+            {"document_id": "SURG-NONE", "surgery_name": "无", "surgery_process": "", "record_content": ""},
+        ),
+    ],
+)
+async def test_p1_4_080105_time_only_or_placeholder_surgery_never_proves_stage_c_defect(case_name, surgery_row):
+    """P1-4：仅有手术时间或占位名称“无”的手术记录不得作为出院记录漏写手术的确定问题依据。"""
+    discharge = {"document_id": "DIS-P14", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "surgery_record": [surgery_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == (), case_name
+    assert reduced.final_state.value == "data_gap", case_name
+    assert reduced.reason_code == "source_readiness_unproven", case_name
+    assert envelope["status"] == "data_gap", case_name
+
+
+@pytest.mark.asyncio
+async def test_p1_4_080105_stage_a_defect_plus_shell_surgery_missing_fails_closed_for_consistency():
+    """P1-4 + P1-3 一致性保护：阶段 A 缺项叠加阶段 C 空壳手术漏写指控时，拒绝混出未核实手术指控。"""
+    discharge = {"document_id": "DIS-MIX", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    shell_surgery = {"document_id": "SURG-SHELL", "surgery_name": "无", "record_content": ""}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "surgery_record": [shell_surgery]},
+        llm_payload=_dc_payload(missing_by_doc={1: "evolution"}, event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "data_gap"
+    assert envelope["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_p1_5_080105_duplicate_event_id_and_multi_version_discharge_are_blocked():
+    """P1-5：重复手术 document_id 与同 document_id 不同 source_version_key 的出院记录均不得放行确定问题。"""
+    discharge = {"document_id": "DIS-OK-1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    dup_surgeries = [
+        {"document_id": "SURG-DUP", "surgery_name": "腹腔镜胆囊切除术", "record_content": "腹腔镜胆囊切除术过程。"},
+        {"document_id": "SURG-DUP", "surgery_name": "胆总管探查术", "record_content": "胆总管探查术过程。"},
+    ]
+    _s1, _m1, raw1, red1, _c1, env1 = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "surgery_record": dup_surgeries},
+        llm_payload=_dc_payload(event_count=2, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw1.positive_document_refs == ()
+    assert red1.final_state.value == "data_gap"
+    assert red1.reason_code == "source_readiness_unproven"
+    assert env1["status"] == "data_gap"
+
+    versioned_discharges = [
+        {"document_id": "DIS-SAME-ID", "source_version_key": "discharge_record::DIS-SAME-ID::v1", "treatment_course": DC_TEXT, "record_content": DC_TEXT},
+        {"document_id": "DIS-SAME-ID", "source_version_key": "discharge_record::DIS-SAME-ID::v2", "treatment_course": DC_TEXT + "修订版。", "record_content": DC_TEXT + "修订版。"},
+    ]
+    _s2, _m2, raw2, red2, _c2, env2 = await _run_080105(
+        rows_by_source={"discharge_record": versioned_discharges},
+        llm_payload=_dc_payload(discharge_count=2, missing_by_doc={1: "evolution"}),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw2.positive_document_refs == ()
+    assert red2.final_state.value == "data_gap"
+    assert red2.reason_code == "source_readiness_unproven"
+    assert env2["status"] == "data_gap"

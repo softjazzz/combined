@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import asyncio
+import re
 from typing import Any, Mapping
 
 import jsonschema
@@ -12,7 +13,6 @@ from . import discharge_course_stages as stages
 from .transfer_documentation import select_transfer_order_rows
 from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
-from ..customer_evidence_enrichment import _IDENTITY_FIELDS
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from ..structured_output import structured_output_kwargs
@@ -157,14 +157,64 @@ def _derived_discharge_diagnoses_from_parents(
 
 
 _BLOCKED_SCOPE_STATES = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "not_supplied"})
+# 医学质控证据的来源业务身份合同：按业务文书/事件主键判定唯一性，不依赖展示层私有常量，
+# 也不将 source_version_key 等版本键当作独立业务文书身份，避免掩盖同文书多版本重复。
+_SOURCE_BUSINESS_IDENTITY_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "discharge_record": ("document_id",),
+    "surgery_record": ("document_id", "surgery_id", "id"),
+    "pathology_exam_report": ("pathology_id", "pathology_exam_id", "report_id", "document_id", "id"),
+    "bloodtrans_record": ("document_id", "event_id", "id"),
+    "rescue_record": ("document_id", "id"),
+    "transfer_out_record": ("document_id", "id"),
+    "transfer_in_record": ("document_id", "id"),
+    "crisis_value_record": ("document_id", "report_id", "event_id", "id"),
+    "inpat_nondrug_order": ("order_id", "id"),
+}
+_EVENT_PLACEHOLDER_PATTERN = re.compile(
+    r"^(?:"
+    r"无|无手术|未手术|未行手术|无特殊|暂无|尚无|不详|略|空模板|模板|空白|null|none|na"
+    r"|(?:请|待|未|暂未)(?:填写|输入|补充|完善|录入|记录|提供|描述)"
+    r"(?:的|相关|具体|详细|手术|病理|输血|抢救|转科|危急值|内容|信息|资料|记录|名称|情况)*"
+    r"|(?:暂无|尚无|无)(?:相关|具体|详细|手术|病理|输血|抢救|转科|危急值)?(?:内容|信息|资料|记录|名称|情况)"
+    r")$",
+    re.IGNORECASE,
+)
 
 
-def _row_identity(row: Mapping[str, Any]) -> str:
-    for field in _IDENTITY_FIELDS:
-        value = str(row.get(field) or "").strip()
-        if value:
-            return value
-    return ""
+def _has_substantive_event_text(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    compact = re.sub(r"[\W_]+", "", text)
+    return bool(compact) and not _EVENT_PLACEHOLDER_PATTERN.fullmatch(compact)
+
+
+def _is_substantive_event_row(source: str, row: Mapping[str, Any]) -> bool:
+    """确认结构化事件行包含可证实实际临床事件的实质信息，拒绝仅有时间或占位词的空壳记录。"""
+    if source == "surgery_record":
+        return any(_has_substantive_event_text(row.get(k)) for k in ("surgery_name", "surgery_process", "record_content"))
+    if source == "pathology_exam_report":
+        return any(_has_substantive_event_text(row.get(k)) for k in ("diagnosis", "microscope_findings", "record_content"))
+    if source in {"bloodtrans_record", "rescue_record", "crisis_value_record"}:
+        return _has_substantive_event_text(row.get("record_content"))
+    if source == "inpat_nondrug_order":
+        return _has_substantive_event_text(row.get("order_name"))
+    if source in TRANSFER_DOCUMENT_SOURCES:
+        if any(_has_substantive_event_text(row.get(k)) for k in ("transferout_department", "transferin_department", "transfer_purpose", "record_content")):
+            return True
+        return _has_substantive_event_text(row.get("document_title")) and any(
+            str(row.get(k) or "").strip() for k in ("transfer_date", "submit_datetime")
+        )
+    return False
+
+
+def _business_identity_pairs(source: str, row: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    fields = _SOURCE_BUSINESS_IDENTITY_FIELDS.get(source, ())
+    return tuple(
+        (field, cleaned)
+        for field in fields
+        if (cleaned := str(row.get(field) or "").strip())
+    )
 
 
 def _source_scope_is_usable(materials: Any, source: str) -> bool:
@@ -185,17 +235,23 @@ def _positive_defect_refs(
     materials: Any,
     is_empty_discharge_shell: Any = None,
 ) -> tuple[str, ...]:
-    """仅当已取得且可唯一定位的非空壳出院记录（及阶段 C 对应事件文书）独立证成内容缺陷时返回正向引用。"""
+    """仅当事实中全部缺失指控均由唯一、非空壳且实质成立的已取得文书独立证成时返回正向引用。"""
     if any(not _source_scope_is_usable(materials, source) for source in bound_sources):
         return ()
     refs_set = set(refs)
     docs_by_index = {d["document_index"]: d for d in docs}
-    discharge_id_counts: dict[str, int] = {}
+    identity_counts: dict[tuple[str, str, str], int] = {}
     for d in docs:
-        if d["source"] == "discharge_record":
-            ident = _row_identity(d["row"])
-            if ident:
-                discharge_id_counts[ident] = discharge_id_counts.get(ident, 0) + 1
+        source = d["source"]
+        if source not in _SOURCE_BUSINESS_IDENTITY_FIELDS:
+            continue
+        for field, value in _business_identity_pairs(source, d["row"]):
+            key = (source, field, value)
+            identity_counts[key] = identity_counts.get(key, 0) + 1
+
+    def _has_unique_business_identity(source: str, row: Mapping[str, Any]) -> bool:
+        pairs = _business_identity_pairs(source, row)
+        return bool(pairs) and all(identity_counts.get((source, field, value)) == 1 for field, value in pairs)
 
     def _valid_discharge(doc: Mapping[str, Any] | None) -> bool:
         if doc is None or doc["source"] != "discharge_record":
@@ -206,8 +262,7 @@ def _positive_defect_refs(
             return False
         if callable(is_empty_discharge_shell) and is_empty_discharge_shell(doc["row"]):
             return False
-        ident = _row_identity(doc["row"])
-        return bool(ident) and discharge_id_counts.get(ident) == 1
+        return _has_unique_business_identity("discharge_record", doc["row"])
 
     def _valid_event(doc: Mapping[str, Any] | None) -> bool:
         if doc is None or doc["source"] not in EVENT_SOURCES:
@@ -216,24 +271,26 @@ def _positive_defect_refs(
             return False
         if not _source_scope_is_usable(materials, doc["source"]):
             return False
-        return bool(_row_identity(doc["row"]))
+        if not _has_unique_business_identity(doc["source"], doc["row"]):
+            return False
+        return _is_substantive_event_row(doc["source"], doc["row"])
 
     positive: list[str] = []
     for check in facts.get("checks", ()):
         if check.get("state") == "missing":
             discharge_doc = docs_by_index.get(check.get("document_index"))
-            if _valid_discharge(discharge_doc):
-                positive.append(discharge_doc["document_ref"])
+            if not _valid_discharge(discharge_doc):
+                return ()
+            positive.append(discharge_doc["document_ref"])
     for event in facts.get("events", ()):
         event_doc = docs_by_index.get(event.get("document_index"))
-        if not _valid_event(event_doc):
-            continue
         for match in event.get("matches", ()):
             if match.get("state") == "missing":
                 discharge_doc = docs_by_index.get(match.get("document_index"))
-                if _valid_discharge(discharge_doc):
-                    positive.append(discharge_doc["document_ref"])
-                    positive.append(event_doc["document_ref"])
+                if not (_valid_discharge(discharge_doc) and _valid_event(event_doc)):
+                    return ()
+                positive.append(discharge_doc["document_ref"])
+                positive.append(event_doc["document_ref"])
     return tuple(dict.fromkeys(positive))
 
 
