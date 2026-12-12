@@ -3292,7 +3292,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 outcome = evaluate_routine_lab_presence(rule_id=routine_id, sources=routine_rows, source_error=source_error)
             except Exception:
                 outcome = RoutineLabOutcome("technical_error", "executor_exception")
-            decisions.append(routine_lab_decision(routine_id,outcome,evidence_snapshot))
+            decisions.append(
+                routine_lab_decision(
+                    routine_id,
+                    outcome,
+                    evidence_snapshot,
+                    materials=evidence_materials,
+                )
+            )
             if outcome.facts is not None:
                 customer_display_facts.append((routine_id,outcome.facts))
             typed_processed.add(routine_id)

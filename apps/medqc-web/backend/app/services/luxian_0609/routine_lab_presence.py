@@ -137,6 +137,8 @@ class RoutineLabOutcome:
     reason: str
     facts: Mapping[str, Any] | None = None
     refs: tuple[str, ...] = ()
+    anchor_source: str = ""
+    anchor_time: datetime | None = None
 
 
 def _text(value: Any) -> str:
@@ -311,7 +313,21 @@ def evaluate_routine_lab_presence(
         "required_item_count": len(required),
     }
     if upper - start <= timedelta(hours=48):
-        return RoutineLabOutcome("not_applicable", "trigger_absent_complete", facts)
+        anchor_refs = tuple(
+            dict.fromkeys(
+                ref
+                for ref, _ in sources.get(anchor.source_key or "", ())
+                if ref
+            )
+        )
+        return RoutineLabOutcome(
+            "not_applicable",
+            "trigger_absent_complete",
+            facts,
+            refs=anchor_refs,
+            anchor_source=anchor.source_key or "",
+            anchor_time=start,
+        )
     if lower - start <= timedelta(hours=48):
         return _gap("authoritative_time_missing")
 
@@ -542,7 +558,7 @@ def safe_routine_lab_facts(rule_id: str, raw: Any) -> dict[str, Any] | None:
     return dict(raw)
 
 
-def routine_lab_decision(rule_id, outcome, snapshot):
+def routine_lab_decision(rule_id, outcome, snapshot, *, materials=None):
     """把本规则已裁决状态写入标准Decision，保留准确来源错误原因。"""
     from .decision_model import (
         ApplicabilityState,
@@ -579,7 +595,36 @@ def routine_lab_decision(rule_id, outcome, snapshot):
         ),
     }
     applicability, evidence, direction = dimensions[outcome.status]
-    refs = outcome.refs or tuple(
+    affirmative = False
+    refs = outcome.refs
+    if (
+        outcome.status == "not_applicable"
+        and outcome.reason == "trigger_absent_complete"
+        and outcome.anchor_source in {"inpat_registration", "admission_record"}
+        and outcome.anchor_time is not None
+        and materials is not None
+    ):
+        from .affirmative_applicability_evidence import (
+            resolve_affirmative_short_stay_refs,
+        )
+
+        short_stay_refs = resolve_affirmative_short_stay_refs(
+            snapshot=snapshot,
+            materials=materials,
+            anchor_source=outcome.anchor_source,
+            anchor_time=outcome.anchor_time,
+            threshold=timedelta(hours=48),
+            inclusive=True,
+            selected_anchor_refs=outcome.refs,
+        )
+        if short_stay_refs is not None:
+            refs = short_stay_refs
+            affirmative = True
+        else:
+            refs = ()
+    elif outcome.status == "not_applicable":
+        refs = ()
+    refs = refs or tuple(
         observation.snapshot_ref.removeprefix("sha256:")
         for observation in snapshot.observations
         if observation.source_key in SOURCE_KEYS
@@ -594,4 +639,5 @@ def routine_lab_decision(rule_id, outcome, snapshot):
         fact_refs=refs,
         evaluator_version="routine-lab-presence-v1",
         confidence=None,
+        affirmative_applicability=affirmative,
     )

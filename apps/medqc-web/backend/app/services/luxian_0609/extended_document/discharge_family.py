@@ -78,6 +78,15 @@ DISCHARGE_RULE_IDS = (
 _ORDINARY_DISCHARGE_RULE_IDS = frozenset(
     {"LX0609-08-01-01", "LX0609-08-02-01", "LX0609-08-02-02"}
 )
+_DEATH_EXCLUSION_RULE_IDS = frozenset(
+    {
+        "LX0609-08-01-01",
+        "LX0609-08-01-02",
+        "LX0609-08-01-05",
+        "LX0609-08-02-01",
+        "LX0609-08-02-02",
+    }
+)
 
 _DISCHARGE_MEDICATION_SIGNAL_PATTERN = re.compile(
     r"(?:药品|药物|用药|服药|服用|口服|停药|带药|注射|静滴|静脉滴注|"
@@ -246,46 +255,20 @@ def _affirmative_death_record_refs(
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
     registration_rows: Sequence[Mapping[str, Any]],
+    discharge_rows: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[tuple[str, ...], bool]:
-    """返回明确死亡证据及日期/时刻是否矛盾。"""
-    from ..basic_timeliness_facts import (
-        parse_authoritative_date,
-        parse_authoritative_datetime,
-    )
+    """返回明确死亡证据及日期/时刻是否矛盾（委托统一正向不适用证据校验模块）。"""
+    from ..affirmative_applicability_evidence import evaluate_affirmative_death_exclusion
 
-    try:
-        records = materials.document_rows("death_record", snapshot=snapshot)
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return (), False
-    dates: set[date] = set()
-    times: set[datetime] = set()
-    proof: list[str] = []
-    unparseable = False
-    for ref, row in (*records, *(("", row) for row in registration_rows)):
-        row_times: list[datetime] = []
-        row_dates: list[date] = []
-        for field in ("death_datetime", "death_time"):
-            value = row.get(field)
-            if not _clean(value):
-                continue
-            if (moment := parse_authoritative_datetime(value)) is not None:
-                row_times.append(moment)
-            elif (day := parse_authoritative_date(value)) is not None:
-                row_dates.append(day)
-            else:
-                unparseable = True
-        if ref:
-            row_times.extend(
-                moment
-                for value in death_times_from_body(row)
-                if (moment := parse_authoritative_datetime(value)) is not None
-            )
-        times.update(row_times)
-        dates.update((*row_dates, *(moment.date() for moment in row_times)))
-        if ref and (row_times or row_dates):
-            proof.append(ref)
-    conflict = len(dates) > 1 or len(times) > 1
-    return (() if conflict or unparseable or len(proof) > 128 else tuple(proof)), conflict
+    check = evaluate_affirmative_death_exclusion(
+        snapshot=snapshot,
+        materials=materials,
+        registration_rows=registration_rows,
+        discharge_rows=discharge_rows,
+        death_times_from_body=death_times_from_body,
+        is_ghost_death_row=is_ghost_death_row,
+    )
+    return check.proof_refs, check.time_conflict
 
 
 def _registration_discharge_times(
@@ -938,25 +921,23 @@ async def execute_discharge_family(
     conflicting_death_time = False
     conflicting_discharge_outcome = False
     conflicting_discharge_condition = False
-    if _ORDINARY_DISCHARGE_RULE_IDS.intersection(executable_set) and death_state == "present":
-        death_discharge_exclusion_refs, conflicting_death_time = (
-            _affirmative_death_record_refs(
-                evidence_snapshot, evidence_materials, registration_rows
-            )
+    invalid_death_document = False
+    if _DEATH_EXCLUSION_RULE_IDS.intersection(executable_set) and death_state == "present":
+        from ..affirmative_applicability_evidence import evaluate_affirmative_death_exclusion
+
+        death_check = evaluate_affirmative_death_exclusion(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            registration_rows=registration_rows,
+            discharge_rows=discharge_rows,
+            death_times_from_body=death_times_from_body,
+            is_ghost_death_row=is_ghost_death_row,
         )
-        conflicting_discharge_outcome = bool(death_discharge_exclusion_refs) and any(
-            any(
-                marker in _clean(row.get(field))
-                for marker in EXPLICIT_ALIVE_DISCHARGE_MARKERS
-            )
-            and not any(marker in _clean(row.get(field)) for marker in DEATH_MARKERS)
-            for row in registration_rows
-            for field in ("patient_status", "discharge_status", "discharge_type")
-        )
-        conflicting_discharge_condition = bool(death_discharge_exclusion_refs) and any(
-            _clean(row.get("discharge_condition")) in {"治愈", "好转", "未愈", "存活"}
-            for row in discharge_rows
-        )
+        death_discharge_exclusion_refs = death_check.proof_refs
+        conflicting_death_time = death_check.time_conflict
+        conflicting_discharge_outcome = death_check.outcome_conflict
+        conflicting_discharge_condition = death_check.discharge_record_conflict
+        invalid_death_document = death_check.invalid_identity
     if (
         death_state == "unknown"
         and registration_rows
@@ -976,7 +957,114 @@ async def execute_discharge_family(
             continue
 
         if rule_id == "LX0609-08-01-05":
-            if death_state == "present" and not (death_error or registration_error):
+            outcome_conflict = (
+                conflicting_discharge_outcome or conflicting_discharge_condition
+            )
+            if outcome_conflict or conflicting_death_time or death_state == "conflict":
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(
+                            "inpat_registration",
+                            "death_record",
+                            *(
+                                ("discharge_record",)
+                                if conflicting_discharge_condition
+                                else ()
+                            ),
+                        ),
+                        final_state="data_gap",
+                        reason_code=(
+                            "association_failed"
+                            if outcome_conflict
+                            else "authoritative_time_conflict"
+                        ),
+                    )
+                )
+                display.append(
+                    (
+                        rule_id,
+                        {
+                            "verification_kind": "discharge_course_pending",
+                            "state": "data_gap",
+                        },
+                    )
+                )
+                continue
+            if invalid_death_document:
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("death_record",),
+                        final_state="data_gap",
+                        reason_code="source_readiness_unproven",
+                    )
+                )
+                display.append(
+                    (
+                        rule_id,
+                        {
+                            "verification_kind": "discharge_course_pending",
+                            "state": "data_gap",
+                        },
+                    )
+                )
+                continue
+            if death_error == "source_truncated" and not discharge_rows:
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("death_record",),
+                        final_state="data_gap",
+                        reason_code="source_truncated",
+                    )
+                )
+                display.append(
+                    (
+                        rule_id,
+                        {
+                            "verification_kind": "discharge_course_pending",
+                            "state": "data_gap",
+                        },
+                    )
+                )
+                continue
+            if (
+                death_discharge_exclusion_refs
+                and not (death_error or registration_error or discharge_error)
+                and (source_scope("inpat_registration") or {}).get("status")
+                not in {"table_missing", "columns_missing"}
+                and (source_scope("discharge_record") or {}).get("status")
+                not in {"table_missing", "columns_missing"}
+            ):
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(),
+                        final_state="not_applicable",
+                        reason_code="eligibility_not_met",
+                        document_refs=death_discharge_exclusion_refs,
+                        exact_document_refs=True,
+                        affirmative_applicability=True,
+                    )
+                )
+                display.append(
+                    (
+                        rule_id,
+                        {
+                            "verification_kind": "discharge_course_pending",
+                            "state": "not_applicable",
+                        },
+                    )
+                )
+                continue
+            if death_state == "present" and not (
+                death_error or registration_error or discharge_error
+            ):
                 # 死亡病例（含有效死亡记录）不适用出院记录诊疗经过核对，与 08-01-01/02 口径一致。
                 decisions.append(
                     build_extended_decision(
@@ -1227,6 +1315,86 @@ async def execute_discharge_family(
             ) = _formal_discharge_prescription_medications(
                 evidence_materials, cache=cache
             )
+            conflicting_discharge_prescription = bool(
+                death_discharge_exclusion_refs and formal_prescription_medications
+            )
+            outcome_conflict = (
+                conflicting_discharge_outcome
+                or conflicting_discharge_condition
+                or conflicting_discharge_prescription
+            )
+            if outcome_conflict or conflicting_death_time or death_state == "conflict":
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(
+                            "inpat_registration",
+                            "death_record",
+                            *(
+                                ("discharge_record",)
+                                if conflicting_discharge_condition
+                                else ()
+                            ),
+                            *(
+                                ("inpat_prescription", "inpat_prescription_item")
+                                if conflicting_discharge_prescription
+                                else ()
+                            ),
+                        ),
+                        final_state="data_gap",
+                        reason_code=(
+                            "association_failed"
+                            if outcome_conflict
+                            else "authoritative_time_conflict"
+                        ),
+                    )
+                )
+                continue
+            if invalid_death_document:
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("death_record",),
+                        final_state="data_gap",
+                        reason_code="source_readiness_unproven",
+                    )
+                )
+                continue
+            if death_error == "source_truncated" and not discharge_rows:
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("death_record",),
+                        final_state="data_gap",
+                        reason_code="source_truncated",
+                    )
+                )
+                continue
+            if (
+                death_discharge_exclusion_refs
+                and not (death_error or registration_error or discharge_error)
+                and formal_prescription_error != "source_truncated"
+                and (source_scope("inpat_registration") or {}).get("status")
+                not in {"table_missing", "columns_missing"}
+                and (source_scope("discharge_record") or {}).get("status")
+                not in {"table_missing", "columns_missing"}
+            ):
+                decisions.append(
+                    build_extended_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(),
+                        final_state="not_applicable",
+                        reason_code="trigger_absent_complete",
+                        document_refs=death_discharge_exclusion_refs,
+                        exact_document_refs=True,
+                        affirmative_applicability=True,
+                    )
+                )
+                continue
             if death_state == "present" and not (
                 death_error or registration_error or discharge_error
             ):
