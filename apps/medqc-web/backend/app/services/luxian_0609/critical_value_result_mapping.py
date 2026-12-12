@@ -187,6 +187,46 @@ def _safe_source_unavailable(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     return dict(raw)
 
 
+def _safe_coverage_unproven(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    allowed_keys = {
+        "failure_kind",
+        "blocking_source",
+        "blocking_reason",
+        "required_window_start",
+        "required_window_end",
+    }
+    if not allowed_keys <= set(raw) or not set(raw) <= {*allowed_keys, "covered_until", "trigger_reason_code"}:
+        return None
+    if (
+        raw.get("failure_kind") != "critical_value_coverage_unproven"
+        or type(raw.get("blocking_source")) is not str
+        or raw["blocking_source"]
+        not in {
+            "crisis_value_record",
+            "daily_course_record",
+            "senior_course_record",
+            "labtest_master",
+            "labtest_item_report",
+        }
+        or type(raw.get("blocking_reason")) is not str
+        or not raw["blocking_reason"]
+        or len(raw["blocking_reason"]) > 64
+        or type(raw.get("required_window_start")) is not str
+        or type(raw.get("required_window_end")) is not str
+        or len(raw["required_window_start"]) > 40
+        or len(raw["required_window_end"]) > 40
+    ):
+        return None
+    if "covered_until" in raw and (type(raw["covered_until"]) is not str or len(raw["covered_until"]) > 40):
+        return None
+    if "trigger_reason_code" in raw and (
+        type(raw["trigger_reason_code"]) is not str
+        or raw["trigger_reason_code"] not in {"threshold_exceeded", "required_document_missing"}
+    ):
+        return None
+    return dict(raw)
+
+
 def _safe_horizon_unavailable(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if (
         set(raw) != {"verification_kind", "issue"}
@@ -206,6 +246,8 @@ def _safe_052(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         return _safe_report_time_missing(raw)
     if raw.get("failure_kind") == "critical_value_source_unavailable":
         return _safe_source_unavailable(raw)
+    if raw.get("failure_kind") == "critical_value_coverage_unproven":
+        return _safe_coverage_unproven(raw)
     if raw.get("failure_kind") == "critical_value_result_detail_missing":
         return _safe_result_detail_missing(raw)
     if raw.get("verification_kind") == "critical_value_evaluation_horizon_unavailable":
@@ -332,6 +374,8 @@ def _safe_053(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         return _safe_report_time_missing(raw)
     if raw.get("failure_kind") == "critical_value_source_unavailable":
         return _safe_source_unavailable(raw)
+    if raw.get("failure_kind") == "critical_value_coverage_unproven":
+        return _safe_coverage_unproven(raw)
     if raw.get("failure_kind") == "critical_value_result_detail_missing":
         return _safe_result_detail_missing(raw)
     expected_keys = {
@@ -521,6 +565,8 @@ def _published_052(raw: dict[str, Any]) -> bool:
         return _safe_report_time_missing(raw) is not None
     if raw.get("failure_kind") == "critical_value_source_unavailable":
         return _safe_source_unavailable(raw) is not None
+    if raw.get("failure_kind") == "critical_value_coverage_unproven":
+        return _safe_coverage_unproven(raw) is not None
     base = {"verification_kind", "critical_item_names", "critical_flags", "report_times",
             "disposition_times", "threshold_hours", "actual_interval_hours", "event_results"}
     if raw.get("failure_kind") == "critical_value_result_detail_missing":
@@ -612,7 +658,7 @@ def critical_value_customer_fact_status_is_valid(
         )
     if isinstance(safe_facts, Mapping) and safe_facts.get("failure_kind") in {
         "critical_value_source_unavailable", "critical_value_report_time_missing",
-        "critical_value_report_time_conflict",
+        "critical_value_report_time_conflict", "critical_value_coverage_unproven",
     }:
         return normalized_status == "data_gap"
     if normalized_status == "technical_error":
@@ -625,6 +671,7 @@ def critical_value_customer_fact_status_is_valid(
         "critical_value_source_unavailable",
         "critical_value_report_time_missing",
         "critical_value_report_time_conflict",
+        "critical_value_coverage_unproven",
         "critical_value_evaluation_horizon_unavailable",
     }:
         return normalized_status == "data_gap"

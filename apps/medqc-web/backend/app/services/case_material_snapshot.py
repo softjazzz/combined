@@ -266,6 +266,9 @@ def _read_object(root, digest):
         value = decode(json.loads(raw))
         if value.get("protocol") != PROTOCOL:
             raise MaterialSnapshotError("material_protocol_unsupported")
+        from .frozen_coverage_contract import validate_frozen_coverage_contract
+
+        validate_frozen_coverage_contract(value)
         value["fingerprint"] = digest
         return value
     except MaterialSnapshotError:
@@ -380,6 +383,9 @@ def _exclusive(path, data):
 def persist(job_id, value):
     identity = tuple(value["identity"])
     identity_check(value, identity)
+    from .frozen_coverage_contract import validate_frozen_coverage_contract
+
+    validate_frozen_coverage_contract(value)
     payload = {key: item for key, item in value.items() if key != "fingerprint"}
     raw = canonical(payload)
     if len(raw) > MAX_BYTES and "optional_views" in payload:

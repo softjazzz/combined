@@ -1,11 +1,13 @@
 """CDM 自动取材的来源范围；查询成功不等于上游临床材料完整。"""
 
+from collections.abc import Mapping
 from dataclasses import replace
 
 from . import case_material_snapshot as material
 
 PROTOCOL = "cdm-auto-v1"
-GAPS = frozenset({"table_missing", "columns_missing", "empty_unconfirmed"})
+GAPS = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "scope_missing"})
+_VIRTUAL_SOURCE_KEYS = frozenset({"evaluation_context.horizon"})
 SPECIFIC_DATA_GAPS = frozenset({
     "source_unavailable", "source_truncated", "authoritative_time_missing",
     "authoritative_report_time_missing", "authoritative_time_conflict",
@@ -66,8 +68,12 @@ def source_scope(source_key):
         from .daily_material_projection import scope
 
         return {**scope(source_key), "status": "available"}
-    sources = automatic["sources"]
-    return sources.get(source_key, sources.get(source_key.split(".")[0]))
+    if source_key in _VIRTUAL_SOURCE_KEYS:
+        return None
+    sources = automatic.get("sources")
+    if isinstance(sources, Mapping):
+        return sources.get(source_key, sources.get(source_key.split(".")[0]))
+    return None
 
 
 def describe_source(columns, rows, status="structure_ready"):
@@ -106,11 +112,26 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         or decision.evidence_state is EvidenceState.TECHNICAL_ERROR
     ):
         return decision
-    scoped_sources = [
-        (key, scope)
-        for key in source_keys
-        if (scope := source_scope(key)) is not None
-    ]
+    automatic = (material.context() or {}).get("automatic_material")
+    scoped_sources = []
+    for key in source_keys:
+        if key in _VIRTUAL_SOURCE_KEYS:
+            continue
+        scope = source_scope(key)
+        if scope is None and isinstance(automatic, Mapping):
+            # 在新自动取材协议下，缺少必需来源范围条目视同未提供覆盖凭据（fail-closed）。
+            scope = {
+                "protocol": automatic.get("protocol", PROTOCOL),
+                "status": "scope_missing",
+                "coverage": "unknown",
+                "can_judge_clinical_absence": False,
+                "coverage_reason": "scope_entry_missing",
+                "read_outcome": "scope_missing",
+                "row_count": None,
+                "publication": "receipt_unverified",
+            }
+        if scope is not None:
+            scoped_sources.append((key, scope))
     if not scoped_sources:
         return decision
     scopes = [scope for _, scope in scoped_sources]
@@ -186,6 +207,39 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         decision.guard_origin_reason_code
         or (decision.reason_code if decision.reason_code != "source_readiness_unproven" else "")
     )
+    if any(
+        scope.get("read_outcome") == "query_error" or scope.get("coverage_reason") == "query_error"
+        for scope in scopes
+    ):
+        return replace(
+            decision,
+            applicability=ApplicabilityState.ERROR,
+            evidence_state=EvidenceState.TECHNICAL_ERROR,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="source_query_error",
+            criterion_results=(),
+            positive_document_refs=(),
+            affirmative_applicability=False,
+            guard_origin_reason_code=origin_reason,
+            confidence=None,
+            evaluator_version="cdm-auto-scope-v1",
+        )
+    if any(
+        scope.get("read_outcome") == "truncated" or scope.get("coverage_reason") == "truncated"
+        for scope in scopes
+    ):
+        return replace(
+            decision,
+            applicability=ApplicabilityState.UNKNOWN,
+            evidence_state=EvidenceState.DATA_GAP,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="source_truncated",
+            criterion_results=(),
+            affirmative_applicability=False,
+            guard_origin_reason_code=origin_reason,
+            confidence=None,
+            evaluator_version="cdm-auto-scope-v1",
+        )
     return replace(
         decision,
         applicability=ApplicabilityState.UNKNOWN,

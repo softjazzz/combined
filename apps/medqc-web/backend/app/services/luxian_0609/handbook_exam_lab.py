@@ -244,6 +244,7 @@ class SourceRows:
     complete: bool
     truncated: bool = False
     unavailable: bool = False
+    scope: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -318,7 +319,11 @@ def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609Evid
     if observation.completeness is not SourceCompleteness.COMPLETE:
         return SourceRows((), False)
     try:
-        return SourceRows(materials.document_rows(key, snapshot=snapshot), materials.permits_absence(key))
+        return SourceRows(
+            materials.document_rows(key, snapshot=snapshot),
+            materials.permits_absence(key),
+            scope=materials.scope(key),
+        )
     except EvidenceMaterialTruncated:
         return SourceRows((), False, truncated=True)
     except (EvidenceMaterialUnavailable, ValueError):
@@ -540,6 +545,38 @@ def evaluate_report_completeness(
         findings.append(HandbookFinding(status, issue, event.refs, event.name))
     complete = ledger.complete(rule_id)
     incomplete_reason = "" if complete else ledger.incomplete_reason(rule_id)
+    if rule_id == "LX0609-06-01-03" and complete:
+        from ..frozen_coverage_contract import scope_covers_event_window
+        from .extended_document.shared import _parse_datetime
+
+        for src_key, req_axis, time_fields in (
+            ("exam_master", "execution_time", ("exam_time", "exam_datetime")),
+            ("exam_item_report", "report_time", ("report_time", "report_datetime")),
+            (ORDER_SOURCE, "order_time", ("prescribed_datetime", "order_time", "start_time")),
+        ):
+            src = ledger.sources.get(src_key)
+            if src is None or src.scope is None or not src.scope.get("coverage_contract_version"):
+                continue
+            parsed_times = [
+                dt
+                for _, row in src.rows
+                for field in time_fields
+                if (dt := _parse_datetime(row.get(field))) is not None
+            ]
+            if parsed_times:
+                covered, _ = scope_covers_event_window(
+                    src.scope,
+                    window_start=min(parsed_times),
+                    window_end=max(parsed_times),
+                    required_time_axis=req_axis,
+                )
+            else:
+                covered_axes = src.scope.get("covered_time_axes") or ()
+                covered = req_axis in covered_axes
+            if not covered:
+                complete = False
+                incomplete_reason = "source_readiness_unproven"
+                break
     # 声称完整的检查主记录仍须与已见目标正式报告相容：若有正式报告缺少对应主记录，
     # 不得由报告自证执行清单完整，保留已见正式报告事实并降级整例待核。
     if (
