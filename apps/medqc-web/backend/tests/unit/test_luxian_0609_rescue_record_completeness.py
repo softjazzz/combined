@@ -21,7 +21,11 @@ from app.services.luxian_0609.rescue_record_completeness import (
     RESCUE_COMPLETENESS_RULE_ID as RULE,
     RESCUE_CONTENT_FIELDS,
     _Document,
+    _build_evidence_sentences_for_documents,
+    _eligible_body_sentence_spans,
     _parse,
+    _prompt,
+    _segment_body_sentence_spans,
 )
 from app.services.luxian_0609.source_evidence_reader import (
     CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY as ORDERS,
@@ -71,25 +75,46 @@ def _session(rows=(), *, failures=(), truncated=(), orders=(), extra=None):
     )
 
 
-def _occurred(body: str, quote: str | None = None, *, status: str = "occurred") -> dict:
+def _sentence_id_for(body: str, fragment: str | None = None, *, doc_index: int = 1) -> str:
+    spans = _eligible_body_sentence_spans(body)
+    assert spans, f"no eligible sentences in body: {body!r}"
+    if fragment is not None:
+        for sent_index, (_, _, text) in enumerate(spans, start=1):
+            if fragment in text:
+                return f"D{doc_index}-S{sent_index}"
+    for key in ("rescue_measures", "condition_change", "rescue_outcome"):
+        q = SNIPPETS[key]
+        for sent_index, (_, _, text) in enumerate(spans, start=1):
+            if q in text:
+                return f"D{doc_index}-S{sent_index}"
+    return f"D{doc_index}-S1"
+
+
+def _occurred(
+    body: str,
+    quote: str | None = None,
+    *,
+    status: str = "occurred",
+    doc_index: int = 1,
+) -> dict:
     if status == "unknown":
-        return {"status": "unknown", "evidence": {"start": None, "end": None, "quote": None}}
+        return {"status": "unknown", "evidence_sentence_ids": []}
     if status == "not_occurred" and quote is None:
-        return {"status": "not_occurred", "evidence": {"start": 0, "end": len(body), "quote": None}}
-    chosen = quote or next((q for q in SNIPPETS.values() if q in body), body[: min(len(body), 12)])
-    start = body.index(chosen)
+        return {"status": "not_occurred", "evidence_sentence_ids": []}
     return {
         "status": status,
-        "evidence": {"start": start, "end": start + len(chosen), "quote": chosen},
+        "evidence_sentence_ids": [_sentence_id_for(body, quote, doc_index=doc_index)],
     }
 
 
 def _response(session, *, missing_by_id=None, unknown_by_id=None, occurred_by_id=None):
     items = []
+    candidate_index = 0
     for ref, row in session.materials.document_rows("rescue_record", snapshot=session.snapshot):
         body = row["record_content"]
         if not body or row.get("content_truncated") or row.get("content_complete") is False:
             continue
+        candidate_index += 1
         fields = {}
         for key, quote in SNIPPETS.items():
             if key in (unknown_by_id or {}).get(row["document_id"], ()):
@@ -101,12 +126,12 @@ def _response(session, *, missing_by_id=None, unknown_by_id=None, occurred_by_id
                 fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
         occ_spec = (occurred_by_id or {}).get(row["document_id"])
         if occ_spec is None:
-            occurrence = _occurred(body)
+            occurrence = _occurred(body, doc_index=candidate_index)
         else:
             occ_status, occ_quote = occ_spec
-            occurrence = _occurred(body, occ_quote, status=occ_status)
+            occurrence = _occurred(body, occ_quote, status=occ_status, doc_index=candidate_index)
         items.append({"document_ref": ref, "rescue_occurred": occurrence, "fields": fields})
-    return {"schema_version": "lx0609-rescue-content-v2", "documents": items}
+    return {"schema_version": "lx0609-rescue-content-v3", "documents": items}
 
 
 class FakeLLM:
@@ -198,7 +223,7 @@ def test_plain_record_time_cannot_be_accepted_as_rescue_time():
             "quote": quote,
         }
     payload = {
-        "schema_version": "lx0609-rescue-content-v2",
+        "schema_version": "lx0609-rescue-content-v3",
         "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
     }
 
@@ -378,8 +403,8 @@ def _atom_payload(body: str, quote: str, start: int, end: int) -> dict:
     fields = {key: {"state": "unknown", "start": None, "end": None, "quote": None}
               for key in RESCUE_CONTENT_FIELDS}
     fields["condition_change"] = {"state": "present", "start": start, "end": end, "quote": quote}
-    occ = {"status": "occurred", "evidence": {"start": 0, "end": len(body), "quote": body}}
-    return {"content": {"schema_version": "lx0609-rescue-content-v2", "documents": [
+    occ = {"status": "occurred", "evidence_sentence_ids": ["D1-S1"]}
+    return {"content": {"schema_version": "lx0609-rescue-content-v3", "documents": [
         {"document_ref": "bound-ref", "rescue_occurred": occ, "fields": fields}
     ]}}
 
@@ -394,8 +419,8 @@ def test_unique_verbatim_quote_repairs_wrong_integer_coordinates_only():
 
 
 def test_valid_original_coordinates_remain_authoritative_when_quote_repeats():
-    body = "病情变化。病情变化。"
-    quote = "病情变化"
+    body = "病情变化：突发气促。病情变化：突发气促。"
+    quote = "突发气促"
     start = body.rfind(quote)
     parsed = _parse(_atom_payload(body, quote, start, start + len(quote)), (_atom_document(body),))
     assert parsed["bound-ref"]["condition_change"]["start"] == start
@@ -421,7 +446,7 @@ def test_quote_from_another_bound_document_cannot_be_relocated_across_documents(
     payload = _atom_payload(document.body, "病情突然变化", 0, 2)
     payload["content"]["documents"].append({
         "document_ref": "other-ref",
-        "rescue_occurred": {"status": "occurred", "evidence": {"start": 0, "end": len(other.body), "quote": other.body}},
+        "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D2-S1"]},
         "fields": {key: {"state": "unknown", "start": None, "end": None, "quote": None}
                    for key in RESCUE_CONTENT_FIELDS},
     })
@@ -443,7 +468,7 @@ def _time_case(time_text: str, *, before: str = "", inline_before: str = "",
     for key, quote in snippets.items():
         start = body.index(quote)
         fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
-    return session, {"schema_version": "lx0609-rescue-content-v2", "documents": [
+    return session, {"schema_version": "lx0609-rescue-content-v3", "documents": [
         {"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}
     ]}
 
@@ -628,7 +653,7 @@ def test_unique_verbatim_quote_with_end_past_body_length_and_long_sentence_reloc
     fields["condition_change"]["start"] = 1
     fields["condition_change"]["end"] = len(long_change) - 2
     payload = {
-        "schema_version": "lx0609-rescue-content-v2",
+        "schema_version": "lx0609-rescue-content-v3",
         "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
     }
 
@@ -670,7 +695,7 @@ def test_repeated_verbatim_quote_triggers_single_disambiguation_retry_and_recove
                 "quote": quote,
             }
         return {
-            "schema_version": "lx0609-rescue-content-v2",
+            "schema_version": "lx0609-rescue-content-v3",
             "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body, f"抢救措施：{repeated}"), "fields": fields}],
         }
 
@@ -724,7 +749,7 @@ def test_mixed_repeated_and_forged_quote_does_not_retry_and_uses_semantic_reason
     fields["rescue_measures"] = {"state": "present", "start": 1, "end": 10, "quote": repeated}
     fields["rescue_outcome"] = {"state": "present", "start": 0, "end": 5, "quote": "编造的抢救结果"}
     payload = {
-        "schema_version": "lx0609-rescue-content-v2",
+        "schema_version": "lx0609-rescue-content-v3",
         "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
     }
     llm = FakeLLM(payload)
@@ -763,56 +788,122 @@ def test_whitespace_only_difference_relocates_uniquely_to_original_slice():
         _parse(_atom_payload(dup_body, "突发呼吸困难", 0, 6), (_atom_document(dup_body),))
 
 
-def test_v2_protocol_rejects_legacy_v1_missing_occurrence_and_unverifiable_quotes():
+def test_v3_sentence_segmentation_preserves_negation_plan_numbers_and_filters_punctuation():
+    body = (
+        "。\n"
+        "抢救记录\n"
+        "抢救措施：无。\n"
+        "1. 患者体温38.5℃，血压80/50mmHg，于2026.07.16 09:00静推肾上腺素1.0mg，未行以下措施：气管插管；胸外按压；电除颤。\n"
+        "家属表示：“不同意抢救。”遂未实施抢救。"
+    )
+    all_spans = [text for _, _, text in _segment_body_sentence_spans(body)]
+    assert "。" in all_spans
+    assert "抢救措施：无。" in all_spans
+
+    eligible = [text for _, _, text in _eligible_body_sentence_spans(body)]
+    assert eligible == [
+        "1. 患者体温38.5℃，血压80/50mmHg，于2026.07.16 09:00静推肾上腺素1.0mg，未行以下措施：气管插管；胸外按压；电除颤。",
+        "家属表示：“不同意抢救。”",
+        "遂未实施抢救。",
+    ]
+    # 否定句“本次未实施抢救。”必须作为完整单句，不可被拆出肯定片段“实施抢救”
+    neg_body = "本次未实施抢救。"
+    assert _eligible_body_sentence_spans(neg_body) == ((0, len(neg_body), "本次未实施抢救。"),)
+
+
+def test_v3_protocol_rejects_legacy_v1_v2_missing_occurrence_and_invalid_sentence_ids():
     body = _row()["record_content"]
     doc = _atom_document(body)
     valid_fields = {
         key: {"state": "present", "start": body.index(q), "end": body.index(q) + len(q), "quote": q}
         for key, q in SNIPPETS.items()
     }
-    # 1) 旧版 v1 schema_version 拒绝
+    # 1) 旧版 v1 与 v2 schema_version 均拒绝
     with pytest.raises(ValueError):
         _parse({"content": {"schema_version": "lx0609-rescue-content-v1", "documents": [
             {"document_ref": "bound-ref", "fields": valid_fields}
         ]}}, (doc,))
+    with pytest.raises(ValueError):
+        _parse({"content": {"schema_version": "lx0609-rescue-content-v2", "documents": [
+            {"document_ref": "bound-ref", "rescue_occurred": {"status": "occurred", "evidence": {"start": 0, "end": 5, "quote": body[:5]}}, "fields": valid_fields}
+        ]}}, (doc,))
     # 2) 缺 rescue_occurred 字段拒绝
     with pytest.raises(ValueError):
-        _parse({"content": {"schema_version": "lx0609-rescue-content-v2", "documents": [
+        _parse({"content": {"schema_version": "lx0609-rescue-content-v3", "documents": [
             {"document_ref": "bound-ref", "fields": valid_fields}
         ]}}, (doc,))
-    # 3) occurred 缺引文/编造解释/错误枚举拒绝
+    # 3) occurred 空编号、旧 evidence 对象、非法编号、重复编号、纯标点、不存在编号、unknown 带编号均拒绝
     for bad_occ in (
-        {"status": "occurred", "evidence": {"start": None, "end": None, "quote": None}},
-        {"status": "occurred", "evidence": {"start": 0, "end": 8, "quote": "模型自行编造的解释"}},
-        {"status": "maybe", "evidence": {"start": None, "end": None, "quote": None}},
-        {"status": "unknown", "evidence": {"start": 0, "end": 4, "quote": "病情变化"}},
-        {"status": "not_occurred", "evidence": {"start": 0, "end": 4, "quote": "编造的未抢救引文"}},
+        {"status": "occurred", "evidence_sentence_ids": []},
+        {"status": "occurred", "evidence": {"start": 0, "end": 5, "quote": body[:5]}},
+        {"status": "occurred", "evidence_sentence_ids": ["D1-S999"]},
+        {"status": "occurred", "evidence_sentence_ids": ["。"]},
+        {"status": "occurred", "evidence_sentence_ids": ["实施抢救"]},
+        {"status": "occurred", "evidence_sentence_ids": [" D1-S1 "]},
+        {"status": "occurred", "evidence_sentence_ids": [1]},
+        {"status": "occurred", "evidence_sentence_ids": [True]},
+        {"status": "occurred", "evidence_sentence_ids": ["D1-S1", "D1-S1"]},
+        {"status": "maybe", "evidence_sentence_ids": ["D1-S1"]},
+        {"status": "unknown", "evidence_sentence_ids": ["D1-S1"]},
+        {"status": "not_occurred", "evidence_sentence_ids": ["D1-S999"]},
     ):
         with pytest.raises(ValueError):
-            _parse({"content": {"schema_version": "lx0609-rescue-content-v2", "documents": [
+            _parse({"content": {"schema_version": "lx0609-rescue-content-v3", "documents": [
                 {"document_ref": "bound-ref", "rescue_occurred": bad_occ, "fields": valid_fields}
             ]}}, (doc,))
-    # 4) 跨文书借用 rescue_occurred 引文拒绝
-    other = _Document("other-ref", "R2", "", "已实施抢救，抢救无效。", "complete", None)
+    # 4) 跨文书引用另一份文书的 sentence_id（即使两份文书句子文本完全相同）必须拒绝
+    doc1 = _Document("doc1-ref", "R1", "", "已实施抢救，抢救无效。", "complete", None)
+    doc2 = _Document("doc2-ref", "R2", "", "已实施抢救，抢救无效。", "complete", None)
+    unk = {k: {"state": "unknown", "start": None, "end": None, "quote": None} for k in RESCUE_CONTENT_FIELDS}
     with pytest.raises(ValueError):
-        _parse({"content": {"schema_version": "lx0609-rescue-content-v2", "documents": [
-            {"document_ref": "bound-ref", "rescue_occurred": {"status": "occurred", "evidence": {"start": 0, "end": 5, "quote": "已实施抢救"}}, "fields": valid_fields},
-            {"document_ref": "other-ref", "rescue_occurred": {"status": "occurred", "evidence": {"start": 0, "end": 5, "quote": "已实施抢救"}}, "fields": {k: {"state": "unknown", "start": None, "end": None, "quote": None} for k in RESCUE_CONTENT_FIELDS}},
-        ]}}, (doc, other))
+        _parse({"content": {"schema_version": "lx0609-rescue-content-v3", "documents": [
+            {"document_ref": "doc1-ref", "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D2-S1"]}, "fields": unk},
+            {"document_ref": "doc2-ref", "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D2-S1"]}, "fields": unk},
+        ]}}, (doc1, doc2))
+    # 各自引用本篇合法编号则各自独立解析到本篇原文
+    parsed_both = _parse({"content": {"schema_version": "lx0609-rescue-content-v3", "documents": [
+        {"document_ref": "doc1-ref", "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S1"]}, "fields": unk},
+        {"document_ref": "doc2-ref", "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D2-S1"]}, "fields": unk},
+    ]}}, (doc1, doc2))
+    assert parsed_both["doc1-ref"]["rescue_occurred"]["evidence_sentences"][0]["document_ref"] == "doc1-ref"
+    assert parsed_both["doc2-ref"]["rescue_occurred"]["evidence_sentences"][0]["document_ref"] == "doc2-ref"
 
 
-def test_v2_not_occurred_and_unknown_never_emit_missing_even_if_fields_say_absent():
+def test_v3_duplicate_sentences_and_identical_redacted_sentences_resolve_unambiguously():
+    # 同篇内完全重复句子：D1-S1 与 D1-S2 各自携带精确原文坐标，单次解析无歧义
+    dup_body = "已实施抢救，抢救无效。\n已实施抢救，抢救无效。"
+    dup_doc = _atom_document(dup_body)
+    unk = {k: {"state": "unknown", "start": None, "end": None, "quote": None} for k in RESCUE_CONTENT_FIELDS}
+    parsed_dup = _parse({"content": {"schema_version": "lx0609-rescue-content-v3", "documents": [
+        {"document_ref": "bound-ref", "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S2"]}, "fields": unk},
+    ]}}, (dup_doc,))
+    ev = parsed_dup["bound-ref"]["rescue_occurred"]["evidence_sentences"][0]
+    assert (ev["sentence_id"], ev["start"], ev["end"], ev["text"]) == ("D1-S2", 12, 23, "已实施抢救，抢救无效。")
+
+    # 两句不同原文脱敏后 prompt_text 完全一致，仍按 sentence_id 精确回映至各自原文区间
+    redacted_body = "患者姓名：张测试，突发呼吸困难。\n患者姓名：李样本，突发呼吸困难。"
+    redacted_doc = _atom_document(redacted_body)
+    sentences_by_ref, _ = _build_evidence_sentences_for_documents((redacted_doc,))
+    s1, s2 = sentences_by_ref["bound-ref"]
+    assert s1.prompt_text == s2.prompt_text == "患者姓名：[患者姓名已脱敏]，突发呼吸困难。"
+    assert s1.text != s2.text
+    assert "张测试" in s1.text and "李样本" in s2.text
+    assert "张测试" not in _prompt((redacted_doc,))
+    assert "李样本" not in _prompt((redacted_doc,))
+
+
+def test_v3_not_occurred_and_unknown_never_emit_missing_even_if_fields_say_absent():
     body = "患者生命体征平稳。本次未抢救。"
     session = _session([_row("R-NO", body=body)])
     ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
     absent_fields = {k: {"state": "absent", "start": 0, "end": len(body), "quote": None} for k in RESCUE_CONTENT_FIELDS}
     for occ in (
-        {"status": "not_occurred", "evidence": {"start": body.index("本次未抢救。"), "end": len(body), "quote": "本次未抢救。"}},
-        {"status": "not_occurred", "evidence": {"start": 0, "end": len(body), "quote": None}},
-        {"status": "unknown", "evidence": {"start": None, "end": None, "quote": None}},
+        {"status": "not_occurred", "evidence_sentence_ids": ["D1-S2"]},
+        {"status": "not_occurred", "evidence_sentence_ids": []},
+        {"status": "unknown", "evidence_sentence_ids": []},
     ):
         payload = {
-            "schema_version": "lx0609-rescue-content-v2",
+            "schema_version": "lx0609-rescue-content-v3",
             "documents": [{"document_ref": ref, "rescue_occurred": occ, "fields": absent_fields}],
         }
         llm = FakeLLM(payload)
@@ -823,17 +914,17 @@ def test_v2_not_occurred_and_unknown_never_emit_missing_even_if_fields_say_absen
         assert _facts(result)["missing_fields"] == []
 
 
-def test_v2_actual_rescue_failed_outcome_is_not_blocked_and_evaluates_completeness():
+def test_v3_actual_rescue_failed_outcome_is_not_blocked_and_evaluates_completeness():
     body = "已实施抢救，抢救无效。"
     session = _session([_row("R-FAIL-OUTCOME", body=body)])
     ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
     fields = {k: {"state": "absent", "start": 0, "end": len(body), "quote": None} for k in RESCUE_CONTENT_FIELDS}
     fields["rescue_outcome"] = {"state": "present", "start": body.index("抢救无效"), "end": body.index("抢救无效") + 4, "quote": "抢救无效"}
     payload = {
-        "schema_version": "lx0609-rescue-content-v2",
+        "schema_version": "lx0609-rescue-content-v3",
         "documents": [{
             "document_ref": ref,
-            "rescue_occurred": {"status": "occurred", "evidence": {"start": 0, "end": 5, "quote": "已实施抢救"}},
+            "rescue_occurred": {"status": "occurred", "evidence_sentence_ids": ["D1-S1"]},
             "fields": fields,
         }],
     }

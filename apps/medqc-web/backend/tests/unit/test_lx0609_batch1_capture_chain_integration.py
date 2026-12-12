@@ -67,6 +67,7 @@ from app.services.luxian_0609.native_extended_document_execution import (
 )
 from app.services.luxian_0609.rescue_record_completeness import (
     RESCUE_COMPLETENESS_RULE_ID as RULE_090102,
+    _eligible_body_sentence_spans,
 )
 from app.services.luxian_0609_result_aggregator import (
     CANONICAL_RESULT_DELIVERY_MODE,
@@ -285,22 +286,42 @@ class _StubDCLLM:
         }
 
 
-def _build_rescue_occurrence(body: str, spec: tuple[str, str | None] | None) -> dict[str, Any]:
+def _sentence_id_for_body(body: str, fragment: str | None = None, *, doc_index: int = 1) -> str | None:
+    spans = _eligible_body_sentence_spans(body)
+    if not spans:
+        return None
+    if fragment is not None:
+        for sent_index, (_, _, text) in enumerate(spans, start=1):
+            if fragment in text:
+                return f"D{doc_index}-S{sent_index}"
+    for key in ("rescue_measures", "condition_change", "rescue_outcome"):
+        snippet = RESCUE_SNIPPETS[key]
+        for sent_index, (_, _, text) in enumerate(spans, start=1):
+            if snippet in text:
+                return f"D{doc_index}-S{sent_index}"
+    return f"D{doc_index}-S1"
+
+
+def _build_rescue_occurrence(
+    body: str,
+    spec: tuple[str, str | None] | None,
+    *,
+    doc_index: int = 1,
+) -> dict[str, Any]:
     if spec is not None:
-        status, quote = spec
+        status, fragment = spec
         if status == "unknown":
-            return {"status": "unknown", "evidence": {"start": None, "end": None, "quote": None}}
-        if status == "not_occurred" and quote is None:
-            return {"status": "not_occurred", "evidence": {"start": 0, "end": len(body), "quote": None}}
-        assert quote is not None
-        start = body.index(quote) if quote in body else 0
-        return {"status": status, "evidence": {"start": start, "end": start + len(quote), "quote": quote}}
+            return {"status": "unknown", "evidence_sentence_ids": []}
+        if status == "not_occurred" and fragment is None:
+            return {"status": "not_occurred", "evidence_sentence_ids": []}
+        sid = _sentence_id_for_body(body, fragment, doc_index=doc_index)
+        return {"status": status, "evidence_sentence_ids": [sid] if sid else []}
     for key in ("rescue_measures", "condition_change", "rescue_outcome"):
         snippet = RESCUE_SNIPPETS[key]
         if snippet in body:
-            start = body.index(snippet)
-            return {"status": "occurred", "evidence": {"start": start, "end": start + len(snippet), "quote": snippet}}
-    return {"status": "unknown", "evidence": {"start": None, "end": None, "quote": None}}
+            sid = _sentence_id_for_body(body, snippet, doc_index=doc_index)
+            return {"status": "occurred", "evidence_sentence_ids": [sid] if sid else []}
+    return {"status": "unknown", "evidence_sentence_ids": []}
 
 
 class _StubRescueLLM:
@@ -328,12 +349,14 @@ class _StubRescueLLM:
             doc_rows = materials.document_rows("rescue_record", snapshot=snapshot)
         except Exception:
             doc_rows = ()
+        candidate_index = 0
         for ref, row in doc_rows:
             body = row.get("record_content") or ""
             doc_id = str(row.get("document_id") or "").strip()
-            if not body.strip() or not doc_id:
+            if not body.strip() or not doc_id or not _eligible_body_sentence_spans(body):
                 continue
-            occurrence = _build_rescue_occurrence(body, occurred_map.get(doc_id))
+            candidate_index += 1
+            occurrence = _build_rescue_occurrence(body, occurred_map.get(doc_id), doc_index=candidate_index)
             fields = {}
             for key, quote in RESCUE_SNIPPETS.items():
                 if key in missing_map.get(doc_id, ()):
@@ -344,7 +367,7 @@ class _StubRescueLLM:
                 else:
                     fields[key] = {"state": "absent", "start": 0, "end": len(body), "quote": None}
             items.append({"document_ref": ref, "rescue_occurred": occurrence, "fields": fields})
-        self.payload = {"schema_version": "lx0609-rescue-content-v2", "documents": items}
+        self.payload = {"schema_version": "lx0609-rescue-content-v3", "documents": items}
 
     def supports_strict_json_schema(self) -> bool:
         return True
@@ -575,7 +598,7 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
         rescue_missing_by_id={"R-INT-DEF": ("participant_titles",)},
         rescue_occurred_by_id={"R-INT-DEF": ("occurred", RESCUE_SNIPPETS["rescue_measures"])},
     )
-    assert res_defect["raw"].evaluator_version == "lx0609-rescue-content-v2"
+    assert res_defect["raw"].evaluator_version == "lx0609-rescue-content-v3"
     assert len(res_defect["raw"].positive_document_refs) == 1
     assert res_defect["reduced"].final_state.value == "non_compliant"
     assert res_defect["envelope"]["status"] == "non_compliant"
@@ -750,11 +773,13 @@ async def test_integration_090102_valid_defect_compliant_and_safety_scenarios():
     assert res_empty_body["envelope"]["status"] == "data_gap"
     assert res_empty_body["llm_call_count"] == 0
 
-    # 10. 模型超时、非法 JSON 与伪造引文保护
+    # 10. 模型超时、非法 JSON、旧版 v1/v2 与 v3 非法 sentence_id 保护
     for fail_kw in (
         {"llm_fail": True},
         {"llm_invalid_json": True},
         {"raw_rescue_payload": {"schema_version": "lx0609-rescue-content-v1", "documents": []}},
+        {"raw_rescue_payload": {"schema_version": "lx0609-rescue-content-v2", "documents": []}},
+        {"raw_rescue_payload": {"schema_version": "lx0609-rescue-content-v3", "documents": []}},
     ):
         res_llm_err = await _run_production_capture_chain(
             rule_id=RULE_090102,
