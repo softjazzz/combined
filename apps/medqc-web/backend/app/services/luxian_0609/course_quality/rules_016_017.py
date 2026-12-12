@@ -19,6 +19,10 @@ from ..decision_model import (
 )
 from ..evidence_material import Luxian0609EvidenceMaterialStore
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
+from ..positive_evidence_admission import (
+    document_content_integrity_issue,
+    is_template_or_non_clinical_text,
+)
 from ..source_evidence_reader import authoritative_document_time_value
 from .shared import (
     DATE_PATTERN as _DATE_PATTERN,
@@ -87,22 +91,9 @@ _RULE_016_UNRESOLVED_HEADING = re.compile(
     r"[ \t]*(?=[\r\n]|$)"
     r"|(?:^|[\r\n])[ \t]*[\u4e00-\u9fff]{2,12}[ \t]*(?=[\r\n]+[ \t]*\S)"
 )
-_RULE_016_SECTION_PLACEHOLDER = re.compile(
-    r"^(?:"
-    r"(?:请|待|未|暂未)(?:填写|输入|补充|完善|录入|记录|提供|描述)"
-    r"(?:的|相关|具体|详细|此项|本项|以上|病历|临床|现病史|病例特点|内容|信息|资料|记录|情况|描述|文字|文本|项目|模板)*"
-    r"|(?:暂无|尚无|无)(?:相关|具体|详细|明确|可提供|有效|此项|本项|病历|临床|现病史|病例特点)?"
-    r"(?:内容|信息|资料|记录|情况|描述|文字|文本|项目|模板)?"
-    r"|空模板|模板|空白|略|同上|同前|不详|(?:详)?见(?:入院记录|首次病程|病历|首页|上文|前文)|null|none|na"
-    r")$",
-    re.IGNORECASE,
-)
-
-
 def _is_rule_016_placeholder_section(value: str) -> bool:
-    """统一识别 016 结构化栏目与正文提取栏目的模板占位提示词。"""
-    compact = re.sub(r"[\W_]+", "", value)
-    return not compact or bool(_RULE_016_SECTION_PLACEHOLDER.fullmatch(compact))
+    """统一识别 016 结构化栏目与正文提取栏目的模板提示、字段标签与非临床占位内容。"""
+    return is_template_or_non_clinical_text(value)
 
 
 def _first_course_body_text(row: Mapping[str, Any]) -> str:
@@ -224,6 +215,10 @@ def _rule_016_frozen_sections(
             return None
         value = _clean(row.get(field))
         if not value:
+            if document_content_integrity_issue(
+                row, texts=(row.get("record_content"),), uses_full_body=True
+            ):
+                return None
             additional_headings = _RULE_016_ADMISSION_HEADINGS if source_key == "admission_record" else ()
             sections = [
                 text for heading, text in explicit_sections(
@@ -234,13 +229,17 @@ def _rule_016_frozen_sections(
                 return None
             value = sections[0]
             if (
-                not substantive_body({field: value})
+                document_content_integrity_issue(row, texts=(value,), uses_full_body=True)
+                or not substantive_body({field: value})
                 or _RULE_016_UNRESOLVED_HEADING.search(value)
                 or _is_rule_016_placeholder_section(value)
             ):
                 return None
         elif (
-            not substantive_body({field: value})
+            document_content_integrity_issue(
+                row, texts=(value,), uses_full_body=False, field_name=field
+            )
+            or not substantive_body({field: value})
             or _is_rule_016_placeholder_section(value)
         ):
             return None
@@ -257,12 +256,18 @@ def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
         for row in _source_rows(documents, "admission_record")
         if (text := _clean(row.get("history_of_present_illness")))
         and not _is_rule_016_placeholder_section(text)
+        and not document_content_integrity_issue(
+            row, texts=(text,), uses_full_body=False, field_name="history_of_present_illness"
+        )
     )
     first_course_texts = tuple(
         text
         for row in _source_rows(documents, "first_course_record")
         if (text := _clean(row.get("case_characteristic")))
         and not _is_rule_016_placeholder_section(text)
+        and not document_content_integrity_issue(
+            row, texts=(text,), uses_full_body=False, field_name="case_characteristic"
+        )
     )
     if not admission_texts or not first_course_texts:
         return None

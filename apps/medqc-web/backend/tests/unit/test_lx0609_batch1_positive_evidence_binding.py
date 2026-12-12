@@ -1112,7 +1112,18 @@ async def test_forged_or_cross_visit_positive_document_ref_is_rejected_by_bindin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placeholder", ["请输入病历内容", "暂无相关资料", "请填写相关内容"])
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        "请输入病历内容",
+        "暂无相关资料",
+        "请填写相关内容",
+        "请在此输入病历内容",
+        "此处填写现病史",
+        "暂无相关病历资料",
+        "记录内容待补充",
+    ],
+)
 @pytest.mark.parametrize("via_body", [False, True])
 async def test_p1_1_120101_template_placeholders_never_produce_copy_defect(placeholder, via_body):
     """P1-1：结构化栏目与正文提取栏目的相同模板占位文本，在 cdm-auto-v1 下必须保持 data_gap。"""
@@ -1277,4 +1288,157 @@ async def test_p1_5_080105_duplicate_event_id_and_multi_version_discharge_are_bl
     assert raw2.positive_document_refs == ()
     assert red2.final_state.value == "data_gap"
     assert red2.reason_code == "source_readiness_unproven"
+    assert env2["status"] == "data_gap"
+
+
+# ===========================================================================
+# 6. Codex PR #182 第二轮复审 4 项 P1 永久反例与正对照回归
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,event_source,event_row",
+    [
+        (
+            "surgery_cancelled_text",
+            "surgery_record",
+            {"document_id": "SURG-CAN", "surgery_name": "腹腔镜胆囊切除术", "record_content": "手术已取消，未行手术。"},
+        ),
+        (
+            "surgery_label_none_text",
+            "surgery_record",
+            {"document_id": "SURG-LBL-NONE", "record_content": "手术名称：无。"},
+        ),
+        (
+            "surgery_cancelled_status",
+            "surgery_record",
+            {"document_id": "SURG-ST-CAN", "surgery_name": "腹腔镜胆囊切除术", "surgery_status": "已取消", "record_content": "拟行腹腔镜胆囊切除术。"},
+        ),
+        (
+            "rescue_not_performed_text",
+            "rescue_record",
+            {"document_id": "RES-NO", "record_content": "未进行抢救。"},
+        ),
+        (
+            "bloodtrans_not_performed_text",
+            "bloodtrans_record",
+            {"document_id": "BT-NO", "record_content": "未输血。"},
+        ),
+        (
+            "pathology_report_not_yet_issued",
+            "pathology_exam_report",
+            {"pathology_id": "PATH-PEND", "diagnosis": "报告尚未出具。", "record_content": "报告尚未出具。"},
+        ),
+    ],
+)
+async def test_r2_p1_1_080105_cancelled_negated_or_pending_events_never_prove_defect(
+    case_name, event_source, event_row
+):
+    """二轮 P1-1：已取消、明确未发生或报告尚未出具的事件记录，不得作为出院记录漏写重要事件的确定问题依据。"""
+    discharge = {"document_id": "DIS-R2-1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == (), case_name
+    assert reduced.final_state.value == "data_gap", case_name
+    assert reduced.reason_code == "source_readiness_unproven", case_name
+    assert envelope["status"] == "data_gap", case_name
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_080105_real_surgery_mentioning_no_prior_surgery_or_no_transfusion_remains_valid():
+    """二轮 P1-1 正对照：真实手术记录提及“既往无手术史”“术中未输血”时，不应被误判为取消/未手术。"""
+    discharge = {"document_id": "DIS-REAL-S", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    real_surgery = {
+        "document_id": "SURG-REAL-1",
+        "surgery_name": "腹腔镜胆囊切除术",
+        "surgery_process": "患者既往无手术史。今日在全麻下行腹腔镜胆囊切除术，术中未输血，术后安返病房。",
+        "record_content": "患者既往无手术史。今日在全麻下行腹腔镜胆囊切除术，术中未输血，术后安返病房。",
+    }
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], "surgery_record": [real_surgery]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert len(raw.positive_document_refs) == 2
+    assert reduced.final_state.value == "non_compliant"
+    assert envelope["status"] == "non_compliant"
+    assert len(envelope["evidence"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["请输入病历内容", "请在此处填写抢救记录"])
+async def test_r2_p1_3_090102_template_prompt_rescue_body_is_data_gap_not_six_missing(body):
+    """二轮 P1-3：抢救记录仅有模板填写提示语时，不得调用模型或输出缺少全部六项内容。"""
+    _snap, _mat, raw, reduced, _can, envelope = await _run_090102(
+        rescue_rows=[_rescue_row("RES-TEMPLATE", body=body)],
+        order_rows=[],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == ()
+    assert reduced.final_state.value == "data_gap"
+    assert reduced.reason_code == "required_field_missing"
+    assert envelope["status"] == "data_gap"
+    assert "缺少" not in str(envelope.get("conclusion") or "")
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_4_120101_single_doc_truncated_structured_or_body_stays_data_gap():
+    """二轮 P1-4：来源查询完整但单篇结构化栏目或正文含截断标记/标志时，12-01-01 不得判复制病历。"""
+    truncated_text = f"{COPY_TEXT}[截断]"
+    _s1, _m1, raw1, red1, _c1, env1 = await _run_120101(
+        admission_rows=[{"document_id": "A-TR1", "history_of_present_illness": truncated_text, "record_content": truncated_text}],
+        first_course_rows=[{"document_id": "F-TR1", "case_characteristic": truncated_text, "record_content": truncated_text}],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw1.positive_document_refs == ()
+    assert red1.final_state.value == "data_gap"
+    assert env1["status"] == "data_gap"
+
+    _s2, _m2, raw2, red2, _c2, env2 = await _run_120101(
+        admission_rows=[{"document_id": "A-TR2", "history_of_present_illness": "", "record_content": f"现病史：{COPY_TEXT}", "content_truncated": True}],
+        first_course_rows=[{"document_id": "F-TR2", "case_characteristic": "", "record_content": f"病例特点：{COPY_TEXT}"}],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw2.positive_document_refs == ()
+    assert red2.final_state.value == "data_gap"
+    assert env2["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_4_080105_single_doc_truncated_discharge_or_event_stays_data_gap():
+    """二轮 P1-4：来源查询完整但单篇出院记录正文截断（含 [截断] 且 content_truncated=True）或事件截断时，必须待核。"""
+    trunc_discharge = {
+        "document_id": "DIS-TRUNC-1",
+        "treatment_course": f"{DC_TEXT}[截断]",
+        "record_content": f"诊疗经过：{DC_TEXT}[截断]",
+        "content_truncated": True,
+    }
+    _s1, _m1, raw1, red1, _c1, env1 = await _run_080105(
+        rows_by_source={"discharge_record": [trunc_discharge]},
+        llm_payload=_dc_payload(missing_by_doc={1: "outcome"}),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw1.positive_document_refs == ()
+    assert red1.final_state.value == "data_gap"
+    assert red1.reason_code == "source_truncated"
+    assert env1["status"] == "data_gap"
+
+    full_discharge = {"document_id": "DIS-OK-T", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    trunc_surgery = {
+        "document_id": "SURG-TRUNC-1",
+        "surgery_name": DC_SURGERY,
+        "record_content": f"{DC_SURGERY}[内容截断]",
+        "content_truncated": True,
+    }
+    _s2, _m2, raw2, red2, _c2, env2 = await _run_080105(
+        rows_by_source={"discharge_record": [full_discharge], "surgery_record": [trunc_surgery]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw2.positive_document_refs == ()
+    assert red2.final_state.value == "data_gap"
     assert env2["status"] == "data_gap"

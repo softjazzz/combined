@@ -21,6 +21,11 @@ from .decision_model import ApplicabilityState, EvidenceState, QcDirection, Rule
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .native_execution import NativeExecutionResult, build_luxian_0609_native_result
+from .positive_evidence_admission import (
+    document_content_integrity_issue,
+    is_template_or_non_clinical_text,
+    row_has_non_occurred_status,
+)
 from .source_evidence_reader import CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY
 from .structured_output import structured_output_kwargs, unwrap_complete_json_fence
 
@@ -95,14 +100,15 @@ def _body_scope(row: Mapping[str, Any], body: str) -> str:
     # 来源按批准字段 SELECT 原文，不从摘要、content 等范围不明的别名补全文书。
     if not isinstance(row.get("record_content"), str):
         return "body_unavailable"
-    if any(row.get(key) is True for key in ("truncated", "content_truncated", "record_content_truncated")):
-        return "body_truncated"
-    if row.get("content_complete") is False or row.get("record_content_complete") is False:
+    if row_has_non_occurred_status(row):
         return "body_scope_unproven"
-    if any(marker in body for marker in ("[截断]", "[内容截断]", "[truncated]")):
-        return "body_truncated"
+    integrity_issue = document_content_integrity_issue(row, texts=(body,), uses_full_body=True)
+    if integrity_issue:
+        return integrity_issue
     if len(body) > MAX_BODY_CHARS:
         return "body_limit_exceeded"
+    if is_template_or_non_clinical_text(body):
+        return "blank_or_placeholder"
     remainder = _TEMPLATE_LABELS.sub("", body)
     remainder = _PLACEHOLDERS.sub("", remainder)
     remainder = re.sub(r"[\W\d_]+", "", remainder)
