@@ -4860,7 +4860,7 @@ async def test_052_mature_missing_disposition_stays_non_compliant_while_053_is_u
     )
 
     assert [(item.final_state, item.reason_code) for item in reduced] == [
-        (CustomerFinalState.NON_COMPLIANT, "threshold_exceeded"),
+        (CustomerFinalState.NON_COMPLIANT, "required_document_missing"),
         (CustomerFinalState.NON_COMPLIANT, "required_document_missing"),
     ]
 
@@ -5097,7 +5097,7 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "threshold_exceeded",
+        "required_document_missing",
         "required_document_missing",
     ]
     expected_event_results = {
@@ -5300,7 +5300,7 @@ async def test_critical_value_report_id_overrides_shared_test_id_for_association
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "threshold_exceeded",
+        "required_document_missing",
         "required_document_missing",
     ]
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
@@ -5796,7 +5796,7 @@ async def test_critical_value_detail_gap_only_projects_confirmed_master_fact_ref
             },
             frozenset(),
             (CustomerFinalState.NON_COMPLIANT, CustomerFinalState.NON_COMPLIANT),
-            ("threshold_exceeded", "required_document_missing"),
+            ("required_document_missing", "required_document_missing"),
         ),
         (
             {
@@ -5887,7 +5887,7 @@ async def test_critical_value_rules_recognize_all_existing_text_markers(
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "threshold_exceeded",
+        "required_document_missing",
         "required_document_missing",
     ]
     display = dict(result.customer_display_facts)

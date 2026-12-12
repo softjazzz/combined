@@ -3834,6 +3834,8 @@ def customer_finding_from_controlled_facts(
             source_label = {
                 "labtest_item_report": "检验结果明细",
                 "crisis_value_record": "危急值处置记录",
+                "daily_course_record": "日常病程记录",
+                "senior_course_record": "上级医师查房记录",
             }.get(str(facts.get("missing_source")), "核对资料")
             return f"当前{source_label}未能完整读取，暂无法核对危急值报告与对应处置记录。"
         if kind == "critical_value_report_time_conflict":
@@ -5169,6 +5171,30 @@ def handbook_customer_message(
                 "",
             )
         if normalized_status == "data_gap":
+            event_results = [
+                item for item in facts.get("event_results", ())
+                if isinstance(item, Mapping)
+            ]
+            present_count = sum(
+                1 for item in event_results
+                if item.get("event_status") == "compliant"
+                and item.get("issue_kind") == "report_present"
+            )
+            if normalized_rule_id == "LX0609-06-01-03" and present_count > 0:
+                return (
+                    f"已找到 {present_count} 份正式{label}报告，但当前无法完整确认{label}报告是否齐全。",
+                    "已核对当前可读取的正式报告，但缺少可列全本次住院已执行检查的主记录、主记录未涵盖全部报告对应检查，或存在关联与同步完整性缺口；这不等同于临床漏报告。",
+                    "请先核对源系统检查主记录、报告、业务键及同步链路，资料完整后重新质控；不得据此补写未核实的报告。",
+                )
+            if (
+                normalized_rule_id == "LX0609-06-01-03"
+                and facts.get("review_scope_complete") is False
+            ):
+                return (
+                    f"当前无法完整确认{label}报告是否齐全。",
+                    "当前可列全已执行检查的主记录、报告、业务键或同步完整性尚不完整；这不等同于临床漏报告。",
+                    "请先核对源系统检查主记录、报告、业务键及同步链路，资料完整后重新质控；不得据此补写未核实的报告。",
+                )
             return (
                 f"当前无法完整确认{label}报告是否齐全。",
                 "已按业务键核对检查主记录与报告，但存在关联、正文可读性或同步完整性缺口；这不等同于临床漏报告。",
@@ -5543,6 +5569,9 @@ def render_luxian_0609_customer_result(
             elif failure_kind == "surgeon_not_in_preop_discussion":
                 findings = "已找到同台术前讨论记录，但术者未参加"
                 evidence = "已确认实施手术并找到同台术前讨论记录，核实同台文书未见以紧急抢救生命为目的的依据，但术者未在讨论参加人员中。"
+        if decision.rule_id == "LX0609-06-04-01":
+            if decision.reason_code == "threshold_exceeded":
+                evidence = "检验结果带 PL/PH 危急值标志，已核对处置来源范围，首次有效处置时间超过报告后 6 小时时限。"
         if decision.rule_id == "LX0609-01-01-02":
             findings = _lx018_criterion_finding(decision.criterion_results) or findings
             evidence = "已分别核对主诉字数及主诉与入院第一诊断的诊断指向。"

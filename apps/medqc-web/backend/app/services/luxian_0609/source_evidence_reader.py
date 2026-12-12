@@ -724,6 +724,8 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "crisis_value_record": (
         "document_id",
+        "report_id",
+        "test_id",
         "document_title",
         *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
         "record_datetime",
