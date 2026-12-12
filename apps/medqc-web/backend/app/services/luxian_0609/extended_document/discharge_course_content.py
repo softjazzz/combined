@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import asyncio
+import re
 from typing import Any, Mapping
 
 import jsonschema
@@ -14,6 +15,15 @@ from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from ..positive_evidence_admission import (
+    DISCHARGE_COURSE_NARRATIVE_FIELDS,
+    count_source_business_identities,
+    document_content_integrity_issue,
+    document_validity_issue,
+    has_unique_business_identity,
+    is_discharge_course_empty_or_template_shell,
+    row_has_substantive_clinical_fields,
+)
 from ..structured_output import structured_output_kwargs
 
 RULE_ID = "LX0609-08-01-05"
@@ -54,6 +64,7 @@ class CourseOutcome:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    positive_refs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.facts is None:
@@ -154,8 +165,94 @@ def _derived_discharge_diagnoses_from_parents(
     )
 
 
-async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, llm_client: Any) -> CourseOutcome:
-    docs, refs = [], []
+_BLOCKED_SCOPE_STATES = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "not_supplied"})
+
+
+def _source_scope_is_usable(materials: Any, source: str) -> bool:
+    if not hasattr(materials, "scope"):
+        return True
+    scope = materials.scope(source)
+    if scope is None:
+        return True
+    return scope.get("status") not in _BLOCKED_SCOPE_STATES
+
+
+def _positive_defect_refs(
+    *,
+    facts: Mapping[str, Any],
+    docs: list[dict[str, Any]],
+    refs: list[str],
+    bound_sources: set[str],
+    materials: Any,
+    is_empty_discharge_shell: Any = None,
+) -> tuple[str, ...]:
+    """仅对阶段 A 出院记录自身三项缺陷返回正向文书引用；阶段 C 存在任意缺失指控时 fail-closed。
+
+    原因：
+    1. 本 PR 不以正文关键词正则推定外部事件表（手术/抢救/输血/病理/转科/危急值）是否实际发生；
+    2. 现有 discharge_course_content 已发布事实与 customer_renderer 合同会将 facts.events 中所有
+       missing 匹配渲染进 findings 与判断依据，因此当阶段 A 与阶段 C 同时存在 missing 时，
+       必须整体 fail-closed，避免未经语义协议证实的阶段 C 事件混入确定问题或医生端文案。
+    """
+    if any(
+        match.get("state") == "missing"
+        for event in facts.get("events", ())
+        for match in event.get("matches", ())
+    ):
+        return ()
+    if not _source_scope_is_usable(materials, "discharge_record"):
+        return ()
+    if any(not _source_scope_is_usable(materials, source) for source in bound_sources):
+        return ()
+    refs_set = set(refs)
+    docs_by_index = {d["document_index"]: d for d in docs}
+    identity_counts = count_source_business_identities((d["source"], d["row"]) for d in docs)
+
+    def _valid_discharge(doc: Mapping[str, Any] | None) -> bool:
+        if doc is None or doc["source"] != "discharge_record":
+            return False
+        if doc["document_ref"] not in refs_set:
+            return False
+        if not _source_scope_is_usable(materials, "discharge_record"):
+            return False
+        row = doc["row"]
+        if document_validity_issue(row):
+            return False
+        raw_discharge_texts = tuple(
+            row.get(field) for field in DISCHARGE_COURSE_NARRATIVE_FIELDS if row.get(field)
+        )
+        if document_content_integrity_issue(
+            row,
+            texts=raw_discharge_texts,
+            uses_full_body=True,
+        ):
+            return False
+        if is_discharge_course_empty_or_template_shell(row):
+            return False
+        if callable(is_empty_discharge_shell) and is_empty_discharge_shell(row):
+            return False
+        if not row_has_substantive_clinical_fields(row, DISCHARGE_COURSE_NARRATIVE_FIELDS):
+            return False
+        return has_unique_business_identity("discharge_record", row, identity_counts)
+
+    positive: list[str] = []
+    for check in facts.get("checks", ()):
+        if check.get("state") == "missing":
+            discharge_doc = docs_by_index.get(check.get("document_index"))
+            if not _valid_discharge(discharge_doc):
+                return ()
+            positive.append(discharge_doc["document_ref"])
+    return tuple(dict.fromkeys(positive))
+
+
+async def evaluate_discharge_course_content(
+    *,
+    snapshot: Any,
+    materials: Any,
+    llm_client: Any,
+    is_empty_discharge_shell: Any = None,
+) -> CourseOutcome:
+    docs, refs, bound_sources = [], [], set()
     try:
         discharge_rows = materials.document_rows("discharge_record", snapshot=snapshot)
         if not discharge_rows:
@@ -189,17 +286,40 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                 text = redact_luxian_0609_patient_privacy(_text(row, source))
                 if not text.strip():
                     return CourseOutcome("data_gap", "source_readiness_unproven")
+                if source == "discharge_record":
+                    if document_validity_issue(row):
+                        return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
+                    raw_discharge_texts = tuple(
+                        row.get(field) for field in DISCHARGE_COURSE_NARRATIVE_FIELDS if row.get(field)
+                    )
+                    integrity_issue = document_content_integrity_issue(
+                        row,
+                        texts=raw_discharge_texts,
+                        uses_full_body=True,
+                    )
+                    if integrity_issue == "body_truncated":
+                        return CourseOutcome("data_gap", "source_truncated", tuple(refs))
+                    if integrity_issue:
+                        return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
                 if not derived_from_discharge:
                     refs.append(ref)
+                    bound_sources.add(source)
                 docs.append({"document_index": len(docs) + 1, "source": source,
                              **({"parent_document_index": parent} if parent is not None else {}),
-                             "document_ref": ref, "text": text})
+                             "document_ref": ref, "text": text, "row": row})
     except EvidenceMaterialTruncated:
         return CourseOutcome("data_gap", "source_truncated")
     except (EvidenceMaterialUnavailable, ValueError):
         return CourseOutcome("data_gap", "source_unavailable")
     if len(docs) > MAX_DOCUMENTS or sum(len(d["text"]) for d in docs) > MAX_INPUT_CHARS:
         return CourseOutcome("data_gap", "source_truncated", tuple(refs))
+    discharge_docs = [d for d in docs if d["source"] == "discharge_record"]
+    if discharge_docs and all(
+        is_discharge_course_empty_or_template_shell(d["row"])
+        or (callable(is_empty_discharge_shell) and is_empty_discharge_shell(d["row"]))
+        for d in discharge_docs
+    ):
+        return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
     if llm_client is None:
         return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
     metrics = dict(llm_call_count=0, prompt_tokens=0, completion_tokens=0, total_tokens=0, api_time=0.0)
@@ -294,4 +414,16 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     state = content_state(facts)
     reason = {"compliant": "requirement_satisfied", "non_compliant": "requirement_violated",
               "data_gap": "source_readiness_unproven"}[state]
-    return CourseOutcome(state, reason, tuple(refs), facts, **metrics)
+    positive_refs = (
+        _positive_defect_refs(
+            facts=facts,
+            docs=docs,
+            refs=refs,
+            bound_sources=bound_sources,
+            materials=materials,
+            is_empty_discharge_shell=is_empty_discharge_shell,
+        )
+        if state == "non_compliant"
+        else ()
+    )
+    return CourseOutcome(state, reason, tuple(refs), facts, positive_refs=positive_refs, **metrics)
