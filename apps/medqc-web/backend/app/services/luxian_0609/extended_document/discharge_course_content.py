@@ -16,11 +16,13 @@ from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from ..positive_evidence_admission import (
+    DISCHARGE_COURSE_NARRATIVE_FIELDS,
     count_source_business_identities,
     document_content_integrity_issue,
-    has_substantive_clinical_content,
+    document_validity_issue,
     has_unique_business_identity,
-    row_has_non_occurred_status,
+    is_discharge_course_empty_or_template_shell,
+    row_has_substantive_clinical_fields,
     verify_positive_clinical_event,
 )
 from ..structured_output import structured_output_kwargs
@@ -200,17 +202,22 @@ def _positive_defect_refs(
         if not _source_scope_is_usable(materials, "discharge_record"):
             return False
         row = doc["row"]
-        if row_has_non_occurred_status(row):
+        if document_validity_issue(row):
             return False
+        raw_discharge_texts = tuple(
+            row.get(field) for field in DISCHARGE_COURSE_NARRATIVE_FIELDS if row.get(field)
+        )
         if document_content_integrity_issue(
             row,
-            texts=(doc["text"], row.get("record_content"), row.get("treatment_course")),
+            texts=raw_discharge_texts,
             uses_full_body=True,
         ):
             return False
+        if is_discharge_course_empty_or_template_shell(row):
+            return False
         if callable(is_empty_discharge_shell) and is_empty_discharge_shell(row):
             return False
-        if not has_substantive_clinical_content(doc["text"]):
+        if not row_has_substantive_clinical_fields(row, DISCHARGE_COURSE_NARRATIVE_FIELDS):
             return False
         return has_unique_business_identity("discharge_record", row, identity_counts)
 
@@ -287,9 +294,14 @@ async def evaluate_discharge_course_content(
                 if not text.strip():
                     return CourseOutcome("data_gap", "source_readiness_unproven")
                 if source == "discharge_record":
+                    if document_validity_issue(row):
+                        return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
+                    raw_discharge_texts = tuple(
+                        row.get(field) for field in DISCHARGE_COURSE_NARRATIVE_FIELDS if row.get(field)
+                    )
                     integrity_issue = document_content_integrity_issue(
                         row,
-                        texts=(text, row.get("record_content"), row.get("treatment_course")),
+                        texts=raw_discharge_texts,
                         uses_full_body=True,
                     )
                     if integrity_issue == "body_truncated":
@@ -308,6 +320,13 @@ async def evaluate_discharge_course_content(
         return CourseOutcome("data_gap", "source_unavailable")
     if len(docs) > MAX_DOCUMENTS or sum(len(d["text"]) for d in docs) > MAX_INPUT_CHARS:
         return CourseOutcome("data_gap", "source_truncated", tuple(refs))
+    discharge_docs = [d for d in docs if d["source"] == "discharge_record"]
+    if discharge_docs and all(
+        is_discharge_course_empty_or_template_shell(d["row"])
+        or (callable(is_empty_discharge_shell) and is_empty_discharge_shell(d["row"]))
+        for d in discharge_docs
+    ):
+        return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
     if llm_client is None:
         return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
     metrics = dict(llm_call_count=0, prompt_tokens=0, completion_tokens=0, total_tokens=0, api_time=0.0)

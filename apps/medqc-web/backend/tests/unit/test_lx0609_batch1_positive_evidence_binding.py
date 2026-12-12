@@ -62,6 +62,10 @@ from app.services.luxian_0609.native_extended_document_execution import (
 from app.services.luxian_0609.native_tumor_pathology_execution import (
     execute_luxian_0609_native_tumor_pathology_rules,
 )
+from app.services.luxian_0609.positive_evidence_admission import (
+    assess_positive_clinical_event,
+    document_validity_issue,
+)
 from app.services.luxian_0609.rescue_record_completeness import (
     RESCUE_COMPLETENESS_RULE_ID as RULE_090102,
     RESCUE_CONTENT_FIELDS,
@@ -317,7 +321,13 @@ def _rescue_llm_payload(snapshot, materials, *, missing_by_id: Mapping[str, Sequ
             id_counts[doc_id] = id_counts.get(doc_id, 0) + 1
     for ref, row in doc_rows:
         body = row.get("record_content") or ""
-        if not body.strip() or row.get("content_truncated") or row.get("content_complete") is False:
+        if (
+            not body.strip()
+            or row.get("content_truncated")
+            or row.get("content_complete") is False
+            or document_validity_issue(row)
+            or assess_positive_clinical_event("rescue_record", row).state != "occurred"
+        ):
             continue
         doc_id = str(row.get("document_id") or "").strip()
         if not doc_id or id_counts.get(doc_id) != 1:
@@ -338,11 +348,13 @@ def _rescue_llm_payload(snapshot, materials, *, missing_by_id: Mapping[str, Sequ
 class _RescueStubLLM:
     def __init__(self, payload: Mapping[str, Any]):
         self.payload = payload
+        self.calls: list[str] = []
 
     def supports_strict_json_schema(self) -> bool:
         return True
 
-    async def generate(self, _prompt: str, **_kwargs) -> dict[str, Any]:
+    async def generate(self, prompt: str, **_kwargs) -> dict[str, Any]:
+        self.calls.append(prompt)
         return {
             "content": json.dumps(self.payload, ensure_ascii=False),
             "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
@@ -359,6 +371,7 @@ async def _run_090102(
     status_overrides: Mapping[str, str] | None = None,
     truncated_sources: frozenset[str] = frozenset(),
     unavailable_sources: frozenset[str] = frozenset(),
+    metrics_out: dict[str, Any] | None = None,
 ):
     sources = ("rescue_record", RESCUE_ORDER_KEY)
     rows_by_source = {"rescue_record": list(rescue_rows), RESCUE_ORDER_KEY: list(order_rows)}
@@ -389,6 +402,13 @@ async def _run_090102(
             customer_display_facts=dict(executed.customer_display_facts),
             snapshot=snapshot,
             materials=materials,
+        )
+    if metrics_out is not None:
+        metrics_out.update(
+            llm_call_count=executed.llm_call_count,
+            stub_calls=len(llm.calls),
+            scopes=scopes,
+            consumed_sources=tuple(obs.source_key for obs in snapshot.observations),
         )
     return snapshot, materials, raw, reduced, canonical, envelope
 
@@ -562,11 +582,13 @@ def _dc_payload(
 class _DCStubLLM:
     def __init__(self, payloads: Mapping[str, Any]):
         self.payloads = payloads
+        self.calls: list[str] = []
 
     def supports_strict_json_schema(self) -> bool:
         return True
 
     async def generate(self, prompt: str, **_kwargs) -> dict[str, Any]:
+        self.calls.append(prompt)
         stage = prompt.splitlines()[0][-1]
         return {
             "content": json.dumps(self.payloads[stage], ensure_ascii=False),
@@ -583,6 +605,7 @@ async def _run_080105(
     status_overrides: Mapping[str, str] | None = None,
     truncated_sources: frozenset[str] = frozenset(),
     unavailable_sources: frozenset[str] = frozenset(),
+    metrics_out: dict[str, Any] | None = None,
 ):
     all_sources = tuple(dict.fromkeys((*DC_SOURCES, "death_record", "inpat_registration")))
     snapshot, materials, scopes = _build_session(
@@ -609,6 +632,13 @@ async def _run_080105(
             customer_display_facts=dict(executed.customer_display_facts),
             snapshot=snapshot,
             materials=materials,
+        )
+    if metrics_out is not None:
+        metrics_out.update(
+            llm_call_count=executed.llm_call_count,
+            stub_calls=len(client.calls),
+            scopes=scopes,
+            consumed_sources=tuple(obs.source_key for obs in snapshot.observations),
         )
     return snapshot, materials, raw, reduced, canonical, envelope
 
@@ -661,9 +691,16 @@ async def test_080105_stage_a_missing_field_delivers_non_compliant(protocol_mode
 
 @pytest.mark.asyncio
 async def test_080105_stage_c_omitted_surgery_event_binds_both_discharge_and_event_refs():
-    """场景 2/3/14：阶段 C 已取得实际手术但出院记录未提及，positive_document_refs 同时绑定出院与手术文书。"""
+    """场景 2/3/14：阶段 C 已取得具备正向执行依据的实际手术但出院记录未提及，同时绑定出院与手术文书。"""
     discharge = {"document_id": "DIS-C1", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
-    surgery = {"document_id": "SURG-C1", "surgery_name": DC_SURGERY, "record_content": DC_SURGERY}
+    surgery = {
+        "document_id": "SURG-C1",
+        "surgery_name": DC_SURGERY,
+        "surgery_begin_time": "2026-12-02 09:00:00",
+        "surgery_end_time": "2026-12-02 10:20:00",
+        "surgery_process": "全麻下行腹腔镜胆囊切除术，术中见胆囊充血水肿，顺利切除胆囊，术毕安返病房。",
+        "record_content": "全麻下行腹腔镜胆囊切除术，术中见胆囊充血水肿，顺利切除胆囊，术毕安返病房。",
+    }
     snap, mat, raw, reduced, _can, envelope = await _run_080105(
         rows_by_source={"discharge_record": [discharge], "surgery_record": [surgery]},
         llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
@@ -833,6 +870,7 @@ async def _run_120101(
     status_overrides: Mapping[str, str] | None = None,
     truncated_sources: frozenset[str] = frozenset(),
     unavailable_sources: frozenset[str] = frozenset(),
+    metrics_out: dict[str, Any] | None = None,
 ):
     sources = ("admission_record", "first_course_record")
     rows_by_source = {
@@ -864,6 +902,13 @@ async def _run_120101(
             customer_display_facts=dict(executed.customer_display_facts),
             snapshot=snapshot,
             materials=materials,
+        )
+    if metrics_out is not None:
+        metrics_out.update(
+            llm_call_count=executed.llm_call_count,
+            stub_calls=0,
+            scopes=scopes,
+            consumed_sources=tuple(obs.source_key for obs in snapshot.observations),
         )
     return snapshot, materials, raw, reduced, canonical, envelope
 
@@ -1408,6 +1453,390 @@ async def test_r2_p1_4_120101_single_doc_truncated_structured_or_body_stays_data
     assert env2["status"] == "data_gap"
 
 
+# ===========================================================================
+# 7. Codex 第三轮独立复审 4 项 P1（12 个独立反例）永久回归 + 6 项正向对照 + 边界核验
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,event_source,event_row",
+    [
+        (
+            "CE01_surgery_refused_cancelled",
+            "surgery_record",
+            {"document_id": "S1", "surgery_name": "胆囊切除术", "record_content": "患者拒绝，取消原定手术。"},
+        ),
+        (
+            "CE02_surgery_planned_pending_consent",
+            "surgery_record",
+            {"document_id": "S1", "record_content": "拟明日行腹腔镜胆囊切除术，待家属签字。"},
+        ),
+        (
+            "CE03_rescue_family_refused_no_measures",
+            "rescue_record",
+            {"document_id": "S1", "record_content": "家属拒绝心肺复苏，未采取抢救措施。"},
+        ),
+        (
+            "CE04_bloodtrans_planned_not_started",
+            "bloodtrans_record",
+            {"document_id": "S1", "record_content": "计划输血，尚未开始。"},
+        ),
+        (
+            "CE05_pathology_result_pending",
+            "pathology_exam_report",
+            {"document_id": "S1", "pathology_id": "S1", "record_content": "病理结果待定。"},
+        ),
+    ],
+)
+async def test_r3_p1_1_codex_ce01_to_ce05_080105_non_occurred_events_stay_data_gap(
+    case_id, event_source, event_row
+):
+    """三轮 P1-1（反例 01-05）：取消/拒绝/计划/待定事件不得通过 positive_document_refs 输出漏写确定问题。"""
+    discharge = {"document_id": "D1", "record_content": DC_TEXT, "treatment_course": DC_TEXT}
+    metrics: dict[str, Any] = {}
+    snap, _mat, raw, reduced, canonical, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.qc_direction.value == "defect", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 2, case_id
+    assert event_source in metrics["consumed_sources"] and "discharge_record" in metrics["consumed_sources"], case_id
+    assert metrics["scopes"][event_source]["coverage"] == "unknown", case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert reduced.guard_origin_reason_code == "requirement_violated", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert envelope["reason_code"] == "source_readiness_unproven", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "出院记录未提及住院期间的" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 2, case_id
+    assert all(ref in snap.document_refs for ref in raw.fact_refs if ref in snap.document_refs), case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,template_val",
+    [
+        ("CE06_discharge_template_input_prompt", "请输入病历内容"),
+        ("CE07_discharge_template_no_data", "暂无相关病历资料"),
+        ("CE08_discharge_template_label_pending", "诊疗经过：待填写"),
+    ],
+)
+async def test_r3_p1_2_codex_ce06_to_ce08_080105_template_discharge_stops_before_llm(
+    case_id, template_val
+):
+    """三轮 P1-2（反例 06-08）：出院记录仅有模板提示词时，在模型调用前提前停止并返回 data_gap（0 次模型调用）。"""
+    pay = _dc_payload()
+    for field_name, obj in pay["A"]["discharges"][0]["fields"].items():
+        obj.update(_dc_atom("missing"), basis=DC_BASIS[field_name]["missing"])
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [{"document_id": "D", "record_content": template_val, "treatment_course": template_val}]},
+        llm_payload=pay,
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.evidence_state.value == "data_gap", case_id
+    assert raw.qc_direction.value == "unknown", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 1, case_id
+    assert "discharge_record" in metrics["consumed_sources"], case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert envelope["reason_code"] == "source_readiness_unproven", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "未明确记录" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 0, case_id
+    assert envelope.get("evidence") == [], case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,adm_extra,fc_extra",
+    [
+        ("CE09_admission_void_status", {"document_status": "已作废"}, {}),
+        ("CE10_admission_void_title", {"document_title": "入院记录（已作废）"}, {}),
+        ("R4_first_course_void_status", {}, {"document_status": "已作废"}),
+        ("R4_first_course_void_title", {}, {"document_title": "首次病程记录（已作废）"}),
+        ("R4_status_title_conflict_submitted_void_title", {"document_status": "已提交", "document_title": "入院记录（已作废）"}, {}),
+        ("R4_status_title_conflict_save_void_title", {"document_status": "Save", "document_title": "入院记录（已作废）"}, {}),
+    ],
+)
+async def test_r3_p1_3_codex_ce09_ce10_120101_void_or_conflicting_docs_stay_data_gap(
+    case_id, adm_extra, fc_extra
+):
+    """三轮 P1-3（反例 09-10 及双端/冲突扩展）：作废状态、作废标题及状态-标题冲突在两端均不得输出复制病历确定问题。"""
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_120101(
+        admission_rows=[{"document_id": "A", "history_of_present_illness": COPY_TEXT, **adm_extra}],
+        first_course_rows=[{"document_id": "F", "case_characteristic": COPY_TEXT, **fc_extra}],
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.evidence_state.value == "data_gap", case_id
+    assert raw.qc_direction.value == "unknown", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 1, case_id
+    assert set(metrics["consumed_sources"]) == {"admission_record", "first_course_record"}, case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "完全相同" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == 0, case_id
+    assert all(item["source_ref"].startswith("src_") for item in envelope.get("evidence") or []), case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fc_text,expected_status", [(COPY_TEXT, "non_compliant"), (DIFF_TEXT, "compliant")])
+async def test_r4_p1_3_120101_save_status_remains_neutral(fc_text, expected_status):
+    """三轮 P1-3 约束：document_status='Save' 不被擅自定义为草稿或终版，正常标题下维持既有复制/不复制判定。"""
+    _snap, _mat, raw, reduced, _can, envelope = await _run_120101(
+        admission_rows=[{"document_id": "A-SAVE", "document_title": "入院记录", "document_status": "Save", "history_of_present_illness": COPY_TEXT}],
+        first_course_rows=[{"document_id": "F-SAVE", "document_title": "首次病程记录", "document_status": "Save", "case_characteristic": fc_text}],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert reduced.final_state.value == expected_status
+    assert envelope["status"] == expected_status
+    if expected_status == "non_compliant":
+        assert len(raw.positive_document_refs) == 2
+        assert len(envelope["evidence"]) == 2
+    else:
+        assert raw.positive_document_refs == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,body",
+    [
+        ("CE11_rescue_not_performed", "未进行抢救。"),
+        ("CE12_rescue_cancelled", "本次抢救已取消。"),
+        ("R4_rescue_family_refused", "家属拒绝心肺复苏，未采取抢救措施。"),
+        ("R4_rescue_ordinary_round_note_no_proof", "患者一般情况可，今日查房无特殊不适，继续原方案观察。"),
+    ],
+)
+async def test_r3_p1_4_codex_ce11_ce12_090102_non_occurred_rescue_stops_before_llm(case_id, body):
+    """三轮 P1-4（反例 11-12 及无正向依据对照）：未实施/取消/拒绝/无抢救依据记录在模型前停止（0 调用），输出 data_gap。"""
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[_rescue_row("R", body=body)],
+        missing_by_id={"R": tuple(RESCUE_SNIPPETS)},
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.evidence_state.value == "data_gap", case_id
+    assert raw.qc_direction.value == "unknown", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 1, case_id
+    assert "rescue_record" in metrics["consumed_sources"], case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert envelope["reason_code"] == "source_readiness_unproven", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "缺少" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 0, case_id
+
+
+@pytest.mark.asyncio
+async def test_r4_p1_4_090102_mixed_valid_defective_and_cancelled_rescue_isolates_defect():
+    """三轮 P1-4 多篇混合：真实缺职称抢救记录 + 已取消抢救记录并存时，仅对有效篇调用模型并绑定有效篇证据，不污染缺项。"""
+    metrics: dict[str, Any] = {}
+    snap, mat, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[
+            _rescue_row("RES-REAL-DEF", missing=("participant_titles",)),
+            _rescue_row("RES-CANCELLED", body="本次抢救已取消。"),
+        ],
+        missing_by_id={"RES-REAL-DEF": ("participant_titles",), "RES-CANCELLED": tuple(RESCUE_SNIPPETS)},
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    valid_ref = next(ref for ref, row in mat.document_rows("rescue_record", snapshot=snap) if row["document_id"] == "RES-REAL-DEF")
+    assert raw.positive_document_refs == (valid_ref,)
+    assert reduced.final_state.value == "non_compliant"
+    assert canonical["customer_display_facts"]["missing_fields"] == ["participant_titles"]
+    assert envelope["status"] == "non_compliant"
+    assert len(envelope["evidence"]) == 1
+    assert envelope["evidence"][0]["source_ref"].startswith("src_")
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 1
+    assert "专业技术职称" in str(envelope.get("conclusion") or "")
+    assert "抢救措施" not in str(envelope.get("conclusion") or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,event_source,event_row",
+    [
+        (
+            "POS01_performed_surgery_with_no_intraop_transfusion_and_intraop_diagnosis",
+            "surgery_record",
+            {
+                "document_id": "SURG-POS-1",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgery_process": "全麻下行腹腔镜胆囊切除术，术中考虑急性化脓性胆囊炎，术中出血约20ml，术中未输血，手术顺利，术毕安返病房。",
+                "record_content": "全麻下行腹腔镜胆囊切除术，术中考虑急性化脓性胆囊炎，术中出血约20ml，术中未输血，手术顺利，术毕安返病房。",
+            },
+        ),
+        (
+            "POS02_no_prior_surgery_history_current_performed_surgery",
+            "surgery_record",
+            {
+                "document_id": "SURG-POS-2",
+                "surgery_name": "腹腔镜阑尾切除术",
+                "surgery_begin_time": "2026-12-02 09:00:00",
+                "surgery_end_time": "2026-12-02 10:15:00",
+                "record_content": "患者既往无手术史。今日在全麻下行腹腔镜阑尾切除术，术后安返病房。",
+            },
+        ),
+        (
+            "POS03_performed_rescue_episode",
+            "rescue_record",
+            {
+                "document_id": "RES-POS-3",
+                "record_content": "2026-12-03 08:20患者突发呼吸困难、血氧降至78%，立即给予高流量吸氧、静脉推注甲强龙40mg及心电监护，经抢救后呼吸困难缓解，生命体征稳定。",
+            },
+        ),
+        (
+            "POS04_completed_blood_transfusion",
+            "bloodtrans_record",
+            {
+                "document_id": "BT-POS-4",
+                "record_content": "2026-12-04 14:00静脉输注去白细胞悬浮红细胞2U，输血过程顺利，无输血不良反应。",
+            },
+        ),
+        (
+            "POS05_formal_pathology_result",
+            "pathology_exam_report",
+            {
+                "pathology_id": "PATH-POS-5",
+                "report_status": "已审核",
+                "diagnosis": "（胆囊）慢性胆囊炎伴胆固醇性息肉。",
+                "record_content": "病理诊断：（胆囊）慢性胆囊炎伴胆固醇性息肉。",
+            },
+        ),
+        (
+            "POS06_confirmed_transfer_event_with_departments",
+            "transfer_out_record",
+            {
+                "document_id": "TR-POS-6",
+                "transferout_department": "普外科",
+                "transferin_department": "ICU",
+                "transfer_date": "2026-12-04 16:00:00",
+                "record_content": "患者术后血流动力学不稳，于2026-12-04 16:00由普外科转入ICU继续监护治疗。",
+            },
+        ),
+    ],
+)
+async def test_r4_p1_1_080105_six_positive_controls_deliver_bound_non_compliant(
+    case_id, event_source, event_row
+):
+    """四轮正对照（6类真实正向事件）：具备实际发生正向证据的事件漏写时，在 cdm-auto-v1 下可绑定双证据输出 non_compliant。"""
+    discharge = {"document_id": "DIS-POS", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert len(raw.positive_document_refs) == 2, case_id
+    assert reduced.final_state.value == "non_compliant", case_id
+    assert canonical["status"] == "non_compliant", case_id
+    assert envelope["status"] == "non_compliant", case_id
+    assert len(envelope["evidence"]) == 2, case_id
+    assert all(item["source_ref"].startswith("src_") for item in envelope["evidence"]), case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,event_source,event_row",
+    [
+        (
+            "LOW01_bare_surgery_name_without_execution_proof",
+            "surgery_record",
+            {"document_id": "SURG-LOW-1", "surgery_name": "腹腔镜胆囊切除术。", "record_content": "腹腔镜胆囊切除术。"},
+        ),
+        (
+            "LOW02_recommended_surgery_in_discussion",
+            "surgery_record",
+            {"document_id": "SURG-LOW-2", "record_content": "术前讨论：建议在全麻下行腹腔镜胆囊切除术。"},
+        ),
+        (
+            "LOW03_transfer_title_and_timestamp_only",
+            "transfer_out_record",
+            {"document_id": "TR-LOW-3", "document_title": "转出记录", "submit_datetime": "2026-12-04 10:00:00"},
+        ),
+        (
+            "LOW04_bare_new_transfer_order_without_completion",
+            "inpat_nondrug_order",
+            {"order_id": "ORD-LOW-4", "order_name": "转入心内科", "order_status": "新开", "prescribed_datetime": "2026-12-04 10:00:00"},
+        ),
+        (
+            "LOW05_bare_executing_transfer_order_without_completion",
+            "inpat_nondrug_order",
+            {"order_id": "ORD-LOW-5", "order_name": "转入心内科", "order_status": "执行", "prescribed_datetime": "2026-12-04 10:00:00"},
+        ),
+        (
+            "LOW06_bloodtrans_crossmatch_reserve_only",
+            "bloodtrans_record",
+            {"document_id": "BT-LOW-6", "record_content": "已交叉配血备去白细胞悬浮红细胞2U。"},
+        ),
+        (
+            "LOW07_pathology_specimen_received_only",
+            "pathology_exam_report",
+            {"pathology_id": "PATH-LOW-7", "record_content": "标本已收样，正在制片。"},
+        ),
+    ],
+)
+async def test_r4_p1_1_080105_low_evidence_events_stay_data_gap(case_id, event_source, event_row):
+    """四轮负对照：仅含名称/标题时间/建议/新开医嘱/配血备血/收样提示等低证据强度记录，均保留 data_gap。"""
+    discharge = {"document_id": "DIS-LOW", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == (), case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert envelope["status"] == "data_gap", case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,discharge_row",
+    [
+        ("SHELL01_discharge_order_only", {"document_id": "D-ORD", "discharge_order": "出院后注意休息，按时服药，门诊随诊。"}),
+        ("SHELL02_discharge_datetime_only", {"document_id": "D-TIME", "discharge_datetime": "2026-12-05 10:00:00"}),
+        ("SHELL03_discharge_id_only", {"document_id": "D-ID"}),
+        ("SHELL04_discharge_void_status", {"document_id": "D-VOID-ST", "document_status": "已作废", "treatment_course": DC_TEXT, "record_content": DC_TEXT}),
+        ("SHELL05_discharge_void_title", {"document_id": "D-VOID-TT", "document_title": "出院记录（已作废）", "treatment_course": DC_TEXT, "record_content": DC_TEXT}),
+    ],
+)
+async def test_r4_p1_2_080105_order_only_time_only_id_only_and_void_discharge_stop_before_llm(
+    case_id, discharge_row
+):
+    """四轮 P1-2 扩展：仅出院医嘱、仅出院时间、仅文书编号、以及作废出院记录均在模型前停止（0 调用）并返回 data_gap。"""
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge_row]},
+        llm_payload=_dc_payload(missing_by_doc={1: "evolution"}),
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.positive_document_refs == (), case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 0, case_id
+
+
+
 @pytest.mark.asyncio
 async def test_r2_p1_4_080105_single_doc_truncated_discharge_or_event_stays_data_gap():
     """二轮 P1-4：来源查询完整但单篇出院记录正文截断（含 [截断] 且 content_truncated=True）或事件截断时，必须待核。"""
@@ -1442,3 +1871,386 @@ async def test_r2_p1_4_080105_single_doc_truncated_discharge_or_event_stays_data
     assert raw2.positive_document_refs == ()
     assert red2.final_state.value == "data_gap"
     assert env2["status"] == "data_gap"
+
+
+# ===========================================================================
+# 7. Codex 第三轮独立复审 4 项 P1（12 个独立反例）永久回归 + 6 项正向对照 + 边界核验
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,event_source,event_row",
+    [
+        (
+            "CE01_surgery_refused_cancelled",
+            "surgery_record",
+            {"document_id": "S1", "surgery_name": "胆囊切除术", "record_content": "患者拒绝，取消原定手术。"},
+        ),
+        (
+            "CE02_surgery_planned_pending_consent",
+            "surgery_record",
+            {"document_id": "S1", "record_content": "拟明日行腹腔镜胆囊切除术，待家属签字。"},
+        ),
+        (
+            "CE03_rescue_family_refused_no_measures",
+            "rescue_record",
+            {"document_id": "S1", "record_content": "家属拒绝心肺复苏，未采取抢救措施。"},
+        ),
+        (
+            "CE04_bloodtrans_planned_not_started",
+            "bloodtrans_record",
+            {"document_id": "S1", "record_content": "计划输血，尚未开始。"},
+        ),
+        (
+            "CE05_pathology_result_pending",
+            "pathology_exam_report",
+            {"document_id": "S1", "pathology_id": "S1", "record_content": "病理结果待定。"},
+        ),
+    ],
+)
+async def test_r3_p1_1_codex_ce01_to_ce05_080105_non_occurred_events_stay_data_gap(
+    case_id, event_source, event_row
+):
+    """三轮 P1-1（反例 01-05）：取消/拒绝/计划/待定事件不得通过 positive_document_refs 输出漏写确定问题。"""
+    discharge = {"document_id": "D1", "record_content": DC_TEXT, "treatment_course": DC_TEXT}
+    metrics: dict[str, Any] = {}
+    snap, _mat, raw, reduced, canonical, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.qc_direction.value == "defect", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 2, case_id
+    assert event_source in metrics["consumed_sources"] and "discharge_record" in metrics["consumed_sources"], case_id
+    assert metrics["scopes"][event_source]["coverage"] == "unknown", case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert reduced.guard_origin_reason_code == "requirement_violated", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert envelope["reason_code"] == "source_readiness_unproven", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "出院记录未提及住院期间的" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 2, case_id
+    assert all(ref in snap.document_refs for ref in raw.fact_refs if ref in snap.document_refs), case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,template_val",
+    [
+        ("CE06_discharge_template_input_prompt", "请输入病历内容"),
+        ("CE07_discharge_template_no_data", "暂无相关病历资料"),
+        ("CE08_discharge_template_label_pending", "诊疗经过：待填写"),
+    ],
+)
+async def test_r3_p1_2_codex_ce06_to_ce08_080105_template_discharge_stops_before_llm(
+    case_id, template_val
+):
+    """三轮 P1-2（反例 06-08）：出院记录仅有模板提示词时，在模型调用前提前停止并返回 data_gap（0 次模型调用）。"""
+    pay = _dc_payload()
+    for field_name, obj in pay["A"]["discharges"][0]["fields"].items():
+        obj.update(_dc_atom("missing"), basis=DC_BASIS[field_name]["missing"])
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [{"document_id": "D", "record_content": template_val, "treatment_course": template_val}]},
+        llm_payload=pay,
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.evidence_state.value == "data_gap", case_id
+    assert raw.qc_direction.value == "unknown", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 1, case_id
+    assert "discharge_record" in metrics["consumed_sources"], case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert envelope["reason_code"] == "source_readiness_unproven", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "未明确记录" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 0, case_id
+    assert envelope.get("evidence") == [], case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,adm_extra,fc_extra",
+    [
+        ("CE09_admission_void_status", {"document_status": "已作废"}, {}),
+        ("CE10_admission_void_title", {"document_title": "入院记录（已作废）"}, {}),
+        ("R4_first_course_void_status", {}, {"document_status": "已作废"}),
+        ("R4_first_course_void_title", {}, {"document_title": "首次病程记录（已作废）"}),
+        ("R4_status_title_conflict_submitted_void_title", {"document_status": "已提交", "document_title": "入院记录（已作废）"}, {}),
+        ("R4_status_title_conflict_save_void_title", {"document_status": "Save", "document_title": "入院记录（已作废）"}, {}),
+    ],
+)
+async def test_r3_p1_3_codex_ce09_ce10_120101_void_or_conflicting_docs_stay_data_gap(
+    case_id, adm_extra, fc_extra
+):
+    """三轮 P1-3（反例 09-10 及双端/冲突扩展）：作废状态、作废标题及状态-标题冲突在两端均不得输出复制病历确定问题。"""
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_120101(
+        admission_rows=[{"document_id": "A", "history_of_present_illness": COPY_TEXT, **adm_extra}],
+        first_course_rows=[{"document_id": "F", "case_characteristic": COPY_TEXT, **fc_extra}],
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.evidence_state.value == "data_gap", case_id
+    assert raw.qc_direction.value == "unknown", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 1, case_id
+    assert set(metrics["consumed_sources"]) == {"admission_record", "first_course_record"}, case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "完全相同" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == 0, case_id
+    assert all(item["source_ref"].startswith("src_") for item in envelope.get("evidence") or []), case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fc_text,expected_status", [(COPY_TEXT, "non_compliant"), (DIFF_TEXT, "compliant")])
+async def test_r4_p1_3_120101_save_status_remains_neutral(fc_text, expected_status):
+    """三轮 P1-3 约束：document_status='Save' 不被擅自定义为草稿或终版，正常标题下维持既有复制/不复制判定。"""
+    _snap, _mat, raw, reduced, _can, envelope = await _run_120101(
+        admission_rows=[{"document_id": "A-SAVE", "document_title": "入院记录", "document_status": "Save", "history_of_present_illness": COPY_TEXT}],
+        first_course_rows=[{"document_id": "F-SAVE", "document_title": "首次病程记录", "document_status": "Save", "case_characteristic": fc_text}],
+        protocol_mode="cdm-auto-v1",
+    )
+    assert reduced.final_state.value == expected_status
+    assert envelope["status"] == expected_status
+    if expected_status == "non_compliant":
+        assert len(raw.positive_document_refs) == 2
+        assert len(envelope["evidence"]) == 2
+    else:
+        assert raw.positive_document_refs == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,body",
+    [
+        ("CE11_rescue_not_performed", "未进行抢救。"),
+        ("CE12_rescue_cancelled", "本次抢救已取消。"),
+        ("R4_rescue_family_refused", "家属拒绝心肺复苏，未采取抢救措施。"),
+        ("R4_rescue_ordinary_round_note_no_proof", "患者一般情况可，今日查房无特殊不适，继续原方案观察。"),
+    ],
+)
+async def test_r3_p1_4_codex_ce11_ce12_090102_non_occurred_rescue_stops_before_llm(case_id, body):
+    """三轮 P1-4（反例 11-12 及无正向依据对照）：未实施/取消/拒绝/无抢救依据记录在模型前停止（0 调用），输出 data_gap。"""
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[_rescue_row("R", body=body)],
+        missing_by_id={"R": tuple(RESCUE_SNIPPETS)},
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.evidence_state.value == "data_gap", case_id
+    assert raw.qc_direction.value == "unknown", case_id
+    assert raw.positive_document_refs == (), case_id
+    assert len(raw.fact_refs) >= 1, case_id
+    assert "rescue_record" in metrics["consumed_sources"], case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert canonical["status"] == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert envelope["reason_code"] == "source_readiness_unproven", case_id
+    doctor_text = f"{envelope.get('conclusion', '')} {envelope.get('findings', '')}"
+    assert "缺少" not in doctor_text, case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 0, case_id
+
+
+@pytest.mark.asyncio
+async def test_r4_p1_4_090102_mixed_valid_defective_and_cancelled_rescue_isolates_defect():
+    """三轮 P1-4 多篇混合：真实缺职称抢救记录 + 已取消抢救记录并存时，仅对有效篇调用模型并绑定有效篇证据，不污染缺项。"""
+    metrics: dict[str, Any] = {}
+    snap, mat, raw, reduced, canonical, envelope = await _run_090102(
+        rescue_rows=[
+            _rescue_row("RES-REAL-DEF", missing=("participant_titles",)),
+            _rescue_row("RES-CANCELLED", body="本次抢救已取消。"),
+        ],
+        missing_by_id={"RES-REAL-DEF": ("participant_titles",), "RES-CANCELLED": tuple(RESCUE_SNIPPETS)},
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    valid_ref = next(ref for ref, row in mat.document_rows("rescue_record", snapshot=snap) if row["document_id"] == "RES-REAL-DEF")
+    assert raw.positive_document_refs == (valid_ref,)
+    assert reduced.final_state.value == "non_compliant"
+    assert canonical["customer_display_facts"]["missing_fields"] == ["participant_titles"]
+    assert envelope["status"] == "non_compliant"
+    assert len(envelope["evidence"]) == 1
+    assert envelope["evidence"][0]["source_ref"].startswith("src_")
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 1
+    assert "专业技术职称" in str(envelope.get("conclusion") or "")
+    assert "抢救措施" not in str(envelope.get("conclusion") or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,event_source,event_row",
+    [
+        (
+            "POS01_performed_surgery_with_no_intraop_transfusion_and_intraop_diagnosis",
+            "surgery_record",
+            {
+                "document_id": "SURG-POS-1",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "surgery_process": "全麻下行腹腔镜胆囊切除术，术中考虑急性化脓性胆囊炎，术中出血约20ml，术中未输血，手术顺利，术毕安返病房。",
+                "record_content": "全麻下行腹腔镜胆囊切除术，术中考虑急性化脓性胆囊炎，术中出血约20ml，术中未输血，手术顺利，术毕安返病房。",
+            },
+        ),
+        (
+            "POS02_no_prior_surgery_history_current_performed_surgery",
+            "surgery_record",
+            {
+                "document_id": "SURG-POS-2",
+                "surgery_name": "腹腔镜阑尾切除术",
+                "surgery_begin_time": "2026-12-02 09:00:00",
+                "surgery_end_time": "2026-12-02 10:15:00",
+                "record_content": "患者既往无手术史。今日在全麻下行腹腔镜阑尾切除术，术后安返病房。",
+            },
+        ),
+        (
+            "POS03_performed_rescue_episode",
+            "rescue_record",
+            {
+                "document_id": "RES-POS-3",
+                "record_content": "2026-12-03 08:20患者突发呼吸困难、血氧降至78%，立即给予高流量吸氧、静脉推注甲强龙40mg及心电监护，经抢救后呼吸困难缓解，生命体征稳定。",
+            },
+        ),
+        (
+            "POS04_completed_blood_transfusion",
+            "bloodtrans_record",
+            {
+                "document_id": "BT-POS-4",
+                "record_content": "2026-12-04 14:00静脉输注去白细胞悬浮红细胞2U，输血过程顺利，无输血不良反应。",
+            },
+        ),
+        (
+            "POS05_formal_pathology_result",
+            "pathology_exam_report",
+            {
+                "pathology_id": "PATH-POS-5",
+                "report_status": "已审核",
+                "diagnosis": "（胆囊）慢性胆囊炎伴胆固醇性息肉。",
+                "record_content": "病理诊断：（胆囊）慢性胆囊炎伴胆固醇性息肉。",
+            },
+        ),
+        (
+            "POS06_confirmed_transfer_event_with_departments",
+            "transfer_out_record",
+            {
+                "document_id": "TR-POS-6",
+                "transferout_department": "普外科",
+                "transferin_department": "ICU",
+                "transfer_date": "2026-12-04 16:00:00",
+                "record_content": "患者术后血流动力学不稳，于2026-12-04 16:00由普外科转入ICU继续监护治疗。",
+            },
+        ),
+    ],
+)
+async def test_r4_p1_1_080105_six_positive_controls_deliver_bound_non_compliant(
+    case_id, event_source, event_row
+):
+    """四轮正对照（6类真实正向事件）：具备实际发生正向证据的事件漏写时，在 cdm-auto-v1 下可绑定双证据输出 non_compliant。"""
+    discharge = {"document_id": "DIS-POS", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    _snap, _mat, raw, reduced, canonical, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert len(raw.positive_document_refs) == 2, case_id
+    assert reduced.final_state.value == "non_compliant", case_id
+    assert canonical["status"] == "non_compliant", case_id
+    assert envelope["status"] == "non_compliant", case_id
+    assert len(envelope["evidence"]) == 2, case_id
+    assert all(item["source_ref"].startswith("src_") for item in envelope["evidence"]), case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,event_source,event_row",
+    [
+        (
+            "LOW01_bare_surgery_name_without_execution_proof",
+            "surgery_record",
+            {"document_id": "SURG-LOW-1", "surgery_name": "腹腔镜胆囊切除术。", "record_content": "腹腔镜胆囊切除术。"},
+        ),
+        (
+            "LOW02_recommended_surgery_in_discussion",
+            "surgery_record",
+            {"document_id": "SURG-LOW-2", "record_content": "术前讨论：建议在全麻下行腹腔镜胆囊切除术。"},
+        ),
+        (
+            "LOW03_transfer_title_and_timestamp_only",
+            "transfer_out_record",
+            {"document_id": "TR-LOW-3", "document_title": "转出记录", "submit_datetime": "2026-12-04 10:00:00"},
+        ),
+        (
+            "LOW04_bare_new_transfer_order_without_completion",
+            "inpat_nondrug_order",
+            {"order_id": "ORD-LOW-4", "order_name": "转入心内科", "order_status": "新开", "prescribed_datetime": "2026-12-04 10:00:00"},
+        ),
+        (
+            "LOW05_bare_executing_transfer_order_without_completion",
+            "inpat_nondrug_order",
+            {"order_id": "ORD-LOW-5", "order_name": "转入心内科", "order_status": "执行", "prescribed_datetime": "2026-12-04 10:00:00"},
+        ),
+        (
+            "LOW06_bloodtrans_crossmatch_reserve_only",
+            "bloodtrans_record",
+            {"document_id": "BT-LOW-6", "record_content": "已交叉配血备去白细胞悬浮红细胞2U。"},
+        ),
+        (
+            "LOW07_pathology_specimen_received_only",
+            "pathology_exam_report",
+            {"pathology_id": "PATH-LOW-7", "record_content": "标本已收样，正在制片。"},
+        ),
+    ],
+)
+async def test_r4_p1_1_080105_low_evidence_events_stay_data_gap(case_id, event_source, event_row):
+    """四轮负对照：仅含名称/标题时间/建议/新开医嘱/配血备血/收样提示等低证据强度记录，均保留 data_gap。"""
+    discharge = {"document_id": "DIS-LOW", "treatment_course": DC_TEXT, "record_content": DC_TEXT}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge], event_source: [event_row]},
+        llm_payload=_dc_payload(event_count=1, event_missing_docs=(1,)),
+        protocol_mode="cdm-auto-v1",
+    )
+    assert raw.positive_document_refs == (), case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert reduced.reason_code == "source_readiness_unproven", case_id
+    assert envelope["status"] == "data_gap", case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,discharge_row",
+    [
+        ("SHELL01_discharge_order_only", {"document_id": "D-ORD", "discharge_order": "出院后注意休息，按时服药，门诊随诊。"}),
+        ("SHELL02_discharge_datetime_only", {"document_id": "D-TIME", "discharge_datetime": "2026-12-05 10:00:00"}),
+        ("SHELL03_discharge_id_only", {"document_id": "D-ID"}),
+        ("SHELL04_discharge_void_status", {"document_id": "D-VOID-ST", "document_status": "已作废", "treatment_course": DC_TEXT, "record_content": DC_TEXT}),
+        ("SHELL05_discharge_void_title", {"document_id": "D-VOID-TT", "document_title": "出院记录（已作废）", "treatment_course": DC_TEXT, "record_content": DC_TEXT}),
+    ],
+)
+async def test_r4_p1_2_080105_order_only_time_only_id_only_and_void_discharge_stop_before_llm(
+    case_id, discharge_row
+):
+    """四轮 P1-2 扩展：仅出院医嘱、仅出院时间、仅文书编号、以及作废出院记录均在模型前停止（0 调用）并返回 data_gap。"""
+    metrics: dict[str, Any] = {}
+    _snap, _mat, raw, reduced, _can, envelope = await _run_080105(
+        rows_by_source={"discharge_record": [discharge_row]},
+        llm_payload=_dc_payload(missing_by_doc={1: "evolution"}),
+        protocol_mode="cdm-auto-v1",
+        metrics_out=metrics,
+    )
+    assert raw.positive_document_refs == (), case_id
+    assert reduced.final_state.value == "data_gap", case_id
+    assert envelope["status"] == "data_gap", case_id
+    assert metrics["llm_call_count"] == metrics["stub_calls"] == 0, case_id

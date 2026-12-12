@@ -25,6 +25,7 @@ from ..evidence_material import (
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from ..phase_scope import build_luxian_0609_pending_definition_result
+from ..positive_evidence_admission import is_discharge_course_empty_or_template_shell
 from ..source_evidence_reader import authoritative_document_time_value
 from .discharge_approval_extraction import (
     DischargeApprovalInput,
@@ -319,26 +320,9 @@ def _is_empty_template_discharge_order(value: Any) -> bool:
 
 
 def _is_empty_discharge_shell_for_course(row: Mapping[str, Any]) -> bool:
-    """判断出院记录是否为无诊疗正文的空壳行（避免 08-01-05 对空壳误判不合规）。"""
+    """判断出院记录是否为无实质诊疗正文的空壳或模板行（避免 08-01-05 对空壳/模板误判不合规）。"""
 
-    narrative_fields = (
-        "record_content",
-        "treatment_course",
-        "admission_condition",
-        "discharge_condition",
-        "discharge_sympton_condition",
-        "positive_assist_exam",
-        "condition_transform",
-    )
-    if not any(_clean(row.get(field)) for field in narrative_fields):
-        return _is_empty_template_discharge_order(row.get("discharge_order"))
-    if (
-        "record_content" in row
-        and not _clean(row.get("record_content"))
-        and not _clean(row.get("treatment_course"))
-    ):
-        return True
-    return False
+    return is_discharge_course_empty_or_template_shell(row)
 
 
 def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:

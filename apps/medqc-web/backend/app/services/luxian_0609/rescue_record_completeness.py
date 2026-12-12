@@ -22,9 +22,12 @@ from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMa
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .native_execution import NativeExecutionResult, build_luxian_0609_native_result
 from .positive_evidence_admission import (
+    assess_positive_clinical_event,
+    count_source_business_identities,
     document_content_integrity_issue,
+    document_validity_issue,
+    has_unique_business_identity,
     is_template_or_non_clinical_text,
-    row_has_non_occurred_status,
 )
 from .source_evidence_reader import CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY
 from .structured_output import structured_output_kwargs, unwrap_complete_json_fence
@@ -100,7 +103,7 @@ def _body_scope(row: Mapping[str, Any], body: str) -> str:
     # 来源按批准字段 SELECT 原文，不从摘要、content 等范围不明的别名补全文书。
     if not isinstance(row.get("record_content"), str):
         return "body_unavailable"
-    if row_has_non_occurred_status(row):
+    if document_validity_issue(row):
         return "body_scope_unproven"
     integrity_issue = document_content_integrity_issue(row, texts=(body,), uses_full_body=True)
     if integrity_issue:
@@ -112,7 +115,11 @@ def _body_scope(row: Mapping[str, Any], body: str) -> str:
     remainder = _TEMPLATE_LABELS.sub("", body)
     remainder = _PLACEHOLDERS.sub("", remainder)
     remainder = re.sub(r"[\W\d_]+", "", remainder)
-    return "complete" if len(remainder) >= 2 else "blank_or_placeholder"
+    if len(remainder) < 2:
+        return "blank_or_placeholder"
+    if assess_positive_clinical_event("rescue_record", row).state != "occurred":
+        return "body_scope_unproven"
+    return "complete"
 
 
 def _python_time(body: str) -> Mapping[str, Any] | None:
@@ -362,12 +369,14 @@ def _parse(response: Mapping[str, Any], documents: tuple[_Document, ...]) -> dic
 
 
 def _unique_valid_document_ids(documents: tuple[_Document, ...]) -> frozenset[str]:
-    counts: dict[str, int] = {}
-    for doc in documents:
-        doc_id = str(doc.document_id or "").strip()
-        if doc_id:
-            counts[doc_id] = counts.get(doc_id, 0) + 1
-    return frozenset(doc_id for doc_id, count in counts.items() if count == 1)
+    """复用统一来源业务身份合同（SOURCE_BUSINESS_IDENTITY_FIELDS）判定抢救记录唯一业务主键。"""
+    identity_rows = tuple(("rescue_record", {"document_id": doc.document_id}) for doc in documents)
+    identity_counts = count_source_business_identities(identity_rows)
+    return frozenset(
+        str(doc.document_id or "").strip()
+        for doc, (_, identity_row) in zip(documents, identity_rows)
+        if has_unique_business_identity("rescue_record", identity_row, identity_counts)
+    )
 
 
 def _result(
@@ -506,6 +515,14 @@ def execute_rescue_record_completeness(
     valid_ids = _unique_valid_document_ids(documents)
     complete_documents = tuple(doc for doc in documents if doc.scope == "complete")
     if not complete_documents:
+        if documents and all(doc.scope == "body_scope_unproven" for doc in documents):
+            return _result(
+                snapshot,
+                documents=documents,
+                failure="source_readiness_unproven",
+                reason="source_readiness_unproven",
+                materials=materials,
+            )
         return _result(snapshot, documents=documents, failure="body_unavailable", materials=materials)
     candidates = tuple(doc for doc in complete_documents if str(doc.document_id or "").strip() in valid_ids)
     if not candidates:

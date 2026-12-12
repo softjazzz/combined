@@ -21,6 +21,7 @@ from ..evidence_material import Luxian0609EvidenceMaterialStore
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..positive_evidence_admission import (
     document_content_integrity_issue,
+    document_validity_issue,
     is_template_or_non_clinical_text,
 )
 from ..source_evidence_reader import authoritative_document_time_value
@@ -213,6 +214,8 @@ def _rule_016_frozen_sections(
         ref, row = pairs[0]
         if not _clean(row.get("document_id")):
             return None
+        if document_validity_issue(row):
+            return None
         value = _clean(row.get(field))
         if not value:
             if document_content_integrity_issue(
@@ -249,11 +252,15 @@ def _rule_016_frozen_sections(
 
 
 def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
-    """只比较已定位的现病史与病例特点；1.0仅表示规范化后完全相同。"""
+    """只比较已定位且有效的现病史与病例特点；1.0仅表示规范化后完全相同。"""
 
+    admission_rows = _source_rows(documents, "admission_record")
+    first_course_rows = _source_rows(documents, "first_course_record")
+    if any(document_validity_issue(row) for row in (*admission_rows, *first_course_rows)):
+        return None
     admission_texts = tuple(
         text
-        for row in _source_rows(documents, "admission_record")
+        for row in admission_rows
         if (text := _clean(row.get("history_of_present_illness")))
         and not _is_rule_016_placeholder_section(text)
         and not document_content_integrity_issue(
@@ -262,7 +269,7 @@ def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
     )
     first_course_texts = tuple(
         text
-        for row in _source_rows(documents, "first_course_record")
+        for row in first_course_rows
         if (text := _clean(row.get("case_characteristic")))
         and not _is_rule_016_placeholder_section(text)
         and not document_content_integrity_issue(
