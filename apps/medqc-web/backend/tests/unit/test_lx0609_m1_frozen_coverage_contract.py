@@ -31,7 +31,9 @@ from app.services.frozen_coverage_contract import (
     COVERAGE_CONTRACT_VERSION,
     TableCoverageCredential,
     controlled_coverage_provider,
+    evaluate_source_coverage,
     extract_case_business_window,
+    scope_covers_event_window,
 )
 from app.services.luxian_0609.canonical_result_finalizer import (
     luxian_0609_customer_result_contract_holds,
@@ -1030,6 +1032,103 @@ def test_codex_regression_2_3_4_anchors_semantics_and_version(
     assert sources["exam_item_report"]["coverage"] == "complete"
 
 
+def test_labtest_master_request_datetime_does_not_prove_report_time() -> None:
+    """申请时间（request_datetime）不能默认证明报告发布时间（report_time）；仅权威报告时间或显式声明映射才可通过。"""
+    req_start = datetime(2026, 6, 1, 8, 0, tzinfo=SH_TZ)
+    req_end = datetime(2026, 6, 1, 18, 0, tzinfo=SH_TZ)
+    base_scope = {"status": "available", "coverage": "unknown", "can_judge_clinical_absence": False}
+    rows = ({"labtest_id": "L1", "request_datetime": "2026-06-01 09:00:00", "report_datetime": "2026-06-01 10:00:00"},)
+    tables = {"inpat_registration": [{"admission_datetime": "2026-06-01 08:00:00", "discharge_datetime": "2026-06-05 12:00:00"}]}
+
+    # 负例：labtest_master 使用 request_datetime 且无 attested_time_axes -> covered_time_axes 仅含 request_time，不覆盖 report_time
+    cred_req_unmapped = TableCoverageCredential(
+        institute_id=IDENTITY[0],
+        source_key="labtest_master",
+        business_time_field="request_datetime",
+        effective_start=date(2026, 6, 1),
+        effective_end=date(2026, 6, 5),
+        watermark=datetime(2026, 6, 5, 23, 59, tzinfo=SH_TZ),
+        receipt_ref="rcpt-labtest-req-unmapped",
+    )
+    scope_req_unmapped, _ = evaluate_source_coverage(
+        identity=IDENTITY,
+        source_key="labtest_master",
+        columns=("labtest_id", "request_datetime", "report_datetime"),
+        rows=rows,
+        base_scope=base_scope,
+        read_status="verified",
+        tables=tables,
+        credential=cred_req_unmapped,
+    )
+    assert scope_req_unmapped["coverage"] == "complete"
+    assert scope_req_unmapped["time_axis"] == "request_time"
+    assert scope_req_unmapped["covered_time_axes"] == ["request_time"]
+    assert "report_time" not in scope_req_unmapped["covered_time_axes"]
+    assert scope_covers_event_window(
+        scope_req_unmapped,
+        window_start=req_start,
+        window_end=req_end,
+        required_time_axis="report_time",
+    ) == (False, "time_axis_unmapped")
+
+    # 正例 1：labtest_master 使用权威 report_datetime -> 默认覆盖 report_time
+    cred_report = TableCoverageCredential(
+        institute_id=IDENTITY[0],
+        source_key="labtest_master",
+        business_time_field="report_datetime",
+        effective_start=date(2026, 6, 1),
+        effective_end=date(2026, 6, 5),
+        watermark=datetime(2026, 6, 5, 23, 59, tzinfo=SH_TZ),
+        receipt_ref="rcpt-labtest-report",
+    )
+    scope_report, _ = evaluate_source_coverage(
+        identity=IDENTITY,
+        source_key="labtest_master",
+        columns=("labtest_id", "request_datetime", "report_datetime"),
+        rows=rows,
+        base_scope=base_scope,
+        read_status="verified",
+        tables=tables,
+        credential=cred_report,
+    )
+    assert scope_report["covered_time_axes"] == ["report_time"]
+    assert scope_covers_event_window(
+        scope_report,
+        window_start=req_start,
+        window_end=req_end,
+        required_time_axis="report_time",
+    ) == (True, "verified")
+
+    # 正例 2：labtest_master 使用 request_datetime 且签发方显式声明 attested_time_axes=("report_time",) -> 允许通过
+    cred_req_attested = TableCoverageCredential(
+        institute_id=IDENTITY[0],
+        source_key="labtest_master",
+        business_time_field="request_datetime",
+        effective_start=date(2026, 6, 1),
+        effective_end=date(2026, 6, 5),
+        watermark=datetime(2026, 6, 5, 23, 59, tzinfo=SH_TZ),
+        receipt_ref="rcpt-labtest-req-attested",
+        attested_time_axes=("report_time",),
+    )
+    scope_req_attested, _ = evaluate_source_coverage(
+        identity=IDENTITY,
+        source_key="labtest_master",
+        columns=("labtest_id", "request_datetime", "report_datetime"),
+        rows=rows,
+        base_scope=base_scope,
+        read_status="verified",
+        tables=tables,
+        credential=cred_req_attested,
+    )
+    assert scope_req_attested["covered_time_axes"] == ["report_time", "request_time"]
+    assert scope_covers_event_window(
+        scope_req_attested,
+        window_start=req_start,
+        window_end=req_end,
+        required_time_axis="report_time",
+    ) == (True, "verified")
+
+
 def test_read_outcomes_rule_specific_fields_and_rejection_reasons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1601,6 +1700,14 @@ async def test_fingerprint_sensitivity_legacy_compat_and_4group_matrix(
                 assert can["status"] == exp_status
                 assert env["status"] == exp_status
                 assert isinstance(env["findings"], str) and env["findings"]
+                assert "exam_master" not in env["findings"]
+                assert "crisis_value_record" not in env["findings"]
+                if is_cdm_auto and exp_status == "data_gap":
+                    blocker = (can.get("data_gap_details") or {}).get("first_blocking_source")
+                    if blocker == "exam_master":
+                        assert "检查执行清单" in env["findings"]
+                    elif blocker == "crisis_value_record":
+                        assert "危急值处置记录" in env["findings"]
 
         # 指纹敏感性：unknown / complete / date_gap / legacy 必须生成彼此不同的快照指纹与证据指纹
         fps = {g: group_snaps[g]["fingerprint"] for g in configs}

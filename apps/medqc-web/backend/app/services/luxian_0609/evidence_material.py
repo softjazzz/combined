@@ -284,9 +284,10 @@ class Luxian0609EvidenceMaterialStore:
         if value is not None:
             return value.get("can_judge_clinical_absence") is True
         state = case_material.context()
+        automatic = state.get("automatic_material") if isinstance(state, Mapping) else None
         if (
-            isinstance(state, Mapping)
-            and state.get("automatic_material") is not None
+            isinstance(automatic, Mapping)
+            and automatic.get("coverage_contract") is not None
             and normalized != "evaluation_context.horizon"
         ):
             return False

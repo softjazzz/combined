@@ -47,7 +47,7 @@ FIELD_TIME_AXIS: dict[str, str] = {
     "exam_datetime": "execution_time",
     "report_time": "report_time",
     "report_datetime": "report_time",
-    "request_datetime": "report_time",
+    "request_datetime": "request_time",
     "record_time": "document_record_time",
     "record_datetime": "document_record_time",
     "submit_time": "document_submit_time",

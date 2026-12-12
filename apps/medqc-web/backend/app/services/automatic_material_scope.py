@@ -118,7 +118,11 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         if key in _VIRTUAL_SOURCE_KEYS:
             continue
         scope = source_scope(key)
-        if scope is None and isinstance(automatic, Mapping):
+        if (
+            scope is None
+            and isinstance(automatic, Mapping)
+            and decision.evidence_state is not EvidenceState.DATA_GAP
+        ):
             # 在新自动取材协议下，缺少必需来源范围条目视同未提供覆盖凭据（fail-closed）。
             scope = {
                 "protocol": automatic.get("protocol", PROTOCOL),
