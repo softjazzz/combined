@@ -1367,6 +1367,11 @@ def finalize_luxian_0609_reduced_customer_result(
             if rule_id == "LX0609-08-02-02" and selected_document_evidence is not None else ()
         ),
         strict_course_record_time=rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"},
+        # 仅用该时限规则实际读取的栏目补正文，保留其他规则原有字段定位。
+        fallback_source_fields={
+            "LX0609-01-01-01": {"admission_record": ("history_of_present_illness", "chief_complaint")},
+            "LX0609-01-02-01": {"first_course_record": ("case_characteristic",)},
+        }.get(rule_id) if material_review_active() else None,
         preferred_source_fields=(
             {"surgery_record": "surgery_name"}
             if rule_id == "LX0609-04-02-03"

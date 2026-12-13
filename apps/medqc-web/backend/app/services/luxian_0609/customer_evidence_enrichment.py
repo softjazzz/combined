@@ -57,10 +57,6 @@ _TIME_FIELDS = (
     "transfer_date",
     "diagnosis_datetime",
 )
-_STRUCTURED_BODY_FIELDS = {
-    "admission_record": ("history_of_present_illness", "chief_complaint"),
-    "first_course_record": ("case_characteristic",),
-}
 _EXCERPT_FIELDS = (
     "record_content",
     # 转入记录通用正文为空时，抗菌药处置写在转入诊疗计划（1019 C10）。
@@ -529,6 +525,7 @@ def enrich_customer_evidence(
     *,
     evidence_materials: Any,
     preferred_source_fields: Mapping[str, str] | None = None,
+    fallback_source_fields: Mapping[str, tuple[str, ...]] | None = None,
     strict_course_record_time: bool = False,
     approval_passages: Sequence[tuple[str, str, int, int]] = (),
 ) -> list[dict[str, Any]]:
@@ -595,11 +592,11 @@ def enrich_customer_evidence(
         # 正文仍是空模板时，从同一篇文书的实质栏目取证。保留显式定位和既有字段级追溯合同。
         if (
             not preferred and not evidence.get("field_path") and not evidence.get("evidence_excerpt")
-            and source_type in _STRUCTURED_BODY_FIELDS
+            and fallback_source_fields and source_type in fallback_source_fields
             and not has_substantive_clinical_content(matched.get("record_content"))
         ):
             preferred = next((
-                key for key in _STRUCTURED_BODY_FIELDS[source_type]
+                key for key in fallback_source_fields[source_type]
                 if has_substantive_clinical_content(matched.get(key))
             ), None)
         if preferred and not explicit_discussion_field:
