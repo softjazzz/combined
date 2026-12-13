@@ -320,9 +320,6 @@ def _copy_native_customer_fields(
     """原生结果不携带旧映射诊断，并保留程序/模型执行类型。"""
     wrapper_id = _norm_id(wrapper.get("rule_id") or wrapper.get("rule_code"))
     finalizer_owns_facts = finalizer_owns_executor_customer_display_facts(wrapper_id)
-    def reject_invalid_display_facts() -> None:
-        raise Luxian0609CustomerDisplayFactsError(wrapper_id)
-
     status = _status(selected)
     if status not in {"compliant", "non_compliant", "not_applicable", "data_gap", "uncertain", "technical_error"}:
         status = "technical_error"
@@ -354,64 +351,25 @@ def _copy_native_customer_fields(
             rule_id=wrapper_id,
             raw=raw,
         )
-        return (
-            safe_luxian_0609_customer_display_facts(
-                rule_id=wrapper_id,
-                raw=raw,
-            )
-            if validated_facts is NotImplemented
-            else validated_facts,
-            validated_facts is not NotImplemented,
-        )
+        if validated_facts is NotImplemented:
+            return None, False
+        return validated_facts, True
 
-    supplied_fact_contracts = tuple(
-        safe_executor_display_facts(supplied_facts)
-        for supplied_facts in supplied_display_facts
-    )
-    supplied_safe_facts = tuple(item[0] for item in supplied_fact_contracts)
-    supplied_contracts_handled = tuple(item[1] for item in supplied_fact_contracts)
+    # 顶层与元数据保留各自的校验，不能用有效的一份掩盖另一份的冲突。
     contract_failure = False
-    for supplied_facts, supplied_safe_facts_item, contract_handled in zip(
-        supplied_display_facts, supplied_safe_facts, supplied_contracts_handled
-    ):
-        if supplied_safe_facts_item is not None:
-            continue
-        if (
-            contract_handled
-            and finalizer_owns_facts
-            and not finalizer_rejects_invalid_public_executor_customer_display_facts(
-                wrapper_id
-            )
-        ):
+    safe_display_facts = None
+    for index, raw in enumerate(supplied_display_facts):
+        projected, handled = safe_executor_display_facts(raw)
+        if index == 0:
+            safe_display_facts = projected
+        if projected is None or projected != safe_display_facts:
+            if not (
+                handled and finalizer_owns_facts
+                and not finalizer_rejects_invalid_public_executor_customer_display_facts(wrapper_id)
+            ):
+                raise Luxian0609CustomerDisplayFactsError(wrapper_id)
             contract_failure = True
-            continue
-        reject_invalid_display_facts()
-    if len(supplied_display_facts) == 2:
-        if all(item is not None for item in supplied_safe_facts):
-            if supplied_safe_facts[0] != supplied_safe_facts[1]:
-                if (
-                    finalizer_owns_facts
-                    and any(supplied_contracts_handled)
-                    and not finalizer_rejects_invalid_public_executor_customer_display_facts(
-                        wrapper_id
-                    )
-                ):
-                    contract_failure = True
-                else:
-                    reject_invalid_display_facts()
-        else:
-            if finalizer_owns_facts and any(supplied_contracts_handled):
-                contract_failure = True
-            else:
-                reject_invalid_display_facts()
-    raw_display_facts = (
-        top_level_display_facts
-        if top_level_display_facts is not None
-        else metadata_display_facts
-    )
-    safe_display_facts = (
-        supplied_safe_facts[0] if supplied_safe_facts else None
-    )
+    raw_display_facts = supplied_display_facts[0] if supplied_display_facts else None
     selected_metadata = _strip_sensitive(dict(selected_metadata_mapping))
     # 原生结果可能同时带有旧链写入的顶层 executor_type 和当前执行器
     # 元数据。客户结果必须以当前元数据为准，并把同一个值投影到顶层，
@@ -477,12 +435,7 @@ def _copy_native_customer_fields(
             raw_facts=raw_display_facts,
             contract_failure=contract_failure,
             preserve_legacy_exception=True,
-            _validated_facts=(
-                safe_display_facts
-                if wrapper_id in ORIGINAL_BASIC_TIMELINESS_CUSTOMER_RULE_IDS
-                and safe_display_facts is not None
-                else NotImplemented
-            ),
+            _validated_facts=safe_display_facts if supplied_display_facts else NotImplemented,
         )
     return result
 
@@ -506,30 +459,21 @@ def adapt_luxian_0609_legacy_customer_result(
     wrapper_id = _norm_id(wrapper.get("rule_id") or wrapper.get("rule_code"))
     finalizer_owns_facts = finalizer_owns_executor_customer_display_facts(wrapper_id)
     direct_results = list(result_by_rule.get(wrapper_id) or [])
-    native_direct = any(
-        str((item.get("metadata") or {}).get("execution_source") or "")
-        == "lx0609_native"
-        for item in direct_results
-    )
-    safe_display_facts: dict[str, Any] | None = None
+    def is_native(item: Mapping[str, Any]) -> bool:
+        return str((item.get("metadata") or {}).get("execution_source") or "") == "lx0609_native"
+
+    safe_display_facts = None
     if raw_customer_display_facts is not None:
-        validated_facts = validate_luxian_0609_executor_customer_display_facts(
-            rule_id=wrapper_id,
-            raw=raw_customer_display_facts,
+        safe_display_facts = safe_luxian_0609_customer_display_facts(
+            rule_id=wrapper_id, raw=raw_customer_display_facts,
         )
-        safe_display_facts = validated_facts
-        if validated_facts is NotImplemented:
-            safe_display_facts = safe_luxian_0609_customer_display_facts(
-                rule_id=wrapper_id,
-                raw=raw_customer_display_facts,
-            )
         if safe_display_facts is None:
             if (
                 not finalizer_owns_facts
                 or finalizer_rejects_invalid_public_executor_customer_display_facts(
                     wrapper_id
                 )
-                or not native_direct
+                or not any(is_native(item) for item in direct_results)
             ):
                 raise Luxian0609CustomerDisplayFactsError(wrapper_id)
 
@@ -571,36 +515,40 @@ def adapt_luxian_0609_legacy_customer_result(
             result["audit"] = audit
         return finalize_luxian_0609_canonical_result(result)
 
-    if gate_decision and gate_decision.status == TRIGGER_ABSENT:
+    def deliver(selected, mapped_results, source):
+        return finalize_legacy(
+            _copy_customer_fields(
+                wrapper=wrapper, selected=selected, mapped_results=mapped_results,
+                source=source, gate_decision=gate_decision,
+            )
+        )
+
+    # 旧触发未命中优先；资料缺口仅在没有直接结果时生效。
+    if gate_decision and (
+        gate_decision.status == TRIGGER_ABSENT
+        or (not direct_results and gate_decision.status == TRIGGER_DATA_GAP)
+    ):
         gate_result = decision_to_result(wrapper, gate_decision)
         if gate_result is not None:
-            return finalize_legacy(
-                _copy_customer_fields(
-                    wrapper=wrapper,
-                    selected=gate_result,
-                    mapped_results=[],
-                    source="trigger_gate",
-                    gate_decision=gate_decision,
-                )
-            )
+            return deliver(gate_result, [], "trigger_gate")
 
     if direct_results:
         direct_results.sort(
             key=lambda item: (
-                str((item.get("metadata") or {}).get("execution_source") or "")
-                == "lx0609_native",
+                is_native(item),
                 _confidence(item.get("confidence")),
                 _norm_id(item.get("rule_id")),
             ),
             reverse=True,
         )
         selected = direct_results[0]
-        if str((selected.get("metadata") or {}).get("execution_source") or "") == "lx0609_native":
+        if is_native(selected):
             result = _copy_native_customer_fields(wrapper=wrapper, selected=selected)
             if raw_customer_display_facts is not None:
                 result, _handled = finalize_luxian_0609_executor_customer_display_facts(
                     result=result,
                     raw_facts=raw_customer_display_facts,
+                    _validated_facts=safe_display_facts,
                     preserve_legacy_exception=True,
                 )
             if str(result.get("status") or "") != "technical_error":
@@ -631,32 +579,7 @@ def adapt_luxian_0609_legacy_customer_result(
                 native_audit=True,
                 format_result_evidence=False,
             )
-        return finalize_legacy(
-            _copy_customer_fields(
-                wrapper=wrapper,
-                selected=selected,
-                mapped_results=direct_results,
-                source="customer_programmatic",
-                gate_decision=gate_decision,
-            )
-        )
-
-    gate_result = None
-    if gate_decision and gate_decision.status in {
-        TRIGGER_ABSENT,
-        TRIGGER_DATA_GAP,
-    }:
-        gate_result = decision_to_result(wrapper, gate_decision)
-    if gate_result is not None:
-        return finalize_legacy(
-            _copy_customer_fields(
-                wrapper=wrapper,
-                selected=gate_result,
-                mapped_results=[],
-                source="trigger_gate",
-                gate_decision=gate_decision,
-            )
-        )
+        return deliver(selected, direct_results, "customer_programmatic")
 
     mapped_rule_ids = [
         _norm_id(item)
@@ -683,12 +606,4 @@ def adapt_luxian_0609_legacy_customer_result(
             "confidence": 0.0,
             "metadata": {"technical_error_internal": True},
         }
-    return finalize_legacy(
-        _copy_customer_fields(
-            wrapper=wrapper,
-            selected=selected,
-            mapped_results=mapped_results,
-            source=source,
-            gate_decision=gate_decision,
-        )
-    )
+    return deliver(selected, mapped_results, source)

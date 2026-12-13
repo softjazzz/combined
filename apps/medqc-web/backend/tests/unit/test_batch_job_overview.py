@@ -143,3 +143,23 @@ async def test_overview_route_never_invokes_full_list_or_result_projection(monke
     assert calls == [{"created_by": "u-1", "status": "failed", "scope": "final", "query": "样本",
                       "created_start_date": "2026-10-20", "created_end_date": None, "record_id": None,
                       "page": 2, "page_size": 20}]
+
+
+@pytest.mark.parametrize("page,cache_hit,expected", [
+    (1, None, ["canceled", "running"]),
+    (2, None, ["failed", "completed"]),
+    (3, None, []),
+    (2, False, ["failed", "completed"]),
+])
+def test_exclude_validation_before_paging(overview_store, page, cache_hit, expected):
+    service, _ = overview_store
+    table = service._batch_job_table
+    with workspace._session() as session:
+        session.execute(table.update().where(table.c.id == "queued").values(
+            filters_json=json.dumps({"task_origin": "sample_validation"})))
+        session.commit()
+    result = service.list_batch_jobs(
+        created_by="u-1", exclude_validation=True, page=page, page_size=2, cache_hit=cache_hit,
+    )
+    assert result.total == 4
+    assert [item["id"] for item in result.items] == expected

@@ -180,33 +180,16 @@ def test_serialize_record_row_should_not_treat_update_time_as_discharge_time():
     assert item["discharge_datetime"] == ""
 
 
-def test_hydrate_records_with_medical_text_should_preserve_scope_and_dates(monkeypatch):
+def test_hydrate_records_with_medical_text_should_preserve_scope_and_dates(
+    monkeypatch, explicit_anchor_database,
+):
     service = CustomQCWorkspaceService()
-
-    class _Row:
-        institute_id = "H1"
-        patient_id = "P1"
-        visit_id = "V1"
-        name = "张三"
-        department = "普外科"
-        attending_physician_sign = "李医生"
-        record_content = "补齐病历正文"
-
-    class _Query:
-        def filter(self, *_args, **_kwargs):
-            return self
-
-        def all(self):
-            return [_Row()]
-
-    class _Session:
-        def query(self, *_args, **_kwargs):
-            return _Query()
-
-        def close(self):
-            return None
-
-    monkeypatch.setattr("app.services.custom_qc_workspace_service._session", lambda: _Session())
+    with Session(explicit_anchor_database) as session:
+        session.add(record_repository_module.InpatRegistration(
+            institute_id="H1", patient_id="P1", visit_id="V1", record_content="补齐病历正文",
+        ))
+        session.commit()
+    monkeypatch.setattr(workspace_module, "_session", lambda: Session(explicit_anchor_database))
 
     hydrated = service.hydrate_records_with_medical_text(
         [
@@ -267,53 +250,26 @@ def test_hydrate_records_should_keep_same_visit_cases_separate(monkeypatch):
 
 
 def test_collect_records_should_use_inpat_registration_for_active_record_without_frontpage(
-    monkeypatch,
+    monkeypatch, explicit_anchor_database,
 ):
     service = CustomQCWorkspaceService()
     closed_sessions = []
-    active_registration = SimpleNamespace(
-        institute_id="H1",
-        patient_id="P1",
-        visit_id="ACTIVE-1",
-        name="在院患者",
-        mr_no="",
-        inpat_no="IP-1",
-        admission_dept_name="重症医学科（ICU）",
-        discharge_dept_name=None,
-        admission_datetime="2026-07-30 08:00:00",
-        discharge_datetime=None,
-        record_content="在院登记资料",
-    )
+    with Session(explicit_anchor_database) as session:
+        session.add(record_repository_module.InpatRegistration(
+            institute_id="H1", patient_id="P1", visit_id="ACTIVE-1", name="在院患者",
+            mr_no="", inpat_no="IP-1", admission_dept_name="重症医学科（ICU）",
+            admission_datetime=datetime(2026, 7, 30, 8), record_content="在院登记资料",
+        ))
+        session.commit()
 
-    class _Query:
-        def __init__(self, rows):
-            self.rows = rows
-
-        def filter(self, *_args, **_kwargs):
-            return self
-
-        def order_by(self, *_args, **_kwargs):
-            return self
-
-        def all(self):
-            return self.rows
-
-    class _Session:
-        def query(self, model, *_args, **_kwargs):
-            if model is record_repository_module.InpatRegistration:
-                return _Query([active_registration])
-            return _Query([])
-
+    class TrackedSession(Session):
         def close(self):
             closed_sessions.append(self)
+            super().close()
 
-    monkeypatch.setattr(workspace_module, "_session", lambda: _Session())
-    monkeypatch.setattr(
-        RecordRepository,
-        "_build_records_query",
-        lambda *_args, **_kwargs: _Query([]),
-    )
-
+    monkeypatch.setattr(workspace_module, "_session", lambda: TrackedSession(explicit_anchor_database))
+    monkeypatch.setattr(record_repository_module, "_resolve_verified_projection_status",
+                        lambda _: ("inpatient", "synthetic", datetime(2026, 7, 30, 9)))
     records = service.collect_records(
         scope="running",
         department=None,
@@ -325,27 +281,28 @@ def test_collect_records_should_use_inpat_registration_for_active_record_without
         record_ids=["ACTIVE-1"],
     )
 
-    assert records == [
-        {
-            "institute_id": "H1",
-            "patient_id": "P1",
-            "record_id": "ACTIVE-1",
-            "visit_id": "ACTIVE-1",
-            "patient_name": "在院患者",
-            "mr_no": "",
-            "inpat_no": "IP-1",
-            "scope": "running",
-            "department": "重症医学科（ICU）",
-            "doctor": "",
-            "admission_date": "2026-07-30",
-            "discharge_date": "",
-            "admission_datetime": "2026-07-30 08:00:00",
-            "discharge_datetime": "",
-            "status": "running",
-            "medical_text": "在院登记资料",
-            "medical_text_length": 6,
-        }
-    ]
+    assert len(records) == 1
+    assert records[0]["qc_scene_reason"] == "verified_inpatient_state"
+    expected = {
+        "institute_id": "H1",
+        "patient_id": "P1",
+        "record_id": "ACTIVE-1",
+        "visit_id": "ACTIVE-1",
+        "patient_name": "在院患者",
+        "mr_no": "",
+        "inpat_no": "IP-1",
+        "scope": "running",
+        "department": "重症医学科（ICU）",
+        "doctor": "",
+        "admission_date": "2026-07-30",
+        "discharge_date": "",
+        "admission_datetime": "2026-07-30 08:00:00",
+        "discharge_datetime": "",
+        "status": "running",
+        "medical_text": "在院登记资料",
+        "medical_text_length": 6,
+    }
+    assert {key: records[0][key] for key in expected} == expected
     assert service.count_records(
         scope="running",
         department=None,
@@ -359,43 +316,21 @@ def test_collect_records_should_use_inpat_registration_for_active_record_without
     assert len(closed_sessions) == 2
 
 
-def test_count_records_should_count_distinct_full_case_coordinates(monkeypatch):
+def test_count_records_should_count_distinct_full_case_coordinates(monkeypatch, explicit_anchor_database):
     service = CustomQCWorkspaceService()
-    selected_columns = []
-
-    class _IdentityQuery:
-        def with_entities(self, *columns):
-            selected_columns.extend(column.key for column in columns)
-            return self
-
-        def distinct(self):
-            return self
-
-        def subquery(self):
-            return "case_identity_rows"
-
-    class _CountQuery:
-        def select_from(self, identity_rows):
-            assert identity_rows == "case_identity_rows"
-            return self
-
-        def scalar(self):
-            return 2
-
-    class _Session:
-        def query(self, *_args):
-            return _CountQuery()
-
-        def close(self):
-            return None
-
-    monkeypatch.setattr(workspace_module, "_session", lambda: _Session())
-    monkeypatch.setattr(
-        RecordRepository,
-        "_build_records_query",
-        lambda *_args, **_kwargs: _IdentityQuery(),
-    )
-
+    # 同一就诊号跨院区、跨患者分别计数，同一三键出现在两个来源只计一次。
+    with Session(explicit_anchor_database) as session:
+        for institute, patient in [("H1", "P1"), ("H1", "P2"), ("H2", "P1")]:
+            session.add(record_repository_module.AdmissionRecord(
+                document_id="A", institute_id=institute, patient_id=patient, visit_id="V1",
+                admission_datetime=datetime(2026, 7, 30, 8),
+            ))
+        session.add(record_repository_module.InpatRegistration(
+            institute_id="H1", patient_id="P1", visit_id="V1",
+            admission_datetime=datetime(2026, 7, 30, 8),
+        ))
+        session.commit()
+    monkeypatch.setattr(workspace_module, "_session", lambda: Session(explicit_anchor_database))
     assert service.count_records(
         scope="all",
         department=None,
@@ -404,8 +339,7 @@ def test_count_records_should_count_distinct_full_case_coordinates(monkeypatch):
         start_date=None,
         end_date=None,
         keyword=None,
-    ) == 2
-    assert selected_columns == ["institute_id", "patient_id", "visit_id"]
+    ) == 3
 
 
 def test_collect_records_visit_date_matches_admission_or_discharge_date() -> None:

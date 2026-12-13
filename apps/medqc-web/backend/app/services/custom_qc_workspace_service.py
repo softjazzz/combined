@@ -2191,11 +2191,16 @@ def _sync_batch_job_parent_columns(*, schema: Optional[str]) -> None:
     if column_sql.keys() <= columns and "idx_custom_qc_batch_jobs_parent_job_id" in indexes:
         return
     with engine.begin() as conn:
+        # SQLite 不支持 ADD COLUMN IF NOT EXISTS，直接复用已查出的列清单。
+        sqlite = getattr(getattr(engine, "dialect", None), "name", None) == "sqlite"
+        guard = "" if sqlite else "IF NOT EXISTS "
         for column_name, column_type in column_sql.items():
+            if sqlite and column_name in columns:
+                continue
             conn.execute(
                 text(
                     f"ALTER TABLE {table_prefix}custom_qc_batch_jobs "
-                    f"ADD COLUMN IF NOT EXISTS {column_name} {column_type}"
+                    f"ADD COLUMN {guard}{column_name} {column_type}"
                 )
             )
         conn.execute(
@@ -2811,6 +2816,42 @@ def _export_customer_safe_html(
     return render_customer_safe_html(items=items, rows=rows, summary=summary)
 
 
+def _legacy_rule_names(summary: Mapping[str, Any]) -> Dict[str, str]:
+    rule_name_map: Dict[str, str] = {}
+    for rr in summary.get("rule_results") or []:
+        if not isinstance(rr, dict):
+            continue
+        rule_code = _safe_text(rr.get("rule_code"))
+        rule_name = _safe_text(rr.get("rule_name"))
+        if rule_code and rule_name:
+            rule_name_map[rule_code] = rule_name
+    return rule_name_map
+
+
+def _legacy_issue_rows(job: Mapping[str, Any], rule_name_map: Mapping[str, str]):
+    """历史导出保留旧状态和布尔字段兼容语义，不进入正式结果导出。"""
+    for raw in job.get("items") or []:
+        item = raw or {}
+        if (_safe_text(item.get("status")).lower() not in {"non_compliant", "ai_suggested_non_compliant", "uncertain"}
+                and item.get("is_compliant") is not False):
+            continue
+        yield _sanitize_spreadsheet_row([
+            item.get("record_id") or "",
+            item.get("patient_name") or "",
+            item.get("department") or "",
+            item.get("rule_code") or "",
+            item.get("rule_name") or rule_name_map.get(_safe_text(item.get("rule_code")), ""),
+            item.get("document_type") or "",
+            item.get("rule_family") or "",
+            _map_item_status_label(item.get("status"), item.get("is_compliant")),
+            item.get("findings") or "",
+            item.get("suggestion") or "",
+            item.get("evidence") or "",
+            _to_float(item.get("confidence"), 0.0),
+            "是" if item.get("refined") is True else "否",
+        ])
+
+
 class PreviousRecordResultAnchorChanged(Exception):
     """历史视图的锚点不再是该病例最近一次资料准备失败的轮次。"""
 
@@ -2850,6 +2891,16 @@ def _record_result_unselected(state: str, reason_code: str, expected_rule_ids: S
         "result_rule_count": 0,
         "is_complete": False,
     }
+
+
+def _envelope_rules_in_scope(items: Any, rule_set_key: str) -> bool:
+    if not _canonical_envelope_items_are_consistent(items):
+        return False
+    if rule_set_key != LUXIAN_0609_RULE_SET_KEY:
+        return True
+    catalog = _luxian_0609_catalog_rule_ids()
+    return all(_safe_text(item.get("rule_id") or item.get("rule_code")).upper() in catalog for item in items)
+
 
 
 @dataclass
@@ -4658,128 +4709,43 @@ class CustomQCWorkspaceService:
                 or institute_scope is not None
             )
 
-            if not enable_runtime_filter:
-                offset = max(page - 1, 0) * page_size
-                if not exclude_validation:
-                    total = int(
-                        session.execute(
-                            select(func.count()).select_from(self._batch_job_table).where(where_clause)
-                        ).scalar()
-                        or 0
-                    )
-                    rows = (
-                        session.execute(
-                            select(self._batch_job_table)
-                            .where(where_clause)
-                            .order_by(desc(self._batch_job_table.c.created_at))
-                            .offset(offset)
-                            .limit(page_size)
-                        )
-                        .mappings()
-                        .all()
-                    )
-                else:
-                    candidate_rows = (
-                        session.execute(
-                            select(
-                                self._batch_job_table.c.id,
-                                self._batch_job_table.c.filters_json,
-                            )
-                            .where(where_clause)
-                            .order_by(desc(self._batch_job_table.c.created_at))
-                        )
-                        .mappings()
-                        .all()
-                    )
-                    matched_job_ids = [
-                        str(row["id"])
-                        for row in candidate_rows
-                        if not is_sample_validation_batch_job(
-                            _safe_json_loads(row.get("filters_json"), {})
-                        )
-                    ]
-                    total = len(matched_job_ids)
-                    page_job_ids = matched_job_ids[offset : offset + page_size]
-                    if not page_job_ids:
-                        return WorkspaceBatchJobListResult(
-                            items=[], total=total, page=page, page_size=page_size
-                        )
-                    fetched_rows = (
-                        session.execute(
-                            select(self._batch_job_table).where(
-                                self._batch_job_table.c.id.in_(page_job_ids)
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                    row_by_id = {str(row["id"]): row for row in fetched_rows}
-                    rows = [row_by_id[jid] for jid in page_job_ids if jid in row_by_id]
-                items = [
-                    self._aggregate_parent_job(
-                        session,
-                        _row_to_batch_job(dict(row), include_items=False),
-                        include_items=False,
-                    )
-                    for row in rows
-                ]
-                return WorkspaceBatchJobListResult(items=items, total=total, page=page, page_size=page_size)
-
+            offset = max(page - 1, 0) * page_size
+            table = self._batch_job_table
             if exclude_validation:
-                candidate_rows = (
-                    session.execute(
-                        select(
-                            self._batch_job_table.c.id,
-                            self._batch_job_table.c.filters_json,
-                        )
-                        .where(where_clause)
-                        .order_by(desc(self._batch_job_table.c.created_at))
-                    )
-                    .mappings()
-                    .all()
-                )
-                matched_job_ids = [
-                    str(row["id"])
-                    for row in candidate_rows
-                    if not is_sample_validation_batch_job(
-                        _safe_json_loads(row.get("filters_json"), {})
-                    )
+                # 样本任务需按筛选参数排除。先查轻量索引，再按原顺序读取目标任务。
+                candidates = session.execute(
+                    select(table.c.id, table.c.filters_json)
+                    .where(where_clause).order_by(desc(table.c.created_at))
+                ).mappings().all()
+                ids = [
+                    str(row["id"]) for row in candidates
+                    if not is_sample_validation_batch_job(_safe_json_loads(row.get("filters_json"), {}))
                 ]
-                if not matched_job_ids:
-                    return WorkspaceBatchJobListResult(
-                        items=[], total=0, page=page, page_size=page_size
-                    )
-                fetched_rows = (
-                    session.execute(
-                        select(self._batch_job_table)
-                        .where(self._batch_job_table.c.id.in_(matched_job_ids))
-                        .order_by(desc(self._batch_job_table.c.created_at))
-                    )
-                    .mappings()
-                    .all()
-                )
-                row_by_id = {str(row["id"]): row for row in fetched_rows}
-                rows = [row_by_id[jid] for jid in matched_job_ids if jid in row_by_id]
+                total = len(ids)
+                selected = ids if enable_runtime_filter else ids[offset : offset + page_size]
+                if not selected:
+                    return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
+                fetched = session.execute(select(table).where(table.c.id.in_(selected))).mappings().all()
+                by_id = {str(row["id"]): row for row in fetched}
+                rows = [by_id[key] for key in selected if key in by_id]
             else:
-                rows = (
-                    session.execute(
-                        select(self._batch_job_table)
-                        .where(where_clause)
-                        .order_by(desc(self._batch_job_table.c.created_at))
-                    )
-                    .mappings()
-                    .all()
-                )
-            all_items = [
+                query_rows = select(table).where(where_clause).order_by(desc(table.c.created_at))
+                if not enable_runtime_filter:
+                    total = int(session.execute(
+                        select(func.count()).select_from(table).where(where_clause)
+                    ).scalar() or 0)
+                    query_rows = query_rows.offset(offset).limit(page_size)
+                rows = session.execute(query_rows).mappings().all()
+
+            filtered_items = [
                 self._aggregate_parent_job(
-                    session,
-                    _row_to_batch_job(dict(row), include_items=False),
-                    include_items=False,
+                    session, _row_to_batch_job(dict(row), include_items=False), include_items=False,
                 )
                 for row in rows
             ]
+            if not enable_runtime_filter:
+                return WorkspaceBatchJobListResult(items=filtered_items, total=total, page=page, page_size=page_size)
 
-            filtered_items = all_items
             if institute_scope is not None:
                 filtered_items = [
                     item
@@ -4807,7 +4773,6 @@ class CustomQCWorkspaceService:
                 ]
 
             total = len(filtered_items)
-            offset = max(page - 1, 0) * page_size
             items = filtered_items[offset : offset + page_size]
             return WorkspaceBatchJobListResult(items=items, total=total, page=page, page_size=page_size)
         finally:
@@ -5155,30 +5120,23 @@ class CustomQCWorkspaceService:
             # 已发布合同损坏沿用既有结构化失败，不变成未找到，也不吞其他错误。
             if str(exc) != LX0609_CUSTOMER_RESULT_CONTRACT_ERROR and not str(exc).startswith("saved_partial_"):
                 raise
+            partial = selected_job.get("saved_partial_attempt")
             return {
-                "schema_version": "lx0609-single-record-result-v1",
-                "state": "technical_error",
-                "reason_code": "saved_partial_result_invalid" if selected_job.get("saved_partial_attempt") else "canonical_result_envelope_invalid",
-                "data_origin": "saved_partial_task" if selected_job.get("saved_partial_attempt") else "canonical_result_envelope",
-                "record_ref": "",
+                **_record_result_unselected(
+                    "technical_error",
+                    "saved_partial_result_invalid" if partial else "canonical_result_envelope_invalid",
+                    expected_rule_ids_for_count,
+                ),
+                "data_origin": "saved_partial_task" if partial else "canonical_result_envelope",
                 "job_id": _safe_text(selected_job.get("id")),
-                "items": [],
-                "expected_rule_count": len(expected_rule_ids_for_count),
-                "result_rule_count": 0,
-                "is_complete": False,
             }
         if not envelope:
             return {
-                "schema_version": "lx0609-single-record-result-v1",
-                "state": "technical_error",
-                "reason_code": "canonical_result_envelope_missing",
+                **_record_result_unselected(
+                    "technical_error", "canonical_result_envelope_missing", expected_rule_ids_for_count,
+                ),
                 "data_origin": "canonical_result_envelope",
-                "record_ref": "",
                 "job_id": _safe_text(selected_job.get("id")),
-                "items": [],
-                "expected_rule_count": len(expected_rule_ids_for_count),
-                "result_rule_count": 0,
-                "is_complete": False,
             }
         raw_items = envelope.get("items")
         resolved_expected_rule_ids = list(
@@ -5196,40 +5154,14 @@ class CustomQCWorkspaceService:
                 and _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
                 not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
-        if not _canonical_envelope_items_are_consistent(raw_items):
+        if not _envelope_rules_in_scope(raw_items, normalized_rule_set_key):
             return {
-                "schema_version": "lx0609-single-record-result-v1",
-                "state": "technical_error",
-                "reason_code": "canonical_result_envelope_invalid",
+                **_record_result_unselected(
+                    "technical_error", "canonical_result_envelope_invalid", resolved_expected_rule_ids,
+                ),
                 "data_origin": "canonical_result_envelope",
-                "record_ref": "",
                 "job_id": _safe_text(selected_job.get("id")),
-                "items": [],
-                "expected_rule_count": len(resolved_expected_rule_ids),
-                "result_rule_count": 0,
-                "is_complete": False,
             }
-        raw_rule_ids = [
-            _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-            for item in raw_items
-        ]
-        if normalized_rule_set_key == LUXIAN_0609_RULE_SET_KEY:
-            unexpected_rule_ids = sorted(
-                set(raw_rule_ids) - _luxian_0609_catalog_rule_ids()
-            )
-            if unexpected_rule_ids:
-                return {
-                    "schema_version": "lx0609-single-record-result-v1",
-                    "state": "technical_error",
-                    "reason_code": "canonical_result_envelope_invalid",
-                    "data_origin": "canonical_result_envelope",
-                    "record_ref": "",
-                    "job_id": _safe_text(selected_job.get("id")),
-                    "items": [],
-                    "expected_rule_count": len(resolved_expected_rule_ids),
-                    "result_rule_count": 0,
-                    "is_complete": False,
-                }
         items = [
             dict(item)
             for item in raw_items
@@ -6102,6 +6034,19 @@ class CustomQCWorkspaceService:
                 else:
                     projections[identity] = {"status": "not_run"}
 
+            def publish_summary(identity, job, selected_row, summary):
+                # 缓存只保存摘要。缓存命中与即时读取在同一位置补本次查询的上下文。
+                if include_rule_set_context and summary.get("status") == "ready":
+                    summary.update({
+                        "root_job_id": _safe_text(job.get("id")),
+                        "envelope_id": _safe_text(selected_row.get("id")),
+                        "rule_set_key": normalized_rule_set_key,
+                        "rule_set_version": _rule_set_value(job, "rule_set_version"),
+                        "result_rule_scope": list(job.get("result_rule_scope") or []),
+                        "result_scope_kind": job.get("result_scope_kind", "unknown"),
+                    })
+                projections[identity] = summary
+
             # 选轮只读取元数据；摘要模式先命中不可变版本键缓存，仅对未命中行加载信封正文。
             uncached_selected: list[tuple[tuple[str, str, str], Dict[str, Any], Dict[str, Any], Optional[tuple[Any, ...]]]] = []
             for identity, job, selected_row in selected_canonical:
@@ -6117,16 +6062,7 @@ class CustomQCWorkspaceService:
                     )
                     cached_summary = _lru_cache_get(_ENVELOPE_SUMMARY_CACHE, env_cache_key)
                     if cached_summary is not None:
-                        if include_rule_set_context and cached_summary.get("status") == "ready":
-                            cached_summary.update({
-                                "root_job_id": _safe_text(job.get("id")),
-                                "envelope_id": _safe_text(selected_row.get("id")),
-                                "rule_set_key": normalized_rule_set_key,
-                                "rule_set_version": _rule_set_value(job, "rule_set_version"),
-                                "result_rule_scope": list(job.get("result_rule_scope") or []),
-                                "result_scope_kind": job.get("result_scope_kind", "unknown"),
-                            })
-                        projections[identity] = cached_summary
+                        publish_summary(identity, job, selected_row, cached_summary)
                         continue
                 uncached_selected.append((identity, job, selected_row, env_cache_key))
 
@@ -6161,16 +6097,7 @@ class CustomQCWorkspaceService:
                         summary,
                         _ENVELOPE_SUMMARY_CACHE_MAX,
                     )
-                if include_rule_set_context and summary.get("status") == "ready":
-                    summary.update({
-                        "root_job_id": _safe_text(job.get("id")),
-                        "envelope_id": _safe_text(selected_row.get("id")),
-                        "rule_set_key": normalized_rule_set_key,
-                        "rule_set_version": _rule_set_value(job, "rule_set_version"),
-                        "result_rule_scope": list(job.get("result_rule_scope") or []),
-                        "result_scope_kind": job.get("result_scope_kind", "unknown"),
-                    })
-                projections[identity] = summary
+                publish_summary(identity, job, selected_row, summary)
 
             for identity, job, selected_row, env_cache_key in inline_body_selected:
                 _record_body_summary(identity, job, selected_row, env_cache_key, selected_row)
@@ -6228,22 +6155,8 @@ class CustomQCWorkspaceService:
                 "reason_code": "canonical_result_envelope_invalid",
             }
 
-        if not _canonical_envelope_items_are_consistent(envelope["items"]):
-            return {
-                "status": "technical_error",
-                "reason_code": "canonical_result_envelope_invalid",
-            }
-
-        if _safe_text(rule_set_key) == LUXIAN_0609_RULE_SET_KEY:
-            envelope_rule_ids = {
-                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                for item in envelope["items"]
-            }
-            if envelope_rule_ids - _luxian_0609_catalog_rule_ids():
-                return {
-                    "status": "technical_error",
-                    "reason_code": "canonical_result_envelope_invalid",
-                }
+        if not _envelope_rules_in_scope(envelope["items"], _safe_text(rule_set_key)):
+            return {"status": "technical_error", "reason_code": "canonical_result_envelope_invalid"}
 
         excluded_rule_ids = (
             LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
@@ -6820,25 +6733,12 @@ class CustomQCWorkspaceService:
             data_origin = "canonical_result_envelope"
             execution_status = "completed"
             envelope_items = envelope.get("items")
-            if not _canonical_envelope_items_are_consistent(envelope_items):
+            if not _envelope_rules_in_scope(envelope_items, rule_set_key):
                 return _technical_error_payload(
                     reason_code="canonical_result_envelope_invalid",
                     data_origin=data_origin,
                     conflicting_ids=_conflicting_ids_in_raw_items(envelope_items),
                 )
-            raw_rule_ids = [
-                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                for item in envelope_items
-            ]
-            if rule_set_key == LUXIAN_0609_RULE_SET_KEY:
-                unexpected_rule_ids = sorted(
-                    set(raw_rule_ids) - _luxian_0609_catalog_rule_ids()
-                )
-                if unexpected_rule_ids:
-                    return _technical_error_payload(
-                        reason_code="canonical_result_envelope_invalid",
-                        data_origin=data_origin,
-                    )
             raw_items_to_project = [
                 dict(item)
                 for item in envelope_items
@@ -7508,9 +7408,24 @@ class CustomQCWorkspaceService:
                     automatic=automatic, retry_delay_seconds=retry_delay_seconds,
                     task_runtime_snapshot=task_runtime_snapshot,
                 )
+
+            # 仅历史任务进入原地重试，正式 0609 不可在此清空或改写原轮次。
+            is_parent = str(current.get("job_kind") or "").strip().lower() == "parent"
+
+            def child_scope():
+                child_ids = [
+                    str(item or "").strip()
+                    for item in list(current.get("child_job_ids") or [])
+                    if str(item or "").strip()
+                ]
+                child_where = self._batch_job_table.c.parent_job_id == job_id
+                if child_ids:
+                    child_where = or_(child_where, self._batch_job_table.c.id.in_(child_ids))
+                return and_(child_where, *owner_clauses)
+
             if (
                 dispatch_record is not None
-                and str(current.get("job_kind") or "").strip().lower() != "parent"
+                and not is_parent
                 and retry_scope_result is None
                 and (
                     bool(current.get("items"))
@@ -7528,23 +7443,9 @@ class CustomQCWorkspaceService:
                 )
                 session.commit()
                 return None
-            if (
-                dispatch_record is not None
-                and str(current.get("job_kind") or "").strip().lower() == "parent"
-            ):
-                child_ids = [
-                    str(item or "").strip()
-                    for item in list(current.get("child_job_ids") or [])
-                    if str(item or "").strip()
-                ]
-                child_where = self._batch_job_table.c.parent_job_id == job_id
-                if child_ids:
-                    child_where = or_(child_where, self._batch_job_table.c.id.in_(child_ids))
+            if dispatch_record is not None and is_parent:
                 child_rows = session.execute(
-                    select(self._batch_job_table).where(and_(
-                        child_where,
-                        *owner_clauses,
-                    ))
+                    select(self._batch_job_table).where(child_scope())
                 ).mappings().all()
                 retryable_children = 0
                 manual_scope_children = 0
@@ -7715,16 +7616,10 @@ class CustomQCWorkspaceService:
                 session.commit()
                 self.refresh_parent_batch_job(parent_job_id=job_id)
                 return self.get_batch_job(job_id=job_id, created_by=created_by)
+            current_filters = dict(current.get("filters") or {})
+            current_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
             if retry_scope_result is not None:
                 retry_scope, normalized_failures = retry_scope_result
-                if formal_0609 and not set(retry_scope["rule_ids"]).issubset(
-                    current["filters"]["scoped_customer_rule_ids"]
-                ):
-                    raise ValueError("失败规则超出原任务冻结范围，请新建质控任务")
-                current_filters = dict(current.get("filters") or {})
-                current_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
-                if formal_0609:
-                    current_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
                 current_filters[FAILED_RULE_RETRY_FILTER_KEY] = retry_scope
                 current_summary = dict(current.get("summary") or {})
                 automatic_retry_plan = current_summary.get("automatic_failed_rule_retry")
@@ -7773,10 +7668,6 @@ class CustomQCWorkspaceService:
                     updated_at=now,
                 )
             else:
-                current_filters = dict(current.get("filters") or {})
-                current_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
-                if formal_0609:
-                    current_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
                 current_filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
                 reset_values = dict(
                     status="queued",
@@ -7814,11 +7705,6 @@ class CustomQCWorkspaceService:
                         self._batch_job_table.c.id == job_id,
                         *owner_clauses,
                         self._batch_job_table.c.status == current.get("status"),
-                        self._batch_job_table.c.filters_json == original_filters_json,
-                    ) if formal_0609 else and_(
-                        self._batch_job_table.c.id == job_id,
-                        *owner_clauses,
-                        self._batch_job_table.c.status == current.get("status"),
                     )
                 )
                 .values(**reset_values)
@@ -7837,86 +7723,26 @@ class CustomQCWorkspaceService:
                     available_at=_now_utc_aware() + timedelta(seconds=retry_delay_seconds),
                 )
             # 子任务单独重试也会废弃父聚合的旧读取快照；与父刷新争用同一父行。
-            if formal_0609 and parent_job_id:
-                parent_row = session.execute(
-                    select(self._batch_job_table).where(
-                        and_(self._batch_job_table.c.id == parent_job_id,
-                             *owner_clauses)
-                    )
-                ).mappings().first()
-                if parent_row:
-                    parent_filters = _safe_json_loads(parent_row.get("filters_json"), {})
-                    if isinstance(parent_filters, dict) and parent_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
-                        parent_filters = dict(parent_filters)
-                        parent_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
-                        invalidated = session.execute(
-                            update(self._batch_job_table)
-                            .where(and_(
-                                self._batch_job_table.c.id == parent_job_id,
-                                self._batch_job_table.c.status == parent_row["status"],
-                                self._batch_job_table.c.filters_json == parent_row["filters_json"],
-                            ))
-                            .values(filters_json=_safe_json_dumps(parent_filters), updated_at=now)
-                        )
-                        if getattr(invalidated, "rowcount", 0) != 1:
-                            session.rollback()
-                            return None
-            if str(current.get("job_kind") or "").strip().lower() == "parent":
-                child_ids = [
-                    str(item or "").strip()
-                    for item in list(current.get("child_job_ids") or [])
-                    if str(item or "").strip()
-                ]
-                child_where = self._batch_job_table.c.parent_job_id == job_id
-                if child_ids:
-                    child_where = or_(child_where, self._batch_job_table.c.id.in_(child_ids))
-                child_scope = and_(child_where, *owner_clauses)
+            if is_parent:
                 child_reset = {key: value for key, value in reset_values.items() if key != "filters_json"}
-                if formal_0609:
-                    child_rows = session.execute(
-                        select(self._batch_job_table).where(child_scope)
-                    ).mappings().all()
-                    for child_row in child_rows:
-                        if child_row["status"] not in {"canceled", "completed", "failed"}:
-                            session.rollback()
-                            return None
-                        child_filters = _safe_json_loads(child_row.get("filters_json"), {})
-                        child_filters = dict(child_filters) if isinstance(child_filters, dict) else {}
-                        child_filters["scoped_customer_rule_ids"] = frozen_luxian_0609_delivery_scope(child_filters)
-                        # 父任务已清空子任务基准结果，本轮必须按原计划全量执行。
-                        child_filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
-                        child_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
-                        child_update = session.execute(
-                            update(self._batch_job_table)
-                            .where(and_(
-                                self._batch_job_table.c.id == child_row["id"],
-                                self._batch_job_table.c.status == child_row["status"],
-                                self._batch_job_table.c.filters_json == child_row["filters_json"],
-                            ))
-                            .values(**child_reset, filters_json=_safe_json_dumps(child_filters))
-                        )
-                        if getattr(child_update, "rowcount", 0) != 1:
-                            session.rollback()
-                            return None
-                else:
-                    child_rows = session.execute(
-                        select(self._batch_job_table).where(child_scope)
-                    ).mappings().all()
-                    for child_row in child_rows:
-                        if child_row["status"] not in {"canceled", "completed", "failed"}:
-                            session.rollback()
-                            return None
-                        child_update = session.execute(
-                            update(self._batch_job_table)
-                            .where(and_(
-                                self._batch_job_table.c.id == child_row["id"],
-                                self._batch_job_table.c.status == child_row["status"],
-                            ))
-                            .values(**child_reset)
-                        )
-                        if getattr(child_update, "rowcount", 0) != 1:
-                            session.rollback()
-                            return None
+                child_rows = session.execute(
+                    select(self._batch_job_table).where(child_scope())
+                ).mappings().all()
+                for child_row in child_rows:
+                    if child_row["status"] not in {"canceled", "completed", "failed"}:
+                        session.rollback()
+                        return None
+                    child_update = session.execute(
+                        update(self._batch_job_table)
+                        .where(and_(
+                            self._batch_job_table.c.id == child_row["id"],
+                            self._batch_job_table.c.status == child_row["status"],
+                        ))
+                        .values(**child_reset)
+                    )
+                    if getattr(child_update, "rowcount", 0) != 1:
+                        session.rollback()
+                        return None
             session.commit()
             self.refresh_parent_batch_job(parent_job_id=parent_job_id)
             return self.get_batch_job(job_id=job_id, created_by=created_by)
@@ -8796,21 +8622,6 @@ class CustomQCWorkspaceService:
         items = job.get("items") or []
         failed_records = job.get("failed_records") or []
         status_breakdown = summary.get("status_breakdown") or {}
-        rule_name_map: Dict[str, str] = {}
-        for rr in summary.get("rule_results") or []:
-            if not isinstance(rr, dict):
-                continue
-            rule_code = _safe_text(rr.get("rule_code"))
-            rule_name = _safe_text(rr.get("rule_name"))
-            if rule_code and rule_name:
-                rule_name_map[rule_code] = rule_name
-
-        issue_items: List[Dict[str, Any]] = []
-        for item in items:
-            status_key = _safe_text((item or {}).get("status")).lower()
-            is_compliant = (item or {}).get("is_compliant")
-            if status_key in {"non_compliant", "ai_suggested_non_compliant", "uncertain"} or is_compliant is False:
-                issue_items.append(item or {})
 
         # 1) 管理摘要（面向行政管理）
         ws_summary = workbook.active
@@ -8862,25 +8673,9 @@ class CustomQCWorkspaceService:
                 "是否精审",
             ]
         )
-        for item in issue_items:
-            append_complete_workbook_row(
-                ws_items,
-                _sanitize_spreadsheet_row([
-                    item.get("record_id") or "",
-                    item.get("patient_name") or "",
-                    item.get("department") or "",
-                    item.get("rule_code") or "",
-                    item.get("rule_name") or rule_name_map.get(_safe_text(item.get("rule_code")), ""),
-                    item.get("document_type") or "",
-                    item.get("rule_family") or "",
-                    _map_item_status_label(item.get("status"), item.get("is_compliant")),
-                    item.get("findings") or "",
-                    item.get("suggestion") or "",
-                    item.get("evidence") or "",
-                    _to_float(item.get("confidence"), 0.0),
-                    "是" if item.get("refined") is True else "否",
-                ]),
-            )
+        rule_name_map = _legacy_rule_names(summary)
+        for issue_row in _legacy_issue_rows(job, rule_name_map):
+            append_complete_workbook_row(ws_items, issue_row)
         ws_items.freeze_panes = "A2"
         ws_items.column_dimensions["A"].width = 16
         ws_items.column_dimensions["B"].width = 14
@@ -9005,21 +8800,6 @@ class CustomQCWorkspaceService:
         output = StringIO()
         writer = csv.writer(output)
         summary = job.get("summary") or {}
-        items = job.get("items") or []
-        rule_name_map: Dict[str, str] = {}
-        for rr in summary.get("rule_results") or []:
-            if not isinstance(rr, dict):
-                continue
-            rule_code = _safe_text(rr.get("rule_code"))
-            rule_name = _safe_text(rr.get("rule_name"))
-            if rule_code and rule_name:
-                rule_name_map[rule_code] = rule_name
-        issue_items: List[Dict[str, Any]] = []
-        for item in items:
-            status_key = _safe_text((item or {}).get("status")).lower()
-            is_compliant = (item or {}).get("is_compliant")
-            if status_key in {"non_compliant", "ai_suggested_non_compliant", "uncertain"} or is_compliant is False:
-                issue_items.append(item or {})
 
         writer.writerow(["管理摘要"])
         writer.writerow(_sanitize_spreadsheet_row(["任务编号", _safe_text(job.get("id"), "-")]))
@@ -9039,22 +8819,7 @@ class CustomQCWorkspaceService:
         writer.writerow([])
         writer.writerow(["问题明细"])
         writer.writerow(["病历号", "患者姓名", "科室", "质控点编码", "质控点名称", "文书域", "规则族", "判定结果", "问题结论", "整改建议", "证据摘要", "置信度", "是否精审"])
-        for item in issue_items:
-            writer.writerow(_sanitize_spreadsheet_row([
-                item.get("record_id") or "",
-                item.get("patient_name") or "",
-                item.get("department") or "",
-                item.get("rule_code") or "",
-                item.get("rule_name") or rule_name_map.get(_safe_text(item.get("rule_code")), ""),
-                item.get("document_type") or "",
-                item.get("rule_family") or "",
-                _map_item_status_label(item.get("status"), item.get("is_compliant")),
-                item.get("findings") or "",
-                item.get("suggestion") or "",
-                item.get("evidence") or "",
-                _to_float(item.get("confidence"), 0.0),
-                "是" if item.get("refined") is True else "否",
-            ]))
+        writer.writerows(_legacy_issue_rows(job, _legacy_rule_names(summary)))
         writer.writerow([])
         writer.writerow(["失败明细"])
         writer.writerow(["病历号", "患者姓名", "科室", "失败原因"])

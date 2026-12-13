@@ -2683,225 +2683,19 @@ def _format_critical_interval_hours(raw_val: Any) -> str:
         return str(raw_val)
 
 
-def customer_finding_from_controlled_facts(
-    *, rule_id: str, facts: Mapping[str, Any] | None, status: str | None = None
-) -> str:
-    """将已白名单化的受控事实投影为客户可核对短句，不接受原始病历正文。"""
-
-    conflict_key = "result_conflict_record_times"
-    if rule_id == "LX0609-06-01-04" and isinstance(facts, Mapping) and (
-        conflict_key in facts
-        or any(isinstance(item, Mapping) and conflict_key in item for item in facts.get("event_results") or ())
-    ):
-        # 检查结果与病程一致性提示附在结论末尾；finalizer 会按本函数重算结论，故在此追加。
-        stripped = {key: value for key, value in facts.items() if key != conflict_key}
-        if isinstance(facts.get("event_results"), list):
-            stripped["event_results"] = [
-                {key: value for key, value in item.items() if key != conflict_key}
-                if isinstance(item, Mapping) else item
-                for item in facts["event_results"]
-            ]
-        base = customer_finding_from_controlled_facts(rule_id=rule_id, facts=stripped, status=status)
-        note = exam_result_conflict_note(rule_id=rule_id, status=str(status or ""), facts=facts)
-        return f"{base}{note}" if base else ""
-
-    if (
-        rule_id in {"LX0609-04-05-01", "LX0609-04-05-02", "LX0609-04-05-03"}
-        and isinstance(facts, Mapping)
-        and facts.get("surgery_time_basis") == "begin_time"
-    ):
-        finding = customer_finding_from_controlled_facts(
-            rule_id=rule_id,
-            facts={key: value for key, value in facts.items() if key != "surgery_time_basis"},
-            status=status,
-        )
-        note = "源库未提供手术结束时间，术后时间按手术开始时间推算。"
-        return f"{finding}{note}" if finding else note
-
-    if rule_id == "LX0609-08-01-05" and isinstance(facts, Mapping):
-        if facts.get("verification_kind") == "discharge_course_pending":
-            if facts.get("state") == "not_applicable":
-                return "尚无出院记录，本次未启动诊疗经过内容核对。"
-            return "当前出院诊疗经过或对照材料不足，尚无法完成内容核对。"
-        if facts.get("verification_kind") == "discharge_course_content":
-            labels = {"treatment": "具体诊疗措施", "evolution": "病情演变", "outcome": "疗效及转归"}
-            missing = [f"第{c['document_index']}份出院记录的{labels[c['field']]}"
-                       for c in facts["checks"] if c["state"] == "missing"]
-            sources = {d["document_index"]: d["source"] for d in facts.get("documents", ())}
-            omitted_labels = list(dict.fromkeys(
-                _DISCHARGE_EVENT_LABELS.get(sources.get(e["document_index"]), "重要住院事件")
-                for e in facts["events"] if any(m["state"] == "missing" for m in e["matches"])))
-            uncertain = any(c["state"] == "uncertain" for c in facts["checks"]) or any(
-                m["state"] == "uncertain" for e in facts["events"] for m in e["matches"])
-            parts = []
-            if missing:
-                parts.append("未明确记录：" + "、".join(missing))
-            if omitted_labels:
-                parts.append("出院记录未提及住院期间的" + "、".join(omitted_labels))
-            if uncertain:
-                parts.append("另有内容关联尚不能可靠确认，需人工复核")
-            review = facts.get("review", {})
-            if any(s == "failed" for s in review.get("stages", {}).values()):
-                parts.append("部分抽取或概述核对未完成，已确认的问题保留，其余内容尚不能判定")
-            if review.get("unresolved_events"):
-                parts.append("另有事件的重要性依据尚不能确认，未作为确定缺项")
-            return "；".join(parts) + "。" if parts else "已逐份核对具体诊疗措施、病情演变、疗效及转归，并完成重要事件对照。"
-
-    if rule_id not in {
-        "LX0609-01-01-01",
-        "LX0609-01-02-01",
-        "LX0609-02-01-04",
-        "LX0609-04-01-02",
-        "LX0609-04-02-01",
-        "LX0609-09-01-01",
-        "LX0609-02-01-01",
-        "LX0609-02-01-02",
-        "LX0609-02-01-03",
-        "LX0609-02-01-05",
-        "LX0609-06-01-02",
-        "LX0609-06-01-04",
-        "LX0609-06-01-05",
-        "LX0609-06-02-03",
-        "LX0609-06-03-03",
-        "LX0609-06-03-04",
-        "LX0609-12-01-02",
-        "LX0609-06-02-02",
-        "LX0609-03-01-01",
-        "LX0609-03-01-02",
-        "LX0609-03-01-03",
-        "LX0609-03-01-04",
-        "LX0609-04-02-04",
-        "LX0609-11-01-01",
-        "LX0609-05-02-01",
-        "LX0609-08-01-04",
-        "LX0609-04-01-01",
-        "LX0609-04-02-05",
-        "LX0609-04-04-02",
-        "LX0609-04-04-03",
-        "LX0609-04-01-03",
-        "LX0609-11-03-01",
-        "LX0609-11-03-02",
-        "LX0609-07-01-01",
-        "LX0609-07-01-02",
-        "LX0609-07-02-01",
-        "LX0609-07-02-02",
-        "LX0609-07-03-01",
-        "LX0609-07-04-01",
-        "LX0609-03-02-01",
-        "LX0609-09-02-01",
-        "LX0609-06-04-01",
-        "LX0609-06-04-02",
-        "LX0609-05-01-02",
-        "LX0609-05-01-03",
-        "LX0609-05-01-04",
-        "LX0609-05-01-05",
-        "LX0609-05-01-06",
-        "LX0609-05-03-01",
-        "LX0609-04-02-06",
-        "LX0609-08-01-01",
-        "LX0609-08-01-02",
-        "LX0609-08-01-03",
-        "LX0609-04-05-01",
-        "LX0609-04-05-02",
-        "LX0609-04-05-03",
-        "LX0609-08-02-01",
-        "LX0609-08-02-02",
-        "LX0609-04-02-07",
-        "LX0609-07-01-03",
-        "LX0609-10-01-01",
-        "LX0609-10-02-01",
-        "LX0609-10-02-02",
-        "LX0609-12-02-01",
-        "LX0609-10-03-01",
-        "LX0609-07-01-03",
-        "LX0609-04-02-03",
-        "LX0609-05-01-01",
-    }:
+def _field_labels(facts: Mapping[str, Any], key: str, mapping: Mapping[str, str]) -> str:
+    values = facts.get(key)
+    if not isinstance(values, list):
         return ""
-    if not isinstance(facts, Mapping):
-        return ""
+    return "、".join(mapping[value] for value in values if value in mapping)
 
-    kind = str(facts.get("verification_kind") or facts.get("failure_kind") or "")
 
-    if (
-        rule_id in {"LX0609-06-02-03", "LX0609-06-02-02"}
-        and kind == "pathology_report_field_gap"
-    ):
-        missing_fields = pathology_report_gap_missing_fields(facts)
-        report_gaps = facts.get("report_gaps")
-        if missing_fields and isinstance(report_gaps, list):
-            return (
-                f"已读取{len(report_gaps)}份病理报告，报告字段不完整："
-                + "、".join(missing_fields)
-                + "。"
-            )
-        return ""
+def _joined_values(facts: Mapping[str, Any], key: str) -> str:
+    values = facts.get(key)
+    return "、".join(str(value) for value in values) if isinstance(values, list) else ""
 
-    if (
-        rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"}
-        and kind == "transfer_event_association_gap"
-    ):
-        display = transfer_event_association_gap_display(facts)
-        return display[1] if display is not None else ""
 
-    if rule_id == "LX0609-05-01-01" and kind == "prophylaxis_duration_check":
-        incision = "Ⅰ" if facts.get("incision_class") == "I" else "Ⅱ"
-        surgery = f"{incision}类切口{'心脏' if facts.get('cardiac_surgery') else ''}手术"
-        anchor = "手术结束" if facts.get("anchor") == "surgery_end" else "手术开始（源库无手术结束时间）"
-        base = (
-            f"{surgery}，自{anchor} {facts.get('anchor_time')} 至抗菌药物最后停用 "
-            f"{facts.get('last_antibacterial_time')}，共 {facts.get('duration_hours')} 小时"
-            f"（时限 {facts.get('threshold_hours')} 小时）"
-        )
-        evidence = facts.get("infection_evidence")
-        if evidence == "not_required" and str(facts.get("last_antibacterial_time")) <= str(facts.get("anchor_time")):
-            return (
-                f"{surgery}，围术期抗菌药物仅在{anchor.split('（')[0]}前使用（最后一次 "
-                f"{facts.get('last_antibacterial_time')}），未超过预防用药时限。"
-            )
-        if evidence == "not_required":
-            return base + "，未超过预防用药时限。"
-        if evidence == "recorded":
-            return base + "，已超过预防用药时限，但病程记录了感染证据，按转为治疗用药处理。"
-        return base + "，已超过预防用药时限，病程未记录感染证据，不能作为延长用药理由。"
-    if rule_id == "LX0609-05-01-01" and kind in {
-        "incision_class_unavailable", "order_stop_time_unavailable", "order_start_time_unavailable",
-        "surgery_time_unavailable", "infection_evidence_unresolved",
-    }:
-        return {
-            "incision_class_unavailable": "已读取手术及抗菌药物医嘱，但取不到手术切口等级，暂无法确定是否适用。",
-            "order_stop_time_unavailable": "已读取围术期抗菌药物医嘱，但长期医嘱缺少停止时间，无法计算预防用药时长。",
-            "order_start_time_unavailable": "已读取抗菌药物医嘱，但医嘱缺少开始时间，无法确定是否为围术期用药。",
-            "surgery_time_unavailable": "已读取手术资料，但缺少手术开始和结束时间，无法计算预防用药时长。",
-            "infection_evidence_unresolved": "预防用药已超过时限，但术后病程是否记录感染证据暂无法确认。",
-        }[kind]
-    if rule_id == "LX0609-04-02-03" and kind == "colon_pathology_lymph_node_items_missing":
-        labels = {"lymph_node_count": "淋巴结清扫个数", "pathologic_stage": "pTNM/ypTNM 分期"}
-        missing = facts.get("missing_items")
-        if isinstance(missing, list) and missing and all(item in labels for item in missing):
-            return "结肠癌目标手术的病理报告未记录：" + "、".join(labels[item] for item in missing) + "。"
-        return ""
-
-    if rule_id == "LX0609-10-03-01" and kind in {
-        "invasive_procedure_record_missing", "invasive_procedure_record_complete",
-    }:
-        procedures = facts.get("procedures")
-        if not isinstance(procedures, list) or not procedures:
-            return ""
-        if kind == "invasive_procedure_record_complete":
-            return "已核对有创操作：" + "、".join(procedures) + "，操作后 3 天内均有对应操作记录。"
-        missing = facts.get("missing_procedures")
-        if not isinstance(missing, list) or not missing:
-            return ""
-        return (
-            f"共核对 {len(procedures)} 项有创操作，以下操作在操作当日起 3 天内的病程或手术记录中"
-            "未找到对应操作记录：" + "、".join(missing) + "。"
-        )
-
-    if rule_id == "LX0609-04-02-07" and kind == "consultation_business_time_missing":
-        display = consultation_business_time_gap_display(facts)
-        return display[1] if display is not None else ""
-
+def _timeliness_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     basic_timeliness_labels = {
         "LX0609-01-01-01": ("入院记录", "入院后", "入院时间"),
         "LX0609-01-02-01": ("首次病程记录", "入院后", "入院时间"),
@@ -2909,6 +2703,7 @@ def customer_finding_from_controlled_facts(
         "LX0609-02-01-01": ("主治医师及以上首次查房记录", "入院后", "入院时间"),
         "LX0609-02-01-02": ("上级医师首次查房记录", "入院后", "入院时间"),
     }
+
     if (
         rule_id in basic_timeliness_labels
         and kind == "timeliness_requirement_not_met"
@@ -2962,108 +2757,6 @@ def customer_finding_from_controlled_facts(
                 f"超过病重患者每 {threshold_days} 天至少记录一次的要求。"
             )
 
-    if rule_id == "LX0609-04-01-02":
-        if (
-            kind == "emergency_lifesaving_surgery_verified"
-            and facts.get("performed_surgery_confirmed") is True
-            and facts.get("rescue_purpose_verified") is True
-        ):
-            return "已结合同台临床文书核实本次手术系以紧急抢救生命为目的实施，不适用术前讨论记录核对。"
-        if kind == "rescue_evidence_conflict":
-            sources = [
-                str(s).strip()
-                for s in (facts.get("conflict_sources") or ())
-                if str(s).strip()
-            ]
-            source_desc = (
-                "与".join(sources[:2])
-                if len(sources) >= 2
-                else (sources[0] if sources else "相关实施记录")
-            )
-            return f"同台{source_desc}对本次手术实施目的的记载存在冲突，资料不足以定性。"
-        if kind == "rescue_evidence_insufficient":
-            return "现有同台手术及相关临床文书缺少足以确认紧急抢救生命目的的实施经过记载，资料不足以定性。"
-        if facts.get("emergency_rescue_exception_absent") is True:
-            # 院方口径（2026-10-10）：文书未写急诊即视为非急诊手术。
-            if kind == "preop_discussion_missing":
-                return "已确认实施手术，文书未记载为紧急抢救手术，但未找到术前讨论记录。"
-            if kind == "surgeon_not_in_preop_discussion":
-                return "已确认实施手术并找到术前讨论记录，文书未记载为紧急抢救手术，但术者未在讨论参加人员中。"
-
-    if rule_id == "LX0609-04-02-01" and kind == "surgery_record_missing":
-        surgery_time = facts.get("surgery_time")
-        label = "手术结束时间" if facts.get("surgery_time_kind") == "end" else "手术开始时间"
-        detail = f"（{label} {surgery_time}）" if isinstance(surgery_time, str) and surgery_time else ""
-        return f"已确认实施手术{detail}，评价时点已超过术后 24 小时，未找到对应的正式手术记录。"
-
-    if rule_id == "LX0609-04-02-01" and kind in {"surgery_record_late", "surgery_record_within_threshold"}:
-        end_time = facts.get("surgery_end_time")
-        record_time = facts.get("record_time")
-        elapsed_hours = facts.get("elapsed_hours")
-        if isinstance(end_time, str) and isinstance(record_time, str) and isinstance(elapsed_hours, (int, float)):
-            detail = f"（手术结束时间 {end_time}；手术记录时间 {record_time}）"
-            if kind == "surgery_record_late":
-                seconds = facts.get("elapsed_seconds")
-                if elapsed_hours == 24 and type(seconds) in {int, float} and seconds > 86400:
-                    return (
-                        f"手术记录于手术结束后{_precise_duration_text(seconds)}完成{detail}，"
-                        f"超过 24 小时要求{_precise_duration_text(seconds - 86400)}。"
-                    )
-                return (
-                    f"手术记录于手术结束后 {elapsed_hours:g} 小时完成{detail}，"
-                    f"超过 24 小时要求 {round(elapsed_hours - 24, 2):g} 小时。"
-                )
-            return f"手术记录于手术结束后 {elapsed_hours:g} 小时完成{detail}，在 24 小时内。"
-
-    if rule_id == "LX0609-12-02-01" and kind == "diagnosis_change_association_failed":
-        diagnosis_record_count = facts.get("diagnosis_record_count")
-        diagnosis_change_count = facts.get("diagnosis_change_count")
-        association_issue = facts.get("association_issue")
-        if (
-            not isinstance(diagnosis_record_count, int)
-            or isinstance(diagnosis_record_count, bool)
-            or diagnosis_record_count <= 0
-            or not isinstance(diagnosis_change_count, int)
-            or isinstance(diagnosis_change_count, bool)
-            or diagnosis_change_count < 0
-        ):
-            return ""
-        if association_issue == "slot_missing":
-            return (
-                f"已读取 {diagnosis_record_count} 条诊断记录，"
-                "但诊断类别或序号缺失，无法确定修改顺序。"
-            )
-        if association_issue == "same_time_conflict":
-            return (
-                f"已读取 {diagnosis_record_count} 条诊断记录，"
-                "同一诊断类别和序号在同一时刻出现不同诊断，无法确定修改顺序。"
-            )
-        if association_issue == "multiple_changes_unresolved":
-            return (
-                f"已读取 {diagnosis_record_count} 条诊断记录，"
-                f"识别到 {diagnosis_change_count} 次诊断修改；"
-                "多次修改无法与对应病程逐次唯一关联。"
-            )
-        return ""
-
-    if rule_id == "LX0609-12-02-01" and kind == "diagnosis_change_documentation_time_missing":
-        diagnosis_change_count = facts.get("diagnosis_change_count")
-        untimed_document_count = facts.get("untimed_document_count")
-        if (
-            not isinstance(diagnosis_change_count, int)
-            or isinstance(diagnosis_change_count, bool)
-            or diagnosis_change_count <= 0
-            or not isinstance(untimed_document_count, int)
-            or isinstance(untimed_document_count, bool)
-            or untimed_document_count <= 0
-            or facts.get("issue") != "candidate_document_time_missing"
-        ):
-            return ""
-        return (
-            f"已读取 {untimed_document_count} 份含修改理由和诊断依据的病程，"
-            "但缺少权威记录时间，无法确认是否在诊断修改后完成。"
-        )
-
     if rule_id == "LX0609-01-01-01":
         if (
             kind == "timeliness_requirement_not_met"
@@ -3087,826 +2780,197 @@ def customer_finding_from_controlled_facts(
                 "暂无法判断是否在入院后24小时内完成。"
             )
         return ""
+    return ""
 
-    if rule_id == "LX0609-02-01-03":
-        if kind == "course_interval_capacity_exceeded":
-            horizon = facts["horizon_lower_bound_time"]
-            horizon_label = (
-                f"评价截止日期{horizon[:10]}当日零点（保守下界）"
-                if facts["horizon_precision"] == "date"
-                else f"评价截止时间{horizon}"
-            )
+
+def _stable_course_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if kind == "course_interval_capacity_exceeded":
+        horizon = facts["horizon_lower_bound_time"]
+        horizon_label = (
+            f"评价截止日期{horizon[:10]}当日零点（保守下界）"
+            if facts["horizon_precision"] == "date"
+            else f"评价截止时间{horizon}"
+        )
+        return (
+            f"入院时间{facts['admission_time']}至{horizon_label}，"
+            f"已确认{facts['known_record_count']}个查房时间点，另有{facts['missing_time_count']}份缺少时间。"
+            f"按72小时上限，补足已知时间区间至少还需{facts['minimum_required_records']}份查房记录；"
+            "即使将缺时间记录全部放在最有利的位置，仍至少存在一处超过72小时的查房间隔。"
+            "具体超期间隔位置尚不能确定，请核对缺时间文书。"
+        )
+    start_source = facts.get("interval_start_source")
+    end_source = facts.get("interval_end_source")
+    start_time = facts.get("interval_start_time")
+    threshold_hours = facts.get("threshold_hours")
+    if (
+        kind == "course_record_interval_over_72h"
+        and end_source == "evaluation_context.horizon"
+        and isinstance(start_time, str)
+        and threshold_hours == 72
+        and facts.get("interval_end_precision") == "date"
+        and isinstance(facts.get("interval_end_date"), str)
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", facts["interval_end_date"])
+    ):
+        if start_source in {"inpat_registration", "admission_record"}:
             return (
-                f"入院时间{facts['admission_time']}至{horizon_label}，"
-                f"已确认{facts['known_record_count']}个查房时间点，另有{facts['missing_time_count']}份缺少时间。"
-                f"按72小时上限，补足已知时间区间至少还需{facts['minimum_required_records']}份查房记录；"
-                "即使将缺时间记录全部放在最有利的位置，仍至少存在一处超过72小时的查房间隔。"
-                "具体超期间隔位置尚不能确定，请核对缺时间文书。"
+                f"权威入院时间（{start_time}）至评价截止日期（{facts['interval_end_date']}）"
+                "已确认超过72小时要求；期间未见有效查房。"
             )
-        start_source = facts.get("interval_start_source")
-        end_source = facts.get("interval_end_source")
-        start_time = facts.get("interval_start_time")
-        threshold_hours = facts.get("threshold_hours")
-        if (
-            kind == "course_record_interval_over_72h"
-            and end_source == "evaluation_context.horizon"
-            and isinstance(start_time, str)
-            and threshold_hours == 72
-            and facts.get("interval_end_precision") == "date"
-            and isinstance(facts.get("interval_end_date"), str)
-            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", facts["interval_end_date"])
-        ):
-            if start_source in {"inpat_registration", "admission_record"}:
-                return (
-                    f"权威入院时间（{start_time}）至评价截止日期（{facts['interval_end_date']}）"
-                    "已确认超过72小时要求；期间未见有效查房。"
-                )
-            if start_source not in {"daily_course_record", "senior_course_record"}:
-                return ""
-            return (
-                f"最后一次查房（{start_time}）至评价截止日期（{facts['interval_end_date']}）"
-                "已确认超过72小时要求。"
-            )
-        if (
-            kind == "course_record_interval_over_72h"
-            and end_source == "evaluation_context.horizon"
-            and start_source
-            in {"daily_course_record", "senior_course_record", "inpat_registration", "admission_record"}
-            and isinstance(start_time, str)
-            and isinstance(facts.get("interval_end_time"), str)
-            and threshold_hours == 72
-            and type(facts.get("interval_seconds")) in {int, float}
-            and type(facts.get("overdue_seconds")) in {int, float}
-            and facts["interval_seconds"] > 72 * 3600
-            and facts["overdue_seconds"] == facts["interval_seconds"] - 72 * 3600
-        ):
-            start_label = "权威入院时间" if start_source in {"inpat_registration", "admission_record"} else "最后一次查房"
-            no_rounds = "；期间未见有效查房" if start_source in {"inpat_registration", "admission_record"} else ""
-            return (
-                f"{start_label}（{start_time}）至评价截止时间（{facts['interval_end_time']}）间隔"
-                f"{_precise_duration_text(facts['interval_seconds'])}，超过72小时要求"
-                f"{_precise_duration_text(facts['overdue_seconds'])}{no_rounds}。"
-            )
-        if (
-            kind == "course_record_interval_over_72h"
-            and start_source in {"inpat_registration", "admission_record"}
-            and end_source in {"daily_course_record", "senior_course_record"}
-            and isinstance(start_time, str)
-            and isinstance(facts.get("interval_end_time"), str)
-            and threshold_hours == 72
-            and type(facts.get("interval_seconds")) in {int, float}
-            and type(facts.get("overdue_seconds")) in {int, float}
-            and facts["interval_seconds"] > 72 * 3600
-            and facts["overdue_seconds"] == facts["interval_seconds"] - 72 * 3600
-        ):
-            return (
-                f"权威入院时间（{start_time}）至首次查房（{facts['interval_end_time']}）间隔"
-                f"{_precise_duration_text(facts['interval_seconds'])}，超过72小时要求"
-                f"{_precise_duration_text(facts['overdue_seconds'])}。"
-            )
-        start_position = facts.get("interval_start_position")
-        end_position = facts.get("interval_end_position")
-        record_count = facts.get("record_count")
-        interval_seconds = facts.get("interval_seconds")
-        overdue_seconds = facts.get("overdue_seconds")
-        if (
-            kind != "course_record_interval_over_72h"
-            or start_source not in {"daily_course_record", "senior_course_record"}
-            or end_source not in {"daily_course_record", "senior_course_record"}
-            or not all(
-                type(value) is int
-                for value in (
-                    start_position,
-                    end_position,
-                    record_count,
-                )
-            )
-            or not isinstance(facts.get("interval_start_time"), str)
-            or not isinstance(facts.get("interval_end_time"), str)
-            or facts.get("threshold_hours") != 72
-            or type(interval_seconds) not in {int, float}
-            or type(overdue_seconds) not in {int, float}
-            or interval_seconds <= 72 * 3600
-            or overdue_seconds != interval_seconds - 72 * 3600
-        ):
+        if start_source not in {"daily_course_record", "senior_course_record"}:
             return ""
         return (
-            f"共识别{record_count}次有效查房记录；"
-            f"第{start_position}次查房（{facts['interval_start_time']}）至"
-            f"第{end_position}次查房（{facts['interval_end_time']}）间隔"
-            f"{_precise_duration_text(interval_seconds)}，超过72小时要求"
-            f"{_precise_duration_text(overdue_seconds)}。"
+            f"最后一次查房（{start_time}）至评价截止日期（{facts['interval_end_date']}）"
+            "已确认超过72小时要求。"
         )
-
-    def labels(key: str, mapping: Mapping[str, str]) -> str:
-        values = facts.get(key)
-        if not isinstance(values, list):
-            return ""
-        return "、".join(mapping[value] for value in values if value in mapping)
-
-    def joined(key: str) -> str:
-        values = facts.get(key)
-        return "、".join(str(value) for value in values) if isinstance(values, list) else ""
-
-    if rule_id == "LX0609-04-01-01":
-        if facts.get("target_document") != "presurg_summary":
-            return ""
-        order_trigger = (
-            facts.get("surgery_trigger_kind") == "surgery_order"
-            and facts.get("surgery_order_confirmed") is True
+    if (
+        kind == "course_record_interval_over_72h"
+        and end_source == "evaluation_context.horizon"
+        and start_source
+        in {"daily_course_record", "senior_course_record", "inpat_registration", "admission_record"}
+        and isinstance(start_time, str)
+        and isinstance(facts.get("interval_end_time"), str)
+        and threshold_hours == 72
+        and type(facts.get("interval_seconds")) in {int, float}
+        and type(facts.get("overdue_seconds")) in {int, float}
+        and facts["interval_seconds"] > 72 * 3600
+        and facts["overdue_seconds"] == facts["interval_seconds"] - 72 * 3600
+    ):
+        start_label = "权威入院时间" if start_source in {"inpat_registration", "admission_record"} else "最后一次查房"
+        no_rounds = "；期间未见有效查房" if start_source in {"inpat_registration", "admission_record"} else ""
+        return (
+            f"{start_label}（{start_time}）至评价截止时间（{facts['interval_end_time']}）间隔"
+            f"{_precise_duration_text(facts['interval_seconds'])}，超过72小时要求"
+            f"{_precise_duration_text(facts['overdue_seconds'])}{no_rounds}。"
         )
-        performed_trigger = (
-            facts.get("surgery_trigger_kind") == "performed_surgery"
-            and facts.get("performed_surgery_confirmed") is True
+    if (
+        kind == "course_record_interval_over_72h"
+        and start_source in {"inpat_registration", "admission_record"}
+        and end_source in {"daily_course_record", "senior_course_record"}
+        and isinstance(start_time, str)
+        and isinstance(facts.get("interval_end_time"), str)
+        and threshold_hours == 72
+        and type(facts.get("interval_seconds")) in {int, float}
+        and type(facts.get("overdue_seconds")) in {int, float}
+        and facts["interval_seconds"] > 72 * 3600
+        and facts["overdue_seconds"] == facts["interval_seconds"] - 72 * 3600
+    ):
+        return (
+            f"权威入院时间（{start_time}）至首次查房（{facts['interval_end_time']}）间隔"
+            f"{_precise_duration_text(facts['interval_seconds'])}，超过72小时要求"
+            f"{_precise_duration_text(facts['overdue_seconds'])}。"
         )
-        if kind == "surgery_document_present":
-            if order_trigger:
-                return "已发现手术医嘱，术前小结已完整记录。"
-            if performed_trigger:
-                return "已确认本次实施手术具备术前小结。"
-        if kind == "surgery_document_missing":
-            if order_trigger:
-                return "已发现手术医嘱，但未找到对应术前小结。"
-            if performed_trigger:
-                return "已确认本次实施手术，但未找到对应的术前小结。"
-        if kind == "surgery_document_blank":
-            if order_trigger:
-                return "已发现手术医嘱，但对应术前小结正文为空。"
-            if performed_trigger:
-                return "已确认本次实施手术，但对应术前小结正文为空。"
+    start_position = facts.get("interval_start_position")
+    end_position = facts.get("interval_end_position")
+    record_count = facts.get("record_count")
+    interval_seconds = facts.get("interval_seconds")
+    overdue_seconds = facts.get("overdue_seconds")
+    if (
+        kind != "course_record_interval_over_72h"
+        or start_source not in {"daily_course_record", "senior_course_record"}
+        or end_source not in {"daily_course_record", "senior_course_record"}
+        or not all(
+            type(value) is int
+            for value in (
+                start_position,
+                end_position,
+                record_count,
+            )
+        )
+        or not isinstance(facts.get("interval_start_time"), str)
+        or not isinstance(facts.get("interval_end_time"), str)
+        or facts.get("threshold_hours") != 72
+        or type(interval_seconds) not in {int, float}
+        or type(overdue_seconds) not in {int, float}
+        or interval_seconds <= 72 * 3600
+        or overdue_seconds != interval_seconds - 72 * 3600
+    ):
         return ""
+    return (
+        f"共识别{record_count}次有效查房记录；"
+        f"第{start_position}次查房（{facts['interval_start_time']}）至"
+        f"第{end_position}次查房（{facts['interval_end_time']}）间隔"
+        f"{_precise_duration_text(interval_seconds)}，超过72小时要求"
+        f"{_precise_duration_text(overdue_seconds)}。"
+    )
 
-    if rule_id == "LX0609-04-02-05":
-        events = facts.get("surgery_events")
-        if (
-            kind not in {"surgery_signature_fields_missing", "surgery_signer_not_qualified"}
-            or not isinstance(events, list)
-            or not events
-        ):
-            return ""
-        rows = []
-        labels = {"surgeon": "术者", "surgeon_sign": "手术医生签名"}
-        for index, event in enumerate(events, start=1):
-            if not isinstance(event, Mapping):
-                return ""
-            name = str(event.get("surgery_name") or "").strip() or f"第{index}台手术"
-            missing = event.get("missing_fields")
-            if isinstance(missing, list) and missing:
-                missing_text = "、".join(labels.get(str(value), str(value)) for value in missing)
-                rows.append(f"{name}缺少{missing_text}")
-            else:
-                surgeon = str(event.get("surgeon") or "").strip() or "未记录"
-                signer = str(event.get("signer") or "").strip() or "未记录"
-                rows.append(f"{name}术者为{surgeon}，签名医师为{signer}")
-        prefix = "已确认实施手术，逐台核对结果："
-        if kind == "surgery_signer_not_qualified":
-            prefix = "已确认实施手术，逐台签名核对结果："
-        return prefix + "；".join(rows) + "。"
 
-    if rule_id == "LX0609-04-04-03":
-        if (
-            kind == "anesthesia_record_missing"
-            and facts.get("performed_anesthesia_confirmed") is True
-        ):
-            return "已确认本次实施非局部麻醉，但未找到麻醉记录单。"
-        return ""
-
-    if rule_id == "LX0609-12-01-02":
-        if kind in {"copy_semantic_review_passed", "copy_template_shell_only", "copy_duplicate_save_suspected"}:
-            return _017_high_similarity_compliant_finding(facts)
-        if kind != "copy_similarity_threshold_exceeded":
-            return ""
-        source_types = facts.get("copy_document_sources")
-        record_times = facts.get("copy_document_record_times")
-        similarity = facts.get("copy_similarity")
-        threshold = facts.get("copy_similarity_threshold")
-        if (
-            not isinstance(source_types, list)
-            or len(source_types) != 2
-            or any(
-                value not in {"daily_course_record", "senior_course_record"}
-                for value in source_types
-            )
-            or not isinstance(record_times, list)
-            or len(record_times) != 2
-            or not all(isinstance(value, str) and value for value in record_times)
-            or not isinstance(similarity, (int, float))
-            or not isinstance(threshold, (int, float))
-            or float(similarity) < float(threshold)
-        ):
-            return ""
-        source_labels = {
-            "daily_course_record": "日常病程记录",
-            "senior_course_record": "上级医师查房记录",
-        }
-        similarity_percent = f"{round(float(similarity) * 100, 2):g}%"
-        threshold_percent = f"{round(float(threshold) * 100, 2):g}%"
-        finding = (
-            f"{source_labels[source_types[0]]}（{record_times[0]}）与"
-            f"{source_labels[source_types[1]]}（{record_times[1]}）全文相似度 "
-            f"{similarity_percent}，达到判定阈值 {threshold_percent}。"
+def _critical_course_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    change_events = facts.get("change_events")
+    event_rows = change_events if isinstance(change_events, list) else []
+    if kind == "critical_change_course_timely":
+        return (
+            f"已核对 {len(event_rows)} 个明确病情变化事件；"
+            "均在变化后 24 小时内找到对应病程记录。"
         )
-        match_pairs = facts.get("copy_match_pairs")
-        if isinstance(match_pairs, list) and len(match_pairs) > 1:
-            finding += f"另有 {len(match_pairs) - 1} 组病程记录达到判定阈值。"
-        return finding
-
-    if rule_id == "LX0609-06-01-02":
-        if kind == "exam_order_exam_association_failed":
-            count_keys = (
-                "order_count",
-                "exam_master_count",
-                "uniquely_linked_order_count",
-                "unmatched_or_ambiguous_order_count",
-            )
-            if any(type(facts.get(key)) is not int or facts[key] < 0 for key in count_keys):
-                return ""
-            order_count = facts["order_count"]
-            master_count = facts["exam_master_count"]
-            uniquely_linked = facts["uniquely_linked_order_count"]
-            unmatched = facts["unmatched_or_ambiguous_order_count"]
-            if (
-                uniquely_linked > order_count
-                or unmatched != order_count - uniquely_linked
-            ):
-                return ""
-            if unmatched:
-                return (
-                    f"已核对{order_count}条CT/MRI医嘱与{master_count}条检查主记录，"
-                    f"其中{unmatched}条医嘱未找到唯一对应检查主记录，"
-                    "暂无法确认属于同一次诊疗事件。"
-                )
-            # 合并检查下主记录与医嘱不是一一对应，不能用两数相减推出未关联主记录数。
-            return (
-                f"已核对{order_count}条CT/MRI医嘱与{master_count}条检查主记录；"
-                "医嘱均已唯一关联，但有检查主记录未找到唯一对应医嘱，"
-                "暂无法确认属于同一次诊疗事件。"
-            )
-        if kind == "exam_order_reason_missing":
-            return "已核对CT/MRI医嘱、检查主记录、报告及病程，检查前病程未记录检查原因。"
-        if kind == "exam_course_without_order":
-            return "病程已记录CT/MRI检查，但未找到对应检查医嘱。"
-        if kind == "exam_order_course_missing":
-            return "已找到CT/MRI医嘱及检查主记录，但未找到对应病程记录。"
-        if kind == "exam_report_missing":
-            return "已找到CT/MRI医嘱及检查主记录，但未找到对应检查报告。"
-        if kind == "exam_order_course_report_consistent":
-            return "已核对CT/MRI医嘱、病程、检查主记录及报告，三项记录一致且检查前已说明原因。"
-        if kind == "exam_order_contract_data_gap":
-            return "CT/MRI医嘱、检查主记录、报告或病程资料不完整，暂无法完成一致性核对。"
-        if kind in {
-            "exam_lab_requirement_not_documented",
-            "exam_lab_requirement_checked",
-            "exam_lab_event_review_incomplete",
-        }:
-            def reason_event_header(source: Mapping[str, Any]) -> str:
-                exam_name = source.get("exam_name")
-                order_time = source.get("order_time")
-                exam_time = source.get("exam_time")
-                report_time = source.get("report_time")
-                if isinstance(order_time, str) and order_time.strip():
-                    time_label = f"开立时间 {order_time.strip()}"
-                elif isinstance(exam_time, str) and exam_time.strip():
-                    time_label = f"检查时间 {exam_time.strip()}"
-                elif isinstance(report_time, str) and report_time.strip():
-                    time_label = f"报告时间 {report_time.strip()}"
-                else:
-                    time_label = ""
-                name_label = exam_name.strip() if isinstance(exam_name, str) and exam_name.strip() else "CT/MRI检查"
-                return f"{name_label}（{time_label}）" if time_label else name_label
-
-            def reason_window_note(source: Mapping[str, Any]) -> str:
-                ws = source.get("window_start_time")
-                we = source.get("window_end_time")
-                if isinstance(ws, str) and ws.strip() and isinstance(we, str) and we.strip():
-                    return f"（{ws.strip()} 至 {we.strip()}）"
-                return ""
-
-            event_results = facts.get("event_results")
-            if isinstance(event_results, list) and len(event_results) > 1:
-                details: list[str] = []
-                missing_count = 0
-                failed_count = 0
-                for index, item in enumerate(event_results, start=1):
-                    if not isinstance(item, Mapping):
-                        return ""
-                    header = reason_event_header(item)
-                    event_status = str(item.get("event_status") or "")
-                    response_time = item.get("response_record_time")
-                    response_count = item.get("response_record_count")
-                    window_note = reason_window_note(item)
-                    if event_status == "compliant":
-                        timing = (
-                            f"（相关病程 {response_time}）"
-                            if isinstance(response_time, str) and response_time.strip()
-                            else ""
-                        )
-                        conclusion = f"检查前病程已记录检查原因{timing}"
-                    elif event_status == "non_compliant":
-                        missing_count += 1
-                        if isinstance(response_count, int) and response_count > 0:
-                            conclusion = (
-                                f"已核对检查前窗口{window_note}内 {response_count} 份病程，未找到检查原因"
-                            )
-                        else:
-                            conclusion = f"检查前窗口{window_note}内无病程记录，未记录检查原因"
-                    elif event_status == "not_applicable":
-                        exempt = str(item.get("exempt_reason") or "")
-                        if exempt == "admission_window":
-                            conclusion = "入院24小时内开立，本项豁免"
-                        elif exempt == "guidance_only":
-                            conclusion = "CT引导操作，本项不适用"
-                        else:
-                            conclusion = "本次检查不适用"
-                    elif event_status in {"data_gap", "evaluation_unknown"}:
-                        conclusion = "资料待核实，暂无法确认检查前是否记录检查原因"
-                    elif event_status == "technical_error":
-                        failed_count += 1
-                        failure_reason = str(item.get("verification_failure_reason") or "")
-                        failure_detail = {
-                            "model_transport_error": "模型调用超时或连接异常",
-                            "model_invalid_output": "模型返回结果异常",
-                            "budget_exceeded": "核对预算受限",
-                            "model_unavailable": "语义核对服务不可用",
-                        }.get(failure_reason, "语义核对异常")
-                        conclusion = f"本次检查语义核对失败（{failure_detail}），暂未完成检查原因核对"
-                    else:
-                        return ""
-                    details.append(f"{index}）{header}：{conclusion}")
-                summary_parts: list[str] = []
-                if missing_count:
-                    summary_parts.append(f"{missing_count}次未见检查前原因")
-                if failed_count:
-                    summary_parts.append(f"{failed_count}次语义核对失败")
-                summary_suffix = f"（其中{'、'.join(summary_parts)}）" if summary_parts else ""
-                return f"共核对{len(details)}次CT/MRI检查{summary_suffix}：" + "；".join(details) + "。"
-
-            header = reason_event_header(facts)
-            window_note = reason_window_note(facts)
-            response_count = facts.get("response_record_count")
-            response_time = facts.get("response_record_time")
-            if kind == "exam_lab_requirement_not_documented" or facts.get("requirement_met") is False:
-                if isinstance(response_count, int) and response_count > 0:
-                    return (
-                        f"{header}：已核对检查前48小时窗口{window_note}内 {response_count} 份病程，未找到检查原因。"
-                    )
-                if isinstance(response_count, int) and response_count == 0:
-                    return f"{header}：检查前48小时窗口{window_note}内无病程记录，未找到检查原因。"
-                return f"{header}：已核对检查前病程记录，未找到检查原因。"
-            if kind == "exam_lab_requirement_checked" and facts.get("requirement_met") is True:
-                # 单次检查合规时回退到受控脱敏短句（与 06-01-04/06-01-05 一致，不外露原始时间戳）。
-                return ""
-            if kind == "exam_lab_event_review_incomplete":
-                return f"{header}：资料待核实，暂无法确认检查前是否记录检查原因。"
-        return ""
-
-    if rule_id == "LX0609-11-01-01":
-        if facts.get("performed_surgery_confirmed") is not True:
-            return ""
-        consent_state = str(facts.get("consent_state") or "")
-        if kind == "surgery_consent_document_missing" and consent_state == "missing":
-            return "已确认实施手术，未检索到手术知情同意书。"
-        if kind == "surgery_consent_body_missing" and consent_state == "blank":
-            return "已确认实施手术，但手术知情同意书正文为空。"
-        if kind == "surgery_consent_signature_missing" and consent_state == "signature_missing":
-            role_labels = {"patient": "患者或代理人", "surgeon": "术者"}
-            roles = facts.get("missing_signature_roles")
-            if not isinstance(roles, list) or not roles:
-                return ""
-            labels_text = "、".join(
-                role_labels[role] for role in roles if role in role_labels
-            )
-            if not labels_text:
-                return ""
-            return f"已确认实施手术，但手术知情同意书缺少{labels_text}签名。"
-        return ""
-
-    if rule_id == "LX0609-04-02-04":
-        field_labels = {
-            "implant_name": "名称",
-            "implant_type": "植入物种类",
-            "implant_specification": "规格/型号",
-            "implant_material": "材质",
-            "implant_quantity": "植入物数量",
-        }
-        if tuple(field_labels) != LX0609_025_REQUIRED_FIELDS:
-            return ""
-        source = str(facts.get("source_label") or "手术记录")
-        identified = facts.get("identified_implants")
-        implant_names = (
-            "、".join(str(item) for item in identified)
-            if isinstance(identified, list) and identified
-            else ""
-        )
-        if kind == "implant_information_incomplete":
-            event_details = facts.get("implant_event_details")
-            if not isinstance(event_details, list) or not event_details:
-                return ""
-            rendered_events: list[str] = []
-            for event in event_details:
-                if not isinstance(event, Mapping):
-                    return ""
-                position = event.get("event_position")
-                missing_fields = event.get("missing_fields")
-                event_names = event.get("implant_names")
-                if (
-                    not isinstance(position, int)
-                    or isinstance(position, bool)
-                    or position <= 0
-                    or not isinstance(missing_fields, list)
-                    or any(field not in field_labels for field in missing_fields)
-                    or not isinstance(event_names, list)
-                ):
-                    return ""
-                missing = "、".join(field_labels[field] for field in missing_fields)
-                names = "、".join(str(item) for item in event_names if str(item).strip())
-                subject = f"第{position}台手术"
-                if names:
-                    subject += f"（{names}）"
-                rendered_events.append(f"{subject}{source}缺少：{missing}")
-            return "已确认实际使用永久性植入物；" + "；".join(rendered_events) + "。"
-        if kind == "implant_information_complete":
-            checked = labels("checked_fields", field_labels)
-            implant_fact = f"已识别永久性植入物：{implant_names}；" if implant_names else ""
-            return f"{implant_fact}已核对{source}，{checked}均有记录。"
-
-    if rule_id == "LX0609-02-01-05":
-        change_events = facts.get("change_events")
-        event_rows = change_events if isinstance(change_events, list) else []
-        if kind == "critical_change_course_timely":
-            return (
-                f"已核对 {len(event_rows)} 个明确病情变化事件；"
-                "均在变化后 24 小时内找到对应病程记录。"
-            )
-        if kind == "critical_change_course_not_timely":
-            unmet = facts.get("unmet_events")
-            first = unmet[0] if isinstance(unmet, list) and unmet else {}
-            if isinstance(first, Mapping):
-                category_labels = {
-                    "subjective": "症状变化", "objective": "体征变化",
-                    "exam_lab": "检查检验变化", "complication": "并发症或合并症变化",
-                    "special_state": "特殊状态变化",
-                }
-                label = category_labels.get(str(first.get("change_category") or ""), "病情变化")
-                return (
-                    f"{label}发生于 {first.get('event_time') or '时间待核对'}，"
-                    f"截至 24 小时阈值 {first.get('deadline_time') or '待核对'}"
-                    "未找到对应病程记录。"
-                )
-        if kind == "critical_change_time_unavailable":
-            return "已识别可能的病情变化，但缺少可核验的变化发生时间，暂无法核对 24 小时内记录要求。"
-        if kind == "critical_change_course_association_failed":
-            return "已识别明确病情变化，但无法确认其与对应病程记录的关联关系，暂无法核对 24 小时内记录要求。"
-        if kind == "critical_change_window_not_mature":
-            return (
-                f"病情变化发生于 {facts.get('event_time') or '时间待核对'}，"
-                f"截至评价终点尚未满 24 小时（截止 {facts.get('deadline_time') or '待核对'}），"
-                "本次暂不判定为质控问题。"
-            )
-        required_values = facts.get("required_dates")
-        required_dates = (
-            [str(value) for value in required_values]
-            if isinstance(required_values, list)
-            else []
-        )
-        covered_values = facts.get("covered_dates")
-        covered_dates = (
-            [str(value) for value in covered_values]
-            if isinstance(covered_values, list)
-            else []
-        )
-        date_scope = (
-            required_dates[0]
-            if len(required_dates) == 1
-            else f"{required_dates[0]} 至 {required_dates[-1]}"
-            if required_dates
-            else "日期暂缺"
-        )
-        required_count = len(required_dates)
-        covered_count = len(covered_dates)
-        scope_note = "本阶段仅核对病危期间每日病程。"
-        if kind == "critical_daily_record_coverage_satisfied":
-            return (
-                f"病危观察期 {date_scope}，共 {required_count} 天；"
-                f"每日病程 {covered_count}/{required_count} 天，记录完整。{scope_note}"
-            )
-        if kind == "critical_daily_record_missing":
-            missing_values = facts.get("missing_dates")
-            missing_dates = (
-                [str(value) for value in missing_values]
-                if isinstance(missing_values, list)
-                else []
-            )
-            missing_text = "、".join(missing_dates) or "未明确日期"
-            return (
-                f"病危观察期 {date_scope}，共 {required_count} 天；"
-                f"每日病程已记录 {covered_count}/{required_count} 天，"
-                f"缺少 {missing_text}。{scope_note}"
-            )
-
-    if rule_id in {"LX0609-06-01-04", "LX0609-06-01-05", "LX0609-06-03-03", "LX0609-06-03-04"}:
-        subject = "CT/MRI" if rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"} else "细菌培养"
-        analysis_rule = rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
-
-        def report_result_note(source: Mapping[str, Any]) -> str:
-            values = source.get("report_result_texts")
-            if rule_id != "LX0609-06-01-05" or not isinstance(values, list):
-                return ""
-            texts = [str(value) for value in values if isinstance(value, str) and value]
-            return f"；对应报告结果：{'；'.join(texts)}" if texts else ""
-
-        event_results = facts.get("event_results")
-        if isinstance(event_results, list) and len(event_results) > 1:
-            requirement_label = "阳性结果分析或处置" if analysis_rule else "报告结果记录"
-            late_label = "阳性结果已分析或处置" if analysis_rule else "报告结果已记录"
-            details: list[str] = []
-            for index, item in enumerate(event_results, start=1):
-                if not isinstance(item, Mapping):
-                    return ""
-                report_time = str(item.get("report_time") or "时间待核实")
-                event_status = str(item.get("event_status") or "")
-                response_time = item.get("response_record_time")
-                interval = item.get("interval_hours")
-                response_count = item.get("response_record_count")
-                time_state = item.get("response_time_state")
-                if event_status == "compliant":
-                    timing = (
-                        f"，最早相关病程 {response_time}，间隔 {interval:g} 小时"
-                        if isinstance(interval, (int, float)) and response_time
-                        else ""
-                    )
-                    if time_state == "submit_only":
-                        timing += "（相关病程仅有提交时间，未取得记录时间）"
-                    conclusion = f"已完成{requirement_label}{timing}"
-                elif event_status == "non_compliant":
-                    # 用户口径（2026-10-12）：已有相关病程、只是晚于 24 小时时，写明“已记录但超时”，
-                    # 不能说成未记录。
-                    late = (
-                        isinstance(response_count, int) and response_count > 0
-                        and isinstance(interval, (int, float)) and interval > 24 and bool(response_time)
-                    )
-                    conclusion = (
-                        f"{late_label}但超过 24 小时（最早相关病程 {response_time}，间隔 {interval:g} 小时）"
-                        if late
-                        else f"找到 {response_count} 份报告后相关病程，"
-                        f"但未完成{requirement_label}"
-                        if isinstance(response_count, int) and response_count > 0
-                        else f"未找到报告后24小时内的{requirement_label}"
-                    )
-                elif event_status == "not_applicable":
-                    # 012/015 的 not_applicable 有两个互斥出口（见
-                    # native_exam_lab_execution._single_text_fact_outcome）：
-                    # 报告判定为阴性（positive_state=negative），或报告阳性但
-                    # 报告后 24 小时评价窗口尚未届满（positive_state=positive，
-                    # 且 reason_code 只会是 evaluation_window_not_mature）。
-                    # 二者事实完全不同，不能合并成一句话。
-                    positive_state = str(item.get("positive_state") or "")
-                    if not analysis_rule:
-                        conclusion = "本次事件不适用"
-                    elif positive_state == "positive":
-                        conclusion = "报告后 24 小时评价窗口尚未届满，暂不判定"
-                    elif positive_state == "negative":
-                        # 引擎的阴性标签由受控抽取产生，只能表述为系统判定，
-                        # 不得当作临床事实向客户断言。
-                        conclusion = "按报告结果判定为未检出需分析的阳性结果，本项不适用"
-                    else:
-                        conclusion = "未确认本次检查为需分析的目标事件，本项不适用"
-                elif event_status == "data_gap":
-                    uncertain_label = (
-                        "阳性结果是否已分析或处置"
-                        if analysis_rule
-                        else "报告结果是否已记录"
-                    )
-                    conclusion = (
-                        "病程记录时间与报告时间冲突（记录时间早于报告，提交时间不早于报告），"
-                        f"暂无法确认{uncertain_label}"
-                        if time_state == "record_time_conflict"
-                        else f"相关病程无记录时间，仅有提交时间，暂无法确认{uncertain_label}"
-                        if time_state == "submit_only"
-                        else f"资料待核实，暂无法确认{uncertain_label}"
-                    )
-                else:
-                    return ""
-                details.append(
-                    f"{index}）报告时间 {report_time}：{conclusion}{report_result_note(item)}"
-                )
-            return f"共核对{len(details)}次{subject}检查：" + "；".join(details) + "。"
-        report_time = facts.get("report_time")
-        response_count = facts.get("response_record_count")
-        response_time = facts.get("response_record_time")
-        interval = facts.get("interval_hours")
-        reviewed_scope = str(
-            facts.get("reviewed_record_scope") or "首次病程记录及后续病程记录"
-        )
-        if kind == "exam_lab_requirement_not_documented":
-            if (
-                isinstance(response_count, int) and response_count > 0
-                and isinstance(interval, (int, float)) and interval > 24 and response_time
-            ):
-                late_label = "阳性结果已分析或处置" if analysis_rule else "报告结果已记录"
-                return (
-                    f"{subject} 报告于 {report_time} 出具。已核对{reviewed_scope}，"
-                    f"{late_label}但超过 24 小时：最早相关病程时间 {response_time}，间隔 {interval:g} 小时"
-                    f"{report_result_note(facts)}。"
-                )
-            if isinstance(response_count, int) and response_count > 0:
-                timing = (
-                    f"，最早相关病程时间 {response_time}，间隔 {interval:g} 小时"
-                    if isinstance(interval, (int, float)) and response_time
-                    else ""
-                )
-                missing_content = (
-                    "但病程未记录阳性结果的临床意义判断或相应处置"
-                    if analysis_rule
-                    else "但病程未记录报告结果"
-                )
-                return (
-                    f"{subject} 报告于 {report_time} 出具。已核对{reviewed_scope}，"
-                    f"找到 {response_count} 份报告后相关病程{timing}，{missing_content}"
-                    f"{report_result_note(facts)}。"
-                )
-            requirement = "阳性结果分析记录" if analysis_rule else "报告结果记录"
-            return (
-                f"{subject} 报告于 {report_time} 出具。已核对{reviewed_scope}，"
-                f"未找到报告后 24 小时内的{requirement}{report_result_note(facts)}。"
-            )
-
-    if rule_id == "LX0609-06-02-03" and kind == "pathology_result_documentation_check":
-        requirement_met = facts.get("requirement_met")
-        checked = facts.get("checked_target_sources")
-        if type(requirement_met) is not bool or not isinstance(checked, list):
-            return ""
-        sources = [item.get("source") for item in checked if isinstance(item, Mapping)]
-        if sources == ["surgery_record", "daily_course_record"]:
-            scope = "手术记录和病程记录"
-        elif sources == ["surgery_record", "daily_course_record", "senior_course_record"]:
-            scope = "手术记录、日常病程记录和上级医师查房记录"
-        elif requirement_met and sources:
-            labels = {
-                "surgery_record": "手术记录", "daily_course_record": "日常病程记录",
-                "senior_course_record": "上级医师查房记录",
+    if kind == "critical_change_course_not_timely":
+        unmet = facts.get("unmet_events")
+        first = unmet[0] if isinstance(unmet, list) and unmet else {}
+        if isinstance(first, Mapping):
+            category_labels = {
+                "subjective": "症状变化", "objective": "体征变化",
+                "exam_lab": "检查检验变化", "complication": "并发症或合并症变化",
+                "special_state": "特殊状态变化",
             }
-            if any(not isinstance(key, str) or key not in labels for key in sources):
-                return ""
-            scope = "、".join(labels[key] for key in sources)
-        else:
-            return ""
-        conclusion = "已找到病理结果记录" if requirement_met else "未找到病理结果记录"
-        report_time = facts.get("report_time")
-        if isinstance(report_time, str) and report_time.strip() and report_time.strip().lower() != "none":
-            return f"病理报告于 {report_time.strip()} 出具；已核对{scope}，{conclusion}。"
-        return f"已核对{scope}，{conclusion}。"
-
-    if rule_id == "LX0609-06-02-02" and kind == "pathology_sampling_not_documented":
-        checked_sources = facts.get("checked_target_sources")
-        checked_names = (
-            [item.get("source") for item in checked_sources]
-            if isinstance(checked_sources, list)
-            and all(isinstance(item, Mapping) for item in checked_sources)
+            label = category_labels.get(str(first.get("change_category") or ""), "病情变化")
+            return (
+                f"{label}发生于 {first.get('event_time') or '时间待核对'}，"
+                f"截至 24 小时阈值 {first.get('deadline_time') or '待核对'}"
+                "未找到对应病程记录。"
+            )
+    if kind == "critical_change_time_unavailable":
+        return "已识别可能的病情变化，但缺少可核验的变化发生时间，暂无法核对 24 小时内记录要求。"
+    if kind == "critical_change_course_association_failed":
+        return "已识别明确病情变化，但无法确认其与对应病程记录的关联关系，暂无法核对 24 小时内记录要求。"
+    if kind == "critical_change_window_not_mature":
+        return (
+            f"病情变化发生于 {facts.get('event_time') or '时间待核对'}，"
+            f"截至评价终点尚未满 24 小时（截止 {facts.get('deadline_time') or '待核对'}），"
+            "本次暂不判定为质控问题。"
+        )
+    required_values = facts.get("required_dates")
+    required_dates = (
+        [str(value) for value in required_values]
+        if isinstance(required_values, list)
+        else []
+    )
+    covered_values = facts.get("covered_dates")
+    covered_dates = (
+        [str(value) for value in covered_values]
+        if isinstance(covered_values, list)
+        else []
+    )
+    date_scope = (
+        required_dates[0]
+        if len(required_dates) == 1
+        else f"{required_dates[0]} 至 {required_dates[-1]}"
+        if required_dates
+        else "日期暂缺"
+    )
+    required_count = len(required_dates)
+    covered_count = len(covered_dates)
+    scope_note = "本阶段仅核对病危期间每日病程。"
+    if kind == "critical_daily_record_coverage_satisfied":
+        return (
+            f"病危观察期 {date_scope}，共 {required_count} 天；"
+            f"每日病程 {covered_count}/{required_count} 天，记录完整。{scope_note}"
+        )
+    if kind == "critical_daily_record_missing":
+        missing_values = facts.get("missing_dates")
+        missing_dates = (
+            [str(value) for value in missing_values]
+            if isinstance(missing_values, list)
             else []
         )
-        if checked_names == ["surgery_record"]:
-            checked_scope = "手术记录"
-        elif checked_names == ["surgery_record", "daily_course_record"]:
-            checked_scope = "手术记录和病程记录"
-        elif checked_names == [
-            "surgery_record",
-            "daily_course_record",
-            "senior_course_record",
-        ]:
-            checked_scope = "手术记录、日常病程记录和上级医师查房记录"
-        else:
-            return ""
-        return f"已确认存在病理取材事件；已核对{checked_scope}，均未找到取材情况记录。"
+        missing_text = "、".join(missing_dates) or "未明确日期"
+        return (
+            f"病危观察期 {date_scope}，共 {required_count} 天；"
+            f"每日病程已记录 {covered_count}/{required_count} 天，"
+            f"缺少 {missing_text}。{scope_note}"
+        )
+    return ""
 
-    if rule_id == "LX0609-03-01-04" and kind == "consultation_execution_quality_check":
-        recommendation_evidence = facts.get("recommendation_evidence")
-        if not isinstance(recommendation_evidence, list):
-            return ""
-        excluded_recommendations = facts.get("excluded_recommendations", [])
-        if not isinstance(excluded_recommendations, list):
-            return ""
-        labels_by_state: dict[str, list[str]] = {
-            "specific": [],
-            "generic": [],
-            "missing": [],
-            "partial": [],
-            "unknown": [],
-        }
-        for item in recommendation_evidence:
-            if (
-                not isinstance(item, Mapping)
-                or type(item.get("episode_index")) is not int
-                or not 1 <= item["episode_index"] <= 100
-                or type(item.get("recommendation_index")) is not int
-                or not 1 <= item["recommendation_index"] <= 100
-            ):
-                return ""
-            state = item.get("execution_state")
-            if state not in labels_by_state:
-                continue
-            opinion_time = item.get("opinion_time")
-            window_start = item.get("window_start_date")
-            when_parts = []
-            if isinstance(window_start, str) and window_start.strip():
-                when_parts.append(f"医嘱核对自{window_start[:10]}起")
-            if isinstance(opinion_time, str) and opinion_time.strip():
-                when_parts.append(f"会诊记录{opinion_time[:16]}")
-            when = f"（{'，'.join(when_parts)}）" if when_parts else ""
-            label = (
-                f"第{item['episode_index']}次会诊{when}的"
-                f"第{item['recommendation_index']}条建议"
-            )
-            recommendation_text = item.get("recommendation_text")
-            if isinstance(recommendation_text, str) and recommendation_text.strip():
-                label += f"“{recommendation_text.strip()}”"
-            declined_measures = item.get("declined_measures")
-            if isinstance(declined_measures, list):
-                declined = "、".join(
-                    value.strip() for value in declined_measures
-                    if isinstance(value, str) and value.strip()
-                )
-                if declined:
-                    label += f"（会诊记录写明不执行“{declined}”，该项不核对）"
-            missing_measures = item.get("missing_measures")
-            if state == "specific" and isinstance(missing_measures, list) and missing_measures:
-                measures = "、".join(
-                    f"“{value.strip()}”" for value in missing_measures
-                    if isinstance(value, str) and value.strip()
-                )
-                if not measures:
-                    return ""
-                labels_by_state["partial"].append(f"{label}中的{measures}")
-                continue
-            labels_by_state[state].append(label)
-        if (
-            not labels_by_state["missing"]
-            and not labels_by_state["generic"]
-            and not labels_by_state["partial"]
-        ):
-            return ""
 
-        finding_parts = [
-            f"{_CONSULTATION_023_BODY_EXTRACTION_NOTE}；"
-            "执行证据按会诊记录前3天至会诊记录当天开立的住院医嘱核对（系统无结构化会诊日期，"
-            "固定回看3天；“继续/维持”原治疗的建议也认此前已开立的医嘱），"
-            "会诊记录次日起开立的不算；"
-            f"共核对{len(recommendation_evidence)}条建议。"
-        ]
-        if labels_by_state["missing"]:
-            finding_parts.append(
-                f"未执行：{'；'.join(labels_by_state['missing'])}。"
-                "会诊记录前3天至当天未开立与上述建议对应的医嘱。"
-            )
-        if labels_by_state["partial"]:
-            finding_parts.append(
-                f"部分措施未执行：{'；'.join(labels_by_state['partial'])}，"
-                "会诊记录前3天至当天未开立对应医嘱。"
-            )
-        if labels_by_state["generic"]:
-            finding_parts.append(
-                f"执行医嘱不具体：{'；'.join(labels_by_state['generic'])}。"
-                "会诊记录前3天至当天仅有与建议笼统相关的医嘱，不能确认具体落实。"
-            )
-        if labels_by_state["specific"]:
-            finding_parts.append(
-                f"其余{len(labels_by_state['specific'])}条建议已开立对应医嘱。"
-            )
-        unresolved_episodes = facts.get("unresolved_opinion_episode_count")
-        if type(unresolved_episodes) is int and unresolved_episodes > 0:
-            # 未进入核查的会诊只说明待核，不列为未执行。
-            finding_parts.append(
-                f"另有{unresolved_episodes}次会诊的意见时间缺失或不在本次住院期间，暂未核查其建议执行情况。"
-            )
-        if labels_by_state["unknown"]:
-            finding_parts.append(
-                f"待核实：{'；'.join(labels_by_state['unknown'])}，当前资料不能确认是否落实。"
-            )
-        exclusion_notes = {
-            "execution_condition_not_defined": "未说明何时达到执行条件",
-            "non_order_recommendation": "不通过开立医嘱落实",
-            "home_medication": "属院外自带药",
-            "condition_not_met": "条件式建议在核对期间未开医嘱，视为条件未成立",
-            "declined_in_record": "会诊记录写明患者或家属拒绝、或暂缓执行",
-        }
-        excluded_labels: list[str] = []
-        for item in excluded_recommendations:
-            if (
-                not isinstance(item, Mapping)
-                or type(item.get("episode_index")) is not int
-                or not isinstance(item.get("recommendation_text"), str)
-                or item.get("exclusion_reason") not in exclusion_notes
-            ):
-                return ""
-            excluded_labels.append(
-                f"第{item['episode_index']}次会诊建议"
-                f"“{item['recommendation_text'].strip()}”"
-                f"（{exclusion_notes[item['exclusion_reason']]}）"
-            )
-        if excluded_labels:
-            finding_parts.append(f"未纳入核对：{'；'.join(excluded_labels)}。")
-        return "".join(finding_parts)
-
+def _consultation_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id == "LX0609-03-01-01":
         if kind == "consultation_execution_relation_check":
             count_keys = (
@@ -4104,6 +3168,639 @@ def customer_finding_from_controlled_facts(
             return f"已核对{target}，其中已说明{requirement}。"
         if assessment == "不符合要求":
             return f"已核对{target}，其中未说明{requirement}。"
+    return ""
+
+
+def _consultation_quality_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-03-01-04" and kind == "consultation_execution_quality_check":
+        recommendation_evidence = facts.get("recommendation_evidence")
+        if not isinstance(recommendation_evidence, list):
+            return ""
+        excluded_recommendations = facts.get("excluded_recommendations", [])
+        if not isinstance(excluded_recommendations, list):
+            return ""
+        labels_by_state: dict[str, list[str]] = {
+            "specific": [],
+            "generic": [],
+            "missing": [],
+            "partial": [],
+            "unknown": [],
+        }
+        for item in recommendation_evidence:
+            if (
+                not isinstance(item, Mapping)
+                or type(item.get("episode_index")) is not int
+                or not 1 <= item["episode_index"] <= 100
+                or type(item.get("recommendation_index")) is not int
+                or not 1 <= item["recommendation_index"] <= 100
+            ):
+                return ""
+            state = item.get("execution_state")
+            if state not in labels_by_state:
+                continue
+            opinion_time = item.get("opinion_time")
+            window_start = item.get("window_start_date")
+            when_parts = []
+            if isinstance(window_start, str) and window_start.strip():
+                when_parts.append(f"医嘱核对自{window_start[:10]}起")
+            if isinstance(opinion_time, str) and opinion_time.strip():
+                when_parts.append(f"会诊记录{opinion_time[:16]}")
+            when = f"（{'，'.join(when_parts)}）" if when_parts else ""
+            label = (
+                f"第{item['episode_index']}次会诊{when}的"
+                f"第{item['recommendation_index']}条建议"
+            )
+            recommendation_text = item.get("recommendation_text")
+            if isinstance(recommendation_text, str) and recommendation_text.strip():
+                label += f"“{recommendation_text.strip()}”"
+            declined_measures = item.get("declined_measures")
+            if isinstance(declined_measures, list):
+                declined = "、".join(
+                    value.strip() for value in declined_measures
+                    if isinstance(value, str) and value.strip()
+                )
+                if declined:
+                    label += f"（会诊记录写明不执行“{declined}”，该项不核对）"
+            missing_measures = item.get("missing_measures")
+            if state == "specific" and isinstance(missing_measures, list) and missing_measures:
+                measures = "、".join(
+                    f"“{value.strip()}”" for value in missing_measures
+                    if isinstance(value, str) and value.strip()
+                )
+                if not measures:
+                    return ""
+                labels_by_state["partial"].append(f"{label}中的{measures}")
+                continue
+            labels_by_state[state].append(label)
+        if (
+            not labels_by_state["missing"]
+            and not labels_by_state["generic"]
+            and not labels_by_state["partial"]
+        ):
+            return ""
+
+        finding_parts = [
+            f"{_CONSULTATION_023_BODY_EXTRACTION_NOTE}；"
+            "执行证据按会诊记录前3天至会诊记录当天开立的住院医嘱核对（系统无结构化会诊日期，"
+            "固定回看3天；“继续/维持”原治疗的建议也认此前已开立的医嘱），"
+            "会诊记录次日起开立的不算；"
+            f"共核对{len(recommendation_evidence)}条建议。"
+        ]
+        if labels_by_state["missing"]:
+            finding_parts.append(
+                f"未执行：{'；'.join(labels_by_state['missing'])}。"
+                "会诊记录前3天至当天未开立与上述建议对应的医嘱。"
+            )
+        if labels_by_state["partial"]:
+            finding_parts.append(
+                f"部分措施未执行：{'；'.join(labels_by_state['partial'])}，"
+                "会诊记录前3天至当天未开立对应医嘱。"
+            )
+        if labels_by_state["generic"]:
+            finding_parts.append(
+                f"执行医嘱不具体：{'；'.join(labels_by_state['generic'])}。"
+                "会诊记录前3天至当天仅有与建议笼统相关的医嘱，不能确认具体落实。"
+            )
+        if labels_by_state["specific"]:
+            finding_parts.append(
+                f"其余{len(labels_by_state['specific'])}条建议已开立对应医嘱。"
+            )
+        unresolved_episodes = facts.get("unresolved_opinion_episode_count")
+        if type(unresolved_episodes) is int and unresolved_episodes > 0:
+            # 未进入核查的会诊只说明待核，不列为未执行。
+            finding_parts.append(
+                f"另有{unresolved_episodes}次会诊的意见时间缺失或不在本次住院期间，暂未核查其建议执行情况。"
+            )
+        if labels_by_state["unknown"]:
+            finding_parts.append(
+                f"待核实：{'；'.join(labels_by_state['unknown'])}，当前资料不能确认是否落实。"
+            )
+        exclusion_notes = {
+            "execution_condition_not_defined": "未说明何时达到执行条件",
+            "non_order_recommendation": "不通过开立医嘱落实",
+            "home_medication": "属院外自带药",
+            "condition_not_met": "条件式建议在核对期间未开医嘱，视为条件未成立",
+            "declined_in_record": "会诊记录写明患者或家属拒绝、或暂缓执行",
+        }
+        excluded_labels: list[str] = []
+        for item in excluded_recommendations:
+            if (
+                not isinstance(item, Mapping)
+                or type(item.get("episode_index")) is not int
+                or not isinstance(item.get("recommendation_text"), str)
+                or item.get("exclusion_reason") not in exclusion_notes
+            ):
+                return ""
+            excluded_labels.append(
+                f"第{item['episode_index']}次会诊建议"
+                f"“{item['recommendation_text'].strip()}”"
+                f"（{exclusion_notes[item['exclusion_reason']]}）"
+            )
+        if excluded_labels:
+            finding_parts.append(f"未纳入核对：{'；'.join(excluded_labels)}。")
+        return "".join(finding_parts)
+    return ""
+
+
+def _difficult_case_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    resolution = facts.get("diagnosis_scope_resolution")
+    if resolution == "unknown":
+        return "诊断或治疗方案的当前明确性、极性或范围尚无法可靠确认，暂不能判断疑难病例讨论要求是否触发。"
+    if resolution == "capacity_exceeded":
+        return "完整病程材料超出本次诊断状态抽取预算，尚未完成疑难病例讨论适用性核对。"
+    if resolution == "unavailable":
+        return "病程正文缺失或不可读，暂不能核对诊断或治疗方案的当前状态。"
+    if resolution == "invalid":
+        return "诊断状态抽取未取得有效响应，暂不能完成核对。"
+
+    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_scope_unverified":
+        trigger_times = _joined_values(facts, "uncertain_record_times")
+        return (
+            f"入院时间为 {facts.get('admission_time')}；入院满 7 天后的病程于 {trigger_times} "
+            "出现局部原因待查或性质待定表述。现有资料无法确认这是否表示本次住院整体诊断仍不明确，"
+            "不能据此认定缺少疑难病例讨论，请人工核对整体诊断状态。"
+        )
+
+    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_discussion_body_gap":
+        finding = (
+            f"入院时间为 {facts.get('admission_time')}，入院满7天后已有诊断或治疗方案尚未明确的记录"
+            f"（{_joined_values(facts, 'uncertain_record_times')}）；已读取疑难病例讨论资料{facts.get('discussion_count')}份，"
+            f"其中{facts.get('discussion_body_gap_count')}份正文缺失或不可用，资料不足，无法核对讨论内容。"
+        )
+        if facts.get("candidate_course_time_gap_count"):
+            finding += f"另有{facts.get('candidate_course_time_gap_count')}份候选病程时间不全，无法确认其七天适用条件。"
+        return finding
+
+    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_course_time_gap":
+        return (
+            f"入院时间为 {facts.get('admission_time')}；"
+            f"{facts.get('candidate_course_time_gap_count')}份候选病程缺少可用的权威时间，"
+            "暂无法确认是否位于入院满7天后，当前资料不足以完成疑难病例讨论要求核对。"
+        )
+
+    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_discussion_check":
+        count = facts.get("discussion_count")
+        trigger_times = _joined_values(facts, "uncertain_record_times")
+        if trigger_times:
+            finding = (
+                f"入院时间为 {facts.get('admission_time')}，入院满 7 天后仍有诊断或治疗方案尚未明确的记录"
+                f"（{trigger_times}）；疑难病例讨论记录 {count} 份。"
+            )
+            if facts.get("candidate_course_time_gap_count"):
+                if count == 0:
+                    finding += "已确认未见疑难病例讨论记录。"
+                finding += (
+                    f"另有{facts.get('candidate_course_time_gap_count')}份候选病程时间不全，"
+                    "无法确认其七天适用条件；以上已确认结论保留。"
+                )
+            return finding
+        return f"入院时间为 {facts.get('admission_time')}，未发现入院满 7 天后诊断或治疗方案尚未明确的触发记录，本质控点不适用。"
+    return ""
+
+
+def _surgery_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-04-02-03" and kind == "colon_pathology_lymph_node_items_missing":
+        labels = {"lymph_node_count": "淋巴结清扫个数", "pathologic_stage": "pTNM/ypTNM 分期"}
+        missing = facts.get("missing_items")
+        if isinstance(missing, list) and missing and all(item in labels for item in missing):
+            return "结肠癌目标手术的病理报告未记录：" + "、".join(labels[item] for item in missing) + "。"
+        return ""
+
+    if rule_id == "LX0609-04-02-07" and kind == "consultation_business_time_missing":
+        display = consultation_business_time_gap_display(facts)
+        return display[1] if display is not None else ""
+
+    if rule_id == "LX0609-04-01-02":
+        if (
+            kind == "emergency_lifesaving_surgery_verified"
+            and facts.get("performed_surgery_confirmed") is True
+            and facts.get("rescue_purpose_verified") is True
+        ):
+            return "已结合同台临床文书核实本次手术系以紧急抢救生命为目的实施，不适用术前讨论记录核对。"
+        if kind == "rescue_evidence_conflict":
+            sources = [
+                str(s).strip()
+                for s in (facts.get("conflict_sources") or ())
+                if str(s).strip()
+            ]
+            source_desc = (
+                "与".join(sources[:2])
+                if len(sources) >= 2
+                else (sources[0] if sources else "相关实施记录")
+            )
+            return f"同台{source_desc}对本次手术实施目的的记载存在冲突，资料不足以定性。"
+        if kind == "rescue_evidence_insufficient":
+            return "现有同台手术及相关临床文书缺少足以确认紧急抢救生命目的的实施经过记载，资料不足以定性。"
+        if facts.get("emergency_rescue_exception_absent") is True:
+            # 院方口径（2026-10-10）：文书未写急诊即视为非急诊手术。
+            if kind == "preop_discussion_missing":
+                return "已确认实施手术，文书未记载为紧急抢救手术，但未找到术前讨论记录。"
+            if kind == "surgeon_not_in_preop_discussion":
+                return "已确认实施手术并找到术前讨论记录，文书未记载为紧急抢救手术，但术者未在讨论参加人员中。"
+
+    if rule_id == "LX0609-04-02-01" and kind == "surgery_record_missing":
+        surgery_time = facts.get("surgery_time")
+        label = "手术结束时间" if facts.get("surgery_time_kind") == "end" else "手术开始时间"
+        detail = f"（{label} {surgery_time}）" if isinstance(surgery_time, str) and surgery_time else ""
+        return f"已确认实施手术{detail}，评价时点已超过术后 24 小时，未找到对应的正式手术记录。"
+
+    if rule_id == "LX0609-04-02-01" and kind in {"surgery_record_late", "surgery_record_within_threshold"}:
+        end_time = facts.get("surgery_end_time")
+        record_time = facts.get("record_time")
+        elapsed_hours = facts.get("elapsed_hours")
+        if isinstance(end_time, str) and isinstance(record_time, str) and isinstance(elapsed_hours, (int, float)):
+            detail = f"（手术结束时间 {end_time}；手术记录时间 {record_time}）"
+            if kind == "surgery_record_late":
+                seconds = facts.get("elapsed_seconds")
+                if elapsed_hours == 24 and type(seconds) in {int, float} and seconds > 86400:
+                    return (
+                        f"手术记录于手术结束后{_precise_duration_text(seconds)}完成{detail}，"
+                        f"超过 24 小时要求{_precise_duration_text(seconds - 86400)}。"
+                    )
+                return (
+                    f"手术记录于手术结束后 {elapsed_hours:g} 小时完成{detail}，"
+                    f"超过 24 小时要求 {round(elapsed_hours - 24, 2):g} 小时。"
+                )
+            return f"手术记录于手术结束后 {elapsed_hours:g} 小时完成{detail}，在 24 小时内。"
+
+    if rule_id == "LX0609-04-01-01":
+        if facts.get("target_document") != "presurg_summary":
+            return ""
+        order_trigger = (
+            facts.get("surgery_trigger_kind") == "surgery_order"
+            and facts.get("surgery_order_confirmed") is True
+        )
+        performed_trigger = (
+            facts.get("surgery_trigger_kind") == "performed_surgery"
+            and facts.get("performed_surgery_confirmed") is True
+        )
+        if kind == "surgery_document_present":
+            if order_trigger:
+                return "已发现手术医嘱，术前小结已完整记录。"
+            if performed_trigger:
+                return "已确认本次实施手术具备术前小结。"
+        if kind == "surgery_document_missing":
+            if order_trigger:
+                return "已发现手术医嘱，但未找到对应术前小结。"
+            if performed_trigger:
+                return "已确认本次实施手术，但未找到对应的术前小结。"
+        if kind == "surgery_document_blank":
+            if order_trigger:
+                return "已发现手术医嘱，但对应术前小结正文为空。"
+            if performed_trigger:
+                return "已确认本次实施手术，但对应术前小结正文为空。"
+        return ""
+
+    if rule_id == "LX0609-04-02-05":
+        events = facts.get("surgery_events")
+        if (
+            kind not in {"surgery_signature_fields_missing", "surgery_signer_not_qualified"}
+            or not isinstance(events, list)
+            or not events
+        ):
+            return ""
+        rows = []
+        labels = {"surgeon": "术者", "surgeon_sign": "手术医生签名"}
+        for index, event in enumerate(events, start=1):
+            if not isinstance(event, Mapping):
+                return ""
+            name = str(event.get("surgery_name") or "").strip() or f"第{index}台手术"
+            missing = event.get("missing_fields")
+            if isinstance(missing, list) and missing:
+                missing_text = "、".join(labels.get(str(value), str(value)) for value in missing)
+                rows.append(f"{name}缺少{missing_text}")
+            else:
+                surgeon = str(event.get("surgeon") or "").strip() or "未记录"
+                signer = str(event.get("signer") or "").strip() or "未记录"
+                rows.append(f"{name}术者为{surgeon}，签名医师为{signer}")
+        prefix = "已确认实施手术，逐台核对结果："
+        if kind == "surgery_signer_not_qualified":
+            prefix = "已确认实施手术，逐台签名核对结果："
+        return prefix + "；".join(rows) + "。"
+
+    if rule_id == "LX0609-04-02-04":
+        field_labels = {
+            "implant_name": "名称",
+            "implant_type": "植入物种类",
+            "implant_specification": "规格/型号",
+            "implant_material": "材质",
+            "implant_quantity": "植入物数量",
+        }
+        if tuple(field_labels) != LX0609_025_REQUIRED_FIELDS:
+            return ""
+        source = str(facts.get("source_label") or "手术记录")
+        identified = facts.get("identified_implants")
+        implant_names = (
+            "、".join(str(item) for item in identified)
+            if isinstance(identified, list) and identified
+            else ""
+        )
+        if kind == "implant_information_incomplete":
+            event_details = facts.get("implant_event_details")
+            if not isinstance(event_details, list) or not event_details:
+                return ""
+            rendered_events: list[str] = []
+            for event in event_details:
+                if not isinstance(event, Mapping):
+                    return ""
+                position = event.get("event_position")
+                missing_fields = event.get("missing_fields")
+                event_names = event.get("implant_names")
+                if (
+                    not isinstance(position, int)
+                    or isinstance(position, bool)
+                    or position <= 0
+                    or not isinstance(missing_fields, list)
+                    or any(field not in field_labels for field in missing_fields)
+                    or not isinstance(event_names, list)
+                ):
+                    return ""
+                missing = "、".join(field_labels[field] for field in missing_fields)
+                names = "、".join(str(item) for item in event_names if str(item).strip())
+                subject = f"第{position}台手术"
+                if names:
+                    subject += f"（{names}）"
+                rendered_events.append(f"{subject}{source}缺少：{missing}")
+            return "已确认实际使用永久性植入物；" + "；".join(rendered_events) + "。"
+        if kind == "implant_information_complete":
+            checked = _field_labels(facts, "checked_fields", field_labels)
+            implant_fact = f"已识别永久性植入物：{implant_names}；" if implant_names else ""
+            return f"{implant_fact}已核对{source}，{checked}均有记录。"
+
+    if rule_id == "LX0609-04-01-03":
+        if facts.get("performed_surgery_confirmed") is not True:
+            return ""
+        procedure = "".join(
+            part
+            for part in (
+                str(facts.get("procedure_name") or ""),
+                f"（{facts.get('procedure_code')}）" if facts.get("procedure_code") else "",
+            )
+        ) or "本次手术"
+        source = {
+            "hospital_performance": "院内绩效分配",
+            "national_catalog": "国家临床版手术分级目录",
+        }.get(str(facts.get("surgery_level_source") or ""), "受控手术分级目录")
+        state = str(facts.get("mdt_discussion_state") or "")
+        if facts.get("mdt_assessment_basis") == "discuss_staff":
+            if state == "missing":
+                if facts.get("mdt_participants_empty") is True:
+                    return f"已确认实施四级手术 {procedure}，术前讨论未记录参与人员，未能体现多学科参与。"
+                return f"已确认实施四级手术 {procedure}，术前讨论参与人员字段未体现多学科实际参与。"
+            if state == "completed":
+                return f"已确认实施四级手术 {procedure}，术前讨论参与人员字段明确体现至少两个不同科室实际参与。"
+        if state == "exempt" and facts.get("mdt_exception") == "emergency_lifesaving_surgery":
+            return f"已确认实施四级手术 {procedure}，属于紧急抢救生命的急诊手术，按规则免除术前多学科讨论。"
+        if state == "missing":
+            return f"已确认实施四级手术 {procedure}（等级来源：{source}），未找到术前多学科讨论记录。"
+        if state == "completed":
+            return f"已确认实施四级手术 {procedure}（等级来源：{source}），已完成术前多学科讨论。"
+
+    if rule_id == "LX0609-04-02-06" and kind == "death_record_presence_check":
+        return (
+            (f"已确认患者死亡（死亡时间 {facts['death_time']}），" if facts.get("death_time") else "已确认患者死亡，")
+            + f"死亡记录 {facts.get('death_record_count')} 份。"
+        )
+
+    if rule_id == "LX0609-04-02-07" and kind == "consultation_timeliness_check":
+        events = facts.get("event_results")
+        if isinstance(events, list) and events:
+            event_findings: list[str] = []
+            for event in events:
+                if not isinstance(event, Mapping):
+                    return ""
+                sequence = event.get("sequence")
+                request_time = event.get("request_time")
+                completion_time = event.get("completion_time")
+                outcome = event.get("outcome")
+                prefix = f"第{sequence}次会诊：申请时间 {request_time}，完成时间 {completion_time}"
+                if outcome == "time_conflict":
+                    detail = "，完成时间早于申请时间，存在时间顺序冲突"
+                elif outcome == "threshold_exceeded":
+                    detail = "，超过24小时"
+                else:
+                    detail = "，在24小时内完成"
+                event_findings.append(prefix + detail + "。")
+            return " ".join(event_findings)
+        return f"会诊申请时间：{_joined_values(facts, 'request_times')}；完成时间：{_joined_values(facts, 'record_times')}；实际间隔 {_joined_values(facts, 'actual_interval_hours')} 小时，规定时限 24 小时。"
+    return ""
+
+
+def _anesthesia_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-04-04-03":
+        if (
+            kind == "anesthesia_record_missing"
+            and facts.get("performed_anesthesia_confirmed") is True
+        ):
+            return "已确认本次实施非局部麻醉，但未找到麻醉记录单。"
+        return ""
+
+    if rule_id == "LX0609-04-04-02":
+        if kind == "anesthesia_visits_complete":
+            raw_checked = facts.get("checked_fields_by_visit")
+            if not isinstance(raw_checked, Mapping):
+                return ""
+            pre = "、".join(
+                _ANESTHESIA_VISIT_FIELD_LABELS[field]
+                for field in raw_checked.get("preanesthesia_visit", [])
+                if field in _ANESTHESIA_VISIT_FIELD_LABELS
+            )
+            post = "、".join(
+                _ANESTHESIA_VISIT_FIELD_LABELS[field]
+                for field in raw_checked.get("postanesthesia_visit", [])
+                if field in _ANESTHESIA_VISIT_FIELD_LABELS
+            )
+            return f"麻醉术前访视已核对：{pre}；麻醉术后访视已核对：{post}。" if pre and post else ""
+        if kind == "anesthesia_visit_incomplete":
+            raw_missing = facts.get("missing_fields_by_visit")
+            if not isinstance(raw_missing, Mapping):
+                return ""
+            visit_labels = {
+                "preanesthesia_visit": "麻醉术前访视",
+                "postanesthesia_visit": "麻醉术后访视",
+            }
+            details = []
+            for visit, visit_label in visit_labels.items():
+                fields = raw_missing.get(visit)
+                if not isinstance(fields, list):
+                    continue
+                field_labels = "、".join(
+                    _ANESTHESIA_VISIT_FIELD_LABELS[field]
+                    for field in fields
+                    if field in _ANESTHESIA_VISIT_FIELD_LABELS
+                )
+                if field_labels:
+                    details.append(f"{visit_label}缺少{field_labels}")
+            return f"{'；'.join(details)}。" if details else ""
+    return ""
+
+
+def _postoperative_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-04-05-01" and kind == "postoperative_three_day_coverage_check":
+        surgery_events = facts.get("surgery_events")
+        if isinstance(surgery_events, list) and surgery_events and all(
+            isinstance(item, Mapping) for item in surgery_events
+        ):
+            event_findings = [
+                f"共核对 {len(surgery_events)} 台手术，均从手术次日开始计算连续 3 天（术后当天不计入）。"
+            ]
+            for index, event in enumerate(surgery_events, start=1):
+                if event.get("window_state") == "evaluation_window_not_mature":
+                    event_findings.append(
+                        f"手术 {index}：{event.get('surgery_time')}，术后三日评价窗口尚未结束，本次暂不判定缺失。"
+                    )
+                    continue
+                required_dates = event.get("required_postop_dates")
+                covered_dates = event.get("covered_postop_dates")
+                required = "、".join(required_dates) if isinstance(required_dates, list) else "未返回"
+                covered = set(covered_dates) if isinstance(covered_dates, list) else set()
+                missing_dates = (
+                    [value for value in required_dates if value not in covered]
+                    if isinstance(required_dates, list)
+                    else []
+                )
+                covered_text = (
+                    "、".join(value for value in required_dates if value in covered)
+                    if isinstance(required_dates, list)
+                    else ""
+                )
+                coverage = (
+                    "实际均已覆盖"
+                    if not missing_dates
+                    else (
+                        f"实际覆盖 {covered_text or '无'}，"
+                        f"缺少 {'、'.join(missing_dates)} 的病程记录"
+                    )
+                )
+                if event.get("course_time_unresolved") is True:
+                    coverage = "存在日期缺失或不可用的病程，暂无法确认连续三日覆盖"
+                surgeon_names = event.get("surgeon_names")
+                surgeon = (
+                    "、".join(surgeon_names)
+                    if isinstance(surgeon_names, list) and surgeon_names
+                    else ""
+                )
+                if not surgeon:
+                    surgeon_round = "术者姓名缺失，暂无法核对术者查房记录"
+                elif event.get("course_time_unresolved") is True and not (
+                    event.get("surgeon_round_present") is True
+                    and event.get("preop_surgeon_round_present") is not False
+                ):
+                    surgeon_round = f"病程或手术时间不可用，暂无法核对{surgeon}术者查房记录"
+                else:
+                    post_text = (
+                        f"术后24小时内已查到{surgeon}术者查房记录"
+                        if event.get("surgeon_round_present") is True
+                        else f"术后24小时内未查到{surgeon}术者查房记录"
+                    )
+                    if "preop_surgeon_round_present" in event:
+                        pre_text = (
+                            "术前24小时内已查到术者查房记录"
+                            if event.get("preop_surgeon_round_present") is True
+                            else "术前24小时内未查到术者查房记录"
+                        )
+                        surgeon_round = f"{post_text}，{pre_text}"
+                    else:
+                        surgeon_round = post_text
+                surgery_name = event.get("surgery_name")
+                event_label = f"手术 {index}"
+                if isinstance(surgery_name, str) and surgery_name:
+                    event_label += f"（{surgery_name}）"
+                event_findings.append(
+                    f"{event_label}：{event.get('surgery_time')}，术者 {surgeon or '未提供'}；"
+                    f"应记录日期 {required}，{coverage}；{surgeon_round}。"
+                )
+            return " ".join(event_findings)
+        required = _joined_values(facts, "required_postop_dates")
+        covered = _joined_values(facts, "covered_postop_dates") or "无"
+        surgeon = "有" if facts.get("surgeon_round_present") is True else "无"
+        preop = (
+            ""
+            if "preop_surgeon_round_present" not in facts
+            else f"；术前24小时内{'有' if facts.get('preop_surgeon_round_present') is True else '无'}术者查房记录"
+        )
+        return (
+            f"手术时间 {facts.get('surgery_time')}；术后应记录日期为 {required}，实际覆盖 {covered}；"
+            f"术后24小时内{surgeon}术者查房记录{preop}。"
+        )
+
+    if rule_id == "LX0609-04-05-01" and kind == "postoperative_three_day_window_not_mature":
+        surgery_times = _joined_values(facts, "surgery_times") or "未提供"
+        deadline_dates = _joined_values(facts, "deadline_dates") or "未提供"
+        evaluation = (
+            f"当前评价时间 {facts.get('evaluation_time')}"
+            if facts.get("evaluation_time")
+            else f"当前评价日期 {facts.get('evaluation_date')}（无具体时刻）"
+        )
+        return (
+            f"术后连续3天评价窗口尚未结束：手术结束时间 {surgery_times}，"
+            f"各台手术最晚应覆盖至 {deadline_dates}；{evaluation}，"
+            "本次暂不判定病程记录缺失。"
+        )
+
+    if rule_id == "LX0609-04-05-01" and kind == "postoperative_three_day_window_unavailable":
+        issue = facts.get("issue")
+        if issue == "authoritative_time_conflict":
+            return "手术结束时间与评价时点顺序冲突，暂无法核对术后三日病程要求。"
+        if issue == "source_unavailable":
+            return "评价时点来源不可用，暂无法核对术后三日病程要求。"
+        if issue == "source_truncated":
+            return "评价时点资料读取不完整，暂无法核对术后三日病程要求。"
+        return "缺少唯一评价时点，暂无法核对术后三日病程要求。"
+
+    if rule_id == "LX0609-04-05-02" and kind == "postoperative_senior_round_check":
+        rounds = _joined_values(facts, "senior_round_times")
+        return f"手术时间 {facts.get('surgery_time')}；术后 72 小时内上级医师查房时间：{rounds or '未找到'}。"
+
+    if rule_id == "LX0609-04-05-03" and kind == "postoperative_first_course_presence_check":
+        surgery_count = facts.get("performed_surgery_count")
+        record_count = facts.get("postoperative_first_course_count")
+        if (
+            isinstance(surgery_count, int)
+            and isinstance(record_count, int)
+            and record_count < surgery_count
+        ):
+            return (
+                f"已确认实施手术 {surgery_count} 台，找到术后首次病程记录 {record_count} 份；"
+                "尚不能逐台关联，暂无法确认每台手术均有对应记录。"
+            )
+        return f"已确认实施手术 {surgery_count} 台，找到术后首次病程记录 {record_count} 份。"
+    return ""
+
+
+def _medication_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-05-01-01" and kind == "prophylaxis_duration_check":
+        incision = "Ⅰ" if facts.get("incision_class") == "I" else "Ⅱ"
+        surgery = f"{incision}类切口{'心脏' if facts.get('cardiac_surgery') else ''}手术"
+        anchor = "手术结束" if facts.get("anchor") == "surgery_end" else "手术开始（源库无手术结束时间）"
+        base = (
+            f"{surgery}，自{anchor} {facts.get('anchor_time')} 至抗菌药物最后停用 "
+            f"{facts.get('last_antibacterial_time')}，共 {facts.get('duration_hours')} 小时"
+            f"（时限 {facts.get('threshold_hours')} 小时）"
+        )
+        evidence = facts.get("infection_evidence")
+        if evidence == "not_required" and str(facts.get("last_antibacterial_time")) <= str(facts.get("anchor_time")):
+            return (
+                f"{surgery}，围术期抗菌药物仅在{anchor.split('（')[0]}前使用（最后一次 "
+                f"{facts.get('last_antibacterial_time')}），未超过预防用药时限。"
+            )
+        if evidence == "not_required":
+            return base + "，未超过预防用药时限。"
+        if evidence == "recorded":
+            return base + "，已超过预防用药时限，但病程记录了感染证据，按转为治疗用药处理。"
+        return base + "，已超过预防用药时限，病程未记录感染证据，不能作为延长用药理由。"
+
+    if rule_id == "LX0609-05-01-01" and kind in {
+        "incision_class_unavailable", "order_stop_time_unavailable", "order_start_time_unavailable",
+        "surgery_time_unavailable", "infection_evidence_unresolved",
+    }:
+        return {
+            "incision_class_unavailable": "已读取手术及抗菌药物医嘱，但取不到手术切口等级，暂无法确定是否适用。",
+            "order_stop_time_unavailable": "已读取围术期抗菌药物医嘱，但长期医嘱缺少停止时间，无法计算预防用药时长。",
+            "order_start_time_unavailable": "已读取抗菌药物医嘱，但医嘱缺少开始时间，无法确定是否为围术期用药。",
+            "surgery_time_unavailable": "已读取手术资料，但缺少手术开始和结束时间，无法计算预防用药时长。",
+            "infection_evidence_unresolved": "预防用药已超过时限，但术后病程是否记录感染证据暂无法确认。",
+        }[kind]
 
     if rule_id == "LX0609-05-02-01" and kind == "chemotherapy_order_course_comparison":
         field_labels = {
@@ -4151,176 +3848,467 @@ def customer_finding_from_controlled_facts(
                 return f"已核对 {facts.get('order_count')} 条化疗医嘱及对应病程，{mismatched}记录不一致。"
             return f"已核对 {facts.get('order_count')} 条化疗医嘱及对应病程，药物名称、剂量、使用方法和用药时间一致。"
 
-    if rule_id == "LX0609-08-01-04" and kind == "malignant_diagnosis_applicability_uncertain":
-        return f"已读取诊断，其中{facts.get('uncertain_diagnosis_count')}条的恶性性质尚不明确，暂不能确定本条出院治疗计划质控是否适用。请通过证据定位复核相关诊断。"
+    if rule_id == "LX0609-05-01-02" and kind == "antimicrobial_reason_documentation_check":
+        medicines = _joined_values(facts, "antimicrobials")
+        unmatched = _joined_values(facts, "unmatched_antimicrobials")
+        if facts.get("association_ambiguous") is True:
+            return f"已核对抗菌药物 {medicines}；现有病程未明确关联到具体药物使用或调整事件，暂无法逐项核对理由。"
+        if unmatched:
+            return f"已核对抗菌药物 {medicines}；其中 {unmatched} 未找到明确的使用或调整动作及理由。"
+        return (
+            f"已核对抗菌药物 {medicines}，病程中已记录使用或调整理由。"
+            if facts.get("reason_documented") is True
+            else f"已核对抗菌药物 {medicines}，病程中未找到明确的使用或调整理由。"
+        )
 
-    if rule_id == "LX0609-08-01-04" and kind == "malignant_discharge_plan_check":
-        if facts.get("requirement_met") is False:
-            return "已确认出院诊断包含恶性肿瘤，但出院记录未写明出院后肿瘤相关治疗或随访安排。"
-
-    if rule_id == "LX0609-04-04-02":
-        if kind == "anesthesia_visits_complete":
-            raw_checked = facts.get("checked_fields_by_visit")
-            if not isinstance(raw_checked, Mapping):
-                return ""
-            pre = "、".join(
-                _ANESTHESIA_VISIT_FIELD_LABELS[field]
-                for field in raw_checked.get("preanesthesia_visit", [])
-                if field in _ANESTHESIA_VISIT_FIELD_LABELS
-            )
-            post = "、".join(
-                _ANESTHESIA_VISIT_FIELD_LABELS[field]
-                for field in raw_checked.get("postanesthesia_visit", [])
-                if field in _ANESTHESIA_VISIT_FIELD_LABELS
-            )
-            return f"麻醉术前访视已核对：{pre}；麻醉术后访视已核对：{post}。" if pre and post else ""
-        if kind == "anesthesia_visit_incomplete":
-            raw_missing = facts.get("missing_fields_by_visit")
-            if not isinstance(raw_missing, Mapping):
-                return ""
-            visit_labels = {
-                "preanesthesia_visit": "麻醉术前访视",
-                "postanesthesia_visit": "麻醉术后访视",
-            }
-            details = []
-            for visit, visit_label in visit_labels.items():
-                fields = raw_missing.get(visit)
-                if not isinstance(fields, list):
-                    continue
-                field_labels = "、".join(
-                    _ANESTHESIA_VISIT_FIELD_LABELS[field]
-                    for field in fields
-                    if field in _ANESTHESIA_VISIT_FIELD_LABELS
-                )
-                if field_labels:
-                    details.append(f"{visit_label}缺少{field_labels}")
-            return f"{'；'.join(details)}。" if details else ""
-
-    if rule_id == "LX0609-04-01-03":
-        if facts.get("performed_surgery_confirmed") is not True:
-            return ""
-        procedure = "".join(
-            part
-            for part in (
-                str(facts.get("procedure_name") or ""),
-                f"（{facts.get('procedure_code')}）" if facts.get("procedure_code") else "",
-            )
-        ) or "本次手术"
-        source = {
-            "hospital_performance": "院内绩效分配",
-            "national_catalog": "国家临床版手术分级目录",
-        }.get(str(facts.get("surgery_level_source") or ""), "受控手术分级目录")
-        state = str(facts.get("mdt_discussion_state") or "")
-        if facts.get("mdt_assessment_basis") == "discuss_staff":
-            if state == "missing":
-                if facts.get("mdt_participants_empty") is True:
-                    return f"已确认实施四级手术 {procedure}，术前讨论未记录参与人员，未能体现多学科参与。"
-                return f"已确认实施四级手术 {procedure}，术前讨论参与人员字段未体现多学科实际参与。"
-            if state == "completed":
-                return f"已确认实施四级手术 {procedure}，术前讨论参与人员字段明确体现至少两个不同科室实际参与。"
-        if state == "exempt" and facts.get("mdt_exception") == "emergency_lifesaving_surgery":
-            return f"已确认实施四级手术 {procedure}，属于紧急抢救生命的急诊手术，按规则免除术前多学科讨论。"
-        if state == "missing":
-            return f"已确认实施四级手术 {procedure}（等级来源：{source}），未找到术前多学科讨论记录。"
-        if state == "completed":
-            return f"已确认实施四级手术 {procedure}（等级来源：{source}），已完成术前多学科讨论。"
-
-    if rule_id == "LX0609-03-02-01":
-        resolution = facts.get("diagnosis_scope_resolution")
+    if rule_id == "LX0609-05-01-03" and kind == "antimicrobial_effect_evaluation_check":
+        separate_dimensions = "unmatched_safety_antimicrobials" in facts
+        evaluation_label = "疗效和安全性评价" if separate_dimensions else "疗效评价"
+        resolution = facts.get("evaluation_resolution")
+        if resolution == "time_unresolved":
+            return f"治疗起始、病程或评价截止时间缺失或冲突，暂不能核对48～72小时{evaluation_label}窗口。"
         if resolution == "unknown":
-            return "诊断或治疗方案的当前明确性、极性或范围尚无法可靠确认，暂不能判断疑难病例讨论要求是否触发。"
+            return f"目标抗菌药的{evaluation_label}语义或归属尚无法确认，暂不能判断评价是否完成。"
         if resolution == "capacity_exceeded":
-            return "完整病程材料超出本次诊断状态抽取预算，尚未完成疑难病例讨论适用性核对。"
+            return f"完整病程材料超出本次{evaluation_label}事实抽取预算，尚未完成核对。"
         if resolution == "unavailable":
-            return "病程正文缺失或不可读，暂不能核对诊断或治疗方案的当前状态。"
+            return f"病程正文缺失或不可读，暂不能核对抗菌药{evaluation_label}。"
         if resolution == "invalid":
-            return "诊断状态抽取未取得有效响应，暂不能完成核对。"
-
-    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_scope_unverified":
-        trigger_times = joined("uncertain_record_times")
-        return (
-            f"入院时间为 {facts.get('admission_time')}；入院满 7 天后的病程于 {trigger_times} "
-            "出现局部原因待查或性质待定表述。现有资料无法确认这是否表示本次住院整体诊断仍不明确，"
-            "不能据此认定缺少疑难病例讨论，请人工核对整体诊断状态。"
-        )
-
-    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_discussion_body_gap":
-        finding = (
-            f"入院时间为 {facts.get('admission_time')}，入院满7天后已有诊断或治疗方案尚未明确的记录"
-            f"（{joined('uncertain_record_times')}）；已读取疑难病例讨论资料{facts.get('discussion_count')}份，"
-            f"其中{facts.get('discussion_body_gap_count')}份正文缺失或不可用，资料不足，无法核对讨论内容。"
-        )
-        if facts.get("candidate_course_time_gap_count"):
-            finding += f"另有{facts.get('candidate_course_time_gap_count')}份候选病程时间不全，无法确认其七天适用条件。"
-        return finding
-
-    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_course_time_gap":
-        return (
-            f"入院时间为 {facts.get('admission_time')}；"
-            f"{facts.get('candidate_course_time_gap_count')}份候选病程缺少可用的权威时间，"
-            "暂无法确认是否位于入院满7天后，当前资料不足以完成疑难病例讨论要求核对。"
-        )
-
-    if rule_id == "LX0609-03-02-01" and kind == "uncertain_diagnosis_discussion_check":
-        count = facts.get("discussion_count")
-        trigger_times = joined("uncertain_record_times")
-        if trigger_times:
-            finding = (
-                f"入院时间为 {facts.get('admission_time')}，入院满 7 天后仍有诊断或治疗方案尚未明确的记录"
-                f"（{trigger_times}）；疑难病例讨论记录 {count} 份。"
-            )
-            if facts.get("candidate_course_time_gap_count"):
-                if count == 0:
-                    finding += "已确认未见疑难病例讨论记录。"
-                finding += (
-                    f"另有{facts.get('candidate_course_time_gap_count')}份候选病程时间不全，"
-                    "无法确认其七天适用条件；以上已确认结论保留。"
+            return f"{evaluation_label}事实抽取未取得有效响应，暂不能完成核对。"
+        medicines = _joined_values(facts, "antimicrobials")
+        intervals = _joined_values(facts, "evaluation_intervals")
+        unmatched = _joined_values(facts, "unmatched_antimicrobials")
+        window_state = facts.get("window_state")
+        window_label = evaluation_label if separate_dimensions else "效果评价"
+        if window_state == "evaluation_window_not_started":
+            return f"已核对抗菌药物 {medicines}；尚未进入48～72小时{window_label}窗口。"
+        if window_state == "evaluation_window_not_mature":
+            return f"已核对抗菌药物 {medicines}；{window_label}窗口尚未结束。"
+        if facts.get("association_ambiguous") is True:
+            return f"已核对抗菌药物 {medicines}；现有{window_label}未明确关联到具体药物计划开始/启用事件，暂无法逐项核对 48～72 小时评价。"
+        if separate_dimensions:
+            unmatched_effect_names = _joined_values(facts, "unmatched_effect_antimicrobials")
+            unmatched_safety_names = _joined_values(facts, "unmatched_safety_antimicrobials")
+            if unmatched_effect_names:
+                safety_note = (
+                    f"（附带提醒：{unmatched_safety_names} 亦未见明确用药安全性评价记录，不作为本项否决条件。）"
+                    if unmatched_safety_names
+                    else ""
                 )
-            return finding
-        return f"入院时间为 {facts.get('admission_time')}，未发现入院满 7 天后诊断或治疗方案尚未明确的触发记录，本质控点不适用。"
-
-    if rule_id == "LX0609-09-02-01":
-        if kind == "death_discussion_timeliness_check":
-            exact_duration = _format_exact_elapsed_duration(
-                started_at=facts.get("death_time"),
-                finished_at=facts.get("discussion_time"),
-                threshold_hours=facts.get("threshold_hours"),
-            )
-            return (
-                f"死亡时间 {facts.get('death_time')}，死亡病历讨论时间 {facts.get('discussion_time')}，"
-                f"实际间隔 {exact_duration or str(facts.get('actual_interval_hours')) + '小时'}，"
-                "规定时限 168 小时。"
-            )
-        if kind == "death_discussion_missing_after_deadline":
-            return f"患者于 {facts.get('death_time')} 死亡，超过 7 天仍未找到死亡病历讨论记录。"
-        if kind == "death_discussion_window_not_mature":
-            remaining_seconds = facts.get("remaining_seconds")
-            remaining_text = (
-                f"，尚余 {int(remaining_seconds) // 3600} 小时"
-                if isinstance(remaining_seconds, int) and remaining_seconds > 0
-                else ""
-            )
-            evaluation_text = (
-                f"当前评价时间 {facts.get('evaluation_time')}"
-                if facts.get("evaluation_time")
-                else f"当前评价日期 {facts.get('evaluation_date')}（无具体时刻）"
-            )
-            return (
-                f"死亡时间 {facts.get('death_time')}，死亡后7天截止时间 "
-                f"{facts.get('deadline_time')}；{evaluation_text}{remaining_text}，"
-                "尚未到评价时点。"
-            )
-        if kind == "death_discussion_evaluation_horizon_unavailable":
-            if facts.get("issue") == "authoritative_time_conflict":
                 return (
-                    f"死亡事实已确认（死亡时间 {facts.get('death_time')}），"
-                    "但死亡时间与评价时点顺序冲突，暂无法核对死亡后7天时限。"
+                    f"已核对抗菌药物 {medicines} 计划开始/启用后48～72小时内的评价记录；"
+                    f"{unmatched_effect_names} 缺少疗效评价。{safety_note}"
+                )
+            if unmatched and unmatched_safety_names:
+                # 兼容历史已落盘的旧口径不合规结果
+                return (
+                    f"已核对抗菌药物 {medicines} 计划开始/启用后48～72小时内的评价记录；"
+                    f"{unmatched_safety_names} 缺少安全性评价。"
+                )
+            if unmatched_safety_names:
+                return (
+                    f"已核对抗菌药物 {medicines}；疗效评价距计划开始/启用 "
+                    f"{_joined_values(facts, 'effect_evaluation_intervals')} 小时，已符合 48～72 小时疗效评价要求。"
+                    f"附带提醒：{unmatched_safety_names} 未见明确的用药安全性/不良反应评价记录，建议酌情补充。"
                 )
             return (
-                f"死亡事实已确认（死亡时间 {facts.get('death_time')}），"
-                "但缺少唯一评价时点，暂无法核对死亡后7天时限。"
+                f"已核对抗菌药物 {medicines}；疗效评价距计划开始/启用 "
+                f"{_joined_values(facts, 'effect_evaluation_intervals')} 小时，安全性评价距计划开始/启用 "
+                f"{_joined_values(facts, 'safety_evaluation_intervals')} 小时，均已在48～72小时内完成。"
             )
+        if unmatched:
+            return f"已核对抗菌药物 {medicines}；其中 {unmatched} 未找到计划开始/启用后 48～72 小时内的效果评价记录。"
+        if not intervals:
+            return f"已核对抗菌药物 {medicines}，未找到计划开始/启用后 48～72 小时内的效果评价记录。"
+        return f"已核对抗菌药物 {medicines}；效果评价距计划开始/启用 {intervals} 小时，要求在 48～72 小时内完成。"
 
+    if rule_id == "LX0609-05-01-05" and kind == "empiric_antimicrobial_reason_check":
+        medicines = _joined_values(facts, "antimicrobials")
+        return (
+            f"已确认经验使用 {medicines}，并记录经验用药理由或无样可采原因。"
+            if facts.get("reason_or_no_specimen_documented") is True
+            else f"已确认经验使用 {medicines}，但未记录经验用药理由或无样可采原因。"
+        )
+
+    if rule_id == "LX0609-05-01-06" and kind == "special_antimicrobial_expert_support_check":
+        medicines = _joined_values(facts, "special_antimicrobials")
+        unmatched = _joined_values(facts, "unmatched_special_antimicrobials")
+        planned_start_time = facts.get("first_antimicrobial_time")
+        support_time = facts.get("expert_support_time")
+        if facts.get("association_ambiguous") is True:
+            return f"已核对特殊级抗菌药物 {medicines}；现有专家支持记录未明确关联到具体药物计划开始/启用事件，暂无法逐项核对计划启用前或启用后24小时内的支持。"
+        if unmatched and len(facts.get("special_antimicrobials") or ()) > 1:
+            return f"已核对特殊级抗菌药物 {medicines}；其中 {unmatched} 未找到可关联的计划启用前或启用后24小时内的专家支持记录。"
+        if not planned_start_time:
+            return (
+                f"已识别特殊级抗菌药物 {medicines} 计划，但缺少计划开始/启用时间，"
+                "暂无法判断专家支持记录是否在用药前或24小时内完成。"
+            )
+        if facts.get("support_before_use") is True:
+            if len(facts.get("special_antimicrobials") or ()) > 1:
+                return f"已逐项确认特殊级抗菌药物 {medicines} 各自计划启用前或启用后24小时内有可关联的专家支持记录。"
+            return (
+                f"已确认特殊级抗菌药物 {medicines} 计划开始/启用时间为 "
+                f"{planned_start_time}，并在该时间前或其后24小时内找到专家支持记录（{support_time}）。"
+            )
+        if facts.get("expert_support_present") is True and support_time and planned_start_time:
+            return (
+                f"已确认特殊级抗菌药物 {medicines} 的计划开始/启用时间为 "
+                f"{planned_start_time}，但专家支持记录时间 {support_time} 晚于启用后24小时，"
+                "不满足专家支持（含紧急使用24小时内补办）要求。"
+            )
+        if facts.get("expert_support_present") is True:
+            return f"已开立特殊级抗菌药物 {medicines} 计划，但专家支持记录缺少可核对的权威时间。"
+        return f"已开立特殊级抗菌药物 {medicines} 计划，未找到可关联到该药计划的专家查房或会诊支持记录。"
+    return ""
+
+
+def _exam_execution_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if kind == "exam_order_exam_association_failed":
+        count_keys = (
+            "order_count",
+            "exam_master_count",
+            "uniquely_linked_order_count",
+            "unmatched_or_ambiguous_order_count",
+        )
+        if any(type(facts.get(key)) is not int or facts[key] < 0 for key in count_keys):
+            return ""
+        order_count = facts["order_count"]
+        master_count = facts["exam_master_count"]
+        uniquely_linked = facts["uniquely_linked_order_count"]
+        unmatched = facts["unmatched_or_ambiguous_order_count"]
+        if (
+            uniquely_linked > order_count
+            or unmatched != order_count - uniquely_linked
+        ):
+            return ""
+        if unmatched:
+            return (
+                f"已核对{order_count}条CT/MRI医嘱与{master_count}条检查主记录，"
+                f"其中{unmatched}条医嘱未找到唯一对应检查主记录，"
+                "暂无法确认属于同一次诊疗事件。"
+            )
+        # 合并检查下主记录与医嘱不是一一对应，不能用两数相减推出未关联主记录数。
+        return (
+            f"已核对{order_count}条CT/MRI医嘱与{master_count}条检查主记录；"
+            "医嘱均已唯一关联，但有检查主记录未找到唯一对应医嘱，"
+            "暂无法确认属于同一次诊疗事件。"
+        )
+    if kind == "exam_order_reason_missing":
+        return "已核对CT/MRI医嘱、检查主记录、报告及病程，检查前病程未记录检查原因。"
+    if kind == "exam_course_without_order":
+        return "病程已记录CT/MRI检查，但未找到对应检查医嘱。"
+    if kind == "exam_order_course_missing":
+        return "已找到CT/MRI医嘱及检查主记录，但未找到对应病程记录。"
+    if kind == "exam_report_missing":
+        return "已找到CT/MRI医嘱及检查主记录，但未找到对应检查报告。"
+    if kind == "exam_order_course_report_consistent":
+        return "已核对CT/MRI医嘱、病程、检查主记录及报告，三项记录一致且检查前已说明原因。"
+    if kind == "exam_order_contract_data_gap":
+        return "CT/MRI医嘱、检查主记录、报告或病程资料不完整，暂无法完成一致性核对。"
+    if kind in {
+        "exam_lab_requirement_not_documented",
+        "exam_lab_requirement_checked",
+        "exam_lab_event_review_incomplete",
+    }:
+        def reason_event_header(source: Mapping[str, Any]) -> str:
+            exam_name = source.get("exam_name")
+            order_time = source.get("order_time")
+            exam_time = source.get("exam_time")
+            report_time = source.get("report_time")
+            if isinstance(order_time, str) and order_time.strip():
+                time_label = f"开立时间 {order_time.strip()}"
+            elif isinstance(exam_time, str) and exam_time.strip():
+                time_label = f"检查时间 {exam_time.strip()}"
+            elif isinstance(report_time, str) and report_time.strip():
+                time_label = f"报告时间 {report_time.strip()}"
+            else:
+                time_label = ""
+            name_label = exam_name.strip() if isinstance(exam_name, str) and exam_name.strip() else "CT/MRI检查"
+            return f"{name_label}（{time_label}）" if time_label else name_label
+
+        def reason_window_note(source: Mapping[str, Any]) -> str:
+            ws = source.get("window_start_time")
+            we = source.get("window_end_time")
+            if isinstance(ws, str) and ws.strip() and isinstance(we, str) and we.strip():
+                return f"（{ws.strip()} 至 {we.strip()}）"
+            return ""
+
+        event_results = facts.get("event_results")
+        if isinstance(event_results, list) and len(event_results) > 1:
+            details: list[str] = []
+            missing_count = 0
+            failed_count = 0
+            for index, item in enumerate(event_results, start=1):
+                if not isinstance(item, Mapping):
+                    return ""
+                header = reason_event_header(item)
+                event_status = str(item.get("event_status") or "")
+                response_time = item.get("response_record_time")
+                response_count = item.get("response_record_count")
+                window_note = reason_window_note(item)
+                if event_status == "compliant":
+                    timing = (
+                        f"（相关病程 {response_time}）"
+                        if isinstance(response_time, str) and response_time.strip()
+                        else ""
+                    )
+                    conclusion = f"检查前病程已记录检查原因{timing}"
+                elif event_status == "non_compliant":
+                    missing_count += 1
+                    if isinstance(response_count, int) and response_count > 0:
+                        conclusion = (
+                            f"已核对检查前窗口{window_note}内 {response_count} 份病程，未找到检查原因"
+                        )
+                    else:
+                        conclusion = f"检查前窗口{window_note}内无病程记录，未记录检查原因"
+                elif event_status == "not_applicable":
+                    exempt = str(item.get("exempt_reason") or "")
+                    if exempt == "admission_window":
+                        conclusion = "入院24小时内开立，本项豁免"
+                    elif exempt == "guidance_only":
+                        conclusion = "CT引导操作，本项不适用"
+                    else:
+                        conclusion = "本次检查不适用"
+                elif event_status in {"data_gap", "evaluation_unknown"}:
+                    conclusion = "资料待核实，暂无法确认检查前是否记录检查原因"
+                elif event_status == "technical_error":
+                    failed_count += 1
+                    failure_reason = str(item.get("verification_failure_reason") or "")
+                    failure_detail = {
+                        "model_transport_error": "模型调用超时或连接异常",
+                        "model_invalid_output": "模型返回结果异常",
+                        "budget_exceeded": "核对预算受限",
+                        "model_unavailable": "语义核对服务不可用",
+                    }.get(failure_reason, "语义核对异常")
+                    conclusion = f"本次检查语义核对失败（{failure_detail}），暂未完成检查原因核对"
+                else:
+                    return ""
+                details.append(f"{index}）{header}：{conclusion}")
+            summary_parts: list[str] = []
+            if missing_count:
+                summary_parts.append(f"{missing_count}次未见检查前原因")
+            if failed_count:
+                summary_parts.append(f"{failed_count}次语义核对失败")
+            summary_suffix = f"（其中{'、'.join(summary_parts)}）" if summary_parts else ""
+            return f"共核对{len(details)}次CT/MRI检查{summary_suffix}：" + "；".join(details) + "。"
+
+        header = reason_event_header(facts)
+        window_note = reason_window_note(facts)
+        response_count = facts.get("response_record_count")
+        response_time = facts.get("response_record_time")
+        if kind == "exam_lab_requirement_not_documented" or facts.get("requirement_met") is False:
+            if isinstance(response_count, int) and response_count > 0:
+                return (
+                    f"{header}：已核对检查前48小时窗口{window_note}内 {response_count} 份病程，未找到检查原因。"
+                )
+            if isinstance(response_count, int) and response_count == 0:
+                return f"{header}：检查前48小时窗口{window_note}内无病程记录，未找到检查原因。"
+            return f"{header}：已核对检查前病程记录，未找到检查原因。"
+        if kind == "exam_lab_requirement_checked" and facts.get("requirement_met") is True:
+            # 单次检查合规时回退到受控脱敏短句（与 06-01-04/06-01-05 一致，不外露原始时间戳）。
+            return ""
+        if kind == "exam_lab_event_review_incomplete":
+            return f"{header}：资料待核实，暂无法确认检查前是否记录检查原因。"
+    return ""
+
+
+def _exam_followup_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id in {"LX0609-06-01-04", "LX0609-06-01-05", "LX0609-06-03-03", "LX0609-06-03-04"}:
+        subject = "CT/MRI" if rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"} else "细菌培养"
+        analysis_rule = rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
+
+        def report_result_note(source: Mapping[str, Any]) -> str:
+            values = source.get("report_result_texts")
+            if rule_id != "LX0609-06-01-05" or not isinstance(values, list):
+                return ""
+            texts = [str(value) for value in values if isinstance(value, str) and value]
+            return f"；对应报告结果：{'；'.join(texts)}" if texts else ""
+
+        event_results = facts.get("event_results")
+        if isinstance(event_results, list) and len(event_results) > 1:
+            requirement_label = "阳性结果分析或处置" if analysis_rule else "报告结果记录"
+            late_label = "阳性结果已分析或处置" if analysis_rule else "报告结果已记录"
+            details: list[str] = []
+            for index, item in enumerate(event_results, start=1):
+                if not isinstance(item, Mapping):
+                    return ""
+                report_time = str(item.get("report_time") or "时间待核实")
+                event_status = str(item.get("event_status") or "")
+                response_time = item.get("response_record_time")
+                interval = item.get("interval_hours")
+                response_count = item.get("response_record_count")
+                time_state = item.get("response_time_state")
+                if event_status == "compliant":
+                    timing = (
+                        f"，最早相关病程 {response_time}，间隔 {interval:g} 小时"
+                        if isinstance(interval, (int, float)) and response_time
+                        else ""
+                    )
+                    if time_state == "submit_only":
+                        timing += "（相关病程仅有提交时间，未取得记录时间）"
+                    conclusion = f"已完成{requirement_label}{timing}"
+                elif event_status == "non_compliant":
+                    # 用户口径（2026-10-12）：已有相关病程、只是晚于 24 小时时，写明“已记录但超时”，
+                    # 不能说成未记录。
+                    late = (
+                        isinstance(response_count, int) and response_count > 0
+                        and isinstance(interval, (int, float)) and interval > 24 and bool(response_time)
+                    )
+                    conclusion = (
+                        f"{late_label}但超过 24 小时（最早相关病程 {response_time}，间隔 {interval:g} 小时）"
+                        if late
+                        else f"找到 {response_count} 份报告后相关病程，"
+                        f"但未完成{requirement_label}"
+                        if isinstance(response_count, int) and response_count > 0
+                        else f"未找到报告后24小时内的{requirement_label}"
+                    )
+                elif event_status == "not_applicable":
+                    # 012/015 的 not_applicable 有两个互斥出口（见
+                    # native_exam_lab_execution._single_text_fact_outcome）：
+                    # 报告判定为阴性（positive_state=negative），或报告阳性但
+                    # 报告后 24 小时评价窗口尚未届满（positive_state=positive，
+                    # 且 reason_code 只会是 evaluation_window_not_mature）。
+                    # 二者事实完全不同，不能合并成一句话。
+                    positive_state = str(item.get("positive_state") or "")
+                    if not analysis_rule:
+                        conclusion = "本次事件不适用"
+                    elif positive_state == "positive":
+                        conclusion = "报告后 24 小时评价窗口尚未届满，暂不判定"
+                    elif positive_state == "negative":
+                        # 引擎的阴性标签由受控抽取产生，只能表述为系统判定，
+                        # 不得当作临床事实向客户断言。
+                        conclusion = "按报告结果判定为未检出需分析的阳性结果，本项不适用"
+                    else:
+                        conclusion = "未确认本次检查为需分析的目标事件，本项不适用"
+                elif event_status == "data_gap":
+                    uncertain_label = (
+                        "阳性结果是否已分析或处置"
+                        if analysis_rule
+                        else "报告结果是否已记录"
+                    )
+                    conclusion = (
+                        "病程记录时间与报告时间冲突（记录时间早于报告，提交时间不早于报告），"
+                        f"暂无法确认{uncertain_label}"
+                        if time_state == "record_time_conflict"
+                        else f"相关病程无记录时间，仅有提交时间，暂无法确认{uncertain_label}"
+                        if time_state == "submit_only"
+                        else f"资料待核实，暂无法确认{uncertain_label}"
+                    )
+                else:
+                    return ""
+                details.append(
+                    f"{index}）报告时间 {report_time}：{conclusion}{report_result_note(item)}"
+                )
+            return f"共核对{len(details)}次{subject}检查：" + "；".join(details) + "。"
+        report_time = facts.get("report_time")
+        response_count = facts.get("response_record_count")
+        response_time = facts.get("response_record_time")
+        interval = facts.get("interval_hours")
+        reviewed_scope = str(
+            facts.get("reviewed_record_scope") or "首次病程记录及后续病程记录"
+        )
+        if kind == "exam_lab_requirement_not_documented":
+            if (
+                isinstance(response_count, int) and response_count > 0
+                and isinstance(interval, (int, float)) and interval > 24 and response_time
+            ):
+                late_label = "阳性结果已分析或处置" if analysis_rule else "报告结果已记录"
+                return (
+                    f"{subject} 报告于 {report_time} 出具。已核对{reviewed_scope}，"
+                    f"{late_label}但超过 24 小时：最早相关病程时间 {response_time}，间隔 {interval:g} 小时"
+                    f"{report_result_note(facts)}。"
+                )
+            if isinstance(response_count, int) and response_count > 0:
+                timing = (
+                    f"，最早相关病程时间 {response_time}，间隔 {interval:g} 小时"
+                    if isinstance(interval, (int, float)) and response_time
+                    else ""
+                )
+                missing_content = (
+                    "但病程未记录阳性结果的临床意义判断或相应处置"
+                    if analysis_rule
+                    else "但病程未记录报告结果"
+                )
+                return (
+                    f"{subject} 报告于 {report_time} 出具。已核对{reviewed_scope}，"
+                    f"找到 {response_count} 份报告后相关病程{timing}，{missing_content}"
+                    f"{report_result_note(facts)}。"
+                )
+            requirement = "阳性结果分析记录" if analysis_rule else "报告结果记录"
+            return (
+                f"{subject} 报告于 {report_time} 出具。已核对{reviewed_scope}，"
+                f"未找到报告后 24 小时内的{requirement}{report_result_note(facts)}。"
+            )
+    return ""
+
+
+def _pathology_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if (
+        rule_id in {"LX0609-06-02-03", "LX0609-06-02-02"}
+        and kind == "pathology_report_field_gap"
+    ):
+        missing_fields = pathology_report_gap_missing_fields(facts)
+        report_gaps = facts.get("report_gaps")
+        if missing_fields and isinstance(report_gaps, list):
+            return (
+                f"已读取{len(report_gaps)}份病理报告，报告字段不完整："
+                + "、".join(missing_fields)
+                + "。"
+            )
+        return ""
+
+    if rule_id == "LX0609-06-02-03" and kind == "pathology_result_documentation_check":
+        requirement_met = facts.get("requirement_met")
+        checked = facts.get("checked_target_sources")
+        if type(requirement_met) is not bool or not isinstance(checked, list):
+            return ""
+        sources = [item.get("source") for item in checked if isinstance(item, Mapping)]
+        if sources == ["surgery_record", "daily_course_record"]:
+            scope = "手术记录和病程记录"
+        elif sources == ["surgery_record", "daily_course_record", "senior_course_record"]:
+            scope = "手术记录、日常病程记录和上级医师查房记录"
+        elif requirement_met and sources:
+            labels = {
+                "surgery_record": "手术记录", "daily_course_record": "日常病程记录",
+                "senior_course_record": "上级医师查房记录",
+            }
+            if any(not isinstance(key, str) or key not in labels for key in sources):
+                return ""
+            scope = "、".join(labels[key] for key in sources)
+        else:
+            return ""
+        conclusion = "已找到病理结果记录" if requirement_met else "未找到病理结果记录"
+        report_time = facts.get("report_time")
+        if isinstance(report_time, str) and report_time.strip() and report_time.strip().lower() != "none":
+            return f"病理报告于 {report_time.strip()} 出具；已核对{scope}，{conclusion}。"
+        return f"已核对{scope}，{conclusion}。"
+
+    if rule_id == "LX0609-06-02-02" and kind == "pathology_sampling_not_documented":
+        checked_sources = facts.get("checked_target_sources")
+        checked_names = (
+            [item.get("source") for item in checked_sources]
+            if isinstance(checked_sources, list)
+            and all(isinstance(item, Mapping) for item in checked_sources)
+            else []
+        )
+        if checked_names == ["surgery_record"]:
+            checked_scope = "手术记录"
+        elif checked_names == ["surgery_record", "daily_course_record"]:
+            checked_scope = "手术记录和病程记录"
+        elif checked_names == [
+            "surgery_record",
+            "daily_course_record",
+            "senior_course_record",
+        ]:
+            checked_scope = "手术记录、日常病程记录和上级医师查房记录"
+        else:
+            return ""
+        return f"已确认存在病理取材事件；已核对{checked_scope}，均未找到取材情况记录。"
+    return ""
+
+
+def _critical_value_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id in {"LX0609-06-04-01", "LX0609-06-04-02"}:
         if kind == "critical_value_source_unavailable":
             source_label = {
@@ -4333,14 +4321,14 @@ def customer_finding_from_controlled_facts(
                 return f"当前{source_label}读取结果截断，暂无法核对危急值报告与对应处置记录。"
             return f"当前{source_label}未能完整读取，暂无法核对危急值报告与对应处置记录。"
         if kind == "critical_value_report_time_conflict":
-            items = joined("critical_item_names") or "已标记 PL/PH 的检验项目"
+            items = _joined_values(facts, "critical_item_names") or "已标记 PL/PH 的检验项目"
             scope = "报告后处置及6小时时限" if rule_id == "LX0609-06-04-01" else "报告后处置记录"
             return (
                 f"已读取到危急值项目：{items}；但同一报告的报告时间字段存在冲突，"
                 f"暂无法核对{scope}。"
             )
         if kind == "critical_value_report_time_missing":
-            items = joined("critical_item_names") or "已标记 PL/PH 的检验项目"
+            items = _joined_values(facts, "critical_item_names") or "已标记 PL/PH 的检验项目"
             scope = "报告后处置及6小时时限" if rule_id == "LX0609-06-04-01" else "报告后处置记录"
             return (
                 f"已读取到危急值项目：{items}；但报告时间缺失或无法解析，"
@@ -4442,9 +4430,9 @@ def customer_finding_from_controlled_facts(
             } for item in event_results
         ):
             return "已找到与危急值报告关联的处置记录，但处置时间缺失、无法解析或早于报告时间，暂无法核对报告后处置及6小时时限。"
-        items = joined("critical_item_names") or "已标记 PL/PH 的检验项目"
-        reports = joined("report_times")
-        dispositions = joined("disposition_times")
+        items = _joined_values(facts, "critical_item_names") or "已标记 PL/PH 的检验项目"
+        reports = _joined_values(facts, "report_times")
+        dispositions = _joined_values(facts, "disposition_times")
         gaps = facts.get("report_time_gaps")
         if isinstance(gaps, list) and gaps:
             events = facts.get("event_results", [])
@@ -4535,7 +4523,7 @@ def customer_finding_from_controlled_facts(
                     f"危急值项目：{ev_items}；{rep_part}"
                     "已见未实施或计划性记录，本次材料中未见实际有效处置记录，请复核。"
                 )
-            intervals = joined("actual_interval_hours")
+            intervals = _joined_values(facts, "actual_interval_hours")
             if dispositions and intervals:
                 fmt_intervals = "、".join(_format_critical_interval_hours(v) for v in facts.get("actual_interval_hours", ()))
                 return f"危急值项目：{items}；报告时间：{reports}；处置时间：{dispositions}；实际间隔 {fmt_intervals} 小时，规定时限 6 小时。"
@@ -4543,152 +4531,188 @@ def customer_finding_from_controlled_facts(
         if dispositions:
             return f"危急值项目：{items}；报告后已找到危急值处置记录（{dispositions}）。"
         return f"危急值项目：{items}；报告时间：{reports}；未找到报告后的危急值处置记录。"
+    return ""
 
-    if rule_id == "LX0609-05-01-02" and kind == "antimicrobial_reason_documentation_check":
-        medicines = joined("antimicrobials")
-        unmatched = joined("unmatched_antimicrobials")
-        if facts.get("association_ambiguous") is True:
-            return f"已核对抗菌药物 {medicines}；现有病程未明确关联到具体药物使用或调整事件，暂无法逐项核对理由。"
-        if unmatched:
-            return f"已核对抗菌药物 {medicines}；其中 {unmatched} 未找到明确的使用或调整动作及理由。"
-        return (
-            f"已核对抗菌药物 {medicines}，病程中已记录使用或调整理由。"
-            if facts.get("reason_documented") is True
-            else f"已核对抗菌药物 {medicines}，病程中未找到明确的使用或调整理由。"
-        )
 
-    if rule_id == "LX0609-05-01-03" and kind == "antimicrobial_effect_evaluation_check":
-        separate_dimensions = "unmatched_safety_antimicrobials" in facts
-        evaluation_label = "疗效和安全性评价" if separate_dimensions else "疗效评价"
-        resolution = facts.get("evaluation_resolution")
-        if resolution == "time_unresolved":
-            return f"治疗起始、病程或评价截止时间缺失或冲突，暂不能核对48～72小时{evaluation_label}窗口。"
-        if resolution == "unknown":
-            return f"目标抗菌药的{evaluation_label}语义或归属尚无法确认，暂不能判断评价是否完成。"
-        if resolution == "capacity_exceeded":
-            return f"完整病程材料超出本次{evaluation_label}事实抽取预算，尚未完成核对。"
-        if resolution == "unavailable":
-            return f"病程正文缺失或不可读，暂不能核对抗菌药{evaluation_label}。"
-        if resolution == "invalid":
-            return f"{evaluation_label}事实抽取未取得有效响应，暂不能完成核对。"
-        medicines = joined("antimicrobials")
-        intervals = joined("evaluation_intervals")
-        unmatched = joined("unmatched_antimicrobials")
-        window_state = facts.get("window_state")
-        window_label = evaluation_label if separate_dimensions else "效果评价"
-        if window_state == "evaluation_window_not_started":
-            return f"已核对抗菌药物 {medicines}；尚未进入48～72小时{window_label}窗口。"
-        if window_state == "evaluation_window_not_mature":
-            return f"已核对抗菌药物 {medicines}；{window_label}窗口尚未结束。"
-        if facts.get("association_ambiguous") is True:
-            return f"已核对抗菌药物 {medicines}；现有{window_label}未明确关联到具体药物计划开始/启用事件，暂无法逐项核对 48～72 小时评价。"
-        if separate_dimensions:
-            unmatched_effect_names = joined("unmatched_effect_antimicrobials")
-            unmatched_safety_names = joined("unmatched_safety_antimicrobials")
-            if unmatched_effect_names:
-                safety_note = (
-                    f"（附带提醒：{unmatched_safety_names} 亦未见明确用药安全性评价记录，不作为本项否决条件。）"
-                    if unmatched_safety_names
-                    else ""
-                )
+def _transfusion_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id in {"LX0609-07-01-01", "LX0609-07-01-03"}:
+        item_label = "输血前常规检查" if rule_id == "LX0609-07-01-01" else "输血前九项"
+        if kind == "pretransfusion_items_complete":
+            return (
+                f"{item_label}均已完成，最晚检验时间为 "
+                f"{facts.get('latest_test_time')}，早于输血时间 {facts.get('transfusion_time')}。"
+            )
+        key = {
+            "pretransfusion_items_incomplete": "missing_items",
+            "pretransfusion_tests_after_transfusion": "late_items",
+            "pretransfusion_test_time_missing": "missing_time_items",
+        }.get(kind)
+        if rule_id == "LX0609-07-01-03" and kind == "pretransfusion_tests_outside_current_stay":
+            key = "outside_current_stay_items"
+        if key:
+            items = _field_labels(facts, key, _TRANSFUSION_ITEM_LABELS)
+            prefix = {
+                "pretransfusion_items_incomplete": f"{item_label}缺少",
+                "pretransfusion_tests_after_transfusion": "以下检验晚于输血时间",
+                "pretransfusion_test_time_missing": "以下检验缺少可核对的报告时间",
+                "pretransfusion_tests_outside_current_stay": "以下检验不属于本次住院可用的输血前九项",
+            }[kind]
+            finding = f"{prefix}：{items}。" if items else ""
+            if rule_id == "LX0609-07-01-03" and facts.get("unconfirmed_record_count"):
+                checked_count = len(facts["event_checks"])
+                unknown_count = facts["unconfirmed_record_count"]
                 return (
-                    f"已核对抗菌药物 {medicines} 计划开始/启用后48～72小时内的评价记录；"
-                    f"{unmatched_effect_names} 缺少疗效评价。{safety_note}"
+                    f"已核对可确认实施的 {checked_count} 笔输血；另 {unknown_count} 份输血记录的实施事实尚无法确认。"
+                    "以下缺陷仅针对已确认实施的事件。" + finding
                 )
-            if unmatched and unmatched_safety_names:
-                # 兼容历史已落盘的旧口径不合规结果
-                return (
-                    f"已核对抗菌药物 {medicines} 计划开始/启用后48～72小时内的评价记录；"
-                    f"{unmatched_safety_names} 缺少安全性评价。"
+            return finding
+
+    if rule_id == "LX0609-07-01-02":
+        if kind == "pretransfusion_assessment_complete":
+            application_time = str(facts.get("application_time") or "")
+            transfusion_time = str(facts.get("transfusion_time") or "")
+            timing = (
+                f"申请时间 {application_time}，实际输血时间 {transfusion_time}。"
+                if application_time and transfusion_time
+                else ""
+            )
+            return f"输血申请单已记录申请理由及输血前客观指标。{timing}"
+        if kind in {
+            "pretransfusion_assessment_missing",
+            "pretransfusion_assessment_incomplete",
+        }:
+            missing = _field_labels(facts, "missing_fields", _TRANSFUSION_FIELD_LABELS)
+            if kind == "pretransfusion_assessment_missing":
+                return "已开立输血医嘱，但未找到可核对的输血前评估记录。"
+            return f"输血前评估缺少：{missing}。" if missing else ""
+        if kind == "pretransfusion_assessment_time_conflict":
+            application_time = str(facts.get("application_time") or "")
+            transfusion_time = str(facts.get("transfusion_time") or "")
+            elapsed = facts.get("elapsed_minutes")
+            return (
+                f"输血申请时间 {application_time} 晚于实际输血时间 {transfusion_time}"
+                f" {elapsed} 分钟，时间顺序存在冲突。"
+            )
+        if kind == "pretransfusion_assessment_time_unavailable":
+            missing = _field_labels(
+                facts,
+                "missing_time_fields",
+                {
+                    "application_time": "输血申请时间",
+                    "transfusion_time": "实际输血时间",
+                },
+            )
+            return f"缺少{missing}，暂无法核对输血前评估时序。" if missing else ""
+
+    if rule_id == "LX0609-07-02-01":
+        if kind == "transfusion_course_record_present":
+            return f"已找到可核对的输血病程记录（{facts.get('record_count', 0)} 份）。"
+        if kind == "transfusion_course_record_missing":
+            checked = _field_labels(facts, "checked_sources", _TRANSFUSION_SOURCE_LABELS)
+            return f"已核对{checked}，未找到输血病程记录。" if checked else ""
+
+    if rule_id == "LX0609-07-02-02":
+        if kind == "transfusion_component_unresolved":
+            return "现有记录的实际成分暂无法可靠确认，请复核或重试；不要据此补写记录。"
+        if kind == "transfusion_course_record_complete":
+            return "输血病程已记录指征、起止时间、血液成分、输注量、过程观察及反应处理。"
+        if kind == "transfusion_course_record_incomplete":
+            raw_missing = facts.get("missing_fields")
+            record_count = facts.get("record_count")
+            incomplete_record_count = facts.get("incomplete_record_count")
+            raw_counts = facts.get("missing_field_record_counts")
+            if (
+                isinstance(raw_missing, list)
+                and type(record_count) is int
+                and record_count > 0
+                and type(incomplete_record_count) is int
+                and 0 < incomplete_record_count <= record_count
+                and isinstance(raw_counts, Mapping)
+            ):
+                field_phrases = {
+                    "reason_or_indication": "缺少输血原因或指征",
+                    "start_and_end_time": "缺少输血开始及结束时间",
+                    "component": "未明确记录实际输注血液成分",
+                    "dose": "缺少输注量",
+                    "process_observation": "缺少输血过程观察",
+                    "reaction_and_handling": "缺少输血反应及处理",
+                    "clinical_effect": "缺少输注效果",
+                }
+                details = [
+                    f"{raw_counts[field]} 份{field_phrases[field]}"
+                    for field in raw_missing
+                    if field in field_phrases
+                    and type(raw_counts.get(field)) is int
+                    and raw_counts[field] > 0
+                ]
+                if details:
+                    unresolved_count = facts.get("unresolved_component_record_count")
+                    unresolved_note = (
+                        f"另有{unresolved_count}份输血记录的成分尚待核验。"
+                        if type(unresolved_count) is int and unresolved_count > 0 else ""
+                    )
+                    return (
+                        f"共核对 {record_count} 份输血病程记录，其中 "
+                        f"{incomplete_record_count} 份存在缺项："
+                        f"{'；'.join(details)}。{unresolved_note}"
+                    )
+            if isinstance(raw_missing, list) and raw_missing == ["component"]:
+                return "输血记录单未明确记录实际输注血液成分。"
+            missing = _field_labels(facts, "missing_fields", _TRANSFUSION_FIELD_LABELS)
+            return f"输血病程记录缺少：{missing}。" if missing else ""
+
+    if rule_id == "LX0609-07-03-01":
+        if kind == "posttransfusion_evaluation_complete":
+            elapsed = facts.get("elapsed_hours")
+            interval = f"，间隔 {elapsed:g} 小时" if isinstance(elapsed, (int, float)) else ""
+            return (
+                f"已在输血结束后 24 小时内完成效果评价{interval}"
+                f"（结束时间 {facts.get('transfusion_end_time')}；评价时间 {facts.get('evaluation_time')}）。"
+            )
+        if kind == "posttransfusion_evaluation_missing":
+            checked = _field_labels(facts, "checked_sources", _TRANSFUSION_SOURCE_LABELS)
+            return f"已核对{checked}，未找到输血结束后 24 小时内的效果评价。" if checked else ""
+
+    if rule_id == "LX0609-07-04-01":
+        if kind == "intraoperative_transfusion_absent":
+            return "手术记录和麻醉记录均未提示术中输血，本质控点不适用。"
+        if kind == "transfusion_comparison_material_missing":
+            missing = _field_labels(facts, "missing_sources", _TRANSFUSION_SOURCE_LABELS)
+            return f"暂缺{missing}，无法完成术中输血三方一致性核对。" if missing else ""
+        if kind == "transfusion_comparison_fields_missing":
+            raw_missing = facts.get("missing_fields_by_source")
+            if not isinstance(raw_missing, Mapping):
+                return ""
+            details = []
+            for source, fields in raw_missing.items():
+                if source not in _TRANSFUSION_SOURCE_LABELS or not isinstance(fields, list):
+                    continue
+                field_labels = "、".join(
+                    _TRANSFUSION_FIELD_LABELS[field]
+                    for field in fields
+                    if field in _TRANSFUSION_FIELD_LABELS
                 )
-            if unmatched_safety_names:
-                return (
-                    f"已核对抗菌药物 {medicines}；疗效评价距计划开始/启用 "
-                    f"{joined('effect_evaluation_intervals')} 小时，已符合 48～72 小时疗效评价要求。"
-                    f"附带提醒：{unmatched_safety_names} 未见明确的用药安全性/不良反应评价记录，建议酌情补充。"
-                )
-            return (
-                f"已核对抗菌药物 {medicines}；疗效评价距计划开始/启用 "
-                f"{joined('effect_evaluation_intervals')} 小时，安全性评价距计划开始/启用 "
-                f"{joined('safety_evaluation_intervals')} 小时，均已在48～72小时内完成。"
-            )
-        if unmatched:
-            return f"已核对抗菌药物 {medicines}；其中 {unmatched} 未找到计划开始/启用后 48～72 小时内的效果评价记录。"
-        if not intervals:
-            return f"已核对抗菌药物 {medicines}，未找到计划开始/启用后 48～72 小时内的效果评价记录。"
-        return f"已核对抗菌药物 {medicines}；效果评价距计划开始/启用 {intervals} 小时，要求在 48～72 小时内完成。"
-
-    if rule_id == "LX0609-05-01-05" and kind == "empiric_antimicrobial_reason_check":
-        medicines = joined("antimicrobials")
-        return (
-            f"已确认经验使用 {medicines}，并记录经验用药理由或无样可采原因。"
-            if facts.get("reason_or_no_specimen_documented") is True
-            else f"已确认经验使用 {medicines}，但未记录经验用药理由或无样可采原因。"
+                if field_labels:
+                    details.append(f"{_TRANSFUSION_SOURCE_LABELS[source]}缺少{field_labels}")
+            return f"{'；'.join(details)}，无法完成三方一致性核对。" if details else ""
+        fields_key = (
+            "checked_fields" if kind == "transfusion_records_consistent" else "differing_fields"
         )
+        fields = _field_labels(facts, fields_key, _TRANSFUSION_FIELD_LABELS)
+        if kind == "transfusion_records_consistent" and fields:
+            return f"手术记录、麻醉记录和术后首次病程记录中的{fields}一致。"
+        if kind == "transfusion_records_inconsistent" and fields:
+            return f"手术记录、麻醉记录和术后首次病程记录中的{fields}不一致。"
+    return ""
 
-    if rule_id == "LX0609-05-01-06" and kind == "special_antimicrobial_expert_support_check":
-        medicines = joined("special_antimicrobials")
-        unmatched = joined("unmatched_special_antimicrobials")
-        planned_start_time = facts.get("first_antimicrobial_time")
-        support_time = facts.get("expert_support_time")
-        if facts.get("association_ambiguous") is True:
-            return f"已核对特殊级抗菌药物 {medicines}；现有专家支持记录未明确关联到具体药物计划开始/启用事件，暂无法逐项核对计划启用前或启用后24小时内的支持。"
-        if unmatched and len(facts.get("special_antimicrobials") or ()) > 1:
-            return f"已核对特殊级抗菌药物 {medicines}；其中 {unmatched} 未找到可关联的计划启用前或启用后24小时内的专家支持记录。"
-        if not planned_start_time:
-            return (
-                f"已识别特殊级抗菌药物 {medicines} 计划，但缺少计划开始/启用时间，"
-                "暂无法判断专家支持记录是否在用药前或24小时内完成。"
-            )
-        if facts.get("support_before_use") is True:
-            if len(facts.get("special_antimicrobials") or ()) > 1:
-                return f"已逐项确认特殊级抗菌药物 {medicines} 各自计划启用前或启用后24小时内有可关联的专家支持记录。"
-            return (
-                f"已确认特殊级抗菌药物 {medicines} 计划开始/启用时间为 "
-                f"{planned_start_time}，并在该时间前或其后24小时内找到专家支持记录（{support_time}）。"
-            )
-        if facts.get("expert_support_present") is True and support_time and planned_start_time:
-            return (
-                f"已确认特殊级抗菌药物 {medicines} 的计划开始/启用时间为 "
-                f"{planned_start_time}，但专家支持记录时间 {support_time} 晚于启用后24小时，"
-                "不满足专家支持（含紧急使用24小时内补办）要求。"
-            )
-        if facts.get("expert_support_present") is True:
-            return f"已开立特殊级抗菌药物 {medicines} 计划，但专家支持记录缺少可核对的权威时间。"
-        return f"已开立特殊级抗菌药物 {medicines} 计划，未找到可关联到该药计划的专家查房或会诊支持记录。"
 
-    if rule_id in {"LX0609-06-03-05", "LX0609-06-03-06"} and kind == "routine_lab_presence_check":
-        label = "血常规" if facts.get("panel") == "blood" else "尿常规"
-        source = {"inpatient_report":"本次住院完整检验报告", "outpatient_transcription":"住院记录中的可核验门诊转抄", "none":"未提供目标结果"}[facts["evidence_kind"]]
-        return (f"{label}：入院时刻{facts.get('admission_time')}，冻结评价终点"
-                f"{facts.get('evaluation_time') or facts.get('evaluation_date')}；依据：{source}；"
-                f"检验日期{facts.get('report_date') or '未取得'}。48小时为住院适用门槛。")
+def _discharge_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-08-01-04" and kind == "malignant_diagnosis_applicability_uncertain":
+        return f"已读取诊断，其中{facts.get('uncertain_diagnosis_count')}条的恶性性质尚不明确，暂不能确定本条出院治疗计划质控是否适用。请通过证据定位复核相关诊断。"
 
-    if rule_id == "LX0609-10-04-01" and kind == "stage_summary_interval_check":
-        end = facts.get("evaluation_time") or f"{facts.get('evaluation_date')}（仅日期）"
-        missing = facts.get("overdue_deadlines") or []
-        return (
-            f"入院时刻：{facts.get('admission_time')}；冻结评价终点：{end}；"
-            f"阶段小结{len(facts.get('summary_times') or [])}份，交接/转科替代{len(facts.get('substitute_times') or [])}份。"
-            + ("已缺失周期的截止时刻：" + "、".join(missing) + "。" if missing else "未发现已超过30天的周期缺口。")
-        )
-
-    if rule_id == "LX0609-04-02-09" and kind == "death_record_timeliness_check":
-        seconds = facts.get("elapsed_seconds")
-        if type(seconds) not in (int, float):
-            return ""
-        hours, remainder = divmod(seconds, 3600)
-        minutes, remaining_seconds = divmod(remainder, 60)
-        return (
-            f"实际死亡时刻：{facts.get('death_time')}；死亡记录完成时刻：{facts.get('record_time')}；"
-            f"间隔{int(hours)}小时{int(minutes)}分{remaining_seconds:g}秒，要求不超过24小时。"
-        )
-
-    if rule_id == "LX0609-04-02-06" and kind == "death_record_presence_check":
-        return (
-            (f"已确认患者死亡（死亡时间 {facts['death_time']}），" if facts.get("death_time") else "已确认患者死亡，")
-            + f"死亡记录 {facts.get('death_record_count')} 份。"
-        )
+    if rule_id == "LX0609-08-01-04" and kind == "malignant_discharge_plan_check":
+        if facts.get("requirement_met") is False:
+            return "已确认出院诊断包含恶性肿瘤，但出院记录未写明出院后肿瘤相关治疗或随访安排。"
 
     if rule_id == "LX0609-08-01-01" and kind == "discharge_record_timeliness_check":
         conflict_times = facts.get("conflicting_discharge_times")
@@ -4757,7 +4781,7 @@ def customer_finding_from_controlled_facts(
         )
 
     if rule_id == "LX0609-08-01-02" and kind == "discharge_medication_completeness_check":
-        missing = labels("missing_fields", _DISCHARGE_MEDICATION_FIELD_LABELS)
+        missing = _field_labels(facts, "missing_fields", _DISCHARGE_MEDICATION_FIELD_LABELS)
         missing_drug_names = facts.get("missing_drug_names") or []
         parts = []
         explained = set()
@@ -4837,8 +4861,8 @@ def customer_finding_from_controlled_facts(
         death_scope = facts.get("diagnosis_scope") == "death"
         authority_label = "权威死亡诊断" if death_scope else "权威出院诊断"
         written_label = "书写死亡诊断" if death_scope else "出院记录诊断"
-        authority = joined("authoritative_diagnoses")
-        written = joined("written_diagnoses")
+        authority = _joined_values(facts, "authoritative_diagnoses")
+        written = _joined_values(facts, "written_diagnoses")
         if facts.get("order_comparable") is False:
             return f"{authority_label}包含“{authority}”，{written_label}包含“{written}”，两者内容不一致；顺序尚无法核对，以上列示不代表诊断排列顺序。"
         state = "一致" if facts.get("diagnoses_consistent") is True else "不一致"
@@ -4850,180 +4874,106 @@ def customer_finding_from_controlled_facts(
             else ""
         )
         return f"{authority_label}为“{authority}”，{written_label}为“{written}”，两者顺序及内容{state}。{pair_note}"
+    return ""
 
-    if rule_id == "LX0609-04-05-01" and kind == "postoperative_three_day_coverage_check":
-        surgery_events = facts.get("surgery_events")
-        if isinstance(surgery_events, list) and surgery_events and all(
-            isinstance(item, Mapping) for item in surgery_events
-        ):
-            event_findings = [
-                f"共核对 {len(surgery_events)} 台手术，均从手术次日开始计算连续 3 天（术后当天不计入）。"
-            ]
-            for index, event in enumerate(surgery_events, start=1):
-                if event.get("window_state") == "evaluation_window_not_mature":
-                    event_findings.append(
-                        f"手术 {index}：{event.get('surgery_time')}，术后三日评价窗口尚未结束，本次暂不判定缺失。"
-                    )
-                    continue
-                required_dates = event.get("required_postop_dates")
-                covered_dates = event.get("covered_postop_dates")
-                required = "、".join(required_dates) if isinstance(required_dates, list) else "未返回"
-                covered = set(covered_dates) if isinstance(covered_dates, list) else set()
-                missing_dates = (
-                    [value for value in required_dates if value not in covered]
-                    if isinstance(required_dates, list)
-                    else []
-                )
-                covered_text = (
-                    "、".join(value for value in required_dates if value in covered)
-                    if isinstance(required_dates, list)
-                    else ""
-                )
-                coverage = (
-                    "实际均已覆盖"
-                    if not missing_dates
-                    else (
-                        f"实际覆盖 {covered_text or '无'}，"
-                        f"缺少 {'、'.join(missing_dates)} 的病程记录"
-                    )
-                )
-                if event.get("course_time_unresolved") is True:
-                    coverage = "存在日期缺失或不可用的病程，暂无法确认连续三日覆盖"
-                surgeon_names = event.get("surgeon_names")
-                surgeon = (
-                    "、".join(surgeon_names)
-                    if isinstance(surgeon_names, list) and surgeon_names
-                    else ""
-                )
-                if not surgeon:
-                    surgeon_round = "术者姓名缺失，暂无法核对术者查房记录"
-                elif event.get("course_time_unresolved") is True and not (
-                    event.get("surgeon_round_present") is True
-                    and event.get("preop_surgeon_round_present") is not False
-                ):
-                    surgeon_round = f"病程或手术时间不可用，暂无法核对{surgeon}术者查房记录"
-                else:
-                    post_text = (
-                        f"术后24小时内已查到{surgeon}术者查房记录"
-                        if event.get("surgeon_round_present") is True
-                        else f"术后24小时内未查到{surgeon}术者查房记录"
-                    )
-                    if "preop_surgeon_round_present" in event:
-                        pre_text = (
-                            "术前24小时内已查到术者查房记录"
-                            if event.get("preop_surgeon_round_present") is True
-                            else "术前24小时内未查到术者查房记录"
-                        )
-                        surgeon_round = f"{post_text}，{pre_text}"
-                    else:
-                        surgeon_round = post_text
-                surgery_name = event.get("surgery_name")
-                event_label = f"手术 {index}"
-                if isinstance(surgery_name, str) and surgery_name:
-                    event_label += f"（{surgery_name}）"
-                event_findings.append(
-                    f"{event_label}：{event.get('surgery_time')}，术者 {surgeon or '未提供'}；"
-                    f"应记录日期 {required}，{coverage}；{surgeon_round}。"
-                )
-            return " ".join(event_findings)
-        required = joined("required_postop_dates")
-        covered = joined("covered_postop_dates") or "无"
-        surgeon = "有" if facts.get("surgeon_round_present") is True else "无"
-        preop = (
-            ""
-            if "preop_surgeon_round_present" not in facts
-            else f"；术前24小时内{'有' if facts.get('preop_surgeon_round_present') is True else '无'}术者查房记录"
-        )
-        return (
-            f"手术时间 {facts.get('surgery_time')}；术后应记录日期为 {required}，实际覆盖 {covered}；"
-            f"术后24小时内{surgeon}术者查房记录{preop}。"
-        )
 
-    if rule_id == "LX0609-04-05-01" and kind == "postoperative_three_day_window_not_mature":
-        surgery_times = joined("surgery_times") or "未提供"
-        deadline_dates = joined("deadline_dates") or "未提供"
-        evaluation = (
-            f"当前评价时间 {facts.get('evaluation_time')}"
-            if facts.get("evaluation_time")
-            else f"当前评价日期 {facts.get('evaluation_date')}（无具体时刻）"
-        )
-        return (
-            f"术后连续3天评价窗口尚未结束：手术结束时间 {surgery_times}，"
-            f"各台手术最晚应覆盖至 {deadline_dates}；{evaluation}，"
-            "本次暂不判定病程记录缺失。"
-        )
-
-    if rule_id == "LX0609-04-05-01" and kind == "postoperative_three_day_window_unavailable":
-        issue = facts.get("issue")
-        if issue == "authoritative_time_conflict":
-            return "手术结束时间与评价时点顺序冲突，暂无法核对术后三日病程要求。"
-        if issue == "source_unavailable":
-            return "评价时点来源不可用，暂无法核对术后三日病程要求。"
-        if issue == "source_truncated":
-            return "评价时点资料读取不完整，暂无法核对术后三日病程要求。"
-        return "缺少唯一评价时点，暂无法核对术后三日病程要求。"
-
-    if rule_id == "LX0609-04-05-02" and kind == "postoperative_senior_round_check":
-        rounds = joined("senior_round_times")
-        return f"手术时间 {facts.get('surgery_time')}；术后 72 小时内上级医师查房时间：{rounds or '未找到'}。"
-
-    if rule_id == "LX0609-04-05-03" and kind == "postoperative_first_course_presence_check":
-        surgery_count = facts.get("performed_surgery_count")
-        record_count = facts.get("postoperative_first_course_count")
-        if (
-            isinstance(surgery_count, int)
-            and isinstance(record_count, int)
-            and record_count < surgery_count
-        ):
-            return (
-                f"已确认实施手术 {surgery_count} 台，找到术后首次病程记录 {record_count} 份；"
-                "尚不能逐台关联，暂无法确认每台手术均有对应记录。"
-            )
-        return f"已确认实施手术 {surgery_count} 台，找到术后首次病程记录 {record_count} 份。"
-
+def _predischarge_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     discharge_body_gap = discharge_course_body_gap_display(rule_id, facts)
+
     if discharge_body_gap is not None:
         return discharge_body_gap[1]
+
     discharge_time_gap = discharge_course_time_gap_display(rule_id, facts)
+
     if discharge_time_gap is not None:
         return discharge_time_gap[1]
+
     discharge_approval_gap = discharge_approval_gap_display(rule_id, facts)
+
     if discharge_approval_gap is not None:
         return discharge_approval_gap[3]
 
     if rule_id == "LX0609-08-02-01" and kind == "predischarge_course_presence_check":
         state = "已找到" if facts.get("course_present") is True else "未找到"
-        return f"出院日期 {facts.get('discharge_date')}；已核对 {joined('checked_dates')}，{state}出院前病程记录。"
+        return f"出院日期 {facts.get('discharge_date')}；已核对 {_joined_values(facts, 'checked_dates')}，{state}出院前病程记录。"
 
     if rule_id == "LX0609-08-02-02" and kind == "senior_discharge_approval_missing":
         count = facts.get("window_course_count")
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
             return (
-                f"出院日期 {facts.get('discharge_date')}；{joined('checked_dates')} 共有 {count} 份病程记录，"
+                f"出院日期 {facts.get('discharge_date')}；{_joined_values(facts, 'checked_dates')} 共有 {count} 份病程记录，"
                 "均未记录上级医师同意出院的意见。"
             )
+    return ""
 
-    if rule_id == "LX0609-04-02-07" and kind == "consultation_timeliness_check":
-        events = facts.get("event_results")
-        if isinstance(events, list) and events:
-            event_findings: list[str] = []
-            for event in events:
-                if not isinstance(event, Mapping):
-                    return ""
-                sequence = event.get("sequence")
-                request_time = event.get("request_time")
-                completion_time = event.get("completion_time")
-                outcome = event.get("outcome")
-                prefix = f"第{sequence}次会诊：申请时间 {request_time}，完成时间 {completion_time}"
-                if outcome == "time_conflict":
-                    detail = "，完成时间早于申请时间，存在时间顺序冲突"
-                elif outcome == "threshold_exceeded":
-                    detail = "，超过24小时"
-                else:
-                    detail = "，在24小时内完成"
-                event_findings.append(prefix + detail + "。")
-            return " ".join(event_findings)
-        return f"会诊申请时间：{joined('request_times')}；完成时间：{joined('record_times')}；实际间隔 {joined('actual_interval_hours')} 小时，规定时限 24 小时。"
+
+def _death_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if kind == "death_discussion_timeliness_check":
+        exact_duration = _format_exact_elapsed_duration(
+            started_at=facts.get("death_time"),
+            finished_at=facts.get("discussion_time"),
+            threshold_hours=facts.get("threshold_hours"),
+        )
+        return (
+            f"死亡时间 {facts.get('death_time')}，死亡病历讨论时间 {facts.get('discussion_time')}，"
+            f"实际间隔 {exact_duration or str(facts.get('actual_interval_hours')) + '小时'}，"
+            "规定时限 168 小时。"
+        )
+    if kind == "death_discussion_missing_after_deadline":
+        return f"患者于 {facts.get('death_time')} 死亡，超过 7 天仍未找到死亡病历讨论记录。"
+    if kind == "death_discussion_window_not_mature":
+        remaining_seconds = facts.get("remaining_seconds")
+        remaining_text = (
+            f"，尚余 {int(remaining_seconds) // 3600} 小时"
+            if isinstance(remaining_seconds, int) and remaining_seconds > 0
+            else ""
+        )
+        evaluation_text = (
+            f"当前评价时间 {facts.get('evaluation_time')}"
+            if facts.get("evaluation_time")
+            else f"当前评价日期 {facts.get('evaluation_date')}（无具体时刻）"
+        )
+        return (
+            f"死亡时间 {facts.get('death_time')}，死亡后7天截止时间 "
+            f"{facts.get('deadline_time')}；{evaluation_text}{remaining_text}，"
+            "尚未到评价时点。"
+        )
+    if kind == "death_discussion_evaluation_horizon_unavailable":
+        if facts.get("issue") == "authoritative_time_conflict":
+            return (
+                f"死亡事实已确认（死亡时间 {facts.get('death_time')}），"
+                "但死亡时间与评价时点顺序冲突，暂无法核对死亡后7天时限。"
+            )
+        return (
+            f"死亡事实已确认（死亡时间 {facts.get('death_time')}），"
+            "但缺少唯一评价时点，暂无法核对死亡后7天时限。"
+        )
+    return ""
+
+
+def _continuity_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if (
+        rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"}
+        and kind == "transfer_event_association_gap"
+    ):
+        display = transfer_event_association_gap_display(facts)
+        return display[1] if display is not None else ""
+
+    if rule_id == "LX0609-10-03-01" and kind in {
+        "invasive_procedure_record_missing", "invasive_procedure_record_complete",
+    }:
+        procedures = facts.get("procedures")
+        if not isinstance(procedures, list) or not procedures:
+            return ""
+        if kind == "invasive_procedure_record_complete":
+            return "已核对有创操作：" + "、".join(procedures) + "，操作后 3 天内均有对应操作记录。"
+        missing = facts.get("missing_procedures")
+        if not isinstance(missing, list) or not missing:
+            return ""
+        return (
+            f"共核对 {len(procedures)} 项有创操作，以下操作在操作当日起 3 天内的病程或手术记录中"
+            "未找到对应操作记录：" + "、".join(missing) + "。"
+        )
 
     if rule_id == "LX0609-10-01-01" and kind == "physician_signature_timeline_incomplete":
         missing_parts = [
@@ -5044,7 +4994,7 @@ def customer_finding_from_controlled_facts(
         )
 
     if rule_id == "LX0609-10-01-01" and kind == "physician_handoff_timeliness_check":
-        return f"经治医师变更时间 {facts.get('change_time')}；交班记录时间：{joined('handoff_times') or '未找到'}；接班记录时间：{joined('handover_times') or '未找到'}，接班时限 24 小时。"
+        return f"经治医师变更时间 {facts.get('change_time')}；交班记录时间：{_joined_values(facts, 'handoff_times') or '未找到'}；接班记录时间：{_joined_values(facts, 'handover_times') or '未找到'}，接班时限 24 小时。"
 
     if rule_id == "LX0609-10-01-01" and kind == "physician_handoff_multi_event_check":
         events = facts.get("events")
@@ -5162,10 +5112,30 @@ def customer_finding_from_controlled_facts(
 
     if rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"} and kind == "transfer_records_missing":
         return f"已确认转科医嘱 {facts.get('transfer_order_count')} 条，转入记录 {facts.get('transfer_in_count')} 份，转出记录 {facts.get('transfer_out_count')} 份；目标文书缺失。"
+    return ""
 
-    if rule_id == "LX0609-12-02-01" and kind == "diagnosis_change_documentation_check":
-        state = "均已记录" if facts.get("reason_recorded") and facts.get("basis_recorded") else "未完整记录"
-        return f"共识别 {facts.get('diagnosis_change_count')} 次诊断修正或补充，修改理由和诊断依据{state}。"
+
+def _tumor_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-11-01-01":
+        if facts.get("performed_surgery_confirmed") is not True:
+            return ""
+        consent_state = str(facts.get("consent_state") or "")
+        if kind == "surgery_consent_document_missing" and consent_state == "missing":
+            return "已确认实施手术，未检索到手术知情同意书。"
+        if kind == "surgery_consent_body_missing" and consent_state == "blank":
+            return "已确认实施手术，但手术知情同意书正文为空。"
+        if kind == "surgery_consent_signature_missing" and consent_state == "signature_missing":
+            role_labels = {"patient": "患者或代理人", "surgeon": "术者"}
+            roles = facts.get("missing_signature_roles")
+            if not isinstance(roles, list) or not roles:
+                return ""
+            labels_text = "、".join(
+                role_labels[role] for role in roles if role in role_labels
+            )
+            if not labels_text:
+                return ""
+            return f"已确认实施手术，但手术知情同意书缺少{labels_text}签名。"
+        return ""
 
     if rule_id == "LX0609-11-03-01":
         if kind == "transfusion_consent_present":
@@ -5177,177 +5147,248 @@ def customer_finding_from_controlled_facts(
         if kind == "transfusion_consent_complete":
             return "输血知情同意书的必要内容、双方签名及分钟级签署时间均完整。"
         if kind == "transfusion_consent_incomplete":
-            missing = labels("missing_fields", _TRANSFUSION_FIELD_LABELS)
+            missing = _field_labels(facts, "missing_fields", _TRANSFUSION_FIELD_LABELS)
             return f"输血知情同意书缺少：{missing}。" if missing else ""
-
-    if rule_id in {"LX0609-07-01-01", "LX0609-07-01-03"}:
-        item_label = "输血前常规检查" if rule_id == "LX0609-07-01-01" else "输血前九项"
-        if kind == "pretransfusion_items_complete":
-            return (
-                f"{item_label}均已完成，最晚检验时间为 "
-                f"{facts.get('latest_test_time')}，早于输血时间 {facts.get('transfusion_time')}。"
-            )
-        key = {
-            "pretransfusion_items_incomplete": "missing_items",
-            "pretransfusion_tests_after_transfusion": "late_items",
-            "pretransfusion_test_time_missing": "missing_time_items",
-        }.get(kind)
-        if rule_id == "LX0609-07-01-03" and kind == "pretransfusion_tests_outside_current_stay":
-            key = "outside_current_stay_items"
-        if key:
-            items = labels(key, _TRANSFUSION_ITEM_LABELS)
-            prefix = {
-                "pretransfusion_items_incomplete": f"{item_label}缺少",
-                "pretransfusion_tests_after_transfusion": "以下检验晚于输血时间",
-                "pretransfusion_test_time_missing": "以下检验缺少可核对的报告时间",
-                "pretransfusion_tests_outside_current_stay": "以下检验不属于本次住院可用的输血前九项",
-            }[kind]
-            finding = f"{prefix}：{items}。" if items else ""
-            if rule_id == "LX0609-07-01-03" and facts.get("unconfirmed_record_count"):
-                checked_count = len(facts["event_checks"])
-                unknown_count = facts["unconfirmed_record_count"]
-                return (
-                    f"已核对可确认实施的 {checked_count} 笔输血；另 {unknown_count} 份输血记录的实施事实尚无法确认。"
-                    "以下缺陷仅针对已确认实施的事件。" + finding
-                )
-            return finding
-
-    if rule_id == "LX0609-07-01-02":
-        if kind == "pretransfusion_assessment_complete":
-            application_time = str(facts.get("application_time") or "")
-            transfusion_time = str(facts.get("transfusion_time") or "")
-            timing = (
-                f"申请时间 {application_time}，实际输血时间 {transfusion_time}。"
-                if application_time and transfusion_time
-                else ""
-            )
-            return f"输血申请单已记录申请理由及输血前客观指标。{timing}"
-        if kind in {
-            "pretransfusion_assessment_missing",
-            "pretransfusion_assessment_incomplete",
-        }:
-            missing = labels("missing_fields", _TRANSFUSION_FIELD_LABELS)
-            if kind == "pretransfusion_assessment_missing":
-                return "已开立输血医嘱，但未找到可核对的输血前评估记录。"
-            return f"输血前评估缺少：{missing}。" if missing else ""
-        if kind == "pretransfusion_assessment_time_conflict":
-            application_time = str(facts.get("application_time") or "")
-            transfusion_time = str(facts.get("transfusion_time") or "")
-            elapsed = facts.get("elapsed_minutes")
-            return (
-                f"输血申请时间 {application_time} 晚于实际输血时间 {transfusion_time}"
-                f" {elapsed} 分钟，时间顺序存在冲突。"
-            )
-        if kind == "pretransfusion_assessment_time_unavailable":
-            missing = labels(
-                "missing_time_fields",
-                {
-                    "application_time": "输血申请时间",
-                    "transfusion_time": "实际输血时间",
-                },
-            )
-            return f"缺少{missing}，暂无法核对输血前评估时序。" if missing else ""
-
-    if rule_id == "LX0609-07-02-01":
-        if kind == "transfusion_course_record_present":
-            return f"已找到可核对的输血病程记录（{facts.get('record_count', 0)} 份）。"
-        if kind == "transfusion_course_record_missing":
-            checked = labels("checked_sources", _TRANSFUSION_SOURCE_LABELS)
-            return f"已核对{checked}，未找到输血病程记录。" if checked else ""
-
-    if rule_id == "LX0609-07-02-02":
-        if kind == "transfusion_component_unresolved":
-            return "现有记录的实际成分暂无法可靠确认，请复核或重试；不要据此补写记录。"
-        if kind == "transfusion_course_record_complete":
-            return "输血病程已记录指征、起止时间、血液成分、输注量、过程观察及反应处理。"
-        if kind == "transfusion_course_record_incomplete":
-            raw_missing = facts.get("missing_fields")
-            record_count = facts.get("record_count")
-            incomplete_record_count = facts.get("incomplete_record_count")
-            raw_counts = facts.get("missing_field_record_counts")
-            if (
-                isinstance(raw_missing, list)
-                and type(record_count) is int
-                and record_count > 0
-                and type(incomplete_record_count) is int
-                and 0 < incomplete_record_count <= record_count
-                and isinstance(raw_counts, Mapping)
-            ):
-                field_phrases = {
-                    "reason_or_indication": "缺少输血原因或指征",
-                    "start_and_end_time": "缺少输血开始及结束时间",
-                    "component": "未明确记录实际输注血液成分",
-                    "dose": "缺少输注量",
-                    "process_observation": "缺少输血过程观察",
-                    "reaction_and_handling": "缺少输血反应及处理",
-                    "clinical_effect": "缺少输注效果",
-                }
-                details = [
-                    f"{raw_counts[field]} 份{field_phrases[field]}"
-                    for field in raw_missing
-                    if field in field_phrases
-                    and type(raw_counts.get(field)) is int
-                    and raw_counts[field] > 0
-                ]
-                if details:
-                    unresolved_count = facts.get("unresolved_component_record_count")
-                    unresolved_note = (
-                        f"另有{unresolved_count}份输血记录的成分尚待核验。"
-                        if type(unresolved_count) is int and unresolved_count > 0 else ""
-                    )
-                    return (
-                        f"共核对 {record_count} 份输血病程记录，其中 "
-                        f"{incomplete_record_count} 份存在缺项："
-                        f"{'；'.join(details)}。{unresolved_note}"
-                    )
-            if isinstance(raw_missing, list) and raw_missing == ["component"]:
-                return "输血记录单未明确记录实际输注血液成分。"
-            missing = labels("missing_fields", _TRANSFUSION_FIELD_LABELS)
-            return f"输血病程记录缺少：{missing}。" if missing else ""
-
-    if rule_id == "LX0609-07-03-01":
-        if kind == "posttransfusion_evaluation_complete":
-            elapsed = facts.get("elapsed_hours")
-            interval = f"，间隔 {elapsed:g} 小时" if isinstance(elapsed, (int, float)) else ""
-            return (
-                f"已在输血结束后 24 小时内完成效果评价{interval}"
-                f"（结束时间 {facts.get('transfusion_end_time')}；评价时间 {facts.get('evaluation_time')}）。"
-            )
-        if kind == "posttransfusion_evaluation_missing":
-            checked = labels("checked_sources", _TRANSFUSION_SOURCE_LABELS)
-            return f"已核对{checked}，未找到输血结束后 24 小时内的效果评价。" if checked else ""
-
-    if rule_id == "LX0609-07-04-01":
-        if kind == "intraoperative_transfusion_absent":
-            return "手术记录和麻醉记录均未提示术中输血，本质控点不适用。"
-        if kind == "transfusion_comparison_material_missing":
-            missing = labels("missing_sources", _TRANSFUSION_SOURCE_LABELS)
-            return f"暂缺{missing}，无法完成术中输血三方一致性核对。" if missing else ""
-        if kind == "transfusion_comparison_fields_missing":
-            raw_missing = facts.get("missing_fields_by_source")
-            if not isinstance(raw_missing, Mapping):
-                return ""
-            details = []
-            for source, fields in raw_missing.items():
-                if source not in _TRANSFUSION_SOURCE_LABELS or not isinstance(fields, list):
-                    continue
-                field_labels = "、".join(
-                    _TRANSFUSION_FIELD_LABELS[field]
-                    for field in fields
-                    if field in _TRANSFUSION_FIELD_LABELS
-                )
-                if field_labels:
-                    details.append(f"{_TRANSFUSION_SOURCE_LABELS[source]}缺少{field_labels}")
-            return f"{'；'.join(details)}，无法完成三方一致性核对。" if details else ""
-        fields_key = (
-            "checked_fields" if kind == "transfusion_records_consistent" else "differing_fields"
-        )
-        fields = labels(fields_key, _TRANSFUSION_FIELD_LABELS)
-        if kind == "transfusion_records_consistent" and fields:
-            return f"手术记录、麻醉记录和术后首次病程记录中的{fields}一致。"
-        if kind == "transfusion_records_inconsistent" and fields:
-            return f"手术记录、麻醉记录和术后首次病程记录中的{fields}不一致。"
     return ""
+
+
+def _documentation_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
+    if rule_id == "LX0609-12-02-01" and kind == "diagnosis_change_association_failed":
+        diagnosis_record_count = facts.get("diagnosis_record_count")
+        diagnosis_change_count = facts.get("diagnosis_change_count")
+        association_issue = facts.get("association_issue")
+        if (
+            not isinstance(diagnosis_record_count, int)
+            or isinstance(diagnosis_record_count, bool)
+            or diagnosis_record_count <= 0
+            or not isinstance(diagnosis_change_count, int)
+            or isinstance(diagnosis_change_count, bool)
+            or diagnosis_change_count < 0
+        ):
+            return ""
+        if association_issue == "slot_missing":
+            return (
+                f"已读取 {diagnosis_record_count} 条诊断记录，"
+                "但诊断类别或序号缺失，无法确定修改顺序。"
+            )
+        if association_issue == "same_time_conflict":
+            return (
+                f"已读取 {diagnosis_record_count} 条诊断记录，"
+                "同一诊断类别和序号在同一时刻出现不同诊断，无法确定修改顺序。"
+            )
+        if association_issue == "multiple_changes_unresolved":
+            return (
+                f"已读取 {diagnosis_record_count} 条诊断记录，"
+                f"识别到 {diagnosis_change_count} 次诊断修改；"
+                "多次修改无法与对应病程逐次唯一关联。"
+            )
+        return ""
+
+    if rule_id == "LX0609-12-02-01" and kind == "diagnosis_change_documentation_time_missing":
+        diagnosis_change_count = facts.get("diagnosis_change_count")
+        untimed_document_count = facts.get("untimed_document_count")
+        if (
+            not isinstance(diagnosis_change_count, int)
+            or isinstance(diagnosis_change_count, bool)
+            or diagnosis_change_count <= 0
+            or not isinstance(untimed_document_count, int)
+            or isinstance(untimed_document_count, bool)
+            or untimed_document_count <= 0
+            or facts.get("issue") != "candidate_document_time_missing"
+        ):
+            return ""
+        return (
+            f"已读取 {untimed_document_count} 份含修改理由和诊断依据的病程，"
+            "但缺少权威记录时间，无法确认是否在诊断修改后完成。"
+        )
+
+    if rule_id == "LX0609-12-01-02":
+        if kind in {"copy_semantic_review_passed", "copy_template_shell_only", "copy_duplicate_save_suspected"}:
+            return _017_high_similarity_compliant_finding(facts)
+        if kind != "copy_similarity_threshold_exceeded":
+            return ""
+        source_types = facts.get("copy_document_sources")
+        record_times = facts.get("copy_document_record_times")
+        similarity = facts.get("copy_similarity")
+        threshold = facts.get("copy_similarity_threshold")
+        if (
+            not isinstance(source_types, list)
+            or len(source_types) != 2
+            or any(
+                value not in {"daily_course_record", "senior_course_record"}
+                for value in source_types
+            )
+            or not isinstance(record_times, list)
+            or len(record_times) != 2
+            or not all(isinstance(value, str) and value for value in record_times)
+            or not isinstance(similarity, (int, float))
+            or not isinstance(threshold, (int, float))
+            or float(similarity) < float(threshold)
+        ):
+            return ""
+        source_labels = {
+            "daily_course_record": "日常病程记录",
+            "senior_course_record": "上级医师查房记录",
+        }
+        similarity_percent = f"{round(float(similarity) * 100, 2):g}%"
+        threshold_percent = f"{round(float(threshold) * 100, 2):g}%"
+        finding = (
+            f"{source_labels[source_types[0]]}（{record_times[0]}）与"
+            f"{source_labels[source_types[1]]}（{record_times[1]}）全文相似度 "
+            f"{similarity_percent}，达到判定阈值 {threshold_percent}。"
+        )
+        match_pairs = facts.get("copy_match_pairs")
+        if isinstance(match_pairs, list) and len(match_pairs) > 1:
+            finding += f"另有 {len(match_pairs) - 1} 组病程记录达到判定阈值。"
+        return finding
+
+    if rule_id == "LX0609-12-02-01" and kind == "diagnosis_change_documentation_check":
+        state = "均已记录" if facts.get("reason_recorded") and facts.get("basis_recorded") else "未完整记录"
+        return f"共识别 {facts.get('diagnosis_change_count')} 次诊断修正或补充，修改理由和诊断依据{state}。"
+    return ""
+
+
+# 本表同时限定可展示的规则及文案归属。未登记的规则沿用通用提示。
+_FINDING_RENDERERS = {
+    "LX0609-01-01-01": _timeliness_finding,
+    "LX0609-01-02-01": _timeliness_finding,
+    "LX0609-02-01-01": _timeliness_finding,
+    "LX0609-02-01-02": _timeliness_finding,
+    "LX0609-02-01-04": _timeliness_finding,
+    "LX0609-09-01-01": _timeliness_finding,
+    "LX0609-02-01-03": _stable_course_finding,
+    "LX0609-02-01-05": _critical_course_finding,
+    "LX0609-03-01-01": _consultation_finding,
+    "LX0609-03-01-02": _consultation_finding,
+    "LX0609-03-01-03": _consultation_finding,
+    "LX0609-03-01-04": _consultation_quality_finding,
+    "LX0609-03-02-01": _difficult_case_finding,
+    "LX0609-04-01-01": _surgery_finding,
+    "LX0609-04-01-02": _surgery_finding,
+    "LX0609-04-01-03": _surgery_finding,
+    "LX0609-04-02-01": _surgery_finding,
+    "LX0609-04-02-03": _surgery_finding,
+    "LX0609-04-02-04": _surgery_finding,
+    "LX0609-04-02-05": _surgery_finding,
+    "LX0609-04-02-06": _surgery_finding,
+    "LX0609-04-02-07": _surgery_finding,
+    "LX0609-04-04-02": _anesthesia_finding,
+    "LX0609-04-04-03": _anesthesia_finding,
+    "LX0609-04-05-01": _postoperative_finding,
+    "LX0609-04-05-02": _postoperative_finding,
+    "LX0609-04-05-03": _postoperative_finding,
+    "LX0609-05-01-01": _medication_finding,
+    "LX0609-05-01-02": _medication_finding,
+    "LX0609-05-01-03": _medication_finding,
+    "LX0609-05-01-04": _medication_finding,
+    "LX0609-05-01-05": _medication_finding,
+    "LX0609-05-01-06": _medication_finding,
+    "LX0609-05-02-01": _medication_finding,
+    "LX0609-05-03-01": _medication_finding,
+    "LX0609-06-01-02": _exam_execution_finding,
+    "LX0609-06-01-04": _exam_followup_finding,
+    "LX0609-06-01-05": _exam_followup_finding,
+    "LX0609-06-03-03": _exam_followup_finding,
+    "LX0609-06-03-04": _exam_followup_finding,
+    "LX0609-06-02-02": _pathology_finding,
+    "LX0609-06-02-03": _pathology_finding,
+    "LX0609-06-04-01": _critical_value_finding,
+    "LX0609-06-04-02": _critical_value_finding,
+    "LX0609-07-01-01": _transfusion_finding,
+    "LX0609-07-01-02": _transfusion_finding,
+    "LX0609-07-01-03": _transfusion_finding,
+    "LX0609-07-02-01": _transfusion_finding,
+    "LX0609-07-02-02": _transfusion_finding,
+    "LX0609-07-03-01": _transfusion_finding,
+    "LX0609-07-04-01": _transfusion_finding,
+    "LX0609-08-01-01": _discharge_finding,
+    "LX0609-08-01-02": _discharge_finding,
+    "LX0609-08-01-03": _discharge_finding,
+    "LX0609-08-01-04": _discharge_finding,
+    "LX0609-08-02-01": _predischarge_finding,
+    "LX0609-08-02-02": _predischarge_finding,
+    "LX0609-09-02-01": _death_finding,
+    "LX0609-10-01-01": _continuity_finding,
+    "LX0609-10-02-01": _continuity_finding,
+    "LX0609-10-02-02": _continuity_finding,
+    "LX0609-10-03-01": _continuity_finding,
+    "LX0609-11-01-01": _tumor_finding,
+    "LX0609-11-03-01": _tumor_finding,
+    "LX0609-11-03-02": _tumor_finding,
+    "LX0609-12-01-02": _documentation_finding,
+    "LX0609-12-02-01": _documentation_finding,
+}
+
+
+def customer_finding_from_controlled_facts(
+    *, rule_id: str, facts: Mapping[str, Any] | None, status: str | None = None
+) -> str:
+    """将已白名单化的受控事实投影为客户可核对短句，不接受原始病历正文。"""
+
+    conflict_key = "result_conflict_record_times"
+    if rule_id == "LX0609-06-01-04" and isinstance(facts, Mapping) and (
+        conflict_key in facts
+        or any(isinstance(item, Mapping) and conflict_key in item for item in facts.get("event_results") or ())
+    ):
+        # 检查结果与病程一致性提示附在结论末尾；finalizer 会按本函数重算结论，故在此追加。
+        stripped = {key: value for key, value in facts.items() if key != conflict_key}
+        if isinstance(facts.get("event_results"), list):
+            stripped["event_results"] = [
+                {key: value for key, value in item.items() if key != conflict_key}
+                if isinstance(item, Mapping) else item
+                for item in facts["event_results"]
+            ]
+        base = customer_finding_from_controlled_facts(rule_id=rule_id, facts=stripped, status=status)
+        note = exam_result_conflict_note(rule_id=rule_id, status=str(status or ""), facts=facts)
+        return f"{base}{note}" if base else ""
+
+    if (
+        rule_id in {"LX0609-04-05-01", "LX0609-04-05-02", "LX0609-04-05-03"}
+        and isinstance(facts, Mapping)
+        and facts.get("surgery_time_basis") == "begin_time"
+    ):
+        finding = customer_finding_from_controlled_facts(
+            rule_id=rule_id,
+            facts={key: value for key, value in facts.items() if key != "surgery_time_basis"},
+            status=status,
+        )
+        note = "源库未提供手术结束时间，术后时间按手术开始时间推算。"
+        return f"{finding}{note}" if finding else note
+
+    if rule_id == "LX0609-08-01-05" and isinstance(facts, Mapping):
+        if facts.get("verification_kind") == "discharge_course_pending":
+            if facts.get("state") == "not_applicable":
+                return "尚无出院记录，本次未启动诊疗经过内容核对。"
+            return "当前出院诊疗经过或对照材料不足，尚无法完成内容核对。"
+        if facts.get("verification_kind") == "discharge_course_content":
+            labels = {"treatment": "具体诊疗措施", "evolution": "病情演变", "outcome": "疗效及转归"}
+            missing = [f"第{c['document_index']}份出院记录的{labels[c['field']]}"
+                       for c in facts["checks"] if c["state"] == "missing"]
+            sources = {d["document_index"]: d["source"] for d in facts.get("documents", ())}
+            omitted_labels = list(dict.fromkeys(
+                _DISCHARGE_EVENT_LABELS.get(sources.get(e["document_index"]), "重要住院事件")
+                for e in facts["events"] if any(m["state"] == "missing" for m in e["matches"])))
+            uncertain = any(c["state"] == "uncertain" for c in facts["checks"]) or any(
+                m["state"] == "uncertain" for e in facts["events"] for m in e["matches"])
+            parts = []
+            if missing:
+                parts.append("未明确记录：" + "、".join(missing))
+            if omitted_labels:
+                parts.append("出院记录未提及住院期间的" + "、".join(omitted_labels))
+            if uncertain:
+                parts.append("另有内容关联尚不能可靠确认，需人工复核")
+            review = facts.get("review", {})
+            if any(s == "failed" for s in review.get("stages", {}).values()):
+                parts.append("部分抽取或概述核对未完成，已确认的问题保留，其余内容尚不能判定")
+            if review.get("unresolved_events"):
+                parts.append("另有事件的重要性依据尚不能确认，未作为确定缺项")
+            return "；".join(parts) + "。" if parts else "已逐份核对具体诊疗措施、病情演变、疗效及转归，并完成重要事件对照。"
+
+    render = _FINDING_RENDERERS.get(rule_id)
+    if render is None or not isinstance(facts, Mapping):
+        return ""
+    kind = str(facts.get("verification_kind") or facts.get("failure_kind") or "")
+    return render(rule_id, facts, kind, status)
 
 
 SafeTraceSink = Callable[[Mapping[str, Any]], None]
@@ -6129,15 +6170,6 @@ def render_luxian_0609_customer_result(
             safe_customer_display_facts=safe_customer_display_facts,
         )
         if (
-            decision.rule_id == "LX0609-03-01-05"
-            and isinstance(safe_customer_display_facts, Mapping)
-        ):
-            consult_rendered = _consultation_disposition_finding_and_evidence(
-                safe_customer_display_facts
-            )
-            if consult_rendered is not None:
-                findings, evidence = consult_rendered
-        if (
             decision.rule_id == "LX0609-08-01-05"
             and isinstance(safe_customer_display_facts, Mapping)
             and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
@@ -6374,15 +6406,6 @@ def render_luxian_0609_customer_result(
                 findings = controlled_finding
                 evidence = controlled_finding
         if (
-            decision.rule_id == "LX0609-03-01-05"
-            and isinstance(safe_customer_display_facts, Mapping)
-        ):
-            consult_rendered = _consultation_disposition_finding_and_evidence(
-                safe_customer_display_facts
-            )
-            if consult_rendered is not None:
-                findings, evidence = consult_rendered
-        if (
             decision.rule_id == "LX0609-08-01-05"
             and isinstance(safe_customer_display_facts, Mapping)
             and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
@@ -6468,6 +6491,15 @@ def render_luxian_0609_customer_result(
             findings = _lx018_criterion_finding(decision.criterion_results) or findings
             evidence = "主诉字数已核对，但诊断指向的自动判断未形成可靠结论。"
             suggestion = "请人工核对主诉提供的诊断线索是否能够支持入院第一诊断。"
+
+    if (
+        decision.final_state in {CustomerFinalState.COMPLIANT, CustomerFinalState.NON_COMPLIANT}
+        and decision.rule_id == "LX0609-03-01-05"
+        and isinstance(safe_customer_display_facts, Mapping)
+    ):
+        rendered = _consultation_disposition_finding_and_evidence(safe_customer_display_facts)
+        if rendered is not None:
+            findings, evidence = rendered
 
     handbook_message = preop_summary_customer_message(
         rule_id=decision.rule_id, status=decision.final_state.value,

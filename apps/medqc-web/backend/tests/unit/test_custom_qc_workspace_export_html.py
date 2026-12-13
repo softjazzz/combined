@@ -207,7 +207,7 @@ def test_canonical_export_keeps_original_004_renderer_suggestion(data_gap: bool)
     assert rows[0][5] == projected["conclusion"]
     assert rows[0][6] == projected["suggestion"] == published["suggestion"]
     if data_gap:
-        assert "补充本次抢救的权威结束时间" in rows[0][6]
+        assert rows[0][6] == "请核对本次抢救可唯一核实的权威结束时间后重新评估。"
     else:
         assert rows[0][6]
 
