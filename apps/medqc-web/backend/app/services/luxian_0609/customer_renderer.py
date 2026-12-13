@@ -146,6 +146,7 @@ _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
     ("LX0609-04-05-02", "candidate_scope_incomplete"): "现有上级医师查房正文超出本次受控抽取范围，暂时无法完成病程内容核对。",
     ("LX0609-08-01-02", "semantic_extraction_unresolved"): "已读取出院医嘱，但部分带药的剂量、途径或用药时间仍无法可靠确认，暂时无法判定带药信息是否完整，请复核原文。",
     ("LX0609-08-02-01", "semantic_extraction_unresolved"): "现有出院前病程正文尚未形成可靠抽取结果，暂时无法确认病程内容是否完整。",
+    ("LX0609-08-02-02", "positive_assertion_not_explicit"): "本次已读出院前病程中未确认上级医师明确同意出院的意见，请核对相关记录。",
     ("LX0609-08-02-02", "semantic_extraction_unresolved"): "出院前病程中疑似有上级医师同意出院的意见，但医师身份或原文未能可靠确认，暂时无法判定。",
     ("LX0609-08-02-01", "candidate_scope_incomplete"): "现有出院前病程正文超出本次受控抽取范围，暂时无法完成病程内容核对。",
     ("LX0609-07-01-03", "semantic_extraction_unresolved"): '现有输血记录正文尚未形成可靠的实施事实抽取结果，暂时无法核对输血前九项。',
@@ -2266,7 +2267,9 @@ def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str
             pending_parts.append(
                 f"{names}{rep_note}：已见未实施或计划性记录，本次材料中未见实际有效处置记录，请核实"
             )
-        elif outcome == "unhandled":
+        elif outcome == "extraction_failed":
+            pending_parts.append(f"{names}{rep_note}的处置记录解析失败，请核查")
+        elif outcome in {"unhandled", "record_unconfirmed"}:
             pending_parts.append(
                 f"{names}{rep_note}：本次材料中未见有效处置记录，请核实"
             )
@@ -2407,6 +2410,8 @@ def project_critical_value_item_for_role(
         return dict(item) if isinstance(item, Mapping) else item
 
     projected = dict(item)
+    if projected.get("reason_code") == "threshold_exceeded":
+        projected["suggestion"] = _CRITICAL_VALUE_OVERDUE_SUGGESTION
     if role == "admin":
         facts = (
             projected.get("customer_display_facts")

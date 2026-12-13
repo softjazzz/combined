@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
 from .exam_token_budget import active as token_split_active, exam_recovery_executor
@@ -3332,7 +3334,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 )
                 ct_display_insert_index = len(customer_display_facts)
                 typed_processed.add(CT_CONSISTENCY_RULE)
-                if ct_review.needs_model:
+                if reviewing_material(CT_CONSISTENCY_RULE) and any(obs.source_key in (*CT_COURSE_SOURCES, _ORDER_SOURCE_KEY, "exam_master", "exam_item_report")
+                       and obs.query_state.value == "error" for obs in evidence_snapshot.observations):
+                    ct_model_failure = "source_query_error"
+                elif ct_review.needs_model:
                     model_rule_count += 1
                     ct_freeze_key = fact_freeze_key(
                         protocol="ct-order-course-validated-v1", prompt=build_ct_fact_prompt(ct_review),

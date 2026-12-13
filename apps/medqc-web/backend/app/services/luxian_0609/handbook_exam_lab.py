@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from dataclasses import dataclass
 from datetime import datetime
 import re
@@ -297,7 +299,7 @@ class ExamReportFact:
     report_time_text: str
 
 
-def extract_exam_report_fact(ref: str, row: Mapping[str, Any]) -> ExamReportFact:
+def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool = False) -> ExamReportFact:
     """统一抽取单行检查/检验记录的作废、待审核、发布、正文、执行、模态与展示摘要。"""
     all_statuses = tuple(
         clean(row.get(field)).lower()
@@ -318,6 +320,9 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any]) -> ExamReportFact
         for field in _REPORT_FIELDS
         if (value := clean(row.get(field)))
     )
+    if imaging:
+        release_states = (clean(row.get(k)).lower() for k in ("report_status", "document_status", "record_status"))
+        pending = pending or any(s and s != "正常" and s not in _FINAL_REPORT_STATES for s in release_states)
     released = not pending and (
         any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
         or any(s in _FINAL_REPORT_STATES for s in doc_statuses)
@@ -391,9 +396,9 @@ def _report_result_summary(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str
     return joined
 
 
-def _report_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+def _event_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]], fields: Sequence[str]) -> str:
     for _, row in rows:
-        for field in ("report_time", "report_datetime"):
+        for field in fields:
             raw = clean(row.get(field))
             if not raw:
                 continue
@@ -406,6 +411,21 @@ def _report_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
                 parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
             return parsed.strftime("%Y-%m-%d %H:%M:%S")
     return ""
+
+
+def _report_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+    return _event_time_text(rows, ("report_time", "report_datetime"))
+
+
+def _imaging_link_conflict(
+    masters: Sequence[tuple[str, Mapping[str, Any]]],
+    reports: Sequence[tuple[str, Mapping[str, Any]]],
+) -> bool:
+    # 同一检查号出现互斥执行时刻时，不允许一份报告证明多次检查。
+    moments = {_event_time_text((item,), ("exam_time", "exam_datetime", "performed_datetime"))
+               for item in masters} - {""}
+    report_times = {_report_time_text((item,)) for item in reports} - {""}
+    return len(moments) > 1 or bool(moments and report_times and min(report_times) < max(moments))
 
 
 def _event_order_status(event: "HandbookEvent") -> str:
@@ -550,11 +570,12 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
     used_orders: set[str] = set()
     order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
+    imaging = family == "exam" and reviewing_material("LX0609-06-01-03")
     for key in sorted(set(masters) | set(reports)):
         master_rows = tuple(masters.get(key, ()))
         report_rows = tuple(reports.get(key, ()))
         facts_by_ref: dict[str, ExamReportFact] = {
-            ref: extract_exam_report_fact(ref, row)
+            ref: extract_exam_report_fact(ref, row, imaging=imaging)
             for ref, row in (*master_rows, *report_rows)
         }
         active_masters = tuple((ref, row) for ref, row in master_rows if not facts_by_ref[ref].excluded)
@@ -613,6 +634,8 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
         ):
             unresolved = True
         if any(len({_names(row) for _, row in orders[oid]}) > 1 for oid in linked_ids):
+            unresolved = True
+        if imaging and _imaging_link_conflict(active_masters, valid_reports):
             unresolved = True
         release_blocked = any(
             facts_by_ref[ref].pending for ref, _ in (*active_masters, *valid_reports)

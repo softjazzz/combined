@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time
 import hashlib
 import json
@@ -509,6 +511,27 @@ def _extract_deterministic_fact(
     )
 
 
+def _observed_disposition(
+    row: Mapping[str, Any], *, source_key: str, **identity: Any,
+) -> CriticalValueDispositionFact:
+    """只认对应的实施时间字段。没有结构化事实时留给正文抽取，文书时间仅作定位。"""
+    first = parse_critical_datetime(row.get("first_disposition_time"))
+    actual = parse_critical_datetime(row.get("disposition_time"))
+    flag = str(row.get("is_first_disposition") or "").strip().lower()
+    denies_first = row.get("is_first_disposition") is False or flag in {"false", "0", "no", "否"}
+    confirmed = first is not None or flag in {"true", "1", "yes", "是"}
+    contradiction = first is not None and (denies_first or (actual is not None and actual < first))
+    when = None if contradiction else first or actual
+    return CriticalValueDispositionFact(
+        document_record_time=_row_time(row),
+        execution_state="performed" if when else "unknown",
+        actual_disposition_time=when,
+        first_disposition_state="confirmed" if when and confirmed else "unknown",
+        source_key=source_key, source_kind=source_key,
+        evidence_quote=str(when or ""), **identity,
+    )
+
+
 def _needs_llm_semantic_extraction(row: Mapping[str, Any]) -> bool:
     content = str(row.get("record_content") or "").strip()
     if not content:
@@ -716,7 +739,7 @@ def _parse_llm_batch_response(
                     if parsed_time is None:
                         exec_state = "unknown"
                         first_state = "unknown"
-            else:
+            elif not reviewing_material("LX0609-06-04-01"):
                 parsed_time = _parse_datetime(doc["record_time"])
         parsed_by_ref[ref] = (exec_state, first_state, parsed_time, grounded_quote)
         assertions[ref] = item
@@ -752,6 +775,7 @@ def _cache_key(doc: Mapping[str, Any], model_name: str, client: Any) -> tuple[An
     digest = hashlib.sha256(doc["body"].encode("utf-8")).hexdigest()
     return (
         SCHEMA_VERSION,
+        reviewing_material("LX0609-06-04-01"),
         digest,
         doc["title"],
         doc["record_time_text"],
@@ -790,9 +814,11 @@ async def extract_critical_value_disposition_facts(
     use_llm = llm_client is not None and callable(getattr(llm_client, "generate", None))
     model_name = _client_model_name(llm_client) if use_llm else ""
 
+    observed = reviewing_material("LX0609-06-04-01")
+    extract = _observed_disposition if observed else _extract_deterministic_fact
     for index, entry in enumerate(entries):
         row = entry["row"]
-        det_fact = _extract_deterministic_fact(
+        det_fact = extract(
             row,
             source_key=str(entry.get("source_key") or "crisis_value_record"),
             reference=str(entry.get("reference") or ""),
@@ -801,7 +827,11 @@ async def extract_critical_value_disposition_facts(
             conflicting_event_keys=tuple(entry.get("conflicting_event_keys") or ()),
             matched_by_course_fallback=bool(entry.get("matched_by_course_fallback", False)),
         )
-        if not use_llm or not _needs_llm_semantic_extraction(row):
+        needs_semantics = (
+            bool(str(row.get("record_content") or "").strip())
+            and not any(str(row.get(key) or "").strip() for key in ("first_disposition_time", "disposition_time"))
+        ) if observed else _needs_llm_semantic_extraction(row)
+        if not use_llm or not needs_semantics:
             deterministic_facts.append(det_fact)
             continue
 
@@ -824,19 +854,11 @@ async def extract_critical_value_disposition_facts(
         if cached is not None:
             _DOCUMENT_FACT_CACHE.move_to_end(ckey)
             deterministic_facts.append(
-                CriticalValueDispositionFact(
-                    document_record_time=det_fact.document_record_time,
-                    execution_state=cached.execution_state,
+                replace(
+                    det_fact, execution_state=cached.execution_state,
                     actual_disposition_time=cached.actual_disposition_time,
                     first_disposition_state=cached.first_disposition_state,
-                    event_key=det_fact.event_key,
-                    key_conflict=det_fact.key_conflict,
-                    conflicting_event_keys=det_fact.conflicting_event_keys,
-                    source_kind=det_fact.source_kind,
-                    source_key=det_fact.source_key,
-                    reference=det_fact.reference,
                     evidence_quote=cached.evidence_quote,
-                    matched_by_course_fallback=det_fact.matched_by_course_fallback,
                 )
             )
             continue
@@ -872,6 +894,17 @@ async def extract_critical_value_disposition_facts(
     all_assertions: list[Mapping[str, Any]] = []
     options = structured_output_kwargs(llm_client)
 
+    # 失败文书保留原事件键，避免再次抽取把技术失败误当成临床事实。
+    pending = {idx for idx, _, _ in semantic_targets}
+
+    def partial_facts() -> tuple[CriticalValueDispositionFact, ...]:
+        return tuple(
+            replace(fact, execution_state="technical_error", actual_disposition_time=None,
+                    first_disposition_state="unknown", evidence_quote="")
+            if idx in pending else fact
+            for idx, fact in enumerate(deterministic_facts) if fact is not None
+        )
+
     for batch in batches:
         docs = [item[2] for item in batch]
         prompt = _prompt(docs)
@@ -893,6 +926,7 @@ async def extract_critical_value_disposition_facts(
                 )
             except Exception as error:
                 return CriticalValueDispositionExtractionResult(
+                    facts=partial_facts(),
                     reason_code=classify_luxian_0609_llm_call_failure(error),
                     llm_call_count=calls,
                     prompt_tokens=prompt_tokens,
@@ -926,6 +960,7 @@ async def extract_critical_value_disposition_facts(
                     attempt_prompt = _recheck_prompt(prompt, error, response)
                     continue
                 return CriticalValueDispositionExtractionResult(
+                    facts=partial_facts(),
                     reason_code="model_invalid_output",
                     llm_call_count=calls,
                     prompt_tokens=prompt_tokens,
@@ -938,21 +973,14 @@ async def extract_critical_value_disposition_facts(
 
         for idx, _entry, doc in batch:
             exec_state, first_state, actual_time, quote = parsed_by_ref[doc["document_ref"]]
+            pending.discard(idx)
             base_fact = deterministic_facts[idx]
             assert base_fact is not None
-            updated = CriticalValueDispositionFact(
-                document_record_time=base_fact.document_record_time,
-                execution_state=exec_state,
+            updated = replace(
+                base_fact, execution_state=exec_state,
                 actual_disposition_time=actual_time if exec_state == "performed" else None,
                 first_disposition_state=first_state if exec_state == "performed" else "unknown",
-                event_key=base_fact.event_key,
-                key_conflict=base_fact.key_conflict,
-                conflicting_event_keys=base_fact.conflicting_event_keys,
-                source_kind=base_fact.source_kind,
-                source_key=base_fact.source_key,
-                reference=base_fact.reference,
                 evidence_quote=quote,
-                matched_by_course_fallback=base_fact.matched_by_course_fallback,
             )
             deterministic_facts[idx] = updated
             if exec_state in {"performed", "unperformed"}:
@@ -977,7 +1005,7 @@ def extract_explicit_first_disposition_compat(
     """兼容旧单测/内部调用方的薄包装；完全委托给第二层单一权威事实抽取。"""
 
     fact = _extract_deterministic_fact(
-        row,
+        row if _row_time(row) is not None else {**row, "record_time": row_time},
         source_key="crisis_value_record",
         reference="",
         event_key=None,
@@ -985,24 +1013,10 @@ def extract_explicit_first_disposition_compat(
         conflicting_event_keys=(),
         matched_by_course_fallback=False,
     )
-    if fact.document_record_time is None and row_time is not None:
-        fact = _extract_deterministic_fact(
-            {**dict(row), "record_time": row_time},
-            source_key="crisis_value_record",
-            reference="",
-            event_key=None,
-            key_conflict=False,
-            conflicting_event_keys=(),
-            matched_by_course_fallback=False,
-        )
     raw_first = row.get("first_disposition_time")
     has_struct = raw_first is not None and bool(str(raw_first).strip())
     is_first = fact.first_disposition_state == "confirmed"
-    disp_time = (
-        fact.actual_disposition_time
-        if fact.execution_state == "performed"
-        else fact.document_record_time
-    )
+    disp_time = fact.actual_disposition_time if fact.execution_state == "performed" else fact.document_record_time
     return disp_time, is_first, has_struct
 
 

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -177,7 +179,7 @@ def _missing_course_issue(
         cutoff = horizon.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None) if horizon.tzinfo else horizon
         if cutoff - reported < timedelta(hours=_COURSE_DUE_HOURS):
             return "course_not_yet_due"
-    return "course_record_missing"
+    return "executed_order_without_course" if reviewing_material("LX0609-06-01-01") else "course_record_missing"
 
 
 def build_ct_review_input(
@@ -194,8 +196,9 @@ def build_ct_review_input(
     if "exam" in ledger.overflow:
         truncated_sources.update(key for key in RULE_SOURCES[REPORT_RULE_ID] if ledger.sources[key].rows)
     # 报告齐全不能证明医嘱与检查主表的事件全集已读齐。
+    observed_only = reviewing_material("LX0609-06-01-01")
     complete = not truncated_sources and all(
-        ledger.sources[key].complete for key in RULE_SOURCES[REPORT_RULE_ID]
+        (ledger.sources[key].query_complete if observed_only else ledger.sources[key].complete) for key in RULE_SOURCES[REPORT_RULE_ID]
     )
     missing_content_sources: set[str] = set()
     clauses: list[CourseClause] = []
@@ -203,7 +206,7 @@ def build_ct_review_input(
     document_position = 0
     for source in COURSE_SOURCES:
         rows = _read_source(snapshot, materials, source)
-        complete = complete and rows.complete
+        complete = complete and (rows.query_complete if observed_only else rows.complete)
         for ref, row in rows.rows:
             document_position += 1
             fields = []
@@ -266,7 +269,7 @@ def build_ct_review_input(
     observations = {item.source_key: item for item in snapshot.observations}
     report_positions = {position for position in eligible if events[position - 1].formal_report_present}
     review_observed_events = (
-        not complete and not truncated_sources and not missing_content_sources
+        not observed_only and not complete and not truncated_sources and not missing_content_sources
         and bool(report_positions)
         and all(
             key in observations

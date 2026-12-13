@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -1936,6 +1938,9 @@ async def execute_discharge_family(
                                 },
                             )
                         )
+                    elif window_course_count and reviewing_material(rule_id):
+                        # “拟请示”不能说明已经同意，也不能证明整段病程从未记录同意意见。
+                        final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
                     elif window_course_count and not daily_scope_complete:
                         final_state, reason_code = "data_gap", "source_readiness_unproven"
                         display.append(

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
@@ -1355,7 +1357,8 @@ async def execute_antimicrobial_family(
                     unmatched_names = list(dict.fromkeys(unmatched_effect_names))
                     # 已有药物确定缺评价（有权威时间、窗口内无评价）时直接判不合规，不因其他药物
                     # 评价不确定而降为资料不足；与054“缺失优先于不明”一致（2026-10-23，C08）。
-                    confirmed_missing = bool(unmatched_names) and not has_untimed_match and daily_scope_complete
+                    can_infer_missing = not reviewing_material(rule_id) and daily_scope_complete
+                    confirmed_missing = bool(unmatched_names) and not has_untimed_match and can_infer_missing
                     if has_unresolved_unknown and not confirmed_missing:
                         final_state, reason_code = (
                             "data_gap", "semantic_extraction_unresolved"
@@ -1378,8 +1381,9 @@ async def execute_antimicrobial_family(
                             )
                     elif has_untimed_match:
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
-                    elif not daily_scope_complete:
-                        final_state, reason_code = "data_gap", "source_readiness_unproven"
+                    elif not can_infer_missing:
+                        final_state = "data_gap"
+                        reason_code = "semantic_extraction_unresolved" if reviewing_material(rule_id) else "source_readiness_unproven"
                         evaluation_resolution = "unknown"
                     else:
                         final_state, reason_code = "non_compliant", "threshold_exceeded"

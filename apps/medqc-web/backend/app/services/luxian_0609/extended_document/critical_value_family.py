@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from dataclasses import replace
 from datetime import datetime
 import re
@@ -1534,16 +1536,12 @@ async def execute_critical_value_family(
             layer2_entries,
             llm_client=llm_client,
         )
-        if extraction.technical_failure:
-            det_extraction = await extract_critical_value_disposition_facts(
-                layer2_entries,
-                llm_client=None,
-            )
-            facts_source = det_extraction.facts
+        facts_source = extraction.facts
+        llm_semantic_active = use_llm
+        if extraction.technical_failure and not reviewing_material("LX0609-06-04-01"):
+            fallback = await extract_critical_value_disposition_facts(layer2_entries, llm_client=None)
+            facts_source = fallback.facts
             llm_semantic_active = False
-        else:
-            facts_source = extraction.facts
-            llm_semantic_active = use_llm
 
         crisis_disposition_refs = tuple(
             (fact.reference, _critical_value_disposition_from_fact(fact))
@@ -1612,7 +1610,15 @@ async def execute_critical_value_family(
                 display_facts=None,
             )
             error_source_keys = ("labtest_item_report",)
-        elif rule_id == "LX0609-06-04-01" and extraction.technical_failure:
+        elif extraction.technical_failure and (rule_id == "LX0609-06-04-01" or reviewing_material(rule_id)) and not (
+            reviewing_material(rule_id)
+            and outcome.final_state == "non_compliant"
+            and outcome.reason_code == "threshold_exceeded"
+            and all(
+                fact.event_key is not None and not fact.key_conflict
+                for fact in extraction.facts if fact.execution_state == "technical_error"
+            )
+        ):
             outcome = CriticalValueOutcome(
                 rule_id=rule_id,
                 final_state="technical_error",

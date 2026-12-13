@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from inspect import isawaitable
@@ -899,7 +901,7 @@ def _typed_basic_decisions(
             return ""
         return value.isoformat(sep=" ") if precise else value.strftime("%Y-%m-%d %H:%M:%S")
 
-    def first_course_time_basis(row: Mapping[str, Any]) -> str | None:
+    def document_time_basis(row: Mapping[str, Any]) -> str | None:
         # 仅在已选定有效文书时间后调用。正式记录时间缺失时，读取器使用提交时间。
         if any(parse_authoritative_datetime(row.get(key)) is not None for key in ("record_time", "record_datetime")):
             return None
@@ -993,6 +995,8 @@ def _typed_basic_decisions(
                     anchor=anchor,
                     threshold=timedelta(hours=8),
                 )
+                if reviewing_material(rule_id):
+                    missing_decision = missing_decision or gap(rule_id, "source_empty")
                 decisions.append(
                     missing_decision
                     or conclusive(
@@ -1065,7 +1069,7 @@ def _typed_basic_decisions(
                         threshold_hours=8,
                         anchor=anchor,
                         observed=observed,
-                        observed_time_basis=first_course_time_basis(selected_row),
+                        observed_time_basis=document_time_basis(selected_row),
                         source_document_id=source_document_id,
                         failure_kind="timeliness_requirement_satisfied",
                     ),
@@ -1083,9 +1087,10 @@ def _typed_basic_decisions(
                     )
                 )
             elif complete_events:
-                # 业务已确认：备选住院登记正常零行不会改写入院记录已确认的入院时间；
-                # 超时同样排除正常空表的未用备选锚点，异常/截断/缺表仍失败关闭，
-                # 是否漏取更早首次病程交由自动取材门控检查 first_course_record 自身覆盖。
+                # 晚提交不能证明晚完成。只使用正式记录时间判定超过时限。
+                if reviewing_material(rule_id) and any(document_time_basis(row) == "submit" for _, _, row in complete_events):
+                    decisions.append(gap(rule_id, "authoritative_time_missing"))
+                    continue
                 sources = consumed_timeliness_sources(
                     rule_id, anchor_source, "first_course_record",
                 )
@@ -1114,7 +1119,7 @@ def _typed_basic_decisions(
                         threshold_hours=8,
                         anchor=anchor,
                         observed=observed,
-                        observed_time_basis=first_course_time_basis(selected_row),
+                        observed_time_basis=document_time_basis(selected_row),
                         source_document_id=source_document_id,
                     ),
                 )
@@ -1424,6 +1429,9 @@ def _typed_basic_decisions(
                     # 行已存在但实质正文未供给，不能据此断言临床没有入院记录。
                     decisions.append(gap(rule_id, "required_field_missing"))
                     continue
+                if reviewing_material(rule_id):
+                    decisions.append(gap(rule_id, "source_empty"))
+                    continue
                 decision = conclusive(
                     rule_id,
                     QcDirection.DEFECT,
@@ -1551,6 +1559,9 @@ def _typed_basic_decisions(
             elif delta_state == "ambiguous":
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
             else:
+                if reviewing_material(rule_id) and any(document_time_basis(row) == "submit" for _, _, row in admission_record_events):
+                    decisions.append(gap(rule_id, "authoritative_time_missing"))
+                    continue
                 observed, source_document_id, selected_row = admission_record_events[0]
                 decision = attach_selected_row(
                     conclusive(

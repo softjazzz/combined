@@ -11,6 +11,7 @@ from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilitySt
 from .evidence_material import EvidenceMaterialUnavailable
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
+from ..automatic_material_scope import uses_observed_material
 from .source_manifest import QueryStatus
 from . import source_registry
 
@@ -20,7 +21,7 @@ _HASH = re.compile(r"^[a-f0-9]{64}$")
 _SCOPE_STATUSES = frozenset({"available", "empty", "table_missing", "columns_missing", "empty_unconfirmed", "body_empty", "not_supplied", "unknown"})
 _COVERAGES = frozenset({"complete", "unknown", "partial", "registered_materials", "registered_materials_complete"})
 AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
-EVIDENCE_FIRST_PILOT_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
+
 
 
 def consumed_source_keys(*, decision, snapshot, materials=None):
@@ -83,7 +84,7 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         ):
             reason = "source_readiness_unproven"
     elif (
-        decision.rule_id not in EVIDENCE_FIRST_PILOT_RULES
+        not uses_observed_material(decision.rule_id)
         and materials is not None
         and any(not materials.permits_absence(key) for key in source_keys)
     ):
@@ -215,7 +216,7 @@ def validate_applicability_receipt(raw):
             if check["depended_on"]:
                 if affirmative:
                     require(scope["status"] in AFFIRMATIVE_SCOPE_STATES)
-                elif raw["rule_id"] in EVIDENCE_FIRST_PILOT_RULES:
+                elif uses_observed_material(raw["rule_id"]):
                     require(scope["status"] in {"available", "body_empty", "empty", "empty_unconfirmed"})
                 else:
                     require(scope["can_judge_clinical_absence"])

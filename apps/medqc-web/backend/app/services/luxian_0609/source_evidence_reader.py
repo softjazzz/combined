@@ -2203,6 +2203,11 @@ def read_luxian_0609_snapshot_source_rows(
     approved_fields = _SNAPSHOT_SOURCE_FIELDS.get(normalized_source)
     if approved_fields is None:
         raise SourceEvidenceUnavailable()
+    if normalized_source == "crisis_value_record":
+        from app.services.material_review_poc import reviewing_material
+
+        if reviewing_material("LX0609-06-04-01"):
+            approved_fields = (*approved_fields, "disposition_time")
     trusted_schema = _case_source_schema(institute_id=institute_id, patient_id=patient_id,
         visit_id=visit_id, source_schema=source_schema)
     engine = bundle_assembly._source_engine(trusted_schema)

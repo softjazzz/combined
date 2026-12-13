@@ -361,6 +361,13 @@ def build_customer_remediation_suggestion(
     if normalized_rule_id in PENDING_RULE_IDS or normalized_status == "not_executed":
         return ""
     if normalized_status == "non_compliant":
+        if (
+            normalized_rule_id in {"LX0609-01-01-01", "LX0609-01-02-01"}
+            and reason_code == "threshold_exceeded" and isinstance(facts, Mapping)
+            and facts.get("timeliness_state") == "late"
+        ):
+            label = "入院记录" if normalized_rule_id == "LX0609-01-01-01" else "首次病程记录"
+            return f"请核对{label}的实际完成时间和超时原因，保留原始记录，无需重复补写，不得倒签。"
         action = _RULE_ACTIONS.get(normalized_rule_id)
         if action is None:
             return ""

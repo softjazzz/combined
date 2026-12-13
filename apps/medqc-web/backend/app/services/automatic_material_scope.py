@@ -1,5 +1,7 @@
 """CDM 自动取材的来源范围；查询成功不等于上游临床材料完整。"""
 
+from app.services.material_review_poc import reviewing_material
+
 from dataclasses import replace
 
 from . import case_material_snapshot as material
@@ -14,6 +16,10 @@ SPECIFIC_DATA_GAPS = frozenset({
 })
 UNSUPPLIED_SOURCE_STATES = frozenset({"table_missing", "columns_missing", "not_supplied"})
 EVIDENCE_FIRST_PILOT_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
+
+
+def uses_observed_material(rule_id: str) -> bool:
+    return rule_id in EVIDENCE_FIRST_PILOT_RULES or reviewing_material(rule_id)
 
 
 def validate_read_contract(report):
@@ -107,7 +113,7 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         or decision.evidence_state is EvidenceState.TECHNICAL_ERROR
     ):
         return decision
-    if decision.rule_id in EVIDENCE_FIRST_PILOT_RULES:
+    if uses_observed_material(decision.rule_id):
         if any(item.query_state.value == "error" for item in consumed_observations):
             return replace(
                 decision,
