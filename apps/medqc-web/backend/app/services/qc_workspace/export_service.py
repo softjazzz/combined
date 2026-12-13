@@ -12,7 +12,19 @@ import json
 from io import BytesIO, StringIO
 from typing import Any, Dict, List, Sequence
 
-from ...core.export_safety import sanitize_spreadsheet_cell, sanitize_spreadsheet_row
+from ...core.export_safety import sanitize_spreadsheet_cell as _protect_cell
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    if isinstance(value, (list, tuple, dict)):
+        value = json.dumps(value, ensure_ascii=False, default=str)
+    if isinstance(value, str) and value.startswith("\n"):
+        return "'" + value
+    return _protect_cell(value)
+
+
+def sanitize_spreadsheet_row(values: Sequence[Any]) -> List[Any]:
+    return [sanitize_spreadsheet_cell(value) for value in values]
 
 
 CUSTOMER_EXPORT_HEADERS = [
@@ -81,13 +93,7 @@ def append_complete_workbook_row(worksheet: Any, values: Sequence[Any]) -> None:
     每片最多16000码点，即使全为非BMP字符也小于32767个UTF-16单元。
     """
     # 旧规则可保存列表结论或结构化证据；仅转换单元格表示，保留完整结构。
-    row = [
-        sanitize_spreadsheet_cell(
-            json.dumps(value, ensure_ascii=False, default=str)
-            if isinstance(value, (list, tuple, dict)) else value
-        )
-        for value in values
-    ]
+    row = sanitize_spreadsheet_row(values)
     for column, value in enumerate(row, 1):
         if not isinstance(value, str) or len(value.encode("utf-16-le")) // 2 <= 32767:
             continue

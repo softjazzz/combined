@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import re
 import uuid
 from datetime import date, datetime
@@ -12,6 +11,7 @@ import sqlalchemy as sa
 from sqlalchemy import Table, and_, select
 from sqlalchemy.orm import Session
 
+from .values import _safe_text, _safe_json_dumps, _safe_json_loads, _to_int
 from ...core.settings import get_settings
 from ..case_identity import CaseRef
 from ..luxian_0609.canonical_result_finalizer import (
@@ -91,54 +91,36 @@ LX0609_CUSTOMER_RESULT_CONTRACT_ERROR = (
 _DEPRECATED_TEXT_SEAL_FIELD = "customer_text_seal"
 
 
-def _safe_text(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    return str(value).strip()
+def luxian_0609_catalog_rule_ids() -> frozenset[str]:
+    """返回总表登记的全部 LX0609 规则身份，供历史 Envelope 做身份校验。
+
+    客户交付层会过滤明确排除的来源规则，但这些规则仍属于已知历史目录。
+    因此身份校验必须针对完整目录，不能把“客户不展示”误当成“未知规则”。
+    同理，规则停止注册进可执行目录只禁止新执行，不能让其已保存的合法
+    历史结果变成未知规则；执行范围仍由可执行目录与 phase_scope 控制。
+    """
+
+    return frozenset(entry.rule_id for entry in load_luxian_0609_rule_master())
 
 
-def _safe_json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, default=str)
-
-
-def _safe_json_loads(value: Any, default: Any) -> Any:
-    if value is None:
-        return default
-    if isinstance(value, (dict, list)):
-        return value
-    text = str(value).strip()
-    if not text:
-        return default
-    try:
-        return json.loads(text)
-    except Exception:
-        return default
-
-
-def _to_int(value: Any, default: int = 0) -> int:
-    try:
-        if value is None:
-            return default
-        return int(value)
-    except Exception:
-        return default
-
-
-def canonical_envelope_items_are_consistent(items: Any) -> bool:
+def canonical_envelope_items_are_consistent(items: Any, *, require_luxian: bool = False) -> bool:
     """校验 Canonical 交付项的唯一身份与冻结状态语义。"""
 
     if not isinstance(items, list):
         return False
+    catalog = None
     delivered_rule_ids: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             return False
         rule_id = _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-        if rule_id.startswith("LX0609-"):
-            # 正式结果只接收总表登记的唯一新身份；历史转换在离线迁移完成。
-            # 规则停止注册进可执行目录只禁止新执行，不使已保存结果失去身份。
-            if rule_id not in {entry.rule_id for entry in load_luxian_0609_rule_master()}:
+        lx0609 = rule_id.startswith("LX0609-")
+        if require_luxian or lx0609:
+            if catalog is None:
+                catalog = luxian_0609_catalog_rule_ids()
+            if rule_id not in catalog:
                 return False
+        if lx0609:
             if any(
                 _safe_text(item.get(key)).upper() not in {"", rule_id}
                 for key in ("rule_code", "qc_point_id", "customer_rule_id")

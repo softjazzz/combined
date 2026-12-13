@@ -1236,3 +1236,52 @@ def test_batch_read_rejects_two_cases_sharing_one_record_ref(monkeypatch):
         extra_rows=[{"case": other, "envelope": {"record_ref": _case_record_ref(**other)}}],
     )
     assert {item["patient_id"] for item in items} == {"SYN-PATIENT-901", "SYN-PATIENT-902"}
+
+
+def test_legacy_export_keeps_long_text_references_and_single_pass():
+    class Items(list):
+        iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    items = Items([
+        {"record_id": "A", "status": "compliant", "findings": "甲" * 34000},
+        {"record_id": "B", "status": "non_compliant", "findings": "乙" * 34000},
+    ])
+    service = workspace_module.CustomQCWorkspaceService.__new__(workspace_module.CustomQCWorkspaceService)
+    book = load_workbook(service.export_batch_job_workbook(job={"items": items}))
+    assert items.iterations == 1
+    assert book.sheetnames == ["管理摘要", "问题明细", "长文本", "全部明细", "失败明细", "技术信息"]
+    assert book["问题明细"]["A2"].value == "B"
+    for sheet, cell, start, char in [
+        ("问题明细", "I2", 2, "乙"), ("全部明细", "J2", 5, "甲"), ("全部明细", "J3", 8, "乙"),
+    ]:
+        assert f"第{start}至{start + 2}行" in book[sheet][cell].value
+        assert "".join(book["长文本"].cell(i, 5).value for i in range(start, start + 3)) == char * 34000
+
+
+def test_saved_result_scope_checks_catalog_once(monkeypatch):
+    from app.services.qc_workspace import canonical_result_store as store
+
+    load = store.load_luxian_0609_rule_master
+    calls = []
+
+    def tracked_load():
+        calls.append(True)
+        return load()
+
+    monkeypatch.setattr(store, "load_luxian_0609_rule_master", tracked_load)
+    items = [
+        dict(rule_id=entry.rule_id, status="compliant", result_status="compliant", is_compliant=True)
+        for entry in load()[:3]
+    ]
+    validate = store.canonical_envelope_items_are_consistent
+    assert validate(items, require_luxian=True)
+    assert len(calls) == 1
+    foreign = dict(items[0], rule_id="OTHER")
+    assert validate([foreign])
+    assert not validate([*items, foreign], require_luxian=True)
+    assert not validate([*items, items[0]], require_luxian=True)
+    assert not validate([dict(items[0], rule_id="LX0609-99-99-99")])

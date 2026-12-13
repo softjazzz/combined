@@ -11,6 +11,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, load_only
 from sqlalchemy.sql.expression import FunctionElement
 
+from .values import _safe_text
 from ...database.models.cdm import (
     AdmissionRecord,
     DeathRecord,
@@ -178,12 +179,6 @@ def _capture_private_orm_identities(collector: Callable[[str, Any], None] | None
     for row in rows:
         source = row[0] if isinstance(row, tuple) or (hasattr(row, "_mapping") and not hasattr(row, "visit_id")) else row
         collector(source_key, source)
-
-
-def _safe_text(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    return str(value).strip()
 
 
 def _as_date(value: Optional[str]) -> Optional[date]:
