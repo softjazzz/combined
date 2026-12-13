@@ -74,3 +74,20 @@ async def test_short_serious_interval_boundaries_are_not_records(end):
     orders = [dict(order("2026-01-02 08:00:00"), severity="serious")]
     result = await final("LX0609-02-01-04", [], orders, discharge=end)
     assert result["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["2026-01-02 10:00:01", "2026-01-03 08:00:00"])
+async def test_serious_order_only_after_discharge_does_not_start_a_round_interval(start):
+    future = dict(order(start), severity="serious")
+    rule = "LX0609-02-01-04"
+    end = "2026-01-02 10:00:00"
+    item = await final(rule, [], [future], discharge=end)
+    assert (item["status"], item["reason_code"]) == ("not_applicable", "evaluation_window_not_mature")
+    # 更早的有效医嘱必须独立核对，不能被后续计划掩盖。
+    earlier = dict(order("2026-01-02 08:00:00"), severity="serious")
+    assert (await final(rule, [], [future, earlier], discharge=end))["status"] == "data_gap"
+    timely = note("2026-01-02 09:00:00")
+    assert (await final(rule, [timely], [earlier, future], discharge=end))["status"] == "compliant"
+    after = note("2026-01-02 10:00:01")
+    assert (await final(rule, [after], [earlier], discharge=end))["status"] == "data_gap"

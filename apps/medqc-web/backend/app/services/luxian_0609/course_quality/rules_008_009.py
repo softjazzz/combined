@@ -584,10 +584,12 @@ def _rule_008_009_decision(
                 confidence=None,
             )
         horizon_date = natural_date(horizon_rows[0].get("horizon_date"))
-        if rule_id == "LX0609-02-01-05":
+        if rule_id == "LX0609-02-01-05" or material_review_active():
             horizon_time = parse_authoritative_datetime(horizon_rows[0].get("horizon_datetime"))
             horizon_basis = horizon_rows[0].get("basis")
-        if horizon_date is None or (rule_id == "LX0609-02-01-04" and horizon_date < anchor_date):
+        if horizon_date is None or (
+            not material_review_active() and rule_id == "LX0609-02-01-04" and horizon_date < anchor_date
+        ):
             return decision(
                 applicability=ApplicabilityState.ERROR,
                 evidence_state=EvidenceState.TECHNICAL_ERROR,
@@ -626,6 +628,21 @@ def _rule_008_009_decision(
         )
 
     starts_after_horizon = horizon_date is not None and horizon_date < anchor_date
+    if material_review_active() and rule_id == "LX0609-02-01-04":
+        # 只有全部有效开始医嘱晚于截止时刻，才可确认本次尚未进入病重记录窗口。
+        if starts_after_horizon or (horizon_time is not None and all(
+            (start := parse_authoritative_datetime(
+                row.get("planned_start_datetime") or row.get("prescribed_datetime")
+            )) is not None and start > horizon_time
+            for row in relevant_orders
+        )):
+            return decision(
+                applicability=ApplicabilityState.NOT_APPLICABLE,
+                evidence_state=EvidenceState.SUFFICIENT,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="evaluation_window_not_mature",
+                refs=refs, confidence=1.0, affirmative_applicability=True,
+            )
     critical_intervals = ()
     if starts_after_horizon:
         active_intervals = ()
@@ -751,7 +768,7 @@ def _rule_008_009_decision(
                     refs=refs,
                     confidence=None,
                 )
-            if rule_id == "LX0609-02-01-05":
+            if rule_id == "LX0609-02-01-05" or (material_review_active() and horizon_time is not None):
                 clock = parse_authoritative_datetime(authoritative_document_time_value(row))
                 if clock is None and course_row_has_material(row):
                     if document_ref:

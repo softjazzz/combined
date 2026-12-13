@@ -2032,10 +2032,14 @@ def test_bloodtrans_snapshot_projection_has_explicit_identity_version() -> None:
     assert entry.source_keys == ("bloodtrans_record",)
 
 
-@pytest.mark.parametrize("rows", [[{"match": 1}], []])
+@pytest.mark.parametrize(("rows", "has_status"), [
+    ([{"match": 1}], False), ([], False),
+    ([{"order_name": "告病重", "order_status": "执行"}], True), ([], True),
+])
 def test_controlled_unstable_order_reader_uses_exact_bound_predicate(
     monkeypatch,
     rows: list[dict],
+    has_status: bool,
 ) -> None:
     connection = _FakeConnection(rows)
     monkeypatch.setattr(
@@ -2053,28 +2057,38 @@ def test_controlled_unstable_order_reader_uses_exact_bound_predicate(
         "_get_table_columns",
         lambda _schema, source_key: (
             ["institute_id", "patient_id", "visit_id", "order_name"]
+            + (["order_status"] if has_status else [])
             if source_key == "inpat_nondrug_order"
             else []
         ),
     )
 
-    result = source_evidence_reader.read_luxian_0609_snapshot_source_rows(
-        source_key=CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY,
-        institute_id="private-institute",
-        patient_id="private-patient",
-        visit_id="private-visit",
-        source_schema=None,
-    )
+    def read():
+        return source_evidence_reader.read_luxian_0609_snapshot_source_rows(
+            source_key=CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY,
+            institute_id="private-institute",
+            patient_id="private-patient",
+            visit_id="private-visit",
+            source_schema=None,
+        )
 
-    assert [dict(row) for row in result.rows] == (
-        [{"present": True}] if rows else []
-    )
-    assert result.truncated is False
+    if rows and not has_status:
+        # 命中名称但无法确认是否已撤销，不能生成“有效病重医嘱”事实。
+        with pytest.raises(source_evidence_reader.SourceEvidenceUnavailable):
+            read()
+    else:
+        result = read()
+        assert [dict(row) for row in result.rows] == ([{"present": True}] if rows else [])
+        assert result.truncated is False
     assert len(connection.calls) == 1
     sql, params = connection.calls[0]
     assert 'FROM "cdm"."inpat_nondrug_order"' in sql
     assert '"order_name" LIKE :critical_name' in sql
-    assert "LIMIT 1" in sql
+    if has_status:
+        assert "LIMIT :limit_rows" in sql and params["limit_rows"] == 51
+        assert '"order_status"' in sql
+    else:
+        assert "LIMIT 1" in sql
     assert "private-institute" not in sql
     assert params["institute_id"] == "private-institute"
     assert params["patient_id"] == "private-patient"
