@@ -181,9 +181,10 @@ LX0609_LEASE_FILTER_KEY = "_lx0609_lease_v1"
 def _batch_job_write_scope(
     table: Table, *, job_id: str, attempt_filters_json: str | None,
     observed_filters_json: str | None = None, queued_only: bool = False,
+    observed_filters: Mapping[str, Any] | None = None,
 ) -> Any:
     if attempt_filters_json is None:
-        observed = _safe_json_loads(observed_filters_json, {})
+        observed = observed_filters if observed_filters is not None else _safe_json_loads(observed_filters_json, {})
         if isinstance(observed, dict) and LX0609_ATTEMPT_FILTER_KEY in observed and not queued_only:
             return sa.false()
         formal_0609 = isinstance(observed, dict) and observed.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
@@ -3674,8 +3675,12 @@ class CustomQCWorkspaceService:
             base_filters = dict(filters or {})
             if "retry_lineage" in base_filters:
                 raise ValueError("retry_lineage 由任务服务生成，调用方不得注入")
-            if record_refs:
-                base_filters["record_refs"]=[ref.as_dict() for ref in normalize_case_refs(record_refs)]
+            supplied_refs = base_filters.get("record_refs")
+            normalized_record_refs = normalize_case_refs(record_refs) if record_refs else (
+                normalize_case_refs(supplied_refs) if isinstance(supplied_refs, list) and supplied_refs else ()
+            )
+            if record_refs or normalized_record_refs:
+                base_filters["record_refs"] = [ref.as_dict() for ref in normalized_record_refs]
             from .clinical_sources import freeze
             freeze(base_filters)
             from .material_admission import preflight_new_task
@@ -3719,40 +3724,23 @@ class CustomQCWorkspaceService:
                 )
                 # 必须在业务任务 insert 前确认迁移完整；不能先创建任务再补 Outbox。
                 self._qc_dispatch.assert_ready(session)
-            normalized_record_refs = (
-                normalize_case_refs(record_refs)
-                if record_refs
-                else normalize_case_refs(filters.get("record_refs"))
-                if isinstance(filters.get("record_refs"), list) and filters.get("record_refs")
-                else ()
-            )
             effective_record_ids = (
                 [ref.visit_id for ref in normalized_record_refs]
                 if normalized_record_refs
                 else list(record_ids)
             )
-            filters_payload = {
-                **base_filters,
-                "draft_ids": normalized_draft_ids,
-                "execution_mode": normalized_execution_mode,
-                "run_mode": normalized_run_mode,
-                **(
-                    {DISPATCH_FILTER_KEY: dispatch_filter_payload("rabbitmq")}
-                    if dispatch_mode == "rabbitmq"
-                    else {}
-                ),
-                **(
-                    {"record_refs": [ref.as_dict() for ref in normalized_record_refs]}
-                    if normalized_record_refs
-                    else {}
-                ),
-            }
+            base_filters.update(
+                draft_ids=normalized_draft_ids, execution_mode=normalized_execution_mode, run_mode=normalized_run_mode,
+            )
+            if dispatch_mode == "rabbitmq":
+                base_filters[DISPATCH_FILTER_KEY] = dispatch_filter_payload("rabbitmq")
+            effective_rule_count = max(1, int(rule_count or len(normalized_draft_ids) or 1))
             summary_payload = {
-                "rule_count": max(1, int(rule_count or len(normalized_draft_ids) or 1)),
+                "rule_count": effective_rule_count,
                 "progress": {
                     "step_key": "queued",
                     "rule_index": 0,
-                    "rule_count": max(1, int(rule_count or len(normalized_draft_ids) or 1)),
+                    "rule_count": effective_rule_count,
                     "processed_records": 0,
                     "total_records": int(total_records or 0),
                 },
@@ -3766,7 +3754,7 @@ class CustomQCWorkspaceService:
                 "scene": _safe_text(draft.get("scene"), "final"),
                 "scope": _normalize_scope(scope),
                 "status": "queued",
-                "filters_json": _safe_json_dumps(filters_payload),
+                "filters_json": _safe_json_dumps(base_filters),
                 # 仅保留给升级前读取/展示；新任务的权威身份在 filters.record_refs。
                 "record_ids_json": _safe_json_dumps(effective_record_ids),
                 "summary_json": _safe_json_dumps(summary_payload),
@@ -3801,7 +3789,10 @@ class CustomQCWorkspaceService:
                     enqueue_leaf=normalized_job_kind != "parent",
                 )
             session.commit()
-            return self.get_batch_job(job_id=job_id, created_by=created_by) or _row_to_batch_job(row_payload)
+            # 父任务需要读取子任务聚合，普通任务直接返回刚提交的创建快照。
+            if normalized_job_kind == "parent":
+                return self.get_batch_job(job_id=job_id, created_by=created_by) or _row_to_batch_job(row_payload)
+            return _row_to_batch_job(row_payload)
         except sa.exc.IntegrityError:
             session.rollback()
             if scheduled_run_id is not None:
@@ -6574,7 +6565,7 @@ class CustomQCWorkspaceService:
 
     def _create_retry_attempt(
         self, session: Session, *, row: Mapping[str, Any], current: Dict[str, Any],
-        retry_scope_result: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]],
+        source_attempt: str, retry_scope_result: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]],
         unprocessed_scope: Optional[Dict[str, Any]] = None,
         automatic: bool, retry_delay_seconds: float,
         task_runtime_snapshot: Optional[Dict[str, Any]],
@@ -6606,7 +6597,7 @@ class CustomQCWorkspaceService:
             "source_job_id": source_id,
             "root_job_id": previous.get("root_job_id") or source_id,
             "material_job_id": material_job_id,
-            "source_attempt": _safe_json_loads(row["filters_json"], {}).get(LX0609_ATTEMPT_FILTER_KEY) or "",
+            "source_attempt": source_attempt,
             "source_filters_sha256": source_hash,
             "attempt": max(0, _to_int(previous.get("attempt"))) + 1,
             "trigger": "automatic" if automatic else "manual",
@@ -6780,7 +6771,7 @@ class CustomQCWorkspaceService:
                 linked_dispatch = self._qc_dispatch.get_dispatch(job_id, session=session)
                 if linked_dispatch is not None:
                     raise ValueError("MQ任务持久调度身份损坏，禁止回退legacy重试")
-            current = _row_to_batch_job(dict(row))
+            current = _row_to_batch_job({**row, "filters_json": raw_filters})
             formal_0609 = (current.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
             if formal_0609 and created_by is not None:
                 from .saved_result_access import require_retry_record_institutes
@@ -6900,6 +6891,7 @@ class CustomQCWorkspaceService:
                     return None
                 return self._create_retry_attempt(
                     session, row=row, current=current, retry_scope_result=retry_scope_result,
+                    source_attempt=raw_filters.get(LX0609_ATTEMPT_FILTER_KEY) or "",
                     unprocessed_scope=unprocessed_scope,
                     automatic=automatic, retry_delay_seconds=retry_delay_seconds,
                     task_runtime_snapshot=task_runtime_snapshot,
@@ -7269,13 +7261,15 @@ class CustomQCWorkspaceService:
     ) -> bool | str:
         session = _session()
         try:
+            table = self._batch_job_table
             row = session.execute(
-                select(self._batch_job_table).where(self._batch_job_table.c.id == job_id)
+                select(table.c.status, table.c.filters_json, table.c.summary_json).where(table.c.id == job_id)
             ).mappings().first()
             if not row:
                 return False
-            current = _row_to_batch_job(dict(row))
-            current_filters = current.get("filters") or {}
+            current_filters = _safe_json_loads(row.get("filters_json"), {})
+            if not isinstance(current_filters, dict):
+                current_filters = {}
             formal_0609 = current_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
             dispatch_mode = qc_dispatch_mode_from_filters(current_filters) if formal_0609 else "legacy"
             dispatch_record = None
@@ -7289,7 +7283,7 @@ class CustomQCWorkspaceService:
                 ):
                     session.rollback()
                     return False
-            if current.get("status") != "queued":
+            if _safe_text(row.get("status"), "queued") != "queued":
                 return False
             current_summary = _safe_json_loads(row.get("summary_json"), {})
             if not isinstance(current_summary, dict):
@@ -7780,7 +7774,7 @@ class CustomQCWorkspaceService:
                     self._batch_job_table.c.filters_json == row.get("filters_json"),
                 ) if recovery_refs is not None else _batch_job_write_scope(
                     self._batch_job_table, job_id=job_id, attempt_filters_json=attempt_filters_json,
-                    observed_filters_json=row.get("filters_json"),
+                    observed_filters_json=row.get("filters_json"), observed_filters=filters,
                 ))
                 .values(**completion_values)
             )
@@ -7837,7 +7831,7 @@ class CustomQCWorkspaceService:
             diagnostic_receipts = (
                 self._write_record_result_envelopes(
                     session,
-                    job_row=dict(row),
+                    job_row={**row, "filters_json": filters},
                     items=envelope_items,
                     now=now,
                     expected_record_refs=envelope_record_refs,
@@ -7925,7 +7919,7 @@ class CustomQCWorkspaceService:
             filters["record_refs"] = [record_ref.as_dict() for record_ref in expected_record_refs]
             envelope_job_row = {
                 **job_row,
-                "filters_json": _safe_json_dumps(filters),
+                "filters_json": filters,
             }
         return CanonicalResultStore(self._record_result_envelope_table).replace_for_job(
             session,
@@ -7992,34 +7986,24 @@ class CustomQCWorkspaceService:
             ).mappings().first()
             if not row:
                 return
-            if queued_only and expected_queued_filters_json is None and (
-                (_safe_json_loads(row.get("filters_json"), {}) or {}).get("rule_set_key")
-                == LUXIAN_0609_RULE_SET_KEY
-            ):
+            row_filters = _safe_json_loads(row.get("filters_json"), {})
+            row_filters = row_filters if isinstance(row_filters, dict) else {}
+            formal = row_filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
+            if queued_only and expected_queued_filters_json is None and formal:
                 return
             if queued_only and expected_queued_filters_json is not None and (
                 row.get("filters_json") != expected_queued_filters_json
             ):
                 return
             parent_job_id = _safe_text(row.get("parent_job_id"))
-            row_filters = _safe_json_loads(row.get("filters_json"), {})
-            row_filters = row_filters if isinstance(row_filters, dict) else {}
             current_summary = _safe_json_loads(row.get("summary_json"), {})
             if not isinstance(current_summary, dict):
                 current_summary = {}
             if execution_error is not None:
                 from .qc_execution_errors import safe_failure_projection
                 current_summary["execution_error"] = safe_failure_projection(execution_error)
-            failed_running_luxian_attempt = (
-                row.get("status") == "running"
-                and (_safe_json_loads(row.get("filters_json"), {}) or {}).get("rule_set_key")
-                == LUXIAN_0609_RULE_SET_KEY
-            )
-            failed_active_luxian_retry = (
-                row.get("status") in {"queued", "running"}
-                and (_safe_json_loads(row.get("filters_json"), {}) or {}).get("rule_set_key")
-                == LUXIAN_0609_RULE_SET_KEY
-            )
+            failed_running_luxian_attempt = formal and row.get("status") == "running"
+            failed_active_luxian_retry = formal and row.get("status") in {"queued", "running"}
             automatic_retry_plan = current_summary.get("automatic_failed_rule_retry")
             if (
                 failed_active_luxian_retry
@@ -8046,7 +8030,7 @@ class CustomQCWorkspaceService:
                 update(self._batch_job_table)
                 .where(_batch_job_write_scope(
                     self._batch_job_table, job_id=job_id, attempt_filters_json=attempt_filters_json,
-                    observed_filters_json=row.get("filters_json"), queued_only=queued_only,
+                    observed_filters_json=row.get("filters_json"), observed_filters=row_filters, queued_only=queued_only,
                 ))
                 .where(
                     self._batch_job_table.c.filters_json == expected_queued_filters_json
@@ -8077,10 +8061,7 @@ class CustomQCWorkspaceService:
             )
             if getattr(failure_update, "rowcount", 0) != 1:
                 session.rollback()
-                if attempt_filters_json is None and (
-                    (_safe_json_loads(row.get("filters_json"), {}) or {}).get("rule_set_key")
-                    != LUXIAN_0609_RULE_SET_KEY
-                ):
+                if attempt_filters_json is None and not formal:
                     self.refresh_parent_batch_job(parent_job_id=parent_job_id)
                 return
             self._sync_mq_dispatch_status(

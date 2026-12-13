@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import inspect
 import math
 import re
-from typing import Any, Awaitable, Callable, Iterable, Protocol, TYPE_CHECKING
+from typing import Any, Callable, Iterable, Protocol, TYPE_CHECKING
 
 from .evidence_material import Luxian0609EvidenceMaterialStore
 from .execution_time_budget import CONSULTATION_FAMILY_WATCHDOG_SECONDS
@@ -299,6 +299,7 @@ class LegacyFamilyExecutionResources:
     evidence_materials: Luxian0609EvidenceMaterialStore | None = None
     decision_rule_ids: tuple[str, ...] = ()
     malignancy_resolver: Any = None
+    before_call: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -317,18 +318,56 @@ class LegacyNativeExecutorFunctions:
 
 
 @dataclass(frozen=True)
+class NativeFamilyCalls:
+    """同一请求只构造一次调用参数。旧入口不接收其原先没有的快照参数。"""
+
+    resources: LegacyFamilyExecutionResources
+    functions: LegacyNativeExecutorFunctions
+    wrappers: list[dict[str, Any]]
+    decision_ids: frozenset[str]
+
+    def invoke(self, key: str, ids: tuple[str, ...], *, unified: bool) -> Any:
+        r = self.resources
+        kwargs: dict[str, Any] = {}
+        if key != "surgery_mdt":
+            kwargs["rule_ids"] = ids
+        if key != "surgery_presence":
+            kwargs["llm_client"] = r.llm_client
+        if key not in ("exam_lab", "surgery_document", "extended_document"):
+            kwargs.update(institute_id=r.institute_id, patient_id=r.patient_id,
+                          visit_id=r.visit_id, source_schema=r.source_schema)
+        if key not in ("surgery_presence", "surgery_mdt", "consultation_quality", "extended_document"):
+            kwargs["evidence_payload"] = r.evidence_payload
+            if key != "basic_timeliness":
+                kwargs["wrapper_rules"] = self.wrappers
+        if unified or key in ("consultation_quality", "extended_document"):
+            kwargs.update(
+                evidence_snapshot=r.evidence_snapshot,
+                evidence_materials=r.evidence_materials,
+                decision_rule_ids=(
+                    r.decision_rule_ids if not unified and key == "consultation_quality"
+                    else tuple(rid for rid in ids if rid in self.decision_ids)
+                ),
+            )
+        if unified and key in ("tumor_pathology", "surgery_gate"):
+            kwargs["malignancy_resolver"] = r.malignancy_resolver
+        if r.before_call is not None:
+            r.before_call()
+        return getattr(self.functions, key)(**kwargs)
+
+
+@dataclass(frozen=True)
 class _RequestScopedExecutor:
-    callback: Callable[[FamilyExecutionContext], Awaitable[FamilyExecutionEnvelope]]
+    key: str
+    calls: NativeFamilyCalls
 
-    async def evaluate(
-        self,
-        context: FamilyExecutionContext,
-    ) -> FamilyExecutionEnvelope:
-        return await self.callback(context)
-
-
-async def _resolve_call(value: Any) -> Any:
-    return await value if inspect.isawaitable(value) else value
+    async def evaluate(self, context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
+        ids = context.selected_rule_ids
+        raw = self.calls.invoke(self.key, ids, unified=True)
+        return _to_envelope(
+            await raw if inspect.isawaitable(raw) else raw,
+            executor_key=self.key, selected_rule_ids=ids, single_result=self.key == "surgery_mdt",
+        )
 
 
 def _to_envelope(
@@ -389,300 +428,19 @@ def build_luxian_0609_legacy_executor_registry(
     resources: LegacyFamilyExecutionResources,
     functions: LegacyNativeExecutorFunctions,
 ) -> Luxian0609ExecutorRegistry:
-    """把现有10族函数薄适配为统一信封；不修改临床逻辑和模型输入。"""
-
-    wrappers = list(resources.wrapper_rules)
-
-    async def surgery_presence(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.surgery_presence(
-                rule_ids=context.selected_rule_ids,
-                visit_id=resources.visit_id,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                source_schema=resources.source_schema,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="surgery_presence",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def basic_timeliness(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.basic_timeliness(
-                rule_ids=context.selected_rule_ids,
-                evidence_payload=resources.evidence_payload,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_materials=resources.evidence_materials,
-                evidence_snapshot=resources.evidence_snapshot,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="basic_timeliness",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def exam_lab(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.exam_lab(
-                rule_ids=context.selected_rule_ids,
-                wrapper_rules=wrappers,
-                evidence_payload=resources.evidence_payload,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="exam_lab",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def consultation(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.consultation_quality(
-                rule_ids=context.selected_rule_ids,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="consultation_quality",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def transfusion(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.transfusion(
-                rule_ids=context.selected_rule_ids,
-                wrapper_rules=wrappers,
-                evidence_payload=resources.evidence_payload,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="transfusion",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def tumor_pathology(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.tumor_pathology(
-                rule_ids=context.selected_rule_ids,
-                wrapper_rules=wrappers,
-                evidence_payload=resources.evidence_payload,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                malignancy_resolver=resources.malignancy_resolver,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="tumor_pathology",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def course_quality(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.course_quality(
-                rule_ids=context.selected_rule_ids,
-                wrapper_rules=wrappers,
-                evidence_payload=resources.evidence_payload,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="course_quality",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def surgery_gate(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.surgery_gate(
-                rule_ids=context.selected_rule_ids,
-                wrapper_rules=wrappers,
-                evidence_payload=resources.evidence_payload,
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                malignancy_resolver=resources.malignancy_resolver,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="surgery_gate",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def surgery_document(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.surgery_document(
-                rule_ids=context.selected_rule_ids,
-                wrapper_rules=wrappers,
-                evidence_payload=resources.evidence_payload,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="surgery_document",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    async def surgery_mdt(context: FamilyExecutionContext) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.surgery_mdt(
-                institute_id=resources.institute_id,
-                patient_id=resources.patient_id,
-                visit_id=resources.visit_id,
-                source_schema=resources.source_schema,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="surgery_mdt",
-            selected_rule_ids=context.selected_rule_ids,
-            single_result=True,
-        )
-
-    async def extended_document(
-        context: FamilyExecutionContext,
-    ) -> FamilyExecutionEnvelope:
-        raw = await _resolve_call(
-            functions.extended_document(
-                rule_ids=context.selected_rule_ids,
-                llm_client=resources.llm_client,
-                evidence_snapshot=resources.evidence_snapshot,
-                evidence_materials=resources.evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in context.selected_rule_ids
-                    if rule_id in resources.decision_rule_ids
-                ),
-            )
-        )
-        return _to_envelope(
-            raw,
-            executor_key="extended_document",
-            selected_rule_ids=context.selected_rule_ids,
-        )
-
-    callbacks = {
-        "surgery_presence": surgery_presence,
-        "basic_timeliness": basic_timeliness,
-        "exam_lab": exam_lab,
-        "consultation_quality": consultation,
-        "transfusion": transfusion,
-        "tumor_pathology": tumor_pathology,
-        "course_quality": course_quality,
-        "surgery_gate": surgery_gate,
-        "surgery_document": surgery_document,
-        "surgery_mdt": surgery_mdt,
-        "extended_document": extended_document,
-    }
+    """注册共享请求资源的规则族，保留每族独立的超时边界。"""
+    calls = NativeFamilyCalls(
+        resources, functions, list(resources.wrapper_rules), frozenset(resources.decision_rule_ids),
+    )
     from .rule_contracts import load_luxian_0609_rule_contracts
 
     contract_keys = {item.executor_key for item in load_luxian_0609_rule_contracts()}
-    if set(callbacks) != contract_keys:
+    if set(LEGACY_NATIVE_EXECUTION_ORDER) != contract_keys:
         raise ValueError("LX0609 executor registry does not match rule contracts")
     return Luxian0609ExecutorRegistry(
         ExecutorRegistration(
             executor_key=executor_key,
-            executor=_RequestScopedExecutor(callbacks[executor_key]),
+            executor=_RequestScopedExecutor(executor_key, calls),
             # 会诊两条规则各自计时，族级只保留取消/清理兜底，避免抹掉已完成的兄弟结果。
             deadline_seconds=(CONSULTATION_FAMILY_WATCHDOG_SECONDS if executor_key == 'consultation_quality' else None),
         )

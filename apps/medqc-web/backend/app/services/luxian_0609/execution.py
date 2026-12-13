@@ -47,6 +47,7 @@ from .executor_registry import (
     LEGACY_NATIVE_EXECUTION_ORDER,
     LegacyFamilyExecutionResources,
     LegacyNativeExecutorFunctions,
+    NativeFamilyCalls,
     build_luxian_0609_legacy_executor_registry,
     resolve_legacy_executor_material_source_keys,
 )
@@ -72,24 +73,19 @@ from .native_exam_lab_execution import (
     execute_luxian_0609_native_exam_lab_rules,
 )
 from .native_transfusion_execution import (
-    EXECUTOR_KEY as TRANSFUSION_EXECUTOR_KEY,
     execute_luxian_0609_native_transfusion_rules,
 )
 from .native_tumor_pathology_execution import (
-    EXECUTOR_KEY as TUMOR_PATHOLOGY_EXECUTOR_KEY,
     execute_luxian_0609_native_tumor_pathology_rules,
 )
 from .malignancy_fact import MalignancyFactResolver
 from .native_course_quality_execution import (
-    EXECUTOR_KEY as COURSE_QUALITY_EXECUTOR_KEY,
     execute_luxian_0609_native_course_quality_rules,
 )
 from .native_surgery_gate_execution import (
-    EXECUTOR_KEY as SURGERY_GATE_EXECUTOR_KEY,
     execute_luxian_0609_native_surgery_gate_rules,
 )
 from .native_surgery_document_execution import (
-    EXECUTOR_KEY as SURGERY_DOCUMENT_EXECUTOR_KEY,
     execute_luxian_0609_native_surgery_document_rules,
 )
 from .native_mdt_execution import (
@@ -113,20 +109,6 @@ from ..qc_cancellation import QCJobCancelled, is_cancelled, raise_if_cancelled
 
 
 logger = logging.getLogger(__name__)
-
-
-def _guard_executor_fn(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """在规则族执行器真正启动前检查任务取消信号。"""
-    if inspect.iscoroutinefunction(fn):
-        async def _async_guarded(*args: Any, **kwargs: Any) -> Any:
-            raise_if_cancelled()
-            return await fn(*args, **kwargs)
-        return _async_guarded
-
-    def _sync_guarded(*args: Any, **kwargs: Any) -> Any:
-        raise_if_cancelled()
-        return fn(*args, **kwargs)
-    return _sync_guarded
 
 
 def _family_outcome_decisions(outcome, snapshot, typed_rule_ids):
@@ -345,6 +327,7 @@ async def prepare_luxian_0609_execution(
                 or set(prepared_package_plan.selected_rule_ids) != requested_ids):
             raise ValueError("LX0609预备计划与当前病例规则范围不一致")
         package_plan = prepared_package_plan
+    executable_ids = package_plan.executable_rule_ids
     evidence_snapshot: Luxian0609EvidenceSnapshot | None = None
     evidence_materials: Luxian0609EvidenceMaterialStore | None = None
     evidence_snapshot_rule_refs: tuple[tuple[str, str], ...] = ()
@@ -353,13 +336,13 @@ async def prepare_luxian_0609_execution(
         getattr(settings, "LUXIAN_0609_UNIFIED_ENGINE_ENABLED", False)
     )
     surgery_document_source_guard_required = bool(
-        {"LX0609-04-01-01", "LX0609-04-03-01"}.intersection(package_plan.executable_rule_ids)
+        {"LX0609-04-01-01", "LX0609-04-03-01"}.intersection(executable_ids)
     )
     extended_document_required = bool(
-        set(EXTENDED_DOCUMENT_RULE_IDS).intersection(package_plan.executable_rule_ids)
+        set(EXTENDED_DOCUMENT_RULE_IDS).intersection(executable_ids)
     )
     typed_decision_rule_ids = resolve_typed_decision_rule_ids(
-        selected_rule_ids=package_plan.executable_rule_ids,
+        selected_rule_ids=executable_ids,
         settings=settings,
         unified_engine_enabled=unified_engine_enabled,
         always_typed_rule_ids=tuple(EXTENDED_DOCUMENT_RULE_IDS),
@@ -367,7 +350,7 @@ async def prepare_luxian_0609_execution(
         native_sync_rule_ids=package_plan.native_sync_rule_ids,
     )
     if (
-        package_plan.executable_rule_ids
+        executable_ids
         and bool(
             getattr(
                 settings,
@@ -386,7 +369,7 @@ async def prepare_luxian_0609_execution(
         try:
             if unified_engine_enabled or extended_document_required:
                 evidence_session = build_luxian_0609_evidence_read_session(
-                    selected_rule_ids=package_plan.executable_rule_ids,
+                    selected_rule_ids=executable_ids,
                     institute_id=str(institute_id),
                     patient_id=str(patient_id),
                     visit_id=str(visit_id),
@@ -403,21 +386,21 @@ async def prepare_luxian_0609_execution(
                                 for executor_key, _
                                 in package_plan.native_executor_batches
                             ),
-                            selected_rule_ids=package_plan.executable_rule_ids,
+                            selected_rule_ids=executable_ids,
                         )
                     ),
                 )
                 evidence_snapshot = evidence_session.snapshot
                 evidence_materials = evidence_session.materials
                 capture_execution_inputs(
-                    evidence_session, selected_rule_ids=package_plan.executable_rule_ids,
+                    evidence_session, selected_rule_ids=executable_ids,
                     evaluation_as_of_date=evaluation_as_of_date,
                     evaluation_horizon_policy=evaluation_horizon_policy,
                     horizon_unavailable_reason=evaluation_horizon_unavailable_reason,
                 )
             else:
                 evidence_snapshot = build_luxian_0609_evidence_snapshot(
-                    selected_rule_ids=package_plan.executable_rule_ids,
+                    selected_rule_ids=executable_ids,
                     institute_id=str(institute_id),
                     patient_id=str(patient_id),
                     visit_id=str(visit_id),
@@ -431,7 +414,7 @@ async def prepare_luxian_0609_execution(
             evidence_snapshot_rule_refs = (
                 build_luxian_0609_evidence_snapshot_rule_refs(
                     snapshot=evidence_snapshot,
-                    selected_rule_ids=package_plan.executable_rule_ids,
+                    selected_rule_ids=executable_ids,
                 )
             )
         except QCJobCancelled:
@@ -507,21 +490,7 @@ async def prepare_luxian_0609_execution(
                 ),
             ).results
         )
-    if (
-        unified_engine_enabled
-        and evidence_snapshot is not None
-        and package_plan.native_executor_batches
-    ):
-        ordered_batches = tuple(
-            batch
-            for executor_key in LEGACY_NATIVE_EXECUTION_ORDER
-            for batch in package_plan.native_executor_batches
-            if batch[0] == executor_key
-        ) + tuple(
-            batch
-            for batch in package_plan.native_executor_batches
-            if batch[0] not in LEGACY_NATIVE_EXECUTION_ORDER
-        )
+    if package_plan.native_executor_batches and not unified_engine_used:
         resources = LegacyFamilyExecutionResources(
             wrapper_rules=tuple(wrapper_rules),
             evidence_payload=evidence_payload,
@@ -533,21 +502,28 @@ async def prepare_luxian_0609_execution(
             evidence_snapshot=evidence_snapshot,
             evidence_materials=evidence_materials,
             decision_rule_ids=typed_decision_rule_ids,
-            malignancy_resolver=MalignancyFactResolver(llm_client),
+            malignancy_resolver=MalignancyFactResolver(llm_client) if unified_engine_enabled else None,
+            before_call=raise_if_cancelled,
         )
         functions = LegacyNativeExecutorFunctions(
-            surgery_presence=_guard_executor_fn(execute_luxian_0609_native_rules),
-            basic_timeliness=_guard_executor_fn(execute_luxian_0609_native_basic_timeliness),
-            exam_lab=_guard_executor_fn(execute_luxian_0609_native_exam_lab_rules),
-            consultation_quality=_guard_executor_fn(execute_luxian_0609_native_consultation_episode_rules),
-            transfusion=_guard_executor_fn(execute_luxian_0609_native_transfusion_rules),
-            tumor_pathology=_guard_executor_fn(execute_luxian_0609_native_tumor_pathology_rules),
-            course_quality=_guard_executor_fn(execute_luxian_0609_native_course_quality_rules),
-            surgery_gate=_guard_executor_fn(execute_luxian_0609_native_surgery_gate_rules),
-            surgery_document=_guard_executor_fn(execute_luxian_0609_native_surgery_document_rules),
-            surgery_mdt=_guard_executor_fn(execute_luxian_0609_native_mdt_rule),
-            extended_document=_guard_executor_fn(execute_luxian_0609_native_extended_document_rules),
+            surgery_presence=execute_luxian_0609_native_rules,
+            basic_timeliness=execute_luxian_0609_native_basic_timeliness,
+            exam_lab=execute_luxian_0609_native_exam_lab_rules,
+            consultation_quality=execute_luxian_0609_native_consultation_episode_rules,
+            transfusion=execute_luxian_0609_native_transfusion_rules,
+            tumor_pathology=execute_luxian_0609_native_tumor_pathology_rules,
+            course_quality=execute_luxian_0609_native_course_quality_rules,
+            surgery_gate=execute_luxian_0609_native_surgery_gate_rules,
+            surgery_document=execute_luxian_0609_native_surgery_document_rules,
+            surgery_mdt=execute_luxian_0609_native_mdt_rule,
+            extended_document=execute_luxian_0609_native_extended_document_rules,
         )
+    if unified_engine_enabled and evidence_snapshot is not None and package_plan.native_executor_batches:
+        # 按固定顺序稳定排序，未登记的族仍交给引擎报告合同错误。
+        order = {key: index for index, key in enumerate(LEGACY_NATIVE_EXECUTION_ORDER)}
+        ordered_batches = tuple(sorted(
+            package_plan.native_executor_batches, key=lambda batch: order.get(batch[0], len(order)),
+        ))
         contracts_by_id = {
             item.rule_id: item for item in load_luxian_0609_rule_contracts()
         }
@@ -675,327 +651,47 @@ async def prepare_luxian_0609_execution(
             if str(item.get("rule_id") or "").strip().upper()
             not in typed_decision_rule_id_set
         ]
-    surgery_presence_rule_ids = package_plan.native_rule_ids_for_executor(
-        EXECUTOR_SURGERY_PRESENCE
-    )
-    if surgery_presence_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        native_execution = execute_luxian_0609_native_rules(
-            rule_ids=surgery_presence_rule_ids,
-            visit_id=str(visit_id or ""),
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            source_schema=source_schema,
-        )
-        native_results = list(native_execution.results)
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=EXECUTOR_SURGERY_PRESENCE,
-                rule_ids=surgery_presence_rule_ids,
-                execution=native_execution,
+    if not unified_engine_used and package_plan.native_executor_batches:
+        # 旧入口沿用原顺序与调用参数，只分派已选规则族，不重复按族扫描执行计划。
+        calls = NativeFamilyCalls(resources, functions, wrapper_rules, frozenset(typed_decision_rule_ids))
+        batches = dict(package_plan.native_executor_batches)
+        for key in LEGACY_NATIVE_EXECUTION_ORDER:
+            ids = batches.get(key)
+            if not ids:
+                continue
+            if key == EXTENDED_DOCUMENT_EXECUTOR_KEY and (evidence_snapshot is None or evidence_materials is None):
+                native_results.extend(build_family_technical_envelope(
+                    expected_rule_ids=ids,
+                    reason_code=("evidence_snapshot_build_failed" if evidence_snapshot_build_failed
+                                 else "extended_document_evidence_unavailable"),
+                ).results)
+                continue
+            execution = calls.invoke(key, ids, unified=False)
+            if inspect.isawaitable(execution):
+                execution = await execution
+            native_usage_attributions.append(
+                _build_execution_usage_attribution(executor_key=key, rule_ids=ids, execution=execution)
             )
-        )
-        if (
-            tuple(str(item.get("rule_id") or "") for item in native_results)
-            != surgery_presence_rule_ids
-        ):
-            native_execution = build_luxian_0609_native_technical_results(
-                surgery_presence_rule_ids,
-                reason_code="native_result_incomplete",
-            )
-            native_results = list(native_execution.results)
-        else:
-            native_customer_display_facts.extend(
-                native_execution.customer_display_facts
-            )
-    basic_timeliness_rule_ids = package_plan.native_rule_ids_for_executor(
-        BASIC_TIMELINESS_EXECUTOR_KEY
-    )
-    if basic_timeliness_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        basic_execution = execute_luxian_0609_native_basic_timeliness(
-            rule_ids=basic_timeliness_rule_ids,
-            evidence_payload=evidence_payload,
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-        )
-        if inspect.isawaitable(basic_execution):
-            basic_execution = await basic_execution
-        if not getattr(basic_execution, "usage_observation_complete", True):
-            native_usage_unknown_executor_keys.append(BASIC_TIMELINESS_EXECUTOR_KEY)
-        native_results.extend(basic_execution.results)
-        native_customer_display_facts.extend(
-            getattr(basic_execution, "customer_display_facts", ())
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=BASIC_TIMELINESS_EXECUTOR_KEY,
-                rule_ids=basic_timeliness_rule_ids,
-                execution=basic_execution,
-            )
-        )
-    if native_results and not unified_engine_used:
-        native_result_by_rule_id = {
-            str(item.get("rule_id") or "").strip().upper(): item
-            for item in native_results
-        }
-        native_results = [
-            native_result_by_rule_id[rule_id]
-            for rule_id in package_plan.native_sync_rule_ids
-            if rule_id in native_result_by_rule_id
-        ]
-    exam_lab_rule_ids = package_plan.native_rule_ids_for_executor(EXAM_LAB_EXECUTOR_KEY)
-    if exam_lab_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        exam_lab_execution = await execute_luxian_0609_native_exam_lab_rules(
-            rule_ids=exam_lab_rule_ids,
-            wrapper_rules=wrapper_rules,
-            evidence_payload=evidence_payload,
-            llm_client=llm_client,
-        )
-        native_results.extend(exam_lab_execution.results)
-        native_customer_display_facts.extend(
-            getattr(exam_lab_execution, "customer_display_facts", ())
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=EXAM_LAB_EXECUTOR_KEY,
-                rule_ids=exam_lab_rule_ids,
-                execution=exam_lab_execution,
-            )
-        )
-    consultation_rule_ids = package_plan.native_rule_ids_for_executor(
-        CONSULTATION_EXECUTOR_KEY
-    )
-    if consultation_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        consultation_execution = await execute_luxian_0609_native_consultation_episode_rules(
-            rule_ids=consultation_rule_ids,
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-            evidence_materials=evidence_materials,
-            evidence_snapshot=evidence_snapshot,
-            decision_rule_ids=typed_decision_rule_ids,
-        )
-        native_results.extend(consultation_execution.results)
-        native_customer_display_facts.extend(
-            getattr(consultation_execution, "customer_display_facts", ())
-        )
-        consultation_snapshot = getattr(
-            consultation_execution, "diagnostic_semantic_snapshot", None
-        )
-        if isinstance(consultation_snapshot, Mapping):
-            native_diagnostic_semantic_snapshots.extend(
-                (rule_id, consultation_snapshot)
-                for rule_id in consultation_rule_ids
-            )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=CONSULTATION_EXECUTOR_KEY,
-                rule_ids=consultation_rule_ids,
-                execution=consultation_execution,
-            )
-        )
-    transfusion_rule_ids = package_plan.native_rule_ids_for_executor(
-        TRANSFUSION_EXECUTOR_KEY
-    )
-    if transfusion_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        transfusion_execution = await execute_luxian_0609_native_transfusion_rules(
-            rule_ids=transfusion_rule_ids,
-            wrapper_rules=wrapper_rules,
-            evidence_payload=evidence_payload,
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-        )
-        native_results.extend(transfusion_execution.results)
-        native_customer_display_facts.extend(
-            getattr(transfusion_execution, "customer_display_facts", ())
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=TRANSFUSION_EXECUTOR_KEY,
-                rule_ids=transfusion_rule_ids,
-                execution=transfusion_execution,
-            )
-        )
-    tumor_pathology_rule_ids = package_plan.native_rule_ids_for_executor(
-        TUMOR_PATHOLOGY_EXECUTOR_KEY
-    )
-    if tumor_pathology_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        tumor_pathology_execution = await execute_luxian_0609_native_tumor_pathology_rules(
-            rule_ids=tumor_pathology_rule_ids,
-            wrapper_rules=wrapper_rules,
-            evidence_payload=evidence_payload,
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-        )
-        native_results.extend(tumor_pathology_execution.results)
-        native_customer_display_facts.extend(
-            getattr(tumor_pathology_execution, "customer_display_facts", ())
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=TUMOR_PATHOLOGY_EXECUTOR_KEY,
-                rule_ids=tumor_pathology_rule_ids,
-                execution=tumor_pathology_execution,
-            )
-        )
-    course_quality_rule_ids = package_plan.native_rule_ids_for_executor(
-        COURSE_QUALITY_EXECUTOR_KEY
-    )
-    if course_quality_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        course_quality_execution = await execute_luxian_0609_native_course_quality_rules(
-            rule_ids=course_quality_rule_ids,
-            wrapper_rules=wrapper_rules,
-            evidence_payload=evidence_payload,
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-        )
-        native_results.extend(course_quality_execution.results)
-        native_customer_display_facts.extend(
-            getattr(course_quality_execution, "customer_display_facts", ())
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=COURSE_QUALITY_EXECUTOR_KEY,
-                rule_ids=course_quality_rule_ids,
-                execution=course_quality_execution,
-            )
-        )
-    surgery_gate_rule_ids = package_plan.native_rule_ids_for_executor(
-        SURGERY_GATE_EXECUTOR_KEY
-    )
-    if surgery_gate_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        surgery_gate_execution = await execute_luxian_0609_native_surgery_gate_rules(
-            rule_ids=surgery_gate_rule_ids,
-            wrapper_rules=wrapper_rules,
-            evidence_payload=evidence_payload,
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-        )
-        native_results.extend(surgery_gate_execution.results)
-        native_customer_display_facts.extend(
-            surgery_gate_execution.customer_display_facts
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=SURGERY_GATE_EXECUTOR_KEY,
-                rule_ids=surgery_gate_rule_ids,
-                execution=surgery_gate_execution,
-            )
-        )
-    surgery_document_rule_ids = package_plan.native_rule_ids_for_executor(
-        SURGERY_DOCUMENT_EXECUTOR_KEY
-    )
-    if surgery_document_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        surgery_document_execution = await execute_luxian_0609_native_surgery_document_rules(
-            rule_ids=surgery_document_rule_ids,
-            wrapper_rules=wrapper_rules,
-            evidence_payload=evidence_payload,
-            llm_client=llm_client,
-        )
-        native_results.extend(surgery_document_execution.results)
-        native_customer_display_facts.extend(
-            surgery_document_execution.customer_display_facts
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=SURGERY_DOCUMENT_EXECUTOR_KEY,
-                rule_ids=surgery_document_rule_ids,
-                execution=surgery_document_execution,
-            )
-        )
-    mdt_rule_ids = package_plan.native_rule_ids_for_executor(EXECUTOR_SURGERY_MDT)
-    if mdt_rule_ids and not unified_engine_used:
-        raise_if_cancelled()
-        native_mdt = await execute_luxian_0609_native_mdt_rule(
-            institute_id=str(institute_id or ""),
-            patient_id=str(patient_id or ""),
-            visit_id=str(visit_id or ""),
-            source_schema=source_schema,
-            llm_client=llm_client,
-        )
-        native_results.append(native_mdt.result)
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=EXECUTOR_SURGERY_MDT,
-                rule_ids=mdt_rule_ids,
-                execution=native_mdt,
-            )
-        )
-    extended_document_rule_ids = package_plan.native_rule_ids_for_executor(
-        EXTENDED_DOCUMENT_EXECUTOR_KEY
-    )
-    if (
-        extended_document_rule_ids
-        and not unified_engine_used
-        and (evidence_snapshot is None or evidence_materials is None)
-    ):
-        native_results.extend(
-            build_family_technical_envelope(
-                expected_rule_ids=extended_document_rule_ids,
-                reason_code=(
-                    "evidence_snapshot_build_failed"
-                    if evidence_snapshot_build_failed
-                    else "extended_document_evidence_unavailable"
-                ),
-            ).results
-        )
-    if (
-        extended_document_rule_ids
-        and not unified_engine_used
-        and evidence_snapshot is not None
-        and evidence_materials is not None
-    ):
-        raise_if_cancelled()
-        extended_document_execution = (
-            await execute_luxian_0609_native_extended_document_rules(
-                rule_ids=extended_document_rule_ids,
-                llm_client=llm_client,
-                evidence_snapshot=evidence_snapshot,
-                evidence_materials=evidence_materials,
-                decision_rule_ids=tuple(
-                    rule_id
-                    for rule_id in extended_document_rule_ids
-                    if rule_id in typed_decision_rule_ids
-                ),
-            )
-        )
-        native_results.extend(extended_document_execution.results)
-        native_rule_decisions.extend(extended_document_execution.decisions)
-        native_customer_display_facts.extend(
-            extended_document_execution.customer_display_facts
-        )
-        native_usage_attributions.append(
-            _build_execution_usage_attribution(
-                executor_key=EXTENDED_DOCUMENT_EXECUTOR_KEY,
-                rule_ids=extended_document_rule_ids,
-                execution=extended_document_execution,
-            )
-        )
+            if key == EXECUTOR_SURGERY_MDT:
+                native_results.append(execution.result)
+                continue
+            if key == EXECUTOR_SURGERY_PRESENCE:
+                if tuple(str(item.get("rule_id") or "") for item in execution.results) != ids:
+                    native_results.extend(build_luxian_0609_native_technical_results(
+                        ids, reason_code="native_result_incomplete",
+                    ).results)
+                    continue
+            elif key == BASIC_TIMELINESS_EXECUTOR_KEY:
+                if not getattr(execution, "usage_observation_complete", True):
+                    native_usage_unknown_executor_keys.append(key)
+            elif key == CONSULTATION_EXECUTOR_KEY:
+                snapshot = getattr(execution, "diagnostic_semantic_snapshot", None)
+                if isinstance(snapshot, Mapping):
+                    native_diagnostic_semantic_snapshots.extend((rid, snapshot) for rid in ids)
+            elif key == EXTENDED_DOCUMENT_EXECUTOR_KEY:
+                native_rule_decisions.extend(execution.decisions)
+            native_results.extend(execution.results)
+            native_customer_display_facts.extend(getattr(execution, "customer_display_facts", ()))
     native_results.extend(phase_not_executed_results)
     if native_results:
         native_result_by_rule_id = {
@@ -1007,12 +703,13 @@ async def prepare_luxian_0609_execution(
             for rule_id in package_plan.selected_rule_ids
             if rule_id in native_result_by_rule_id
         ]
-    if package_plan.prepared_rule_ids_to_remove:
+    removed_ids = package_plan.prepared_rule_ids_to_remove
+    if removed_ids:
         prepared_rules = [
             rule
             for rule in prepared_rules
             if str(rule.get("rule_id") or rule.get("rule_code") or "").strip().upper()
-            not in package_plan.prepared_rule_ids_to_remove
+            not in removed_ids
         ]
     legacy_wrapper_rules = [
         wrapper for wrapper in wrapper_rules

@@ -306,3 +306,13 @@ def test_create_and_full_retry_freeze_paused_rule_reasons_and_preserve_attempt_f
     assert retried["filters"]["paused_customer_rule_reasons"] == {
         "LX0609-07-04-02": "charging_source_unavailable_customer_scope",
     }
+
+
+def test_claim_does_not_hydrate_saved_results(canonical_storage, monkeypatch):
+    service, *_ = canonical_storage
+
+    def unexpected_hydration(*args, **kwargs):
+        pytest.fail("领取任务时不应还原已保存的结果")
+
+    monkeypatch.setattr(workspace, "hydrate_batch_job_storage_payload", unexpected_hydration)
+    assert service.mark_batch_job_running(job_id="rerun-job")

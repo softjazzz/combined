@@ -489,7 +489,7 @@ def envelope_item_from_rule_result(
         result.get("decision_facts"), dict
     ):
         result["customer_display_facts"] = result["decision_facts"]
-    _validate_recommendation_evidence_facts(result.get("customer_display_facts"))
+        _validate_recommendation_evidence_facts(result.get("customer_display_facts"))
 
     if not _safe_text(result.get("conclusion")):
         for key in ("customer_conclusion", "findings"):
@@ -610,14 +610,11 @@ class CanonicalResultStore:
         job_id = _safe_text(job_row.get("id"))
         root_job_id = _safe_text(job_row.get("parent_job_id")) or job_id
         created_by = _safe_text(job_row.get("created_by"))
-        normalized_items: List[Dict[str, Any]] = []
+        grouped: Dict[CaseRef, List[Dict[str, Any]]] = {}
         for raw_item in items:
             if not isinstance(raw_item, Mapping):
                 raise ValueError("Canonical Envelope 结果项格式非法，拒绝完成质控任务")
-            normalized_items.append(dict(raw_item))
-
-        grouped: Dict[CaseRef, List[Dict[str, Any]]] = {}
-        for raw_item in normalized_items:
+            raw_item = dict(raw_item)
             if not all(
                 _safe_text(raw_item.get(key))
                 for key in ("institute_id", "patient_id", "visit_id")
@@ -651,20 +648,13 @@ class CanonicalResultStore:
             if _safe_text(rule_id)
         }
         for record_ref, record_items in grouped.items():
-            delivered_rule_ids = [
-                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                for item in record_items
-            ]
-            if (
-                rule_set_key == LUXIAN_0609_RULE_SET_KEY
-                and expected_delivery_rule_ids
-                and (
-                    any(not rule_id for rule_id in delivered_rule_ids)
-                    or len(delivered_rule_ids) != len(set(delivered_rule_ids))
-                    or set(delivered_rule_ids) != expected_delivery_rule_ids
-                )
-            ):
-                raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
+            if rule_set_key == LUXIAN_0609_RULE_SET_KEY and expected_delivery_rule_ids:
+                delivered_rule_ids = {
+                    _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                    for item in record_items
+                }
+                if len(delivered_rule_ids) != len(record_items) or delivered_rule_ids != expected_delivery_rule_ids:
+                    raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
             if not canonical_envelope_items_are_consistent(record_items):
                 raise ValueError("Canonical Envelope 状态字段不一致，拒绝完成质控任务")
             with activate_task_reference_catalogs(filters, record_ref.institute_id):

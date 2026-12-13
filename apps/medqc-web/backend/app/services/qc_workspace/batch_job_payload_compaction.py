@@ -131,17 +131,9 @@ def _compact_performance_profile_dict(
 def _compact_rule_results(
     raw_rule_results: List[Any],
     *,
-    compact_items: Optional[List[Any]],
+    top_counts: Counter[str],
     fallback_rule_code: str,
 ) -> Tuple[List[Any], bool]:
-    top_counts: Counter[str] = Counter()
-    if isinstance(compact_items, list) and compact_items:
-        for item in compact_items:
-            if isinstance(item, dict):
-                key = _safe_rule_key(item, fallback_rule_code)
-                if key:
-                    top_counts[key] += 1
-
     any_omitted = False
     compacted: List[Any] = []
     for raw_rr in raw_rule_results:
@@ -180,9 +172,20 @@ def compact_batch_job_storage_payload(
 ) -> Tuple[Optional[Dict[str, Any]], Optional[List[Any]]]:
     """Return non-mutating compacted copies of ``summary`` and ``items`` for DB storage."""
 
-    compact_items: Optional[List[Any]] = (
-        [_compact_item(it) for it in items] if isinstance(items, list) else items
-    )
+    # 压缩结果时同时统计顶层规则数，避免保存进度和终态时再次扫描全部条目。
+    raw_rule_results = summary.get("rule_results") if isinstance(summary, Mapping) else None
+    count_rules = isinstance(raw_rule_results, list) and bool(raw_rule_results)
+    top_counts: Counter[str] = Counter()
+    compact_items = items
+    if isinstance(items, list):
+        compact_items = []
+        for raw in items:
+            item = _compact_item(raw)
+            compact_items.append(item)
+            if count_rules and isinstance(item, dict):
+                key = _safe_rule_key(item, fallback_rule_code)
+                if key:
+                    top_counts[key] += 1
 
     if not isinstance(summary, Mapping):
         return (dict(summary) if isinstance(summary, dict) else None), compact_items
@@ -190,11 +193,10 @@ def compact_batch_job_storage_payload(
     compact_summary: Dict[str, Any] = dict(summary)
     compaction_flags: Dict[str, Any] = {}
 
-    raw_rule_results = compact_summary.get("rule_results")
     if isinstance(raw_rule_results, list):
         compact_rr, any_omitted = _compact_rule_results(
             raw_rule_results,
-            compact_items=compact_items,
+            top_counts=top_counts,
             fallback_rule_code=fallback_rule_code,
         )
         compact_summary["rule_results"] = compact_rr
