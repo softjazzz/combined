@@ -700,10 +700,38 @@ _DAY_OFFSETS = {"昨日": -1, "昨天": -1, "今日": 0, "今天": 0, "前日": 
 _CALENDAR_ANCHOR = re.compile(_DATE_PATTERN.pattern + "|" + "|".join(_DAY_OFFSETS))
 
 
+def _action_calendar(
+    context: str, quote_start: int, quote_end: int, clock: re.Match[str],
+) -> tuple[str, bool] | None:
+    """只绑定时间戳、动作自身日期注记或引文内的日期标题。自由文本中的日期不能相互借用。"""
+    anchors = list(_CALENDAR_ANCHOR.finditer(context))
+    if len(anchors) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", context)):
+        return None
+    if not anchors:
+        return "", True
+    anchor, = anchors
+    if anchor.end() <= clock.start():
+        link = context[anchor.end():clock.start()].strip()
+        if not link or link in {"，", ",", "；", ";"}:
+            return anchor[0], False
+        # 多时刻共用的日标题只可作为同日参考，不能据此推断次日首次处置。
+        if (anchor.start() >= quote_start and link.endswith((";", "；"))
+                and _TIME_WORDS_CLOCK_PATTERN.match(link)):
+            return anchor[0], True
+    elif clock.end() <= anchor.start() and anchor.end() < quote_end:
+        # 后置日期须是本动作原引文内独立的日期注记。多分句无法确定注记对象。
+        before = context[clock.end():anchor.start()].rstrip()
+        after = context[anchor.end():quote_end].strip()
+        if (before.endswith(("（", "(")) and after.rstrip("。.!！") in {"）", ")"}
+                and len(re.split(r"[,，；;。！？!?\n]", before)) <= 2):
+            return anchor[0], False
+    return None
+
+
 def _event_time(
     stamp: str, quote: str, doc: Mapping[str, Any],
 ) -> tuple[datetime | None, bool]:
-    """日期在完整引文中取证，时刻在具体动作中定位。保留是否借用了记录日。"""
+    """从原始时间位置解析动作日期。重复引文必须给出一致的时间和出处。"""
     recorded = _parse_datetime(doc["record_time_text"])
     body = doc["body"]
     clocks = list(_TIME_WORDS_CLOCK_PATTERN.finditer(stamp))
@@ -711,24 +739,23 @@ def _event_time(
         return None, False
     observed = set()
     for location in re.finditer(re.escape(quote), body):
-        # 模型可能只摘动作的半句。保留整段引文，并把首尾补到原文所在句的边界。
         left = re.split(r"[。！？!?\r\n]", body[:location.start()])[-1]
         right = re.split(r"[。！？!?\r\n]", body[location.end():], maxsplit=1)[0]
         context = left + quote + ("" if quote.endswith(tuple("。！？!?\r\n")) else right)
-        anchors = list(_CALENDAR_ANCHOR.finditer(context))
-        if len(anchors) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", context)):
-            return None, False
-        anchor = anchors[0][0] if anchors else ""
-        if anchor in _DAY_OFFSETS:
-            if not recorded:
-                return None, False
-            anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
         for match in re.finditer(re.escape(stamp), quote):
-            pos = location.start() + match.start() + clocks[0].start()
-            clock = _TIME_WORDS_CLOCK_PATTERN.match(body, pos)
-            if not clock or (pos and body[pos - 1].isdigit()):
+            pos = len(left) + match.start() + clocks[0].start()
+            clock = _TIME_WORDS_CLOCK_PATTERN.match(context, pos)
+            if not clock or (pos and context[pos - 1].isdigit()):
                 return None, False
-            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), not anchor))
+            bound = _action_calendar(context, len(left), len(left) + len(quote), clock)
+            if bound is None:
+                return None, False
+            anchor, inferred = bound
+            if anchor in _DAY_OFFSETS:
+                if not recorded:
+                    return None, False
+                anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
+            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), inferred))
     return observed.pop() if len(observed) == 1 else (None, False)
 
 
@@ -806,9 +833,8 @@ def _parse_event(
                 else:
                     quote = unit
             if state == "performed":
+                # 已实施与可定时是两个事实。日期错误只影响时间，不抹掉实施依据。
                 when, date_from_record = _event_time(stamp, calendar_quote, doc)
-                if when is None:
-                    state = "unknown"
         elif legacy and not reviewing_material("LX0609-06-04-01"):
             when = _parse_datetime(doc["record_time"])
         if first == "confirmed" and (

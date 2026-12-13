@@ -387,3 +387,29 @@ async def test_noncritical_flag_only_excludes_trigger_without_crisis_record(flag
     ]
     result = await exercise((TIME, HAS), rows)
     assert all((r["status"], r["reason_code"]) == (GAP, "association_failed") for r in result.values())
+
+@pytest.mark.parametrize("before,after,expected", [
+    ("", "，6月2日补记。", GAP),
+    ("", "，计划6月2日复查。", GAP),
+    ("6月2日补记：", "。", GAP),
+    ("6月2日补记：", "，已予补钾。", GAP),
+    ("", "，复查（6月2日）。", GAP),
+    ("6月1日", "。", OK),
+    ("6月2日", "。", BAD),
+])
+@pytest.mark.parametrize("whole", [False, True])
+async def test_disposition_date_must_belong_to_action_timestamp(before, after, expected, whole):
+    action_text = "12:00首次有效处置，已予补钾"
+    body = before + action_text + after
+    action = event(body if whole else action_text, "12:00", "confirmed")
+    rows = material(action)
+    rows["crisis_value_record"][0].update(record_time=at(19, day=2), record_content=body)
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"attribution-{body}-{whole}")
+    result = (await exercise((TIME, HAS), rows, client))[TIME]
+    assert result["status"] == expected
+    ev, = result["customer_display_facts"]["event_results"]
+    if expected == GAP:
+        assert not ev.get("disposition_time")
+        assert result["reason_code"] == "authoritative_time_missing"
+    else:
+        assert ev["interval_hours"] == (2 if expected == OK else 26)
