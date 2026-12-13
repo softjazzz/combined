@@ -11,7 +11,8 @@ from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilitySt
 from .evidence_material import EvidenceMaterialUnavailable
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
-from ..automatic_material_scope import uses_observed_material
+from ..automatic_material_scope import EVIDENCE_FIRST_PILOT_RULES
+from ..material_review_poc import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, reviewing_material
 from .source_manifest import QueryStatus
 from . import source_registry
 
@@ -21,7 +22,6 @@ _HASH = re.compile(r"^[a-f0-9]{64}$")
 _SCOPE_STATUSES = frozenset({"available", "empty", "table_missing", "columns_missing", "empty_unconfirmed", "body_empty", "not_supplied", "unknown"})
 _COVERAGES = frozenset({"complete", "unknown", "partial", "registered_materials", "registered_materials_complete"})
 AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
-
 
 
 def consumed_source_keys(*, decision, snapshot, materials=None):
@@ -84,7 +84,22 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         ):
             reason = "source_readiness_unproven"
     elif (
-        not uses_observed_material(decision.rule_id)
+        reviewing_material(decision.rule_id)
+        and decision.rule_id in TRIGGER_SOURCES
+        and decision.reason_code == "trigger_absent_complete"
+    ):
+        sources = TRIGGER_SOURCES[decision.rule_id]
+        if any(
+            item.record_count and item.source_key in sources
+            and (materials is None or (scope := materials.scope(item.source_key)) is None
+                 or scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
+            for item in selected
+        ):
+            # 随判定记录已有的版本字段，保存和读回无需访问执行上下文。
+            return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
+        reason = "source_unavailable" if any(item.record_count and item.source_key in sources for item in selected) else "source_empty"
+    elif (
+        decision.rule_id not in EVIDENCE_FIRST_PILOT_RULES
         and materials is not None
         and any(not materials.permits_absence(key) for key in source_keys)
     ):
@@ -185,6 +200,10 @@ def validate_applicability_receipt(raw):
     require(len(refs) == len(set(refs)))
     checks = raw["source_checks"]
     require(type(checks) is list and 0 < len(checks) <= 128)
+    observed = version == OBSERVED_TRIGGER_VERSION
+    if observed:
+        require(not affirmative and raw["reason_code"] == "trigger_absent_complete")
+        require(raw["rule_id"] in TRIGGER_SOURCES)
     seen = set()
     for check in checks:
         keys(check, {"source_key", "query_state", "completeness", "record_count", "query_version", "snapshot_ref", "depended_on"}, {"scope"})
@@ -216,11 +235,18 @@ def validate_applicability_receipt(raw):
             if check["depended_on"]:
                 if affirmative:
                     require(scope["status"] in AFFIRMATIVE_SCOPE_STATES)
-                elif uses_observed_material(raw["rule_id"]):
+                elif observed or raw["rule_id"] in EVIDENCE_FIRST_PILOT_RULES:
                     require(scope["status"] in {"available", "body_empty", "empty", "empty_unconfirmed"})
                 else:
                     require(scope["can_judge_clinical_absence"])
     require(any(check["depended_on"] for check in checks))
+    if observed:
+        require(any(
+            check["depended_on"] and check["source_key"] in TRIGGER_SOURCES[raw["rule_id"]]
+            and check["query_state"] == "available" and check["record_count"]
+            and ("scope" not in check or check["scope"]["status"] in AFFIRMATIVE_SCOPE_STATES)
+            for check in checks
+        ))
     if affirmative:
         observation_refs = {check["snapshot_ref"].removeprefix("sha256:") for check in checks}
         require(bool(set(refs).difference(observation_refs)))

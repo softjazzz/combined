@@ -1349,6 +1349,9 @@ def finalize_luxian_0609_reduced_customer_result(
         raise ValueError("invalid customer display facts")
 
     rule_id = decision.rule_id
+    if decision.evaluator_version == "applicability-source-guard-v1" and decision.reason_code == "source_empty":
+        # 没有事件材料时，不沿用原先“不适用”的空事件清单，避免把状态不符误报为模型错误。
+        raw_customer_display_facts = None
     if (
         rule_id not in {"LX0609-06-01-03", "LX0609-06-04-01"}
         and decision.evaluator_version in {"cdm-auto-scope-v1", "applicability-source-guard-v1"}

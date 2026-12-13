@@ -9,6 +9,16 @@ _RULES = frozenset({
     "LX0609-01-01-01", "LX0609-01-02-01", "LX0609-05-01-03", "LX0609-08-02-02",
     "LX0609-06-01-01", "LX0609-06-01-03", "LX0609-06-04-01", "LX0609-06-04-02",
 })
+# 仅区分未取得触发材料与已检查非目标材料。住院时间和无关病程不能代替检查/检验。
+OBSERVED_TRIGGER_VERSION = "observed-trigger-v1"
+_EXAMS = frozenset({"exam_master", "exam_item_report", "inpat_nondrug_order.exam_lab_order"})
+_LABS = frozenset({"labtest_item_report"})
+TRIGGER_SOURCES = {
+    "LX0609-06-01-01": _EXAMS, "LX0609-06-01-03": _EXAMS,
+    "LX0609-06-04-01": _LABS, "LX0609-06-04-02": _LABS,
+    "LX0609-05-01-03": frozenset({"inpat_drug_order"}),
+    "LX0609-08-02-02": frozenset({"discharge_record"}),
+}
 _active = ContextVar("qc_material_review_poc", default=False)
 
 

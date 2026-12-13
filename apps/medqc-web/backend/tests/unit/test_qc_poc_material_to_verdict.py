@@ -458,3 +458,28 @@ async def test_long_document_does_not_erase_independent_action():
     assert results[TIME]["status"] == BAD
     events = results[TIME]["customer_display_facts"]["event_results"]
     assert [e["event_status"] for e in events] == [BAD, GAP]
+
+
+@pytest.mark.parametrize("rule", [ADM, FIRST, TIME, HAS, CT, COURSE, APPROVE, EFFECT])
+async def test_empty_material_is_not_a_clinical_absence(rule):
+    # 入院登记只能辅助定位，不足以证明本次没有任何目标事件。
+    rows = {"inpat_registration": [{"admission_datetime": at(0)}]}
+    for protocol in (True, False):
+        result = (await exercise((rule,), rows, protocol=protocol))[rule]
+        assert (result["status"], result["reason_code"]) == (GAP, "source_empty")
+
+
+@pytest.mark.parametrize("rule", [TIME, HAS, CT, COURSE])
+async def test_observed_non_target_survives_save_without_pilot_context(rule):
+    # 无关病程不能替代检验或检查来源，真实可读的非目标记录则可以区分。
+    rows = {"daily_course_record": [
+        {"document_id": "D", "record_content": "患者病情平稳。", "record_time": at(10)}
+    ]}
+    for protocol in (True, False):
+        result = (await exercise((rule,), rows, protocol=protocol))[rule]
+        assert (result["status"], result["reason_code"]) == (GAP, "source_empty")
+    rows["labtest_item_report"] = [dict(LAB, abnormal_indicator="N")]
+    rows["exam_item_report"] = [dict(exam_id="R", exam_name="心脏彩超", document_id="R", report_time=at(10))]
+    for protocol in (True, False):
+        result = (await exercise((rule,), rows, protocol=protocol))[rule]
+        assert result["status"] == "not_applicable"
