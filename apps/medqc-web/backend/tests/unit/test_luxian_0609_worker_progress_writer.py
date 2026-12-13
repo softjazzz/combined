@@ -433,3 +433,20 @@ async def test_cancel_after_second_record_within_throttle_window_preserves_both_
         and row.get("reason_code") == "model_invalid_output"
         for row in final_failures
     )
+
+
+@pytest.mark.asyncio
+async def test_flush_failure_is_visible_to_caller_and_waiters():
+    def fail(**_):
+        raise RuntimeError("write rejected")
+
+    writer = _OrderedAsyncProgressWriter(job_id="write-error", write_fn=fail)
+    results = await asyncio.gather(
+        writer.flush_now({"items": [1]}), writer.flush_now({"items": [1, 2]}),
+        return_exceptions=True,
+    )
+    assert all(isinstance(r, RuntimeError) and str(r) == "write rejected" for r in results)
+    with pytest.raises(RuntimeError, match="write rejected"):
+        await writer.drain()
+    with pytest.raises(RuntimeError, match="write rejected"):
+        await writer.flush_now({"items": [3]})

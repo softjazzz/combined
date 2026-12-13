@@ -1467,7 +1467,10 @@ class _OrderedAsyncProgressWriter:
         self._worker_task: Optional[asyncio.Task[None]] = None
         self._write_lock = threading.Lock()
         self._seq = 0
+        self.on_preview_saved: Callable[[], None] | None = None
         self._latest_committed_seq = 0
+        self._write_error: Exception | None = None
+        self._in_flight = False
         self._closed = False
         self._canceled_observed = False
 
@@ -1508,7 +1511,7 @@ class _OrderedAsyncProgressWriter:
         while self._queue:
             _coalesce, _seq, _payload, future = self._queue.popleft()
             if future is not None and not future.done():
-                future.set_result(None)
+                future.set_exception(self._write_error or QCJobCancelled())
 
     def submit(self, payload: Dict[str, Any], *, coalesce: bool = True) -> bool:
         if self._closed:
@@ -1528,10 +1531,16 @@ class _OrderedAsyncProgressWriter:
         """同步串行写入（仅用于首条结果立即落盘），避免与在途异步写入乱序竞争。"""
         if self._closed:
             return None
+        # 已有写入排队或正在执行时，预览排在其后，不争锁或淘汰完整病例。
+        if self._in_flight or any(waiter is not None or "items" in row or "failed_records" in row
+                                  for _, _, row, waiter in self._queue):
+            self.submit(payload, coalesce=False)
+            return None
+        # 只有尚未开始的纯进度可并入首份快照。
+        while self._queue:
+            payload = self._merge_coalesced_payload(self._queue.pop()[2], payload)
         self._seq += 1
         seq = self._seq
-        while self._queue and self._queue[-1][0]:
-            self._queue.pop()
         result = self._execute_serialized(seq, dict(payload))
         if isinstance(result, dict) and result.get("status") == "canceled":
             self._canceled_observed = True
@@ -1557,6 +1566,7 @@ class _OrderedAsyncProgressWriter:
                 self._resolve_and_clear_pending()
                 return
             _coalesce, seq, payload, future = self._queue.popleft()
+            self._in_flight = True
             try:
                 if self._offload_to_thread:
                     result = await asyncio.to_thread(
@@ -1565,13 +1575,21 @@ class _OrderedAsyncProgressWriter:
                 else:
                     result = self._execute_serialized(seq, payload)
                     await asyncio.sleep(0)
-            except Exception:
-                logger.error("批量任务异步进度回写失败: job_id=%s", self._job_id)
+            except Exception as exc:
+                self._write_error = exc
                 if future is not None and not future.done():
-                    future.set_result(None)
-                continue
+                    future.set_exception(exc)
+                self._closed = True
+                self._resolve_and_clear_pending()
+                return
+            finally:
+                self._in_flight = False
             if future is not None and not future.done():
                 future.set_result(result)
+            if (self.on_preview_saved and isinstance(result, dict) and result.get("status") != "canceled"
+                    and ((payload.get("summary_patch") or {}).get("stream_state") or {}).get("event") == "published"):
+                self.on_preview_saved()
+                self.on_preview_saved = None
             if isinstance(result, dict) and result.get("status") == "canceled":
                 self._canceled_observed = True
                 self._closed = True
@@ -1581,7 +1599,7 @@ class _OrderedAsyncProgressWriter:
     async def flush_now(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """入队不可合并快照并等待后台单消费者按序写完后返回结果。"""
         if self._closed:
-            return None
+            raise self._write_error or QCJobCancelled()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Optional[Dict[str, Any]]] = loop.create_future()
         self._seq += 1
@@ -1602,6 +1620,8 @@ class _OrderedAsyncProgressWriter:
                 if task is None:
                     return
             await asyncio.shield(task)
+            if self._write_error is not None:
+                raise self._write_error
             if not self._queue or self._closed:
                 return
             self._ensure_worker_running()
@@ -2077,10 +2097,11 @@ async def _run_batch_attempt(
                 first_result_source = retry_base_summary["first_result_source"]
         live_buffer = LiveResultBuffer()
         last_live_flush = {"result": 0.0, "phase": 0.0}
+        offload_progress = _workspace_supports_off_loop_writes(workspace)
         progress_writer = _OrderedAsyncProgressWriter(
             job_id=job_id,
             write_fn=workspace.update_batch_job_progress,
-            offload_to_thread=_workspace_supports_off_loop_writes(workspace),
+            offload_to_thread=offload_progress,
         )
         executor_program = 0
         executor_llm = 0
@@ -2539,6 +2560,14 @@ async def _run_batch_attempt(
                 return [*unprocessed_base_items, *rows], [*unprocessed_base_failures, *all_failed_records]
             return rows, list(all_failed_records)
 
+        def _preview_saved():
+            nonlocal first_result_latency, first_result_source
+            if first_result_latency is None:
+                first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
+                first_result_source = "validated_family_write"
+
+        progress_writer.on_preview_saved = _preview_saved
+
         def _publish_family(record, executor_key, published):
             nonlocal first_result_latency, first_result_source
             if not enable_incremental_results or not native_direct_enabled:
@@ -2572,7 +2601,7 @@ async def _run_batch_attempt(
                 return
             live_buffer.add(rows)
             now = time.perf_counter()
-            is_first_live_write = first_result_latency is None and not is_failed_rule_retry
+            is_first_live_write = first_result_latency is None and not is_failed_rule_retry and not last_live_flush["result"]
             if (
                 not is_first_live_write
                 and last_live_flush["result"]
@@ -2604,12 +2633,14 @@ async def _run_batch_attempt(
                 "failed_records": preview_failures,
             }
             if is_first_live_write:
-                # 首条通过正式合同的结果仍立即落盘，确保医生端首结果延迟不退化；
-                # 通过写锁与递增序号与异步写入器严格串行化，防止旧进度乱序覆盖。
+                # 独立数据库的写入交给后台消费者；同线程存储只在空闲时立即提交。
+                if offload_progress and isinstance(workspace, CustomQCWorkspaceService):
+                    progress_writer.submit(live_payload, coalesce=False)
+                    last_live_flush["result"] = now
+                    return
                 result = progress_writer.write_sync_serialized(live_payload)
                 if result is not None and result.get("status") != "canceled":
-                    first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
-                    first_result_source = "validated_family_write"
+                    _preview_saved()
                     last_live_flush["result"] = now
             else:
                 last_live_flush["result"] = now
@@ -3848,9 +3879,14 @@ async def _run_batch_attempt(
                 }
             except QCJobCancelled:
                 raise
+            except ProviderConfigurationError:
+                raise
             except Exception as exc:
                 failure = safe_exception_failure(exc)
                 for rule_id in result_rule_ids:
+                    # 未完成本病例校验时丢弃临时产物，不让同一条规则同时成功和失败。
+                    items_by_rule[rule_id].clear()
+                    failed_by_rule[rule_id].clear()
                     state = result_rule_states[rule_id]
                     failed_by_rule[rule_id].append(
                         {
@@ -4281,7 +4317,7 @@ async def _run_batch_attempt(
             }
             if needs_first_result_write:
                 write_result = await progress_writer.flush_now(record_progress_payload)
-                if write_result is not None and write_result.get("status") != "canceled":
+                if first_result_latency is None and write_result is not None and write_result.get("status") != "canceled":
                     first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
                     first_result_source = "validated_record_write"
             else:
@@ -4600,6 +4636,18 @@ async def _run_batch_attempt(
                 progress_patch=material_failure_progress)
             raise SafeExecutionError(failure["code"]) from None
 
+        # 并发完成先后不应决定持久化顺序或首屏摘要。
+        if run_mode == "parallel" and total_records > 1:
+            case_rank = {CaseRef.from_mapping(row): index for index, row in enumerate(hydrated_records)}
+            rule_rank = {rid: index for index, rid in enumerate(output_rule_ids)}
+
+            def frozen_order(item):
+                return (case_rank.get(CaseRef.from_mapping(item), total_records),
+                        rule_rank.get(item.get("rule_id"), total_rules))
+
+            all_items.sort(key=frozen_order)
+            all_failed_records.sort(key=frozen_order)
+
         rule_results = _build_rule_results_snapshot(
             processed_records_count=total_records,
             final=True,
@@ -4693,6 +4741,7 @@ async def _run_batch_attempt(
             use_luxian_customer_results and failed_record_ids and gate_failures
             and any(
                 failure.get("error_phase") not in {"result_status", "result_missing"}
+                and not (all_items and failure.get("error_phase") == "evaluate_document")
                 for failure in gate_failures
             )
         ):
