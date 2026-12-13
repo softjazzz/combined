@@ -88,6 +88,7 @@ def aggregate_luxian_0609_results(
     delivery_mode: str = "legacy_compatible",
     customer_display_facts: tuple[tuple[str, Mapping[str, Any]], ...] = (),
     decision_trace_sink: DecisionTraceSink | None = None,
+    pre_finalized_by_rule: Mapping[str, tuple[ReducedRuleDecision, Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """按客户 wrapper 顺序交付 Canonical 结果。
 
@@ -139,25 +140,45 @@ def aggregate_luxian_0609_results(
                 result_by_rule.setdefault(key, []).append(dict(item))
 
     decisions = gate_decisions or {}
+    pre_finalized = (
+        pre_finalized_by_rule
+        if (
+            pre_finalized_by_rule
+            and delivery_mode == CANONICAL_RESULT_DELIVERY_MODE
+            and decision_trace_sink is None
+        )
+        else {}
+    )
     customer_results: list[dict[str, Any]] = []
     for wrapper_id, wrapper in wrappers:
         reduced = reduced_by_rule.get(wrapper_id)
+        already_contract_verified = False
         try:
             if reduced is not None:
-                published = finalize_luxian_0609_reduced_customer_result(
-                    decision=reduced,
-                    raw_customer_display_facts=raw_display_facts_by_rule.get(wrapper_id),
-                    evidence_snapshot=(audit_context or {}).get("evidence_snapshot"),
-                    evidence_materials=(audit_context or {}).get("evidence_materials"),
-                    trace_sink=decision_trace_sink,
-                )
+                cached = pre_finalized.get(wrapper_id)
+                if cached is not None and cached[0] == reduced:
+                    # 实时预览已按相同 ReducedRuleDecision 完成 Finalizer 与交付合同校验，
+                    # 终态聚合直接复用以避免整例第二遍重复渲染、深拷贝与合同校验。
+                    reused = dict(cached[1])
+                    if isinstance(reused.get("metadata"), dict):
+                        reused["metadata"] = dict(reused["metadata"])
+                    published = reused
+                    already_contract_verified = True
+                else:
+                    published = finalize_luxian_0609_reduced_customer_result(
+                        decision=reduced,
+                        raw_customer_display_facts=raw_display_facts_by_rule.get(wrapper_id),
+                        evidence_snapshot=(audit_context or {}).get("evidence_snapshot"),
+                        evidence_materials=(audit_context or {}).get("evidence_materials"),
+                        trace_sink=decision_trace_sink,
+                    )
             elif delivery_mode == CANONICAL_RESULT_DELIVERY_MODE:
                 canonical = canonical_by_rule.get(wrapper_id)
-                published = (
-                    canonical
-                    if canonical is not None
-                    else finalize_luxian_0609_missing_decision_result(wrapper=wrapper)
-                )
+                if canonical is not None:
+                    published = canonical
+                else:
+                    published = finalize_luxian_0609_missing_decision_result(wrapper=wrapper)
+                    already_contract_verified = True
             else:
                 published = adapt_luxian_0609_legacy_customer_result(
                     wrapper=wrapper,
@@ -181,9 +202,10 @@ def aggregate_luxian_0609_results(
                 wrapper=wrapper,
                 reason_code=CUSTOMER_RESULT_CONTRACT_VIOLATION,
             )
+            already_contract_verified = True
         customer_results.append(
             enforce_luxian_0609_customer_result_contract(published, wrapper=wrapper)
-            if delivery_mode == CANONICAL_RESULT_DELIVERY_MODE
+            if delivery_mode == CANONICAL_RESULT_DELIVERY_MODE and not already_contract_verified
             else published
         )
     return customer_results

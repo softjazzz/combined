@@ -129,7 +129,16 @@ def _family_outcome_decisions(outcome, snapshot, typed_rule_ids):
     return decisions
 
 
-def _published_family_results(*, outcome, snapshot, materials, wrapper_rules, typed_rule_ids, delivery_mode):
+def _published_family_results(
+    *,
+    outcome,
+    snapshot,
+    materials,
+    wrapper_rules,
+    typed_rule_ids,
+    delivery_mode,
+    pre_finalized_sink: dict[str, tuple[ReducedRuleDecision, dict[str, Any]]] | None = None,
+):
     """实时与最终汇总复用同一Binding/Finalizer，不从族原始输出另造结论。"""
     rule_ids = outcome.selected_rule_ids
     typed_ids = tuple(rule_id for rule_id in rule_ids if rule_id in typed_rule_ids)
@@ -141,9 +150,9 @@ def _published_family_results(*, outcome, snapshot, materials, wrapper_rules, ty
     envelope = outcome.envelope
     context = Luxian0609ExecutionContext(
         enabled=True, wrapper_rules=[r for r in wrapper_rules if r.get("rule_id") in rule_ids],
-        native_results=deepcopy([r for r in envelope.results if r.get("rule_id") not in typed_ids]),
+        native_results=[dict(r) for r in envelope.results if r.get("rule_id") not in typed_ids],
         evidence_snapshot=snapshot, evidence_materials=materials, reduced_decisions=reduced,
-        customer_display_facts=deepcopy(envelope.customer_display_facts),
+        customer_display_facts=envelope.customer_display_facts,
         native_usage_attributions=(_build_execution_usage_attribution(
             executor_key=outcome.executor_key, rule_ids=rule_ids, execution=envelope,
         ),), delivery_mode=delivery_mode,
@@ -151,8 +160,73 @@ def _published_family_results(*, outcome, snapshot, materials, wrapper_rules, ty
     published = aggregate_luxian_0609_orchestrated_results(
         orchestrated={"results": []}, context=context, visit_id="", model_name="", evidence_payload=None,
     )
+    if pre_finalized_sink is not None and delivery_mode == CANONICAL_RESULT_DELIVERY_MODE:
+        reduced_by_id = {item.rule_id: item for item in reduced}
+        for row in published["results"]:
+            rid = str(row.get("rule_id") or row.get("rule_code") or "").strip().upper()
+            if rid in reduced_by_id:
+                pre_finalized_sink[rid] = (reduced_by_id[rid], row)
     return [row for row in published["results"]
             if row.get("status") not in {"technical_error", "uncertain"}]
+
+
+async def _execute_legacy_sequential_native_batches(
+    *,
+    package_plan: Luxian0609PackagePlan,
+    resources: LegacyFamilyExecutionResources,
+    functions: LegacyNativeExecutorFunctions,
+    wrapper_rules: Sequence[dict[str, Any]],
+    typed_decision_rule_ids: tuple[str, ...],
+    evidence_snapshot: Luxian0609EvidenceSnapshot | None,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None,
+    evidence_snapshot_build_failed: bool,
+    native_results: list[dict[str, Any]],
+    native_rule_decisions: list[RuleDecision],
+    native_customer_display_facts: list[tuple[str, Mapping[str, Any]]],
+    native_diagnostic_semantic_snapshots: list[tuple[str, Mapping[str, Any]]],
+    native_usage_attributions: list[FamilyUsageAttribution],
+    native_usage_unknown_executor_keys: list[str],
+) -> None:
+    """历史兼容辅助：仅当 LUXIAN_0609_UNIFIED_ENGINE_ENABLED=False 时按旧顺序分派原生族。"""
+    calls = NativeFamilyCalls(resources, functions, wrapper_rules, frozenset(typed_decision_rule_ids))
+    batches = dict(package_plan.native_executor_batches)
+    for key in LEGACY_NATIVE_EXECUTION_ORDER:
+        ids = batches.get(key)
+        if not ids:
+            continue
+        if key == EXTENDED_DOCUMENT_EXECUTOR_KEY and (evidence_snapshot is None or evidence_materials is None):
+            native_results.extend(build_family_technical_envelope(
+                expected_rule_ids=ids,
+                reason_code=("evidence_snapshot_build_failed" if evidence_snapshot_build_failed
+                             else "extended_document_evidence_unavailable"),
+            ).results)
+            continue
+        execution = calls.invoke(key, ids, unified=False)
+        if inspect.isawaitable(execution):
+            execution = await execution
+        native_usage_attributions.append(
+            _build_execution_usage_attribution(executor_key=key, rule_ids=ids, execution=execution)
+        )
+        if key == EXECUTOR_SURGERY_MDT:
+            native_results.append(execution.result)
+            continue
+        if key == EXECUTOR_SURGERY_PRESENCE:
+            if tuple(str(item.get("rule_id") or "") for item in execution.results) != ids:
+                native_results.extend(build_luxian_0609_native_technical_results(
+                    ids, reason_code="native_result_incomplete",
+                ).results)
+                continue
+        elif key == BASIC_TIMELINESS_EXECUTOR_KEY:
+            if not getattr(execution, "usage_observation_complete", True):
+                native_usage_unknown_executor_keys.append(key)
+        elif key == CONSULTATION_EXECUTOR_KEY:
+            snapshot = getattr(execution, "diagnostic_semantic_snapshot", None)
+            if isinstance(snapshot, Mapping):
+                native_diagnostic_semantic_snapshots.extend((rid, snapshot) for rid in ids)
+        elif key == EXTENDED_DOCUMENT_EXECUTOR_KEY:
+            native_rule_decisions.extend(execution.decisions)
+        native_results.extend(execution.results)
+        native_customer_display_facts.extend(getattr(execution, "customer_display_facts", ()))
 
 
 @dataclass
@@ -183,6 +257,7 @@ class Luxian0609ExecutionContext:
     unified_engine_used: bool = False
     reduced_decisions: tuple[ReducedRuleDecision, ...] = ()
     customer_display_facts: tuple[tuple[str, Mapping[str, Any]], ...] = ()
+    pre_finalized_by_rule: dict[str, tuple[ReducedRuleDecision, dict[str, Any]]] = field(default_factory=dict)
     diagnostic_semantic_snapshots: tuple[tuple[str, Mapping[str, Any]], ...] = ()
     treatment_order_consistency_shadow: Mapping[str, Any] | None = None
     implant_information_shadow: Mapping[str, Any] | None = None
@@ -467,6 +542,7 @@ async def prepare_luxian_0609_execution(
     native_customer_display_facts: list[tuple[str, Mapping[str, Any]]] = []
     native_diagnostic_semantic_snapshots: list[tuple[str, Mapping[str, Any]]] = []
     reduced_decisions: tuple[ReducedRuleDecision, ...] = ()
+    pre_finalized_by_rule: dict[str, tuple[ReducedRuleDecision, dict[str, Any]]] = {}
     if (
         unified_engine_enabled
         and evidence_snapshot is None
@@ -538,6 +614,7 @@ async def prepare_luxian_0609_execution(
                     delivery_mode=(CANONICAL_RESULT_DELIVERY_MODE
                         if getattr(settings, "LUXIAN_0609_MAINLINE_RULE_DECISION_ENABLED", False)
                         else "legacy_compatible"),
+                    pre_finalized_sink=pre_finalized_by_rule,
                 )
                 if rows:
                     sink(outcome.executor_key, rows)
@@ -652,46 +729,23 @@ async def prepare_luxian_0609_execution(
             not in typed_decision_rule_id_set
         ]
     if not unified_engine_used and package_plan.native_executor_batches:
-        # 旧入口沿用原顺序与调用参数，只分派已选规则族，不重复按族扫描执行计划。
-        calls = NativeFamilyCalls(resources, functions, wrapper_rules, frozenset(typed_decision_rule_ids))
-        batches = dict(package_plan.native_executor_batches)
-        for key in LEGACY_NATIVE_EXECUTION_ORDER:
-            ids = batches.get(key)
-            if not ids:
-                continue
-            if key == EXTENDED_DOCUMENT_EXECUTOR_KEY and (evidence_snapshot is None or evidence_materials is None):
-                native_results.extend(build_family_technical_envelope(
-                    expected_rule_ids=ids,
-                    reason_code=("evidence_snapshot_build_failed" if evidence_snapshot_build_failed
-                                 else "extended_document_evidence_unavailable"),
-                ).results)
-                continue
-            execution = calls.invoke(key, ids, unified=False)
-            if inspect.isawaitable(execution):
-                execution = await execution
-            native_usage_attributions.append(
-                _build_execution_usage_attribution(executor_key=key, rule_ids=ids, execution=execution)
-            )
-            if key == EXECUTOR_SURGERY_MDT:
-                native_results.append(execution.result)
-                continue
-            if key == EXECUTOR_SURGERY_PRESENCE:
-                if tuple(str(item.get("rule_id") or "") for item in execution.results) != ids:
-                    native_results.extend(build_luxian_0609_native_technical_results(
-                        ids, reason_code="native_result_incomplete",
-                    ).results)
-                    continue
-            elif key == BASIC_TIMELINESS_EXECUTOR_KEY:
-                if not getattr(execution, "usage_observation_complete", True):
-                    native_usage_unknown_executor_keys.append(key)
-            elif key == CONSULTATION_EXECUTOR_KEY:
-                snapshot = getattr(execution, "diagnostic_semantic_snapshot", None)
-                if isinstance(snapshot, Mapping):
-                    native_diagnostic_semantic_snapshots.extend((rid, snapshot) for rid in ids)
-            elif key == EXTENDED_DOCUMENT_EXECUTOR_KEY:
-                native_rule_decisions.extend(execution.decisions)
-            native_results.extend(execution.results)
-            native_customer_display_facts.extend(getattr(execution, "customer_display_facts", ()))
+        # 历史兼容入口已抽离至独立辅助函数，主链仅在关闭统一引擎开关时委托调用。
+        await _execute_legacy_sequential_native_batches(
+            package_plan=package_plan,
+            resources=resources,
+            functions=functions,
+            wrapper_rules=wrapper_rules,
+            typed_decision_rule_ids=typed_decision_rule_ids,
+            evidence_snapshot=evidence_snapshot,
+            evidence_materials=evidence_materials,
+            evidence_snapshot_build_failed=evidence_snapshot_build_failed,
+            native_results=native_results,
+            native_rule_decisions=native_rule_decisions,
+            native_customer_display_facts=native_customer_display_facts,
+            native_diagnostic_semantic_snapshots=native_diagnostic_semantic_snapshots,
+            native_usage_attributions=native_usage_attributions,
+            native_usage_unknown_executor_keys=native_usage_unknown_executor_keys,
+        )
     native_results.extend(phase_not_executed_results)
     if native_results:
         native_result_by_rule_id = {
@@ -807,6 +861,7 @@ async def prepare_luxian_0609_execution(
         unified_engine_used=unified_engine_used,
         reduced_decisions=reduced_decisions,
         customer_display_facts=tuple(native_customer_display_facts),
+        pre_finalized_by_rule=pre_finalized_by_rule,
         diagnostic_semantic_snapshots=tuple(native_diagnostic_semantic_snapshots),
         treatment_order_consistency_shadow=treatment_order_consistency_shadow,
         implant_information_shadow=implant_information_shadow,
@@ -923,6 +978,7 @@ def aggregate_luxian_0609_orchestrated_results(
         delivery_mode=context.delivery_mode,
         customer_display_facts=context.customer_display_facts,
         decision_trace_sink=decision_trace_sink,
+        pre_finalized_by_rule=context.pre_finalized_by_rule,
     )
     semantic_snapshots = {
         rule_id: snapshot

@@ -88,6 +88,25 @@ _ANTIMICROBIAL_REASON_RULES = frozenset({
     "LX0609-05-01-02",
     "LX0609-05-01-05",
 })
+_ANTIMICROBIAL_DAILY_RULES = frozenset({
+    "LX0609-05-01-02",
+    "LX0609-05-01-03",
+    "LX0609-05-01-05",
+})
+_ANTIMICROBIAL_SENIOR_CONSULT_RULES = frozenset({
+    "LX0609-05-01-02",
+    "LX0609-05-01-03",
+    "LX0609-05-01-05",
+    "LX0609-05-01-06",
+})
+_ANTIMICROBIAL_LAB_RULES = frozenset({
+    "LX0609-05-01-02",
+    "LX0609-05-01-04",
+    "LX0609-05-01-05",
+})
+_ANTIMICROBIAL_NONDRUG_RULES = frozenset({
+    "LX0609-05-01-04",
+})
 
 # 058（05-01-06）业务基线：紧急越级使用特殊级抗菌药须在 24 小时内补办专家会诊/查房。
 # 用户口径（2026-10-17）：启用前或启用后 24 小时内有可关联的专家支持即合规，指征不单独核对。
@@ -776,45 +795,76 @@ async def execute_antimicrobial_family(
         antimicrobial_horizon_datetime or antimicrobial_horizon_date
     )
 
-    registration_rows, _registration_error = _source_rows(
-        evidence_materials, "inpat_registration", cache=source_cache
+    # 仅按本轮实际选中的抗菌药规则读取所需来源，避免仅跑单条规则（如 05-01-04）时预读无关表。
+    need_reason_sources = bool(_ANTIMICROBIAL_REASON_RULES.intersection(selected_set))
+    need_daily_sources = bool(_ANTIMICROBIAL_DAILY_RULES.intersection(selected_set))
+    need_senior_consult_sources = bool(
+        _ANTIMICROBIAL_SENIOR_CONSULT_RULES.intersection(selected_set)
+    )
+    need_lab_sources = bool(_ANTIMICROBIAL_LAB_RULES.intersection(selected_set))
+    need_nondrug_sources = bool(_ANTIMICROBIAL_NONDRUG_RULES.intersection(selected_set))
+
+    registration_rows, _registration_error = (
+        _source_rows(evidence_materials, "inpat_registration", cache=source_cache)
+        if need_reason_sources
+        else ((), "")
     )
     drug_order_rows, drug_order_error = _source_rows(
         evidence_materials, "inpat_drug_order", cache=source_cache
     )
-    daily_rows, daily_error = _source_rows(
-        evidence_materials, "daily_course_record", cache=source_cache
+    daily_rows, daily_error = (
+        _source_rows(evidence_materials, "daily_course_record", cache=source_cache)
+        if need_daily_sources
+        else ((), "")
     )
-    daily_scope_complete = evidence_materials.permits_absence("daily_course_record")
-    senior_rows, senior_error = _source_rows(
-        evidence_materials, "senior_course_record", cache=source_cache
+    daily_scope_complete = (
+        evidence_materials.permits_absence("daily_course_record")
+        if need_daily_sources
+        else False
     )
-    consultation_rows, consultation_error = _source_rows(
-        evidence_materials, "consultation_record", cache=source_cache
+    senior_rows, senior_error = (
+        _source_rows(evidence_materials, "senior_course_record", cache=source_cache)
+        if need_senior_consult_sources
+        else ((), "")
     )
-    surgery_record_rows, _surgery_record_error = _source_rows(
-        evidence_materials, "surgery_record", cache=source_cache
+    consultation_rows, consultation_error = (
+        _source_rows(evidence_materials, "consultation_record", cache=source_cache)
+        if need_senior_consult_sources
+        else ((), "")
     )
-    transfer_in_rows, transfer_in_error = _source_rows(
-        evidence_materials, "transfer_in_record", cache=source_cache
+    surgery_record_rows, _surgery_record_error = (
+        _source_rows(evidence_materials, "surgery_record", cache=source_cache)
+        if need_reason_sources
+        else ((), "")
     )
-    nondrug_order_rows, _nondrug_order_error = _source_rows(
-        evidence_materials, "inpat_nondrug_order", cache=source_cache
+    transfer_in_rows, transfer_in_error = (
+        _source_rows(evidence_materials, "transfer_in_record", cache=source_cache)
+        if need_reason_sources
+        else ((), "")
     )
-    lab_item_rows, lab_item_error = _source_rows(
-        evidence_materials, "labtest_item_report", cache=source_cache
+    nondrug_order_rows, _nondrug_order_error = (
+        _source_rows(evidence_materials, "inpat_nondrug_order", cache=source_cache)
+        if need_nondrug_sources
+        else ((), "")
     )
-    lab_master_rows, lab_master_error = _source_rows(
-        evidence_materials, "labtest_master", cache=source_cache
+    lab_item_rows, lab_item_error = (
+        _source_rows(evidence_materials, "labtest_item_report", cache=source_cache)
+        if need_lab_sources
+        else ((), "")
+    )
+    lab_master_rows, lab_master_error = (
+        _source_rows(evidence_materials, "labtest_master", cache=source_cache)
+        if need_lab_sources
+        else ((), "")
     )
     anesthesia_record_rows, _anesthesia_record_error = (
         _source_rows(evidence_materials, "anesthesia_record", cache=source_cache)
-        if _ANTIMICROBIAL_REASON_RULES.intersection(selected_set)
+        if need_reason_sources
         else ((), "")
     )
     first_course_rows, first_course_error = (
         _source_rows(evidence_materials, "first_course_record", cache=source_cache)
-        if _ANTIMICROBIAL_REASON_RULES.intersection(selected_set)
+        if need_reason_sources
         else ((), "")
     )
 
@@ -1525,26 +1575,6 @@ async def execute_antimicrobial_family(
                 if outcome[2] is not None:
                     display.append((rule_id, outcome[2]))
                 selected_antimicrobial_evidence_rows.extend(outcome[3])
-            else:
-                used_names = _antimicrobial_names_in_rows(antimicrobial_orders)
-                complete = bool(used_names) and all(
-                    _has_any_text(course_rows, (name,)) for name in used_names
-                )
-                final_state = "compliant" if complete else "non_compliant"
-                reason_code = "requirement_satisfied" if complete else "requirement_violated"
-                display.append((rule_id, {
-                    (
-                        "verification_kind"
-                        if complete
-                        else "failure_kind"
-                    ): (
-                        "antimicrobial_course_documentation_complete"
-                        if complete
-                        else "antimicrobial_course_documentation_missing"
-                    ),
-                    "antimicrobials": list(used_names),
-                    "course_documented": complete,
-                }))
             antimicrobial_document_refs = _antimicrobial_document_refs(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
