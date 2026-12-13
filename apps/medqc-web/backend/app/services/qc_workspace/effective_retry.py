@@ -170,8 +170,11 @@ def resolve_current(session, table, root_row, *, decode, committing=None):
 
     rows = [root_row]
     attempts = []
+    root = None
+    recovered = 0
+    interrupted = None
     pending = None
-    while rows[-1]["status"] == "failed" and len(rows) < 64:
+    while len(rows) < 64 and (rows[-1]["status"] == "failed" or len(rows) > 1):
         successor = lookup(retry_successor_id(rows[-1]))
         if successor is None:
             break
@@ -187,23 +190,37 @@ def resolve_current(session, table, root_row, *, decode, committing=None):
         if (summary.get("execution_status") != expected or summary.get("execution_error")
                 or child["status"] != ("completed" if expected == "completed" else "failed")
                 or not (child["items"] or child["failed_records"])):
+            # 已终止且没有交付资格的轮次只参与身份链。它不能贡献预览，
+            # 也不能占住手动补跑的入口。运行中的任务仍返回原后继。
+            if child["status"] == "canceled" or (child["status"] == "failed" and
+                    (summary.get("execution_error") or not (child["items"] or child["failed_records"]))):
+                interrupted = child
+                rows.append(successor)
+                continue
             pending = child
             break
+        root = root or decode(dict(root_row))
         rows.append(successor)
+        interrupted = None
         attempts.append(child)
+        recovered += len(child["items"])
+        if not child["failed_records"] and recovered >= len(root["failed_records"]):
+            break
         if committing == child["id"]:
             break
-    if committing and committing != rows[-1]["id"]:
+    if committing and (interrupted or committing != rows[-1]["id"]):
         raise ValueError("retry_result_chain_invalid")
     if len(rows) == 1 and not pending:
         return None
     origin = resolve_material_job_id(successor if pending else rows[-1], lookup)
-    attempts.insert(0, decode(dict(root_row)))
+    attempts.insert(0, root or decode(dict(root_row)))
     if len(rows) > 1 and not isinstance((attempts[0]["summary"] or {}).get("rule_results"), list):
         return None
-    current = effective_batch(attempts, material_job_id=origin) if len(rows) > 1 else attempts[0]
-    if pending:
-        _pending_plan(current, pending)
+    current = effective_batch(attempts, material_job_id=origin) if len(attempts) > 1 else attempts[0]
+    if interrupted:
+        current["_interrupted_retry_id"] = interrupted["id"]
+    if pending or interrupted:
+        _pending_plan(current, pending or interrupted)
     return current
 
 

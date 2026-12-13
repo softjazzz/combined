@@ -303,12 +303,21 @@ def _active_and_paused():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["single", "active"])
-async def test_native_scope(batch, http, scope):
+async def test_native_scope(batch, http, scope, monkeypatch):
+    assembled = []
+    assemble = materials.assembly._assemble_scene_bundle
+
+    def capture(**kwargs):
+        assembled.append(CaseRef(kwargs["institute_id"], kwargs["patient_id"], kwargs["visit_id"]))
+        return assemble(**kwargs)
+
     rules = RULES[:1]
     if scope == "active":
         rules, _ = _active_and_paused()
     batch.seed(rules=rules)
+    monkeypatch.setattr(materials.assembly, "_assemble_scene_bundle", capture)
     await batch.run()
+    assert assembled == [REF]
     assert batch.calls == [(REF.visit_id, tuple(rules))]
     assert [e["result_count"] for e in batch.envelopes()] == [len(rules)]
     async with http:
@@ -468,8 +477,13 @@ async def test_exhausted_automatic_retry_preserves_successes(batch, http):
         assert summary["execution_status"] == "partial_failed"
         assert summary["automatic_failed_rule_retry"]["status"] == "exhausted"
         assert summary["automatic_failed_rule_retry"]["completed_attempts"] == 3
-    assert not batch.latest()["is_complete"]
-    assert not batch.envelopes()
+        assert not batch.latest()["is_complete"]
+        assert not batch.envelopes()
+        manual = batch.service.retry_batch_job(job_id="root", created_by="owner")
+        assert manual["status"] == "queued"
+        await batch.run(manual["id"])
+        assert [r for _, r in batch.calls] == [RULES] + [RULES[-1:]] * 4
+        await _assert_current_views(http, 3)
 
 
 @pytest.mark.asyncio
@@ -843,3 +857,74 @@ async def test_rollback_does_not_promote_uncommitted_preview(batch, http, increm
             assert root["status"] == "failed" and root["summary"]["failed_rule_count"] == 1
             for view in (latest, root):
                 assert [i["rule_id"] for i in view["items"]] == [RULES[0], RULES[2]]
+            manual = batch.service.retry_batch_job(job_id="root", created_by="owner")
+            assert manual["status"] == "queued" and manual["id"] not in {"root", attempt}
+            await batch.run(manual["id"])
+            assert [rules for _, rules in batch.calls] == [RULES, RULES[1:2], RULES[1:2]]
+            assert [e["result_count"] for e in batch.envelopes() if e["job_id"] == "root"] == [3]
+            await _assert_current_views(http, 3)
+            original = await _data(http, f"batch-jobs/{attempt}")
+            assert original["status"] == "failed" and not original["items"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separate_cases", [False, True])
+async def test_mixed_retry_manual_after_automatic_subset(batch, http, separate_cases):
+    a, b, c = RULES
+    target = OTHER if separate_cases else REF
+    cases = (REF, OTHER) if separate_cases else (REF,)
+    batch.seed(refs=cases)
+    batch.faults[REF.visit_id] = {1: {b: "model_transport_error"}}
+    batch.faults.setdefault(target.visit_id, {1: {}})[1][c] = "model_invalid_output"
+    await batch.run()
+    root, auto = batch.jobs()
+    assert auto["status"] == "completed"
+    calls = [(r.visit_id, RULES) for r in cases] + [(REF.visit_id, (b,))]
+    assert batch.calls == calls
+    async with http:
+        before = await _data(http, "batch-jobs/root")
+        assert before["status"] == "failed"
+        assert before["summary"]["executable_result_count"] == 3 * len(cases) - 1
+        assert before["summary"]["failed_rule_count"] == 1
+        assert [i["rule_id"] for i in batch.latest(target)["items"]] == [a, b]
+        if separate_cases:
+            await _ready_record(http, REF, RULES)
+        # 已成功的自动补跑子集不能占用唯一后继 ID，挡住其他规则的手动补跑。
+        with pytest.raises(ValueError, match="请从原任务补跑剩余失败规则"):
+            batch.service.retry_batch_job(job_id=auto["id"], created_by="owner")
+        assert len(batch.jobs()) == 2
+        manual = batch.service.retry_batch_job(job_id=root["id"], created_by="owner")
+        assert manual["status"] == "queued"
+        assert manual["id"] not in {root["id"], auto["id"]}
+        duplicate = batch.service.retry_batch_job(job_id=root["id"], created_by="owner")
+        assert duplicate["id"] == manual["id"]
+        await batch.run(manual["id"])
+        assert batch.calls == calls + [(target.visit_id, (c,))]
+        await _complete_batch(http, cases=cases)
+        for case in cases:
+            await _ready_record(http, case, RULES)
+    assert [e["result_count"] for e in batch.envelopes() if e["job_id"] == "root"] == [3] * len(cases)
+    assert [len(json.loads(j["items_json"])) for j in batch.jobs()] == [3 * len(cases) - 2, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_canceled_retry_requires_explicit_root_request(batch, http):
+    batch.seed()
+    batch.faults[REF.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run()
+    service = batch.service
+    first = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    assert service.cancel_batch_job(job_id=first, created_by="owner")["status"] == "canceled"
+    await batch.run(first)
+    assert len(batch.jobs()) == 2
+    assert batch.calls == [(REF.visit_id, RULES)]
+    assert not batch.latest()["is_complete"]
+    assert not batch.envelopes()
+
+    resumed = service.retry_batch_job(job_id="root", created_by="owner")
+    assert resumed["status"] == "queued" and resumed["id"] not in {"root", first}
+    await batch.run(resumed["id"])
+    assert batch.calls == [(REF.visit_id, RULES), (REF.visit_id, RULES[1:2])]
+    assert service.get_batch_job_attempt(job_id=first)["status"] == "canceled"
+    async with http:
+        await _assert_current_views(http, 3)

@@ -6430,6 +6430,26 @@ class CustomQCWorkspaceService:
             candidate = session.execute(select(self._batch_job_table).where(
                 self._batch_job_table.c.id == candidate_id)).mappings().first()
             return dict(candidate) if candidate is not None else None
+        if (not automatic and current["status"] == "completed"
+                and current["filters"].get("retry_lineage") and current["filters"].get(FAILED_RULE_RETRY_FILTER_KEY)):
+            raise ValueError("请从原任务补跑剩余失败规则，已成功子集不能再次执行")
+        continuation = None
+        if not automatic and retry_scope_result and not current["filters"].get("retry_lineage"):
+            from .qc_workspace.effective_retry import resolve_current
+            effective = resolve_current(session, self._batch_job_table, row, decode=_row_to_batch_job)
+            if effective and (effective.get("_interrupted_retry_id") or effective.get("_verified_retry_ids")) and effective["failed_records"]:
+                # 自动补跑可能只恢复了可自动重试的子集。手动按根任务剩余失败重建范围，
+                # 仍使用末次尝试的确定性后继 ID，重复请求只会取回同一后继。
+                row = lookup_material_job(effective.get("_interrupted_retry_id") or effective["_verified_retry_ids"][-1])
+                tail = _safe_json_loads(row["filters_json"], {})
+                if qc_dispatch_mode_from_filters(tail) != qc_dispatch_mode_from_filters(current["filters"]):
+                    raise ValueError("retry_dispatch_mismatch")
+                continuation = tail["retry_lineage"]
+                source_attempt = tail.get(LX0609_ATTEMPT_FILTER_KEY) or ""
+                retry_scope_result = build_failed_rule_retry_scope(effective)
+                if not retry_scope_result:
+                    raise ValueError("retry_result_scope_mismatch")
+                retry_scope_result[0]["attempt"] = continuation["attempt"] + 1
         material_job_id = resolve_material_job_id(row, lookup_material_job)
         source_id = str(row["id"])
         source_hash = hashlib.sha256(str(row["filters_json"]).encode("utf-8")).hexdigest()
@@ -6442,8 +6462,7 @@ class CustomQCWorkspaceService:
                 raise ValueError("retry_identity_owner_mismatch")
             return {**_row_to_batch_job(dict(existing)), "idempotency_reused": True}
         filters = dict(current["filters"])
-        previous = filters.get("retry_lineage")
-        previous = previous or {}
+        previous = continuation or filters.get("retry_lineage") or {}
         lineage = {
             "schema_version": "qc-retry-lineage-v1",
             "source_job_id": source_id,
@@ -6454,6 +6473,8 @@ class CustomQCWorkspaceService:
             "attempt": max(0, _to_int(previous.get("attempt"))) + 1,
             "trigger": "automatic" if automatic else "manual",
         }
+        if continuation:
+            lineage["scope_job_id"] = current["id"]
         filters["retry_lineage"] = lineage
         filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
         filters.pop(LX0609_LEASE_FILTER_KEY, None)

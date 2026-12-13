@@ -109,8 +109,15 @@ def resolve_material_job_id(job: Mapping, lookup: Callable[[str], Mapping | None
             if (job_id != expected_id or lineage.get("source_filters_sha256") != digest
                     or lineage.get("source_attempt") != (source_filters.get("_lx0609_attempt_id") or "")):
                 raise MaterialLineageError("retry_lineage_identity_mismatch")
-            _same_scope(current, filters, source, source_filters)
             origin = resolve(source)
+            if "scope_job_id" in lineage:
+                # 手动继续部分自动补跑：后继身份仍绑定前一轮，获准材料范围取已验证根任务。
+                if (lineage["scope_job_id"] != origin.root_job_id or lineage.get("trigger") != "manual"
+                        or not filters.get("failed_rule_retry") or not source_filters.get("failed_rule_retry")):
+                    raise MaterialLineageError("retry_lineage_identity_mismatch")
+                source = load(origin.root_job_id)
+                source_filters, _ = _filters(source)
+            _same_scope(current, filters, source, source_filters)
             if (lineage.get("root_job_id") != origin.root_job_id
                     or lineage.get("material_job_id") != origin.material_job_id
                     or type(lineage.get("attempt")) is not int or lineage["attempt"] != origin.attempt + 1):

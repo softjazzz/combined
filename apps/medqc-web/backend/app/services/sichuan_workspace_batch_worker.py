@@ -2563,7 +2563,7 @@ async def _run_batch_attempt(
                 last_live_flush["result"] = now
                 progress_writer.submit(live_payload, coalesce=True)
 
-        async def _evaluate_single_record_impl(record: Dict[str, Any]) -> Dict[str, Any]:
+        async def _evaluate_single_record_impl(record: Dict[str, Any], *, prepared=None) -> Dict[str, Any]:
             _raise_if_cancelled()
             record_id = str(record.get("record_id") or record.get("visit_id") or "").strip()
             visit_id = str(record.get("visit_id") or record_id).strip()
@@ -2928,6 +2928,17 @@ async def _run_batch_attempt(
                         )
                         for scene in candidate_scenes:
                             attempted_bundle_scenes.append(scene)
+                            if prepared and prepared[0] == scene:
+                                # 仅复用本次协程、同场景且同冻结指纹的投影，避免二次组装和缓存写入。
+                                from .case_material_snapshot import current as current_material
+                                snapshot = current_material()
+                                candidate = prepared[1]
+                                if (snapshot and snapshot.get("fingerprint")
+                                        and CaseRef.from_mapping(candidate) == record_ref
+                                        and candidate.get("structured_context", {}).get("case_material_fingerprint") == snapshot["fingerprint"]):
+                                    bundle_payload = candidate
+                                    bundle_scene = scene
+                                    break
                             try:
                                 bundle_payload = load_running_final_bundle(
                                     scene=scene,
@@ -2943,15 +2954,16 @@ async def _run_batch_attempt(
                     used_bundle_path = bundle_payload is not None
                     if not used_bundle_path and institute_id and patient_id and visit_id:
                         bundle_fallback_reason = "未加载到 running/final bundle，回退 medical_text + timeline_missing"
-                    evidence_payload = build_programmatic_evidence_payload(
+                    run_shadow = rule_set_key == LUXIAN_0609_RULE_SET_KEY and bool(
+                        getattr(settings, "LUXIAN_0609_RUNTIME_SHADOW_ENABLED", False)
+                    )
+                    # 原生执行器内部按规则构建证据。这里只为程序模式或影子对照装配。
+                    native_prepared = prepared is not None and bundle_payload is prepared[1]
+                    evidence_payload = {} if native_prepared and not run_shadow else build_programmatic_evidence_payload(
                         bundle=bundle_payload,
                         medical_text=str(record.get("medical_text") or ""),
                     )
-                    if (
-                        rule_set_key == LUXIAN_0609_RULE_SET_KEY
-                        and bool(getattr(settings, "LUXIAN_0609_RUNTIME_SHADOW_ENABLED", False))
-                    ):
-                        # 当前 router 没有查询四态和结构化事实真值；只附加安全影子摘要。
+                    if run_shadow:
                         runtime_shadow_summary = run_luxian_0609_runtime_shadow(
                             visit_ref=visit_id,
                             selected_rule_ids=filters.get("selected_rule_ids", ()),
@@ -4042,7 +4054,9 @@ async def _run_batch_attempt(
                                             from .material_admission import report_projection_failure
                                             code = report_projection_failure(error, logger)
                                             return _material_failed_record(record, identity, code, stage="projection")
-                                    result = await _evaluate_single_record_impl(record)
+                                    result = await _evaluate_single_record_impl(
+                                        record, prepared=(scene, inputs) if frozen is not None and native_direct_enabled else None,
+                                    )
                                     if frozen is not None:
                                         result["case_material_fingerprint"] = frozen["fingerprint"]
                             result["_live_case"] = (institute_id, patient_id, visit_id)
