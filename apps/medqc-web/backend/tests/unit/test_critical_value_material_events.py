@@ -429,3 +429,35 @@ async def test_disposition_date_must_belong_to_action_timestamp(before, after, e
         assert result["reason_code"] == "authoritative_time_missing"
     else:
         assert ev["interval_hours"] == (2 if expected == OK else 26)
+
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("sequence,expected", [
+    ("not_first", BAD), ("unknown", GAP), ("confirmed", GAP),
+])
+async def test_undated_action_does_not_override_proven_first_when_explicitly_subsequent(separate, sequence, expected):
+    from test_qc_poc_material_to_verdict import treatment
+
+    first = event("6月1日18:00首次有效处置，已补钾。", "6月1日18:00", "confirmed")
+    other = event({
+        "not_first": "6月2日16:00再次补钾。",
+        "unknown": "6月2日16:00已补钾。",
+        "confirmed": "6月2日16:00首次有效处置，已补钾。",
+    }[sequence], "16:00", sequence)
+    rows = material(other) if separate else material(first, other)
+    rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
+    if separate:
+        rows["crisis_value_record"].insert(0, treatment(18, first=True))
+    for reverse in [False, True]:
+        actions = [other] if separate else [first, other]
+        if reverse:
+            actions.reverse()
+        response = reply(("cv2" if separate else "cv1", actions))
+        client = _ScriptedFakeLlmClient([response], model=f"sibling-{sequence}-{reverse}-{separate}")
+        result = await exercise((TIME, HAS), rows, client)
+        assert result[TIME]["status"] == expected
+        assert result[HAS]["status"] == OK
+        item, = result[TIME]["customer_display_facts"]["event_results"]
+        if expected == BAD:
+            assert (item["outcome"], item["interval_hours"]) == ("overdue", 8)
+        else:
+            assert item["outcome"] == "authoritative_time_missing"

@@ -493,9 +493,15 @@ def _select_event_disposition_and_outcome(
     states = {d.execution_state for d in dispositions}
     if "technical_error" in states:
         return None, None, "extraction_failed"
-    if any(d.disposition_time is None for d in performed):
+    undated = [d for d in performed if d.disposition_time is None]
+    # 已定位的首次与明确为后续的处置职责不同。只有可能改变首次顺序的未定时动作才阻断。
+    if undated and not (
+        reviewing_material(rule_id)
+        and any(d.is_first_disposition for _, _, d in valid)
+        and all(d.first_disposition_state == "not_first" and not d.is_first_disposition for d in undated)
+    ):
         return None, None, "authoritative_time_missing"
-    if len(valid) < len(performed):
+    if len(valid) + len(undated) < len(performed):
         return None, None, "authoritative_time_conflict"
     if not valid:
         if presence:
