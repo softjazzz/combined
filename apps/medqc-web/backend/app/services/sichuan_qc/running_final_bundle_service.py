@@ -7,6 +7,7 @@ import sys
 from typing import Any, Callable, Dict, List, Optional
 
 from ...core.settings import Settings
+from ..material_review_poc import material_execution
 from ..effect_priority_qc import (
     BATCH_OUTPUT_MODE_FULL,
     DEFAULT_MAX_REFINE_CANDIDATES,
@@ -39,6 +40,7 @@ def _resolve_facade_module(host: Any) -> Any:
 
 
 @luxian_0609_privacy_scope
+@material_execution
 async def evaluate_running_final_bundle_input(
     host: Any,
     bundle: Dict[str, Any],

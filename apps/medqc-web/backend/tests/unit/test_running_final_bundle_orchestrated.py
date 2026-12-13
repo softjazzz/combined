@@ -101,6 +101,7 @@ async def test_service_facade_should_forward_running_final_bundle_options(monkey
         "evaluation_horizon_unavailable_reason": "none",
         "cancellation_check": cancellation_check,
         "execution_trace_sink": trace_sink,
+        "execution_concurrency": service._luxian_0609_execution_policy(),
     }
 
 

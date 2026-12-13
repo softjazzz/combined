@@ -11,7 +11,7 @@ from test_lx0609_evidence_first_060401 import (
     _fake_generate_response, _llm_json_doc, _ScriptedFakeLlmClient, _unknown_scope,
 )
 from app.services import case_material_snapshot
-from app.services.material_review_poc import offline_material_review
+from app.services.material_review_poc import material_review
 from app.services.luxian_0609.evidence_snapshot_provider import (
     SnapshotSourceRows, SourceEvidenceQueryError, build_luxian_0609_evidence_read_session,
 )
@@ -50,7 +50,7 @@ async def exercise(ids, rows, client=None, *, protocol=True, errors=(), truncate
         scopes["consultation_record"] = _unknown_scope(status="empty_unconfirmed", row_count=0)
     ctx = {"automatic_material": {"protocol": "cdm-auto-v1", "sources": scopes}}
     activation = case_material_snapshot.activate(ctx) if protocol else nullcontext()
-    with offline_material_review(), activation:
+    with material_review(), activation:
         session = build_luxian_0609_evidence_read_session(
             selected_rule_ids=ids, institute_id="I", patient_id="P", visit_id="V",
             source_schema="cdm", created_at="2026-06-05T12:00:00+08:00",
@@ -396,7 +396,7 @@ async def test_missing_query_error_truncation_and_legacy_isolation():
         assert (r["status"], r["reason_code"]) == (status, reason)
     from app.services.material_review_poc import reviewing_material
     assert not reviewing_material(TIME)
-    with pytest.raises(ValueError), offline_material_review():
+    with pytest.raises(ValueError), material_review():
         assert reviewing_material(TIME) and not reviewing_material("LX0609-06-04-03")
         raise ValueError("模拟任务异常退出")
     assert not reviewing_material(TIME)

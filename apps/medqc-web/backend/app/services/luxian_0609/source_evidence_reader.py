@@ -393,6 +393,9 @@ _NATIVE_SOURCE_FIELDS = {
         "modality",
         "document_id",
         "exam_id",
+        "exam_no",
+        "item_id",
+        "order_id",
         "description",
         "item_code",
         "item_name",
@@ -427,6 +430,10 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "labtest_item_report": (
         "labtest_subject",
+        "document_status",
+        "report_status",
+        "result_status",
+        "labtest_result_status",
         "document_id",
         "test_id",
         "test_no",
@@ -731,8 +738,10 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "crisis_value_record": (
         "document_id",
+        "document_status",
         "report_id",
         "test_id",
+        "disposition_time",
         "first_disposition_time",
         "is_first_disposition",
         "document_title",
@@ -859,7 +868,7 @@ _SNAPSHOT_SOURCE_FIELDS[EVALUATION_HORIZON_SOURCE_KEY] = (
     "row_ref",
 )
 _SNAPSHOT_SOURCE_FIELDS[ROUTINE_LAB_ITEM_SOURCE_KEY] = tuple(dict.fromkeys((
-    *_NATIVE_SOURCE_FIELDS["labtest_item_report"], "report_status", "document_status", "document_title",
+    *_NATIVE_SOURCE_FIELDS["labtest_item_report"], "document_title",
 )))
 _SNAPSHOT_SOURCE_FIELDS["inpat_nondrug_order"] = (
     "order_id",
@@ -2203,11 +2212,6 @@ def read_luxian_0609_snapshot_source_rows(
     approved_fields = _SNAPSHOT_SOURCE_FIELDS.get(normalized_source)
     if approved_fields is None:
         raise SourceEvidenceUnavailable()
-    if normalized_source == "crisis_value_record":
-        from app.services.material_review_poc import reviewing_material
-
-        if reviewing_material("LX0609-06-04-01"):
-            approved_fields = (*approved_fields, "disposition_time")
     trusted_schema = _case_source_schema(institute_id=institute_id, patient_id=patient_id,
         visit_id=visit_id, source_schema=source_schema)
     engine = bundle_assembly._source_engine(trusted_schema)
