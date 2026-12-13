@@ -98,8 +98,8 @@ export function reviewStatusOf(canonicalStatus: string): ReviewStatusKey {
   // 与服务端 paused_placeholder_count 一致，失败或未知状态仍单独展示。
   if (canonicalStatus === 'not_executed') return 'paused'
   if (canonicalStatus === 'data_gap') return 'data_gap'
-  if (canonicalStatus === 'compliant' || canonicalStatus === 'ai_suggested_compliant')
-    return 'compliant'
+  // AI 建议合规不得自动升级为确定合格，统一落入待复核/未完成判定分组。
+  if (canonicalStatus === 'compliant') return 'compliant'
   if (canonicalStatus === 'not_applicable') return 'not_applicable'
   return 'pending'
 }

@@ -3,7 +3,7 @@
 import json
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import MetaData, Table, and_, exists, inspect, select, update
+from sqlalchemy import MetaData, Table, and_, exists, inspect, or_, select, update
 
 from ..database import connection as db_connection
 from .defect_rectification_service import _effective_persistent_roles
@@ -56,6 +56,70 @@ def result_tables(session):
     )
 
 
+def _parse_json_dict(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _is_deliverable_job(job_row) -> tuple[bool, bool]:
+    """返回 (是否允许发布结果就绪通知, 是否为部分完成)。"""
+    status = str(job_row.get("status") or "").strip().lower()
+    if status == "completed":
+        return True, False
+    if status == "failed":
+        summary = _parse_json_dict(job_row.get("summary_json"))
+        if str(summary.get("execution_status") or "").strip().lower() == "partial_failed":
+            return True, True
+    return False, False
+
+
+def _collect_retry_lineage_job_ids(session, *, jobs, current_job_row, recipient_id) -> set[str]:
+    """沿 retry_lineage 收集同一拥有者的前序血缘任务 ID（不含当前任务）。"""
+    current_job_id = str(current_job_row.get("id") or "").strip()
+    filters = _parse_json_dict(current_job_row.get("filters_json"))
+    lineage = filters.get("retry_lineage")
+    if not isinstance(lineage, dict):
+        return set()
+    root_job_id = str(lineage.get("root_job_id") or "").strip()
+    source_job_id = str(lineage.get("source_job_id") or "").strip()
+    if not root_job_id and not source_job_id:
+        return set()
+    queue = [jid for jid in (source_job_id, root_job_id) if jid and jid != current_job_id]
+    visited = {current_job_id}
+    lineage_ids: set[str] = set()
+    while queue and len(visited) < 64:
+        candidate_id = queue.pop(0)
+        if candidate_id in visited:
+            continue
+        visited.add(candidate_id)
+        candidate = (
+            session.execute(
+                select(jobs.c.id, jobs.c.created_by, jobs.c.filters_json).where(
+                    jobs.c.id == candidate_id
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if candidate is None or candidate["created_by"] != recipient_id:
+            continue
+        lineage_ids.add(str(candidate["id"]))
+        cand_lineage = _parse_json_dict(candidate.get("filters_json")).get("retry_lineage")
+        if isinstance(cand_lineage, dict):
+            for key in ("source_job_id", "root_job_id"):
+                next_id = str(cand_lineage.get(key) or "").strip()
+                if next_id and next_id not in visited:
+                    queue.append(next_id)
+    return lineage_ids
+
+
 def ready_predicate(session, actor, notification):
     if not actor["roles"] & ROLES:
         return False
@@ -63,10 +127,25 @@ def ready_predicate(session, actor, notification):
     if not tables:
         return False
     jobs, envelopes = tables
+    status_ready = jobs.c.status == "completed"
+    if "summary_json" in jobs.c:
+        # 仅放行真正落有可交付信封的部分完成任务（partial_failed），绝不放行纯失败、已取消或无信封任务。
+        partial_failed_marker = or_(
+            jobs.c.summary_json.contains('"execution_status": "partial_failed"'),
+            jobs.c.summary_json.contains('"execution_status":"partial_failed"'),
+        )
+        status_ready = or_(
+            jobs.c.status == "completed",
+            and_(
+                jobs.c.status == "failed",
+                jobs.c.summary_json.is_not(None),
+                partial_failed_marker,
+            ),
+        )
     conditions = [
         jobs.c.id == notification.record_id,
         jobs.c.created_by == actor["id"],
-        jobs.c.status == "completed",
+        status_ready,
         jobs.c.parent_job_id.is_(None),
         jobs.c.scene.in_(("running", "final")),
         envelopes.c.id == notification.related_id,
@@ -97,11 +176,20 @@ def ready_predicate(session, actor, notification):
 
 def publish_result_ready(session, *, job_row, jobs, envelopes, now):
     """只由成功写入正式结果的事务调用，叶子子任务不得单独提醒。"""
+    db_job = (
+        session.execute(select(jobs).where(jobs.c.id == job_row["id"]))
+        .mappings()
+        .first()
+    )
+    effective_job = {**job_row, **dict(db_job)} if db_job is not None else dict(job_row)
     if (
-        job_row.get("scene") not in {"running", "final"}
-        or job_row.get("parent_job_id")
-        or not is_workspace_batch_draft_id(job_row.get("draft_id"))
+        effective_job.get("scene") not in {"running", "final"}
+        or effective_job.get("parent_job_id")
+        or not is_workspace_batch_draft_id(effective_job.get("draft_id"))
     ):
+        return
+    deliverable, is_partial = _is_deliverable_job(effective_job)
+    if not deliverable:
         return
     from ..database.models.v36_reports import SysUser
     from .doctor_notification_service import Notification
@@ -123,7 +211,7 @@ def publish_result_ready(session, *, job_row, jobs, envelopes, now):
         return
     recipient = session.execute(
         select(SysUser).where(
-            SysUser.id == job_row["created_by"], SysUser.is_active.is_(True)
+            SysUser.id == effective_job["created_by"], SysUser.is_active.is_(True)
         ),
         execution_options=user_owner_options(session),
     ).scalar_one_or_none()
@@ -136,8 +224,8 @@ def publish_result_ready(session, *, job_row, jobs, envelopes, now):
         session.execute(
             select(envelopes)
             .where(
-                envelopes.c.job_id == job_row["id"],
-                envelopes.c.root_job_id == job_row["id"],
+                envelopes.c.job_id == effective_job["id"],
+                envelopes.c.root_job_id == effective_job["id"],
                 envelopes.c.created_by == recipient.id,
                 envelopes.c.result_count > 0,
             )
@@ -170,23 +258,23 @@ def publish_result_ready(session, *, job_row, jobs, envelopes, now):
         return
     # 父任务刷新会重建信封，但不是新执行；重试的启动时刻/执行令牌才是新一轮。
     generation = [
-        job_row.get("started_at"),
-        job_row.get("filters_json"),
+        effective_job.get("started_at"),
+        effective_job.get("filters_json"),
         [row["envelope_json"] for row in rows],
     ]
-    if job_row.get("job_kind") == "parent":
+    if effective_job.get("job_kind") == "parent":
         generation.extend(
             tuple(row)
             for row in session.execute(
                 select(jobs.c.id, jobs.c.started_at, jobs.c.filters_json)
-                .where(jobs.c.parent_job_id == job_row["id"])
+                .where(jobs.c.parent_job_id == effective_job["id"])
                 .order_by(jobs.c.id)
             ).all()
         )
     notice_id = str(
         uuid5(
             NAMESPACE_URL,
-            f"{SOURCE}:{job_row['id']}:" + json.dumps(generation, default=str),
+            f"{SOURCE}:{effective_job['id']}:" + json.dumps(generation, default=str),
         )
     )
     first = rows[0]
@@ -205,25 +293,56 @@ def publish_result_ready(session, *, job_row, jobs, envelopes, now):
         )
         .values(**values)
     )
-    if existing.rowcount:
-        return
-    label = {"running": "运行", "final": "终末"}[job_row["scene"]]
-    session.add(
-        Notification(
-            id=notice_id,
-            type="qc_result_ready",
-            title=f"{label}质控结果已就绪",
-            content=f"{job_row.get('rule_name') or label + '质控任务'} · {len(rows)} 份病历的质控结果已保存。",
-            record_id=job_row["id"],
-            identity_version=1,
-            source_key=SOURCE,
-            severity="info",
-            recipient_id=recipient.id,
-            related_type="qc_result_ready",
-            is_read=False,
-            created_at=now,
-            **values,
+    if not existing.rowcount:
+        label = {"running": "运行", "final": "终末"}[effective_job["scene"]]
+        task_name = effective_job.get("rule_name") or f"{label}质控任务"
+        content = (
+            f"{task_name} · {len(rows)} 份病历的质控结果已保存（部分未完成）。"
+            if is_partial
+            else f"{task_name} · {len(rows)} 份病历的质控结果已保存。"
         )
+        session.add(
+            Notification(
+                id=notice_id,
+                type="qc_result_ready",
+                title=f"{label}质控结果已就绪",
+                content=content,
+                record_id=effective_job["id"],
+                identity_version=1,
+                source_key=SOURCE,
+                severity="info",
+                recipient_id=recipient.id,
+                related_type="qc_result_ready",
+                is_read=False,
+                created_at=now,
+                **values,
+            )
+        )
+        # 在保存点内显式 flush，确保新通知落库成功后才退出旧通知未读，失败时由上层保存点回滚。
+        session.flush()
+    # 新一轮补跑已真正交付可查信封后，同接收人/同机构范围/同血缘旧通知仅退出未读，保留原 record_id。
+    lineage_job_ids = _collect_retry_lineage_job_ids(
+        session,
+        jobs=jobs,
+        current_job_row=effective_job,
+        recipient_id=recipient.id,
     )
-    # 通知属于正式结果事务，在可选统计投影的保存点之前暴露写入失败。
-    session.flush()
+    if lineage_job_ids:
+        delivered_institutes = sorted(
+            {str(row["institute_id"]) for row in rows if row.get("institute_id")}
+        )
+        if delivered_institutes:
+            read_values = {"is_read": True}
+            if "read_at" in columns:
+                read_values["read_at"] = now
+            session.execute(
+                update(Notification)
+                .where(
+                    Notification.source_key == SOURCE,
+                    Notification.recipient_id == recipient.id,
+                    Notification.record_id.in_(sorted(lineage_job_ids)),
+                    Notification.institute_id.in_(delivered_institutes),
+                    Notification.is_read.is_(False),
+                )
+                .values(**read_values)
+            )

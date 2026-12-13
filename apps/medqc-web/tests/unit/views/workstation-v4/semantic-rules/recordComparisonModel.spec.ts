@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { reviewStatusOf } from '@/views/workstation-v4/semantic-rules/batchRecordReviewModel'
 import { buildRecordComparisonIssues } from '@/views/workstation-v4/semantic-rules/record-comparison-model'
 import { useSemanticRulesBatchResultDrawerController } from '@/views/workstation-v4/semantic-rules/useSemanticRulesBatchResultDrawerController'
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
@@ -188,5 +189,76 @@ describe('buildRecordComparisonIssues', () => {
       suggestion: '请核对 6 小时内实际处置时间并补充对应处置记录。',
       detail: '',
     })
+  })
+
+  it('ai_suggested_compliant 归入待复核分组而非不适用或确定合规', () => {
+    expect(reviewStatusOf('ai_suggested_compliant')).toBe('pending')
+    expect(reviewStatusOf('ai_suggested_compliant')).not.toBe('compliant')
+    expect(reviewStatusOf('ai_suggested_compliant')).not.toBe('not_applicable')
+    expect(reviewStatusOf('compliant')).toBe('compliant')
+    expect(reviewStatusOf('not_applicable')).toBe('not_applicable')
+
+    const aiCompliantItem = {
+      record_id: 'visit-ai-1',
+      record_ref: 'rec_ai_1',
+      rule_id: 'LX0609-08-01-05',
+      rule_code: 'LX0609-08-01-05',
+      rule_name: '出院记录诊疗经过完整性',
+      status: 'ai_suggested_compliant',
+      result_status: 'ai_suggested_compliant',
+      is_compliant: true,
+      conclusion: 'AI 初步判断未见明显问题，待质控复核。',
+    }
+    const notApplicableItem = {
+      record_id: 'visit-ai-1',
+      record_ref: 'rec_ai_1',
+      rule_id: 'LX0609-04-01-01',
+      rule_code: 'LX0609-04-01-01',
+      rule_name: '术前小结完整性',
+      status: 'not_applicable',
+      result_status: 'not_applicable',
+      is_compliant: null,
+      conclusion: '本次就诊无手术，不适用。',
+    }
+
+    const controller = useSemanticRulesBatchResultDrawerController({
+      open: true,
+      batchJobDetailLoading: false,
+      close: vi.fn(),
+      exportBatchJobReport: vi.fn(),
+      getBatchJobStatusTagClass: () => '',
+      getBatchJobStatusText: () => '',
+      formatDateTime: () => '',
+      batchJobDetail: {
+        id: 'job-ai-suggested-compliant',
+        rule_code: 'LX0609',
+        rule_name: '泸县质控',
+        rule_set_key: 'luxian_0609_qc_v1',
+        scope: 'final',
+        status: 'completed',
+        created_at: '2026-12-13T00:00:00Z',
+        total_records: 1,
+        success_count: 1,
+        failed_count: 0,
+        items: [aiCompliantItem, notApplicableItem],
+      } as unknown as SichuanBatchJob,
+    })
+
+    controller.showAllStatuses.value = true
+    const navGroups = controller.singleIssueNavGroups.value
+    const uncertainGroup = navGroups.find((group) => group.key === 'uncertain')
+    const notApplicableGroup = navGroups.find((group) => group.key === 'not_applicable')
+
+    expect(uncertainGroup?.items.map((item) => item.rule_id)).toContain('LX0609-08-01-05')
+    expect(notApplicableGroup?.items.map((item) => item.rule_id) || []).not.toContain(
+      'LX0609-08-01-05',
+    )
+    expect(controller.resolveIssueReviewNavClass(aiCompliantItem)).toBe(
+      'issue-review-nav-item--warning',
+    )
+    const reviewItem = controller.customerReviewRecords.value
+      .flatMap((record) => record.items)
+      .find((item) => item.ruleCode === 'LX0609-08-01-05')
+    expect(reviewItem?.status).toBe('pending')
   })
 })

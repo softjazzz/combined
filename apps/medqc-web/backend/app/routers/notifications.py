@@ -275,10 +275,23 @@ def _load_ready_batch_result(job_id, actor_id):
 
     workspace = CustomQCWorkspaceService(readonly=True)
     job = workspace.get_batch_job(job_id=job_id, created_by=actor_id)
-    if not _is_workspace_batch_job(job) or job.get("status") != "completed":
+    if not _is_workspace_batch_job(job):
         raise RectificationError("结果通知已失效，请重新查询任务", 404)
+    status = str(job.get("status") or "").strip().lower()
+    summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
+    is_partial_failed = (
+        status == "failed"
+        and str(summary.get("execution_status") or "").strip().lower() == "partial_failed"
+    )
+    if status != "completed" and not is_partial_failed:
+        raise RectificationError("结果通知已失效，请重新查询任务", 404)
+    if is_partial_failed and hasattr(workspace, "list_record_result_case_refs"):
+        if not workspace.list_record_result_case_refs(job_id=job_id, limit=1):
+            raise RectificationError("结果通知已失效，请重新查询任务", 404)
     if (job.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
         job = _hydrate_luxian_canonical_batch_job_or_409(workspace=workspace, job=job)
+    if is_partial_failed and not (job.get("items") or []):
+        raise RectificationError("结果通知已失效，请重新查询任务", 404)
     return _workspace_batch_response_item(job)
 
 

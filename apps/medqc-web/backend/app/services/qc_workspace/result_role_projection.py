@@ -18,8 +18,12 @@ _RECORD_DETAILS = (
 )
 _STATUS_COUNTS = ("status_counts", "status_breakdown", "display_status_counts")
 _HIDDEN_COUNTS = (
-    "uncertain_records", "data_quality_gap_count", "not_applicable_records",
-    "not_executed_records", "rejected_by_system_count", "technical_error_internal_count",
+    "uncertain_records", "data_quality_gap_count", "data_quality_gap_records",
+    "not_applicable_records", "not_executed_records",
+    "rejected_by_system_count", "technical_error_internal_count",
+)
+_ADMIN_GAP_FIELDS = (
+    "data_gap_details", "missing_sources", "missing_fields", "required_document_types",
 )
 
 
@@ -43,24 +47,33 @@ def _confirmed(row: Any) -> bool:
     return (status == "non_compliant" and flag is not False) if status else flag is True
 
 
+def _strip_admin_gap_fields(row: Any) -> Any:
+    """医生端剥离管理侧缺口明细字段，不修改原始保存对象。"""
+    if not isinstance(row, dict):
+        return row
+    return {key: value for key, value in row.items() if key not in _ADMIN_GAP_FIELDS}
+
+
 def _project_rows(container: dict, key: str, restricted: bool) -> None:
     rows = container.get(key)
     if isinstance(rows, list):
         container[key] = [
-            project_saved_item_for_role(row, role="doctor" if restricted else "admin")
+            _strip_admin_gap_fields(project_saved_item_for_role(row, role="doctor"))
+            if restricted
+            else project_saved_item_for_role(row, role="admin")
             for row in rows if not restricted or _confirmed(row)
         ]
 
 
 def _strip_diagnostics(container: dict) -> None:
-    for key in _DIAGNOSTICS:
+    for key in (*_DIAGNOSTICS, *_ADMIN_GAP_FIELDS):
         container.pop(key, None)
     for key in (*_RECORD_DETAILS, "failed_records"):
         if key in container:
             container[key] = []
     for key in _HIDDEN_COUNTS:
         if key in container:
-            container[key] = 0
+            container[key] = [] if isinstance(container[key], list) else 0
     for key in _STATUS_COUNTS:
         counts = container.get(key)
         if isinstance(counts, dict):
@@ -156,6 +169,10 @@ def project_workstation_summaries(payload: dict) -> dict:
         return view
 
     projected = dict(payload)
+    if "data_quality_gap_records" in projected:
+        projected["data_quality_gap_records"] = (
+            [] if isinstance(projected["data_quality_gap_records"], list) else 0
+        )
     if isinstance(payload.get("qc_summary"), dict):
         projected["qc_summary"] = visible(payload["qc_summary"])
     if isinstance(payload.get("records"), list):

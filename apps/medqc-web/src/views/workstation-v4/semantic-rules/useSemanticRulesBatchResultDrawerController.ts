@@ -1683,13 +1683,11 @@ export function useSemanticRulesBatchResultDrawerController(
       const status = resolveIssueCanonicalStatus(item)
       const group =
         groupMap.get(
-          status === 'ai_suggested_non_compliant'
+          status === 'ai_suggested_non_compliant' ||
+            status === 'ai_suggested_compliant' ||
+            status === 'not_executed'
             ? 'uncertain'
-            : status === 'ai_suggested_compliant'
-              ? 'not_applicable'
-              : status === 'not_executed'
-                ? 'uncertain'
-                : status,
+            : status,
         ) || groupMap.get('other')
       group?.items.push(item)
     })
@@ -1704,12 +1702,16 @@ export function useSemanticRulesBatchResultDrawerController(
     const status = resolveIssueCanonicalStatus(item)
     if (status === 'non_compliant') return 'issue-review-nav-item--danger'
     if (status === 'technical_error') return 'issue-review-nav-item--error'
-    if (status === 'data_gap' || status === 'uncertain' || status === 'ai_suggested_non_compliant')
+    if (
+      status === 'data_gap' ||
+      status === 'uncertain' ||
+      status === 'ai_suggested_non_compliant' ||
+      status === 'ai_suggested_compliant'
+    )
       return 'issue-review-nav-item--warning'
     if (status === 'not_executed' || status === 'not_applicable')
       return 'issue-review-nav-item--muted'
-    if (status === 'compliant' || status === 'ai_suggested_compliant')
-      return 'issue-review-nav-item--ok'
+    if (status === 'compliant') return 'issue-review-nav-item--ok'
     return ''
   }
 

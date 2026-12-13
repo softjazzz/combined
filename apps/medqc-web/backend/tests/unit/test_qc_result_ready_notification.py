@@ -232,7 +232,9 @@ def test_retry_preserves_old_notice_without_retargeting_new_round(storage, monke
     old = notifications.list("owner")["items"][0]["id"]
     retry = service.retry_batch_job(job_id="J", created_by="owner")
     assert retry and retry["id"] != "J"
+    # 派生补跑尚未交付结果前，旧通知保持未读且指向原任务。
     assert notifications.list("owner")["total"] == 1
+    assert notifications.list("owner")["unread_count"] == 1
     assert notifications.result_ready("owner", old, lambda job, _: job) == "J"
     assert (
         service.complete_batch_job(
@@ -247,6 +249,15 @@ def test_retry_preserves_old_notice_without_retargeting_new_round(storage, monke
     complete(storage, job_id=retry["id"])
     page = notifications.list("owner")
     assert page["total"] == 2
+    # 新一轮补跑真正交付后，旧通知保留历史行与原指向，仅退出未读。
+    assert page["unread_count"] == 1
+    by_id = {row["id"]: row for row in page["items"]}
+    assert by_id[old]["is_read"] is True
+    assert by_id[old]["record_id"] == "J"
+    new_ids = [nid for nid in by_id if nid != old]
+    assert len(new_ids) == 1
+    assert by_id[new_ids[0]]["is_read"] is False
+    assert by_id[new_ids[0]]["record_id"] == retry["id"]
     targets = {
         row["id"]: notifications.result_ready("owner", row["id"], lambda job, _: job)
         for row in page["items"]
@@ -259,12 +270,165 @@ def test_retry_preserves_old_notice_without_retargeting_new_round(storage, monke
     assert notifications.list("owner")["unread_count"] == 1
 
 
+def test_retry_failure_does_not_clear_old_unread_and_unrelated_job_stays_unread(
+    storage, monkeypatch
+):
+    from app.services import saved_result_access
+
+    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: "I")
+    service, sessions, notifications = storage
+    insert_job(storage, job_id="J")
+    complete(storage, job_id="J")
+    old_id = notifications.list("owner")["items"][0]["id"]
+
+    # 另一条无关任务完成不影响原任务未读状态。
+    insert_job(storage, job_id="J_OTHER")
+    complete(storage, job_id="J_OTHER")
+    assert notifications.list("owner")["total"] == 2
+    assert notifications.list("owner")["unread_count"] == 2
+
+    # 补跑任务失败且无交付信封时，不得提前消除旧未读。
+    retry1 = service.retry_batch_job(job_id="J", created_by="owner")
+    assert retry1 and retry1["id"] != "J"
+    complete(
+        storage,
+        job_id=retry1["id"],
+        summary={
+            "execution_status": "failed",
+            "total_records": 1,
+            "completed_rule_count": 0,
+            "failed_rule_count": 1,
+        },
+        items=[],
+        failed_records=[
+            {
+                "institute_id": "I",
+                "patient_id": "P",
+                "visit_id": "V",
+                "rule_id": "LX0609-01-01-01",
+                "error_phase": "execution",
+            }
+        ],
+    )
+    page_after_fail = notifications.list("owner")
+    assert page_after_fail["total"] == 2
+    assert page_after_fail["unread_count"] == 2
+    assert next(r for r in page_after_fail["items"] if r["id"] == old_id)["is_read"] is False
+
+    # 后续血缘轮次真正交付后，仅同血缘旧通知退出未读，无关任务保持未读。
+    retry2 = service.retry_batch_job(job_id=retry1["id"], created_by="owner")
+    assert retry2 and retry2["id"] not in {"J", retry1["id"]}
+    complete(storage, job_id=retry2["id"])
+    page_final = notifications.list("owner")
+    assert page_final["total"] == 3
+    assert page_final["unread_count"] == 2
+    by_id = {row["id"]: row for row in page_final["items"]}
+    assert by_id[old_id]["is_read"] is True
+    assert by_id[old_id]["record_id"] == "J"
+    unrelated = next(r for r in page_final["items"] if r["record_id"] == "J_OTHER")
+    assert unrelated["is_read"] is False
+    latest = next(r for r in page_final["items"] if r["record_id"] == retry2["id"])
+    assert latest["is_read"] is False
+
+
+@pytest.mark.parametrize("scene", ["running", "final"])
+def test_partial_failed_with_deliverable_envelope_notifies_only_manager_not_doctor(
+    storage, scene
+):
+    _, sessions, notifications = storage
+    two_record_filters = json.dumps(
+        {
+            "rule_set_key": "luxian_0609_qc_v1",
+            "rule_set_version": "2026-06-09",
+            "rule_ids": ["LX0609-01-01-01"],
+            "record_refs": [
+                {"institute_id": "I", "patient_id": "P", "visit_id": "V"},
+                {"institute_id": "I", "patient_id": "P2", "visit_id": "V2"},
+            ],
+        }
+    )
+    insert_job(
+        storage,
+        scene=scene,
+        job_id="J_PARTIAL_MGR",
+        created_by="owner",
+        total_records=2,
+        filters_json=two_record_filters,
+    )
+    complete(
+        storage,
+        job_id="J_PARTIAL_MGR",
+        summary={
+            "execution_status": "partial_failed",
+            "total_records": 2,
+            "success_count": 1,
+            "completed_rule_count": 1,
+            "failed_rule_count": 1,
+        },
+        items=[legal_item()],
+        failed_records=[
+            {
+                "institute_id": "I",
+                "patient_id": "P2",
+                "visit_id": "V2",
+                "rule_id": "LX0609-01-01-01",
+                "error_phase": "execution",
+            }
+        ],
+    )
+    page = notifications.list("owner")
+    assert page["total"] == page["unread_count"] == 1
+    item = page["items"][0]
+    assert item["record_id"] == "J_PARTIAL_MGR"
+    assert item["source_key"] == SOURCE
+    assert notifications.result_ready("owner", item["id"], lambda job, actor: (job, actor)) == (
+        "J_PARTIAL_MGR",
+        "owner",
+    )
+    assert notifications.list("other")["total"] == 0
+    assert notifications.list("doc")["total"] == 0
+
+    # 医生发起的部分完成任务绝不向医生生成结果就绪通知。
+    insert_job(
+        storage,
+        scene=scene,
+        job_id="J_PARTIAL_DOC",
+        created_by="doc",
+        total_records=2,
+        filters_json=two_record_filters,
+    )
+    complete(
+        storage,
+        job_id="J_PARTIAL_DOC",
+        summary={
+            "execution_status": "partial_failed",
+            "total_records": 2,
+            "success_count": 1,
+            "completed_rule_count": 1,
+            "failed_rule_count": 1,
+        },
+        items=[legal_item()],
+        failed_records=[
+            {
+                "institute_id": "I",
+                "patient_id": "P2",
+                "visit_id": "V2",
+                "rule_id": "LX0609-01-01-01",
+                "error_phase": "execution",
+            }
+        ],
+    )
+    assert notifications.list("doc")["total"] == 0
+    with sessions() as session:
+        assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 1
+
+
 @pytest.mark.parametrize(
     "mode",
     [
         "zero",
         "failed",
-        "partial_failed",
+        "partial_failed_no_envelope",
         "canceled",
         "invalid",
         "no_persist",
@@ -304,22 +468,59 @@ def test_no_false_ready_notice(storage, mode):
         bad["patient_id"] = ""
         with pytest.raises(ValueError):
             complete(storage, items=[bad])
-    elif mode in {"failed", "partial_failed"}:
-        partial = mode == "partial_failed"
+    elif mode == "partial_failed_no_envelope":
+        # 1 份病历 2 条规则仅完成 1 条，属于 partial_failed 但无完整病例信封，不得发通知。
+        with sessions.begin() as session:
+            session.execute(
+                sa.update(service._batch_job_table)
+                .where(service._batch_job_table.c.id == "J")
+                .values(
+                    filters_json=json.dumps(
+                        {
+                            "rule_set_key": "luxian_0609_qc_v1",
+                            "rule_set_version": "2026-06-09",
+                            "rule_ids": ["LX0609-01-01-01", "LX0609-01-02-01"],
+                            "record_refs": [
+                                {"institute_id": "I", "patient_id": "P", "visit_id": "V"}
+                            ],
+                        }
+                    )
+                )
+            )
         complete(
             storage,
             summary={
-                "execution_status": mode,
-                "total_records": 2 if partial else 1,
-                "completed_rule_count": 1 if partial else 0,
+                "execution_status": "partial_failed",
+                "total_records": 1,
+                "completed_rule_count": 1,
                 "failed_rule_count": 1,
             },
-            items=[legal_item()] if partial else [],
+            items=[legal_item()],
             failed_records=[
                 {
                     "institute_id": "I",
-                    "patient_id": "P2" if partial else "P",
-                    "visit_id": "V2" if partial else "V",
+                    "patient_id": "P",
+                    "visit_id": "V",
+                    "rule_id": "LX0609-01-02-01",
+                    "error_phase": "execution",
+                }
+            ],
+        )
+    elif mode == "failed":
+        complete(
+            storage,
+            summary={
+                "execution_status": "failed",
+                "total_records": 1,
+                "completed_rule_count": 0,
+                "failed_rule_count": 1,
+            },
+            items=[],
+            failed_records=[
+                {
+                    "institute_id": "I",
+                    "patient_id": "P",
+                    "visit_id": "V",
                     "rule_id": "LX0609-01-01-01",
                     "error_phase": "execution",
                 }
@@ -335,8 +536,11 @@ def test_no_false_ready_notice(storage, mode):
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 0
 
 
-def test_notice_write_failure_rolls_back_completion_and_saved_results(storage):
-    service, sessions, _ = storage
+def test_notice_write_failure_preserves_completion_and_supports_idempotent_recovery(
+    storage,
+):
+    """通知写入失败仅回滚嵌套保存点，保留主结果与 Canonical 信封，并支持幂等补发恢复。"""
+    service, sessions, notifications = storage
     insert_job(storage)
 
     def fail(*_):
@@ -344,12 +548,94 @@ def test_notice_write_failure_rolls_back_completion_and_saved_results(storage):
 
     sa.event.listen(Notification, "before_insert", fail)
     try:
-        with pytest.raises(RuntimeError, match="合成消息写入失败"):
-            complete(storage)
+        complete(storage)
     finally:
         sa.event.remove(Notification, "before_insert", fail)
+
     with sessions() as session:
-        assert session.scalar(sa.select(service._batch_job_table.c.status)) == "running"
+        job_row = session.execute(
+            sa.select(
+                service._batch_job_table.c.status,
+                service._batch_job_table.c.summary_json,
+            ).where(service._batch_job_table.c.id == "J")
+        ).mappings().one()
+        assert job_row["status"] == "completed"
+        summary = json.loads(job_row["summary_json"] or "{}")
+        delivery = summary.get("notification_delivery") or {}
+        assert delivery.get("status") == "failed"
+        assert delivery.get("reason_code") == "notification_write_failed"
+        assert delivery.get("retryable") is True
+        assert delivery.get("failed_at")
+        assert (
+            session.scalar(
+                sa.select(sa.func.count()).select_from(
+                    service._record_result_envelope_table
+                )
+            )
+            == 1
+        )
+        assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 0
+
+    # 故障解除后幂等恢复通知，重复调用不产生重复通知。
+    assert service.retry_pending_result_ready_notification(job_id="J") is True
+    assert notifications.list("owner")["total"] == 1
+    assert notifications.list("owner")["unread_count"] == 1
+    assert service.retry_pending_result_ready_notification(job_id="J") is False
+    with sessions() as session:
+        job_row = session.execute(
+            sa.select(service._batch_job_table.c.summary_json).where(
+                service._batch_job_table.c.id == "J"
+            )
+        ).mappings().one()
+        summary = json.loads(job_row["summary_json"] or "{}")
+        assert (summary.get("notification_delivery") or {}).get("status") == "delivered"
+        assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 1
+
+
+def test_main_transaction_commit_failure_rolls_back_completion_envelopes_and_notice(
+    storage, monkeypatch
+):
+    """主事务提交异常时，任务状态、Canonical 信封与通知必须整事务一起回滚。"""
+    service, sessions, _ = storage
+    insert_job(storage)
+
+    def failing_session():
+        session = sessions()
+        orig_commit = session.commit
+
+        def broken_commit():
+            raise RuntimeError("合成主事务提交失败")
+
+        session.commit = broken_commit
+        session._orig_commit = orig_commit
+        return session
+
+    attempt = service.mark_batch_job_running(job_id="J")
+    assert isinstance(attempt, str)
+    monkeypatch.setattr(workspace_module, "_session", failing_session)
+    with pytest.raises(RuntimeError, match="合成主事务提交失败"):
+        service.complete_batch_job(
+            job_id="J",
+            attempt_filters_json=attempt,
+            summary={
+                "execution_status": "completed",
+                "total_records": 1,
+                "success_count": 1,
+            },
+            items=[legal_item()],
+            failed_records=[],
+        )
+    monkeypatch.setattr(workspace_module, "_session", sessions)
+
+    with sessions() as session:
+        assert (
+            session.scalar(
+                sa.select(service._batch_job_table.c.status).where(
+                    service._batch_job_table.c.id == "J"
+                )
+            )
+            == "running"
+        )
         assert (
             session.scalar(
                 sa.select(sa.func.count()).select_from(
@@ -358,6 +644,7 @@ def test_notice_write_failure_rolls_back_completion_and_saved_results(storage):
             )
             == 0
         )
+        assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 0
 
 
 def test_frozen_coordinates_and_actual_role_are_rechecked_for_list_count_read(storage):
@@ -455,3 +742,145 @@ def test_notification_result_reuses_formal_projection_without_runtime_ddl(monkey
     result = notifications._load_ready_batch_result("saved-root", "persistent-owner")
     assert seen == [("saved-root", "persistent-owner")]
     assert result["items"] == ["formal-canonical"] and result["projected"] is True
+
+
+def test_notification_route_allows_partial_failed_with_envelope_and_blocks_invalid_or_doctor(
+    storage, monkeypatch
+):
+    """通知结果路由允许管理员读取有信封的 partial_failed 任务，拒绝医生、纯失败、已取消与无信封任务。"""
+    from app.routers import notifications as notifications_router
+    from app.routers import qc_sichuan
+
+    service, sessions, notification_service = storage
+    two_record_filters = json.dumps(
+        {
+            "rule_set_key": "luxian_0609_qc_v1",
+            "rule_set_version": "2026-06-09",
+            "rule_ids": ["LX0609-01-01-01"],
+            "record_refs": [
+                {"institute_id": "I", "patient_id": "P", "visit_id": "V"},
+                {"institute_id": "I", "patient_id": "P2", "visit_id": "V2"},
+            ],
+        }
+    )
+    insert_job(
+        storage,
+        job_id="J_ROUTE_PARTIAL",
+        created_by="owner",
+        total_records=2,
+        filters_json=two_record_filters,
+    )
+    complete(
+        storage,
+        job_id="J_ROUTE_PARTIAL",
+        summary={
+            "execution_status": "partial_failed",
+            "total_records": 2,
+            "success_count": 1,
+            "completed_rule_count": 1,
+            "failed_rule_count": 1,
+        },
+        items=[legal_item()],
+        failed_records=[
+            {
+                "institute_id": "I",
+                "patient_id": "P2",
+                "visit_id": "V2",
+                "rule_id": "LX0609-01-01-01",
+                "error_phase": "execution",
+            }
+        ],
+    )
+    notice_id = notification_service.list("owner")["items"][0]["id"]
+
+    # 使用真实 SQLite 服务实例替代路由内新建的只读服务，校验真实 Canonical 信封与投影路径。
+    monkeypatch.setattr(
+        workspace_module, "CustomQCWorkspaceService", lambda *, readonly=True: service
+    )
+    monkeypatch.setattr(
+        qc_sichuan,
+        "_workspace_batch_response_item",
+        lambda job: {**job, "projected": True},
+    )
+
+    loaded = notification_service.result_ready(
+        "owner", notice_id, notifications_router._load_ready_batch_result
+    )
+    assert loaded["id"] == "J_ROUTE_PARTIAL"
+    assert loaded["projected"] is True
+    assert len(loaded["items"]) == 1
+
+    # 医生调用同一通知结果读取必须拒绝。
+    with pytest.raises(RectificationError):
+        notification_service.result_ready(
+            "doc", notice_id, notifications_router._load_ready_batch_result
+        )
+
+    # 纯失败、已取消及无信封的 partial_failed 任务必须被 _load_ready_batch_result 拒绝。
+    insert_job(storage, job_id="J_ROUTE_FAILED", created_by="owner")
+    complete(
+        storage,
+        job_id="J_ROUTE_FAILED",
+        summary={
+            "execution_status": "failed",
+            "total_records": 1,
+            "completed_rule_count": 0,
+            "failed_rule_count": 1,
+        },
+        items=[],
+        failed_records=[
+            {
+                "institute_id": "I",
+                "patient_id": "P",
+                "visit_id": "V",
+                "rule_id": "LX0609-01-01-01",
+                "error_phase": "execution",
+            }
+        ],
+    )
+    with pytest.raises(RectificationError):
+        notifications_router._load_ready_batch_result("J_ROUTE_FAILED", "owner")
+
+    insert_job(storage, job_id="J_ROUTE_CANCELED", created_by="owner")
+    service.mark_batch_job_running(job_id="J_ROUTE_CANCELED")
+    service.cancel_batch_job(job_id="J_ROUTE_CANCELED", created_by="owner")
+    with pytest.raises(RectificationError):
+        notifications_router._load_ready_batch_result("J_ROUTE_CANCELED", "owner")
+
+    insert_job(
+        storage,
+        job_id="J_ROUTE_PARTIAL_NO_ENV",
+        created_by="owner",
+        filters_json=json.dumps(
+            {
+                "rule_set_key": "luxian_0609_qc_v1",
+                "rule_set_version": "2026-06-09",
+                "rule_ids": ["LX0609-01-01-01", "LX0609-01-02-01"],
+                "record_refs": [
+                    {"institute_id": "I", "patient_id": "P", "visit_id": "V"}
+                ],
+            }
+        ),
+    )
+    complete(
+        storage,
+        job_id="J_ROUTE_PARTIAL_NO_ENV",
+        summary={
+            "execution_status": "partial_failed",
+            "total_records": 1,
+            "completed_rule_count": 1,
+            "failed_rule_count": 1,
+        },
+        items=[legal_item()],
+        failed_records=[
+            {
+                "institute_id": "I",
+                "patient_id": "P",
+                "visit_id": "V",
+                "rule_id": "LX0609-01-02-01",
+                "error_phase": "execution",
+            }
+        ],
+    )
+    with pytest.raises(RectificationError):
+        notifications_router._load_ready_batch_result("J_ROUTE_PARTIAL_NO_ENV", "owner")
