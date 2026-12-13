@@ -207,14 +207,6 @@ _DEATH_RECORD_METADATA_FIELDS = (
 _LX0609_HOSPITAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 
-def _has_source_observation(
-    snapshot: Luxian0609EvidenceSnapshot,
-    source_key: str,
-) -> bool:
-    normalized = str(source_key or "").strip().lower()
-    return any(observation.source_key == normalized for observation in snapshot.observations)
-
-
 def _latest_written_diagnosis_version(
     written_rows: Sequence[Mapping[str, Any]],
     discharge_rows: Sequence[Mapping[str, Any]],

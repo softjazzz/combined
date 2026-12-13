@@ -710,7 +710,7 @@ describe('SingleRecordQcResultPanel', () => {
     expect(wrapper.find('[data-testid="single-record-result-toolbar"]').exists()).toBe(true)
     expect(wrapper.find('.result-column-header').exists()).toBe(false)
     expect(wrapper.get('[data-testid="single-record-result-summary"]').text()).toContain(
-      '3 个质控点 · 已执行 3',
+      '本页展示 3 项',
     )
     const rows = wrapper.findAll('[data-testid="single-record-result-row"]')
     expect(rows).toHaveLength(3)
@@ -1013,9 +1013,12 @@ describe('SingleRecordQcResultPanel', () => {
     expect(evidence.text()).not.toContain('来源文书')
   })
 
-  it('占位结果单独计为未执行，不把质控点总数冒充执行完成数', () => {
+  it('暂停占位单列，显示正式返回和未完成的权威计数，不以筛选后行数推断', () => {
     const wrapper = mount(SingleRecordQcResultPanel, {
       props: {
+        executionCounts: {
+          incomplete: true, enabled: 52, returned: 51, paused: 31, expected: 83, saved: 82, failed: 1,
+        },
         items: [
           ...items,
           {
@@ -1029,7 +1032,21 @@ describe('SingleRecordQcResultPanel', () => {
     })
 
     expect(wrapper.get('[data-testid="single-record-result-summary"]').text()).toBe(
-      '4 个质控点 · 已执行 3 · 未执行 1',
+      '正式启用 51/52 项 · 未完成 1 项 · 暂停占位 31 项',
+    )
+  })
+
+  it('旧单病例只有保存数时不把保存数写成正式返回数', () => {
+    const wrapper = mount(SingleRecordQcResultPanel, {
+      props: {
+        items,
+        executionCounts: {
+          incomplete: true, enabled: null, returned: null, paused: null, expected: 76, saved: 75, failed: 1,
+        },
+      },
+    })
+    expect(wrapper.get('[data-testid="single-record-result-summary"]').text()).toBe(
+      '已保存 75/76 项 · 未完成 1 项',
     )
   })
 
@@ -1907,6 +1924,9 @@ describe('演示账号质控结果范围', () => {
       { loading: true },
       { error: 'internal error trace' },
       { incomplete: true },
+      { executionCounts: {
+        incomplete: true, enabled: 52, returned: 51, paused: 31, expected: 83, saved: 82, failed: 1,
+      } },
       { ready: false },
     ]) {
       const stateWrapper = mount(SingleRecordQcResultPanel, {
@@ -1915,6 +1935,7 @@ describe('演示账号质控结果范围', () => {
       expect(stateWrapper.text()).toContain('本次结果暂不可查看')
       expect(stateWrapper.text()).not.toContain('本次未发现已确认的质控问题')
       expect(stateWrapper.text()).not.toContain('internal error trace')
+      expect(stateWrapper.text()).not.toMatch(/未完成|暂停占位|51\/52|82\/83/u)
     }
 
     // C05: 同病例存在确定问题 + 其他规则技术失败，隐藏未完成计数，正常保留确定问题

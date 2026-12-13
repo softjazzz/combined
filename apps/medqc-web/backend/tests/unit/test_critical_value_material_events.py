@@ -149,6 +149,9 @@ async def test_conflicting_first_assertions_do_not_generate_a_defect(a, b):
     ("昨天", "12:00"),
     ("2026-06-01 ", "12:00"),
     ("6月1日", "12:00"),
+    ("2026 年 6 月 1 日 ", "12:00"),
+    ("2026 / 6 / 1 ", "12:00"),
+    ("血钾2.8，2026.6.1 ", "12:00"),
 ])
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_earlier_action_date_not_replaced_by_later_document_date(prefix, stamp, legacy):
@@ -280,3 +283,52 @@ async def test_no_order_excerpt_does_not_override_direct_time_evidence(structure
     result = await exercise((TIME, HAS), rows, client)
     assert result[TIME]["status"] == expected and result[HAS]["status"] == OK
     assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("prefix", ["2026 年 2 月 30 日 ", "2026 年 6 月某日 ", "2026/06/xx ", "昨日今日"])
+async def test_unresolved_calendar_anchor_cannot_use_document_day(prefix):
+    action = event(f"{prefix}12:00首次有效处置，已予补钾。", "12:00", "confirmed")
+    rows = material(action)
+    rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"invalid-{prefix}")
+    timing = (await exercise((TIME, HAS), rows, client))[TIME]
+    assert timing["status"] == GAP
+    assert "disposition_time" not in timing["customer_display_facts"]["event_results"][0]
+
+
+@pytest.mark.parametrize("separator", ["。", "；", "，", "\n"])
+async def test_late_clock_from_another_clause_cannot_borrow_first_action(separator):
+    action = event(f"12:00首次有效处置，已予补钾{separator}18:00为补记时间。", "18:00", "confirmed")
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"clock-{separator}")
+    timing = (await exercise((TIME, HAS), material(action), client))[TIME]
+    assert timing["status"] == GAP
+    assert "disposition_time" not in timing["customer_display_facts"]["event_results"][0]
+
+
+async def test_two_actions_in_the_same_sentence_preserve_separate_grounded_quotes():
+    one = event("12:00已予补钾处置", "12:00")
+    two = event("18:00复查后再次予补钾治疗", "18:00", "not_first")
+    rows = material(one, two)
+    rows["crisis_value_record"][0]["record_content"] = one["quote"] + "，" + two["quote"] + "。"
+    client = _ScriptedFakeLlmClient([reply(("cv1", [one, two]))], model="one-sentence")
+    timing = (await exercise((TIME, HAS), rows, client))[TIME]
+    assert timing["status"] == OK
+    assert timing["customer_display_facts"]["event_results"][0]["disposition_time"] == at(12)
+
+
+@pytest.mark.parametrize("duplicates", [1, 2])
+async def test_full_deidentified_quote_is_only_mapped_when_unique(duplicates):
+    quote = "患者姓名：[患者姓名已脱敏]，18:00首次有效处置，已予补钾。"
+    action = event(quote, "18:00", "confirmed")
+    rows = material(action)
+    rows["crisis_value_record"][0]["record_content"] = quote.replace("[患者姓名已脱敏]", "张测试") * duplicates
+    response = reply(("cv1", [action]))
+    client = _ScriptedFakeLlmClient([response, response], model=f"redacted-{duplicates}")
+    result = await exercise((TIME, HAS), rows, client)
+    assert "张测试" not in json.dumps(result, ensure_ascii=False)
+    assert all("张测试" not in prompt and quote in prompt for prompt in client.calls)
+    if duplicates == 1:
+        assert len(client.calls) == 1
+        assert result[TIME]["status"] == BAD and result[HAS]["status"] == OK
+    else:
+        assert all(r["status"] == ERR and r["reason_code"] == "model_invalid_output" for r in result.values())

@@ -20,7 +20,6 @@ from .critical_value_disposition_extraction import (
     CriticalValueDispositionFact,
     _extract_deterministic_fact,
     extract_critical_value_disposition_facts,
-    extract_explicit_first_disposition_compat,
 )
 from ..evidence_material import (
     EvidenceMaterialTruncated,
@@ -425,31 +424,6 @@ def _link_crisis_action(
         # 专表无检验键时，仅接受本次处置原文明确引用的唯一项目和实测值。
         return replace(disposition, event_key=next(iter(precise)))
     return replace(disposition, key_conflict=True, conflicting_event_keys=tuple(sorted(mentions)))
-
-
-def _critical_value_disposition_from_row(
-    row: Mapping[str, Any],
-    *,
-    lab_key_aliases: Mapping[str, str] | None = None,
-    lab_event_fields: Mapping[str, Mapping[str, set[str]]] | None = None,
-    field_to_events: Mapping[str, set[str]] | None = None,
-) -> CriticalValueDisposition | None:
-    disposition_time, is_first_disposition, _ = extract_explicit_first_disposition_compat(
-        row, _row_time(row)
-    )
-    event_key, key_conflict, conflicting_event_keys = _resolve_crisis_row_binding(
-        row,
-        lab_key_aliases=lab_key_aliases,
-        lab_event_fields=lab_event_fields,
-        field_to_events=field_to_events,
-    )
-    return CriticalValueDisposition(
-        disposition_time=disposition_time,
-        event_key=event_key,
-        is_first_disposition=is_first_disposition,
-        key_conflict=key_conflict,
-        conflicting_event_keys=conflicting_event_keys,
-    )
 
 
 def _critical_value_item_keywords(item_name: str) -> tuple[str, ...]:
@@ -1305,27 +1279,6 @@ def _course_critical_value_disposition_refs(
                     )
                 )
     return tuple(matched_refs)
-
-
-def _course_critical_value_dispositions(
-    *,
-    lab_item_rows: Sequence[Mapping[str, Any]],
-    course_rows: Sequence[Mapping[str, Any]],
-) -> tuple[CriticalValueDisposition, ...]:
-    """从日常病程与上级查房记录中识别危急值处置，补足空 crisis_value_record 场景。"""
-
-    matched = _course_critical_value_disposition_refs(
-        lab_item_rows=lab_item_rows,
-        course_ref_rows=tuple(("", "", row) for row in course_rows),
-    )
-    dispositions: list[CriticalValueDisposition] = []
-    seen: set[tuple[str | None, datetime | None]] = set()
-    for _source_key, _reference, disposition in matched:
-        dedupe_key = (disposition.event_key, disposition.disposition_time)
-        if dedupe_key not in seen:
-            seen.add(dedupe_key)
-            dispositions.append(disposition)
-    return tuple(dispositions)
 
 
 def _critical_value_document_refs(

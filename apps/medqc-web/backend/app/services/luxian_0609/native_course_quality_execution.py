@@ -74,8 +74,6 @@ from .course_quality.shared import (
     MAX_ROWS_PER_SOURCE as _MAX_ROWS_PER_SOURCE,
     clean_text as _clean,
     response_json_payload as _response_json_payload,
-    row_text as _row_text,
-    source_rows as _source_rows,
     substantive_rows as _substantive_rows,
 )
 from .source_evidence_reader import (
@@ -706,40 +704,6 @@ def _lx018_frozen_diagnosis_parent(
         or (len(sections) == 1 and complaint == sections[0].rstrip("。；;").strip())
     )
     return parent_ref if complaint_grounded else ""
-
-
-def _admission_material_ready(
-    documents: Mapping[str, Any], facts: Sequence[Any]
-) -> bool:
-    complaint_fact = (
-        _fact_state(facts, _COMPLAINT_FACT_TYPES, frozenset({"admission_record"}))
-        == "present"
-    )
-    diagnosis_fact = (
-        _fact_state(
-            facts,
-            _PRIMARY_DIAGNOSIS_FACT_TYPES,
-            frozenset({"admission_record", *_LX018_DIAGNOSIS_SOURCES}),
-        )
-        == "present"
-    )
-    complaint_text = diagnosis_text = False
-    for row in _source_rows(documents, "admission_record"):
-        complaint_text = complaint_text or bool(
-            _clean(row.get("chief_complaint") or row.get("complaint"))
-            or _COMPLAINT_PATTERN.search(_row_text(row))
-        )
-        diagnosis_text = diagnosis_text or bool(
-            _clean(
-                row.get("first_diagnosis")
-                or row.get("primary_diagnosis")
-                or row.get("diagnosis")
-            )
-            or _DIAGNOSIS_PATTERN.search(_row_text(row))
-        )
-    # 只采信受控第一诊断：主要诊断，或入院/初步诊断中的编号首项。
-    diagnosis_text = diagnosis_text or _lx018_primary_diagnosis_available(documents)
-    return (complaint_fact or complaint_text) and (diagnosis_fact or diagnosis_text)
 
 
 @budget_guarded_executor

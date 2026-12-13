@@ -211,10 +211,49 @@ export interface SingleRecordQcResultPayload {
   conflicting_rule_ids?: string[]
   /** 任务执行范围及失败提示，不参与临床结论计数。 */
   result_scope?: 'full' | 'targeted' | 'unknown'
-  execution_status?: 'partial_failed' | 'failed'
+  execution_status?: 'partial_failed' | 'failed' | 'completed'
+  execution_rule_count?: number
+  executable_result_count?: number
+  paused_placeholder_count?: number
   completed_rule_count?: number
   failed_rule_count?: number
   failed_rule_ids?: string[]
+}
+
+/** 只传服务端的任务计数。展示过滤会改变 items 数量，不能据此反推规则执行进度。 */
+export function singleRecordExecutionCounts(payload: SingleRecordQcResultPayload) {
+  const count = (value?: number) =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+  const failed = count(payload.failed_rule_count)
+  return {
+    incomplete: payload.is_complete === false || (failed ?? 0) > 0 ||
+      payload.execution_status === 'partial_failed' || payload.execution_status === 'failed',
+    enabled: count(payload.execution_rule_count),
+    returned: count(payload.executable_result_count),
+    paused: count(payload.paused_placeholder_count),
+    expected: count(payload.expected_rule_count),
+    saved: count(payload.completed_rule_count) ?? count(payload.result_rule_count),
+    failed,
+  }
+}
+
+export type SingleRecordExecutionCounts = ReturnType<typeof singleRecordExecutionCounts>
+
+export function formatSingleRecordExecutionCounts(counts: SingleRecordExecutionCounts): string {
+  const parts: string[] = []
+  if (counts.returned !== null && counts.enabled !== null) {
+    parts.push(`正式启用 ${counts.returned}/${counts.enabled} 项`)
+  } else if (counts.returned !== null) {
+    parts.push(`已返回 ${counts.returned} 个规则项`)
+  } else if (counts.saved !== null) {
+    // 历史快照只记录保存数（含暂停占位），不能称为已执行。
+    const total = counts.expected !== null ? `/${counts.expected}` : ''
+    parts.push(`已保存 ${counts.saved}${total} 项`)
+  }
+  if (counts.failed !== null && counts.failed > 0) parts.push(`未完成 ${counts.failed} 项`)
+  else if (counts.incomplete) parts.push('结果不完整')
+  if (counts.paused !== null && counts.paused > 0) parts.push(`暂停占位 ${counts.paused} 项`)
+  return parts.join(' · ') || '未返回执行统计'
 }
 
 export interface PreviousResultRequest {

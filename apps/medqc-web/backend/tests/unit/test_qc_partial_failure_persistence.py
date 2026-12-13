@@ -1094,6 +1094,10 @@ def test_pool_and_worklist_show_same_partial_round_as_detail_and_export(
     normalized = query_service._normalize_latest_qc_summary_map({identity: pool})
     assert normalized[identity]["execution_status"] == detail["execution_status"]
     assert normalized[identity]["failed_rule_ids"] == failed_rules
+    for view in (pool, worklist, detail, exported, bulk, normalized[identity]):
+        assert view["execution_rule_count"] == len(_RERUN_RULE_IDS)
+        assert view["executable_result_count"] == delivered
+        assert view["paused_placeholder_count"] == 0
     counts = query_service._build_qc_summary([_RERUN_RECORD_B], normalized)
     assert counts["ready_records"] == counts["not_run_records"] == 0
     assert counts["partial_failed_records" if delivered else "failed_records"] == 1

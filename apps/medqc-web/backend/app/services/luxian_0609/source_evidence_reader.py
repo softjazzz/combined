@@ -1078,11 +1078,6 @@ class SnapshotSourceRows:
         return instance
 
 
-def _freeze_scope(value):
-    _, frozen = _freeze_owned_scope_value(value)
-    return frozen
-
-
 def canonical_source_evidence(value: Any) -> str:
     """纯规范化：仅供稳定排序和不可逆摘要使用。"""
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), default=str)

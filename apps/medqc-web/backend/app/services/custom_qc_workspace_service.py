@@ -84,6 +84,7 @@ from .luxian_0916.execution_integrity import (
     LUXIAN_0916_RULE_SET_KEY,
     validate_luxian_0916_task_delivery,
 )
+from .qc_workspace.case_ledger import RECORD_EXECUTION_COUNTS, saved_record_counts
 from .qc_workspace.batch_job_payload_compaction import (
     compact_batch_job_storage_payload,
     hydrate_batch_job_storage_payload,
@@ -5271,6 +5272,10 @@ class CustomQCWorkspaceService:
             "rule_set_key": normalized_rule_set_key,
             "rule_set_version": normalized_rule_set_version,
             "result_scope": selected_job.get("result_scope_kind", "unknown"),
+            **saved_record_counts(
+                items, scope=selected_job.get("result_rule_scope") or (),
+                filters=selected_job.get("filters") or {},
+            ),
             "items": projected_items,
             "expected_rule_count": len(resolved_expected_rule_ids),
             "result_rule_count": len(items),
@@ -6047,6 +6052,10 @@ class CustomQCWorkspaceService:
                                 if partial.get("execution_status") == "completed" and visible_partial_items
                                 else ("partial_failed" if visible_partial_items else "failed")
                             ),
+                            **saved_record_counts(
+                                visible_partial_items, scope=selected_job["result_rule_scope"],
+                                filters=selected_job.get("filters") or {},
+                            ),
                             "completed_rule_count": len(visible_partial_items),
                             "items": visible_partial_items,
                         }
@@ -6139,6 +6148,7 @@ class CustomQCWorkspaceService:
                 parse_started = monotonic()
                 summary = self._summarize_completed_record_result_envelope(
                     envelope_row=body,
+                    selected_job=job,
                     completed_at=job.get("finished_at"),
                     include_items=include_items,
                     rule_set_key=normalized_rule_set_key,
@@ -6200,6 +6210,7 @@ class CustomQCWorkspaceService:
         *,
         envelope_row: Mapping[str, Any],
         completed_at: Any,
+        selected_job: Optional[Mapping[str, Any]] = None,
         include_items: bool = False,
         rule_set_key: str = LUXIAN_0609_RULE_SET_KEY,
     ) -> Dict[str, Any]:
@@ -6261,6 +6272,11 @@ class CustomQCWorkspaceService:
             "status_counts": dict(sorted(status_counts.items())),
             "non_compliant_rule_ids": _non_compliant_rule_ids(visible_items),
         }
+        if selected_job and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
+            result.update(saved_record_counts(
+                visible_items, scope=selected_job.get("result_rule_scope") or (),
+                filters=selected_job.get("filters") or {},
+            ))
         if include_items:
             rule_master_by_id = {
                 entry.rule_id: entry for entry in load_luxian_0609_rule_master()
@@ -6369,6 +6385,7 @@ class CustomQCWorkspaceService:
                 "rule_set_key": rule_set_key,
                 "rule_set_version": rule_set_version,
                 "items": items,
+                **{key: projection[key] for key in RECORD_EXECUTION_COUNTS if key in projection},
                 "expected_rule_count": len(selected_expected_rule_ids),
                 "result_rule_count": len(items),
                 "is_complete": (
@@ -6943,17 +6960,9 @@ class CustomQCWorkspaceService:
                 unexpected_ids=unexpected_scope_rule_ids,
             )
         expected_rule_count = len(expected_rules)
-        executable_result_count = sum(
-            1 for item in items if normalized_item_status(item) not in {"", "not_executed"}
-        )
-        paused_placeholder_count = sum(
-            1 for item in items if normalized_item_status(item) == "not_executed"
-        )
+        counts = saved_record_counts(items, scope=expected_rules, filters=filters)
         confirmed_issue_count = sum(
             1 for item in items if normalized_item_status(item) == "non_compliant"
-        )
-        execution_rule_count = _resolve_execution_rule_count(
-            expected_rule_count, paused_placeholder_count
         )
         is_complete = (
             execution_status == "completed"
@@ -6975,11 +6984,9 @@ class CustomQCWorkspaceService:
             "rule_set_version": rule_set_version,
             "items": items,
             "expected_rule_count": expected_rule_count,
-            "execution_rule_count": execution_rule_count,
+            **counts,
             "result_rule_count": len(items),
             "completed_rule_count": len(items),
-            "executable_result_count": executable_result_count,
-            "paused_placeholder_count": paused_placeholder_count,
             "confirmed_issue_count": confirmed_issue_count,
             "is_complete": is_complete,
             "execution_status": execution_status,

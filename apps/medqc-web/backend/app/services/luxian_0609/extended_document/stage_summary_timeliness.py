@@ -41,10 +41,8 @@ def _gap(reason: str) -> StageSummaryOutcome:
     return StageSummaryOutcome("data_gap", reason)
 
 
-def _periods(start: datetime, end: datetime, events: Sequence[datetime]) -> tuple[str, tuple[datetime, ...]]:
+def _unmatched_deadlines(start: datetime, end: datetime, events: Sequence[datetime]) -> tuple[datetime, ...] | None:
     """迟到文书只重启下一周期，不能删除已经超期的周期。"""
-    if end - start <= _PERIOD:
-        return "not_applicable", ()
     anchor = start
     missed: list[datetime] = []
     for event in (*events, end):
@@ -52,9 +50,9 @@ def _periods(start: datetime, end: datetime, events: Sequence[datetime]) -> tupl
             anchor += _PERIOD
             missed.append(anchor)
             if len(missed) > 100:
-                return "data_gap", ()
+                return None
         anchor = event
-    return ("non_compliant" if missed else "compliant"), tuple(missed)
+    return tuple(missed)
 
 
 def evaluate_stage_summary_timeliness(
@@ -83,7 +81,7 @@ def evaluate_stage_summary_timeliness(
                 issue = affirmative_row_validity_issue(row, source_key=source)
                 if issue == "truncated":
                     return _gap("source_truncated")
-                if issue or document_validity_issue(row):
+                if issue:
                     return _gap("required_field_missing")
                 for value in values:
                     time = parse_authoritative_datetime(value)
@@ -167,19 +165,21 @@ def evaluate_stage_summary_timeliness(
     events = sorted(set(events))
     if len(events) > 100:
         return _gap("candidate_scope_incomplete")
-    low_status, low_missed = _periods(start, lower, [clock for clock, _, _ in events if clock <= lower])
-    high_status, high_missed = _periods(start, upper, [clock for clock, _, _ in events])
-    if "data_gap" in {low_status, high_status}:
+    # 先算两个可能截止点各自没有对应文书的周期，不在区间计算里判定违规。
+    low = _unmatched_deadlines(start, lower, [clock for clock, _, _ in events if clock <= lower])
+    high = _unmatched_deadlines(start, upper, [clock for clock, _, _ in events])
+    if low is None or high is None:
         return _gap("candidate_scope_incomplete")
-    if document_error and low_status == "non_compliant":
+    if low and document_error:
         return _gap(document_error)
-    if low_status == "non_compliant":
-        # 整日下界已经缺失的周期不可能被同日较晚的补记抹掉。
-        status, missed = low_status, low_missed
-    elif low_status != high_status:
+    if low:
+        # 只知道本次未见，不能指控缺写。仍保留已见替代文书供核对。
+        status = "data_gap" if material_review_active() else "non_compliant"
+    elif high or lower - start <= _PERIOD < upper - start:
         return _gap("authoritative_time_missing")
     else:
-        status, missed = high_status, high_missed
+        status = "not_applicable" if upper - start <= _PERIOD else "compliant"
+    missed = low or high
     facts = {
         "verification_kind": "stage_summary_interval_check",
         "admission_time": start.isoformat(sep=" "),
@@ -189,9 +189,6 @@ def evaluate_stage_summary_timeliness(
         "substitute_times": [clock.isoformat(sep=" ") for clock, source, _ in events if source != "summary_record"],
         "overdue_deadlines": [clock.isoformat(sep=" ") for clock in missed],
     }
-    if material_review_active() and status == "non_compliant":
-        # 本次未见不能对外发布为已缺失的周期，仍保留已见替代记录的证据绑定。
-        status = "data_gap"
     return StageSummaryOutcome(status, {
         "data_gap": "candidate_scope_incomplete",
         "compliant": "requirement_satisfied", "non_compliant": "required_document_missing",

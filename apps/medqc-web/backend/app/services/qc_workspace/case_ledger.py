@@ -68,6 +68,47 @@ def normalized_item_status(entry: Mapping[str, Any]) -> str:
     ).strip().lower()
 
 
+RECORD_EXECUTION_COUNTS = ("execution_rule_count", "executable_result_count", "paused_placeholder_count")
+
+
+def saved_record_counts(
+    items: Sequence[Mapping[str, Any]], *, scope: Sequence[str], filters: Mapping[str, Any],
+) -> dict[str, int]:
+    """按冻结病例范围、原始交付项计数，角色裁剪与当前目录均不参与。旧任务缺范围时不猜分母。"""
+    from ..sample_validation_rule_sets import LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+
+    expected = set(scope) - LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+    statuses = {rule_id_from_mapping(item): normalized_item_status(item) for item in items}
+    if len(statuses) != len(items) or "" in statuses or (expected and not statuses.keys() <= expected):
+        return {}
+    placeholders = {key for key, status in statuses.items() if status == "not_executed"}
+    returned = {key for key, status in statuses.items() if status and status not in {"not_executed", "technical_error"}}
+    result = {"executable_result_count": len(returned), "paused_placeholder_count": len(placeholders)}
+    if not expected:
+        return result
+    paused = set()
+    for field in ("paused_customer_rule_ids", "gate_only_customer_rule_ids"):
+        values = filters.get(field)
+        if values is None:
+            continue
+        if not isinstance(values, (tuple, list)) or any(not isinstance(value, str) for value in values):
+            return result
+        paused.update(value.strip().upper() for value in values)
+    if paused:
+        if returned & paused or not placeholders <= paused:
+            return result
+        result["execution_rule_count"] = len(expected - paused)
+    elif statuses.keys() == expected:
+        result["execution_rule_count"] = len(expected - placeholders)
+    elif not placeholders:
+        # 历史部分任务没有暂停清单时，只认该轮明确列出的执行范围。
+        raw = filters.get("execution_rule_ids") or filters.get("rule_ids")
+        if isinstance(raw, (list, tuple)) and all(isinstance(key, str) for key in raw):
+            if expected <= {key.strip().upper() for key in raw}:
+                result["execution_rule_count"] = len(expected)
+    return result
+
+
 def is_material_capture_failure_row(entry: Any) -> bool:
     """是否为无规则身份的病例级取材/资料准备失败记录。"""
 

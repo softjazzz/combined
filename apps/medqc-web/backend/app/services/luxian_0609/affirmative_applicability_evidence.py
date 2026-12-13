@@ -27,24 +27,11 @@ from .evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
+from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from .source_evidence_reader import EVALUATION_HORIZON_SOURCE_KEY
 from .source_manifest import QueryStatus
 
 
-_INVALID_DOCUMENT_STATUS_PATTERN = re.compile(
-    r"作废|撤销|取消|删除|草稿|暂存|待审|待签|待确认|退回|无效|错误|废除|"
-    r"void|cancel|delete|draft|pending|invalid|reject",
-    re.IGNORECASE,
-)
-_INVALID_DOCUMENT_TITLE_PATTERN = re.compile(
-    r"作废|撤销|取消|删除|草稿|暂存|退回|无效|错误|废除|void|cancel|delete|draft",
-    re.IGNORECASE,
-)
-_INVALID_REGISTRATION_STATUS_PATTERN = re.compile(
-    r"作废|撤销|取消|已删除|void|cancel|deleted",
-    re.IGNORECASE,
-)
-_TRUNCATION_MARKER = "[截断]"
 _DEATH_OUTCOMES = frozenset({"死亡", "死亡出院", "已故", "去世", "病故", "death", "deceased"})
 _NEUTRAL_PATIENT_LIFECYCLE_STATUSES = frozenset({"已出院", "出院", "离院", "出院结算"})
 _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
@@ -89,25 +76,14 @@ def affirmative_row_validity_issue(
         return "invalid_row"
     if row.get("validation_material_state") in {"held", "version_review"}:
         return "version_conflict"
-    if row.get("content_truncated") is True or row.get("content_complete") is False:
+    if document_content_integrity_issue(row, texts=(row.get("content"), row.get("treatment_course"))):
         return "truncated"
-    if source_key in DOCUMENT_STATUS_TABLES:
-        status_text = _clean(row.get("document_status") or row.get("documentstatus"))
-        if status_text and _INVALID_DOCUMENT_STATUS_PATTERN.search(status_text):
-            return "invalid_document_status"
-        for field in ("document_title", "title"):
-            title_text = _clean(row.get(field))
-            if title_text and _INVALID_DOCUMENT_TITLE_PATTERN.search(title_text):
-                return "invalid_document_title"
-        for field in ("record_content", "content", "treatment_course"):
-            body_text = _clean(row.get(field))
-            if body_text and _TRUNCATION_MARKER in body_text:
-                return "truncated"
-    elif source_key == "inpat_registration":
-        for field in ("status", "patient_status", "document_status"):
-            status_text = _clean(row.get(field))
-            if status_text and _INVALID_REGISTRATION_STATUS_PATTERN.search(status_text):
-                return "invalid_registration_status"
+    if source_key == "inpat_registration":
+        # 就诊生命周期另有专用状态字段，不把它套到其他文书上。
+        if re.search(r"作废|撤销|撤回|取消|已删除|void|cancel|deleted", _clean(row.get("patient_status")), re.I):
+            return "invalid_registration_status"
+    if source_key in DOCUMENT_STATUS_TABLES or source_key == "inpat_registration":
+        return document_validity_issue(row)
     return ""
 
 

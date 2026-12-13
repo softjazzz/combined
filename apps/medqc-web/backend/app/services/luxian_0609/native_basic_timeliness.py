@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Mapping, Protocol, Sequence
 from .basic_timeliness_facts import (
     AdmissionAnchorState,
     CourseRoundRole,
+    DocumentEvent,
     associate_timeliness_event,
     classify_course_round_role,
     extract_admission_anchor,
@@ -258,7 +259,7 @@ def _first_course_data_gap_result() -> dict[str, Any]:
     )
 
 
-def _rescue_completion_clock(row: Mapping[str, Any]) -> tuple[datetime | None, bool]:
+def _document_completion_clock(row: Mapping[str, Any]) -> tuple[datetime | None, bool]:
     """提交时间不能代替文书完成时间，两个记录时间字段必须一致。"""
     clocks = {
         parse_authoritative_datetime(row[key])
@@ -344,15 +345,6 @@ def _resolve_approved_admission_anchor(
             if parsed_claimed is not None and parsed_claimed == parsed_fallback:
                 return True, None, "admission_record.admission_datetime"
     return False, None, ""
-
-
-def _approved_admission_anchor_available(
-    evidence_payload: dict[str, Any] | None,
-) -> bool:
-    available, _fallback_dt, _anchor_source = _resolve_approved_admission_anchor(
-        evidence_payload
-    )
-    return available
 
 
 def _admission_anchor_data_gap_result(rule_id: str) -> dict[str, Any]:
@@ -726,20 +718,37 @@ def _typed_basic_decisions(
             return value <= horizon_datetime_for_filter
         return horizon_date_for_filter is None or value.date() <= horizon_date_for_filter
 
+    def visible_events(
+        documents: Sequence[Mapping[str, Any]],
+    ) -> tuple[tuple[DocumentEvent, ...], Mapping[str, Any] | None]:
+        """同文书双时间冲突不能任选一个，另有独立按时文书时仍可采信。"""
+        visible = []
+        conflict_row = None
+        for event in extract_document_events(documents):
+            if material_review_active() and _document_completion_clock(event.row)[1]:
+                conflict_row = event.row
+            elif within_frozen_horizon(event.observed_time):
+                visible.append(event)
+        return tuple(visible), conflict_row
+
+    def clock_conflict(rule: str, source: str, row: Mapping[str, Any]) -> RuleDecision:
+        return attach_selected_row(
+            gap(rule, "authoritative_time_conflict"), source_key=source, row=row,
+        )
+
     valid_admissions, admission_document_issue = usable_documents(admission_rows)
     valid_discharges, _ = usable_documents(discharge_rows)
     # 001 的合规解释必须能回到实际被选中的入院记录。时间计算仍只使用
     # 权威 record time；这里额外保留同一行的内部文书 ID，供安全聚合层生成
     # 不可逆引用。没有可靠 ID 时只展示时间事实，不猜测文书。
-    substantive_admission_rows = tuple(
-        event.row for event in extract_document_events(valid_admissions)
-        if _is_substantive_admission_record(event.row) and within_frozen_horizon(event.observed_time)
+    substantive_admissions, admission_conflict = visible_events(
+        tuple(row for row in valid_admissions if _is_substantive_admission_record(row))
     )
     admission_record_events = tuple(
         sorted(
             (
                 (event.observed_time, event.document_id, event.row)
-                for event in extract_document_events(substantive_admission_rows)
+                for event in substantive_admissions
                 if event.observed_time is not None
             ),
             key=lambda item: (item[0], item[1] or ""),
@@ -1002,14 +1011,14 @@ def _typed_basic_decisions(
                 decisions.append(gap(rule_id, reason, technical=technical))
                 continue
             first_course_rows, first_document_issue = usable_documents(first_course_rows)
-            first_course_rows = tuple(
-                event.row for event in extract_document_events(first_course_rows)
-                if within_frozen_horizon(event.observed_time)
-            )
-            if not first_course_rows and first_document_issue:
+            first_courses, first_conflict = visible_events(first_course_rows)
+            if not first_courses and first_conflict is not None:
+                decisions.append(clock_conflict(rule_id, "first_course_record", first_conflict))
+                continue
+            if not first_courses and first_document_issue:
                 decisions.append(gap(rule_id, first_document_issue))
                 continue
-            if not first_course_rows:
+            if not first_courses:
                 missing_decision = missing_target_decision(
                     rule_id,
                     anchor=anchor,
@@ -1040,7 +1049,7 @@ def _typed_basic_decisions(
                 continue
             complete_events: list[tuple[datetime, str | None, Mapping[str, Any]]] = []
             incomplete = False
-            for event in extract_document_events(first_course_rows):
+            for event in first_courses:
                 row = event.row
                 record_time = event.observed_time
                 substantive = any(
@@ -1094,6 +1103,8 @@ def _typed_basic_decisions(
                         failure_kind="timeliness_requirement_satisfied",
                     ),
                 )
+            elif first_conflict is not None:
+                decisions.append(clock_conflict(rule_id, "first_course_record", first_conflict))
             elif incomplete:
                 decisions.append(gap(rule_id, "required_field_missing"))
             elif any(item[0] < anchor for item in complete_events):
@@ -1225,7 +1236,7 @@ def _typed_basic_decisions(
             rescue_events = extract_rescue_events(valid_records)
             for event_index, event in enumerate(rescue_events, start=1):
                 record_time, completion_conflict = (
-                    _rescue_completion_clock(event.document.row)
+                    _document_completion_clock(event.document.row)
                     if material_review_active() else (event.document.observed_time, False)
                 )
                 rescue_end = event.rescue_end_time
@@ -1444,10 +1455,13 @@ def _typed_basic_decisions(
                 reason, technical = admission_issue
                 decisions.append(gap(rule_id, reason, technical=technical))
                 continue
-            if not substantive_admission_rows and admission_document_issue:
+            if not admission_record_times and admission_conflict is not None:
+                decisions.append(clock_conflict(rule_id, "admission_record", admission_conflict))
+                continue
+            if not substantive_admissions and admission_document_issue:
                 decisions.append(gap(rule_id, admission_document_issue))
                 continue
-            if not substantive_admission_rows:
+            if not substantive_admissions:
                 anchor, _anchor_date, _anchor_source, anchor_gap = admission_anchor(rule_id)
                 if anchor_gap is not None:
                     decisions.append(anchor_gap)
@@ -1589,7 +1603,9 @@ def _typed_basic_decisions(
                         failure_kind="timeliness_requirement_satisfied",
                     ),
                 )
-            elif len(admission_record_times) < len(substantive_admission_rows):
+            elif admission_conflict is not None:
+                decisions.append(clock_conflict(rule_id, "admission_record", admission_conflict))
+            elif len(admission_record_times) < len(substantive_admissions):
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
             elif delta_state == "ambiguous":
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
@@ -1658,6 +1674,7 @@ def _typed_basic_decisions(
             return role is CourseRoundRole.SENIOR
 
         qualifying_events: list[tuple[datetime, str | None, str, Mapping[str, Any]]] = []
+        round_conflict = None
         qualifying_missing_time = False
         ambiguous_round = False
         ambiguous_before_deadline = False
@@ -1678,6 +1695,9 @@ def _typed_basic_decisions(
                 and is_generic_upper_physician_round(event.row, source_key=source_key)
             )
             if qualifies(role) or customer_upper_round:
+                if material_review_active() and _document_completion_clock(event.row)[1]:
+                    round_conflict = (source_key, event.row)
+                    continue
                 parsed = event_time
                 if parsed is None:
                     qualifying_missing_time = True
@@ -1762,6 +1782,8 @@ def _typed_basic_decisions(
         elif course_issue is not None:
             reason, technical = course_issue
             decisions.append(gap(rule_id, reason, technical=technical))
+        elif round_conflict is not None:
+            decisions.append(clock_conflict(rule_id, *round_conflict))
         elif missing_round_unproven:
             # 仅凭确定的住院区间排除 72h 未到期，不把缺时、归属不明或矛盾的候选记录当作零行。
             short_refs = None

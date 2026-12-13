@@ -145,6 +145,7 @@ _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
     ("LX0609-04-05-02", "semantic_extraction_unresolved"): "现有上级医师查房正文尚未形成可靠抽取结果，暂时无法确认病程内容是否完整。",
     ("LX0609-04-05-02", "candidate_scope_incomplete"): "现有上级医师查房正文超出本次受控抽取范围，暂时无法完成病程内容核对。",
     ("LX0609-08-01-02", "semantic_extraction_unresolved"): "已读取出院医嘱，但部分带药的剂量、途径或用药时间仍无法可靠确认，暂时无法判定带药信息是否完整，请复核原文。",
+    ("LX0609-08-01-04", "semantic_extraction_unresolved"): "已读取出院记录，现有内容不足以确认出院后的肿瘤治疗或随访安排。",
     ("LX0609-08-02-01", "semantic_extraction_unresolved"): "现有出院前病程正文尚未形成可靠抽取结果，暂时无法确认病程内容是否完整。",
     ("LX0609-08-02-02", "positive_assertion_not_explicit"): "本次已读出院前病程中未确认上级医师明确同意出院的意见，请核对相关记录。",
     ("LX0609-08-02-02", "semantic_extraction_unresolved"): "出院前病程中疑似有上级医师同意出院的意见，但医师身份或原文未能可靠确认，暂时无法判定。",
@@ -334,8 +335,8 @@ _RULE_DATA_GAP_MESSAGES = {
     ),
     "LX0609-06-02-01": (
         "暂无法确认病理检查报告是否齐全",
-        "当前存在病理事件业务键、报告可读性或同步完整性缺口；这不等同于临床漏报告。",
-        "请核对源系统病理报告、业务键及同步链路，资料完整后重新质控。",
+        "本次材料不足以核对病理检查和报告的对应关系，不能据此认定漏报。",
+        "请核对病理检查号、报告及对应检查记录。",
     ),
     "LX0609-09-01-02": (
         "暂无法确认抢救记录内容是否完整",
@@ -380,8 +381,8 @@ _RULE_DATA_GAP_MESSAGES = {
     ),
     "LX0609-06-02-03": (
         "暂无法核对病理结果是否记入手术记录或病程",
-        "当前缺少病理最终诊断、病理报告时间，或可核对的手术记录和病程记录。",
-        "请确认病理报告及相关手术、病程文书已完整同步后重新评估。",
+        "现有材料不足以核对病理最终诊断、报告时间及对应记录。",
+        "请核对病理报告及相关手术记录、病程记录。",
     ),
     "LX0609-06-03-03": (
         "暂无法核对细菌培养结果是否在 24 小时内记入病程",
@@ -395,8 +396,8 @@ _RULE_DATA_GAP_MESSAGES = {
     ),
     "LX0609-06-02-02": (
         "暂无法核对病理取材记录",
-        "当前缺少完整的病理申请或报告来源，或缺少可核对的手术记录和日常病程记录。",
-        "请确认病理、手术及日常病程资料已完整同步后重新评估。",
+        "现有材料不足以核对病理申请或报告来源与取材文书的对应关系。",
+        "请核对病理资料及相关手术记录、日常病程记录。",
     ),
     "LX0609-03-01-01": (
         "暂无法核对会诊意见是否具有对应执行记录",
@@ -691,6 +692,11 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
         _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-08-01-02", "semantic_extraction_unresolved")],
         "请复核出院医嘱中各药的剂量、给药途径和用药时间，或重试质控。",
     ),
+    ("LX0609-08-01-04", "semantic_extraction_unresolved"): (
+        "出院后的肿瘤治疗或随访安排暂无法确认",
+        _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-08-01-04", "semantic_extraction_unresolved")],
+        "请核对本次出院医嘱和随访安排。",
+    ),
     ("LX0609-08-02-01", "semantic_extraction_unresolved"): (
         "出院前病程正文暂无法确认",
         _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-08-02-01", "semantic_extraction_unresolved")],
@@ -821,9 +827,9 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
         "无需补充病历资料，请重新执行本项质控，如仍出现请联系系统管理员。",
     ),
     ("LX0609-06-02-02", "source_empty"): (
-        "存在手术切除病理报告，但未读取到手术记录，暂无法核对手术病理取材情况",
-        "当前病理报告提示存在手术切除标本，但本次就诊未读取到手术记录，且已核对日常病程记录未见对应取材记载，暂不能据此判定为取材未记录。",
-        "请核对并补齐手术记录同步后重新质控。",
+        "本次材料不足，暂无法核对手术记录或日常病程中的病理取材情况",
+        "本次未读取到完成核对所需的全部资料，不能据此认定取材记录缺失。",
+        "请核对病理申请、报告及相关手术记录或日常病程记录。",
     ),
     ("LX0609-06-01-05", "positive_assertion_not_explicit"): (
         "检查报告未明确写明阳性，暂无法启动阳性结果分析核对",
@@ -2542,15 +2548,42 @@ def _confirmed_display_facts(rule_id: str, facts: Mapping[str, Any]) -> dict[str
             }}
             for event in facts["rescue_content_events"] if event.get("missing_fields")
         ])
-    elif facts.get("failure_kind") == "exam_lab_requirement_not_documented" and facts.get("event_results"):
-        issues = [e for e in facts["event_results"] if e.get("event_status") == "non_compliant"]
-        if issues and len(issues) < len(facts["event_results"]):
-            filtered.update(event_results=issues, event_count=len(issues))
     elif rule_id == "LX0609-06-04-02" and facts.get("event_results"):
         filtered, _, confirmed = _filter_confirmed_critical_value_facts(facts, outcome="unhandled")
         if not confirmed:
             return None
+    elif facts.get("event_results") and any("event_status" in event for event in facts["event_results"]):
+        # 已保存的事件判定是唯一依据。保留原编号，供医嘱和文书坐标反查，不能按列表顺序重排。
+        issues = [e for e in facts["event_results"] if e.get("event_status") == "non_compliant"]
+        if len(issues) < len(facts["event_results"]):
+            filtered.update(event_results=issues, event_count=len(issues))
+        if "order_results" in facts:
+            positions = {e["event_position"] for e in issues}
+            filtered["order_results"] = [
+                order for order in facts["order_results"]
+                if order["event_position"] in positions and order["status"] == "non_compliant"
+            ]
     return filtered if filtered != facts else None
+
+
+def _trim_bound_order_evidence(row: dict, orders: list, issues: list) -> None:
+    """按保存时的引用位置保留可独立归属的依据。未编号、跨事件共用的摘要只在管理端保留。"""
+    selected: set[int] = set()
+    excluded: set[int] = set()
+    for order in orders:
+        refs = selected if order in issues else excluded
+        refs.update(order.get("order_reference_positions", ()))
+        refs.update(location["reference_position"] for location in order.get("course_locations", ()))
+    selected.difference_update(excluded)
+    for key in ("evidence", "customer_evidence", "evidence_items", "evidence_refs"):
+        if isinstance(row.get(key), list):
+            row[key] = [
+                record for record in row[key]
+                if isinstance(record, Mapping)
+                and (positions := record.get("decision_reference_positions"))
+                and isinstance(positions, list)
+                and all(type(pos) is int and pos in selected for pos in positions)
+            ]
 
 
 def _trim_mixed_event_excerpts(row: dict, events: list, issues: list) -> None:
@@ -2592,15 +2625,19 @@ def project_saved_item_for_role(item: Any, *, role: Literal["doctor", "admin"]) 
             if filtered is None:
                 continue
             row[key] = filtered
-            for events_key in ("rescue_events", "rescue_content_events", "event_results"):
-                events, issues = facts.get(events_key), filtered.get(events_key)
-                if isinstance(events, list) and isinstance(issues, list) and len(issues) < len(events):
-                    _trim_mixed_event_excerpts(row, events, issues)
+            if "order_results" in filtered:
+                _trim_bound_order_evidence(row, facts["order_results"], filtered["order_results"])
+            else:
+                for events_key in ("rescue_events", "rescue_content_events", "event_results"):
+                    events, issues = facts.get(events_key), filtered.get(events_key)
+                    if isinstance(events, list) and isinstance(issues, list) and len(issues) < len(events):
+                        _trim_mixed_event_excerpts(row, events, issues)
             # 抢救主文案已描述选定的超时或缺失，按原样交付。
             if rule_id not in ("LX0609-09-01-01", "LX0609-09-01-02"):
-                text = text or customer_finding_from_controlled_facts(
+                handbook = handbook_customer_message(rule_id=rule_id, status="non_compliant", facts=filtered)
+                text = text or (handbook[0] if handbook else customer_finding_from_controlled_facts(
                     rule_id=rule_id, facts=filtered, status="non_compliant"
-                )
+                ))
         except (AttributeError, KeyError, TypeError, ValueError):
             # 老版本可能没有当前结构。仍保留已存的确定问题，不把未校验字段展示给医生。
             row.pop(key, None)
@@ -5894,6 +5931,21 @@ def handbook_customer_message(
         event_count = facts.get("event_count")
         if type(event_count) is not int or event_count < 0:
             return None
+        if normalized_rule_id == "LX0609-06-02-01":
+            # 病理事件中还包含取消和关联未决的申请，事件总数不能充当报告份数。
+            if normalized_status == "data_gap":
+                if event_count == 0:
+                    return (
+                        "本次未见可核对的病理检查或报告，暂无法判断报告是否齐全。",
+                        "本次材料中没有可核对的病理检查事件，不能据此认定未做检查或漏报。",
+                        "请核对本次住院的病理申请与报告。",
+                    )
+                return _RULE_DATA_GAP_MESSAGES[normalized_rule_id]
+            if normalized_status == "compliant":
+                count = facts.get("report_count")
+                if type(count) is not int or not 0 < count <= event_count:
+                    return None
+                return (f"本次材料中已见{count}份可读取的病理报告。", "已按病理检查编号核对所见报告。", "")
         if normalized_status == "compliant":
             event_results = [
                 item for item in facts.get("event_results", ())
@@ -6476,6 +6528,7 @@ def render_luxian_0609_customer_result(
                 ("LX0609-04-05-02", "semantic_extraction_unresolved"),
                 ("LX0609-04-05-02", "candidate_scope_incomplete"),
                 ("LX0609-08-01-02", "semantic_extraction_unresolved"),
+                ("LX0609-08-01-04", "semantic_extraction_unresolved"),
                 ("LX0609-08-02-01", "semantic_extraction_unresolved"),
                 ("LX0609-08-02-01", "candidate_scope_incomplete"),
                 ("LX0609-07-01-03", "semantic_extraction_unresolved"),

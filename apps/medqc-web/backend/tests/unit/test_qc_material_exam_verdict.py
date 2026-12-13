@@ -246,3 +246,80 @@ async def test_imaging_site_after_modality_keeps_the_order_when_link_conflicts(m
         assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
         events = result["customer_display_facts"]["event_results"]
         assert {e["event_name"] for e in events} == {f"胸部{modality}", order}
+
+
+@pytest.mark.parametrize("sibling", ["unknown", "none"])
+async def test_doctor_reads_only_references_bound_to_the_confirmed_order(sibling):
+    from copy import deepcopy
+    import json
+
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+    from test_qc_poc_material_to_verdict import COURSE
+
+    rows = imaging_rows()
+    rows["daily_course_record"][0]["record_content"] = "O1医嘱为胸部CT，实际检查为左膝CT。"
+    events = [dict(event_position=1, order_position=1,
+                   record_state="contradictory_description", clause_ids=["C1"])]
+    if sibling == "unknown":
+        # 同时出具的两份不同报告，不能凭时间把另一份报告归为证据。
+        rows[ORDER].append(dict(rows[ORDER][0], order_id="O2", order_name="腰椎MRI"))
+        for key in ("exam_master", "exam_item_report"):
+            rows[key].append(dict(rows[key][0], exam_id="E2", order_id="O2", exam_name="腰椎MRI",
+                                  modality="MRI", document_id="R2", exam_conclusion="腰椎间盘突出。"))
+        events.append(dict(event_position=2, order_position=1, record_state="unknown", clause_ids=[]))
+
+    class Client:
+        async def generate(self, *args, **kwargs):
+            return {
+                "content": json.dumps(dict(schema_version="ct-order-course-facts-v3", events=events,
+                                           unmatched_current_clause_ids=[])),
+                "usage": dict(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            }
+
+    saved = (await exercise((COURSE,), rows, Client()))[COURSE]
+    expected = deepcopy(saved)
+    doctor = project_saved_result({"items": [saved]}, restricted=True)["items"][0]
+    admin = project_saved_result({"items": [saved]}, restricted=False)["items"][0]
+    assert admin == saved == expected
+    assert doctor["status"] == "non_compliant"
+    assert doctor["findings"] == "CT/MRI医嘱与同一检查的病程描述存在明确矛盾"
+    if sibling == "none":
+        assert doctor == admin
+        return
+    assert "semantic_fact_unknown" in str(admin) and "腰椎间盘突出" in str(admin)
+    assert "semantic_fact_unknown" not in str(doctor) and "腰椎间盘突出" not in str(doctor)
+    facts = doctor["customer_display_facts"]
+    assert len(facts["event_results"]) == len(facts["order_results"]) == facts["event_count"] == 1
+    assert {e["source_document_id"] for e in doctor["customer_evidence"]} == {"O1", "DAILY"}
+    order = facts["order_results"][0]
+    assert set(order["order_reference_positions"] + [c["reference_position"] for c in order["course_locations"]]) == {
+        pos for e in doctor["customer_evidence"] for pos in e["decision_reference_positions"]
+    }
+    assert project_saved_result({"items": [doctor]}, restricted=True)["items"] == [doctor]
+
+
+async def test_doctor_filters_pending_sibling_order_and_shared_excerpt_without_renumbering():
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+
+    facts = {
+        "verification_kind": "ct_order_course_review", "event_count": 1,
+        "event_results": [{"event_position": 1, "event_status": "non_compliant", "issue_kind": "order_course_conflict"}],
+        "order_results": [
+            {"event_position": 1, "order_position": 1, "status": "data_gap", "order_reference_positions": [1],
+             "course_locations": [{"reference_position": 3}]},
+            {"event_position": 1, "order_position": 2, "status": "non_compliant", "order_reference_positions": [2],
+             "course_locations": [{"reference_position": 3}]},
+        ],
+    }
+    row = {
+        "rule_id": "LX0609-06-01-01", "status": "non_compliant", "customer_display_facts": facts,
+        "customer_evidence": [
+            {"decision_reference_positions": [1]}, {"decision_reference_positions": [2]},
+            {"decision_reference_positions": [3], "evidence_excerpt": "混合证据"},
+            {"source_ref": "无明确去向"},
+        ],
+    }
+    doctor = project_saved_result({"items": [row]}, restricted=True)["items"][0]
+    assert doctor["customer_display_facts"]["order_results"] == facts["order_results"][1:]
+    assert doctor["customer_evidence"] == [{"decision_reference_positions": [2]}]
+    assert len(row["customer_evidence"]) == 4

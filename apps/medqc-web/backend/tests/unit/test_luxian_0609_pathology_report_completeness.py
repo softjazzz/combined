@@ -448,3 +448,29 @@ async def test_material_review_empty_pathology_sources_without_trigger_remain_un
     assert result.decisions[0].reason_code == "source_empty"
     assert reduce_luxian_0609_rule_decision(result.decisions[0]).final_state == "data_gap"
     assert dict(result.customer_display_facts)[RULE_ID]["decision_status"] == "data_gap"
+
+
+@pytest.mark.parametrize("rule_id", ["LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"])
+def test_empty_pathology_material_does_not_claim_resection_or_reading_documents(rule_id):
+    from app.services.luxian_0609.customer_renderer import render_luxian_0609_customer_result
+    decision = reduce_luxian_0609_rule_decision(RuleDecision(
+        rule_id=rule_id, snapshot_hash="a"*64,
+        applicability=ApplicabilityState.UNKNOWN, evidence_state=EvidenceState.DATA_GAP,
+        qc_direction=QcDirection.UNKNOWN, reason_code="source_empty", fact_refs=(),
+        evaluator_version="pathology-empty-v1",
+    ))
+    output = render_luxian_0609_customer_result(
+        decision=decision,
+        safe_customer_display_facts={"event_count": 0, "report_count": 0} if rule_id == RULE_ID else None,
+    )
+    wording = output["findings"] + output["evidence"]
+    assert "病理" in wording
+    assert not any(word in wording for word in ("手术切除", "已核对", "已读取", "已按业务键", "已实施"))
+
+
+def test_pathology_cancelled_request_does_not_inflate_available_reports():
+    from app.services.luxian_0609.customer_renderer import handbook_customer_message
+    rendered = handbook_customer_message(
+        rule_id=RULE_ID, status="compliant", facts={"event_count": 2, "report_count": 1},
+    )
+    assert "已见1份" in rendered[0]

@@ -20,7 +20,7 @@ describe('病历池失败语义传到最终展示', () => {
     expect(record.latestQcSummary?.failedRuleIds).toEqual(summary.failed_rule_ids)
     const shown = resolveResultPresentation(record.latestQcSummary)
     expect(shown.resultLabel).toBe(delivered ? '质控部分完成' : '执行失败')
-    expect(shown.issueSummary).toContain(`${2 - delivered} 项失败`)
+    expect(shown.issueSummary).toContain(delivered ? '未完成 1 项' : '2 项失败')
     if (delivered) expect(shown.issueSummary).toContain('确定问题 1')
     expect(shown.issueSummary).not.toContain('未发现确定问题')
     expect(shown.resultStatus).not.toBe('completed')
@@ -51,11 +51,13 @@ describe('病历池失败语义传到最终展示', () => {
       execution_status: 'partial_failed',
       total_rule_count: 82,
       executable_result_count: 51,
+      execution_rule_count: 52,
+      paused_placeholder_count: 31,
       failed_rule_count: 1,
       status_counts: { data_gap: 8 },
     } })
     const admin = resolveResultPresentation(record.latestQcSummary)
-    expect(admin.issueSummary).toContain('质控部分完成 · 已返回 51 个规则项 · 1 项失败')
+    expect(admin.issueSummary).toContain('质控部分完成 · 正式启用 51/52 项 · 未完成 1 项 · 暂停占位 31 项')
     expect(admin.issueSummary).toContain('待核实 8')
     const doctor = resolveResultPresentation(record.latestQcSummary, undefined, { confirmedOnly: true })
     expect(doctor.issueSummary).toBe('已返回结果中未发现确定问题')

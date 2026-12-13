@@ -3486,3 +3486,13 @@ async def test_material_review_oncology_plan_requires_full_quote(body, state, ex
         assert len(result.decisions[0].positive_document_refs) == 1
     else:
         assert not result.decisions[0].positive_document_refs
+    if state == "unknown":
+        from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_reduced_customer_result
+
+        final = finalize_luxian_0609_reduced_customer_result(
+            decision=decision, raw_customer_display_facts=None,
+            evidence_snapshot=session.snapshot, evidence_materials=session.materials,
+        )
+        assert final["reason_code"] == "semantic_extraction_unresolved"
+        assert "已读取出院记录，现有内容不足以确认出院后的肿瘤治疗或随访安排" in final["evidence"]
+        assert "缺少恶性肿瘤诊断依据" not in str(final)

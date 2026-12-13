@@ -60,10 +60,15 @@ _NON_OCCURRED_STATUS_EXACT = re.compile(
 _NON_OCCURRED_STATUS_SUBSTRING = re.compile(
     r"(?:作废|撤销|撤回|取消|删除|退回|拒收|无效|废稿|草稿|未执行|未实施|未进行|待执行|待报|待回报|未出具|尚未出具)",
 )
+# 文书流转状态不适用于医嘱、报告结果或住院登记的业务状态列。
+_DOCUMENT_WORKFLOW_ISSUE = re.compile(
+    r"暂存|待审|待签|待确认|错误|废除|void|cancel|delete|draft|pending|invalid|reject",
+    re.IGNORECASE,
+)
 # 标题仅用于识别明确的无效/作废/撤销/删除/草稿提示，绝不能反向证明文书有效。
 _INVALID_TITLE_CUE = re.compile(
-    r"(?:已?作废|已?撤销|已?撤回|已?取消|已?删除|无效(?:版本|病历|文书|记录)?|废稿|草稿|测试(?:病历|文书|记录)?|"
-    r"\b(?:void|voided|cancelled|canceled|revoked|deleted|invalid|draft)\b)",
+    r"作废|撤销|撤回|取消|删除|无效|废稿|草稿|暂存|退回|错误|废除|测试(?:病历|文书|记录)?|"
+    r"\b(?:void|voided|cancel|cancelled|canceled|revoked|delete|deleted|invalid|draft)\b",
     re.IGNORECASE,
 )
 
@@ -106,14 +111,15 @@ def row_has_non_occurred_status(row: Mapping[str, Any]) -> bool:
         raw = str(row.get(field) or "").strip()
         if not raw:
             continue
+        if field in {"document_status", "documentstatus"} and _DOCUMENT_WORKFLOW_ISSUE.search(raw):
+            return True
         if _NON_OCCURRED_STATUS_EXACT.fullmatch(raw) or _NON_OCCURRED_STATUS_SUBSTRING.search(raw):
             return True
     return False
 
 
 def title_has_invalid_document_cue(row: Mapping[str, Any]) -> bool:
-    title = str(row.get("document_title") or "").strip()
-    return bool(title and _INVALID_TITLE_CUE.search(title))
+    return any(_INVALID_TITLE_CUE.search(str(row.get(field) or "")) for field in ("document_title", "title"))
 
 
 def document_validity_issue(row: Mapping[str, Any]) -> str:

@@ -781,12 +781,6 @@ def _confirmed_death_rows(
     return tuple(confirmed), len(dates) > 1 or len(moments) > 1
 
 
-def _has_complete_pathology_result(material: SourceMaterial) -> bool:
-    """最终结果和报告时间必须来自同一份报告，肉眼/镜下材料不能代替最终诊断。"""
-
-    return _complete_pathology_result_row(material) is not None
-
-
 def _complete_pathology_result_row(
     material: SourceMaterial,
 ) -> Mapping[str, Any] | None:

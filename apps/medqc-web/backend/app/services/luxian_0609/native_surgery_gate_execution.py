@@ -2406,20 +2406,6 @@ def _snapshot_surgery_consent_readiness(
     return "unproven"
 
 
-def _snapshot_source_failed(
-    snapshot: Luxian0609EvidenceSnapshot,
-    source_key: str,
-) -> bool:
-    observation = next(
-        (item for item in snapshot.observations if item.source_key == source_key),
-        None,
-    )
-    return bool(
-        observation is None
-        or observation.query_state.value in {"unavailable", "error"}
-    )
-
-
 def _terminal_status(
     rule_id: str,
     *,

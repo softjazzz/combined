@@ -340,3 +340,39 @@ def test_only_admin_receives_failed_rule_id_and_per_rule_progress():
     assert doctor["rule_results"] == [{"rule_code": "mixed", "items": [{"status": "non_compliant"}]}]
     assert doctor["summary"]["failed_rule_count"] == 2
     assert project_saved_result(job, restricted=False) == job
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_authoritative_record_counts_survive_restricted_list_and_detail(failures, monkeypatch):
+    from app.routers import medical_records_query
+    from app.services.qc_workspace.case_ledger import saved_record_counts
+    from app.services.medical_records.query_service import _normalize_latest_qc_summary_map
+
+    active = [f"LX0609-88-{i:02}" for i in range(1, 53)]
+    paused = [f"LX0609-89-{i:02}" for i in range(1, 32)]
+    rows = [{"status": "data_gap", "rule_id": rid} for rid in active[failures:]]
+    rows.extend({"status": "not_executed", "rule_id": rid} for rid in paused)
+    counts = saved_record_counts(rows, scope=active + paused, filters={"paused_customer_rule_ids": paused})
+    assert counts == {"execution_rule_count": 52, "executable_result_count": 52 - failures, "paused_placeholder_count": 31}
+    assert "execution_rule_count" not in saved_record_counts(rows, scope=[], filters={})
+    doctor = {"roles": ["doctor"]}
+    detail = qc_sichuan._project_saved_result_for_viewer({"items": rows, **counts}, doctor, single_record=True)
+    assert detail["items"] == [] and all(detail[key] == value for key, value in counts.items())
+    identity = ("I", "P", "V")
+    payload = _normalize_latest_qc_summary_map({identity: {
+        "status": "ready", "execution_status": "partial_failed" if failures else "completed",
+        "total_rule_count": len(rows), "failed_rule_count": failures, "failed_rule_ids": active[:failures],
+        "status_counts": {"data_gap": 52 - failures, "not_executed": 31}, **counts,
+    }})
+    data = {"records": [{"latest_qc_summary": payload[identity]}]}
+    monkeypatch.setattr(medical_records_query, "_effective_case_scope", lambda *args: None)
+    monkeypatch.setattr(medical_records_query, "get_workstation_data", lambda **kwargs: data)
+    for user in (doctor, {"roles": ["admin"]}):
+        result = medical_records_query._query_workstation(SimpleNamespace(), current_user=user)
+        summary = result["records"][0]["latest_qc_summary"]
+        assert all(summary[key] == value for key, value in counts.items())
+        if user is doctor:
+            assert "failed_rule_ids" not in summary and summary["status_counts"] == {}
+        else:
+            assert summary["status_counts"]["not_executed"] == 31
+            assert summary.get("failed_rule_ids", []) == active[:failures]

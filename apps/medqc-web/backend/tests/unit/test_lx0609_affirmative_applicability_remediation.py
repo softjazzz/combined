@@ -1447,3 +1447,29 @@ async def test_p1_4_020103_blocks_identifiable_round_without_time_and_body():
         assert reduced.affirmative_applicability is False, (source_key, row)
         assert canonical["status"] == "data_gap", (source_key, row)
         assert envelope["status"] == "data_gap", (source_key, row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", ["LX0609-08-01-02", "LX0609-08-01-05"])
+@pytest.mark.parametrize("change,expected", [
+    ({"document_status": "Save"}, "not_applicable"),
+    ({"document_status": "已撤回"}, "data_gap"),
+    ({"document_status": "暂存"}, "data_gap"),
+    ({"document_status": "待签名"}, "data_gap"),
+    ({"document_status": "Save", "documentstatus": "已撤回"}, "data_gap"),
+    ({"title": "死亡记录（已撤回）"}, "data_gap"),
+    ({"record_content": "患者临床死亡。【内容截断】"}, "data_gap"),
+    ({"record_content_complete": False}, "data_gap"),
+])
+async def test_material_death_exclusion_uses_document_admission(rule_id, change, expected):
+    """同一文书的状态、标题和截断事实在出院排除与常规判断中口径一致。"""
+    from app.services.material_review import material_review
+
+    death = {"document_id": "D1", "death_datetime": "2026-06-03 10:00:00",
+             "record_content": "患者临床死亡。", **change}
+    with material_review():
+        _, reduced, canonical, envelope, _ = await _run_rule_under_cdm_auto(
+            rule_id=rule_id, rows_by_source={"death_record": [death]},
+        )
+    assert reduced.final_state.value == canonical["status"] == envelope["status"] == expected
+    assert reduced.affirmative_applicability is (expected == "not_applicable")

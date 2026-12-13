@@ -206,3 +206,22 @@ async def test_only_late_senior_round_is_pending_from_rule_entry():
     assert envelope["status"] == "data_gap"
     assert "72小时" in result["customer_message"]
     assert "同步" not in result["findings"]
+
+
+@pytest.mark.parametrize("rule,source,label,late", [
+    (ADM, "admission_record", "入院记录", at(1, 2)),
+    (FIRST, "first_course_record", "首次病程记录", at(9)),
+])
+@pytest.mark.parametrize("late_first", [True, False])
+async def test_expanded_schema_conflicting_clocks_do_not_decide(rule, source, label, late, late_first):
+    """扩展结构具有两列记录时间，交换顺序不会把冲突判成合规或违规。"""
+    a, b = (late, at(1)) if late_first else (at(1), late)
+    document = {
+        "document_id": "D1", "document_title": label, "record_time": a, "record_datetime": b,
+        "chief_complaint": "腹痛3天", "record_content": "已完成病史采集、体格检查、诊断分析和治疗计划。",
+    }
+    rows = {"inpat_registration": [{"admission_datetime": at(0)}], source: [document]}
+    result = (await exercise((rule,), rows))[rule]
+    assert (result["status"], result["reason_code"]) == ("data_gap", "authoritative_time_conflict")
+    rows[source].append(dict(document, document_id="D2", record_time=at(1), record_datetime=at(1)))
+    assert (await exercise((rule,), rows))[rule]["status"] == "compliant"

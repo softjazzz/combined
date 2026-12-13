@@ -23,6 +23,8 @@ from ...qc_execution_errors import safe_model_output_reason
 from ..llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     describe_luxian_0609_llm_parse_failure,
+    LUXIAN_0609_REDACTION_PLACEHOLDER,
+    locate_luxian_0609_redacted_quote,
     redact_luxian_0609_patient_privacy,
 )
 from ..native_preop_content_execution import _usage
@@ -108,9 +110,12 @@ _CLOCK_PATTERN = re.compile(
 _TIME_WORDS_CLOCK_PATTERN = re.compile(
     r"(?P<hour>\d{1,2})\s*(?::|：|时|点)\s*(?P<minute>\d{1,2})\s*分?(?:\s*(?::|：)\s*(?P<second>\d{1,2})\s*秒?)?"
 )
+# 无年时不把 2.8 等检验结果误读成日期。日期定位和解析使用同一语法。
 _DATE_PATTERN = re.compile(
-    r"(?:(?P<year>\d{4})\s*[年/.-]\s*)?(?P<month>\d{1,2})\s*[月/.-]\s*(?P<day>\d{1,2})\s*日?"
+    r"(?<!\d)(?:(?P<year>\d{4})\s*[年/.-]\s*)?(?P<month>\d{1,2})\s*"
+    r"(?(year)[月/.-]|[月/-])\s*(?P<day>\d{1,2})(?!\d)\s*日?"
 )
+_DATE_FRAGMENT = re.compile(r"\d\s*[年月日号]|(?<!\d)\d{4}\s*[-/.]")
 
 _PERFORMED_ACTION_PATTERN = re.compile(
     r"补钾|氯化钾|泵钾|降钾|补钠|高渗盐|葡萄糖酸钙|补钙|纠酸|碳酸氢钠|补液|"
@@ -601,8 +606,14 @@ def _needs_llm_semantic_extraction(row: Mapping[str, Any]) -> bool:
 def _grounded(quote: Any, doc: Mapping[str, Any]) -> str:
     if not isinstance(quote, str) or not quote.strip():
         raise ValueError("missing quote")
-    if quote not in doc["body"] or quote not in doc["original_body"]:
+    if quote not in doc["body"]:
         raise ValueError("quote not continuous input text")
+    if LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote):
+        # 只核对原文区间是否唯一，后续抽取、缓存和证据引用仍用脱敏文本。
+        if locate_luxian_0609_redacted_quote(quote, doc["original_body"]) is None:
+            raise ValueError("ambiguous redacted quote")
+    elif quote not in doc["original_body"]:
+        raise ValueError("quote not continuous source text")
     return quote
 
 
@@ -683,12 +694,8 @@ def _response_format(documents: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-_CALENDAR_ANCHOR = re.compile(
-    r"(?<!\d)(?:\d{4}[-/.年])?\d{1,2}[-/月]\d{1,2}日?(?!\d)"
-    r"|(?<!\d)\d{4}\.\d{1,2}\.\d{1,2}(?!\d)"
-    r"|昨日|昨天|今日|今天|前日|前天"
-)
 _DAY_OFFSETS = {"昨日": -1, "昨天": -1, "今日": 0, "今天": 0, "前日": -2, "前天": -2}
+_CALENDAR_ANCHOR = re.compile(_DATE_PATTERN.pattern + "|" + "|".join(_DAY_OFFSETS))
 
 
 def _event_time(stamp: str, quote: str, doc: Mapping[str, Any]) -> datetime | None:
@@ -706,8 +713,11 @@ def _event_time(stamp: str, quote: str, doc: Mapping[str, Any]) -> datetime | No
             if not clock or (pos and body[pos - 1].isdigit()):
                 return None
             prefix = _SENTENCE_SPLIT_PATTERN.split(body[:pos])[-1]
-            anchors = _CALENDAR_ANCHOR.findall(prefix)
-            anchor = anchors[-1] if anchors else ""
+            anchors = list(_CALENDAR_ANCHOR.finditer(prefix))
+            # 不完整日期或相互冲突的日期，不得悄悄使用补记日。
+            if len(anchors) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", prefix)):
+                return None
+            anchor = anchors[0][0] if anchors else ""
             if anchor in _DAY_OFFSETS:
                 if not recorded:
                     return None
@@ -720,11 +730,32 @@ def _has_order_excerpt(quote: str, basis: Any) -> bool:
     """程序只核验引文形态和事件归属，顺序含义由同次抽取判断。"""
     if not isinstance(basis, str) or not basis.strip() or basis not in quote:
         return False
-    if _TIME_WORDS_CLOCK_PATTERN.search(basis):
+    if _TIME_WORDS_CLOCK_PATTERN.search(basis) or LUXIAN_0609_REDACTION_PLACEHOLDER.search(basis):
         return False
     # 还须有独立的动作原文。单独的时间、编号、标点或把整段动作原样当顺序依据均不足。
     remainder = _TIME_WORDS_CLOCK_PATTERN.sub("", quote.replace(basis, "", 1))
     return sum(c.isalpha() for c in basis) >= 2 and any(c.isalpha() for c in remainder)
+
+
+def _timed_event_excerpt(quote: str, stamp: str, basis: Any) -> str | None:
+    """用原文边界约束模型所指动作。独立摘录的相邻动作不互借时间或顺序。"""
+    if quote.count(stamp) != 1:
+        return None
+    pos = quote.index(stamp)
+    begin, end = 0, len(quote)
+    for boundary in _SENTENCE_SPLIT_PATTERN.finditer(quote):
+        if boundary.start() >= pos:
+            end = boundary.end()
+            break
+        begin = boundary.end()
+    unit = quote[begin:end]
+    if stamp not in unit or len(_TIME_WORDS_CLOCK_PATTERN.findall(unit)) != 1:
+        return None
+    if len(_TIME_WORDS_CLOCK_PATTERN.findall(quote)) > 1:
+        # 单次响应把多个时刻塞进一段时，只有独立顺序引文也唯一落在所选句才可消歧。
+        if not _has_order_excerpt(unit, basis) or quote.count(basis) != 1:
+            return None
+    return unit
 
 
 def _parse_event(
@@ -758,11 +789,18 @@ def _parse_event(
             if not legacy and stamp not in quote:
                 raise ValueError("event time outside its own quote")
             # 旧版允许分别摘录动作与时间，也必须返回原文解析补记日期。
-            when = _event_time(stamp, quote if stamp in quote else stamp, doc)
-            if not legacy and not any(c.isalpha() for c in _TIME_WORDS_CLOCK_PATTERN.sub("", quote)):
-                raise ValueError("missing action evidence")
-            if when is None:
-                state = "unknown"
+            if not legacy:
+                unit = _timed_event_excerpt(quote, stamp, item.get("first_basis_quote"))
+                if unit is None:
+                    state = "unknown"
+                elif not any(c.isalpha() for c in _TIME_WORDS_CLOCK_PATTERN.sub("", unit)):
+                    raise ValueError("missing action evidence")
+                else:
+                    quote = unit
+            if state == "performed":
+                when = _event_time(stamp, quote if stamp in quote else stamp, doc)
+                if when is None:
+                    state = "unknown"
         elif legacy and not reviewing_material("LX0609-06-04-01"):
             when = _parse_datetime(doc["record_time"])
         if first == "confirmed" and (

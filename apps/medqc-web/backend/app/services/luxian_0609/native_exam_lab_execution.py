@@ -109,7 +109,6 @@ from .structured_output import structured_output_kwargs
 from .source_evidence_reader import (
     CURRENT_VISIT_DISCHARGE_HORIZON_SOURCE_KEY,
     EVALUATION_HORIZON_SOURCE_KEY,
-    authoritative_document_time_value,
 )
 
 
@@ -964,44 +963,6 @@ def _order_contract_display_facts(
     if outcome.reason_code == "association_failed":
         facts.update(_order_exam_association_summary(rows_by_source))
     return facts
-
-
-def _typed_context(
-    *,
-    fact_kind: str,
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore,
-) -> tuple[str, str]:
-    source_keys = (*_TYPED_TRIGGER_SOURCES[fact_kind], *_COURSE_SOURCE_KEYS)
-    parts: list[str] = []
-    for source_key in source_keys:
-        material = _typed_source(
-            source_key=source_key,
-            snapshot=snapshot,
-            materials=materials,
-        )
-        if material.state == "error":
-            return "", "error"
-        if material.state in {"unavailable", "truncated", "missing"}:
-            return "", "unavailable"
-        for index, row in enumerate(material.rows[:_MAX_ROWS_PER_SOURCE], start=1):
-            if source_key in _TYPED_TRIGGER_SOURCES[fact_kind]:
-                fields = (
-                    _EXAM_CONTROLLED_FIELDS
-                    if fact_kind == "exam"
-                    else _CULTURE_CONTROLLED_FIELDS
-                )
-                # 报告结果与时间只在受控键白名单内进入裁剪上下文。
-                fields = (*fields, "report_time", "report_datetime", "result", "conclusion", "impression")
-                text = _clean(" ".join(_clean(row.get(key)) for key in fields if _clean(row.get(key))))
-            else:
-                text = _row_text(row)
-                record_time = _clean(authoritative_document_time_value(row))
-                if record_time:
-                    text = f"记录时间={record_time} {text}".strip()
-            if text:
-                parts.append(f"[{source_key}-{index}] {text[:_MAX_ROW_CHARS]}")
-    return "\n".join(parts)[:_MAX_CONTEXT_CHARS], "present"
 
 
 def _decision_from_outcome(

@@ -141,3 +141,27 @@ def project_saved_result(payload: dict, *, restricted: bool, single_record: bool
         rows = result.get("items") if isinstance(payload.get("items"), list) and payload["items"] else None
         result["summary"] = _project_summary(result["summary"], restricted=restricted, rows=rows)
     return result
+
+
+def project_workstation_summaries(payload: dict) -> dict:
+    """受限病历池只保留提交进度和确定问题，不透出失败规则及管理原因。"""
+    if not isinstance(payload, dict):
+        return payload
+
+    def visible(summary: dict) -> dict:
+        view = dict(summary)
+        _strip_diagnostics(view)
+        for key in ("failed_rule_ids", "failure_stage", "reason_code"):
+            view.pop(key, None)
+        return view
+
+    projected = dict(payload)
+    if isinstance(payload.get("qc_summary"), dict):
+        projected["qc_summary"] = visible(payload["qc_summary"])
+    if isinstance(payload.get("records"), list):
+        projected["records"] = [
+            {**row, "latest_qc_summary": visible(row["latest_qc_summary"])}
+            if isinstance(row, dict) and isinstance(row.get("latest_qc_summary"), dict) else row
+            for row in payload["records"]
+        ]
+    return projected

@@ -292,15 +292,16 @@ export function normalizeRecordLatestQcSummary(raw: unknown): RecordLatestQcSumm
   const status = pickString(source, ['status'])
   if (status === 'ready' || status === 'failed') {
     const executionStatus = pickString(source, ['executionStatus', 'execution_status'])
-    const executable = source.executableResultCount ?? source.executable_result_count
+    const count = (value: unknown) =>
+      typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
     const failedIds = source.failedRuleIds ?? source.failed_rule_ids
     return {
       status,
       completedAt: pickString(source, ['completedAt', 'completed_at']) || null,
       totalRuleCount: asNumber(source.totalRuleCount ?? source.total_rule_count),
-      ...(typeof executable === 'number' && Number.isInteger(executable) && executable >= 0
-        ? { executableResultCount: executable }
-        : {}),
+      executableResultCount: count(source.executableResultCount ?? source.executable_result_count),
+      executionRuleCount: count(source.executionRuleCount ?? source.execution_rule_count),
+      pausedPlaceholderCount: count(source.pausedPlaceholderCount ?? source.paused_placeholder_count),
       statusCounts: normalizeStatusCounts(source.statusCounts ?? source.status_counts),
       ...(executionStatus === 'partial_failed' || executionStatus === 'failed'
         ? {

@@ -683,8 +683,10 @@ import {
   buildSingleRecordQcResultItems,
   buildSingleRecordQcStatusTabs,
   displayQcRuleName,
+  formatSingleRecordExecutionCounts,
   recommendationEvidenceForSingleRecord,
   resolveSingleRecordQcResultTab,
+  type SingleRecordExecutionCounts,
   type SingleRecordQcEvidence,
   type SingleRecordQcResultItem,
   type SingleRecordQcResultReportTab,
@@ -702,6 +704,7 @@ import { isDischarge080102Rule } from './dischargePrescriptionDisplay'
 const props = withDefaults(
   defineProps<{
     items: SingleRecordQcResultItem[]
+    executionCounts?: SingleRecordExecutionCounts
     selectedKey?: string
     presentationMode?: 'flat' | 'grouped'
     loading?: boolean
@@ -1129,7 +1132,7 @@ const viewItems = computed(() =>
     : allViewItems.value,
 )
 const technicalFailureCount = computed(
-  () => allViewItems.value.filter((item) => item.status === 'technical_error').length,
+  () => props.executionCounts?.failed ?? allViewItems.value.filter((item) => item.status === 'technical_error').length,
 )
 const debugCopyingKey = ref('')
 
@@ -1153,7 +1156,7 @@ const hasRestrictedUnavailableState = computed(() => {
     Boolean(props.loading) ||
     Boolean(String(props.error || '').trim()) ||
     props.ready === false ||
-    Boolean(props.incomplete) ||
+    Boolean(props.incomplete || props.executionCounts?.incomplete) ||
     technicalFailureCount.value > 0
   )
 })
@@ -1161,12 +1164,9 @@ const resultExecutionSummary = computed(() => {
   if (confirmedResultsOnly.value) {
     return hasRestrictedUnavailableState.value ? '暂不可查看' : `${viewItems.value.length} 条确定问题`
   }
-  const total = viewItems.value.length
-  const notExecuted = viewItems.value.filter((item) => item.status === 'not_executed').length
-  const executed = total - notExecuted
-  return notExecuted > 0
-    ? `${total} 个质控点 · 已执行 ${executed} · 未执行 ${notExecuted}`
-    : `${total} 个质控点 · 已执行 ${executed}`
+  const counts = props.executionCounts
+  if (!counts) return `本页展示 ${viewItems.value.length} 项`
+  return formatSingleRecordExecutionCounts(counts)
 })
 /** 结论卡：数字块只数确定问题；未能判定的状态单独列出，不并入合规。 */
 const conclusionCount = computed(() =>

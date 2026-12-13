@@ -2,7 +2,7 @@
  * 病历最新质控摘要的展示口径（运行/终末病历质控列表与病历池预览共用）。
  * 只把后端 latest_qc_summary 的状态计数翻译为界面文案，不重新判定状态。
  */
-import { CAPTURE_FAILED_NOTICE, MATERIAL_PREPARATION_FAILED_LABEL } from '../../customer-sample-validation/single-record-result-model'
+import { CAPTURE_FAILED_NOTICE, formatSingleRecordExecutionCounts, MATERIAL_PREPARATION_FAILED_LABEL } from '../../customer-sample-validation/single-record-result-model'
 import { QC_RESULT_STATUS_LABELS } from '../../utils/qcResultStatusLabels'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../../utils/qcTaskTime'
 import type { QcSummaryLoadState, RecordLatestQcSummary } from '../../types'
@@ -122,10 +122,15 @@ export function resolveResultPresentation(
       resultStatus: 'technical-error', resultLabel: '质控部分完成',
       issueSummary: [
         '质控部分完成',
-        summary.executableResultCount !== undefined
-          ? `已返回 ${summary.executableResultCount} 个规则项`
-          : `已保存 ${summary.totalRuleCount || 0} 条规则记录`,
-        `${summary.failedRuleCount || 0} 项失败`,
+        formatSingleRecordExecutionCounts({
+          incomplete: true,
+          enabled: summary.executionRuleCount ?? null,
+          returned: summary.executableResultCount ?? null,
+          paused: summary.pausedPlaceholderCount ?? null,
+          expected: null,
+          saved: summary.totalRuleCount ?? null,
+          failed: summary.failedRuleCount ?? null,
+        }),
         nonCompliant ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',
         dataGap ? `待核实 ${dataGap}` : '',
         uncertain ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',

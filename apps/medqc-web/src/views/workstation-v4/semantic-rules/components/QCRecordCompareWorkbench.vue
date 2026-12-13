@@ -385,6 +385,7 @@
         <SingleRecordQcResultPanel
           v-if="hasSingleRecordResult"
           :items="singleRecordItems || []"
+          :execution-counts="singleRecordCounts"
           :debug-context="debugContext"
           :presentation-mode="presentationMode"
           :feedback-by-rule="feedbackByRule"
@@ -648,6 +649,7 @@ import {
   displayQcRuleName,
   recommendationEvidenceForSingleRecord,
   type SingleRecordQcEvidence,
+  type SingleRecordExecutionCounts,
   type SingleRecordQcResultItem,
 } from '@/views/workstation-v4/customer-sample-validation/single-record-result-model'
 import type {
@@ -686,6 +688,7 @@ const props = withDefaults(
     issues: QCRecordCompareIssue[]
     /** 单病历纵向切片专用；存在时右栏不再使用批量结果旧模型。 */
     singleRecordItems?: SingleRecordQcResultItem[]
+    singleRecordCounts?: SingleRecordExecutionCounts
     /** 未完成整例交付的保存结果可查看，但不冒充可反馈的正式结果。 */
     feedbackAvailable?: boolean
     presentationMode?: 'flat' | 'grouped'

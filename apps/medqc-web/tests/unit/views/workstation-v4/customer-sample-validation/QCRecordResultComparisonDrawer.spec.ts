@@ -45,6 +45,7 @@ const QCRecordCompareWorkbenchStub = defineComponent({
     recordRef: { type: String, default: '' },
     issues: { type: Array, default: () => [] },
     singleRecordItems: { type: Array, default: () => [] },
+    singleRecordCounts: { type: Object, default: undefined },
     debugContext: { type: Object, default: undefined },
     presentationMode: { type: String, default: 'flat' },
     feedbackAvailable: { type: Boolean, default: true },
@@ -167,6 +168,10 @@ describe('QCRecordResultComparisonDrawer', () => {
     await flushPromises()
     expect(workbenchProps?.jobId).toBe('latest-partial-full')
     expect(workbenchProps?.singleRecordItems).toEqual(partial.items)
+    expect(workbenchProps?.singleRecordCounts).toEqual({
+      incomplete: true, expected: 76, saved: 75, failed: 1, paused: null,
+      enabled: null, returned: null,
+    })
     expect(workbenchProps?.feedbackAvailable).toBe(false)
     expect(wrapper.text()).not.toContain('本次质控未全部完成')
     expect(wrapper.text()).not.toContain('自动重试')
