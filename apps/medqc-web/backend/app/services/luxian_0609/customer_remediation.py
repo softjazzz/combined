@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 
 import re
 from typing import Any, Mapping
@@ -459,6 +459,7 @@ def build_customer_remediation_suggestion(
             target = f"{action[0]}的核对资料" if action else "本质控点所需核对资料"
             required = "完整可读取的文书、权威时间及必要关联字段"
             recommendation = (
+                "请核对本次文书与事件的对应关系及相关时间。" if material_review_active() else
                 "先确认资料同步完整并补齐关联信息后重新评估；"
                 "仅在人工确认内容确实缺失后再按本质控点整改。"
             )

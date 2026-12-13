@@ -15,7 +15,7 @@ from ..llm_prompt_privacy import (
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..course_row_material import course_row_has_material
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..positive_evidence_admission import usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..decision_model import (
@@ -770,6 +770,7 @@ def _rule_008_009_decision(
     complete_records = not material_review_active() and all(
         materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES
     )
+    interval_gap_reason = "positive_assertion_not_explicit" if material_review_active() else "source_readiness_unproven"
     timed_record_dates = {item[0] for item in timed_record_points}
     refs.update(document_ref for _record_date, document_ref in timed_record_points)
     ordered_dates = sorted(timed_record_dates)
@@ -803,7 +804,7 @@ def _rule_008_009_decision(
         if interval_exceeded and not complete_records:
             return decision(applicability=ApplicabilityState.APPLICABLE,
                             evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                            reason_code="source_readiness_unproven", refs=refs, confidence=None)
+                            reason_code=interval_gap_reason, refs=refs, confidence=None)
         if not interval_exceeded and horizon_date is None:
             return decision(
                 applicability=ApplicabilityState.APPLICABLE,
@@ -879,7 +880,7 @@ def _rule_008_009_decision(
     if missing_dates and not complete_records:
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                        reason_code="source_readiness_unproven", refs=refs, confidence=None)
+                        reason_code=interval_gap_reason, refs=refs, confidence=None)
     if missing_dates:
         return decision(
             applicability=ApplicabilityState.APPLICABLE,
@@ -1792,10 +1793,16 @@ def _rule_009_change_event_decision(
     # 客户合同仍最多展示20条，优先保留不合规事件，不向客户增加字段。
     unmet = [item for item in facts if not item["timely"]]
     if unmet:
+        # 变化与相应病程可以一一定位，但仅凭所见的晚记录或未匹配，不能指控临床漏写。
+        pending = material_review_active()
         return (
-            _rule_009_semantic_decision(base_decision=base_decision, semantic_state="defect"),
+            _rule_009_semantic_decision(
+                base_decision=base_decision,
+                semantic_state=None if pending else "defect",
+                data_gap_reason="positive_assertion_not_explicit" if pending else "required_field_missing",
+            ),
             {
-                "failure_kind": "critical_change_course_not_timely",
+                "failure_kind": "critical_change_course_pending" if pending else "critical_change_course_not_timely",
                 "change_events": sorted(facts, key=lambda item: item["timely"])[:_MAX_RULE_009_DISPLAY_EVENTS],
                 "unmet_events": unmet[:_MAX_RULE_009_DISPLAY_EVENTS],
                 **({"unresolved_events": sorted(unresolved, key=lambda item: item["event_ref"])[:_MAX_RULE_009_DISPLAY_EVENTS]} if unresolved else {}),

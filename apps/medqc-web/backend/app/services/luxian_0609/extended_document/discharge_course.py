@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
-from app.services.material_review_poc import material_review_active
+from app.services.material_review import material_review_active
 from ..course_row_material import course_row_has_material
 from .shared import _clean, _row_time
 

@@ -13,7 +13,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 logger = logging.getLogger(__name__)
 
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from .cache_document_source_adapter import explicit_sections, matches_document_diagnoses
 from .positive_evidence_admission import usable_documents
 from .decision_model import (

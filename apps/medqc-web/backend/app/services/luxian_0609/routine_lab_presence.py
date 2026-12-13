@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from app.services.material_review_poc import material_review_active
+from app.services.material_review import material_review_active
 from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence

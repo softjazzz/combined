@@ -27,8 +27,9 @@ from ..evidence_material import (
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import parse_strict_performed_time
 from ..source_manifest import QueryStatus
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..surgery_applicability import (
+    conflicting_surgery_keys,
     surgery_document_issue,
     SurgeryApplicability,
     resolve_surgery_applicability,
@@ -398,7 +399,10 @@ def _link_postoperative_first_course_records(
         if not eligible_event_indexes:
             continue
         # 归属最近一台已经结束的手术，一份术后首次病程不会复用到更早手术。
-        linked_rows[eligible_event_indexes[-1]].append(row)
+        linked_index = eligible_event_indexes[-1]
+        if material_review_active() and conflicting_surgery_keys(ordered_events[linked_index].row, row):
+            return (), "association_failed"
+        linked_rows[linked_index].append(row)
 
     return (
         tuple(

@@ -935,12 +935,24 @@ def _llm_json_doc(
     first_disposition_state: str = "unknown",
     quote: str | None = None,
     disposition_time_quote: str | None = None,
+    first_basis_quote: str | None = None,
 ) -> str:
     import json
     from app.services.luxian_0609.extended_document.critical_value_disposition_extraction import (
-        LEGACY_SCHEMA_VERSION,
+        LEGACY_SCHEMA_VERSION, SCHEMA_VERSION,
     )
 
+    if first_basis_quote is not None:
+        return json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "documents": [{"document_ref": document_ref, "events": [{
+                "execution_state": execution_state,
+                "first_disposition_state": first_disposition_state,
+                "quote": quote,
+                "disposition_time_quote": disposition_time_quote,
+                "first_basis_quote": first_basis_quote,
+            }]}],
+        }, ensure_ascii=False)
     return json.dumps(
         {
             "schema_version": LEGACY_SCHEMA_VERSION,

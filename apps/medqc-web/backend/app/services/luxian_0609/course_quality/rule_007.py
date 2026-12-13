@@ -22,7 +22,7 @@ from ..evidence_material import (
     build_material_document_refs,
 )
 from ... import daily_material_projection
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..positive_evidence_admission import usable_documents
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import (

@@ -312,7 +312,7 @@ async def test_void_pathology_report_cannot_trigger_documentation_check(rule_id)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rule_id", [SAMPLING, RESULT])
 async def test_material_review_not_documented_is_not_clinical_omission(rule_id):
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
 
     with material_review():
         final = await _run(_rows(), rule_id, _scripted("not_documented"))
@@ -321,7 +321,7 @@ async def test_material_review_not_documented_is_not_clinical_omission(rule_id):
 
 @pytest.mark.asyncio
 async def test_material_review_does_not_pair_pathology_by_row_count():
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
 
     rows = _rows()
     del rows["pathology_exam_report"][0]["pathology_exam_id"]

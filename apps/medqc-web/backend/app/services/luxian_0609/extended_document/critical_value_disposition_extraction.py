@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review import reviewing_material
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -39,7 +39,8 @@ from .shared import _clean, _parse_datetime, _row_time
 logger = logging.getLogger(__name__)
 
 LEGACY_SCHEMA_VERSION = "lx0609-critical-value-disposition-v1"
-SCHEMA_VERSION = "lx0609-critical-value-disposition-v2"
+MULTI_EVENT_V2 = "lx0609-critical-value-disposition-v2"
+SCHEMA_VERSION = "lx0609-critical-value-disposition-v3"
 MAX_DOCUMENTS = 8
 MAX_BATCHES = 16
 MAX_BODY_CHARS = 6000
@@ -49,7 +50,7 @@ _CACHE_MAX_ENTRIES = 512
 
 EXECUTION_STATES = frozenset({"performed", "unperformed", "unknown"})
 FIRST_DISPOSITION_STATES = frozenset({"confirmed", "not_first", "unknown"})
-_EVENT_KEYS = frozenset(
+_BASE_EVENT_KEYS = frozenset(
     {
         "execution_state",
         "first_disposition_state",
@@ -57,6 +58,7 @@ _EVENT_KEYS = frozenset(
         "disposition_time_quote",
     }
 )
+_EVENT_KEYS = _BASE_EVENT_KEYS | {"first_basis_quote"}
 TECHNICAL_FAILURE_REASONS = frozenset(
     {
         "model_transport_error",
@@ -625,11 +627,15 @@ def _prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         "只输出严格 JSON 对象，顶层仅 schema_version 和 documents；"
         "documents 每项仅 document_ref、events。events 是非空数组，按正文逐次列出每次处置，包括明确未执行的计划。"
         "一篇文书可有多次处置，即使是同一治疗也不得合并、只保留最后一次或遗漏较早处置。"
-        "每个事件仅含 execution_state、first_disposition_state、quote、disposition_time_quote。"
+        "每个事件仅含 execution_state、first_disposition_state、first_basis_quote、quote、disposition_time_quote。"
+        "只有 confirmed 才填写 first_basis_quote，逐字摘取该事件 quote 中明确表达首次顺序的最短连续原文，例如“首次”“第一次”“此前未做任何处置”。"
+        "不能摘取整句、时间或动作本身充当顺序证据。未明示首次、只有一次或是已见最早一条，均为 unknown，first_basis_quote 填 null。"
+        "举例：“18:00已予补钾处置”为 performed、unknown、null；“18:00首次有效处置，已予补钾”为 performed、confirmed、“首次”。"
+        "“首次处置时间不详”不能仅据此新增已实施事件。“再次”仅说明本次不是首次，不能据此推断之前哪次是首次。"
         "每次处置分别引用含事件对象及实际时间的连续原文，时间引文须在该条quote内，仅含该次实际处置时间。"
         "例如先已实施、复查后再次实施，要输出两个performed事件和各自的时间，后者为not_first。"
         "仅接报时间、计划时间、补记时间不得填为实施时刻。不同日期须保留原文日期，无法定位日期则时间为null。"
-        "不要把昨日处置当成本次处置。未找到任何相关事实时仅返回一个unknown事件，两引文为null。"
+        "不要把昨日处置当成本次处置。未找到任何相关事实时仅返回一个unknown事件，三个引文为null。"
         "全部输入文书恰各输出一次。schema_version="
         + SCHEMA_VERSION
         + "\nINPUT_JSON="
@@ -647,6 +653,7 @@ def _response_format(documents: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "first_disposition_state": {"type": "string", "enum": sorted(FIRST_DISPOSITION_STATES)},
             "quote": {"type": ["string", "null"]},
             "disposition_time_quote": {"type": ["string", "null"]},
+            "first_basis_quote": {"type": ["string", "null"]},
         },
     }
     return {
@@ -709,11 +716,24 @@ def _event_time(stamp: str, quote: str, doc: Mapping[str, Any]) -> datetime | No
     return observed.pop() if len(observed) == 1 else None
 
 
+def _has_order_excerpt(quote: str, basis: Any) -> bool:
+    """程序只核验引文形态和事件归属，顺序含义由同次抽取判断。"""
+    if not isinstance(basis, str) or not basis.strip() or basis not in quote:
+        return False
+    if _TIME_WORDS_CLOCK_PATTERN.search(basis):
+        return False
+    # 还须有独立的动作原文。单独的时间、编号、标点或把整段动作原样当顺序依据均不足。
+    remainder = _TIME_WORDS_CLOCK_PATTERN.sub("", quote.replace(basis, "", 1))
+    return sum(c.isalpha() for c in basis) >= 2 and any(c.isalpha() for c in remainder)
+
+
 def _parse_event(
-    item: Mapping[str, Any], doc: Mapping[str, Any], *, legacy: bool,
+    item: Mapping[str, Any], doc: Mapping[str, Any], *, version: str,
 ) -> CriticalValueDispositionFact:
     """文书内独立校验实施事实和时间，不跨事件借用原文。"""
-    if not isinstance(item, dict) or set(item) != _EVENT_KEYS:
+    legacy = version == LEGACY_SCHEMA_VERSION
+    allowed = _EVENT_KEYS if version == SCHEMA_VERSION else _BASE_EVENT_KEYS
+    if not isinstance(item, dict) or set(item) not in (_BASE_EVENT_KEYS, allowed):
         raise ValueError("invalid extraction event")
     state, first = item["execution_state"], item["first_disposition_state"]
     if state not in EXECUTION_STATES or first not in FIRST_DISPOSITION_STATES:
@@ -745,6 +765,11 @@ def _parse_event(
                 state = "unknown"
         elif legacy and not reviewing_material("LX0609-06-04-01"):
             when = _parse_datetime(doc["record_time"])
+        if first == "confirmed" and (
+            version == SCHEMA_VERSION or reviewing_material("LX0609-06-04-01")
+        ) and not _has_order_excerpt(quote, item.get("first_basis_quote")):
+            # 新执行入口也能读旧响应，但不能用旧版无引文的首次枚举指控超时。
+            first = "unknown"
     except ValueError as error:
         raise _RecheckViolation([_RecheckIssue(
             str(error), ref, field_name, item[field_name],
@@ -770,7 +795,7 @@ def _parse_llm_batch_response(
     if (
         not isinstance(payload, dict)
         or set(payload) != {"schema_version", "documents"}
-        or payload["schema_version"] not in (SCHEMA_VERSION, LEGACY_SCHEMA_VERSION)
+        or payload["schema_version"] not in (SCHEMA_VERSION, MULTI_EVENT_V2, LEGACY_SCHEMA_VERSION)
     ):
         raise ValueError("invalid extraction schema")
     items = payload["documents"]
@@ -793,7 +818,7 @@ def _parse_llm_batch_response(
     assertions: dict[str, Mapping[str, Any]] = {}
     legacy = payload["schema_version"] == LEGACY_SCHEMA_VERSION
     for position, item in enumerate(items, 1):
-        keys = _EVENT_KEYS | {"document_ref"} if legacy else {"document_ref", "events"}
+        keys = _BASE_EVENT_KEYS | {"document_ref"} if legacy else {"document_ref", "events"}
         if not isinstance(item, dict) or set(item) != keys:
             raise ValueError("invalid extraction document")
         ref = item["document_ref"]
@@ -804,11 +829,11 @@ def _parse_llm_batch_response(
             ))
             continue
         seen.add(ref)
-        events = [{k: item[k] for k in _EVENT_KEYS}] if legacy else item["events"]
+        events = [{k: item[k] for k in _BASE_EVENT_KEYS}] if legacy else item["events"]
         if not isinstance(events, list) or not events:
             raise ValueError("empty or invalid extraction events")
         parsed_by_ref[ref] = tuple(
-            _parse_event(event, expected[ref], legacy=legacy) for event in events
+            _parse_event(event, expected[ref], version=payload["schema_version"]) for event in events
         )
         assertions[ref] = item
 

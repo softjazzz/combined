@@ -9,7 +9,7 @@ import re
 import time
 from typing import Any, Awaitable, Mapping, Protocol
 
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from .llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     LUXIAN_0609_REDACTION_PLACEHOLDER,

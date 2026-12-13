@@ -774,7 +774,7 @@ async def test_05_01_06_control_remains_isolated_from_05_01_04_fix(
 @pytest.mark.parametrize("protocol_mode", ["legacy", "cdm_auto_v1"])
 @pytest.mark.parametrize("late", [False, True])
 async def test_material_review_specimen_binds_exact_sources_without_inferring_omission(protocol_mode, late):
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
 
     sample = dict(_pre_drug_culture_rows()[0])
     if late:
@@ -800,7 +800,7 @@ async def test_material_review_specimen_binds_exact_sources_without_inferring_om
 async def test_material_review_special_approval_only_uses_valid_timely_support(
     status, when, expected, monkeypatch, tmp_path,
 ):
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
 
     monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))
     quote = "同意使用特殊级抗菌药物美罗培南抗感染治疗。"
@@ -824,7 +824,7 @@ async def test_material_review_special_approval_only_uses_valid_timely_support(
 async def test_material_review_effect_clinical_record_combines_daily_and_senior_once(
     daily_available, monkeypatch, tmp_path,
 ):
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
     from antimicrobial_effect_test_support import FrozenAntimicrobialEffectClient
 
     monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))

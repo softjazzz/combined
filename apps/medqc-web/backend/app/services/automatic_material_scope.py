@@ -1,6 +1,6 @@
 """CDM 自动取材的来源范围；查询成功不等于上游临床材料完整。"""
 
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 
 from dataclasses import replace
 
@@ -8,11 +8,11 @@ from . import case_material_snapshot as material
 
 PROTOCOL = "cdm-auto-v1"
 GAPS = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "not_supplied"})
-EVIDENCE_FIRST_PILOT_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
+EVENT_LEDGER_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
 
 
 def uses_observed_material(rule_id: str) -> bool:
-    return rule_id in EVIDENCE_FIRST_PILOT_RULES or reviewing_material(rule_id)
+    return rule_id in EVENT_LEDGER_RULES or reviewing_material(rule_id)
 
 
 def validate_read_contract(report):

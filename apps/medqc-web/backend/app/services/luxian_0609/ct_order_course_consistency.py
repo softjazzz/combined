@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review import reviewing_material
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone

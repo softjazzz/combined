@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from math import ceil
 from typing import Any, Mapping, Sequence
 
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..positive_evidence_admission import document_validity_issue, usable_documents
 from .shared import _clean, _parse_datetime, _row_time
 from ..evaluation_horizon import after_frozen_horizon, frozen_window_is_mature

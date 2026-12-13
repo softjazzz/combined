@@ -13,7 +13,7 @@ from datetime import datetime
 import re
 from typing import Any, Mapping, Sequence
 
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 
 from .evidence_material import (

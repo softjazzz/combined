@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..affirmative_applicability_evidence import affirmative_row_validity_issue
 from ..basic_timeliness_facts import (
     AdmissionAnchorState,

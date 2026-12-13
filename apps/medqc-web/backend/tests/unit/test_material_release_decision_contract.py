@@ -9,7 +9,7 @@ from app.services.luxian_0609.canonical_result_finalizer import (
     finalize_luxian_0609_executor_customer_display_facts,
 )
 from app.services.luxian_0609.decision_model import ApplicabilityState, EvidenceState, QcDirection
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 from test_luxian_0609_applicability_receipt import _case, _reduce
 
 
@@ -70,3 +70,19 @@ def test_invalid_display_contract_does_not_invent_model_failure_or_publish_accus
     assert result["reason_code"] == "customer_result_contract_violation"
     assert "customer_conclusion" not in result
     assert "customer_suggestion" not in result
+
+
+def test_new_gap_explanation_does_not_attribute_absence_to_sync_or_change_history():
+    from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_canonical_result as finalize
+
+    result = dict(rule_id="LX0609-12-01-01", status="data_gap", reason_code="source_readiness_unproven",
+                  data_gap_details={"required_document_types": ["入院记录", "首次病程记录"]})
+    old = finalize(result)
+    with material_review():
+        current = finalize(result)
+        assert "同步" not in current["customer_message"]
+        assert "入院记录" in current["customer_message"]
+        assert current["data_gap_details"]["reason_label"] == "本次材料不足以确认"
+        assert finalize(old) == old
+    assert finalize(current) == current
+    assert current["status"] == old["status"] == "data_gap"

@@ -7,7 +7,7 @@ import sys
 from typing import Any, Callable, Dict, List, Optional
 
 from ...core.settings import Settings
-from ..material_review_poc import material_execution
+from ..material_review import material_execution
 from ..effect_priority_qc import (
     BATCH_OUTPUT_MODE_FULL,
     DEFAULT_MAX_REFINE_CANDIDATES,

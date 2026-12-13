@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from .medication_course import medication_course_rows
+from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
+from .oncology_plan_facts import plan_sentences, plan_state, read_plan
+from ..qc_execution_errors import safe_model_output_reason
 from .positive_evidence_admission import document_validity_issue, document_content_integrity_issue
 
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
@@ -411,6 +414,7 @@ def _typed_decision_from_outcome(
             else outcome.reason_code if outcome.reason_code in {
                 "authoritative_time_missing", "authoritative_time_conflict", "candidate_scope_incomplete",
                 "association_failed", "source_truncated", "source_readiness_unproven", "source_empty",
+                "semantic_extraction_unresolved",
             }
             else "source_unavailable" if source_gap else "required_field_missing",
         )
@@ -449,7 +453,11 @@ def _typed_decision_from_outcome(
         fact_refs=refs,
         positive_document_refs=outcome.positive_document_refs,
         affirmative_applicability=outcome.affirmative_applicability,
-        evaluator_version=_TYPED_EVALUATOR_VERSION,
+        evaluator_version=(
+            ONCOLOGY_PLAN_VERSION
+            if outcome.rule_id == "LX0609-08-01-04" and material_review_active()
+            else _TYPED_EVALUATOR_VERSION
+        ),
         confidence=None,
     )
 
@@ -2247,7 +2255,7 @@ def _is_future_discharge_follow_up_clause(clause: str) -> bool:
     return False
 
 
-def _typed_discharge_plan_outcome(
+def _legacy_discharge_plan_outcome(
     material: SourceMaterial,
 ) -> tuple[str, str, Mapping[str, Any], tuple[Mapping[str, Any], ...]]:
     clauses: list[str] = []
@@ -2274,9 +2282,12 @@ def _typed_discharge_plan_outcome(
         _is_future_discharge_follow_up_clause(item)
         for item in clauses
     )
+    return _discharge_plan_outcome(treatment_plan, follow_up_plan, future_plan, tuple(explicit_missing_rows))
+
+
+def _discharge_plan_outcome(treatment_plan: bool, follow_up_plan: bool, future_plan: bool,
+                            explicit_missing_rows: tuple[Mapping[str, Any], ...]):
     compliant = treatment_plan or follow_up_plan
-    if material_review_active() and not compliant and not explicit_missing_rows:
-        return "data_gap", "required_field_missing", None, ()
     return (
         "compliant" if compliant else "non_compliant",
         "malignant_discharge_plan_recorded"
@@ -3181,18 +3192,57 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                       or _clean(row.get("treatment_course"))) for row in discharge.rows):
                 emit_outcome(rule_id, "data_gap", "tumor_target_projection_unavailable", executor_type="program")
                 continue
-            status, reason_code, display_facts, explicit_missing_rows = _typed_discharge_plan_outcome(
-                discharge
-            )
+            refs = typed_document_refs(("discharge_record", discharge.rows))
+            if material_review_active():
+                if len(discharge.rows) != 1 or len(refs) != 1:
+                    emit_outcome(rule_id, "data_gap", "association_failed", executor_type="program", fact_refs=refs)
+                    continue
+                sentences = plan_sentences(discharge.rows[0])
+                if not sentences:
+                    emit_outcome(rule_id, "data_gap", "required_field_missing", executor_type="program", fact_refs=refs)
+                    continue
+                if not callable(getattr(llm_client, "generate", None)):
+                    emit_outcome(rule_id, "technical_error", "tumor_llm_failure", executor_type="llm", fact_refs=refs)
+                    continue
+                llm_call_count += 1
+                try:
+                    response = await read_plan(llm_client, sentences)
+                except Exception as error:
+                    emit_outcome(rule_id, "technical_error", luxian_0609_llm_call_failure_reason(error, "tumor_llm_failure"),
+                                 executor_type="llm", fact_refs=refs)
+                    continue
+                try:
+                    prompt, completion, total, elapsed = _usage(response)
+                    prompt_tokens += prompt
+                    completion_tokens += completion
+                    total_tokens += total
+                    api_time += elapsed
+                    if safe_model_output_reason(response) == "model_output_truncated":
+                        raise ValueError("truncated oncology plan")
+                    plan = plan_state(_response_text(response), sentences)
+                except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                    emit_outcome(rule_id, "technical_error", safe_model_output_reason(response),
+                                 executor_type="llm", fact_refs=refs)
+                    continue
+                if plan == "unknown":
+                    emit_outcome(rule_id, "data_gap", "semantic_extraction_unresolved", executor_type="llm", fact_refs=refs)
+                    continue
+                outcome = _discharge_plan_outcome(
+                    plan in {"treatment", "both"}, plan in {"follow_up", "both"},
+                    plan != "explicit_no_plan", discharge.rows if plan == "explicit_no_plan" else (),
+                )
+            else:
+                outcome = _legacy_discharge_plan_outcome(discharge)
+            status, reason_code, display_facts, explicit_missing_rows = outcome
             assert evidence_materials is not None
             scope = evidence_materials.scope("discharge_record")
             emit_outcome(
                 rule_id,
                 status,
                 reason_code,
-                executor_type="program",
+                executor_type="llm" if material_review_active() else "program",
                 display_facts=display_facts,
-                fact_refs=typed_document_refs(("discharge_record", discharge.rows)),
+                fact_refs=refs,
                 positive_document_refs=(
                     typed_document_refs(("discharge_record", explicit_missing_rows))
                     if scope is None or scope.get("status") in AFFIRMATIVE_SCOPE_STATES else ()

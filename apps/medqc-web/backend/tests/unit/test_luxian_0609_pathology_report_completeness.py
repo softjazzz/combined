@@ -441,7 +441,7 @@ async def test_adding_rule_keeps_old_four_decisions_facts_and_model_usage_identi
 
 @pytest.mark.asyncio
 async def test_material_review_empty_pathology_sources_without_trigger_remain_unknown():
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
 
     with material_review():
         result = await _execute(_session())

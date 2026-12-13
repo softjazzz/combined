@@ -8,7 +8,7 @@ from typing import Any, Mapping
 
 import jsonschema
 
-from app.services.material_review_poc import material_review_active
+from app.services.material_review import material_review_active
 from . import discharge_course_stages as stages
 from .transfer_documentation import select_transfer_order_rows
 from ..cache_document_source_adapter import matches_document_diagnoses

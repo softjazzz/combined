@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import material_review_active
+from app.services.material_review import material_review_active
 
 import re
 from dataclasses import dataclass, replace

@@ -6,7 +6,7 @@ from functools import wraps
 from typing import Awaitable, Callable, Iterator, ParamSpec, TypeVar
 
 
-_RULES = frozenset({
+_EVENT_SCOPED_RULES = frozenset({
     "LX0609-01-01-01", "LX0609-01-02-01", "LX0609-05-01-03", "LX0609-08-02-02",
     "LX0609-06-01-01", "LX0609-06-01-03", "LX0609-06-04-01", "LX0609-06-04-02",
 })
@@ -28,7 +28,8 @@ def material_review_active() -> bool:
 
 
 def reviewing_material(rule_id: str) -> bool:
-    return _active.get() and rule_id in _RULES
+    """仅指已按事件单独处理适用性和证据的分支。家族通用入口使用 material_review_active。"""
+    return _active.get() and rule_id in _EVENT_SCOPED_RULES
 
 
 @contextmanager

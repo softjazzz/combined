@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 
 from test_luxian_0609_course_frozen_sections import (
     ADMISSION_RULE, COURSE_BODY, DIFFERENTIAL_RULE, _018_output, _frozen, _Model, _run_frozen,
@@ -131,3 +131,78 @@ async def test_existing_pair_needs_no_coverage_metadata(monkeypatch, with_scopes
     context, raw, result = await _run_frozen(COPY_RULE, (state, snapshot_hash, count, db))
     assert result.final_state.value == "non_compliant"
     assert set(raw.positive_document_refs) == set(context.snapshot.document_refs)
+
+
+@pytest.mark.parametrize("course_ref,expected", [
+    ("C02", "compliant"), ("C03", "data_gap"), ("", "data_gap"),
+])
+async def test_change_without_timely_note_is_pending_before_binding_and_after_readback(course_ref, expected):
+    from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_reduced_customer_result
+    from test_luxian_0609_death_record_timeliness import saved_roundtrip
+    from test_luxian_0609_native_course_quality_execution import _run_typed_009, _severity_session
+    from test_luxian_0609_stable_critical_timeliness import CRITICAL, note, order
+
+    notes = [note(f"2026-01-0{day} 09:00:00", f"N{day}") for day in (1, 2, 3)]
+    if course_ref:
+        notes[int(course_ref[-1]) - 1]["record_content"] = "今日查房，胸片提示病情进展。"
+    session = _severity_session(
+        rows=[order("2026-01-01 08:00:00", "2026-01-03 11:00:00")],
+        senior_rows=notes, evaluation_as_of_date="2026-01-04",
+        external_rows={"exam_item_report": [{
+            "exam_id": "XR1", "report_time": "2026-01-01 10:00:00", "exam_result": "胸片较前进展。",
+        }]},
+    )
+    client = _Model({"events": [{
+        "event_ref": "E01", "change_category": "exam_lab", "is_explicit_change": True,
+        "corresponding_course_ref": course_ref,
+    }]})
+    execution, (reduced,) = await _run_typed_009(session, client)
+    assert execution.llm_call_count == client.calls == 1
+    raw, = execution.decisions
+    assert raw.reason_code == reduced.reason_code
+    assert not reduced.guard_origin_reason_code
+    result = finalize_luxian_0609_reduced_customer_result(
+        decision=reduced, raw_customer_display_facts=dict(execution.customer_display_facts)[CRITICAL],
+        evidence_snapshot=session.snapshot, evidence_materials=session.materials,
+    )
+    saved = saved_roundtrip(result)
+    assert result["status"] == saved["status"] == expected
+    if expected == "data_gap":
+        assert raw.evidence_state.value == "data_gap"
+        assert raw.reason_code == "positive_assertion_not_explicit"
+        assert saved["customer_display_facts"]["failure_kind"] == "critical_change_course_pending"
+        assert "2026-01-02 10:00:00" in result["findings"]
+        assert ("2026-01-03 09:00:00" in result["findings"]) is bool(course_ref)
+        assert result["findings"] == result["customer_message"]
+
+
+@pytest.mark.parametrize("rule,severity,label", [
+    ("LX0609-02-01-04", "serious", "病重期间每两天"),
+    ("LX0609-02-01-05", "critical", "病危期间每日"),
+])
+async def test_interval_shortage_is_not_a_clinical_defect(rule, severity, label):
+    from test_luxian_0609_stable_critical_timeliness import final, note, order
+
+    result = await final(rule, [note("2026-01-02 09:00:00")],
+                         [dict(order("2026-01-02 08:00:00"), severity=severity)])
+    assert (result["status"], result["reason_code"]) == ("data_gap", "positive_assertion_not_explicit")
+    assert label in result["customer_message"]
+    assert "同步" not in result["findings"]
+
+
+async def test_only_late_senior_round_is_pending_from_rule_entry():
+    from test_lx0609_affirmative_applicability_remediation import _run_rule_under_cdm_auto
+
+    raw, reduced, result, envelope, _ = await _run_rule_under_cdm_auto(
+        rule_id="LX0609-02-01-02", rows_by_source={
+            "inpat_registration": [{"admission_datetime": at(1)}],
+            "senior_course_record": [{"document_id": "SR", "document_title": "主任医师查房记录",
+                                       "record_time": at(2, 4), "record_content": "主任医师查房，患者腹痛缓解。"}],
+        },
+        horizon_rows=({"basis": "discharge_date", "horizon_date": "2026-06-05",
+                       "horizon_datetime": at(4, 5)},),
+    )
+    assert raw.reason_code == reduced.reason_code == "positive_assertion_not_explicit"
+    assert envelope["status"] == "data_gap"
+    assert "72小时" in result["customer_message"]
+    assert "同步" not in result["findings"]

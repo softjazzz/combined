@@ -473,7 +473,11 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(wrapper.find('[data-testid="record-review-failed-rules"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="record-review-tab-compliant"]').text()).toContain('合格 10')
     expect(wrapper.get('[data-testid="record-review-tab-data_gap"]').text()).toContain('需补资料 42')
-    expect(wrapper.get('[data-testid="record-review-tab-pending"]').text()).toContain('未完成判定 31')
+    expect(wrapper.get('[data-testid="record-review-tab-paused"]').text()).toContain('暂停占位 31')
+    expect(wrapper.find('[data-testid="record-review-tab-pending"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="record-review-tab-paused"]').trigger('click')
+    expect(wrapper.findAll('.record-review__item')).toHaveLength(31)
+    expect(wrapper.text()).not.toContain('未完成判定 31')
 
     // 2b. 点开第 75 份：零确定问题、82 项且缺 1 条的部分完成病例（首次点击只发一次 GET）
     await wrapper.get('[data-testid="record-review-record-75"]').trigger('click')

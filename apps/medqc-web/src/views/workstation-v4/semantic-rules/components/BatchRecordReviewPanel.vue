@@ -270,6 +270,7 @@ import type {
   BatchJobRecordResultPayload,
 } from '@/services/sichuan-rule-workspace-service'
 import {
+  emptyReviewCounts,
   groupByChapter,
   REVIEW_STATUS_LABELS,
   REVIEW_STATUS_ORDER,
@@ -305,11 +306,8 @@ const emit = defineEmits<{
 }>()
 
 const STATUS_PILL_LABELS: Record<ReviewStatusKey, string> = {
+  ...REVIEW_STATUS_LABELS,
   non_compliant: '确定问题',
-  data_gap: '需补资料',
-  compliant: '合格',
-  not_applicable: '不适用',
-  pending: '未完成判定',
 }
 
 const FAILED_CATEGORY_LABELS: Record<string, string> = {
@@ -380,23 +378,9 @@ const effectiveItems = computed<ReviewItem[]>(() => {
 
 const effectiveCounts = computed<Record<ReviewStatusKey, number>>(() => {
   if (!matchedActiveRecordResult.value) {
-    return (
-      selectedRecord.value?.counts || {
-        non_compliant: 0,
-        data_gap: 0,
-        compliant: 0,
-        not_applicable: 0,
-        pending: 0,
-      }
-    )
+    return selectedRecord.value?.counts || emptyReviewCounts()
   }
-  const counts: Record<ReviewStatusKey, number> = {
-    non_compliant: 0,
-    data_gap: 0,
-    compliant: 0,
-    not_applicable: 0,
-    pending: 0,
-  }
+  const counts = emptyReviewCounts()
   for (const item of effectiveItems.value) counts[item.status] += 1
   return counts
 })
@@ -533,12 +517,12 @@ function failureFindingsText(failure: BatchJobRecordResultFailedRule): string {
   return typeof failure.findings === 'string' ? failure.findings.trim() : ''
 }
 
-// “未完成判定”只在有时出现，避免给客户制造没有内容的分类。
+// 暂停占位和未完成判定分开计数，仅有记录时展示。
 const statusTabs = computed(() =>
   REVIEW_STATUS_ORDER.filter((status) =>
     props.confirmedOnly
       ? status === 'non_compliant'
-      : status !== 'pending' || (effectiveCounts.value.pending || 0) > 0,
+      : !['pending', 'paused'].includes(status) || effectiveCounts.value[status] > 0,
   ),
 )
 
@@ -548,10 +532,7 @@ const chapterGroups = computed(() =>
 
 function defaultStatus(counts: Record<ReviewStatusKey, number>): ReviewStatusKey {
   if (props.confirmedOnly) return 'non_compliant'
-  return (
-    REVIEW_STATUS_ORDER.find((status) => counts[status] > 0 && status !== 'pending') ||
-    (counts.pending > 0 ? 'pending' : 'non_compliant')
-  )
+  return REVIEW_STATUS_ORDER.find((status) => counts[status] > 0) || 'non_compliant'
 }
 
 watch(

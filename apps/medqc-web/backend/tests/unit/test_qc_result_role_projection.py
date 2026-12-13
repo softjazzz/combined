@@ -296,21 +296,27 @@ def test_rescue_content_only_missing_fields_are_confirmed():
     assert len(facts["rescue_content_events"]) == 2
 
 
-@pytest.mark.asyncio
-async def test_mixed_exam_review_retains_only_confirmed_reports_for_doctor(monkeypatch):
-    import test_luxian_0609_native_exam_lab_execution as exam
+def test_mixed_exam_review_retains_only_confirmed_reports_for_doctor():
     from app.services.qc_workspace.result_role_projection import project_saved_result
 
-    aggregate = exam.aggregate_luxian_0609_results
-    results = []
-
-    def capture(**kwargs):
-        items = aggregate(**kwargs)
-        results.extend(items)
-        return items
-
-    monkeypatch.setattr(exam, "aggregate_luxian_0609_results", capture)
-    await exam.test_012_mixed_data_gap_and_defect_projects_all_event_documents(monkeypatch)
+    # 取自 test_012_mixed_data_gap_and_defect_projects_all_event_documents 的合成保存形态。
+    early, late = "2026-04-01 12:00:00", "2026-04-04 12:00:00"
+    results = [{
+        "rule_id": "LX0609-06-01-05", "status": "non_compliant",
+        "findings": "1）资料待核实。2）未见阳性结果分析。",
+        "customer_display_facts": {
+            "failure_kind": "exam_lab_requirement_not_documented", "subject": "ct_mri",
+            "report_time": late, "response_record_count": 0, "event_count": 2,
+            "event_results": [
+                {"event_position": 1, "event_status": "data_gap", "report_time": early},
+                {"event_position": 2, "event_status": "non_compliant", "report_time": late},
+            ],
+        },
+        "customer_evidence": [
+            {"source_type": "exam_master", "source_document_id": "CT-GAP-1", "record_time": early},
+            {"source_type": "exam_master", "source_document_id": "MRI-DEFECT-2", "record_time": late},
+        ],
+    }]
     doctor = project_saved_result({"items": results}, restricted=True)["items"][0]
     assert "资料待核实" in results[0]["findings"]
     assert "资料待核实" not in str(doctor)

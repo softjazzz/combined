@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass, replace
@@ -58,7 +58,11 @@ from .surgery_event_association import (
     summary_surgery_name_from_row,
     summary_planned_surgery_time_from_row,
 )
-from .surgery_applicability import resolve_surgery_applicability, surgery_document_issue
+from .surgery_applicability import (
+    conflicting_surgery_keys,
+    resolve_surgery_applicability,
+    surgery_document_issue,
+)
 from .surgery_procedure_catalog import catalog_surgery_state, normalize_surgery_level
 from .source_registry import (
     resolve_luxian_0609_controlled_fact_source_keys,
@@ -2533,6 +2537,8 @@ def _typed_038_session_outcome(
             if business_match and begin is not None and not time_match:
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
             if business_match or time_match:
+                if material_review_active() and all(conflicting_surgery_keys(item, row) for item in group):
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
                 candidates.add(index)
         if len(candidates) == 1:
             covered.update(candidates)
@@ -2611,11 +2617,7 @@ def _typed_terminal_outcome(
                 procedure, record = procedures[0], anesthetics[0]
                 begin, conflict = _anesthesia_surgery_begin_time(record)
                 expected, _ = _anesthesia_surgery_begin_time(procedure)
-                if conflict or (begin and expected and begin != expected) or any(
-                    _clean(procedure.get(key)) and _clean(record.get(key))
-                    and _clean(procedure[key]) != _clean(record[key])
-                    for key in ("surgery_id", "application_id", "anesthesia_id")
-                ):
+                if conflict or (begin and expected and begin != expected) or conflicting_surgery_keys(procedure, record):
                     return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
         session_outcome = _typed_038_session_outcome(materials)
         if session_outcome is not None:
@@ -3417,6 +3419,12 @@ async def _typed_029_outcome(
                 ),
                 0, 0, 0, 0, 0.0,
             )
+    if observed and performed_triggered and performed_event_count == 1:
+        components = materials.rows("surgery_record")
+        if any(all(conflicting_surgery_keys(item, row) for item in components) for row in summary_rows):
+            return (_SurgeryDocumentOutcome(
+                "LX0609-04-01-01", "data_gap", "association_failed", "program", None, selected_refs,
+            ), 0, 0, 0, 0, 0.0)
     if performed_triggered and performed_event_count is not None and performed_event_count > 1:
         associated_counts = _associate_presurg_summaries_to_surgeries(
             summary_rows=summary_rows,

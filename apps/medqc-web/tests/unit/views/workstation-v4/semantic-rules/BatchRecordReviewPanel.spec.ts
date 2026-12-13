@@ -23,6 +23,7 @@ function makeRecord(overrides: Partial<ReviewRecord> = {}): ReviewRecord {
       compliant: 0,
       not_applicable: 0,
       pending: 0,
+      paused: 0,
     },
     failedCount: 0,
     items: [],
@@ -241,6 +242,7 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
               compliant: 0,
               not_applicable: 0,
               pending: 0,
+              paused: 0,
             },
             items: [issueItem],
           }),
@@ -340,7 +342,7 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
       props: {
         records: [
           makeRecord({
-            counts: { non_compliant: 1, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0 },
+            counts: { non_compliant: 1, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0 },
             items: [doctorItem],
           }),
         ],
@@ -375,7 +377,7 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
       props: {
         records: [
           makeRecord({
-            counts: { non_compliant: 1, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0 },
+            counts: { non_compliant: 1, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0 },
             items: [adminItem],
           }),
         ],

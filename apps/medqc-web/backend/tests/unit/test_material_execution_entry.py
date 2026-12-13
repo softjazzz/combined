@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from app.services.luxian_0609 import LUXIAN_0609_RULE_SET_KEY
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 from app.services.sichuan_qc_service import SichuanQCService
 
 

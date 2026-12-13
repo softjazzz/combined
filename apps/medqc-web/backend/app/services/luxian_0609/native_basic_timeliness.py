@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 from .affirmative_applicability_evidence import resolve_affirmative_short_stay_refs
 from .positive_evidence_admission import document_validity_issue, usable_documents
 
@@ -1783,6 +1783,12 @@ def _typed_basic_decisions(
                 maturity = missing_target_decision(rule_id, anchor=anchor, threshold=threshold)
                 if maturity is not None and maturity.applicability is not ApplicabilityState.NOT_APPLICABLE:
                     decisions.append(maturity)
+                elif material_review_active():
+                    # 只看见较晚查房或未见符合级别的记录，不能反推首次查房时间。
+                    pending = gap(rule_id, "positive_assertion_not_explicit")
+                    for _, _, source, row in qualifying_events:
+                        pending = attach_selected_row(pending, source_key=source, row=row)
+                    decisions.append(pending)
                 else:
                     decisions.append(gap(rule_id, "source_readiness_unproven"))
         elif rule_id == "LX0609-02-01-02" and anchor is not None and (

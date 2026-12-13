@@ -1306,7 +1306,7 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-03-01":
-                from ..material_review_poc import material_review_active
+                from ..material_review import material_review_active
 
                 # 院方口径（2026-10-11）：有创操作目录为院方目录中的治疗性操作与介入治疗
                 # 共 92 项。运行病历只看医嘱（模型把不规范的医嘱名称归入目录）；终末质控

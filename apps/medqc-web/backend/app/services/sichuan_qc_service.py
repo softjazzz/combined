@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from datetime import datetime, timezone
 
-from app.services.material_review_poc import material_execution
+from app.services.material_review import material_execution
 from app.constants.doc_types import DOC_TYPE_CN_TO_EN, DOC_TYPE_FULL_MAP
 from .diagnosis_auxiliary import projected_query
 from ..core.settings import Settings, get_settings

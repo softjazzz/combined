@@ -17,6 +17,9 @@ from typing import Any
 COURSE_QUALITY_CUSTOMER_RULE_IDS = frozenset({
     "LX0609-02-01-03", "LX0609-02-01-04", "LX0609-02-01-05", "LX0609-12-01-01", "LX0609-12-01-02", "LX0609-01-01-02",
 })
+_CHANGE_COURSE_KINDS = (
+    "critical_change_course_timely", "critical_change_course_not_timely", "critical_change_course_pending",
+)
 _COURSE_SOURCES = frozenset({"daily_course_record", "senior_course_record"})
 _017_THRESHOLD_EXCEEDED_KIND = "copy_similarity_threshold_exceeded"
 _017_WITHIN_THRESHOLD_KIND = "copy_similarity_within_threshold"
@@ -49,6 +52,34 @@ def _strict_copy_time(value: Any) -> str:
         return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
     except ValueError:
         return ""
+
+
+_OBSERVED_ROUND_REQUIREMENTS = {
+    "LX0609-02-01-01": "入院后48小时内的主治及以上医师查房记录",
+    "LX0609-02-01-02": "入院后72小时内符合级别的上级医师查房记录",
+    "LX0609-02-01-04": "病重期间每两天至少一次的病程或查房记录",
+    "LX0609-02-01-05": "病危期间每日的病程或查房记录",
+}
+
+
+def course_gap_display(rule_id: str, reason_code: str, raw: Any) -> tuple[list[str], list[str], str] | None:
+    """只投影已裁决的材料缺口。保存与展示共用同一条说明。"""
+    if rule_id == "LX0609-02-01-03":
+        return course_007_gap_display(raw)
+    requirement = _OBSERVED_ROUND_REQUIREMENTS.get(rule_id)
+    if not requirement or reason_code != "positive_assertion_not_explicit":
+        return None
+    if rule_id == "LX0609-02-01-05" and isinstance(raw, Mapping) and raw.get("failure_kind") == "critical_change_course_pending":
+        pending = raw.get("unmet_events")
+        if isinstance(pending, list) and pending and (first := _safe_009_event(pending[0])):
+            time = first["corresponding_course_time"]
+            later = f"已见对应记录时间为{time}，" if time else ""
+            requirement = "病情变化后24小时内的对应病程记录"
+            return [], [requirement], (
+                f"检查检验变化时间为{first['event_time']}，{later}"
+                f"本次材料未见截至{first['deadline_time']}的对应病程记录，请核对。"
+            )
+    return [], [requirement], f"本次材料尚不能确认{requirement}，请核对相关文书及记录时间。"
 
 
 def course_007_gap_display(raw: Any) -> tuple[list[str], list[str], str] | None:
@@ -413,7 +444,7 @@ def _safe_009(raw: Mapping[str, Any]) -> dict[str, Any] | None:
                 or ("corresponding_course_ref" in item and (not isinstance(item["corresponding_course_ref"], str) or len(item["corresponding_course_ref"]) > 256))):
                 return None
         base = _safe_009({key: value for key, value in raw.items() if key not in {"unresolved_events", "change_events"}
-                          or (key == "change_events" and kind in {"critical_change_course_timely", "critical_change_course_not_timely"})})
+                          or (key == "change_events" and kind in _CHANGE_COURSE_KINDS)})
         if base is None:
             # 关联失败保留既有顶层坐标，同时附加逐事件未决标记。
             return None
@@ -430,7 +461,7 @@ def _safe_009(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         if raw.get("threshold_hours") != 24 or not isinstance(raw.get("event_ref"), str) or not raw["event_ref"].strip() or not _time(raw.get("event_time")) or not _time(raw.get("deadline_time")):
             return None
         return {"failure_kind": kind, "event_ref": raw["event_ref"], "event_time": raw["event_time"], "deadline_time": raw["deadline_time"], "threshold_hours": 24}
-    if kind in {"critical_change_course_timely", "critical_change_course_not_timely"}:
+    if kind in _CHANGE_COURSE_KINDS:
         events = raw.get("change_events")
         if not isinstance(events, list) or not events or len(events) > 20 or raw.get("threshold_hours") != 24:
             return None
@@ -590,7 +621,7 @@ def _published_009(raw: dict[str, Any]) -> bool:
         return (set(raw) == {"failure_kind", "event_ref", "event_time", "deadline_time", "threshold_hours"}
                 and type(raw["event_ref"]) is str and bool(raw["event_ref"].strip())
                 and _time(raw["event_time"]) and _time(raw["deadline_time"]))
-    if kind in {"critical_change_course_timely", "critical_change_course_not_timely"}:
+    if kind in _CHANGE_COURSE_KINDS:
         base = {"failure_kind", "change_events", "threshold_hours"}
         if set(raw) != (base if kind == "critical_change_course_timely" else base | {"unmet_events"}):
             return False
@@ -761,6 +792,8 @@ def course_quality_customer_fact_status_is_valid(*, rule_id: str, status: str, r
         return safe_facts is not None and status == "data_gap"
     if rule_id == "LX0609-02-01-03" and isinstance(raw_facts, Mapping) and raw_facts.get("failure_kind") == "course_interval_capacity_exceeded":
         return safe_facts is not None and status == "non_compliant"
+    if rule_id == "LX0609-02-01-05" and isinstance(raw_facts, Mapping) and raw_facts.get("failure_kind") == "critical_change_course_pending":
+        return safe_facts is not None and status == "data_gap"
     if rule_id != "LX0609-12-01-02":
         return safe_facts is not None or raw_facts is None
     normalized_status = str(status or "").strip().lower()

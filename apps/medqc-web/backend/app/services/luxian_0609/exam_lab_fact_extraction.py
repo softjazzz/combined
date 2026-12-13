@@ -22,7 +22,7 @@ from .exam_report_identity import (
     IMAGING_PATTERN, imaging_link_conflict, is_imaging_supply,
     report_groups, report_status_blocks_release,
 )
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from .basic_timeliness_facts import AdmissionAnchorState, extract_admission_anchor
 from .exam_lab_course_time import (
     course_restates_event_result,

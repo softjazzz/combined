@@ -6933,7 +6933,7 @@ async def _execute_disposition_rule(
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
     from ..automatic_material_scope import source_scope
-    from ..material_review_poc import material_review_active
+    from ..material_review import material_review_active
     from .consultation_disposition_record import DispositionRecordOutcome
     from .positive_evidence_admission import usable_documents
 

@@ -3411,3 +3411,78 @@ async def test_typed_027_auto_scope_requires_affirmative_source_proof(
         assert decision.affirmative_applicability
     else:
         assert not decision.affirmative_applicability
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, state, expected", [
+    ("出院后未制定抗肿瘤治疗计划及随访计划。", "explicit_no_plan", "non_compliant"),
+    ("出院后一周至肿瘤科复查并继续化疗。", "both", "compliant"),
+    ("出院后暂不化疗，定期复查。", "follow_up", "compliant"),
+    ("继续门诊放疗。", "treatment", "compliant"),
+    ("注意休息，清淡饮食。", "unknown", "data_gap"),
+    ("出院后未制定抗肿瘤治疗计划及随访计划。", "cropped", "technical_error"),
+    ("注意休息，清淡饮食。", "no_model", "technical_error"),
+    ("出院后未制定抗肿瘤治疗计划及随访计划。", "multiple", "data_gap"),
+    ("出院后一周来肿瘤门诊复诊。", "uncoded", "compliant"),
+])
+async def test_material_review_oncology_plan_requires_full_quote(body, state, expected):
+    from app.services.material_review import material_review
+    from app.services.luxian_0609.oncology_plan_facts import VERSION
+    from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
+
+    rid = "LX0609-08-01-04"
+
+    def reader(**kwargs):
+        key = kwargs["source_key"]
+        rows = {
+            "diagnosis": ({"diagnosis_name": "肺恶性肿瘤"} if state == "uncoded" else {"diagnosis_code": "C34.900"},),
+            "discharge_record": ({
+                "document_id": "private-document-id", "document_status": "Save",
+                "discharge_order": body,
+                "record_content": "出院诊断：肺恶性肿瘤\n出院医嘱：" + body,
+            },),
+        }
+        if state == "multiple":
+            rows["discharge_record"] += ({"document_id": "other", "discharge_order": "出院后定期随访。"},)
+        return SnapshotSourceRows.create(source_key=key, rows=rows.get(key, ()), truncated=False, limit_rows=60)
+
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(rid,), institute_id="safe-institute", patient_id="safe-patient",
+        visit_id="safe-visit", source_schema=None, created_at=CREATED_AT, row_reader=reader,
+        additional_source_keys=resolve_legacy_executor_material_source_keys(("tumor_pathology",), selected_rule_ids=(rid,)),
+    )
+    classification = [{"schema_version": "lx0609_malignancy_v1",
+                       "results": [{"ref": "D01", "state": "explicit_malignant"}]}] if state == "uncoded" else []
+    client = None if state == "no_model" else _Client([*classification, {
+        "schema_version": VERSION, "state": {"cropped": "both", "uncoded": "follow_up"}.get(state, state),
+        "quote": "制定抗肿瘤治疗计划及随访计划。" if state == "cropped" else "" if state == "unknown" else body,
+    }])
+    with material_review():
+        result = await tumor.execute_luxian_0609_native_tumor_pathology_rules(
+            rule_ids=(rid,), wrapper_rules=[_wrapper(rid)], evidence_payload=None,
+            institute_id="safe-institute", patient_id="safe-patient", visit_id="safe-visit",
+            source_schema=None, llm_client=client, evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials, decision_rule_ids=(rid,),
+        )
+        decision, = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=result.decisions, expected_rule_ids=(rid,),
+            snapshot=session.snapshot, evidence_materials=session.materials,
+        )
+    assert decision.final_state.value == expected
+    assert result.decisions[0].evaluator_version == VERSION
+    calls = 0 if state in {"no_model", "multiple"} else 2 if state == "uncoded" else 1
+    assert result.llm_call_count == calls
+    assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (100*calls, 10*calls, 110*calls)
+    assert result.api_time == pytest.approx(0.2*calls)
+    if client:
+        assert len(client.prompts) == calls
+    if calls:
+        assert body in client.prompts[-1] and "private-document-id" not in client.prompts[-1]
+        assert result.decisions[0].fact_refs == tuple(
+            ref for ref, _ in session.materials.document_rows("discharge_record", snapshot=session.snapshot)
+        )
+    if expected == "non_compliant":
+        assert result.decisions[0].positive_document_refs == result.decisions[0].fact_refs
+        assert len(result.decisions[0].positive_document_refs) == 1
+    else:
+        assert not result.decisions[0].positive_document_refs

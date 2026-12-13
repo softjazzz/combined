@@ -10,8 +10,8 @@ import re
 from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilityState, EvidenceState, QcDirection
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
-from ..automatic_material_scope import EVIDENCE_FIRST_PILOT_RULES, bound_scope
-from ..material_review_poc import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, material_review_active, reviewing_material
+from ..automatic_material_scope import EVENT_LEDGER_RULES, bound_scope
+from ..material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, material_review_active, reviewing_material
 from .source_manifest import QueryStatus
 from . import source_registry
 
@@ -98,7 +98,7 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         reason = ("source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected)
                   else "source_readiness_unproven")
     elif (
-        decision.rule_id not in EVIDENCE_FIRST_PILOT_RULES
+        decision.rule_id not in EVENT_LEDGER_RULES
         and any(
             (scope := bound_scope(key, materials)) is not None
             and (scope.get("can_judge_clinical_absence") is not True
@@ -238,7 +238,7 @@ def validate_applicability_receipt(raw):
             if check["depended_on"]:
                 if affirmative:
                     require(scope["status"] in AFFIRMATIVE_SCOPE_STATES)
-                elif observed or raw["rule_id"] in EVIDENCE_FIRST_PILOT_RULES:
+                elif observed or raw["rule_id"] in EVENT_LEDGER_RULES:
                     require(scope["status"] in {"available", "body_empty", "empty", "empty_unconfirmed"})
                 else:
                     require(scope["can_judge_clinical_absence"])

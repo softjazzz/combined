@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor

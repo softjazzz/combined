@@ -23,7 +23,7 @@ from .rule_contracts import load_luxian_0609_rule_contracts
 from .source_gap_contract import customer_gap_message
 from .surgery_text_fact_contract import LX0609_025_REQUIRED_FIELDS
 from .surgery_gate_result_mapping import surgery_timeliness_gap_display
-from .course_quality_result_mapping import course_007_gap_display
+from .course_quality_result_mapping import course_gap_display
 from .continuity_result_mapping import (
     consultation_business_time_gap_display,
     transfer_event_association_gap_display,
@@ -319,8 +319,8 @@ _RULE_DATA_GAP_MESSAGES = {
     ),
     "LX0609-06-01-01": (
         "暂无法完整核对CT/MRI医嘱与病程的一致性",
-        "当前存在检查执行、医嘱关联、病程正文或同步覆盖缺口，未找到材料不等同于医生漏记。",
-        "请先核对源系统医嘱、检查报告和对应病程，补齐同步资料后重新核对。",
+        "本次材料不足以核对检查执行、医嘱关联或对应病程，不能据此判定医生漏记。",
+        "请核对检查医嘱、报告与相应病程的对应关系。",
     ),
     "LX0609-06-01-03": (
         "暂无法确认 CT/MRI 检查报告是否齐全",
@@ -6099,7 +6099,7 @@ def render_luxian_0609_customer_result(
             else None
         )
         surgery_gap = surgery_timeliness_gap_display(safe_customer_display_facts) if decision.rule_id == "LX0609-04-02-01" else None
-        course_gap = course_007_gap_display(safe_customer_display_facts) if decision.rule_id == "LX0609-02-01-03" else None
+        course_gap = course_gap_display(decision.rule_id, decision.reason_code, safe_customer_display_facts)
         discharge_time_gap = discharge_course_time_gap_display(decision.rule_id, safe_customer_display_facts)
         discharge_body_gap = discharge_course_body_gap_display(decision.rule_id, safe_customer_display_facts)
         discharge_approval_gap = discharge_approval_gap_display(decision.rule_id, safe_customer_display_facts)
@@ -6140,7 +6140,10 @@ def render_luxian_0609_customer_result(
             suggestion = "请核对出院前一天至当天的病程资料及同步覆盖情况后重新评估。"
         elif course_gap is not None:
             findings = course_gap[2]
-            if (
+            if decision.reason_code == "positive_assertion_not_explicit":
+                evidence = "本次材料中的时间或记录缺口不能直接证明临床超时或漏写。"
+                suggestion = "请核对对应时段的病程与查房记录。"
+            elif (
                 isinstance(safe_customer_display_facts, Mapping)
                 and safe_customer_display_facts.get("gap_kind") == "coverage_unproven"
             ):
@@ -6430,6 +6433,7 @@ def render_luxian_0609_customer_result(
         decision.final_state is CustomerFinalState.DATA_GAP
         and (
             bool(pathology_report_gap)
+            or course_gap is not None
             or consultation_time_gap is not None
             or (
                 decision.rule_id == "LX0609-03-02-01"

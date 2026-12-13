@@ -5,7 +5,7 @@ import pytest
 
 from app.services import case_material_snapshot
 from app.services.automatic_material_scope import describe_source
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
 from app.services.luxian_0609.evidence_snapshot_provider import build_luxian_0609_evidence_read_session
 from app.services.luxian_0609.native_extended_document_execution import execute_luxian_0609_native_extended_document_rules
@@ -265,3 +265,19 @@ async def test_only_same_procedure_structured_anesthetic_end_can_supply_missing_
         "surgery_begin_datetime": f"2026-06-01 {begin}:00", "surgery_end_datetime": "2026-06-01 10:00:00",
     }]
     assert (await evaluate(TIME, data))[0] == expected
+
+
+@pytest.mark.parametrize("rule,target", [
+    (SUMMARY, "presurg_summary"), (POST, "postsurg_firstcourse_record"),
+    (TIME, "anesthesia_record"), (ANESTHESIA, "anesthesia_record"),
+])
+async def test_matching_time_does_not_override_explicit_procedure_conflict(rule, target):
+    data = rows()
+    data["surgery_record"][0]["surgery_id"] = "operation_1"
+    data[target][0]["surgery_id"] = "operation_2"
+    if rule == TIME:
+        del data["surgery_record"][0]["surgery_end_time"]
+        data["anesthesia_record"][0].update(
+            surgery_begin_datetime="2026-06-01 08:00:00", surgery_end_datetime="2026-06-01 10:00:00",
+        )
+    assert await evaluate(rule, data) == ("data_gap", "association_failed")

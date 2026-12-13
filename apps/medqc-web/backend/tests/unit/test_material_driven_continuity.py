@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.services import case_material_snapshot
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 from app.services.automatic_material_scope import describe_source
 from app.services.luxian_0609 import native_consultation_episode_execution as episode
 from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions

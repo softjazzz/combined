@@ -9,7 +9,7 @@ from types import NotImplementedType
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..luxian_0609_result_schema import CANONICAL_RESULT_STATUSES
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from .customer_explanation_contract import customer_explanation_satisfied
 from .customer_evidence_enrichment import (
     enrich_customer_evidence,
@@ -1565,12 +1565,19 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         _DATA_GAP_EXPLANATIONS.get(reason_code, _DEFAULT_DATA_GAP_EXPLANATION),
     )
     existing_details = result.get("data_gap_details")
+    material_gap = (
+        material_review_active() and reason_code == "source_readiness_unproven"
+        and (rule_id, reason_code) not in _RULE_DATA_GAP_EXPLANATIONS
+    )
+    if material_gap:
+        # 未读取到目标资料、无法确认关联、资料不足以排除其他可能均不能归责于同步。
+        defaults = {**defaults, "reason_label": "本次材料不足以确认", "missing_sources": []}
     from .surgery_gate_result_mapping import surgery_timeliness_gap_display
     surgery_gap = surgery_timeliness_gap_display(result.get("customer_display_facts")) if rule_id == "LX0609-04-02-01" else None
     if surgery_gap is not None:
         defaults = {**defaults, "missing_fields": surgery_gap[0]}
-    from .course_quality_result_mapping import course_007_gap_display
-    course_gap = course_007_gap_display(result.get("customer_display_facts")) if rule_id == "LX0609-02-01-03" else None
+    from .course_quality_result_mapping import course_gap_display
+    course_gap = course_gap_display(rule_id, reason_code, result.get("customer_display_facts"))
     if course_gap is not None:
         course_gap_label = (
             "稳定组适用性待核实"
@@ -1578,6 +1585,8 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
             and result["customer_display_facts"].get("gap_kind") == "coverage_unproven"
             else "查房间隔核对资料不足"
         )
+        if reason_code == "positive_assertion_not_explicit":
+            course_gap_label = "病程或查房记录时限待核实"
         defaults = {**defaults, "missing_sources": course_gap[0], "missing_fields": course_gap[1], "reason_label": course_gap_label}
     from .tumor_pathology_result_mapping import pathology_report_gap_missing_fields
     pathology_report_gap_fields = (
@@ -1694,6 +1703,14 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         reason_code=reason_code,
         missing_sources=missing_sources,
     )
+    if material_gap:
+        labels = completed_details.get("required_document_types") or ()
+        allowed = _CUSTOMER_SOURCE_LABELS.values()
+        relevant = "、".join(label for label in labels if isinstance(label, str) and label in allowed)
+        default_customer_message = (
+            f"本次材料不足以确认，请核对{relevant}及对应事件。" if relevant
+            else "本次材料不足以确认，请核对相关文书及事件的对应关系。"
+        )
     if surgery_gap is not None:
         default_customer_message = surgery_gap[1]
     if course_gap is not None:

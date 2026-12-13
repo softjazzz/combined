@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 
 from test_qc_poc_material_to_verdict import CT, GAP, OK, ORDER, at, exercise, imaging_rows
 
@@ -221,7 +221,7 @@ async def test_duplicate_item_id_with_conflicting_versions_keeps_results_separat
     assert {e["report_result"] for e in events} == {"右肺上叶结节。", "另一版本所见。"}
 
 
-@pytest.mark.parametrize("order", ["腰椎CT", "腰椎MRI"])
+@pytest.mark.parametrize("order", ["腰椎CT", "腰椎MRI", "CT腰椎平扫"])
 async def test_conflicting_order_does_not_disappear_into_a_different_report(order):
     rows = imaging_rows()
     rows[ORDER][0].update(order_name=order)
@@ -229,3 +229,20 @@ async def test_conflicting_order_does_not_disappear_into_a_different_report(orde
     assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
     events = result["customer_display_facts"]["event_results"]
     assert {e["event_name"] for e in events} == {"胸部CT", order}
+
+
+@pytest.mark.parametrize("modality", ["CT", "MRI"])
+@pytest.mark.parametrize("site", ["胸部", "腰椎"])
+async def test_imaging_site_after_modality_keeps_the_order_when_link_conflicts(modality, site):
+    rows = imaging_rows()
+    order = f"{modality}{site}平扫"
+    rows[ORDER][0]["order_name"] = order
+    for source in ("exam_master", "exam_item_report"):
+        rows[source][0].update(exam_name=f"胸部{modality}", modality=modality)
+    result = (await exercise((CT,), rows))[CT]
+    if site == "胸部":
+        assert result["status"] == OK
+    else:
+        assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
+        events = result["customer_display_facts"]["event_results"]
+        assert {e["event_name"] for e in events} == {f"胸部{modality}", order}

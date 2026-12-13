@@ -103,14 +103,16 @@ def imaging_link_conflict(
     return len(moments) > 1 or bool(moments and report_times and min(report_times) < max(moments))
 
 
-
 def conflicting_order_label(order_name: str, exam_name: str) -> bool:
     """编号已命中时，明确相斥的项目标签只能否决关联，不能以标签新建关联。"""
     labels = []
     for name in (order_name, exam_name):
-        prefix = IMAGING_PATTERN.split(normalized_name(name), maxsplit=1)
-        if len(prefix) != 2:
+        parts = IMAGING_PATTERN.split(normalized_name(name), maxsplit=1)
+        if len(parts) != 2:
             return False
-        labels.append(prefix[0].strip())
+        # 项目标签可能位于模态之前（胸部CT）或之后（CT胸部平扫）。
+        # 编号决定候选关系，项目不相容时保留双方供复核，不猜测实际检查部位。
+        before, after = ("".join(part.split()).casefold() for part in parts)
+        labels.append(before or after)
     left, right = labels
     return bool(left and right and left not in right and right not in left)

@@ -428,7 +428,7 @@ async def test_chemotherapy_unusable_senior_course_cannot_prove_discrepancy(inva
 
 @pytest.mark.asyncio
 async def test_material_review_unrelated_course_document_cannot_prove_chemotherapy_omission():
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
 
     with material_review():
         _, _, final = await _run(_course("2026-04-26 使用紫杉醇130mg 静滴。"))

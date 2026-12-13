@@ -11,7 +11,7 @@ from test_lx0609_evidence_first_060401 import (
     _fake_generate_response, _llm_json_doc, _ScriptedFakeLlmClient, _unknown_scope,
 )
 from app.services import case_material_snapshot
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 from app.services.luxian_0609.evidence_snapshot_provider import (
     SnapshotSourceRows, SourceEvidenceQueryError, build_luxian_0609_evidence_read_session,
 )
@@ -148,7 +148,7 @@ async def test_critical(case, docs, labs, expected):
     for protocol in (True, False):
         client = _ScriptedFakeLlmClient([TimeoutError("offline")] if case == "B09" else [
             _fake_generate_response(_llm_json_doc(execution_state="performed", first_disposition_state="confirmed",
-                                                  quote="已完成首次有效处置，现补记。"))
+                                                  first_basis_quote="首次", quote="已完成首次有效处置，现补记。"))
         ])
         result = await exercise((TIME, HAS), rows, client, protocol=protocol)
         r = result[TIME]
@@ -379,7 +379,7 @@ async def test_only_quoted_action_time_counts(hour, first, expected):
     text = f"{stamp}已予补钾处置。" if not first else f"{stamp}首次有效处置，已予补钾。"
     client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
         execution_state="performed", first_disposition_state="confirmed" if first else "unknown",
-        quote=text, disposition_time_quote=stamp,
+        quote=text, disposition_time_quote=stamp, first_basis_quote="首次" if first else None,
     ))], model=f"poc-{hour}-{first}")
     rows = {"labtest_item_report": [LAB], "crisis_value_record": [
         {"document_id": "DA", "test_id": "T1", "record_content": text, "record_time": at(19)}
@@ -397,7 +397,7 @@ async def test_missing_query_error_truncation_and_legacy_isolation():
     ]:
         r = (await exercise((TIME,), rows, **kwargs))[TIME]
         assert (r["status"], r["reason_code"]) == (status, reason)
-    from app.services.material_review_poc import reviewing_material
+    from app.services.material_review import reviewing_material
     assert not reviewing_material(TIME)
     with pytest.raises(ValueError), material_review():
         assert reviewing_material(TIME) and not reviewing_material("LX0609-06-04-03")
@@ -442,7 +442,7 @@ async def test_cache_reuses_only_semantics_and_rechecks_current_first_flag():
     text = "18:00首次有效处置，已予补钾。"
     client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
         execution_state="performed", first_disposition_state="confirmed", quote=text,
-        disposition_time_quote="18:00",
+        disposition_time_quote="18:00", first_basis_quote="首次",
     ))], model="poc-cache-conflict")
     doc = dict(document_id="DX", test_id="T1", record_content=text, record_time=at(19))
     for flag, expected in [(True, BAD), (False, GAP), (0, GAP)]:

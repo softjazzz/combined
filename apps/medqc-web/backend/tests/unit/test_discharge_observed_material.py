@@ -5,7 +5,7 @@ import pytest
 from app.services import case_material_snapshot
 from app.services.luxian_0609.evidence_snapshot_provider import build_luxian_0609_evidence_read_session
 from app.services.luxian_0609.native_extended_document_execution import execute_luxian_0609_native_extended_document_rules
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 from luxian_0609_course_body_test_facts import FrozenCourseBodyClient
 from test_luxian_0609_062_prescription_consistency import _medication, _prescription_rows
 from test_luxian_0609_068_role_evidence import _Client, _item

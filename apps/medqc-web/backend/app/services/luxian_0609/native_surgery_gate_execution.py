@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from ..material_review_poc import material_review_active
+from ..material_review import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
@@ -45,6 +45,7 @@ from .source_evidence_reader import (
 )
 from .positive_evidence_admission import row_has_substantive_clinical_fields
 from .surgery_applicability import (
+    conflicting_surgery_keys,
     resolve_surgery_applicability,
     surgery_document_issues,
     surgery_performance_issue,
@@ -1332,6 +1333,8 @@ def _typed_003_decision(
         surgery_begin_time = _authoritative_surgery_begin_time(surgery_rows[0])
         if observed:
             anesthesia_row = anesthesia_rows[0]
+            if conflicting_surgery_keys(surgery_rows[0], anesthesia_row):
+                return decision("data_gap", "association_failed")
             if issue := surgery_document_issues(anesthesia_rows)[0]:
                 return decision("data_gap", issue)
             anesthesia_begin_time = _authoritative_record_time(anesthesia_row.get("surgery_begin_datetime"))

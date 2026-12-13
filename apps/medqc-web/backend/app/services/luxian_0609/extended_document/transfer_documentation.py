@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..positive_evidence_admission import document_validity_issue, usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..source_evidence_reader import authoritative_document_time_value

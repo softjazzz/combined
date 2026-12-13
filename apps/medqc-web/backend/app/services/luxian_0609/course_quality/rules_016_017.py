@@ -10,7 +10,7 @@ import heapq
 import re
 from typing import Any, Mapping, Protocol
 
-from ...material_review_poc import material_review_active
+from ...material_review import material_review_active
 from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import (
     ApplicabilityState,

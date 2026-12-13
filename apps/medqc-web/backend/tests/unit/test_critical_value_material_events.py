@@ -6,10 +6,11 @@ import pytest
 
 from app.services.luxian_0609.extended_document.critical_value_disposition_extraction import (
     LEGACY_SCHEMA_VERSION,
+    MULTI_EVENT_V2,
     SCHEMA_VERSION,
     extract_critical_value_disposition_facts,
 )
-from app.services.material_review_poc import material_review
+from app.services.material_review import material_review
 from test_lx0609_evidence_first_060401 import _fake_generate_response, _ScriptedFakeLlmClient
 from test_qc_poc_material_to_verdict import BAD, ERR, GAP, HAS, L2, LAB, OK, TIME, at, exercise
 
@@ -18,7 +19,8 @@ pytestmark = pytest.mark.asyncio
 
 def event(quote, stamp, first="unknown", state="performed"):
     return dict(execution_state=state, first_disposition_state=first,
-                quote=quote, disposition_time_quote=stamp)
+                quote=quote, disposition_time_quote=stamp,
+                first_basis_quote="首次" if first == "confirmed" else None)
 
 
 def reply(*documents):
@@ -153,6 +155,8 @@ async def test_earlier_action_date_not_replaced_by_later_document_date(prefix, s
     action = event(f"{prefix}12:00首次有效处置，已予补钾。", stamp, "confirmed")
     rows = material(action)
     rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
+    if legacy:
+        action.pop("first_basis_quote")
     response = _fake_generate_response(json.dumps({
         "schema_version": LEGACY_SCHEMA_VERSION,
         "documents": [dict(action, document_ref="cv1")],
@@ -224,3 +228,55 @@ async def test_generic_course_title_cannot_attach_unrelated_treatment_to_only_re
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"generic-{clock}")
     result = await exercise((TIME, HAS), rows, client)
     assert result[TIME]["status"] == result[HAS]["status"] == GAP
+
+
+@pytest.mark.parametrize("basis", [None, "", "。", "18:00", "首次", "18:00已予补钾处置。", "已予补钾处置"])
+async def test_unsupported_first_flag_preserves_action_without_accusing_delay(basis):
+    action = dict(event("18:00已予补钾处置。", "18:00", "confirmed"), first_basis_quote=basis)
+    rows = material(action)
+    # 同篇其他事件有“首次”，当前项仍不能借用。
+    rows["crisis_value_record"][0]["record_content"] += "首次复查安排在明日。"
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"basis-{basis}")
+    result = await exercise((TIME, HAS), rows, client)
+    timing = result[TIME]
+    assert (timing["status"], timing["reason_code"]) == (GAP, "linkage_unresolved")
+    ev, = timing["customer_display_facts"]["event_results"]
+    assert (ev["outcome"], ev["disposition_time"]) == ("late_disposition_unconfirmed", at(18))
+    assert result[HAS]["status"] == OK and len(client.calls) == 1
+
+
+@pytest.mark.parametrize("version", [LEGACY_SCHEMA_VERSION, MULTI_EVENT_V2, SCHEMA_VERSION])
+async def test_missing_order_excerpt_cannot_upgrade_first_in_current_execution(version):
+    action = event("18:00已予补钾处置。", "18:00", "confirmed")
+    action.pop("first_basis_quote")
+    doc = dict(action, document_ref="cv1") if version == LEGACY_SCHEMA_VERSION else dict(
+        document_ref="cv1", events=[action],
+    )
+    response = _fake_generate_response(json.dumps({
+        "schema_version": version, "documents": [doc],
+    }, ensure_ascii=False))
+    client = _ScriptedFakeLlmClient([response], model=version)
+    result = await exercise((TIME, HAS), material(action), client)
+    assert result[TIME]["status"] == GAP and result[HAS]["status"] == OK
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("basis", ["第一次", "此前未做任何处置"])
+async def test_explicit_order_excerpt_need_not_be_one_literal_keyword(basis):
+    action = dict(event(f"{basis}，18:00已予补钾处置。", "18:00", "confirmed"), first_basis_quote=basis)
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=basis)
+    result = await exercise((TIME, HAS), material(action), client)
+    assert (result[TIME]["status"], result[TIME]["reason_code"]) == (BAD, "threshold_exceeded")
+    assert result[HAS]["status"] == OK and len(client.calls) == 1
+
+
+@pytest.mark.parametrize("structured,hour,expected", [(False, 12, OK), (True, 18, BAD), (False, 18, GAP)])
+async def test_no_order_excerpt_does_not_override_direct_time_evidence(structured, hour, expected):
+    action = dict(event(f"{hour}:00已予补钾处置。", f"{hour}:00", "confirmed"), first_basis_quote=None)
+    rows = material(action)
+    if structured:
+        rows["crisis_value_record"][0]["first_disposition_time"] = at(hour)
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"first-{hour}-{structured}")
+    result = await exercise((TIME, HAS), rows, client)
+    assert result[TIME]["status"] == expected and result[HAS]["status"] == OK
+    assert len(client.calls) == 1

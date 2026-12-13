@@ -275,7 +275,7 @@ def bind_and_reduce_luxian_0609_rule_decisions(
             )
         else:
             from ..automatic_material_scope import guard_decision
-            from ..material_review_poc import material_review_active
+            from ..material_review import material_review_active
             from .applicability_receipt import guard_not_applicable_sources
 
             consumed_keys = frozenset(bound_refs.values())

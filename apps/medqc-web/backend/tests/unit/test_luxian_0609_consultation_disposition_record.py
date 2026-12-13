@@ -792,7 +792,7 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
     no_response_freeze, feedback, kind, action_error, mixed, unquoted_feedback, expected, observed_only,
 ):
     from contextlib import nullcontext
-    from app.services.material_review_poc import material_review
+    from app.services.material_review import material_review
     from app.services import automatic_material_scope, case_material_snapshot as material
     from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
     from app.services.luxian_0609.evidence_snapshot_provider import (

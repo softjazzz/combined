@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material
 
 from datetime import date, datetime, timedelta
 import re

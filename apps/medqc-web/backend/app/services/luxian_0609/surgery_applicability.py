@@ -108,6 +108,15 @@ def surgery_document_issue(rows: Sequence[Mapping[str, object]], *, require_body
     return next(filter(None, surgery_document_issues(rows, require_body=require_body)), "")
 
 
+def conflicting_surgery_keys(reference: Mapping[str, object], candidate: Mapping[str, object]) -> bool:
+    """不同文书的 document_id 无须相等，已有同名的台次键冲突则不能按时间强配。"""
+    for key in ("surgery_id", "application_id", "anesthesia_id"):
+        left, right = (str(item.get(key) or "").strip() for item in (reference, candidate))
+        if left and right and left != right:
+            return True
+    return False
+
+
 def surgery_performance_issue(row: Mapping[str, object]) -> str:
     """只在实际手术记录上解析实施时点，医嘱、等级、麻醉方法单独均不证明已实施。"""
     classification = classify_surgery_row(row)

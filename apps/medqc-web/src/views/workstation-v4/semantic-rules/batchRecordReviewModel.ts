@@ -12,6 +12,7 @@ export type ReviewStatusKey =
   | 'compliant'
   | 'not_applicable'
   | 'pending'
+  | 'paused'
 
 export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
   'non_compliant',
@@ -19,6 +20,7 @@ export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
   'compliant',
   'not_applicable',
   'pending',
+  'paused',
 ]
 
 export const REVIEW_STATUS_LABELS: Record<ReviewStatusKey, string> = {
@@ -27,6 +29,7 @@ export const REVIEW_STATUS_LABELS: Record<ReviewStatusKey, string> = {
   compliant: '合格',
   not_applicable: '不适用',
   pending: '未完成判定',
+  paused: '暂停占位',
 }
 
 export const REVIEW_STATUS_TONES: Record<
@@ -38,6 +41,7 @@ export const REVIEW_STATUS_TONES: Record<
   compliant: 'success',
   not_applicable: 'neutral',
   pending: 'neutral',
+  paused: 'neutral',
 }
 
 /** 规则编号第二段为章节号；按章节归入客户熟悉的大类（与 0609 质控点章节一致）。 */
@@ -91,6 +95,8 @@ export function reviewStatusOf(canonicalStatus: string): ReviewStatusKey {
   if (canonicalStatus === 'non_compliant' || canonicalStatus === 'ai_suggested_non_compliant') {
     return 'non_compliant'
   }
+  // 与服务端 paused_placeholder_count 一致，失败或未知状态仍单独展示。
+  if (canonicalStatus === 'not_executed') return 'paused'
   if (canonicalStatus === 'data_gap') return 'data_gap'
   if (canonicalStatus === 'compliant' || canonicalStatus === 'ai_suggested_compliant')
     return 'compliant'
@@ -112,8 +118,8 @@ export function cleanRuleTitle(name: string): string {
   )
 }
 
-function emptyCounts(): Record<ReviewStatusKey, number> {
-  return { non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0 }
+export function emptyReviewCounts(): Record<ReviewStatusKey, number> {
+  return { non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0 }
 }
 
 function formatDate(value: string): string {
@@ -152,7 +158,7 @@ export function buildReviewRecords<T>(
   const records = Array.from(grouped.entries()).map(([key, reviewItems], index) => {
     const identity = options.identities.get(key)
     const sequence = identity?.sequence || index + 1
-    const counts = emptyCounts()
+    const counts = emptyReviewCounts()
     for (const item of reviewItems) counts[item.status] += 1
     return {
       key,
