@@ -7919,7 +7919,7 @@ class CustomQCWorkspaceService:
             filters["record_refs"] = [record_ref.as_dict() for record_ref in expected_record_refs]
             envelope_job_row = {
                 **job_row,
-                "filters_json": filters,
+                "filters_json": _safe_json_dumps(filters),
             }
         return CanonicalResultStore(self._record_result_envelope_table).replace_for_job(
             session,
