@@ -12,6 +12,8 @@ from datetime import date, datetime
 import re
 from typing import Any
 
+from .positive_evidence_admission import document_validity_issue
+
 
 PATHOLOGY_REPORT_COMPLETENESS_RULE_ID = "LX0609-06-02-01"
 PATHOLOGY_COMPLETENESS_SOURCES = ("pathology_exam_master", "pathology_exam_report")
@@ -120,7 +122,7 @@ def _valid_report_time(value: Any) -> bool:
 
 
 def _report_exists(row: Mapping[str, Any]) -> bool:
-    if _text(row.get("report_status")) in _REPORT_EXCLUDED_STATES:
+    if document_validity_issue(row) or _text(row.get("report_status")) in _REPORT_EXCLUDED_STATES:
         return False
     # 这是报告单存在性，不要求诊断字段、镜下所见等每列同时有值。
     if _valid_report_time(row.get("report_datetime")):
@@ -172,6 +174,7 @@ def evaluate_pathology_report_completeness(
     report_rows: Sequence[Mapping[str, Any]],
     source_states: Mapping[str, str],
     source_completeness: Mapping[str, str],
+    observed_only: bool = False,
     document_refs: Callable[[str, Sequence[Mapping[str, Any]]], tuple[str, ...]],
 ) -> PathologyCompletenessOutcome:
     """输出四态及已裁决的逐事件事实，不允许后续展示层重判临床事实。"""
@@ -213,6 +216,8 @@ def evaluate_pathology_report_completeness(
     source_gap = not all(complete.values())
     if source_gap:
         status, reason = "data_gap", "pathology_source_unavailable"
+    elif observed_only and not checked_events:
+        status, reason = "data_gap", "source_empty"
     elif any(event["reason_code"] == "target_report_missing" for event in checked_events):
         status, reason = "data_gap", "target_report_missing"
     elif "data_gap" in statuses:

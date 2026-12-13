@@ -198,7 +198,7 @@ async def test_discharge_body_drives_formal_medication_rule_without_inventing_pr
 @pytest.mark.asyncio
 async def test_report_completeness_runs_with_no_exam_master_and_preserves_repeated_exams(monkeypatch):
     from app.services.luxian_0609.native_exam_lab_execution import execute_luxian_0609_native_exam_lab_rules
-    # exam_master 缺失时仍须有完整的检查医嘱来源列全已执行事件，避免漏掉未出报告的已执行医嘱。
+    # 空医嘱与两份报告无法列全执行实例，保留逐份报告事实。
     install(monkeypatch, {
         "inpat_nondrug_order": [],
         "exam_item_report": [
@@ -213,8 +213,10 @@ async def test_report_completeness_runs_with_no_exam_master_and_preserves_repeat
         decision_rule_ids=(rule,), evidence_payload=None,
         evidence_snapshot=context.snapshot, evidence_materials=context.materials, llm_client=None,
     )
-    assert reduce(execution, context, rule).final_state.value == "compliant"
-    assert dict(execution.customer_display_facts)[rule]["event_count"] == 2
+    assert reduce(execution, context, rule).final_state.value == "data_gap"
+    facts = dict(execution.customer_display_facts)[rule]
+    assert facts["event_count"] == 2, facts
+    assert sum("report_present" in str(row) for row in facts["event_results"]) == 2
     assert execution.llm_call_count == 0
     assert all("exam_time" not in row for row in context.materials.rows("exam_item_report"))
 

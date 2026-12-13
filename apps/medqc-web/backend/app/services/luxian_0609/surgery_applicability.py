@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping, Sequence
 
+from ..validation_material_source import is_explicitly_invalid_document_status
 from .evidence_material import (
     EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
@@ -17,6 +18,7 @@ from .fact_schema import Assertion, EventStatus
 from .source_evidence_reader import (
     has_qualified_traditional_surgery_row,
     has_trusted_performed_surgery,
+    parse_strict_performed_time,
 )
 from .source_manifest import QueryStatus
 from .surgery_procedure_catalog import (
@@ -71,6 +73,49 @@ def _best_classification(
     )
 
 
+def surgery_document_issue(rows: Sequence[Mapping[str, object]]) -> str:
+    """文书编号只用于同来源内的去重，不能替代跨文书的台次关联。"""
+    seen: set[str] = set()
+    for row in rows:
+        if any(is_explicitly_invalid_document_status(row.get(key))
+               for key in ("document_status", "documentstatus")):
+            return "positive_assertion_not_explicit"
+        document_id = str(row.get("document_id") or "").strip()
+        if not document_id:
+            return "required_field_missing"
+        if document_id in seen:
+            return "association_failed"
+        seen.add(document_id)
+    return ""
+
+
+def surgery_performance_issue(row: Mapping[str, object]) -> str:
+    """只在实际手术记录上解析实施时点，医嘱、等级、麻醉方法单独均不证明已实施。"""
+    if is_explicitly_invalid_document_status(row.get("surgery_status")):
+        return "positive_assertion_not_explicit"
+    classification = classify_surgery_row(row)
+    if classification is not None and not classification.is_surgery:
+        return "applicability_source_gap"
+    boundaries = []
+    for boundary in ("begin", "end"):
+        times = {
+            parse_strict_performed_time(value)
+            for key in (f"surgery_{boundary}_time", f"surgery_{boundary}_datetime")
+            if (value := row.get(key)) is not None and str(value).strip()
+        }
+        if None in times:
+            return "authoritative_time_missing"
+        if len(times) > 1:
+            return "authoritative_time_conflict"
+        boundaries.append(next(iter(times), None))
+    begin, end = boundaries
+    if begin is None and end is None:
+        return "authoritative_time_missing"
+    if begin is not None and end is not None and begin > end:
+        return "authoritative_time_conflict"
+    return ""
+
+
 def _performed_rows(
     *, source_key: str, rows: Sequence[Mapping[str, object]]
 ) -> tuple[Mapping[str, object], ...]:
@@ -121,6 +166,7 @@ def resolve_surgery_applicability(
     materials: Luxian0609EvidenceMaterialStore | None = None,
     source_keys: tuple[str, ...] = ("surgery_record",),
     material_cache: EvidenceMaterialReadCache | None = None,
+    observed_material: bool = False,
 ) -> SurgeryApplicability:
     """统一判断当前就诊是否存在已实施手术。
 
@@ -162,6 +208,23 @@ def resolve_surgery_applicability(
         return _rows(materials, key)
 
     rows_by_source = {key: _source_rows_for(key) for key in source_keys}
+
+    if observed_material and materials is not None:
+        # 快照聚合实施事实仅表明来源含时间，不能覆盖原始行的身份和时点冲突。
+        rows = rows_by_source["surgery_record"]
+        if rows is None:
+            observation = observations.get("surgery_record")
+            if observation and observation.query_state is QueryStatus.ERROR:
+                return SurgeryApplicability("technical_error", "source_query_error", "unknown", evidence_refs=refs)
+            truncated = observation and observation.completeness is SourceCompleteness.TRUNCATED
+            return SurgeryApplicability(
+                "data_gap", "source_truncated" if truncated else "source_unavailable", "unknown", evidence_refs=refs
+            )
+        issue = surgery_document_issue(rows) if rows else "source_empty"
+        if not issue:
+            issue = next((reason for row in rows if (reason := surgery_performance_issue(row))), "")
+        if issue:
+            return SurgeryApplicability("data_gap", issue, "unknown", evidence_refs=refs)
 
     performed_rows: list[Mapping[str, object]] = []
     for source_key, rows in rows_by_source.items():

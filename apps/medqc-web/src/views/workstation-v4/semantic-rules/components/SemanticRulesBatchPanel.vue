@@ -98,12 +98,8 @@
           </div>
         </template>
         <template v-else-if="column.key === 'status'">
-          <a-tag :class="getBatchJobStatusTagClass(record.status)">
-            {{
-              record.status === 'failed' && record.summary?.execution_status === 'partial_failed'
-                ? '部分执行失败'
-                : getBatchJobStatusText(record.status)
-            }}
+          <a-tag :class="resolveBatchJobDisplayStatus(record).className">
+            {{ resolveBatchJobDisplayStatus(record).label }}
           </a-tag>
         </template>
         <template v-else-if="column.key === 'execution'">
@@ -145,7 +141,7 @@
               @click="emit('retryBatchJob', record.id)"
             >
               {{
-                record.status === 'failed' && record.summary?.execution_status === 'partial_failed'
+                isBatchJobPartialCompleted(record)
                   ? '重试失败项'
                   : '重试'
               }}
@@ -163,10 +159,7 @@ import { SearchOutlined } from '@ant-design/icons-vue'
 import ProStandardTable from '@/components/pro/ProStandardTable.vue'
 import type { TablePaginationConfig } from 'ant-design-vue'
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
-import {
-  getBatchJobStatusTagClass,
-  getBatchJobStatusText,
-} from '@/views/rules/utils/customQcWorkspacePresentation'
+import { isBatchJobPartialCompleted, resolveBatchJobDisplayStatus } from '../utils/batchJobStatus'
 
 const props = defineProps<{
   loading: boolean

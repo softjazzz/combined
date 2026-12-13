@@ -26,7 +26,10 @@ from ..evidence_material import (
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import parse_strict_performed_time
+from ..source_manifest import QueryStatus
+from ...material_review_poc import material_review_active
 from ..surgery_applicability import (
+    surgery_document_issue,
     SurgeryApplicability,
     resolve_surgery_applicability,
 )
@@ -588,6 +591,7 @@ async def execute_postoperative_family(
         snapshot=evidence_snapshot,
         materials=evidence_materials,
         material_cache=cache,
+        observed_material=material_review_active() and "LX0609-04-05-03" in selected_set,
     )
 
     postop_first_rows, postop_first_error = (
@@ -629,6 +633,11 @@ async def execute_postoperative_family(
                 tuple[_PostoperativeSurgeryEvent, tuple[Mapping[str, Any], ...]], ...
             ] = ()
             linkage_error = ""
+            if material_review_active() and postop_first_error and any(
+                item.source_key == "postsurg_firstcourse_record" and item.query_state is QueryStatus.ERROR
+                for item in evidence_snapshot.observations
+            ):
+                gate_outcome = ("technical_error", "source_query_error")
             if gate_outcome is not None:
                 final_state, reason_code = gate_outcome
             else:
@@ -640,6 +649,11 @@ async def execute_postoperative_family(
                 linkage_error = postop_first_error or (
                     "authoritative_time_missing" if not surgery_events else ""
                 )
+                if not linkage_error and material_review_active():
+                    if any(event.surgery_time_estimated for event in surgery_events):
+                        linkage_error = "authoritative_time_missing"
+                    else:
+                        linkage_error = surgery_document_issue(postop_first_rows) if postop_first_rows else "source_empty"
                 if not linkage_error:
                     linked_events, linkage_error = _link_postoperative_first_course_records(
                         surgery_events=surgery_events,
@@ -653,15 +667,13 @@ async def execute_postoperative_family(
                         for event, linked_rows in linked_events
                         if not linked_rows
                     ]
-                    final_state = "compliant" if not unmet_events else "non_compliant"
-                    reason_code = (
-                        "requirement_satisfied"
-                        if not unmet_events
-                        else "required_document_missing"
-                    )
-                    if unmet_events and not evidence_materials.permits_absence(
-                        "postsurg_firstcourse_record"
-                    ):
+                    if not unmet_events:
+                        final_state, reason_code = "compliant", "requirement_satisfied"
+                    elif material_review_active():
+                        final_state, reason_code = "data_gap", "association_failed"
+                    elif evidence_materials.permits_absence("postsurg_firstcourse_record"):
+                        final_state, reason_code = "non_compliant", "required_document_missing"
+                    else:
                         final_state, reason_code = "data_gap", "source_readiness_unproven"
             if gate_outcome is None:
                 display.append(

@@ -180,7 +180,9 @@ def test_cross_document_quote_and_duplicate_pairs_are_rejected():
 @pytest.mark.parametrize("finish", [None, "length", "tool_calls", "content_filter"])
 def test_only_stop_completion_is_accepted(finish):
     client = Client(finish=finish)
-    assert run(client).reason_code == "model_invalid_output"
+    result = run(client)
+    assert result.state == "technical_error"
+    assert result.reason_code == ("model_output_truncated" if finish == "length" else "model_invalid_output")
     assert len(client.calls) == 2
 
 

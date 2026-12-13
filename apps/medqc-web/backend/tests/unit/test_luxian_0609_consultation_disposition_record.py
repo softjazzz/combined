@@ -785,9 +785,12 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
         ("data_gap", "source_readiness_unproven"), id="response-omitted-before-action-error",
     ),
 ])
+@pytest.mark.parametrize("observed_only", [False, True])
 async def test_automatic_disposition_requires_independent_grounded_evidence(
-    no_response_freeze, feedback, kind, action_error, mixed, unquoted_feedback, expected,
+    no_response_freeze, feedback, kind, action_error, mixed, unquoted_feedback, expected, observed_only,
 ):
+    from contextlib import nullcontext
+    from app.services.material_review_poc import material_review
     from app.services import automatic_material_scope, case_material_snapshot as material
     from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
     from app.services.luxian_0609.evidence_snapshot_provider import (
@@ -825,7 +828,8 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
             source_key=kwargs["source_key"], rows=rows, truncated=False, limit_rows=48,
         ),
     )
-    with material.activate({"automatic_material": {"sources": {source_key: scope}}}):
+    snapshot = {} if observed_only else {"automatic_material": {"sources": {source_key: scope}}}
+    with material.activate(snapshot), (material_review() if observed_only else nullcontext()):
         outcome = await episode.execute_luxian_0609_native_consultation_episode_rules(
             rule_ids=(record.RULE_ID,), decision_rule_ids=(record.RULE_ID,),
             institute_id="I", patient_id="P", visit_id="V", source_schema=None,

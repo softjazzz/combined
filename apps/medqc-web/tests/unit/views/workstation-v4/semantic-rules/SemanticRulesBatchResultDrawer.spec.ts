@@ -509,7 +509,7 @@ describe('SemanticRulesBatchResultDrawer', () => {
   })
 
   it.each([
-    { retry: undefined, expected: '任务失败；未返回自动补跑计划，请查看失败原因。' },
+    { retry: undefined, expected: '未返回自动补跑计划，请查看失败原因。' },
     {
       retry: { status: 'planned', should_retry: true },
       expected: '补跑计划尚未进入执行队列',
@@ -551,8 +551,9 @@ describe('SemanticRulesBatchResultDrawer', () => {
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
     const notice = wrapper.get('[data-testid="partial-failure-notice"]')
     expect(notice.text()).toContain(expected)
-    expect(notice.text()).toContain('2050')
-    expect(notice.text()).toContain('2')
+    expect(notice.text()).toContain('已保存 2,050 条规则记录')
+    expect(notice.text()).toContain('有 2 项质控点本次未能完成判定')
+    expect(notice.text()).not.toMatch(/任务失败；|任务仍为失败状态|项有效结果/u)
     expect(notice.text()).not.toContain('系统会自动重试')
     wrapper.unmount()
   })
@@ -592,8 +593,9 @@ describe('SemanticRulesBatchResultDrawer', () => {
 
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
     const description = wrapper.get('.status-hero-desc').text()
-    expect(description).toContain('已保留 75 项有效结果')
-    expect(description).toContain('另有 1 项模型执行失败')
+    expect(description).toContain('已返回 75 个规则项')
+    expect(description).toContain('1 个规则项未完成')
+    expect(description).not.toMatch(/模型执行失败|任务仍为失败状态/u)
     expect(description).toContain(expected)
     expect(description).not.toContain('已排队')
     expect(description).not.toContain('系统会自动只重试失败项')
@@ -636,7 +638,7 @@ describe('SemanticRulesBatchResultDrawer', () => {
     // 2026-10-23 客户视图：泸县任务只给一行轻提示，规则编号等明细按需展开。
     const notice = wrapper.find('[data-testid="partial-failure-notice"]')
     expect(notice.text()).toContain('有 3 项质控点本次未能完成判定')
-    expect(notice.text()).toContain('已保留 1297 项有效结果')
+    expect(notice.text()).toContain('已保存 1,297 条规则记录')
     expect(notice.text()).not.toContain('LX0609-06-01-05')
     await notice.find('button').trigger('click')
     expect(wrapper.text()).toContain('LX0609-06-01-05')

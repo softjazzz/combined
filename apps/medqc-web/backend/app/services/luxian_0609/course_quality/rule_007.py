@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable, Mapping
 
 from ..basic_timeliness_facts import CourseRoundRole, classify_course_round_role, extract_admission_anchor, AdmissionAnchorState
+from ..affirmative_applicability_evidence import resolve_affirmative_short_stay_refs
 from ..decision_model import (
     ApplicabilityState,
     EvidenceState,
@@ -354,6 +355,7 @@ def evaluate_rule_007_typed(
         reason_code: str,
         refs: set[str],
         confidence: float | None,
+        affirmative_applicability: bool = False,
     ) -> RuleDecision:
         return RuleDecision(
             rule_id="LX0609-02-01-03",
@@ -365,6 +367,7 @@ def evaluate_rule_007_typed(
             fact_refs=tuple(refs),
             evaluator_version=evaluator_version,
             confidence=confidence,
+            affirmative_applicability=affirmative_applicability,
         )
 
     required_sources = (
@@ -447,6 +450,7 @@ def evaluate_rule_007_typed(
             reason_code="eligibility_not_met",
             refs=refs,
             confidence=1.0,
+            affirmative_applicability=True,
         )
     if not unstable_absent:
         return decision(
@@ -496,15 +500,12 @@ def evaluate_rule_007_typed(
         or materials.scope("inpat_nondrug_order")
         or automatic_source_scope(unstable_source)
     )
-    if (
-        unstable_scope is not None
-        and unstable_scope.get("can_judge_clinical_absence") is not True
-    ):
+    if unstable_observation.completeness.value == "truncated":
         return decision(
             applicability=ApplicabilityState.UNKNOWN,
             evidence_state=EvidenceState.DATA_GAP,
             qc_direction=QcDirection.UNKNOWN,
-            reason_code="source_readiness_unproven",
+            reason_code="source_truncated",
             refs=refs,
             confidence=None,
         )
@@ -629,6 +630,7 @@ def evaluate_rule_007_typed(
 
     record_refs_by_time: dict[datetime, set[str]] = {}
     missing_time_refs: set[str] = set()
+    any_round = False
     missing_time_count = 0
     substantive_record_without_time = False
     for source_key in RULE_007_RECORD_SOURCES:
@@ -689,6 +691,7 @@ def evaluate_rule_007_typed(
         for row in rows:
             if not _is_round_record(row, source_key=source_key):
                 continue
+            any_round = True
             parsed = _typed_course_time(
                 authoritative_document_time_value(row)
             )
@@ -702,6 +705,29 @@ def evaluate_rule_007_typed(
                 document_ref = document_refs_by_row.get(id(row))
                 if document_ref:
                     missing_time_refs.add(document_ref)
+
+    # 住院区间与查房候选只读一次。未到 72 小时可独立判断，不能借空医嘱认定患者病情稳定。
+    if unstable_scope is not None and unstable_scope.get("can_judge_clinical_absence") is not True:
+        if not any_round and unstable_scope.get("status") not in {"table_missing", "columns_missing"}:
+            short_refs = resolve_affirmative_short_stay_refs(
+                snapshot=snapshot, materials=materials, anchor_source=admission_source,
+                anchor_time=admission_time, threshold=_MAX_INTERVAL, inclusive=False,
+            )
+            if short_refs:
+                return decision(
+                    applicability=ApplicabilityState.NOT_APPLICABLE,
+                    evidence_state=EvidenceState.SUFFICIENT,
+                    qc_direction=QcDirection.UNKNOWN,
+                    reason_code="evaluation_window_not_mature",
+                    refs=set(short_refs), confidence=1.0, affirmative_applicability=True,
+                )
+        return decision(
+            applicability=ApplicabilityState.UNKNOWN,
+            evidence_state=EvidenceState.DATA_GAP,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="source_readiness_unproven",
+            refs=refs, confidence=None,
+        )
 
     bounded_record_refs_by_time = {
         record_time: document_refs

@@ -19,6 +19,11 @@ from ..decision_model import (
 )
 from ..evidence_material import Luxian0609EvidenceMaterialStore
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
+from ..positive_evidence_admission import (
+    document_content_integrity_issue,
+    document_validity_issue,
+    is_template_or_non_clinical_text,
+)
 from ..source_evidence_reader import authoritative_document_time_value
 from .shared import (
     DATE_PATTERN as _DATE_PATTERN,
@@ -87,9 +92,9 @@ _RULE_016_UNRESOLVED_HEADING = re.compile(
     r"[ \t]*(?=[\r\n]|$)"
     r"|(?:^|[\r\n])[ \t]*[\u4e00-\u9fff]{2,12}[ \t]*(?=[\r\n]+[ \t]*\S)"
 )
-_RULE_016_SECTION_PLACEHOLDER = re.compile(
-    r"(?:请填写|待填写|未填写|待补充|请输入)(?:现病史|病例特点)?"
-)
+def _is_rule_016_placeholder_section(value: str) -> bool:
+    """统一识别 016 结构化栏目与正文提取栏目的模板提示、字段标签与非临床占位内容。"""
+    return is_template_or_non_clinical_text(value)
 
 
 def _first_course_body_text(row: Mapping[str, Any]) -> str:
@@ -193,10 +198,9 @@ def _normalized_for_exact_section_comparison(content: str) -> str:
 def _rule_016_frozen_sections(
     snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
 ) -> tuple[dict[str, Any], tuple[str, ...]] | None:
-    """只为自动冻结材料补读明确的整段栏目，结构化值始终优先。"""
+    """为自动冻结材料定位唯一成对的现病史与病例特点（结构化值优先，缺时补读明确整段栏目）。"""
     documents: dict[str, Any] = {}
     refs: list[str] = []
-    used_body_section = False
     for source_key, field, label, substantive_body in (
         ("admission_record", "history_of_present_illness", "现病史", _admission_body_text),
         ("first_course_record", "case_characteristic", "病例特点", _first_course_body_text),
@@ -210,8 +214,14 @@ def _rule_016_frozen_sections(
         ref, row = pairs[0]
         if not _clean(row.get("document_id")):
             return None
+        if document_validity_issue(row):
+            return None
         value = _clean(row.get(field))
         if not value:
+            if document_content_integrity_issue(
+                row, texts=(row.get("record_content"),), uses_full_body=True
+            ):
+                return None
             additional_headings = _RULE_016_ADMISSION_HEADINGS if source_key == "admission_record" else ()
             sections = [
                 text for heading, text in explicit_sections(
@@ -222,29 +232,49 @@ def _rule_016_frozen_sections(
                 return None
             value = sections[0]
             if (
-                not substantive_body({field: value})
+                document_content_integrity_issue(row, texts=(value,), uses_full_body=True)
+                or not substantive_body({field: value})
                 or _RULE_016_UNRESOLVED_HEADING.search(value)
-                or _RULE_016_SECTION_PLACEHOLDER.fullmatch(re.sub(r"[\W_]+", "", value))
+                or _is_rule_016_placeholder_section(value)
             ):
                 return None
-            used_body_section = True
+        elif (
+            document_content_integrity_issue(
+                row, texts=(value,), uses_full_body=False, field_name=field
+            )
+            or not substantive_body({field: value})
+            or _is_rule_016_placeholder_section(value)
+        ):
+            return None
         refs.append(ref)
         documents[source_key] = [{**row, field: value}]
-    return (documents, tuple(refs)) if used_body_section else None
+    return documents, tuple(refs)
 
 
 def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
-    """只比较已定位的现病史与病例特点；1.0仅表示规范化后完全相同。"""
+    """只比较已定位且有效的现病史与病例特点；1.0仅表示规范化后完全相同。"""
 
+    admission_rows = _source_rows(documents, "admission_record")
+    first_course_rows = _source_rows(documents, "first_course_record")
+    if any(document_validity_issue(row) for row in (*admission_rows, *first_course_rows)):
+        return None
     admission_texts = tuple(
-        _clean(row.get("history_of_present_illness"))
-        for row in _source_rows(documents, "admission_record")
-        if _clean(row.get("history_of_present_illness"))
+        text
+        for row in admission_rows
+        if (text := _clean(row.get("history_of_present_illness")))
+        and not _is_rule_016_placeholder_section(text)
+        and not document_content_integrity_issue(
+            row, texts=(text,), uses_full_body=False, field_name="history_of_present_illness"
+        )
     )
     first_course_texts = tuple(
-        _clean(row.get("case_characteristic"))
-        for row in _source_rows(documents, "first_course_record")
-        if _clean(row.get("case_characteristic"))
+        text
+        for row in first_course_rows
+        if (text := _clean(row.get("case_characteristic")))
+        and not _is_rule_016_placeholder_section(text)
+        and not document_content_integrity_issue(
+            row, texts=(text,), uses_full_body=False, field_name="case_characteristic"
+        )
     )
     if not admission_texts or not first_course_texts:
         return None

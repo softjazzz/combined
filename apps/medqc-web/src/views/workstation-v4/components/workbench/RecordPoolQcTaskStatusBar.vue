@@ -168,7 +168,7 @@
       处理进度已达 100%，正在等待任务最终确认；完成汇总与保存后将更新任务状态。
     </p>
     <p
-      v-if="!isActive && currentJob.status !== 'completed' && !isCanceledStatus"
+      v-if="!issuesOnly && !isActive && currentJob.status !== 'completed' && !isCanceledStatus"
       class="record-pool-qc-status__refresh-note"
     >
       {{ stageText }}
@@ -181,6 +181,7 @@
     </p>
 
     <div
+      v-if="!issuesOnly"
       v-show="detailsOpen"
       class="record-pool-qc-status__details-panel"
       data-testid="record-pool-qc-details-panel"
@@ -250,6 +251,8 @@ import {
   isBatchJobFinished,
   isBatchJobPartialCompleted,
   isBatchJobPollingActive,
+  resolveBatchJobDisplayStatus,
+  resolveBatchJobSummaryCounts,
 } from '../../semantic-rules/utils/batchJobStatus'
 import {
   decidePollReadFailure,
@@ -282,8 +285,10 @@ const emit = defineEmits<{
   'view-results': [job: SichuanBatchJob]
 }>()
 
-const { confirmedResultsOnly } = useQcResultVisibility()
+const { confirmedResultsOnly, showAuthorizedIncompleteCounts } = useQcResultVisibility()
+const issuesOnly = computed(() => confirmedResultsOnly.value && !showAuthorizedIncompleteCounts?.value)
 const currentJob = ref<SichuanBatchJob | null>(null)
+const counts = computed(() => resolveBatchJobSummaryCounts(currentJob.value))
 const pollError = ref(false)
 const resultReadError = ref('')
 const exporting = ref(false)
@@ -357,7 +362,9 @@ const canViewResults = computed(() => {
   if (!isCanceledStatus.value) return true
   return (processedRecords.value ?? 0) > 0
 })
-const showDetailsToggle = computed(() => !(isCanceledStatus.value && (processedRecords.value ?? 0) === 0))
+const showDetailsToggle = computed(() =>
+  !issuesOnly.value && !(isCanceledStatus.value && (processedRecords.value ?? 0) === 0),
+)
 const canceledSubnote = computed(() =>
   (processedRecords.value ?? 0) > 0
     ? '已完成结果已保留，其余不再继续'
@@ -387,8 +394,7 @@ function firstCount(...values: unknown[]): number | null {
 
 const totalRecords = computed(() =>
   firstCount(
-    currentJob.value?.total_records,
-    currentJob.value?.summary?.total_records,
+    counts.value.totalRecords,
     currentJob.value?.summary?.progress?.total_records,
     currentJob.value?.summary?.stream_state?.total_records,
   ),
@@ -409,7 +415,7 @@ const failedRecords = computed(
 
 const processedRecords = computed(() =>
   firstCount(
-    currentJob.value?.summary?.progress?.processed_records,
+    counts.value.processedRecords,
     currentJob.value?.summary?.stream_state?.processed_records,
     successRecords.value + failedRecords.value,
   ),
@@ -476,6 +482,13 @@ const isStaleCompletedRuleSnapshot = computed(
 )
 
 const ruleProgressText = computed(() => {
+  if (issuesOnly.value) return ''
+  if (!isActive.value && counts.value.executableResultCount !== null) {
+    const { executionRuleCount, expectedExecutableRuleCount } = counts.value
+    return executionRuleCount && expectedExecutableRuleCount
+      ? `正式启用 ${executionRuleCount} 条，应返回 ${expectedExecutableRuleCount} 项`
+      : ''
+  }
   if (processedRules.value === null || totalRules.value === null) return ''
   if (isStaleCompletedRuleSnapshot.value) return ''
   const prefix = currentJob.value?.summary?.material_failure
@@ -510,6 +523,7 @@ const progressPercent = computed(() => {
 const statusTitle = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return '质控结果暂不可查看'
+  if (issuesOnly.value && status === 'failed') return resolveBatchJobDisplayStatus(currentJob.value, true).label
   if (automaticRetrying.value) return '正在自动补跑失败项'
   if (autoRetryRecovered.value) return '质控任务已完成（已补跑）'
   if (status === 'queued') return '质控任务已进入队列'
@@ -611,9 +625,13 @@ const stageText = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return resultReadError.value
   if (status === 'failed') {
-    return isPartialCompleted.value
-      ? getBatchJobPartialCompletionMessage(currentJob.value)
-      : getBatchJobRetryMessage(currentJob.value)
+    if (issuesOnly.value) return '正在执行质控'
+    const retry = getBatchJobRetryMessage(currentJob.value)
+    if (!isPartialCompleted.value) return retry
+    const message = getBatchJobPartialCompletionMessage(currentJob.value)
+    return !confirmedResultsOnly.value && currentJob.value?.summary?.automatic_failed_rule_retry
+      ? `${message}${retry}`
+      : message
   }
   if (status === 'queued') return '系统正在分配执行资源，开始后将自动更新病历和质控点进度。'
   if (status === 'completed') return '质控结果已生成，请前往运行病历质控或终末病历质控查看。'
@@ -629,30 +647,35 @@ const stageText = computed(() => {
 })
 
 const terminalSummary = computed(() => {
+  if (!isBatchJobFinished(currentJob.value)) return ''
+  const { confirmedIssueCount, executableResultCount, completedRuleCount, failedRuleCount } = counts.value
+  const issues = confirmedIssueCount === null ? '' : `确定问题 ${confirmedIssueCount} 条`
+  if (issuesOnly.value) return issues
   if (currentJob.value?.status === 'completed') {
-    return `成功 ${successRecords.value} 份 · 失败 ${failedRecords.value} 份`
+    return executableResultCount !== null
+      ? [`已返回 ${executableResultCount} 个规则项`, issues].filter(Boolean).join(' · ')
+      : `成功 ${successRecords.value} 份 · 失败 ${failedRecords.value} 份`
   }
   if (autoRetryRecovered.value) {
     return recoveredRecordCount.value > 0
       ? `首次成功 ${successRecords.value} 份，自动补跑恢复 ${recoveredRecordCount.value} 份`
       : `首次成功 ${successRecords.value} 份，失败项已自动补跑恢复`
   }
-  if (!isBatchJobFinished(currentJob.value)) return ''
   const summary = currentJob.value?.summary
   if (summary?.material_failure) {
     return `${summary.material_failed_record_count ?? 0} 份病历资料准备失败，已保存的结果保留`
   }
-  const executable = finiteCount(summary?.executable_result_count)
-  const returned = executable ?? finiteCount(summary?.completed_rule_count)
-  const failed = finiteCount(summary?.failed_rule_count)
+  const returned = executableResultCount ?? completedRuleCount
+  const failed = failedRuleCount
   if (returned === null || failed === null) return ''
   return returned > 0
-    ? `已返回 ${returned} 个规则项，${failed} 项未完成`
+    ? [`已返回 ${returned} 个规则项，${failed} 项未完成`, issues].filter(Boolean).join(' · ')
     : `尚无有效结果，${failed} 项未完成`
 })
 
 const tone = computed(() => {
   const status = currentJob.value?.status
+  if (issuesOnly.value && status === 'failed') return isActive.value ? 'active' : 'muted'
   if (resultReadError.value) return 'danger'
   if (status === 'completed' || autoRetryRecovered.value) return 'success'
   if (automaticRetrying.value) return 'active'

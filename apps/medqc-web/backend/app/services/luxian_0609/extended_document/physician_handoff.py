@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from math import ceil
 from typing import Any, Mapping, Sequence
 
+from ..positive_evidence_admission import document_validity_issue, usable_documents
 from .shared import _clean, _parse_datetime, _row_time
 from ..evaluation_horizon import after_frozen_horizon, frozen_window_is_mature
 from app.services.document_assembly.signatures import course_physician_signatures
@@ -685,7 +686,7 @@ def _mature_handoff_outcome(
 
 
 def _is_effective_physician_change_order(row: Mapping[str, Any]) -> bool:
-    if any(marker in _clean(row.get("order_status")) for marker in ("取消", "作废", "撤销", "未执行")):
+    if document_validity_issue(row):
         return False
     # 不将类别字段中的“变更”覆盖正文的拟行/取消语义。
     text = " ".join(_clean(row.get(field)) for field in ("order_name", "record_content"))
@@ -756,8 +757,10 @@ def evaluate_physician_handoff(
             return PhysicianHandoffOutcome(
                 "data_gap", daily_course_error, change_source_key
             )
-        if not daily_scope_complete:
-            return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
+        # 仅普通病程的连续签名可用于推断主管医生变更。先保留缺签名等具体原因。
+        daily_course_rows, daily_issue = usable_documents(daily_course_rows)
+        if daily_issue:
+            return PhysicianHandoffOutcome("data_gap", daily_issue, change_source_key)
         effective_change_rows, derivation_error, derivation_facts = (
             _derive_change_rows_from_daily_courses(daily_course_rows)
         )
@@ -768,6 +771,9 @@ def evaluate_physician_handoff(
                 change_source_key,
                 derivation_facts,
             )
+        if not effective_change_rows and not daily_scope_complete:
+            # 不能由未见连续签名推定没有变更。
+            return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
     if not effective_change_rows:
         has_signature_material = any(
             not _is_blank_course(row)
@@ -789,6 +795,10 @@ def evaluate_physician_handoff(
     if source_error:
         return PhysicianHandoffOutcome("data_gap", source_error, change_source_key)
 
+    handoff_rows, out_issue = usable_documents(handoff_rows)
+    handover_rows, in_issue = usable_documents(handover_rows)
+    if out_issue or in_issue or any(document_validity_issue(row) for row in effective_change_rows):
+        return PhysicianHandoffOutcome("data_gap", out_issue or in_issue or "required_field_missing", change_source_key)
     change_times = tuple(
         parsed
         for row in effective_change_rows
@@ -922,11 +932,15 @@ def evaluate_physician_handoff(
             handover_rows=handover_rows,
         ))
     if change_source_key == "daily_course_record":
-        return window_outcome(*_evaluate_derived_change_events(
+        state, reason, facts = _evaluate_derived_change_events(
             change_rows=effective_change_rows,
             handoff_rows=handoff_rows,
             handover_rows=handover_rows,
-        ))
+        )
+        # 交接人员与时间吻合可独立确认已见变更；仅凭不完整签名序列不能指控缺失或超时。
+        if not daily_scope_complete and state not in {"compliant", "data_gap"}:
+            return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
+        return window_outcome(state, reason, facts)
     return window_outcome(*_evaluate_structured_change_events(
         change_rows=effective_change_rows,
         handoff_rows=handoff_rows,

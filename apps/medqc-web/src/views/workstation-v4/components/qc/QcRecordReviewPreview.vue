@@ -103,7 +103,7 @@
         class="preview-state"
         role="alert"
       >
-        <p>{{ loadError }}</p>
+        <p>{{ confirmedResultsOnly ? '本次结果暂不可查看' : loadError }}</p>
         <button
           v-if="previousRequest"
           type="button"

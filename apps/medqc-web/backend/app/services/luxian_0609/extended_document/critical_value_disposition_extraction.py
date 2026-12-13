@@ -11,7 +11,7 @@ from app.services.material_review_poc import reviewing_material
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import hashlib
 import json
 import logging
@@ -19,6 +19,7 @@ import re
 from time import perf_counter
 from typing import Any
 
+from ...qc_execution_errors import safe_model_output_reason
 from ..llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     describe_luxian_0609_llm_parse_failure,
@@ -37,7 +38,8 @@ from .shared import _clean, _parse_datetime, _row_time
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "lx0609-critical-value-disposition-v1"
+LEGACY_SCHEMA_VERSION = "lx0609-critical-value-disposition-v1"
+SCHEMA_VERSION = "lx0609-critical-value-disposition-v2"
 MAX_DOCUMENTS = 8
 MAX_BATCHES = 16
 MAX_BODY_CHARS = 6000
@@ -47,9 +49,8 @@ _CACHE_MAX_ENTRIES = 512
 
 EXECUTION_STATES = frozenset({"performed", "unperformed", "unknown"})
 FIRST_DISPOSITION_STATES = frozenset({"confirmed", "not_first", "unknown"})
-_DOCUMENT_KEYS = frozenset(
+_EVENT_KEYS = frozenset(
     {
-        "document_ref",
         "execution_state",
         "first_disposition_state",
         "quote",
@@ -61,6 +62,7 @@ TECHNICAL_FAILURE_REASONS = frozenset(
         "model_transport_error",
         "model_timeout",
         "model_invalid_output",
+        "model_output_truncated",
         "privacy_guard_blocked",
         "execution_program_error",
         "model_retry_stopped",
@@ -132,12 +134,12 @@ _REPORT_RECEIPT_ONLY_PATTERN = re.compile(
     r"(?:接|收到|接检验科|床旁).{0,18}(?:危急值|报告)|(?:检验科|床旁)?危急值(?:报告|初报)"
 )
 
-_DOCUMENT_FACT_CACHE: OrderedDict[tuple[Any, ...], CriticalValueDispositionFact] = OrderedDict()
+_DOCUMENT_FACT_CACHE: OrderedDict[tuple[Any, ...], tuple[CriticalValueDispositionFact, ...]] = OrderedDict()
 
 
 @dataclass(frozen=True)
 class CriticalValueDispositionFact:
-    """单份危急值处置候选记录的第二层受控事实。"""
+    """一项处置事实，entry_index 指向原始文书，不以列表位置猜测归属。"""
 
     document_record_time: datetime | None
     execution_state: str
@@ -151,6 +153,7 @@ class CriticalValueDispositionFact:
     reference: str = ""
     evidence_quote: str = ""
     matched_by_course_fallback: bool = False
+    entry_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -557,6 +560,22 @@ def _merge_disposition(
     )
 
 
+def _merge_events(
+    base: CriticalValueDispositionFact, events: tuple[CriticalValueDispositionFact, ...],
+) -> tuple[CriticalValueDispositionFact, ...]:
+    """多事件时，行级时间和首次标志不得复制给每一次处置。"""
+    if len(events) == 1:
+        return (_merge_disposition(base, events[0]),)
+    return tuple(
+        _merge_disposition(
+            base if base.actual_disposition_time and base.actual_disposition_time == event.actual_disposition_time
+            else replace(base, actual_disposition_time=None, first_disposition_state="unknown"),
+            event,
+        )
+        for event in events
+    )
+
+
 def _needs_llm_semantic_extraction(row: Mapping[str, Any]) -> bool:
     content = str(row.get("record_content") or "").strip()
     if not content:
@@ -604,7 +623,13 @@ def _prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         "quote 为正文中能体现 execution_state 的连续原文片段，逐字复制、不得改写；execution_state 为 unknown 时 quote 为 null。"
         "disposition_time_quote 仅在 execution_state 为 performed 且 body 中写明本次实际有效处置时刻时填写（逐字复制连续原文片段）；若正文未写出明确处置时刻或非 performed，则为 null。"
         "只输出严格 JSON 对象，顶层仅 schema_version 和 documents；"
-        "documents 每项仅 document_ref、execution_state、first_disposition_state、quote、disposition_time_quote，"
+        "documents 每项仅 document_ref、events。events 是非空数组，按正文逐次列出每次处置，包括明确未执行的计划。"
+        "一篇文书可有多次处置，即使是同一治疗也不得合并、只保留最后一次或遗漏较早处置。"
+        "每个事件仅含 execution_state、first_disposition_state、quote、disposition_time_quote。"
+        "每次处置分别引用含事件对象及实际时间的连续原文，时间引文须在该条quote内，仅含该次实际处置时间。"
+        "例如先已实施、复查后再次实施，要输出两个performed事件和各自的时间，后者为not_first。"
+        "仅接报时间、计划时间、补记时间不得填为实施时刻。不同日期须保留原文日期，无法定位日期则时间为null。"
+        "不要把昨日处置当成本次处置。未找到任何相关事实时仅返回一个unknown事件，两引文为null。"
         "全部输入文书恰各输出一次。schema_version="
         + SCHEMA_VERSION
         + "\nINPUT_JSON="
@@ -614,37 +639,34 @@ def _prompt(documents: Sequence[Mapping[str, Any]]) -> str:
 
 def _response_format(documents: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     refs = [doc["document_ref"] for doc in documents]
+    event = {
+        "type": "object", "additionalProperties": False,
+        "required": sorted(_EVENT_KEYS),
+        "properties": {
+            "execution_state": {"type": "string", "enum": sorted(EXECUTION_STATES)},
+            "first_disposition_state": {"type": "string", "enum": sorted(FIRST_DISPOSITION_STATES)},
+            "quote": {"type": ["string", "null"]},
+            "disposition_time_quote": {"type": ["string", "null"]},
+        },
+    }
     return {
         "type": "json_schema",
         "json_schema": {
             "name": "lx0609_critical_value_disposition",
             "strict": True,
             "schema": {
-                "type": "object",
-                "additionalProperties": False,
+                "type": "object", "additionalProperties": False,
                 "required": ["schema_version", "documents"],
                 "properties": {
                     "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
                     "documents": {
-                        "type": "array",
-                        "minItems": len(refs),
-                        "maxItems": len(refs),
+                        "type": "array", "minItems": len(refs), "maxItems": len(refs),
                         "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "required": sorted(_DOCUMENT_KEYS),
+                            "type": "object", "additionalProperties": False,
+                            "required": ["document_ref", "events"],
                             "properties": {
                                 "document_ref": {"type": "string", "enum": refs},
-                                "execution_state": {
-                                    "type": "string",
-                                    "enum": sorted(EXECUTION_STATES),
-                                },
-                                "first_disposition_state": {
-                                    "type": "string",
-                                    "enum": sorted(FIRST_DISPOSITION_STATES),
-                                },
-                                "quote": {"type": ["string", "null"]},
-                                "disposition_time_quote": {"type": ["string", "null"]},
+                                "events": {"type": "array", "minItems": 1, "items": event},
                             },
                         },
                     },
@@ -654,10 +676,91 @@ def _response_format(documents: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+_CALENDAR_ANCHOR = re.compile(
+    r"(?<!\d)(?:\d{4}[-/.年])?\d{1,2}[-/月]\d{1,2}日?(?!\d)"
+    r"|(?<!\d)\d{4}\.\d{1,2}\.\d{1,2}(?!\d)"
+    r"|昨日|昨天|今日|今天|前日|前天"
+)
+_DAY_OFFSETS = {"昨日": -1, "昨天": -1, "今日": 0, "今天": 0, "前日": -2, "前天": -2}
+
+
+def _event_time(stamp: str, quote: str, doc: Mapping[str, Any]) -> datetime | None:
+    """时分可能是模型截取的子串。回到同一原句定位日期，歧义时不套用补记日期。"""
+    recorded = _parse_datetime(doc["record_time_text"])
+    body = doc["body"]
+    clocks = list(_TIME_WORDS_CLOCK_PATTERN.finditer(stamp))
+    if len(clocks) != 1:
+        return None
+    observed = set()
+    for location in re.finditer(re.escape(quote), body):
+        for match in re.finditer(re.escape(stamp), quote):
+            pos = location.start() + match.start() + clocks[0].start()
+            clock = _TIME_WORDS_CLOCK_PATTERN.match(body, pos)
+            if not clock or (pos and body[pos - 1].isdigit()):
+                return None
+            prefix = _SENTENCE_SPLIT_PATTERN.split(body[:pos])[-1]
+            anchors = _CALENDAR_ANCHOR.findall(prefix)
+            anchor = anchors[-1] if anchors else ""
+            if anchor in _DAY_OFFSETS:
+                if not recorded:
+                    return None
+                anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
+            observed.add(_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded))
+    return observed.pop() if len(observed) == 1 else None
+
+
+def _parse_event(
+    item: Mapping[str, Any], doc: Mapping[str, Any], *, legacy: bool,
+) -> CriticalValueDispositionFact:
+    """文书内独立校验实施事实和时间，不跨事件借用原文。"""
+    if not isinstance(item, dict) or set(item) != _EVENT_KEYS:
+        raise ValueError("invalid extraction event")
+    state, first = item["execution_state"], item["first_disposition_state"]
+    if state not in EXECUTION_STATES or first not in FIRST_DISPOSITION_STATES:
+        raise ValueError("invalid extraction state")
+    quote, stamp = item["quote"], item["disposition_time_quote"]
+    ref = doc["document_ref"]
+    when = None
+    field_name = "quote"
+    try:
+        if state == "unknown":
+            if quote is not None or stamp is not None:
+                raise ValueError("unknown must not assert action")
+            quote = ""
+        else:
+            quote = _grounded(quote, doc)
+        field_name = "disposition_time_quote"
+        if state != "performed":
+            if stamp is not None:
+                raise ValueError("unperformed must not assert disposition_time")
+        elif stamp is not None:
+            stamp = _grounded(stamp, doc)
+            if not legacy and stamp not in quote:
+                raise ValueError("event time outside its own quote")
+            # 旧版允许分别摘录动作与时间，也必须返回原文解析补记日期。
+            when = _event_time(stamp, quote if stamp in quote else stamp, doc)
+            if not legacy and not any(c.isalpha() for c in _TIME_WORDS_CLOCK_PATTERN.sub("", quote)):
+                raise ValueError("missing action evidence")
+            if when is None:
+                state = "unknown"
+        elif legacy and not reviewing_material("LX0609-06-04-01"):
+            when = _parse_datetime(doc["record_time"])
+    except ValueError as error:
+        raise _RecheckViolation([_RecheckIssue(
+            str(error), ref, field_name, item[field_name],
+            correction="请分别逐字引用每次处置的连续原文，时间须在该项引文内；未实施不得填写时间，unknown两个引文均为空",
+        )]) from error
+    return CriticalValueDispositionFact(
+        document_record_time=None, execution_state=state,
+        actual_disposition_time=when, evidence_quote=quote,
+        first_disposition_state=first if state == "performed" else "unknown",
+    )
+
+
 def _parse_llm_batch_response(
     response: Mapping[str, Any], documents: Sequence[Mapping[str, Any]]
 ) -> tuple[
-    dict[str, tuple[str, str, datetime | None, str]],
+    dict[str, tuple[CriticalValueDispositionFact, ...]],
     tuple[Mapping[str, Any], ...],
 ]:
     choice = response["choices"][0]
@@ -667,7 +770,7 @@ def _parse_llm_batch_response(
     if (
         not isinstance(payload, dict)
         or set(payload) != {"schema_version", "documents"}
-        or payload["schema_version"] != SCHEMA_VERSION
+        or payload["schema_version"] not in (SCHEMA_VERSION, LEGACY_SCHEMA_VERSION)
     ):
         raise ValueError("invalid extraction schema")
     items = payload["documents"]
@@ -686,87 +789,27 @@ def _parse_llm_batch_response(
             )
         )
     seen: set[str] = set()
-    parsed_by_ref: dict[str, tuple[str, str, datetime | None, str]] = {}
+    parsed_by_ref: dict[str, tuple[CriticalValueDispositionFact, ...]] = {}
     assertions: dict[str, Mapping[str, Any]] = {}
+    legacy = payload["schema_version"] == LEGACY_SCHEMA_VERSION
     for position, item in enumerate(items, 1):
-        if not isinstance(item, dict) or set(item) != _DOCUMENT_KEYS:
+        keys = _EVENT_KEYS | {"document_ref"} if legacy else {"document_ref", "events"}
+        if not isinstance(item, dict) or set(item) != keys:
             raise ValueError("invalid extraction document")
         ref = item["document_ref"]
-        exec_state = item["execution_state"]
-        first_state = item["first_disposition_state"]
-        if (
-            not isinstance(ref, str)
-            or not isinstance(exec_state, str)
-            or exec_state not in EXECUTION_STATES
-            or not isinstance(first_state, str)
-            or first_state not in FIRST_DISPOSITION_STATES
-        ):
-            raise ValueError("invalid extraction identity/state")
-        if ref not in expected or ref in seen:
-            issues.append(
-                _RecheckIssue(
-                    "invalid extraction identity/state",
-                    f"documents第{position}项",
-                    "document_ref",
-                    ref,
-                    correction="document_ref须来自本批输入，且每份仅输出一次",
-                )
-            )
-        seen.add(ref)
-        if ref not in expected:
+        if not isinstance(ref, str) or ref not in expected or ref in seen:
+            issues.append(_RecheckIssue(
+                "invalid extraction identity/state", f"documents第{position}项", "document_ref", ref,
+                correction="document_ref须来自本批输入，且每份仅输出一次",
+            ))
             continue
-        doc = expected[ref]
-        quote = item["quote"]
-        time_quote = item["disposition_time_quote"]
-        parsed_time: datetime | None = None
-        grounded_quote = ""
-        if exec_state == "unknown":
-            if quote is not None or time_quote is not None:
-                issues.append(
-                    _RecheckIssue(
-                        "unknown must not assert action",
-                        ref,
-                        "quote/disposition_time_quote",
-                        quote,
-                        correction="unknown时quote和disposition_time_quote均须为null",
-                    )
-                )
-            first_state = "unknown"
-        else:
-            try:
-                grounded_quote = _grounded(quote, doc)
-            except ValueError as error:
-                issues.append(_RecheckIssue(str(error), ref, "quote", quote))
-            if exec_state == "unperformed":
-                if time_quote is not None:
-                    issues.append(
-                        _RecheckIssue(
-                            "unperformed must not assert disposition_time",
-                            ref,
-                            "disposition_time_quote",
-                            time_quote,
-                            correction="非performed状态不得断言实际处置时刻，disposition_time_quote须为null",
-                        )
-                    )
-                parsed_time = None
-                first_state = "unknown"
-            elif time_quote is not None:
-                try:
-                    grounded_time = _grounded(time_quote, doc)
-                except ValueError as error:
-                    issues.append(
-                        _RecheckIssue(str(error), ref, "disposition_time_quote", time_quote)
-                    )
-                else:
-                    parsed_time = _parse_time_quote(
-                        grounded_time, _parse_datetime(doc["record_time"])
-                    )
-                    if parsed_time is None:
-                        exec_state = "unknown"
-                        first_state = "unknown"
-            elif not reviewing_material("LX0609-06-04-01"):
-                parsed_time = _parse_datetime(doc["record_time"])
-        parsed_by_ref[ref] = (exec_state, first_state, parsed_time, grounded_quote)
+        seen.add(ref)
+        events = [{k: item[k] for k in _EVENT_KEYS}] if legacy else item["events"]
+        if not isinstance(events, list) or not events:
+            raise ValueError("empty or invalid extraction events")
+        parsed_by_ref[ref] = tuple(
+            _parse_event(event, expected[ref], legacy=legacy) for event in events
+        )
         assertions[ref] = item
 
     for ref in expected.keys() - seen:
@@ -809,7 +852,7 @@ def _cache_key(doc: Mapping[str, Any], model_name: str, client: Any) -> tuple[An
     )
 
 
-def _put_cached_fact(key: tuple[Any, ...], fact: CriticalValueDispositionFact) -> None:
+def _put_cached_fact(key: tuple[Any, ...], fact: tuple[CriticalValueDispositionFact, ...]) -> None:
     _DOCUMENT_FACT_CACHE[key] = fact
     _DOCUMENT_FACT_CACHE.move_to_end(key)
     while len(_DOCUMENT_FACT_CACHE) > _CACHE_MAX_ENTRIES:
@@ -833,7 +876,16 @@ async def extract_critical_value_disposition_facts(
     if not entries:
         return CriticalValueDispositionExtractionResult()
 
-    deterministic_facts: list[CriticalValueDispositionFact | None] = []
+    deterministic_facts: list[CriticalValueDispositionFact] = []
+    by_entry: dict[int, tuple[CriticalValueDispositionFact, ...]] = {}
+
+    def flatten() -> tuple[CriticalValueDispositionFact, ...]:
+        return tuple(
+            replace(fact, entry_index=index)
+            for index, base in enumerate(deterministic_facts)
+            for fact in by_entry.get(index, (base,))
+        )
+
     semantic_targets: list[tuple[int, Mapping[str, Any], dict[str, Any]]] = []
 
     use_llm = llm_client is not None and callable(getattr(llm_client, "generate", None))
@@ -881,14 +933,15 @@ async def extract_critical_value_disposition_facts(
         cached = _DOCUMENT_FACT_CACHE.get(ckey)
         if cached is not None:
             _DOCUMENT_FACT_CACHE.move_to_end(ckey)
-            deterministic_facts.append(_merge_disposition(det_fact, cached))
+            deterministic_facts.append(det_fact)
+            by_entry[index] = _merge_events(det_fact, cached)
             continue
         deterministic_facts.append(det_fact)
         semantic_targets.append((index, entry, doc_payload))
 
     if not semantic_targets:
         return CriticalValueDispositionExtractionResult(
-            facts=tuple(item for item in deterministic_facts if item is not None)
+            facts=flatten()
         )
 
     batches: list[list[tuple[int, Mapping[str, Any], dict[str, Any]]]] = []
@@ -930,8 +983,8 @@ async def extract_critical_value_disposition_facts(
         return tuple(
             replace(fact, execution_state="technical_error", actual_disposition_time=None,
                     first_disposition_state="unknown", evidence_quote="")
-            if idx in pending else fact
-            for idx, fact in enumerate(deterministic_facts) if fact is not None
+            if fact.entry_index in pending else fact
+            for fact in flatten()
         )
 
     for batch in batches:
@@ -941,7 +994,7 @@ async def extract_critical_value_disposition_facts(
         batch_options = dict(options)
         if supports_strict_json_schema(llm_client):
             batch_options["response_format"] = _response_format(docs)
-        parsed_by_ref: dict[str, tuple[str, str, datetime | None, str]] | None = None
+        parsed_by_ref: dict[str, tuple[CriticalValueDispositionFact, ...]] | None = None
         batch_assertions: tuple[Mapping[str, Any], ...] = ()
         for attempt in range(2):
             started = perf_counter()
@@ -990,7 +1043,7 @@ async def extract_critical_value_disposition_facts(
                     continue
                 return CriticalValueDispositionExtractionResult(
                     facts=partial_facts(),
-                    reason_code="model_invalid_output",
+                    reason_code=safe_model_output_reason(response),
                     llm_call_count=calls,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
@@ -1001,22 +1054,14 @@ async def extract_critical_value_disposition_facts(
         all_assertions.extend(batch_assertions)
 
         for idx, _entry, doc in batch:
-            exec_state, first_state, actual_time, quote = parsed_by_ref[doc["document_ref"]]
+            events = parsed_by_ref[doc["document_ref"]]
             pending.discard(idx)
-            base_fact = deterministic_facts[idx]
-            assert base_fact is not None
-            updated = replace(
-                base_fact, execution_state=exec_state,
-                actual_disposition_time=actual_time if exec_state == "performed" else None,
-                first_disposition_state=first_state if exec_state == "performed" else "unknown",
-                evidence_quote=quote,
-            )
-            deterministic_facts[idx] = _merge_disposition(base_fact, updated)
-            if exec_state in {"performed", "unperformed"}:
-                _put_cached_fact(_cache_key(doc, model_name, llm_client), updated)
+            by_entry[idx] = _merge_events(deterministic_facts[idx], events)
+            if all(event.execution_state in {"performed", "unperformed"} for event in events):
+                _put_cached_fact(_cache_key(doc, model_name, llm_client), events)
 
     return CriticalValueDispositionExtractionResult(
-        facts=tuple(item for item in deterministic_facts if item is not None),
+        facts=flatten(),
         reason_code="",
         llm_call_count=calls,
         prompt_tokens=prompt_tokens,

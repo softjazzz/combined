@@ -70,12 +70,6 @@ def evaluate_predischarge_course_presence(
             "not_applicable",
             "trigger_absent_complete",
         )
-    if daily_error or senior_error:
-        return PredischargeCourseOutcome(
-            "data_gap",
-            daily_error or senior_error,
-        )
-
     valid_dates = {
         discharge_time.date(),
         (discharge_time - timedelta(days=1)).date(),
@@ -108,6 +102,8 @@ def evaluate_predischarge_course_presence(
     )
     body_rows = tuple((source, row) for source, ordinal, row in indexed_matched if states.get((source, ordinal)) == "present")
     present = bool(body_rows)
+    if not present and (daily_error or senior_error):
+        return PredischargeCourseOutcome("data_gap", daily_error or senior_error)
     if not present and missing_time_rows:
         return PredischargeCourseOutcome(
             "data_gap",

@@ -111,10 +111,7 @@
           {{ activeRecordError }}
         </section>
         <section
-          v-else-if="
-            matchedActiveRecordResult &&
-            !(hideIncompleteDiagnostics && activeResultHasBlockingFailure)
-          "
+          v-else-if="matchedActiveRecordResult && !hideIncompleteDiagnostics"
           class="record-review__job-summary mq-soft"
           :class="activeRecordStatusBadge.cardClass"
           data-testid="record-review-job-record-summary"
@@ -250,7 +247,7 @@
             </section>
           </template>
           <p v-else class="record-review__empty">
-            <template v-if="confirmedOnly && activeStatus === 'non_compliant' && matchedActiveRecordResult">
+            <template v-if="confirmedOnly && activeStatus === 'non_compliant' && matchedActiveRecordResult && showAuthorizedIncompleteCounts">
               该病例本轮已保存 {{ activeSavedCount }} 项结果<template v-if="activeExecutableCount !== null">（正式启用 {{ activeExecutableCount }} 项）</template>，本次未发现已确认的质控问题。
             </template>
             <template v-else-if="confirmedOnly && activeStatus === 'non_compliant'">

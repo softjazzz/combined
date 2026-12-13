@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..material_review_poc import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass, replace
@@ -57,7 +58,7 @@ from .surgery_event_association import (
     summary_surgery_name_from_row,
     summary_planned_surgery_time_from_row,
 )
-from .surgery_applicability import resolve_surgery_applicability
+from .surgery_applicability import resolve_surgery_applicability, surgery_document_issue
 from .surgery_procedure_catalog import catalog_surgery_state, normalize_surgery_level
 from .source_registry import (
     resolve_luxian_0609_controlled_fact_source_keys,
@@ -319,6 +320,8 @@ def _typed_decision_from_outcome(
                 "source_truncated",
                 "required_field_missing",
                 "authoritative_time_missing",
+                "authoritative_time_conflict",
+                "positive_assertion_not_explicit",
                 "association_failed",
                 "applicability_source_gap",
             }
@@ -564,6 +567,12 @@ def _typed_source_gate(
         return _SurgeryDocumentOutcome(
             rule_id, "technical_error", "source_query_error", "program"
         )
+    if (
+        rule_id in {"LX0609-04-01-01", "LX0609-04-04-03"}
+        and material_review_active()
+        and observation.completeness is SourceCompleteness.TRUNCATED
+    ):
+        return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_truncated", "program")
     if (
         observation.query_state is QueryStatus.UNAVAILABLE
         or observation.completeness is SourceCompleteness.UNPROVEN
@@ -2533,6 +2542,8 @@ def _typed_038_session_outcome(
         elif candidates or begin is None:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     missing = bool(required - covered)
+    if missing and material_review_active():
+        return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     kind = "anesthesia_record_missing" if missing else "anesthesia_record_present"
     return _SurgeryDocumentOutcome(
         rule_id, "non_compliant" if missing else "compliant", kind, "program",
@@ -2585,6 +2596,29 @@ def _typed_terminal_outcome(
         if blocker is not None:
             return blocker
     if rule_id == "LX0609-04-04-03":
+        if material_review_active() and materials is not None:
+            procedures = tuple(materials.rows("surgery_record"))
+            anesthetics = tuple(materials.rows("anesthesia_record"))
+            if procedures:
+                applicability = resolve_surgery_applicability(
+                    snapshot=snapshot, materials=materials, observed_material=True,
+                )
+                if not applicability.is_performed_surgery:
+                    return _SurgeryDocumentOutcome(rule_id, applicability.state, applicability.reason_code, "program")
+            if not anesthetics:
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_empty", "program")
+            if issue := surgery_document_issue(anesthetics):
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
+            if len(procedures) == len(anesthetics) == 1:
+                procedure, record = procedures[0], anesthetics[0]
+                begin, conflict = _anesthesia_surgery_begin_time(record)
+                expected, _ = _anesthesia_surgery_begin_time(procedure)
+                if conflict or (begin and expected and begin != expected) or any(
+                    _clean(procedure.get(key)) and _clean(record.get(key))
+                    and _clean(procedure[key]) != _clean(record[key])
+                    for key in ("surgery_id", "application_id", "anesthesia_id")
+                ):
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
         session_outcome = _typed_038_session_outcome(materials)
         if session_outcome is not None:
             return session_outcome
@@ -3209,10 +3243,20 @@ async def _typed_029_outcome(
         snapshot=snapshot,
         materials=materials,
     )
+    observed = material_review_active()
     performed_applicability = resolve_surgery_applicability(
         snapshot=snapshot,
         materials=materials,
+        observed_material=observed,
     )
+    # 术前小结的适用条件包括有效手术医嘱。只有医嘱时可确认已见小结，但不推断实施或缺陷。
+    if observed and not performed_applicability.is_performed_surgery and order_state != "technical_error" and (
+        order_state != "applicable" or performed_applicability.reason_code not in {"source_empty", "source_unavailable"}
+    ):
+        return (_SurgeryDocumentOutcome(
+            "LX0609-04-01-01", performed_applicability.state,
+            performed_applicability.reason_code, "program", fact_refs=order_refs,
+        ), 0, 0, 0, 0, 0.0)
     if _only_endoscopic_procedures(materials) and (
         endoscopic_refs := _typed_document_refs(
             materials=materials, snapshot=snapshot, source_key="surgery_record"
@@ -3287,6 +3331,10 @@ async def _typed_029_outcome(
     if target_gate is not None:
         return replace(target_gate, fact_refs=order_refs), 0, 0, 0, 0, 0.0
     if _typed_observation_state(snapshot, "presurg_summary") == "empty":
+        if observed:
+            return (_SurgeryDocumentOutcome(
+                "LX0609-04-01-01", "data_gap", "source_empty", "program"
+            ), 0, 0, 0, 0, 0.0)
         if not materials.permits_absence("presurg_summary"):
             return (_SurgeryDocumentOutcome("LX0609-04-01-01", "data_gap",
                     "preop_summary_source_unavailable", "program", None, order_refs), 0, 0, 0, 0, 0.0)
@@ -3337,6 +3385,16 @@ async def _typed_029_outcome(
             ),
             0, 0, 0, 0, 0.0,
         )
+    if observed and not performed_triggered:
+        order_count = len(set(order_refs).intersection(snapshot.document_refs))
+        if order_count != 1 or len(summary_rows) != 1:
+            return (_SurgeryDocumentOutcome(
+                "LX0609-04-01-01", "data_gap", "association_failed", "program", None, order_refs,
+            ), 0, 0, 0, 0, 0.0)
+    if observed and (issue := surgery_document_issue(summary_rows)):
+        return (_SurgeryDocumentOutcome(
+            "LX0609-04-01-01", "data_gap", issue, "program"
+        ), 0, 0, 0, 0, 0.0)
     summary_refs = _typed_document_refs(
         materials=materials, snapshot=snapshot, source_key="presurg_summary"
     )
@@ -3369,6 +3427,10 @@ async def _typed_029_outcome(
         if associated_counts is not None:
             performed_event_count, associated_summary_count = associated_counts
             if associated_summary_count < performed_event_count:
+                if observed:
+                    return (_SurgeryDocumentOutcome(
+                        "LX0609-04-01-01", "data_gap", "association_failed", "program", None, selected_refs,
+                    ), 0, 0, 0, 0, 0.0)
                 if not materials.permits_absence("presurg_summary"):
                     return (_SurgeryDocumentOutcome("LX0609-04-01-01", "data_gap",
                             "preop_summary_source_unavailable", "program", None, selected_refs), 0, 0, 0, 0, 0.0)

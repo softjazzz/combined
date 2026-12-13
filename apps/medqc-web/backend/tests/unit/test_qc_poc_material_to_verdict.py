@@ -27,6 +27,9 @@ ADM, FIRST, TIME, HAS, EFFECT, APPROVE, CT, COURSE = (
         "01-01-01", "01-02-01", "06-04-01", "06-04-02", "05-01-03", "08-02-02", "06-01-03", "06-01-01"
     )
 )
+EXAM_RULES = (CT, COURSE, *(f"LX0609-06-{code}" for code in (
+    "01-02", "01-04", "01-05", "03-02", "03-03", "03-04", "03-05", "03-06",
+)))
 ORDER = "inpat_nondrug_order.exam_lab_order"
 OK, BAD, GAP, ERR = "compliant", "non_compliant", "data_gap", "technical_error"
 pytestmark = pytest.mark.asyncio
@@ -59,7 +62,7 @@ async def exercise(ids, rows, client=None, *, protocol=True, errors=(), truncate
         )
         shared = dict(evidence_snapshot=session.snapshot, evidence_materials=session.materials)
         outputs = []
-        for family in ((ADM, FIRST), (CT, COURSE), (TIME, HAS, EFFECT, APPROVE)):
+        for family in ((ADM, FIRST), EXAM_RULES, (TIME, HAS, EFFECT, APPROVE)):
             chosen = tuple(k for k in ids if k in family)
             if not chosen:
                 continue

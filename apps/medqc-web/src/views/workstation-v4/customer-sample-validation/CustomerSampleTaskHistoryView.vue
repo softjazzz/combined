@@ -251,7 +251,9 @@ const STATUS_OPTIONS: Array<{ value: '' | SichuanBatchJobStatus; label: string }
 const VALID_STATUS_SET = new Set<string>(STATUS_OPTIONS.map((option) => option.value))
 
 const currentJobId = computed(() => String(jobDetail.value?.id || '').trim())
-const rowGroups = computed(() => groupTaskHistoryRows(jobs.value.map(buildTaskHistoryRow)))
+const rowGroups = computed(() => groupTaskHistoryRows(jobs.value.map((job) =>
+  buildTaskHistoryRow(job, confirmedResultsOnly.value),
+)))
 
 function readFirstQueryValue(value: unknown): string {
   return String(Array.isArray(value) ? value[0] || '' : value || '').trim()

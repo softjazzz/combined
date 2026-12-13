@@ -14,6 +14,7 @@ from typing import Any, Mapping, Protocol, Sequence
 logger = logging.getLogger(__name__)
 
 from .cache_document_source_adapter import explicit_sections, matches_document_diagnoses
+from .positive_evidence_admission import usable_documents
 from .decision_model import (
     ApplicabilityState,
     CriterionResult,
@@ -523,6 +524,14 @@ def _typed_course_semantic_documents(
             reason_code="snapshot_mismatch",
             executor_type="program",
         )
+    if rule_id == "LX0609-01-01-02":
+        # 只用有效入院文书判断主诉，作废或截断的文书不能充当诊断依据。
+        admissions, issue = usable_documents(documents["admission_record"])
+        if issue and not admissions:
+            return {}, _CourseSemanticOutcome(
+                rule_id=rule_id, status="data_gap", reason_code=issue, executor_type="program",
+            )
+        documents["admission_record"] = list(admissions)
     return documents, None
 
 
@@ -620,7 +629,7 @@ def _course_semantic_decision(
             )
             if (
                 outcome.status == "non_compliant"
-                and any(item.actual_value == "mismatch" for item in outcome.criterion_results)
+                and any(item.actual_value in ("mismatch", "unsupported") for item in outcome.criterion_results)
             ):
                 positive_refs = (parent_ref,)
     if (outcome.rule_id == "LX0609-01-01-02" and outcome.status == "non_compliant"
@@ -630,6 +639,8 @@ def _course_semantic_decision(
                        if item.criterion_id == "chief_complaint_length"), None)
         if length is not None and length.status is CriterionStatus.FAILED:
             for document_ref, row in materials.document_rows("admission_record", snapshot=snapshot):
+                if not _clean(row.get("document_id")) or usable_documents((row,))[1]:
+                    continue
                 measured = _lx018_length_criterion_result({"admission_record": [dict(row)]})
                 if measured.actual_value is None:
                     continue
@@ -660,15 +671,17 @@ def _lx018_frozen_diagnosis_parent(
     """确认子表诊断、所用主诉均能定位至同一份自动冻结入院记录。"""
     child_source = "admission_record_diagnosis"
     if (
-        (materials.scope(child_source) or {}).get("status") not in {"table_missing", "empty_unconfirmed"}
+        (materials.scope(child_source) or {}).get("status") not in {"table_missing", "empty_unconfirmed", "empty"}
         or (materials.scope("admission_record") or {}).get("status") != "available"
-        or (materials.scope("diagnosis") or {}).get("status") not in {"available", "empty_unconfirmed"}
+        or (materials.scope("diagnosis") or {}).get("status") not in {"available", "empty_unconfirmed", "empty"}
     ):
         return ""
     parents = materials.document_rows("admission_record", snapshot=snapshot)
     if len(parents) != 1:
         return ""
     parent_ref, parent = parents[0]
+    if not _clean(parent.get("document_id")):
+        return ""
     child_rows = materials.rows(child_source)
     if not matches_document_diagnoses(child_source, parent, child_rows):
         return ""

@@ -151,6 +151,7 @@ ALLOWED_REASON_CODES_BY_FINAL_STATE = MappingProxyType({
             "model_retry_stopped",
             "execution_failed",
             "model_parse_error",
+            "model_output_truncated",
             "model_invalid_output",
             "executor_timeout",
             "executor_exception",

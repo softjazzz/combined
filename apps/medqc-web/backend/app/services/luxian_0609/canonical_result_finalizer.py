@@ -9,6 +9,7 @@ from types import NotImplementedType
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..luxian_0609_result_schema import CANONICAL_RESULT_STATUSES
+from ..material_review_poc import material_review_active
 from .customer_explanation_contract import customer_explanation_satisfied
 from .customer_evidence_enrichment import (
     enrich_customer_evidence,
@@ -98,6 +99,16 @@ _DATA_GAP_EXPLANATIONS = {
 }
 
 _RULE_DATA_GAP_EXPLANATIONS = {
+    ("LX0609-01-01-01", "document_completion_time_missing"): {
+        "reason_label": "入院记录书写时间缺失",
+        "missing_sources": [],
+        "missing_fields": ["入院记录实际书写时间（仅有提交时间）"],
+    },
+    ("LX0609-01-02-01", "document_completion_time_missing"): {
+        "reason_label": "首次病程记录书写时间缺失",
+        "missing_sources": [],
+        "missing_fields": ["首次病程记录实际书写时间（仅有提交时间）"],
+    },
     ("LX0609-07-02-02", "semantic_extraction_unresolved"): {"reason_label": "输血记录成分暂无法确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-06-03-04", "semantic_extraction_unresolved"): {"reason_label": "培养报告阳性性质待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-04-05-02", "semantic_extraction_unresolved"): {"reason_label": "病程正文抽取待确认", "missing_sources": [], "missing_fields": []},
@@ -1048,11 +1059,12 @@ def finalize_luxian_0609_executor_customer_display_facts(
         postoperative_customer_fact_status_is_valid,
     )
     rule_id = str(finalized.get("rule_id") or finalized.get("rule_code") or "")
+    status = str(finalized.get("status") or "").strip().lower()
     transfusion_status_valid = (
         is_transfusion_customer_rule(rule_id)
         and transfusion_customer_fact_status_is_valid(
             rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
+            status=status,
             safe_facts=safe_facts,
             reason_code=str(finalized.get("reason_code") or ""),
         )
@@ -1067,7 +1079,7 @@ def finalize_luxian_0609_executor_customer_display_facts(
         is_surgery_gate_customer_rule(rule_id)
         and surgery_gate_customer_fact_status_is_valid(
             rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
+            status=status,
             reason_code=str(finalized.get("reason_code") or "").strip(),
             raw_facts=raw_facts,
             safe_facts=safe_facts,
@@ -1076,7 +1088,7 @@ def finalize_luxian_0609_executor_customer_display_facts(
     if preserve_legacy_exception:
         legacy_error = legacy_surgery_gate_contract_error(
             rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
+            status=status,
             reason_code=str(finalized.get("reason_code") or "").strip(),
             raw_facts=raw_facts,
             safe_facts=safe_facts,
@@ -1092,132 +1104,40 @@ def finalize_luxian_0609_executor_customer_display_facts(
                 raise ValueError(legacy_mdt_error)
     if is_surgery_gate_customer_rule(rule_id) and not surgery_gate_status_valid:
         safe_facts = None
-    surgery_document_status_valid = (
-        is_surgery_document_customer_rule(rule_id)
-        and surgery_document_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_surgery_document_customer_rule(rule_id) and not surgery_document_status_valid:
-        safe_facts = None
-    surgery_mdt_status_valid = (
-        is_surgery_mdt_customer_rule(rule_id)
-        and surgery_mdt_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_surgery_mdt_customer_rule(rule_id) and not surgery_mdt_status_valid:
-        safe_facts = None
     from .continuity_result_mapping import continuity_customer_fact_status_is_valid
 
     if not continuity_customer_fact_status_is_valid(
-        rule_id=rule_id, status=str(finalized.get("status") or "").strip().lower(),
-        safe_facts=safe_facts,
+        rule_id=rule_id, status=status, safe_facts=safe_facts,
     ):
         safe_facts = None
-    course_quality_status_valid = (
-        is_course_quality_customer_rule(rule_id)
-        and course_quality_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            raw_facts=raw_facts,
-            safe_facts=safe_facts,
-        )
-    )
-    if is_course_quality_customer_rule(rule_id) and not course_quality_status_valid:
+    if is_course_quality_customer_rule(rule_id) and not course_quality_customer_fact_status_is_valid(
+        rule_id=rule_id, status=status, raw_facts=raw_facts, safe_facts=safe_facts,
+    ):
         safe_facts = None
-    difficult_case_status_valid = (
-        is_difficult_case_customer_rule(rule_id)
-        and difficult_case_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_difficult_case_customer_rule(rule_id) and not difficult_case_status_valid:
-        safe_facts = None
-    death_document_status_valid = (
-        is_death_document_customer_rule(rule_id)
-        and death_document_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_death_document_customer_rule(rule_id) and not death_document_status_valid:
-        safe_facts = None
-    discharge_status_valid = (
-        is_discharge_customer_rule(rule_id)
-        and discharge_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_discharge_customer_rule(rule_id) and not discharge_status_valid:
-        if normalized_rule_id == "LX0609-08-01-02" and safe_facts is not None:
-            logger.warning("discharge_medication facts rejected category=status_mismatch")
-        safe_facts = None
-    critical_value_status_valid = (
-        is_critical_value_customer_rule(rule_id)
-        and critical_value_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_critical_value_customer_rule(rule_id) and not critical_value_status_valid:
-        safe_facts = None
-    exam_lab_status_valid = (
-        is_exam_lab_customer_rule(rule_id)
-        and exam_lab_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_exam_lab_customer_rule(rule_id) and not exam_lab_status_valid:
-        safe_facts = None
-    tumor_pathology_status_valid = (
-        is_tumor_pathology_customer_rule(rule_id)
-        and tumor_pathology_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_tumor_pathology_customer_rule(rule_id) and not tumor_pathology_status_valid:
-        safe_facts = None
-    basic_timeliness_status_valid = (
-        is_basic_timeliness_customer_rule(rule_id)
-        and basic_timeliness_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_basic_timeliness_customer_rule(rule_id) and not basic_timeliness_status_valid:
-        safe_facts = None
-    antimicrobial_status_valid = (
-        is_antimicrobial_customer_rule(rule_id)
-        and antimicrobial_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
-        )
-    )
-    if is_antimicrobial_customer_rule(rule_id) and not antimicrobial_status_valid:
-        safe_facts = None
+
+    # 各族只校验已形成的状态和展示事实是否自洽。禁止按名称或文案再猜测规则结论。
+    for owns, accepts in (
+        (is_surgery_document_customer_rule, surgery_document_customer_fact_status_is_valid),
+        (is_surgery_mdt_customer_rule, surgery_mdt_customer_fact_status_is_valid),
+        (is_difficult_case_customer_rule, difficult_case_customer_fact_status_is_valid),
+        (is_death_document_customer_rule, death_document_customer_fact_status_is_valid),
+        (is_discharge_customer_rule, discharge_customer_fact_status_is_valid),
+        (is_critical_value_customer_rule, critical_value_customer_fact_status_is_valid),
+        (is_exam_lab_customer_rule, exam_lab_customer_fact_status_is_valid),
+        (is_tumor_pathology_customer_rule, tumor_pathology_customer_fact_status_is_valid),
+        (is_basic_timeliness_customer_rule, basic_timeliness_customer_fact_status_is_valid),
+        (is_antimicrobial_customer_rule, antimicrobial_customer_fact_status_is_valid),
+    ):
+        if owns(rule_id) and not accepts(rule_id=rule_id, status=status, safe_facts=safe_facts):
+            if normalized_rule_id == "LX0609-08-01-02" and safe_facts is not None:
+                logger.warning("discharge_medication facts rejected category=status_mismatch")
+            safe_facts = None
+            break
+
     postoperative_status_valid = (
         is_postoperative_customer_rule(rule_id)
         and postoperative_customer_fact_status_is_valid(
-            rule_id=rule_id,
-            status=str(finalized.get("status") or "").strip().lower(),
-            safe_facts=safe_facts,
+            rule_id=rule_id, status=status, safe_facts=safe_facts,
         )
     )
     if is_postoperative_customer_rule(rule_id) and not postoperative_status_valid:
@@ -1265,6 +1185,8 @@ def finalize_luxian_0609_executor_customer_display_facts(
         "missing_sources",
         "missing_fields",
         "customer_message",
+        "customer_conclusion",
+        "customer_suggestion",
         "findings",
         "evidence",
         "suggestion",
@@ -1279,13 +1201,14 @@ def finalize_luxian_0609_executor_customer_display_facts(
     if original_status == "technical_error" and original_reason_code:
         finalized["reason_code"] = original_reason_code
     else:
-        # 执行器展示事实未通过合同校验：既有合同按 model_invalid_output 交付，
-        # 这里补一条诊断日志，避免与真正的模型输出格式错误混淆。
+        # 新任务将发布合同失败和模型输出解析错误分开记录，旧入口保持兼容。
         logger.warning(
             "LX0609 展示事实未通过合同校验，改判技术错误: rule_id=%s status=%s reason_code=%s",
             str(rule_id or "").strip().upper(), original_status, original_reason_code,
         )
-        finalized["reason_code"] = "model_invalid_output"
+        finalized["reason_code"] = (
+            CUSTOMER_RESULT_CONTRACT_VIOLATION if material_review_active() else "model_invalid_output"
+        )
     return finalized, True
 
 
@@ -1333,13 +1256,6 @@ def finalize_luxian_0609_reduced_customer_result(
     """
 
     from .decision_reducer import ReducedRuleDecision
-    from .basic_timeliness_customer_projection import is_basic_timeliness_customer_rule
-    from .course_quality_result_mapping import is_course_quality_customer_rule
-    from .consultation_customer_projection import is_consultation_customer_rule
-    from .critical_value_result_mapping import is_critical_value_customer_rule
-    from .continuity_result_mapping import is_continuity_customer_rule
-    from .death_document_result_mapping import is_death_document_customer_rule
-    from .discharge_result_mapping import is_discharge_customer_rule
 
     if not isinstance(decision, ReducedRuleDecision):
         raise TypeError("decision must be a ReducedRuleDecision")
@@ -1349,8 +1265,10 @@ def finalize_luxian_0609_reduced_customer_result(
         raise ValueError("invalid customer display facts")
 
     rule_id = decision.rule_id
-    if decision.evaluator_version == "applicability-source-guard-v1" and decision.reason_code == "source_empty":
-        # 没有事件材料时，不沿用原先“不适用”的空事件清单，避免把状态不符误报为模型错误。
+    if decision.evaluator_version in {"applicability-source-guard-v1", "cdm-auto-scope-v1"} and (
+        decision.reason_code in {"source_empty", "source_unavailable", "source_query_error", "source_truncated"}
+    ):
+        # 绑定阶段已拒绝该结论，不能再使用旧状态下的指控、计数或空事件清单。
         raw_customer_display_facts = None
     if (
         rule_id not in {"LX0609-06-01-03", "LX0609-06-04-01"}
@@ -1378,7 +1296,7 @@ def finalize_luxian_0609_reduced_customer_result(
         )
         return finalize_luxian_0609_canonical_result(rendered)
     safe_facts = None
-    finalizer_owns_facts = finalizer_owns_executor_customer_display_facts(rule_id)
+    validated_facts = NotImplemented
     if raw_customer_display_facts is not None:
         validated_facts = validate_luxian_0609_executor_customer_display_facts(
             rule_id=rule_id,
@@ -1386,7 +1304,7 @@ def finalize_luxian_0609_reduced_customer_result(
         )
         if validated_facts is not NotImplemented:
             safe_facts = validated_facts
-        if safe_facts is None and not finalizer_owns_facts:
+        if safe_facts is None and not finalizer_owns_executor_customer_display_facts(rule_id):
             raise ValueError("invalid customer display facts")
 
     result = render_luxian_0609_customer_result(
@@ -1412,25 +1330,14 @@ def finalize_luxian_0609_reduced_customer_result(
             result=result,
             raw_facts=raw_customer_display_facts,
             preserve_legacy_exception=True,
-            _validated_facts=(
-                safe_facts
-                if (is_basic_timeliness_customer_rule(rule_id)
-                    or is_course_quality_customer_rule(rule_id)
-                    or is_consultation_customer_rule(rule_id)
-                    or is_critical_value_customer_rule(rule_id)
-                    or is_continuity_customer_rule(rule_id)
-                    or is_death_document_customer_rule(rule_id)
-                    or is_discharge_customer_rule(rule_id)
-                    or rule_id == "LX0609-06-02-01")
-                and raw_customer_display_facts is not None
-                else NotImplemented
-            ),
+            # 同一份原始事实只做一次结构及敏感字段投影。状态匹配仍在发布处校验。
+            _validated_facts=validated_facts,
         )
         if handled and "customer_display_facts" not in result:
             return _with_applicability_receipt(
-        finalize_luxian_0609_canonical_result(result),
-        decision=decision, evidence_snapshot=evidence_snapshot, evidence_materials=evidence_materials,
-    )
+                finalize_luxian_0609_canonical_result(result),
+                decision=decision, evidence_snapshot=evidence_snapshot, evidence_materials=evidence_materials,
+            )
 
     selected_document_evidence = project_selected_document_evidence(
         decision=decision,
@@ -1483,9 +1390,9 @@ def finalize_luxian_0609_reduced_customer_result(
                 result=result, raw_facts=None, contract_failure=True,
             )
             return _with_applicability_receipt(
-        finalize_luxian_0609_canonical_result(result),
-        decision=decision, evidence_snapshot=evidence_snapshot, evidence_materials=evidence_materials,
-    )
+                finalize_luxian_0609_canonical_result(result),
+                decision=decision, evidence_snapshot=evidence_snapshot, evidence_materials=evidence_materials,
+            )
     if customer_evidence:
         result["customer_evidence"] = customer_evidence
     if (
@@ -1586,12 +1493,16 @@ def _attach_safe_readiness_gap_context(
 
     if not doc_types and isinstance(evidence_snapshot, Luxian0609EvidenceSnapshot):
         try:
-            if decision.evaluator_version in {"cdm-auto-scope-v1", "applicability-source-guard-v1"}:
+            if material_review_active() or decision.evaluator_version in {
+                "cdm-auto-scope-v1", "applicability-source-guard-v1",
+            }:
                 keys = consumed_source_keys(
                     decision=decision,
                     snapshot=evidence_snapshot,
                     materials=evidence_materials,
-                ) or _allowed_source_keys(decision.rule_id)
+                )
+                if not keys and not material_review_active():
+                    keys = _allowed_source_keys(decision.rule_id)
             else:
                 keys = _allowed_source_keys(decision.rule_id)
         except Exception:
@@ -1610,7 +1521,7 @@ def _attach_safe_readiness_gap_context(
             if not label:
                 continue
             if scope is not None and (
-                scope.get("can_judge_clinical_absence") is not True
+                (not material_review_active() and scope.get("can_judge_clinical_absence") is not True)
                 or scope.get("status") in {"empty_unconfirmed", "table_missing", "columns_missing", "not_supplied"}
             ):
                 if label not in unproven_keys:
@@ -1621,7 +1532,8 @@ def _attach_safe_readiness_gap_context(
 
     if doc_types:
         details["required_document_types"] = doc_types
-    details["coverage_confirmed"] = False
+    if not material_review_active():
+        details["coverage_confirmed"] = False
     result["data_gap_details"] = details
 
 

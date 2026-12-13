@@ -8,12 +8,21 @@ from typing import Any, Mapping
 
 import jsonschema
 
+from app.services.material_review_poc import material_review_active
 from . import discharge_course_stages as stages
 from .transfer_documentation import select_transfer_order_rows
 from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from ..positive_evidence_admission import (
+    DISCHARGE_COURSE_NARRATIVE_FIELDS,
+    count_source_business_identities,
+    document_content_integrity_issue,
+    document_validity_issue,
+    has_unique_business_identity,
+    is_discharge_course_empty_or_template_shell,
+)
 from ..structured_output import structured_output_kwargs
 
 RULE_ID = "LX0609-08-01-05"
@@ -54,6 +63,7 @@ class CourseOutcome:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    positive_refs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.facts is None:
@@ -134,7 +144,7 @@ def _derived_discharge_diagnoses_from_parents(
     child_scope = materials.scope("discharge_record_diagnosis") if hasattr(materials, "scope") else None
     parent_scope = materials.scope("discharge_record") if hasattr(materials, "scope") else None
     if (
-        (child_scope or {}).get("status") not in {"table_missing", "empty_unconfirmed"}
+        (child_scope or {}).get("status") not in {"table_missing", "empty_unconfirmed", "empty"}
         or (parent_scope or {}).get("status") not in {"available", "body_empty"}
     ):
         return False
@@ -156,10 +166,23 @@ def _derived_discharge_diagnoses_from_parents(
 
 async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, llm_client: Any) -> CourseOutcome:
     docs, refs = [], []
+    automatic = material_review_active() or (hasattr(materials, "scope") and materials.scope("discharge_record") is not None)
+    event_read_error = ""
     try:
         discharge_rows = materials.document_rows("discharge_record", snapshot=snapshot)
         if not discharge_rows:
             return CourseOutcome("not_applicable", "eligibility_not_met")
+        if automatic:
+            identities = count_source_business_identities(("discharge_record", row) for _, row in discharge_rows)
+            for _, row in discharge_rows:
+                if document_validity_issue(row) or not has_unique_business_identity("discharge_record", row, identities):
+                    return CourseOutcome("data_gap", "association_failed")
+                integrity = document_content_integrity_issue(
+                    row, texts=tuple(row.get(k) for k in DISCHARGE_COURSE_NARRATIVE_FIELDS),
+                    uses_full_body=True,
+                )
+                if integrity or is_discharge_course_empty_or_template_shell(row):
+                    return CourseOutcome("data_gap", "source_truncated" if integrity == "body_truncated" else "required_field_missing")
         transfer_orders = _transfer_order_rows(materials, snapshot)
         for source in SOURCES:
             if source == "inpat_nondrug_order":
@@ -167,7 +190,17 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
             elif source in TRANSFER_DOCUMENT_SOURCES and transfer_orders:
                 continue
             else:
-                rows = discharge_rows if source == "discharge_record" else materials.document_rows(source, snapshot=snapshot)
+                try:
+                    rows = discharge_rows if source == "discharge_record" else materials.document_rows(source, snapshot=snapshot)
+                except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable) as error:
+                    if not automatic or source == "discharge_record":
+                        raise
+                    # 辅助诊断或外部事件源不可读时，仍可核对出院记录自身三项；不能由此确认整例合规。
+                    if isinstance(error, EvidenceMaterialTruncated):
+                        event_read_error = "source_truncated"
+                    elif not event_read_error:
+                        event_read_error = "source_unavailable"
+                    continue
             derived_from_discharge = (
                 source == "discharge_record_diagnosis"
                 and _derived_discharge_diagnoses_from_parents(
@@ -187,6 +220,13 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                         return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
                     parent = parents[0]
                 text = redact_luxian_0609_patient_privacy(_text(row, source))
+                if automatic and source in EVENT_SOURCES:
+                    if document_content_integrity_issue(row, texts=(text,)):
+                        event_read_error = "source_truncated"
+                        continue
+                    if document_validity_issue(row) or not text.strip():
+                        event_read_error = event_read_error or "association_failed"
+                        continue
                 if not text.strip():
                     return CourseOutcome("data_gap", "source_readiness_unproven")
                 if not derived_from_discharge:
@@ -264,8 +304,18 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         [{"document_index": d["document_index"], "state": "uncertain", "start": None, "end": None}
          for d in discharges] for _ in events], [])
     docs_by_index = {d["document_index"]: d for d in docs}
-    published_events = []
+    # C 只判断“是否提及”。事件来源有一行不证明事件已发生，尤其可能仅为计划。
+    # 缺少实施依据时保留待核坐标，不把事件遗漏混入 A 独立证实的文书缺陷。
+    published_events, unresolved, event_indexes = [], [], {}
     for i, e in enumerate(events):
+        if automatic and any(match["state"] == "missing" for match in matches[i]):
+            unresolved.append({
+                "kind": e["kind"], "document_index": e["document_index"],
+                "start": e["start"], "end": e["end"],
+                "importance_kind": "uncertain", "importance_refs": e["importance_refs"],
+            })
+            continue
+        event_indexes[i] = len(published_events)
         event_entry = {
             "document_index": e["document_index"],
             "kind": e["kind"],
@@ -279,6 +329,13 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
             if excerpt:
                 event_entry["excerpt"] = excerpt
         published_events.append(event_entry)
+    if unresolved:
+        c_conflicts = [
+            {**entry, "event_index": event_indexes[entry["event_index"]]}
+            for entry in c_conflicts if entry["event_index"] in event_indexes
+        ]
+        if not published_events:
+            c_state = "skipped"
     facts = {
         "verification_kind": "discharge_course_content",
         "checks": checks,
@@ -286,12 +343,20 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         "documents": [{"document_index": d["document_index"], "source": d["source"],
                        **({"parent_document_index": d["parent_document_index"]} if "parent_document_index" in d else {}),
                        "document_ref": d["document_ref"], "text_length": len(d["text"])} for d in docs],
-        "review": {"schema_version": SCHEMA, "stages": {"A": a_state, "B": "complete", "C": c_state},
-                   "event_basis": [{"event_index": i, "importance_kind": e["importance_kind"],
-                                    "anchors": e["importance_refs"]} for i, e in enumerate(events)],
-                   "unresolved_events": [], "conflicts": conflicts + c_conflicts},
+        "review": {"schema_version": SCHEMA, "stages": {"A": a_state, "B": "uncertain" if unresolved else "complete", "C": c_state},
+                   "event_basis": [{"event_index": event_indexes[i], "importance_kind": e["importance_kind"],
+                                    "anchors": e["importance_refs"]} for i, e in enumerate(events) if i in event_indexes],
+                   "unresolved_events": unresolved, "conflicts": conflicts + c_conflicts},
     }
     state = content_state(facts)
     reason = {"compliant": "requirement_satisfied", "non_compliant": "requirement_violated",
               "data_gap": "source_readiness_unproven"}[state]
-    return CourseOutcome(state, reason, tuple(refs), facts, **metrics)
+    positive_refs = tuple(dict.fromkeys(
+        docs_by_index[check["document_index"]]["document_ref"]
+        for check in checks if check["state"] == "missing" and automatic
+    ))
+    if event_read_error and not positive_refs:
+        return CourseOutcome("data_gap", event_read_error, tuple(refs), **metrics)
+    if unresolved and state == "data_gap":
+        reason = "linkage_unresolved"
+    return CourseOutcome(state, reason, tuple(refs), facts, positive_refs=positive_refs, **metrics)

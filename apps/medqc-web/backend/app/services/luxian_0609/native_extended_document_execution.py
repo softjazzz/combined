@@ -1333,28 +1333,27 @@ async def _execute_extended_document_group(
                             final_state, reason_code = "not_applicable", "trigger_absent_complete"
                         elif any(trigger.anchor_date is None for trigger in triggers):
                             final_state, reason_code = "data_gap", "authoritative_time_missing"
-                        elif (
-                            first_course_error or daily_error or senior_error
-                            or postop_first_error or surgery_record_error
-                        ):
-                            final_state, reason_code = "data_gap", (
-                                first_course_error or daily_error or senior_error
-                                or postop_first_error or surgery_record_error
-                            )
                 if not final_state:
+                    # 每种文书都可能独立证实已记录。仅在缺少对应记录时保留备选来源错误。
+                    document_error = (
+                        first_course_error or daily_error or senior_error
+                        or postop_first_error or surgery_record_error
+                    )
                     # 0910 源库日常病程为空、病程多记于查房记录，操作记录须同时核对
                     # 首次病程、日常病程、查房记录、术后首次病程与手术记录。
-                    candidate_records = tuple(
-                        (source, row)
-                        for source, rows in (
-                            ("first_course_record", first_course_rows),
-                            ("daily_course_record", daily_rows),
-                            ("senior_course_record", senior_rows),
-                            ("postsurg_firstcourse_record", postop_first_rows),
-                            ("surgery_record", surgery_record_rows),
-                        )
-                        for row in rows
-                    )
+                    from .positive_evidence_admission import usable_documents
+
+                    candidate_records = []
+                    for source, records in (
+                        ("first_course_record", first_course_rows),
+                        ("daily_course_record", daily_rows),
+                        ("senior_course_record", senior_rows),
+                        ("postsurg_firstcourse_record", postop_first_rows),
+                        ("surgery_record", surgery_record_rows),
+                    ):
+                        usable, issue = usable_documents(records)
+                        document_error = document_error or issue
+                        candidate_records.extend((source, row) for row in usable)
                     documentation = await check_invasive_procedure_records(
                         triggers, tuple(row for _source, row in candidate_records), llm_client,
                     )
@@ -1377,6 +1376,8 @@ async def _execute_extended_document_group(
                         final_state, reason_code = "technical_error", documentation.reason_code
                     elif documentation.state == "unresolved":
                         final_state, reason_code = "data_gap", documentation.reason_code
+                    elif missing and document_error:
+                        final_state, reason_code = "data_gap", document_error
                     elif missing and (antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None):
                         final_state, reason_code = "data_gap", antimicrobial_horizon_error or "authoritative_time_missing"
                     elif missing and not mature_missing:
@@ -1452,13 +1453,12 @@ async def _execute_extended_document_group(
                 all_sources = (*source_keys, "inpat_registration", "admission_record", "evaluation_context.horizon")
                 try:
                     documents = {source: _source_rows(evidence_materials, source) for source in source_keys}
-                    source_error = registration_error or admission_error or horizon_error or next(
-                        (error for _, error in documents.values() if error), "",
-                    )
+                    document_error = next((error for _, error in documents.values() if error), "")
                     outcome = evaluate_stage_summary_timeliness(
                         registration_rows=registration_rows, admission_rows=admission_rows,
                         document_rows={source: rows for source, (rows, _) in documents.items()},
-                        horizon_rows=horizon_rows, source_error=source_error,
+                        horizon_rows=horizon_rows, source_error=registration_error or admission_error or horizon_error,
+                        document_error=document_error,
                     )
                     binding = bind_consumed_continuity_document_rows(
                         snapshot=evidence_snapshot, materials=evidence_materials,

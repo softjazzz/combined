@@ -108,7 +108,7 @@
             >{{ latestResult && historyView.anchorJobId ? '上一次有效质控结果' : '历史质控结果' }} ·
             只读</strong
           >
-          <span v-if="historyView.anchorJobId">最近一次病历资料准备失败，未生成质控结果</span>
+          <span v-if="historyView.anchorJobId">{{ confirmedResultsOnly ? '最近一次结果暂不可查看' : '最近一次病历资料准备失败，未生成质控结果' }}</span>
         </span>
         <button
           type="button"
@@ -169,7 +169,7 @@
         v-else-if="loadError"
         v-show="!showLoading"
         status="warning"
-        :title="loadError"
+        :title="confirmedResultsOnly ? '本次结果暂不可查看' : loadError"
       >
         <template
           v-if="previousRequest"

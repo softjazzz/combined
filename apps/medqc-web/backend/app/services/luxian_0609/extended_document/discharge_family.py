@@ -6,14 +6,23 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review_poc import material_review_active, reviewing_material
 
 import re
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from ...automatic_material_scope import source_scope
+from ..affirmative_applicability_evidence import (
+    AffirmativeDeathExclusionCheck,
+    evaluate_affirmative_death_exclusion,
+)
+from ..positive_evidence_admission import (
+    document_content_integrity_issue,
+    document_validity_issue,
+    is_discharge_course_empty_or_template_shell,
+)
 from ..course_body_fact_extraction import (
     CourseBodyExtraction,
     extract_course_body_facts,
@@ -51,8 +60,6 @@ from .discharge_medication_identity import (
 )
 from .family_runtime import (
     BLOCKING_DISCHARGE_HORIZON_ERRORS,
-    DEATH_MARKERS,
-    EXPLICIT_ALIVE_DISCHARGE_MARKERS,
     ExtendedDocumentFamilyOutcome,
     build_extended_decision,
     course_body_candidate_inputs,
@@ -244,50 +251,73 @@ def _selected_course_or_consumed_source_refs(
     return fact_refs(snapshot, consumed_source_keys)
 
 
-def _affirmative_death_record_refs(
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore,
-    registration_rows: Sequence[Mapping[str, Any]],
-) -> tuple[tuple[str, ...], bool]:
-    """返回明确死亡证据及日期/时刻是否矛盾。"""
-    from ..basic_timeliness_facts import (
-        parse_authoritative_date,
-        parse_authoritative_datetime,
-    )
+def _predischarge_material(
+    daily: Sequence[Mapping[str, Any]],
+    senior: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[Mapping[str, Any], ...], tuple[Mapping[str, Any], ...], str]:
+    """保留原行，只去重同文书、同时间、同正文的重复投影。优先保留查房来源。"""
+    seen: set[tuple[str, datetime | None, str]] = set()
+    error = ""
 
-    try:
-        records = materials.document_rows("death_record", snapshot=snapshot)
-    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return (), False
-    dates: set[date] = set()
-    times: set[datetime] = set()
-    proof: list[str] = []
-    unparseable = False
-    for ref, row in (*records, *(("", row) for row in registration_rows)):
-        row_times: list[datetime] = []
-        row_dates: list[date] = []
-        for field in ("death_datetime", "death_time"):
-            value = row.get(field)
-            if not _clean(value):
+    def eligible(rows: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
+        nonlocal error
+        selected = []
+        for row in rows:
+            if document_validity_issue(row):
+                error = error or "association_failed"
                 continue
-            if (moment := parse_authoritative_datetime(value)) is not None:
-                row_times.append(moment)
-            elif (day := parse_authoritative_date(value)) is not None:
-                row_dates.append(day)
-            else:
-                unparseable = True
-        if ref:
-            row_times.extend(
-                moment
-                for value in death_times_from_body(row)
-                if (moment := parse_authoritative_datetime(value)) is not None
-            )
-        times.update(row_times)
-        dates.update((*row_dates, *(moment.date() for moment in row_times)))
-        if ref and (row_times or row_dates):
-            proof.append(ref)
-    conflict = len(dates) > 1 or len(times) > 1
-    return (() if conflict or unparseable or len(proof) > 128 else tuple(proof)), conflict
+            if document_content_integrity_issue(row, texts=(), uses_full_body=True):
+                error = "source_truncated"
+                continue
+            identity = _clean(row.get("document_id") or row.get("id"))
+            if identity:
+                key = (identity, _row_time(row), _clean(row.get("record_content")))
+                if key in seen:
+                    continue
+                seen.add(key)
+            selected.append(row)
+        return tuple(selected)
+
+    senior_rows = eligible(senior)
+    return eligible(daily), senior_rows, error
+
+
+def _death_exclusion(
+    rule_id: str,
+    snapshot: Luxian0609EvidenceSnapshot,
+    state: str,
+    check: AffirmativeDeathExclusionCheck,
+    *,
+    read_error: str,
+    prescription_conflict: bool,
+) -> RuleDecision | None:
+    """出院族共用同一组互斥事实。冲突、文书无效和来源故障均不能证明不适用。"""
+    sources = ["inpat_registration", "death_record"]
+    if check.discharge_record_conflict:
+        sources.append("discharge_record")
+    if prescription_conflict:
+        sources.extend(("inpat_prescription", "inpat_prescription_item"))
+    if check.outcome_conflict or prescription_conflict:
+        reason = "association_failed"
+    elif check.time_conflict or state == "conflict":
+        reason = "authoritative_time_conflict"
+    elif check.invalid_identity:
+        reason = "source_readiness_unproven"
+    elif read_error:
+        reason = read_error
+    elif check.proof_refs:
+        return build_extended_decision(
+            rule_id=rule_id, snapshot=snapshot, source_keys=(),
+            final_state="not_applicable",
+            reason_code="eligibility_not_met" if rule_id == "LX0609-08-01-05" else "trigger_absent_complete",
+            document_refs=check.proof_refs, exact_document_refs=True, affirmative_applicability=True,
+        )
+    else:
+        return None
+    return build_extended_decision(
+        rule_id=rule_id, snapshot=snapshot, source_keys=sources,
+        final_state="data_gap", reason_code=reason,
+    )
 
 
 def _registration_discharge_times(
@@ -320,29 +350,6 @@ def _is_empty_template_discharge_order(value: Any) -> bool:
     return not stripped
 
 
-def _is_empty_discharge_shell_for_course(row: Mapping[str, Any]) -> bool:
-    """判断出院记录是否为无诊疗正文的空壳行（避免 08-01-05 对空壳误判不合规）。"""
-
-    narrative_fields = (
-        "record_content",
-        "treatment_course",
-        "admission_condition",
-        "discharge_condition",
-        "discharge_sympton_condition",
-        "positive_assist_exam",
-        "condition_transform",
-    )
-    if not any(_clean(row.get(field)) for field in narrative_fields):
-        return _is_empty_template_discharge_order(row.get("discharge_order"))
-    if (
-        "record_content" in row
-        and not _clean(row.get("record_content"))
-        and not _clean(row.get("treatment_course"))
-    ):
-        return True
-    return False
-
-
 def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:
     """判断出院记录正文是否缺失（用于 08-01-02 防止对空正文壳行误报漏写带药）。"""
 
@@ -360,6 +367,7 @@ class _FormalDischargeMedication:
     display_name: str
     identity_names: tuple[str, ...]
     alias_pairs: tuple[tuple[str, str], ...] = ()
+    source_indexes: tuple[tuple[int, int], ...] = ()
 
 
 def _oral_dosage_form(name: Any) -> bool:
@@ -426,6 +434,7 @@ def _with_dosage_form_oral_route(
 def _is_effective_discharge_prescription(row: Mapping[str, Any]) -> bool:
     return (
         _clean(row.get("order_type")) == "出院带药"
+        and not document_validity_issue(row)
         and _clean(row.get("order_status")) in {"新开", "执行", "执行中", "核实", "完成"}
         and _clean(row.get("is_deleted")).lower() not in {"1", "true"}
     )
@@ -483,31 +492,38 @@ def _formal_discharge_prescription_medications(
     )
     if prescription_error:
         return (), "source_unavailable", 0
-    eligible = {
-        _clean(row.get("prescription_id"))
-        for row in prescriptions
-        if _clean(row.get("prescription_id"))
-        and _is_effective_discharge_prescription(row)
-    }
+    # 明细与对应处方的原行号随药品一起保存，后续直接绑定，不按药名二次猜测归属。
+    eligible: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    duplicate_ids: set[str] = set()
+    for index, row in enumerate(prescriptions):
+        key = _clean(row.get("prescription_id"))
+        if key in seen_ids:
+            duplicate_ids.add(key)
+        seen_ids.add(key)
+        if key and _is_effective_discharge_prescription(row):
+            eligible[key] = index
+    if duplicate_ids.intersection(eligible):
+        return (), "identity_missing", len(duplicate_ids.intersection(eligible))
     if not eligible:
         return (), "", 0
     items, item_error = source_rows(materials, "inpat_prescription_item", cache=cache)
     if item_error:
         return (), "source_unavailable", 0
     result: list[_FormalDischargeMedication] = []
-    seen_item_ids: set[str] = set()
+    seen_item_ids: set[tuple[str, str]] = set()
     unnamed = 0
-    for item in items:
-        if (
-            _clean(item.get("prescription_id")) not in eligible
-            or _clean(item.get("is_deleted")).lower() in {"1", "true"}
-        ):
+    for index, item in enumerate(items):
+        parent_id = _clean(item.get("prescription_id"))
+        if parent_id not in eligible or _clean(item.get("is_deleted")).lower() in {"1", "true"}:
             continue
         item_id = _clean(item.get("prescription_item_id"))
-        if item_id and item_id in seen_item_ids:
+        key = parent_id, item_id
+        if document_validity_issue(item) or (item_id and key in seen_item_ids):
+            unnamed += 1
             continue
-        if item_id:
-            seen_item_ids.add(item_id)
+        seen_item_ids.add(key)
+        indexes = ((eligible[parent_id], index),) if item_id else ()
         names = tuple(
             dict.fromkeys(
                 name
@@ -535,19 +551,39 @@ def _formal_discharge_prescription_medications(
             None,
         )
         if existing_index is None:
-            result.append(_FormalDischargeMedication(names[0], names, pairs))
+            result.append(_FormalDischargeMedication(names[0], names, pairs, indexes))
         else:
             existing = result[existing_index]
             result[existing_index] = _FormalDischargeMedication(
                 existing.display_name,
                 tuple(dict.fromkeys((*existing.identity_names, *names))),
                 tuple(dict.fromkeys((*existing.alias_pairs, *pairs))),
+                (*existing.source_indexes, *indexes),
             )
     if unnamed:
         return tuple(result), "identity_missing", unnamed
     if len(result) > 20:
         return (), "too_many_items", len(result)
     return tuple(result), "", 0
+
+
+def _prescription_omission_refs(
+    snapshot: Luxian0609EvidenceSnapshot,
+    cache: EvidenceMaterialReadCache,
+    prescriptions: Sequence[_FormalDischargeMedication],
+    missing_names: Sequence[str],
+) -> tuple[str, ...]:
+    """只绑定已校验归属且确实参与漏列判断的处方及明细。"""
+    missing = [rx for rx in prescriptions if rx.display_name in missing_names]
+    if len(missing) != len(missing_names) or any(not rx.source_indexes for rx in missing):
+        return ()
+    selected_parents = {parent for rx in missing for parent, _ in rx.source_indexes}
+    selected_items = [item for rx in missing for _, item in rx.source_indexes]
+    refs = (
+        *cache.document_refs_for_indexes("inpat_prescription", sorted(selected_parents), snapshot=snapshot),
+        *cache.document_refs_for_indexes("inpat_prescription_item", selected_items, snapshot=snapshot),
+    )
+    return refs if len(refs) == len(selected_parents) + len(selected_items) else ()
 
 
 def _prescribed_medication_spellings(prescriptions: Sequence[_FormalDischargeMedication]) -> dict[str, list[str]]:
@@ -931,34 +967,26 @@ async def execute_discharge_family(
         else ((), "")
     )
 
+    observed = material_review_active() or evidence_materials.scope("discharge_record") is not None
+    course_issue = ""
+    if needs_courses and observed:
+        daily_rows, senior_rows, course_issue = _predischarge_material(daily_rows, senior_rows)
+    course_error = daily_error or senior_error or course_issue
     death_state, _death_time = death_context(
         registration_rows=registration_rows,
         death_rows=death_rows,
         discharge_rows=discharge_rows,
     )
-    death_discharge_exclusion_refs: tuple[str, ...] = ()
-    conflicting_death_time = False
-    conflicting_discharge_outcome = False
-    conflicting_discharge_condition = False
-    if _ORDINARY_DISCHARGE_RULE_IDS.intersection(executable_set) and death_state == "present":
-        death_discharge_exclusion_refs, conflicting_death_time = (
-            _affirmative_death_record_refs(
-                evidence_snapshot, evidence_materials, registration_rows
-            )
-        )
-        conflicting_discharge_outcome = bool(death_discharge_exclusion_refs) and any(
-            any(
-                marker in _clean(row.get(field))
-                for marker in EXPLICIT_ALIVE_DISCHARGE_MARKERS
-            )
-            and not any(marker in _clean(row.get(field)) for marker in DEATH_MARKERS)
-            for row in registration_rows
-            for field in ("patient_status", "discharge_status", "discharge_type")
-        )
-        conflicting_discharge_condition = bool(death_discharge_exclusion_refs) and any(
-            _clean(row.get("discharge_condition")) in {"治愈", "好转", "未愈", "存活"}
-            for row in discharge_rows
-        )
+    death_check = (
+        evaluate_affirmative_death_exclusion(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            registration_rows=registration_rows,
+            discharge_rows=discharge_rows,
+            death_times_from_body=death_times_from_body,
+            is_ghost_death_row=is_ghost_death_row,
+        ) if death_state == "present" else AffirmativeDeathExclusionCheck((), False, False, False)
+    )
     if (
         death_state == "unknown"
         and registration_rows
@@ -975,6 +1003,37 @@ async def execute_discharge_family(
     for rule_id in selected:
         if rule_id == "LX0609-08-01-03":
             pending_results.append(build_luxian_0609_pending_definition_result(rule_id))
+            continue
+
+        if death_state in {"present", "conflict"} or (death_error == "source_truncated" and not discharge_rows):
+            prescription_conflict = False
+            if rule_id == "LX0609-08-01-02" and death_check.proof_refs:
+                prescriptions, _ = source_rows(evidence_materials, "inpat_prescription", cache=cache)
+                prescription_conflict = any(_is_effective_discharge_prescription(row) for row in prescriptions)
+            read_error = death_error or registration_error or discharge_error
+            if not read_error and any(
+                (source_scope(key) or {}).get("status") in {"table_missing", "columns_missing"}
+                for key in ("inpat_registration", "discharge_record")
+            ):
+                read_error = "source_unavailable"
+            exclusion = _death_exclusion(
+                rule_id, evidence_snapshot, death_state, death_check,
+                read_error=read_error, prescription_conflict=prescription_conflict,
+            )
+            if exclusion is not None:
+                decisions.append(exclusion)
+                if rule_id == "LX0609-08-01-05":
+                    display.append((rule_id, {
+                        "verification_kind": "discharge_course_pending",
+                        "state": "not_applicable" if exclusion.affirmative_applicability else "data_gap",
+                    }))
+                continue
+
+        if observed and any(document_validity_issue(row) for row in discharge_rows):
+            decisions.append(build_extended_decision(
+                rule_id=rule_id, snapshot=evidence_snapshot, source_keys=("discharge_record",),
+                final_state="data_gap", reason_code="association_failed",
+            ))
             continue
 
         if rule_id == "LX0609-08-01-05":
@@ -1003,7 +1062,7 @@ async def execute_discharge_family(
                 not discharge_error
                 and discharge_rows
                 and all(
-                    _is_empty_discharge_shell_for_course(row) for row in discharge_rows
+                    is_discharge_course_empty_or_template_shell(row) for row in discharge_rows
                 )
             ):
                 # 空壳出院记录缺少诊疗经过正文，不得判定不合规，应降级 data_gap。
@@ -1039,59 +1098,13 @@ async def execute_discharge_family(
                     source_keys=("discharge_record",),
                     final_state=course_content_extraction.state,
                     reason_code=course_content_extraction.reason,
-                    document_refs=course_content_extraction.refs,
+                    document_refs=course_content_extraction.positive_refs or course_content_extraction.refs,
+                    positive_document_refs=course_content_extraction.positive_refs,
                     exact_document_refs=bool(course_content_extraction.refs),
                 )
             )
             display.append((rule_id, course_content_extraction.facts))
             continue
-
-        if rule_id in _ORDINARY_DISCHARGE_RULE_IDS:
-            outcome_conflict = (
-                conflicting_discharge_outcome or conflicting_discharge_condition
-            )
-            if outcome_conflict or conflicting_death_time or death_state == "conflict":
-                decisions.append(
-                    build_extended_decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=(
-                            "inpat_registration",
-                            "death_record",
-                            *(
-                                ("discharge_record",)
-                                if conflicting_discharge_condition
-                                else ()
-                            ),
-                        ),
-                        final_state="data_gap",
-                        reason_code=(
-                            "association_failed"
-                            if outcome_conflict
-                            else "authoritative_time_conflict"
-                        ),
-                    )
-                )
-                continue
-            if (
-                death_discharge_exclusion_refs
-                and not (death_error or registration_error or discharge_error)
-                and (source_scope("inpat_registration") or {}).get("status")
-                not in {"table_missing", "columns_missing"}
-            ):
-                decisions.append(
-                    build_extended_decision(
-                        rule_id=rule_id,
-                        snapshot=evidence_snapshot,
-                        source_keys=(),
-                        final_state="not_applicable",
-                        reason_code="trigger_absent_complete",
-                        document_refs=death_discharge_exclusion_refs,
-                        exact_document_refs=True,
-                        affirmative_applicability=True,
-                    )
-                )
-                continue
 
         if rule_id == "LX0609-08-01-01":
             discharge_horizon_error = (
@@ -1190,8 +1203,7 @@ async def execute_discharge_family(
                     "discharge_record.discharge_datetime",
                     "discharge_record.discharge_time",
                 }
-                and (source_scope("inpat_registration") or {}).get("status")
-                == "empty_unconfirmed"
+                and (source_scope("inpat_registration") or {}).get("status") in {"empty", "empty_unconfirmed"}
                 and any(
                     item.source_key == "inpat_registration"
                     and item.query_state.value == "empty"
@@ -1264,6 +1276,14 @@ async def execute_discharge_family(
                     )
                 )
                 continue
+            if observed and any(document_content_integrity_issue(
+                row, texts=(row.get("discharge_order"),), uses_full_body=True, field_name="discharge_order",
+            ) for row in discharge_rows):
+                decisions.append(build_extended_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot, source_keys=("discharge_record",),
+                    final_state="data_gap", reason_code="source_truncated",
+                ))
+                continue
             body_only_medication_scope = (
                 any(
                     _clean(row.get("discharge_order_source")).startswith(
@@ -1280,7 +1300,7 @@ async def execute_discharge_family(
                 )
             )
             normal_empty_prescriptions = all(
-                (source_scope(source) or {}).get("status") == "empty_unconfirmed"
+                (source_scope(source) or {}).get("status") in {"empty_unconfirmed", "empty"}
                 and any(
                     observation.source_key == source
                     and observation.query_state.value == "empty"
@@ -1368,6 +1388,7 @@ async def execute_discharge_family(
                     medication_count += len(doc.medications)
 
             positive_body_defect = bool(defective_document_indexes)
+            prescription_refs: tuple[str, ...] = ()
             missing_drug_names: list[str] = []
             unassessed_names: list[str] = []
             if not medication_error and not formal_prescription_error:
@@ -1376,9 +1397,22 @@ async def execute_discharge_family(
                 )
                 if not all_names_assessed:
                     missing_drug_names = []
+                if missing_drug_names and observed:
+                    # 只有一份可定位、完整的带药记录才能单凭本篇与处方作差集。
+                    if (
+                        len(discharge_rows) == len(selected_discharge_document_refs) == 1
+                        and _clean(discharge_rows[0].get("document_id"))
+                        and medications and not grounded_no_medications
+                    ):
+                        prescription_refs = _prescription_omission_refs(
+                            evidence_snapshot, cache, formal_prescription_medications, missing_drug_names,
+                        )
+                    if not prescription_refs:
+                        unassessed_names.extend(missing_drug_names)
+                        missing_drug_names = []
                 if missing_drug_names:
                     missing_fields.add("drug_name")
-                    positive_body_defect = False
+                    positive_body_defect = bool(prescription_refs)
             pending_facts = {
                 **({"pending_medications": pending} if pending else {}),
                 **({"unassessed_drug_names": unassessed_names} if unassessed_names else {}),
@@ -1463,6 +1497,16 @@ async def execute_discharge_family(
                 or (positive_body_defect and final_state == "non_compliant")
                 or (body_only_medication_scope and final_state == "compliant")
             )
+            positive_refs = ()
+            if positive_body_defect and final_state == "non_compliant":
+                if prescription_refs:
+                    positive_refs = (*selected_discharge_document_refs, *prescription_refs)
+                else:
+                    positive_refs = tuple(
+                        ref for index, ref in zip(
+                            selected_discharge_row_indexes, selected_discharge_document_refs
+                        ) if index in defective_document_indexes
+                    )
             decisions.append(
                 build_extended_decision(
                     rule_id=rule_id,
@@ -1480,18 +1524,10 @@ async def execute_discharge_family(
                         ()
                         if reason_code == "trigger_absent_complete"
                         and not affirmative_no_medications
-                        else selected_discharge_document_refs
+                        else (*selected_discharge_document_refs, *prescription_refs)
                     ),
                     exact_document_refs=exact_body_evidence,
-                    positive_document_refs=(
-                        tuple(
-                            ref for index, ref in zip(
-                                selected_discharge_row_indexes, selected_discharge_document_refs
-                            ) if index in defective_document_indexes
-                        )
-                        if positive_body_defect and final_state == "non_compliant"
-                        else ()
-                    ),
+                    positive_document_refs=positive_refs,
                     affirmative_applicability=affirmative_no_medications,
                 )
             )
@@ -1520,8 +1556,6 @@ async def execute_discharge_family(
                     registration_error
                     or discharge_horizon_error
                     or discharge_error
-                    or daily_error
-                    or senior_error
                 )
                 and course_discharge_time is not None
             ):
@@ -1585,18 +1619,13 @@ async def execute_discharge_family(
                 death_error=death_error,
                 registration_error=(registration_error or discharge_horizon_error),
                 discharge_error=discharge_error,
-                discharge_time=resolve_discharge_time(
-                    registration_rows,
-                    discharge_rows,
-                    horizon_rows,
-                    discharge_horizon_error,
-                ),
-                daily_error=daily_error,
+                discharge_time=course_discharge_time,
+                daily_error=daily_error or course_issue,
                 senior_error=senior_error,
                 daily_rows=daily_rows,
                 senior_rows=senior_rows,
                 clinical_body_states=body_states,
-                daily_scope_complete=daily_scope_complete,
+                daily_scope_complete=daily_scope_complete and not observed,
             )
             if body_issue:
                 assert extraction is not None
@@ -1719,7 +1748,11 @@ async def execute_discharge_family(
             if source_error:
                 final_state, reason_code = "data_gap", source_error
             elif discharge_time is None:
-                final_state, reason_code = "not_applicable", "trigger_absent_complete"
+                if observed:
+                    final_state = "data_gap"
+                    reason_code = "authoritative_time_missing" if discharge_rows else "source_empty"
+                else:
+                    final_state, reason_code = "not_applicable", "trigger_absent_complete"
             else:
                 valid_dates = {
                     discharge_time.date(),
@@ -1761,13 +1794,7 @@ async def execute_discharge_family(
                     else ()
                 )
                 approval_resolution_blocked = False
-                if approval_match is None and (daily_error or senior_error):
-                    final_state, reason_code = (
-                        "data_gap",
-                        daily_error or senior_error,
-                    )
-                    approval_resolution_blocked = True
-                elif not present and not undated_approvals and llm_client is not None:
+                if not present and not undated_approvals and llm_client is not None:
                     semantic_candidates = tuple(
                         (source_key, row, _row_time(row), text)
                         for source_key, rows in (
@@ -1825,16 +1852,27 @@ async def execute_discharge_family(
                             )
                             if passage_spans:
                                 passage_facts["_approval_passages"] = passage_spans
-                            semantic_match = next(
-                                (
-                                    (source_key, "senior_approval", row)
-                                    for source_key, row, row_time, assertion in extracted_candidates
-                                    if row_time is not None
-                                    and assertion.role == "senior"
-                                    and assertion.opinion == "approved"
-                                ),
-                                None,
-                            )
+                            # 同一窗口的多份意见按实际记录时间核对，不能因输入行序先看到批准而忽略撤回。
+                            approvals = [
+                                (row_time, source_key, row)
+                                for source_key, row, row_time, assertion in extracted_candidates
+                                if row_time is not None
+                                and assertion.role == "senior"
+                                and assertion.opinion == "approved"
+                            ]
+                            semantic_match = None
+                            if approvals:
+                                latest, source, approved_row = max(approvals, key=lambda item: item[0])
+                                conflict = any(
+                                    assertion.role == "senior" and assertion.opinion == "denied"
+                                    and (row_time is None or row_time >= latest)
+                                    for _, _, row_time, assertion in extracted_candidates
+                                )
+                                if conflict:
+                                    final_state, reason_code = "data_gap", "association_failed"
+                                    approval_resolution_blocked = True
+                                else:
+                                    semantic_match = (source, "senior_approval", approved_row)
                             semantic_undated = tuple(
                                 (source_key, row)
                                 for source_key, row, row_time, assertion in extracted_candidates
@@ -1871,6 +1909,8 @@ async def execute_discharge_family(
                             approval_resolution_blocked = True
                 if approval_resolution_blocked:
                     pass
+                elif approval_match is None and course_error:
+                    final_state, reason_code = "data_gap", course_error
                 elif approval_match is None and undated_approvals:
                     final_state, reason_code = "data_gap", "authoritative_time_missing"
                     selected_course_document_ids = tuple(

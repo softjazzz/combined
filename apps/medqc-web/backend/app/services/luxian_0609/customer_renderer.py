@@ -768,6 +768,16 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
         "已读取抢救记录，但无法计算抢救结束至记录完成的间隔。",
         "请核对本次抢救可唯一核实的权威结束时间后重新评估。",
     ),
+    ("LX0609-01-01-01", "document_completion_time_missing"): (
+        "入院记录只有提交时间，无法确认是否在入院后24小时内完成",
+        "本次材料未提供入院记录的实际书写时间，不能按提交时间认定超时。",
+        "请核对入院记录的实际书写时间。",
+    ),
+    ("LX0609-01-02-01", "document_completion_time_missing"): (
+        "首次病程记录只有提交时间，无法确认是否在入院后8小时内完成",
+        "本次材料未提供首次病程记录的实际书写时间，不能按提交时间认定超时。",
+        "请核对首次病程记录的实际书写时间。",
+    ),
     ("LX0609-09-01-01", "document_completion_time_missing"): (
         "抢救记录缺少权威完成时间，暂无法核对6小时时限",
         "已读取抢救记录和抢救结束时间，但无法计算抢救结束至记录完成的间隔。",
@@ -3539,6 +3549,14 @@ def customer_finding_from_controlled_facts(
             scope = "手术记录和病程记录"
         elif sources == ["surgery_record", "daily_course_record", "senior_course_record"]:
             scope = "手术记录、日常病程记录和上级医师查房记录"
+        elif requirement_met and sources:
+            labels = {
+                "surgery_record": "手术记录", "daily_course_record": "日常病程记录",
+                "senior_course_record": "上级医师查房记录",
+            }
+            if any(not isinstance(key, str) or key not in labels for key in sources):
+                return ""
+            scope = "、".join(labels[key] for key in sources)
         else:
             return ""
         conclusion = "已找到病理结果记录" if requirement_met else "未找到病理结果记录"
@@ -4149,6 +4167,12 @@ def customer_finding_from_controlled_facts(
             )
             or (
                 rule_id == "LX0609-06-04-01"
+                # 独立确认的超时仍按下方逐项展示，其他报告的关联异常单独留在管理信息中。
+                and not any(
+                    isinstance(item, Mapping) and item.get("outcome") == "overdue"
+                    and item.get("event_status") == "non_compliant"
+                    for item in event_results
+                )
                 and any(
                     isinstance(item, Mapping)
                     and item.get("outcome") in {"association_failed", "key_conflict"}
@@ -5444,7 +5468,7 @@ def _format_exam_060103_item(item: Mapping[str, Any]) -> str:
     result_text = str(item.get("report_result") or "").strip()
     report_time = str(item.get("report_time") or "").strip()
     order_status = str(item.get("order_status") or "").strip()
-    time_part = f"，报告时间 {report_time}" if report_time else ""
+    time_part = (" " if result_text.endswith("。") else "，") + f"报告时间 {report_time}" if report_time else ""
     if issue == "report_present":
         return f"{name}：已见正式报告" + (f"（检查结果：{result_text}{time_part}）" if result_text else f"（已审核发布{time_part}）")
     if issue == "report_missing":
@@ -5467,7 +5491,7 @@ def _format_non_target_060103_item(item: Mapping[str, Any]) -> str:
     status_label = "正式报告" if item.get("report_status") == "formal_report" else "报告待完善"
     result_text = str(item.get("report_result") or "").strip()
     report_time = str(item.get("report_time") or "").strip()
-    time_part = f"，报告时间 {report_time}" if report_time else ""
+    time_part = (" " if result_text.endswith("。") else "，") + f"报告时间 {report_time}" if report_time else ""
     res_part = f"，结果：{result_text}" if result_text else ""
     return f"{name}（{status_label}{res_part}{time_part}，非CT/MRI检查，未与CT/MRI医嘱配对）"
 
@@ -5561,9 +5585,12 @@ def _ct_mri_report_completeness_customer_message(
                     + (f"（{it.get('report_result')}）" if it.get("report_result") else "")
                     for it in present_items
                 )
-                findings = f"共核对 {len(active_items)} 项CT/MRI检查：已见 {len(present_items)} 份对应正式报告（{present_desc}），但 {ambig_names} 存在关联歧义，需复核。"
+                findings = f"共核对 {len(active_items)} 条CT/MRI相关记录：已见 {len(present_items)} 份对应正式报告（{present_desc}），但 {ambig_names} 存在关联歧义，需复核。"
             else:
-                findings = f"共核对 {len(active_items)} 项CT/MRI检查：{ambig_names} 存在关联歧义（业务键或医嘱对应不唯一），需复核。"
+                findings = f"共核对 {len(active_items)} 条CT/MRI相关记录：{ambig_names} 存在关联歧义（业务键或医嘱对应不唯一），需复核。"
+            if missing_items:
+                names = "、".join(str(it.get("event_name") or "CT/MRI") for it in missing_items)
+                findings += f"另有未匹配正式报告的记录（{names}）。"
         elif len(active_items) >= 2 and present_items and missing_items:
             present_desc = "、".join(
                 f"{it.get('event_name') or 'CT/MRI检查'}"
@@ -6300,6 +6327,8 @@ def render_luxian_0609_customer_result(
                 ("LX0609-09-01-01", "applicability_source_gap"),
                 ("LX0609-09-01-01", "rescue_record_missing_after_trigger"),
                 ("LX0609-09-01-01", "rescue_end_time_missing"),
+                ("LX0609-01-01-01", "document_completion_time_missing"),
+                ("LX0609-01-02-01", "document_completion_time_missing"),
                 ("LX0609-09-01-01", "document_completion_time_missing"),
                 ("LX0609-03-02-01", "diagnosis_scope_uncertain"),
                 ("LX0609-03-01-01", "semantic_extraction_unresolved"),

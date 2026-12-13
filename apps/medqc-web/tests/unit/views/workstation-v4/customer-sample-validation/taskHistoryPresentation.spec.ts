@@ -71,7 +71,7 @@ describe('质控记录列表展示模型', () => {
         },
       }),
     )
-    expect(row.statusLabel).toBe('未全部完成')
+    expect(row.statusLabel).toBe('质控部分完成')
     expect(row.statusTone).toBe('warning')
     expect(row.detailText).toBe('查看原因及已有结果')
     expect(row.canExport).toBe(true)

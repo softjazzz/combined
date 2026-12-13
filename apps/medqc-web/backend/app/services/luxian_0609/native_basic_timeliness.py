@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from app.services.material_review_poc import reviewing_material
+from .affirmative_applicability_evidence import resolve_affirmative_short_stay_refs
+from .positive_evidence_admission import document_validity_issue
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -1089,7 +1091,7 @@ def _typed_basic_decisions(
             elif complete_events:
                 # 晚提交不能证明晚完成。只使用正式记录时间判定超过时限。
                 if reviewing_material(rule_id) and any(document_time_basis(row) == "submit" for _, _, row in complete_events):
-                    decisions.append(gap(rule_id, "authoritative_time_missing"))
+                    decisions.append(gap(rule_id, "document_completion_time_missing"))
                     continue
                 sources = consumed_timeliness_sources(
                     rule_id, anchor_source, "first_course_record",
@@ -1200,7 +1202,11 @@ def _typed_basic_decisions(
                 tuple[str, datetime | None, datetime | None, str, Mapping[str, Any]]
             ] = []
             rescue_event_facts: list[dict[str, Any]] = []
-            rescue_events = extract_rescue_events(rescue_rows)
+            # 已作废或正文截断时不能把文书上的结束时间用作违规依据。
+            from .positive_evidence_admission import usable_documents
+
+            valid_records, record_issue = usable_documents(rescue_rows)
+            rescue_events = extract_rescue_events(valid_records)
             for event_index, event in enumerate(rescue_events, start=1):
                 record_time = event.document.observed_time
                 rescue_end = event.rescue_end_time
@@ -1283,7 +1289,8 @@ def _typed_basic_decisions(
                 _delta, rescue_end, record_time, document_id, selected_row = overdue
                 decisions.append(
                     attach_selected_rows(
-                        conclusive(rule_id, QcDirection.DEFECT, "threshold_exceeded"),
+                        # 抢救结束和文书完成来自同篇记录，未使用抢救医嘱。
+                        conclusive(rule_id, QcDirection.DEFECT, "threshold_exceeded", sources=("rescue_record",)),
                         source_key="rescue_record",
                         selected_rows=(
                             selected_row,
@@ -1344,6 +1351,8 @@ def _typed_basic_decisions(
                 if len(rescue_event_facts) > 1:
                     projected["rescue_events"] = rescue_event_facts
                 add_customer_fact(rule_id, projected)
+            elif record_issue:
+                decisions.append(gap(rule_id, record_issue))
             elif rescue_timeline:
                 from ..automatic_material_scope import source_scope
 
@@ -1370,7 +1379,7 @@ def _typed_basic_decisions(
                     and order_observation.completeness.value == "complete"
                     and (
                         order_scope is None
-                        or order_scope["status"] in {"available", "body_empty", "empty_unconfirmed"}
+                        or order_scope["status"] in {"available", "body_empty", "empty_unconfirmed", "empty"}
                     )
                     else None
                 )
@@ -1560,7 +1569,7 @@ def _typed_basic_decisions(
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
             else:
                 if reviewing_material(rule_id) and any(document_time_basis(row) == "submit" for _, _, row in admission_record_events):
-                    decisions.append(gap(rule_id, "authoritative_time_missing"))
+                    decisions.append(gap(rule_id, "document_completion_time_missing"))
                     continue
                 observed, source_document_id, selected_row = admission_record_events[0]
                 decision = attach_selected_row(
@@ -1595,8 +1604,8 @@ def _typed_basic_decisions(
             continue
         source_keys = ("daily_course_record", "senior_course_record")
         course_issue = source_issue(source_keys)
-        if course_issue is None and not materials.permits_absence("daily_course_record"):
-            course_issue = ("source_readiness_unproven", False)
+        # 未见早期查房不等于未查房。已见及时查房可独立证实，判断缺失时才需要排除遗漏。
+        missing_round_unproven = not all(materials.permits_absence(key) for key in source_keys)
         try:
             course_events = tuple(
                 (source_key, event)
@@ -1625,10 +1634,14 @@ def _typed_basic_decisions(
         ambiguous_round = False
         ambiguous_before_deadline = False
         threshold = timedelta(hours=48 if rule_id == "LX0609-02-01-01" else 72)
+        inconsistent_record = False
         for source_key, event in course_events:
             event_time = event.observed_time
-            if not within_frozen_horizon(event_time):
+            if document_validity_issue(event.row) or not within_frozen_horizon(event_time):
+                inconsistent_record = True
                 continue
+            if anchor is not None and event_time is not None and event_time < anchor:
+                inconsistent_record = True
             role = classify_course_round_role(event.row, source_key=source_key)
             # 客户确认：标准上级医师查房文书已能证明本次查房身份，
             # 006 不再要求正文额外提供姓名和具体职称。
@@ -1654,7 +1667,6 @@ def _typed_basic_decisions(
                                                        threshold=threshold) in {"within", "ambiguous"})
                 )
 
-        threshold = timedelta(hours=48 if rule_id == "LX0609-02-01-01" else 72)
         qualifying_times = tuple(value for value, *_ in qualifying_events)
         if anchor is not None:
             elapsed_states = tuple(
@@ -1722,6 +1734,29 @@ def _typed_basic_decisions(
         elif course_issue is not None:
             reason, technical = course_issue
             decisions.append(gap(rule_id, reason, technical=technical))
+        elif missing_round_unproven:
+            # 仅凭确定的住院区间排除 72h 未到期，不把缺时、归属不明或矛盾的候选记录当作零行。
+            short_refs = None
+            if (
+                rule_id == "LX0609-02-01-02"
+                and not (inconsistent_record or qualifying_missing_time or ambiguous_round or elapsed_states)
+            ):
+                short_refs = resolve_affirmative_short_stay_refs(
+                    snapshot=snapshot, materials=materials, anchor_source=anchor_source,
+                    anchor_time=anchor, threshold=threshold, inclusive=False,
+                )
+            if short_refs:
+                decisions.append(replace(
+                    not_applicable(rule_id, "evaluation_window_not_mature"),
+                    fact_refs=short_refs, affirmative_applicability=True,
+                ))
+            else:
+                # 纯日期终点跨过时限当日时，保留具体的时间精度缺口。
+                maturity = missing_target_decision(rule_id, anchor=anchor, threshold=threshold)
+                if maturity is not None and maturity.applicability is not ApplicabilityState.NOT_APPLICABLE:
+                    decisions.append(maturity)
+                else:
+                    decisions.append(gap(rule_id, "source_readiness_unproven"))
         elif rule_id == "LX0609-02-01-02" and anchor is not None and (
             maturity_decision := missing_target_decision(
                 rule_id,

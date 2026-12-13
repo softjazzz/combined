@@ -476,7 +476,7 @@ async def test_actual_noncompliant_and_transcription_roundtrip():
     )
 
 
-def test_new_projection_reads_status_without_expanding_old_projection(monkeypatch):
+def test_routine_and_general_projections_read_status(monkeypatch):
     from app.services.luxian_0609 import source_evidence_reader as reader
     from test_luxian_0609_source_evidence_reader import _SourceRowsConnection, _Engine
 
@@ -524,7 +524,7 @@ def test_new_projection_reads_status_without_expanding_old_projection(monkeypatc
         f'"{key}" = :{key}' in sql for key in ("institute_id", "patient_id", "visit_id")
     )
     assert params["limit_rows"] == result.limit_rows + 1
-    assert "report_status" not in reader._SNAPSHOT_SOURCE_FIELDS["labtest_item_report"]
+    assert "report_status" in reader._SNAPSHOT_SOURCE_FIELDS["labtest_item_report"]
 
 
 @pytest.mark.asyncio

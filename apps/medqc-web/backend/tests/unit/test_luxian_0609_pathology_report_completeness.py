@@ -169,6 +169,8 @@ def test_empty_diagnosis_is_not_a_report_existence_requirement():
 @pytest.mark.parametrize("values", [
     {"report_status": "待报告"},
     {"report_status": "作废"},
+    {"document_status": "已撤销"},
+    {"document_title": "病理报告（作废）"},
     {"report_datetime": "invalid", "diagnosis": "待报告"},
     {"report_datetime": "2026-13-40", "diagnosis": "--"},
     {"report_datetime": "", "diagnosis": "", "eye_findings": ""},
@@ -435,3 +437,14 @@ async def test_adding_rule_keeps_old_four_decisions_facts_and_model_usage_identi
     assert expanded.completion_tokens == baseline.completion_tokens
     assert expanded.api_time == baseline.api_time
     assert expanded_client.prompts == baseline_client.prompts
+
+
+@pytest.mark.asyncio
+async def test_material_review_empty_pathology_sources_without_trigger_remain_unknown():
+    from app.services.material_review_poc import material_review
+
+    with material_review():
+        result = await _execute(_session())
+    assert result.decisions[0].reason_code == "source_empty"
+    assert reduce_luxian_0609_rule_decision(result.decisions[0]).final_state == "data_gap"
+    assert dict(result.customer_display_facts)[RULE_ID]["decision_status"] == "data_gap"

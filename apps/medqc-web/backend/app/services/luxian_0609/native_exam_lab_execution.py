@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review_poc import material_review_active, reviewing_material
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
@@ -572,6 +572,29 @@ def _controlled_trigger_from_rows(
     return False
 
 
+def _required_material_keys(
+    fact_kind: str, loaded: Mapping[str, _TypedSource],
+) -> tuple[str, ...]:
+    """按本条规则已取得的来源确定必需材料，触发与正文提取使用同一口径。"""
+    optional: set[str] = set()
+    if fact_kind == "exam":
+        if any(loaded[k].state == "present" for k in _TYPED_TRIGGER_SOURCES["exam"] if k in loaded):
+            optional.add(_ORDER_SOURCE_KEY)
+        report = loaded.get("exam_item_report")
+        if report and report.state == "present" and _controlled_trigger_from_rows(
+            fact_kind="exam", sources=(report,),
+        ):
+            optional.add("exam_master")
+    # 已有病程可以独立提供正向证据。缺少另一类病程不能据此指控漏写。
+    if material_review_active() and any(
+        loaded[k].state == "present" for k in _COURSE_SOURCE_KEYS if k in loaded
+    ):
+        optional.update(
+            k for k in _COURSE_SOURCE_KEYS if k in loaded and loaded[k].state in {"missing", "unavailable"}
+        )
+    return tuple(k for k in loaded if k not in optional)
+
+
 def _typed_trigger_state(
     *,
     fact_kind: str,
@@ -589,20 +612,7 @@ def _typed_trigger_state(
         )
         for source_key in source_keys
     }
-    # 检查报告可独立触发影像核查，HIS 医嘱的读取故障不污染 PACS 证据。
-    independent_exam_present = fact_kind == "exam" and any(
-        loaded[key].state == "present"
-        for key in _TYPED_TRIGGER_SOURCES["exam"] if key in loaded
-    )
-    required_sources = tuple(
-        source for key, source in loaded.items()
-        if not (independent_exam_present and key == _ORDER_SOURCE_KEY)
-        and not (fact_kind == "exam" and key == "exam_master"
-                 and "exam_item_report" in loaded
-                 and loaded["exam_item_report"].state == "present"
-                 and _controlled_trigger_from_rows(
-                     fact_kind="exam", sources=(loaded["exam_item_report"],)))
-    )
+    required_sources = tuple(loaded[k] for k in _required_material_keys(fact_kind, loaded))
     if any(source.state == "error" for source in required_sources):
         return "error", loaded
     if any(
@@ -1459,6 +1469,8 @@ def _incomplete_course_reason(rule_id: str, projection: ExamLabTextProjection) -
         return "course_projection_incomplete"
     if projection.course_time_incomplete:
         return "document_completion_time_missing"
+    if material_review_active():
+        return "candidate_scope_incomplete" if projection.course_texts else "source_empty"
     return "source_readiness_unproven"
 
 
@@ -1976,13 +1988,13 @@ def _resolve_lx010_extraction_failure(
             facts=all_facts,
             projection=projection,
             failed_semantic_reasons=failed_reasons,
+            decided=det_outcomes,
         )
         display_facts = _display_facts_for_text_outcome(
             rule_id=rule_id,
             facts=all_facts,
             projection=projection,
             outcome=outcome,
-            failed_semantic_reasons=failed_reasons,
         )
         return outcome, display_facts
 
@@ -2020,84 +2032,49 @@ def _resolve_lx010_extraction_failure(
     return _ExamLabOutcome(rule_id, "technical_error", failure_reason), None
 
 
+@dataclass(frozen=True)
+class _TextVerdict(_ExamLabOutcome):
+    """同一事件只判一次。保存事件与结论的配对，供汇总和展示共享。"""
+
+    events: tuple[tuple[ExamLabEventFact, _ExamLabOutcome], ...] = ()
+
+
 def _text_fact_outcome(
     *,
     rule_id: str,
     facts: Sequence[ExamLabEventFact],
     projection: ExamLabTextProjection,
     failed_semantic_reasons: Mapping[int, str] | None = None,
-) -> _ExamLabOutcome:
-    """逐事件判定后汇总；明确违规不得被其他事件的资料缺口遮蔽。"""
-
-    rule_facts = tuple(item for item in facts if item.rule_id == rule_id)
+    decided: Mapping[int, _ExamLabOutcome] | None = None,
+) -> _TextVerdict:
+    """按事件位置归一顺序。明细、主证据和整条结论来自同一批事件判定。"""
+    rule_facts = sorted(
+        (item for item in facts if item.rule_id == rule_id),
+        key=lambda item: item.event_position,
+    )
     expected_count = len(events_for_family(
         projection, "exam" if rule_id in _EXECUTABLE_EXAM_RULE_IDS else "culture"
     ))
+    # 不重编号、不补造缺失位置，重复编号保持原样交给展示合同拒绝。
     if not rule_facts or len(rule_facts) != expected_count:
-        return _ExamLabOutcome(rule_id, "data_gap", "exam_lab_fact_scope_missing")
-    outcomes = tuple(
-        _single_text_fact_outcome(
+        return _TextVerdict(rule_id, "data_gap", "exam_lab_fact_scope_missing")
+    existing = decided or {}
+    events = tuple(
+        (fact, existing.get(fact.event_position) or _single_text_fact_outcome(
             rule_id=rule_id,
             fact=fact,
             projection=projection,
             failed_semantic_reasons=failed_semantic_reasons,
-        )
+        ))
         for fact in rule_facts
     )
-    all_event_refs = tuple(
-        dict.fromkeys(ref for item in outcomes for ref in item.fact_refs)
+    priority = (
+        "non_compliant", "technical_error", "data_gap",
+        "evaluation_unknown", "compliant", "not_applicable",
     )
-    for status in (
-        "non_compliant",
-        "technical_error",
-        "data_gap",
-        "evaluation_unknown",
-        "compliant",
-        "not_applicable",
-    ):
-        selected = tuple(item for item in outcomes if item.status == status)
-        if selected:
-            return _ExamLabOutcome(
-                rule_id,
-                status,
-                selected[0].reason_code,
-                all_event_refs,
-            )
-    return _ExamLabOutcome(rule_id, "data_gap", "exam_lab_text_fact_unknown")
-
-
-def _fact_for_outcome_display(
-    *,
-    rule_id: str,
-    facts: Sequence[ExamLabEventFact],
-    projection: ExamLabTextProjection,
-    outcome: _ExamLabOutcome,
-    failed_semantic_reasons: Mapping[int, str] | None = None,
-) -> ExamLabEventFact:
-    """选择实际决定规则状态的事件，避免展示另一事件的时间和证据。"""
-
-    # M15：主事实的候选顺序必须与逐事件列表同序（都按 event_position 升序）。
-    # 此前这里按 facts 的原始顺序（即模型输出顺序）遍历，于是"第一个状态与总状态
-    # 相符的事件"取决于模型把哪一条排在前，顶层 report_time/证据可能取自列表中间
-    # 的事件（实测 C04 的 r3：顶层 report_time 取的是位置 3 的事件，而列表首项是
-    # 位置 1）。排序只改变**候选顺序**，不改变判据本身：仍然是取第一个状态与总状态
-    # 相符的事件，找不到才退回首项。
-    rule_facts = tuple(
-        sorted(
-            (item for item in facts if item.rule_id == rule_id),
-            key=lambda item: item.event_position,
-        )
-    )
-    for fact in rule_facts:
-        event_outcome = _single_text_fact_outcome(
-            rule_id=rule_id,
-            fact=fact,
-            projection=projection,
-            failed_semantic_reasons=failed_semantic_reasons,
-        )
-        if event_outcome.status == outcome.status:
-            return fact
-    return rule_facts[0]
+    primary = min((item for _, item in events), key=lambda item: priority.index(item.status))
+    refs = tuple(dict.fromkeys(ref for _, item in events for ref in item.fact_refs))
+    return _TextVerdict(rule_id, primary.status, primary.reason_code, refs, events=events)
 
 
 def _with_result_conflicts(
@@ -2192,49 +2169,24 @@ def _display_facts_for_text_outcome(
     rule_id: str,
     facts: Sequence[ExamLabEventFact],
     projection: ExamLabTextProjection,
-    outcome: _ExamLabOutcome,
-    failed_semantic_reasons: Mapping[int, str] | None = None,
+    outcome: _TextVerdict,
 ) -> Mapping[str, Any] | None:
-    """保留总状态兼容字段，并附加每个检查/检验事件的受控判定明细。"""
-
-    if outcome.status == "technical_error":
+    """仅投影已判定的事件。展示阶段不再执行规则或重新解释语义。"""
+    if outcome.status == "technical_error" or not outcome.events:
         return None
-    primary_fact = _fact_for_outcome_display(
-        rule_id=rule_id,
-        facts=facts,
-        projection=projection,
-        outcome=outcome,
-        failed_semantic_reasons=failed_semantic_reasons,
-    )
-    # 顺序合同：`exam_lab_result_mapping.safe_exam_lab_customer_display_facts`
-    # 的校验要求 event_results 第 N 项的 event_position 恰好等于 N
-    # （`exam_lab_result_mapping.py:427-441`），即物理顺序必须是 1..event_count
-    # 升序。但受控事实抽取的提示词与输出骨架都只要求“每个规则与事件组合各一条”，
-    # 从未要求模型按 event_position 升序输出；解析器也只按集合完整性校验，对顺序
-    # 不敏感。模型因此可能返回完整但乱序的事件（实测 [2,3,1,4] / [2,3,4,1]）。
-    # 这里统一按 event_position 升序投影，与上述顺序合同口径一致；排序是稳定
-    # 排序，只调整顺序，不改变事件内容、数量与任何字段取值。
-    # event_position 出现重号或缺号时，这里**不做静默修补**（不重编号、不补项），
-    # 按原序保留，交由 `exam_lab_result_mapping` 的既有集合完整性校验拒绝。
-    rule_facts = tuple(
-        sorted(
-            (item for item in facts if item.rule_id == rule_id),
-            key=lambda item: item.event_position,
-        )
-    )
-    multi_event = len(rule_facts) > 1
+    if rule_id != outcome.rule_id or tuple(sorted(
+        (fact for fact in facts if fact.rule_id == rule_id),
+        key=lambda item: item.event_position,
+    )) != tuple(fact for fact, _ in outcome.events):
+        raise ValueError("exam lab display evidence mismatch")
+    primary_fact = next(fact for fact, item in outcome.events if item.status == outcome.status)
+    multi_event = len(outcome.events) > 1
     include_event_tech_error = (
         rule_id == "LX0609-06-01-02" and outcome.status == "non_compliant" and multi_event
     )
     event_results: list[dict[str, Any]] = []
     source_document_refs: list[Mapping[str, str]] = []
-    for fact in rule_facts:
-        event_outcome = _single_text_fact_outcome(
-            rule_id=rule_id,
-            fact=fact,
-            projection=projection,
-            failed_semantic_reasons=failed_semantic_reasons,
-        )
+    for fact, event_outcome in outcome.events:
         single = _text_outcome_display_facts(
             rule_id=rule_id,
             status=event_outcome.status,
@@ -3294,7 +3246,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 outcome = evaluate_routine_lab_presence(rule_id=routine_id, sources=routine_rows, source_error=source_error)
             except Exception:
                 outcome = RoutineLabOutcome("technical_error", "executor_exception")
-            decisions.append(routine_lab_decision(routine_id,outcome,evidence_snapshot))
+            decisions.append(
+                routine_lab_decision(
+                    routine_id,
+                    outcome,
+                    evidence_snapshot,
+                    materials=evidence_materials,
+                )
+            )
             if outcome.facts is not None:
                 customer_display_facts.append((routine_id,outcome.facts))
             typed_processed.add(routine_id)
@@ -3441,18 +3400,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
             )
         eligible_rule_ids: list[str] = []
         for rule_id in text_fact_rule_ids:
-            required = _TYPED_RULE_SOURCE_KEYS[rule_id]
-            if rule_id in {"LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05"} and any(
-                loaded_sources[key].state == "present"
-                for key in _TYPED_TRIGGER_SOURCES["exam"] if key in loaded_sources
-            ):
-                required = tuple(key for key in required if key != _ORDER_SOURCE_KEY)
-            if (rule_id in _EXECUTABLE_EXAM_RULE_IDS
-                and "exam_item_report" in loaded_sources
-                and loaded_sources["exam_item_report"].state == "present"
-                and _controlled_trigger_from_rows(
-                    fact_kind="exam", sources=(loaded_sources["exam_item_report"],))):
-                required = tuple(key for key in required if key != "exam_master")
+            required = _required_material_keys(
+                "exam" if rule_id in _EXECUTABLE_EXAM_RULE_IDS else "culture",
+                {key: loaded_sources[key] for key in _TYPED_RULE_SOURCE_KEYS[rule_id]},
+            )
             if any(loaded_sources[key].state == "error" for key in required):
                 emit_typed(rule_id, "technical_error", "source_query_error")
                 typed_processed.add(rule_id)
@@ -3576,7 +3527,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     projection_gap_reason = "course_projection_incomplete"
             lx010_partial_semantic: tuple[dict[int, ExamLabEventFact], tuple[int, ...]] | None = None
             if projection is not None:
-                scope_complete = evidence_materials.permits_absence("daily_course_record")
+                scope_complete = not material_review_active() and evidence_materials.permits_absence("daily_course_record")
                 projection = replace(projection, course_scope_complete=scope_complete)
                 projection_batches = tuple(replace(batch, projection=replace(batch.projection, course_scope_complete=scope_complete)) for batch in projection_batches)
                 semantic_rule_ids: list[str] = []
@@ -3854,6 +3805,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             rule_id="LX0609-06-01-02",
                             facts=all_facts,
                             projection=projection,
+                            decided=det_outcomes,
                         )
                         emit_typed(
                             "LX0609-06-01-02",
@@ -3973,11 +3925,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         )
                         projection = apply_relevance_hints(projection, hints)
             if eligible_rule_ids and projection is not None:
-                # 对报告及病程中可由明确短语直接验证的事实优先使用 Python。
-                # 含混、否定不清或条件性表述仍保留给一次受控 LLM。
+                # 新任务的病程语义统一由既有抽取器处理，不在此用关键词代判。
                 for rule_id in tuple(eligible_rule_ids):
-                    if rule_id == "LX0609-06-01-02":
-                        # 检查原因依赖整段病程语义，不再用关键词提前收口。
+                    if material_review_active() or rule_id == "LX0609-06-01-02":
                         continue
                     fact = _strong_semantic_fact(
                         rule_id=rule_id,

@@ -8,6 +8,7 @@ import re
 from typing import Any, Mapping, Protocol
 
 from ..cache_document_source_adapter import matches_document_diagnoses
+from ..positive_evidence_admission import usable_documents
 from ..decision_model import (
     ApplicabilityState,
     CriterionResult,
@@ -137,10 +138,10 @@ def _differential_text(row: Mapping[str, Any]) -> str:
         or ""
     ).strip()
     if structured:
-        return structured[:_MAX_DIFFERENTIAL_CHARS]
+        return structured
     body = str(row.get("record_content") or row.get("content") or "")
     match = _DIFFERENTIAL_SECTION.search(body)
-    return match.group("body").strip()[:_MAX_DIFFERENTIAL_CHARS] if match else ""
+    return match.group("body").strip() if match else ""
 
 
 def _diagnosis_items(value: Any) -> tuple[str, ...]:
@@ -546,6 +547,18 @@ async def evaluate_rule_077(
         )
 
     first_course_pairs = material_rows["first_course_record"]
+    usable, issue = usable_documents(row for _, row in first_course_pairs)
+    if issue:
+        if not usable:
+            return Rule077Execution(
+                _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code=issue)
+            )
+        first_course_pairs = tuple((ref, row) for ref, row in first_course_pairs if row in usable)
+    # 鉴别是否全部无关需要完整段落，不能仅用长度上限内的前半段作出指控。
+    if any(len(_differential_text(row)) > _MAX_DIFFERENTIAL_CHARS for _, row in first_course_pairs):
+        return Rule077Execution(
+            _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_truncated")
+        )
     # 拆行可能保留一个不含鉴别内容的文书壳。仅在鉴别文书唯一时选择该文书，
     # 同 ID 的章节仍一起读取；不同有效文书不得交叉拼接诊断与鉴别。
     differential_ids = {
@@ -603,7 +616,7 @@ async def evaluate_rule_077(
         )
     child_source = "first_course_record_diagnosis"
     if (
-        (materials.scope(child_source) or {}).get("status") in {"table_missing", "empty_unconfirmed"}
+        (materials.scope(child_source) or {}).get("status") in {"table_missing", "empty_unconfirmed", "empty"}
         and (materials.scope("first_course_record") or {}).get("status") == "available"
         and len(first_course_pairs) == 1
         and matches_document_diagnoses(

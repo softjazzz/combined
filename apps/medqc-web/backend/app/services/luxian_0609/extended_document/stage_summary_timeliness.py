@@ -6,11 +6,13 @@ from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
+from ...material_review_poc import material_review_active
 from ..basic_timeliness_facts import (
     AdmissionAnchorState,
     extract_admission_anchor,
     parse_authoritative_datetime,
 )
+from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from ..source_evidence_reader import authoritative_document_time_value
 
 RULE_ID = "LX0609-10-04-01"
@@ -57,9 +59,9 @@ def _periods(start: datetime, end: datetime, events: Sequence[datetime]) -> tupl
 def evaluate_stage_summary_timeliness(
     *, registration_rows: Sequence[Mapping[str, Any]], admission_rows: Sequence[Mapping[str, Any]],
     document_rows: Mapping[str, Sequence[Mapping[str, Any]]], horizon_rows: Sequence[Mapping[str, Any]],
-    source_error: str = "",
+    source_error: str = "", document_error: str = "",
 ) -> StageSummaryOutcome:
-    """纯判定，不查库、不调用模型、不补当前时间；来源完整性由同一快照证明。"""
+    """先由实际住院区间确定是否需要核对阶段小结，再按周期核对可见文书。"""
     if source_error:
         return _gap(source_error)
     anchor = extract_admission_anchor(registration_rows=registration_rows,
@@ -101,7 +103,14 @@ def evaluate_stage_summary_timeliness(
 
     events: list[tuple[datetime, str, str]] = []
     consumed: dict[tuple[datetime, str, str], Mapping[str, Any]] = {}
-    for source, titles in _TITLES.items():
+    # 即便按最晚可能终点仍不满一个周期，不需要小结、交接班或转科表。
+    short_stay = upper - start <= _PERIOD
+    # 已见独立替代记录可以证明周期达标。读取失败不能反推本周期缺小结。
+    if document_error and not short_stay and not (
+        material_review_active() and document_error == "source_unavailable"
+    ):
+        return _gap(document_error)
+    for source, titles in (() if short_stay else _TITLES.items()):
         # 已知未来材料不参与正文、版本冲突或替代判断；未知时刻仍须校验。
         visible = tuple(
             (row, clock) for row in document_rows.get(source, ())
@@ -118,6 +127,10 @@ def evaluate_stage_summary_timeliness(
             if title not in titles:
                 continue
             if not body:
+                return _gap("required_field_missing")
+            if document_content_integrity_issue(row):
+                return _gap("source_truncated")
+            if document_validity_issue(row):
                 return _gap("required_field_missing")
             if clock is None:
                 return _gap("authoritative_time_missing")
@@ -138,6 +151,8 @@ def evaluate_stage_summary_timeliness(
     high_status, high_missed = _periods(start, upper, [clock for clock, _, _ in events])
     if "data_gap" in {low_status, high_status}:
         return _gap("candidate_scope_incomplete")
+    if document_error and low_status == "non_compliant":
+        return _gap(document_error)
     if low_status == "non_compliant":
         # 整日下界已经缺失的周期不可能被同日较晚的补记抹掉。
         status, missed = low_status, low_missed

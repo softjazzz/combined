@@ -160,11 +160,22 @@ export function resolveBatchJobSummaryCounts(
 
 export function resolveBatchJobDisplayStatus(
   job?: BatchJobPollingState | null,
+  issuesOnly = false,
 ): BatchJobDisplayStatus {
   const normalized = String(job?.status || '')
     .trim()
     .toLowerCase()
   if (normalized === 'failed') {
+    // 医生只需知道已有结果能否查看，不展示补跑、取材、模型等后台状态。
+    if (issuesOnly) {
+      if (isBatchJobPollingActive(job)) {
+        return { label: '执行中', tone: 'info', className: 'is-running' }
+      }
+      if (isBatchJobAutoRetryRecovered(job) || isBatchJobPartialCompleted(job)) {
+        return { label: '查看已返回结果', tone: 'neutral', className: 'is-muted' }
+      }
+      return { label: '本次结果暂不可查看', tone: 'neutral', className: 'is-muted' }
+    }
     if (isBatchJobPollingActive(job)) {
       return { label: '自动补跑中', tone: 'info', className: 'is-running' }
     }
@@ -294,10 +305,12 @@ export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): b
   const executionStatus = String(summary.execution_status || '')
     .trim()
     .toLowerCase()
-  if (executionStatus !== 'partial_failed') {
-    return false
-  }
   const executableResultCount = finiteNonNegativeInt(summary.executable_result_count)
+  if (executionStatus !== 'partial_failed') {
+    // 混合取材失败批次可能没有 execution_status，但必须已有可执行结果。
+    if (executionStatus || !(finiteNonNegativeInt(summary.material_failed_record_count) ?? 0)) return false
+    return (executableResultCount ?? finiteNonNegativeInt(summary.completed_rule_count) ?? 0) > 0
+  }
   if (executableResultCount !== null) {
     return executableResultCount > 0
   }
@@ -363,7 +376,9 @@ export function getBatchJobRetryMessage(job?: BatchJobPollingState | null): stri
     return failure.message
   }
   if (!summary.automatic_failed_rule_retry) {
-    return '任务失败；未返回自动补跑计划，请查看失败原因。'
+    return isBatchJobPartialCompleted(job)
+      ? '未返回自动补跑计划，请查看失败原因。'
+      : '任务失败；未返回自动补跑计划，请查看失败原因。'
   }
   const retry = asRecord(summary.automatic_failed_rule_retry)
   const status = String(retry.status || '')
@@ -375,12 +390,15 @@ export function getBatchJobRetryMessage(job?: BatchJobPollingState | null): stri
       : '系统正在自动补跑失败项，已保存的结果不会被覆盖。'
   }
   if (status === 'planned') {
+    if (isBatchJobPartialCompleted(job)) return '失败项补跑计划尚未进入执行队列，已保存的结果不会被覆盖。'
     return '失败项补跑计划尚未进入执行队列，任务仍为失败状态；已保存的结果不会被覆盖，请查看失败原因。'
   }
   if (status === 'enqueue_failed') {
+    if (isBatchJobPartialCompleted(job)) return '失败项自动补跑未能进入执行队列，请查看失败原因。'
     return '失败项自动补跑未能进入执行队列，任务仍为失败状态；已保存的结果不会被覆盖，请查看失败原因。'
   }
   if (status === 'interrupted') {
+    if (isBatchJobPartialCompleted(job)) return '自动补跑已中断，已保存结果保留，请查看失败原因。'
     return '自动补跑已中断，已保存结果保留；任务仍为失败状态，请查看失败原因。'
   }
   if (status === 'exhausted') return '自动补跑次数已用尽，剩余失败项尚未恢复，请查看失败原因。'

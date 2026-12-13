@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review_poc import material_review_active, reviewing_material
 
 from datetime import date, datetime, timedelta
 import re
@@ -25,6 +25,8 @@ from ..evidence_material import (
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..key_antimicrobial_catalog import key_antimicrobials_in_order
+from ..medication_course import medication_course_rows
+from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from ..prophylactic_antimicrobial_duration import is_local_route_drug_order
 from ..source_evidence_reader import authoritative_document_time_value
 from .antimicrobial_action_extraction import (
@@ -703,39 +705,24 @@ def _antimicrobial_document_refs(
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
     selected_rows: Sequence[Mapping[str, Any]],
+    sources: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> tuple[str, ...]:
-    """仅把执行器实际消费的抗菌药行映射为同快照、逐文书引用。
-
-    选择结果必须在允许来源中唯一命中；重复或无法定位时返回空集。调用方会把
-    “已消费却不能精确坐标化”交给 Binding 判为技术错误，绝不回退为整类文书或
-    投影内部 ``source_document_refs``。未消费任何文书的否定结论则另行使用受控
-    的源级判定锚点，不能与前一种技术失败混淆。
-    """
-
-    allowed_sources = (
-        "inpat_drug_order",
-        "first_course_record",
-        "transfer_in_record",
-        "daily_course_record",
-        "senior_course_record",
-        "consultation_record",
-        "surgery_record",
-        "anesthesia_record",
-    )
+    """只在实际消费行所属的来源内核对引用，避免跨表副本引起歧义。"""
+    if not selected_rows:
+        return ()
+    owners = {id(row): source for source, rows in sources.items() for row in rows}
+    verified = {}
     refs: list[str] = []
-    for selected_row in selected_rows:
-        matches: list[str] = []
-        for source_key in allowed_sources:
+    for row in selected_rows:
+        source = owners.get(id(row))
+        if source is None:
+            return ()
+        if source not in verified:
             try:
-                document_rows = materials.document_rows(source_key, snapshot=snapshot)
+                verified[source] = materials.document_rows(source, snapshot=snapshot)
             except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-                # 未消费该来源时，它的不可用不应抹掉另一来源已精确定位的文书。
-                continue
-            matches.extend(
-                reference
-                for reference, material_row in document_rows
-                if material_row == selected_row
-            )
+                return ()
+        matches = [ref for ref, original in verified[source] if original == row]
         if len(matches) != 1:
             return ()
         refs.append(matches[0])
@@ -834,6 +821,8 @@ async def execute_antimicrobial_family(
         else ((), "")
     )
 
+    # 055 以可用病程证明评价。单独缺一种病程来源不能否定另一种来源的实质评价。
+    effect_courses = medication_course_rows(daily_rows, senior_rows) if "LX0609-05-01-03" in selected_set else ()
     antimicrobial_order_reason_extraction = None
     special_approval_extraction = None
     antimicrobial_effect_extraction = None
@@ -843,12 +832,13 @@ async def execute_antimicrobial_family(
     order_reason_cache: dict[str, Any] = {}
 
     async def special_approval_outcome(
+        effective_orders: Sequence[Mapping[str, Any]],
     ) -> tuple[str, str, Mapping[str, Any] | None, tuple[Mapping[str, Any], ...]]:
         """058 医嘱驱动：特殊级药物首次使用 → 专家身份候选会诊/查房 → 模型确认同意使用。"""
 
         nonlocal special_approval_extraction
         resolution = derive_antimicrobial_use_events(
-            _exclude_unperformed_antimicrobial_orders(_antimicrobial_orders(drug_order_rows), (*daily_rows, *senior_rows, *consultation_rows))[0],
+            effective_orders,
             _special_antimicrobial_names_in,
             exclusions_checked=True,
         )
@@ -871,7 +861,9 @@ async def execute_antimicrobial_family(
                 # 专家身份是结构事实：感染科副主任医师及以上署名、电子感染科会诊落款、
                 # ICU高年资抗菌药权限会诊或专家会诊/查房标记；
                 # 是否“同意使用该药”交给模型判定，不再用肯定/否定正则。
-                if text and _has_authorized_special_antimicrobial_expert(text):
+                if (text and not document_validity_issue(row)
+                        and not document_content_integrity_issue(row, texts=(text,))
+                        and _has_authorized_special_antimicrobial_expert(text)):
                     documents.append(WindowDocument(
                         f"D{len(documents) + 1}", source_key, row, _lx0609_058_row_time(row), text,
                     ))
@@ -948,6 +940,9 @@ async def execute_antimicrobial_family(
         elif consultation_error or senior_error:
             final_state, reason_code = "data_gap", consultation_error or senior_error
         elif late or mature_missing:
+            if material_review_active():
+                # 仅见晚会诊或未见会诊，均不足以证明当时未获批准。
+                return "data_gap", "candidate_scope_incomplete" if late else "source_empty", None, tuple(evidence)
             final_state, reason_code = "non_compliant", "requirement_violated" if late else "required_document_missing"
         elif antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None:
             return "data_gap", antimicrobial_horizon_error or "authoritative_time_missing", None, tuple(evidence)
@@ -1069,6 +1064,7 @@ async def execute_antimicrobial_family(
                 # 转入记录是转科后首份病程性文书，其诊疗计划记载抗菌药使用及理由（1019 C10）。
                 (*first_course_rows, *transfer_in_rows, *daily_rows, *senior_rows)
                 if rule_id in {"LX0609-05-01-02", "LX0609-05-01-05"}
+                else effect_courses if rule_id == "LX0609-05-01-03"
                 else (*daily_rows, *senior_rows)
             )
             selected_antimicrobial_evidence_rows: list[Mapping[str, Any]] = list(
@@ -1077,6 +1073,8 @@ async def execute_antimicrobial_family(
             source_error = drug_order_error or (
                 "" if rule_id in {"LX0609-05-01-04", "LX0609-05-01-06"} else daily_error or senior_error
             )
+            if rule_id == "LX0609-05-01-03" and effect_courses and not drug_order_error:
+                source_error = ""
             if rule_id in {"LX0609-05-01-02", "LX0609-05-01-05"}:
                 source_error = source_error or first_course_error or transfer_in_error
             if source_error:
@@ -1357,7 +1355,12 @@ async def execute_antimicrobial_family(
                     unmatched_names = list(dict.fromkeys(unmatched_effect_names))
                     # 已有药物确定缺评价（有权威时间、窗口内无评价）时直接判不合规，不因其他药物
                     # 评价不确定而降为资料不足；与054“缺失优先于不明”一致（2026-10-23，C08）。
-                    can_infer_missing = not reviewing_material(rule_id) and daily_scope_complete
+                    can_infer_missing = (
+                        not reviewing_material(rule_id) and daily_scope_complete
+                        and evidence_materials.permits_absence("senior_course_record")
+                        and not (daily_error or senior_error)
+                        and len(course_rows) == len(daily_rows) + len(senior_rows)
+                    )
                     confirmed_missing = bool(unmatched_names) and not has_untimed_match and can_infer_missing
                     if has_unresolved_unknown and not confirmed_missing:
                         final_state, reason_code = (
@@ -1493,13 +1496,24 @@ async def execute_antimicrobial_family(
                         final_state, reason_code = "data_gap", "authoritative_time_conflict"
                     else:
                         complete = any(value <= first_order for value in specimen_times)
-                        final_state = "compliant" if complete else "non_compliant"
-                        reason_code = "requirement_satisfied" if complete else "requirement_violated"
-                        display.append((rule_id, {
-                            "verification_kind": "key_antimicrobial_specimen_check",
-                            "key_drug_count": len(key_drugs),
-                            "specimen_before_first_order": complete,
-                        }))
+                        # 056 的结论依赖具体重点药和采样时间，不能只保留药品表级引用。
+                        selected_antimicrobial_evidence_rows.extend(special_orders)
+                        selected_antimicrobial_evidence_rows.extend(pathogen_rows)
+                        selected_antimicrobial_evidence_rows.extend(
+                            row for row in pathogen_items if _clean(row.get("test_id")) in matched_pathogen_test_ids
+                        )
+                        if not complete and material_review_active():
+                            # 本次未见更早采样，保留已见检验与用药引用，不能断言未送检。
+                            final_state = "data_gap"
+                            reason_code = "candidate_scope_incomplete" if pathogen_rows else "source_empty"
+                        else:
+                            final_state = "compliant" if complete else "non_compliant"
+                            reason_code = "requirement_satisfied" if complete else "requirement_violated"
+                            display.append((rule_id, {
+                                "verification_kind": "key_antimicrobial_specimen_check",
+                                "key_drug_count": len(key_drugs),
+                                "specimen_before_first_order": complete,
+                            }))
             elif rule_id == "LX0609-05-01-05":
                 outcome = await order_reason_outcome(rule_id)
                 final_state, reason_code = outcome[0], outcome[1]
@@ -1507,7 +1521,7 @@ async def execute_antimicrobial_family(
                     display.append((rule_id, outcome[2]))
                 selected_antimicrobial_evidence_rows.extend(outcome[3])
             elif rule_id == "LX0609-05-01-06":
-                outcome = await special_approval_outcome()
+                outcome = await special_approval_outcome(rule_antimicrobial_orders)
                 final_state, reason_code = outcome[0], outcome[1]
                 if outcome[2] is not None:
                     display.append((rule_id, outcome[2]))
@@ -1536,6 +1550,18 @@ async def execute_antimicrobial_family(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
                 selected_rows=selected_antimicrobial_evidence_rows,
+                sources={
+                    "inpat_drug_order": drug_order_rows,
+                    "first_course_record": first_course_rows,
+                    "transfer_in_record": transfer_in_rows,
+                    "daily_course_record": daily_rows,
+                    "senior_course_record": senior_rows,
+                    "consultation_record": consultation_rows,
+                    "surgery_record": surgery_record_rows,
+                    "anesthesia_record": anesthesia_record_rows,
+                    "labtest_master": lab_master_rows,
+                    "labtest_item_report": lab_item_rows,
+                },
             )
             has_selected_antimicrobial_evidence = bool(
                 selected_antimicrobial_evidence_rows

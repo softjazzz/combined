@@ -17,7 +17,6 @@ from .decision_reducer import (
     reduce_luxian_0609_rule_decision,
 )
 from .evidence_material import (
-    EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
 )
@@ -66,60 +65,47 @@ def _allowed_source_keys(rule_id: str) -> frozenset[str]:
     )
 
 
-def _allowed_snapshot_refs(
-    *, rule_id: str, snapshot: Luxian0609EvidenceSnapshot
-) -> frozenset[str]:
-    allowed_sources = _allowed_source_keys(rule_id)
-    return frozenset(
-        {
-            *(
-                fact.fact_id
-                for fact in snapshot.facts
-                if fact.source_key in allowed_sources
-            ),
-            *(
-                observation.snapshot_ref.removeprefix("sha256:")
-                for observation in snapshot.observations
-                if observation.source_key in allowed_sources
-            ),
-        }
-    )
-
-
-def _allowed_material_document_refs(
+def _bound_source_refs(
     *,
-    rule_id: str,
+    decision,
     snapshot: Luxian0609EvidenceSnapshot,
-    evidence_materials: Luxian0609EvidenceMaterialStore | None,
-    candidate_refs: frozenset[str],
-    document_rows_cache: dict[str, tuple[tuple[str, object], ...] | None],
-) -> frozenset[str]:
-    """仅为疑似文书引用验证规则允许来源的请求内材料。"""
-
-    if (
-        not candidate_refs.intersection(snapshot.document_refs)
-        or not isinstance(evidence_materials, Luxian0609EvidenceMaterialStore)
-    ):
-        return frozenset()
-    allowed: set[str] = set()
-    for source_key in _allowed_source_keys(rule_id):
-        if not evidence_materials.has_source(source_key):
+    materials: Luxian0609EvidenceMaterialStore | None,
+    document_cache: dict[str, frozenset[str]] | None = None,
+) -> dict[str, str]:
+    """按已引用的事实、观察和文书定位来源；绑定与交付共用，备选来源不自动算作依赖。"""
+    allowed = _allowed_source_keys(decision.rule_id)
+    refs = frozenset(decision.fact_refs)
+    bound = {
+        fact.fact_id: fact.source_key
+        for fact in snapshot.facts
+        if fact.fact_id in refs and fact.source_key in allowed
+    }
+    bound.update({
+        ref: obs.source_key
+        for obs in snapshot.observations
+        if (ref := obs.snapshot_ref.removeprefix("sha256:")) in refs and obs.source_key in allowed
+    })
+    documents = refs.intersection(snapshot.document_refs)
+    if not documents:
+        return bound
+    # 来源摘要或裸快照中的文书编号不能代替对原始文书归属的验证。
+    for ref in documents:
+        bound.pop(ref, None)
+    if not isinstance(materials, Luxian0609EvidenceMaterialStore):
+        return bound
+    indexed = materials.source_keys_for_document_refs(documents, snapshot=snapshot)
+    cache = document_cache if document_cache is not None else {}
+    for key in allowed if indexed is None else allowed.intersection(indexed):
+        if not materials.has_source(key):
             continue
-        document_rows = document_rows_cache.get(source_key)
-        if document_rows is None and source_key not in document_rows_cache:
+        if key not in cache:
             try:
-                document_rows = tuple(
-                    evidence_materials.document_rows(source_key, snapshot=snapshot)
-                )
-            except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated, TypeError, ValueError):
-                document_rows_cache[source_key] = None
-                continue
-            document_rows_cache[source_key] = document_rows
-        if document_rows is not None:
-            allowed.update(document_ref for document_ref, _ in document_rows)
-            if candidate_refs.issubset(allowed):
-                break
-    return frozenset(allowed)
+                cache[key] = frozenset(ref for ref, _ in materials.document_rows(key, snapshot=snapshot))
+            except (EvidenceMaterialUnavailable, TypeError, ValueError):
+                cache[key] = frozenset()
+        for ref in documents.intersection(cache[key]):
+            bound[ref] = key
+    return bound
 
 
 def _requires_evidence_ref(decision: RuleDecision) -> bool:
@@ -263,26 +249,15 @@ def bind_and_reduce_luxian_0609_rule_decisions(
     )
 
     reduced: list[ReducedRuleDecision] = []
-    document_rows_cache: dict[str, tuple[tuple[str, object], ...] | None] = {}
+    document_cache: dict[str, frozenset[str]] = {}
     for decision in decisions:
-        allowed_refs = _allowed_snapshot_refs(
-            rule_id=decision.rule_id,
-            snapshot=snapshot,
+        bound_refs = _bound_source_refs(
+            decision=decision, snapshot=snapshot, materials=evidence_materials,
+            document_cache=document_cache,
         )
-        candidate_document_refs = frozenset(decision.fact_refs).difference(allowed_refs)
-        if candidate_document_refs:
-            allowed_refs = allowed_refs.union(
-                _allowed_material_document_refs(
-                    rule_id=decision.rule_id,
-                    snapshot=snapshot,
-                    evidence_materials=evidence_materials,
-                    candidate_refs=candidate_document_refs,
-                    document_rows_cache=document_rows_cache,
-                )
-            )
         snapshot_binding_valid = (
             decision.snapshot_hash == snapshot.snapshot_hash
-            and set(decision.fact_refs).issubset(allowed_refs)
+            and set(decision.fact_refs).issubset(bound_refs)
             and (not _requires_evidence_ref(decision) or bool(decision.fact_refs))
             and set(decision.positive_document_refs).issubset(snapshot.document_refs)
         )
@@ -300,33 +275,25 @@ def bind_and_reduce_luxian_0609_rule_decisions(
             )
         else:
             from ..automatic_material_scope import guard_decision
-            # 规则白名单包含备选来源；仅因未消费的备选表缺失，不能改判实际结论。
-            allowed_keys = _allowed_source_keys(decision.rule_id)
-            consumed_keys = set()
-            for observation in snapshot.observations:
-                if observation.source_key in allowed_keys and observation.snapshot_ref.removeprefix("sha256:") in decision.fact_refs:
-                    consumed_keys.add(observation.source_key)
-            for fact in snapshot.facts:
-                if fact.source_key in allowed_keys and fact.fact_id in decision.fact_refs:
-                    consumed_keys.add(fact.source_key)
-            # 文书引用已在上面的绑定阶段验证并缓存；来源引用无需扫描材料。
-            # 不重读失败材料，避免把既有技术错误变成未捕获异常。
-            for source_key, rows in document_rows_cache.items():
-                if source_key in allowed_keys and rows is not None:
-                    if any(ref in candidate_document_refs for ref, _ in rows):
-                        consumed_keys.add(source_key)
+            from ..material_review_poc import material_review_active
             from .applicability_receipt import guard_not_applicable_sources
-            bound = guard_not_applicable_sources(
-                decision, snapshot=snapshot, materials=evidence_materials,
-                source_keys=consumed_keys,
-            )
-            bound = guard_decision(
-                bound,
-                consumed_keys or allowed_keys,
-                consumed_observations=tuple(
-                    item for item in snapshot.observations if item.source_key in consumed_keys
-                ),
-            )
+
+            consumed_keys = frozenset(bound_refs.values())
+            # 不适用和其余结论互斥，每次只检查一个分支，避免改写具体缺口。
+            if decision.applicability is ApplicabilityState.NOT_APPLICABLE:
+                bound = guard_not_applicable_sources(
+                    decision, snapshot=snapshot, materials=evidence_materials,
+                    source_keys=consumed_keys,
+                )
+            else:
+                legacy_fallback = not consumed_keys and not material_review_active()
+                bound = guard_decision(
+                    decision, _allowed_source_keys(decision.rule_id) if legacy_fallback else consumed_keys,
+                    materials=evidence_materials,
+                    consumed_observations=tuple(
+                        item for item in snapshot.observations if item.source_key in consumed_keys
+                    ),
+                )
         try:
             reduced.append(reduce_luxian_0609_rule_decision(bound))
         except (TypeError, ValueError):

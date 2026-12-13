@@ -12,6 +12,7 @@ from time import perf_counter
 from typing import Any, Literal, Mapping, NoReturn, Protocol, Sequence
 
 from ...llm_observability import safe_status_for_exception
+from ...qc_execution_errors import safe_model_output_reason
 from ..llm_prompt_privacy import (
     classify_luxian_0609_llm_call_failure,
     describe_luxian_0609_llm_parse_failure,
@@ -958,7 +959,7 @@ async def _extract_discharge_approval_once(
                        describe_luxian_0609_llm_parse_failure(error, response))
         return DischargeApprovalExtraction(
             "technical_error",
-            "model_invalid_output",
+            safe_model_output_reason(response),
             llm_call_count=1,
             prompt_tokens=usage_values[0],
             completion_tokens=usage_values[1],
@@ -972,7 +973,7 @@ async def _extract_discharge_approval_once(
                        describe_luxian_0609_llm_parse_failure(error, response))
         return DischargeApprovalExtraction(
             "technical_error",
-            "model_invalid_output",
+            safe_model_output_reason(response),
             llm_call_count=1,
             prompt_tokens=usage_values[0],
             completion_tokens=usage_values[1],

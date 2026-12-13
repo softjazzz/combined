@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from ..automatic_material_scope import source_scope
+from ..material_review_poc import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
@@ -43,7 +43,7 @@ from .source_evidence_reader import (
     read_luxian_0609_native_source_rows,
     read_luxian_0609_runtime_source_rows,
 )
-from .surgery_applicability import resolve_surgery_applicability
+from .surgery_applicability import resolve_surgery_applicability, surgery_document_issue, surgery_performance_issue
 from .surgery_event_association import group_surgery_rows_by_start
 from .surgery_record_coverage import definitely_uncovered_surgery_rows, surgery_event_time
 from .prophylactic_antimicrobial_duration import (
@@ -1090,8 +1090,8 @@ def _typed_003_decision(
 
     if set(observations) != set(source_keys):
         return decision("technical_error", "snapshot_mismatch")
-    ordered = tuple(observations[key] for key in source_keys)
-    if any(item.query_state.value == "error" for item in ordered):
+    observed = material_review_active()
+    if observations["surgery_record"].query_state.value == "error":
         return decision("technical_error", "source_query_error")
     surgery_observation = observations["surgery_record"]
     if surgery_observation.query_state.value == "unavailable":
@@ -1105,8 +1105,14 @@ def _typed_003_decision(
     except EvidenceMaterialUnavailable:
         return decision("technical_error", "snapshot_mismatch")
 
+    # 有正式记录时只用原始记录及用于台次核对的麻醉记录。申请、医嘱和截止日仅用于无记录分支。
+    support_keys = ("anesthesia_record",) if surgery_rows else source_keys[1:]
+    if observed and surgery_rows and (issue := surgery_document_issue(surgery_rows)):
+        return decision("data_gap", issue)
     support_rows: dict[str, tuple[Mapping[str, Any], ...]] = {}
-    for source_key in source_keys[1:]:
+    for source_key in support_keys:
+        if observations[source_key].query_state.value == "error":
+            return decision("technical_error", "source_query_error")
         observation = observations[source_key]
         if observation.query_state.value == "unavailable":
             support_rows[source_key] = ()
@@ -1122,6 +1128,8 @@ def _typed_003_decision(
             return decision("technical_error", "snapshot_mismatch")
 
     if not surgery_rows:
+        if observed:
+            return decision("data_gap", "source_empty")
         # 唯一原始麻醉记录明确记载本次手术起止时间时，继续核对缺记录的
         # 24 小时时限。缺失型结论保留全部来源完整性引用，不走独立阳性豁免。
         anesthesia_rows = support_rows["anesthesia_record"]
@@ -1228,7 +1236,13 @@ def _typed_003_decision(
     fallback_resolved = False
     explicit_end_issue = False
     conflicting_end_fields = False
+    observed_issue = ""
     for row in surgery_rows:
+        if observed and (issue := surgery_performance_issue(row)):
+            # 一台存疑不能抹去另一份独立可证的超时，亦不能为整组推导合规。
+            observed_issue = observed_issue or issue
+            incomplete_performed_row = True
+            continue
         surgery_end_time, end_issue = _timeliness_surgery_end("surgery_record", row)
         record_time = _authoritative_record_time(authoritative_document_time_value(row))
         if end_issue:
@@ -1270,13 +1284,13 @@ def _typed_003_decision(
             )
         )
 
-    mr_end_times = record_times = ()
+
     # 源合同已将 anesthesia_record 列为 003 的判定资料。只有唯一手术记录
     # 与唯一麻醉记录的结构化/明确标注开始时间完全相同时，才允许用麻醉记录
     # 中明确标注的手术结束时间补齐锚点，避免跨手术串用。
     anesthesia_rows = support_rows["anesthesia_record"]
     anesthesia_association_failed = False
-    if not intervals and not explicit_end_issue and len(surgery_rows) == len(anesthesia_rows) == 1:
+    if not observed_issue and not intervals and not explicit_end_issue and len(surgery_rows) == len(anesthesia_rows) == 1:
         surgery_begin_time = _authoritative_surgery_begin_time(surgery_rows[0])
         anesthesia_begin_time, anesthesia_end_time, anesthesia_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
         if anesthesia_issue == "authoritative_time_conflict":
@@ -1372,6 +1386,8 @@ def _typed_003_decision(
             document_refs,
             positive_document_refs=document_refs,
         )
+    if observed_issue:
+        return decision("data_gap", observed_issue)
     if intervals and (not incomplete_performed_row or fallback_resolved):
         # 麻醉原文须通过既有实施协议；同一开始时刻只算一个已确认事件。
         confirmed_events: dict[datetime, datetime] = {}
@@ -1441,22 +1457,12 @@ def _typed_003_decision(
         }
         if source_document_id:
             display_facts["source_document_id"] = source_document_id
-        # 达标仍需覆盖已知台次。有读取异常时沿用全部来源校验，只排除正常读完的空备选来源。
-        optional_observations = tuple(observations[key] for key in support_rows)
-        confirmed_source_refs = refs
-        if document_refs and all(
-            item.query_state.value in {"available", "empty"}
-            and item.completeness is SourceCompleteness.COMPLETE
-            and (source_scope(item.source_key) or {}).get("status") not in {"table_missing", "columns_missing"}
-            for item in optional_observations
-        ):
-            empty_refs = {
-                item.snapshot_ref.removeprefix("sha256:")
-                for item in optional_observations
-                if item.query_state.value == "empty"
-                and (source_scope(item.source_key) or {}).get("status") == "empty_unconfirmed"
-            }
-            confirmed_source_refs = tuple(ref for ref in refs if ref not in empty_refs)
+        # 仅绑定核对过的正式文书和用于补充时点或核对台次的麻醉资料。
+        confirmed_source_refs = tuple(
+            observations[key].snapshot_ref.removeprefix("sha256:")
+            for key in ("surgery_record", "anesthesia_record")
+            if key == "surgery_record" or anesthesia_rows
+        )
         return decision(
             "compliant",
             "requirement_within_threshold",

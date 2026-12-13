@@ -8,6 +8,9 @@ import {
   getBatchJobRetryMessage,
   isBatchJobAutoRetryRecovered,
   isBatchJobPollingActive,
+  isBatchJobPartialCompleted,
+  resolveBatchJobDisplayStatus,
+  resolveBatchJobSummaryCounts,
 } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
 
 import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
@@ -46,6 +49,7 @@ export type BatchJobPresentation = {
   completedRecordCount: number
   recordText: string
   recordProgressText: string
+  savedResultCount: number
   resultCount: number
   expectedResultCount: number
   resultCountText: string
@@ -64,7 +68,7 @@ export type BatchJobPresentation = {
 }
 
 export type BatchJobPresentationOptions = {
-  /** 仅收窄实时结论轮播，不改变任务统计、进度或持久结果。 */
+  /** 只向医生展示确定问题，不修改底层任务记录。 */
   confirmedResultsOnly?: boolean
 }
 
@@ -381,25 +385,11 @@ function resolveIssueSummaryText(job: SichuanBatchJob): string {
 }
 
 export function getBatchJobStatusText(status?: string | null): string {
-  const normalized = String(status || '')
-    .trim()
-    .toLowerCase()
-  if (normalized === 'completed') return '已完成'
-  if (normalized === 'running') return '执行中'
-  if (normalized === 'queued') return '排队中'
-  if (normalized === 'failed') return '执行失败'
-  if (normalized === 'canceled') return '已取消'
-  return '状态待返回'
+  return resolveBatchJobDisplayStatus({ status }).label
 }
 
 export function getBatchJobStatusClass(status?: string | null): string {
-  const normalized = String(status || '')
-    .trim()
-    .toLowerCase()
-  if (normalized === 'completed') return 'is-success'
-  if (normalized === 'failed') return 'is-danger'
-  if (normalized === 'running' || normalized === 'queued') return 'is-running'
-  return 'is-muted'
+  return resolveBatchJobDisplayStatus({ status }).className
 }
 
 export function formatBatchJobDateTime(value?: string | Date | null): string {
@@ -427,9 +417,8 @@ export function buildBatchJobPresentation(
   const effectiveCompletedRecordCount = autoRetryRecovered
     ? Math.min(recordCount, completedRecordCount + recoveredRecordCount)
     : completedRecordCount
-  const processedRecordCount = persistedCount(
-    progress.processed_records ?? asRecord(summary.progress).processed_records,
-  )
+  const counts = resolveBatchJobSummaryCounts(job)
+  const processedRecordCount = counts.processedRecords
   const recordProgressCount = Math.min(
     recordCount,
     Math.max(completedRecordCount, processedRecordCount ?? completedRecordCount),
@@ -446,13 +435,16 @@ export function buildBatchJobPresentation(
     (total, value) => total + numeric(value),
     0,
   )
-  const resultCount =
-    persistedCount(summary.completed_rule_count) ??
+  const savedResultCount =
+    counts.completedRuleCount ??
     (resultCountFromStatuses > 0
       ? resultCountFromStatuses
       : numeric(summary.total_results || job.items?.length))
-  const expectedResultCount =
-    recordCount > 0 && customerRuleCount > 0 ? recordCount * customerRuleCount : 0
+  const { executableResultCount, confirmedIssueCount } = counts
+  const resultCount = executableResultCount ?? savedResultCount
+  const expectedResultCount = executableResultCount !== null
+    ? counts.expectedExecutableRuleCount ?? 0
+    : recordCount * customerRuleCount
   const directProgress = numeric(summary.progress_percent || progress.progress_percent)
   const streamRuleIndex = numeric(progress.rule_index)
   const streamRuleCount = numeric(progress.rule_count)
@@ -467,12 +459,10 @@ export function buildBatchJobPresentation(
             ? Math.min(100, Math.round((resultCount / expectedResultCount) * 100))
             : 0
 
-  const executionRuleCount = numeric(summary.execution_rule_count || job.execution_rule_count)
-  const executableResultCount = persistedCount(summary.executable_result_count)
-  const confirmedIssueCount = persistedCount(summary.confirmed_issue_count)
-  const materialFailedRecordCount = persistedCount(summary.material_failed_record_count)
-  const partialRecordCount = persistedCount(summary.partial_record_count)
-  const completeRecordCount = persistedCount(summary.complete_record_count) ?? completedRecordCount
+  const executionRuleCount = counts.executionRuleCount ?? 0
+  const materialFailedRecordCount = counts.materialFailedRecords
+  const partialRecordCount = counts.partialRecords
+  const completeRecordCount = counts.completeRecords ?? completedRecordCount
   const hasExecutableSplit =
     executionRuleCount > 0 &&
     customerRuleCount > executionRuleCount &&
@@ -492,12 +482,8 @@ export function buildBatchJobPresentation(
       (retryMaterialAttemptedCount > 0 || (materialFailedRecordCount ?? 0) > 0),
   )
 
-  const partialFailure =
-    normalizedStatus === 'failed' &&
-    !autoRetryRecovered &&
-    (summary.execution_status === 'partial_failed' ||
-      ((materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0))
-  const failedRuleCount = numeric(summary.failed_rule_count)
+  const partialFailure = isBatchJobPartialCompleted(job)
+  const failedRuleCount = counts.failedRuleCount ?? 0
   const retryMaterialFailureText =
     normalizedStatus === 'failed' &&
     !autoRetryRecovered &&
@@ -513,23 +499,12 @@ export function buildBatchJobPresentation(
         : (materialFailedRecordCount ?? 0) > 0 && (executableResultCount ?? resultCount) > 0
           ? `${materialFailedRecordCount} 份病历取材失败${failedRuleCount > 0 ? `，另有 ${failedRuleCount} 项规则执行未完成` : ''}，已完成的 ${executableResultCount ?? resultCount} 项结果仍可查看。`
           : partialFailure
-            ? `${failedRuleCount} 项质控执行未完成，已完成的 ${numeric(summary.completed_rule_count)} 条结果仍可查看。`
+            ? `${failedRuleCount} 项质控执行未完成，已完成的 ${resultCount} 条结果仍可查看。`
             : failedRuleCount > 0
               ? `${failedRuleCount} 项质控执行未完成，本次未形成可交付的判定。`
               : `${materialFailedRecordCount} 份病历取材失败，本次未形成可交付的判定。`
       : ''
-  const statusLabel = automaticRetrying
-    ? '自动补跑中'
-    : autoRetryRecovered
-      ? '已完成（已补跑）'
-      : partialFailure
-        ? '部分执行失败'
-        : getBatchJobStatusText(job.status)
-  const statusClass = automaticRetrying
-    ? 'is-running'
-    : autoRetryRecovered
-      ? 'is-success'
-      : getBatchJobStatusClass(job.status)
+  const { label: statusLabel, className: statusClass } = resolveBatchJobDisplayStatus(job, options.confirmedResultsOnly)
   const ruleSetText = String(
     job.rule_set_name || summary.rule_set_name || job.rule_name || '质控任务',
   )
@@ -579,8 +554,7 @@ export function buildBatchJobPresentation(
             : `病历进度：已完成 ${Math.min(completedRecordCount, recordCount)} / ${recordCount} 份`
       : '病历进度：未返回'
   const resultCountText = resultCount > 0 ? `${resultCount} 条结果` : '结果数待返回'
-  const expectedExecutableCount =
-    hasExecutableSplit && recordCount > 0 ? recordCount * executionRuleCount : 0
+  const expectedExecutableCount = expectedResultCount
   const resultProgressBase =
     isRunning && (hasExecutableSplit ? (executableResultCount ?? 0) : resultCount) <= 0
       ? '结果回写：等待结果'
@@ -630,6 +604,7 @@ export function buildBatchJobPresentation(
     phaseText = `规则执行中，当前进度 ${progressPercent}%。`
   } else if (normalizedStatus === 'running') phaseText = '病历准备完成，正在执行规则。'
 
+  if (options.confirmedResultsOnly && normalizedStatus === 'failed') phaseText = statusLabel
   const attentionChips = statusChips.filter((chip) => ATTENTION_STATUSES.has(chip.key))
   let overviewText = '暂无结果摘要'
   if (automaticRetrying || autoRetryRecovered) overviewText = retryMessage
@@ -663,6 +638,7 @@ export function buildBatchJobPresentation(
     recordText,
     recordProgressText,
     resultCount,
+    savedResultCount,
     expectedResultCount,
     resultCountText,
     resultProgressText,
@@ -672,7 +648,7 @@ export function buildBatchJobPresentation(
     diagnosticRuleFailureCount,
     retryMaterialFailureText,
     liveResultLines: resolveLiveResultLines(job, options),
-    liveExecutionPhase: resolveLiveExecutionPhase(job),
+    liveExecutionPhase: options.confirmedResultsOnly ? null : resolveLiveExecutionPhase(job),
     overviewText,
     issueSummaryText: resolveIssueSummaryText(job),
     createdText: formatBatchJobDateTime(job.created_at),

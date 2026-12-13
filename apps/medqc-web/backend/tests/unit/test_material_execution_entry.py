@@ -39,6 +39,7 @@ async def test_material_case_scope_isolated_at_both_production_entries(bundle):
 
 @pytest.mark.parametrize("source, fields", [
     ("crisis_value_record", {"document_status": "已作废", "disposition_time": "2026-06-01 12:00:00"}),
+    ("labtest_master", {"sample_datetime": "2026-06-01 09:30:00"}),
     ("exam_item_report", {"exam_no": "R1", "item_id": "I1", "order_id": "O1"}),
     ("labtest_item_report", {"report_status": "撤回", "result_status": "已撤回", "document_status": "已作废"}),
 ])

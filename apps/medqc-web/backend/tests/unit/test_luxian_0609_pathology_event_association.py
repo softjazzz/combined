@@ -29,9 +29,12 @@ def _rows():
     }
 
 
-async def _run(rows, rule_id, client=None):
+async def _run(rows, rule_id, client=None, *, unavailable=()):
     def reader(**kwargs):
         key = kwargs["source_key"]
+        if key in unavailable:
+            from app.services.luxian_0609.source_evidence_reader import SourceEvidenceUnavailable
+            raise SourceEvidenceUnavailable("合成缺表")
         return SnapshotSourceRows.create(source_key=key, rows=rows.get(key, []), truncated=False, limit_rows=500)
 
     session = build_luxian_0609_evidence_read_session(
@@ -256,3 +259,73 @@ async def test_019_without_surgery_record_checks_daily_course(course, expected):
         {"source": "surgery_record", "state": "empty"},
         {"source": "daily_course_record", "state": "present"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_sampling_uses_available_surgery_even_without_unused_daily_source():
+    final = await _run(_rows(), SAMPLING, unavailable=("daily_course_record",))
+    assert final["status"] == "compliant"
+    assert _documents(final) >= {"surgery-A", "report-A"}
+    assert final["customer_display_facts"]["checked_target_sources"] == [
+        {"source": "surgery_record", "state": "present"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("documented", [True, False])
+async def test_result_uses_senior_without_claiming_unreadable_surgery_was_checked(documented):
+    rows = _rows()
+    rows["senior_course_record"] = rows.pop("daily_course_record")
+    final = await _run(rows, RESULT, None if documented else _scripted("not_documented"),
+                       unavailable=("surgery_record", "daily_course_record"))
+    assert final["status"] == ("compliant" if documented else "data_gap")
+    if documented:
+        assert final["customer_display_facts"]["checked_target_sources"] == [
+            {"source": "senior_course_record", "state": "present"},
+        ]
+        assert "手术记录" not in final["findings"]
+        assert "查房记录" in final["findings"]
+        assert "course-A" in _documents(final)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", [SAMPLING, RESULT])
+async def test_conflicting_pathology_key_cannot_prove_association(rule_id):
+    rows = _rows()
+    rows["pathology_exam_master"][0]["pathology_id"] = "master-key"
+    rows["pathology_exam_report"][0]["pathology_id"] = "other-key"
+    final = await _run(rows, rule_id)
+    assert final["status"] == "data_gap"
+    assert final["_llm_call_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", [SAMPLING, RESULT])
+async def test_void_pathology_report_cannot_trigger_documentation_check(rule_id):
+    rows = _rows()
+    rows["pathology_exam_report"][0]["document_status"] = "作废"
+    final = await _run(rows, rule_id)
+    assert final["status"] == "data_gap"
+    assert final["_llm_call_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", [SAMPLING, RESULT])
+async def test_material_review_not_documented_is_not_clinical_omission(rule_id):
+    from app.services.material_review_poc import material_review
+
+    with material_review():
+        final = await _run(_rows(), rule_id, _scripted("not_documented"))
+    assert final["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_material_review_does_not_pair_pathology_by_row_count():
+    from app.services.material_review_poc import material_review
+
+    rows = _rows()
+    del rows["pathology_exam_report"][0]["pathology_exam_id"]
+    with material_review():
+        final = await _run(rows, SAMPLING)
+    assert final["status"] == "data_gap"
+    assert final["_llm_call_count"] == 0

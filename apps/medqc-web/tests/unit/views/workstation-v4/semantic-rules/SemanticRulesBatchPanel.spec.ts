@@ -125,7 +125,7 @@ describe('SemanticRulesBatchPanel', () => {
 
     const buttonTexts = wrapper.findAll('button').map((node) => node.text())
     expect(buttonTexts).toContain('重试失败项')
-    expect(wrapper.text()).toContain('部分执行失败')
+    expect(wrapper.text()).toContain('质控部分完成')
     expect(buttonTexts).toContain('停止')
     expect(buttonTexts).toContain('重试')
 

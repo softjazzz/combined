@@ -1,0 +1,123 @@
+"""用真实检查检验入口、保存信封和合成材料校验事件归属。"""
+
+import pytest
+
+from app.services.material_review_poc import material_review
+
+from test_qc_poc_material_to_verdict import CT, GAP, OK, ORDER, exercise, imaging_rows
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("protocol", [False, True])
+async def test_composite_exam_key_does_not_hide_mri_order(protocol):
+    rows = imaging_rows()
+    for source in ("exam_master", "exam_item_report"):
+        rows[source][0]["exam_id"] = "O1^O2"
+    rows[ORDER].append(dict(order_id="O2", order_name="腰椎MRI", order_status="已完成"))
+    result = (await exercise((CT,), rows, protocol=protocol))[CT]
+    assert result["status"] == GAP
+    events = result["customer_display_facts"]["event_results"]
+    assert any(e.get("report_result") and e.get("event_name") == "胸部CT" for e in events)
+    assert any(e.get("event_name") == "腰椎MRI" and not e.get("report_result") for e in events)
+
+
+@pytest.mark.parametrize("number", ["R2", ""])
+async def test_independent_reports_sharing_exam_id_do_not_mix_findings(number):
+    rows = imaging_rows()
+    reports = rows["exam_item_report"]
+    reports.append(dict(reports[0], exam_name="头颅CT", exam_no=number, document_id="R2", exam_conclusion="头颅异常"))
+    result = (await exercise((CT,), rows))[CT]
+    assert result["status"] == GAP
+    events = result["customer_display_facts"]["event_results"]
+    assert len(events) == 2
+    assert all(e["issue_kind"] == "association_unresolved" for e in events)
+    assert {e["event_name"]: e["report_result"].rstrip("。") for e in events} == {
+        "胸部CT": "右肺上叶结节", "头颅CT": "头颅异常",
+    }
+
+
+async def test_pct_and_film_are_not_imaging_orders():
+    rows = imaging_rows()
+    rows[ORDER].extend(dict(order_id=k, order_name=name, order_status="执行")
+                       for k, name in (("P", "降钙素原（PCT）测定"), ("F", "CT胶片/介入胶片")))
+    result = (await exercise((CT,), rows))[CT]
+    assert result["status"] == OK
+    assert len(result["customer_display_facts"]["event_results"]) == 1
+
+
+@pytest.mark.parametrize("name", ["头颈CTA", "颅脑MR平扫", "头颈MRA"])
+async def test_imaging_alias_keeps_order_without_report(name):
+    rows = {ORDER: [dict(order_id="O1", order_name=name, order_status="执行")]}
+    result = (await exercise((CT,), rows))[CT]
+    assert result["status"] == GAP
+    events = result["customer_display_facts"]["event_results"]
+    assert [(e["event_name"], e["issue_kind"]) for e in events] == [(name, "execution_unconfirmed")]
+
+
+async def test_conflicting_master_site_cannot_be_confirmed_by_modality_only():
+    rows = imaging_rows()
+    rows["exam_item_report"][0].update(exam_name="头颅CT", exam_conclusion="头颅异常")
+    result = (await exercise((CT,), rows))[CT]
+    assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
+
+
+async def test_report_summary_redacts_identity_before_rendering():
+    rows = imaging_rows()
+    rows["exam_item_report"][0]["exam_conclusion"] = "患者姓名：张测试，手机：13800138000，右肺结节。"
+    result = (await exercise((CT,), rows))[CT]
+    for text in (str(result["customer_display_facts"]), result["findings"]):
+        assert "张测试" not in text and "13800138000" not in text
+        assert "右肺结节" in text
+
+
+@pytest.mark.parametrize("status", ["已撤回", "草稿", "未发布", "待报"])
+async def test_nonfinal_exam_result_cannot_be_overridden_by_published_document(status):
+    rows = imaging_rows()
+    rows["exam_item_report"][0]["exam_result_status"] = status
+    result = (await exercise((CT,), rows))[CT]
+    assert result["status"] == GAP
+    assert "report_present" not in str(result["customer_display_facts"])
+
+
+async def test_course_event_is_evaluated_once_before_display(monkeypatch):
+    from app.services.luxian_0609 import native_exam_lab_execution as executor
+    from test_luxian_0609_exam_lab_event_order_contract import _display
+    original = executor._single_text_fact_outcome
+    calls = []
+
+    def count(**kwargs):
+        calls.append(kwargs["fact"].event_position)
+        return original(**kwargs)
+
+    monkeypatch.setattr(executor, "_single_text_fact_outcome", count)
+    with material_review():
+        shown = _display(positions=(2, 1))
+    assert calls == [1, 2]
+    assert [e["event_position"] for e in shown["event_results"]] == calls
+
+
+async def test_seen_culture_report_survives_unknown_scope():
+    from test_lx0609_handbook_truncation_reason_code import _culture_rows, _run_rule_end_to_end
+    with material_review():
+        _, result = await _run_rule_end_to_end(
+            "LX0609-06-03-02", rows_by_source=_culture_rows(1), can_judge=False,
+        )
+    assert result["status"] == OK, result["reason_code"]
+    assert result["customer_display_facts"]["event_count"] == 1
+
+
+@pytest.mark.parametrize("rule", ["LX0609-06-03-05", "LX0609-06-03-06"])
+async def test_routine_lab_direct_panel_and_no_panel(rule):
+    from test_luxian_0609_routine_lab_presence import START, final_result, timedelta
+    from test_luxian_0609_death_record_timeliness import saved_roundtrip
+
+    with material_review():
+        present = await final_result(rule)
+        missing = await final_result(rule, data={
+            "inpat_registration": [{"admission_datetime": START}],
+            "inpat_registration.discharge_horizon": [{"discharge_datetime": START + timedelta(hours=72)}],
+        })
+    assert saved_roundtrip(present)["status"] == OK
+    assert saved_roundtrip(missing)["status"] == GAP
+    assert missing["reason_code"] == "source_empty"

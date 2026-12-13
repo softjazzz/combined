@@ -9,12 +9,16 @@ const mocks = vi.hoisted(() => ({
   exportSichuanWorkspaceBatchJob: vi.fn(),
   getSichuanWorkspaceBatchJob: vi.fn(),
   confirmedResultsOnly: false,
+  managerCounts: false,
 }))
 
 vi.mock('@/composables/useQcResultVisibility', async () => {
   const { ref: vueRef } = await import('vue')
   return {
-    useQcResultVisibility: () => ({ confirmedResultsOnly: vueRef(mocks.confirmedResultsOnly) }),
+    useQcResultVisibility: () => ({
+      confirmedResultsOnly: vueRef(mocks.confirmedResultsOnly),
+      showAuthorizedIncompleteCounts: vueRef(mocks.managerCounts),
+    }),
   }
 })
 
@@ -62,6 +66,55 @@ describe('RecordPoolQcTaskStatusBar', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.confirmedResultsOnly = false
+    mocks.managerCounts = false
+  })
+
+  it.each([false, true])('三例部分完成不把 93 个暂停占位算作正式结果，医生视图 %s', (doctor) => {
+    mocks.confirmedResultsOnly = doctor
+    const current = job({
+      status: 'failed',
+      total_records: 3,
+      success_count: 1,
+      failed_count: 2,
+      customer_rule_count: 83,
+      execution_rule_count: 52,
+      summary: {
+        total_records: 3,
+        success_count: 1,
+        failed_count: 2,
+        issue_records: 0,
+        compliant_records: 0,
+        total_tokens: 0,
+        total_processing_time: 0,
+        execution_status: 'partial_failed',
+        complete_record_count: 1,
+        partial_record_count: 2,
+        completed_rule_count: 247,
+        customer_rule_count: 83,
+        execution_rule_count: 52,
+        processed_rule_count: 83,
+        executable_result_count: 154,
+        failed_rule_count: 2,
+        confirmed_issue_count: 0,
+        automatic_failed_rule_retry: { status: 'not_retryable', should_retry: false },
+      },
+    })
+    const wrapper = mount(RecordPoolQcTaskStatusBar, {
+      props: { job: current, autoPoll: false },
+    })
+    const text = wrapper.text()
+    expect(text).not.toMatch(/247|83|任务失败|未返回自动补跑计划|全部通过/u)
+    expect(text).toContain('确定问题 0 条')
+    if (doctor) {
+      expect(text).toContain('查看已返回结果')
+      expect(text).not.toMatch(/154|失败|未完成|补跑|待核/u)
+    } else {
+      expect(text).toContain('质控部分完成')
+      expect(text).toContain('已返回 154 个规则项，2 项未完成')
+      expect(text).toContain('正式启用 52 条，应返回 156 项')
+      expect(text).toContain('后台判定本次失败不适合自动补跑')
+    }
+    wrapper.unmount()
   })
 
   it('completed task downloads the exact batch HTML instead of current filters', async () => {
@@ -556,6 +609,7 @@ it('已停止但已有完成病历时保留查看本次质控结果入口', () =
 
 it('94 份部分完成场景统一标题与底部说明为 74/20/22，保留详情与查看本次质控结果入口', async () => {
   mocks.confirmedResultsOnly = true
+  mocks.managerCounts = true
   const partialBatch = job({
     id: 'batch-94-partial',
     status: 'failed',
@@ -611,6 +665,7 @@ it('94 份部分完成场景统一标题与底部说明为 74/20/22，保留详�
 
 it('全批无结果走原有失败提示，整批成功走原有完成提示', () => {
   mocks.confirmedResultsOnly = true
+  mocks.managerCounts = true
   const allFailed = mount(RecordPoolQcTaskStatusBar, {
     props: {
       autoPoll: false,

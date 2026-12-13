@@ -862,6 +862,8 @@ def build_exam_lab_rule_decision(
             "course_record_time_unproven": "document_completion_time_missing",
         }
         preserved_gap_reasons = {
+            "candidate_scope_incomplete",
+            "source_empty",
             "source_readiness_unproven",
             "source_truncated",
             "semantic_extraction_unresolved",

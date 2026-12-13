@@ -8,6 +8,7 @@ from typing import Any
 from .decision_reducer import ReducedRuleDecision
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
+from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .source_evidence_reader import authoritative_document_time_value
 from .source_registry import resolve_luxian_0609_customer_document_type
 
@@ -624,7 +625,20 @@ def enrich_customer_evidence(
                 "字段级依据" if source_type == "presurg_discussion" else "文书级依据"
             )
         enriched_rows.append(evidence)
-    return enriched_rows
+    return [redact_evidence_excerpt(row) for row in enriched_rows]
+
+
+def redact_evidence_excerpt(row: Any) -> Any:
+    """显示、保存和旧摘要读回使用同一脱敏方式，不修改原始证据或文书定位。"""
+    if not isinstance(row, Mapping) or not isinstance(row.get("evidence_excerpt"), str):
+        return row
+    masked = redact_luxian_0609_patient_privacy(row["evidence_excerpt"])
+    return {**row, "evidence_excerpt": masked}
+
+
+def _matches_excerpt(expected: str, actual: str) -> bool:
+    # 保留旧摘要的原文精确匹配。仅对冻结原文脱敏，不能放宽待验证摘录。
+    return bool(expected) and actual in (expected, redact_luxian_0609_patient_privacy(expected))
 
 
 def trace_customer_evidence(
@@ -669,7 +683,7 @@ def trace_customer_evidence(
         span = re.fullmatch(r"record_content_span_([0-9]{1,5})_([0-9]{1,5})", field_path)
         if span and source_type in {"daily_course_record", "senior_course_record"}:
             expected = _approval_excerpt(row, int(span[1]), int(span[2]))
-            return "verified_field_excerpt" if expected and expected == excerpt else "excerpt_mismatch"
+            return "verified_field_excerpt" if _matches_excerpt(expected, excerpt) else "excerpt_mismatch"
         candidates: list[str] = []
         if source_type == "presurg_discussion":
             candidates.append(_discussion_excerpt(row, field_path=field_path)[1])
@@ -685,10 +699,10 @@ def trace_customer_evidence(
                 value = schema.get(field_path.removeprefix("v2_schema.")) if isinstance(schema, Mapping) else None
             field_excerpt = _text(value)[:300]
             candidates.append(field_excerpt or "参与人员字段为空或未取得")
-        return "verified_field_excerpt" if excerpt in candidates else "excerpt_mismatch"
+        return "verified_field_excerpt" if any(_matches_excerpt(value, excerpt) for value in candidates) else "excerpt_mismatch"
     if kind == "文书级依据":
         expected = (
             _discussion_excerpt(row)[1] if source_type == "presurg_discussion" else _excerpt(row)[1]
         )
-        return "verified_document_excerpt" if expected and excerpt == expected else "excerpt_mismatch"
+        return "verified_document_excerpt" if _matches_excerpt(expected, excerpt) else "excerpt_mismatch"
     return "excerpt_mismatch"

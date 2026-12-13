@@ -4,7 +4,7 @@
     class="qc-task-status"
     :class="[
       presentation?.statusClass,
-      presentation?.normalizedStatus ? `is-${presentation.normalizedStatus}` : 'is-unknown',
+      { 'is-canceled': presentation?.normalizedStatus === 'canceled' },
       presentation?.isRunning ? 'is-expanded' : 'is-collapsed',
       { 'is-compact': isCompactActive },
     ]"
@@ -53,7 +53,7 @@
             >
               停止质控
             </a-button>
-            <a-dropdown v-if="task.status === 'completed' && !task.read_only" placement="topRight">
+            <a-dropdown v-if="!confirmedResultsOnly && task.status === 'completed' && !task.read_only" placement="topRight">
               <a-button size="small" data-testid="qc-task-more-actions"> 更多 </a-button>
               <template #overlay>
                 <a-menu>
@@ -131,7 +131,7 @@
                     : presentation.liveExecutionPhase?.text || '正在准备首份结果'
               }}
             </strong>
-            <span>{{ presentation.resultProgressText }}</span>
+            <span v-if="!confirmedResultsOnly">{{ presentation.resultProgressText }}</span>
           </div>
 
           <div
@@ -189,18 +189,21 @@
                 presentation?.isRunning ? 'qc-task-running-summary' : 'qc-task-settled-summary'
               "
             >
-              <span>{{ presentation?.recordProgressText }}</span>
-              <span>{{ presentation?.resultProgressText }}</span>
-              <span>{{ presentation?.scopeText }}</span>
+              <span v-if="confirmedResultsOnly">{{ presentation?.recordText }}</span>
+              <template v-else>
+                <span>{{ presentation?.recordProgressText }}</span>
+                <span>{{ presentation?.resultProgressText }}</span>
+                <span>{{ presentation?.scopeText }}</span>
+              </template>
               <span
-                v-if="presentation?.retryMaterialFailureText"
+                v-if="!confirmedResultsOnly && presentation?.retryMaterialFailureText"
                 class="qc-task-status__diagnostic-warning"
                 data-testid="qc-task-retry-material-failure"
               >
                 {{ presentation.retryMaterialFailureText }}
               </span>
               <span
-                v-if="presentation?.diagnosticRuleFailureCount"
+                v-if="!confirmedResultsOnly && presentation?.diagnosticRuleFailureCount"
                 class="qc-task-status__diagnostic-warning"
                 data-testid="qc-task-diagnostic-warning"
               >
@@ -293,10 +296,12 @@ const attentionStatusKeys = new Set([
   'not_executed',
 ])
 const attentionStatusChips = computed(() =>
-  (presentation.value?.statusChips || []).filter((chip) => attentionStatusKeys.has(chip.key)),
+  (presentation.value?.statusChips || []).filter((chip) =>
+    confirmedResultsOnly.value ? chip.key === 'non_compliant' : attentionStatusKeys.has(chip.key),
+  ),
 )
 const neutralStatusChips = computed(() =>
-  (presentation.value?.statusChips || []).filter((chip) => !attentionStatusKeys.has(chip.key)),
+  confirmedResultsOnly.value ? [] : (presentation.value?.statusChips || []).filter((chip) => !attentionStatusKeys.has(chip.key)),
 )
 const liveResultIndex = ref(0)
 let liveResultTimer: ReturnType<typeof setInterval> | null = null
@@ -350,8 +355,17 @@ onBeforeUnmount(stopLiveResultRotation)
   box-shadow: 0 8px 22px rgba(37, 99, 235, 0.08);
 }
 
-.qc-task-status.is-failed {
+.qc-task-status.is-danger {
   border-color: rgba(239, 68, 68, 0.25);
+}
+
+.qc-task-status.is-warning {
+  border-color: rgba(217, 119, 6, 0.3);
+}
+
+.is-warning .qc-task-status__badge {
+  background: #fffbeb;
+  color: #92400e;
 }
 
 .qc-task-status.is-canceled {
@@ -441,7 +455,7 @@ onBeforeUnmount(stopLiveResultRotation)
   box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.1);
 }
 
-.is-failed .qc-task-status__indicator {
+.is-danger .qc-task-status__indicator {
   background: #ef4444;
   box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.1);
 }
@@ -500,7 +514,7 @@ onBeforeUnmount(stopLiveResultRotation)
   color: #047857;
 }
 
-.is-failed .qc-task-status__badge {
+.is-danger .qc-task-status__badge {
   background: rgba(239, 68, 68, 0.08);
   color: #dc2626;
 }

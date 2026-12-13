@@ -523,6 +523,40 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     wrapper.unmount()
   }, 20_000)
 
+  it('医生点开部分完成病例时只显示确定问题，不能看到诊断细节或把空结果当合规', async () => {
+    mocks.auth.user.roles = ['doctor']
+    mocks.auth.userRoles = ['doctor']
+    const jobId = 'syn-job-94-doctor'
+    mocks.getBatchJob.mockResolvedValue({ success: true, data: buildPartial94Job(jobId) })
+    mocks.getRecordIdentities.mockResolvedValue({ success: true, data: { items: buildSyntheticIdentities(94) } })
+    mocks.getRecordResult.mockImplementation(async (reqJobId: string, reqRecordRef: string) => ({
+      success: true,
+      data: {
+        ...buildSyntheticCaseResult(reqJobId, reqRecordRef, {
+          enabledCount: 50,
+          pausedCount: 31,
+          confirmedIssues: 0,
+          failedRules: [],
+        }),
+        is_complete: false,
+        execution_status: 'partial_failed',
+        failed_rule_count: 2,
+        failed_rule_ids: ['LX0609-08-02-02', 'LX0609-08-02-01'],
+        items: [],
+      },
+    }))
+    const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
+    await wrapper.get('[data-testid="record-review-scope-all"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="record-review-record-93"]').trigger('click')
+    await flushPromises()
+    expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(93))
+    expect(wrapper.text()).toContain('本次结果暂不可查看')
+    expect(wrapper.text()).not.toMatch(/失败|模型|补跑|占位|已保存|正式启用|客户质控点：|待核实|全部通过|全部合规|未完成|本次未发现已确认的质控问题/u)
+    expect(wrapper.find('[data-testid="record-review-failed-rules"]').exists()).toBe(false)
+    wrapper.unmount()
+  }, 20_000)
+
   it('对照：演示受限账号（仅展示确定问题）也能看到全部 94 份入口并读回零确定问题完整病例', async () => {
     mocks.auth.user = {
       id: 'demo-manager',

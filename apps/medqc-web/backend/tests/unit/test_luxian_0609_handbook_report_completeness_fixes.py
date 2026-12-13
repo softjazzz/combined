@@ -302,11 +302,10 @@ async def test_06_01_03_s4c_executed_mri_order_without_report_blocks_compliance(
     assert (reduced.final_state.value, reduced.reason_code) == ("data_gap", "target_report_missing")
     assert (final["status"], final["reason_code"]) == ("data_gap", "target_report_missing")
     facts = final["customer_display_facts"]
-    assert facts["event_count"] == 3
+    assert facts["event_count"] == 2
     assert [(ev["event_status"], ev["issue_kind"]) for ev in facts["event_results"]] == [
         ("compliant", "report_present"),
         ("data_gap", "report_missing"),
-        ("data_gap", "source_scope_incomplete"),
     ]
     assert "均找到" not in final["findings"]
     assert "头颅MRI平扫" in final["findings"]
@@ -390,11 +389,10 @@ async def test_06_01_03_two_matched_events_without_master_deduped_by_order_id() 
         unavailable_sources=frozenset({"exam_master"}),
     )
     assert (reduced.final_state.value, reduced.reason_code) == ("data_gap", "source_unavailable")
-    assert final["customer_display_facts"]["event_count"] == 3
+    assert final["customer_display_facts"]["event_count"] == 2
     assert [(ev["event_status"], ev["issue_kind"]) for ev in final["customer_display_facts"]["event_results"]] == [
         ("compliant", "report_present"),
         ("compliant", "report_present"),
-        ("data_gap", "source_scope_incomplete"),
     ]
     assert "均找到" not in final["findings"]
     assert "本次材料中已见 2 份CT/MRI正式报告" in final["findings"]
@@ -467,7 +465,6 @@ async def test_06_01_03_existing_protections_and_cancelled_or_scheduled_orders()
         assert [(ev["event_status"], ev["issue_kind"]) for ev in event_results] == [
             ("compliant", "report_present"),
             ("not_applicable", "no_performed_event"),
-            ("data_gap", "source_scope_incomplete"),
         ]
         assert "本次材料中已见 1 份胸部CT平扫正式报告" in f_ok["findings"]
         assert "均找到" not in f_ok["findings"]
@@ -664,7 +661,7 @@ async def test_06_01_03_normal_capture_entry_multi_detail_multi_exam_and_unprove
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """从正常业务取材入口验证：
-    1. 生产 CDM 形态（exam_master 缺失，报告未批准投影 order_id）不猜配，保留已有正式报告与医嘱关联未确认两项事实；
+    1. 生产 CDM 形态（exam_master 缺失，报告无 order_id）不猜配，保留已有正式报告与医嘱关联未确认两项事实；
     2. 经获准 exam_master.order_id 关联时，一检查多明细只生成 1 个目标事件；一单多检查不误并，保留关联失败；
     3. 正常取材下增删无关彩超报告且源表含 carried_datetime，不把执行或 carried_datetime 误判为已完成。
     """
@@ -947,19 +944,26 @@ async def test_06_01_03_normal_capture_entry_multi_detail_multi_exam_and_unprove
         "report_status": "已审核",
     }
 
-    # 1. 正常取材 + 缺 exam_master：报告未获准投影 order_id，不按名称/日期猜配，保留已有正式报告与医嘱关联未确认两项事实
+    # 1. 正常取材 + 缺 exam_master：报告无 order_id，不按名称/日期猜配，保留已有正式报告与医嘱关联未确认两项事实
     r_no_key, f_no_key = await _run_via_normal_capture(
         orders=(mri_done_order,),
-        reports=(mri_detail_1, mri_detail_2),
+        reports=(dict(mri_detail_1, order_id=None), dict(mri_detail_2, order_id=None)),
         masters=None,
     )
     assert (r_no_key.final_state.value, r_no_key.reason_code) == ("data_gap", "association_failed")
     assert [(ev["event_status"], ev["issue_kind"]) for ev in f_no_key["customer_display_facts"]["event_results"]] == [
         ("compliant", "report_present"),
         ("data_gap", "association_unresolved"),
-        ("data_gap", "source_scope_incomplete"),
     ]
     assert "均找到" not in f_no_key["findings"]
+
+    # 显式医嘱键已投影时可以直接核对单项，不补推整次执行清单。
+    linked, linked_facts = await _run_via_normal_capture(
+        orders=(mri_done_order,), reports=(mri_detail_1, mri_detail_2), masters=None,
+    )
+    assert (linked.final_state.value, linked.reason_code) == ("data_gap", "source_unavailable")
+    assert linked_facts["customer_display_facts"]["event_count"] == 1
+    assert linked_facts["customer_display_facts"]["event_results"][0]["issue_kind"] == "report_present"
 
     # 2. 正常取材 + 获准 exam_master.order_id：一检查多明细（2 条报告明细）合并为 1 个唯一关联目标事件
     r_multi_detail, f_multi_detail = await _run_via_normal_capture(
@@ -1264,7 +1268,7 @@ async def test_06_01_03_same_modality_unlinked_ct_order_not_swallowed_by_ct_repo
         ("data_gap", "execution_unconfirmed"),
     ]
     if not master_present:
-        expected_events.append(("data_gap", "source_scope_incomplete"))
+        assert not final["customer_display_facts"]["review_scope_complete"]
     assert [(ev["event_status"], ev["issue_kind"]) for ev in event_results] == expected_events
     assert "均找到" not in final["findings"]
     assert "1次" not in final["findings"]

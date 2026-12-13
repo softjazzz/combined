@@ -2044,7 +2044,10 @@ export function useSemanticRulesBatchResultDrawerController(
   })
 
   const batchJobSummaryCounts = computed(() => resolveBatchJobSummaryCounts(props.batchJobDetail))
-  const batchJobDisplayStatus = computed(() => resolveBatchJobDisplayStatus(props.batchJobDetail))
+  const issuesOnly = computed(() => confirmedResultsOnly.value && !showAuthorizedIncompleteCounts?.value)
+  const batchJobDisplayStatus = computed(() =>
+    resolveBatchJobDisplayStatus(props.batchJobDetail, issuesOnly.value),
+  )
 
   const luxianStatusDistribution = computed(() => {
     const counts = new Map<string, number>()
@@ -2160,11 +2163,13 @@ export function useSemanticRulesBatchResultDrawerController(
     const displayStatus = batchJobDisplayStatus.value
     const useDerivedStatus =
       normalized === 'failed' &&
-      (isBatchJobPartialCompleted(detail) ||
+      (issuesOnly.value ||
+        isBatchJobPartialCompleted(detail) ||
         isBatchJobAutoRetryRecovered(detail) ||
         isBatchJobPollingActive(detail))
     return {
       title: resultReviewOverviewTitle.value,
+      issuesOnly: issuesOnly.value,
       confirmedResultsOnly: confirmedResultsOnly.value,
       statusClass: useDerivedStatus
         ? displayStatus.className
@@ -2554,6 +2559,15 @@ export function useSemanticRulesBatchResultDrawerController(
         pulse: true,
       }
     }
+    if (issuesOnly.value && status === 'failed') {
+      return {
+        tone: automaticRetrying ? 'running' : 'warning',
+        title: batchJobDisplayStatus.value.label,
+        description: '',
+        meta: [],
+        pulse: automaticRetrying,
+      }
+    }
     if (automaticRetrying) {
       return {
         tone: 'running',
@@ -2640,7 +2654,7 @@ export function useSemanticRulesBatchResultDrawerController(
         return {
           tone: 'warning',
           title: '质控部分完成',
-          description: getBatchJobPartialCompletionMessage(detail),
+          description: [getBatchJobPartialCompletionMessage(detail), getBatchJobRetryMessage(detail)].join(' '),
           meta,
           pulse: false,
         }
@@ -2676,6 +2690,7 @@ export function useSemanticRulesBatchResultDrawerController(
   })
 
   const partialFailureItems = computed(() => {
+    if (confirmedResultsOnly.value) return []
     const detail = props.batchJobDetail
     if (
       String(detail?.status || '')
@@ -2699,13 +2714,7 @@ export function useSemanticRulesBatchResultDrawerController(
     }
   })
 
-  const failedRuleRetryMessage = computed(() => {
-    const detail = props.batchJobDetail
-    if (isBatchJobPartialCompleted(detail) && !detail?.summary?.automatic_failed_rule_retry) {
-      return '未返回自动补跑计划，请查看失败原因。'
-    }
-    return getBatchJobRetryMessage(detail)
-  })
+  const failedRuleRetryMessage = computed(() => getBatchJobRetryMessage(props.batchJobDetail))
 
   const primarySummaryCards = computed(() => {
     const summary = props.batchJobDetail?.summary

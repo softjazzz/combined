@@ -3306,6 +3306,7 @@ async def test_typed_027_follow_up_plan_satisfies_baseline_without_treatment(
         (None, "alive_discharge", "data_gap", "association_failed"),
         (None, "empty", "data_gap", "source_unavailable"),
         (None, "shell", "data_gap", "source_readiness_unproven"),
+        (None, "void", "data_gap", "source_readiness_unproven"),
         (None, "truncated", "data_gap", "source_unavailable"),
         (None, "error", "technical_error", "source_query_error"),
     ),
@@ -3325,6 +3326,7 @@ async def test_typed_027_auto_scope_requires_affirmative_source_proof(
         ),
         "death_record": {
             "present": confirmed_death,
+            "void": ({"record_content": "经抢救无效后死亡。", "document_status": "已作废"},),
             "time_only": ({"death_datetime": "2026-06-01 12:00:00", "record_content": ""},),
             "same_time_with_offset": ({
                 "death_datetime": "2026-06-01 12:00:00",

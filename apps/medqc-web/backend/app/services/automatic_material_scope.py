@@ -1,20 +1,13 @@
 """CDM 自动取材的来源范围；查询成功不等于上游临床材料完整。"""
 
-from app.services.material_review_poc import reviewing_material
+from app.services.material_review_poc import material_review_active, reviewing_material
 
 from dataclasses import replace
 
 from . import case_material_snapshot as material
 
 PROTOCOL = "cdm-auto-v1"
-GAPS = frozenset({"table_missing", "columns_missing", "empty_unconfirmed"})
-SPECIFIC_DATA_GAPS = frozenset({
-    "source_unavailable", "source_truncated", "authoritative_time_missing",
-    "authoritative_report_time_missing", "authoritative_time_conflict",
-    "document_completion_time_missing", "association_failed", "linkage_unresolved",
-    "semantic_extraction_unresolved",
-})
-UNSUPPLIED_SOURCE_STATES = frozenset({"table_missing", "columns_missing", "not_supplied"})
+GAPS = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "not_supplied"})
 EVIDENCE_FIRST_PILOT_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
 
 
@@ -100,123 +93,100 @@ def describe_source(columns, rows, status="structure_ready"):
     }
 
 
-def guard_decision(decision, source_keys, *, consumed_observations=()):
-    """仅新自动快照参与；绑定已通过后，相关缺口转待核，不掩盖技术失败。"""
-    from .luxian_0609.decision_model import (
-        ApplicabilityState,
-        EvidenceState,
-        QcDirection,
-    )
+def bound_scope(source_key, materials):
+    """只读判定所用的冻结来源；兼容未把来源状态保存在材料仓的旧入口。"""
+    value = materials.scope(source_key) if materials is not None else None
+    return value if value is not None else source_scope(source_key)
 
-    if (
-        decision.applicability is ApplicabilityState.ERROR
-        or decision.evidence_state is EvidenceState.TECHNICAL_ERROR
-    ):
-        return decision
-    if uses_observed_material(decision.rule_id):
-        if any(item.query_state.value == "error" for item in consumed_observations):
-            return replace(
-                decision,
-                applicability=ApplicabilityState.ERROR,
-                evidence_state=EvidenceState.TECHNICAL_ERROR,
-                qc_direction=QcDirection.UNKNOWN,
-                reason_code="source_query_error",
-                criterion_results=(),
-                positive_document_refs=(),
-                confidence=None,
-                evaluator_version="cdm-auto-scope-v1",
-            )
-        if any(item.completeness.value == "truncated" for item in consumed_observations):
-            return replace(
-                decision,
-                applicability=ApplicabilityState.UNKNOWN,
-                evidence_state=EvidenceState.DATA_GAP,
-                qc_direction=QcDirection.UNKNOWN,
-                reason_code="source_truncated",
-                criterion_results=(),
-                positive_document_refs=(),
-                affirmative_applicability=False,
-                confidence=None,
-                evaluator_version="cdm-auto-scope-v1",
-            )
-        return decision
-    scoped_sources = [
-        (key, scope)
-        for key in source_keys
-        if (scope := source_scope(key)) is not None
-    ]
-    if not scoped_sources:
-        return decision
-    scopes = [scope for _, scope in scoped_sources]
-    if decision.evidence_state is EvidenceState.DATA_GAP and decision.reason_code in SPECIFIC_DATA_GAPS:
-        if any(item.query_state.value == "error" for item in consumed_observations):
-            return replace(
-                decision, applicability=ApplicabilityState.ERROR,
-                evidence_state=EvidenceState.TECHNICAL_ERROR, qc_direction=QcDirection.UNKNOWN,
-                reason_code="source_query_error", criterion_results=(), positive_document_refs=(),
-                confidence=None, evaluator_version="cdm-auto-scope-v1",
-            )
-        if any(item.query_state.value == "unavailable" for item in consumed_observations):
-            return replace(decision, reason_code="source_unavailable")
-        if any(item.completeness.value == "truncated" for item in consumed_observations):
-            return replace(decision, reason_code="source_truncated")
-        if decision.reason_code in {"source_unavailable", "source_truncated"} or all(
-            scope["status"] not in UNSUPPLIED_SOURCE_STATES for scope in scopes
-        ):
-            return decision
-    if decision.qc_direction is QcDirection.DEFECT and decision.positive_document_refs:
-        return decision  # Binding 已验证为本轮真实文书引用，owner 明确声明独立证明。
-    # 正文空仍可能有该规则需要的结构化字段；是否缺少必要正文由 owner 判断。
-    gap = any(scope["status"] in GAPS for scope in scopes)
-    if decision.evidence_state is EvidenceState.DATA_GAP:
-        gap = gap or any(scope["status"] == "not_supplied" for scope in scopes)
-    if decision.affirmative_applicability:
-        from .luxian_0609.applicability_receipt import AFFIRMATIVE_SCOPE_STATES
 
-        gap = any(scope["status"] not in AFFIRMATIVE_SCOPE_STATES for scope in scopes)
-    # 通用 DEFECT 合同不能证明是否包含“没找到”推断；覆盖未知时保守交待核。
-    # 明确数值/时间超阈值仍须依赖材料齐全；其余独立规则照常交付。
-    absence_dependent = not decision.affirmative_applicability and decision.reason_code in {
-        "required_document_missing",
-        "trigger_absent_complete",
-        "performed_event_absent",
-        "requirement_violated",
-        "defect_proven",
+def guard_decision(decision, source_keys, *, consumed_observations=(), materials=None):
+    """只处理实际引用的读取失败及缺证。规则的具体待核原因优先于通用来源提示。"""
+    from .luxian_0609.decision_model import ApplicabilityState, EvidenceState, QcDirection
+
+    if (decision.applicability is ApplicabilityState.ERROR
+            or decision.evidence_state is EvidenceState.TECHNICAL_ERROR):
+        return decision
+
+    observed = uses_observed_material(decision.rule_id)
+    scopes = {
+        key: scope for key in source_keys
+        if (scope := bound_scope(key, materials)) is not None
     }
-    unknown_coverage = any(
-        not scope.get("can_judge_clinical_absence", False) for scope in scopes
-    )
-    # 01-02-01 超时缺陷依赖“未漏取更早首次病程”，须由首次病程自身覆盖状态把关，
-    # 不扩大到其余超阈值规则，也不要求入院锚点来源具备判缺覆盖。
-    first_course_overdue_coverage_unproven = (
-        not decision.affirmative_applicability
-        and decision.rule_id == "LX0609-01-02-01"
-        and decision.reason_code == "threshold_exceeded"
-        and any(
-            key.split(".")[0] == "first_course_record"
-            and not scope.get("can_judge_clinical_absence", False)
-            for key, scope in scoped_sources
-        )
-    )
-    if (
-        not gap
-        and not (absence_dependent and unknown_coverage)
-        and not first_course_overdue_coverage_unproven
-    ):
+    active = material_review_active()
+    if not scopes and not observed and not active:
         return decision
-    origin_reason = (
-        decision.guard_origin_reason_code
-        or (decision.reason_code if decision.reason_code != "source_readiness_unproven" else "")
-    )
+
+    reason = None
+    source_gap = any(scope.get("status") in GAPS for scope in scopes.values())
+    if (source_gap and not observed and not active
+            and not decision.positive_document_refs and (
+                decision.evidence_state is not EvidenceState.DATA_GAP
+                or decision.reason_code in {"source_empty", "required_field_missing"}
+            )):
+        # 仅旧执行入口保留原来的触发原因映射；新任务优先按实际读取状态归类。
+        reason = "source_readiness_unproven"
+    elif any(item.query_state.value == "error" for item in consumed_observations):
+        reason = "source_query_error"
+    elif any(item.completeness.value == "truncated" for item in consumed_observations):
+        reason = "source_truncated"
+    elif (active and decision.qc_direction is QcDirection.DEFECT
+          and decision.reason_code == "required_document_missing" and not decision.positive_document_refs):
+        # 无论是否携带来源标签，“本次未见”都不能直接作为缺失指控。
+        reason = "source_readiness_unproven"
+    elif observed:
+        # 已按逐事件事实判定，不能再凭未见备用材料或来源范围覆写。
+        return decision
+    elif decision.evidence_state in {EvidenceState.DATA_GAP, EvidenceState.CONFLICT}:
+        if any(item.query_state.value == "unavailable" for item in consumed_observations):
+            reason = "source_unavailable"
+        else:
+            return decision
+    elif decision.qc_direction is QcDirection.DEFECT and decision.positive_document_refs:
+        # 仅绑定过本次实际文书的独立缺陷可不依赖缺失推断。
+        return decision
+    elif active:
+        # 新任务只依赖实际取材和规则声明的正向证据。不能因缺少来源标签默认全量。
+        if (decision.qc_direction is QcDirection.DEFECT
+                and decision.reason_code in {"requirement_violated", "defect_proven"}):
+            reason = "source_readiness_unproven"
+        elif consumed_observations and not any(
+            item.query_state.value == "available" and item.record_count
+            and scopes.get(item.source_key, {}).get("status") not in GAPS
+            for item in consumed_observations
+        ):
+            reason = ("source_empty" if all(item.query_state.value == "empty" for item in consumed_observations)
+                      else "source_unavailable")
+        elif source_gap and not consumed_observations:
+            reason = "source_readiness_unproven"
+    elif source_gap:
+        reason = "source_readiness_unproven"
+    elif decision.qc_direction is QcDirection.DEFECT:
+        # 旧规则的“未见”与独立内容缺陷仍共用原因码，缺乏独立依据时不可直接指控。
+        needs_absence = decision.reason_code in {
+            "required_document_missing", "requirement_violated", "defect_proven",
+        }
+        first_course = (
+            decision.rule_id == "LX0609-01-02-01" and decision.reason_code == "threshold_exceeded"
+        )
+        if any(
+            (needs_absence or (first_course and key.split(".")[0] == "first_course_record"))
+            and scope.get("can_judge_clinical_absence") is not True
+            for key, scope in scopes.items()
+        ):
+            reason = "source_readiness_unproven"
+    if not reason or decision.reason_code == reason:
+        return decision
+    technical = reason == "source_query_error"
     return replace(
         decision,
-        applicability=ApplicabilityState.UNKNOWN,
-        evidence_state=EvidenceState.DATA_GAP,
+        applicability=ApplicabilityState.ERROR if technical else ApplicabilityState.UNKNOWN,
+        evidence_state=EvidenceState.TECHNICAL_ERROR if technical else EvidenceState.DATA_GAP,
         qc_direction=QcDirection.UNKNOWN,
-        reason_code="source_readiness_unproven",
+        reason_code=reason,
         criterion_results=(),
         affirmative_applicability=False,
-        guard_origin_reason_code=origin_reason,
+        positive_document_refs=(),
+        guard_origin_reason_code=decision.reason_code if reason == "source_readiness_unproven" else "",
         confidence=None,
         evaluator_version="cdm-auto-scope-v1",
     )

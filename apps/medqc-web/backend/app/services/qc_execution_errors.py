@@ -20,6 +20,7 @@ _ERRORS = {
     "model_retry_stopped": ("model_unavailable", False, "模型调用未完成，本次错误不再自动重试。"),
     "model_http_error": ("model_request", False, "模型服务拒绝请求，请检查模型配置和访问权限。"),
     "model_configuration_error": ("model_configuration", False, "模型服务配置不可用，请检查配置后重试。"),
+    "model_output_truncated": ("model_output", False, "模型输出达到长度上限，未取得完整结果，请检查输出预算。"),
     "model_invalid_output": ("model_output", False, "模型返回内容未满足结果格式要求。"),
     "model_parse_error": ("model_output", False, "模型返回内容无法解析。"),
     "privacy_guard_blocked": ("privacy_guard", False, "模型请求未通过隐私保护检查。"),
@@ -64,6 +65,17 @@ _GATEWAY_REASONS = {
     "gateway_invalid_provider_response": "model_invalid_output",
     "strata_structured_output_failed": "model_invalid_output",
 }
+
+
+def safe_model_output_reason(response: Any) -> str:
+    """解析器已判定本次输出无效。只依据明确的结束标志细分，不从正文猜测截断。"""
+    choices = response.get("choices") if isinstance(response, Mapping) else None
+    if choices is None and isinstance(response, Mapping) and response.get("finish_reason") == "length":
+        return "model_output_truncated"
+    if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+        if choices[0].get("finish_reason") == "length":
+            return "model_output_truncated"
+    return "model_invalid_output"
 
 
 def safe_failure_projection(value: Mapping[str, Any]) -> dict[str, Any]:

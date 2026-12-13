@@ -208,6 +208,7 @@ def candidate_order_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str
         if _normalize(row.get("order_name"))
         and str(row.get("order_type") or "").strip() not in _NON_PROCEDURE_ORDER_TYPES
         and not _CANCELLED_ORDER_STATUS.search(str(row.get("order_status") or ""))
+        and not str(row.get("canceled_datetime") or "").strip()
     )
 
 

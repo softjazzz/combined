@@ -1,0 +1,168 @@
+"""验证角色投影只筛选已保存结果，不改变执行进度和原始结果。"""
+
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from app.routers import qc_sichuan
+
+
+def test_restricted_projection_filters_stale_flags_and_failure_details_in_all_containers():
+    confirmed = {"rule_id": "ok", "status": "non_compliant", "is_confirmed_issue": True}
+    gap = {"rule_id": "gap", "status": "data_gap", "is_confirmed_issue": True}
+    failure = {"rule_id": "error", "status": "technical_error", "is_confirmed_issue": True}
+    rows = [confirmed, gap, failure]
+    job = {
+        "items": rows,
+        "rule_results": [{"items": rows}],
+        "children": [{"items": rows, "error_message": "模型格式错误"}],
+        "summary": {
+            "execution_status": "partial_failed",
+            "execution_error": {"reason_code": "model_invalid_output"},
+            "failed_rule_retry_material_failure": {"attempted_item_count": 1},
+            "completed_rule_count": 247,
+            "executable_result_count": 154,
+            "failed_rule_count": 2,
+            "history_issue_summaries": rows,
+            "stream_state": {"recent_items": rows},
+        },
+    }
+    snapshot = deepcopy(job)
+    doctor = qc_sichuan._trim_batch_job_for_demo_account(job)
+    assert doctor["items"] == [confirmed]
+    assert doctor["rule_results"][0]["items"] == [confirmed]
+    assert doctor["children"] == [{"items": [confirmed]}]
+    summary = doctor["summary"]
+    assert summary["history_issue_summaries"] == [confirmed]
+    assert summary["stream_state"]["recent_items"] == [confirmed]
+    assert "execution_error" not in summary
+    assert "failed_rule_retry_material_failure" not in summary
+    assert summary["completed_rule_count"] == 247
+    assert summary["executable_result_count"] == 154
+    assert summary["failed_rule_count"] == 2
+    assert summary["execution_status"] == "partial_failed"
+    assert qc_sichuan._enrich_admin_mixed_critical_value_payload(job) == snapshot
+    assert job == snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["latest", "previous_valid"])
+async def test_latest_and_history_respect_restricted_demo_roles(monkeypatch, view):
+    from app.services import saved_result_access
+
+    job = {
+        "state": "ready",
+        "job_id": "synthetic",
+        "items": [{"status": "non_compliant"}, {"status": "data_gap"}],
+        "failed_rules": [{"reason_code": "model_invalid_output"}],
+    }
+    workspace = SimpleNamespace(
+        get_latest_luxian_0609_record_result=lambda **kwargs: job,
+        get_previous_valid_luxian_0609_record_result=lambda **kwargs: job,
+    )
+    monkeypatch.setattr(saved_result_access, "result_view_needs_donghua_proof", lambda *args, **kwargs: False)
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
+    for demo in (True, False):
+        response = await qc_sichuan.get_latest_workspace_record_result(
+            request=SimpleNamespace(state=SimpleNamespace(trace_id="synthetic")),
+            record_id="V", institute_id="I", patient_id="P", result_view=view,
+            anchor_job_id="anchor" if view == "previous_valid" else None,
+            current_user={"id": "viewer", "roles": ["admin"], "is_demo_account": demo},
+        )
+        data = response["data"]
+        assert data["items"] == (job["items"][:1] if demo else job["items"])
+        assert data["failed_rules"] == ([] if demo else job["failed_rules"])
+    assert len(job["items"]) == 2
+
+
+def test_saved_detail_alias_cannot_bypass_safe_text_filtering():
+    from app.services.custom_qc_workspace_service import _customer_filtered_saved_text
+
+    marker = "synthetic-patient-101"
+    item = {
+        "status": "data_gap", "result_status": "data_gap",
+        "conclusion": marker, "data_gap_details": {"customer_message": marker},
+    }
+    viewed = _customer_filtered_saved_text(item, identity={"patient_id": marker})
+    assert marker not in str(viewed)
+    assert item["data_gap_details"]["customer_message"] == marker
+
+
+@pytest.mark.asyncio
+async def test_output_cap_preserves_tokens_and_prevents_repeating_the_same_failed_input():
+    from app.services.luxian_0609.extended_document.discharge_approval_extraction import (
+        DischargeApprovalInput, extract_discharge_approval,
+    )
+    from app.services.qc_execution_errors import safe_failure_projection
+    from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
+
+    class Client:
+        async def generate(self, prompt, **kwargs):
+            return {
+                "choices": [{"message": {"content": "{}"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100},
+            }
+
+    extraction = await extract_discharge_approval(
+        (DischargeApprovalInput("doc_01", "senior_course_record", "主任医师查房后同意今日出院。"),),
+        Client(),
+    )
+    assert extraction.state == "technical_error"
+    assert extraction.reason_code == "model_output_truncated"
+    assert extraction.llm_call_count == 1
+    assert extraction.total_tokens == 100
+    failure = safe_failure_projection({"reason_code": extraction.reason_code, "retryable": True})
+    assert failure["error_category"] == "model_output"
+    assert failure["retryable"] is False
+    plan = build_failed_rule_auto_retry_plan(
+        summary={"execution_status": "partial_failed"},
+        failures=[{**failure, "rule_id": "LX0609-08-02-02", "error_phase": "result_status"}],
+    )
+    assert plan["status"] == "not_retryable"
+    assert not plan["should_retry"]
+
+
+@pytest.mark.asyncio
+async def test_exam_excerpt_redaction_and_history_trace():
+    from app.services.luxian_0609.customer_evidence_enrichment import trace_customer_evidence
+    from app.services.custom_qc_workspace_service import _customer_filtered_saved_text
+    from test_qc_poc_material_to_verdict import imaging_rows, CT, exercise
+
+    rows = imaging_rows()
+    source = rows["exam_item_report"]
+    raw = "患者姓名：张测试，手机号：13800138000，右肺结节。"
+    source[0]["exam_conclusion"] = raw
+    result = (await exercise((CT,), rows))[CT]
+    report = next(row for row in result["customer_evidence"] if row["source_type"] == "exam_item_report")
+    assert "张测试" not in str(result) and "13800138000" not in str(result)
+    assert "右肺结节" in report["evidence_excerpt"]
+    assert trace_customer_evidence(report, source) == "verified_document_excerpt"
+    old_report = {**report, "evidence_excerpt": raw}
+    assert trace_customer_evidence(old_report, source) == "verified_document_excerpt"
+    assert trace_customer_evidence({**report, "evidence_excerpt": raw + "X"}, source) == "excerpt_mismatch"
+    history = {"customer_evidence": [old_report], "evidence": raw}
+    viewed = _customer_filtered_saved_text(history, identity={})
+    assert viewed["customer_evidence"] == [report]
+    assert viewed["evidence"] == report["evidence_excerpt"]
+    assert history["evidence"] == raw == source[0]["exam_conclusion"]
+
+
+@pytest.mark.asyncio
+async def test_discharge_mixed_review_retains_only_confirmed_issue_for_doctor():
+    from test_discharge_observed_material import DISCHARGE, NO_EVOLUTION, SURGERY, Client, payload, evaluate
+
+    rows = {
+        "discharge_record": [{**DISCHARGE, "record_content": NO_EVOLUTION}],
+        "surgery_record": [{"document_id": "S", "surgery_name": SURGERY}],
+    }
+    final, _ = await evaluate("01-05", rows, Client(payload(surgery=True, missing="evolution", event_state="missing")))
+    saved = {"items": [final]}
+    admin = qc_sichuan._enrich_admin_mixed_critical_value_payload(saved)["items"][0]
+    assert admin["customer_display_facts"]["review"]["unresolved_events"]
+    doctor = qc_sichuan._trim_batch_job_for_demo_account(saved)["items"][0]
+    assert doctor["status"] == admin["status"] == "non_compliant"
+    assert "病情演变" in doctor["findings"]
+    assert "另有事件" not in str(doctor) and "unresolved_events" not in str(doctor)
+    assert "surgery_record" not in str(doctor)
+    assert saved["items"][0] == admin

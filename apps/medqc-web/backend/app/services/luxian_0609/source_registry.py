@@ -446,7 +446,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     "LX0609-05-02-01": (
         "admission_record_diagnosis", "diagnosis", "discharge_record_diagnosis",
         "pathology_exam_report", "inpat_registration.discharge_horizon",
-        "discharge_record", "inpat_drug_order", "daily_course_record",
+        "discharge_record", "inpat_drug_order", "daily_course_record", "senior_course_record",
     ),
     # 018 仅接受受控第一诊断：主要诊断，或入院/初步诊断中的编号首项。
     "LX0609-01-01-02": ("diagnosis", "admission_record_diagnosis"),
@@ -655,7 +655,9 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "evaluation_context.horizon",
     ),
     # 用户口径（2026-10-11）：重要住院事件按结构化来源由程序确定，不再读病程。
-    "LX0609-08-01-05": ("discharge_record", "surgery_record", "pathology_exam_report",
+    # 死亡与普通出院互斥，允许绑定同次住院的死亡记录作为正向不适用依据。
+    "LX0609-08-01-05": ("discharge_record", "inpat_registration", "death_record",
+                        "surgery_record", "pathology_exam_report",
                         "bloodtrans_record", "rescue_record", "transfer_out_record", "transfer_in_record",
                         "crisis_value_record", "inpat_nondrug_order", "discharge_record_diagnosis"),
     "LX0609-04-05-01": (
@@ -691,7 +693,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_registration",
         "death_record",
     ),
-    "LX0609-08-01-02": ("inpat_registration", "inpat_prescription", "inpat_prescription_item"),
+    "LX0609-08-01-02": ("inpat_registration", "death_record", "inpat_prescription", "inpat_prescription_item"),
     "LX0609-08-02-01": ("evaluation_context.horizon", "inpat_registration", "death_record"),
     "LX0609-08-02-02": (
         "evaluation_context.horizon",

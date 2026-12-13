@@ -34,11 +34,12 @@ class _NoModel:
         raise AssertionError("合成化疗比较不得访问模型")
 
 
-async def _run(course_rows, *, order=None, orders=None, annotations=None, coverage_unknown=()):
+async def _run(course_rows, *, senior_rows=(), order=None, orders=None, annotations=None, coverage_unknown=()):
     rows = {
         "diagnosis": ({"document_id": "synthetic-diagnosis", "diagnosis_code": "C18.9"},),
         "inpat_drug_order": tuple(orders) if orders is not None else (ORDER if order is None else order,),
         "daily_course_record": tuple(course_rows),
+        "senior_course_record": tuple(senior_rows),
         "discharge_record": ({"document_id": "synthetic-discharge", "discharge_order": "出院后随访。"},),
     }
 
@@ -391,3 +392,44 @@ async def test_explicit_date_capability_gap_is_reported_without_changing_busines
     assert facts["field_results"]["dose"] == "mismatched"
     from test_026_association_contract import assert_sqlite_roundtrip
     assert_sqlite_roundtrip(final)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dose,expected", [("130", "compliant"), ("120", "non_compliant")])
+async def test_chemotherapy_accepts_senior_course_with_exact_source(dose, expected):
+    rows = _course(f"2026-04-26 使用奥沙利铂{dose}mg 静滴。")
+    execution, reduced, final = await _run([], senior_rows=rows)
+    assert execution.llm_call_count == 1
+    assert reduced.final_state.value == final["status"] == expected
+    assert {row["source_type"] for row in final["customer_evidence"]} == {
+        "inpat_drug_order", "senior_course_record",
+    }
+
+
+@pytest.mark.asyncio
+async def test_chemotherapy_deduplicates_same_document_only():
+    rows = _course("2026-04-26 使用奥沙利铂130mg 静滴。")
+    _, _, final = await _run(rows, senior_rows=rows)
+    assert final["status"] == "compliant"
+    assert [row["source_type"] for row in final["customer_evidence"]].count("daily_course_record") == 1
+    assert not any(row["source_type"] == "senior_course_record" for row in final["customer_evidence"])
+    _, _, different = await _run(rows, senior_rows=[dict(rows[0], document_id="other")])
+    assert different["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [{"document_status": "已作废"}, {"content_truncated": True}])
+async def test_chemotherapy_unusable_senior_course_cannot_prove_discrepancy(invalid):
+    row = _course("2026-04-26 使用奥沙利铂120mg 静滴。")[0]
+    execution, _, final = await _run([], senior_rows=[dict(row, **invalid)])
+    assert execution.llm_call_count == 0
+    assert final["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_material_review_unrelated_course_document_cannot_prove_chemotherapy_omission():
+    from app.services.material_review_poc import material_review
+
+    with material_review():
+        _, _, final = await _run(_course("2026-04-26 使用紫杉醇130mg 静滴。"))
+    assert final["status"] == "data_gap"

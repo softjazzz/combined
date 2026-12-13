@@ -938,12 +938,12 @@ def _llm_json_doc(
 ) -> str:
     import json
     from app.services.luxian_0609.extended_document.critical_value_disposition_extraction import (
-        SCHEMA_VERSION,
+        LEGACY_SCHEMA_VERSION,
     )
 
     return json.dumps(
         {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": LEGACY_SCHEMA_VERSION,
             "documents": [
                 {
                     "document_ref": document_ref,

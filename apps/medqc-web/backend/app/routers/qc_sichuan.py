@@ -48,9 +48,7 @@ from ..services.luxian_0609 import (
     load_luxian_0609_rules,
     review_luxian_0609_batch_job,
 )
-from ..services.luxian_0609.customer_renderer import (
-    project_critical_value_item_for_role,
-)
+from ..services.qc_workspace.result_role_projection import project_saved_result
 from ..services.luxian_0609_rule_catalog import attach_luxian_0609_customer_policy
 from ..services.sc_rule_launch_tier import (
     load_sc_intrinsic_launch_tier_map,
@@ -1320,236 +1318,25 @@ def _resolve_batch_job_institute_scope_sync(current_user: Dict[str, Any]) -> Opt
     return institute_scope
 
 
-def _is_confirmed_issue_item(item: Any) -> bool:
-    if not isinstance(item, dict):
-        return False
-    if isinstance(item.get("is_confirmed_issue"), bool):
-        return item["is_confirmed_issue"] is True
-    status = str(
-        item.get("status")
-        or item.get("result_status")
-        or item.get("display_status")
-        or ""
-    ).strip().lower()
-    return status == "non_compliant"
+def _project_saved_result_for_viewer(
+    payload: Dict[str, Any], current_user: Optional[Dict[str, Any]], *, single_record: bool = False
+) -> Dict[str, Any]:
+    return project_saved_result(
+        payload, restricted=_is_confirmed_issues_only_viewer(current_user), single_record=single_record,
+    )
 
 
-def _trim_critical_value_item_for_restricted_viewer(item: Any) -> Any:
-    return project_critical_value_item_for_role(item, role="doctor")
-
-
-def _enrich_admin_mixed_critical_value_item(item: Any) -> Any:
-    return project_critical_value_item_for_role(item, role="admin")
-
-
-def _enrich_admin_mixed_critical_value_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """管理员视图补充混合危急值待复核说明；仅做浅拷贝，不就地改写共享或持久化字典。"""
-    if not isinstance(payload, dict):
-        return payload
-    enriched = dict(payload)
-
-    raw_items = enriched.get("items")
-    if isinstance(raw_items, list):
-        enriched["items"] = [
-            _enrich_admin_mixed_critical_value_item(item) for item in raw_items
-        ]
-
-    raw_rule_results = enriched.get("rule_results")
-    if isinstance(raw_rule_results, list):
-        next_rule_results: List[Any] = []
-        for rr in raw_rule_results:
-            if not isinstance(rr, dict):
-                next_rule_results.append(rr)
-                continue
-            rr_copy = dict(rr)
-            if isinstance(rr_copy.get("items"), list):
-                rr_copy["items"] = [
-                    _enrich_admin_mixed_critical_value_item(item)
-                    for item in rr_copy["items"]
-                ]
-            next_rule_results.append(rr_copy)
-        enriched["rule_results"] = next_rule_results
-
-    for child_key in ("children", "child_jobs"):
-        raw_children = enriched.get(child_key)
-        if isinstance(raw_children, list) and raw_children:
-            enriched[child_key] = [
-                _enrich_admin_mixed_critical_value_payload(child)
-                if isinstance(child, dict)
-                else child
-                for child in raw_children
-            ]
-
-    raw_summary = enriched.get("summary")
-    if isinstance(raw_summary, dict):
-        summary = dict(raw_summary)
-        if isinstance(summary.get("history_issue_summaries"), list):
-            summary["history_issue_summaries"] = [
-                _enrich_admin_mixed_critical_value_item(entry)
-                for entry in summary["history_issue_summaries"]
-            ]
-        stream_state = summary.get("stream_state")
-        if isinstance(stream_state, dict):
-            stream_copy = dict(stream_state)
-            for list_key in ("recent_results", "recent_items", "latest_results"):
-                if isinstance(stream_copy.get(list_key), list):
-                    stream_copy[list_key] = [
-                        _enrich_admin_mixed_critical_value_item(entry)
-                        for entry in stream_copy[list_key]
-                    ]
-            summary["stream_state"] = stream_copy
-        enriched["summary"] = summary
-
-    return enriched
+# 兼容已有直接调用者，角色选择与响应结构处理均委托给统一投影。
+def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
+    return project_saved_result(payload, restricted=True)
 
 
 def _trim_batch_job_record_result_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """演示账号单病历结果裁剪：保留授权计数与确定问题明细，裁去逐规则失败诊断。"""
-    if not isinstance(payload, dict):
-        return payload
-    trimmed = dict(payload)
-    raw_items = trimmed.get("items")
-    if isinstance(raw_items, list):
-        trimmed["items"] = [
-            _trim_critical_value_item_for_restricted_viewer(item)
-            for item in raw_items
-            if _is_confirmed_issue_item(item)
-        ]
-    trimmed["failed_rules"] = []
-    trimmed["failed_rule_ids"] = []
-    trimmed["missing_rule_ids"] = []
-    trimmed["conflicting_rule_ids"] = []
-    trimmed["unexpected_rule_ids"] = []
-    return trimmed
+    return project_saved_result(payload, restricted=True, single_record=True)
 
 
-def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """演示账号结果裁剪：仅保留确定问题，剥离非确定项与内部 review_report 排障字段，保持响应 schema 兼容。"""
-    if not isinstance(payload, dict):
-        return payload
-    trimmed = dict(payload)
-    trimmed.pop("review_report", None)
-
-    raw_items = trimmed.get("items")
-    confirmed_items: List[Dict[str, Any]] = []
-    if isinstance(raw_items, list):
-        confirmed_items = [
-            _trim_critical_value_item_for_restricted_viewer(item)
-            for item in raw_items
-            if _is_confirmed_issue_item(item)
-        ]
-        trimmed["items"] = confirmed_items
-
-    if isinstance(trimmed.get("failed_records"), list):
-        trimmed["failed_records"] = []
-
-    raw_rule_results = trimmed.get("rule_results")
-    if isinstance(raw_rule_results, list):
-        next_rule_results: List[Dict[str, Any]] = []
-        for rr in raw_rule_results:
-            if not isinstance(rr, dict):
-                continue
-            rr_copy = dict(rr)
-            rr_copy.pop("debug", None)
-            if isinstance(rr_copy.get("items"), list):
-                rr_copy["items"] = [
-                    _trim_critical_value_item_for_restricted_viewer(item)
-                    for item in rr_copy["items"]
-                    if _is_confirmed_issue_item(item)
-                ]
-            next_rule_results.append(rr_copy)
-        trimmed["rule_results"] = next_rule_results
-
-    for child_key in ("children", "child_jobs"):
-        raw_children = trimmed.get(child_key)
-        if isinstance(raw_children, list) and raw_children:
-            trimmed[child_key] = [
-                _trim_batch_job_for_demo_account(child)
-                if isinstance(child, dict)
-                else child
-                for child in raw_children
-            ]
-
-    raw_summary = trimmed.get("summary")
-    if isinstance(raw_summary, dict):
-        summary = dict(raw_summary)
-        summary.pop("review_report", None)
-        summary.pop("rule_results", None)
-        summary.pop("failed_rule_ids", None)
-        summary.pop("automatic_failed_rule_retry", None)
-        summary.pop("material_failure", None)
-        summary.pop("semantic_extraction_failures", None)
-        for zero_key in (
-            "uncertain_records",
-            "data_quality_gap_count",
-            "not_applicable_records",
-            "not_executed_records",
-            "rejected_by_system_count",
-            "technical_error_internal_count",
-        ):
-            if zero_key in summary:
-                summary[zero_key] = 0
-
-        if isinstance(raw_items, list) and (raw_items or "result_count" in summary):
-            confirmed_count = len(confirmed_items)
-            confirmed_status_counts = (
-                {"non_compliant": confirmed_count} if confirmed_count > 0 else {}
-            )
-            if raw_items:
-                summary["result_count"] = confirmed_count
-                confirmed_refs = {
-                    str(
-                        item.get("record_ref")
-                        or item.get("record_id")
-                        or item.get("visit_id")
-                        or ""
-                    ).strip()
-                    for item in confirmed_items
-                } - {""}
-                if confirmed_refs or "issue_records" in summary:
-                    summary["issue_records"] = (
-                        len(confirmed_refs)
-                        if confirmed_refs
-                        else (confirmed_count if confirmed_count else 0)
-                    )
-            for count_key in ("status_counts", "status_breakdown", "display_status_counts"):
-                if isinstance(summary.get(count_key), dict):
-                    if raw_items:
-                        summary[count_key] = dict(confirmed_status_counts)
-                    else:
-                        non_compliant_val = int(summary[count_key].get("non_compliant") or 0)
-                        summary[count_key] = (
-                            {"non_compliant": non_compliant_val}
-                            if non_compliant_val > 0
-                            else {}
-                        )
-
-        if isinstance(summary.get("history_issue_summaries"), list):
-            summary["history_issue_summaries"] = [
-                _trim_critical_value_item_for_restricted_viewer(entry)
-                for entry in summary["history_issue_summaries"]
-                if isinstance(entry, dict)
-                and str(entry.get("status") or "").strip().lower() == "non_compliant"
-            ]
-
-        stream_state = summary.get("stream_state")
-        if isinstance(stream_state, dict):
-            stream_copy = dict(stream_state)
-            for list_key in ("recent_results", "recent_items", "latest_results"):
-                if isinstance(stream_copy.get(list_key), list):
-                    stream_copy[list_key] = [
-                        _trim_critical_value_item_for_restricted_viewer(entry)
-                        for entry in stream_copy[list_key]
-                        if _is_confirmed_issue_item(entry)
-                    ]
-            if isinstance(stream_copy.get("status_counts"), dict):
-                nc = int(stream_copy["status_counts"].get("non_compliant") or 0)
-                stream_copy["status_counts"] = {"non_compliant": nc} if nc > 0 else {}
-            summary["stream_state"] = stream_copy
-
-        trimmed["summary"] = summary
-
-    return trimmed
+def _enrich_admin_mixed_critical_value_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    return project_saved_result(payload, restricted=False)
 
 
 def _request_scoped_qc_service(
@@ -3322,10 +3109,8 @@ async def list_workspace_batch_jobs(
             if _is_workspace_batch_job(item)
         ]
     )
-    if _is_confirmed_issues_only_viewer(current_user):
-        items = [_trim_batch_job_for_demo_account(item) for item in items]
-    else:
-        items = [_enrich_admin_mixed_critical_value_payload(item) for item in items]
+    restricted = _is_confirmed_issues_only_viewer(current_user)
+    items = [project_saved_result(item, restricted=restricted) for item in items]
     return success_response(
         data={
             "items": items,
@@ -3408,10 +3193,7 @@ async def get_workspace_batch_job(
             detail=exc.detail,
             headers={**(exc.headers or {}), BATCH_JOB_STATUS_HEADER: job_status},
         ) from exc
-    if _is_confirmed_issues_only_viewer(current_user):
-        response_data = _trim_batch_job_for_demo_account(response_data)
-    else:
-        response_data = _enrich_admin_mixed_critical_value_payload(response_data)
+    response_data = _project_saved_result_for_viewer(response_data, current_user)
     return success_response(
         data=response_data,
         message="获取四川规则批量任务详情成功",
@@ -3506,7 +3288,7 @@ async def get_latest_workspace_record_result(
         if str(previous.get("state") or "") != "ready":
             raise HTTPException(status_code=404, detail="暂无可查看的历史质控结果")
         return success_response(
-            data=previous,
+            data=_project_saved_result_for_viewer(previous, current_user, single_record=True),
             message="获取单病历历史质控结果成功",
             trace_id=get_trace_id(request),
         )
@@ -3520,7 +3302,7 @@ async def get_latest_workspace_record_result(
     if str(result.get("state") or "") == "not_found":
         raise HTTPException(status_code=404, detail="该病历暂无已保存质控结果或无访问权限")
     return success_response(
-        data=result,
+        data=_project_saved_result_for_viewer(result, current_user, single_record=True),
         message="获取单病历最新质控结果成功",
         trace_id=get_trace_id(request),
     )
@@ -3575,7 +3357,12 @@ async def create_latest_workspace_record_remediation_draft(
     if item is None:
         raise HTTPException(status_code=404, detail="该病历最新结果中没有这条质控点")
 
-    draft = await generate_remediation_draft(item=item)
+    draft = await generate_remediation_draft(
+        item=item,
+        identity_values=tuple(str(value) for value in (
+            institute_id, patient_id, record_id, result.get("patient_name"), item.get("patient_name"),
+        ) if value),
+    )
     return success_response(
         data=draft,
         message="整改草稿生成完成" if draft.get("available") else "该结果暂不提供整改草稿",
@@ -4810,11 +4597,7 @@ async def get_workspace_batch_job_record_result(
     if str(result.get("state") or "") == "not_found":
         raise HTTPException(status_code=404, detail="该病历在当前任务中暂无可查看的已保存结果")
 
-    if _is_confirmed_issues_only_viewer(current_user):
-        result = _trim_batch_job_record_result_for_demo_account(result)
-    else:
-        result = _enrich_admin_mixed_critical_value_payload(result)
-
+    result = _project_saved_result_for_viewer(result, current_user, single_record=True)
     return success_response(
         data=result,
         message="获取当前任务的单病历质控结果成功",
@@ -4970,7 +4753,7 @@ async def retry_workspace_batch_job(
             new_job_id,
         )
     return success_response(
-        data=_workspace_batch_response_item(job),
+        data=_project_saved_result_for_viewer(_workspace_batch_response_item(job), current_user),
         message="批量任务已重新入队",
         trace_id=get_trace_id(request),
     )

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from ..positive_evidence_admission import document_validity_issue, usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..source_evidence_reader import authoritative_document_time_value
 from .shared import _clean
@@ -67,8 +68,7 @@ def select_transfer_order_rows(
             continue
         if any(marker in text for marker in _NON_CLINICAL_TRANSFER_MARKERS):
             continue
-        status = _clean(row.get("order_status"))
-        if any(marker in status for marker in ("取消", "作废", "撤销", "未执行")):
+        if document_validity_issue(row):
             continue
         selected.append(row)
     return tuple(selected)
@@ -372,6 +372,10 @@ def evaluate_transfer_documentation(
 
         transfer_in_rows = tuple(row for row in transfer_in_rows if visible(row))
         transfer_out_rows = tuple(row for row in transfer_out_rows if visible(row))
+    transfer_in_rows, in_issue = usable_documents(transfer_in_rows)
+    transfer_out_rows, out_issue = usable_documents(transfer_out_rows)
+    if in_issue or out_issue:
+        return outcome("data_gap", in_issue or out_issue)
     if len(orders) != 1:
         times = [_unique_order_time(order) for order in orders]
         if any(conflict for _, conflict in times):

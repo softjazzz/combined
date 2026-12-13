@@ -195,6 +195,7 @@ async def generate_remediation_draft(
     *,
     item: Mapping[str, Any],
     generate: GenerateCallable | None = None,
+    identity_values: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """按需生成一份整改草稿；任何失败都降级为不可生成，不抛给调用方。"""
 
@@ -209,7 +210,11 @@ async def generate_remediation_draft(
     if caller is None:
         from ..qc_llm_client import SichuanQCLLMClient
 
-        client = SichuanQCLLMClient()
+        from .llm_prompt_privacy import wrap_luxian_0609_llm_client
+
+        client = wrap_luxian_0609_llm_client(
+            SichuanQCLLMClient(), identity_values=identity_values,
+        )
 
         async def caller(prompt: str) -> Mapping[str, Any]:  # type: ignore[misc]
             return await client.generate(
@@ -222,7 +227,7 @@ async def generate_remediation_draft(
     try:
         response = await caller(prompt)
     except Exception:
-        logger.warning("LX0609 整改草稿生成失败 rule_id=%s", rule_id, exc_info=True)
+        logger.warning("LX0609 整改草稿生成失败 rule_id=%s", rule_id)
         return {"available": False, "rule_id": rule_id, "reason": _REASON_GENERATION_FAILED}
 
     draft = sanitize_remediation_draft(_extract_llm_text(response))

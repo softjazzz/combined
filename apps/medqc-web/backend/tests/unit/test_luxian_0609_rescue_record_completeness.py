@@ -16,12 +16,14 @@ from app.services.luxian_0609.native_basic_timeliness import (
     EXECUTABLE_BASIC_TIMELINESS_RULE_IDS,
     execute_luxian_0609_native_basic_timeliness,
 )
+from app.services.luxian_0609.llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from app.services.luxian_0609.rescue_record_completeness import (
     MAX_COMPLETION_TOKENS,
     RESCUE_COMPLETENESS_RULE_ID as RULE,
     RESCUE_CONTENT_FIELDS,
     _Document,
     _parse,
+    _prompt,
 )
 from app.services.luxian_0609.source_evidence_reader import (
     CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY as ORDERS,
@@ -71,7 +73,11 @@ def _session(rows=(), *, failures=(), truncated=(), orders=(), extra=None):
     )
 
 
-def _response(session, *, missing_by_id=None, unknown_by_id=None):
+def _occurred(body: str, *, status: str = "occurred") -> dict:
+    return {"status": status, "quote": redact_luxian_0609_patient_privacy(body) if status == "occurred" else None}
+
+
+def _response(session, *, missing_by_id=None, unknown_by_id=None, occurred_by_id=None):
     items = []
     for ref, row in session.materials.document_rows("rescue_record", snapshot=session.snapshot):
         body = row["record_content"]
@@ -86,8 +92,14 @@ def _response(session, *, missing_by_id=None, unknown_by_id=None):
             else:
                 start = body.index(quote)
                 fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
-        items.append({"document_ref": ref, "fields": fields})
-    return {"schema_version": "lx0609-rescue-content-v1", "documents": items}
+        occ_spec = (occurred_by_id or {}).get(row["document_id"])
+        if occ_spec is None:
+            occurrence = _occurred(body)
+        else:
+            occ_status, _ = occ_spec
+            occurrence = _occurred(body, status=occ_status)
+        items.append({"document_ref": ref, "rescue_occurred": occurrence, "fields": fields})
+    return {"schema_version": "lx0609-rescue-content-v4", "documents": items}
 
 
 class FakeLLM:
@@ -179,8 +191,8 @@ def test_plain_record_time_cannot_be_accepted_as_rescue_time():
             "quote": quote,
         }
     payload = {
-        "schema_version": "lx0609-rescue-content-v1",
-        "documents": [{"document_ref": ref, "fields": fields}],
+        "schema_version": "lx0609-rescue-content-v4",
+        "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
     }
 
     result = _execute(session, FakeLLM(payload))
@@ -359,8 +371,9 @@ def _atom_payload(body: str, quote: str, start: int, end: int) -> dict:
     fields = {key: {"state": "unknown", "start": None, "end": None, "quote": None}
               for key in RESCUE_CONTENT_FIELDS}
     fields["condition_change"] = {"state": "present", "start": start, "end": end, "quote": quote}
-    return {"content": {"schema_version": "lx0609-rescue-content-v1", "documents": [
-        {"document_ref": "bound-ref", "fields": fields}
+    occ = _occurred(body)
+    return {"content": {"schema_version": "lx0609-rescue-content-v4", "documents": [
+        {"document_ref": "bound-ref", "rescue_occurred": occ, "fields": fields}
     ]}}
 
 
@@ -374,8 +387,8 @@ def test_unique_verbatim_quote_repairs_wrong_integer_coordinates_only():
 
 
 def test_valid_original_coordinates_remain_authoritative_when_quote_repeats():
-    body = "病情变化。病情变化。"
-    quote = "病情变化"
+    body = "病情变化：突发气促。病情变化：突发气促。"
+    quote = "突发气促"
     start = body.rfind(quote)
     parsed = _parse(_atom_payload(body, quote, start, start + len(quote)), (_atom_document(body),))
     assert parsed["bound-ref"]["condition_change"]["start"] == start
@@ -401,6 +414,7 @@ def test_quote_from_another_bound_document_cannot_be_relocated_across_documents(
     payload = _atom_payload(document.body, "病情突然变化", 0, 2)
     payload["content"]["documents"].append({
         "document_ref": "other-ref",
+        "rescue_occurred": {"status": "occurred", "quote": other.body},
         "fields": {key: {"state": "unknown", "start": None, "end": None, "quote": None}
                    for key in RESCUE_CONTENT_FIELDS},
     })
@@ -422,8 +436,8 @@ def _time_case(time_text: str, *, before: str = "", inline_before: str = "",
     for key, quote in snippets.items():
         start = body.index(quote)
         fields[key] = {"state": "present", "start": start, "end": start + len(quote), "quote": quote}
-    return session, {"schema_version": "lx0609-rescue-content-v1", "documents": [
-        {"document_ref": ref, "fields": fields}
+    return session, {"schema_version": "lx0609-rescue-content-v4", "documents": [
+        {"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}
     ]}
 
 
@@ -607,8 +621,8 @@ def test_unique_verbatim_quote_with_end_past_body_length_and_long_sentence_reloc
     fields["condition_change"]["start"] = 1
     fields["condition_change"]["end"] = len(long_change) - 2
     payload = {
-        "schema_version": "lx0609-rescue-content-v1",
-        "documents": [{"document_ref": ref, "fields": fields}],
+        "schema_version": "lx0609-rescue-content-v4",
+        "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
     }
 
     llm = FakeLLM(payload)
@@ -649,8 +663,8 @@ def test_repeated_verbatim_quote_triggers_single_disambiguation_retry_and_recove
                 "quote": quote,
             }
         return {
-            "schema_version": "lx0609-rescue-content-v1",
-            "documents": [{"document_ref": ref, "fields": fields}],
+            "schema_version": "lx0609-rescue-content-v4",
+            "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
         }
 
     first_payload = build_payload(repeated, offset_shift=3)
@@ -703,8 +717,8 @@ def test_mixed_repeated_and_forged_quote_does_not_retry_and_uses_semantic_reason
     fields["rescue_measures"] = {"state": "present", "start": 1, "end": 10, "quote": repeated}
     fields["rescue_outcome"] = {"state": "present", "start": 0, "end": 5, "quote": "编造的抢救结果"}
     payload = {
-        "schema_version": "lx0609-rescue-content-v1",
-        "documents": [{"document_ref": ref, "fields": fields}],
+        "schema_version": "lx0609-rescue-content-v4",
+        "documents": [{"document_ref": ref, "rescue_occurred": _occurred(body), "fields": fields}],
     }
     llm = FakeLLM(payload)
     result = _execute(session, llm)
@@ -740,3 +754,96 @@ def test_whitespace_only_difference_relocates_uniquely_to_original_slice():
     dup_body = "突发呼吸\n困难。突发呼吸 困难。"
     with pytest.raises(ValueError):
         _parse(_atom_payload(dup_body, "突发呼吸困难", 0, 6), (_atom_document(dup_body),))
+
+
+@pytest.mark.parametrize("body,quote", [
+    ("本次未\n实施抢救。", "实施抢救。"),
+    ("家属拒绝：\r\n实施心肺复苏。", "实施心肺复苏。"),
+    ("如病情恶化，\n立即实施抢救。", "立即实施抢救。"),
+    ("本次未实施抢救。", "实施抢救。"),
+    ("抢救仅为预案，暂缓。", "抢救仅为预案"),
+    ("患者平稳。！", "！"),
+    ("已实施抢救。", "已实施 抢救。"),
+])
+def test_v4_rejects_cropped_or_rewritten_occurrence(body, quote):
+    payload = _atom_payload(body, body, 0, len(body))
+    payload["content"]["documents"][0]["rescue_occurred"]["quote"] = quote
+    with pytest.raises(ValueError):
+        _parse(payload, (_atom_document(body),))
+
+
+@pytest.mark.parametrize("body", [
+    "已实施抢救，抢救无效。",
+    "抢救时间：10:00\n抢救措施：\n实施心肺复苏\n抢救结果：恢复自主心律",
+    "1. 予吸氧；2. 静推药物0.5mg，已实施抢救。",
+])
+def test_v4_full_evidence_maps_to_frozen_document(body):
+    result = _parse(_atom_payload(body, body, 0, len(body)), (_atom_document(body),))
+    assert result["bound-ref"]["rescue_occurred"] == {"status": "occurred", "start": 0, "end": len(body)}
+
+
+def test_v4_redacted_duplicate_quotes_require_context():
+    body = "患者姓名：张测试，突发呼吸困难。\n患者姓名：李样本，突发呼吸困难。"
+    doc = _atom_document(body)
+    prompt = _prompt((doc,))
+    assert "张测试" not in prompt and "李样本" not in prompt
+    quote = "患者姓名：[患者姓名已脱敏]，突发呼吸困难。"
+    payload = _atom_payload(body, "突发呼吸困难", body.index("突发"), body.index("突发") + 6)
+    occurrence = payload["content"]["documents"][0]["rescue_occurred"]
+    occurrence["quote"] = quote
+    with pytest.raises(ValueError):
+        _parse(payload, (doc,))
+    occurrence["quote"] = quote + "\n" + quote
+    assert _parse(payload, (doc,))["bound-ref"]["rescue_occurred"]["end"] == len(body)
+
+
+def test_v4_not_occurred_and_unknown_never_emit_missing_even_if_fields_say_absent():
+    body = "患者生命体征平稳。本次未抢救。"
+    session = _session([_row("R-NO", body=body)])
+    ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
+    absent_fields = {k: {"state": "absent", "start": 0, "end": len(body), "quote": None} for k in RESCUE_CONTENT_FIELDS}
+    for occ in (
+        {"status": "not_occurred", "quote": None},
+        {"status": "unknown", "quote": None},
+    ):
+        payload = {
+            "schema_version": "lx0609-rescue-content-v4",
+            "documents": [{"document_ref": ref, "rescue_occurred": occ, "fields": absent_fields}],
+        }
+        llm = FakeLLM(payload)
+        result = _execute(session, llm)
+        assert _state(result) == "data_gap"
+        assert result.llm_call_count == len(llm.calls) == 1
+        assert result.decisions[0].positive_document_refs == ()
+        assert _facts(result)["missing_fields"] == []
+
+
+def test_v4_actual_rescue_failed_outcome_is_not_blocked_and_evaluates_completeness():
+    body = "已实施抢救，抢救无效。"
+    session = _session([_row("R-FAIL-OUTCOME", body=body)])
+    ref, _ = session.materials.document_rows("rescue_record", snapshot=session.snapshot)[0]
+    fields = {k: {"state": "absent", "start": 0, "end": len(body), "quote": None} for k in RESCUE_CONTENT_FIELDS}
+    fields["rescue_outcome"] = {"state": "present", "start": body.index("抢救无效"), "end": body.index("抢救无效") + 4, "quote": "抢救无效"}
+    payload = {
+        "schema_version": "lx0609-rescue-content-v4",
+        "documents": [{
+            "document_ref": ref,
+            "rescue_occurred": {"status": "occurred", "quote": body},
+            "fields": fields,
+        }],
+    }
+    llm = FakeLLM(payload)
+    result = _execute(session, llm)
+    assert result.llm_call_count == len(llm.calls) == 1
+    assert _state(result) == "non_compliant"
+    assert result.decisions[0].positive_document_refs == (ref,)
+    assert "rescue_outcome" not in _facts(result)["missing_fields"]
+    assert "rescue_time" in _facts(result)["missing_fields"]
+
+
+@pytest.mark.parametrize("label,value", [("家庭住址", "虚构街道示例小区八栋"), ("工作单位", "虚拟测试研究院")])
+def test_full_prompt_never_reintroduces_multiline_private_values(label, value):
+    doc = _atom_document(f"{label}：\n{value}\n已实施抢救。")
+    prompt = _prompt((doc,))
+    assert value not in prompt
+    assert prompt.count("已实施抢救。") == 1

@@ -8,11 +8,10 @@ from dataclasses import replace
 import re
 
 from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilityState, EvidenceState, QcDirection
-from .evidence_material import EvidenceMaterialUnavailable
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
-from ..automatic_material_scope import EVIDENCE_FIRST_PILOT_RULES
-from ..material_review_poc import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, reviewing_material
+from ..automatic_material_scope import EVIDENCE_FIRST_PILOT_RULES, bound_scope
+from ..material_review_poc import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, material_review_active, reviewing_material
 from .source_manifest import QueryStatus
 from . import source_registry
 
@@ -26,29 +25,15 @@ AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
 
 def consumed_source_keys(*, decision, snapshot, materials=None):
     """仅用已绑定引用找实际依赖；不把备选来源全集当作判定分支。"""
-    from .decision_binding import _allowed_source_keys
+    from .decision_binding import _bound_source_refs
 
-    allowed = _allowed_source_keys(decision.rule_id)
-    refs = set(decision.fact_refs)
-    keys = {item.source_key for item in snapshot.observations
-            if item.source_key in allowed and item.snapshot_ref.removeprefix("sha256:") in refs}
-    keys.update(item.source_key for item in snapshot.facts if item.source_key in allowed and item.fact_id in refs)
-    document_refs = refs.intersection(snapshot.document_refs)
-    if materials is not None and document_refs:
-        for key in allowed:
-            if not materials.has_source(key):
-                continue
-            try:
-                rows = materials.document_rows(key, snapshot=snapshot)
-            except EvidenceMaterialUnavailable:
-                continue  # 未消费的备选来源可能缺供给或截断。
-            if any(ref in document_refs for ref, _ in rows):
-                keys.add(key)
-    return frozenset(keys)
+    return frozenset(_bound_source_refs(
+        decision=decision, snapshot=snapshot, materials=materials,
+    ).values())
 
 
 def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
-    """缺供给不能证明无事件；错误优先于缺口，完整零行可以证明无事件。"""
+    """新任务按正向事实判断，零行保留为本次未见；旧入口兼容原协议。"""
     if decision.applicability is not ApplicabilityState.NOT_APPLICABLE:
         return decision
     observations = {item.source_key: item for item in snapshot.observations}
@@ -66,20 +51,30 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         reason = "source_readiness_unproven"
     elif decision.affirmative_applicability:
         refs = set(decision.fact_refs)
-        has_observed_proof = bool(refs.intersection(snapshot.document_refs)) or any(
-            fact.fact_id in refs
+        # 受控事实只有快照中的 FactV2，不会再生成一行文书。只接受本次明确阳性，
+        # 并要求其来源在规则的受控查询登记内，不能拿任意阳性 fact 填补缺失文书。
+        affirmed = {
+            fact.source_key for fact in snapshot.facts
+            if fact.fact_id in refs
             and fact.assertion is Assertion.AFFIRMED
             and fact.trigger_scope is TriggerScope.CURRENT_VISIT
             and fact.current_visit_relevance is CurrentVisitRelevance.RELEVANT
-            for fact in snapshot.facts
+            and fact.event_status not in {EventStatus.CANCELLED, EventStatus.PLANNED}
+        }
+        controlled = affirmed.intersection(
+            source_registry.resolve_luxian_0609_controlled_fact_source_keys((decision.rule_id,))
         )
-        if materials is None or not has_observed_proof or any(
+        has_proof = bool(refs.intersection(snapshot.document_refs) or affirmed)
+        if not has_proof or any(
             item.query_state is not QueryStatus.AVAILABLE
-            or not materials.has_source(item.source_key)
-            or (
-                (scope := materials.scope(item.source_key)) is not None
-                and scope.get("status") not in AFFIRMATIVE_SCOPE_STATES
-            )
+            or (item.source_key not in controlled and (
+                materials is None
+                or not materials.has_source(item.source_key)
+                or (
+                    (scope := bound_scope(item.source_key, materials)) is not None
+                    and scope.get("status") not in AFFIRMATIVE_SCOPE_STATES
+                )
+            ))
             for item in selected
         ):
             reason = "source_readiness_unproven"
@@ -91,17 +86,25 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         sources = TRIGGER_SOURCES[decision.rule_id]
         if any(
             item.record_count and item.source_key in sources
-            and (materials is None or (scope := materials.scope(item.source_key)) is None
+            and ((scope := bound_scope(item.source_key, materials)) is None
                  or scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
             for item in selected
         ):
             # 随判定记录已有的版本字段，保存和读回无需访问执行上下文。
             return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
         reason = "source_unavailable" if any(item.record_count and item.source_key in sources for item in selected) else "source_empty"
+    elif material_review_active():
+        # 除已声明的正向互斥事实或明确限定为本次材料的分支，不能凭“未见”判整例不适用。
+        reason = ("source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected)
+                  else "source_readiness_unproven")
     elif (
         decision.rule_id not in EVIDENCE_FIRST_PILOT_RULES
-        and materials is not None
-        and any(not materials.permits_absence(key) for key in source_keys)
+        and any(
+            (scope := bound_scope(key, materials)) is not None
+            and (scope.get("can_judge_clinical_absence") is not True
+                 or scope.get("status") not in {*AFFIRMATIVE_SCOPE_STATES, "empty"})
+            for key in source_keys
+        )
     ):
         reason = "source_readiness_unproven"
     if reason is None:

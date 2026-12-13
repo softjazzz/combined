@@ -14,6 +14,7 @@ import logging
 from time import perf_counter
 from typing import Any, Literal
 
+from ...qc_execution_errors import safe_model_output_reason
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from ..structured_output import (
     structured_output_kwargs,
@@ -390,7 +391,7 @@ async def _extract_antimicrobial_effects_uncached(
                 continue
             break
         elapsed = perf_counter() - started
-        reason = "model_invalid_output"
+        reason = safe_model_output_reason(response)
         try:
             if not isinstance(response, Mapping):
                 raise ValueError("invalid response")

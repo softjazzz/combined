@@ -74,6 +74,7 @@ class CriticalValueOutcome:
     display_facts: Mapping[str, object] | None = None
     # 仅在本次执行内传递，供证据绑定复用已裁决的事件，不将业务键写入展示字段。
     overdue_evidence: tuple[tuple[str | None, datetime, datetime], ...] = ()
+    selected_actions: tuple[tuple[str | None, datetime], ...] = ()
 
 
 def _critical_markers(item: CriticalValueItem) -> frozenset[str]:
@@ -331,59 +332,16 @@ def select_critical_value_fact_refs(
     }:
         return critical_refs
 
-    events, association_unproven = _events(
-        tuple(item for _reference, item in critical_pairs)
-    )
-    if association_unproven:
-        return critical_refs
-
-    keyed_events = {
-        event.event_key: event for event in events if event.event_key is not None
-    }
-    matched_dispositions_by_event: dict[int, list[tuple[datetime, float, bool, str]]] = {
-        index: [] for index, _event in enumerate(events)
-    }
-    event_indexes = {id(event): index for index, event in enumerate(events)}
-    unmatched_disposition = False
-    for reference, disposition in sorted_disposition_refs:
-        event: _CriticalValueEvent | None = None
-        if len(events) == 1 and disposition.event_key is None:
-            event = events[0]
-        elif disposition.event_key in keyed_events:
-            event = keyed_events[disposition.event_key]
-        else:
-            unmatched_disposition = True
-            continue
-        if disposition.execution_state != "performed":
-            continue
-        if (
-            elapsed := effective_disposition_elapsed_seconds(
-                disposition.disposition_time, event.report_time
-            )
-        ) is not None and disposition.disposition_time is not None:
-            matched_dispositions_by_event[event_indexes[id(event)]].append(
-                (disposition.disposition_time, elapsed, disposition.is_first_disposition, reference)
-            )
-
-    if unmatched_disposition:
-        return critical_refs
-    # 执行器判定只消费每个事件报告后的最早有效处置（或明确声明的首次处置）；
-    # 同刻多条无法进一步区分时，保留该最早时间的集合，绝不把后续处置扩展为本次证据。
-    selected_disposition_refs: list[str] = []
-    for candidates in matched_dispositions_by_event.values():
-        if not candidates:
-            continue
-        timely_candidates = [item for item in candidates if 0 <= item[1] <= 6 * 3600]
-        if timely_candidates:
-            pool = timely_candidates
-        else:
-            explicit_first = [item for item in candidates if item[2]]
-            pool = explicit_first if explicit_first else candidates
-        earliest_time = min(value[0] for value in pool)
-        selected_disposition_refs.extend(
-            reference for value, _elapsed, _first, reference in pool if value == earliest_time
-        )
-    return unique((*critical_refs, *selected_disposition_refs))
+    # 只搬运判定器已经选过的事实，不能在绑定时再次计算时差或另选首次处置。
+    selected = set(outcome.selected_actions)
+    if len({(item.event_key, item.report_time) for _, item in critical_pairs}) == 1:
+        selected.update((None, when) for _, when in outcome.selected_actions)
+    return unique((
+        *critical_refs,
+        *(reference for reference, disposition in sorted_disposition_refs
+          if disposition.execution_state == "performed" and not disposition.key_conflict
+          and (disposition.event_key, disposition.disposition_time) in selected),
+    ))
 
 
 def _event_display(
@@ -503,44 +461,43 @@ def _select_event_disposition_and_outcome(
     event: _CriticalValueEvent,
     dispositions: Sequence[CriticalValueDisposition],
 ) -> tuple[datetime | None, float | None, str]:
-    valid: list[tuple[datetime, float, bool]] = []
-    has_unperformed = False
-    has_unknown = False
-    for disp in dispositions:
-        if disp.execution_state == "unperformed":
-            has_unperformed = True
-            continue
-        if disp.execution_state != "performed":
-            has_unknown = True
-            continue
-        if disp.disposition_time is None:
-            continue
-        elapsed = effective_disposition_elapsed_seconds(
-            disp.disposition_time, event.report_time
-        )
-        if elapsed is not None:
-            valid.append((disp.disposition_time, elapsed, disp.is_first_disposition))
+    """同一事件只在此处选取处置和判定时限，时间缺口不能升级为未实施。"""
+    presence = rule_id == "LX0609-06-04-02"
+    performed = [d for d in dispositions if d.execution_state == "performed"]
+    valid = [
+        (d.disposition_time, elapsed, d)
+        for d in performed
+        if d.disposition_time is not None
+        and (elapsed := effective_disposition_elapsed_seconds(d.disposition_time, event.report_time)) is not None
+    ]
+    if valid:
+        earliest, elapsed, _ = min(valid, key=lambda v: v[0])
+        if presence:
+            return earliest, None, "handled"
+        if elapsed <= 6 * 3600:
+            return earliest, elapsed / 3600, "timely"
+
+    states = {d.execution_state for d in dispositions}
+    if "technical_error" in states:
+        return None, None, "extraction_failed"
+    if any(d.disposition_time is None for d in performed):
+        return None, None, "authoritative_time_missing"
+    if len(valid) < len(performed):
+        return None, None, "authoritative_time_conflict"
     if not valid:
-        if rule_id == "LX0609-06-04-02":
+        if presence:
             return None, None, "record_unconfirmed" if reviewing_material(rule_id) else "unhandled"
-        if has_unknown:
-            return None, None, "unhandled"
-        if has_unperformed:
+        if states == {"unperformed"}:
             return None, None, "unperformed_only"
         return None, None, "unhandled"
-    if rule_id == "LX0609-06-04-02":
-        first = min(item[0] for item in valid)
-        return first, None, "handled"
-    timely_candidates = [item for item in valid if 0 <= item[1] <= 6 * 3600]
-    if timely_candidates:
-        chosen = min(timely_candidates, key=lambda item: item[0])
-        return chosen[0], chosen[1] / 3600, "timely"
-    explicit_first_candidates = [item for item in valid if item[2]]
-    if explicit_first_candidates:
-        chosen = min(explicit_first_candidates, key=lambda item: item[0])
-        return chosen[0], chosen[1] / 3600, "overdue"
-    chosen = min(valid, key=lambda item: item[0])
-    return chosen[0], chosen[1] / 3600, "late_disposition_unconfirmed"
+
+    # 只能用明确声明的首次时间判超时。已看到更早处置、首次时间互相矛盾、
+    # 同一时刻被明确标记为非首次时，仅保留已见的最早晚记录。
+    declared = {stamp for stamp, _, d in valid if d.is_first_disposition}
+    denied = any(stamp == earliest and d.first_disposition_state == "not_first" for stamp, _, d in valid)
+    if declared == {earliest} and not denied:
+        return earliest, elapsed / 3600, "overdue"
+    return earliest, elapsed / 3600, "late_disposition_unconfirmed"
 
 
 def _confirmed_independent_time_outcomes(
@@ -670,6 +627,7 @@ def evaluate_critical_value_rules(
             outcomes.append(confirmed_time_outcomes[rule_id])
             continue
         overdue_evidence: list[tuple[str | None, datetime, datetime]] = []
+        selected_actions: list[tuple[str | None, datetime]] = []
         event_results: tuple[dict[str, object], ...] = ()
         display_facts: Mapping[str, object] | None = None
         additional_display_facts: Mapping[str, object] | None = None
@@ -743,51 +701,20 @@ def evaluate_critical_value_rules(
                 for event in events
             )
         else:
-            # 先确认同一事件的处置存在性，再核对时间；坏时间不能变成无记录，未实施/未知不视为时间缺口。
             timing_issues: dict[str | None, str] = {}
-            for event in events:
-                if event.event_key in conflicting_event_keys:
-                    continue
-                values = dispositions_by_event[event.event_key]
-                performed_values = [
-                    disp for disp in values if disp.execution_state == "performed"
-                ]
-                valid = [
-                    (disp.disposition_time, elapsed)
-                    for disp in performed_values
-                    if (elapsed := effective_disposition_elapsed_seconds(disp.disposition_time, event.report_time)) is not None
-                ]
-                sufficient = bool(valid) if rule_id == "LX0609-06-04-02" else any(
-                    0 <= elapsed <= 6 * 3600
-                    for _value, elapsed in valid
-                )
-                if sufficient:
-                    continue
-                if any(disp.execution_state == "technical_error" for disp in values):
-                    timing_issues[event.event_key] = "extraction_failed"
-                elif any(disp.disposition_time is None for disp in performed_values):
-                    timing_issues[event.event_key] = "authoritative_time_missing"
-                elif any(
-                    disp.disposition_time is not None
-                    and event.report_time is not None
-                    and effective_disposition_elapsed_seconds(disp.disposition_time, event.report_time) is None
-                    for disp in performed_values
-                ):
-                    timing_issues[event.event_key] = "authoritative_time_conflict"
-
-            # 每个事件只生成一次结果。汇总时不再重新挑选处置或重算时差。
             results = []
             for event in events:
-                issue = timing_issues.get(event.event_key)
                 if unmatched_dispositions or event.event_key in conflicting_event_keys:
-                    issue = "association_failed"
-                if issue:
-                    first, interval, outcome = None, None, issue
+                    first, interval, outcome = None, None, "association_failed"
                 else:
                     first, interval, outcome = _select_event_disposition_and_outcome(
                         rule_id=rule_id, event=event,
                         dispositions=dispositions_by_event[event.event_key],
                     )
+                if outcome in {"extraction_failed", "authoritative_time_missing", "authoritative_time_conflict"}:
+                    timing_issues[event.event_key] = outcome
+                if first is not None:
+                    selected_actions.append((event.event_key, first))
                 if reviewing_material(rule_id) and outcome == "overdue" and first and event.report_time:
                     overdue_evidence.append((event.event_key, event.report_time, first))
                 results.append(_event_display(
@@ -795,7 +722,10 @@ def evaluate_critical_value_rules(
                     interval_hours=interval, outcome=outcome,
                 ))
             event_results = tuple(results)
-            if unmatched_dispositions or conflicting_event_keys:
+            if overdue_evidence:
+                # 键有冲突的事件不会产生 overdue_evidence，本次仅投影独立成立的事件。
+                final_state, reason_code = "non_compliant", "threshold_exceeded"
+            elif unmatched_dispositions or conflicting_event_keys:
                 final_state, reason_code = "data_gap", "association_failed"
             elif timing_issues:
                 final_state, reason_code = "data_gap", next(iter(timing_issues.values()))
@@ -953,6 +883,7 @@ def evaluate_critical_value_rules(
                 reason_code=reason_code,
                 display_facts=display_facts,
                 overdue_evidence=tuple(overdue_evidence),
+                selected_actions=tuple(selected_actions),
             )
         )
     return tuple(outcomes)

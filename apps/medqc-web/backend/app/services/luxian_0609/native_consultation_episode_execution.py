@@ -1041,7 +1041,7 @@ def _read_rows(
                 observation.completeness is SourceCompleteness.TRUNCATED
                 and not allow_truncated
             ):
-                raise _SourceGap()
+                raise _SourceGap("source_truncated")
             material_rows = evidence_materials.bounded_rows(source_key)
             # `material_ref` 只在本次请求内连接匿名 Prompt 引用与冻结材料。
             # 它绝不进入 Prompt；只有完整且已由 snapshot 证明的来源才能产出。
@@ -1085,7 +1085,7 @@ def _read_rows(
     except Exception:
         raise _SourceTechnical()
     if source_key == _SOURCE_KEY and len(rows) >= _SOURCE_LIMIT:
-        raise _SourceGap()
+        raise _SourceGap("source_truncated")
     return [dict(row) for row in rows]
 
 
@@ -6933,22 +6933,27 @@ async def _execute_disposition_rule(
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
     from ..automatic_material_scope import source_scope
+    from ..material_review_poc import material_review_active
     from .consultation_disposition_record import DispositionRecordOutcome
+    from .positive_evidence_admission import usable_documents
 
     positive_document_refs = ()
     try:
-        documents = _documents(_read_rows(
+        rows, document_issue = usable_documents(_read_rows(
             institute_id=institute_id, patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
+        documents = _documents(rows)
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        if document_issue and outcome.status in {"not_applicable", "compliant"}:
+            outcome = replace(outcome, status="data_gap", reason=document_issue)
         if (
             DISPOSITION_RECORD_RULE_ID in typed
             and outcome.generic_feedback_refs
             and outcome.generic_feedback_refs != outcome.fact_refs
         ):
             scope = source_scope(_SOURCE_KEY)
-            if scope is not None and not scope.get("can_judge_clinical_absence", False):
-                # 笼统回应可独立证明缺陷，但未获覆盖证明的其他文书不能一并计入缺陷。
+            if material_review_active() or (scope is not None and not scope.get("can_judge_clinical_absence", False)):
+                # 笼统回应可独立证明缺陷，未见回应的其他文书不能一并计入缺陷。
                 kept_refs = frozenset(outcome.generic_feedback_refs)
                 outcome = replace(
                     outcome,
@@ -7026,8 +7031,9 @@ async def _execute_disposition_rule(
                 )
             except ValueError:
                 outcome = replace(outcome, status="technical_error", reason="snapshot_mismatch", fact_refs=())
-    except _SourceGap:
-        outcome = DispositionRecordOutcome("data_gap", "source_unavailable")
+    except _SourceGap as exc:
+        reason = "source_truncated" if exc.args == ("source_truncated",) else "source_unavailable"
+        outcome = DispositionRecordOutcome("data_gap", reason)
     except _SourceTechnical:
         outcome = DispositionRecordOutcome("technical_error", "source_query_error")
     new = _finish(
@@ -7038,13 +7044,15 @@ async def _execute_disposition_rule(
         positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: positive_document_refs},
         calls=outcome.llm_call_count, prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens, total_tokens=outcome.total_tokens, api_time=outcome.api_time)
+    # 只有已证实的文书缺陷才构造缺陷计数。读取失败时直接保留本次错误。
+    if outcome.status != "non_compliant":
+        return new
     disposition_display_facts: dict[str, Any] = {
         "failure_kind": "consultation_disposition_unspecific",
         "unspecific_document_count": unspecific_document_count,
     }
     if (
-        outcome.status == "non_compliant"
-        and published_doc_issues
+        published_doc_issues
         and generic_doc_count + missing_doc_count == unspecific_document_count
     ):
         disposition_display_facts.update({
@@ -7052,14 +7060,4 @@ async def _execute_disposition_rule(
             "missing_feedback_document_count": missing_doc_count,
             "document_issues": published_doc_issues,
         })
-    return NativeConsultationEpisodeExecutionResult(
-        results=new.results,
-        planned_rule_ids=new.planned_rule_ids,
-        decisions=new.decisions,
-        customer_display_facts=new.customer_display_facts + (
-            ((DISPOSITION_RECORD_RULE_ID, disposition_display_facts),)
-            if outcome.status == "non_compliant"
-            else ()
-        ),
-        llm_call_count=new.llm_call_count, prompt_tokens=new.prompt_tokens,
-        completion_tokens=new.completion_tokens, total_tokens=new.total_tokens, api_time=new.api_time)
+    return replace(new, customer_display_facts=((DISPOSITION_RECORD_RULE_ID, disposition_display_facts),))

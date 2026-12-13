@@ -432,16 +432,11 @@ def _safe_report_time_gaps(raw: Any) -> list[dict[str, Any]] | None:
 
 def _has_confirmed_critical_violation(*, rule_id: str, facts: Mapping[str, Any]) -> bool:
     outcomes = [item.get("outcome") for item in facts.get("event_results", ())]
-    if "association_failed" in outcomes or "window_not_mature" in outcomes:
+    if "window_not_mature" in outcomes:
         return False
     if rule_id == "LX0609-06-04-02":
-        return "unhandled" in outcomes
-    if "overdue" in outcomes:
-        return True
-    if any(value in {"authoritative_time_missing", "authoritative_time_conflict"}
-           for value in outcomes):
-        return False
-    return False
+        return "association_failed" not in outcomes and "unhandled" in outcomes
+    return "overdue" in outcomes
 
 
 def safe_critical_value_customer_display_facts(
@@ -688,7 +683,13 @@ def critical_value_customer_fact_status_is_valid(
             else "non_compliant"
         )
     if "association_failed" in outcomes:
-        return normalized_status == "data_gap"
+        # 兼容原先整例待核的历史结果；新结论只能引用独立已确认超时的事件。
+        return normalized_status == "data_gap" or (
+            normalized_status == "non_compliant" and any(
+                item.get("outcome") == "overdue" and item.get("event_status") == "non_compliant"
+                for item in safe_facts.get("event_results", ())
+            )
+        )
     # 某报告已确认超时处置时，另一报告的处置时间待核不能掩盖该缺陷（时间待核事件仍保留原样）。
     if "overdue" in outcomes:
         return normalized_status == "non_compliant"

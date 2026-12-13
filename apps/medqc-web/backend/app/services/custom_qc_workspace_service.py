@@ -74,6 +74,8 @@ from .luxian_0609_rule_catalog import (
     load_luxian_0609_rules,
 )
 from .luxian_0609_rule_master import load_luxian_0609_rule_master
+from .luxian_0609.customer_evidence_enrichment import redact_evidence_excerpt
+from .luxian_0609.llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .luxian_0609_result_export_service import customer_evidence_summary
 from .luxian_0916.execution_integrity import (
     LUXIAN_0916_RULE_IDS,
@@ -592,6 +594,7 @@ def _compact_authorized_evidence_excerpt(value: Any, *, limit: int = 300) -> str
     compact = re.sub(r"\s+", " ", _safe_text(value)).strip()
     if not compact:
         return ""
+    compact = redact_luxian_0609_patient_privacy(compact)
     return compact[:limit] + ("…" if len(compact) > limit else "")
 
 
@@ -878,10 +881,22 @@ def _customer_filtered_saved_text(
     filtered = dict(item)
     from .history_evidence_audit import read_projection
     filtered.update(read_projection(item))
+    for key in ("customer_evidence", "evidence_items", "evidence_refs", "evidence"):
+        rows = filtered.get(key)
+        if isinstance(rows, list):
+            filtered[key] = [redact_evidence_excerpt(row) for row in rows]
+        elif key == "evidence" and isinstance(rows, str):
+            filtered[key] = redact_luxian_0609_patient_privacy(rows)
     generic = _GENERIC_CUSTOMER_TEXT.get(_canonical_customer_status(item))
     if generic is None:
         return filtered
     probe_identity = {**item, **identity}
+    # 与主文案同一安全标准，避免条件不足时从嵌套的旧别名再次读到敏感内容。
+    details = item.get("data_gap_details")
+    if isinstance(details, dict) and "customer_message" in details:
+        message = _safe_text(details.get("customer_message"))
+        if not _customer_text_is_safe(message, identity=probe_identity):
+            filtered["data_gap_details"] = {**details, "customer_message": generic[0]}
     for keys, extra_aliases, fallback in (
         (_CUSTOMER_CONCLUSION_KEYS, ("findings",), generic[0]),
         (_CUSTOMER_SUGGESTION_KEYS, (), generic[1]),
@@ -1697,25 +1712,11 @@ def project_customer_safe_batch_job(
             if (has_frozen_scope or leaf_duplicate_record_refs)
             else safe_summary["success_count"]
         )
-    raw_retry_material_failure = raw_summary.get("failed_rule_retry_material_failure")
-    if isinstance(raw_retry_material_failure, dict):
-        attempted_item_count = raw_retry_material_failure.get("attempted_item_count")
-        retry_material_failed_count = raw_retry_material_failure.get("material_failed_record_count")
-        preserved_results_readable = raw_retry_material_failure.get("preserved_results_readable")
-        if (
-            isinstance(attempted_item_count, int)
-            and not isinstance(attempted_item_count, bool)
-            and attempted_item_count >= 0
-            and isinstance(retry_material_failed_count, int)
-            and not isinstance(retry_material_failed_count, bool)
-            and retry_material_failed_count >= 0
-            and isinstance(preserved_results_readable, bool)
-        ):
-            safe_summary["failed_rule_retry_material_failure"] = {
-                "attempted_item_count": attempted_item_count,
-                "material_failed_record_count": retry_material_failed_count,
-                "preserved_results_readable": preserved_results_readable,
-            }
+    from .qc_workspace.result_role_projection import retry_material_counts
+
+    retry_counts = retry_material_counts(raw_summary)
+    if retry_counts is not None:
+        safe_summary["failed_rule_retry_material_failure"] = retry_counts
     raw_automatic_retry = (
         raw_summary.get("automatic_failed_rule_retry")
         if isinstance(raw_summary.get("automatic_failed_rule_retry"), dict)
