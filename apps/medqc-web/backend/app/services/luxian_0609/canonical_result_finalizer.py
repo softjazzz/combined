@@ -99,6 +99,24 @@ _DATA_GAP_EXPLANATIONS = {
 }
 
 _RULE_DATA_GAP_EXPLANATIONS = {
+    ("LX0609-05-01-04", "authoritative_time_missing"): {
+        "reason_label": "采样时间待核实", "missing_sources": [], "missing_fields": ["对应病原学标本采样时间"],
+    },
+    ("LX0609-05-01-04", "required_field_missing"): {
+        "reason_label": "用药起点待核实", "missing_sources": [], "missing_fields": ["重点抗菌药物计划开始或开立时间"],
+    },
+    ("LX0609-05-01-04", "authoritative_time_conflict"): {
+        "reason_label": "申请与采样跨越用药起点", "missing_sources": [], "missing_fields": [],
+    },
+    ("LX0609-05-01-04", "candidate_scope_incomplete"): {
+        "reason_label": "用药前采样待核实", "missing_sources": [], "missing_fields": [],
+    },
+    ("LX0609-05-01-06", "positive_assertion_not_explicit"): {
+        "reason_label": "限时内专家意见待核实", "missing_sources": [], "missing_fields": [],
+    },
+    ("LX0609-05-01-06", "candidate_scope_incomplete"): {
+        "reason_label": "专家意见候选超出核对范围", "missing_sources": [], "missing_fields": [],
+    },
     ("LX0609-02-01-03", "applicability_source_gap"): {
         "reason_label": "病情稳定时段待核实",
         "missing_sources": [],

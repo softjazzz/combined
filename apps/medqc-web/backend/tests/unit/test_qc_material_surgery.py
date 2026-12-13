@@ -281,3 +281,45 @@ async def test_matching_time_does_not_override_explicit_procedure_conflict(rule,
             surgery_begin_datetime="2026-06-01 08:00:00", surgery_end_datetime="2026-06-01 10:00:00",
         )
     assert await evaluate(rule, data) == ("data_gap", "association_failed")
+
+
+@pytest.mark.parametrize("begin,end,expected", [
+    (None, "2026-06-01 10:00:00", "compliant"),
+    (None, "2026-06-01 07:00:00", "data_gap"),
+    ("2026-06-01 08:00:00", "2026-06-01 07:59:59", "data_gap"),
+    ("2026-06-01 08:00:00", "2026-06-02 10:00:00", "data_gap"),
+    ("2026-06-01 00:00:00+00:00", "2026-06-01 02:00:00+00:00", "compliant"),
+])
+async def test_anesthesia_procedure_end_must_not_conflict(begin, end, expected):
+    data = rows()
+    data["anesthesia_record"] = [{
+        "document_id": "A1", "record_content": "全麻平稳，术后安全转出。",
+        "surgery_begin_datetime": begin, "surgery_end_datetime": end,
+        "anesthesia_end_datetime": "2026-06-01 10:30:00",
+    }]
+    assert (await evaluate(ANESTHESIA, data))[0] == expected
+
+
+@pytest.mark.parametrize("signed,expected", [
+    ("2026-06-01 10:00:00", "compliant"),
+    ("2026-06-01 07:59:59", "data_gap"),
+])
+async def test_first_postop_course_late_submission_does_not_override_preop_signature(signed, expected):
+    data = rows()
+    note = data["postsurg_firstcourse_record"][0]
+    note["submit_datetime"] = note.pop("record_time")
+    note["physician_sign_datetime"] = signed
+    assert (await evaluate(POST, data))[0] == expected
+
+
+@pytest.mark.parametrize("recorded,expected", [
+    ("2026-06-01 07:59:59", "compliant"),
+    ("2026-06-01 08:00:00", "data_gap"),
+    ("2026-06-02 12:00:00", "data_gap"),
+])
+async def test_single_summary_must_precede_surgery(recorded, expected):
+    data = rows()
+    note = data["presurg_summary"][0]
+    note.pop("record_time")
+    note.update(record_datetime=recorded, submit_datetime="2026-06-02 12:30:00")
+    assert (await evaluate(SUMMARY, data))[0] == expected

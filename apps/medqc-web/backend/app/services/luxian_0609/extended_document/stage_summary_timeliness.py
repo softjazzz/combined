@@ -7,6 +7,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from ...material_review import material_review_active
+from .continuity_document import continuity_document_issue
 from ..affirmative_applicability_evidence import affirmative_row_validity_issue
 from ..basic_timeliness_facts import (
     AdmissionAnchorState,
@@ -150,6 +151,8 @@ def evaluate_stage_summary_timeliness(
                 return _gap("source_truncated")
             if document_validity_issue(row):
                 return _gap("required_field_missing")
+            if material_review_active() and (issue := continuity_document_issue(row)):
+                return _gap(issue)
             if clock is None:
                 return _gap("authoritative_time_missing")
             if clock < start:

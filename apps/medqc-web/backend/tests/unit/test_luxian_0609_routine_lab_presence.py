@@ -552,3 +552,36 @@ def test_fullwidth_transcription_and_numeric_values_are_recognized():
     assert _has_result("blood", "５．２") is True
     assert _has_result("urine", "＋＋") is True
     assert _copy_result_count("blood", "ＷＢＣ：５．２") == 1
+
+
+@pytest.mark.parametrize("rule,text", [
+    (BLOOD, "2025-12-31门诊血常规：WBC 5.2，Hb 120。"),
+    (URINE, "2025-12-31门诊尿常规：尿蛋白阴性，尿比重1.020。"),
+])
+@pytest.mark.parametrize("changes,reason", [
+    ({"document_status": "Save"}, "requirement_satisfied"),
+    ({"document_title": "已作废日常病程记录"}, "required_field_missing"),
+    ({"document_status": "已撤回"}, "required_field_missing"),
+    ({"record_content_truncated": True}, "source_truncated"),
+    ({"suffix": "[内容截断]"}, "source_truncated"),
+])
+def test_transcription_needs_usable_course_not_a_report_state(rule, text, changes, reason):
+    from app.services.material_review import material_review
+
+    fields = dict(changes)
+    data = copy_sources(text + fields.pop("suffix", ""), rule=rule)
+    (ref, row), = data.pop("admission_record")
+    data["daily_course_record"] = ((ref, {"document_status": "已提交", **row, **fields}),)
+    with material_review():
+        result = evaluate(rule, data)
+    assert result.reason == reason
+    assert result.status == ("compliant" if reason == "requirement_satisfied" else "data_gap")
+
+
+def test_save_on_lab_report_does_not_mean_finalized():
+    from app.services.material_review import material_review
+
+    data = sources()
+    data[ITEM_SOURCE] = tuple((ref, dict(row, document_status="Save")) for ref, row in data[ITEM_SOURCE])
+    with material_review():
+        assert evaluate(data=data).status == "data_gap"

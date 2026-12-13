@@ -135,7 +135,40 @@ _FINALIZER_DATA_GAP_CUSTOMER_MESSAGES = {
     "evaluation_window_not_mature": "截至本次评价日期尚未满规则要求的观察时限，本次暂不判定缺陷。",
     "applicability_source_gap": "缺少判断本质控点是否适用的关键资料，暂时无法继续判定。",
 }
+_ANTIMICROBIAL_GAP_MESSAGES = {
+    ("LX0609-05-01-04", "authoritative_time_missing"): (
+        "无法确认病原学标本采样时间",
+        "已见病原学检验资料，尚未取得可与该检验对应的准确采样时间。申请时间不能代替采样时间。",
+        "请核对病原学标本采样时间及对应的检验编号。",
+    ),
+    ("LX0609-05-01-04", "required_field_missing"): (
+        "无法确认重点抗菌药物首次用药起点",
+        "至少一条重点抗菌药物医嘱未能确定计划开始时间或可替代的开立时间。",
+        "请核对重点抗菌药物医嘱的计划开始时间及开立时间。",
+    ),
+    ("LX0609-05-01-04", "authoritative_time_conflict"): (
+        "病原学检验申请在用药前，采样在用药后",
+        "申请与采样分处首次用药起点两侧，现有资料不足以判定用药前送检。",
+        "请核对病原学检验的实际送检时间。",
+    ),
+    ("LX0609-05-01-04", "candidate_scope_incomplete"): (
+        "仅见用药后的病原学采样",
+        "现有记录无法排除用药前另有病原学采样。",
+        "请核对首次用药前的病原学采样记录。",
+    ),
+    ("LX0609-05-01-06", "candidate_scope_incomplete"): (
+        "特殊级抗菌药物专家意见候选超出本次核对范围",
+        "待核对的用药事件或候选文书数量超过单次核对上限，不能据此认定未获专家支持。",
+        "请核对相应用药的会诊、上级查房记录，缩小核对范围后重试。",
+    ),
+    ("LX0609-05-01-06", "positive_assertion_not_explicit"): (
+        "暂无法确认特殊级抗菌药物是否按时获得专家支持",
+        "已见用药24小时后的专家意见，无法据此排除该药启用前或启用后24小时内另有专家意见。",
+        "请核对相应用药的会诊、上级查房记录及时间。",
+    ),
+}
 _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
+    **{key: copy[1] for key, copy in _ANTIMICROBIAL_GAP_MESSAGES.items()},
     ("LX0609-04-01-02", "positive_assertion_not_explicit"): "现有同台手术及相关文书材料不足以确认本次手术是否以紧急抢救生命为目的，暂时无法完成术前讨论核对。",
     ("LX0609-04-01-02", "semantic_extraction_unresolved"): "现有同台手术、抢救及病程等材料不足以确认本次手术是否以紧急抢救生命为目的，或存在实施记录冲突，暂时无法完成判定。",
     ("LX0609-04-01-02", "candidate_scope_incomplete"): "同台手术及相关病程材料超出本次受控核实范围，暂时无法确认是否以紧急抢救生命为目的。",
@@ -269,7 +302,7 @@ _RULE_MISSING_ITEM_LABELS = {
     "LX0609-06-04-02": ("PL/PH危急值标志、报告时间或危急值处置记录",),
     "LX0609-05-01-02": ("每条抗菌药物医嘱与使用/调整动作、理由及关联时间",),
     "LX0609-05-01-03": ("每条抗菌药物的计划开始/启用时间及48～72小时效果评价关联",),
-    "LX0609-05-01-04": ("重点抗菌药物医嘱开立时间或病原学送检申请时间",),
+    "LX0609-05-01-04": ("重点抗菌药物用药起点与病原学标本采样时间的对应关系",),
     "LX0609-05-01-05": ("经验用药事实、用药理由或无样可采原因",),
     "LX0609-05-01-06": ("特殊级抗菌药物计划开始/启用时间与专家支持记录的关联",),
     "LX0609-04-02-06": ("住院结局、死亡时间或死亡记录",),
@@ -571,8 +604,8 @@ _RULE_DATA_GAP_MESSAGES = {
     ),
     "LX0609-05-01-04": (
         "暂无法核对重点抗菌药物使用前病原学送检",
-        "当前缺少重点抗菌药物医嘱开立时间，或检验申请资料不可读取。",
-        "请确认药品医嘱与检验申请已完整同步后重新评估。",
+        "本次材料不足以核对病原学标本采样与重点抗菌药物使用的先后顺序。",
+        "请核对本次用药起点及病原学标本采样记录。",
     ),
     "LX0609-05-01-05": (
         "暂无法核对经验用药理由",
@@ -637,6 +670,7 @@ _RULE_DATA_GAP_MESSAGES = {
 }
 
 _RULE_DATA_GAP_REASON_MESSAGES = {
+    **_ANTIMICROBIAL_GAP_MESSAGES,
     ("LX0609-07-02-02", "semantic_extraction_unresolved"): (
         "输血记录成分暂无法确认",
         _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES[("LX0609-07-02-02", "semantic_extraction_unresolved")],
@@ -6501,6 +6535,7 @@ def render_luxian_0609_customer_result(
                 facts=safe_customer_display_facts,
             )
             is not None
+            or (decision.rule_id, decision.reason_code) in _ANTIMICROBIAL_GAP_MESSAGES
             or (decision.rule_id, decision.reason_code) in {
                 ("LX0609-04-02-07", "authoritative_time_missing"),
                 ("LX0609-02-01-03", "source_unavailable"),

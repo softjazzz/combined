@@ -259,7 +259,10 @@ def _predischarge_material(
 
     def eligible(rows: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
         nonlocal error
-        selected = []
+        # 同源同号冲突必须先于日期筛选处理，否则窗口外的另一个版本会被静默丢弃。
+        # 两类来源的编号不必共用命名空间；跨表仅在编号、时间和正文都一致时去重。
+        versions: dict[str, set[tuple[datetime | None, str]]] = {}
+        candidates = []
         for row in rows:
             if document_validity_issue(row):
                 error = error or "association_failed"
@@ -268,8 +271,18 @@ def _predischarge_material(
                 error = "source_truncated"
                 continue
             identity = _clean(row.get("document_id") or row.get("id"))
+            signature = (_row_time(row), _clean(row.get("record_content")))
             if identity:
-                key = (identity, _row_time(row), _clean(row.get("record_content")))
+                versions.setdefault(identity, set()).add(signature)
+            candidates.append((identity, signature, row))
+
+        selected = []
+        for identity, signature, row in candidates:
+            if identity:
+                if len(versions[identity]) > 1:
+                    error = error or "association_failed"
+                    continue
+                key = (identity, *signature)
                 if key in seen:
                     continue
                 seen.add(key)

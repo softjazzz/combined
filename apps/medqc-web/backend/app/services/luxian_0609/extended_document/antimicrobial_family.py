@@ -939,7 +939,7 @@ async def execute_antimicrobial_family(
         elif late or mature_missing:
             if material_review_active():
                 # 仅见晚会诊或未见会诊，均不足以证明当时未获批准。
-                return "data_gap", "candidate_scope_incomplete" if late else "source_empty", None, tuple(evidence)
+                return "data_gap", "positive_assertion_not_explicit" if late else "source_empty", None, tuple(evidence)
             final_state, reason_code = "non_compliant", "requirement_violated" if late else "required_document_missing"
         elif antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None:
             return "data_gap", antimicrobial_horizon_error or "authoritative_time_missing", None, tuple(evidence)
@@ -1475,7 +1475,9 @@ async def execute_antimicrobial_family(
                         has_unkeyed_pathogen_item
                         or not pathogen_test_ids.issubset(matched_pathogen_test_ids)
                     )
-                    if first_order is None or (
+                    if first_order is None:
+                        final_state, reason_code = "data_gap", "required_field_missing"
+                    elif (
                         (pathogen_rows or pathogen_items)
                         and (
                             len(specimen_times) != len(pathogen_rows)

@@ -9,6 +9,7 @@ from math import ceil
 from typing import Any, Mapping, Sequence
 
 from ...material_review import material_review_active
+from .continuity_document import continuity_document_issue
 from ..positive_evidence_admission import document_validity_issue, usable_documents
 from .shared import _clean, _parse_datetime, _row_time
 from ..evaluation_horizon import after_frozen_horizon, frozen_window_is_mature
@@ -800,6 +801,11 @@ def evaluate_physician_handoff(
     handover_rows, in_issue = usable_documents(handover_rows)
     if out_issue or in_issue or any(document_validity_issue(row) for row in effective_change_rows):
         return PhysicianHandoffOutcome("data_gap", out_issue or in_issue or "required_field_missing", change_source_key)
+    if material_review_active():
+        for documents, clock in ((handoff_rows, "handoff_time"), (handover_rows, "handover_time")):
+            for row in documents:
+                if issue := continuity_document_issue(row, event_clock=clock):
+                    return PhysicianHandoffOutcome("data_gap", issue, change_source_key)
     change_times = tuple(
         parsed
         for row in effective_change_rows

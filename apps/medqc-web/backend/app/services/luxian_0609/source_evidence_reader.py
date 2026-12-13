@@ -1339,6 +1339,16 @@ def luxian_0609_native_source_row_limit(source_key: str) -> int:
     return _source_limit(source_key)
 
 
+def _severity_order_state(row: Mapping[str, Any]) -> str:
+    """稳定性排除与查房频次共用医嘱效力。撤销时间与有效状态矛盾时两者均不可采信。"""
+    status = str(row.get("order_status") or "").strip()
+    if status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
+        return "excluded"
+    if status not in _EFFECTIVE_SEVERITY_ORDER_STATUSES or str(row.get("canceled_datetime") or "").strip():
+        return "unresolved"
+    return "effective"
+
+
 @case_material.material_query
 def has_luxian_0609_current_visit_unstable_order(
     *, institute_id: str, patient_id: str, visit_id: str, source_schema: str | None
@@ -1393,15 +1403,20 @@ def has_luxian_0609_current_visit_unstable_order(
                 ).first()
         except Exception:
             raise SourceEvidenceQueryError() from None
-        return row is not None
+        if row is not None:
+            raise SourceEvidenceUnavailable()
+        return False
 
     order_status_col = bundle_assembly._quote_ident("order_status")
     excluded_placeholders = ", ".join(
         f":{key}" for key in _EXCLUDED_SEVERITY_ORDER_STATUS_PARAMS
     )
     limit_rows = 50
+    projection = [order_name_col, order_status_col]
+    if "canceled_datetime" in columns:
+        projection.append(bundle_assembly._quote_ident("canceled_datetime"))
     sql = (
-        f"SELECT DISTINCT {order_name_col}, {order_status_col} "
+        f"SELECT DISTINCT {', '.join(projection)} "
         f"FROM {bundle_assembly._qualified_table(trusted_schema, source_key)} "
         f"{base_where} "
         f"AND ({order_status_col} IS NULL "
@@ -1430,15 +1445,11 @@ def has_luxian_0609_current_visit_unstable_order(
             continue
         if any(marker in order_name for marker in _SEVERITY_ORDER_CANCELLED_NAME_MARKERS):
             continue
-        order_status = row.get("order_status")
-        normalized_status = (
-            order_status.strip() if isinstance(order_status, str) else ""
-        )
-        if normalized_status in _EFFECTIVE_SEVERITY_ORDER_STATUSES:
+        state = _severity_order_state(row)
+        if state == "effective":
             return True
-        if normalized_status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
-            continue
-        has_unresolved = True
+        if state == "unresolved":
+            has_unresolved = True
     if has_unresolved or len(raw_rows) > limit_rows:
         raise SourceEvidenceUnavailable()
     return False
@@ -1482,6 +1493,7 @@ def read_luxian_0609_severity_order_rows(
             "planned_start_datetime",
             "planned_end_datetime",
             "order_status",
+            "canceled_datetime",
         )
         if field in columns
     )
@@ -1558,17 +1570,10 @@ def read_luxian_0609_severity_order_rows(
         normalized_status = (
             order_status.strip() if isinstance(order_status, str) else ""
         )
-        if normalized_status in _EFFECTIVE_SEVERITY_ORDER_STATUSES:
-            status_state = "effective"
-        elif normalized_status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
-            status_state = "excluded"
-        else:
-            status_state = "unresolved"
-        lifecycle_state = (
-            "stopped"
-            if normalized_status in _STOPPED_SEVERITY_ORDER_STATUSES
-            else "active" if status_state == "effective" else ""
-        )
+        status_state = _severity_order_state(row)
+        lifecycle_state = ""
+        if status_state == "effective":
+            lifecycle_state = "stopped" if normalized_status in _STOPPED_SEVERITY_ORDER_STATUSES else "active"
         event_kind = (
             "end"
             if any(marker in order_name for marker in _SEVERITY_ORDER_TERMINAL_MARKERS)

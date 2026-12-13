@@ -221,3 +221,27 @@ async def test_conflicting_versions_of_same_discharge_document():
     rows = [{**DISCHARGE, "record_time": t} for t in (TIMELY, LATE)]
     final, _ = await evaluate("01-01", {"discharge_record": rows})
     assert (final["status"], final["reason_code"]) == ("data_gap", "association_failed")
+
+
+@pytest.mark.parametrize("code", ["02-01", "02-02"])
+@pytest.mark.parametrize("source", ["daily_course_record", "senior_course_record"])
+@pytest.mark.parametrize("conflict", ["time", "body", "independent", "identical"])
+async def test_predischarge_course_identity_before_date_filter(code, source, conflict):
+    variant = dict(COURSE)
+    if conflict in {"time", "independent"}:
+        variant["record_time"] = "2026-06-01 23:59:59"
+    if conflict == "body":
+        variant["record_content"] = "主任医师不同意出院。"
+    records = [COURSE, variant]
+    if conflict == "independent":
+        records.append({**COURSE, "document_id": "C-independent"})
+    rows = {"discharge_record": [DISCHARGE], source: records}
+    client = (FrozenCourseBodyClient({APPROVAL: ("present", "患者病情稳定")}) if code == "02-01"
+              else _Client(_item("doc_01", opinion="approved", quote=APPROVAL)))
+    final, _ = await evaluate(code, rows, client)
+    if conflict in {"time", "body"}:
+        assert (final["status"], final["reason_code"]) == ("data_gap", "association_failed")
+        assert not client.calls
+    else:
+        assert final["status"] == "compliant"
+        assert len(client.calls) == 1

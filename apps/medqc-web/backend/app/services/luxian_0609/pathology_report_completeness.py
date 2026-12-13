@@ -12,6 +12,8 @@ from datetime import date, datetime
 import re
 from typing import Any
 
+from ..material_review import material_review_active
+from .exam_report_identity import report_status_blocks_release
 from .positive_evidence_admission import document_validity_issue
 
 
@@ -121,8 +123,15 @@ def _valid_report_time(value: Any) -> bool:
     return True
 
 
+def pathology_report_blocked(row: Mapping[str, Any]) -> bool:
+    """三条病理规则共同确认报告状态。草稿中的时间与诊断均不能证明正式发布。"""
+    if material_review_active():
+        return report_status_blocks_release(row)
+    return bool(document_validity_issue(row))
+
+
 def _report_exists(row: Mapping[str, Any]) -> bool:
-    if document_validity_issue(row) or _text(row.get("report_status")) in _REPORT_EXCLUDED_STATES:
+    if pathology_report_blocked(row) or _text(row.get("report_status")) in _REPORT_EXCLUDED_STATES:
         return False
     # 这是报告单存在性，不要求诊断字段、镜下所见等每列同时有值。
     if _valid_report_time(row.get("report_datetime")):

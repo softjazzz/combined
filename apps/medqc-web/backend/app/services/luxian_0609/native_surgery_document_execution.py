@@ -2478,6 +2478,29 @@ def _anesthesia_surgery_begin_time(row: Mapping[str, Any]) -> tuple[datetime | N
     return (next(iter(values)), False) if len(values) == 1 else (None, bool(values))
 
 
+def _anesthesia_conflicts_with_procedure(
+    procedure: Mapping[str, Any], record: Mapping[str, Any]
+) -> bool:
+    """只比对双方明示的手术时间，麻醉结束时间不等于手术结束时间。"""
+    if conflicting_surgery_keys(procedure, record):
+        return True
+    begin, conflict = _anesthesia_surgery_begin_time(record)
+    expected, expected_conflict = _anesthesia_surgery_begin_time(procedure)
+    if conflict or expected_conflict or (begin and expected and begin != expected):
+        return True
+    ends = {
+        _visit_datetime(value)
+        for row in (record, procedure)
+        for key in ("surgery_end_time", "surgery_end_datetime")
+        if _clean(value := row.get(key))
+    }
+    if None in ends or len(ends) > 1:
+        return True
+    end = next(iter(ends), None)
+    start = expected or begin
+    return start is not None and end is not None and end < start
+
+
 def _typed_038_session_outcome(
     materials: Luxian0609EvidenceMaterialStore | None,
 ) -> _SurgeryDocumentOutcome | None:
@@ -2537,7 +2560,7 @@ def _typed_038_session_outcome(
             if business_match and begin is not None and not time_match:
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
             if business_match or time_match:
-                if material_review_active() and all(conflicting_surgery_keys(item, row) for item in group):
+                if material_review_active() and all(_anesthesia_conflicts_with_procedure(item, row) for item in group):
                     return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
                 candidates.add(index)
         if len(candidates) == 1:
@@ -2615,9 +2638,7 @@ def _typed_terminal_outcome(
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
             if len(procedures) == len(anesthetics) == 1:
                 procedure, record = procedures[0], anesthetics[0]
-                begin, conflict = _anesthesia_surgery_begin_time(record)
-                expected, _ = _anesthesia_surgery_begin_time(procedure)
-                if conflict or (begin and expected and begin != expected) or conflicting_surgery_keys(procedure, record):
+                if _anesthesia_conflicts_with_procedure(procedure, record):
                     return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
         session_outcome = _typed_038_session_outcome(materials)
         if session_outcome is not None:
@@ -3425,7 +3446,8 @@ async def _typed_029_outcome(
             return (_SurgeryDocumentOutcome(
                 "LX0609-04-01-01", "data_gap", "association_failed", "program", None, selected_refs,
             ), 0, 0, 0, 0, 0.0)
-    if performed_triggered and performed_event_count is not None and performed_event_count > 1:
+    # 单台和多台均须校验术前小结归属，术后补写不能仅凭同次住院认定术前已有小结。
+    if performed_triggered and performed_event_count and (observed or performed_event_count > 1):
         associated_counts = _associate_presurg_summaries_to_surgeries(
             summary_rows=summary_rows,
             materials=materials,

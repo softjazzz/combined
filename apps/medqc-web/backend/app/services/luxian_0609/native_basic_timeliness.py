@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.services.material_review import material_review_active, reviewing_material
+from .course_row_material import usable_course_records
 from .affirmative_applicability_evidence import (
     affirmative_row_validity_issue,
     has_conflicting_duplicate_identity,
@@ -1688,14 +1689,17 @@ def _typed_basic_decisions(
         missing_round_unproven = material_review_active() or not all(
             materials.permits_absence(key) for key in source_keys
         )
+        round_issue = ""
         try:
-            course_events = tuple(
-                (source_key, event)
-                for source_key in source_keys
-                if observation_by_source[source_key].query_state.value
-                in {"available", "empty"}
-                for event in extract_document_events(rows(source_key))
-            )
+            course_events = []
+            for source_key in source_keys:
+                if observation_by_source[source_key].query_state.value not in {"available", "empty"}:
+                    continue
+                candidates = rows(source_key)
+                if material_review_active():
+                    candidates, issue = usable_course_records(candidates)
+                    round_issue = round_issue or issue
+                course_events.extend((source_key, event) for event in extract_document_events(candidates))
         except EvidenceMaterialTruncated:
             course_issue = ("source_truncated", False)
             course_events = ()
@@ -1822,6 +1826,8 @@ def _typed_basic_decisions(
             decisions.append(gap(rule_id, reason, technical=technical))
         elif round_conflict is not None:
             decisions.append(clock_conflict(rule_id, *round_conflict))
+        elif round_issue and not qualifying_events:
+            decisions.append(gap(rule_id, round_issue))
         elif missing_round_unproven:
             # 仅凭确定的住院区间排除 72h 未到期，不把缺时、归属不明或矛盾的候选记录当作零行。
             short_refs = None

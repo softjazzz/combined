@@ -400,8 +400,17 @@ def _link_postoperative_first_course_records(
             continue
         # 归属最近一台已经结束的手术，一份术后首次病程不会复用到更早手术。
         linked_index = eligible_event_indexes[-1]
-        if material_review_active() and conflicting_surgery_keys(ordered_events[linked_index].row, row):
-            return (), "association_failed"
+        if material_review_active():
+            event = ordered_events[linked_index]
+            if conflicting_surgery_keys(event.row, row):
+                return (), "association_failed"
+            # 补交时间可能跨台，不能把早于本台结束签署的文书归给本台。
+            if _clean(signature := row.get("physician_sign_datetime")):
+                signed_at = _parse_datetime(signature)
+                if signed_at is None:
+                    return (), "authoritative_time_missing"
+                if event.surgery_end_time is not None and signed_at < event.surgery_end_time:
+                    return (), "association_failed"
         linked_rows[linked_index].append(row)
 
     return (

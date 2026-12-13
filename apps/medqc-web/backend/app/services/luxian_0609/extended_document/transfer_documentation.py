@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from ...material_review import material_review_active
+from .continuity_document import continuity_document_issue
 from ..positive_evidence_admission import document_validity_issue, usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..source_evidence_reader import authoritative_document_time_value
@@ -522,6 +523,10 @@ def evaluate_transfer_documentation(
     )
     consumed.extend(("transfer_in_record", row) for row in selected_in)
     consumed.extend(("transfer_out_record", row) for row in selected_out)
+    if material_review_active():
+        for row in (*selected_in, *selected_out):
+            if issue := continuity_document_issue(row, timing=rule_id == "LX0609-10-02-01"):
+                return outcome("data_gap", issue)
     facts = _display_facts(
         rule_id=rule_id,
         order_time=order_time,

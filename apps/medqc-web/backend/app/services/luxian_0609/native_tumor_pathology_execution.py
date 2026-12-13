@@ -58,6 +58,7 @@ from .pathology_report_completeness import (
     PATHOLOGY_COMPLETENESS_SOURCES,
     PATHOLOGY_REPORT_COMPLETENESS_RULE_ID,
     evaluate_pathology_report_completeness,
+    pathology_report_blocked,
 )
 from .evaluation_horizon import read_frozen_evaluation_horizon, after_frozen_horizon
 from .extended_document.rule_076 import death_time_from_body
@@ -813,7 +814,7 @@ def _pathology_report_time_state(row: Mapping[str, Any]) -> str:
 
 
 def _pathology_final_diagnosis_state(row: Mapping[str, Any]) -> str:
-    if document_validity_issue(row):
+    if pathology_report_blocked(row):
         return "pending"
     diagnosis = _clean(row.get("diagnosis"))
     body = _clean(row.get("record_content") or row.get("content"))
@@ -1464,7 +1465,7 @@ def _pathology_events(
         and _pathology_final_diagnosis_state(row) == "confirmed"
     )
     events: list[tuple[PathologyEvent, datetime | None]] = []
-    if any(document_validity_issue(row) for row in report.rows):
+    if any(pathology_report_blocked(row) for row in report.rows):
         return None
     used_masters: set[int] = set()
     for index, row in enumerate(rows, 1):

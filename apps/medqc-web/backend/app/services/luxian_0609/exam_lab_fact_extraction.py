@@ -815,6 +815,10 @@ def build_exam_lab_text_projection(
         )
         if conflict:
             conflicts.add("report_time")
+        if family == "exam" and "report_not_final" in conflicts:
+            # 暂存与撤回报告的时间不能生成检查前窗口或触发入院豁免。
+            # 单独取得的医嘱或检查执行时间仍可独立支撑检查前原因核对。
+            report_time = None
         exam_order_rows = tuple(
             row for row in rows_by_source.get(_EXAM_ORDER_SOURCE_KEY, ())
             if isinstance(row, Mapping)

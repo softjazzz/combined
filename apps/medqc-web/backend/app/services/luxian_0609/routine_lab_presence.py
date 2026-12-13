@@ -15,6 +15,7 @@ from .basic_timeliness_facts import (
     parse_authoritative_datetime,
 )
 from .exam_report_identity import FINAL_REPORT_STATES
+from .positive_evidence_admission import usable_documents
 from .source_evidence_reader import (
     ROUTINE_LAB_ITEM_SOURCE_KEY,
     authoritative_document_time_value,
@@ -186,7 +187,7 @@ def _has_result(panel: str, value: Any) -> bool:
     )
 
 
-def _pending(row: Mapping[str, Any]) -> bool:
+def _pending(row: Mapping[str, Any], *, transcription: bool = False) -> bool:
     if row.get("validation_material_state") in {"held", "version_review"}:
         return True
     for key in ("labtest_result_status", "report_status"):
@@ -194,6 +195,9 @@ def _pending(row: Mapping[str, Any]) -> bool:
         if state and state not in FINAL_REPORT_STATES:
             return True
     state = _text(row.get("document_status")).lower()
+    # 病程的 Save 表示已存文书，不能据此认定检验报告已正式发布。
+    if transcription and state == "save":
+        return False
     return bool(
         state
         and (
@@ -428,11 +432,18 @@ def evaluate_routine_lab_presence(
 
     label = "血常规" if panel == "blood" else "尿常规"
     copies = []
+    copy_issue = ""
     for source in COURSE_SOURCES:
         for ref, row in sources.get(source, ()):
             if row.get("validation_material_state") in {"held", "version_review"}:
                 continue
             body = _text(row.get("record_content"))
+            if material_review_active() and label in body and "门诊" in body:
+                _, issue = usable_documents((row,))
+                if issue:
+                    if not copy_issue or issue == "source_truncated":
+                        copy_issue = issue
+                    continue
             for clause in re.split(r"[。；;\n\r]+", body):
                 if label not in clause or "门诊" not in clause:
                     continue
@@ -471,7 +482,7 @@ def evaluate_routine_lab_presence(
                     or not start <= doc_clock <= lower
                     or dates[0] > start.date()
                     or not document_id
-                    or _pending(row)
+                    or _pending(row, transcription=material_review_active())
                 ):
                     unresolved = True
                     continue
@@ -496,6 +507,8 @@ def evaluate_routine_lab_presence(
             },
             (ref,),
         )
+    if copy_issue:
+        return _gap(copy_issue)
     if unresolved:
         return _gap("required_field_missing")
     # 检验主表与明细均为空但本次住院存在有效检验医嘱（血常规/尿液分析/培养等）时，

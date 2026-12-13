@@ -14,7 +14,7 @@ from ..llm_prompt_privacy import (
     luxian_0609_llm_call_failure_reason,
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
-from ..course_row_material import course_row_has_material
+from ..course_row_material import course_row_has_material, usable_course_records
 from ...material_review import material_review_active
 from ..positive_evidence_admission import usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
@@ -665,6 +665,7 @@ def _rule_008_009_decision(
         )
 
     timed_record_points: list[tuple[date, str]] = []
+    course_issue = ""
     for source_key in _RULE_007_RECORD_SOURCES:
         observation = observations[source_key]
         assert observation is not None
@@ -721,8 +722,12 @@ def _rule_008_009_decision(
         if starts_after_horizon:
             # 未来窗口仍校验读取结果；终点前的病程内容不参与裁决。
             continue
-        rows, issue = usable_documents(rows)
-        if issue and not rows:
+        if material_review_active():
+            rows, issue = usable_course_records(rows)
+            course_issue = course_issue or issue
+        else:
+            rows, issue = usable_documents(rows)
+        if issue and not rows and not material_review_active():
             return decision(
                 applicability=ApplicabilityState.APPLICABLE, evidence_state=EvidenceState.DATA_GAP,
                 qc_direction=QcDirection.UNKNOWN, reason_code=issue, refs=refs, confidence=None,
@@ -770,7 +775,7 @@ def _rule_008_009_decision(
     complete_records = not material_review_active() and all(
         materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES
     )
-    interval_gap_reason = "positive_assertion_not_explicit" if material_review_active() else "source_readiness_unproven"
+    interval_gap_reason = (course_issue or "positive_assertion_not_explicit") if material_review_active() else "source_readiness_unproven"
     timed_record_dates = {item[0] for item in timed_record_points}
     refs.update(document_ref for _record_date, document_ref in timed_record_points)
     ordered_dates = sorted(timed_record_dates)
@@ -782,6 +787,13 @@ def _rule_008_009_decision(
                 item for item in ordered_dates
                 if start_date <= item and (end_date is None or item <= end_date)
             ]
+            # 起止日期只是时间边界。即使两者相距不到两天，也不能当成实际记录。
+            if material_review_active() and not dated_records:
+                return decision(
+                    applicability=ApplicabilityState.APPLICABLE,
+                    evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
+                    reason_code=interval_gap_reason, refs=refs, confidence=None,
+                )
             interval_end = end_date or (dated_records[-1] if dated_records else start_date)
             dates_with_anchor = [start_date, *dated_records, interval_end]
             interval_gap_days.extend(
@@ -1321,7 +1333,7 @@ def _rule_009_semantic_context(
             )
         except Exception:
             return "", False, False, {}, {}, {}, {}, evaluation_horizon
-        rows, _ = usable_documents(rows)
+        rows, _ = usable_course_records(rows) if material_review_active() else usable_documents(rows)
         for index, row in enumerate(rows):
             record_time = parse_authoritative_datetime(authoritative_document_time_value(row))
             if record_time is not None and horizon_datetime is not None and record_time > horizon_datetime:
