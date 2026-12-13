@@ -359,6 +359,10 @@ async def test_eight_rules_one_snapshot_and_persisted_role_views(monkeypatch, tm
                 assert "超时原因" in suggestions[ADM] and "请补充入院记录" not in suggestions[ADM]
                 assert "首次有效处置" in suggestions[TIME]
                 assert "血钠" not in json.dumps(record["items"], ensure_ascii=False)
+                cv = next(item for item in record["items"] if item["rule_id"] == TIME)
+                assert sorted(e["record_time"] for e in cv["evidence"]) == [
+                    "2026-06-01 10:00:00", "2026-06-01 18:00:00",
+                ]
             else:
                 assert len(record["failed_rules"]) == 1
                 assert "血钠" in json.dumps(record["items"], ensure_ascii=False)
@@ -396,3 +400,61 @@ async def test_missing_query_error_truncation_and_legacy_isolation():
         assert reviewing_material(TIME) and not reviewing_material("LX0609-06-04-03")
         raise ValueError("模拟任务异常退出")
     assert not reviewing_material(TIME)
+
+
+@pytest.mark.parametrize("flag", [0, "0", False])
+async def test_first_time_and_negative_flag_conflict_is_not_overdue(flag):
+    docs = [dict(treatment(18, first=True), is_first_disposition=flag)]
+    results = await exercise((TIME, HAS), {"labtest_item_report": [LAB], "crisis_value_record": docs})
+    assert results[TIME]["status"] == GAP
+
+
+async def test_plan_and_time_conflict_cannot_prove_action():
+    quote = "尚未处置，计划于18:00补钾。"
+    rows = {"labtest_item_report": [LAB], "crisis_value_record": [
+        dict(treatment(18, first=True), record_content=quote),
+    ]}
+    client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
+        execution_state="unperformed", quote=quote,
+    ))], model="poc-negated")
+    for extractor in (client, None):
+        results = await exercise((TIME, HAS), rows, extractor)
+        assert results[TIME]["status"] == results[HAS]["status"] == GAP
+
+
+async def test_failed_sodium_course_keeps_independent_potassium_event():
+    rows = {"labtest_item_report": [LAB, L2], "crisis_value_record": [treatment(18, first=True)],
+            "daily_course_record": [{"document_id": "D2", "record_time": at(14),
+                                     "record_content": "血钠危急值，已予处置。"}]}
+    client = _ScriptedFakeLlmClient([TimeoutError("offline")], model="poc-course-failure")
+    results = await exercise((TIME, HAS), rows, client)
+    assert results[TIME]["status"] == BAD
+    events = results[TIME]["customer_display_facts"]["event_results"]
+    assert [(e["critical_item_names"], e["event_status"]) for e in events] == [
+        (["血钾"], BAD), (["血钠"], ERR),
+    ]
+    assert results[HAS]["status"] == ERR
+
+async def test_cache_reuses_only_semantics_and_rechecks_current_first_flag():
+    text = "18:00首次有效处置，已予补钾。"
+    client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
+        execution_state="performed", first_disposition_state="confirmed", quote=text,
+        disposition_time_quote="18:00",
+    ))], model="poc-cache-conflict")
+    doc = dict(document_id="DX", test_id="T1", record_content=text, record_time=at(19))
+    for flag, expected in [(True, BAD), (False, GAP), (0, GAP)]:
+        rows = {"labtest_item_report": [LAB], "crisis_value_record": [dict(doc, is_first_disposition=flag)]}
+        assert (await exercise((TIME,), rows, client))[TIME]["status"] == expected
+    assert len(client.calls) == 1
+
+
+async def test_long_document_does_not_erase_independent_action():
+    rows = {"labtest_item_report": [LAB, L2], "crisis_value_record": [
+        treatment(18, first=True),
+        {"document_id": "D2", "test_id": "T2", "is_first_disposition": False,
+         "record_content": "血钠危急值" + "长" * 6001, "record_time": at(12)},
+    ]}
+    results = await exercise((TIME, HAS), rows, _ScriptedFakeLlmClient([]))
+    assert results[TIME]["status"] == BAD
+    events = results[TIME]["customer_display_facts"]["event_results"]
+    assert [e["event_status"] for e in events] == [BAD, GAP]

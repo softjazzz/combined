@@ -72,6 +72,8 @@ class CriticalValueOutcome:
     final_state: str
     reason_code: str
     display_facts: Mapping[str, object] | None = None
+    # 仅在本次执行内传递，供证据绑定复用已裁决的事件，不将业务键写入展示字段。
+    overdue_evidence: tuple[tuple[str | None, datetime, datetime], ...] = ()
 
 
 def _critical_markers(item: CriticalValueItem) -> frozenset[str]:
@@ -279,6 +281,19 @@ def select_critical_value_fact_refs(
             key=lambda pair: (*_canonical_disposition_sort_key(pair[1]), pair[0]),
         )
     )
+    if outcome.final_state == "non_compliant" and outcome.overdue_evidence:
+        # 同一规则还可能有及时、待核或抽取失败的事件。它们保留在管理员明细中，
+        # 不应混进确定问题的文书依据，也不在此重新选取最早处置。
+        reports = {(key, report) for key, report, _ in outcome.overdue_evidence}
+        actions = {(key, first) for key, _, first in outcome.overdue_evidence}
+        if len({(item.event_key, item.report_time) for _, item in critical_pairs}) == 1:
+            actions.update((None, first) for _, _, first in outcome.overdue_evidence)
+        return unique((
+            *(ref for ref, item in critical_pairs if (item.event_key, item.report_time) in reports),
+            *(ref for ref, disp in sorted_disposition_refs
+              if disp.execution_state == "performed" and disp.is_first_disposition
+              and not disp.key_conflict and (disp.event_key, disp.disposition_time) in actions),
+        ))
     critical_refs = unique(tuple(reference for reference, _item in critical_pairs))
     if outcome.final_state == "data_gap" and outcome.reason_code in {
         "authoritative_time_missing", "authoritative_time_conflict",
@@ -654,6 +669,7 @@ def evaluate_critical_value_rules(
         if rule_id in confirmed_time_outcomes:
             outcomes.append(confirmed_time_outcomes[rule_id])
             continue
+        overdue_evidence: list[tuple[str | None, datetime, datetime]] = []
         event_results: tuple[dict[str, object], ...] = ()
         display_facts: Mapping[str, object] | None = None
         additional_display_facts: Mapping[str, object] | None = None
@@ -772,6 +788,8 @@ def evaluate_critical_value_rules(
                         rule_id=rule_id, event=event,
                         dispositions=dispositions_by_event[event.event_key],
                     )
+                if reviewing_material(rule_id) and outcome == "overdue" and first and event.report_time:
+                    overdue_evidence.append((event.event_key, event.report_time, first))
                 results.append(_event_display(
                     rule_id=rule_id, event=event, disposition_time=first,
                     interval_hours=interval, outcome=outcome,
@@ -934,6 +952,7 @@ def evaluate_critical_value_rules(
                 final_state=final_state,
                 reason_code=reason_code,
                 display_facts=display_facts,
+                overdue_evidence=tuple(overdue_evidence),
             )
         )
     return tuple(outcomes)

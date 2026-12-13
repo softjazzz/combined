@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review_poc import reviewing_material
+
 import re
 from typing import Any, Mapping
 
@@ -362,12 +364,16 @@ def build_customer_remediation_suggestion(
         return ""
     if normalized_status == "non_compliant":
         if (
-            normalized_rule_id in {"LX0609-01-01-01", "LX0609-01-02-01"}
+            reviewing_material(normalized_rule_id)
+            and normalized_rule_id in {"LX0609-01-01-01", "LX0609-01-02-01"}
             and reason_code == "threshold_exceeded" and isinstance(facts, Mapping)
             and facts.get("timeliness_state") == "late"
         ):
             label = "入院记录" if normalized_rule_id == "LX0609-01-01-01" else "首次病程记录"
             return f"请核对{label}的实际完成时间和超时原因，保留原始记录，无需重复补写，不得倒签。"
+        if (normalized_rule_id == "LX0609-06-04-01" and reviewing_material(normalized_rule_id)
+                and reason_code == "threshold_exceeded"):
+            return "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
         action = _RULE_ACTIONS.get(normalized_rule_id)
         if action is None:
             return ""

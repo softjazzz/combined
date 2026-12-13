@@ -2410,8 +2410,6 @@ def project_critical_value_item_for_role(
         return dict(item) if isinstance(item, Mapping) else item
 
     projected = dict(item)
-    if projected.get("reason_code") == "threshold_exceeded":
-        projected["suggestion"] = _CRITICAL_VALUE_OVERDUE_SUGGESTION
     if role == "admin":
         facts = (
             projected.get("customer_display_facts")

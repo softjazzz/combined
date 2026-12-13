@@ -517,18 +517,43 @@ def _observed_disposition(
     """只认对应的实施时间字段。没有结构化事实时留给正文抽取，文书时间仅作定位。"""
     first = parse_critical_datetime(row.get("first_disposition_time"))
     actual = parse_critical_datetime(row.get("disposition_time"))
-    flag = str(row.get("is_first_disposition") or "").strip().lower()
-    denies_first = row.get("is_first_disposition") is False or flag in {"false", "0", "no", "否"}
+    flag = str(row.get("is_first_disposition")).strip().lower()
+    denies_first = flag in {"false", "0", "no", "否"}
     confirmed = first is not None or flag in {"true", "1", "yes", "是"}
     contradiction = first is not None and (denies_first or (actual is not None and actual < first))
     when = None if contradiction else first or actual
     return CriticalValueDispositionFact(
         document_record_time=_row_time(row),
-        execution_state="performed" if when else "unknown",
+        execution_state="conflict" if contradiction else "performed" if when else "unknown",
         actual_disposition_time=when,
-        first_disposition_state="confirmed" if when and confirmed else "unknown",
+        first_disposition_state="not_first" if denies_first else "confirmed" if confirmed else "unknown",
         source_key=source_key, source_kind=source_key,
         evidence_quote=str(when or ""), **identity,
+    )
+
+
+def _merge_disposition(
+    base: CriticalValueDispositionFact, semantic: CriticalValueDispositionFact,
+) -> CriticalValueDispositionFact:
+    """缓存只复用正文抽取，归属、结构化时间及首次标志始终来自当前行。"""
+    state, when, first = (
+        semantic.execution_state, semantic.actual_disposition_time, semantic.first_disposition_state,
+    )
+    if reviewing_material("LX0609-06-04-01") and state == "performed":
+        if base.execution_state == "conflict" or (
+            base.actual_disposition_time and when and base.actual_disposition_time != when
+        ):
+            state = "unknown"
+        when = when or base.actual_disposition_time
+        if first == "unknown":
+            first = base.first_disposition_state
+        elif base.first_disposition_state not in {"unknown", first}:
+            first = "unknown"
+    return replace(
+        base, execution_state=state,
+        actual_disposition_time=when if state == "performed" else None,
+        first_disposition_state=first if state == "performed" else "unknown",
+        evidence_quote=semantic.evidence_quote,
     )
 
 
@@ -827,15 +852,18 @@ async def extract_critical_value_disposition_facts(
             conflicting_event_keys=tuple(entry.get("conflicting_event_keys") or ()),
             matched_by_course_fallback=bool(entry.get("matched_by_course_fallback", False)),
         )
-        needs_semantics = (
-            bool(str(row.get("record_content") or "").strip())
-            and not any(str(row.get(key) or "").strip() for key in ("first_disposition_time", "disposition_time"))
-        ) if observed else _needs_llm_semantic_extraction(row)
-        if not use_llm or not needs_semantics:
+        raw_content = str(row.get("record_content") or "")
+        needs_semantics = bool(raw_content.strip()) if observed else _needs_llm_semantic_extraction(row)
+        if not needs_semantics or (not use_llm and not observed):
             deterministic_facts.append(det_fact)
             continue
-
-        raw_content = str(row.get("record_content") or "")
+        if observed and (not use_llm or len(raw_content) > MAX_BODY_CHARS):
+            # 无法核对正文时只影响当篇，不能拿时间戳替代实施事实。
+            deterministic_facts.append(replace(
+                det_fact, execution_state="unknown", actual_disposition_time=None,
+                first_disposition_state="unknown", evidence_quote="",
+            ))
+            continue
         if len(raw_content) > MAX_BODY_CHARS:
             return CriticalValueDispositionExtractionResult(
                 reason_code="candidate_scope_incomplete",
@@ -853,14 +881,7 @@ async def extract_critical_value_disposition_facts(
         cached = _DOCUMENT_FACT_CACHE.get(ckey)
         if cached is not None:
             _DOCUMENT_FACT_CACHE.move_to_end(ckey)
-            deterministic_facts.append(
-                replace(
-                    det_fact, execution_state=cached.execution_state,
-                    actual_disposition_time=cached.actual_disposition_time,
-                    first_disposition_state=cached.first_disposition_state,
-                    evidence_quote=cached.evidence_quote,
-                )
-            )
+            deterministic_facts.append(_merge_disposition(det_fact, cached))
             continue
         deterministic_facts.append(det_fact)
         semantic_targets.append((index, entry, doc_payload))
@@ -884,6 +905,14 @@ async def extract_critical_value_disposition_facts(
         current_batch.append(target)
         chars += body_len
     batches.append(current_batch)
+    if observed and len(batches) > MAX_BATCHES:
+        for batch in batches[MAX_BATCHES:]:
+            for idx, _, _ in batch:
+                deterministic_facts[idx] = replace(
+                    deterministic_facts[idx], execution_state="unknown", actual_disposition_time=None,
+                    first_disposition_state="unknown", evidence_quote="",
+                )
+        batches = batches[:MAX_BATCHES]
     if len(batches) > MAX_BATCHES:
         return CriticalValueDispositionExtractionResult(
             reason_code="candidate_scope_incomplete",
@@ -895,7 +924,7 @@ async def extract_critical_value_disposition_facts(
     options = structured_output_kwargs(llm_client)
 
     # 失败文书保留原事件键，避免再次抽取把技术失败误当成临床事实。
-    pending = {idx for idx, _, _ in semantic_targets}
+    pending = {idx for batch in batches for idx, _, _ in batch}
 
     def partial_facts() -> tuple[CriticalValueDispositionFact, ...]:
         return tuple(
@@ -982,7 +1011,7 @@ async def extract_critical_value_disposition_facts(
                 first_disposition_state=first_state if exec_state == "performed" else "unknown",
                 evidence_quote=quote,
             )
-            deterministic_facts[idx] = updated
+            deterministic_facts[idx] = _merge_disposition(base_fact, updated)
             if exec_state in {"performed", "unperformed"}:
                 _put_cached_fact(_cache_key(doc, model_name, llm_client), updated)
 

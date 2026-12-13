@@ -1090,41 +1090,16 @@ def _course_critical_value_disposition_refs(
                 for keywords, tokens in event_specs
                 if tokens
             )
-            if execution_state in {"unperformed", "unknown"}:
-                generic_single_crisis_title = (
-                    single_event
-                    and bool(_CRITICAL_VALUE_TITLE_PATTERN.search(title))
-                    and "血培养" not in body
-                )
-                if not (item_hit or generic_single_crisis_title or (is_crisis_doc and single_event)):
-                    continue
-                if not is_crisis_doc and not (item_hit and value_hit):
-                    continue
-                clock_hit = _text_mentions_critical_report_clock(body, report_time)
-                candidates_by_course.setdefault(course_index, []).append(
-                    (
-                        event_id,
-                        source_key,
-                        reference,
-                        None,
-                        0.0,
-                        0.0,
-                        is_crisis_doc,
-                        value_hit,
-                        clock_hit,
-                        False,
-                        execution_state,
-                    )
-                )
-                continue
             if disposition_time is None:
-                # 已确认为 performed 但缺少实际时间，必须绑定并暴露 authoritative_time_missing。
+                # 无实施时间时可以确定条目归属，但必须保留原来的未实施、未知或解析失败状态。
                 generic_single_crisis_title = (
                     single_event
                     and bool(_CRITICAL_VALUE_TITLE_PATTERN.search(title))
                     and "血培养" not in body
                 )
-                if not (item_hit or generic_single_crisis_title):
+                if not (item_hit or generic_single_crisis_title or (
+                    execution_state != "performed" and is_crisis_doc and single_event
+                )):
                     continue
                 if not is_crisis_doc and not (item_hit and value_hit):
                     continue
@@ -1141,11 +1116,10 @@ def _course_critical_value_disposition_refs(
                         value_hit,
                         clock_hit,
                         is_first_disposition,
-                        "performed",
+                        execution_state,
                     )
                 )
                 continue
-
             delta_seconds = effective_disposition_elapsed_seconds(disposition_time, report_time)
             if delta_seconds is None:
                 continue
@@ -1573,6 +1547,12 @@ async def execute_critical_value_family(
         if reference
     )
 
+    # 以关联后的最终事件键判断失败范围，病程记录抽取前可能尚无事件键。
+    failed_refs = {fact.reference for fact in extraction.facts if fact.execution_state == "technical_error"}
+    bound_failures = {
+        ref for ref, disp in (*crisis_disposition_refs, *course_crisis_disposition_refs)
+        if disp.execution_state == "technical_error" and disp.event_key and not disp.key_conflict
+    }
     critical_value_outcomes = {
         item.rule_id: item
         for item in evaluate_critical_value_rules(
@@ -1614,10 +1594,7 @@ async def execute_critical_value_family(
             reviewing_material(rule_id)
             and outcome.final_state == "non_compliant"
             and outcome.reason_code == "threshold_exceeded"
-            and all(
-                fact.event_key is not None and not fact.key_conflict
-                for fact in extraction.facts if fact.execution_state == "technical_error"
-            )
+            and failed_refs and failed_refs == bound_failures
         ):
             outcome = CriticalValueOutcome(
                 rule_id=rule_id,
