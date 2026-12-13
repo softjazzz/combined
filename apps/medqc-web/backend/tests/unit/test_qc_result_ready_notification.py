@@ -223,17 +223,17 @@ def test_parent_child_and_repeated_refresh_have_one_notice_and_preserve_read(sto
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 1
 
 
-def test_retry_invalidates_old_notice_without_retargeting_new_round(storage):
+def test_retry_preserves_old_notice_without_retargeting_new_round(storage, monkeypatch):
+    from app.services import saved_result_access
+    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: "I")
     service, sessions, notifications = storage
     insert_job(storage)
     stale = complete(storage)
     old = notifications.list("owner")["items"][0]["id"]
-    assert service.retry_batch_job(job_id="J", created_by="owner")
-    assert notifications.list("owner")["total"] == 0
-    with pytest.raises(RectificationError):
-        notifications.result_ready(
-            "owner", old, lambda *_: pytest.fail("旧轮结果被替换")
-        )
+    retry = service.retry_batch_job(job_id="J", created_by="owner")
+    assert retry and retry["id"] != "J"
+    assert notifications.list("owner")["total"] == 1
+    assert notifications.result_ready("owner", old, lambda job, _: job) == "J"
     assert (
         service.complete_batch_job(
             job_id="J",
@@ -244,13 +244,19 @@ def test_retry_invalidates_old_notice_without_retargeting_new_round(storage):
         )
         is False
     )
-    complete(storage)
+    complete(storage, job_id=retry["id"])
     page = notifications.list("owner")
-    assert page["total"] == 1 and page["items"][0]["id"] != old
+    assert page["total"] == 2
+    targets = {
+        row["id"]: notifications.result_ready("owner", row["id"], lambda job, _: job)
+        for row in page["items"]
+    }
+    assert targets[old] == "J"
+    assert set(targets.values()) == {"J", retry["id"]}
     with sessions() as session:
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 2
-    with pytest.raises(RectificationError):
-        notifications.mark_read("owner", old)
+    notifications.mark_read("owner", old)
+    assert notifications.list("owner")["unread_count"] == 1
 
 
 @pytest.mark.parametrize(

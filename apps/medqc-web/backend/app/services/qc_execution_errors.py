@@ -24,6 +24,7 @@ _ERRORS = {
     "model_invalid_output": ("model_output", False, "模型返回内容未满足结果格式要求。"),
     "model_parse_error": ("model_output", False, "模型返回内容无法解析。"),
     "privacy_guard_blocked": ("privacy_guard", False, "模型请求未通过隐私保护检查。"),
+    "product_not_active": ("execution", False, "产品尚未激活，请联系管理员。"),
     "execution_program_error": ("execution", False, "规则执行异常，请联系管理员检查。"),
     "execution_failed": ("unknown", False, "规则执行未完成，请检查后重试。"),
     "executor_timeout": ("execution_timeout", True, "规则执行超时，可稍后重试。"),
@@ -139,6 +140,9 @@ def safe_exception_failure(error: BaseException, *, stage: str = "call") -> dict
     from .task_execution_contract import TaskExecutionContractError
     from .luxian_0609.llm_prompt_privacy import PatientPrivacyViolation, PrivacyIdentityContextError
 
+    from .product_activation import ProductActivationError
+    if isinstance(error, ProductActivationError):
+        return safe_failure_projection({"reason_code": "product_not_active"})
     if isinstance(error, TaskExecutionContractError):
         reason = error.code if error.code in _TASK_CONTRACT_MESSAGES else "execution_program_error"
         return safe_failure_projection({"reason_code": reason})

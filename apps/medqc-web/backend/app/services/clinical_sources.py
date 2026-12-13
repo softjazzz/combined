@@ -544,7 +544,10 @@ def job_matches(filters: dict, patient_id: str = "", visit_id: str = "") -> bool
     return saved_snapshot(filters)["binding"] == binding
 
 
-def bound_job(function):
+def bound_job(function=None, *, pass_job=False):
+    if function is None:
+        return lambda worker: bound_job(worker, pass_job=pass_job)
+
     @wraps(function)
     async def run(job_id, *, workspace, **kwargs):
         job = workspace.get_batch_job_for_processing(job_id=job_id)
@@ -578,6 +581,8 @@ def bound_job(function):
                 if retry_materials is None and not _local_material_filters((job or {}).get("filters") or {}):
                     # 历史普通旧源任务保持原状；不自动执行、不改绑或改写其状态。
                     return None
+            if pass_job:
+                kwargs["initial_job"] = job
             return await function(job_id, workspace=workspace, **kwargs)
     return run
 

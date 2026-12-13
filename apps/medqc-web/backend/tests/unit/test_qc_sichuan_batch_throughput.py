@@ -33,6 +33,27 @@ from app.services.luxian_0609.source_evidence_reader import (
 )
 
 
+@pytest.fixture
+def observed_errors(monkeypatch):
+    errors = []
+    project = batch_worker.safe_exception_failure
+
+    def capture(error, **kwargs):
+        errors.append(str(error))
+        return project(error, **kwargs)
+
+    monkeypatch.setattr(batch_worker, "safe_exception_failure", capture)
+    return errors
+
+
+def _customer_ids():
+    from app.services.luxian_0609.phase_scope import (
+        get_luxian_0609_acceptance_only_rule_ids, load_luxian_0609_phase_scope,
+    )
+    excluded = LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS | get_luxian_0609_acceptance_only_rule_ids()
+    return [x.rule_id for x in load_luxian_0609_phase_scope() if x.catalog_registered and x.rule_id not in excluded]
+
+
 def _luxian_native_settings(**overrides: Any) -> SimpleNamespace:
     values = {
         "LUXIAN_0609_CUSTOMER_AGGREGATION_ENABLED": True,
@@ -81,7 +102,8 @@ async def test_formal_worker_rechecks_activation_before_qc_service_and_canonical
 
     class _MissingActivation:
         def enforce(self) -> None:
-            raise ValueError("产品尚未激活")
+            from app.services.product_activation import ProductActivationError
+            raise ProductActivationError("产品尚未激活", code="missing")
 
     async def _qc_service_provider():
         nonlocal qc_service_calls
@@ -160,7 +182,7 @@ async def test_worker_does_not_check_activation_for_missing_or_parent_job(
 
 
 @pytest.mark.asyncio
-async def test_luxian_batch_worker_rejects_customer_aggregation_without_unified_engine(monkeypatch):
+async def test_luxian_batch_worker_rejects_customer_aggregation_without_unified_engine(observed_errors, monkeypatch):
     workspace = _WorkspaceStub()
     workspace.job["filters"] = {
         "rule_ids": ["LX0609-01-01-01"],
@@ -185,12 +207,13 @@ async def test_luxian_batch_worker_rejects_customer_aggregation_without_unified_
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert "客户结果聚合已开启，但统一Native引擎未启用" in workspace.job["error_message"]
+    assert "客户结果聚合已开启，但统一Native引擎未启用" in observed_errors[0]
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert service.evaluate_calls == 0
 
 
 @pytest.mark.asyncio
-async def test_luxian_batch_worker_rejects_gate_only_customer_job_without_unified_engine(
+async def test_luxian_batch_worker_rejects_gate_only_customer_job_without_unified_engine(observed_errors,
     monkeypatch,
 ):
     workspace = _WorkspaceStub()
@@ -218,13 +241,14 @@ async def test_luxian_batch_worker_rejects_gate_only_customer_job_without_unifie
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert "客户结果聚合已开启，但统一Native引擎未启用" in workspace.job["error_message"]
+    assert "客户结果聚合已开启，但统一Native引擎未启用" in observed_errors[0]
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert service.evaluate_calls == 0
 
 
 @pytest.mark.asyncio
 async def test_luxian_batch_create_rejects_customer_aggregation_without_unified_engine(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     workspace = _WorkspaceStub()
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
@@ -250,7 +274,7 @@ async def test_luxian_batch_create_rejects_customer_aggregation_without_unified_
                 ],
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
 
     assert workspace.created_job is None
@@ -258,7 +282,7 @@ async def test_luxian_batch_create_rejects_customer_aggregation_without_unified_
 
 @pytest.mark.asyncio
 async def test_luxian_batch_create_rejects_exam_lab_compatibility_without_creating_job(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     workspace = _WorkspaceStub()
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
@@ -284,7 +308,7 @@ async def test_luxian_batch_create_rejects_exam_lab_compatibility_without_creati
                 ],
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
 
     assert exc_info.value.status_code == 503
@@ -294,7 +318,7 @@ async def test_luxian_batch_create_rejects_exam_lab_compatibility_without_creati
 
 @pytest.mark.asyncio
 async def test_luxian_batch_create_rejects_legacy_rule_id_as_503_without_creating_job(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     workspace = _WorkspaceStub()
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
@@ -315,7 +339,7 @@ async def test_luxian_batch_create_rejects_legacy_rule_id_as_503_without_creatin
                 ],
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
 
     assert exc_info.value.status_code == 503
@@ -324,7 +348,7 @@ async def test_luxian_batch_create_rejects_legacy_rule_id_as_503_without_creatin
 
 
 @pytest.mark.asyncio
-async def test_luxian_batch_worker_runtime_family_drift_fails_before_result_or_canonical(
+async def test_luxian_batch_worker_runtime_family_drift_fails_before_result_or_canonical(observed_errors,
     monkeypatch,
 ):
     workspace = _WorkspaceStub()
@@ -350,7 +374,8 @@ async def test_luxian_batch_worker_runtime_family_drift_fails_before_result_or_c
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert "正式质控禁止兼容执行" in workspace.job["error_message"]
+    assert "正式质控禁止兼容执行" in observed_errors[0]
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert service.evaluate_calls == 0
     assert workspace.summary is None
     assert workspace.items == []
@@ -359,7 +384,7 @@ async def test_luxian_batch_worker_runtime_family_drift_fails_before_result_or_c
 
 
 @pytest.mark.asyncio
-async def test_luxian_batch_worker_rejects_persisted_legacy_rule_id_before_evaluation(
+async def test_luxian_batch_worker_rejects_persisted_legacy_rule_id_before_evaluation(observed_errors,
     monkeypatch,
 ):
     workspace = _WorkspaceStub()
@@ -381,7 +406,8 @@ async def test_luxian_batch_worker_rejects_persisted_legacy_rule_id_before_evalu
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert "只接受LX0609客户质控点ID" in workspace.job["error_message"]
+    assert "任务规则范围无法恢复" in observed_errors[0]
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert service.evaluate_calls == 0
     assert workspace.summary is None
     assert workspace.items == []
@@ -427,6 +453,15 @@ class _WorkspaceStub:
     def get_batch_job_for_processing(self, *, job_id: str) -> Optional[Dict[str, Any]]:
         if job_id != self.job["id"]:
             return None
+        filters = self.job.get("filters") or {}
+        if filters.get("rule_set_key") == qc_sichuan.LUXIAN_0609_RULE_SET_KEY and "lx0609_task_settings" not in filters:
+            from app.services.luxian_0609.rule_decision_settings import (
+                capture_luxian_0609_task_settings, capture_luxian_0609_task_runtime,
+                resolve_mainline_rule_decision_settings,
+            )
+            settings = resolve_mainline_rule_decision_settings(batch_worker.get_settings())
+            filters["lx0609_task_settings"] = capture_luxian_0609_task_settings(settings)
+            filters["lx0609_task_runtime"] = capture_luxian_0609_task_runtime(_ServiceStub())
         return dict(self.job)
 
     def mark_batch_job_running(self, *, job_id: str) -> bool:
@@ -447,6 +482,7 @@ class _WorkspaceStub:
         keyword: Optional[str],
         record_ids: Optional[List[str]] = None,
         record_refs: Optional[List[Dict[str, str]]] = None,
+        institute_id: Optional[str] = None,
         # 与真实 collect_records 签名一致；替身记录非 ORM 行，不采集身份。
         _private_identity_collector: Any = None,
     ) -> List[Dict[str, Any]]:
@@ -641,7 +677,7 @@ class _IdempotentWorkspaceStub(_WorkspaceStub):
 
 
 @pytest.mark.asyncio
-async def test_luxian_worker_preserves_first_evaluation_error_before_canonical(
+async def test_luxian_worker_preserves_first_evaluation_error_before_canonical(observed_errors,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _NoCompleteWorkspace(_WorkspaceStub):
@@ -687,11 +723,8 @@ async def test_luxian_worker_preserves_first_evaluation_error_before_canonical(
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert workspace.job["error_message"] == (
-        "病历质控未形成可交付结果："
-        "客户展示事实不符合交付合同（invalid customer display facts）；"
-        "质控点 LX0609-06-01-05"
-    )
+    assert observed_errors[0] == "invalid customer display facts"
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert workspace.complete_calls == 0
     assert workspace.items == []
     failure_updates = [
@@ -702,7 +735,7 @@ async def test_luxian_worker_preserves_first_evaluation_error_before_canonical(
     assert failure_updates
     diagnostics = failure_updates[-1]["summary_patch"]["failure_diagnostics"]
     assert diagnostics[0]["rule_id"] == "LX0609-06-01-05"
-    assert diagnostics[0]["error"].startswith("invalid customer display facts")
+    assert diagnostics[0]["error"] == "规则执行异常，请联系管理员检查。"
 
 class _ServiceStub:
     def __init__(self, status_by_rule: Optional[Dict[str, str]] = None) -> None:
@@ -2127,7 +2160,7 @@ async def test_workspace_batch_customer_final_fast_screen_should_bypass_sc_fixed
 
 
 @pytest.mark.asyncio
-async def test_create_workspace_batch_job_should_resolve_content_rule_set(monkeypatch):
+async def test_create_workspace_batch_job_should_resolve_content_rule_set(bound_batch_operator, monkeypatch):
     workspace = _WorkspaceStub()
     service = _ServiceStub()
 
@@ -2146,7 +2179,7 @@ async def test_create_workspace_batch_job_should_resolve_content_rule_set(monkey
         request=request,  # type: ignore[arg-type]
         payload=payload,
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -2167,7 +2200,7 @@ async def test_create_workspace_batch_job_should_resolve_content_rule_set(monkey
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_rejects_luxian_legacy_record_ids_before_collect(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     workspace = _WorkspaceStub()
     collect_calls: List[Dict[str, Any]] = []
@@ -2189,7 +2222,7 @@ async def test_create_workspace_batch_job_rejects_luxian_legacy_record_ids_befor
                 record_ids=["VISIT-1"],
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
 
     assert error.value.status_code == 422
@@ -2419,7 +2452,7 @@ async def test_create_workspace_batch_job_accepts_reordered_complete_explicit_re
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_without_legacy_mapping(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     workspace = _WorkspaceStub()
     workspace.collect_records = lambda **_: [  # type: ignore[method-assign]
@@ -2454,7 +2487,7 @@ async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_wit
         ),
     )
 
-    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-03-01"]
+    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-04-03", "LX0609-04-02-06"]
     request = SimpleNamespace(state=SimpleNamespace())
     payload = qc_sichuan.SichuanWorkspaceBatchJobCreateRequest(
         rule_set_key=qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
@@ -2479,7 +2512,7 @@ async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_wit
         request=request,  # type: ignore[arg-type]
         payload=payload,
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -2503,6 +2536,9 @@ async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_wit
             "record_scene": "final",
             "admission_datetime": "2026-06-01 08:00:00",
             "discharge_datetime": "2026-06-13 18:00:00",
+            "discharge_time_precision": "datetime",
+            "clinical_material_policy": "primary-clinical-documents-v1",
+            "task_frozen_date": task_frozen_date,
             "evaluation_horizon": "2026-06-13",
             "evaluation_basis": "discharge_datetime",
             "resolution_status": "resolved",
@@ -2518,6 +2554,9 @@ async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_wit
             "record_scene": "running",
             "admission_datetime": "2026-06-02 08:00:00",
             "discharge_datetime": "",
+            "discharge_time_precision": "unknown",
+            "clinical_material_policy": "primary-clinical-documents-v1",
+            "task_frozen_date": task_frozen_date,
             "evaluation_horizon": task_frozen_date,
             "evaluation_basis": "task_frozen_date",
             "resolution_status": "resolved",
@@ -2550,28 +2589,16 @@ async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_wit
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_scope(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     workspace = _WorkspaceStub()
     service = _ServiceStub()
     submitted_tasks: List[Dict[str, Any]] = []
-    customer_rule_ids = [f"LX0609-{index:03d}" for index in range(1, 76)]
-    pending_rule_ids = [
-        "LX0609-04-02-04",
-        "LX0609-05-01-01",
-        "LX0609-07-04-02",
-        "LX0609-05-01-04",
-        "LX0609-05-03-01",
-        "LX0609-10-03-01",
-    ]
-    customer_rule_ids = [
-        rule_id
-        for rule_id in customer_rule_ids
-        if rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
-    ]
-    executable_rule_ids = [
-        rule_id for rule_id in customer_rule_ids if rule_id not in pending_rule_ids
-    ]
+    from app.services.luxian_0609.phase_scope import partition_luxian_0609_rule_scope
+    customer_rule_ids = _customer_ids()
+    active, paused = partition_luxian_0609_rule_scope(customer_rule_ids)
+    executable_rule_ids, pending_rule_ids = list(active), list(paused)
+    assert (len(customer_rule_ids), len(active), len(paused)) == (83, 52, 31)
 
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
     monkeypatch.setattr(
@@ -2607,7 +2634,7 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
             ],
         ),
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -2618,10 +2645,10 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
     assert filters["scoped_customer_rule_ids"] == customer_rule_ids
     assert filters["active_customer_rule_ids"] == executable_rule_ids
     assert filters["pending_customer_rule_ids"] == pending_rule_ids
-    assert filters["idempotency_payload"]["customer_rule_ids"] == customer_rule_ids
-    assert filters["customer_rule_count"] == 70
-    assert filters["execution_rule_count"] == 64
-    assert filters["pending_rule_count"] == 6
+    assert filters["idempotency_payload"]["customer_rule_ids"] == sorted(customer_rule_ids)
+    assert filters["customer_rule_count"] == 83
+    assert filters["execution_rule_count"] == 52
+    assert filters["pending_rule_count"] == 31
     assert {"LX0609-09-02-01", "LX0609-08-01-01", "LX0609-08-02-01", "LX0609-10-01-01"}.issubset(
         filters["active_customer_rule_ids"]
     )
@@ -2636,7 +2663,7 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_idempotency_separates_pending_delivery_scope(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     monkeypatch.setattr(qc_sichuan, "get_settings", lambda: _luxian_native_settings())
     monkeypatch.setattr(qc_sichuan, "submit_detached_task", lambda *args: None)
@@ -2660,27 +2687,28 @@ async def test_create_workspace_batch_job_idempotency_separates_pending_delivery
                 ],
             ),
             qc_service=_ServiceStub(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
         assert response["success"] is True
         return dict(workspace.created_job["filters"])
 
-    active_filters = await _create(["LX0609-03-01-01"])
-    pending_filters = await _create(["LX0609-03-01-01", "LX0609-07-04-02"])
+    active_filters = await _create(["LX0609-03-01-05"])
+    pending_filters = await _create(["LX0609-03-01-05", "LX0609-05-03-01"])
 
-    assert active_filters["rule_ids"] == pending_filters["rule_ids"] == ["LX0609-03-01-01"]
-    assert active_filters["idempotency_payload"]["customer_rule_ids"] == ["LX0609-03-01-01"]
+    assert active_filters["rule_ids"] == pending_filters["rule_ids"] == ["LX0609-03-01-05"]
+    assert active_filters["idempotency_payload"]["customer_rule_ids"] == ["LX0609-03-01-05"]
     assert pending_filters["idempotency_payload"]["customer_rule_ids"] == [
-        "LX0609-03-01-01",
-        "LX0609-07-04-02",
+        "LX0609-03-01-05",
+        "LX0609-05-03-01",
     ]
     assert active_filters["idempotency_key"] != pending_filters["idempotency_key"]
 
 
 @pytest.mark.asyncio
 async def test_create_luxian_batch_single_family_off_fails_before_sc_source_check(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
+    _patch_luxian_phase_scope(monkeypatch, enable_rule_ids={"LX0609-07-01-02"})
     workspace = _WorkspaceStub()
     source_guard_calls: List[str] = []
 
@@ -2717,7 +2745,7 @@ async def test_create_luxian_batch_single_family_off_fails_before_sc_source_chec
                 ],
             ),
             qc_service=_CreateGuardService(),  # type: ignore[arg-type]
-            current_user={"id": "tester"},
+            current_user=bound_batch_operator,
         )
 
     assert exc_info.value.status_code == 503
@@ -2733,11 +2761,9 @@ async def test_full_luxian_batch_worker_uses_unified_customer_package_entry(
     validation_mode: str,
 ):
     workspace = _WorkspaceStub()
-    customer_rule_ids = [
-        f"LX0609-{index:03d}"
-        for index in range(1, 50)
-        if f"LX0609-{index:03d}" not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
-    ]
+    from app.services.luxian_0609.phase_scope import partition_luxian_0609_rule_scope
+    customer_rule_ids = list(partition_luxian_0609_rule_scope(_customer_ids())[0])
+    assert len(customer_rule_ids) == 52
     workspace.job["filters"] = {
         "rule_ids": customer_rule_ids,
         "selected_rule_ids": customer_rule_ids,
@@ -2811,8 +2837,8 @@ async def test_full_luxian_batch_worker_uses_unified_customer_package_entry(
     assert len(captured) == 2
     assert all(item["rule_ids"] == customer_rule_ids for item in captured)
     assert all(item["scene"] == "final" for item in captured)
-    assert all("text_unavailable" in item["data_quality_flags"] for item in captured)
-    assert len(workspace.items) == 88
+    assert all("bundle_unavailable" in item["data_quality_flags"] for item in captured)
+    assert len(workspace.items) == 2 * len(customer_rule_ids)
     assert {str(item.get("rule_id") or "") for item in workspace.items} == set(
         customer_rule_ids
     )
@@ -3187,9 +3213,10 @@ async def test_worker_and_real_provider_keep_unresolved_record_horizons_empty(
 
 
 @pytest.mark.asyncio
-async def test_luxian_batch_single_family_off_fails_before_sc_source_or_evaluation(
+async def test_luxian_batch_single_family_off_fails_before_sc_source_or_evaluation(observed_errors,
     monkeypatch,
 ):
+    _patch_luxian_phase_scope(monkeypatch, enable_rule_ids={"LX0609-07-01-02"})
     workspace = _WorkspaceStub()
     customer_rule_ids = ["LX0609-07-01-02"]
     workspace.job["filters"] = {
@@ -3247,14 +3274,15 @@ async def test_luxian_batch_single_family_off_fails_before_sc_source_or_evaluati
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert "正式质控禁止兼容执行" in workspace.job["error_message"]
+    assert "正式质控禁止兼容执行" in observed_errors[0]
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert source_guard_calls == []
     assert package_calls == []
     assert workspace.items == []
 
 
 @pytest.mark.asyncio
-async def test_create_workspace_batch_job_should_resolve_fast_screen_rule_set(monkeypatch):
+async def test_create_workspace_batch_job_should_resolve_fast_screen_rule_set(bound_batch_operator, monkeypatch):
     workspace = _WorkspaceStub()
     service = _ServiceStub()
 
@@ -3272,7 +3300,7 @@ async def test_create_workspace_batch_job_should_resolve_fast_screen_rule_set(mo
         request=request,  # type: ignore[arg-type]
         payload=payload,
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -3291,7 +3319,7 @@ async def test_create_workspace_batch_job_should_resolve_fast_screen_rule_set(mo
 
 
 @pytest.mark.asyncio
-async def test_create_workspace_batch_job_should_resolve_full_intrinsic_fast_screen_rule_set(monkeypatch):
+async def test_create_workspace_batch_job_should_resolve_full_intrinsic_fast_screen_rule_set(bound_batch_operator, monkeypatch):
     workspace = _WorkspaceStub()
     service = _ServiceStub()
 
@@ -3309,7 +3337,7 @@ async def test_create_workspace_batch_job_should_resolve_full_intrinsic_fast_scr
         request=request,  # type: ignore[arg-type]
         payload=payload,
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -3329,7 +3357,7 @@ async def test_create_workspace_batch_job_should_resolve_full_intrinsic_fast_scr
 
 
 @pytest.mark.asyncio
-async def test_create_workspace_batch_job_should_reuse_active_idempotent_job(monkeypatch):
+async def test_create_workspace_batch_job_should_reuse_active_idempotent_job(bound_batch_operator, monkeypatch):
     workspace = _IdempotentWorkspaceStub()
     service = _ServiceStub()
     submitted_tasks: List[Dict[str, Any]] = []
@@ -3403,7 +3431,7 @@ async def test_create_workspace_batch_job_should_reuse_active_idempotent_job(mon
         request=request,  # type: ignore[arg-type]
         payload=payload,
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -3417,7 +3445,7 @@ async def test_create_workspace_batch_job_should_reuse_active_idempotent_job(mon
 
 @pytest.mark.asyncio
 async def test_create_workspace_batch_job_should_not_reuse_running_job_after_record_becomes_final(
-    monkeypatch,
+    bound_batch_operator, monkeypatch,
 ):
     class _StatusChangedWorkspaceStub(_IdempotentWorkspaceStub):
         def collect_records(self, **_: Any) -> List[Dict[str, Any]]:
@@ -3496,7 +3524,7 @@ async def test_create_workspace_batch_job_should_not_reuse_running_job_after_rec
             run_mode="parallel",
         ),
         qc_service=service,  # type: ignore[arg-type]
-        current_user={"id": "tester"},
+        current_user=bound_batch_operator,
     )
 
     assert response["success"] is True
@@ -3582,7 +3610,7 @@ async def _run_native_usage_batch(
     llm_call_count: int,
 ) -> _WorkspaceStub:
     workspace = _WorkspaceStub()
-    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-02-02"]
+    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-04-03"]
     workspace.job["record_ids"] = ["visit-001"]
     workspace.job["filters"] = {
         "rule_ids": native_rule_ids,
@@ -3697,7 +3725,7 @@ async def test_native_usage_distribution_preserves_odd_token_totals(
 @pytest.mark.asyncio
 async def test_native_luxian_batch_worker_uses_customer_ids_without_sc_rule_lookup(monkeypatch):
     workspace = _WorkspaceStub()
-    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-03-01"]
+    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-04-03", "LX0609-04-02-06"]
     workspace.job["filters"] = {
         "rule_ids": native_rule_ids,
         "selected_rule_ids": native_rule_ids,
@@ -3844,7 +3872,7 @@ async def test_native_luxian_worker_coalesces_executor_phase_before_canonical_re
             workspace.failed_records = list(failed_records)
 
     workspace.update_batch_job_progress = _update_incremental_progress  # type: ignore[method-assign]
-    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-02-02"]
+    native_rule_ids = ["LX0609-06-01-02", "LX0609-04-01-01"]
     workspace.job["record_ids"] = ["visit-001"]
     workspace.job["parent_job_id"] = "parent-job-throughput-001"
     workspace.job["filters"] = {
@@ -3901,7 +3929,7 @@ async def test_native_luxian_worker_coalesces_executor_phase_before_canonical_re
             {
                 "event": "started",
                 "executor_key": "surgery_document",
-                "rule_count": 2,
+                "rule_count": 1,
             }
         )
         assert workspace.items == []
@@ -3909,7 +3937,7 @@ async def test_native_luxian_worker_coalesces_executor_phase_before_canonical_re
             {
                 "event": "completed",
                 "executor_key": "surgery_document",
-                "rule_count": 2,
+                "rule_count": 1,
             }
         )
         assert workspace.items == []
@@ -3962,8 +3990,8 @@ async def test_native_luxian_worker_coalesces_executor_phase_before_canonical_re
         "active_executor_keys": [],
         "record_id": "visit-001",
         "updated_at": observed_stream_states[0]["updated_at"],
-        "current_rule_count": 2,
-        "completed_rule_count": 2,
+        "current_rule_count": 1,
+        "completed_rule_count": 1,
         "total_rule_count": 2,
         }
     ]
@@ -4611,9 +4639,9 @@ async def test_native_copy_result_is_not_reinterpreted_by_legacy_batch_guard(
 
 
 @pytest.mark.asyncio
-async def test_luxian_batch_aggregation_off_fails_without_legacy_rollback(monkeypatch):
+async def test_luxian_batch_aggregation_off_fails_without_legacy_rollback(observed_errors, monkeypatch):
     workspace = _WorkspaceStub()
-    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-03-01"]
+    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-04-03", "LX0609-04-02-06"]
     workspace.job["filters"] = {
         "rule_ids": native_rule_ids,
         "selected_rule_ids": native_rule_ids,
@@ -4681,7 +4709,8 @@ async def test_luxian_batch_aggregation_off_fails_without_legacy_rollback(monkey
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.job["status"] == "failed"
-    assert "正式Native主链未就绪" in workspace.job["error_message"]
+    assert "正式Native主链未就绪" in observed_errors[0]
+    assert workspace.job["error_message"] == "规则执行异常，请联系管理员检查。"
     assert looked_up == []
     assert captured_rule_ids == []
     assert source_guard_calls == []
@@ -5502,3 +5531,31 @@ async def test_partial_failed_retry_executes_only_failed_pairs_and_merges_to_com
     assert workspace.summary["model_execution_stats"]["requested_rule_count"] == 2
     assert workspace.summary["luxian_0609_usage_observation_complete"] is False
     assert workspace.summary["luxian_0609_usage_unknown_executor_keys"] == ["exam_lab"]
+
+
+@pytest.mark.asyncio
+async def test_local_retry_releases_attempt_before_wait_and_resets_new_job_generation(monkeypatch):
+    events = []
+    capture = object()
+
+    async def attempt(job_id, **kwargs):
+        events.append((job_id, kwargs["expected_dispatch_generation"], kwargs["diagnostic_capture"]))
+        try:
+            return {"original": ("retry", 3), "retry": ("last", 0)}.get(job_id)
+        finally:
+            events.append(("released", job_id))
+
+    async def wait(seconds):
+        events.append(("wait", seconds))
+
+    monkeypatch.setattr(batch_worker, "_run_batch_attempt", attempt)
+    monkeypatch.setattr(batch_worker.asyncio, "sleep", wait)
+    await batch_worker.run_sichuan_workspace_batch_job(
+        "original", workspace=_WorkspaceStub(), qc_service_provider=_ServiceStub,
+        diagnostic_capture=capture, expected_dispatch_generation=7,
+    )
+    assert events == [
+        ("original", 7, capture), ("released", "original"), ("wait", 3),
+        ("retry", None, None), ("released", "retry"),
+        ("last", None, None), ("released", "last"),
+    ]

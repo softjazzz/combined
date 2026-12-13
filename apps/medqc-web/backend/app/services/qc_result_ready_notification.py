@@ -225,3 +225,5 @@ def publish_result_ready(session, *, job_row, jobs, envelopes, now):
             **values,
         )
     )
+    # 通知属于正式结果事务，在可选统计投影的保存点之前暴露写入失败。
+    session.flush()
