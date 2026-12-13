@@ -14,6 +14,7 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Sequence
 
+from .model_io import response_text as _response_text
 from .evidence_material import build_material_document_refs
 from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from .source_evidence_reader import canonical_source_evidence
@@ -1679,15 +1680,6 @@ unknown只用于材料自身含混或互相冲突；完整投影里单纯未找�
 {prompt_context}
 只输出严格JSON。必须将下方骨架逐项填成最终值：facts绝不能是空数组；{output_scope_instruction}；即使无法判断也必须保留该条并填写unknown，不能省略字段或规则。不得增加其他字段、解释、Markdown或代码块：
 {json.dumps(output_skeleton, ensure_ascii=False, separators=(",", ":"))}"""
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
 
 
 def _decode_exam_lab_fact_payload(

@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+    response_text as _response_text,
+)
 from app.services.material_review import material_review_active, reviewing_material
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
@@ -186,7 +193,6 @@ _EXAM_FACT_TYPE = "current_visit_ct_mri_exam"
 _CULTURE_FACT_TYPE = "current_visit_culture_or_ast"
 _PRESENT_FACT_STATES = frozenset({"present", "performed", "available", "positive"})
 _ABSENT_FACT_STATES = frozenset({"explicit_negative", "absent", "not_present"})
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _STRONG_SEMANTIC_PATTERNS = {
     "LX0609-06-01-04": re.compile(
         r"(?:CT|MRI|计算机断层|磁共振|影像(?:报告|提示)?).{0,30}"
@@ -375,21 +381,10 @@ class _TypedSource:
     state: str
     rows: tuple[Mapping[str, Any], ...] = ()
     source_key: str = ""
-    permits_absence: bool = True
 
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(evidence_payload: Mapping[str, Any] | None) -> Sequence[Any] | None:
@@ -494,7 +489,7 @@ def _typed_source(
     except EvidenceMaterialUnavailable:
         return _TypedSource("error", source_key=source_key)
     selected = tuple(row for row in rows if isinstance(row, Mapping))
-    return _TypedSource("present" if selected else "empty", selected, source_key, materials.permits_absence(source_key))
+    return _TypedSource("present" if selected else "empty", selected, source_key)
 
 
 def _snapshot_fact_state(
@@ -1190,48 +1185,6 @@ def _context(documents: Mapping[str, Any], *, fact_kind: str) -> str:
     for source_key, index, content in _source_rows(documents, _COURSE_SOURCE_KEYS):
         parts.append(f"[{source_key}-{index}] {content}")
     return "\n".join(parts)[:_MAX_CONTEXT_CHARS]
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = str(wrapper.get("custom_prompt") or "")
-    custom_prompt = _MAPPING_LINE_PATTERN.sub("", custom_prompt)
-    custom_prompt = custom_prompt.replace(
-        "{defect_level}", str(wrapper.get("defect_level") or "")
-    ).replace("{medical_text}", context)
-    return custom_prompt.strip()
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _supports_strict_json_schema(llm_client: ExamLabLLMClient) -> bool:

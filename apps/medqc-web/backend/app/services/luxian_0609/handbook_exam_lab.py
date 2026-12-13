@@ -463,7 +463,8 @@ def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609Evid
     try:
         return SourceRows(
             materials.document_rows(key, snapshot=snapshot),
-            materials.permits_absence(key),
+            # 逐次核对报告只使用实际读取状态。旧培养规则与评估截止来源保留原合同。
+            (key == HORIZON_SOURCE or not material_review_active()) and materials.permits_absence(key),
             query_complete=True,
         )
     except EvidenceMaterialTruncated:

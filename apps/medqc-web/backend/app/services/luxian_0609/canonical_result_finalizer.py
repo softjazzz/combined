@@ -1497,10 +1497,11 @@ def _attach_safe_readiness_gap_context(
     """在既有 data_gap_details 中写入少量可核实、零原文的首次触发上下文。"""
 
     from .applicability_receipt import consumed_source_keys
-    from .decision_binding import _allowed_source_keys
+    from .source_registry import allowed_source_keys as _allowed_source_keys
     from .evidence_snapshot import Luxian0609EvidenceSnapshot
-    from ..automatic_material_scope import source_scope as automatic_source_scope
+    from ..automatic_material_scope import GAPS, bound_scope
 
+    active = material_review_active()
     details = dict(result.get("data_gap_details")) if isinstance(result.get("data_gap_details"), Mapping) else {}
     if decision.guard_origin_reason_code:
         details["trigger_reason_code"] = decision.guard_origin_reason_code
@@ -1521,7 +1522,7 @@ def _attach_safe_readiness_gap_context(
 
     if not doc_types and isinstance(evidence_snapshot, Luxian0609EvidenceSnapshot):
         try:
-            if material_review_active() or decision.evaluator_version in {
+            if active or decision.evaluator_version in {
                 "cdm-auto-scope-v1", "applicability-source-guard-v1",
             }:
                 keys = consumed_source_keys(
@@ -1529,7 +1530,7 @@ def _attach_safe_readiness_gap_context(
                     snapshot=evidence_snapshot,
                     materials=evidence_materials,
                 )
-                if not keys and not material_review_active():
+                if not keys and not active:
                     keys = _allowed_source_keys(decision.rule_id)
             else:
                 keys = _allowed_source_keys(decision.rule_id)
@@ -1540,17 +1541,13 @@ def _attach_safe_readiness_gap_context(
         for source_key in sorted(keys):
             if source_key == "evaluation_context.horizon":
                 continue
-            scope = None
-            if evidence_materials is not None and hasattr(evidence_materials, "scope"):
-                scope = evidence_materials.scope(source_key)
-            if scope is None:
-                scope = automatic_source_scope(source_key)
+            scope = bound_scope(source_key, evidence_materials)
             label = _CUSTOMER_SOURCE_LABELS.get(source_key) or _CUSTOMER_SOURCE_LABELS.get(source_key.split(".")[0])
             if not label:
                 continue
             if scope is not None and (
-                (not material_review_active() and scope.get("can_judge_clinical_absence") is not True)
-                or scope.get("status") in {"empty_unconfirmed", "table_missing", "columns_missing", "not_supplied"}
+                (not active and scope.get("can_judge_clinical_absence") is not True)
+                or scope.get("status") in GAPS
             ):
                 if label not in unproven_keys:
                     unproven_keys.append(label)
@@ -1560,7 +1557,7 @@ def _attach_safe_readiness_gap_context(
 
     if doc_types:
         details["required_document_types"] = doc_types
-    if not material_review_active():
+    if not active:
         details["coverage_confirmed"] = False
     result["data_gap_details"] = details
 

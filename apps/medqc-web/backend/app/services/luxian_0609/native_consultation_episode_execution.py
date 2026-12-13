@@ -6951,8 +6951,10 @@ async def _execute_disposition_rule(
             and outcome.generic_feedback_refs
             and outcome.generic_feedback_refs != outcome.fact_refs
         ):
-            scope = source_scope(_SOURCE_KEY)
-            if material_review_active() or (scope is not None and not scope.get("can_judge_clinical_absence", False)):
+            if material_review_active() or (
+                (scope := source_scope(_SOURCE_KEY)) is not None
+                and not scope.get("can_judge_clinical_absence", False)
+            ):
                 # 笼统回应可独立证明缺陷，未见回应的其他文书不能一并计入缺陷。
                 kept_refs = frozenset(outcome.generic_feedback_refs)
                 outcome = replace(

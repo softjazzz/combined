@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+    response_text as _response_text,
+)
 from ..material_review import material_review_active
 from .medication_course import medication_course_rows
 from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
@@ -15,7 +22,6 @@ from ..llm_token_budget import budget_guarded_executor
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-import json
 import logging
 import re
 import sys
@@ -157,7 +163,6 @@ _EXPLICIT_MALIGNANCY_SUSPICION_PATTERNS = (
     re.compile(r"恶性可能"),
     re.compile(r"Ca[?？]"),
 )
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _MALIGNANT_CODE_PATTERN = re.compile(r"^C[0-9]{2}(?:[.A-Z0-9-]*)$")
 _PRESENT_FACT_STATES = frozenset({"present", "performed", "available", "positive"})
 _PATHOLOGY_SAMPLING_ACTION_PATTERNS = (
@@ -512,16 +517,6 @@ def _has_explicit_malignancy_suspicion(
         pattern.search(haystack)
         for pattern in _EXPLICIT_MALIGNANCY_SUSPICION_PATTERNS
     )
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(evidence_payload: Mapping[str, Any] | None) -> Sequence[Any]:
@@ -969,50 +964,6 @@ def _explicitly_missing_target_rows(
             return ()
         selected.append(row)
     return tuple(selected)
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = _MAPPING_LINE_PATTERN.sub(
-        "", str(wrapper.get("custom_prompt") or "")
-    )
-    return (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(

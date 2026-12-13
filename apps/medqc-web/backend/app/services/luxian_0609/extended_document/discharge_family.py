@@ -15,6 +15,7 @@ from typing import Any, Mapping, Sequence
 
 from ...automatic_material_scope import source_scope
 from ..affirmative_applicability_evidence import (
+    is_empty_template_discharge_order,
     AffirmativeDeathExclusionCheck,
     evaluate_affirmative_death_exclusion,
 )
@@ -129,9 +130,6 @@ def _is_explicit_no_discharge_medication_text(text: str) -> bool:
         or (has_heading and bool(_EXPLICIT_NO_DISCHARGE_MEDICATION_SHORT_AFTER_HEADING_PATTERN.fullmatch(body)))
         for body, has_heading in meaningful_clauses
     )
-_EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
-    r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
-)
 _AUTOMATIC_DISCHARGE_PATTERN = re.compile(r"自动出院")
 _SENIOR_PHYSICIAN_CONSULTED_PATTERN = re.compile(
     r"(?:请示|报请|报告).{0,12}"
@@ -352,15 +350,6 @@ def _registration_discharge_times(
     )
 
 
-def _is_empty_template_discharge_order(value: Any) -> bool:
-    cleaned = _clean(value)
-    if not cleaned:
-        return True
-    stripped = _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN.sub("", cleaned)
-    stripped = re.sub(r"[\s:：。，,;；、\-_/]+", "", stripped)
-    return not stripped
-
-
 def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:
     """判断出院记录正文是否缺失（用于 08-01-02 防止对空正文壳行误报漏写带药）。"""
 
@@ -368,7 +357,7 @@ def _is_empty_body_discharge_row(row: Mapping[str, Any]) -> bool:
         return False
     if "record_content" in row and not _clean(row.get("record_content")):
         return True
-    return not _clean(row.get("record_content")) and _is_empty_template_discharge_order(
+    return not _clean(row.get("record_content")) and is_empty_template_discharge_order(
         row.get("discharge_order")
     )
 
@@ -750,7 +739,7 @@ def _structured_discharge_medications(
         if not value:
             continue
         has_discharge_instruction = True
-        if _is_empty_template_discharge_order(value) or not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(value):
+        if is_empty_template_discharge_order(value) or not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(value):
             continue
         selected_indexes.append(index)
         matches = list(label_pattern.finditer(value))
@@ -1423,7 +1412,7 @@ async def execute_discharge_family(
                 and (
                     bool(formal_prescription_medications)
                     or all(
-                        _is_empty_template_discharge_order(row.get("discharge_order"))
+                        is_empty_template_discharge_order(row.get("discharge_order"))
                         for row in discharge_rows
                     )
                 )

@@ -52,7 +52,7 @@ def _clean(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _is_empty_template_discharge_order(value: Any) -> bool:
+def is_empty_template_discharge_order(value: Any) -> bool:
     cleaned = _clean(value)
     if not cleaned:
         return True
@@ -415,7 +415,7 @@ def _discharge_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
         return not _is_explicit_death_outcome(condition)
     if any(_clean(row.get(field)) for field in _DISCHARGE_NARRATIVE_FIELDS):
         return True
-    return not _is_empty_template_discharge_order(row.get("discharge_order"))
+    return not is_empty_template_discharge_order(row.get("discharge_order"))
 
 
 def _registration_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:

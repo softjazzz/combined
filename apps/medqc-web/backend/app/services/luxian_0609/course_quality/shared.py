@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-import json
 import re
 from typing import Any, Mapping, Sequence
+
+from ..model_io import response_json_payload as response_json_payload, response_text as response_text
 
 
 MAX_ROWS_PER_SOURCE = 8
@@ -72,31 +73,3 @@ def substantive_rows(
             if content:
                 rows.append((source_key, row, content))
     return tuple(rows)
-
-
-def response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def response_json_payload(
-    response: Mapping[str, Any],
-) -> Mapping[str, Any] | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>",
-        "",
-        response_text(response),
-        flags=re.IGNORECASE,
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    return payload if isinstance(payload, Mapping) else None

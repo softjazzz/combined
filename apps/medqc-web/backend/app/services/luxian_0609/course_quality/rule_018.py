@@ -511,28 +511,6 @@ def _lx018_retry_prompt(
     )
 
 
-def _parse_lx018_diagnostic_relation(
-    response: Mapping[str, Any],
-    *,
-    is_compliant: bool | None = None,
-) -> tuple[str, tuple[str, ...]]:
-    del is_compliant
-    payload = _response_json_payload(response)
-    raw_state = _clean(payload.get("diagnostic_relation_state")) if payload else ""
-    state = raw_state if raw_state in LX018_DIAGNOSTIC_RELATION_STATES else "unknown"
-    raw_dimensions = payload.get("diagnostic_reason_dimensions") if payload else None
-    dimensions = (
-        tuple(
-            item
-            for item in raw_dimensions
-            if isinstance(item, str) and item in LX018_DIAGNOSTIC_REASON_DIMENSIONS
-        )
-        if isinstance(raw_dimensions, list)
-        else ()
-    )
-    return state, tuple(dict.fromkeys(dimensions))
-
-
 def _parse_lx018_diagnostic_rationale_code(
     response: Mapping[str, Any],
     *,

@@ -896,3 +896,15 @@ def source_key_supports_proven_completeness(source_key: str, query_version: str)
         entry.complete_capable and version == entry.query_version
         for entry in _validation_entries_for_source_key(source_key)
     )
+
+
+def allowed_source_keys(rule_id: str) -> frozenset[str]:
+    entries = resolve_luxian_0609_rule_sources((rule_id,))[rule_id]
+    return frozenset(
+        {
+            *(entry.document_type for entry in entries),
+            *(source_key for entry in entries for source_key in entry.source_keys),
+            *resolve_luxian_0609_controlled_fact_source_keys((rule_id,)),
+            *resolve_luxian_0609_decision_support_source_keys((rule_id,)),
+        }
+    )

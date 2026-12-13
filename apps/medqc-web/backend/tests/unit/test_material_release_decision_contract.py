@@ -86,3 +86,49 @@ def test_new_gap_explanation_does_not_attribute_absence_to_sync_or_change_histor
         assert finalize(old) == old
     assert finalize(current) == current
     assert current["status"] == old["status"] == "data_gap"
+
+
+def test_bound_defect_does_not_visit_legacy_coverage(monkeypatch):
+    """已经绑定具体文书的独立缺陷不应再扫描备用表。"""
+    snapshot, store, decision = _case("available", scope=describe_source([], [{}]))
+    refs = tuple(snapshot.document_refs)
+    defect = replace(
+        decision, applicability=ApplicabilityState.APPLICABLE, qc_direction=QcDirection.DEFECT,
+        reason_code="requirement_violated", fact_refs=refs, positive_document_refs=refs,
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("独立文书判定不应读取历史覆盖标签")
+
+    monkeypatch.setattr("app.services.automatic_material_scope.bound_scope", forbidden)
+    with material_review():
+        assert _reduce(snapshot, store, defect).final_state.value == "non_compliant"
+
+
+def test_observed_report_reader_needs_query_result_only(monkeypatch):
+    from app.services.luxian_0609.handbook_exam_lab import _read_source
+
+    snapshot, store, _ = _case("available")
+    key = snapshot.observations[0].source_key
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("读已见文书不应先判断能否断言未发生")
+
+    monkeypatch.setattr(type(store), "permits_absence", forbidden)
+    with material_review():
+        result = _read_source(snapshot, store, key)
+    assert result.query_complete and len(result.rows) == 1
+
+
+@pytest.mark.parametrize("content,expected", [
+    ('<think>{}</think>{"is_compliant":false}', False),
+    ('{"is_compliant":true}', True),
+    ('{"is_compliant":"false"}', None),
+    ('{"is_compliant":1}', None),
+    ('{"is_compliant":', None),
+])
+def test_common_model_response_requires_json_boolean(content, expected):
+    from app.services.luxian_0609.model_io import parse_is_compliant
+
+    assert parse_is_compliant({"choices": [{"message": {"content": content}}]}) is expected
+    assert parse_is_compliant({"text": content}) is expected

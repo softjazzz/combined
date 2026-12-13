@@ -21,10 +21,9 @@ from .evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
-from .rule_contracts import load_luxian_0609_rule_contracts
+from .rule_contracts import Luxian0609RuleContract, load_luxian_0609_rule_contracts
 from .source_registry import (
-    resolve_luxian_0609_controlled_fact_source_keys,
-    resolve_luxian_0609_decision_support_source_keys,
+    allowed_source_keys as _allowed_source_keys,
     resolve_luxian_0609_rule_sources,
 )
 
@@ -50,18 +49,6 @@ def _technical_decision(
         fact_refs=(),
         evaluator_version=_BINDING_EVALUATOR_VERSION,
         confidence=None,
-    )
-
-
-def _allowed_source_keys(rule_id: str) -> frozenset[str]:
-    entries = resolve_luxian_0609_rule_sources((rule_id,))[rule_id]
-    return frozenset(
-        {
-            *(entry.document_type for entry in entries),
-            *(source_key for entry in entries for source_key in entry.source_keys),
-            *resolve_luxian_0609_controlled_fact_source_keys((rule_id,)),
-            *resolve_luxian_0609_decision_support_source_keys((rule_id,)),
-        }
     )
 
 
@@ -135,15 +122,9 @@ def _requires_evidence_ref(decision: RuleDecision) -> bool:
     )
 
 
-def _criterion_results_match_decision(decision: RuleDecision) -> bool:
-    contract = next(
-        (
-            item
-            for item in load_luxian_0609_rule_contracts()
-            if item.rule_id == decision.rule_id
-        ),
-        None,
-    )
+def _criterion_results_match_decision(
+    decision: RuleDecision, contract: Luxian0609RuleContract | None,
+) -> bool:
     if contract is None:
         return False
     expected_ids = tuple(item.criterion_id for item in contract.criteria)
@@ -248,6 +229,13 @@ def bind_and_reduce_luxian_0609_rule_decisions(
         for rule_id in expected_rule_ids
     )
 
+    from ..automatic_material_scope import guard_decision
+    from ..material_review import material_review_active
+    from .applicability_receipt import guard_not_applicable_sources
+
+    # 同一批只建一次索引。不适用与其他结果共用实际绑定的观察，不重扫来源。
+    observations = {item.source_key: item for item in snapshot.observations}
+    contracts = {item.rule_id: item for item in load_luxian_0609_rule_contracts()}
     reduced: list[ReducedRuleDecision] = []
     document_cache: dict[str, frozenset[str]] = {}
     for decision in decisions:
@@ -267,32 +255,26 @@ def bind_and_reduce_luxian_0609_rule_decisions(
                 snapshot_hash=snapshot.snapshot_hash,
                 reason_code="snapshot_mismatch",
             )
-        elif not _criterion_results_match_decision(decision):
+        elif not _criterion_results_match_decision(decision, contracts.get(decision.rule_id)):
             bound = _technical_decision(
                 rule_id=decision.rule_id,
                 snapshot_hash=snapshot.snapshot_hash,
                 reason_code="decision_contract_violation",
             )
         else:
-            from ..automatic_material_scope import guard_decision
-            from ..material_review import material_review_active
-            from .applicability_receipt import guard_not_applicable_sources
-
             consumed_keys = frozenset(bound_refs.values())
-            # 不适用和其余结论互斥，每次只检查一个分支，避免改写具体缺口。
+            selected = tuple(observations[key] for key in consumed_keys if key in observations)
             if decision.applicability is ApplicabilityState.NOT_APPLICABLE:
                 bound = guard_not_applicable_sources(
                     decision, snapshot=snapshot, materials=evidence_materials,
-                    source_keys=consumed_keys,
+                    source_keys=consumed_keys, selected=selected,
                 )
             else:
-                legacy_fallback = not consumed_keys and not material_review_active()
+                keys = consumed_keys
+                if not keys and not material_review_active():
+                    keys = _allowed_source_keys(decision.rule_id)
                 bound = guard_decision(
-                    decision, _allowed_source_keys(decision.rule_id) if legacy_fallback else consumed_keys,
-                    materials=evidence_materials,
-                    consumed_observations=tuple(
-                        item for item in snapshot.observations if item.source_key in consumed_keys
-                    ),
+                    decision, keys, materials=evidence_materials, consumed_observations=selected,
                 )
         try:
             reduced.append(reduce_luxian_0609_rule_decision(bound))

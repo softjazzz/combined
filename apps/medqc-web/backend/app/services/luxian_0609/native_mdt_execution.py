@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .model_io import response_text as _llm_text
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
 
@@ -45,43 +46,6 @@ _SURGERY_TRIGGER_SOURCE_KEYS = ("surgery_record",)
 _COMPLETED_MDT_PATTERN = re.compile(
     r"多学科会诊记录|经多学科(?:讨论|会诊)[^。；]{0,160}(?:一致认为|讨论后|会诊后)|"
     r"MDT讨论[^。；]{0,160}(?:一致认为|可手术|结论)",
-    re.IGNORECASE,
-)
-_ROSTER_SECTION_PATTERN = re.compile(r"主持人签名[\s\S]{0,700}?病史汇报")
-_ANESTHESIA_ROSTER_PATTERN = re.compile(
-    r"(?:麻醉科\s*[\u4e00-\u9fff·]{1,8}|[\u4e00-\u9fff·]{1,8}\s*麻醉)"
-    r"(?:主任医师|副主任医师|主治医师|住院医师|医师|医生)"
-)
-_PHYSICIAN_TITLE_PATTERN = re.compile(
-    r"主任医师|副主任医师|主治医师|住院医师|医师|医生"
-)
-_COMPLETED_DISCUSSION_PATTERN = re.compile(
-    r"手术指征|讨论意见|讨论结论|讨论后|同意(?:上述)?意见|手术方案"
-)
-_PLANNED_PARTICIPANT_PATTERN = re.compile(r"拟请|拟邀请|计划请|计划邀请|建议请|待请")
-_ROSTER_PLACEHOLDER_PATTERN = re.compile(
-    r"待填|未填|待定|暂无|未知|空缺|某某|姓名|^无$"
-)
-_CLINICAL_NARRATIVE_TERMS = (
-    "患者",
-    "诊断",
-    "检查",
-    "入院",
-    "病史",
-    "查体",
-    "治疗",
-    "手术",
-    "风险",
-    "指征",
-    "讨论",
-    "认为",
-    "分析",
-    "建议",
-    "方案",
-)
-_PROJECTION_PATTERN = re.compile(
-    r"MDT|多学科|多科|联合会诊|联合讨论|术前讨论|参加人员|参与人员|讨论人员|"
-    r"会诊医师|主持|讨论意见|讨论结论|一致认为|麻醉科|科室",
     re.IGNORECASE,
 )
 _MAX_DOCUMENT_CHARS = 3000
@@ -333,64 +297,6 @@ def _document_text(row: Mapping[str, Any]) -> str:
         *_original_texts(row.get("v2_schema")),
     )
     return "\n".join(dict.fromkeys(text for value in parts if (text := _clean(value))))
-
-
-def _project_document(text: str) -> str:
-    chunks: list[str] = []
-
-    def add(value: str) -> None:
-        candidate = value.strip()
-        if candidate and candidate not in chunks:
-            chunks.append(candidate)
-
-    add(text[:450])
-    add(text[-500:])
-    for match in list(_PROJECTION_PATTERN.finditer(text))[:12]:
-        add(text[max(0, match.start() - 220) : min(len(text), match.end() + 480)])
-    return "\n…\n".join(chunks)[:_MAX_DOCUMENT_CHARS]
-
-
-def _has_completed_multidepartment_roster(text: str) -> bool:
-    """识别术前讨论参会名单中的麻醉医师；不把麻醉方式或拟请会诊当参会。"""
-    roster_match = _ROSTER_SECTION_PATTERN.search(text)
-    if roster_match is None:
-        return False
-    roster = roster_match.group(0)
-    actual_anesthesiologist = False
-    for match in _ANESTHESIA_ROSTER_PATTERN.finditer(roster):
-        leading = roster[max(0, match.start() - 8) : match.start()]
-        if _PLANNED_PARTICIPANT_PATTERN.search(leading + match.group(0)):
-            continue
-        compact = re.sub(r"\s+", "", match.group(0))
-        if compact.startswith("麻醉科"):
-            name = compact[len("麻醉科") :]
-        else:
-            name = compact.split("麻醉", 1)[0]
-        name = _PHYSICIAN_TITLE_PATTERN.sub("", name)
-        if not name or _ROSTER_PLACEHOLDER_PATTERN.search(name):
-            continue
-        actual_anesthesiologist = True
-        break
-    narrative = _clean(text[roster_match.end() :])
-    unique_chinese_chars = {char for char in narrative if "\u4e00" <= char <= "\u9fff"}
-    clinical_term_count = sum(term in narrative for term in _CLINICAL_NARRATIVE_TERMS)
-    return bool(
-        actual_anesthesiologist
-        and len(_PHYSICIAN_TITLE_PATTERN.findall(roster)) >= 2
-        and len(narrative) >= 100
-        and len(unique_chinese_chars) >= 80
-        and clinical_term_count >= 3
-        and (_COMPLETED_DISCUSSION_PATTERN.search(text) or "术前讨论" in text)
-    )
-
-
-def _llm_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
 
 
 def _llm_payload(response: Mapping[str, Any]) -> dict[str, Any] | None:

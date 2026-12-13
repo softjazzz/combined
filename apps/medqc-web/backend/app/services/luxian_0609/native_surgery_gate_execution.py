@@ -5,13 +5,19 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt,
+    response_json_payload as _parse_response_payload,
+)
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..material_review import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
-import json
 import re
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -26,9 +32,8 @@ from .evidence_material import (
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
 )
-from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
+from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .evidence_snapshot_provider import KNOWN_NON_SURGERY_ORDER_TYPES, classify_current_visit_surgery_order_rows
-from .surgery_procedure_catalog import is_non_surgical_procedure_order
 from .native_execution import build_luxian_0609_native_result
 from .malignancy_fact import (
     MalignancyFactResolver,
@@ -40,7 +45,6 @@ from .source_evidence_reader import (
     has_qualified_traditional_surgery_row,
     has_strict_performed_time,
     parse_strict_performed_time,
-    read_luxian_0609_native_source_rows,
     read_luxian_0609_runtime_source_rows,
 )
 from .positive_evidence_admission import row_has_substantive_clinical_fields
@@ -50,15 +54,12 @@ from .surgery_applicability import (
     surgery_document_issues,
     surgery_performance_issue,
 )
-from .surgery_event_association import group_surgery_rows_by_start
-from .surgery_record_coverage import definitely_uncovered_surgery_rows, surgery_event_time
 from .prophylactic_antimicrobial_duration import (
     SurgeryEventInput as _ProphylaxisSurgeryEvent,
     evaluate_prophylactic_antimicrobial_duration,
     incision_class_from_text,
     incision_class_value,
     is_cardiac_surgery,
-    parse_time as _prophylaxis_time,
 )
 from .surgery_lymph_node_catalog import (
     LymphNodeCatalogGate,
@@ -88,7 +89,6 @@ EXECUTOR_KEY = "surgery_gate"
 
 _PRESENT_STATES = frozenset({"present", "performed", "positive", "complete"})
 _NEGATIVE_STATES = frozenset({"explicit_negative", "absent", "not_present"})
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _MAX_ROWS_PER_SOURCE = 6
 _MAX_ROW_CHARS = 1000
 _MAX_CONTEXT_CHARS = 12000
@@ -204,16 +204,6 @@ class _SurgeryTextOutcome:
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _facts(evidence_payload: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], ...]:
@@ -547,12 +537,7 @@ def _context(rule_id: str, documents: Mapping[str, Any]) -> str:
 
 
 def _prompt(wrapper: Mapping[str, Any], context: str) -> str:
-    custom = _MAPPING_LINE_PATTERN.sub("", str(wrapper.get("custom_prompt") or ""))
-    prompt = (
-        custom.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
+    prompt = render_rule_prompt(wrapper, context)
     rule_id = str(wrapper.get("rule_id") or wrapper.get("rule_code") or "").strip().upper()
     if rule_id == "LX0609-04-02-04":
         allowed_fields = "、".join(LX0609_025_REQUIRED_FIELDS)
@@ -565,37 +550,6 @@ def _prompt(wrapper: Mapping[str, Any], context: str) -> str:
     return prompt
 
 
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_response_payload(response: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    return payload if isinstance(payload, Mapping) else None
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    payload = _parse_response_payload(response)
-    if payload is None:
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
 def _parse_implant_missing_fields(response: Mapping[str, Any]) -> tuple[str, ...]:
     payload = _parse_response_payload(response)
     values = payload.get("missing_fields") if payload is not None else None
@@ -603,15 +557,6 @@ def _parse_implant_missing_fields(response: Mapping[str, Any]) -> tuple[str, ...
         return ()
     allowed = set(LX0609_025_REQUIRED_FIELDS)
     return tuple(value for value in values if value in allowed)
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(

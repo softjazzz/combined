@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+    response_text as _response_text,
+)
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor, budget_rule_scope
 from ..llm_context_contract import CONTEXT_FAILURE_REASON_CODES
@@ -111,7 +118,6 @@ _EVALUATION_HORIZON_SOURCE_KEY = "evaluation_context.horizon"
 _MAX_ROWS_PER_SOURCE = 8
 _MAX_ROW_CHARS = 1400
 _MAX_CONTEXT_CHARS = 18000
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _DOCUMENT_IDENTITY_FIELDS = (
     "document_id",
     "exam_id",
@@ -701,16 +707,6 @@ def _finalize_execution_result(
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _typed_documents_from_evidence_session(
@@ -2260,20 +2256,6 @@ def _course_has_strict_lab_effect(text: str) -> bool:
     return _STRICT_LAB_EFFECT_PATTERN.search(text) is not None
 
 
-def _course_has_transfusion_effect(text: str) -> bool:
-    """跨病程评价须明确关联输血，不能借用另一疾病的症状好转。"""
-    # 24小时关联由调用方核验。明确的血液指标比较本身也是实验室效果评价，
-    # 不额外要求把“输血后”三个字写进同一句；普通症状好转仍不据此采信。
-    if _course_has_strict_lab_effect(text):
-        return True
-    # 写明输血结束后紧接的评价（如“输血结束，复查血红蛋白改善”）与专用记录同口径。
-    if _transfusion_record_has_effect(text):
-        return True
-    return bool(re.search(
-        r"(?:输血|输注|输毕)(?:结束)?后|(?:输血|输注)(?:治疗)?(?:效果|疗效|评价|评估)", text,
-    )) and _has_clinical_posttransfusion_evaluation(text)
-
-
 _047_MODEL_CONFIRMED_EFFECTS_KEY = "__posttransfusion_effect_confirmed__"
 
 
@@ -3024,49 +3006,6 @@ async def _intraoperative_048_assessment(
     status, reason, display = evaluate_intraoperative_consistency(facts_by_source)
     selected = refs if status in {"compliant", "non_compliant"} else ()
     return _Intraoperative048Assessment(status, reason, display, selected, **usage)
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = str(wrapper.get("custom_prompt") or "")
-    custom_prompt = _MAPPING_LINE_PATTERN.sub("", custom_prompt)
-    return (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(rule_id: str, status: str, reason_code: str, *, executor_type: str) -> dict[str, Any]:

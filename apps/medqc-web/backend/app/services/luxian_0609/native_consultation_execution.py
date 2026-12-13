@@ -10,6 +10,7 @@ import json
 import re
 from typing import Any, Mapping, Protocol, Sequence
 
+from .model_io import model_usage as _usage, response_text as _response_text
 from .decision_model import (
     ApplicabilityState,
     EvidenceState,
@@ -20,10 +21,8 @@ from .consultation_fact_contract import (
     ConsultationInputDocument,
     FactContractError,
     synthesize_consultation_semantic_states,
-    synthesize_consultation_rule_states,
     synthesize_consultation_rule_fact_states,
     validate_consultation_semantic_payload,
-    validate_consultation_fact_payload,
     validate_consultation_rule_fact_payload,
 )
 from .evidence_material import (
@@ -972,17 +971,6 @@ def _course_row_can_link(row: Mapping[str, Any]) -> bool:
     return any(pattern.search(content) for pattern in _COURSE_LINK_PATTERNS)
 
 
-def _course_row_has_consultation_clue(row: Mapping[str, Any]) -> bool:
-    """仅用于识别会诊来源可能缺失，不把该线索提升为执行事实。"""
-    content = _clean(row.get("record_content"))
-    for sentence in re.split(r"[。；;!?！？]", content):
-        if "会诊" not in sentence or _NON_REQUEST_CONSULTATION_RE.search(sentence):
-            continue
-        if _DEFINITE_CONSULTATION_REQUEST_RE.search(sentence):
-            return True
-    return False
-
-
 def _purpose_state_from_application(content: str) -> str | None:
     """只用申请段识别强目的或纯套话；灰区继续交给语义模型。"""
 
@@ -1316,77 +1304,6 @@ execution_link.quality=specific|vague
 {context} """
 
 
-def _consultation_fact_prompt(*, context: str) -> str:
-    """只让模型抽取会诊事实；最终规则状态必须由 Python 合成。"""
-
-    return f"""你是会诊文书事实抽取器。你只识别文书事实和关系，禁止判断或输出LX0609-03-01-01至023的status、reason_code、合规/不合规结论。
-
-输入是一行一个JSON文书对象。必须逐输入ref原样返回且恰好一次，不得遗漏、重复或创造ref，不得输出原文、摘要、解释或合同外字段。
-
-document_facts每项必须是6元素数组：
-[ref, roles, episode_ref, application_state, opinion_state, confidence]
-- ref原样复制；不要重复source，系统由ref校验source。
-- roles是非空数组，枚举只能是 application/opinion/embedded_execution/course_execution/history/planned/template/other/unknown；同一文书同时含申请、正式意见、内嵌执行时必须返回多个roles，不能只选一个。
-- episode_ref是同一次会诊episode的稳定锚点，必须选该episode内某个输入consultation_record ref；分行申请与意见共享episode_ref，锚点文书自身也必须属于该episode。history/planned/template/other/unknown以及独立病程执行填null。
-- application_state为clear/vague/missing/unknown。只有roles含application时才可非unknown。只评价明确的“会诊目的/请求解决问题/申请事项”字段；病情摘要中的症状、检查异常或诊断不能替代会诊目的。仅有病情摘要加“协助诊治/请指导/请会诊”仍为vague。
-- opinion_state为clear/vague/missing/unknown。只有roles含opinion时才可非unknown。单独诊断名不自动clear；必须有明确评估结论，或具体可执行的检查、治疗、药物、复查、处置意见才是clear。无具体对象的“调整用药/继续治疗/必要时检查/建议处理”为vague；正式意见文书意见段空为missing。
-- confidence为high/medium/low；角色、episode或状态不能可靠确定时不得high。
-
-角色边界：
-- application：已经提出的正式会诊申请；“拟请/计划/必要时请”是planned。
-- opinion：已经完成的正式会诊意见；既往提及是history。
-- embedded_execution：consultation_record自身明确记载已执行会诊意见。无标题但明确“遵会诊意见执行”仍是执行事实。
-- course_execution：daily/senior病程明确记载已执行会诊意见。病程只写申请、计划、建议或既往史不是执行。
-- 空白/签名模板为template；无法判定为unknown。不得用关键词正好出现就提升角色。
-
-逐文书强制检查：
-- 每份consultation_record都必须分别检查申请段、会诊意见段、执行情况段。一份文书同时存在三段时，roles必须同时包含application、opinion、embedded_execution。
-- consultation_record出现“执行情况/会诊意见执行情况/遵会诊意见执行/按会诊意见执行/已落实会诊意见”等已执行表述时，必须返回embedded_execution，并为该episode输出指向自身ref的execution_link；不能因为执行表述简短而省略链接。
-- “遵会诊意见执行”本身证明执行记录存在，但quality必须为vague；只有写出实际采取的具体措施、药物、检查、处置或结果时才可specific。
-
-execution_links每项必须是4元素数组：[episode_ref, execution_ref, quality, confidence]。
-- episode_ref必须是已含opinion角色的episode锚点；execution_ref必须是roles含embedded_execution或course_execution的输入ref。
-- quality只能specific/vague/unknown；具体归纳执行措施为specific，只写“遵会诊意见执行”或照抄意见为vague，无法判断为unknown。
-- 同一execution_ref只有在正文分别明确覆盖多个会诊episode时才可高置信关联多个episode；归属含糊必须medium/low，不能猜最近一张会诊。
-- 执行不得早于该episode最晚一份意见；时间缺失且非同文书结构化内嵌执行时不得high。
-
-只输出以下紧凑JSON，不得输出对象字段、results/status/reason_code/completeness或任何原文：
-{{"document_facts":[["原ref",["application"],"episode_ref或null","clear|vague|missing|unknown","clear|vague|missing|unknown","high|medium|low"]],"execution_links":[["episode_ref","execution_ref","specific|vague|unknown","high|medium|low"]]}}
-
-输入文书：
-{context}"""
-
-
-def _consultation_episode_prompt(*, context: str) -> str:
-    """紧凑episode事实合同，避免模型逐文书重复输出大量字段。"""
-
-    return f"""你是会诊文书事实抽取器。只识别文书角色、会诊episode和执行关联；禁止输出LX0609规则状态、reason_code、合规/不合规结论、原文或解释。
-
-输入是一行一个JSON文书对象。ref必须原样复制，不能创造ref。consultation_record才能作为application/opinion并建立episode；daily_course_record和senior_course_record只能是执行、计划、历史提及或非目标。
-
-每个episode输出7元素数组：
-[episode_ref, application_refs, opinion_refs, application_state, opinion_state, confidence, execution_links]
-- episode_ref必须从本episode的application_refs或opinion_refs中选一个consultation_record ref。
-- application_refs只收已经提出的正式会诊申请；“拟请/计划/必要时请”不是申请。病情摘要的症状、检查异常、诊断不能替代明确会诊目的；只有“协助诊治/请指导/请会诊”为vague，目的字段空为missing，目的明确具体才clear。
-- opinion_refs只收已经完成的正式会诊意见；既往提及不是意见。单独诊断名不自动clear；有明确评估结论或具体可执行检查、治疗、药物、复查、处置才clear。无具体对象的“调整用药/继续治疗/必要时检查/建议处理”为vague，正式意见段空为missing。
-- 分行申请和意见属于同一次会诊时放进同一episode。一份consultation_record同时含申请和意见时可同时出现在两个refs数组。
-- application_state/opinion_state只能clear/vague/missing/unknown；confidence只能high/medium/low。episode关系不可靠不得high。
-- execution_links每项为[execution_ref, quality, confidence]。明确已执行/落实会诊意见才是执行；拟执行、建议、历史回顾不是执行。只写“遵会诊意见执行”证明执行记录存在但quality=vague；写出实际采取的药物、检查、治疗或处置才specific；无法判断为unknown。
-- 同一consultation_record含“执行情况/会诊意见执行情况/遵会诊意见执行/按会诊意见执行/已落实会诊意见”时，必须把自身ref加入对应episode的execution_links，不能因内容简短而省略。
-- 同一病程明确分别落实多个episode时可以关联多个；归属含糊必须medium/low，不能猜最近一次。执行时间不得早于对应意见。
-
-没有进入episode或execution_links的ref，必须恰好放入以下之一：
-- non_target_refs：明确是history/planned/template/other；
-- unresolved_refs：角色或关联无法可靠判断。
-不要因为输出很长而省略ref；数组中只写ref和受控代码。
-
-只输出紧凑JSON：
-{{"episodes":[["episode_ref",["application_ref"],["opinion_ref"],"clear|vague|missing|unknown","clear|vague|missing|unknown","high|medium|low",[["execution_ref","specific|vague|unknown","high|medium|low"]]]],"non_target_refs":["ref"],"unresolved_refs":["ref"]}}
-
-输入文书：
-{context}"""
-
-
 def _consultation_rule_fact_prompt(
     *,
     selected: Sequence[str],
@@ -1464,15 +1381,6 @@ Python已提供安全结构摘要，只表示行数和同文书执行候选，�
 {context}"""
 
 
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
 def _parse_payload(response: Mapping[str, Any]) -> dict[str, Any] | None:
     cleaned = re.sub(
         r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
@@ -1494,15 +1402,6 @@ def _parse_consultation_fact_payload(
     if not isinstance(payload, Mapping):
         raise FactContractError("consultation fact payload is not valid JSON")
     return payload
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _confidence_bucket(raw: Mapping[str, Any] | None) -> str:

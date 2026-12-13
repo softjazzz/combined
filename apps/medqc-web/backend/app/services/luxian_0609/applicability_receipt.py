@@ -7,11 +7,11 @@ from copy import deepcopy
 from dataclasses import replace
 import re
 
-from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilityState, EvidenceState, QcDirection
+from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilityState
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
-from ..automatic_material_scope import EVENT_LEDGER_RULES, bound_scope
-from ..material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, material_review_active, reviewing_material
+from ..automatic_material_scope import EVENT_LEDGER_RULES, bound_scope, downgrade_source_decision
+from ..material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, material_review_active
 from .source_manifest import QueryStatus
 from . import source_registry
 
@@ -32,12 +32,10 @@ def consumed_source_keys(*, decision, snapshot, materials=None):
     ).values())
 
 
-def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
+def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys, selected):
     """新任务按正向事实判断，零行保留为本次未见；旧入口兼容原协议。"""
     if decision.applicability is not ApplicabilityState.NOT_APPLICABLE:
         return decision
-    observations = {item.source_key: item for item in snapshot.observations}
-    selected = [observations[key] for key in source_keys if key in observations]
     reason = None
     if any(item.query_state is QueryStatus.ERROR for item in selected):
         reason = "source_query_error"
@@ -79,7 +77,7 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         ):
             reason = "source_readiness_unproven"
     elif (
-        reviewing_material(decision.rule_id)
+        material_review_active()
         and decision.rule_id in TRIGGER_SOURCES
         and decision.reason_code == "trigger_absent_complete"
     ):
@@ -109,17 +107,13 @@ def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
         reason = "source_readiness_unproven"
     if reason is None:
         return decision
-    technical = reason == "source_query_error"
     origin_reason = (
         decision.guard_origin_reason_code
         or (decision.reason_code if reason == "source_readiness_unproven" and decision.reason_code != "source_readiness_unproven" else "")
     )
-    return replace(decision, applicability=ApplicabilityState.ERROR if technical else ApplicabilityState.UNKNOWN,
-                   evidence_state=EvidenceState.TECHNICAL_ERROR if technical else EvidenceState.DATA_GAP,
-                   qc_direction=QcDirection.UNKNOWN, reason_code=reason, criterion_results=(),
-                   positive_document_refs=(), affirmative_applicability=False,
-                   guard_origin_reason_code=origin_reason, confidence=None,
-                   evaluator_version="applicability-source-guard-v1")
+    return downgrade_source_decision(
+        decision, reason, version="applicability-source-guard-v1", origin=origin_reason,
+    )
 
 
 def _safe_scope(value):
@@ -132,7 +126,6 @@ def _safe_scope(value):
 
 def build_applicability_receipt(*, decision, snapshot, materials=None):
     """保留规则相关观察与实际依赖标记；拒绝未绑定会话，不输出正文和异常。"""
-    from .decision_binding import _allowed_source_keys
 
     if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or decision.snapshot_hash != snapshot.snapshot_hash:
         raise ValueError("applicability receipt snapshot mismatch")
@@ -140,7 +133,7 @@ def build_applicability_receipt(*, decision, snapshot, materials=None):
         raise ValueError("applicability receipt material mismatch")
     if decision.final_state.value != "not_applicable":
         raise ValueError("applicability receipt requires not applicable decision")
-    allowed = _allowed_source_keys(decision.rule_id)
+    allowed = source_registry.allowed_source_keys(decision.rule_id)
     consumed = consumed_source_keys(decision=decision, snapshot=snapshot, materials=materials)
     checks = []
     for item in snapshot.observations:
@@ -186,10 +179,9 @@ def validate_applicability_receipt(raw):
     affirmative = "affirmative_applicability" in raw
     if affirmative:
         require(raw["affirmative_applicability"] is True)
-    from .decision_binding import _allowed_source_keys
     from .decision_model import _VERSION_PATTERN, _has_forbidden_version_marker
     require(isinstance(raw["rule_id"], str) and re.fullmatch(r"LX0609-\d{2}-\d{2}-\d{2}", raw["rule_id"]) is not None)
-    allowed = _allowed_source_keys(raw["rule_id"])
+    allowed = source_registry.allowed_source_keys(raw["rule_id"])
     require(isinstance(raw["reason_code"], str) and raw["reason_code"] in ALLOWED_REASON_CODES_BY_FINAL_STATE["not_applicable"])
     for name in ("snapshot_hash", "decision_fingerprint", "material_fingerprint"):
         if name in raw:

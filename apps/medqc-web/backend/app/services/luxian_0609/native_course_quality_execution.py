@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+)
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor, budget_rule_scope
 
@@ -73,7 +79,6 @@ from .course_quality.shared import (
     DATE_PATTERN as _DATE_PATTERN,
     MAX_ROWS_PER_SOURCE as _MAX_ROWS_PER_SOURCE,
     clean_text as _clean,
-    response_json_payload as _response_json_payload,
     substantive_rows as _substantive_rows,
 )
 from .source_evidence_reader import (
@@ -127,7 +132,6 @@ _ABSENT_FACT_STATES = frozenset(
 )
 _MAX_ROW_CHARS = 1400
 _MAX_CONTEXT_CHARS = 18000
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _COMPLAINT_PATTERN = re.compile(r"主诉\s*[:：]\s*[^；;。]{2,}")
 _DIAGNOSIS_PATTERN = re.compile(r"(?:第一诊断|主要诊断|初步诊断|入院诊断|首页第一诊断)\s*[:：]\s*[^；;。]{2,}")
 
@@ -183,18 +187,6 @@ class NativeCourseQualityExecutionResult:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
-
-
-def _documents(
-    evidence_payload: Mapping[str, Any] | None,
-) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(
@@ -302,33 +294,6 @@ def _context(
         )
         parts.append(f"[{source_key}]{scope} 记录时间={record_time}；内容={content[:_MAX_ROW_CHARS]}")
     return "\n".join(parts)[:_MAX_CONTEXT_CHARS]
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = _MAPPING_LINE_PATTERN.sub(
-        "", str(wrapper.get("custom_prompt") or "")
-    )
-    prompt = (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-    return prompt
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    payload = _response_json_payload(response)
-    value = payload.get("is_compliant") if payload is not None else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(

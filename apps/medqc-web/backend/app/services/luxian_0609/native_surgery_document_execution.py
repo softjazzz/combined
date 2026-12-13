@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+)
+from .source_registry import allowed_source_keys as _typed_binding_source_keys
 from ..material_review import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
@@ -63,12 +70,7 @@ from .surgery_applicability import (
     resolve_surgery_applicability,
     surgery_document_issue,
 )
-from .surgery_procedure_catalog import catalog_surgery_state, normalize_surgery_level
-from .source_registry import (
-    resolve_luxian_0609_controlled_fact_source_keys,
-    resolve_luxian_0609_decision_support_source_keys,
-    resolve_luxian_0609_rule_sources,
-)
+from .surgery_procedure_catalog import catalog_surgery_state
 
 
 SURGERY_DOCUMENT_RULE_IDS = (
@@ -171,7 +173,6 @@ _MAX_ROWS_PER_SOURCE = 6
 _MAX_ROW_CHARS = 1800
 _MAX_CONTEXT_CHARS = 14000
 _MIN_SUBSTANTIVE_CHARS = 16
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _PLACEHOLDER_PATTERN = re.compile(
     r"^(?:无|暂无|空|空白|待填|未填|模板|空模板|\[\]|\{\}|-)+$",
     re.IGNORECASE,
@@ -229,18 +230,6 @@ class _SurgeryDocumentOutcome:
     customer_display_facts: Mapping[str, Any] | None = None
     fact_refs: tuple[str, ...] = ()
     exact_fact_refs: bool = False
-
-
-def _typed_binding_source_keys(rule_id: str) -> frozenset[str]:
-    entries = resolve_luxian_0609_rule_sources((rule_id,))[rule_id]
-    return frozenset(
-        {
-            *(entry.document_type for entry in entries),
-            *(source_key for entry in entries for source_key in entry.source_keys),
-            *resolve_luxian_0609_controlled_fact_source_keys((rule_id,)),
-            *resolve_luxian_0609_decision_support_source_keys((rule_id,)),
-        }
-    )
 
 
 def _typed_decision_from_outcome(
@@ -371,16 +360,6 @@ def _typed_decision_from_outcome(
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(evidence_payload: Mapping[str, Any] | None) -> Sequence[Any] | None:
@@ -3542,53 +3521,6 @@ def _context(
             seen.add(key)
             parts.append(f"[{source_key}-{index}] {text}")
     return "\n".join(parts)[:_MAX_CONTEXT_CHARS]
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = _MAPPING_LINE_PATTERN.sub(
-        "", str(wrapper.get("custom_prompt") or "")
-    )
-    return (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>",
-        "",
-        _response_text(response),
-        flags=re.IGNORECASE,
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(
