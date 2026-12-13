@@ -779,3 +779,283 @@ async def test_06_01_03_sqlite_capture_path_lumbar_mri_and_ultrasound(
         assert "本次材料中未见对应的腰椎MRI报告" in res_cov["findings"]
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_flags_ct_mri_wrong_modality_conflict_and_keeps_composite_controls() -> None:
+    """P1 #4: 同 exam_id 下 CT 与 MRI 冲突必须报关联歧义并保留报告摘要，同时不误伤 PET-CT/CTA/MRA/MRCP。"""
+    # 1. 反例：同一 exam_id 下 MRI 医嘱/主记录与 CT 报告冲突
+    _, canonical, _, _ = await _run_060103(
+        rows_by_source={
+            ORDER_SOURCE: (
+                {
+                    "order_id": "ORD-MOD-1",
+                    "order_name": "腰椎MRI平扫",
+                    "order_status": "已执行",
+                },
+            ),
+            "exam_master": (
+                {
+                    "exam_id": "EX-MOD-1",
+                    "order_id": "ORD-MOD-1",
+                    "exam_name": "腰椎MRI平扫",
+                    "modality": "MR",
+                    "exam_time": "2026-06-03 08:30:00",
+                },
+            ),
+            "exam_item_report": (
+                {
+                    "document_id": "RPT-MOD-1",
+                    "exam_id": "EX-MOD-1",
+                    "exam_name": "腰椎CT平扫",
+                    "modality": "CT",
+                    "report_time": "2026-06-03 10:00:00",
+                    "exam_impression": "腰4-5椎间盘轻度膨出。",
+                },
+            ),
+        },
+    )
+    assert (canonical["status"], canonical["reason_code"]) == ("data_gap", "association_failed")
+    facts = canonical["customer_display_facts"]
+    assert facts["event_results"][0]["issue_kind"] == "association_unresolved"
+    assert facts["event_results"][0]["report_result"] == "腰4-5椎间盘轻度膨出。"
+    assert "存在关联歧义" in canonical["findings"]
+    assert "腰4-5椎间盘轻度膨出。" in canonical["evidence"]
+
+    # 2. 同字段混合 CT/MRI 与 performed_dept 回退冲突也必须识别
+    for conflict_row in (
+        {"exam_id": "EX-MIX", "exam_name": "头颅CT/MRI平扫", "report_time": "2026-06-03 10:00:00", "exam_impression": "未见出血。"},
+        {"exam_id": "EX-DEPT", "performed_dept": "MR检查室", "report_time": "2026-06-03 10:00:00", "exam_impression": "占位待排。"},
+    ):
+        master_rows = (
+            [{"exam_id": "EX-DEPT", "exam_name": "胸部CT平扫", "exam_time": "2026-06-03 08:00:00"}]
+            if conflict_row["exam_id"] == "EX-DEPT"
+            else [{"exam_id": "EX-MIX", "exam_name": "头颅CT平扫", "exam_time": "2026-06-03 08:00:00"}]
+        )
+        _, c_mix, _, _ = await _run_060103(
+            rows_by_source={
+                ORDER_SOURCE: (),
+                "exam_master": tuple(master_rows),
+                "exam_item_report": ({**conflict_row, "document_id": f"DOC-{conflict_row['exam_id']}"},),
+            },
+        )
+        assert (c_mix["status"], c_mix["reason_code"]) == ("data_gap", "association_failed")
+
+    # 3. 正对照：PET-CT、CTA、MRA、MRCP 复合词与纯子串词不得误判模态冲突
+    for exam_id, order_name, master_mod, report_name in (
+        ("EX-PETCT", "全身PET-CT检查", "CT", "全身PET-CT"),
+        ("EX-CTA", "冠脉CTA", "CT", "冠脉CT血管成像"),
+        ("EX-MRA", "头颅MRA", "MR", "头颅磁共振血管成像"),
+        ("EX-MRCP", "MRCP检查", "MR", "磁共振胰胆管成像"),
+    ):
+        _, c_ok, _, _ = await _run_060103(
+            rows_by_source={
+                ORDER_SOURCE: ({"order_id": f"O-{exam_id}", "order_name": order_name, "order_status": "已执行"},),
+                "exam_master": ({"exam_id": exam_id, "order_id": f"O-{exam_id}", "exam_name": report_name, "modality": master_mod, "exam_time": "2026-06-03 08:00:00"},),
+                "exam_item_report": ({"document_id": f"R-{exam_id}", "exam_id": exam_id, "exam_name": report_name, "modality": master_mod, "report_time": "2026-06-03 09:00:00", "exam_impression": "未见明显异常。"},),
+            },
+        )
+        assert (c_ok["status"], c_ok["reason_code"]) == ("compliant", "requirement_satisfied")
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_excludes_voided_reports_with_document_status() -> None:
+    """P1 #5: exam_item_report 必须投影 document_status，作废报告不得视为有效正式报告。"""
+    from app.services.luxian_0609 import source_evidence_reader as reader
+
+    projected = reader._NATIVE_SOURCE_FIELDS["exam_item_report"]
+    for col in ("document_status", "report_status", "exam_result_status", "findings"):
+        assert col in projected
+
+    # 1. 已执行检查仅有 document_status='作废' 报告 -> 判缺报告，绝不判合规
+    _, c_void, _, _ = await _run_060103(
+        rows_by_source={
+            ORDER_SOURCE: ({"order_id": "O-VOID-1", "order_name": "胸部CT平扫", "order_status": "已执行"},),
+            "exam_master": ({"exam_id": "EX-VOID-1", "order_id": "O-VOID-1", "exam_name": "胸部CT平扫", "exam_time": "2026-06-03 09:00:00"},),
+            "exam_item_report": (
+                {
+                    "document_id": "R-VOID-1",
+                    "exam_id": "EX-VOID-1",
+                    "exam_name": "胸部CT平扫",
+                    "document_status": "作废",
+                    "report_time": "2026-06-03 09:30:00",
+                    "exam_impression": "误发内容应被忽略。",
+                },
+            ),
+        },
+    )
+    assert (c_void["status"], c_void["reason_code"]) == ("data_gap", "target_report_missing")
+    assert c_void["customer_display_facts"]["event_results"][0]["issue_kind"] == "report_missing"
+    assert "误发内容应被忽略" not in c_void["findings"]
+
+    # 2. 同 exam_id 既有作废报告又有新正式报告，及作废的非目标彩超报告均正确过滤
+    _, c_reissued, _, _ = await _run_060103(
+        rows_by_source={
+            ORDER_SOURCE: ({"order_id": "O-RE-1", "order_name": "胸部CT平扫", "order_status": "已执行"},),
+            "exam_master": ({"exam_id": "EX-RE-1", "order_id": "O-RE-1", "exam_name": "胸部CT平扫", "exam_time": "2026-06-03 09:00:00"},),
+            "exam_item_report": (
+                {
+                    "document_id": "R-RE-VOID",
+                    "exam_id": "EX-RE-1",
+                    "exam_name": "胸部CT平扫",
+                    "document_status": "作废",
+                    "report_time": "2026-06-03 09:30:00",
+                    "exam_impression": "作废误发结论。",
+                },
+                {
+                    "document_id": "R-RE-OK",
+                    "exam_id": "EX-RE-1",
+                    "exam_name": "胸部CT平扫",
+                    "document_status": "正常",
+                    "report_time": "2026-06-03 10:00:00",
+                    "exam_impression": "双肺未见明显实变。",
+                },
+                {
+                    "document_id": "R-US-VOID",
+                    "exam_id": "EX-US-VOID",
+                    "exam_name": "肌骨彩超",
+                    "document_status": "作废",
+                    "report_time": "2026-06-03 10:15:00",
+                    "exam_impression": "作废彩超内容。",
+                },
+            ),
+        },
+    )
+    assert (c_reissued["status"], c_reissued["reason_code"]) == ("compliant", "requirement_satisfied")
+    assert c_reissued["customer_display_facts"]["event_results"][0]["report_result"] == "双肺未见明显实变。"
+    assert "non_target_reports" not in c_reissued["customer_display_facts"]
+    assert "作废误发结论" not in c_reissued["findings"]
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_accepts_findings_only_formal_report_and_sqlite_projection(monkeypatch) -> None:
+    """#8: 仅有 findings（检查所见）且含 document_status 的正式报告视为有效正文并可经 SQLite 投影抽取。"""
+    from sqlalchemy import create_engine, text
+    from app.services.luxian_0609 import source_evidence_reader as reader
+    bundle_assembly = reader.bundle_assembly
+
+    _, c_mem, _, _ = await _run_060103(
+        rows_by_source={
+            ORDER_SOURCE: ({"order_id": "O-FND-1", "order_name": "胸部CT平扫", "order_status": "已执行"},),
+            "exam_master": ({"exam_id": "EX-FND-1", "order_id": "O-FND-1", "exam_name": "胸部CT平扫", "exam_time": "2026-06-03 09:00:00"},),
+            "exam_item_report": (
+                {
+                    "document_id": "R-FND-1",
+                    "exam_id": "EX-FND-1",
+                    "exam_name": "胸部CT平扫",
+                    "exam_result_status": "已报告",
+                    "findings": "双肺纹理清晰，未见实变影。",
+                },
+            ),
+        },
+    )
+    assert (c_mem["status"], c_mem["reason_code"]) == ("compliant", "requirement_satisfied")
+    assert c_mem["customer_display_facts"]["event_results"][0]["report_result"] == "双肺纹理清晰，未见实变影。"
+    assert "双肺纹理清晰，未见实变影。" in c_mem["findings"]
+
+    # 验证 SQLite 真实投影列包含 findings 与 document_status
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE exam_item_report ("
+                "institute_id TEXT, patient_id TEXT, visit_id TEXT, "
+                "document_id TEXT, exam_id TEXT, exam_name TEXT, "
+                "report_time TEXT, findings TEXT, document_status TEXT, exam_result_status TEXT)"
+            ))
+            conn.execute(text(
+                "INSERT INTO exam_item_report VALUES "
+                "('I1', 'P1', 'V1', 'R1', 'EX1', '胸部CT', '2026-06-03 10:00:00', '右肺上叶见微小结节。', '正常', '已报告'),"
+                "('I1', 'P1', 'V1', 'R2', 'EX2', '头颅CT', '2026-06-03 11:00:00', '作废误传。', '作废', '已报告')"
+            ))
+        monkeypatch.setattr(bundle_assembly, "engine", engine)
+        monkeypatch.setattr(bundle_assembly, "_default_source_schema", lambda: "main")
+        monkeypatch.setattr(
+            bundle_assembly,
+            "_get_table_columns",
+            lambda _schema, table: (
+                ["institute_id", "patient_id", "visit_id", "document_id", "exam_id", "exam_name", "report_time", "findings", "document_status", "exam_result_status"]
+                if table == "exam_item_report" else []
+            ),
+        )
+        res = reader.read_luxian_0609_snapshot_source_rows(
+            source_key="exam_item_report",
+            institute_id="I1",
+            patient_id="P1",
+            visit_id="V1",
+            source_schema="main",
+        )
+        by_doc = {row["document_id"]: row for row in res.rows}
+        assert by_doc["R1"]["findings"] == "右肺上叶见微小结节。"
+        assert by_doc["R1"]["document_status"] == "正常"
+        assert by_doc["R1"]["exam_result_status"] == "已报告"
+        assert "R2" not in by_doc
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_master_query_error_preserves_read_reports_and_display_facts() -> None:
+    """#7: exam_master 查询失败时保留已读到的 CT/MRI 正式报告与非目标报告展示事实及引用。"""
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        validate_luxian_0609_published_customer_display_facts,
+    )
+    from app.services.luxian_0609.exam_lab_result_mapping import (
+        exam_lab_customer_fact_status_is_valid,
+    )
+    from app.services.qc_workspace.canonical_result_store import (
+        envelope_item_from_rule_result,
+    )
+
+    reduced, canonical, _, _ = await _run_060103(
+        rows_by_source={
+            ORDER_SOURCE: (),
+            "exam_master": (),
+            "exam_item_report": (
+                {
+                    "document_id": "RPT-CT-KEEP",
+                    "exam_id": "EX-CT-KEEP",
+                    "exam_name": "胸部CT平扫",
+                    "report_time": "2026-06-03 10:15:00",
+                    "exam_impression": "右下肺微小结节，建议随访。",
+                },
+                {
+                    "document_id": "RPT-US-KEEP",
+                    "exam_id": "EX-US-KEEP",
+                    "exam_name": "肌骨彩超",
+                    "report_time": "2026-06-03 10:30:00",
+                    "exam_impression": "右肩袖未见明显撕裂。",
+                },
+            ),
+        },
+        error_sources=frozenset({"exam_master"}),
+        with_unknown_coverage=True,
+    )
+    assert (reduced.final_state.value, reduced.reason_code) == ("technical_error", "source_query_error")
+    assert (canonical["status"], canonical["reason_code"]) == ("technical_error", "source_query_error")
+    facts = canonical.get("customer_display_facts")
+    assert isinstance(facts, dict)
+    assert facts["review_scope_complete"] is False
+    assert facts["scope_gap_kind"] == "exam_master_query_error"
+    ct_item = next(it for it in facts["event_results"] if it.get("issue_kind") == "report_present")
+    assert ct_item["event_name"] == "胸部CT平扫"
+    assert ct_item["report_result"] == "右下肺微小结节，建议随访。"
+    assert ct_item["report_time"] == "2026-06-03 10:15:00"
+    assert facts["non_target_reports"][0]["exam_name"] == "肌骨彩超"
+    assert canonical.get("customer_evidence")
+    assert exam_lab_customer_fact_status_is_valid(
+        rule_id=CT_RULE, status="technical_error", safe_facts=facts,
+    )
+    assert not exam_lab_customer_fact_status_is_valid(
+        rule_id=CT_RULE,
+        status="technical_error",
+        safe_facts={**facts, "scope_gap_kind": "exam_master_missing"},
+    )
+    envelope = envelope_item_from_rule_result(canonical, hmac_key="test-hmac-key")
+    assert envelope["customer_display_facts"] == facts
+    assert validate_luxian_0609_published_customer_display_facts(
+        rule_id=CT_RULE,
+        raw=envelope["customer_display_facts"],
+        status="technical_error",
+        reason_code="source_query_error",
+    ) == facts

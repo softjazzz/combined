@@ -288,47 +288,106 @@ def _critical_value_item_from_row(row: Mapping[str, Any]) -> CriticalValueItem:
     )
 
 
-def _lab_event_key_aliases(
+def _lab_event_key_profile(
     lab_item_rows: Sequence[Mapping[str, Any]],
-) -> dict[str, str]:
-    """为同一检验报告的不同主键（report_id / test_id）建立唯一映射，避免双键并存时误判关联失败。"""
+) -> tuple[dict[str, str], dict[str, dict[str, set[str]]], dict[str, set[str]]]:
+    """构建检验事件唯一键别名及各事件自有主键集合，用于同时识别双键协同与双键指向冲突。"""
 
     field_to_events: dict[str, set[str]] = {}
+    event_fields: dict[str, dict[str, set[str]]] = {}
     for row in lab_item_rows:
         canonical = _critical_value_event_key("labtest_item_report", row)
         if canonical is None:
             continue
+        fields_map = event_fields.setdefault(
+            canonical, {"report_id": set(), "test_id": set(), "document_id": set()}
+        )
         for field in ("report_id", "test_id", "document_id"):
             value = _clean(row.get(field))
             if value:
                 field_to_events.setdefault(f"{field}:{value}", set()).add(canonical)
-    return {
+                fields_map[field].add(value)
+    unique_aliases = {
         alias: next(iter(canonicals))
         for alias, canonicals in field_to_events.items()
         if len(canonicals) == 1
     }
+    return unique_aliases, event_fields, field_to_events
 
 
 def _critical_value_disposition_from_row(
     row: Mapping[str, Any],
     *,
     lab_key_aliases: Mapping[str, str] | None = None,
+    lab_event_fields: Mapping[str, Mapping[str, set[str]]] | None = None,
+    field_to_events: Mapping[str, set[str]] | None = None,
 ) -> CriticalValueDisposition | None:
     disposition_time, is_first_disposition, _ = extract_explicit_first_disposition(
         row, _row_time(row)
     )
-    resolved_key: str | None = None
+    provided_fields = {
+        field: value
+        for field in ("report_id", "test_id")
+        for value in (_clean(row.get(field)),)
+        if value
+    }
+    matched_canonicals: list[str] = []
     if lab_key_aliases:
-        for field in ("report_id", "test_id"):
-            value = _clean(row.get(field))
-            if not value:
-                continue
+        for field, value in provided_fields.items():
             candidate = f"{field}:{value}"
             if candidate in lab_key_aliases:
-                resolved_key = lab_key_aliases[candidate]
-                break
-    if resolved_key is None:
-        resolved_key = _critical_value_event_key("crisis_value_record", row)
+                matched_canonicals.append(lab_key_aliases[candidate])
+
+    unique_matched = tuple(dict.fromkeys(matched_canonicals))
+    if len(unique_matched) > 1:
+        return CriticalValueDisposition(
+            disposition_time=disposition_time,
+            event_key=unique_matched[0],
+            is_first_disposition=is_first_disposition,
+            key_conflict=True,
+            conflicting_event_keys=unique_matched,
+        )
+
+    if len(unique_matched) == 1:
+        target_key = unique_matched[0]
+        target_fields = (lab_event_fields or {}).get(target_key, {})
+        conflicts: list[str] = [target_key]
+        has_conflict = False
+        for field, value in provided_fields.items():
+            known_values = target_fields.get(field)
+            if known_values and value not in known_values:
+                has_conflict = True
+                if field_to_events:
+                    conflicts.extend(sorted(field_to_events.get(f"{field}:{value}", ())))
+        if has_conflict:
+            return CriticalValueDisposition(
+                disposition_time=disposition_time,
+                event_key=target_key,
+                is_first_disposition=is_first_disposition,
+                key_conflict=True,
+                conflicting_event_keys=tuple(dict.fromkeys(conflicts)),
+            )
+        return CriticalValueDisposition(
+            disposition_time=disposition_time,
+            event_key=target_key,
+            is_first_disposition=is_first_disposition,
+        )
+
+    # 未形成单键唯一命中时，也检查 report_id 与 test_id 是否指向互不相交的两个事件集合
+    if field_to_events and "report_id" in provided_fields and "test_id" in provided_fields:
+        rep_targets = field_to_events.get(f"report_id:{provided_fields['report_id']}", set())
+        test_targets = field_to_events.get(f"test_id:{provided_fields['test_id']}", set())
+        if rep_targets and test_targets and rep_targets.isdisjoint(test_targets):
+            combined = tuple(dict.fromkeys((*sorted(rep_targets), *sorted(test_targets))))
+            return CriticalValueDisposition(
+                disposition_time=disposition_time,
+                event_key=combined[0],
+                is_first_disposition=is_first_disposition,
+                key_conflict=True,
+                conflicting_event_keys=combined,
+            )
+
+    resolved_key = _critical_value_event_key("crisis_value_record", row)
     return CriticalValueDisposition(
         disposition_time=disposition_time,
         event_key=resolved_key,
@@ -1097,7 +1156,9 @@ def _critical_value_document_refs(
     master_rows = rows("labtest_master")
     daily_course_rows = rows("daily_course_record")
     senior_course_rows = rows("senior_course_record")
-    lab_key_aliases = _lab_event_key_aliases(tuple(row for _ref, row in item_rows))
+    lab_key_aliases, lab_event_fields, field_to_events = _lab_event_key_profile(
+        tuple(row for _ref, row in item_rows)
+    )
     selected_refs = select_critical_value_fact_refs(
         outcome=outcome,
         item_refs=tuple(
@@ -1109,7 +1170,12 @@ def _critical_value_document_refs(
                 (reference, disposition)
                 for reference, row in disposition_rows
                 for disposition in (
-                    _critical_value_disposition_from_row(row, lab_key_aliases=lab_key_aliases),
+                    _critical_value_disposition_from_row(
+                        row,
+                        lab_key_aliases=lab_key_aliases,
+                        lab_event_fields=lab_event_fields,
+                        field_to_events=field_to_events,
+                    ),
                 )
                 if disposition is not None
             ),
@@ -1184,12 +1250,17 @@ def execute_critical_value_family(
         evidence_materials, "labtest_master", cache=source_cache
     )
 
-    lab_key_aliases = _lab_event_key_aliases(lab_item_rows)
+    lab_key_aliases, lab_event_fields, field_to_events = _lab_event_key_profile(lab_item_rows)
     crisis_dispositions = tuple(
         disposition
         for row in crisis_rows
         for disposition in (
-            _critical_value_disposition_from_row(row, lab_key_aliases=lab_key_aliases),
+            _critical_value_disposition_from_row(
+                row,
+                lab_key_aliases=lab_key_aliases,
+                lab_event_fields=lab_event_fields,
+                field_to_events=field_to_events,
+            ),
         )
         if disposition is not None
     )

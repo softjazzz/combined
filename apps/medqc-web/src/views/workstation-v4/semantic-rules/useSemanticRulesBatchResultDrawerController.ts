@@ -99,7 +99,7 @@ export function useSemanticRulesBatchResultDrawerController(
   props: Readonly<SemanticRulesBatchResultDrawerProps>,
 ) {
   const workstationConfirmation = useWorkstationConfirmation()
-  const { confirmedResultsOnly } = useQcResultVisibility()
+  const { confirmedResultsOnly, showAuthorizedIncompleteCounts } = useQcResultVisibility()
   type BatchJobExportFormat = 'xlsx' | 'csv' | 'html'
   const diagnosticPackageLoading = ref(false)
   const canLoadDebugSnapshot = computed(
@@ -3538,6 +3538,7 @@ export function useSemanticRulesBatchResultDrawerController(
     activeBatchRecordResult,
     batchJobDisplayStatus,
     confirmedResultsOnly,
+    showAuthorizedIncompleteCounts,
     failureRecordLabel,
     formatBatchCount,
     handleMoreMenuClick,

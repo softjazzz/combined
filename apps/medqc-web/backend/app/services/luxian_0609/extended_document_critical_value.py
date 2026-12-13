@@ -39,6 +39,8 @@ class CriticalValueDisposition:
     disposition_time: datetime | None
     event_key: str | None = None
     is_first_disposition: bool = False
+    key_conflict: bool = False
+    conflicting_event_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -407,18 +409,29 @@ def _critical_value_maturity(
 
 
 _FIRST_DISPOSITION_EXPLICIT_TIME_PATTERN = re.compile(
-    r"首次(?:危急值)?(?:有效)?(?:处置|处理)时间\s*[:：]?\s*"
+    r"首次(?:危急值)?(?:有效)?(?:处置|处理)(?:时间)?\s*[:：]?\s*"
     r"(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s*(?:[T ]\s*)?\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)"
 )
 _FIRST_DISPOSITION_CLOCK_TIME_PATTERN = re.compile(
-    r"首次(?:危急值)?(?:有效)?(?:处置|处理)时间\s*[:：]?\s*(\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?)"
+    r"首次(?:危急值)?(?:有效)?(?:处置|处理)(?:时间)?\s*[:：]?\s*(\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?)"
 )
 _FIRST_DISPOSITION_PHRASE_PATTERN = re.compile(
     r"首次(?:危急值)?(?:有效)?(?:处置|处理)"
 )
-_FIRST_DISPOSITION_NEGATION_PATTERN = re.compile(
-    r"(?:尚未|暂未|仍未|并未|未见|未行|未予|无|没有|并非|不是|非|拟|计划|准备|待|将)\s*$"
+_FIRST_DISPOSITION_TIME_MENTION_PATTERN = re.compile(
+    r"首次(?:危急值)?(?:有效)?(?:处置|处理)时间"
 )
+_FIRST_DISPOSITION_DISQUALIFIER_PATTERN = re.compile(
+    r"不详|未知|不明|未明确|未记录|未记载|未见|缺失|待核|待确认|待查|"
+    r"无法确认|难以确认|尚未|暂未|仍未|并未|未实施|未行|未予|未执行|"
+    r"未处置|未处理|未进行|未完成|取消|撤销|作废|拟|计划|准备|(?<!等)待(?!于)|将|并非|不是"
+)
+_FIRST_DISPOSITION_AFFIRMATIVE_PATTERN = re.compile(
+    r"(?:本次|此|系|属)(?:为|系)?首次(?:危急值)?(?:有效)?(?:处置|处理)"
+    r"|(?:已完成|已实施|已执行|已行|已予|已作|已进行|完成|实施).{0,12}首次(?:危急值)?(?:有效)?(?:处置|处理)"
+    r"|首次(?:危急值)?(?:有效)?(?:处置|处理).{0,12}(?:已完成|已实施|已执行|已行|已予|已作|已处置|已处理|已进行|已落实)"
+)
+_FIRST_DISPOSITION_SENTENCE_SPLIT_PATTERN = re.compile(r"[。；;！？!?\r\n]+")
 _FIRST_DISPOSITION_CLAUSE_SPLIT_PATTERN = re.compile(r"[。；;！？!?\r\n，,]+")
 
 
@@ -489,44 +502,75 @@ def extract_explicit_first_disposition(
     if explicit_false:
         return row_time, False, False
 
-    title = str(row.get("document_title") or "").strip()
-    content = str(row.get("record_content") or "").strip()
-    combined = "\n".join(part for part in (title, content) if part)
-    if combined:
-        for clause in _FIRST_DISPOSITION_CLAUSE_SPLIT_PATTERN.split(combined):
-            clause_text = clause.strip()
-            if not clause_text:
+    def _extract_from_text(text: str, *, is_title: bool) -> tuple[datetime | None, bool, bool] | None:
+        for sentence in _FIRST_DISPOSITION_SENTENCE_SPLIT_PATTERN.split(text):
+            sentence_text = sentence.strip()
+            if not sentence_text or _FIRST_DISPOSITION_PHRASE_PATTERN.search(sentence_text) is None:
                 continue
-            phrase_match = _FIRST_DISPOSITION_PHRASE_PATTERN.search(clause_text)
-            if phrase_match is None:
-                continue
-            prefix = clause_text[: phrase_match.start()]
-            if _FIRST_DISPOSITION_NEGATION_PATTERN.search(prefix):
-                continue
-            explicit_dt = _FIRST_DISPOSITION_EXPLICIT_TIME_PATTERN.search(clause_text)
-            if explicit_dt is not None:
-                parsed_dt = _parse_critical_datetime(explicit_dt.group(1))
-                if parsed_dt is not None:
-                    return parsed_dt, True, False
-            clock_match = _FIRST_DISPOSITION_CLOCK_TIME_PATTERN.search(clause_text)
-            if clock_match is not None and row_time is not None:
-                clock_parts = [
-                    int(part.strip()) for part in re.split(r"[:：]", clock_match.group(1))
-                ]
-                hour, minute = clock_parts[0], clock_parts[1]
-                second = clock_parts[2] if len(clock_parts) > 2 else 0
-                if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59:
-                    candidate = datetime(
-                        row_time.year,
-                        row_time.month,
-                        row_time.day,
-                        hour,
-                        minute,
-                        second,
+            clauses = [
+                clause.strip()
+                for clause in _FIRST_DISPOSITION_CLAUSE_SPLIT_PATTERN.split(sentence_text)
+                if clause.strip()
+            ]
+            for index, clause_text in enumerate(clauses):
+                phrase_match = _FIRST_DISPOSITION_PHRASE_PATTERN.search(clause_text)
+                if phrase_match is None:
+                    continue
+                if _FIRST_DISPOSITION_DISQUALIFIER_PATTERN.search(clause_text):
+                    continue
+                following = "，".join(clauses[index + 1 :])
+                # 若同句后续分句直接对该“首次处置”给出否定/未实施/不详（且当前分句未见明确时间与肯定完成词），拒绝误判
+                if (
+                    following
+                    and not _FIRST_DISPOSITION_EXPLICIT_TIME_PATTERN.search(clause_text)
+                    and not _FIRST_DISPOSITION_CLOCK_TIME_PATTERN.search(clause_text)
+                    and not _FIRST_DISPOSITION_AFFIRMATIVE_PATTERN.search(clause_text)
+                    and re.match(
+                        r"^(?:但|且|仍|目前)?(?:不详|未知|不明|未明确|尚未|暂未|仍未|并未|未实施|未行|未予|未执行|未处置|未处理|未进行|未完成|取消|撤销|作废|并非|不是|拟|计划|准备|待|将)",
+                        following,
                     )
-                    if candidate <= row_time:
-                        return candidate, True, False
-            return row_time, True, False
+                ):
+                    continue
+                explicit_dt = _FIRST_DISPOSITION_EXPLICIT_TIME_PATTERN.search(clause_text)
+                if explicit_dt is not None:
+                    parsed_dt = _parse_critical_datetime(explicit_dt.group(1))
+                    if parsed_dt is not None:
+                        return parsed_dt, True, False
+                clock_match = _FIRST_DISPOSITION_CLOCK_TIME_PATTERN.search(clause_text)
+                if clock_match is not None and row_time is not None:
+                    clock_parts = [
+                        int(part.strip()) for part in re.split(r"[:：]", clock_match.group(1))
+                    ]
+                    hour, minute = clock_parts[0], clock_parts[1]
+                    second = clock_parts[2] if len(clock_parts) > 2 else 0
+                    if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59:
+                        candidate = datetime(
+                            row_time.year,
+                            row_time.month,
+                            row_time.day,
+                            hour,
+                            minute,
+                            second,
+                        )
+                        if candidate <= row_time:
+                            return candidate, True, False
+                # 只提及“首次处置时间”但未提供有效时间时，绝不回退采用 row_time
+                if _FIRST_DISPOSITION_TIME_MENTION_PATTERN.search(clause_text):
+                    continue
+                if is_title or _FIRST_DISPOSITION_AFFIRMATIVE_PATTERN.search(clause_text):
+                    return row_time, True, False
+        return None
+
+    title = str(row.get("document_title") or "").strip()
+    if title:
+        title_hit = _extract_from_text(title, is_title=True)
+        if title_hit is not None:
+            return title_hit
+    content = str(row.get("record_content") or "").strip()
+    if content:
+        content_hit = _extract_from_text(content, is_title=False)
+        if content_hit is not None:
+            return content_hit
 
     return row_time, explicit_true, False
 
@@ -731,7 +775,19 @@ def evaluate_critical_value_rules(
                 event.event_key: [] for event in events
             }
             unmatched_dispositions = False
+            conflicting_event_keys: set[str] = set()
             for disposition in inputs.dispositions:
+                if disposition.key_conflict:
+                    involved = {
+                        key for key in disposition.conflicting_event_keys if key in keyed_events
+                    }
+                    if disposition.event_key in keyed_events:
+                        involved.add(disposition.event_key)
+                    if involved:
+                        conflicting_event_keys.update(involved)
+                    else:
+                        unmatched_dispositions = True
+                    continue
                 if len(events) == 1 and disposition.event_key is None:
                     dispositions_by_event[events[0].event_key].append(disposition)
                 elif disposition.event_key in keyed_events:
@@ -742,6 +798,8 @@ def evaluate_critical_value_rules(
             # 先确认同一事件的处置存在性，再核对时间；坏时间不能变成无记录。
             timing_issues: dict[str | None, str] = {}
             for event in events:
+                if event.event_key in conflicting_event_keys:
+                    continue
                 values = dispositions_by_event[event.event_key]
                 valid = [
                     (disp.disposition_time, elapsed)
@@ -764,16 +822,51 @@ def evaluate_critical_value_rules(
                 ):
                     timing_issues[event.event_key] = "authoritative_time_conflict"
 
-            if unmatched_dispositions:
+            if unmatched_dispositions or conflicting_event_keys:
                 final_state, reason_code = "data_gap", "association_failed"
-                event_results = tuple(
-                    _event_display(
-                        event=event,
-                        disposition_time=None,
-                        outcome="association_failed",
+                if unmatched_dispositions:
+                    event_results = tuple(
+                        _event_display(
+                            event=event,
+                            disposition_time=None,
+                            outcome="association_failed",
+                        )
+                        for event in events
                     )
-                    for event in events
-                )
+                else:
+                    conflict_results = []
+                    for event in events:
+                        if event.event_key in conflicting_event_keys:
+                            conflict_results.append(
+                                _event_display(
+                                    event=event,
+                                    disposition_time=None,
+                                    outcome="association_failed",
+                                )
+                            )
+                        elif event.event_key in timing_issues:
+                            conflict_results.append(
+                                _event_display(
+                                    event=event,
+                                    disposition_time=None,
+                                    outcome=timing_issues[event.event_key],
+                                )
+                            )
+                        else:
+                            first, interval, event_outcome = _select_event_disposition_and_outcome(
+                                rule_id=rule_id,
+                                event=event,
+                                dispositions=dispositions_by_event[event.event_key],
+                            )
+                            conflict_results.append(
+                                _event_display(
+                                    event=event,
+                                    disposition_time=first,
+                                    interval_hours=interval if rule_id == "LX0609-06-04-01" else None,
+                                    outcome=event_outcome,
+                                )
+                            )
+                    event_results = tuple(conflict_results)
             elif timing_issues:
                 final_state, reason_code = "data_gap", next(iter(timing_issues.values()))
                 results = []

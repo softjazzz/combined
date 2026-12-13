@@ -697,3 +697,192 @@ def test_scenario7_non_pilot_rules_keep_existing_coverage_guard():
         )
     assert reduced[0].final_state.value == "data_gap"
     assert reduced[0].reason_code == "source_readiness_unproven"
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_dt", "expected_first"),
+    [
+        # 反例：不确定 / 未实施 / 计划词 / 缺少有效时间的“首次处置时间”，均不得误判明确首次处置
+        ({"record_content": "首次处置时间不详。已予补钾处理。"}, datetime(2026, 6, 1, 18, 0), False),
+        ({"record_content": "首次处置尚未实施，计划复查。"}, datetime(2026, 6, 1, 18, 0), False),
+        ({"record_content": "首次处置，尚未实施。"}, datetime(2026, 6, 1, 18, 0), False),
+        ({"record_content": "首次处置时间待确认，拟进一步处理。"}, datetime(2026, 6, 1, 18, 0), False),
+        ({"record_content": "首次有效处置时间："}, datetime(2026, 6, 1, 18, 0), False),
+        ({"record_content": "未记录首次有效处置时间。"}, datetime(2026, 6, 1, 18, 0), False),
+        ({"document_title": "首次危急值处置记录（待确认）", "record_content": ""}, datetime(2026, 6, 1, 18, 0), False),
+        # 正例：显式时间 / 明确肯定已完成首次处置 / 无否定标题
+        ({"record_content": "首次有效处置时间 18:00"}, datetime(2026, 6, 1, 18, 0), True),
+        ({"record_content": "首次有效处置时间：2026-06-01 18:00"}, datetime(2026, 6, 1, 18, 0), True),
+        ({"record_content": "本次为首次危急值处置，已予补钾。"}, datetime(2026, 6, 1, 19, 0), True),
+        ({"record_content": "已完成首次有效处置，拟2小时后复查电解质。"}, datetime(2026, 6, 1, 19, 0), True),
+        ({"record_content": "首次危急值处置已实施。"}, datetime(2026, 6, 1, 19, 0), True),
+        ({"document_title": "首次危急值处置记录", "record_content": "已予补钾处置。"}, datetime(2026, 6, 1, 19, 0), True),
+    ],
+)
+def test_p1_extract_explicit_first_disposition_unknown_and_planned_guards(
+    row: dict[str, Any], expected_dt: datetime, expected_first: bool
+) -> None:
+    from app.services.luxian_0609.extended_document_critical_value import (
+        extract_explicit_first_disposition,
+    )
+
+    row_time = datetime(2026, 6, 1, 19, 0) if expected_first and "18:00" not in str(row) else datetime(2026, 6, 1, 18, 0)
+    if "首次有效处置时间 18:00" in str(row) or "2026-06-01 18:00" in str(row):
+        row_time = datetime(2026, 6, 1, 19, 0)
+    disp_dt, is_first, _ = extract_explicit_first_disposition(row, row_time)
+    assert is_first is expected_first
+    assert disp_dt == expected_dt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "record_content",
+    [
+        "首次处置时间不详。已予补钾处理。",
+        "首次处置尚未实施，计划复查。",
+        "首次处置，尚未实施。",
+    ],
+)
+async def test_p1_unknown_or_planned_first_disposition_stays_data_gap_in_pipeline(
+    record_content: str,
+) -> None:
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [
+            {"document_id": "CV-18", "test_id": "T1", "record_time": "2026-06-01 18:00:00", "record_content": record_content}
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    res = by_rule[RULE_01]
+    assert (res["status"], res["reason_code"]) == ("data_gap", "linkage_unresolved")
+    assert res["customer_display_facts"]["event_results"][0]["outcome"] == "late_disposition_unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_p1_two_keys_conflict_on_disposition_row_becomes_association_failed() -> None:
+    # 同一处置行 report_id 指向血钾(R-A) 且 test_id 指向血钠(T-B) -> 冲突，不得将超时归给血钾
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-A", "report_id": "R-A", "test_id": "T-A", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 08:00:00"},
+            {"document_id": "LAB-B", "report_id": "R-B", "test_id": "T-B", "item_name": "血钠", "abnormal_indicator": "PH", "report_time": "2026-06-01 09:00:00"},
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-CONFLICT",
+                "report_id": "R-A",
+                "test_id": "T-B",
+                "record_time": "2026-06-01 16:00:00",
+                "is_first_disposition": True,
+                "record_content": "首次危急值处置。",
+            }
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01, RULE_02))
+    for rid in (RULE_01, RULE_02):
+        res = by_rule[rid]
+        assert (res["status"], res["reason_code"]) == ("data_gap", "association_failed")
+        outcomes = [ev["outcome"] for ev in res["customer_display_facts"]["event_results"]]
+        assert outcomes == ["association_failed", "association_failed"]
+    assert "关键标识（如报告号与检验号）可能存在冲突或归属未确认" in by_rule[RULE_01]["findings"]
+    assert "血钾" in by_rule[RULE_01]["findings"] and "血钠" in by_rule[RULE_01]["findings"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_confirmed_overdue_and_late_unconfirmed_splits_doctor_and_admin_copy() -> None:
+    from app.services.luxian_0609.customer_renderer import critical_value_admin_pending_summary
+
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-A", "report_id": "R-A", "test_id": "T-A", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 08:00:00"},
+            {"document_id": "LAB-B", "report_id": "R-B", "test_id": "T-B", "item_name": "血钠", "abnormal_indicator": "PH", "report_time": "2026-06-01 09:00:00"},
+        ],
+        "crisis_value_record": [
+            {"document_id": "CV-A", "report_id": "R-A", "test_id": "T-A", "record_time": "2026-06-01 16:00:00", "is_first_disposition": True, "record_content": "首次危急值处置。"},
+            {"document_id": "CV-B", "report_id": "R-B", "test_id": "T-B", "record_time": "2026-06-01 18:00:00", "record_content": "已予纠钠处置。"},
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    res = by_rule[RULE_01]
+    assert (res["status"], res["reason_code"]) == ("non_compliant", "threshold_exceeded")
+    by_item = {ev["critical_item_names"][0]: ev for ev in res["customer_display_facts"]["event_results"]}
+    assert by_item["血钾"]["outcome"] == "overdue"
+    assert by_item["血钾"]["interval_hours"] == 8.0
+    assert by_item["血钠"]["outcome"] == "late_disposition_unconfirmed"
+    assert by_item["血钠"]["interval_hours"] == 9.0
+    # 医生端可见 findings 只展示已确认的血钾超时，不混入血钠待核项
+    assert res["findings"] == "危急值项目：血钾；报告时间：2026-06-01 08:00:00；处置时间：2026-06-01 16:00:00；实际间隔 8 小时，规定时限 6 小时。"
+    assert "血钠" not in res["findings"]
+    assert "首次有效处置时间未确认" not in res["findings"]
+    assert "请复核" not in res["findings"]
+    # 管理员待复核补充摘要完整保留血钠待核线索
+    pending = critical_value_admin_pending_summary(res["customer_display_facts"])
+    assert pending is not None
+    assert "另有待复核项：" in pending
+    assert "血钠" in pending
+    assert "9 小时" in pending
+    assert "首次有效处置时间未确认" in pending
+
+
+@pytest.mark.parametrize(
+    ("scope_gap_kind", "expected_error_phrase"),
+    [
+        ("exam_master_query_error", "检查执行清单（exam_master）本次读取失败，暂无法确认住院期间全部应查项目是否齐全。"),
+        ("report_source_query_error", "检查报告来源（exam_item_report）本次读取失败，暂无法确认全部检查报告是否齐全。"),
+        ("order_source_query_error", "检查医嘱来源本次读取失败，暂无法确认全部已开立检查是否齐全。"),
+    ],
+)
+def test_060103_technical_error_preserves_read_reports_and_gap_source_in_renderer(
+    scope_gap_kind: str, expected_error_phrase: str
+) -> None:
+    from app.services.luxian_0609.customer_renderer import handbook_customer_message
+
+    facts_with_read = {
+        "event_count": 1,
+        "review_scope_complete": False,
+        "scope_gap_kind": scope_gap_kind,
+        "event_results": [
+            {
+                "event_name": "头颅CT",
+                "event_status": "compliant",
+                "issue_kind": "report_present",
+                "report_result": "合成报告内容",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "non_target_reports": [
+            {
+                "exam_name": "肌骨彩超",
+                "exam_type": "US",
+                "report_status": "formal_report",
+                "report_result": "右肩关节未见撕裂",
+                "report_time": "2026-06-01 11:00:00",
+            }
+        ],
+    }
+    rendered = handbook_customer_message(
+        rule_id="LX0609-06-01-03",
+        status="technical_error",
+        facts=facts_with_read,
+    )
+    assert rendered is not None
+    findings, evidence, suggestion = rendered
+    assert "本次材料中已见 1 份头颅CT正式报告（检查结果：合成报告内容）" in findings
+    assert "肌骨彩超" in findings
+    assert expected_error_phrase in findings
+    assert "头颅CT" in evidence
+    assert "排查数据源查询故障" in suggestion
+
+    rendered_empty = handbook_customer_message(
+        rule_id="LX0609-06-01-03",
+        status="technical_error",
+        facts={
+            "event_count": 0,
+            "review_scope_complete": False,
+            "scope_gap_kind": scope_gap_kind,
+            "event_results": [],
+        },
+    )
+    assert rendered_empty is not None
+    assert rendered_empty[0] == expected_error_phrase

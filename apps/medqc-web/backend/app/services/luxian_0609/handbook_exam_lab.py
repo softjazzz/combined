@@ -43,6 +43,8 @@ ISSUE_KINDS = frozenset({
 })
 HORIZON_SOURCE = "evaluation_context.horizon"
 _IMAGING = re.compile(r"(?<![A-Za-z])(?:CT|MRI)(?![A-Za-z])|计算机断层|磁共振|核磁", re.I)
+_CT_MODALITY = re.compile(r"(?<![A-Za-z])CT(?![A-Za-z])|计算机断层", re.I)
+_MRI_MODALITY = re.compile(r"(?<![A-Za-z])MRI(?![A-Za-z])|磁共振|核磁", re.I)
 _SUPPLY = re.compile(r"胶片|光盘|耗材|打印|刻录")
 _EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
 _PERFORMED = frozenset({"已执行", "已完成", "完成", "已报告", "已审核", "已发布", "performed", "completed", "final", "finalized", "reported", "released"})
@@ -87,18 +89,21 @@ _CURRENT_PENDING_CONTEXT = re.compile(
 )
 _REPORT_CLAUSE_BOUNDARY = re.compile(r"[\r\n。；;！？!?]+")
 _NAME_FIELDS = ("order_name", "exam_name", "exam_item_name", "item_name", "lab_item_name", "labtest_subject", "exam_type", "modality", "lab_type", "test_type")
-_REPORT_FIELDS = ("exam_result", "exam_impression", "exam_conclusion", "impression", "conclusion", "description", "result", "record_content")
-_REPORT_RESULT_PRIORITY_FIELDS = ("exam_impression", "exam_conclusion", "impression", "conclusion", "exam_result", "result", "description", "record_content")
+_REPORT_FIELDS = ("exam_result", "exam_impression", "exam_conclusion", "impression", "conclusion", "findings", "description", "result", "record_content")
+_REPORT_RESULT_PRIORITY_FIELDS = ("exam_impression", "exam_conclusion", "impression", "conclusion", "exam_result", "result", "findings", "description", "record_content")
 _COURSE_FIELDS = ("case_characteristic", "diagnose_based_on", "differential_diagnosis", "treatment_plan", "record_content", "content")
 MAX_NON_TARGET_REPORTS = 32
 _SCOPE_GAP_KINDS = frozenset({
     "exam_master_missing",
     "exam_master_unconfirmed",
     "exam_master_truncated",
+    "exam_master_query_error",
     "report_source_unavailable",
     "report_source_truncated",
+    "report_source_query_error",
     "order_source_unavailable",
     "order_source_truncated",
+    "order_source_query_error",
 })
 _NON_TARGET_REPORT_STATUSES = frozenset({"formal_report", "pending_or_unavailable"})
 
@@ -144,13 +149,39 @@ def _modality_identity(value: Any) -> str | None:
     return {"CT": "CT", "MR": "MRI", "MRI": "MRI", "US": "US", "DR": "DR"}.get(_norm(value).upper())
 
 
+def _explicit_exam_modalities(value: str, *, field: str) -> set[str]:
+    """提取明确影像模态（CT vs MRI），使用与 _IMAGING 同等精确的词界/中文匹配。"""
+    normalized = _norm(value)
+    if not normalized:
+        return set()
+    if field in {"modality", "exam_type"}:
+        exact = _modality_identity(normalized)
+        if exact in {"CT", "MRI"}:
+            return {exact}
+        if exact is not None:
+            return set()
+    if field == "performed_dept":
+        if re.fullmatch(r"(?:MRI|MR|磁共振|核磁共振)(?:检查)?室", normalized, re.I):
+            return {"MRI"}
+        if re.fullmatch(r"CT(?:检查)?室", normalized, re.I):
+            return {"CT"}
+    modalities: set[str] = set()
+    if _CT_MODALITY.search(normalized):
+        modalities.add("CT")
+    if _MRI_MODALITY.search(normalized):
+        modalities.add("MRI")
+    return modalities
+
+
 def _identity_conflicts(
     family: str, rows: Sequence[tuple[str, Mapping[str, Any]]], *,
     report_refs: frozenset[str] = frozenset(),
+    modality_check_refs: frozenset[str] | None = None,
 ) -> bool:
     """同键目标事件出现明确反证或混合身份时，保留为关联缺口。
 
     模态代码按结构化整值归一化，类别如“介入/其他”不否定CT/MRI。
+    CT 与 MRI 出现在同一检查事件下也视为混合模态冲突（显式 ``^`` 合并的多医嘱除外）。
     培养报告的菌种鉴定/药敏明细名称不是整个检验身份，不能充当反证；
     主项名称仍保留既有身份来源。正文不参与身份核查。
     """
@@ -159,6 +190,7 @@ def _identity_conflicts(
         if family == "exam" else
         ("lab_type", "test_type", "order_name", "labtest_subject", "lab_item_name", "item_name")
     )
+    exam_modalities: set[str] = set()
     for ref, row in rows:
         row_fields = tuple(
             field for field in fields
@@ -166,7 +198,8 @@ def _identity_conflicts(
         )
         values = tuple((field, clean(row.get(field))) for field in row_fields if clean(row.get(field)))
         if not values and family == "exam":
-            values = (("performed_dept", clean(row.get("performed_dept"))),)
+            dept = clean(row.get("performed_dept"))
+            values = (("performed_dept", dept),) if dept else ()
         for field, value in values:
             modality = _modality_identity(value) if family == "exam" and field in {"modality", "exam_type"} else None
             state = (
@@ -175,6 +208,14 @@ def _identity_conflicts(
             )
             if state == "non_target" or (state == "unknown" and target_name(family, value)):
                 return True
+            if family == "exam":
+                row_modalities = _explicit_exam_modalities(value, field=field)
+                if len(row_modalities) > 1:
+                    return True
+                if modality_check_refs is None or ref in modality_check_refs:
+                    exam_modalities.update(row_modalities)
+                    if len(exam_modalities) > 1:
+                        return True
     return False
 
 
@@ -199,7 +240,18 @@ def _body(row: Mapping[str, Any]) -> bool:
 
 
 def _status(row: Mapping[str, Any]) -> str:
-    return " ".join(clean(row.get(field)).lower() for field in ("order_status", "exam_result_status", "labtest_result_status", "report_status") if clean(row.get(field)))
+    return " ".join(
+        clean(row.get(field)).lower()
+        for field in (
+            "order_status",
+            "exam_result_status",
+            "labtest_result_status",
+            "report_status",
+            "document_status",
+            "record_status",
+        )
+        if clean(row.get(field))
+    )
 
 
 def _performed(row: Mapping[str, Any]) -> bool:
@@ -471,6 +523,11 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
         # 保留全部事件引用，由共用台账消费者在语义调用前交付关联缺口。
         unresolved = unresolved or _identity_conflicts(
             family, all_rows, report_refs=frozenset(ref for ref, _ in report_rows),
+            modality_check_refs=(
+                frozenset(ref for ref, _ in (*master_rows, *report_rows))
+                if family == "exam" and "^" in key
+                else None
+            ),
         )
         used_orders.update(linked_ids)
         for oid in linked_ids:
@@ -498,7 +555,10 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             any(_performed(row) for _, row in (*master_rows, *linked))
             or formal_report_present
         )
-        excluded = bool(linked) and all(_EXCLUDED.search(_status(row)) for _, row in linked) and not performed
+        excluded = (
+            (bool(linked) and all(_EXCLUDED.search(_status(row)) for _, row in linked))
+            or (not master_rows and not linked and bool(report_rows) and not valid_reports)
+        ) and not performed
         events.append(HandbookEvent(
             family, key, next((name for name in names if target_name(family, name)), "")[:200],
             master_rows, linked, valid_reports, performed, formal_report_present, excluded,
@@ -730,12 +790,6 @@ def _evaluate_ct_mri_report_completeness(
             for ev in exam_events
         )
     )
-    if (
-        report_src.error
-        or master_src.error
-        or (order_src.error and not pacs_complete_and_matched)
-    ):
-        return HandbookEvaluation(rule_id, "technical_error", "source_query_error", (), None)
 
     findings: list[HandbookFinding] = []
     for event in exam_events:
@@ -772,6 +826,31 @@ def _evaluate_ct_mri_report_completeness(
             )
         )
 
+    non_target_reports, non_target_refs = _collect_non_target_exam_reports(ledger.sources)
+    query_error_kind = (
+        "report_source_query_error" if report_src.error
+        else "exam_master_query_error" if master_src.error
+        else "order_source_query_error" if (order_src.error and not pacs_complete_and_matched)
+        else ""
+    )
+    if query_error_kind:
+        evaluation = finish_evaluation(
+            rule_id,
+            findings,
+            complete=False,
+            incomplete_reason="source_readiness_unproven",
+            scope_gap_kind=query_error_kind,
+            non_target_reports=non_target_reports,
+            extra_refs=non_target_refs,
+        )
+        return HandbookEvaluation(
+            rule_id,
+            "technical_error",
+            "source_query_error",
+            evaluation.refs,
+            evaluation.display_facts,
+        )
+
     orphan_formal_report = any(
         not ev.rows and ev.reports and ev.formal_report_present and not ev.excluded
         for ev in exam_events
@@ -799,7 +878,6 @@ def _evaluate_ct_mri_report_completeness(
         incomplete_reason = "" if complete else "source_readiness_unproven"
         scope_gap_kind = "" if complete else "exam_master_unconfirmed"
 
-    non_target_reports, non_target_refs = _collect_non_target_exam_reports(ledger.sources)
     return finish_evaluation(
         rule_id,
         findings,

@@ -1,6 +1,6 @@
 from app.services.case_material_snapshot import MaterialSnapshotError
 from app.services.material_admission import safe_material_failure
-from typing import List, Dict, Any, Literal, Optional, Sequence
+from typing import List, Dict, Any, Literal, Mapping, Optional, Sequence
 
 from collections import OrderedDict
 import asyncio
@@ -12,6 +12,7 @@ import json
 import hashlib
 import logging
 import os
+import re
 import stat
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
@@ -47,6 +48,10 @@ from ..services.luxian_0609 import (
     load_luxian_0609_dependency_inventory,
     load_luxian_0609_rules,
     review_luxian_0609_batch_job,
+)
+from ..services.luxian_0609.customer_renderer import (
+    critical_value_admin_pending_summary,
+    customer_finding_from_controlled_facts,
 )
 from ..services.luxian_0609_rule_catalog import attach_luxian_0609_customer_policy
 from ..services.sc_rule_launch_tier import (
@@ -1307,6 +1312,241 @@ def _is_confirmed_issue_item(item: Any) -> bool:
     return status == "non_compliant"
 
 
+_CRITICAL_VALUE_CONFIRMED_OUTCOMES = frozenset({"overdue", "unhandled"})
+_CRITICAL_VALUE_OVERDUE_SUGGESTION = (
+    "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
+)
+_CRITICAL_VALUE_GAP_SUGGESTION_MARKERS = (
+    "报告时间",
+    "时间缺口",
+    "标志冲突",
+    "字段冲突",
+    "缺失或无法解析",
+    "未确认",
+    "请复核",
+    "待复核",
+    "6 小时内的处置记录",
+)
+
+
+def _is_lx0609_060401_non_compliant_item(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    rule_id = str(
+        item.get("rule_id") or item.get("rule_code") or item.get("qc_point_id") or ""
+    ).strip().upper()
+    if rule_id != "LX0609-06-04-01":
+        return False
+    status = str(
+        item.get("status")
+        or item.get("result_status")
+        or item.get("canonical_status")
+        or item.get("display_status")
+        or ""
+    ).strip().lower()
+    return status == "non_compliant"
+
+
+def _strip_pending_critical_value_text(text: str) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    # 兜底剥离历史残留的“另有待复核项：...”或“另有……暂无法核对……”尾巴，保留已确认部分。
+    cleaned = re.sub(r"另有待复核项：.*$", "", cleaned, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"另有[^。]*暂无法核对[^。]*。?$", "", cleaned, flags=re.DOTALL).strip()
+    if cleaned.startswith("已确认问题："):
+        cleaned = cleaned[len("已确认问题：") :].strip()
+    return cleaned
+
+
+def _sync_confirmed_critical_value_facts(facts: Mapping[str, Any]) -> Dict[str, Any]:
+    copied = dict(facts)
+    copied.pop("report_time_gaps", None)
+    raw_events = copied.get("event_results")
+    if not isinstance(raw_events, list):
+        return copied
+    confirmed_events = [
+        dict(ev)
+        for ev in raw_events
+        if isinstance(ev, Mapping)
+        and str(ev.get("outcome") or "").strip() in _CRITICAL_VALUE_CONFIRMED_OUTCOMES
+    ]
+    copied["event_results"] = confirmed_events
+    if confirmed_events:
+        names: List[str] = []
+        report_times: List[str] = []
+        disposition_times: List[str] = []
+        intervals: List[Any] = []
+        for ev in confirmed_events:
+            for name in ev.get("critical_item_names") or ():
+                s = str(name or "").strip()
+                if s and s not in names:
+                    names.append(s)
+            rep = str(ev.get("report_time") or "").strip()
+            if rep and rep not in report_times:
+                report_times.append(rep)
+            disp = str(ev.get("disposition_time") or "").strip()
+            if disp and disp not in disposition_times:
+                disposition_times.append(disp)
+            if ev.get("interval_hours") is not None:
+                intervals.append(ev.get("interval_hours"))
+        copied["critical_value_items"] = names
+        if "critical_item_names" in copied:
+            copied["critical_item_names"] = names
+        copied["report_times"] = report_times
+        copied["disposition_times"] = disposition_times
+        copied["actual_interval_hours"] = intervals
+    return copied
+
+
+def _trim_critical_value_item_for_restricted_viewer(item: Any) -> Any:
+    if not _is_lx0609_060401_non_compliant_item(item):
+        return item
+    trimmed = dict(item)
+    trimmed.pop("admin_pending_summary", None)
+
+    has_event_facts = False
+    for facts_key in ("customer_display_facts", "display_facts", "decision_facts"):
+        raw_facts = trimmed.get(facts_key)
+        if isinstance(raw_facts, Mapping):
+            if isinstance(raw_facts.get("event_results"), list):
+                has_event_facts = True
+            trimmed[facts_key] = _sync_confirmed_critical_value_facts(raw_facts)
+
+    effective_facts = (
+        trimmed.get("customer_display_facts")
+        if isinstance(trimmed.get("customer_display_facts"), Mapping)
+        else trimmed.get("display_facts")
+        if isinstance(trimmed.get("display_facts"), Mapping)
+        else None
+    )
+    recomputed_finding = ""
+    if has_event_facts and isinstance(effective_facts, Mapping):
+        recomputed_finding = _strip_pending_critical_value_text(
+            customer_finding_from_controlled_facts(
+                rule_id="LX0609-06-04-01",
+                facts=effective_facts,
+                status="non_compliant",
+            )
+        )
+
+    for text_key in ("findings", "conclusion", "customer_conclusion", "customer_findings_text"):
+        had_key = text_key in trimmed
+        if recomputed_finding:
+            if had_key or text_key in ("findings", "conclusion"):
+                trimmed[text_key] = recomputed_finding
+        elif had_key and isinstance(trimmed.get(text_key), str):
+            trimmed[text_key] = _strip_pending_critical_value_text(trimmed[text_key])
+
+    for sug_key in ("suggestion", "customer_suggestion", "customer_suggestion_text"):
+        raw_sug = trimmed.get(sug_key)
+        if isinstance(raw_sug, str) and any(
+            marker in raw_sug for marker in _CRITICAL_VALUE_GAP_SUGGESTION_MARKERS
+        ):
+            trimmed[sug_key] = _CRITICAL_VALUE_OVERDUE_SUGGESTION
+    return trimmed
+
+
+def _append_pending_summary(text: Any, pending_summary: str) -> Any:
+    if not isinstance(text, str):
+        return text
+    stripped = text.strip()
+    if not stripped:
+        return pending_summary
+    if pending_summary in stripped or "另有待复核项：" in stripped:
+        return text
+    if stripped[-1] in "。；;！？!":
+        return f"{stripped}{pending_summary}"
+    return f"{stripped}。{pending_summary}"
+
+
+def _enrich_admin_mixed_critical_value_item(item: Any) -> Any:
+    if not _is_lx0609_060401_non_compliant_item(item):
+        return item
+    facts = (
+        item.get("customer_display_facts")
+        if isinstance(item.get("customer_display_facts"), Mapping)
+        else item.get("display_facts")
+        if isinstance(item.get("display_facts"), Mapping)
+        else item.get("decision_facts")
+        if isinstance(item.get("decision_facts"), Mapping)
+        else None
+    )
+    pending_summary = critical_value_admin_pending_summary(facts)
+    if not pending_summary:
+        return item
+    enriched = dict(item)
+    enriched["admin_pending_summary"] = pending_summary
+    for text_key in ("findings", "conclusion", "customer_conclusion"):
+        if text_key in enriched or text_key in ("findings", "conclusion"):
+            enriched[text_key] = _append_pending_summary(
+                enriched.get(text_key, ""),
+                pending_summary,
+            )
+    return enriched
+
+
+def _enrich_admin_mixed_critical_value_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """管理员视图补充混合危急值待复核说明；仅做浅拷贝，不就地改写共享或持久化字典。"""
+    if not isinstance(payload, dict):
+        return payload
+    enriched = dict(payload)
+
+    raw_items = enriched.get("items")
+    if isinstance(raw_items, list):
+        enriched["items"] = [
+            _enrich_admin_mixed_critical_value_item(item) for item in raw_items
+        ]
+
+    raw_rule_results = enriched.get("rule_results")
+    if isinstance(raw_rule_results, list):
+        next_rule_results: List[Any] = []
+        for rr in raw_rule_results:
+            if not isinstance(rr, dict):
+                next_rule_results.append(rr)
+                continue
+            rr_copy = dict(rr)
+            if isinstance(rr_copy.get("items"), list):
+                rr_copy["items"] = [
+                    _enrich_admin_mixed_critical_value_item(item)
+                    for item in rr_copy["items"]
+                ]
+            next_rule_results.append(rr_copy)
+        enriched["rule_results"] = next_rule_results
+
+    for child_key in ("children", "child_jobs"):
+        raw_children = enriched.get(child_key)
+        if isinstance(raw_children, list) and raw_children:
+            enriched[child_key] = [
+                _enrich_admin_mixed_critical_value_payload(child)
+                if isinstance(child, dict)
+                else child
+                for child in raw_children
+            ]
+
+    raw_summary = enriched.get("summary")
+    if isinstance(raw_summary, dict):
+        summary = dict(raw_summary)
+        if isinstance(summary.get("history_issue_summaries"), list):
+            summary["history_issue_summaries"] = [
+                _enrich_admin_mixed_critical_value_item(entry)
+                for entry in summary["history_issue_summaries"]
+            ]
+        stream_state = summary.get("stream_state")
+        if isinstance(stream_state, dict):
+            stream_copy = dict(stream_state)
+            for list_key in ("recent_results", "recent_items", "latest_results"):
+                if isinstance(stream_copy.get(list_key), list):
+                    stream_copy[list_key] = [
+                        _enrich_admin_mixed_critical_value_item(entry)
+                        for entry in stream_copy[list_key]
+                    ]
+            summary["stream_state"] = stream_copy
+        enriched["summary"] = summary
+
+    return enriched
+
+
 def _trim_batch_job_record_result_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
     """演示账号单病历结果裁剪：保留授权计数与确定问题明细，裁去逐规则失败诊断。"""
     if not isinstance(payload, dict):
@@ -1314,7 +1554,11 @@ def _trim_batch_job_record_result_for_demo_account(payload: Dict[str, Any]) -> D
     trimmed = dict(payload)
     raw_items = trimmed.get("items")
     if isinstance(raw_items, list):
-        trimmed["items"] = [item for item in raw_items if _is_confirmed_issue_item(item)]
+        trimmed["items"] = [
+            _trim_critical_value_item_for_restricted_viewer(item)
+            for item in raw_items
+            if _is_confirmed_issue_item(item)
+        ]
     trimmed["failed_rules"] = []
     trimmed["failed_rule_ids"] = []
     trimmed["missing_rule_ids"] = []
@@ -1333,7 +1577,11 @@ def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_items = trimmed.get("items")
     confirmed_items: List[Dict[str, Any]] = []
     if isinstance(raw_items, list):
-        confirmed_items = [item for item in raw_items if _is_confirmed_issue_item(item)]
+        confirmed_items = [
+            _trim_critical_value_item_for_restricted_viewer(item)
+            for item in raw_items
+            if _is_confirmed_issue_item(item)
+        ]
         trimmed["items"] = confirmed_items
 
     if isinstance(trimmed.get("failed_records"), list):
@@ -1349,7 +1597,9 @@ def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
             rr_copy.pop("debug", None)
             if isinstance(rr_copy.get("items"), list):
                 rr_copy["items"] = [
-                    item for item in rr_copy["items"] if _is_confirmed_issue_item(item)
+                    _trim_critical_value_item_for_restricted_viewer(item)
+                    for item in rr_copy["items"]
+                    if _is_confirmed_issue_item(item)
                 ]
             next_rule_results.append(rr_copy)
         trimmed["rule_results"] = next_rule_results
@@ -1420,7 +1670,7 @@ def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
 
         if isinstance(summary.get("history_issue_summaries"), list):
             summary["history_issue_summaries"] = [
-                entry
+                _trim_critical_value_item_for_restricted_viewer(entry)
                 for entry in summary["history_issue_summaries"]
                 if isinstance(entry, dict)
                 and str(entry.get("status") or "").strip().lower() == "non_compliant"
@@ -1432,7 +1682,7 @@ def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
             for list_key in ("recent_results", "recent_items", "latest_results"):
                 if isinstance(stream_copy.get(list_key), list):
                     stream_copy[list_key] = [
-                        entry
+                        _trim_critical_value_item_for_restricted_viewer(entry)
                         for entry in stream_copy[list_key]
                         if _is_confirmed_issue_item(entry)
                     ]
@@ -3218,6 +3468,8 @@ async def list_workspace_batch_jobs(
     )
     if _is_confirmed_issues_only_viewer(current_user):
         items = [_trim_batch_job_for_demo_account(item) for item in items]
+    else:
+        items = [_enrich_admin_mixed_critical_value_payload(item) for item in items]
     return success_response(
         data={
             "items": items,
@@ -3302,6 +3554,8 @@ async def get_workspace_batch_job(
         ) from exc
     if _is_confirmed_issues_only_viewer(current_user):
         response_data = _trim_batch_job_for_demo_account(response_data)
+    else:
+        response_data = _enrich_admin_mixed_critical_value_payload(response_data)
     return success_response(
         data=response_data,
         message="获取四川规则批量任务详情成功",
@@ -4702,6 +4956,8 @@ async def get_workspace_batch_job_record_result(
 
     if _is_confirmed_issues_only_viewer(current_user):
         result = _trim_batch_job_record_result_for_demo_account(result)
+    else:
+        result = _enrich_admin_mixed_critical_value_payload(result)
 
     return success_response(
         data=result,

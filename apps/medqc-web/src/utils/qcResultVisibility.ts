@@ -20,3 +20,15 @@ export function canViewAllQcResults(user: QcResultViewer | null | undefined): bo
   }
   return false
 }
+
+/** 仅显式标记的演示质控员（不含医生）保留单病历未完成授权计数。 */
+export function canViewDemoManagerIncompleteCounts(
+  user: QcResultViewer | null | undefined,
+): boolean {
+  if (!user || user.is_demo_account !== true) return false
+  if (canViewAllQcResults(user)) return false
+  const roles = (Array.isArray(user.roles) ? user.roles : user.role ? [user.role] : [])
+    .map((role) => String(role).trim().toLowerCase())
+    .filter(Boolean)
+  return roles.includes('qc_manager') && !roles.includes('doctor')
+}

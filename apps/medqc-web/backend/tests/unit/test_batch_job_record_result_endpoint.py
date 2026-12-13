@@ -1361,3 +1361,362 @@ async def test_batch_job_record_result_validates_resume_scope_and_reads_aggregat
             request=_request("spoof-read"), job_id="job-spoofed-result-refs", record_ref=rref_out, current_user=manager,
         )
     assert spoof_read.value.status_code == 404
+
+
+def _make_mixed_critical_value_item(*, record_ref: str = "rec_mixed_1") -> dict:
+    confirmed_finding = (
+        "危急值项目：血钾；报告时间：2026-06-01 10:00:00；"
+        "处置时间：2026-06-01 18:00:00；实际间隔 8 小时，规定时限 6 小时。"
+    )
+    return {
+        "schema_version": CUSTOMER_SCHEMA_VERSION,
+        "rule_id": "LX0609-06-04-01",
+        "rule_code": "LX0609-06-04-01",
+        "rule_name": "危急值处置时效核验",
+        "record_ref": record_ref,
+        "status": "non_compliant",
+        "result_status": "non_compliant",
+        "canonical_status": "non_compliant",
+        "is_compliant": False,
+        "is_confirmed_issue": True,
+        "findings": f"已确认问题：{confirmed_finding}另有待复核项：血钠首次有效处置时间未确认，请复核。",
+        "conclusion": f"{confirmed_finding}另有待复核项：血钠首次有效处置时间未确认，请复核。",
+        "customer_conclusion": confirmed_finding,
+        "suggestion": "已见血钾处置超时；另有血钠报告时间缺口提示，首次有效处置时间未确认，请复核。",
+        "customer_suggestion": "已见血钾处置超时；另有血钠报告时间缺口提示，请复核。",
+        "customer_display_facts": {
+            "verification_kind": "critical_value_disposition_check",
+            "critical_value_items": ["血钾", "血钠"],
+            "report_times": ["2026-06-01 10:00:00"],
+            "disposition_times": ["2026-06-01 18:00:00", "2026-06-01 19:00:00"],
+            "actual_interval_hours": [8.0, 9.0],
+            "report_time_gaps": [{"critical_item_names": ["血氯"], "issue": "report_time_missing"}],
+            "event_results": [
+                {
+                    "critical_item_names": ["血钾"],
+                    "report_time": "2026-06-01 10:00:00",
+                    "disposition_time": "2026-06-01 18:00:00",
+                    "interval_hours": 8.0,
+                    "outcome": "overdue",
+                },
+                {
+                    "critical_item_names": ["血钠"],
+                    "report_time": "2026-06-01 10:00:00",
+                    "disposition_time": "2026-06-01 19:00:00",
+                    "interval_hours": 9.0,
+                    "outcome": "late_disposition_unconfirmed",
+                },
+            ],
+        },
+    }
+
+
+def test_mixed_critical_value_dual_role_projection_helpers() -> None:
+    """LX0609-06-04-01 混合场景：医生仅见血钾超时并同步裁剪事实，管理员兼见血钠待复核项，不修改原字典。"""
+    import copy
+
+    raw_item = _make_mixed_critical_value_item(record_ref="rec_mix")
+    raw_job = {
+        "id": "job-mix",
+        "status": "completed",
+        "items": [copy.deepcopy(raw_item)],
+        "rule_results": [{"rule_code": "LX0609-06-04-01", "items": [copy.deepcopy(raw_item)]}],
+        "children": [
+            {
+                "id": "child-mix",
+                "items": [copy.deepcopy(raw_item)],
+            }
+        ],
+        "summary": {
+            "total_records": 1,
+            "history_issue_summaries": [copy.deepcopy(raw_item)],
+            "stream_state": {"recent_results": [copy.deepcopy(raw_item)]},
+        },
+    }
+    raw_snapshot = copy.deepcopy(raw_job)
+
+    doctor_job = qc_sichuan._trim_batch_job_for_demo_account(raw_job)
+    admin_job = qc_sichuan._enrich_admin_mixed_critical_value_payload(raw_job)
+    admin_job_idempotent = qc_sichuan._enrich_admin_mixed_critical_value_payload(admin_job)
+
+    # 原字典未被就地修改
+    assert raw_job == raw_snapshot
+
+    doctor_containers = [
+        doctor_job["items"][0],
+        doctor_job["rule_results"][0]["items"][0],
+        doctor_job["children"][0]["items"][0],
+        doctor_job["summary"]["history_issue_summaries"][0],
+        doctor_job["summary"]["stream_state"]["recent_results"][0],
+    ]
+    for d_item in doctor_containers:
+        assert "admin_pending_summary" not in d_item
+        for key in ("findings", "conclusion", "customer_conclusion"):
+            assert "血钾" in d_item[key]
+            assert "8 小时" in d_item[key]
+            assert "血钠" not in d_item[key]
+            assert "首次有效处置时间未确认" not in d_item[key]
+            assert "请复核" not in d_item[key]
+            assert "另有待复核项" not in d_item[key]
+        assert d_item["suggestion"] == "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
+        assert d_item["customer_suggestion"] == d_item["suggestion"]
+        d_facts = d_item["customer_display_facts"]
+        assert "report_time_gaps" not in d_facts
+        assert [ev["outcome"] for ev in d_facts["event_results"]] == ["overdue"]
+        assert d_facts["critical_value_items"] == ["血钾"]
+        assert d_facts["disposition_times"] == ["2026-06-01 18:00:00"]
+        assert d_facts["actual_interval_hours"] == [8.0]
+
+    admin_containers = [
+        admin_job["items"][0],
+        admin_job["rule_results"][0]["items"][0],
+        admin_job["children"][0]["items"][0],
+        admin_job["summary"]["history_issue_summaries"][0],
+        admin_job["summary"]["stream_state"]["recent_results"][0],
+    ]
+    for a_item in admin_containers:
+        assert "另有待复核项：血钠" in a_item["admin_pending_summary"]
+        assert "血氯的报告时间缺失或无法解析" in a_item["admin_pending_summary"]
+        for key in ("findings", "conclusion", "customer_conclusion"):
+            assert "血钾" in a_item[key]
+            assert "另有待复核项：血钠" in a_item[key]
+        assert len(a_item["customer_display_facts"]["event_results"]) == 2
+        assert len(a_item["customer_display_facts"]["report_time_gaps"]) == 1
+
+    # 多次调用不会重复拼接
+    assert (
+        admin_job_idempotent["items"][0]["findings"].count("另有待复核项：") == 1
+    )
+    assert (
+        admin_job_idempotent["items"][0]["conclusion"].count("另有待复核项：") == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_mixed_critical_value_batch_and_record_result_endpoints_by_role(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """真实引擎到路由全链路验证：同病例混合危急值按角色分别投影，医生仅见血钾超时，管理员兼见待复核血钠。"""
+    from app.services import custom_qc_workspace_service as workspace_mod
+    from app.services.luxian_0609.decision_binding import (
+        bind_and_reduce_luxian_0609_rule_decisions,
+    )
+    from app.services.luxian_0609.evidence_snapshot_provider import (
+        SnapshotSourceRows,
+        build_luxian_0609_evidence_read_session,
+    )
+    from app.services.luxian_0609.native_extended_document_execution import (
+        execute_luxian_0609_native_extended_document_rules,
+    )
+    from app.services.luxian_0609_result_aggregator import (
+        CANONICAL_RESULT_DELIVERY_MODE as AGG_DELIVERY_MODE,
+        aggregate_luxian_0609_results,
+    )
+    from app.services.qc_workspace import batch_record_identity
+    from app.services.qc_workspace.canonical_result_store import envelope_item_from_rule_result
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'mixed_cv_roles.db'}")
+    metadata = MetaData()
+    jobs_table = workspace_mod._batch_jobs_table(readonly=True).to_metadata(metadata, schema=None)
+    envelopes_table = _record_result_envelopes_table().to_metadata(metadata, schema=None)
+    metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    monkeypatch.setattr(workspace_mod, "_session", SessionLocal)
+    monkeypatch.setattr(workspace_mod, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+    monkeypatch.setattr(qc_sichuan, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+    monkeypatch.setattr(batch_record_identity, "customer_safe_projection_key", lambda: SYNTHETIC_KEY)
+
+    rule_id = "LX0609-06-04-01"
+    ref = CaseRef("SYN-HOSP", "P-MIX", "V-MIX")
+    rref = keyed_ref("rec", ref.as_key(), hmac_key=SYNTHETIC_KEY)
+
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-A", "report_id": "R-A", "test_id": "T-A", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 08:00:00"},
+            {"document_id": "LAB-B", "report_id": "R-B", "test_id": "T-B", "item_name": "血钠", "abnormal_indicator": "PH", "report_time": "2026-06-01 09:00:00"},
+        ],
+        "crisis_value_record": [
+            {"document_id": "CV-A", "report_id": "R-A", "test_id": "T-A", "record_time": "2026-06-01 16:00:00", "is_first_disposition": True, "record_content": "首次危急值处置。"},
+            {"document_id": "CV-B", "report_id": "R-B", "test_id": "T-B", "record_time": "2026-06-01 18:00:00", "record_content": "已予纠钠处置。"},
+        ],
+    }
+
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(rule_id,),
+        institute_id=ref.institute_id,
+        patient_id=ref.patient_id,
+        visit_id=ref.visit_id,
+        source_schema="cdm",
+        created_at="2026-06-10T12:00:00Z",
+        evaluation_as_of_date="2026-06-10",
+        evaluation_horizon_policy="frozen_task_date",
+        row_reader=lambda *, source_key, **_kw: SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=tuple(dict(row) for row in sources.get(source_key, ())),
+            truncated=False,
+            limit_rows=200,
+        ),
+    )
+    execution = await execute_luxian_0609_native_extended_document_rules(
+        rule_ids=(rule_id,),
+        decision_rule_ids=(rule_id,),
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+        llm_client=None,
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=execution.decisions,
+        expected_rule_ids=(rule_id,),
+        snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )
+    canonical = aggregate_luxian_0609_results(
+        wrapper_rules=[{"rule_id": rule_id}],
+        execution_results=[],
+        reduced_decisions=reduced,
+        delivery_mode=AGG_DELIVERY_MODE,
+        customer_display_facts=execution.customer_display_facts,
+        audit_context={
+            "evidence_snapshot": session.snapshot,
+            "evidence_materials": session.materials,
+        },
+    )
+    env_item = envelope_item_from_rule_result(
+        {**canonical[0], "record_ref": rref},
+        hmac_key=SYNTHETIC_KEY,
+    )
+    job_item = {
+        **env_item,
+        "institute_id": ref.institute_id,
+        "patient_id": ref.patient_id,
+        "visit_id": ref.visit_id,
+        "record_id": ref.visit_id,
+    }
+
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        conn.execute(
+            jobs_table.insert().values(
+                id="job-mixed-cv",
+                draft_id="sichuan-rule-library",
+                rule_code="LX0609",
+                rule_name="混合危急值验证任务",
+                created_by="admin-1",
+                job_kind="rule_set_batch",
+                status="completed",
+                total_records=1,
+                success_count=1,
+                failed_count=0,
+                record_ids_json=json.dumps([ref.visit_id]),
+                filters_json=json.dumps(
+                    {
+                        "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                        "rule_set_version": RULE_SET_VERSION,
+                        "rule_ids": [rule_id],
+                        "scoped_customer_rule_ids": [rule_id],
+                        "paused_customer_rule_ids": [],
+                        "gate_only_customer_rule_ids": [],
+                        "record_refs": [{"institute_id": ref.institute_id, "patient_id": ref.patient_id, "visit_id": ref.visit_id}],
+                    },
+                    ensure_ascii=False,
+                ),
+                summary_json=json.dumps(
+                    {
+                        "execution_status": "completed",
+                        "record_count": 1,
+                        "result_count": 1,
+                        "status_counts": {"non_compliant": 1},
+                    },
+                    ensure_ascii=False,
+                ),
+                items_json=json.dumps([job_item], ensure_ascii=False),
+                failed_records_json="[]",
+                created_at=now,
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            envelopes_table.insert().values(
+                id="env-mixed-cv",
+                job_id="job-mixed-cv",
+                root_job_id="job-mixed-cv",
+                created_by="admin-1",
+                record_id=ref.visit_id,
+                institute_id=ref.institute_id,
+                patient_id=ref.patient_id,
+                visit_id=ref.visit_id,
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version=RULE_SET_VERSION,
+                envelope_json=json.dumps(
+                    {
+                        "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
+                        "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+                        "job_id": "job-mixed-cv",
+                        "root_job_id": "job-mixed-cv",
+                        "visit_id": ref.visit_id,
+                        "record_id": ref.visit_id,
+                        "record_ref": rref,
+                        "items": [env_item],
+                    },
+                    ensure_ascii=False,
+                ),
+                result_count=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    service = CustomQCWorkspaceService.__new__(CustomQCWorkspaceService)
+    service._batch_job_table = jobs_table
+    service._record_result_envelope_table = envelopes_table
+    service.collect_records = lambda **kwargs: [
+        {**row, "mr_no": "MR-MIX", "department": "急诊科"}
+        for row in kwargs.get("record_refs") or []
+    ]
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
+
+    admin_user = {"id": "admin-1", "roles": ["admin"], "is_demo_account": False}
+    doctor_user = {"id": "doc-1", "roles": ["doctor"], "is_demo_account": False}
+    doctor_scope = SimpleNamespace(case_refs={(ref.institute_id, ref.patient_id, ref.visit_id)})
+
+    monkeypatch.setattr(qc_sichuan, "_batch_job_owner_filter", lambda _u: None)
+    monkeypatch.setattr(
+        qc_sichuan,
+        "_resolve_shared_sample_pool_latest_job",
+        lambda **kwargs: service.get_batch_job(job_id=kwargs["job_id"]),
+    )
+
+    doc_req = SimpleNamespace(state=SimpleNamespace(trace_id="doc-trace", doctor_case_scope=doctor_scope))
+    admin_req = SimpleNamespace(state=SimpleNamespace(trace_id="admin-trace"))
+
+    admin_detail = await qc_sichuan.get_workspace_batch_job(
+        request=admin_req, job_id="job-mixed-cv", current_user=admin_user,
+    )
+    doc_detail = await qc_sichuan.get_workspace_batch_job(
+        request=doc_req, job_id="job-mixed-cv", current_user=doctor_user,
+    )
+    admin_record = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=admin_req, job_id="job-mixed-cv", record_ref=rref, current_user=admin_user,
+    )
+    doc_record = await qc_sichuan.get_workspace_batch_job_record_result(
+        request=doc_req, job_id="job-mixed-cv", record_ref=rref, current_user=doctor_user,
+    )
+
+    for payload in (admin_detail["data"], admin_record["data"]):
+        item = payload["items"][0]
+        assert "另有待复核项：血钠" in item["admin_pending_summary"]
+        assert "血钾" in item["findings"]
+        assert "另有待复核项：血钠" in item["findings"]
+        assert "另有待复核项：血钠" in item["conclusion"]
+
+    for payload in (doc_detail["data"], doc_record["data"]):
+        item = payload["items"][0]
+        assert "admin_pending_summary" not in item
+        assert "血钾" in item["findings"]
+        assert "8 小时" in item["findings"]
+        assert "血钠" not in item["findings"]
+        assert "血钠" not in item["conclusion"]
+        assert "未确认" not in item["findings"]
+        assert "另有待复核项" not in item["findings"]
+        assert [ev["outcome"] for ev in item["customer_display_facts"]["event_results"]] == ["overdue"]

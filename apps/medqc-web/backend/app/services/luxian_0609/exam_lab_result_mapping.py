@@ -789,13 +789,25 @@ def exam_lab_customer_fact_status_is_valid(
     if len(event_statuses) != len(items):
         return False
     complete = safe_facts.get("review_scope_complete") is True
+    normalized_status = str(status or "").strip().lower()
+    if (
+        normalized_rule_id == "LX0609-06-01-03"
+        and normalized_status == "technical_error"
+        and not complete
+        and safe_facts.get("scope_gap_kind") in {
+            "exam_master_query_error",
+            "report_source_query_error",
+            "order_source_query_error",
+        }
+    ):
+        return True
     expected = (
         "non_compliant" if "non_compliant" in event_statuses
         else "data_gap" if not complete or "data_gap" in event_statuses
         else "compliant" if "compliant" in event_statuses
         else "not_applicable"
     )
-    return str(status or "").strip().lower() == expected
+    return normalized_status == expected
 
 
 def build_exam_lab_rule_decision(

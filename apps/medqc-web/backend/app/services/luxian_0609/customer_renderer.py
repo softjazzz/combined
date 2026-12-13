@@ -2205,6 +2205,79 @@ def _discharge_course_judgment_basis(facts: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str | None:
+    """当危急值 06-04-01 同时存在已确认超时事件与待复核/缺口项时，为管理员视图生成补充说明（不写入医生 findings）。"""
+
+    if not isinstance(facts, Mapping):
+        return None
+    event_results = facts.get("event_results")
+    if not isinstance(event_results, list):
+        return None
+    has_confirmed = any(
+        isinstance(item, Mapping) and item.get("outcome") in {"overdue", "unhandled"}
+        for item in event_results
+    )
+    if not has_confirmed:
+        return None
+
+    def _item_names(item: Mapping[str, Any]) -> str:
+        return "、".join(str(name) for name in item.get("critical_item_names", ()) if name) or "危急值项目"
+
+    pending_parts: list[str] = []
+    for item in event_results:
+        if not isinstance(item, Mapping):
+            continue
+        outcome = str(item.get("outcome") or "")
+        names = _item_names(item)
+        rep = str(item.get("report_time") or "").strip()
+        rep_note = f"（报告时间 {rep}）" if rep else ""
+        if outcome == "late_disposition_unconfirmed":
+            raw_h = item.get("interval_hours")
+            try:
+                h_str = f"{float(raw_h):g} 小时" if raw_h is not None else "超过 6 小时"
+            except (TypeError, ValueError):
+                h_str = "超过 6 小时"
+            disp = str(item.get("disposition_time") or "").strip()
+            disp_note = f"处置时间 {disp}，" if disp else ""
+            pending_parts.append(
+                f"{names}{rep_note}{disp_note}已见处置距报告 {h_str}，首次有效处置时间未确认，本次材料中未见 6 小时内的处置记录，请复核"
+            )
+        elif outcome in {"association_failed", "key_conflict"}:
+            pending_parts.append(
+                f"{names}{rep_note}存在处置记录归属或关键标识冲突，尚未唯一确认"
+            )
+        elif outcome == "authoritative_time_conflict":
+            pending_parts.append(f"{names}{rep_note}的处置时间早于报告时间，暂无法核对")
+        elif outcome == "authoritative_time_missing":
+            pending_parts.append(f"{names}{rep_note}的处置时间缺失或无法解析，暂无法核对")
+
+    gaps = facts.get("report_time_gaps")
+    if isinstance(gaps, list):
+        for gap in gaps:
+            if not isinstance(gap, Mapping):
+                continue
+            names = _item_names(gap)
+            issue = str(gap.get("issue") or "")
+            if issue == "critical_flag_conflict":
+                pending_parts.append(f"{names}的危急值标志冲突")
+            elif issue == "authoritative_time_conflict":
+                pending_parts.append(f"{names}的报告时间字段冲突")
+            else:
+                pending_parts.append(f"{names}的报告时间缺失或无法解析")
+
+    if not pending_parts:
+        return None
+    return "另有待复核项：" + "；".join(pending_parts) + "。"
+
+
+def _format_critical_interval_hours(raw_val: Any) -> str:
+    try:
+        num = float(raw_val)
+        return f"{num:g}"
+    except (TypeError, ValueError):
+        return str(raw_val)
+
+
 def customer_finding_from_controlled_facts(
     *, rule_id: str, facts: Mapping[str, Any] | None, status: str | None = None
 ) -> str:
@@ -3860,20 +3933,37 @@ def customer_finding_from_controlled_facts(
                 "无法取得 PL/PH 危急值标志及报告时间。"
             )
         event_results = facts.get("event_results")
-        if isinstance(event_results, list) and event_results and all(
-            isinstance(item, Mapping) and item.get("outcome") == "association_failed"
-            for item in event_results
+        if isinstance(event_results, list) and event_results and (
+            all(
+                isinstance(item, Mapping) and item.get("outcome") == "association_failed"
+                for item in event_results
+            )
+            or (
+                rule_id == "LX0609-06-04-01"
+                and any(
+                    isinstance(item, Mapping)
+                    and item.get("outcome") in {"association_failed", "key_conflict"}
+                    for item in event_results
+                )
+            )
         ):
             if rule_id == "LX0609-06-04-01":
+                conflict_events = [
+                    item for item in event_results
+                    if isinstance(item, Mapping)
+                    and item.get("outcome") in {"association_failed", "key_conflict"}
+                ]
                 event_desc = "、".join(
                     (
                         f"{'、'.join(str(n) for n in item.get('critical_item_names', ()) if n) or '危急值项目'}"
                         + (f"（报告时间 {item.get('report_time')}）" if item.get("report_time") else "")
                     )
-                    for item in event_results
-                    if isinstance(item, Mapping)
+                    for item in conflict_events
                 )
-                return f"危急值项目：{event_desc}；已检出危急值处置记录，但无法与各次危急值报告唯一对应，暂无法逐项核对 6 小时处置时限。"
+                return (
+                    f"危急值项目：{event_desc}；已检出危急值处置记录，但关键标识（如报告号与检验号）可能存在冲突或归属未确认，"
+                    "无法与各次危急值报告唯一对应，暂无法逐项核对 6 小时处置时限，请核对关联关系。"
+                )
             return "处置记录存在，但无法与各次危急值报告唯一对应，暂无法核对。"
         if isinstance(event_results, list) and any(
             isinstance(item, Mapping) and item.get("outcome") in {
@@ -3951,31 +4041,67 @@ def customer_finding_from_controlled_facts(
             ]
             return "已确认问题：" + "".join(failures) + "另有" + "；".join(pending) + "，暂无法核对这些项目的报告后处置。"
         if rule_id == "LX0609-06-04-01":
-            def _fmt_interval_hours(raw_val: Any) -> str:
-                try:
-                    num = float(raw_val)
-                    return f"{num:g}"
-                except (TypeError, ValueError):
-                    return str(raw_val)
-            late_events = [
-                item for item in (event_results or ())
-                if isinstance(item, Mapping) and item.get("outcome") == "late_disposition_unconfirmed"
+            events_list = [
+                item for item in (event_results or ()) if isinstance(item, Mapping)
             ] if isinstance(event_results, list) else []
+
+            def _joined_event_field(ev_list: Sequence[Mapping[str, Any]], key: str) -> str:
+                seen_vals: list[str] = []
+                for ev in ev_list:
+                    val = ev.get(key)
+                    if key == "critical_item_names":
+                        for name in (val or ()):
+                            s = str(name).strip()
+                            if s and s not in seen_vals:
+                                seen_vals.append(s)
+                    else:
+                        s = str(val or "").strip()
+                        if s and s not in seen_vals:
+                            seen_vals.append(s)
+                return "、".join(seen_vals)
+
+            overdue_events = [item for item in events_list if item.get("outcome") == "overdue"]
+            if str(status or "").strip().lower() == "non_compliant" or overdue_events:
+                target_events = overdue_events or [
+                    item for item in events_list if item.get("outcome") in {"overdue", "unhandled"}
+                ]
+                if overdue_events:
+                    ev_items = _joined_event_field(overdue_events, "critical_item_names") or items
+                    ev_reports = _joined_event_field(overdue_events, "report_time") or reports
+                    ev_disps = _joined_event_field(overdue_events, "disposition_time") or dispositions
+                    ev_intervals = "、".join(
+                        _format_critical_interval_hours(ev.get("interval_hours"))
+                        for ev in overdue_events
+                        if ev.get("interval_hours") is not None
+                    )
+                    if ev_disps and ev_intervals:
+                        return f"危急值项目：{ev_items}；报告时间：{ev_reports}；处置时间：{ev_disps}；实际间隔 {ev_intervals} 小时，规定时限 6 小时。"
+                if target_events:
+                    ev_items = _joined_event_field(target_events, "critical_item_names") or items
+                    ev_reports = _joined_event_field(target_events, "report_time") or reports
+                    return f"危急值项目：{ev_items}；报告时间：{ev_reports}；本次材料中未见对应处置记录。"
+
+            late_events = [
+                item for item in events_list if item.get("outcome") == "late_disposition_unconfirmed"
+            ]
             if late_events:
+                ev_items = _joined_event_field(late_events, "critical_item_names") or items
+                ev_reports = _joined_event_field(late_events, "report_time") or reports
+                ev_disps = _joined_event_field(late_events, "disposition_time") or dispositions
                 hour_strs = [
-                    _fmt_interval_hours(item.get("interval_hours"))
+                    _format_critical_interval_hours(item.get("interval_hours"))
                     for item in late_events
                     if item.get("interval_hours") is not None
                 ]
                 elapsed_phrase = "、".join(f"{h} 小时" for h in hour_strs) if hour_strs else "超过 6 小时"
                 return (
-                    f"危急值项目：{items}；报告时间：{reports}；处置时间：{dispositions}；"
+                    f"危急值项目：{ev_items}；报告时间：{ev_reports}；处置时间：{ev_disps}；"
                     f"已见处置距报告 {elapsed_phrase}，首次有效处置时间未确认；"
                     "本次材料中未见 6 小时内的处置记录，请复核。"
                 )
             intervals = joined("actual_interval_hours")
             if dispositions and intervals:
-                fmt_intervals = "、".join(_fmt_interval_hours(v) for v in facts.get("actual_interval_hours", ()))
+                fmt_intervals = "、".join(_format_critical_interval_hours(v) for v in facts.get("actual_interval_hours", ()))
                 return f"危急值项目：{items}；报告时间：{reports}；处置时间：{dispositions}；实际间隔 {fmt_intervals} 小时，规定时限 6 小时。"
             return f"危急值项目：{items}；报告时间：{reports}；本次材料中未见对应处置记录。"
         if dispositions:
@@ -5132,7 +5258,10 @@ def _ct_mri_report_completeness_customer_message(
     facts: Mapping[str, Any],
 ) -> tuple[str, str, str] | None:
     event_count = facts.get("event_count")
-    if type(event_count) is not int or event_count < 0:
+    if status == "technical_error":
+        if type(event_count) is not int or event_count < 0:
+            event_count = len(facts.get("event_results") or ())
+    elif type(event_count) is not int or event_count < 0:
         return None
     event_results = [
         item for item in facts.get("event_results", ())
@@ -5267,6 +5396,61 @@ def _ct_mri_report_completeness_customer_message(
         else:
             evidence = "已核对当前可读取的检查资料，但存在检查主记录缺失、报告来源不可用或读取范围缺口；这不等同于临床漏报告。"
         suggestion = "请核对源系统报告、检查主记录（exam_master）及业务键，资料完整后重新质控；不得据此补写未核实的报告。"
+        return findings, evidence, suggestion
+
+    if status == "technical_error":
+        query_error_messages = {
+            "exam_master_query_error": "检查执行清单（exam_master）本次读取失败，暂无法确认住院期间全部应查项目是否齐全。",
+            "report_source_query_error": "检查报告来源（exam_item_report）本次读取失败，暂无法确认全部检查报告是否齐全。",
+            "order_source_query_error": "检查医嘱来源本次读取失败，暂无法确认全部已开立检查是否齐全。",
+        }
+        error_desc = query_error_messages.get(
+            scope_gap_kind,
+            "CT/MRI 检查相关数据源本次读取失败，暂无法完成报告完整性核对。",
+        )
+        read_parts: list[str] = []
+        if present_items:
+            if len(present_items) == 1:
+                item0 = present_items[0]
+                ename = str(item0.get("event_name") or "CT/MRI").strip()
+                eres = str(item0.get("report_result") or "").strip()
+                read_parts.append(
+                    f"本次材料中已见 1 份{ename}正式报告"
+                    + (f"（检查结果：{eres}）" if eres else "")
+                )
+            else:
+                names_desc = "、".join(
+                    f"{it.get('event_name') or 'CT/MRI检查'}"
+                    + (f"（{it.get('report_result')}）" if it.get("report_result") else "")
+                    for it in present_items
+                )
+                read_parts.append(
+                    f"本次材料中已见 {len(present_items)} 份CT/MRI正式报告（{names_desc}）"
+                )
+        if missing_items:
+            read_parts.append(
+                "；".join(_format_exam_060103_item(it) for it in missing_items)
+            )
+        if ambig_items:
+            ambig_names = "、".join(str(it.get("event_name") or "CT/MRI检查") for it in ambig_items)
+            read_parts.append(f"{ambig_names}存在关联歧义")
+        if non_target_items:
+            nt_desc = "；".join(_format_non_target_060103_item(nt) for nt in non_target_items)
+            read_parts.append(f"另见非目标检查报告：{nt_desc}")
+
+        if read_parts:
+            findings = "；".join(read_parts) + "；同时" + error_desc
+        else:
+            findings = error_desc
+        if detail_lines:
+            evidence = (
+                "已读取到的检查明细：\n"
+                + "\n".join(detail_lines)
+                + "\n说明：本次执行中部分检查数据源发生查询异常，已保留上述已读取到的报告或记录摘要，未对整次住院报告完整性作出临床结论。"
+            )
+        else:
+            evidence = "本次执行中检查主记录、检查报告或检查医嘱查询发生异常，未形成临床结论。"
+        suggestion = "请排查数据源查询故障后重新质控。"
         return findings, evidence, suggestion
 
     return None

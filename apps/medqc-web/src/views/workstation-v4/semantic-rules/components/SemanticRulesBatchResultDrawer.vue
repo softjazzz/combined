@@ -297,6 +297,7 @@
             :active-record-loading="activeBatchRecordLoading"
             :active-record-error="activeBatchRecordError"
             :confirmed-only="confirmedResultsOnly"
+            :show-authorized-incomplete-counts="showAuthorizedIncompleteCounts"
             :enable-record-comparison="enableRecordComparison"
             @select-record="handleSelectCustomerReviewRecord"
             @open-compare="openRecordCompareFromReview"
@@ -2116,6 +2117,7 @@ const {
   activeBatchRecordResult,
   batchJobDisplayStatus,
   confirmedResultsOnly,
+  showAuthorizedIncompleteCounts,
   customerReviewRecords,
   customerTopIssueRules,
   failureRecordLabel,

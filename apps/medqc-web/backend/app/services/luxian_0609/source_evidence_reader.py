@@ -404,6 +404,10 @@ _NATIVE_SOURCE_FIELDS = {
         "exam_conclusion",
         "impression",
         "conclusion",
+        "findings",
+        "exam_result_status",
+        "report_status",
+        "document_status",
         "record_content",
     ),
     "labtest_master": (
