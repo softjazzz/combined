@@ -10,11 +10,9 @@ from typing import Any, Mapping, Protocol
 from ..cache_document_source_adapter import matches_document_diagnoses
 from ..positive_evidence_admission import usable_documents
 from ..decision_model import (
-    ApplicabilityState,
+    DecisionDimensions,
     CriterionResult,
     CriterionStatus,
-    EvidenceState,
-    QcDirection,
     RuleDecision,
 )
 from ..evidence_material import (
@@ -347,30 +345,10 @@ def _decision(
             else "required_field_missing"
         )
     dimensions = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            1.0,
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            1.0,
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            None,
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            None,
-        ),
+        "compliant": (*DecisionDimensions.SATISFIED, 1.0),
+        "non_compliant": (*DecisionDimensions.DEFECT, 1.0),
+        "data_gap": (*DecisionDimensions.MISSING, None),
+        "technical_error": (*DecisionDimensions.ERROR, None),
     }
     applicability, evidence_state, direction, confidence = dimensions[status]
     return RuleDecision(

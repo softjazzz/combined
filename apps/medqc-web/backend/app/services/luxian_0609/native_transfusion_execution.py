@@ -24,6 +24,7 @@ import unicodedata
 from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from .decision_model import (
+    DecisionDimensions,
     ApplicabilityState,
     EvidenceState,
     QcDirection,
@@ -551,19 +552,9 @@ def _typed_decision_from_outcome(
         raise ValueError("typed transfusion decision requires evidence refs")
 
     if status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif status == "not_applicable":
         reason_code = (
             "eligibility_not_met"
@@ -574,12 +565,7 @@ def _typed_decision_from_outcome(
             and outcome.reason_code == "evaluation_window_not_mature"
             else "trigger_absent_complete"
         )
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            reason_code,
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, reason_code)
     elif status == "data_gap":
         source_gap = (
             "source_unavailable" in outcome.reason_code
@@ -629,12 +615,7 @@ def _typed_decision_from_outcome(
             ),
         )
     elif status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_output_unknown",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_output_unknown")
     elif status == "technical_error":
         technical_reason = (
             outcome.reason_code
@@ -652,12 +633,7 @@ def _typed_decision_from_outcome(
             }
             else "executor_exception"
         )
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            technical_reason,
-        )
+        dimensions = (*DecisionDimensions.ERROR, technical_reason)
     else:
         raise ValueError("unsupported transfusion final state")
 

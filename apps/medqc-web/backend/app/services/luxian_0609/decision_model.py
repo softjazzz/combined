@@ -79,6 +79,44 @@ class QcDirection(str, Enum):
     UNKNOWN = "unknown"
 
 
+class DecisionDimensions:
+    """程序和语义执行器共用的合法三元组。原因码、证据及适用范围仍由规则提供。"""
+
+    SATISFIED = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.SATISFIED)
+    DEFECT = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.DEFECT)
+    NOT_APPLICABLE = (ApplicabilityState.NOT_APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.UNKNOWN)
+    MISSING = (ApplicabilityState.UNKNOWN, EvidenceState.DATA_GAP, QcDirection.UNKNOWN)
+    APPLICABLE_MISSING = (ApplicabilityState.APPLICABLE, EvidenceState.DATA_GAP, QcDirection.UNKNOWN)
+    ERROR = (ApplicabilityState.ERROR, EvidenceState.TECHNICAL_ERROR, QcDirection.UNKNOWN)
+    APPLICABLE_ERROR = (ApplicabilityState.APPLICABLE, EvidenceState.TECHNICAL_ERROR, QcDirection.UNKNOWN)
+    UNKNOWN_ERROR = (ApplicabilityState.UNKNOWN, EvidenceState.TECHNICAL_ERROR, QcDirection.UNKNOWN)
+    CONFLICT = (ApplicabilityState.UNKNOWN, EvidenceState.CONFLICT, QcDirection.UNKNOWN)
+    APPLICABLE_CONFLICT = (ApplicabilityState.APPLICABLE, EvidenceState.CONFLICT, QcDirection.UNKNOWN)
+    UNDECIDED = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.UNKNOWN)
+
+
+# 仅用于共享这五种输入的执行器。明确适用但证据不足等特殊情况由规则选择。
+STANDARD_DIMENSIONS = MappingProxyType({
+    "compliant": DecisionDimensions.SATISFIED,
+    "non_compliant": DecisionDimensions.DEFECT,
+    "not_applicable": DecisionDimensions.NOT_APPLICABLE,
+    "data_gap": DecisionDimensions.MISSING,
+    "technical_error": DecisionDimensions.ERROR,
+})
+
+
+# 合法维度与归约结果同源。只在绑定完成后由归约器发布最终状态。
+FINAL_STATE_BY_DIMENSIONS = MappingProxyType({
+    **{dimensions: status for status, dimensions in STANDARD_DIMENSIONS.items()},
+    DecisionDimensions.APPLICABLE_MISSING: "data_gap",
+    DecisionDimensions.APPLICABLE_ERROR: "technical_error",
+    DecisionDimensions.UNKNOWN_ERROR: "technical_error",
+    DecisionDimensions.CONFLICT: "evaluation_unknown",
+    DecisionDimensions.APPLICABLE_CONFLICT: "evaluation_unknown",
+    DecisionDimensions.UNDECIDED: "evaluation_unknown",
+})
+
+
 ALLOWED_REASON_CODES_BY_FINAL_STATE = MappingProxyType({
     "compliant": frozenset(
         {
@@ -307,7 +345,8 @@ class RuleDecision:
         _require_enum(self.applicability, ApplicabilityState, "applicability")
         _require_enum(self.evidence_state, EvidenceState, "evidence_state")
         _require_enum(self.qc_direction, QcDirection, "qc_direction")
-        self._validate_dimensions()
+        if self.dimensions not in FINAL_STATE_BY_DIMENSIONS:
+            raise ValueError("invalid decision dimensions")
         if not isinstance(self.reason_code, str) or not _REASON_CODE_PATTERN.fullmatch(
             self.reason_code
         ):
@@ -376,42 +415,9 @@ class RuleDecision:
         ):
             raise ValueError("invalid criterion_results")
 
-    def _validate_dimensions(self) -> None:
-        applicability = self.applicability
-        evidence = self.evidence_state
-        direction = self.qc_direction
-
-        if applicability is ApplicabilityState.NOT_APPLICABLE:
-            valid = (
-                evidence is EvidenceState.SUFFICIENT
-                and direction is QcDirection.UNKNOWN
-            )
-        elif applicability is ApplicabilityState.ERROR:
-            valid = (
-                evidence is EvidenceState.TECHNICAL_ERROR
-                and direction is QcDirection.UNKNOWN
-            )
-        elif applicability is ApplicabilityState.UNKNOWN:
-            valid = (
-                evidence
-                in {
-                    EvidenceState.DATA_GAP,
-                    EvidenceState.CONFLICT,
-                    EvidenceState.TECHNICAL_ERROR,
-                }
-                and direction is QcDirection.UNKNOWN
-            )
-        elif evidence is EvidenceState.SUFFICIENT:
-            valid = direction in {
-                QcDirection.SATISFIED,
-                QcDirection.DEFECT,
-                QcDirection.UNKNOWN,
-            }
-        else:
-            valid = direction is QcDirection.UNKNOWN
-
-        if not valid:
-            raise ValueError("invalid decision dimensions")
+    @property
+    def dimensions(self) -> tuple[ApplicabilityState, EvidenceState, QcDirection]:
+        return self.applicability, self.evidence_state, self.qc_direction
 
     def to_safe_dict(self) -> dict[str, Any]:
         return {

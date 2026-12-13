@@ -576,41 +576,9 @@ def safe_routine_lab_facts(rule_id: str, raw: Any) -> dict[str, Any] | None:
 
 def routine_lab_decision(rule_id, outcome, snapshot, *, materials=None):
     """把本规则已裁决状态写入标准Decision，保留准确来源错误原因。"""
-    from .decision_model import (
-        ApplicabilityState,
-        EvidenceState,
-        QcDirection,
-        RuleDecision,
-    )
+    from .decision_model import STANDARD_DIMENSIONS, RuleDecision
 
-    dimensions = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-        ),
-        "not_applicable": (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-        ),
-    }
-    applicability, evidence, direction = dimensions[outcome.status]
+    applicability, evidence, direction = STANDARD_DIMENSIONS[outcome.status]
     affirmative = False
     refs = outcome.refs
     if (

@@ -23,6 +23,7 @@ from ..material_review import material_review_active
 from .cache_document_source_adapter import explicit_sections, matches_document_diagnoses
 from .positive_evidence_admission import usable_documents
 from .decision_model import (
+    DecisionDimensions,
     ApplicabilityState,
     CriterionResult,
     CriterionStatus,
@@ -526,40 +527,15 @@ def _course_semantic_decision(
     )
     refs = tuple(item.snapshot_ref.removeprefix("sha256:") for item in observations)
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_low_confidence",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_low_confidence")
     elif outcome.status == "technical_error":
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            outcome.reason_code,
-        )
+        dimensions = (*DecisionDimensions.ERROR, outcome.reason_code)
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            outcome.reason_code,
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, outcome.reason_code)
     else:
         reason_code = (
             outcome.reason_code
@@ -572,12 +548,7 @@ def _course_semantic_decision(
             }
             else "required_field_missing"
         )
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            reason_code,
-        )
+        dimensions = (*DecisionDimensions.MISSING, reason_code)
     applicability, evidence_state, qc_direction, reason_code = dimensions
     positive_refs = outcome.positive_document_refs
     from ..automatic_material_scope import source_scope

@@ -13,9 +13,7 @@ import re
 from typing import Any, Mapping, Protocol, Sequence
 
 from .decision_model import (
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
+    DecisionDimensions,
     RuleDecision,
 )
 from .evidence_material import (
@@ -604,45 +602,20 @@ def _typed_decision_from_outcome(
     if outcome.status in {"compliant", "non_compliant", "not_applicable"} and not refs:
         raise ValueError("typed mdt decision requires evidence refs")
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "trigger_absent_complete",
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete")
     elif outcome.status == "data_gap":
         canonical_reason = (
             outcome.reason_code
             if outcome.reason_code in {"source_unavailable", "source_truncated", "semantic_extraction_unresolved"}
             else "required_field_missing"
         )
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            canonical_reason,
-        )
+        dimensions = (*DecisionDimensions.MISSING, canonical_reason)
     elif outcome.status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "semantic_output_unknown",
-        )
+        dimensions = (*DecisionDimensions.UNDECIDED, "semantic_output_unknown")
     elif outcome.status == "technical_error":
         canonical_reason = (
             outcome.reason_code
@@ -656,12 +629,7 @@ def _typed_decision_from_outcome(
             }
             else "executor_exception"
         )
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            canonical_reason,
-        )
+        dimensions = (*DecisionDimensions.ERROR, canonical_reason)
     else:
         raise ValueError("unsupported mdt final state")
     applicability, evidence_state, qc_direction, reason_code = dimensions

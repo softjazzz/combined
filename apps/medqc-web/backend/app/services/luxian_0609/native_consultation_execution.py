@@ -12,9 +12,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from .model_io import model_usage as _usage, response_text as _response_text
 from .decision_model import (
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
+    DecisionDimensions,
     RuleDecision,
 )
 from .consultation_fact_contract import (
@@ -1721,26 +1719,11 @@ def _typed_decision_from_outcome(
     if status in {"compliant", "non_compliant", "not_applicable"} and not refs:
         raise ValueError("typed consultation decision requires evidence refs")
     if status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "trigger_absent_complete",
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete")
     elif status == "data_gap":
         reason_code = (
             "source_truncated"
@@ -1751,31 +1734,16 @@ def _typed_decision_from_outcome(
                 else "required_field_missing"
             )
         )
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            reason_code,
-        )
+        dimensions = (*DecisionDimensions.MISSING, reason_code)
     elif status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_low_confidence",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_low_confidence")
     elif status == "technical_error":
         reason_code = (
             outcome.reason_code
             if outcome.reason_code in {"source_query_error", "snapshot_mismatch", "privacy_guard_blocked"}
             else "executor_exception"
         )
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            reason_code,
-        )
+        dimensions = (*DecisionDimensions.ERROR, reason_code)
     else:
         raise ValueError("unsupported consultation final state")
     applicability, evidence_state, qc_direction, reason_code = dimensions

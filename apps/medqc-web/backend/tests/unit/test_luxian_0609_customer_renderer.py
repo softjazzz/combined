@@ -3547,3 +3547,36 @@ def test_011_result_recorded_after_24_hours_is_described_as_late_not_missing() -
         "（最早相关病程 2026-08-05 11:27:44，间隔 24.77 小时）；"
         "2）报告时间 2026-08-08 23:53:48：未找到报告后24小时内的报告结果记录。"
     )
+
+
+@pytest.mark.parametrize("state", list(CustomerFinalState))
+def test_publication_preserves_reducer_status_without_reinterpreting_text(state):
+    from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_canonical_result
+
+    decision = _reduced(state)
+    rendered = render_luxian_0609_customer_result(decision=decision, for_publication=True)
+    rendered["findings"] = "仅用于显示，不参与临床结论判定"
+    saved = finalize_luxian_0609_canonical_result(rendered)
+    assert saved["status"] == saved["result_status"] == rendered["status"] == state.customer_status
+    assert saved["reason_code"] == decision.reason_code
+    expected = {"compliant": True, "non_compliant": False}.get(saved["status"])
+    assert saved["is_compliant"] is rendered["is_compliant"] is expected
+
+
+def test_critical_finding_rendered_once_per_status(monkeypatch):
+    from app.services.luxian_0609 import customer_renderer as renderer
+
+    calls = []
+
+    def finding(*, rule_id, facts, status=None):
+        calls.append((rule_id, status))
+        return "合成处置记录核对结果"
+
+    monkeypatch.setattr(renderer, "customer_finding_from_controlled_facts", finding)
+    result = renderer.render_luxian_0609_customer_result(
+        decision=_defect_decision("LX0609-06-04-01"),
+        safe_customer_display_facts={"event_results": []},
+        for_publication=True,
+    )
+    assert calls == [("LX0609-06-04-01", "non_compliant")]
+    assert result["findings"] == "合成处置记录核对结果"

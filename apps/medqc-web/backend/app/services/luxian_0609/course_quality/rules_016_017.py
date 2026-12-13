@@ -13,6 +13,7 @@ from typing import Any, Mapping, Protocol
 from ...material_review import material_review_active
 from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import (
+    DecisionDimensions,
     ApplicabilityState,
     EvidenceState,
     QcDirection,
@@ -899,77 +900,33 @@ def _rule_017_decision(
             confidence=None,
         )
     if any(item.query_state.value == "error" for item in observations):
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            "source_query_error",
-        )
+        dimensions = (*DecisionDimensions.ERROR, "source_query_error")
     elif any(item.query_state.value == "unavailable" for item in observations):
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "source_unavailable",
-        )
+        dimensions = (*DecisionDimensions.MISSING, "source_unavailable")
     elif any(item.completeness.value == "truncated" for item in observations):
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "source_truncated",
-        )
+        dimensions = (*DecisionDimensions.MISSING, "source_truncated")
     elif outcome.status == "compliant":
         dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            (
-                "requirement_satisfied"
-                if outcome.reason_code
-                in {
-                    _COPY_SEMANTIC_REVIEW_PASSED_REASON,
-                    _COPY_TEMPLATE_SHELL_ONLY_REASON,
-                    _COPY_DUPLICATE_SAVE_SUSPECTED_REASON,
-                }
-                else "requirement_within_threshold"
-            ),
+            *DecisionDimensions.SATISFIED,
+            "requirement_satisfied"
+            if outcome.reason_code
+            in {
+                _COPY_SEMANTIC_REVIEW_PASSED_REASON,
+                _COPY_TEMPLATE_SHELL_ONLY_REASON,
+                _COPY_DUPLICATE_SAVE_SUSPECTED_REASON,
+            }
+            else "requirement_within_threshold",
         )
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "threshold_exceeded",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "threshold_exceeded")
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "eligibility_not_met",
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "eligibility_not_met")
     elif outcome.status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_low_confidence",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_low_confidence")
     elif outcome.status == "technical_error":
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            outcome.reason_code,
-        )
+        dimensions = (*DecisionDimensions.ERROR, outcome.reason_code)
     else:
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "required_field_missing",
-        )
+        dimensions = (*DecisionDimensions.MISSING, "required_field_missing")
     applicability, evidence_state, qc_direction, reason_code = dimensions
     selected_refs = _selected_copy_document_refs(
         outcome=outcome,

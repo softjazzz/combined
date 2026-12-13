@@ -36,6 +36,7 @@ from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
 from .basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
 from .decision_model import (
+    DecisionDimensions,
     ALLOWED_REASON_CODES_BY_FINAL_STATE,
     ApplicabilityState,
     EvidenceState,
@@ -375,26 +376,11 @@ def _typed_decision_from_outcome(
         )
 
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "trigger_absent_complete",
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete")
     elif outcome.status == "data_gap":
         # 字段名中带 unavailable 不等于来源未接入。013 已读取到具体病理报告，
         # 只是同一报告缺最终诊断或有效报告时间，必须保留为字段缺口。
@@ -439,12 +425,7 @@ def _typed_decision_from_outcome(
             if outcome.reason_code == "privacy_guard_blocked"
             else "executor_exception"
         )
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            technical_reason,
-        )
+        dimensions = (*DecisionDimensions.ERROR, technical_reason)
     else:
         raise ValueError("unsupported typed tumor final state")
 

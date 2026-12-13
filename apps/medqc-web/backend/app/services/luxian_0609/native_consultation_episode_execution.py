@@ -40,7 +40,14 @@ from .consultation_customer_projection import (
     is_consultation_customer_rule,
     safe_consultation_customer_display_facts,
 )
-from .decision_model import ApplicabilityState, EvidenceState, QcDirection, RuleDecision
+from .decision_model import (
+    ApplicabilityState as ApplicabilityState,
+    EvidenceState as EvidenceState,
+    QcDirection as QcDirection,
+    STANDARD_DIMENSIONS,
+    DecisionDimensions,
+    RuleDecision,
+)
 from .decision_reducer import reduce_luxian_0609_rule_decision
 from .evidence_material import (
     EvidenceMaterialTruncated,
@@ -5108,18 +5115,10 @@ def _decision(
     # 兼容入口的旧状态仍保留，typed 路径按本规则允许的资料不足合同交付。
     if status == "evaluation_unknown" and reason_code == "candidate_scope_incomplete":
         status = "data_gap"
-    if status == "compliant":
-        dimensions = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.SATISFIED)
-    elif status == "non_compliant":
-        dimensions = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.DEFECT)
-    elif status == "not_applicable":
-        dimensions = (ApplicabilityState.NOT_APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.UNKNOWN)
-    elif status == "data_gap":
-        dimensions = (ApplicabilityState.UNKNOWN, EvidenceState.DATA_GAP, QcDirection.UNKNOWN)
-    elif status == "evaluation_unknown":
-        dimensions = (ApplicabilityState.UNKNOWN, EvidenceState.CONFLICT, QcDirection.UNKNOWN)
-    else:
-        dimensions = (ApplicabilityState.ERROR, EvidenceState.TECHNICAL_ERROR, QcDirection.UNKNOWN)
+    dimensions = (
+        DecisionDimensions.CONFLICT if status == "evaluation_unknown"
+        else STANDARD_DIMENSIONS.get(status, DecisionDimensions.ERROR)
+    )
     applicability, evidence_state, direction = dimensions
     return RuleDecision(
         rule_id=rule_id,

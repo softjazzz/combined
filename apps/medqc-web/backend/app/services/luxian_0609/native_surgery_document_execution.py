@@ -31,9 +31,7 @@ from .preop_discussion_rescue_verification import (
 )
 from .surgery_document_result_mapping import _VISIT_FIELDS
 from .decision_model import (
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
+    DecisionDimensions,
     RuleDecision,
 )
 from .evidence_material import (
@@ -249,50 +247,37 @@ def _typed_decision_from_outcome(
         raise ValueError("typed surgery document decision requires evidence refs")
 
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
         dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            (
-                "defect_proven"
-                if outcome.reason_code == "preop_summary_blank"
-                else "required_document_missing"
-                if outcome.reason_code
-                in {
-                    "preop_summary_missing",
-                    "anesthesia_consent_missing",
-                    "anesthesia_visit_missing",
-                    "anesthesia_record_missing",
-                    "preop_discussion_missing",
-                }
-                else "requirement_violated"
-            ),
+            *DecisionDimensions.DEFECT,
+            "defect_proven"
+            if outcome.reason_code == "preop_summary_blank"
+            else "required_document_missing"
+            if outcome.reason_code
+            in {
+                "preop_summary_missing",
+                "anesthesia_consent_missing",
+                "anesthesia_visit_missing",
+                "anesthesia_record_missing",
+                "preop_discussion_missing",
+            }
+            else "requirement_violated",
         )
     elif outcome.status == "not_applicable":
         dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            (
-                "eligibility_not_met"
-                if outcome.reason_code
-                in {
-                    "anesthesia_visit_absent",
-                    "local_anesthesia_exception",
-                    "emergency_rescue_exception",
-                    "endoscopic_procedure_exception",
-                }
-                else "evaluation_window_not_mature"
-                if outcome.reason_code == "evaluation_window_not_mature"
-                else "performed_event_absent"
-            ),
+            *DecisionDimensions.NOT_APPLICABLE,
+            "eligibility_not_met"
+            if outcome.reason_code
+            in {
+                "anesthesia_visit_absent",
+                "local_anesthesia_exception",
+                "emergency_rescue_exception",
+                "endoscopic_procedure_exception",
+            }
+            else "evaluation_window_not_mature"
+            if outcome.reason_code == "evaluation_window_not_mature"
+            else "performed_event_absent",
         )
     elif outcome.status == "data_gap":
         controlled_reason = (
@@ -321,10 +306,9 @@ def _typed_decision_from_outcome(
             else None
         )
         dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            controlled_reason or (
+            *DecisionDimensions.MISSING,
+            controlled_reason
+            or (
                 "source_unavailable"
                 if "source" in outcome.reason_code
                 else "applicability_source_gap"
@@ -332,14 +316,10 @@ def _typed_decision_from_outcome(
         )
     elif outcome.status == "technical_error":
         dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            (
-                outcome.reason_code
-                if outcome.reason_code in _PASSTHROUGH_TECHNICAL_REASONS
-                else "snapshot_mismatch"
-            ),
+            *DecisionDimensions.ERROR,
+            outcome.reason_code
+            if outcome.reason_code in _PASSTHROUGH_TECHNICAL_REASONS
+            else "snapshot_mismatch",
         )
     else:
         raise ValueError("unsupported surgery document final state")

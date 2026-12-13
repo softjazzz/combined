@@ -22,6 +22,8 @@ import re
 from typing import Any, Mapping, Protocol, Sequence
 
 from .decision_model import (
+    STANDARD_DIMENSIONS,
+    DecisionDimensions,
     ApplicabilityState,
     EvidenceState,
     QcDirection,
@@ -1000,33 +1002,7 @@ def _typed_003_decision(
     ) -> RuleDecision:
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append(("LX0609-04-02-01", display_facts))
-        applicability, evidence_state, qc_direction = {
-            "compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.SATISFIED,
-            ),
-            "non_compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.DEFECT,
-            ),
-            "not_applicable": (
-                ApplicabilityState.NOT_APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.UNKNOWN,
-            ),
-            "data_gap": (
-                ApplicabilityState.UNKNOWN,
-                EvidenceState.DATA_GAP,
-                QcDirection.UNKNOWN,
-            ),
-            "technical_error": (
-                ApplicabilityState.ERROR,
-                EvidenceState.TECHNICAL_ERROR,
-                QcDirection.UNKNOWN,
-            ),
-        }[final_state]
+        applicability, evidence_state, qc_direction = STANDARD_DIMENSIONS[final_state]
         return RuleDecision(
             rule_id="LX0609-04-02-01",
             snapshot_hash=snapshot.snapshot_hash,
@@ -1641,21 +1617,9 @@ def _typed_conservative_surgery_gate_decision(
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append((rule_id, display_facts))
         applicability, evidence_state, qc_direction = {
-            "compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.SATISFIED,
-            ),
-            "non_compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.DEFECT,
-            ),
-            "data_gap": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.DATA_GAP,
-                QcDirection.UNKNOWN,
-            ),
+            "compliant": DecisionDimensions.SATISFIED,
+            "non_compliant": DecisionDimensions.DEFECT,
+            "data_gap": DecisionDimensions.APPLICABLE_MISSING,
         }[final_state]
         return decision(
             applicability=applicability,
@@ -2235,26 +2199,11 @@ def _decision_from_surgery_outcome(
     if outcome.reason_code in CONTEXT_REASON_CODES.values():
         technical_reason_code = outcome.reason_code
     mapping = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED, "requirement_satisfied",
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT, "requirement_violated",
-        ),
-        "not_applicable": (
-            ApplicabilityState.NOT_APPLICABLE, EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN, "trigger_absent_complete",
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN, EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN, "required_field_missing",
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR, EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN, technical_reason_code,
-        ),
+        "compliant": (*DecisionDimensions.SATISFIED, "requirement_satisfied"),
+        "non_compliant": (*DecisionDimensions.DEFECT, "requirement_violated"),
+        "not_applicable": (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete"),
+        "data_gap": (*DecisionDimensions.MISSING, "required_field_missing"),
+        "technical_error": (*DecisionDimensions.ERROR, technical_reason_code),
     }
     applicability, evidence_state, qc_direction, reason_code = mapping[outcome.status]
     if outcome.status == "data_gap" and outcome.reason_code == "candidate_scope_incomplete":

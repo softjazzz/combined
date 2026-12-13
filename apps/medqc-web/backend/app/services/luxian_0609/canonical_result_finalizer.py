@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..luxian_0609_result_schema import CANONICAL_RESULT_STATUSES
 from ..material_review import material_review_active
+from .decision_reducer import compliance_flag
 from .customer_explanation_contract import customer_explanation_satisfied
 from .customer_evidence_enrichment import (
     enrich_customer_evidence,
@@ -337,26 +338,12 @@ def _contains_private_customer_fact_identifier(value: Any) -> bool:
     return False
 
 
-def validate_luxian_0609_executor_customer_display_facts(
-    *, rule_id: str, raw: Any
-) -> dict[str, Any] | None | NotImplementedType:
-    """接收执行器已验证的客户事实，拒绝任何内部文书标识。"""
-
-    contains_private_identifier = _contains_private_customer_fact_identifier
-
-    if rule_id == "LX0609-03-01-05":
-        from .consultation_disposition_record import safe_disposition_display_facts
-        return safe_disposition_display_facts(raw)
-    if rule_id == "LX0609-05-01-04":
-        from .key_antimicrobial_catalog import safe_specimen_display_facts
-        return safe_specimen_display_facts(raw)
-
+def _executor_projector(rule_id: str) -> Callable | None:
+    """归属判定和执行器投影共用同一顺序，保留规则族之间的优先级。"""
     # 规则族的受控字段合同仍由其执行器侧投影器拥有；Finalizer 只提供
     # 一个统一接收边界，避免聚合层重新解释客户事实。
     from .basic_timeliness_customer_projection import (
         is_basic_timeliness_customer_rule,
-        safe_basic_timeliness_customer_display_facts,
-        validate_published_basic_timeliness_facts,
     )
     from .antimicrobial_result_mapping import (
         is_antimicrobial_customer_rule,
@@ -368,7 +355,6 @@ def validate_luxian_0609_executor_customer_display_facts(
     )
     from .consultation_customer_projection import (
         is_consultation_customer_rule,
-        safe_consultation_customer_display_facts,
     )
     from .exam_lab_result_mapping import (
         is_exam_lab_customer_rule,
@@ -423,195 +409,86 @@ def validate_luxian_0609_executor_customer_display_facts(
         safe_surgery_presence_customer_display_facts,
     )
 
-    if is_surgery_presence_customer_rule(rule_id):
-        safe_facts = safe_surgery_presence_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_continuity_customer_rule(rule_id):
-        safe_facts = safe_continuity_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_surgery_gate_customer_rule(rule_id):
-        safe_facts = safe_surgery_gate_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_surgery_document_customer_rule(rule_id):
-        safe_facts = safe_surgery_document_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_surgery_mdt_customer_rule(rule_id):
-        safe_facts = safe_surgery_mdt_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_course_quality_customer_rule(rule_id):
-        safe_facts = safe_course_quality_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_tumor_pathology_customer_rule(rule_id):
-        safe_facts = safe_tumor_pathology_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_difficult_case_customer_rule(rule_id):
-        safe_facts = safe_difficult_case_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_death_document_customer_rule(rule_id):
-        safe_facts = safe_death_document_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_discharge_customer_rule(rule_id):
-        safe_facts = safe_discharge_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_consultation_customer_rule(rule_id):
-        from .consultation_customer_projection import validate_published_consultation_facts
+    for owns, project in (
+        (is_surgery_presence_customer_rule, safe_surgery_presence_customer_display_facts),
+        (is_continuity_customer_rule, safe_continuity_customer_display_facts),
+        (is_surgery_gate_customer_rule, safe_surgery_gate_customer_display_facts),
+        (is_surgery_document_customer_rule, safe_surgery_document_customer_display_facts),
+        (is_surgery_mdt_customer_rule, safe_surgery_mdt_customer_display_facts),
+        (is_course_quality_customer_rule, safe_course_quality_customer_display_facts),
+        (is_tumor_pathology_customer_rule, safe_tumor_pathology_customer_display_facts),
+        (is_difficult_case_customer_rule, safe_difficult_case_customer_display_facts),
+        (is_death_document_customer_rule, safe_death_document_customer_display_facts),
+        (is_discharge_customer_rule, safe_discharge_customer_display_facts),
+        (is_consultation_customer_rule, _consultation_display_facts),
+        (is_exam_lab_customer_rule, safe_exam_lab_customer_display_facts),
+        (is_critical_value_customer_rule, safe_critical_value_customer_display_facts),
+        (is_antimicrobial_customer_rule, safe_antimicrobial_customer_display_facts),
+        (is_postoperative_customer_rule, safe_postoperative_customer_display_facts),
+        (is_transfusion_customer_rule, safe_transfusion_customer_display_facts),
+        (is_basic_timeliness_customer_rule, _basic_display_facts),
+    ):
+        if owns(rule_id):
+            return project
+    return None
 
-        # 原生会诊执行器已经投影一次；已发布形态只校验，旧内部形态才投影。
-        safe_facts = validate_published_consultation_facts(rule_id=rule_id, raw=raw)
-        if safe_facts is None:
-            safe_facts = safe_consultation_customer_display_facts(
-                rule_id=rule_id,
-                raw=raw,
-            )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_exam_lab_customer_rule(rule_id):
-        safe_facts = safe_exam_lab_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_critical_value_customer_rule(rule_id):
-        safe_facts = safe_critical_value_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_antimicrobial_customer_rule(rule_id):
-        safe_facts = safe_antimicrobial_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_postoperative_customer_rule(rule_id):
-        safe_facts = safe_postoperative_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if is_transfusion_customer_rule(rule_id):
-        safe_facts = safe_transfusion_customer_display_facts(
-            rule_id=rule_id,
-            raw=raw,
-        )
-        return (
-            safe_facts
-            if safe_facts is not None and not contains_private_identifier(safe_facts)
-            else None
-        )
-    if not is_basic_timeliness_customer_rule(rule_id):
-        return NotImplemented
+
+def _consultation_display_facts(*, rule_id: str, raw: Any) -> dict[str, Any] | None:
+    from .consultation_customer_projection import (
+        safe_consultation_customer_display_facts,
+        validate_published_consultation_facts,
+    )
+
+    # 会诊原生执行器已投影，只有旧内部形态需要转换。
+    facts = validate_published_consultation_facts(rule_id=rule_id, raw=raw)
+    return facts if facts is not None else safe_consultation_customer_display_facts(rule_id=rule_id, raw=raw)
+
+
+def _basic_display_facts(*, rule_id: str, raw: Any) -> dict[str, Any] | None:
+    from .basic_timeliness_customer_projection import (
+        safe_basic_timeliness_customer_display_facts,
+        validate_published_basic_timeliness_facts,
+    )
+
     normalized_rule_id = str(rule_id or "").strip().upper()
     if (
         not isinstance(raw, Mapping)
         or (
             normalized_rule_id != "LX0609-09-01-02"
-            and contains_private_identifier(raw)
+            and _contains_private_customer_fact_identifier(raw)
         )
     ):
         return None
     # 基础时限原生执行器已在 add_customer_fact 完成事实投影；Finalizer只
     # 校验已发布形态，避免二次舍入或删改临界时长。新增抢救内容规则保留
     # 其独立原子事实投影合同。
-    safe_facts = (
+    return (
         validate_published_basic_timeliness_facts(rule_id=normalized_rule_id, raw=raw)
         if normalized_rule_id != "LX0609-09-01-02"
         else safe_basic_timeliness_customer_display_facts(rule_id=normalized_rule_id, raw=raw)
     )
-    return (
-        safe_facts
-        if safe_facts is not None and not contains_private_identifier(safe_facts)
-        else None
-    )
+
+
+def validate_luxian_0609_executor_customer_display_facts(
+    *, rule_id: str, raw: Any
+) -> dict[str, Any] | None | NotImplementedType:
+    """接收执行器已验证的客户事实，拒绝任何内部文书标识。"""
+
+    if rule_id == "LX0609-03-01-05":
+        from .consultation_disposition_record import safe_disposition_display_facts
+        return safe_disposition_display_facts(raw)
+    if rule_id == "LX0609-05-01-04":
+        from .key_antimicrobial_catalog import safe_specimen_display_facts
+        return safe_specimen_display_facts(raw)
+
+    project = _executor_projector(rule_id)
+    if project is None:
+        return NotImplemented
+
+    safe_facts = project(rule_id=rule_id, raw=raw)
+    if safe_facts is None or _contains_private_customer_fact_identifier(safe_facts):
+        return None
+    return safe_facts
 
 
 def validate_luxian_0609_published_customer_display_facts(
@@ -893,43 +770,7 @@ def finalizer_owns_executor_customer_display_facts(rule_id: str) -> bool:
     facts 交给统一 Finalizer，避免继续持有会诊族的失败语义。
     """
 
-    from .consultation_customer_projection import is_consultation_customer_rule
-    from .exam_lab_result_mapping import is_exam_lab_customer_rule
-    from .transfusion_result_mapping import is_transfusion_customer_rule
-    from .surgery_gate_result_mapping import is_surgery_gate_customer_rule
-    from .surgery_document_result_mapping import is_surgery_document_customer_rule
-    from .surgery_mdt_result_mapping import is_surgery_mdt_customer_rule
-    from .course_quality_result_mapping import is_course_quality_customer_rule
-    from .tumor_pathology_result_mapping import is_tumor_pathology_customer_rule
-    from .difficult_case_result_mapping import is_difficult_case_customer_rule
-    from .death_document_result_mapping import is_death_document_customer_rule
-    from .discharge_result_mapping import is_discharge_customer_rule
-    from .critical_value_result_mapping import is_critical_value_customer_rule
-    from .continuity_result_mapping import is_continuity_customer_rule
-    from .basic_timeliness_customer_projection import is_basic_timeliness_customer_rule
-    from .antimicrobial_result_mapping import is_antimicrobial_customer_rule
-    from .postoperative_result_mapping import is_postoperative_customer_rule
-    from .surgery_presence_result_mapping import is_surgery_presence_customer_rule
-
-    return (
-        is_surgery_presence_customer_rule(rule_id)
-        or is_surgery_gate_customer_rule(rule_id)
-        or is_surgery_document_customer_rule(rule_id)
-        or is_surgery_mdt_customer_rule(rule_id)
-        or is_course_quality_customer_rule(rule_id)
-        or is_tumor_pathology_customer_rule(rule_id)
-        or is_difficult_case_customer_rule(rule_id)
-        or is_death_document_customer_rule(rule_id)
-        or is_discharge_customer_rule(rule_id)
-        or is_consultation_customer_rule(rule_id)
-        or is_exam_lab_customer_rule(rule_id)
-        or is_critical_value_customer_rule(rule_id)
-        or is_basic_timeliness_customer_rule(rule_id)
-        or is_antimicrobial_customer_rule(rule_id)
-        or is_postoperative_customer_rule(rule_id)
-        or is_transfusion_customer_rule(rule_id)
-        or is_continuity_customer_rule(rule_id)
-    )
+    return _executor_projector(rule_id) is not None
 
 
 def finalizer_requires_public_fact_ref_evidence(rule_id: str) -> bool:
@@ -1333,17 +1174,11 @@ def finalize_luxian_0609_reduced_customer_result(
     result = render_luxian_0609_customer_result(
         decision=decision,
         safe_customer_display_facts=safe_facts,
+        for_publication=True,
         trace_sink=trace_sink,
     )
     if safe_facts is not None:
         result["customer_display_facts"] = safe_facts
-        precise_findings = customer_finding_from_controlled_facts(
-            rule_id=rule_id,
-            facts=safe_facts,
-            status=result.get("status"),
-        )
-        if precise_findings:
-            result["findings"] = precise_findings
 
     if (
         raw_customer_display_facts is not None
@@ -1735,11 +1570,7 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
         default_customer_message = surgery_gap[1]
     if course_gap is not None:
         default_customer_message = course_gap[2]
-    if pathology_report_gap_fields is not None:
-        default_customer_message = customer_finding_from_controlled_facts(
-            rule_id=rule_id, facts=result.get("customer_display_facts")
-        )
-    if signature_gap_fields is not None:
+    if pathology_report_gap_fields is not None or signature_gap_fields is not None:
         default_customer_message = customer_finding_from_controlled_facts(
             rule_id=rule_id, facts=result.get("customer_display_facts")
         )
@@ -1789,14 +1620,6 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
     result["data_gap_details"] = completed_details
 
 
-def _is_compliant_for_status(status: str) -> bool | None:
-    if status == "compliant":
-        return True
-    if status == "non_compliant":
-        return False
-    return None
-
-
 def finalize_luxian_0609_canonical_result(
     result: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -1815,7 +1638,7 @@ def finalize_luxian_0609_canonical_result(
     finalized["rule_id"] = rule_id
     finalized["status"] = status
     finalized["result_status"] = status
-    finalized["is_compliant"] = _is_compliant_for_status(status)
+    finalized["is_compliant"] = compliance_flag(status)
 
     if status == "data_gap":
         _complete_data_gap_explanation(finalized)

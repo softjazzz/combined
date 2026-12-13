@@ -15,7 +15,7 @@ from ..luxian_0609_result_schema import (
     CUSTOMER_SCHEMA_VERSION,
     RULE_SET_VERSION,
 )
-from .decision_reducer import CustomerFinalState, ReducedRuleDecision
+from .decision_reducer import CustomerFinalState, ReducedRuleDecision, compliance_flag
 from .customer_remediation import (
     build_customer_remediation_suggestion,
 )
@@ -60,14 +60,6 @@ CUSTOMER_RESULT_KEYS = frozenset(
 )
 
 _SAFE_CODE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_STATUS_MAP = {
-    CustomerFinalState.COMPLIANT: "compliant",
-    CustomerFinalState.NON_COMPLIANT: "non_compliant",
-    CustomerFinalState.NOT_APPLICABLE: "not_applicable",
-    CustomerFinalState.DATA_GAP: "data_gap",
-    CustomerFinalState.TECHNICAL_ERROR: "technical_error",
-    CustomerFinalState.EVALUATION_UNKNOWN: "uncertain",
-}
 _CUSTOMER_MESSAGES = {
     CustomerFinalState.COMPLIANT: (
         "符合质控要求",
@@ -6111,13 +6103,24 @@ def render_luxian_0609_customer_result(
     decision: ReducedRuleDecision,
     safe_customer_display_facts: Mapping[str, Any] | None = None,
     trace_sink: SafeTraceSink | None = None,
+    for_publication: bool = False,
 ) -> dict[str, Any]:
     """从可信目录和 reducer 决策零构造 DTO，不接受任意展示字符串。"""
 
     if not isinstance(decision, ReducedRuleDecision):
         raise TypeError("decision must be ReducedRuleDecision")
     rule_name, rule_version, executor_key = _trusted_catalog_identity(decision.rule_id)
-    status = _STATUS_MAP[decision.final_state]
+    status = decision.final_state.customer_status
+    # 带状态的结论与只用于证据的短句可能不同，仅在本条渲染内复用同一输入。
+    phrases: dict[str | None, str] = {}
+
+    def fact_finding(for_status: str | None = None) -> str:
+        if for_status not in phrases:
+            phrases[for_status] = customer_finding_from_controlled_facts(
+                rule_id=decision.rule_id, facts=safe_customer_display_facts, status=for_status,
+            )
+        return phrases[for_status]
+
     findings, evidence, suggestion = _CUSTOMER_MESSAGES[decision.final_state]
     if decision.final_state is CustomerFinalState.COMPLIANT:
         findings = compliant_customer_finding(
@@ -6161,10 +6164,7 @@ def render_luxian_0609_customer_result(
         )
         rule_gap = _RULE_DATA_GAP_MESSAGES.get(decision.rule_id)
         pathology_report_gap = (
-            customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id,
-                facts=safe_customer_display_facts,
-            )
+            fact_finding()
             if decision.rule_id in {"LX0609-06-02-03", "LX0609-06-02-02"}
             else ""
         )
@@ -6247,7 +6247,7 @@ def render_luxian_0609_customer_result(
             and isinstance(safe_customer_display_facts, Mapping)
             and safe_customer_display_facts.get("verification_kind") == "uncertain_diagnosis_discussion_body_gap"
         ):
-            findings = customer_finding_from_controlled_facts(rule_id=decision.rule_id, facts=safe_customer_display_facts)
+            findings = fact_finding()
             evidence = "已读取疑难病例讨论资料行，但正文缺失或不可用，文书定位信息不能证明讨论内容完整。"
             suggestion = "请核对源系统的疑难病例讨论正文及同步情况，资料可用后重新评估；不应据此补写或倒签记录。"
             if safe_customer_display_facts.get("candidate_course_time_gap_count"):
@@ -6257,7 +6257,7 @@ def render_luxian_0609_customer_result(
             and isinstance(safe_customer_display_facts, Mapping)
             and safe_customer_display_facts.get("verification_kind") == "uncertain_diagnosis_course_time_gap"
         ):
-            findings = customer_finding_from_controlled_facts(rule_id=decision.rule_id, facts=safe_customer_display_facts)
+            findings = fact_finding()
             evidence = "已读取候选病程，但权威记录时间缺失或不可解析，不能据此确认入院七天适用条件。"
             suggestion = "请核对源系统的病程权威记录时间及同步情况后重新评估；不应据此补写或倒签记录。"
         elif (
@@ -6279,9 +6279,7 @@ def render_luxian_0609_customer_result(
             and safe_customer_display_facts.get("failure_kind")
             in {"rescue_evidence_conflict", "rescue_evidence_insufficient"}
         ):
-            findings = customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id, facts=safe_customer_display_facts
-            )
+            findings = fact_finding()
             if safe_customer_display_facts.get("failure_kind") == "rescue_evidence_conflict":
                 evidence = (
                     findings
@@ -6307,10 +6305,7 @@ def render_luxian_0609_customer_result(
             and isinstance(safe_customer_display_facts, Mapping)
             and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
         ):
-            controlled_finding = customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id,
-                facts=safe_customer_display_facts,
-            )
+            controlled_finding = fact_finding()
             if controlled_finding:
                 findings = controlled_finding
             basis_text = _discharge_course_judgment_basis(safe_customer_display_facts)
@@ -6330,11 +6325,7 @@ def render_luxian_0609_customer_result(
                 rule_finding, evidence, suggestion = rule_gap
                 findings = f"{findings}；{rule_finding}"
         elif decision.rule_id == "LX0609-06-04-01":
-            controlled_finding = customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id,
-                facts=safe_customer_display_facts,
-                status=status,
-            )
+            controlled_finding = fact_finding(status)
             if decision.reason_code == "linkage_unresolved":
                 findings = controlled_finding or "已检出超出 6 小时的危急值处置记录，首次有效处置时间未确认，本次材料中未见 6 小时内的处置记录，请复核。"
                 evidence = "已核对危急值报告及本次材料中的处置记录；已检出超出 6 小时的处置记录，但未见明确首次有效处置声明，且本次材料中未见 6 小时内的处置记录，暂不判定为超时处置。"
@@ -6378,10 +6369,7 @@ def render_luxian_0609_customer_result(
             (findings, evidence, suggestion),
         )
         if decision.rule_id == "LX0609-03-01-04":
-            controlled_finding = customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id,
-                facts=safe_customer_display_facts,
-            )
+            controlled_finding = fact_finding()
             if controlled_finding:
                 findings = controlled_finding
                 evidence = controlled_finding
@@ -6399,10 +6387,7 @@ def render_luxian_0609_customer_result(
             and isinstance(safe_customer_display_facts, Mapping)
             and safe_customer_display_facts.get("verification_kind") == "discharge_course_content"
         ):
-            controlled_finding = customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id,
-                facts=safe_customer_display_facts,
-            )
+            controlled_finding = fact_finding()
             if controlled_finding:
                 findings = controlled_finding
             basis_text = _discharge_course_judgment_basis(safe_customer_display_facts)
@@ -6451,11 +6436,7 @@ def render_luxian_0609_customer_result(
                 findings = "已找到同台术前讨论记录，但术者未参加"
                 evidence = "已确认实施手术并找到同台术前讨论记录，核实同台文书未见以紧急抢救生命为目的的依据，但术者未在讨论参加人员中。"
         if decision.rule_id == "LX0609-06-04-01":
-            controlled_finding = customer_finding_from_controlled_facts(
-                rule_id=decision.rule_id,
-                facts=safe_customer_display_facts,
-                status=status,
-            )
+            controlled_finding = fact_finding(status)
             if controlled_finding:
                 findings = controlled_finding
                 evidence = "已核对带 PL/PH 标志的危急值报告及明确首次有效处置时间，实际处置间隔超过 6 小时时限。"
@@ -6529,12 +6510,7 @@ def render_luxian_0609_customer_result(
                 }
             )
             or transfer_association_gap is not None
-            or exam_lab_data_gap_customer_message(
-                rule_id=decision.rule_id,
-                reason_code=decision.reason_code,
-                facts=safe_customer_display_facts,
-            )
-            is not None
+            or exam_lab_gap is not None
             or (decision.rule_id, decision.reason_code) in _ANTIMICROBIAL_GAP_MESSAGES
             or (decision.rule_id, decision.reason_code) in {
                 ("LX0609-04-02-07", "authoritative_time_missing"),
@@ -6611,15 +6587,12 @@ def render_luxian_0609_customer_result(
         and safe_customer_display_facts.get("mdt_assessment_basis") == "discuss_staff"
     ):
         suggestion = "请核对实际参会情况，在术前讨论参与人员字段中如实记录人员及所属科室；不得编造参会人员或倒签。"
-    if decision.final_state in {
-        CustomerFinalState.COMPLIANT,
-        CustomerFinalState.NOT_APPLICABLE,
-    }:
-        is_compliant: bool | None = True
-    elif decision.final_state is CustomerFinalState.NON_COMPLIANT:
-        is_compliant = False
-    else:
-        is_compliant = None
+    if for_publication and safe_customer_display_facts is not None:
+        # 受控事实的展示优先级只在此处处理，定稿与保存不再覆写 findings。
+        findings = fact_finding(status) or findings
+
+    # 独立渲染接口沿用历史约定。正式发布的三值字段以保存合同为准。
+    is_compliant = True if status == "not_applicable" and not for_publication else compliance_flag(status)
 
     result = {
         "rule_id": decision.rule_id,
