@@ -4157,7 +4157,25 @@ async def test_039_privacy_context_error_returns_privacy_guard_blocked_without_c
     assert reduced.final_state.value == "technical_error"
     assert reduced.reason_code == "privacy_guard_blocked"
     assert finalized["status"] == "technical_error"
+    assert finalized["reason_code"] == "privacy_guard_blocked"
+    assert "患者休克危重" not in repr(finalized)
     assert execution.llm_call_count == 0
+
+
+def test_privacy_provider_error_omits_even_unlabelled_excerpts_without_mutating_raw_rows():
+    from app.services.luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
+    from app.services.luxian_0609.customer_evidence_enrichment import redact_evidence_excerpt, redact_evidence_text
+
+    def unavailable():
+        raise RuntimeError("identity lookup failed")
+
+    raw = {"source_ref": "src_synthetic", "evidence_excerpt": "合成无标签正文", "excerpt_kind": "文书级依据"}
+    with luxian_0609_case_identity_scope(
+        case_coordinates=("INST-01", "PAT-01", "VIS-01"), identity_provider=unavailable,
+    ):
+        assert redact_evidence_excerpt(raw) == {"source_ref": "src_synthetic"}
+        assert redact_evidence_text(raw["evidence_excerpt"]) == ""
+    assert raw["evidence_excerpt"] == "合成无标签正文"
 
 
 @pytest.mark.asyncio

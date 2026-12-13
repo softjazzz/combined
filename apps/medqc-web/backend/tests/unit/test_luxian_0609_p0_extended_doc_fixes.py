@@ -258,12 +258,14 @@ async def test_p0_1_unrelated_routine_course_does_not_mask_genuine_missing_handl
         "evaluation_context.horizon": ({"horizon_date": "2026-05-02", "horizon_datetime": "2026-05-02 10:00:00", "basis": "evaluation_as_of"},),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
+    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == ["unhandled"]
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
 
 
 @pytest.mark.asyncio
-async def test_p0_1_overdue_course_crisis_note_fails_6h_timeliness_but_satisfies_presence():
+async def test_p0_1_late_course_note_without_first_time_only_proves_presence():
     rows = {
         "labtest_master": ({"test_id": "t-k", "labtest_subject": "电解质"},),
         "labtest_item_report": (
@@ -278,10 +280,21 @@ async def test_p0_1_overdue_course_crisis_note_fails_6h_timeliness_but_satisfies
         "evaluation_context.horizon": ({"horizon_date": "2026-05-02", "horizon_datetime": "2026-05-02 10:00:00", "basis": "evaluation_as_of"},),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
-    assert finals["LX0609-06-04-01"]["reason_code"] == "threshold_exceeded"
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "linkage_unresolved")
+    event, = timing["customer_display_facts"]["event_results"]
+    assert (event["outcome"], event["interval_hours"]) == ("late_disposition_unconfirmed", 8.0)
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["reason_code"] == "requirement_satisfied"
+
+    # 同样是 8 小时，增加同次检验的明确首次时间才足以确认超时。
+    confirmed = dict(rows, crisis_value_record=(
+        {"document_id": "cv-first", "test_id": "t-k", "first_disposition_time": "2026-05-01 16:00:00"},
+    ))
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), confirmed)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("non_compliant", "threshold_exceeded")
+    assert finals["LX0609-06-04-02"]["status"] == "compliant"
 
 
 @pytest.mark.asyncio

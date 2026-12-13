@@ -18,6 +18,11 @@ from .evidence_material import build_material_document_refs
 from .source_evidence_reader import canonical_source_evidence
 from .imaging_report_scope import is_guidance_only_imaging_rows
 from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_report_identity import (
+    IMAGING_PATTERN, imaging_link_conflict, is_imaging_supply,
+    report_groups, report_status_blocks_release,
+)
+from ..material_review_poc import material_review_active
 from .basic_timeliness_facts import AdmissionAnchorState, extract_admission_anchor
 from .exam_lab_course_time import (
     course_restates_event_result,
@@ -41,10 +46,6 @@ _ALLOWED_SEMANTIC = frozenset({"present", "absent", "unknown"})
 _ALLOWED_POSITIVE = frozenset({"positive", "negative", "not_relevant", "unknown"})
 _PARSE_FAILURE_KINDS = frozenset(
     {"not_json", "json_decode", "schema_version", "scope", "value", "evidence_ref"}
-)
-_IMAGING_CANDIDATE_PATTERN = re.compile(
-    r"(?<![A-Z])(?:CT|MRI)(?![A-Z])|计算机断层|磁共振",
-    flags=re.IGNORECASE,
 )
 _CULTURE_CANDIDATE_PATTERN = re.compile(r"培养|药敏")
 _EXPLICIT_NON_TARGET_EXAM_PATTERN = re.compile(
@@ -645,7 +646,10 @@ def _event_identity(family: str, row: Mapping[str, Any], index: int) -> str:
     for field in fields:
         value = _clean(row.get(field))
         if value:
-            return f"business:{value}"
+            return f"business:{field}:{value}" if material_review_active() else f"business:{value}"
+    if material_review_active():
+        # 时间相同不能建立跨表归属，尤其是同日多检查、同分钟多份报告。
+        return f"unbound:{index}"
     report_time = _clean(row.get("report_time") or row.get("report_datetime"))
     if report_time:
         return f"report_time:{report_time}"
@@ -727,7 +731,7 @@ def build_exam_lab_text_projection(
                 continue
             family = "exam" if source_key.startswith("exam") else "culture"
             candidate_pattern = (
-                _IMAGING_CANDIDATE_PATTERN
+                IMAGING_PATTERN
                 if family == "exam"
                 else _CULTURE_CANDIDATE_PATTERN
             )
@@ -745,6 +749,8 @@ def build_exam_lab_text_projection(
             candidate_identity = identity_text or _clean(row.get("performed_dept"))
             candidate_text = candidate_identity if family == "exam" else text
             is_target_candidate = bool(candidate_pattern.search(candidate_text))
+            if family == "exam" and is_imaging_supply(candidate_text):
+                continue
             if (
                 family == "exam"
                 and source_key == "exam_item_report"
@@ -778,6 +784,15 @@ def build_exam_lab_text_projection(
             )
             for row in rows
         )
+        if material_review_active() and target_confirmed:
+            if family == "exam":
+                masters = tuple((ref, row) for row, ref in pairs if non_course_entries[ref][1] == "exam_master")
+                reports = tuple((ref, row) for row, ref in pairs if non_course_entries[ref][1] == "exam_item_report")
+                identity_conflict = (
+                    identity_conflict or imaging_link_conflict(masters, reports) or len(report_groups(reports)) > 1
+                )
+            if any(report_status_blocks_release(row) for row in rows):
+                conflicts.add("report_not_final")
         if identity_conflict:
             # 同一业务键的主从身份互相否定，不能把合并后的行当作确定 CT/MRI。
             # 沿用既有事件关联冲突合同，让正式执行入口在模型调用前返回资料不足。
@@ -1093,7 +1108,7 @@ def build_exam_lab_text_projection(
 
         # 一个已绑定事件旁的无业务键主行仍可唯一归属；存在多个已绑定事件时
         # 无键行无法安全分配，单独形成关联冲突事件并失败关闭。
-        if unbound and len(groups) == 1:
+        if unbound and len(groups) == 1 and not material_review_active():
             next(iter(groups.values())).extend(unbound)
             unbound = []
 
@@ -1108,7 +1123,7 @@ def build_exam_lab_text_projection(
                     family,
                     unbound,
                     target_confirmed=True,
-                    extra_conflicts=("event_binding",) if len(unbound) > 1 else (),
+                    extra_conflicts=("event_binding",) if len(unbound) > 1 or groups else (),
                 ),
             ))
         return tuple(

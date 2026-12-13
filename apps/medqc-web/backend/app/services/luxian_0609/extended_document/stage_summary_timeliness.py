@@ -7,6 +7,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from ...material_review_poc import material_review_active
+from ..affirmative_applicability_evidence import affirmative_row_validity_issue
 from ..basic_timeliness_facts import (
     AdmissionAnchorState,
     extract_admission_anchor,
@@ -71,6 +72,25 @@ def evaluate_stage_summary_timeliness(
     if anchor.state is not AdmissionAnchorState.EXACT:
         return _gap("authoritative_time_missing")
     start = anchor.anchor_time
+    if material_review_active():
+        # 按来源优先级选择锚点，但不能用作废登记或互相矛盾的入院时间证明短住院。
+        for source, rows in (("inpat_registration", registration_rows), ("admission_record", admission_rows)):
+            for row in rows:
+                values = [row[key] for key in ("admission_datetime", "admission_time")
+                          if row.get(key) is not None and str(row[key]).strip()]
+                if not values:
+                    continue
+                issue = affirmative_row_validity_issue(row, source_key=source)
+                if issue == "truncated":
+                    return _gap("source_truncated")
+                if issue or document_validity_issue(row):
+                    return _gap("required_field_missing")
+                for value in values:
+                    time = parse_authoritative_datetime(value)
+                    if time is None:
+                        return _gap("authoritative_time_missing")
+                    if time != start:
+                        return _gap("authoritative_time_conflict")
     if len(horizon_rows) != 1:
         return _gap("authoritative_time_missing" if not horizon_rows else "authoritative_time_conflict")
     horizon = horizon_rows[0]
@@ -104,7 +124,7 @@ def evaluate_stage_summary_timeliness(
     events: list[tuple[datetime, str, str]] = []
     consumed: dict[tuple[datetime, str, str], Mapping[str, Any]] = {}
     # 即便按最晚可能终点仍不满一个周期，不需要小结、交接班或转科表。
-    short_stay = upper - start <= _PERIOD
+    short_stay = material_review_active() and upper - start <= _PERIOD
     # 已见独立替代记录可以证明周期达标。读取失败不能反推本周期缺小结。
     if document_error and not short_stay and not (
         material_review_active() and document_error == "source_unavailable"
@@ -169,10 +189,15 @@ def evaluate_stage_summary_timeliness(
         "substitute_times": [clock.isoformat(sep=" ") for clock, source, _ in events if source != "summary_record"],
         "overdue_deadlines": [clock.isoformat(sep=" ") for clock in missed],
     }
+    if material_review_active() and status == "non_compliant":
+        # 本次未见不能对外发布为已缺失的周期，仍保留已见替代记录的证据绑定。
+        status = "data_gap"
     return StageSummaryOutcome(status, {
+        "data_gap": "candidate_scope_incomplete",
         "compliant": "requirement_satisfied", "non_compliant": "required_document_missing",
         "not_applicable": "trigger_absent_complete",
-    }[status], facts, tuple({"source_type": source, "source_document_id": document_id}
+    }[status], None if status == "data_gap" else facts,
+        tuple({"source_type": source, "source_document_id": document_id}
                            for _, source, document_id in events),
         tuple((event[1], consumed[event]) for event in events),
         anchor_source=anchor.source_key or "")

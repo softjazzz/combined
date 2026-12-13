@@ -108,6 +108,23 @@ _EXTENDED_EXTRA_TEST_FILES = (
     "tests/unit/test_qc_diagnostic_session_redaction.py",
     # 实时回写依赖失败项保留及最新轮读取，使用隔离SQLite验证，不访问业务库。
     "tests/unit/test_qc_partial_failure_persistence.py",
+    # 本次材料判定、角色隔离与 52 条规则读回。仅使用合成材料和模型替身。
+    "tests/unit/test_critical_value_material_events.py",
+    "tests/unit/test_discharge_observed_material.py",
+    "tests/unit/test_lx0609_affirmative_applicability_capture_chain.py",
+    "tests/unit/test_lx0609_affirmative_applicability_remediation.py",
+    "tests/unit/test_lx0609_course_observed_material.py",
+    "tests/unit/test_lx0609_evidence_first_060103.py",
+    "tests/unit/test_lx0609_evidence_first_060401.py",
+    "tests/unit/test_material_driven_continuity.py",
+    "tests/unit/test_material_execution_entry.py",
+    "tests/unit/test_material_release_52_end_to_end.py",
+    "tests/unit/test_material_release_decision_contract.py",
+    "tests/unit/test_pr187_real_db_dual_role_end_to_end.py",
+    "tests/unit/test_qc_material_exam_verdict.py",
+    "tests/unit/test_qc_material_surgery.py",
+    "tests/unit/test_qc_poc_material_to_verdict.py",
+    "tests/unit/test_qc_result_role_projection.py",
 )
 _EXTENDED_EXTRA_TEST_GLOBS = ("test_n10_*.py", "test_qc_llm_client*.py")
 

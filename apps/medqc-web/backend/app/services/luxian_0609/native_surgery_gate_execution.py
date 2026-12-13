@@ -43,7 +43,12 @@ from .source_evidence_reader import (
     read_luxian_0609_native_source_rows,
     read_luxian_0609_runtime_source_rows,
 )
-from .surgery_applicability import resolve_surgery_applicability, surgery_document_issue, surgery_performance_issue
+from .positive_evidence_admission import row_has_substantive_clinical_fields
+from .surgery_applicability import (
+    resolve_surgery_applicability,
+    surgery_document_issues,
+    surgery_performance_issue,
+)
 from .surgery_event_association import group_surgery_rows_by_start
 from .surgery_record_coverage import definitely_uncovered_surgery_rows, surgery_event_time
 from .prophylactic_antimicrobial_duration import (
@@ -1105,10 +1110,15 @@ def _typed_003_decision(
     except EvidenceMaterialUnavailable:
         return decision("technical_error", "snapshot_mismatch")
 
-    # 有正式记录时只用原始记录及用于台次核对的麻醉记录。申请、医嘱和截止日仅用于无记录分支。
-    support_keys = ("anesthesia_record",) if surgery_rows else source_keys[1:]
-    if observed and surgery_rows and (issue := surgery_document_issue(surgery_rows)):
-        return decision("data_gap", issue)
+    # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
+    if observed and not surgery_rows:
+        return decision("data_gap", "source_empty")
+    if observed:
+        # 仅在唯一文书缺结束时点时，才尝试同台麻醉记录的结构化手术起止时间。
+        need_end = len(surgery_rows) == 1 and _timeliness_surgery_end("surgery_record", surgery_rows[0]) == (None, "")
+        support_keys = ("anesthesia_record",) if need_end else ()
+    else:
+        support_keys = source_keys[1:]
     support_rows: dict[str, tuple[Mapping[str, Any], ...]] = {}
     for source_key in support_keys:
         if observations[source_key].query_state.value == "error":
@@ -1128,8 +1138,6 @@ def _typed_003_decision(
             return decision("technical_error", "snapshot_mismatch")
 
     if not surgery_rows:
-        if observed:
-            return decision("data_gap", "source_empty")
         # 唯一原始麻醉记录明确记载本次手术起止时间时，继续核对缺记录的
         # 24 小时时限。缺失型结论保留全部来源完整性引用，不走独立阳性豁免。
         anesthesia_rows = support_rows["anesthesia_record"]
@@ -1236,13 +1244,28 @@ def _typed_003_decision(
     fallback_resolved = False
     explicit_end_issue = False
     conflicting_end_fields = False
+    def late_submission_only(row: Mapping[str, Any], interval: timedelta) -> bool:
+        # 提交时间可证及时提交，晚提交却无法排除已及时书写后补交。
+        return observed and interval > timedelta(hours=24) and not any(
+            _clean(row.get(key)) for key in ("record_time", "record_datetime")
+        )
+
     observed_issue = ""
-    for row in surgery_rows:
-        if observed and (issue := surgery_performance_issue(row)):
-            # 一台存疑不能抹去另一份独立可证的超时，亦不能为整组推导合规。
-            observed_issue = observed_issue or issue
-            incomplete_performed_row = True
-            continue
+    issues = surgery_document_issues(surgery_rows) if observed else ()
+    event_results: list[dict[str, Any]] = []
+    for index, row in enumerate(surgery_rows):
+        if observed:
+            event = {"record_index": index + 1, "outcome": "unresolved", "reason_code": "authoritative_time_missing"}
+            event_results.append(event)
+            issue = issues[index] or surgery_performance_issue(row)
+            if not issue and not row_has_substantive_clinical_fields(row, ("record_content", "surgery_process")):
+                issue = "required_field_missing"
+            if issue:
+                event["reason_code"] = issue
+                # 一台存疑不能抹去另一份独立可证的超时，亦不能为整组推导合规。
+                observed_issue = observed_issue or issue
+                incomplete_performed_row = True
+                continue
         surgery_end_time, end_issue = _timeliness_surgery_end("surgery_record", row)
         record_time = _authoritative_record_time(authoritative_document_time_value(row))
         if end_issue:
@@ -1264,7 +1287,13 @@ def _typed_003_decision(
             continue
         interval = record_time - surgery_end_time
         if interval.total_seconds() < 0:
+            if observed:
+                event["reason_code"] = "authoritative_time_conflict"
             time_conflict = True
+            incomplete_performed_row = True
+            continue
+        if late_submission_only(row, interval):
+            observed_issue = observed_issue or "authoritative_time_missing"
             incomplete_performed_row = True
             continue
         document_id = str(row.get("document_id") or "").strip() or None
@@ -1274,6 +1303,14 @@ def _typed_003_decision(
             source_key="surgery_record",
             selected_row=row,
         )
+        if observed:
+            if not document_ref:
+                event["reason_code"] = "association_failed"
+                observed_issue = observed_issue or "association_failed"
+                incomplete_performed_row = True
+                continue
+            event["outcome"] = "overdue" if interval > timedelta(hours=24) else "timely"
+            event.pop("reason_code")
         intervals.append(
             (
                 interval,
@@ -1288,11 +1325,22 @@ def _typed_003_decision(
     # 源合同已将 anesthesia_record 列为 003 的判定资料。只有唯一手术记录
     # 与唯一麻醉记录的结构化/明确标注开始时间完全相同时，才允许用麻醉记录
     # 中明确标注的手术结束时间补齐锚点，避免跨手术串用。
-    anesthesia_rows = support_rows["anesthesia_record"]
+    anesthesia_rows = support_rows.get("anesthesia_record", ())
     anesthesia_association_failed = False
+    # 旧合同允许从麻醉正文关键词推断实施及补齐结束时间，材料路径不做该推断。
     if not observed_issue and not intervals and not explicit_end_issue and len(surgery_rows) == len(anesthesia_rows) == 1:
         surgery_begin_time = _authoritative_surgery_begin_time(surgery_rows[0])
-        anesthesia_begin_time, anesthesia_end_time, anesthesia_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
+        if observed:
+            anesthesia_row = anesthesia_rows[0]
+            if issue := surgery_document_issues(anesthesia_rows)[0]:
+                return decision("data_gap", issue)
+            anesthesia_begin_time = _authoritative_record_time(anesthesia_row.get("surgery_begin_datetime"))
+            anesthesia_end_time = _authoritative_record_time(anesthesia_row.get("surgery_end_datetime"))
+            if anesthesia_begin_time and anesthesia_end_time and anesthesia_begin_time > anesthesia_end_time:
+                return decision("data_gap", "authoritative_time_conflict")
+            anesthesia_issue = ""
+        else:
+            anesthesia_begin_time, anesthesia_end_time, anesthesia_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
         if anesthesia_issue == "authoritative_time_conflict":
             conflict_refs = tuple(
                 _material_document_ref_for_row(
@@ -1318,6 +1366,8 @@ def _typed_003_decision(
             and record_time is not None
         ):
             interval = record_time - anesthesia_end_time
+            if late_submission_only(surgery_rows[0], interval):
+                return decision("data_gap", "authoritative_time_missing")
             if interval.total_seconds() >= 0:
                 surgery_ref = _material_document_ref_for_row(
                     materials=materials,
@@ -1379,6 +1429,11 @@ def _typed_003_decision(
         }
         if source_document_id:
             display_facts["source_document_id"] = source_document_id
+        if len(event_results) > 1:
+            display_facts["event_results"] = event_results
+            document_refs = tuple(
+                ref for entry in intervals if entry[0] > timedelta(hours=24) for ref in entry[4]
+            )
         return decision(
             "non_compliant",
             "threshold_exceeded",
@@ -1386,12 +1441,19 @@ def _typed_003_decision(
             document_refs,
             positive_document_refs=document_refs,
         )
+    if len(event_results) > 1 and incomplete_performed_row:
+        reason = next(event["reason_code"] for event in event_results if event["outcome"] == "unresolved")
+        return decision("data_gap", reason, {
+            "failure_kind": "surgery_timeliness_data_gap", "gap_reason": reason,
+            "missing_fields": [], "event_results": event_results,
+        })
     if observed_issue:
         return decision("data_gap", observed_issue)
     if intervals and (not incomplete_performed_row or fallback_resolved):
         # 麻醉原文须通过既有实施协议；同一开始时刻只算一个已确认事件。
         confirmed_events: dict[datetime, datetime] = {}
-        for row in anesthesia_rows:
+        historical_anesthesia_rows = () if observed else anesthesia_rows
+        for row in historical_anesthesia_rows:
             begin, end, issue = _confirmed_anesthesia_surgery_times(row)
             if not issue and begin is not None and end is not None:
                 confirmed_events[begin] = max(end, confirmed_events.get(begin, end))
@@ -1457,6 +1519,9 @@ def _typed_003_decision(
         }
         if source_document_id:
             display_facts["source_document_id"] = source_document_id
+        if len(event_results) > 1:
+            display_facts["event_results"] = event_results
+            document_refs = tuple(ref for entry in intervals for ref in entry[4])
         # 仅绑定核对过的正式文书和用于补充时点或核对台次的麻醉资料。
         confirmed_source_refs = tuple(
             observations[key].snapshot_ref.removeprefix("sha256:")

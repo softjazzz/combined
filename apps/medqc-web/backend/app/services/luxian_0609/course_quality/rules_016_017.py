@@ -10,6 +10,7 @@ import heapq
 import re
 from typing import Any, Mapping, Protocol
 
+from ...material_review_poc import material_review_active
 from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import (
     ApplicabilityState,
@@ -92,11 +93,6 @@ _RULE_016_UNRESOLVED_HEADING = re.compile(
     r"[ \t]*(?=[\r\n]|$)"
     r"|(?:^|[\r\n])[ \t]*[\u4e00-\u9fff]{2,12}[ \t]*(?=[\r\n]+[ \t]*\S)"
 )
-def _is_rule_016_placeholder_section(value: str) -> bool:
-    """统一识别 016 结构化栏目与正文提取栏目的模板提示、字段标签与非临床占位内容。"""
-    return is_template_or_non_clinical_text(value)
-
-
 def _first_course_body_text(row: Mapping[str, Any]) -> str:
     """只返回首次病程实质正文，不把界面预览当作正文。"""
 
@@ -206,7 +202,8 @@ def _rule_016_frozen_sections(
         ("first_course_record", "case_characteristic", "病例特点", _first_course_body_text),
     ):
         scope_status = (materials.scope(source_key) or {}).get("status")
-        if scope_status not in {"available", "body_empty"}:
+        unlabelled = scope_status is None and material_review_active()
+        if not unlabelled and scope_status not in {"available", "body_empty"}:
             return None
         pairs = materials.document_rows(source_key, snapshot=snapshot)
         if len(pairs) != 1:
@@ -228,14 +225,14 @@ def _rule_016_frozen_sections(
                     row.get("record_content"), additional_headings=additional_headings,
                 ) if heading == label
             ]
-            if scope_status != "available" or len(sections) != 1:
+            if (not unlabelled and scope_status != "available") or len(sections) != 1:
                 return None
             value = sections[0]
             if (
                 document_content_integrity_issue(row, texts=(value,), uses_full_body=True)
                 or not substantive_body({field: value})
                 or _RULE_016_UNRESOLVED_HEADING.search(value)
-                or _is_rule_016_placeholder_section(value)
+                or is_template_or_non_clinical_text(value)
             ):
                 return None
         elif (
@@ -243,7 +240,7 @@ def _rule_016_frozen_sections(
                 row, texts=(value,), uses_full_body=False, field_name=field
             )
             or not substantive_body({field: value})
-            or _is_rule_016_placeholder_section(value)
+            or is_template_or_non_clinical_text(value)
         ):
             return None
         refs.append(ref)
@@ -262,7 +259,7 @@ def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
         text
         for row in admission_rows
         if (text := _clean(row.get("history_of_present_illness")))
-        and not _is_rule_016_placeholder_section(text)
+        and not is_template_or_non_clinical_text(text)
         and not document_content_integrity_issue(
             row, texts=(text,), uses_full_body=False, field_name="history_of_present_illness"
         )
@@ -271,7 +268,7 @@ def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
         text
         for row in first_course_rows
         if (text := _clean(row.get("case_characteristic")))
-        and not _is_rule_016_placeholder_section(text)
+        and not is_template_or_non_clinical_text(text)
         and not document_content_integrity_issue(
             row, texts=(text,), uses_full_body=False, field_name="case_characteristic"
         )
@@ -401,6 +398,8 @@ def _assess_copy(
     seen_document_ids: set[str] = set()
     missing_time_count = 0
     for source_key, row, content in rows:
+        if document_validity_issue(row) or document_content_integrity_issue(row, texts=(content,)):
+            continue
         if _clean(row.get("document_title")) == "长期医嘱":
             continue
         normalized = _normalized_for_similarity(content)

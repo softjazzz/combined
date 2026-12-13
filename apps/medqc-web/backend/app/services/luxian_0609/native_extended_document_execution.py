@@ -1306,6 +1306,8 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-03-01":
+                from ..material_review_poc import material_review_active
+
                 # 院方口径（2026-10-11）：有创操作目录为院方目录中的治疗性操作与介入治疗
                 # 共 92 项。运行病历只看医嘱（模型把不规范的医嘱名称归入目录）；终末质控
                 # 以原始医嘱及文书记载核对；不以首页编码触发。
@@ -1316,6 +1318,8 @@ async def _execute_extended_document_group(
                 order_rows = _invasive_candidate_order_rows(nondrug_order_rows)
                 if nondrug_order_error:
                     final_state, reason_code = "data_gap", nondrug_order_error
+                elif material_review_active() and not nondrug_order_rows:
+                    final_state, reason_code = "data_gap", "source_empty"
                 else:
                     mapping = await map_orders_to_invasive_catalog(
                         [row.get("order_name") for row in order_rows], llm_client,
@@ -1393,6 +1397,8 @@ async def _execute_extended_document_group(
                             final_state, reason_code = "data_gap", "authoritative_time_conflict"
                         else:
                             final_state, reason_code = "not_applicable", "evaluation_window_not_mature"
+                    elif missing and material_review_active():
+                        final_state, reason_code = "data_gap", "candidate_scope_incomplete"
                     elif missing and not all(evidence_materials.permits_absence(source) for source in (
                         "first_course_record", "daily_course_record", "senior_course_record",
                         "postsurg_firstcourse_record", "surgery_record",

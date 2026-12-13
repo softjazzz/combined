@@ -15,6 +15,8 @@ from ..llm_prompt_privacy import (
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..course_row_material import course_row_has_material
+from ...material_review_poc import material_review_active
+from ..positive_evidence_admission import usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..decision_model import (
     ApplicabilityState,
@@ -719,6 +721,12 @@ def _rule_008_009_decision(
         if starts_after_horizon:
             # 未来窗口仍校验读取结果；终点前的病程内容不参与裁决。
             continue
+        rows, issue = usable_documents(rows)
+        if issue and not rows:
+            return decision(
+                applicability=ApplicabilityState.APPLICABLE, evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN, reason_code=issue, refs=refs, confidence=None,
+            )
         for row in rows:
             document_ref = course_document_refs.get(id(row))
             parsed_date = natural_date(
@@ -758,6 +766,10 @@ def _rule_008_009_decision(
                 if document_ref:
                     timed_record_points.append((parsed_date, document_ref))
 
+    # 日常病程与查房记录共同补足病程。只见前后两条，不能断言中间未记录。
+    complete_records = not material_review_active() and all(
+        materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES
+    )
     timed_record_dates = {item[0] for item in timed_record_points}
     refs.update(document_ref for _record_date, document_ref in timed_record_points)
     ordered_dates = sorted(timed_record_dates)
@@ -788,7 +800,7 @@ def _rule_008_009_decision(
             )
         exceeded_interval = next(iter(interval_candidates), None)
         interval_exceeded = exceeded_interval is not None
-        if interval_exceeded and not materials.permits_absence("daily_course_record"):
+        if interval_exceeded and not complete_records:
             return decision(applicability=ApplicabilityState.APPLICABLE,
                             evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
                             reason_code="source_readiness_unproven", refs=refs, confidence=None)
@@ -864,7 +876,7 @@ def _rule_008_009_decision(
     pending_dates.difference_update(expected_dates)
     expected_dates.update(pending_dates.intersection(timed_record_dates))
     missing_dates = tuple(sorted(expected_dates.difference(timed_record_dates)))
-    if missing_dates and not materials.permits_absence("daily_course_record"):
+    if missing_dates and not complete_records:
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
                         reason_code="source_readiness_unproven", refs=refs, confidence=None)
@@ -1308,6 +1320,7 @@ def _rule_009_semantic_context(
             )
         except Exception:
             return "", False, False, {}, {}, {}, {}, evaluation_horizon
+        rows, _ = usable_documents(rows)
         for index, row in enumerate(rows):
             record_time = parse_authoritative_datetime(authoritative_document_time_value(row))
             if record_time is not None and horizon_datetime is not None and record_time > horizon_datetime:

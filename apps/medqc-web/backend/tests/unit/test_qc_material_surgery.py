@@ -39,7 +39,7 @@ def rows():
     }
 
 
-async def evaluate(rule, data, *, protocol=True, errors=(), unavailable=(), truncated=()):
+async def evaluate(rule, data, *, protocol=True, errors=(), unavailable=(), truncated=(), saved_text=None):
     scopes = {}
 
     def read(**kwargs):
@@ -88,6 +88,17 @@ async def evaluate(rule, data, *, protocol=True, errors=(), unavailable=(), trun
         if result["status"] != "technical_error":
             saved = envelope_item_from_rule_result(result, hmac_key="offline-only")
             assert saved["status"] == result["status"]
+            if saved_text:
+                assert saved_text in str(saved)
+            if rule == TIME and len(data.get("surgery_record", ())) > 1:
+                from app.services.luxian_0609.customer_renderer import project_saved_item_for_role
+                events = saved["customer_display_facts"]["event_results"]
+                assert len(events) == len(data["surgery_record"])
+                if result["status"] == "non_compliant":
+                    doctor = project_saved_item_for_role(saved, role="doctor")
+                    assert "unresolved" not in str(doctor)
+                    assert "overdue" in str(doctor)
+                    assert "unresolved" in str(project_saved_item_for_role(saved, role="admin"))
         return result["status"], result["reason_code"]
 
 
@@ -135,7 +146,10 @@ async def test_target_absence_does_not_indict_doctor(rule, target, protocol):
 async def test_time_uses_own_end_not_optional_application(record_time, expected):
     data = rows()
     data["surgery_record"][0]["record_time"] = record_time
-    assert (await evaluate(TIME, data, errors=("surgery_application",)))[0] == expected
+    assert (await evaluate(
+        TIME, data, errors=("surgery_application",),
+        saved_text="超过 24 小时要求1秒" if expected == "non_compliant" else None,
+    ))[0] == expected
 
 
 async def test_anesthesia_conflicting_surgery_start():
@@ -183,3 +197,71 @@ async def test_independent_late_record_is_not_lost_to_uncertain_time_on_other_pr
     data["surgery_record"][0]["record_time"] = "2026-06-02 11:00:00"
     data["surgery_record"].append({"document_id": "S2", "surgery_name": "合成其他手术"})
     assert (await evaluate(TIME, data))[0] == "non_compliant"
+
+
+@pytest.mark.parametrize("rule,target", [
+    (SUMMARY, "presurg_summary"), (POST, "postsurg_firstcourse_record"), (ANESTHESIA, "anesthesia_record"),
+])
+@pytest.mark.parametrize("invalid", [
+    {"record_content": " "}, {"record_content": "请输入病历内容"},
+    {"document_title": "已撤回"}, {"record_content": "合成文书[内容截断]"},
+])
+async def test_empty_or_invalid_target_note_is_not_positive_evidence(rule, target, invalid):
+    data = rows()
+    data[target][0].update(invalid)
+    assert (await evaluate(rule, data))[0] == "data_gap"
+
+
+@pytest.mark.parametrize("submitted,expected", [
+    ("2026-06-01 15:00:00", "compliant"), ("2026-06-02 12:00:00", "data_gap"),
+])
+async def test_submission_is_not_first_writing_time(submitted, expected):
+    data = rows()
+    record = data["surgery_record"][0]
+    del record["record_time"]
+    record["submit_datetime"] = submitted
+    assert (await evaluate(TIME, data))[0] == expected
+
+
+async def test_independent_delay_and_separate_revocation():
+    data = rows()
+    data["surgery_record"][0]["record_time"] = "2026-06-02 11:00:00"
+    data["surgery_record"].append({"document_id": "S2", "document_status": "已撤回"})
+    assert (await evaluate(TIME, data, saved_text="positive_assertion_not_explicit"))[0] == "non_compliant"
+
+
+async def test_revisions_of_one_document_are_not_independent():
+    data = rows()
+    first = data["surgery_record"][0]
+    data["surgery_record"].append({**first, "record_time": "2026-06-02 11:00:00"})
+    assert (await evaluate(TIME, data))[0] == "data_gap"
+
+
+@pytest.mark.parametrize("rule", RULES)
+async def test_cdm_document_fields_do_not_require_legacy_aliases(rule):
+    from app.database.models.cdm import AnesthesiaRecord, PostsurgFirstcourseRecord, PresurgSummary, SurgeryRecord
+
+    data = rows()
+    for source in ("surgery_record", "postsurg_firstcourse_record", "presurg_summary"):
+        record = data[source][0]
+        record["submit_datetime"] = record.pop("record_time")
+    anesthetic = data["anesthesia_record"][0]
+    del anesthetic["anesthesia_method"]
+    for key in ("surgery_begin", "surgery_end"):
+        anesthetic[key + "_datetime"] = anesthetic.pop(key + "_time")[:19]
+    for model in (AnesthesiaRecord, SurgeryRecord, PostsurgFirstcourseRecord, PresurgSummary):
+        assert set(data[model.__tablename__][0]) <= set(model.__table__.columns.keys())
+    assert (await evaluate(rule, data))[0] == "compliant"
+
+
+@pytest.mark.parametrize("begin,invalid,expected", [
+    ("08:00", False, "compliant"), ("09:00", False, "data_gap"), ("08:00", True, "data_gap"),
+])
+async def test_only_same_procedure_structured_anesthetic_end_can_supply_missing_time(begin, invalid, expected):
+    data = rows()
+    del data["surgery_record"][0]["surgery_end_time"]
+    data["anesthesia_record"] = [{
+        "document_id": "A1", "document_status": "已撤回" if invalid else "Save",
+        "surgery_begin_datetime": f"2026-06-01 {begin}:00", "surgery_end_datetime": "2026-06-01 10:00:00",
+    }]
+    assert (await evaluate(TIME, data))[0] == expected

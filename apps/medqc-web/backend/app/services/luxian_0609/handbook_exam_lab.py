@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import re
 from typing import Any, Mapping, Sequence
-import unicodedata
 
 from app.services.material_review_poc import material_review_active, reviewing_material
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
@@ -24,6 +23,11 @@ from .evidence_material import (
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_report_identity import (
+    DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
+    clean, conflicting_order_label, imaging_link_conflict, is_imaging_supply, normalized_name,
+    report_groups, report_status_blocks_release, report_time_text,
+)
 from .exam_lab_fact_extraction import (
     _EXPLICIT_NON_TARGET_EXAM_PATTERN,
     _EXPLICIT_NON_TARGET_CULTURE_PATTERN,
@@ -45,10 +49,8 @@ ISSUE_KINDS = frozenset({
     "report_not_yet_due",
 })
 HORIZON_SOURCE = "evaluation_context.horizon"
-_IMAGING = re.compile(r"(?<![A-Za-z])(?:CTA?|MR[IA]?)(?![A-Za-z])|计算机断层|磁共振|核磁", re.I)
 _CT_MODALITY = re.compile(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", re.I)
 _MRI_MODALITY = re.compile(r"(?<![A-Za-z])MR[IA]?(?![A-Za-z])|磁共振|核磁", re.I)
-_SUPPLY = re.compile(r"胶片|光盘|耗材|打印|刻录")
 _EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
 _PERFORMED = frozenset({"已执行", "已完成", "完成", "已报告", "已审核", "已发布", "performed", "completed", "final", "finalized", "reported", "released"})
 _PLACEHOLDER = re.compile(r"^(?:无|暂无|无结果|待报告|待回报|培养中|未填写|未完成|待审核|未审核|[\s\-—/]+)$")
@@ -56,9 +58,6 @@ _PENDING_REPORT_BODY = re.compile(
     r"^(?:(?:初步结果|检查结果|报告结果)\s*[:：]?\s*)?"
     r"(?:培养中|待(?:最终)?(?:报告|回报|审核|确认)|未(?:填写|完成|审核)|无结果)"
     r"(?:[，,;；。\s]*(?:待(?:最终)?(?:报告|回报|审核|确认)))?[。.]?$"
-)
-_FINAL_REPORT_STATES = frozenset(
-    {"已完成", "完成", "已报告", "已审核", "已发布", "completed", "final", "finalized", "reported", "released"}
 )
 _PENDING_REPORT_STATES = frozenset(
     {
@@ -92,14 +91,7 @@ _CURRENT_PENDING_CONTEXT = re.compile(
 )
 _REPORT_CLAUSE_BOUNDARY = re.compile(r"[\r\n。；;！？!?]+")
 _NAME_FIELDS = ("order_name", "exam_name", "exam_item_name", "item_name", "lab_item_name", "labtest_subject", "exam_type", "modality", "lab_type", "test_type")
-_DOCUMENT_STATUS_FIELDS = (
-    "document_status",
-    "record_status",
-    "report_status",
-    "exam_result_status",
-    "labtest_result_status",
-)
-_ALL_STATUS_FIELDS = ("order_status", *_DOCUMENT_STATUS_FIELDS)
+_ALL_STATUS_FIELDS = ("order_status", *DOCUMENT_STATUS_FIELDS)
 _REPORT_FIELDS = (
     "exam_result",
     "exam_impression",
@@ -141,28 +133,20 @@ _SCOPE_GAP_KINDS = frozenset({
 _NON_TARGET_REPORT_STATUSES = frozenset({"formal_report", "pending_or_unavailable"})
 
 
-def clean(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
 def course_text(row: Mapping[str, Any]) -> str:
     return "\n".join(dict.fromkeys(clean(row.get(field)) for field in _COURSE_FIELDS if clean(row.get(field))))
 
 
-def _norm(value: Any) -> str:
-    return unicodedata.normalize("NFKC", clean(value))
-
-
 def target_name(family: str, value: str) -> bool:
     """PCT、ACTH、胶片耗材及普通病毒 PCR 不属于本轮目标。"""
-    normalized = _norm(value)
-    return bool(_IMAGING.search(normalized) and not _SUPPLY.search(normalized)) if family == "exam" else "培养" in normalized
+    normalized = normalized_name(value)
+    return bool(IMAGING_PATTERN.search(normalized) and not is_imaging_supply(normalized)) if family == "exam" else "培养" in normalized
 
 
 def _names(row: Mapping[str, Any]) -> str:
     names = " ".join(dict.fromkeys(clean(row.get(field)) for field in _NAME_FIELDS if clean(row.get(field))))
     # 仅缺名称时使用明确模态科室；普通放射科/影像科不能推定 CT/MRI。
-    department = _norm(row.get("performed_dept"))
+    department = normalized_name(row.get("performed_dept"))
     if not names and re.fullmatch(r"(?:CT|MRI|MR|磁共振|核磁共振)(?:检查)?室", department, re.I):
         return "MRI" if department.upper().startswith("MR") else department
     return names
@@ -170,21 +154,21 @@ def _names(row: Mapping[str, Any]) -> str:
 
 def _identity_state(family: str, value: str) -> str:
     """复用既有目标/非目标口径，混合身份与未识别身份均不作确定推断。"""
-    normalized = _norm(value)
+    normalized = normalized_name(value)
     pattern = _EXPLICIT_NON_TARGET_EXAM_PATTERN if family == "exam" else _EXPLICIT_NON_TARGET_CULTURE_PATTERN
     target = target_name(family, normalized)
-    non_target = bool(pattern.search(normalized) or (family == "exam" and _SUPPLY.search(normalized)))
+    non_target = bool(pattern.search(normalized) or (family == "exam" and is_imaging_supply(normalized)))
     return "target" if target and not non_target else "non_target" if non_target and not target else "unknown"
 
 
 def _modality_identity(value: Any) -> str | None:
     """只归一化结构化模态整值；类别和未知值不作检查模态推断。"""
-    return {"CT": "CT", "MR": "MRI", "MRI": "MRI", "US": "US", "DR": "DR"}.get(_norm(value).upper())
+    return {"CT": "CT", "MR": "MRI", "MRI": "MRI", "US": "US", "DR": "DR"}.get(normalized_name(value).upper())
 
 
 def _explicit_exam_modalities(value: str, *, field: str) -> set[str]:
-    """提取明确影像模态（CT vs MRI），使用与 _IMAGING 同等精确的词界/中文匹配。"""
-    normalized = _norm(value)
+    """提取明确影像模态（CT vs MRI），使用与 IMAGING_PATTERN 同等精确的词界/中文匹配。"""
+    normalized = normalized_name(value)
     if not normalized:
         return set()
     if field in {"modality", "exam_type"}:
@@ -295,13 +279,11 @@ class ExamReportFact:
     formal_report: bool
     performed: bool
     modalities: frozenset[str]
-    display_name: str
-    report_result_summary: str
-    report_time_text: str
+    release_blocked: bool = False
 
 
 def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool = False) -> ExamReportFact:
-    """统一抽取单行检查/检验记录的作废、待审核、发布、正文、执行、模态与展示摘要。"""
+    """一次读取单行的作废、待审核、发布、正文、执行与模态；结果摘要仅在展示时提取。"""
     all_statuses = tuple(
         clean(row.get(field)).lower()
         for field in _ALL_STATUS_FIELDS
@@ -309,7 +291,7 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
     )
     doc_statuses = tuple(
         clean(row.get(field)).lower()
-        for field in _DOCUMENT_STATUS_FIELDS
+        for field in DOCUMENT_STATUS_FIELDS
         if clean(row.get(field))
     )
     excluded = bool(_EXCLUDED.search(" ".join(all_statuses)))
@@ -321,11 +303,10 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         for field in _REPORT_FIELDS
         if (value := clean(row.get(field)))
     )
-    if imaging:
-        pending = pending or any(s != "正常" and s not in _FINAL_REPORT_STATES for s in doc_statuses)
-    released = not pending and (
+    release_blocked = (imaging or material_review_active()) and report_status_blocks_release(row)
+    released = not release_blocked and not pending and (
         any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
-        or any(s in _FINAL_REPORT_STATES for s in doc_statuses)
+        or any(s in FINAL_REPORT_STATES for s in doc_statuses)
     )
     formal_report = not excluded and released and has_body
     performed = not excluded and (
@@ -352,9 +333,7 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         formal_report=formal_report,
         performed=performed,
         modalities=frozenset(modalities),
-        display_name=_display_exam_name(((ref, row),)),
-        report_result_summary=_report_result_summary(((ref, row),)),
-        report_time_text=_report_time_text(((ref, row),)),
+        release_blocked=release_blocked,
     )
 
 
@@ -394,57 +373,6 @@ def _report_result_summary(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str
     if len(joined) > 300:
         return joined[:297].rstrip() + "..."
     return joined
-
-
-def _event_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]], fields: Sequence[str]) -> str:
-    for _, row in rows:
-        for field in fields:
-            raw = clean(row.get(field))
-            if not raw:
-                continue
-            try:
-                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if parsed.tzinfo is not None:
-                from datetime import timedelta, timezone
-                parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
-            return parsed.strftime("%Y-%m-%d %H:%M:%S")
-    return ""
-
-
-def _report_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
-    return _event_time_text(rows, ("report_time", "report_datetime"))
-
-
-def _report_groups(
-    reports: Sequence[tuple[str, Mapping[str, Any]]],
-) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], ...]:
-    """检查实例号下再区分报告，只有同一报告的项目明细可以共同展示。"""
-    groups: dict[tuple[str, ...], list[tuple[str, Mapping[str, Any]]]] = {}
-    for ref, row in reports:
-        number = clean(row.get("exam_no"))
-        name = _norm(row.get("exam_name"))
-        # 只有明细编号不同并不代表多份报告。无编号、无项目键时，不拼接独立文书。
-        document = "" if number or clean(row.get("item_id")) or clean(row.get("item_code")) else clean(row.get("document_id"))
-        identity = number, name, _report_time_text(((ref, row),)), document
-        groups.setdefault(identity, []).append((ref, row))
-    return tuple(tuple(groups[key]) for key in sorted(groups))
-
-
-def _imaging_link_conflict(
-    masters: Sequence[tuple[str, Mapping[str, Any]]],
-    reports: Sequence[tuple[str, Mapping[str, Any]]],
-) -> bool:
-    # 只用明确检查名冲突否决错误关联；名称相同不能替代业务键。
-    names = {_norm(row.get("exam_name")).casefold() for _, row in (*masters, *reports)} - {""}
-    if len(names) > 1:
-        return True
-    # 同一检查号出现互斥执行时刻时，不允许一份报告证明多次检查。
-    moments = {_event_time_text((item,), ("exam_time", "exam_datetime", "performed_datetime"))
-               for item in masters} - {""}
-    report_times = {_report_time_text((item,)) for item in reports} - {""}
-    return len(moments) > 1 or bool(moments and report_times and min(report_times) < max(moments))
 
 
 def _event_order_status(event: "HandbookEvent") -> str:
@@ -544,6 +472,33 @@ def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609Evid
         return SourceRows((), False, unavailable=True)
 
 
+def _retain_other_reports(
+    destination: list[tuple[Mapping[str, str], tuple[str, ...]]],
+    rows: Sequence[tuple[str, Mapping[str, Any]]],
+    facts: Mapping[str, ExamReportFact],
+) -> None:
+    """非目标报告单独存放，不参与 CT/MRI 计数和正文组合。"""
+    for group in report_groups(rows):
+        if len(destination) >= MAX_NON_TARGET_REPORTS:
+            break
+        released = any(facts[ref].formal_report for ref, _ in group) and not any(
+            facts[ref].pending or facts[ref].release_blocked for ref, _ in group
+        )
+        item = {
+            "exam_name": _display_exam_name(group, fallback="非CT/MRI检查"),
+            "report_status": "formal_report" if released else "pending_or_unavailable",
+        }
+        if summary := _report_result_summary(group):
+            item["report_result"] = summary
+        if moment := report_time_text(group):
+            item["report_time"] = moment
+        refs = tuple(
+            ref for ref, row in group
+            if any(clean(row.get(field)) for field in ("document_id", "exam_id", "order_id", "id"))
+        )
+        destination.append((item, refs))
+
+
 def _build_family_events(
     family: str,
     sources: Mapping[str, SourceRows],
@@ -565,17 +520,32 @@ def _build_family_events(
     order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
     imaging = family == "exam" and reviewing_material("LX0609-06-01-03")
+    facts_by_ref = {
+        ref: extract_exam_report_fact(ref, row, imaging=imaging)
+        for by_key in (orders, masters, reports)
+        for rows in by_key.values()
+        for ref, row in rows
+    }
     for key in sorted(set(masters) | set(reports)):
         master_rows = tuple(masters.get(key, ()))
         report_rows = tuple(reports.get(key, ()))
-        facts_by_ref: dict[str, ExamReportFact] = {
-            ref: extract_exam_report_fact(ref, row, imaging=imaging)
-            for ref, row in (*master_rows, *report_rows)
-        }
         active_masters = tuple((ref, row) for ref, row in master_rows if not facts_by_ref[ref].excluded)
         valid_reports = tuple((ref, row) for ref, row in report_rows if not facts_by_ref[ref].excluded)
         linked_ids: set[str] = set()
         unresolved = False
+        if imaging:
+            foreign = tuple(
+                (ref, row) for ref, row in valid_reports
+                if _identity_state("exam", _names(row)) == "non_target"
+                or _modality_identity(row.get("modality")) in {"US", "DR"}
+            )
+            if foreign:
+                _retain_other_reports(other_reports, foreign, facts_by_ref)
+                foreign_refs = {ref for ref, _ in foreign}
+                valid_reports = tuple(item for item in valid_reports if item[0] not in foreign_refs)
+                if not valid_reports and not any(target_name("exam", _names(row)) for _, row in active_masters):
+                    continue
+                unresolved = True
         linkage_rows = (
             (*active_masters, *valid_reports) if family == "exam" else active_masters
         )
@@ -591,11 +561,22 @@ def _build_family_events(
         # 组合号可指向多条医嘱，但不能用一项检查证明所有医嘱都有报告。
         # 未明确指向单条医嘱时，逐条保留为待核的医嘱事实。
         if imaging and len(linked_ids) > 1:
-            linked_ids.clear()
+            declared = {part.strip() for _, row in linkage_rows for part in clean(row.get("order_id")).split("+") if part.strip()}
+            linked_ids = declared if len(declared) == 1 and declared <= linked_ids else set()
             unresolved = True
+        if imaging and linked_ids:
+            # 互斥的医嘱必须留待单独核对，不能被一份有冲突的报告吸收。
+            # 先核对医嘱的直接上游关联。主记录已明确时，报告与主记录的冲突由下一步单独保留。
+            anchors = active_masters or valid_reports
+            for oid in tuple(linked_ids):
+                if any(
+                    conflicting_order_label(clean(order.get("order_name")), clean(record.get("exam_name")))
+                    or len(facts_by_ref[oref].modalities | facts_by_ref[rref].modalities) > 1
+                    for oref, order in orders[oid] for rref, record in anchors
+                ):
+                    linked_ids.remove(oid)
+                    unresolved = True
         linked = tuple(item for order_id in sorted(linked_ids) for item in orders[order_id])
-        for ref, row in linked:
-            facts_by_ref.setdefault(ref, extract_exam_report_fact(ref, row))
         has_active_records = bool(active_masters or valid_reports)
         effective_rows = (
             (*active_masters, *valid_reports, *linked)
@@ -604,27 +585,15 @@ def _build_family_events(
         )
         names = tuple(_names(row) for _, row in effective_rows)
         release_blocked = any(
-            facts_by_ref[ref].pending for ref, _ in (*active_masters, *valid_reports)
+            facts_by_ref[ref].pending or facts_by_ref[ref].release_blocked
+            for ref, _ in (*active_masters, *valid_reports)
         )
         formal_report_present = not release_blocked and any(
             facts_by_ref[ref].formal_report for ref, _ in valid_reports
         )
         if not any(target_name(family, name) for name in names):
-            # 只登记有效的非目标报告。展示复用本次归属和有效性，不再重建第二套关联。
-            if family == "exam" and valid_reports and len(other_reports) < MAX_NON_TARGET_REPORTS:
-                item = {
-                    "exam_name": _display_exam_name((*valid_reports, *active_masters), fallback="非CT/MRI检查"),
-                    "report_status": "formal_report" if formal_report_present else "pending_or_unavailable",
-                }
-                if summary := _report_result_summary(valid_reports):
-                    item["report_result"] = summary
-                if moment := _report_time_text(valid_reports):
-                    item["report_time"] = moment
-                refs = tuple(
-                    ref for ref, row in valid_reports
-                    if any(clean(row.get(field)) for field in ("document_id", "exam_id", "order_id", "id"))
-                )
-                other_reports.append((item, refs))
+            if family == "exam":
+                _retain_other_reports(other_reports, valid_reports, facts_by_ref)
             continue
         # 先过滤作废/撤销行，再仅对有效记录校验身份与模态冲突，避免作废行污染有效报告。
         # 保留全部有效事件引用，由共用台账消费者在语义调用前交付关联缺口。
@@ -655,7 +624,7 @@ def _build_family_events(
             unresolved = True
         if any(len({_names(row) for _, row in orders[oid]}) > 1 for oid in linked_ids):
             unresolved = True
-        if imaging and _imaging_link_conflict(active_masters, valid_reports):
+        if imaging and imaging_link_conflict(active_masters, valid_reports):
             unresolved = True
         performed = (
             any(facts_by_ref[ref].performed for ref, _ in (active_masters if imaging else (*active_masters, *linked)))
@@ -665,7 +634,7 @@ def _build_family_events(
             (bool(linked) and all(facts_by_ref[ref].excluded for ref, _ in linked))
             or (not has_active_records and not linked)
         ) and not performed
-        if imaging and len(groups := _report_groups(valid_reports)) > 1:
+        if imaging and len(groups := report_groups(valid_reports)) > 1:
             # 一个检查号对应多份独立报告。保留各自的归属和结果，不能拼接为一份后判齐全。
             for index, group in enumerate(groups):
                 formal = any(facts_by_ref[ref].formal_report for ref, _ in group)
@@ -677,7 +646,8 @@ def _build_family_events(
         events.append(HandbookEvent(
             family, key, next((name for name in names if target_name(family, name)), "")[:200],
             active_masters, linked, valid_reports, performed, formal_report_present, excluded,
-            not key.startswith("missing:") and not unresolved, release_blocked,
+            not key.startswith("missing:") and not unresolved,
+            pending=any(facts_by_ref[ref].pending for ref, _ in (*active_masters, *valid_reports)),
         ))
     if family == "exam":
         ambiguous_order_ids = {oid for oid, keys in order_event_keys.items() if len(keys) > 1}
@@ -694,10 +664,9 @@ def _build_family_events(
     )
     for order_id in sorted(set(orders) - used_orders):
         rows = tuple(orders[order_id])
-        order_facts = {ref: extract_exam_report_fact(ref, row) for ref, row in rows}
         # 医嘱系统的执行状态不能独自证明设备已经完成扫描。
-        performed = not imaging and any(order_facts[ref].performed for ref, _ in rows)
-        excluded = all(order_facts[ref].excluded for ref, _ in rows) and not performed
+        performed = not imaging and any(facts_by_ref[ref].performed for ref, _ in rows)
+        excluded = all(facts_by_ref[ref].excluded for ref, _ in rows) and not performed
         ambiguous_against_unlinked_record = family == "exam" and performed and has_unlinked_exam_record
         events.append(HandbookEvent(
             family, f"order:{order_id}", _names(rows[0][1])[:200], (), rows, (),
@@ -705,7 +674,7 @@ def _build_family_events(
             not order_id.startswith("missing:")
             and not ambiguous_against_unlinked_record
             and len({_names(row) for _, row in rows}) == 1
-            and not _identity_conflicts(family, rows, facts_by_ref=order_facts),
+            and not _identity_conflicts(family, rows, facts_by_ref=facts_by_ref),
         ))
     return tuple(events)
 
@@ -868,16 +837,16 @@ def _evaluate_ct_mri_report_completeness(
             status, issue = "data_gap", "association_unresolved"
             if event.reports:
                 report_result = _report_result_summary(event.reports)
-                report_time = _report_time_text(event.reports)
+                report_time = report_time_text(event.reports)
         elif not event.performed:
             status, issue = "data_gap", "execution_unconfirmed"
         elif event.reports and event.formal_report_present:
             status, issue = "compliant", "report_present"
             report_result = _report_result_summary(event.reports)
-            report_time = _report_time_text(event.reports)
+            report_time = report_time_text(event.reports)
         elif event.reports:
             status, issue = "data_gap", "report_content_unavailable"
-            report_time = _report_time_text(event.reports)
+            report_time = report_time_text(event.reports)
         else:
             status, issue = "data_gap", "report_missing"
         findings.append(
@@ -1006,7 +975,10 @@ def evaluate_report_completeness(
             missing = ""
     else:
         missing = "" if all(src.complete for src in sources) else "source_readiness_unproven"
-    return finish_evaluation(rule_id, findings, complete=not missing, incomplete_reason=missing)
+    evaluation = finish_evaluation(rule_id, findings, complete=not missing, incomplete_reason=missing)
+    if material_review_active() and any(src.error for src in sources):
+        return replace(evaluation, status="technical_error", reason_code="source_query_error")
+    return evaluation
 
 
 def _safe_single_line_text(value: Any, *, max_len: int) -> str | None:

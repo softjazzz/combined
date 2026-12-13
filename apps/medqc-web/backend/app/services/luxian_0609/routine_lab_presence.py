@@ -14,7 +14,7 @@ from .basic_timeliness_facts import (
     extract_admission_anchor,
     parse_authoritative_datetime,
 )
-from .handbook_exam_lab import _FINAL_REPORT_STATES
+from .exam_report_identity import FINAL_REPORT_STATES
 from .source_evidence_reader import (
     ROUTINE_LAB_ITEM_SOURCE_KEY,
     authoritative_document_time_value,
@@ -191,7 +191,7 @@ def _pending(row: Mapping[str, Any]) -> bool:
         return True
     for key in ("labtest_result_status", "report_status"):
         state = _text(row.get(key)).lower()
-        if state and state not in _FINAL_REPORT_STATES:
+        if state and state not in FINAL_REPORT_STATES:
             return True
     state = _text(row.get("document_status")).lower()
     return bool(
@@ -200,7 +200,7 @@ def _pending(row: Mapping[str, Any]) -> bool:
             bool(_PENDING.search(state))
             or state
             not in {
-                *_FINAL_REPORT_STATES,
+                *FINAL_REPORT_STATES,
                 "有效",
                 "正常",
                 "已签名",

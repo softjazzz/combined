@@ -283,7 +283,10 @@ def build_ct_review_input(
             for key in required_sources
         )
     )
-    if review_observed_events:
+    if observed_only and not complete and not truncated_sources and report_positions:
+        # 已有可归属报告和病程时，继续核对这些记录；缺主表的整例仍保留待核。
+        review_observed_events = True
+    if review_observed_events and not observed_only:
         try:
             for key in required_sources:
                 materials.document_rows(key, snapshot=snapshot)
@@ -402,11 +405,13 @@ def needs_ct_full_context_verification(
         item.get("event_position")
         for item in payload["events"]
         if isinstance(item, Mapping)
-        and item.get("record_state") in {"consistent_description", "contradictory_description"}
+        and type(item.get("event_position")) is int
+        and item.get("record_state") in ("consistent_description", "contradictory_description")
     }
     return any(
         isinstance(item, Mapping)
         and item.get("record_state") == "absent"
+        and type(item.get("event_position")) is int
         and item.get("event_position") not in described_events
         for item in payload["events"]
     )

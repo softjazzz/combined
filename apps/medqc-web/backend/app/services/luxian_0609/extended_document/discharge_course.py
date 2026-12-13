@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
+from app.services.material_review_poc import material_review_active
 from ..course_row_material import course_row_has_material
 from .shared import _clean, _row_time
 
@@ -83,15 +84,6 @@ def evaluate_predischarge_course_presence(
         for row in rows
         if _row_time(row) is None and course_row_has_material(row)
     )
-    matched_course_rows = tuple(
-        (source_key, row)
-        for source_key, rows in (
-            ("daily_course_record", daily_rows),
-            ("senior_course_record", senior_rows),
-        )
-        for row in rows
-        if _row_time(row) is not None and _row_time(row).date() in valid_dates
-    )
     # 原行序号仅用于请求内关联已验证原子事实，不以docID合并正文。
     states = clinical_body_states or {}
     indexed_matched = tuple(
@@ -127,7 +119,7 @@ def evaluate_predischarge_course_presence(
     ):
         return PredischargeCourseOutcome("data_gap", "semantic_extraction_unresolved")
 
-    if not present and matched_course_rows:
+    if not present and indexed_matched:
         return PredischargeCourseOutcome(
             "data_gap",
             "required_field_missing",
@@ -135,17 +127,19 @@ def evaluate_predischarge_course_presence(
                 "failure_kind": "predischarge_course_body_missing",
                 "discharge_date": discharge_time.date().isoformat(),
                 "checked_dates": sorted(item.isoformat() for item in valid_dates),
-                "missing_body_count": len(matched_course_rows),
+                "missing_body_count": len(indexed_matched),
                 "source_document_refs": [
                     {"source_type": source_key, "source_document_id": document_id}
-                    for source_key, row in matched_course_rows
+                    for source_key, _, row in indexed_matched
                     if (document_id := _clean(row.get("document_id") or row.get("id")))
                 ],
             },
         )
 
     if not present and not daily_scope_complete:
-        return PredischargeCourseOutcome("data_gap", "source_readiness_unproven")
+        return PredischargeCourseOutcome(
+            "data_gap", "source_empty" if material_review_active() else "source_readiness_unproven",
+        )
 
     source_document_refs: list[dict[str, str]] = []
     seen_document_refs: set[tuple[str, str]] = set()

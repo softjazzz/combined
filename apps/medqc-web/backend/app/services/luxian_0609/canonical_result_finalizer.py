@@ -99,6 +99,11 @@ _DATA_GAP_EXPLANATIONS = {
 }
 
 _RULE_DATA_GAP_EXPLANATIONS = {
+    ("LX0609-02-01-03", "applicability_source_gap"): {
+        "reason_label": "病情稳定时段待核实",
+        "missing_sources": [],
+        "missing_fields": ["病情分级及对应时段"],
+    },
     ("LX0609-01-01-01", "document_completion_time_missing"): {
         "reason_label": "入院记录书写时间缺失",
         "missing_sources": [],

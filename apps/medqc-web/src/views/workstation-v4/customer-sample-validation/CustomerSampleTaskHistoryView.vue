@@ -29,7 +29,7 @@
       />
       <div class="mq-segmented mq-segmented--sm task-history__status" role="tablist">
         <button
-          v-for="option in STATUS_OPTIONS"
+          v-for="option in visibleStatusOptions"
           :key="option.value"
           type="button"
           role="tab"
@@ -248,7 +248,10 @@ const STATUS_OPTIONS: Array<{ value: '' | SichuanBatchJobStatus; label: string }
   { value: 'canceled', label: '已取消' },
 ]
 
-const VALID_STATUS_SET = new Set<string>(STATUS_OPTIONS.map((option) => option.value))
+const visibleStatusOptions = computed(() => confirmedResultsOnly.value
+  ? STATUS_OPTIONS.filter(option => option.value !== 'failed')
+  : STATUS_OPTIONS,
+)
 
 const currentJobId = computed(() => String(jobDetail.value?.id || '').trim())
 const rowGroups = computed(() => groupTaskHistoryRows(jobs.value.map((job) =>
@@ -265,7 +268,7 @@ function initQueryFromRoute() {
   const rawStatus = readFirstQueryValue(rawQuery.status)
   const rawPage = Number.parseInt(readFirstQueryValue(rawQuery.page), 10)
   query.keyword = keyword
-  query.status = VALID_STATUS_SET.has(rawStatus)
+  query.status = visibleStatusOptions.value.some(option => option.value === rawStatus)
     ? (rawStatus as '' | SichuanBatchJobStatus)
     : ''
   query.page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1

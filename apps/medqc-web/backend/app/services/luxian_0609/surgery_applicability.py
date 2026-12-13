@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping, Sequence
 
-from ..validation_material_source import is_explicitly_invalid_document_status
+from .positive_evidence_admission import (
+    document_content_integrity_issue,
+    document_validity_issue,
+    row_has_substantive_clinical_fields,
+)
 from .evidence_material import (
     EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
@@ -73,26 +78,38 @@ def _best_classification(
     )
 
 
-def surgery_document_issue(rows: Sequence[Mapping[str, object]]) -> str:
-    """文书编号只用于同来源内的去重，不能替代跨文书的台次关联。"""
-    seen: set[str] = set()
-    for row in rows:
-        if any(is_explicitly_invalid_document_status(row.get(key))
-               for key in ("document_status", "documentstatus")):
-            return "positive_assertion_not_explicit"
-        document_id = str(row.get("document_id") or "").strip()
+def surgery_document_issues(
+    rows: Sequence[Mapping[str, object]], *, require_body: bool = False,
+) -> tuple[str, ...]:
+    """保留逐篇的身份和有效性问题，避免一份作废文书抹去另一台手术的确定缺陷。"""
+    ids = tuple(str(row.get("document_id") or "").strip() for row in rows)
+    counts = Counter(ids)
+
+    def issue(row: Mapping[str, object], document_id: str) -> str:
         if not document_id:
             return "required_field_missing"
-        if document_id in seen:
+        if counts[document_id] > 1:
             return "association_failed"
-        seen.add(document_id)
-    return ""
+        if document_validity_issue(row):
+            return "positive_assertion_not_explicit"
+        if require_body:
+            if document_content_integrity_issue(row):
+                return "source_truncated"
+            if not row_has_substantive_clinical_fields(row, ("record_content",)):
+                return "required_field_missing"
+        return ""
+
+    return tuple(issue(row, document_id) for row, document_id in zip(rows, ids))
+
+
+def surgery_document_issue(rows: Sequence[Mapping[str, object]], *, require_body: bool = False) -> str:
+    if not rows:
+        return "source_empty"
+    return next(filter(None, surgery_document_issues(rows, require_body=require_body)), "")
 
 
 def surgery_performance_issue(row: Mapping[str, object]) -> str:
     """只在实际手术记录上解析实施时点，医嘱、等级、麻醉方法单独均不证明已实施。"""
-    if is_explicitly_invalid_document_status(row.get("surgery_status")):
-        return "positive_assertion_not_explicit"
     classification = classify_surgery_row(row)
     if classification is not None and not classification.is_surgery:
         return "applicability_source_gap"
@@ -220,7 +237,7 @@ def resolve_surgery_applicability(
             return SurgeryApplicability(
                 "data_gap", "source_truncated" if truncated else "source_unavailable", "unknown", evidence_refs=refs
             )
-        issue = surgery_document_issue(rows) if rows else "source_empty"
+        issue = surgery_document_issue(rows)
         if not issue:
             issue = next((reason for row in rows if (reason := surgery_performance_issue(row))), "")
         if issue:

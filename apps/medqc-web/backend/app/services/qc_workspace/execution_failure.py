@@ -127,17 +127,14 @@ def _safe_preserved_060103_failure_details(
     ):
         return {}
     preserved: Dict[str, Any] = {"customer_display_facts": safe_facts}
-    raw_findings = str(item.get("findings") or item.get("conclusion") or "").strip()
-    lowered_findings = raw_findings.lower()
-    if (
-        raw_findings
-        and "\x00" not in raw_findings
-        and not any(
-            token in lowered_findings
-            for token in ("http://", "https://", "bearer ", "secret", "token=")
-        )
-    ):
-        preserved["findings"] = raw_findings[:2000]
+    # 技术失败只能公开已校验报告事实对应的受控文案，任意异常文本不能从 findings 绕过。
+    from ..luxian_0609.customer_renderer import handbook_customer_message
+
+    rendered = handbook_customer_message(
+        rule_id=normalized_rule_id, status="technical_error", facts=safe_facts
+    )
+    if rendered:
+        preserved["findings"] = rendered[0][:2000]
     return preserved
 
 

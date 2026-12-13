@@ -4,7 +4,7 @@ import pytest
 
 from app.services.material_review_poc import material_review
 
-from test_qc_poc_material_to_verdict import CT, GAP, OK, ORDER, exercise, imaging_rows
+from test_qc_poc_material_to_verdict import CT, GAP, OK, ORDER, at, exercise, imaging_rows
 
 pytestmark = pytest.mark.asyncio
 
@@ -46,7 +46,7 @@ async def test_pct_and_film_are_not_imaging_orders():
     assert len(result["customer_display_facts"]["event_results"]) == 1
 
 
-@pytest.mark.parametrize("name", ["头颈CTA", "颅脑MR平扫", "头颈MRA"])
+@pytest.mark.parametrize("name", ["头颈CTA", "颅脑MR平扫", "头颈MRA", "(含胶片)MRI弥散加权成像(DWI)"])
 async def test_imaging_alias_keeps_order_without_report(name):
     rows = {ORDER: [dict(order_id="O1", order_name=name, order_status="执行")]}
     result = (await exercise((CT,), rows))[CT]
@@ -121,3 +121,111 @@ async def test_routine_lab_direct_panel_and_no_panel(rule):
     assert saved_roundtrip(present)["status"] == OK
     assert saved_roundtrip(missing)["status"] == GAP
     assert missing["reason_code"] == "source_empty"
+
+
+@pytest.mark.parametrize("code", ["01-02", "01-04", "01-05", "03-03", "03-04"])
+@pytest.mark.parametrize("kind", ["senior", "late", "no_course", "empty"])
+async def test_course_evidence_is_reviewed_per_event_without_assuming_absence(code, kind):
+    from test_luxian_0609_native_exam_lab_execution import _Client, _fact_response
+    from test_lx0609_handbook_truncation_reason_code import _culture_rows
+
+    rule = "LX0609-06-" + code
+    if code.startswith("03"):
+        rows = _culture_rows(1)
+        rows["labtest_master"][0].update(specimen_collection_datetime=at(9), report_time=at(10))
+        rows["labtest_item_report"][0].update(report_time=at(10), result="血培养阳性：检出大肠埃希菌。")
+        body = "血培养阳性：检出大肠埃希菌。考虑感染，抗生素治疗。"
+    else:
+        rows = imaging_rows()
+        rows.pop("daily_course_record")
+        rows["exam_item_report"][0]["exam_conclusion"] = "右肺上叶见不规则形结节伴周围毛刺征"
+        body = "胸部CT提示右肺上叶见不规则形结节伴周围毛刺征，考虑肿瘤，建议进一步检查。"
+        if code == "01-02":
+            rows[ORDER][0].update(prescribed_datetime=at(8))
+            body = "因咳嗽拟行胸部CT检查，排查肺炎。"
+    if kind == "empty":
+        rows.clear()
+    elif kind != "no_course":
+        stamp = at(21, 3) if kind == "late" else at(7 if code == "01-02" else 13)
+        rows["senior_course_record"] = [dict(document_id="S1", record_time=stamp, record_content=body)]
+    replies = [_fact_response((rule,))] * 4
+    if code == "01-05":
+        replies.insert(0, {
+            "schema_version": "lx0609-exam-finding-relevance-v1",
+            "events": [{"event_position": 1, "relevance": "related_abnormal"}],
+        })
+    for protocol in (False, True):
+        saved = (await exercise((rule,), rows, _Client(replies), protocol=protocol))[rule]
+        if kind == "senior":
+            assert (saved["status"], saved["reason_code"]) == (OK, "requirement_satisfied")
+        else:
+            assert saved["status"] == GAP
+            assert saved["reason_code"] == ("candidate_scope_incomplete" if kind == "late" else "source_empty")
+
+
+@pytest.mark.parametrize("code", ["01-03", "01-04", "01-05", "03-02", "03-03", "03-04"])
+async def test_draft_is_not_a_formal_report_in_any_report_consumer(code):
+    from test_lx0609_handbook_truncation_reason_code import _culture_rows
+    rule = "LX0609-06-" + code
+    if code.startswith("03"):
+        rows = _culture_rows(1)
+        rows["labtest_master"][0].update(specimen_collection_datetime=at(9))
+        rows["labtest_item_report"][0].update(report_time=at(10), report_status="草稿")
+    else:
+        rows = imaging_rows()
+        rows["exam_item_report"][0]["report_status"] = "草稿"
+    result = (await exercise((rule,), rows))[rule]
+    assert result["status"] == GAP
+    assert "report_present" not in str(result.get("customer_display_facts"))
+
+
+@pytest.mark.parametrize("code", ["01-02", "01-04", "01-05"])
+@pytest.mark.parametrize("variant", ["time", "site", "key"])
+async def test_exam_course_rules_do_not_recombine_split_report_identities(code, variant):
+    rows = imaging_rows()
+    rule = "LX0609-06-" + code
+    report = rows["exam_item_report"][0]
+    if variant == "time":
+        rows["exam_master"][0].update(exam_time=at(11))
+    elif variant == "site":
+        report.update(exam_name="头颅CT")
+    else:
+        rows["exam_item_report"].append(dict(report, exam_no="R2", document_id="R2"))
+    result = (await exercise((rule,), rows))[rule]
+    assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
+
+
+@pytest.mark.parametrize("with_master", [True, False])
+async def test_ultrasound_remains_non_target_even_when_business_keys_collide(with_master):
+    rows = imaging_rows()
+    if not with_master:
+        rows["exam_master"].clear()
+    rows["exam_item_report"][0].update(
+        exam_name="肌骨彩超", modality="US", order_id="O1", exam_conclusion="超声所见。",
+    )
+    result = (await exercise((CT,), rows))[CT]
+    assert result["status"] == GAP
+    facts = result["customer_display_facts"]
+    assert facts["non_target_reports"][0]["exam_name"] == "肌骨彩超"
+    assert facts["event_results"][0]["event_name"] == "胸部CT"
+    assert "超声所见" not in str(facts["event_results"])
+
+
+async def test_duplicate_item_id_with_conflicting_versions_keeps_results_separate():
+    rows = imaging_rows()
+    reports = rows["exam_item_report"]
+    reports.append(dict(reports[0], exam_conclusion="另一版本所见。"))
+    result = (await exercise((CT,), rows))[CT]
+    assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
+    events = result["customer_display_facts"]["event_results"]
+    assert {e["report_result"] for e in events} == {"右肺上叶结节。", "另一版本所见。"}
+
+
+@pytest.mark.parametrize("order", ["腰椎CT", "腰椎MRI"])
+async def test_conflicting_order_does_not_disappear_into_a_different_report(order):
+    rows = imaging_rows()
+    rows[ORDER][0].update(order_name=order)
+    result = (await exercise((CT,), rows))[CT]
+    assert (result["status"], result["reason_code"]) == (GAP, "association_failed")
+    events = result["customer_display_facts"]["event_results"]
+    assert {e["event_name"] for e in events} == {"胸部CT", order}

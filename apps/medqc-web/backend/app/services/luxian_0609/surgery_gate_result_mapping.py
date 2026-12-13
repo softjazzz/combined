@@ -77,10 +77,48 @@ def _missing_implant_fields(value: Any) -> list[str] | None:
 
 
 def _safe_003(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    facts = _safe_003_summary(raw)
+    if facts is None:
+        return None
+    kind = raw.get("failure_kind")
+    if "event_results" in raw:
+        events = raw["event_results"]
+        if not isinstance(events, list) or not events:
+            return None
+        # 一行一条固定枚举，禁止带出文书原始编号、自由文本或患者身份。
+        for index, event in enumerate(events, 1):
+            if not isinstance(event, Mapping) or type(event.get("record_index")) is not int or event["record_index"] != index:
+                return None
+            if event.get("outcome") == "unresolved":
+                if set(event) != {"record_index", "outcome", "reason_code"} or event.get("reason_code") not in (
+                    "association_failed", "authoritative_time_missing", "authoritative_time_conflict",
+                    "positive_assertion_not_explicit", "required_field_missing", "applicability_source_gap",
+                ):
+                    return None
+            elif set(event) != {"record_index", "outcome"} or event.get("outcome") not in ("timely", "overdue"):
+                return None
+        if kind == "surgery_record_late" and not any(event["outcome"] == "overdue" for event in events):
+            return None
+        if kind == "surgery_record_within_threshold" and any(event["outcome"] != "timely" for event in events):
+            return None
+        if kind == "surgery_timeliness_data_gap":
+            if any(event["outcome"] == "overdue" for event in events) or not any(
+                event["outcome"] == "unresolved" and event["reason_code"] == facts["gap_reason"] for event in events
+            ):
+                return None
+        elif kind not in {"surgery_record_late", "surgery_record_within_threshold"}:
+            return None
+        facts["event_results"] = [dict(event) for event in events]
+    return facts
+
+
+def _safe_003_summary(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     kind = raw.get("failure_kind")
     if kind == "surgery_timeliness_data_gap":
         fields = raw.get("missing_fields")
         reason = raw.get("gap_reason")
+        if "event_results" in raw and fields == []:
+            return {"failure_kind": kind, "gap_reason": reason, "missing_fields": []}
         if (reason not in {"authoritative_time_missing", "authoritative_time_conflict", "association_failed"}
             or not isinstance(fields, list)
             or any(item not in {"surgery_end_time", "record_time", "surgery_record_association"} for item in fields)
@@ -162,6 +200,9 @@ def surgery_timeliness_gap_display(facts: Any) -> tuple[list[str], str] | None:
     safe = _safe_003(facts)
     if safe is None:
         return None
+    if "event_results" in safe:
+        pending = [str(event["record_index"]) for event in safe["event_results"] if event["outcome"] == "unresolved"]
+        return ["手术记录身份、内容或时间"], f"第{'、'.join(pending)}份手术记录的身份、内容或时间仍需核对。"
     labels = {"surgery_end_time": "手术结束时间", "record_time": "手术记录权威完成时间",
               "surgery_record_association": "单台手术与手术记录的关联信息"}
     missing = [labels[key] for key in safe["missing_fields"]]

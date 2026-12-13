@@ -773,6 +773,8 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("feedback", "kind", "action_error", "mixed", "unquoted_feedback", "expected"), [
     ("以上已遵嘱执行", "generic", False, False, "", ("non_compliant", "requirement_violated")),
+    ("遵照执行", "generic", False, False, "", ("non_compliant", "requirement_violated")),
+    ("遵照执行", "generic", False, False, "已执行气压治疗。", ("data_gap", "source_readiness_unproven")),
     ("以上已遵嘱执行", "generic", True, False, "", ("data_gap", "source_readiness_unproven")),
     ("", "missing", False, False, "", ("data_gap", "source_readiness_unproven")),
     ("以上已遵嘱执行", "generic", False, True, "", ("non_compliant", "requirement_violated")),
@@ -805,8 +807,12 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
         "record_time": "2026-07-20 15:59:00",
         "record_content": "会诊建议给予气压治疗。" + unquoted_feedback + feedback,
     }
+    advice = "给予气压治疗"
+    if feedback == "遵照执行":
+        advice = "建议给予气压治疗"
+        row["record_content"] = f"会诊意见：{advice}。{unquoted_feedback}本科室处理：{feedback}。"
     rows = [row]
-    opinion_answer = opinions("给予气压治疗", feedback)
+    opinion_answer = opinions(advice, feedback)
     action_answer = response(item("给予气压治疗", feedback, kind))
     if mixed:
         rows.append({

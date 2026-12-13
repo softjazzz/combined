@@ -166,3 +166,171 @@ async def test_discharge_mixed_review_retains_only_confirmed_issue_for_doctor():
     assert "另有事件" not in str(doctor) and "unresolved_events" not in str(doctor)
     assert "surgery_record" not in str(doctor)
     assert saved["items"][0] == admin
+
+
+@pytest.mark.asyncio
+async def test_partial_ct_query_failure_cannot_forward_untrusted_text():
+    from app.services.qc_workspace.execution_failure import _safe_preserved_060103_failure_details
+    from test_lx0609_evidence_first_060103 import CT_RULE, ORDER_SOURCE, _run_060103
+
+    _, original, _, _ = await _run_060103(
+        rows_by_source={ORDER_SOURCE: (), "exam_master": (), "exam_item_report": ({
+            "document_id": "RPT", "exam_id": "EX", "exam_name": "胸部CT平扫",
+            "report_time": "2026-06-03 10:15:00", "exam_impression": "合成报告。",
+        },)},
+        error_sources=frozenset({"exam_master"}),
+        with_unknown_coverage=True,
+    )
+    display = _safe_preserved_060103_failure_details(
+        rule_id=CT_RULE, failure_status="technical_error",
+        item={**original, "findings": "异常详情手机号 13800138000", "conclusion": "原始请求"},
+    )
+    assert display["findings"] == original["findings"]
+    assert "胸部CT平扫" in display["findings"] and "读取失败" in display["findings"]
+    assert "13800138000" not in str(display)
+
+
+def test_legacy_compact_summary_excludes_material_failures_and_preserves_saved_counts():
+    from app.services.qc_workspace.case_ledger import reconcile_batch_accounting
+
+    ledger = reconcile_batch_accounting(batch_items=(), batch_failures=())
+    compact = {
+        "execution_status": "partial_failed", "completed_rule_count": 247,
+        "executable_result_count": 154, "confirmed_issue_count": 0,
+        "failed_rule_count": 2, "material_failed_record_count": 1,
+    }
+    counts = ledger.customer_counts(
+        compact, has_items=False, has_frozen_scope=False, duplicate_records=False,
+        failed_job=True, total_records=4, success_count=1,
+    )
+    assert counts == {
+        "completed_rule_count": 247, "executable_result_count": 154, "confirmed_issue_count": 0,
+        "failed_rule_count": 2, "material_failed_record_count": 1, "partial_record_count": 2,
+        "complete_record_count": 1,
+    }
+
+
+@pytest.mark.parametrize("rule_id,facts,problem", [
+    ("LX0609-08-01-02", {
+        "verification_kind": "discharge_medication_completeness_check",
+        "missing_drug_names": ["药品甲"], "unassessed_drug_names": ["待核药品乙"],
+    }, "药品甲"),
+    ("LX0609-05-02-01", {
+        "verification_kind": "chemotherapy_order_course_comparison", "order_count": 1,
+        "field_results": {"dose": "mismatched", "time": "unknown"}, "unresolved_event_count": 1,
+    }, "剂量记录不一致"),
+    ("LX0609-06-04-02", {
+        "verification_kind": "critical_value_disposition_check", "critical_item_names": ["血钾", "血钠"],
+        "event_results": [
+            {"outcome": "unhandled", "critical_item_names": ["血钾"], "report_time": "2026-06-01 08:00:00"},
+            {"outcome": "authoritative_time_missing", "critical_item_names": ["血钠"]},
+        ],
+    }, "血钾"),
+])
+def test_mixed_results_visible_to_administrators_only(rule_id, facts, problem):
+    item = {
+        "status": "non_compliant", "rule_id": rule_id, "customer_display_facts": facts,
+        "findings": "另有资料待核", "conclusion": "另有资料待核",
+    }
+    task = {"items": [item]}
+    admin = qc_sichuan._enrich_admin_mixed_critical_value_payload(task)["items"][0]
+    doctor = qc_sichuan._trim_batch_job_for_demo_account(task)["items"][0]
+    assert admin == item and admin["findings"] == "另有资料待核"
+    assert problem in doctor["findings"] == doctor["conclusion"]
+    assert not any(marker in str(doctor) for marker in ("待核", "unknown", "unresolved", "血钠"))
+
+
+@pytest.mark.parametrize("second_time", ["18:00:00", "15:30:00"])
+def test_rescue_time_mixed_drilldown_hides_inconclusive_event_and_its_document(second_time):
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+    from test_material_driven_continuity import (
+        CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY, _typed_basic_session, material_review,
+        _finalize_with_automatic_scope,
+    )
+
+    rule = "LX0609-09-01-01"
+    rows = {
+        "rescue_record": [
+            {"document_id": "R1", "record_content": "抢救结束时间：2026-07-15 09:00:00。",
+             "record_time": "2026-07-15 15:30:00"},
+            {"document_id": "R2", "record_content": "抢救休克成功。",
+             "record_time": f"2026-07-15 {second_time}"},
+        ],
+        CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY: [],
+    }
+    session = _typed_basic_session(rows, selected_rule_ids=(rule,))
+    with material_review():
+        _, _, result = _finalize_with_automatic_scope(session, rows, rule)
+    assert result["status"] == "non_compliant"
+    original = deepcopy(result)
+    doctor = project_saved_result({"items": [result]}, restricted=True)["items"][0]
+    admin = project_saved_result({"items": [result]}, restricted=False)["items"][0]
+    assert admin == result == original
+    assert "rescue_end_time_missing" in str(admin)
+    assert "rescue_end_time_missing" not in str(doctor)
+    assert "抢救休克成功" not in str(doctor)
+    assert [event["event_state"] for event in doctor["customer_display_facts"]["rescue_events"]] == ["late"]
+    assert doctor["findings"] == admin["findings"] and "6.5" in doctor["findings"]
+    assert [entry["source_document_id"] for entry in doctor["customer_evidence"]] == (
+        ["R1"] if second_time == "18:00:00" else []
+    )
+
+
+def test_rescue_content_only_missing_fields_are_confirmed():
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+
+    facts = {
+        "missing_fields": ["participant_titles"], "unknown_fields": ["outcome"],
+        "rescue_content_events": [
+            {"event_index": 1, "record_time": "2026-06-01 09:00:00", "missing_fields": []},
+            {"event_index": 2, "record_time": "2026-06-01 10:00:00", "missing_fields": ["participant_titles"],
+             "unknown_fields": ["outcome"],
+             "field_facts": {"participant_titles": {"state": "absent"}, "outcome": {"state": "unknown"}}},
+        ],
+    }
+    result = {"rule_id": "LX0609-09-01-02", "status": "non_compliant", "customer_display_facts": facts}
+    doctor = project_saved_result({"items": [result]}, restricted=True)["items"][0]
+    assert "outcome" not in str(doctor)
+    assert "participant_titles" in str(doctor)
+    assert "09:00:00" not in str(doctor)
+    assert len(facts["rescue_content_events"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_mixed_exam_review_retains_only_confirmed_reports_for_doctor(monkeypatch):
+    import test_luxian_0609_native_exam_lab_execution as exam
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+
+    aggregate = exam.aggregate_luxian_0609_results
+    results = []
+
+    def capture(**kwargs):
+        items = aggregate(**kwargs)
+        results.extend(items)
+        return items
+
+    monkeypatch.setattr(exam, "aggregate_luxian_0609_results", capture)
+    await exam.test_012_mixed_data_gap_and_defect_projects_all_event_documents(monkeypatch)
+    doctor = project_saved_result({"items": results}, restricted=True)["items"][0]
+    assert "资料待核实" in results[0]["findings"]
+    assert "资料待核实" not in str(doctor)
+    assert "2026-04-01" not in str(doctor)
+    assert "2026-04-04" in doctor["findings"]
+    assert [row["source_document_id"] for row in doctor["customer_evidence"]] == ["MRI-DEFECT-2"]
+
+
+def test_only_admin_receives_failed_rule_id_and_per_rule_progress():
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+
+    job = {
+        "summary": {"failed_rule_count": 2},
+        "rule_results": [
+            {"rule_code": "failed-only", "status": "failed", "failed_count": 1, "items": []},
+            {"rule_code": "mixed", "failed_count": 1, "status": "failed", "progress": {"errors": 1},
+             "items": [{"status": "non_compliant"}, {"status": "technical_error"}]},
+        ],
+    }
+    doctor = project_saved_result(job, restricted=True)
+    assert doctor["rule_results"] == [{"rule_code": "mixed", "items": [{"status": "non_compliant"}]}]
+    assert doctor["summary"]["failed_rule_count"] == 2
+    assert project_saved_result(job, restricted=False) == job

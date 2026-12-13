@@ -653,7 +653,7 @@ async def execute_postoperative_family(
                     if any(event.surgery_time_estimated for event in surgery_events):
                         linkage_error = "authoritative_time_missing"
                     else:
-                        linkage_error = surgery_document_issue(postop_first_rows) if postop_first_rows else "source_empty"
+                        linkage_error = surgery_document_issue(postop_first_rows, require_body=True)
                 if not linkage_error:
                     linked_events, linkage_error = _link_postoperative_first_course_records(
                         surgery_events=surgery_events,

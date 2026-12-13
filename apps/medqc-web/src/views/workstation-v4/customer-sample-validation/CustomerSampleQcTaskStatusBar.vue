@@ -22,7 +22,7 @@
                 <span class="qc-task-status__badge">{{ presentation?.statusLabel }}</span>
                 <span class="qc-task-status__rule-set">{{ presentation?.ruleSetText }}</span>
                 <span
-                  v-if="isCompactActive && presentation?.recordProgressText"
+                  v-if="!confirmedResultsOnly && isCompactActive && presentation?.recordProgressText"
                   class="qc-task-status__compact-meta"
                 >
                   {{ presentation.recordProgressText }}
@@ -450,7 +450,7 @@ onBeforeUnmount(stopLiveResultRotation)
   animation: qc-task-indicator-pulse 1.8s ease-in-out infinite;
 }
 
-.is-completed .qc-task-status__indicator {
+.is-success .qc-task-status__indicator {
   background: #10b981;
   box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.1);
 }
@@ -509,7 +509,7 @@ onBeforeUnmount(stopLiveResultRotation)
   padding: 0 9px;
 }
 
-.is-completed .qc-task-status__badge {
+.is-success .qc-task-status__badge {
   background: rgba(16, 185, 129, 0.1);
   color: #047857;
 }

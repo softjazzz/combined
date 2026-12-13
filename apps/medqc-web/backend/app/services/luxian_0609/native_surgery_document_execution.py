@@ -2605,9 +2605,7 @@ def _typed_terminal_outcome(
                 )
                 if not applicability.is_performed_surgery:
                     return _SurgeryDocumentOutcome(rule_id, applicability.state, applicability.reason_code, "program")
-            if not anesthetics:
-                return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_empty", "program")
-            if issue := surgery_document_issue(anesthetics):
+            if issue := surgery_document_issue(anesthetics, require_body=True):
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
             if len(procedures) == len(anesthetics) == 1:
                 procedure, record = procedures[0], anesthetics[0]
@@ -3391,7 +3389,7 @@ async def _typed_029_outcome(
             return (_SurgeryDocumentOutcome(
                 "LX0609-04-01-01", "data_gap", "association_failed", "program", None, order_refs,
             ), 0, 0, 0, 0, 0.0)
-    if observed and (issue := surgery_document_issue(summary_rows)):
+    if observed and (issue := surgery_document_issue(summary_rows, require_body=True)):
         return (_SurgeryDocumentOutcome(
             "LX0609-04-01-01", "data_gap", issue, "program"
         ), 0, 0, 0, 0, 0.0)

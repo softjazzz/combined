@@ -58,8 +58,9 @@ _SIGNOFF_ONLY_ACTION_RE = re.compile(
 )
 _CHUNK_MAX_DOCS = 6
 _CHUNK_MAX_CHARS = 2500
-_OPINION_ROLE_LABEL = r"(?:会诊意见|会诊建议|建议)[:：]?"
-_FEEDBACK_ROLE_LABEL = r"(?:我科处理|本科室反馈|申请科室处置)[:：]"
+# 栏目标记与引文可能同时带“建议”，只消除栏目标记，仍须逐字复原剩余内容。
+_OPINION_ROLE_LABEL = r"(?:会诊(?:意见|建议)[:：]?(?:建议[:：]?)?|建议[:：]?)"
+_FEEDBACK_ROLE_LABEL = r"(?:我科|本科室|申请科室)(?:处理|处置|反馈)[:：]"
 _ROLE_SENTENCE_BOUNDARY = "。．.！!？?；;"
 
 

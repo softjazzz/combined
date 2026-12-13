@@ -607,7 +607,11 @@ export function buildBatchJobPresentation(
   if (options.confirmedResultsOnly && normalizedStatus === 'failed') phaseText = statusLabel
   const attentionChips = statusChips.filter((chip) => ATTENTION_STATUSES.has(chip.key))
   let overviewText = '暂无结果摘要'
-  if (automaticRetrying || autoRetryRecovered) overviewText = retryMessage
+  if (options.confirmedResultsOnly) {
+    overviewText = (confirmedIssueCount ?? statusCounts.non_compliant ?? 0) > 0
+      ? `确定问题 ${confirmedIssueCount ?? statusCounts.non_compliant} 条`
+      : statusLabel
+  } else if (automaticRetrying || autoRetryRecovered) overviewText = retryMessage
   else if (normalizedStatus === 'failed') overviewText = phaseText
   else if (isRunning) {
     overviewText =

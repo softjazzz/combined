@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from ...material_review_poc import material_review_active
 from ..positive_evidence_admission import document_validity_issue, usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..source_evidence_reader import authoritative_document_time_value
@@ -353,6 +354,8 @@ def evaluate_transfer_documentation(
         return outcome("data_gap", source_error)
     orders = select_transfer_order_rows(nondrug_order_rows)
     if not orders:
+        if material_review_active() and not nondrug_order_rows:
+            return outcome("data_gap", "source_empty")
         return outcome("not_applicable", "trigger_absent_complete")
     consumed.extend(("inpat_nondrug_order", row) for row in orders)
     if rule_id == "LX0609-10-02-01":
@@ -545,6 +548,8 @@ def evaluate_transfer_documentation(
                 return outcome(
                     "not_applicable", "evaluation_window_not_mature", facts
                 )
+        if material_review_active():
+            return outcome("data_gap", "candidate_scope_incomplete", facts)
         return outcome(
             "non_compliant", "required_document_missing", facts
         )
@@ -564,6 +569,9 @@ def evaluate_transfer_documentation(
         (transfer_out_time - order_time).total_seconds() / 3600,
     )
     compliant = 0 <= intervals[0] <= 24 and -24 <= intervals[1] <= 24
+    if material_review_active() and not compliant:
+        # 只有一份较晚文书，不能确认它就是本次转科的首次记录。
+        return outcome("data_gap", "positive_assertion_not_explicit", facts)
     return outcome(
         "compliant" if compliant else "non_compliant",
         "requirement_within_threshold" if compliant else "threshold_exceeded",

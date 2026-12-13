@@ -489,12 +489,6 @@ def _unique_valid_document_ids(documents: tuple[_Document, ...]) -> frozenset[st
     )
 
 
-def _call_failure(error: BaseException) -> str:
-    if material_review_active():
-        return classify_luxian_0609_llm_call_failure(error)
-    return luxian_0609_llm_call_failure_reason(error)
-
-
 def _result(
     snapshot: Luxian0609EvidenceSnapshot | None,
     *,
@@ -733,7 +727,8 @@ def execute_rescue_record_completeness(
             return _result(
                 snapshot,
                 documents=documents,
-                failure=_call_failure(error),
+                failure=(classify_luxian_0609_llm_call_failure(error) if material_review_active()
+                         else luxian_0609_llm_call_failure_reason(error)),
                 reason="semantic_extraction_unresolved",
                 usage=(1, 0, 0, 0, time.perf_counter() - started),
             )
@@ -760,7 +755,8 @@ def execute_rescue_record_completeness(
                 return _result(
                     snapshot,
                     documents=documents,
-                    failure=_call_failure(error),
+                    failure=(classify_luxian_0609_llm_call_failure(error) if material_review_active()
+                             else luxian_0609_llm_call_failure_reason(error)),
                     reason="semantic_extraction_unresolved",
                     usage=_merge_usage(usage, retry_usage),
                 )

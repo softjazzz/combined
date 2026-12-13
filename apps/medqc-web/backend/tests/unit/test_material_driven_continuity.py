@@ -46,7 +46,8 @@ def test_rescue_record_supplies_its_own_clocks_without_a_second_order(override, 
         CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY: [],
     }
     session = _typed_basic_session(rows, selected_rule_ids=(rule,))
-    execution, _, result = _finalize_with_automatic_scope(session, rows, rule)
+    with material_review():
+        execution, _, result = _finalize_with_automatic_scope(session, rows, rule)
     assert result["status"] == expected
     if expected == "non_compliant":
         assert {obs.source_key for obs in session.snapshot.observations
@@ -112,7 +113,8 @@ def test_physician_signature_error_takes_priority_over_undefined_scope():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("days", "status"), [(4, "not_applicable"), (30, "not_applicable"), (31, "data_gap")])
 async def test_review_stage_only_when_the_stay_is_long_enough(days, status):
-    result = await final_result(days=days, unavailable=("summary_record", "handover_record"))
+    with material_review():
+        result = await final_result(days=days, unavailable=("summary_record", "handover_record"))
     assert result["status"] == status
 
 
@@ -191,3 +193,92 @@ def test_handoff_positive_records_without_daily_coverage(paired, expected):
                         "record_time": "2026-08-22 10:00:00"}] if paired else [],
     )
     assert result.final_state == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("clock", "expected"), [
+    (None, "data_gap"), ("2026-06-02 08:00:00", "compliant"), ("2026-06-02 08:00:01", "data_gap"),
+])
+async def test_transfer_does_not_upgrade_late_or_missing_record_to_defect(clock, expected):
+    with material_review():
+        result, _, execution = await run(
+            [order()], [record(clock, identifier="I")] if clock else [], [record(identifier="O")],
+        )
+    assert result["status"] == expected
+    assert execution.decisions[0].reason_code == result["reason_code"]
+
+
+@pytest.mark.asyncio
+async def test_stage_summary_absent_from_observed_material_is_a_gap():
+    with material_review():
+        result = await final_result({
+            "inpat_registration": [{"admission_datetime": START}],
+            "inpat_registration.discharge_horizon": [{"discharge_datetime": START + timedelta(days=31)}],
+        })
+    assert result["status"] == "data_gap"
+    assert result["reason_code"] == "candidate_scope_incomplete"
+
+
+@pytest.mark.parametrize("block_call", [1, 2])
+def test_rescue_privacy_rejection_keeps_reason_on_initial_or_disambiguation_call(block_call):
+    from app.services.luxian_0609.llm_prompt_privacy import PatientPrivacyViolation
+    from test_luxian_0609_rescue_record_completeness import (
+        SNIPPETS, FakeLLM, _execute, _response, _row, _session, _state,
+    )
+
+    row = _row()
+    row["record_content"] += "\n" + SNIPPETS["rescue_measures"]
+    session = _session([row])
+    payload = _response(session)
+    payload["documents"][0]["fields"]["rescue_measures"].update(start=1, end=8)
+
+    class BlockedClient(FakeLLM):
+        async def generate(self, prompt, **kwargs):
+            if len(self.calls) + 1 == block_call:
+                raise PatientPrivacyViolation("synthetic refusal")
+            return await super().generate(prompt, **kwargs)
+
+    with material_review():
+        result = _execute(session, BlockedClient(payload))
+    assert _state(result) == "technical_error"
+    assert result.decisions[0].reason_code == "privacy_guard_blocked"
+    assert result.llm_call_count == block_call
+    assert not result.customer_display_facts
+
+
+@pytest.mark.parametrize(("times", "expected", "reason"), [
+    ({"submit_datetime": "2026-07-15 15:30:00"}, "data_gap", "document_completion_time_missing"),
+    ({"record_time": "2026-07-15 15:30:00", "record_datetime": "2026-07-15 10:00:00"},
+     "data_gap", "authoritative_time_conflict"),
+    ({"record_time": "2026-07-15 10:00:00", "record_datetime": "2026-07-15 15:30:00"},
+     "data_gap", "authoritative_time_conflict"),
+    ({"record_datetime": "2026-07-15 15:00:01"}, "non_compliant", "threshold_exceeded"),
+    ({"record_time": "2026-07-15 15:00:00", "record_datetime": "2026-07-15T07:00:00Z"},
+     "compliant", "requirement_within_threshold"),
+])
+def test_rescue_clock_requires_consistent_record_times(times, expected, reason):
+    rule = "LX0609-09-01-01"
+    rows = {
+        "rescue_record": [{"document_id": "R1", "record_content": "抢救结束时间：2026-07-15 09:00:00。", **times}],
+        CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY: [],
+    }
+    session = _typed_basic_session(rows, selected_rule_ids=(rule,))
+    with material_review():
+        _, _, result = _finalize_with_automatic_scope(session, rows, rule)
+    assert (result["status"], result["reason_code"]) == (expected, reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("registration", "admission"), [
+    ([], [{"document_id": "A", "admission_datetime": START, "document_status": "已作废"}]),
+    ([{"admission_datetime": START, "status": "作废"}], []),
+    ([{"admission_datetime": START}], [{"document_id": "A", "admission_datetime": START - timedelta(days=50)}]),
+])
+async def test_stage_summary_requires_valid_consistent_admission_anchors(registration, admission):
+    with material_review():
+        result = await final_result({
+            "inpat_registration": registration,
+            "admission_record": admission,
+            "inpat_registration.discharge_horizon": [{"discharge_datetime": START + timedelta(days=3)}],
+        }, unavailable=("summary_record", "handover_record"))
+    assert result["status"] == "data_gap"

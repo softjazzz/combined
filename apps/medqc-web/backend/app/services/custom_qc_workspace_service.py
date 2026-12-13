@@ -62,6 +62,9 @@ from .document_domain_alignment import (
 from .luxian_0609.customer_renderer import (
     CUSTOMER_SCHEMA_VERSION as LUXIAN_0609_CUSTOMER_SCHEMA_VERSION,
     RULE_SET_VERSION,
+    compliant_customer_finding,
+    customer_finding_from_controlled_facts,
+    project_saved_item_for_role,
 )
 from .luxian_0609.record_result_read_model import (
     _generation_key,
@@ -74,17 +77,12 @@ from .luxian_0609_rule_catalog import (
     load_luxian_0609_rules,
 )
 from .luxian_0609_rule_master import load_luxian_0609_rule_master
-from .luxian_0609.customer_evidence_enrichment import redact_evidence_excerpt
-from .luxian_0609.llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from .luxian_0609.customer_evidence_enrichment import redact_evidence_excerpt, redact_evidence_text
 from .luxian_0609_result_export_service import customer_evidence_summary
 from .luxian_0916.execution_integrity import (
     LUXIAN_0916_RULE_IDS,
     LUXIAN_0916_RULE_SET_KEY,
     validate_luxian_0916_task_delivery,
-)
-from .luxian_0609.customer_renderer import (
-    compliant_customer_finding,
-    customer_finding_from_controlled_facts,
 )
 from .qc_workspace.batch_job_payload_compaction import (
     compact_batch_job_storage_payload,
@@ -594,7 +592,7 @@ def _compact_authorized_evidence_excerpt(value: Any, *, limit: int = 300) -> str
     compact = re.sub(r"\s+", " ", _safe_text(value)).strip()
     if not compact:
         return ""
-    compact = redact_luxian_0609_patient_privacy(compact)
+    compact = redact_evidence_text(compact)
     return compact[:limit] + ("…" if len(compact) > limit else "")
 
 
@@ -886,7 +884,7 @@ def _customer_filtered_saved_text(
         if isinstance(rows, list):
             filtered[key] = [redact_evidence_excerpt(row) for row in rows]
         elif key == "evidence" and isinstance(rows, str):
-            filtered[key] = redact_luxian_0609_patient_privacy(rows)
+            filtered[key] = redact_evidence_text(rows)
     generic = _GENERIC_CUSTOMER_TEXT.get(_canonical_customer_status(item))
     if generic is None:
         return filtered
@@ -1497,25 +1495,15 @@ def project_customer_safe_batch_job(
             {
                 "rule_id": _safe_text(item.get("rule_id")),
                 "status": _safe_text(item.get("status")),
-                "text": _safe_text(item.get("conclusion")),
+                # 紧凑列表会丢弃结构化依据，提前只保留问题本身，管理端明细另含待核信息。
+                "text": _safe_text(project_saved_item_for_role(item, role="doctor").get("conclusion")),
             }
-            for item in items
-            if item.get("status") == "non_compliant"
-        ][:6],
+            for item in [row for row in items if row.get("status") == "non_compliant"][:6]
+        ],
     }
     if isinstance(raw_summary.get("material_failure"), dict):
         from .material_admission import safe_material_failure
         safe_summary["material_failure"] = safe_material_failure(raw_summary["material_failure"].get("code"))
-        if (
-            isinstance(raw_summary.get("material_failed_record_count"), int)
-            and not isinstance(raw_summary.get("material_failed_record_count"), bool)
-        ):
-            safe_summary["material_failed_record_count"] = max(0, int(raw_summary["material_failed_record_count"]))
-        if (
-            isinstance(raw_summary.get("failed_rule_count"), int)
-            and not isinstance(raw_summary.get("failed_rule_count"), bool)
-        ):
-            safe_summary["failed_rule_count"] = max(0, int(raw_summary["failed_rule_count"]))
     live_state = _safe_live_execution_state(raw_summary.get("stream_state"))
     if live_state:
         safe_summary["stream_state"] = live_state
@@ -1524,10 +1512,6 @@ def project_customer_safe_batch_job(
         safe_summary["first_result_latency"] = first_latency
     if raw_summary.get("execution_status") in {"completed", "partial_failed", "failed"}:
         safe_summary["execution_status"] = raw_summary["execution_status"]
-        for count_key in ("completed_rule_count", "failed_rule_count"):
-            raw_count = raw_summary.get(count_key)
-            if isinstance(raw_count, int) and not isinstance(raw_count, bool):
-                safe_summary[count_key] = max(0, raw_count)
         safe_summary["failed_rule_ids"] = sorted({
             _safe_text(rule_id).upper()
             for rule_id in (raw_summary.get("failed_rule_ids") or [])
@@ -1626,92 +1610,12 @@ def project_customer_safe_batch_job(
             else ""
         ),
     )
-    if "completed_rule_count" not in safe_summary and (
-        isinstance(raw_summary.get("completed_rule_count"), int)
-        and not isinstance(raw_summary.get("completed_rule_count"), bool)
-    ):
-        safe_summary["completed_rule_count"] = max(0, int(raw_summary["completed_rule_count"]))
-    elif "completed_rule_count" not in safe_summary and (
-        items
-        or has_raw_status_counts
-        or isinstance(raw_summary.get("material_failure"), dict)
-        or "execution_status" in safe_summary
-    ):
-        safe_summary["completed_rule_count"] = max(0, ledger.completed_rule_count)
-
-    if (
-        isinstance(raw_summary.get("executable_result_count"), int)
-        and not isinstance(raw_summary.get("executable_result_count"), bool)
-    ):
-        safe_summary["executable_result_count"] = max(0, int(raw_summary["executable_result_count"]))
-    elif items or has_raw_status_counts:
-        safe_summary["executable_result_count"] = max(0, ledger.executable_result_count)
-
-    if (
-        isinstance(raw_summary.get("confirmed_issue_count"), int)
-        and not isinstance(raw_summary.get("confirmed_issue_count"), bool)
-    ):
-        safe_summary["confirmed_issue_count"] = max(0, int(raw_summary["confirmed_issue_count"]))
-    elif items or has_raw_status_counts:
-        safe_summary["confirmed_issue_count"] = max(0, ledger.confirmed_issue_count)
-
-    if "failed_rule_count" not in safe_summary and (
-        ledger.failed_rule_count > 0
-        or isinstance(raw_summary.get("material_failure"), dict)
-        or "execution_status" in safe_summary
-    ):
-        safe_summary["failed_rule_count"] = ledger.failed_rule_count
-
-    material_failed_count = (
-        max(0, int(raw_summary["material_failed_record_count"]))
-        if isinstance(raw_summary.get("material_failed_record_count"), int)
-        and not isinstance(raw_summary.get("material_failed_record_count"), bool)
-        else ledger.material_failed_record_count
-    )
-    if (
-        material_failed_count > 0
-        or "material_failed_record_count" in safe_summary
-        or isinstance(raw_summary.get("material_failure"), dict)
-    ):
-        safe_summary["material_failed_record_count"] = material_failed_count
-
-    derived_partial_record_count = ledger.partial_record_count
-    if (
-        derived_partial_record_count == 0
-        and not items
-        and _safe_text(job.get("status")).lower() == "failed"
-        and max(0, _to_int(safe_summary.get("failed_rule_count"))) > 0
-        and safe_summary["total_records"] > safe_summary["success_count"] + material_failed_count
-    ):
-        derived_partial_record_count = max(
-            0,
-            safe_summary["total_records"] - safe_summary["success_count"] - material_failed_count,
-        )
-    if (
-        isinstance(raw_summary.get("partial_record_count"), int)
-        and not isinstance(raw_summary.get("partial_record_count"), bool)
-    ):
-        safe_summary["partial_record_count"] = max(0, int(raw_summary["partial_record_count"]))
-    elif derived_partial_record_count > 0 or material_failed_count > 0:
-        safe_summary["partial_record_count"] = derived_partial_record_count
-
-    if (
-        isinstance(raw_summary.get("complete_record_count"), int)
-        and not isinstance(raw_summary.get("complete_record_count"), bool)
-        and not leaf_duplicate_record_refs
-    ):
-        safe_summary["complete_record_count"] = max(0, int(raw_summary["complete_record_count"]))
-    elif (
-        has_frozen_scope
-        or bool(leaf_duplicate_record_refs)
-        or material_failed_count > 0
-        or safe_summary.get("partial_record_count", 0) > 0
-    ):
-        safe_summary["complete_record_count"] = (
-            ledger.complete_record_count
-            if (has_frozen_scope or leaf_duplicate_record_refs)
-            else safe_summary["success_count"]
-        )
+    safe_summary.update(ledger.customer_counts(
+        raw_summary, has_items=bool(items), has_frozen_scope=has_frozen_scope,
+        duplicate_records=bool(leaf_duplicate_record_refs),
+        failed_job=_safe_text(job.get("status")).lower() == "failed",
+        total_records=safe_summary["total_records"], success_count=safe_summary["success_count"],
+    ))
     from .qc_workspace.result_role_projection import retry_material_counts
 
     retry_counts = retry_material_counts(raw_summary)

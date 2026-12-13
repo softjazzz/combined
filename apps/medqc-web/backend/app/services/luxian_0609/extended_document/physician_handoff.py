@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from math import ceil
 from typing import Any, Mapping, Sequence
 
+from ...material_review_poc import material_review_active
 from ..positive_evidence_admission import document_validity_issue, usable_documents
 from .shared import _clean, _parse_datetime, _row_time
 from ..evaluation_horizon import after_frozen_horizon, frozen_window_is_mature
@@ -909,6 +910,9 @@ def evaluate_physician_handoff(
         final_state, reason_code, facts = _mature_handoff_outcome(
             final_state, reason_code, facts, evaluation_horizon_datetime, evaluation_horizon_error,
         )
+        if material_review_active() and final_state == "non_compliant":
+            # 交接缺项或仅见晚记录不能证明没有更早的交接，按事件保留时间线索。
+            return PhysicianHandoffOutcome("data_gap", "candidate_scope_incomplete", change_source_key, facts)
         if reason_code == "evaluation_window_not_mature":
             if change_source_key != "physician_change_event" and physician_change_error:
                 return PhysicianHandoffOutcome("data_gap", physician_change_error, change_source_key)
@@ -938,7 +942,7 @@ def evaluate_physician_handoff(
             handover_rows=handover_rows,
         )
         # 交接人员与时间吻合可独立确认已见变更；仅凭不完整签名序列不能指控缺失或超时。
-        if not daily_scope_complete and state not in {"compliant", "data_gap"}:
+        if not material_review_active() and not daily_scope_complete and state not in {"compliant", "data_gap"}:
             return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
         return window_outcome(state, reason, facts)
     return window_outcome(*_evaluate_structured_change_events(

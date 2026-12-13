@@ -13,6 +13,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 logger = logging.getLogger(__name__)
 
+from ..material_review_poc import material_review_active
 from .cache_document_source_adapter import explicit_sections, matches_document_diagnoses
 from .positive_evidence_admission import usable_documents
 from .decision_model import (
@@ -633,7 +634,7 @@ def _course_semantic_decision(
             ):
                 positive_refs = (parent_ref,)
     if (outcome.rule_id == "LX0609-01-01-02" and outcome.status == "non_compliant"
-            and source_scope("admission_record") is not None):
+            and (material_review_active() or source_scope("admission_record") is not None)):
         # 主诉长度由现有原文独立证明，不依赖诊断来源是否供给。
         length = next((item for item in outcome.criterion_results
                        if item.criterion_id == "chief_complaint_length"), None)
@@ -670,12 +671,17 @@ def _lx018_frozen_diagnosis_parent(
 ) -> str:
     """确认子表诊断、所用主诉均能定位至同一份自动冻结入院记录。"""
     child_source = "admission_record_diagnosis"
-    if (
-        (materials.scope(child_source) or {}).get("status") not in {"table_missing", "empty_unconfirmed", "empty"}
-        or (materials.scope("admission_record") or {}).get("status") != "available"
-        or (materials.scope("diagnosis") or {}).get("status") not in {"available", "empty_unconfirmed", "empty"}
-    ):
-        return ""
+    allowed_statuses = {
+        child_source: {"table_missing", "empty_unconfirmed", "empty"},
+        "admission_record": {"available"},
+        "diagnosis": {"available", "empty_unconfirmed", "empty"},
+    }
+    for source, statuses in allowed_statuses.items():
+        scope = materials.scope(source)
+        if scope is None and material_review_active():
+            continue
+        if (scope or {}).get("status") not in statuses:
+            return ""
     parents = materials.document_rows("admission_record", snapshot=snapshot)
     if len(parents) != 1:
         return ""

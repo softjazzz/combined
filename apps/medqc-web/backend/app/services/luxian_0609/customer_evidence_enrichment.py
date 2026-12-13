@@ -8,7 +8,8 @@ from typing import Any
 from .decision_reducer import ReducedRuleDecision
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
-from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from .llm_prompt_privacy import PrivacyIdentityContextError, redact_luxian_0609_patient_privacy
+from .privacy_request_scope import current_luxian_0609_redaction_identities
 from .source_evidence_reader import authoritative_document_time_value
 from .source_registry import resolve_luxian_0609_customer_document_type
 
@@ -628,17 +629,28 @@ def enrich_customer_evidence(
     return [redact_evidence_excerpt(row) for row in enriched_rows]
 
 
+def redact_evidence_text(text: str) -> str:
+    """身份上下文故障时一律不交付摘录，包括不含患者标签的文本。"""
+    try:
+        identities = current_luxian_0609_redaction_identities()
+        return redact_luxian_0609_patient_privacy(text, identity_values=identities)
+    except PrivacyIdentityContextError:
+        return ""
+
+
 def redact_evidence_excerpt(row: Any) -> Any:
     """显示、保存和旧摘要读回使用同一脱敏方式，不修改原始证据或文书定位。"""
     if not isinstance(row, Mapping) or not isinstance(row.get("evidence_excerpt"), str):
         return row
-    masked = redact_luxian_0609_patient_privacy(row["evidence_excerpt"])
+    masked = redact_evidence_text(row["evidence_excerpt"])
+    if not masked:
+        return {key: value for key, value in row.items() if key not in {"evidence_excerpt", "excerpt_kind"}}
     return {**row, "evidence_excerpt": masked}
 
 
 def _matches_excerpt(expected: str, actual: str) -> bool:
     # 保留旧摘要的原文精确匹配。仅对冻结原文脱敏，不能放宽待验证摘录。
-    return bool(expected) and actual in (expected, redact_luxian_0609_patient_privacy(expected))
+    return bool(expected and actual) and actual in (expected, redact_evidence_text(expected))
 
 
 def trace_customer_evidence(

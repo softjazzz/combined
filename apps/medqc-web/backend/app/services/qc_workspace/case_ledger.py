@@ -439,6 +439,47 @@ class BatchAccountingLedger:
             "customer_rule_count": self.customer_rule_count,
         }
 
+    def customer_counts(
+        self, saved: Mapping[str, Any], *, has_items: bool, has_frozen_scope: bool,
+        duplicate_records: bool, failed_job: bool, total_records: int, success_count: int,
+    ) -> dict[str, int]:
+        """客户摘要优先保留落盘计数。旧任务缺项才由完整账本回填，不能按角色过滤后的条目计数。"""
+        result: dict[str, int] = {}
+        has_material_error = isinstance(saved.get("material_failure"), dict)
+        has_execution = saved.get("execution_status") in ("completed", "partial_failed", "failed")
+        progress = has_material_error or has_execution
+        statuses = saved.get("status_counts")
+        rows = has_items or (isinstance(statuses, dict) and bool(statuses))
+
+        def count(key: str, fallback: int, *, include: bool = False, trust_saved: bool = True) -> int:
+            value = saved.get(key)
+            if trust_saved and type(value) is int:
+                result[key] = max(0, value)
+            elif include or fallback > 0:
+                result[key] = max(0, fallback)
+            return result.get(key, 0)
+
+        count("completed_rule_count", self.completed_rule_count, include=rows or progress)
+        count("executable_result_count", self.executable_result_count, include=rows)
+        count("confirmed_issue_count", self.confirmed_issue_count, include=rows)
+        failed = count("failed_rule_count", self.failed_rule_count, include=progress, trust_saved=progress)
+        material_failed = count("material_failed_record_count", self.material_failed_record_count,
+                                include=has_material_error)
+        if not has_material_error and not material_failed:
+            result.pop("material_failed_record_count", None)
+        partial = self.partial_record_count
+        if not partial and not has_items and failed_job and failed:
+            # 旧版紧凑列表只记录已完成和取材失败的病例，余下才是部分完成。
+            partial = max(0, total_records - success_count - material_failed)
+        partial = count("partial_record_count", partial, include=material_failed > 0)
+        validated = has_frozen_scope or duplicate_records
+        complete = self.complete_record_count if validated else 0
+        if not validated and (material_failed or partial):
+            complete = success_count
+        count("complete_record_count", complete, include=validated or bool(material_failed or partial),
+              trust_saved=not duplicate_records)
+        return result
+
 
 def _normalize_expected_rule_set(raw_rules: Sequence[str] | None) -> frozenset[str]:
     if not raw_rules:

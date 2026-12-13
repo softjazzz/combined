@@ -49,7 +49,7 @@ async def test_body_targeted_retry(mode):
     assert result.llm_call_count == len(client.calls) == 2
     assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (22, 26, 48)
     assert (result.state, result.reason_code) == (
-        ("data_gap", "semantic_extraction_unresolved") if mode in {"failure", "structure"} else ("ready", ""))
+        ("technical_error", "model_invalid_output") if mode in {"failure", "structure"} else ("ready", ""))
     retry = client.calls[1][0]
     if mode == "length":
         assert "截断" in retry and "PREVIOUS_OUTPUT" not in retry
@@ -59,6 +59,19 @@ async def test_body_targeted_retry(mode):
         assert "ZY123456" not in retry
         if mode != "privacy":
             assert "病情平稳，继续治疗。" in retry
+
+
+@pytest.mark.asyncio
+async def test_body_unknown_is_valid_semantic_fact_without_retry():
+    reply = body_payload()
+    reply["documents"][1]["clinical_body"] = {"state": "unknown", "quote": None}
+    client = Client([reply])
+    result = await body.extract_course_body_facts([
+        body.CourseBodyDocument("doc1", "course", "病情平稳。"),
+        body.CourseBodyDocument("doc2", "course", "合成病程待核。")], client)
+    assert result.llm_call_count == len(client.calls) == 1
+    assert (result.state, result.reason_code) == ("ready", "")
+    assert result.states == {"doc1": "present", "doc2": "unknown"}
 
 
 def effect_item(row=0, quote="甲药疗效良好。", target=0):

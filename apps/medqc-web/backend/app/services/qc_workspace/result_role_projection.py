@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..luxian_0609.customer_renderer import project_critical_value_item_for_role
+from ..luxian_0609.customer_renderer import project_saved_item_for_role
 
 
 _DIAGNOSTICS = (
@@ -47,7 +47,7 @@ def _project_rows(container: dict, key: str, restricted: bool) -> None:
     rows = container.get(key)
     if isinstance(rows, list):
         container[key] = [
-            project_critical_value_item_for_role(row, role="doctor" if restricted else "admin")
+            project_saved_item_for_role(row, role="doctor" if restricted else "admin")
             for row in rows if not restricted or _confirmed(row)
         ]
 
@@ -120,9 +120,14 @@ def project_saved_result(payload: dict, *, restricted: bool, single_record: bool
                     rules.append(raw)
                 continue
             rule = dict(raw)
-            if restricted:
-                _strip_diagnostics(rule)
             _project_rows(rule, "items", restricted)
+            if restricted:
+                if not rule.get("items"):
+                    continue
+                # 失败规则及分规则进度只在管理端展示。医生仍可读取任务级汇总。
+                rule = {key: rule[key] for key in (
+                    "id", "job_id", "rule_id", "rule_code", "rule_name", "items", "issue_records"
+                ) if key in rule}
             rules.append(rule)
         result["rule_results"] = rules
     for key in ("children", "child_jobs"):

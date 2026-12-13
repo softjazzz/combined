@@ -4,6 +4,7 @@ from datetime import datetime
 
 import pytest
 from app.services.luxian_0609 import native_exam_lab_execution as native
+from app.services.luxian_0609.exam_analysis_freeze import _windows_storage_path
 from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
 from app.services.luxian_0609_result_aggregator import aggregate_luxian_0609_results
 from test_luxian_0609_date_only_discharge_horizon import _session, _frozen
@@ -111,6 +112,7 @@ class Client:
             return response(payload)
         pytest.fail('Unknown prompt: ' + prompt[:300])
 
+@pytest.mark.asyncio
 async def test_reason_partial_specialty_must_not_freeze_complete(monkeypatch, tmp_path):
     from app.services.luxian_0609 import exam_reason_check as reason
     monkeypatch.setattr(reason, 'MAX_COMPLETION_TOKENS', 240)
@@ -121,7 +123,7 @@ async def test_reason_partial_specialty_must_not_freeze_complete(monkeypatch, tm
     first_calls = len(client.calls)
     assert any('EVENTS_JSON=' in p and '"event_position":2' in p for p in client.calls)
     second, _ = await execute(REASON, rows, client)
-    print('FREEZE_FILES', [str(p) for p in tmp_path.rglob('*.json')])
+    print('FREEZE_FILES', [str(p) for p in _windows_storage_path(tmp_path).rglob('*.json')])
     assert len(client.calls) > first_calls and second.llm_call_count > 0, 'partial reason verification must not freeze as complete'
 
 def culture_rows(text='培养阳性，检出大肠埃希菌。', course=None, course_time='2026-06-06 12:00:00'):
@@ -186,6 +188,7 @@ class IdentityClient(Client):
         return await super().generate(prompt, **kwargs)
 
 @pytest.mark.parametrize('mode', ['correct', 'foreign_report_fragment', 'wrong_event_semantics', 'wrong_event_full_negative'])
+@pytest.mark.asyncio
 async def test_ct_mri_positive_analysis_attribution(mode):
     client = IdentityClient(mode)
     result, item = await execute(ANALYSIS, rows(), client)
@@ -201,15 +204,20 @@ async def test_ct_mri_positive_analysis_attribution(mode):
     ('negative', 'not_applicable', 'trigger_absent_complete'),
     ('unknown', 'data_gap', 'semantic_extraction_unresolved'),
     ('transport', 'technical_error', 'model_transport_error'),
+    ('program', 'technical_error', 'execution_program_error'),
     ('bad_schema', 'technical_error', 'model_invalid_output'),
     ('contradictory', 'technical_error', 'model_invalid_output'),
 ])
+@pytest.mark.asyncio
 async def test_culture_without_course_classifies_or_reports_execution_failure(mode, expected, reason, tmp_path):
     class CultureClient(Client):
         async def generate(self, prompt, **kwargs):
             assert 'lx0609-exam-lab-text-facts' in prompt
             self.calls.append(prompt)
             if mode == 'transport':
+                raise ConnectionError('synthetic transport failure')
+            if mode == 'program':
+                # 普通程序异常不能因其消息包含 transport 就被误报为可重试的连接故障。
                 raise RuntimeError('synthetic transport failure')
             if mode == 'bad_schema':
                 return response({'schema_version': 'bad', 'facts': []})
@@ -232,9 +240,10 @@ async def test_culture_without_course_classifies_or_reports_execution_failure(mo
         assert result.llm_call_count == 1
         assert item['missing_sources'] == item['missing_fields'] == []
         assert item['data_gap_details']['reason_label'] == '培养报告阳性性质待确认'
-        assert not list(tmp_path.rglob('*.json'))
+        assert not list(_windows_storage_path(tmp_path).rglob('*.json'))
 
 @pytest.mark.parametrize('rule', [REASON, ANALYSIS])
+@pytest.mark.asyncio
 async def test_complete_specialty_keeps_hot_reuse(rule):
     client = Client()
     first, item = await execute(rule, exam_rows(), client)
@@ -242,6 +251,7 @@ async def test_complete_specialty_keeps_hot_reuse(rule):
     assert item['status'] == repeated['status'] == 'non_compliant'
     assert first.llm_call_count > 0 and second.llm_call_count == 0
 
+@pytest.mark.asyncio
 async def test_reason_positive_partial_coverage_keeps_evidence_without_freezing():
     data = exam_rows()
     reason = '完善胸部CT了解肺部情况。'
@@ -281,7 +291,7 @@ def test_only_affected_main_freeze_identities_change_and_old_files_remain(rule, 
     previous_key = freeze_key(previous_prompt)
     old_payload = {'specialty_checks_complete': True, 'facts': [], 'result_conflicts': {}, 'analysis_gaps': {}}
     save_payload('main', previous_key, old_payload)
-    saved = {path: path.read_bytes() for path in tmp_path.rglob('*.json')}
+    saved = {path: path.read_bytes() for path in _windows_storage_path(tmp_path).rglob('*.json')}
     current_key = native._main_freeze_key(projection, (rule,))
     assert (current_key != previous_key) is (rule in (REASON, ANALYSIS))
     if rule in (REASON, ANALYSIS):
@@ -291,6 +301,7 @@ def test_only_affected_main_freeze_identities_change_and_old_files_remain(rule, 
 
 
 @pytest.mark.parametrize('mode', ['both_modalities', 'no_modality'])
+@pytest.mark.asyncio
 async def test_analysis_shared_valid_evidence_is_not_rejected(mode):
     data = rows()
     quote = ('本次MRI(EXAM-002)提示L4/5椎间盘突出，本次CT(EXAM-001)也见L4/5椎间盘突出，'

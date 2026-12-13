@@ -7,6 +7,14 @@ from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from ..source_evidence_reader import authoritative_document_time_value
+from ..positive_evidence_admission import (
+    DISCHARGE_COURSE_NARRATIVE_FIELDS,
+    count_source_business_identities,
+    document_content_integrity_issue,
+    document_validity_issue,
+    has_unique_business_identity,
+    is_discharge_course_empty_or_template_shell,
+)
 from ..basic_timeliness_facts import parse_authoritative_datetime
 
 
@@ -17,11 +25,49 @@ class DischargeDocumentationOutcome:
     display_facts: Mapping[str, Any] | None = None
 
 
-def _discharge_record_completion_time(row: Mapping[str, Any]) -> datetime | None:
-    """读取出院记录正式记录/提交时间。"""
+def discharge_narrative_issue(rows: Sequence[Mapping[str, Any]]) -> str:
+    """时限与诊疗经过共用文书准入。时间戳或文书编号不能单独代表已完成文书。"""
+    identities = count_source_business_identities(("discharge_record", row) for row in rows)
+    for row in rows:
+        if document_validity_issue(row) or not has_unique_business_identity("discharge_record", row, identities):
+            return "association_failed"
+        integrity = document_content_integrity_issue(
+            row, texts=tuple(row.get(k) for k in DISCHARGE_COURSE_NARRATIVE_FIELDS),
+        )
+        if integrity == "body_truncated":
+            return "source_truncated"
+        if integrity or is_discharge_course_empty_or_template_shell(row):
+            return "required_field_missing"
+    return ""
 
-    value = authoritative_document_time_value(row)
-    return parse_authoritative_datetime(value)
+
+def _discharge_record_completion_time(row: Mapping[str, Any]) -> datetime | None:
+    """仅用于历史非材料入口和旧来源诊断，保留原有提交时间回退。"""
+    return parse_authoritative_datetime(authoritative_document_time_value(row))
+
+
+def _completion_times(
+    rows: Sequence[Mapping[str, Any]], *, observed: bool,
+) -> tuple[list[datetime], str]:
+    """同一份文书的记录时间必须一致。提交或修订时间不能替代记录时间。"""
+    times = []
+    for row in rows:
+        if observed:
+            values = {
+                parse_authoritative_datetime(row[key]) for key in ("record_time", "record_datetime")
+                if row.get(key) is not None and str(row[key]).strip()
+            }
+            if not values or None in values:
+                return [], "authoritative_time_missing"
+            if len(values) > 1:
+                return [], "authoritative_time_conflict"
+            times.append(values.pop())
+        else:
+            # 兼容历史非材料入口的提交时间回退。
+            value = _discharge_record_completion_time(row)
+            if value is not None:
+                times.append(value)
+    return times, ""
 
 
 def evaluate_discharge_documentation_timeliness(
@@ -34,6 +80,7 @@ def evaluate_discharge_documentation_timeliness(
     discharge_rows: Sequence[Mapping[str, Any]],
     discharge_time_source: str = "",
     registration_time_conflicts: Sequence[datetime] = (),
+    observed: bool = False,
 ) -> DischargeDocumentationOutcome:
     """按权威出院时间核对出院记录是否在24小时内完成。"""
 
@@ -75,14 +122,11 @@ def evaluate_discharge_documentation_timeliness(
     # 同一就诊可能返回初次书写、补录或修订后的多条出院记录。
     # 出院记录完成时限应以该就诊最后一条权威文书时间为准，不能依赖
     # 数据库返回顺序，否则同一批数据会因排序变化得到不同结论。
-    record_times = tuple(
-        candidate
-        for row in discharge_rows
-        if (
-                candidate := _discharge_record_completion_time(row)
-        )
-        is not None
-    )
+    if observed and (issue := discharge_narrative_issue(discharge_rows)):
+        return DischargeDocumentationOutcome("data_gap", issue)
+    record_times, time_issue = _completion_times(discharge_rows, observed=observed)
+    if time_issue:
+        return DischargeDocumentationOutcome("data_gap", time_issue)
     record_time = max(record_times) if record_times else None
     actual_interval_hours: float | None = None
     if not discharge_rows:

@@ -101,7 +101,12 @@ async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_execu
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == expected_status
+    # 旧快照的处置记录存在性与超时分开断言。未证实有效处置，不足以认定首次处置超时。
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == (
+        ("compliant", "requirement_within_threshold")
+        if expected_status == "compliant" else ("data_gap", "source_empty")
+    )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
 
 
@@ -196,7 +201,9 @@ async def test_codex_r2_1b_two_potassium_reports_glucose_2_5_never_credits_secon
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
+    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == ["timely", "unhandled"]
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]

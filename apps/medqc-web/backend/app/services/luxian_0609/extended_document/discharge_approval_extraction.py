@@ -29,6 +29,7 @@ MAX_TEXT_CHARS = 12000
 MAX_COMPLETION_TOKENS = 2048
 _SOURCE_TYPES = {"daily_course_record", "senior_course_record"}
 _OPINIONS = {"approved", "conditional", "patient_request", "denied", "unknown"}
+_PASSAGE_OPINIONS = _OPINIONS | {"automatic_discharge"}
 _QUOTE_SENTENCE_SPLIT = re.compile(r"[。！？!?；;\r\n]+")
 _SENIOR_ROLE_PATTERN = re.compile(
     r"(?:上级医师|主任医师|副主任医师|主任|副主任|主治医师|主治)"
@@ -80,7 +81,7 @@ class DischargeApprovalAssertion:
     local_doc_id: str
     role: Literal["senior", "other", "unknown"]
     opinion: Literal[
-        "approved", "conditional", "patient_request", "denied", "unknown"
+        "approved", "automatic_discharge", "conditional", "patient_request", "denied", "unknown"
     ]
     quote: str = field(repr=False)
     role_quote: str | None = field(default=None, repr=False)
@@ -396,7 +397,7 @@ def _response_format(
         options = [
             item({
                 "local_doc_id": enum([doc_id]),
-                "opinion": enum(sorted(_OPINIONS)),
+                "opinion": enum(sorted(_PASSAGE_OPINIONS)),
                 "role": enum(["senior", "other", "unknown"]),
                 "passage_id": enum([part.reference for part in passages[doc_id]]),
             })
@@ -472,7 +473,10 @@ def _passage_prompt(
         "结合标题、前后条件、否定及多个说话人判定意见和归属，不能仅凭出现上级称谓或出院医嘱标题判定。"
         + _OPINION_GUIDE
         + "每份文书恰好一项，返回local_doc_id、role（senior/other/unknown）、opinion、passage_id。"
-        "opinion只允许approved/conditional/patient_request/denied/unknown。"
+        "opinion只允许approved/automatic_discharge/conditional/patient_request/denied/unknown。"
+        "自动出院须区分三项事实：本次已办理自动出院、已请示上级医师、已经签署自动出院文书，"
+        "仅当引用段落同时明确这三项且无矛盾时用automatic_discharge，role用senior。"
+        "未签署、拟办理、尚待请示及仅有家属要求均不能认定手续完成。"
         "上级查房记录可支持上级身份，但其中转述的患者意愿不能归于上级医师。"
         "遇到患者或家属要求出院时，继续核对同一文书后续段落中的处置。"
         "同篇明确记录了对这次出院要求的医师处置时，按处置判断opinion，并引用支持处置的段落编号。"
@@ -522,7 +526,7 @@ def _parse_single_item(
     opinion = item["opinion"]
     if passages is not None:
         role, ref = item["role"], item["passage_id"]
-        if opinion not in _OPINIONS or role not in {"senior", "other", "unknown"} or not isinstance(ref, str):
+        if opinion not in _PASSAGE_OPINIONS or role not in {"senior", "other", "unknown"} or not isinstance(ref, str):
             raise ValueError("invalid assertion value")
         selected = next((part for part in passages[local_doc_id] if part.reference == ref), None)
         if selected is None and (ref or opinion != "unknown" or role != "unknown"):
@@ -607,7 +611,7 @@ def _validate_merged_assertions(
         assertion = assertions_by_id[doc.local_doc_id]
         if (
             assertion.local_doc_id != doc.local_doc_id
-            or assertion.opinion not in _OPINIONS
+            or assertion.opinion not in (_PASSAGE_OPINIONS if passages is not None else _OPINIONS)
             or assertion.role not in {"senior", "other", "unknown"}
             or not isinstance(assertion.quote, str)
         ):
@@ -759,7 +763,7 @@ def _parse(
         document = documents_by_id[local_doc_id]
         if passages is not None:
             opinion, role, ref = item["opinion"], item["role"], item["passage_id"]
-            if opinion not in _OPINIONS or role not in {"senior", "other", "unknown"} or not isinstance(ref, str):
+            if opinion not in _PASSAGE_OPINIONS or role not in {"senior", "other", "unknown"} or not isinstance(ref, str):
                 raise ValueError("invalid assertion value")
             selected = next((part for part in passages[local_doc_id] if part.reference == ref), None)
             if selected is None and not ref and (opinion != "unknown" or role != "unknown"):

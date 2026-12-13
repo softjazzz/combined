@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review_poc import material_review_active, reviewing_material
+from app.services.material_review_poc import material_review_active
 
 import re
 from dataclasses import dataclass, replace
@@ -36,7 +36,6 @@ from ..evidence_material import (
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from ..phase_scope import build_luxian_0609_pending_definition_result
-from ..source_evidence_reader import authoritative_document_time_value
 from .discharge_approval_extraction import (
     DischargeApprovalInput,
     extract_discharge_approval,
@@ -64,7 +63,6 @@ from .family_runtime import (
     build_extended_decision,
     course_body_candidate_inputs,
     death_context,
-    discharge_time as resolve_discharge_time,
     discharge_time_with_source,
     fact_refs,
     is_ghost_death_row,
@@ -950,16 +948,21 @@ async def execute_discharge_family(
         else ((), "")
     )
 
+    # 出院时限与两个出院前病程规则使用同一出院锚点，日期精度只适合按自然日核对。
+    discharge_horizon_error = horizon_error if horizon_error in BLOCKING_DISCHARGE_HORIZON_ERRORS else ""
+    discharge_time, discharge_time_source = discharge_time_with_source(
+        registration_rows, discharge_rows, horizon_rows, discharge_horizon_error,
+    )
+    registration_times = _registration_discharge_times(registration_rows)
+    registration_time_conflicts = (
+        registration_times if len(registration_times) > 1 and discharge_time_source != "evaluation_context.horizon" else ()
+    )
+
     needs_courses = bool({"LX0609-08-02-01", "LX0609-08-02-02"}.intersection(executable_set))
     daily_rows, daily_error = (
         source_rows(evidence_materials, "daily_course_record", cache=cache)
         if needs_courses
         else ((), "")
-    )
-    daily_scope_complete = (
-        evidence_materials.permits_absence("daily_course_record")
-        if needs_courses
-        else True
     )
     senior_rows, senior_error = (
         source_rows(evidence_materials, "senior_course_record", cache=cache)
@@ -1036,6 +1039,24 @@ async def execute_discharge_family(
             ))
             continue
 
+        if material_review_active() and death_state != "present":
+            issue = ""
+            if rule_id.startswith("LX0609-08-01-") and not discharge_rows:
+                issue = discharge_error or "source_empty"
+            elif rule_id in {"LX0609-08-01-01", "LX0609-08-02-01", "LX0609-08-02-02"}:
+                if registration_time_conflicts and rule_id != "LX0609-08-01-01":
+                    issue = "authoritative_time_conflict"
+                elif not registration_time_conflicts and discharge_time is None:
+                    issue = discharge_horizon_error or registration_error or discharge_error or (
+                        "authoritative_time_missing" if discharge_rows else "source_empty"
+                    )
+            if issue:
+                decisions.append(build_extended_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot, source_keys=("discharge_record", "inpat_registration"),
+                    final_state="data_gap", reason_code=issue,
+                ))
+                continue
+
         if rule_id == "LX0609-08-01-05":
             if death_state == "present" and not (death_error or registration_error):
                 # 死亡病例（含有效死亡记录）不适用出院记录诊疗经过核对，与 08-01-01/02 口径一致。
@@ -1107,27 +1128,6 @@ async def execute_discharge_family(
             continue
 
         if rule_id == "LX0609-08-01-01":
-            discharge_horizon_error = (
-                horizon_error
-                if horizon_error in BLOCKING_DISCHARGE_HORIZON_ERRORS
-                else ""
-            )
-            registration_discharge_times = _registration_discharge_times(
-                registration_rows
-            )
-            registration_time_conflicts = (
-                registration_discharge_times
-                if len(registration_discharge_times) > 1
-                else ()
-            )
-            discharge_time, discharge_time_source = discharge_time_with_source(
-                registration_rows,
-                discharge_rows,
-                horizon_rows,
-                discharge_horizon_error,
-            )
-            if discharge_time_source == "evaluation_context.horizon":
-                registration_time_conflicts = ()
             outcome = evaluate_discharge_documentation_timeliness(
                 death_state=death_state,
                 death_error=death_error,
@@ -1151,6 +1151,7 @@ async def execute_discharge_family(
                 ),
                 discharge_rows=discharge_rows,
                 registration_time_conflicts=registration_time_conflicts,
+                observed=material_review_active(),
             )
             if outcome.display_facts is not None:
                 display.append((rule_id, outcome.display_facts))
@@ -1178,24 +1179,8 @@ async def execute_discharge_family(
                     )
                 except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
                     discharge_document_refs = ()
-            has_explicit_late_document = (
-                outcome.reason_code == "threshold_exceeded"
-                and outcome.display_facts is not None
-                and any(
-                    _clean(row.get("record_content") or row.get("content"))
-                    and (
-                        completion := _parse_datetime(
-                            authoritative_document_time_value(row)
-                        )
-                    )
-                    is not None
-                    and completion.isoformat(sep=" ")
-                    == outcome.display_facts["record_time"]
-                    for row in discharge_rows
-                )
-            )
             if (
-                (outcome.final_state == "compliant" or has_explicit_late_document)
+                outcome.final_state in {"compliant", "non_compliant"}
                 and discharge_document_refs
                 and discharge_time_source
                 in {
@@ -1534,17 +1519,6 @@ async def execute_discharge_family(
             continue
 
         if rule_id == "LX0609-08-02-01":
-            discharge_horizon_error = (
-                horizon_error
-                if horizon_error in BLOCKING_DISCHARGE_HORIZON_ERRORS
-                else ""
-            )
-            course_discharge_time = resolve_discharge_time(
-                registration_rows,
-                discharge_rows,
-                horizon_rows,
-                discharge_horizon_error,
-            )
             body_states: dict[tuple[str, int], str] = {}
             body_issue = ""
             qualified_body_refs: tuple[str, ...] = ()
@@ -1557,11 +1531,11 @@ async def execute_discharge_family(
                     or discharge_horizon_error
                     or discharge_error
                 )
-                and course_discharge_time is not None
+                and discharge_time is not None
             ):
                 valid_dates = {
-                    course_discharge_time.date(),
-                    (course_discharge_time - timedelta(days=1)).date(),
+                    discharge_time.date(),
+                    (discharge_time - timedelta(days=1)).date(),
                 }
                 dated_candidates = tuple(
                     (source, ordinal, row)
@@ -1619,13 +1593,13 @@ async def execute_discharge_family(
                 death_error=death_error,
                 registration_error=(registration_error or discharge_horizon_error),
                 discharge_error=discharge_error,
-                discharge_time=course_discharge_time,
+                discharge_time=discharge_time,
                 daily_error=daily_error or course_issue,
                 senior_error=senior_error,
                 daily_rows=daily_rows,
                 senior_rows=senior_rows,
                 clinical_body_states=body_states,
-                daily_scope_complete=daily_scope_complete and not observed,
+                daily_scope_complete=not observed,
             )
             if body_issue:
                 assert extraction is not None
@@ -1727,20 +1701,7 @@ async def execute_discharge_family(
                     )
                 )
                 continue
-            discharge_horizon_error = (
-                horizon_error
-                if horizon_error in BLOCKING_DISCHARGE_HORIZON_ERRORS
-                else ""
-            )
-            source_error = (
-                discharge_horizon_error or registration_error or discharge_error
-            )
-            discharge_time = resolve_discharge_time(
-                registration_rows,
-                discharge_rows,
-                horizon_rows,
-                discharge_horizon_error,
-            )
+            source_error = discharge_horizon_error or registration_error or discharge_error
             approval_match: tuple[str, str, Mapping[str, Any]] | None = None
             selected_course_document_ids = ()
             passage_facts: dict[str, Any] = {}
@@ -1758,41 +1719,21 @@ async def execute_discharge_family(
                     discharge_time.date(),
                     (discharge_time - timedelta(days=1)).date(),
                 }
-                approval_match = next(
-                    (
-                        (source_key, approval_path, row)
-                        for source_key, rows in (
-                            ("daily_course_record", daily_rows),
-                            ("senior_course_record", senior_rows),
-                        )
-                        for row in rows
-                        if _row_time(row) is not None
-                        and _row_time(row).date() in valid_dates
-                        if (
-                            approval_path := _discharge_approval_path(
-                                row,
-                                source_key=source_key,
-                            )
-                        )
-                    ),
-                    None,
+                # 旧入口维持自动出院手续的原合同。新任务交同一次语义抽取判断，不能凭局部关键词跳过后文。
+                legacy_automatic = () if observed else tuple(
+                    (source, row)
+                    for source, rows in (("daily_course_record", daily_rows), ("senior_course_record", senior_rows))
+                    for row in rows if _discharge_approval_path(row, source_key=source)
                 )
+                approval_match = next((
+                    (source, "automatic_discharge", row) for source, row in legacy_automatic
+                    if (at := _row_time(row)) and at.date() in valid_dates
+                ), None)
                 present = approval_match is not None
                 # 已识别的同意出院意见若缺时间，只能说明无法确认窗口，不能说未读到意见。
-                undated_approvals = (
-                    tuple(
-                        (source_key, row)
-                        for source_key, rows in (
-                            ("daily_course_record", daily_rows),
-                            ("senior_course_record", senior_rows),
-                        )
-                        for row in rows
-                        if _row_time(row) is None
-                        and _discharge_approval_path(row, source_key=source_key)
-                    )
-                    if not present
-                    else ()
-                )
+                undated_approvals = tuple(
+                    (source, row) for source, row in legacy_automatic if _row_time(row) is None
+                ) if not present else ()
                 approval_resolution_blocked = False
                 if not present and not undated_approvals and llm_client is not None:
                     semantic_candidates = tuple(
@@ -1854,15 +1795,15 @@ async def execute_discharge_family(
                                 passage_facts["_approval_passages"] = passage_spans
                             # 同一窗口的多份意见按实际记录时间核对，不能因输入行序先看到批准而忽略撤回。
                             approvals = [
-                                (row_time, source_key, row)
+                                (row_time, source_key, row, assertion.opinion)
                                 for source_key, row, row_time, assertion in extracted_candidates
                                 if row_time is not None
                                 and assertion.role == "senior"
-                                and assertion.opinion == "approved"
+                                and assertion.opinion in {"approved", "automatic_discharge"}
                             ]
                             semantic_match = None
                             if approvals:
-                                latest, source, approved_row = max(approvals, key=lambda item: item[0])
+                                latest, source, approved_row, opinion = max(approvals, key=lambda item: item[0])
                                 conflict = any(
                                     assertion.role == "senior" and assertion.opinion == "denied"
                                     and (row_time is None or row_time >= latest)
@@ -1872,13 +1813,14 @@ async def execute_discharge_family(
                                     final_state, reason_code = "data_gap", "association_failed"
                                     approval_resolution_blocked = True
                                 else:
-                                    semantic_match = (source, "senior_approval", approved_row)
+                                    path = "automatic_discharge" if opinion == "automatic_discharge" else "senior_approval"
+                                    semantic_match = (source, path, approved_row)
                             semantic_undated = tuple(
                                 (source_key, row)
                                 for source_key, row, row_time, assertion in extracted_candidates
                                 if row_time is None
                                 and assertion.role == "senior"
-                                and assertion.opinion == "approved"
+                                and assertion.opinion in {"approved", "automatic_discharge"}
                             )
                             if semantic_match is not None:
                                 approval_match = semantic_match
@@ -1978,22 +1920,18 @@ async def execute_discharge_family(
                                 },
                             )
                         )
-                    elif window_course_count and reviewing_material(rule_id):
+                    elif window_course_count and material_review_active():
                         # “拟请示”不能说明已经同意，也不能证明整段病程从未记录同意意见。
                         final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
-                    elif window_course_count and not daily_scope_complete:
+                    elif window_course_count and observed:
+                        # 旧版自动取材调用保留原有原因和窗口信息，兼容旧结果合同。
                         final_state, reason_code = "data_gap", "source_readiness_unproven"
-                        display.append(
-                            (
-                                rule_id,
-                                {
-                                    "failure_kind": "predischarge_approval_coverage_unproven",
-                                    "discharge_date": discharge_time.date().isoformat(),
-                                    "checked_dates": checked_window,
-                                    "window_course_count": window_course_count,
-                                },
-                            )
-                        )
+                        display.append((rule_id, {
+                            "failure_kind": "predischarge_approval_coverage_unproven",
+                            "discharge_date": discharge_time.date().isoformat(),
+                            "checked_dates": checked_window,
+                            "window_course_count": window_course_count,
+                        }))
                     elif window_course_count:
                         final_state, reason_code = (
                             "non_compliant",

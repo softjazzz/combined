@@ -14,15 +14,10 @@ from .transfer_documentation import select_transfer_order_rows
 from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
-from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
-from ..positive_evidence_admission import (
-    DISCHARGE_COURSE_NARRATIVE_FIELDS,
-    count_source_business_identities,
-    document_content_integrity_issue,
-    document_validity_issue,
-    has_unique_business_identity,
-    is_discharge_course_empty_or_template_shell,
-)
+from ...qc_execution_errors import safe_model_output_reason
+from ..llm_prompt_privacy import classify_luxian_0609_llm_call_failure, redact_luxian_0609_patient_privacy
+from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
+from .discharge_documentation import discharge_narrative_issue
 from ..structured_output import structured_output_kwargs
 
 RULE_ID = "LX0609-08-01-05"
@@ -173,16 +168,9 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         if not discharge_rows:
             return CourseOutcome("not_applicable", "eligibility_not_met")
         if automatic:
-            identities = count_source_business_identities(("discharge_record", row) for _, row in discharge_rows)
-            for _, row in discharge_rows:
-                if document_validity_issue(row) or not has_unique_business_identity("discharge_record", row, identities):
-                    return CourseOutcome("data_gap", "association_failed")
-                integrity = document_content_integrity_issue(
-                    row, texts=tuple(row.get(k) for k in DISCHARGE_COURSE_NARRATIVE_FIELDS),
-                    uses_full_body=True,
-                )
-                if integrity or is_discharge_course_empty_or_template_shell(row):
-                    return CourseOutcome("data_gap", "source_truncated" if integrity == "body_truncated" else "required_field_missing")
+            issue = discharge_narrative_issue([row for _, row in discharge_rows])
+            if issue:
+                return CourseOutcome("data_gap", issue)
         transfer_orders = _transfer_order_rows(materials, snapshot)
         for source in SOURCES:
             if source == "inpat_nondrug_order":
@@ -244,6 +232,8 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
     metrics = dict(llm_call_count=0, prompt_tokens=0, completion_tokens=0, total_tokens=0, api_time=0.0)
 
+    stage_errors: dict[str, str] = {}
+
     async def call(stage, events=()):
         events = list(events)
         try:
@@ -272,22 +262,29 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                     **options,
                 }
                 response = await llm_client.generate(attempt_prompt, **call_kwargs)
-            except Exception:
-                # 其他阶段已完成事实仍然保留。
+            except Exception as exc:
+                stage_errors[stage] = "model_timeout" if isinstance(exc, TimeoutError) else classify_luxian_0609_llm_call_failure(exc)
                 return None, "failed"
             try:
                 usage = response.get("usage") or {}
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     metrics[key] += int(usage.get(key) or 0)
                 metrics["api_time"] += float(response.get("_api_time") or response.get("response_time") or 0)
+                if safe_model_output_reason(response) == "model_output_truncated":
+                    stage_errors[stage] = "model_output_truncated"
+                    return None, "failed"
                 payload = response_json_payload(response)
                 return stages.validate_response(stage, payload, docs, events), "complete"
             except (ValueError, TypeError, KeyError, AttributeError, jsonschema.ValidationError) as error:
-                if attempt + 1 == PROTOCOL_ATTEMPTS:
+                if attempt + 1 == PROTOCOL_ATTEMPTS or not isinstance(response, Mapping):
+                    stage_errors[stage] = safe_model_output_reason(response)
                     return None, "failed"
                 choices = response.get("choices")
-                previous = (choices[0].get("message", {}).get("content") if choices
-                            else response.get("content", response.get("text")))
+                previous = response.get("content", response.get("text"))
+                if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+                    message = choices[0].get("message")
+                    if isinstance(message, Mapping):
+                        previous = message.get("content")
                 attempt_prompt = stages.retry_prompt(stage_prompt, error, previous)
         return None, "failed"
 
@@ -355,6 +352,9 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         docs_by_index[check["document_index"]]["document_ref"]
         for check in checks if check["state"] == "missing" and automatic
     ))
+    if material_review_active() and stage_errors and not positive_refs:
+        # A 的独立缺陷继续交付，其余情况区分模型故障与语义不确定。
+        return CourseOutcome("technical_error", stage_errors.get("A") or stage_errors["C"], tuple(refs), facts, **metrics)
     if event_read_error and not positive_refs:
         return CourseOutcome("data_gap", event_read_error, tuple(refs), **metrics)
     if unresolved and state == "data_gap":

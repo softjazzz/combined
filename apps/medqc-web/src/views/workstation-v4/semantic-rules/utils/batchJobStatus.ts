@@ -289,7 +289,7 @@ export function getBatchJobAutoRetryRecoveredRecordCount(
   return Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0
 }
 
-/** 仅当任务处于终态 failed、execution_status=partial_failed 且后端证实已有保存结果时为部分完成。 */
+/** 只根据后台明确保留的结果判定部分完成，正式返回为零时不使用暂停占位兜底。 */
 export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): boolean {
   if (
     String(job?.status || '')
@@ -308,8 +308,12 @@ export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): b
   const executableResultCount = finiteNonNegativeInt(summary.executable_result_count)
   if (executionStatus !== 'partial_failed') {
     // 混合取材失败批次可能没有 execution_status，但必须已有可执行结果。
-    if (executionStatus || !(finiteNonNegativeInt(summary.material_failed_record_count) ?? 0)) return false
-    return (executableResultCount ?? finiteNonNegativeInt(summary.completed_rule_count) ?? 0) > 0
+    if (executionStatus) return false
+    if (executableResultCount !== null) return executableResultCount > 0
+    // 旧概览只有 has_results，无逐病例完成数。
+    if (job?.has_results === true) return true
+    return (finiteNonNegativeInt(summary.material_failed_record_count) ?? 0) > 0 &&
+      (finiteNonNegativeInt(summary.completed_rule_count) ?? 0) > 0
   }
   if (executableResultCount !== null) {
     return executableResultCount > 0

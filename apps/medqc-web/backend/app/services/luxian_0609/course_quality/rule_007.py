@@ -22,6 +22,8 @@ from ..evidence_material import (
     build_material_document_refs,
 )
 from ... import daily_material_projection
+from ...material_review_poc import material_review_active
+from ..positive_evidence_admission import usable_documents
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import (
     EVALUATION_HORIZON_SOURCE_KEY,
@@ -688,6 +690,12 @@ def evaluate_rule_007_typed(
                 refs=refs,
                 confidence=None,
             )
+        rows, issue = usable_documents(rows)
+        if issue and not rows:
+            return decision(
+                applicability=ApplicabilityState.UNKNOWN, evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN, reason_code=issue, refs=refs, confidence=None,
+            )
         for row in rows:
             if not _is_round_record(row, source_key=source_key):
                 continue
@@ -705,29 +713,6 @@ def evaluate_rule_007_typed(
                 document_ref = document_refs_by_row.get(id(row))
                 if document_ref:
                     missing_time_refs.add(document_ref)
-
-    # 住院区间与查房候选只读一次。未到 72 小时可独立判断，不能借空医嘱认定患者病情稳定。
-    if unstable_scope is not None and unstable_scope.get("can_judge_clinical_absence") is not True:
-        if not any_round and unstable_scope.get("status") not in {"table_missing", "columns_missing"}:
-            short_refs = resolve_affirmative_short_stay_refs(
-                snapshot=snapshot, materials=materials, anchor_source=admission_source,
-                anchor_time=admission_time, threshold=_MAX_INTERVAL, inclusive=False,
-            )
-            if short_refs:
-                return decision(
-                    applicability=ApplicabilityState.NOT_APPLICABLE,
-                    evidence_state=EvidenceState.SUFFICIENT,
-                    qc_direction=QcDirection.UNKNOWN,
-                    reason_code="evaluation_window_not_mature",
-                    refs=set(short_refs), confidence=1.0, affirmative_applicability=True,
-                )
-        return decision(
-            applicability=ApplicabilityState.UNKNOWN,
-            evidence_state=EvidenceState.DATA_GAP,
-            qc_direction=QcDirection.UNKNOWN,
-            reason_code="source_readiness_unproven",
-            refs=refs, confidence=None,
-        )
 
     bounded_record_refs_by_time = {
         record_time: document_refs
@@ -750,6 +735,33 @@ def evaluate_rule_007_typed(
         for document_refs in bounded_record_refs_by_time.values()
         for document_ref in document_refs
     )
+    # 住院区间与查房候选只读一次。未到 72 小时可独立判断，不能借空医嘱认定患者病情稳定。
+    if material_review_active() or (
+        unstable_scope is not None and unstable_scope.get("can_judge_clinical_absence") is not True
+    ):
+        if not any_round and (unstable_scope or {}).get("status") not in {"table_missing", "columns_missing"}:
+            short_refs = resolve_affirmative_short_stay_refs(
+                snapshot=snapshot, materials=materials, anchor_source=admission_source,
+                anchor_time=admission_time, threshold=_MAX_INTERVAL, inclusive=False,
+            )
+            if short_refs:
+                return decision(
+                    applicability=ApplicabilityState.NOT_APPLICABLE,
+                    evidence_state=EvidenceState.SUFFICIENT,
+                    qc_direction=QcDirection.UNKNOWN,
+                    reason_code="evaluation_window_not_mature",
+                    refs=set(short_refs), confidence=1.0, affirmative_applicability=True,
+                )
+        return decision(
+            applicability=ApplicabilityState.UNKNOWN,
+            evidence_state=EvidenceState.DATA_GAP,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="applicability_source_gap" if material_review_active() else "source_readiness_unproven",
+            refs=refs, confidence=None,
+        )
+
+    complete_records = all(materials.permits_absence(key) for key in RULE_007_RECORD_SOURCES)
+
     def missing_scope_decision():
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
@@ -761,7 +773,7 @@ def evaluate_rule_007_typed(
         missing_time_count=missing_time_count,
     )
     if capacity_facts is not None:
-        if not materials.permits_absence("daily_course_record"):
+        if not complete_records:
             return missing_scope_decision()
         refs.update(missing_time_refs)
         return decision(
@@ -792,7 +804,7 @@ def evaluate_rule_007_typed(
                 refs=refs,
                 confidence=None,
             )
-        if not materials.permits_absence("daily_course_record"):
+        if not complete_records:
             return missing_scope_decision()
         return decision(
             applicability=ApplicabilityState.APPLICABLE,
@@ -847,7 +859,7 @@ def evaluate_rule_007_typed(
                 refs=refs,
                 confidence=None,
             )
-        if not materials.permits_absence("daily_course_record"):
+        if not complete_records:
             return missing_scope_decision()
         return decision(
             applicability=ApplicabilityState.APPLICABLE,
@@ -880,7 +892,7 @@ def evaluate_rule_007_typed(
             refs=refs,
             confidence=None,
         )
-    if interval_over_72h and not materials.permits_absence("daily_course_record"):
+    if interval_over_72h and not complete_records:
         return missing_scope_decision()
     return decision(
         applicability=ApplicabilityState.APPLICABLE,

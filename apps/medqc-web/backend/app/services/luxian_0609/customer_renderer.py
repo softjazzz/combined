@@ -805,6 +805,11 @@ _RULE_DATA_GAP_REASON_MESSAGES = {
         "现有资料无法确认该表述是否表示本次住院整体诊断仍不明确，不能据此认定缺少疑难病例讨论。",
         "请人工核对入院满7天后的整体诊断状态。",
     ),
+    ("LX0609-02-01-03", "applicability_source_gap"): (
+        "本次材料无法确认病情稳定期间，暂不能按稳定患者标准核对查房间隔",
+        "未见有效病危或病重医嘱，不能据此认定整个住院期间病情稳定。",
+        "请核对本次住院的病情分级及对应时段。",
+    ),
     ("LX0609-09-01-01", "applicability_source_gap"): (
         "暂无法确认本次住院是否发生抢救",
         "抢救记录来源查询完整但结果为空；缺少可独立证明是否发生抢救的权威事件资料，不能据此确认未发生抢救或判定本质控点不适用。",
@@ -880,10 +885,15 @@ def exam_lab_data_gap_customer_message(
     normalized_reason = str(reason_code or "").strip().lower()
     if normalized_reason == "target_report_missing":
         return (
-            f"已发现{requirement_label}相关医嘱，但未读取到对应检查报告",
-            "已读取到目标检查检验医嘱，但受控报告来源中没有对应的正式报告；"
-            "不能仅凭医嘱推断检查已经完成或报告已经出具。",
+            f"{requirement_label}：未读取到对应检查报告，或报告尚无法确认为正式结果",
+            "请核对报告的发布状态及其与检查项目的对应关系。仅凭医嘱不能确认检查已完成。",
             f"请同步或核对对应的 {report_label} 正式报告及权威报告时间后重新评估。",
+        )
+    if normalized_reason in {"source_empty", "candidate_scope_incomplete"}:
+        return (
+            f"本次未见可确认{requirement_label}已按时记入病程的材料。",
+            "仅凭未见相应记录或只看到较晚记录，无法确认存在超时。",
+            f"请核对 {report_label} 正式报告及相应时段内的病程和查房记录。",
         )
     if normalized_reason == "authoritative_report_time_missing":
         return (
@@ -2347,7 +2357,7 @@ def _is_lx0609_060401_non_compliant_item(item: Any) -> bool:
     return status == "non_compliant"
 
 
-def _filter_confirmed_critical_value_facts(facts: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+def _filter_confirmed_critical_value_facts(facts: Mapping[str, Any], *, outcome: str = "overdue") -> tuple[dict[str, Any], bool, bool]:
     copied = dict(facts)
     copied.pop("report_time_gaps", None)
     raw_events = copied.get("event_results")
@@ -2359,7 +2369,7 @@ def _filter_confirmed_critical_value_facts(facts: Mapping[str, Any]) -> tuple[di
         if isinstance(ev, Mapping)
         and (
             ev.get("event_status") == "non_compliant"
-            or (ev.get("event_status") is None and ev.get("outcome") == "overdue")
+            or (ev.get("event_status") is None and ev.get("outcome") == outcome)
         )
     ]
     copied["event_results"] = confirmed_events
@@ -2487,6 +2497,119 @@ def project_critical_value_item_for_role(
         ):
             projected[sug_key] = _CRITICAL_VALUE_OVERDUE_SUGGESTION
     return projected
+
+
+def _confirmed_display_facts(rule_id: str, facts: Mapping[str, Any]) -> dict[str, Any] | None:
+    """只筛选已记录的确定问题。没有混合信息的历史条目沿用原文。"""
+    kind = facts.get("verification_kind")
+    filtered = dict(facts)
+    if rule_id == "LX0609-04-02-01" and "event_results" in facts:
+        filtered["event_results"] = [item for item in facts["event_results"] if item["outcome"] == "overdue"]
+    elif rule_id == "LX0609-08-01-05" and kind == "discharge_course_content":
+        checks = [check for check in facts["checks"] if check["state"] == "missing"]
+        events = []
+        for event in facts["events"]:
+            matches = [match for match in event["matches"] if match["state"] == "missing"]
+            if matches:
+                events.append({**event, "matches": matches})
+        if not checks and not events:
+            return None
+        sources = {event["document_index"] for event in events}
+        filtered.update(checks=checks, events=events, documents=[
+            doc for doc in facts.get("documents", ())
+            if doc["source"] == "discharge_record" or doc["document_index"] in sources
+        ])
+        filtered.pop("review", None)
+    elif rule_id == "LX0609-08-01-02" and kind == "discharge_medication_completeness_check":
+        if not any(facts.get(key) for key in ("missing_fields", "missing_drug_names", "medication_issues")):
+            return None
+        filtered.pop("pending_medications", None)
+        filtered.pop("unassessed_drug_names", None)
+    elif rule_id == "LX0609-05-02-01" and kind == "chemotherapy_order_course_comparison":
+        fields = {name: state for name, state in facts["field_results"].items() if state == "mismatched"}
+        if not fields:
+            return None
+        filtered["field_results"] = fields
+        filtered.pop("unresolved_event_count", None)
+        filtered.pop("unknown_time_event_count", None)
+    elif rule_id == "LX0609-09-01-01" and facts.get("rescue_events"):
+        filtered["rescue_events"] = [e for e in facts["rescue_events"] if e["event_state"] == "late"]
+    elif rule_id == "LX0609-09-01-02" and facts.get("rescue_content_events"):
+        filtered.update(unknown_fields=[], failure_kind="", rescue_content_events=[
+            {**event, "unknown_fields": [], "field_facts": {
+                name: atom for name, atom in event["field_facts"].items()
+                if name in event["missing_fields"]
+            }}
+            for event in facts["rescue_content_events"] if event.get("missing_fields")
+        ])
+    elif facts.get("failure_kind") == "exam_lab_requirement_not_documented" and facts.get("event_results"):
+        issues = [e for e in facts["event_results"] if e.get("event_status") == "non_compliant"]
+        if issues and len(issues) < len(facts["event_results"]):
+            filtered.update(event_results=issues, event_count=len(issues))
+    elif rule_id == "LX0609-06-04-02" and facts.get("event_results"):
+        filtered, _, confirmed = _filter_confirmed_critical_value_facts(facts, outcome="unhandled")
+        if not confirmed:
+            return None
+    return filtered if filtered != facts else None
+
+
+def _trim_mixed_event_excerpts(row: dict, events: list, issues: list) -> None:
+    """仅裁剪已绑定依据。无法区分同刻的多条记录时不展示摘录，不另做临床关联。"""
+    from collections import Counter
+
+    def times(event):
+        return {str(event[field]) for field in (
+            "document_completion_time", "record_time", "order_time", "report_time", "response_record_time"
+        ) if event.get(field)}
+
+    occurrences = Counter(time for event in events for time in times(event))
+    selected = {time for event in issues for time in times(event) if occurrences[time] == 1}
+    for key in ("evidence", "customer_evidence", "evidence_items", "evidence_refs"):
+        if not isinstance(row.get(key), list):
+            continue
+        records = [e for e in row[key] if isinstance(e, Mapping)]
+        counts = Counter(str(e.get("record_time") or "") for e in records)
+        row[key] = [e for e in records if str(e.get("record_time")) in selected
+                    and counts[str(e["record_time"])] == 1]
+
+
+def project_saved_item_for_role(item: Any, *, role: Literal["doctor", "admin"]) -> Any:
+    """同一已保存问题可含未决证据；仅投影本角色所需的片段，不修改结论、计数或保存对象。"""
+    row = project_critical_value_item_for_role(item, role=role)
+    if role != "doctor" or not isinstance(row, dict):
+        return row
+    row.pop("data_gap_details", None)
+    rule_id = row.get("rule_id") or row.get("rule_code") or row.get("qc_point_id")
+    if rule_id == "LX0609-06-04-01":
+        return row
+    text = ""
+    for key in ("customer_display_facts", "display_facts", "decision_facts"):
+        facts = row.get(key)
+        if not isinstance(facts, Mapping):
+            continue
+        try:
+            filtered = _confirmed_display_facts(rule_id, facts)
+            if filtered is None:
+                continue
+            row[key] = filtered
+            for events_key in ("rescue_events", "rescue_content_events", "event_results"):
+                events, issues = facts.get(events_key), filtered.get(events_key)
+                if isinstance(events, list) and isinstance(issues, list) and len(issues) < len(events):
+                    _trim_mixed_event_excerpts(row, events, issues)
+            # 抢救主文案已描述选定的超时或缺失，按原样交付。
+            if rule_id not in ("LX0609-09-01-01", "LX0609-09-01-02"):
+                text = text or customer_finding_from_controlled_facts(
+                    rule_id=rule_id, facts=filtered, status="non_compliant"
+                )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # 老版本可能没有当前结构。仍保留已存的确定问题，不把未校验字段展示给医生。
+            row.pop(key, None)
+            text = text or "该项存在已确认的问题，请核对原始记录。"
+    if text:
+        for key in ("findings", "conclusion", "customer_conclusion", "customer_findings_text", "text"):
+            if key in row:
+                row[key] = text
+    return row
 
 
 def _format_critical_interval_hours(raw_val: Any) -> str:
@@ -2817,6 +2940,12 @@ def customer_finding_from_controlled_facts(
         if isinstance(end_time, str) and isinstance(record_time, str) and isinstance(elapsed_hours, (int, float)):
             detail = f"（手术结束时间 {end_time}；手术记录时间 {record_time}）"
             if kind == "surgery_record_late":
+                seconds = facts.get("elapsed_seconds")
+                if elapsed_hours == 24 and type(seconds) in {int, float} and seconds > 86400:
+                    return (
+                        f"手术记录于手术结束后{_precise_duration_text(seconds)}完成{detail}，"
+                        f"超过 24 小时要求{_precise_duration_text(seconds - 86400)}。"
+                    )
                 return (
                     f"手术记录于手术结束后 {elapsed_hours:g} 小时完成{detail}，"
                     f"超过 24 小时要求 {round(elapsed_hours - 24, 2):g} 小时。"
@@ -6324,6 +6453,7 @@ def render_luxian_0609_customer_result(
                 ("LX0609-04-02-01", "authoritative_time_missing"),
                 ("LX0609-04-02-01", "authoritative_time_conflict"),
                 ("LX0609-04-02-01", "association_failed"),
+                ("LX0609-02-01-03", "applicability_source_gap"),
                 ("LX0609-09-01-01", "applicability_source_gap"),
                 ("LX0609-09-01-01", "rescue_record_missing_after_trigger"),
                 ("LX0609-09-01-01", "rescue_end_time_missing"),

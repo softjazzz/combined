@@ -2854,6 +2854,13 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                             executor_type="program",
                         )
                         continue
+                    # 共享解析器为隔离跨规则修改而深拷贝诊断。仅可按同来源整行唯一匹配
+                    # 回到本次冻结对象，不能只凭 document_id 将其他诊断绑到未决项。
+                    uncertain_sources = []
+                    for source_key, frozen_row in malignancy.uncertain_rows:
+                        matched = tuple(row for row in source_for_rule(source_key).rows if row == frozen_row)
+                        if len(matched) == 1:
+                            uncertain_sources.append((source_key, matched))
                     emit_outcome(
                         rule_id,
                         "data_gap",
@@ -2877,9 +2884,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                             if malignancy.uncertain_rows
                             else None
                         ),
-                        fact_refs=typed_document_refs(*(
-                            (source_key, (row,)) for source_key, row in malignancy.uncertain_rows
-                        )),
+                        fact_refs=typed_document_refs(*uncertain_sources),
                     )
                     continue
                 context_sources = _DISCHARGE_TARGET_SOURCES

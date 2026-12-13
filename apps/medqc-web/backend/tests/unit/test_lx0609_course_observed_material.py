@@ -2,12 +2,20 @@
 
 import pytest
 
+from app.services.material_review_poc import material_review
+
 from test_luxian_0609_course_frozen_sections import (
     ADMISSION_RULE, COURSE_BODY, DIFFERENTIAL_RULE, _018_output, _frozen, _Model, _run_frozen,
 )
 from test_qc_poc_material_to_verdict import ADM, FIRST, at, exercise
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def current_review():
+    with material_review():
+        yield
 
 
 @pytest.mark.parametrize("rule,source,label,time", [
@@ -77,3 +85,49 @@ async def test_differential_cannot_drop_last_alternative(monkeypatch):
         _Model({}), expected_model_calls=0,
     )
     assert (result.final_state.value, result.reason_code) == ("data_gap", "source_truncated")
+
+
+async def test_round_documents_retained_when_stable_period_is_unclear():
+    from test_lx0609_affirmative_applicability_remediation import (
+        CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY, _run_rule_under_cdm_auto,
+    )
+
+    async def run(rounds):
+        return await _run_rule_under_cdm_auto(
+            rule_id="LX0609-02-01-03", rows_by_source={
+                "inpat_registration": [{"admission_datetime": at(1)}],
+                CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY: [],
+                "senior_course_record": rounds,
+            },
+            horizon_rows=({"basis": "discharge_date", "horizon_date": "2026-06-05",
+                           "horizon_datetime": at(4, 5)},),
+        )
+    empty, *_ = await run([])
+    raw, reduced, result, envelope, _ = await run([
+        {"document_id": f"S{day}", "document_title": "主任医师查房记录",
+         "record_time": at(2, day), "record_content": "主任医师查房，患者腹痛缓解，继续观察。"}
+        for day in (1, 2, 3, 4)
+    ])
+    assert len(raw.fact_refs) == len(empty.fact_refs) + 4
+    assert reduced.final_state.value == envelope["status"] == "data_gap"
+    assert result["reason_code"] == "applicability_source_gap"
+    assert "无法确认病情稳定期间" in result["findings"]
+    assert result["missing_fields"] == ["病情分级及对应时段"]
+
+
+@pytest.mark.parametrize("with_scopes", [True, False])
+async def test_existing_pair_needs_no_coverage_metadata(monkeypatch, with_scopes):
+    from test_luxian_0609_course_frozen_sections import COPY_RULE, HISTORY, material, session
+
+    tables = {
+        "admission_record": [{"document_id": "A1", "record_content": f"现病史：{HISTORY}"}],
+        "first_course_record": [{"document_id": "F1", "record_content": f"病例特点：{HISTORY}"}],
+    }
+    state, snapshot_hash, count, db = _frozen(monkeypatch, COPY_RULE, tables)
+    if not with_scopes:
+        state.pop("automatic_material")
+        with material.activate(state):
+            snapshot_hash = session(COPY_RULE).snapshot.snapshot_hash
+    context, raw, result = await _run_frozen(COPY_RULE, (state, snapshot_hash, count, db))
+    assert result.final_state.value == "non_compliant"
+    assert set(raw.positive_document_refs) == set(context.snapshot.document_refs)

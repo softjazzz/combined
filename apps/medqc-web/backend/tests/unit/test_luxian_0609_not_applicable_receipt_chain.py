@@ -29,14 +29,21 @@ from tests.unit.test_luxian_0609_formal_extension_chain import (
 
 
 def _not_applicable_decision(session: object, source_ref: str) -> RuleDecision:
+    # 合成扩展规则用已见入院记录的实际字段证明不满足适用条件。
+    # 单独的来源摘要并不能支持“不适用”，不可用历史空来源假定构造新任务。
+    [(document_ref, document)] = session.materials.document_rows(
+        "admission_record", snapshot=session.snapshot,
+    )
+    assert document["chief_complaint"] == "合成症状"
     return RuleDecision(
         rule_id=TEST_RULE_ID,
         snapshot_hash=session.snapshot.snapshot_hash,
         applicability=ApplicabilityState.NOT_APPLICABLE,
         evidence_state=EvidenceState.SUFFICIENT,
         qc_direction=QcDirection.UNKNOWN,
-        reason_code="trigger_absent_complete",
-        fact_refs=(source_ref,),
+        reason_code="eligibility_not_met",
+        affirmative_applicability=True,
+        fact_refs=(source_ref, document_ref),
         evaluator_version="extension-native-test-v1",
         confidence=1.0,
     )
@@ -47,8 +54,10 @@ def _assert_bound_receipt(item: dict, *, material: str) -> None:
     assert isinstance(receipt, dict), sorted(item)
     assert receipt["schema_version"] == RECEIPT_SCHEMA
     assert (receipt["rule_id"], receipt["status"], receipt["reason_code"]) == (
-        TEST_RULE_ID, "not_applicable", "trigger_absent_complete",
+        TEST_RULE_ID, "not_applicable", "eligibility_not_met",
     )
+    assert receipt["affirmative_applicability"] is True
+    assert len(receipt["fact_refs"]) == 2
     assert receipt["material_fingerprint"] == material == item["case_material_fingerprint"]
     assert any(check["depended_on"] for check in receipt["source_checks"])
 

@@ -299,7 +299,9 @@ def test_codex_r4_1_event_bound_critical_value_handling_helper(
         ("2.8", "PL", "血钾危急值 2.8，未予补钾。另因发热予以退热治疗", "non_compliant", "unhandled"),
         ("2.8", "PL", "血钾危急值 2.8，未予补钾", "non_compliant", "unhandled"),
         ("2.8", "PL", "血钾危急值 2.8，若再次下降再予补钾", "non_compliant", "unhandled"),
-        ("2.8", "PL", "血钾 2.8，当时尚未处理；10:20 已静脉补钾", "compliant", "handled"),
+        # 10:20 早于报告（15:00），不能记作报告后处置；15:20 才可正向归属。
+        ("2.8", "PL", "血钾 2.8，当时尚未处理；10:20 已静脉补钾", "non_compliant", "unhandled"),
+        ("2.8", "PL", "血钾 2.8，当时尚未处理；15:20 已静脉补钾", "compliant", "handled"),
         ("6.7", "PH", "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", "compliant", "handled"),
         ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质", "compliant", "handled"),
         ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质，尚未执行", "compliant", "handled"),
@@ -343,7 +345,12 @@ async def test_codex_r4_1_crisis_rules_end_to_end(
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == expected_status
+    # 旧快照的处置记录存在性与超时分开断言。未证实有效处置，不足以认定首次处置超时。
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == (
+        ("compliant", "requirement_within_threshold")
+        if expected_status == "compliant" else ("data_gap", "source_empty")
+    )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
     assert (
         finals["LX0609-06-04-02"]["customer_display_facts"]["event_results"][0]["outcome"]

@@ -80,6 +80,7 @@ from .exam_lab_window import (
     resolve_evaluation_window_state,
 )
 from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_report_identity import IMAGING_PATTERN, is_imaging_supply
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .handbook_exam_lab import (
     REPORT_RULES as HANDBOOK_REPORT_RULES,
@@ -279,23 +280,7 @@ _CULTURE_CONTROLLED_FIELDS = (
     "item_name",
     "lab_item_name",
 )
-_EXAM_TRIGGER_PATTERN = re.compile(
-    r"(?:^|[^A-Z])(?:CT|MRI)(?:$|[^A-Z])|计算机断层|磁共振",
-    flags=re.IGNORECASE,
-)
 _CULTURE_TRIGGER_PATTERN = re.compile(r"(?:细菌|真菌|血|痰|尿|分泌物)?培养|药敏")
-_EXAM_ORDER_NAME_PATTERN = re.compile(
-    r"(?:^|[^A-Z])CT(?:$|[^A-Z])|(?:^|[^A-Z])MRI(?:$|[^A-Z])|磁共振|核磁",
-    flags=re.IGNORECASE,
-)
-# 仅排除名称本身就是胶片/影像耗材的医嘱。带有“(含胶片)”的真实 CT/MRI
-# 检查不会匹配，因为检查主体不符合此处的整串匹配条件。
-_EXAM_FILM_SUPPLY_ORDER_PATTERN = re.compile(
-    r"^(?:(?:CT|DR)\s*(?:[/／]\s*(?:介入|放射)\s*)?)?"
-    r"(?:(?:医用\s*)?干式\s*胶片(?:\s*\d+\s*[*×xX]\s*\d+\s*(?:in|英寸|cm)?)?"
-    r"|胶片\s*\d+\s*[*×xX]\s*\d+\s*(?:in|英寸|cm)?)$",
-    flags=re.IGNORECASE,
-)
 _CANCELLED_ORDER_PATTERN = re.compile(r"撤销|作废|取消")
 _RESULT_COURSE_PATTERN = re.compile(
     r"提示|显示|结果|结合|诊断意见|未见|发现|阳性|阴性|无生长|检出|分离|"
@@ -320,7 +305,7 @@ def _is_exam_master_target(row: Mapping[str, Any]) -> bool:
     )
     if any(_clean(row.get(field)) for field in identity_fields):
         return any(
-            _EXAM_TRIGGER_PATTERN.search(_clean(row.get(field)))
+            IMAGING_PATTERN.search(_clean(row.get(field)))
             for field in identity_fields
         )
     # 身份字段完全缺失时，才允许结果/结论或正文作为保守兜底信号。
@@ -330,7 +315,7 @@ def _is_exam_master_target(row: Mapping[str, Any]) -> bool:
         if field != "record_content"
     ) + ("record_content",)
     return any(
-        _EXAM_TRIGGER_PATTERN.search(_clean(row.get(field)))
+        IMAGING_PATTERN.search(_clean(row.get(field)))
         for field in fallback_fields
     )
 
@@ -438,7 +423,7 @@ def _row_text(row: Mapping[str, Any]) -> str:
 def _is_pure_exam_film_supply_order(row: Mapping[str, Any]) -> bool:
     """识别名称明确为胶片耗材的医嘱，不过滤真实影像检查。"""
 
-    return bool(_EXAM_FILM_SUPPLY_ORDER_PATTERN.fullmatch(_clean(row.get("order_name"))))
+    return is_imaging_supply(_clean(row.get("order_name")))
 
 
 def _source_rows(
@@ -543,7 +528,7 @@ def _controlled_trigger_from_rows(
     sources: Sequence[_TypedSource],
 ) -> bool:
     fields = _EXAM_CONTROLLED_FIELDS if fact_kind == "exam" else _CULTURE_CONTROLLED_FIELDS
-    pattern = _EXAM_TRIGGER_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
+    pattern = IMAGING_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
     for source in sources:
         for row in source.rows:
             if _CANCELLED_ORDER_PATTERN.search(_clean(row.get("order_status"))):
@@ -643,6 +628,8 @@ def _typed_trigger_state(
     # 否定事实只有在本次规则所需来源均完整时才可证明“不适用”。来源缺失、
     # 截断或未接入的优先级高于历史/投影中的 negated fact，避免缺资料被折叠
     # 为“未发生 CT/MRI 或培养事件”。
+    if material_review_active() and all(source.state == "empty" for source in loaded.values()):
+        return "empty", loaded
     if fact_state == "absent":
         return "absent", loaded
     if all(source.state == "empty" for source in loaded.values()):
@@ -689,7 +676,7 @@ def _culture_absence_gap(
 
 
 def _target_order_pattern(fact_kind: str) -> re.Pattern[str]:
-    return _EXAM_ORDER_NAME_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
+    return IMAGING_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
 
 
 def _effective_target_orders(
@@ -799,13 +786,13 @@ def _order_exam_structure_outcome(
         for row in rows_by_source.get(_ORDER_SOURCE_KEY, ())
         if isinstance(row, Mapping)
         and not _is_pure_exam_film_supply_order(row)
-        and _EXAM_ORDER_NAME_PATTERN.search(_clean(row.get("order_name")))
+        and IMAGING_PATTERN.search(_clean(row.get("order_name")))
     )
     course_rows = tuple(
         row
         for source_key in _COURSE_SOURCE_KEYS
         for row in rows_by_source.get(source_key, ())
-        if isinstance(row, Mapping) and _EXAM_ORDER_NAME_PATTERN.search(_row_text(row))
+        if isinstance(row, Mapping) and IMAGING_PATTERN.search(_row_text(row))
     )
     exam_rows = tuple(
         row
@@ -865,6 +852,8 @@ def _order_exam_structure_outcome(
         # 当成检查未实施。这里不推定它就是CT/MRI，也不让模型猜测事件。
         return _ExamLabOutcome("LX0609-06-01-02", "data_gap", "required_field_missing")
     if orders and not exam_rows and not report_rows:
+        if material_review_active():
+            return _ExamLabOutcome("LX0609-06-01-02", "data_gap", "target_report_missing")
         # 医嘱只表示计划。检查主表和正式报告均为空时尚未形成实际检查事件，
         # 不应因“医嘱无主表”提前产生资料缺口。
         return None
@@ -1612,6 +1601,8 @@ def _single_text_fact_outcome(
             failed_semantic_reasons[fact.event_position],
             refs,
         )
+    if event and rule_id != "LX0609-06-01-02" and "report_not_final" in event.conflict_roles:
+        return _ExamLabOutcome(rule_id, "data_gap", "target_report_missing", refs)
     if (
         rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"}
         and event is not None
@@ -3149,6 +3140,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
     ct_response_task: asyncio.Task[Mapping[str, Any]] | None = None
     ct_model_failure: str | None = None
     ct_frozen_payload = None
+    ct_evaluation = None
     ct_freeze_key = None
     ct_display_insert_index = 0
     # 仅在当前一次 Evidence Session 已读取的行内查找显式 document_id；不回读 DB。
@@ -3235,6 +3227,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     except EvidenceMaterialTruncated:
                         source_error = source_error or "source_truncated"
                     except EvidenceMaterialUnavailable:
+                        if material_review_active() and source in {
+                            *_COURSE_SOURCE_KEYS, "labtest_item_report",
+                        }:
+                            # 完整同份检验明细可单独证成，门诊转抄的备用来源不必同时存在。
+                            continue
                         source_error = source_error or "source_unavailable"
                 for order_source in ROUTINE_OPTIONAL_ORDER_SOURCES:
                     try:
@@ -3305,13 +3302,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     ct_frozen_payload = load_facts("ct_order_consistency", ct_freeze_key)
                     if ct_frozen_payload is not None:
                         try:
-                            evaluate_ct_review(ct_review, ct_frozen_payload)
                             if (
                                 any(item.get("record_state") == "unknown" for item in ct_frozen_payload["events"])
                                 or needs_ct_full_context_verification(ct_review, ct_frozen_payload)
                             ):
                                 ct_frozen_payload = None
-                        except (TypeError, ValueError):
+                            else:
+                                ct_evaluation = evaluate_ct_review(ct_review, ct_frozen_payload)
+                        except (AttributeError, KeyError, TypeError, ValueError):
                             ct_frozen_payload = None
                     if ct_frozen_payload is None and llm_client is None:
                         ct_model_failure = "exam_lab_llm_failure"
@@ -3363,6 +3361,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 typed_processed.add(rule_id)
             elif typed_state in {"unavailable", "truncated"}:
                 emit_typed(rule_id, "data_gap", f"{fact_kind}_source_unavailable")
+                typed_processed.add(rule_id)
+            elif typed_state == "empty":
+                emit_typed(rule_id, "data_gap", "source_empty", observation_refs(set(trigger_sources)))
                 typed_processed.add(rule_id)
             elif typed_state == "absent":
                 absence_gap, absence_refs = (
@@ -3602,6 +3603,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             "exam_lab_target_event_absent",
                         )
                         typed_processed.add(rule_id)
+                    elif rule_id != "LX0609-06-01-02" and all(
+                        "report_not_final" in event.conflict_roles for event in events
+                    ):
+                        emit_typed(rule_id, "data_gap", "target_report_missing")
+                        typed_processed.add(rule_id)
                     elif any("event_binding" in event.conflict_roles for event in events):
                         emit_typed(
                             rule_id,
@@ -3632,6 +3638,12 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             )
                             for event in events
                         )
+                        or (material_review_active() and any(
+                            event.target_confirmed and not _course_refs_for_rule_event(
+                                projection, rule_id=rule_id, event_position=position,
+                            )
+                            for position, event in enumerate(events, 1)
+                        ))
                         or _has_lx010_deterministic_non_compliant_event(projection)
                     ):
                         # 锚点时间冲突/缺失或多事件含确定性 0 病程缺失时按逐事件隔离判定：
@@ -3980,6 +3992,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         event.positive_hint == "unknown"
                         for event in events_for_family(projection, family)
                     ):
+                        if material_review_active():
+                            # 缺少整份候选病程时，不能要求模型引用本就不存在的段落。
+                            emit_typed(rule_id, "data_gap", "source_empty", observation_refs(set(_COURSE_SOURCE_KEYS)))
+                            typed_processed.add(rule_id)
+                            eligible_rule_ids.remove(rule_id)
                         continue
                     facts = tuple(
                         ExamLabEventFact(
@@ -3989,7 +4006,8 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                 if rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
                                 and event.positive_hint == "unknown"
                                 else "not_applicable"
-                                if event.positive_hint == "negative"
+                                if rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
+                                and event.positive_hint == "negative"
                                 else "applicable"
                             ),
                             semantic_state=(
@@ -4180,13 +4198,6 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 except (TypeError, ValueError):
                     ct_model_failure = "exam_lab_llm_invalid_output"
         ct_used_full_context = False
-        if ct_model_failure is None:
-            try:
-                ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=False)
-            except CtEvidenceBudgetExceeded:
-                ct_model_failure = "ct_evidence_budget_exceeded"
-            except (TypeError, ValueError):
-                ct_model_failure = "exam_lab_llm_invalid_output"
         if (
             ct_model_failure is None
             and ct_response_task is not None
@@ -4216,14 +4227,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     ct_payload = json.loads(_response_text(ct_full_response))
                 except (TypeError, ValueError):
                     ct_model_failure = "exam_lab_llm_invalid_output"
-            if ct_model_failure is None:
-                try:
-                    ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=True)
-                    ct_used_full_context = True
-                except CtEvidenceBudgetExceeded:
-                    ct_model_failure = "ct_evidence_budget_exceeded"
-                except (TypeError, ValueError):
-                    ct_model_failure = "exam_lab_llm_invalid_output"
+            ct_used_full_context = True
+        if ct_model_failure is None and ct_evaluation is None:
+            try:
+                ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=ct_used_full_context)
+            except CtEvidenceBudgetExceeded:
+                ct_model_failure = "ct_evidence_budget_exceeded"
+            except (TypeError, ValueError):
+                ct_model_failure = "exam_lab_llm_invalid_output"
 
         display_count_before_ct = len(customer_display_facts)
         if ct_model_failure:

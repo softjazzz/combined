@@ -19,9 +19,11 @@ APPROVAL = "主任医师指示：患者病情稳定，批准办理出院。"
 COURSE = {"document_id": "C", "record_time": "2026-06-03 08:00:00", "record_content": APPROVAL}
 
 
-async def evaluate(code, rows, client=None, *, unavailable=(), truncated=()):
+async def evaluate(code, rows, client=None, *, unavailable=(), truncated=(), automatic=True):
     rule_id = f"LX0609-08-{code}"
     state = _auto_material_state(rows, status_overrides={k: "table_missing" for k in unavailable})
+    if not automatic:
+        state.pop("automatic_material", None)
     with material_review(), case_material_snapshot.activate(state):
         session = build_luxian_0609_evidence_read_session(
             selected_rule_ids=(rule_id,), institute_id="I", patient_id="P", visit_id="V",
@@ -93,10 +95,10 @@ async def test_unavailable_event_source_does_not_suppress_discharge_review(missi
     assert len(client.calls) == 1
 
 
-@pytest.mark.parametrize("extra,expected", [(False,"compliant"), (True,"non_compliant")])
+@pytest.mark.parametrize("extra,expected", [(False, "compliant"), (True, "non_compliant")])
 async def test_prescription_comparison_uses_actual_rows(extra, expected):
     rows = {
-        "discharge_record": [{**DISCHARGE, "discharge_medications": [_medication("合成甲")] }],
+        "discharge_record": [{**DISCHARGE, "discharge_medications": [_medication("合成甲")]}],
         **_prescription_rows(*(["合成甲", "合成乙"] if extra else ["合成甲"])),
     }
     final, decision = await evaluate("01-02", rows)
@@ -144,3 +146,78 @@ async def test_unproven_prescription_item_cannot_accuse_omission(override):
     rows["inpat_prescription_item"][1].update(override)
     final, _ = await evaluate("01-02", rows)
     assert final["status"] == "data_gap"
+
+
+@pytest.mark.parametrize("opinion,expected", [("automatic_discharge", "compliant"), ("denied", "data_gap")])
+async def test_automatic_discharge_uses_verified_passage_instead_of_keyword(opinion, expected):
+    text = "患者申请自动出院，已请示上级医师，已签署自动出院书并办理出院。"
+    if opinion == "denied":
+        text += "以上为历史情况，今日上级医师明确不同意出院。"
+    quote = text.split("。")[0 if opinion == "automatic_discharge" else 1] + "。"
+    client = _Client(_item("doc_01", opinion=opinion, quote=quote))
+    final, _ = await evaluate("02-02", {
+        "discharge_record": [DISCHARGE], "daily_course_record": [{**COURSE, "record_content": text}],
+    }, client)
+    assert final["status"] == expected
+    assert client.calls
+    if expected == "compliant":
+        assert final["customer_display_facts"]["approval_path"] == opinion
+
+
+@pytest.mark.parametrize("code", ["01-01", "01-02", "01-05", "02-01", "02-02"])
+@pytest.mark.parametrize("automatic", [True, False])
+async def test_admission_alone_does_not_prove_discharge_or_its_absence(code, automatic):
+    final, _ = await evaluate(code, {
+        "inpat_registration": [{"admission_datetime": "2026-06-01 10:00:00"}],
+    }, automatic=automatic)
+    assert (final["status"], final["reason_code"]) == ("data_gap", "source_empty")
+
+
+@pytest.mark.parametrize("reason", ["model_timeout", "model_invalid_output", "model_output_truncated"])
+async def test_discharge_unusable_model_response_is_technical(reason):
+    class InvalidClient:
+        async def generate(self, prompt, **kwargs):
+            if reason == "model_timeout":
+                raise TimeoutError()
+            if reason == "model_output_truncated":
+                return {"choices": [{"finish_reason": "length"}]}
+            return {"content": "invalid"}
+
+    final, _ = await evaluate("01-05", {"discharge_record": [DISCHARGE]}, InvalidClient())
+    assert (final["status"], final["reason_code"]) == ("technical_error", reason)
+
+
+LATE = "2026-06-04 17:00:00"
+TIMELY = "2026-06-03 17:00:00"
+
+
+@pytest.mark.parametrize("override,expected", [
+    ({"record_time": None, "submit_datetime": LATE}, "authoritative_time_missing"),
+    ({"record_time": None, "submit_time": TIMELY}, "authoritative_time_missing"),
+    ({"record_datetime": TIMELY}, "authoritative_time_conflict"),
+    ({"record_datetime": "2026-06-03"}, "authoritative_time_missing"),
+    ({"document_id": ""}, "association_failed"),
+    ({"record_content": ""}, "required_field_missing"),
+    ({"record_content": "请输入病历内容"}, "required_field_missing"),
+    ({"document_status": "作废"}, "association_failed"),
+    ({"content_truncated": True}, "source_truncated"),
+])
+async def test_discharge_timeliness_requires_actual_document_and_unambiguous_time(override, expected):
+    row = {**DISCHARGE, "record_time": LATE, **override}
+    final, decision = await evaluate("01-01", {"discharge_record": [row]})
+    assert (final["status"], final["reason_code"]) == ("data_gap", expected)
+    assert decision.reason_code == expected
+
+
+@pytest.mark.parametrize("record_time,status", [(TIMELY, "compliant"), (LATE, "non_compliant")])
+async def test_explicit_document_time_wins_over_later_submission(record_time, status):
+    row = {**DISCHARGE, "record_datetime": record_time, "submit_datetime": LATE}
+    final, _ = await evaluate("01-01", {"discharge_record": [row]})
+    assert final["status"] == status
+    assert final["customer_display_facts"]["record_time"] == record_time
+
+
+async def test_conflicting_versions_of_same_discharge_document():
+    rows = [{**DISCHARGE, "record_time": t} for t in (TIMELY, LATE)]
+    final, _ = await evaluate("01-01", {"discharge_record": rows})
+    assert (final["status"], final["reason_code"]) == ("data_gap", "association_failed")
