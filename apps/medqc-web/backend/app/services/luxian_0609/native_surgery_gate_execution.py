@@ -45,6 +45,8 @@ from .source_evidence_reader import (
     has_qualified_traditional_surgery_row,
     has_strict_performed_time,
     parse_strict_performed_time,
+    # 显式保留既有调用方用于拦截原生读取的模块入口。
+    read_luxian_0609_native_source_rows as read_luxian_0609_native_source_rows,
     read_luxian_0609_runtime_source_rows,
 )
 from .positive_evidence_admission import row_has_substantive_clinical_fields
