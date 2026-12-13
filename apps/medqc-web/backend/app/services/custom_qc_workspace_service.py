@@ -10,7 +10,7 @@ import weakref
 from ..core.execution_timing import project_stage_timing, timed
 from ..core.settings import get_settings
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -176,6 +176,31 @@ DEFAULT_BATCH_JOB_PAGE_SIZE = 10
 LX0609_CUSTOMER_RESULT_CONTRACT_ERROR = _LX0609_CUSTOMER_RESULT_CONTRACT_ERROR
 LX0609_ATTEMPT_FILTER_KEY = "_lx0609_attempt_id"
 LX0609_LEASE_FILTER_KEY = "_lx0609_lease_v1"
+
+
+def _job_counters(source: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "success_count": int(source.get("success_count") or 0),
+        "failed_count": int(source.get("failed_count") or 0),
+        "issue_records": int(source.get("issue_records") or 0),
+        "compliant_records": int(source.get("compliant_records") or 0),
+        "total_tokens": int(source.get("total_tokens") or 0),
+        "total_processing_time": float(source.get("total_processing_time") or 0.0),
+    }
+
+
+def _complete_records(
+    filters: Mapping[str, Any], items: Sequence[Mapping[str, Any]], failures: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[dict[str, Any], ...], tuple[CaseRef, ...]]:
+    return select_complete_record_items(
+        items=items, failures=failures,
+        expected_rule_ids=[
+            *(filters.get("scoped_customer_rule_ids") or filters.get("rule_ids") or []),
+            *(filters.get("gate_only_customer_rule_ids") or []),
+            *(filters.get("paused_customer_rule_ids") or []),
+        ],
+    )
+
 
 
 def _batch_job_write_scope(
@@ -346,33 +371,15 @@ RECORD_PROBLEM_STATUSES = frozenset({
 RECORD_NEUTRAL_STATUSES = frozenset({"not_applicable", "not_executed"})
 
 
-def _record_statuses(items: Any, key_fields: tuple[str, ...]) -> Dict[str, set[str]]:
-    statuses: Dict[str, set[str]] = {}
-    for item in items or ():
-        ref = next((_safe_text(item.get(field)) for field in key_fields if _safe_text(item.get(field))), "")
-        if ref:
-            statuses.setdefault(ref, set()).add(_safe_text(item.get("status")).lower())
-    return statuses
-
-
-def classify_neutral_records(
-    items: Any, key_fields: tuple[str, ...] = ("record_key", "record_id"),
-) -> tuple[set[str], set[str]]:
-    """只有中性状态的病历：返回（全部不适用, 含暂停未执行）两组病历。"""
-    not_applicable: set[str] = set()
-    not_executed: set[str] = set()
-    for ref, values in _record_statuses(items, key_fields).items():
+def classify_record_statuses(statuses: Mapping[str, set[str]]) -> tuple[set[str], set[str], set[str]]:
+    """按同一份状态索引区分全部不适用、含暂停的中性病历和合规病历。"""
+    na, paused, compliant = set(), set(), set()
+    for ref, values in statuses.items():
         if values and values <= RECORD_NEUTRAL_STATUSES:
-            (not_executed if "not_executed" in values else not_applicable).add(ref)
-    return not_applicable, not_executed
-
-
-def _compliant_record_refs(items: Any) -> set[str]:
-    """合规病历：没有任何问题状态，且不只是中性状态。"""
-    return {
-        ref for ref, values in _record_statuses(items, ("record_ref",)).items()
-        if not values & RECORD_PROBLEM_STATUSES and not values <= RECORD_NEUTRAL_STATUSES
-    }
+            (paused if "not_executed" in values else na).add(ref)
+        elif values and not values & RECORD_PROBLEM_STATUSES:
+            compliant.add(ref)
+    return na, paused, compliant
 
 
 def build_customer_safe_source_ref(value: Any) -> str:
@@ -1333,19 +1340,20 @@ def project_customer_safe_batch_job(
             _validate_luxian=validate_luxian,
         )
     )
-    items = [
-        project_customer_safe_result_item(item, hmac_key=hmac_key)
-        for item in raw_source_items
-    ]
+    items = []
     status_counts: Dict[str, int] = {}
-    for item in items:
+    issue_refs: set[str] = set()
+    by_record: dict[str, set[str]] = {}
+    for raw in raw_source_items:
+        item = project_customer_safe_result_item(raw, hmac_key=hmac_key)
+        items.append(item)
         status = _safe_text(item.get("status"), "uncertain")
         status_counts[status] = status_counts.get(status, 0) + 1
-    issue_refs = {
-        _safe_text(item.get("record_ref"))
-        for item in items
-        if item.get("is_confirmed_issue") is True
-    }
+        ref = _safe_text(item.get("record_ref"))
+        if ref:
+            by_record.setdefault(ref, set()).add(_safe_text(item.get("status")).lower())
+        if item.get("is_confirmed_issue") is True:
+            issue_refs.add(ref)
     raw_summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
     raw_timing = raw_summary.get("record_timing")
     raw_timing = raw_timing if isinstance(raw_timing, dict) else {}
@@ -1370,9 +1378,6 @@ def project_customer_safe_batch_job(
         "total_records": _to_int(raw_summary.get("total_records"), _to_int(job.get("total_records"))),
         "success_count": _to_int(raw_summary.get("success_count"), _to_int(job.get("success_count"))),
         "failed_count": _to_int(raw_summary.get("failed_count"), _to_int(job.get("failed_count"))),
-        "compliant_records": len(_compliant_record_refs(items)),
-        "not_applicable_records": len(classify_neutral_records(items, ("record_ref",))[0]),
-        "not_executed_records": len(classify_neutral_records(items, ("record_ref",))[1]),
         "result_count": len(items),
         "issue_records": len(issue_refs),
         "status_counts": status_counts,
@@ -1749,17 +1754,12 @@ def project_customer_safe_batch_job(
         if isinstance(item, dict)
     ]
     failed_refs = {failure["record_ref"] for failure in failed_records}
-    if safe_summary.get("execution_status") in {"partial_failed", "failed"} or failed_refs:
-        # 与批处理 Worker 同一合同：执行失败的病历优先归失败，不再计入合规、不适用或未执行。
-        neutral_na, neutral_paused = classify_neutral_records(items, ("record_ref",))
-        safe_summary["compliant_records"] = len(_compliant_record_refs(items) - failed_refs)
-        safe_summary["not_applicable_records"] = len(neutral_na - failed_refs)
-        safe_summary["not_executed_records"] = len(neutral_paused - failed_refs)
-    item_record_refs = {
-        _safe_text(item.get("record_ref"))
-        for item in items
-        if _safe_text(item.get("record_ref"))
-    }
+    # 同一索引只分类一次，失败病例不再计入合规或中性类别。
+    neutral_na, neutral_paused, compliant = classify_record_statuses(by_record)
+    safe_summary["compliant_records"] = len(compliant - failed_refs)
+    safe_summary["not_applicable_records"] = len(neutral_na - failed_refs)
+    safe_summary["not_executed_records"] = len(neutral_paused - failed_refs)
+    item_record_refs = by_record.keys()
     safe_record_focus = (
         {"record_ref": next(iter(item_record_refs))}
         if len(item_record_refs) == 1
@@ -2990,41 +2990,28 @@ class CustomQCWorkspaceService:
     ) -> Dict[str, Any]:
         if str(parent_job.get("job_kind") or "").strip().lower() != "parent":
             return self._overlay_automatic_retry_successor(session, parent_job)
+        aggregate, _, _ = self._parent_delivery(session, parent_job, include_items=include_items)
+        return aggregate
+
+    def _parent_delivery(
+        self, session: Session, parent_job: Dict[str, Any], *, include_items: bool,
+    ) -> tuple[Dict[str, Any], Sequence[Dict[str, Any]], Sequence[CaseRef] | None]:
+        """返回展示结果及同一批次的交付内容，内部交付字段不进入展示对象。"""
         child_job_ids = [
             str(item or "").strip()
             for item in list(parent_job.get("child_job_ids") or [])
             if str(item or "").strip()
         ]
-        if child_job_ids:
-            child_rows = (
-                session.execute(
-                    select(self._batch_job_table)
-                    .where(self._batch_job_table.c.id.in_(child_job_ids))
-                    .order_by(asc(self._batch_job_table.c.created_at))
-                )
-                .mappings()
-                .all()
-            )
-        else:
-            child_rows = (
-                session.execute(
-                    select(self._batch_job_table)
-                    .where(self._batch_job_table.c.parent_job_id == parent_job.get("id"))
-                    .order_by(asc(self._batch_job_table.c.created_at))
-                )
-                .mappings()
-                .all()
-            )
+        table = self._batch_job_table
+        scope = table.c.id.in_(child_job_ids) if child_job_ids else table.c.parent_job_id == parent_job.get("id")
+        child_rows = session.execute(select(table).where(scope).order_by(asc(table.c.created_at))).mappings().all()
         child_jobs = [_row_to_batch_job(dict(row), include_items=include_items) for row in child_rows]
         if not child_jobs:
-            return parent_job
+            return parent_job, (), None
 
-        statuses = [str(item.get("status") or "queued").strip().lower() for item in child_jobs]
-        completed = sum(1 for item in statuses if item == "completed")
-        failed = sum(1 for item in statuses if item == "failed")
-        canceled = sum(1 for item in statuses if item == "canceled")
-        running = sum(1 for item in statuses if item == "running")
-        queued = sum(1 for item in statuses if item == "queued")
+        counts = Counter(_safe_text(child.get("status") or "queued").lower() for child in child_jobs)
+        completed, failed, canceled = counts["completed"], counts["failed"], counts["canceled"]
+        running, queued = counts["running"], counts["queued"]
         parent_status = str(parent_job.get("status") or "").strip().lower()
         # 父任务已取消时，子任务的迟到收尾只能保留子任务自身结果；
         # 父任务读取投影不得重新将其解释为 completed。
@@ -3088,25 +3075,18 @@ class CustomQCWorkspaceService:
         formal_luxian_parent = (
             (parent_job.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
         )
+        delivery_items = ()
+        delivery_refs = None
         if formal_luxian_parent and aggregate_status in {"completed", "failed"}:
             if include_items:
-                filters = parent_job.get("filters") or {}
-                scoped_rule_ids = list(filters.get("scoped_customer_rule_ids") or [])
-                expected_rule_ids = [
-                    *(scoped_rule_ids or list(filters.get("rule_ids") or [])),
-                    *list(filters.get("gate_only_customer_rule_ids") or []),
-                    *list(filters.get("paused_customer_rule_ids") or []),
-                ]
-                _, complete_refs = select_complete_record_items(
-                    items=[
-                        item for child in child_jobs for item in list(child.get("items") or [])
-                    ],
-                    failures=[
-                        failure for child in child_jobs
-                        for failure in list(child.get("failed_records") or [])
-                    ],
-                    expected_rule_ids=expected_rule_ids,
-                )
+                # 计数和部分交付使用同一次筛选。成功任务仍交付全部原项，由存储层校验全集。
+                items = [item for child in child_jobs for item in child.get("items") or ()]
+                failures = [f for child in child_jobs for f in child.get("failed_records") or ()]
+                complete_items, complete_refs = _complete_records(parent_job["filters"], items, failures)
+                if aggregate_status == "failed":
+                    delivery_items, delivery_refs = complete_items, complete_refs
+                else:
+                    delivery_items = [item for item in items if isinstance(item, dict)]
                 success_count = len(complete_refs)
                 failed_count = max(
                     0, int(parent_job.get("total_records") or 0) - success_count
@@ -3151,16 +3131,14 @@ class CustomQCWorkspaceService:
             "progress": parent_summary.get("progress") or {},
             "children": child_jobs,
             "child_jobs": child_jobs,
-            "cancellable": parent_status != "canceled" and any(
-                status in {"queued", "running"} for status in statuses
-            ),
+            "cancellable": parent_status != "canceled" and bool(queued or running),
             "success_count": success_count,
             "failed_count": failed_count,
             "issue_records": issue_records,
             "compliant_records": compliant_records,
             "total_tokens": total_tokens,
             "total_processing_time": total_processing_time,
-        }
+        }, delivery_items, delivery_refs
 
     def refresh_parent_batch_job(self, *, parent_job_id: Optional[str]) -> None:
         """将规则族子任务的实际状态回写到父任务，供“已完成任务”查询使用。"""
@@ -3177,40 +3155,12 @@ class CustomQCWorkspaceService:
             parent_job = _row_to_batch_job(dict(row))
             if str(parent_job.get("job_kind") or "").strip().lower() != "parent":
                 return
-            aggregate = self._aggregate_parent_job(session, parent_job, include_items=True)
+            aggregate, delivery_items, delivery_refs = self._parent_delivery(session, parent_job, include_items=True)
             status = _safe_text(aggregate.get("status"), "queued")
             now = _now_utc()
             formal_luxian_parent = (
                 (parent_job.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
             )
-            canonical_items = [
-                item
-                for child in list(aggregate.get("children") or [])
-                if isinstance(child, dict)
-                for item in list(child.get("items") or [])
-                if isinstance(item, dict)
-            ] if status in {"completed", "failed"} else []
-            partial_items: tuple[dict[str, Any], ...] = ()
-            partial_refs: tuple[CaseRef, ...] = ()
-            if formal_luxian_parent and status == "failed":
-                filters = parent_job.get("filters") or {}
-                scoped_rule_ids = list(filters.get("scoped_customer_rule_ids") or [])
-                expected_rule_ids = [
-                    *(scoped_rule_ids or list(filters.get("rule_ids") or [])),
-                    *list(filters.get("gate_only_customer_rule_ids") or []),
-                    *list(filters.get("paused_customer_rule_ids") or []),
-                ]
-                failures = [
-                    failure
-                    for child in list(aggregate.get("children") or [])
-                    if isinstance(child, dict)
-                    for failure in list(child.get("failed_records") or [])
-                ]
-                partial_items, partial_refs = select_complete_record_items(
-                    items=canonical_items,
-                    failures=failures,
-                    expected_rule_ids=expected_rule_ids,
-                )
             compact_parent_summary, _ = compact_batch_job_storage_payload(
                 summary=aggregate.get("summary") or {},
                 items=None,
@@ -3219,12 +3169,7 @@ class CustomQCWorkspaceService:
             values: Dict[str, Any] = {
                 "status": status,
                 "summary_json": _safe_json_dumps(compact_parent_summary or {}),
-                "success_count": int(aggregate.get("success_count") or 0),
-                "failed_count": int(aggregate.get("failed_count") or 0),
-                "issue_records": int(aggregate.get("issue_records") or 0),
-                "compliant_records": int(aggregate.get("compliant_records") or 0),
-                "total_tokens": int(aggregate.get("total_tokens") or 0),
-                "total_processing_time": float(aggregate.get("total_processing_time") or 0.0),
+                **_job_counters(aggregate),
                 "updated_at": now,
             }
             if status in {"completed", "failed", "canceled"}:
@@ -3260,23 +3205,13 @@ class CustomQCWorkspaceService:
                         self._record_result_envelope_table.c.rule_set_key == LUXIAN_0609_RULE_SET_KEY,
                     ))
                 )
-            if status == "completed":
-                self._write_record_result_envelopes(
-                    session,
-                    job_row=dict(row),
-                    items=canonical_items,
-                    now=now,
-                )
-                if canonical_items:
-                    self._notify_saved_result(session, job_row=dict(row), now=now)
-            elif formal_luxian_parent and status == "failed" and partial_items:
-                self._write_record_result_envelopes(
-                    session,
-                    job_row=dict(row),
-                    items=partial_items,
-                    now=now,
-                    expected_record_refs=partial_refs,
-                )
+                if status == "completed" or delivery_items:
+                    self._write_record_result_envelopes(
+                        session, job_row=dict(row), items=delivery_items, now=now,
+                        expected_record_refs=delivery_refs,
+                    )
+                    if status == "completed" and delivery_items:
+                        self._notify_saved_result(session, job_row=dict(row), now=now)
             session.commit()
         finally:
             session.close()
@@ -6776,13 +6711,8 @@ class CustomQCWorkspaceService:
             if formal_0609 and created_by is not None:
                 from .saved_result_access import require_retry_record_institutes
                 require_retry_record_institutes(created_by, current["filters"].get("record_refs"))
-            dispatch_mode = (
-                persisted_mode
-                if formal_0609
-                else "legacy"
-            )
             dispatch_record = None
-            if dispatch_mode == "rabbitmq":
+            if persisted_mode == "rabbitmq":
                 dispatch_record = self._qc_dispatch.get_dispatch(job_id, session=session)
                 if dispatch_record is None:
                     raise RuntimeError("MQ任务缺少持久调度身份")
@@ -6911,199 +6841,6 @@ class CustomQCWorkspaceService:
                     child_where = or_(child_where, self._batch_job_table.c.id.in_(child_ids))
                 return and_(child_where, *owner_clauses)
 
-            if (
-                dispatch_record is not None
-                and not is_parent
-                and retry_scope_result is None
-                and (
-                    bool(current.get("items"))
-                    or int(current.get("success_count") or 0) > 0
-                    or bool((current.get("summary") or {}).get("rule_results"))
-                )
-            ):
-                # M3 检查点前，没有明确失败 scope 时不能清空已有成功结果全量重跑。
-                self._qc_dispatch.register_recovery(
-                    job_id,
-                    dispatch_record.generation,
-                    recovery_kind="manual_scope_required",
-                    reason_code="manual_scope_required",
-                    session=session,
-                )
-                session.commit()
-                return None
-            if dispatch_record is not None and is_parent:
-                child_rows = session.execute(
-                    select(self._batch_job_table).where(child_scope())
-                ).mappings().all()
-                retryable_children = 0
-                manual_scope_children = 0
-                due_at = _now_utc_aware() + timedelta(seconds=retry_delay_seconds)
-                for child_row in child_rows:
-                    child = _row_to_batch_job(dict(child_row))
-                    if child.get("status") == "completed":
-                        # 已成功的子任务及其结果保持原样。
-                        continue
-                    if child.get("status") not in {"failed", "canceled"}:
-                        session.rollback()
-                        return None
-                    child_filters = dict(child.get("filters") or {})
-                    if qc_dispatch_mode_from_filters(child_filters) != "rabbitmq":
-                        raise RuntimeError("父子任务调度身份不一致")
-                    child_dispatch = self._qc_dispatch.get_dispatch(
-                        str(child["id"]), session=session
-                    )
-                    if child_dispatch is None:
-                        raise RuntimeError("MQ子任务缺少持久调度身份")
-                    child_scope_result = build_failed_rule_retry_scope(child)
-                    if automatic and child_scope_result is not None:
-                        child_scope_result = build_failed_rule_retry_scope(
-                            child, automatic_only=True
-                        )
-                    if child_scope_result is None and (
-                        bool(child.get("items"))
-                        or int(child.get("success_count") or 0) > 0
-                        or bool((child.get("summary") or {}).get("rule_results"))
-                    ):
-                        self._qc_dispatch.register_recovery(
-                            str(child["id"]),
-                            child_dispatch.generation,
-                            recovery_kind="manual_scope_required",
-                            reason_code="manual_scope_required",
-                            session=session,
-                        )
-                        manual_scope_children += 1
-                        continue
-
-                    child_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
-                    child_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
-                    child_summary = dict(child.get("summary") or {})
-                    if child_scope_result is not None:
-                        child_retry_scope, child_failures = child_scope_result
-                        if not set(child_retry_scope["rule_ids"]).issubset(
-                            frozen_luxian_0609_delivery_scope(child_filters)
-                        ):
-                            raise ValueError("失败规则超出原任务冻结范围，请新建质控任务")
-                        child_filters[FAILED_RULE_RETRY_FILTER_KEY] = child_retry_scope
-                        child_rule_count = len(child_retry_scope["rule_ids"])
-                        child_record_count = len(child_retry_scope["record_refs"])
-                        child_values = dict(
-                            status="queued",
-                            filters_json=_safe_json_dumps(child_filters),
-                            summary_json=_safe_json_dumps({
-                                **child_summary,
-                                "retry_status": "queued",
-                                "retry_trigger": "automatic" if automatic else "manual",
-                                "retry_attempt": child_retry_scope["attempt"],
-                                "retry_pending_count": child_retry_scope["pending_count"],
-                                "progress": {
-                                    "step_key": "queued",
-                                    "rule_index": 0,
-                                    "rule_count": child_rule_count,
-                                    "processed_records": 0,
-                                    "total_records": child_record_count,
-                                },
-                                "updated_at": now.isoformat(),
-                            }),
-                            failed_records_json=_safe_json_dumps(child_failures),
-                            error_message=None,
-                            started_at=None,
-                            finished_at=None,
-                            updated_at=now,
-                        )
-                    else:
-                        # 仅“完全未产出任何结果”的子任务允许有限全量重排。
-                        child_filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
-                        child_values = dict(
-                            status="queued",
-                            filters_json=_safe_json_dumps(child_filters),
-                            summary_json=_safe_json_dumps({
-                                "rule_count": max(1, int(child.get("rule_count") or 1)),
-                                "progress": {
-                                    "step_key": "queued",
-                                    "rule_index": 0,
-                                    "rule_count": max(1, int(child.get("rule_count") or 1)),
-                                    "processed_records": 0,
-                                    "total_records": int(child.get("total_records") or 0),
-                                },
-                                "updated_at": now.isoformat(),
-                            }),
-                            items_json=None,
-                            failed_records_json=None,
-                            error_message=None,
-                            started_at=None,
-                            finished_at=None,
-                            updated_at=now,
-                            success_count=0,
-                            failed_count=0,
-                            issue_records=0,
-                            compliant_records=0,
-                            total_tokens=0,
-                            total_processing_time=0.0,
-                        )
-                    changed = session.execute(
-                        update(self._batch_job_table)
-                        .where(and_(
-                            self._batch_job_table.c.id == child["id"],
-                            self._batch_job_table.c.status == child_row["status"],
-                            self._batch_job_table.c.filters_json == child_row["filters_json"],
-                        ))
-                        .values(**child_values)
-                    )
-                    if getattr(changed, "rowcount", 0) != 1:
-                        session.rollback()
-                        return None
-                    self._qc_dispatch.advance_generation(
-                        session,
-                        job_id=str(child["id"]),
-                        expected_generation=child_dispatch.generation,
-                        available_at=due_at,
-                    )
-                    retryable_children += 1
-
-                if retryable_children == 0:
-                    if manual_scope_children:
-                        session.commit()
-                    return None
-                parent_filters = dict(current.get("filters") or {})
-                parent_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
-                parent_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
-                parent_summary = dict(current.get("summary") or {})
-                parent_changed = session.execute(
-                    update(self._batch_job_table)
-                    .where(and_(
-                        self._batch_job_table.c.id == job_id,
-                        self._batch_job_table.c.status == current.get("status"),
-                        self._batch_job_table.c.filters_json == original_filters_json,
-                    ))
-                    .values(
-                        status="queued",
-                        filters_json=_safe_json_dumps(parent_filters),
-                        summary_json=_safe_json_dumps({
-                            **parent_summary,
-                            "retry_status": "queued",
-                            "retry_trigger": "automatic" if automatic else "manual",
-                            "retry_pending_count": retryable_children,
-                            "updated_at": now.isoformat(),
-                        }),
-                        error_message=None,
-                        started_at=None,
-                        finished_at=None,
-                        updated_at=now,
-                    )
-                )
-                if getattr(parent_changed, "rowcount", 0) != 1:
-                    session.rollback()
-                    return None
-                self._qc_dispatch.advance_generation(
-                    session,
-                    job_id=job_id,
-                    expected_generation=dispatch_record.generation,
-                    available_at=due_at,
-                    enqueue=False,
-                )
-                session.commit()
-                self.refresh_parent_batch_job(parent_job_id=job_id)
-                return self.get_batch_job(job_id=job_id, created_by=created_by)
             current_filters = dict(current.get("filters") or {})
             current_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
             if retry_scope_result is not None:
@@ -7200,21 +6937,11 @@ class CustomQCWorkspaceService:
             if getattr(retry_update, "rowcount", 0) != 1:
                 session.rollback()
                 return None
-            if (
-                dispatch_record is not None
-                and str(current.get("job_kind") or "").strip().lower() != "parent"
-            ):
-                self._qc_dispatch.advance_generation(
-                    session,
-                    job_id=job_id,
-                    expected_generation=dispatch_record.generation,
-                    available_at=_now_utc_aware() + timedelta(seconds=retry_delay_seconds),
-                )
             # 子任务单独重试也会废弃父聚合的旧读取快照；与父刷新争用同一父行。
             if is_parent:
                 child_reset = {key: value for key, value in reset_values.items() if key != "filters_json"}
                 child_rows = session.execute(
-                    select(self._batch_job_table).where(child_scope())
+                    select(self._batch_job_table.c.id, self._batch_job_table.c.status).where(child_scope())
                 ).mappings().all()
                 for child_row in child_rows:
                     if child_row["status"] not in {"canceled", "completed", "failed"}:
@@ -7610,12 +7337,7 @@ class CustomQCWorkspaceService:
                 "summary_json": _safe_json_dumps(compact_summary),
                 "updated_at": now,
                 "total_records": int(merged_summary.get("total_records") or total_records or 0),
-                "success_count": int(merged_summary.get("success_count") or 0),
-                "failed_count": int(merged_summary.get("failed_count") or 0),
-                "issue_records": int(merged_summary.get("issue_records") or 0),
-                "compliant_records": int(merged_summary.get("compliant_records") or 0),
-                "total_tokens": int(merged_summary.get("total_tokens") or 0),
-                "total_processing_time": float(merged_summary.get("total_processing_time") or 0.0),
+                **_job_counters(merged_summary),
             }
             if compact_items is not None:
                 values["items_json"] = _safe_json_dumps(compact_items)
@@ -7684,7 +7406,15 @@ class CustomQCWorkspaceService:
     ) -> bool | None:
         session = _session()
         try:
-            statement = select(self._batch_job_table).where(self._batch_job_table.c.id == job_id)
+            table = self._batch_job_table
+            # 离线恢复需要比对旧载荷。正常完成只读取交付和通知所需的身份字段。
+            columns = table.c
+            statement = select(table) if recovery_baseline is not None else select(
+                columns.id, columns.created_by, columns.parent_job_id, columns.filters_json,
+                columns.rule_code, columns.scene, columns.draft_id, columns.started_at,
+                columns.job_kind, columns.rule_name,
+            )
+            statement = statement.where(columns.id == job_id)
             if recovery_baseline is not None:
                 statement = statement.with_for_update()
             row = session.execute(statement).mappings().first()
@@ -7701,6 +7431,8 @@ class CustomQCWorkspaceService:
             parent_job_id = _safe_text(row.get("parent_job_id"))
             now = _now_utc()
             execution_failed = summary.get("execution_status") in {"partial_failed", "failed"}
+            final_status = "failed" if execution_failed else "completed"
+            total_records = int(summary.get("total_records") or 0)
             filters = _safe_json_loads(row.get("filters_json"), {})
             filters = filters if isinstance(filters, dict) else {}
             rule_set_key = _safe_text(filters.get("rule_set_key"))
@@ -7734,9 +7466,9 @@ class CustomQCWorkspaceService:
                         if isinstance(summary.get("progress"), dict)
                         else {}
                     ),
-                    "step_key": "failed" if execution_failed else "completed",
-                    "processed_records": int((summary or {}).get("total_records") or 0),
-                    "total_records": int((summary or {}).get("total_records") or 0),
+                    "step_key": final_status,
+                    "processed_records": total_records,
+                    "total_records": total_records,
                 },
                 "updated_at": now.isoformat(),
             }
@@ -7746,17 +7478,12 @@ class CustomQCWorkspaceService:
                 fallback_rule_code=_safe_text(row.get("rule_code")),
             )
             completion_values: Dict[str, Any] = dict(
-                status="failed" if execution_failed else "completed",
+                status=final_status,
                 summary_json=_safe_json_dumps(compact_summary),
                 items_json=_safe_json_dumps(compact_items),
                 failed_records_json=_safe_json_dumps(failed_records),
-                total_records=int(summary.get("total_records") or 0),
-                success_count=int(summary.get("success_count") or 0),
-                failed_count=int(summary.get("failed_count") or 0),
-                issue_records=int(summary.get("issue_records") or 0),
-                compliant_records=int(summary.get("compliant_records") or 0),
-                total_tokens=int(summary.get("total_tokens") or 0),
-                total_processing_time=float(summary.get("total_processing_time") or 0.0),
+                total_records=total_records,
+                **_job_counters(summary),
                 finished_at=now,
                 updated_at=now,
             )
@@ -7789,7 +7516,7 @@ class CustomQCWorkspaceService:
                 session,
                 job_id=job_id,
                 filters=filters,
-                to_status="failed" if execution_failed else "completed",
+                to_status=final_status,
                 from_statuses=("queued", "running", "failed"),
             )
             # 原始 0609 叶子根任务没有父任务刷新兜底：本次尝试的正式结果必须整体替换
@@ -7811,19 +7538,8 @@ class CustomQCWorkspaceService:
             envelope_record_refs: Optional[Sequence[CaseRef]] = (
                 list(merged_record_refs) if merged_record_refs is not None else None
             )
-            if execution_failed:
-                if _safe_text(filters.get("rule_set_key")) == LUXIAN_0609_RULE_SET_KEY:
-                    scoped_rule_ids = list(filters.get("scoped_customer_rule_ids") or [])
-                    expected_rule_ids = [
-                        *(scoped_rule_ids or list(filters.get("rule_ids") or [])),
-                        *list(filters.get("gate_only_customer_rule_ids") or []),
-                        *list(filters.get("paused_customer_rule_ids") or []),
-                    ]
-                    envelope_items, envelope_record_refs = select_complete_record_items(
-                        items=items,
-                        failures=failed_records,
-                        expected_rule_ids=expected_rule_ids,
-                    )
+            if execution_failed and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
+                envelope_items, envelope_record_refs = _complete_records(filters, items, failed_records)
             if recovery_refs is not None:
                 # 只为本次补齐且已完整交付的病历写信封；其他成功病历的信封原行不动。
                 envelope_items = [item for item in envelope_items if tuple(str(item.get(key) or "") for key in ("institute_id", "patient_id", "visit_id")) in recovery_refs]
@@ -7981,9 +7697,10 @@ class CustomQCWorkspaceService:
     ) -> None:
         session = _session()
         try:
-            row = session.execute(
-                select(self._batch_job_table).where(self._batch_job_table.c.id == job_id)
-            ).mappings().first()
+            table = self._batch_job_table
+            row = session.execute(select(
+                table.c.status, table.c.filters_json, table.c.summary_json, table.c.parent_job_id,
+            ).where(table.c.id == job_id)).mappings().first()
             if not row:
                 return
             row_filters = _safe_json_loads(row.get("filters_json"), {})

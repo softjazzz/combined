@@ -628,7 +628,7 @@ def test_refresh_parent_batch_job_persists_completed_status_after_children_finis
     }
     monkeypatch.setattr(workspace_module, "_session", lambda: _Session())
     monkeypatch.setattr(workspace_module, "_row_to_batch_job", lambda _: parent)
-    monkeypatch.setattr(service, "_aggregate_parent_job", lambda *_args, **_kwargs: aggregate)
+    monkeypatch.setattr(service, "_parent_delivery", lambda *_args, **_kwargs: (aggregate, (), None))
 
     service.refresh_parent_batch_job(parent_job_id="parent-1")
 

@@ -7,11 +7,10 @@
 import pytest
 
 from app.services.custom_qc_workspace_service import (
-    _compliant_record_refs,
-    classify_neutral_records,
+    classify_record_statuses,
 )
 from app.services.luxian_0609.phase_scope import build_luxian_0609_pending_definition_result
-from app.services.sichuan_workspace_batch_worker import _build_record_status_counts
+from app.services.sichuan_workspace_batch_worker import _build_record_status_counts, _index_item_statuses
 
 
 def test_overlapping_categories_are_counted_once():
@@ -43,13 +42,14 @@ def test_customer_compliant_records_exclude_records_with_defects():
         {"record_ref": "C", "status": "data_gap"},
         {"record_ref": "D", "status": "not_applicable"},
     ]
-    assert _compliant_record_refs(items) == {"B"}
+    _, statuses, _ = _index_item_statuses([{**i, "record_key": i["record_ref"]} for i in items], final=True)
+    assert classify_record_statuses(statuses)[2] == {"B"}
 
 
 def _worker_counts(items):
     keyed = [{**item, "record_key": item["record_ref"]} for item in items]
     by_status = lambda *values: {i["record_ref"] for i in items if i["status"] in values}
-    na_ids, paused_ids = classify_neutral_records(keyed)
+    na_ids, paused_ids, _ = classify_record_statuses(_index_item_statuses(keyed, final=True)[1])
     return _build_record_status_counts(
         total_records=len({i["record_ref"] for i in items}),
         issue_record_ids=by_status("non_compliant", "ai_suggested_non_compliant"),
@@ -75,8 +75,8 @@ def test_worker_and_customer_dto_classify_neutral_records_alike(statuses, bucket
     items = [{"record_ref": "R1", "status": status} for status in statuses]
     counts = _worker_counts(items)
     assert counts[bucket] == 1 and sum(counts.values()) == 1
-    na_ids, paused_ids = classify_neutral_records(items, ("record_ref",))
-    dto = {"compliant": len(_compliant_record_refs(items)),
+    na_ids, paused_ids, compliant = classify_record_statuses({"R1": set(statuses)})
+    dto = {"compliant": len(compliant),
            "not_applicable": len(na_ids), "not_executed": len(paused_ids)}
     for key, value in dto.items():
         assert value == counts[key], (key, dto, counts)
@@ -100,7 +100,7 @@ def test_failed_record_is_failed_first_in_customer_dto_router_and_worker(monkeyp
     dto = project_customer_safe_batch_job(job, hmac_key="synthetic-test-only")
     monkeypatch.setattr(router, "customer_safe_projection_key", lambda: "synthetic-test-only")
     response = router._workspace_batch_response_item(job)
-    na_ids, paused_ids = classify_neutral_records([{**pending, "record_key": ref}])
+    na_ids, paused_ids, _ = classify_record_statuses({ref: {pending["status"]}})
     counts = _build_record_status_counts(
         total_records=1, issue_record_ids=set(), uncertain_record_ids=set(), data_gap_record_ids=set(),
         failed_record_ids={ref}, not_applicable_record_ids=na_ids, not_executed_record_ids=paused_ids,
@@ -109,3 +109,19 @@ def test_failed_record_is_failed_first_in_customer_dto_router_and_worker(monkeyp
     for summary in (dto["summary"], response["summary"]):
         assert (summary["not_executed_records"], summary["not_applicable_records"],
                 summary["compliant_records"]) == (0, 0, 0)
+
+
+def test_status_index_reads_each_item_once_and_keeps_legacy_display_fallback():
+    items = iter([
+        {"record_id": "A", "status": "data_gap"},
+        {"record_key": "B", "display_status": "technical_error_internal"},
+        {"record_id": "C", "display_status": "data_quality_gap"},
+        {"record_id": "D", "display_status": "rejected_by_system"},
+    ])
+    counts, statuses, display = _index_item_statuses(items, final=True)
+    assert counts["technical_error"] == counts["not_applicable"] == 1
+    assert counts["data_gap"] == 2
+    assert statuses["A"] == {"data_gap"}
+    assert display == {
+        "data_quality_gap": {"A", "C"}, "technical_error_internal": {"B"}, "rejected_by_system": {"D"},
+    }

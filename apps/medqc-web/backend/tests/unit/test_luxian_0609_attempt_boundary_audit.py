@@ -919,7 +919,7 @@ def test_parent_refresh_keeps_original_children_after_independent_retry(
             filters_json=json.dumps({"rule_set_key": "luxian_0609_qc_v1", "record_refs": RECORD_REFS, "rule_ids": ["LX0609-01-01-01"]}),
             summary_json=json.dumps({"progress": {"step_key": "completed"}}),
         ))
-    original = service._aggregate_parent_job
+    original = service._parent_delivery
     interleaved = False
     writes = []
 
@@ -939,7 +939,7 @@ def test_parent_refresh_keeps_original_children_after_independent_retry(
                 assert service.mark_batch_job_running(job_id="parent-job") is False
         return aggregate
 
-    monkeypatch.setattr(service, "_aggregate_parent_job", aggregate_then_retry)
+    monkeypatch.setattr(service, "_parent_delivery", aggregate_then_retry)
     monkeypatch.setattr(service, "_write_record_result_envelopes", lambda *args, **kwargs: writes.append(kwargs))
     service.refresh_parent_batch_job(parent_job_id="parent-job")
     with engine.connect() as connection:
@@ -968,7 +968,7 @@ def test_two_parent_refreshes_cannot_apply_old_child_snapshot_last(storage, monk
             filters_json=json.dumps({"rule_set_key": "luxian_0609_qc_v1", "record_refs": RECORD_REFS, "rule_ids": ["LX0609-01-01-01"]}),
             summary_json=json.dumps({"progress": {"step_key": "queued"}}),
         ))
-    original = service._aggregate_parent_job
+    original = service._parent_delivery
     interleaved = False
 
     def aggregate_then_newer_refresh(session, parent_job, *, include_items=True):
@@ -980,7 +980,7 @@ def test_two_parent_refreshes_cannot_apply_old_child_snapshot_last(storage, monk
             service.refresh_parent_batch_job(parent_job_id="parent-job")
         return aggregate
 
-    monkeypatch.setattr(service, "_aggregate_parent_job", aggregate_then_newer_refresh)
+    monkeypatch.setattr(service, "_parent_delivery", aggregate_then_newer_refresh)
     service.refresh_parent_batch_job(parent_job_id="parent-job")
     with engine.connect() as connection:
         row = connection.execute(sa.select(table.c.status, table.c.summary_json).where(

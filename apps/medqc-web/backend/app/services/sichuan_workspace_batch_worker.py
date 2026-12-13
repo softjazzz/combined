@@ -29,7 +29,7 @@ from .custom_qc_workspace_service import (
     CustomQCWorkspaceService,
     LX0609_ATTEMPT_FILTER_KEY,
     LX0609_LEASE_FILTER_KEY,
-    classify_neutral_records,
+    classify_record_statuses,
 )
 from .customer_rule_sets import CUSTOMER_LUXIAN_RULE_SET_KEY
 from .effect_priority_qc import (
@@ -652,49 +652,24 @@ def _build_record_status_counts(
     not_applicable_record_ids: Optional[set[str]] = None,
     not_executed_record_ids: Optional[set[str]] = None,
 ) -> Dict[str, int]:
-    issue_ids = {str(item or "").strip() for item in issue_record_ids if str(item or "").strip()}
-    uncertain_ids = {str(item or "").strip() for item in uncertain_record_ids if str(item or "").strip()}
-    data_gap_ids = {str(item or "").strip() for item in data_gap_record_ids if str(item or "").strip()}
-    failed_ids = {str(item or "").strip() for item in failed_record_ids if str(item or "").strip()}
-    not_applicable_ids = {
-        str(item or "").strip()
-        for item in (not_applicable_record_ids or set())
-        if str(item or "").strip()
-    }
-    not_executed_ids = {
-        str(item or "").strip()
-        for item in (not_executed_record_ids or set())
-        if str(item or "").strip()
-    }
-    # 按病历互斥分类（失败 > 确定缺陷 > 待核 > 资料不足 > 含暂停的纯中性“未执行” > 全部不适用 > 合规），
-    # 各类之和等于总数。
-    issue_ids.difference_update(failed_ids)
-    uncertain_ids.difference_update(failed_ids, issue_ids)
-    data_gap_ids.difference_update(failed_ids, issue_ids, uncertain_ids)
-    not_executed_ids.difference_update(issue_ids, uncertain_ids, data_gap_ids, failed_ids)
-    not_applicable_ids.difference_update(issue_ids, uncertain_ids, data_gap_ids, failed_ids, not_executed_ids)
-    compliant_records = max(
-        0,
-        int(total_records or 0)
-        - len(issue_ids)
-        - len(uncertain_ids)
-        - len(data_gap_ids)
-        - len(failed_ids)
-        - len(not_executed_ids)
-        - len(not_applicable_ids),
-    )
-    return {
-        "non_compliant": len(issue_ids),
-        "uncertain": len(uncertain_ids),
-        "data_gap": len(data_gap_ids),
-        "not_applicable": len(not_applicable_ids),
-        "not_executed": len(not_executed_ids),
-        "failed": len(failed_ids),
-        "compliant": compliant_records,
-    }
+    # 按优先级互斥归类，同一病历只计入最高优先级。
+    claimed: set[str] = set()
+    counts = dict.fromkeys((
+        "non_compliant", "uncertain", "data_gap", "not_applicable", "not_executed", "failed", "compliant",
+    ), 0)
+    for status, refs in (
+        ("failed", failed_record_ids), ("non_compliant", issue_record_ids),
+        ("uncertain", uncertain_record_ids), ("data_gap", data_gap_record_ids),
+        ("not_executed", not_executed_record_ids), ("not_applicable", not_applicable_record_ids),
+    ):
+        before = len(claimed)
+        claimed.update(ref for item in refs or () if (ref := str(item or "").strip()))
+        counts[status] = len(claimed) - before
+    counts["compliant"] = max(0, int(total_records or 0) - len(claimed))
+    return counts
 
 
-def _build_item_status_counts(items: List[Dict[str, Any]]) -> Dict[str, int]:
+def _index_item_statuses(items: List[Dict[str, Any]], *, final: bool):
     status_keys = [
         "non_compliant",
         "ai_suggested_non_compliant",
@@ -708,9 +683,24 @@ def _build_item_status_counts(items: List[Dict[str, Any]]) -> Dict[str, int]:
         "failed",
     ]
     counts = {key: 0 for key in status_keys}
+    by_record: dict[str, set[str]] = {}
+    display = {key: set() for key in ("data_quality_gap", "technical_error_internal", "rejected_by_system")}
     for item in items:
-        status = str(item.get("status") or "").strip().lower()
-        display_status = str(item.get("display_status") or "").strip().lower()
+        raw = str(item.get("status") or "")
+        shown = str(item.get("display_status") or "")
+        status, display_status = raw.strip().lower(), shown.strip().lower()
+        key = str(item.get("record_key") or item.get("record_id") or "")
+        ref = str(item.get("record_key") or "").strip() or str(item.get("record_id") or "").strip()
+        if ref:
+            by_record.setdefault(ref, set()).add(status)
+        # 进度只统计规则状态，终态另计历史结果中的展示分类。
+        if final and key:
+            if shown in display:
+                display[shown].add(key)
+            if raw == "data_gap":
+                display["data_quality_gap"].add(key)
+        elif not final and status == "data_gap" and key.strip():
+            display["data_quality_gap"].add(key.strip())
         if status in counts:
             counts[status] += 1
         elif display_status == "data_quality_gap":
@@ -721,7 +711,7 @@ def _build_item_status_counts(items: List[Dict[str, Any]]) -> Dict[str, int]:
             counts["not_executed"] += 1
         elif display_status == "rejected_by_system":
             counts["not_applicable"] += 1
-    return counts
+    return counts, by_record, display
 
 
 def _performance_int(value: Any) -> int:
@@ -2320,27 +2310,19 @@ async def run_sichuan_workspace_batch_job(
         def _raise_if_cancelled() -> None:
             raise_if_cancelled(_is_cancelled)
 
-        def _record_ids_for_item_status(status: str) -> set[str]:
-            normalized_status = str(status or "").strip().lower()
-            return {
-                str(item.get("record_key") or item.get("record_id") or "").strip()
-                for item in all_items
-                if str(item.get("status") or "").strip().lower() == normalized_status
-                and str(item.get("record_key") or item.get("record_id") or "").strip()
-            }
+        def _status_summary(processed: int, *, final: bool = False):
+            counts, by_record, display = _index_item_statuses(all_items, final=final)
+            neutral_na, neutral_paused, _ = classify_record_statuses(by_record)
+            records = _build_record_status_counts(
+                total_records=processed, issue_record_ids=issue_record_ids,
+                uncertain_record_ids=uncertain_record_ids, failed_record_ids=failed_record_ids,
+                data_gap_record_ids=display["data_quality_gap"],
+                not_applicable_record_ids=neutral_na, not_executed_record_ids=neutral_paused,
+            )
+            return records, counts, display
 
         def _build_progress_patch(processed_records_count: int) -> Dict[str, Any]:
-            neutral_na_ids, neutral_paused_ids = classify_neutral_records(all_items)
-            record_status_counts = _build_record_status_counts(
-                total_records=processed_records_count,
-                issue_record_ids=issue_record_ids,
-                uncertain_record_ids=uncertain_record_ids,
-                data_gap_record_ids=_record_ids_for_item_status("data_gap"),
-                failed_record_ids=failed_record_ids,
-                not_applicable_record_ids=neutral_na_ids,
-                not_executed_record_ids=neutral_paused_ids,
-            )
-            result_status_counts = _build_item_status_counts(all_items)
+            record_status_counts, result_status_counts, _ = _status_summary(processed_records_count)
             patch: Dict[str, Any] = {
                 "rule_set_key": rule_set_key,
                 "rule_set_name": rule_set_name,
@@ -4346,6 +4328,19 @@ async def run_sichuan_workspace_batch_job(
             progress_patch=_record_runtime_progress(0),
         )
 
+        def _publish_record_start() -> None:
+            # 开始处理下一份只改变并发数。初始汇总和上次完成时的计数由进度写入器保留。
+            processed = int(completed_records_state["count"])
+            progress_writer.submit(
+                {
+                    "job_id": job_id, **attempt_kwargs, "step_key": "run",
+                    "rule_index": 0, "rule_count": total_rules,
+                    "processed_records": processed, "total_records": total_records,
+                    "summary_patch": {}, "progress_patch": _record_runtime_progress(processed),
+                },
+                coalesce=total_records > 1,
+            )
+
         if run_mode == "parallel" and total_records > 1:
             semaphore = asyncio.Semaphore(max_parallel_records)
 
@@ -4353,21 +4348,7 @@ async def run_sichuan_workspace_batch_job(
                 async with semaphore:
                     _raise_if_cancelled()
                     active_records_state["count"] += 1
-                    processed_count = int(completed_records_state["count"])
-                    progress_writer.submit(
-                        {
-                            "job_id": job_id,
-                            **attempt_kwargs,
-                            "step_key": "run",
-                            "rule_index": 0,
-                            "rule_count": total_rules,
-                            "processed_records": processed_count,
-                            "total_records": total_records,
-                            "summary_patch": _build_progress_patch(processed_count),
-                            "progress_patch": _record_runtime_progress(processed_count),
-                        },
-                        coalesce=True,
-                    )
+                    _publish_record_start()
                     try:
                         return await _evaluate_single_record(record)
                     finally:
@@ -4416,21 +4397,7 @@ async def run_sichuan_workspace_batch_job(
         else:
             for processed_index, record in enumerate(hydrated_records, start=1):
                 active_records_state["count"] = 1
-                processed_count = int(completed_records_state["count"])
-                progress_writer.submit(
-                    {
-                        "job_id": job_id,
-                        **attempt_kwargs,
-                        "step_key": "run",
-                        "rule_index": 0,
-                        "rule_count": total_rules,
-                        "processed_records": processed_count,
-                        "total_records": total_records,
-                        "summary_patch": _build_progress_patch(processed_count),
-                        "progress_patch": _record_runtime_progress(processed_count),
-                    },
-                    coalesce=total_records > 1,
-                )
+                _publish_record_start()
                 try:
                     _raise_if_cancelled()
                     record_result = await _evaluate_single_record(record)
@@ -4878,38 +4845,7 @@ async def run_sichuan_workspace_batch_job(
         postprocess_summary = summarize_postprocessed_results(all_items) if should_postprocess_job else {}
         display_status_counts = dict(postprocess_summary.get("display_status_counts") or {})
         postprocess_label_counts = dict(postprocess_summary.get("postprocess_label_counts") or {})
-        data_quality_gap_record_ids = {
-            str(item.get("record_key") or item.get("record_id") or "")
-            for item in all_items
-            if (
-                str(item.get("status") or "") == "data_gap"
-                or str(item.get("display_status") or "") == "data_quality_gap"
-            )
-            and str(item.get("record_key") or item.get("record_id") or "")
-        }
-        technical_error_record_ids = {
-            str(item.get("record_key") or item.get("record_id") or "")
-            for item in all_items
-            if str(item.get("display_status") or "") == "technical_error_internal"
-            and str(item.get("record_key") or item.get("record_id") or "")
-        }
-        rejected_by_system_record_ids = {
-            str(item.get("record_key") or item.get("record_id") or "")
-            for item in all_items
-            if str(item.get("display_status") or "") == "rejected_by_system"
-            and str(item.get("record_key") or item.get("record_id") or "")
-        }
-        not_applicable_record_ids, not_executed_record_ids = classify_neutral_records(all_items)
-        record_status_counts = _build_record_status_counts(
-            total_records=total_records,
-            issue_record_ids=issue_record_ids,
-            uncertain_record_ids=uncertain_record_ids,
-            data_gap_record_ids=data_quality_gap_record_ids,
-            failed_record_ids=failed_record_ids,
-            not_applicable_record_ids=not_applicable_record_ids,
-            not_executed_record_ids=not_executed_record_ids,
-        )
-        result_status_counts = _build_item_status_counts(all_items)
+        record_status_counts, result_status_counts, display_records = _status_summary(total_records, final=True)
         final_wall_clock_time = max(0.0, time.perf_counter() - job_wall_started)
         performance_profile = _build_batch_performance_profile(
             job_id=job_id,
@@ -4957,11 +4893,11 @@ async def run_sichuan_workspace_batch_job(
             "non_compliant_downgraded_count": int(postprocess_summary.get("non_compliant_downgraded_count") or 0),
             "display_status_counts": display_status_counts,
             "postprocess_label_counts": postprocess_label_counts,
-            "data_quality_gap_records": len(data_quality_gap_record_ids),
+            "data_quality_gap_records": len(display_records["data_quality_gap"]),
             "not_applicable_records": record_status_counts["not_applicable"],
             "not_executed_records": record_status_counts["not_executed"],
-            "rejected_by_system_records": len(rejected_by_system_record_ids),
-            "technical_error_records": len(technical_error_record_ids),
+            "rejected_by_system_records": len(display_records["rejected_by_system"]),
+            "technical_error_records": len(display_records["technical_error_internal"]),
             "record_status_breakdown": record_status_counts,
             "status_breakdown": result_status_counts,
             "total_tokens": int(total_tokens),
@@ -5107,32 +5043,7 @@ async def run_sichuan_workspace_batch_job(
                     },
                 }
             )
-        aggregate_progress_summary = {
-            key: value
-            for key, value in summary.items()
-            if key
-            not in {
-                "rule_results",
-                "performance_profile",
-                "last_retry_performance_profile",
-            }
-        }
-        workspace.update_batch_job_progress(
-            job_id=job_id,
-            **attempt_kwargs,
-            step_key="aggregate",
-            rule_index=len(output_rule_ids),
-            rule_count=total_rules,
-            processed_records=total_records,
-            total_records=total_records,
-            summary_patch={
-                **aggregate_progress_summary,
-                "rule_results": [],
-                "performance_profile": {},
-                "last_retry_performance_profile": {},
-            },
-            progress_patch=_record_runtime_progress(total_records),
-        )
+        # 明细和汇总已齐，交给终态事务一次落库，避免先写入尚无交付结果的终态计数。
         complete_extra_kwargs: Dict[str, Any] = {}
         if is_unprocessed_record_retry and unprocessed_original_case_refs:
             complete_extra_kwargs["merged_record_refs"] = unprocessed_original_case_refs

@@ -1021,7 +1021,10 @@ async def test_workspace_batch_should_call_evaluate_once_per_record(monkeypatch)
     assert "prepare" in progress_steps
     assert "run" in progress_steps
     assert progress_steps.index("prepare") < progress_steps.index("run")
-    assert progress_steps[-1] == "aggregate"
+    assert progress_steps[-1] == "run"
+    assert "aggregate" not in progress_steps
+    assert workspace.summary["rule_results"]
+    assert workspace.summary["performance_profile"]
 
 
 @pytest.mark.asyncio
@@ -3971,13 +3974,7 @@ async def test_native_luxian_worker_coalesces_executor_phase_before_canonical_re
         and (update["summary_patch"].get("stream_state") or {}).get("kind")
         != "native_executor_phase"
     )
-    aggregate_updates = [
-        update for update in workspace.progress_updates if update["step_key"] == "aggregate"
-    ]
-    assert len(aggregate_updates) == 1
-    assert aggregate_updates[0]["summary_patch"]["rule_results"] == []
-    assert aggregate_updates[0]["summary_patch"]["performance_profile"] == {}
-    assert aggregate_updates[0]["summary_patch"]["last_retry_performance_profile"] == {}
+    assert all(update["step_key"] != "aggregate" for update in workspace.progress_updates)
     assert workspace.summary["rule_results"]
     assert workspace.summary["performance_profile"]
     assert workspace.job["status"] == "completed"
