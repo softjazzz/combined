@@ -125,3 +125,22 @@ def test_status_index_reads_each_item_once_and_keeps_legacy_display_fallback():
     assert display == {
         "data_quality_gap": {"A", "C"}, "technical_error_internal": {"B"}, "rejected_by_system": {"D"},
     }
+
+
+def test_progress_final_and_retry_do_not_promote_suggestions_or_rejected_items():
+    from app.services.qc_workspace.case_ledger import batch_status_summary
+
+    for final in (False, True):
+        suggestions = [
+            {"status": "ai_suggested_compliant", "record_id": "A"},
+            {"status": "ai_suggested_non_compliant", "record_id": "B"},
+        ]
+        batch = batch_status_summary(suggestions, [], 2, final=final)
+        assert batch["uncertain_records"] == 2
+        assert batch["compliant_records"] == batch["not_applicable_records"] == batch["issue_records"] == 0
+
+        raw = [{"status": "non_compliant", "record_id": "A", "display_status": "rejected_by_system",
+                "can_show_as_defect": False}]
+        batch = batch_status_summary(raw, [], 1, final=final, postprocessed=True)
+        assert batch["rejected_by_system_records"] == batch["status_breakdown"]["non_compliant"] == 1
+        assert batch["issue_records"] == batch["compliant_records"] == batch["not_applicable_records"] == 0

@@ -2006,8 +2006,6 @@ async def _run_batch_attempt(
 
         all_items: List[Dict[str, Any]] = []
         all_failed_records: List[Dict[str, Any]] = []
-        issue_record_ids: set[str] = set()
-        uncertain_record_ids: set[str] = set()
         failed_record_ids: set[str] = set()
         total_tokens = 0
         total_prompt_tokens = 0
@@ -2285,7 +2283,7 @@ async def _run_batch_attempt(
             raise_if_cancelled(_is_cancelled)
 
         def _build_progress_patch(processed_records_count: int) -> Dict[str, Any]:
-            stats = batch_status_summary(all_items, all_failed_records, processed_records_count, final=False)
+            stats = batch_status_summary(all_items, all_failed_records, processed_records_count, final=False, postprocessed=should_postprocess_job)
             record_status_counts, result_status_counts = stats["record_status_breakdown"], stats["status_breakdown"]
             patch: Dict[str, Any] = {
                 "rule_set_key": rule_set_key,
@@ -2304,8 +2302,8 @@ async def _run_batch_attempt(
                 "success_count": max(0, processed_records_count - len(failed_record_ids)),
                 "failed_count": len(all_failed_records),
                 "failed_record_count": len(failed_record_ids),
-                "issue_records": len(issue_record_ids),
-                "uncertain_records": len(uncertain_record_ids),
+                "issue_records": stats["issue_records"],
+                "uncertain_records": stats["uncertain_records"],
                 "data_quality_gap_records": record_status_counts["data_gap"],
                 "not_applicable_records": record_status_counts["not_applicable"],
                 "not_executed_records": record_status_counts["not_executed"],
@@ -3276,8 +3274,6 @@ async def _run_batch_attempt(
                 local_executor_native = 0
                 local_cache_hit = 0
                 local_cache_miss = 0
-                has_issue = False
-                has_uncertain = False
                 record_issue_items: List[Dict[str, Any]] = []
                 record_status_items: List[Dict[str, Any]] = []
 
@@ -3715,13 +3711,6 @@ async def _run_batch_attempt(
                         persisted_metadata = dict(issue_item.get("metadata") or {})
                         persisted_metadata["luxian_0609_runtime_shadow"] = runtime_shadow_summary
                         issue_item["metadata"] = persisted_metadata
-                    if not should_postprocess_formal_results and issue_item["status"] in {
-                        "non_compliant",
-                        "ai_suggested_non_compliant",
-                    }:
-                        has_issue = True
-                    elif not should_postprocess_formal_results and issue_item["status"] == "uncertain":
-                        has_uncertain = True
                     if issue_item["status"] in {
                         "non_compliant",
                         "ai_suggested_non_compliant",
@@ -3768,9 +3757,6 @@ async def _run_batch_attempt(
                     )
                     if final_rule_id not in items_by_rule:
                         continue
-                    if should_postprocess_formal_results:
-                        if _safe_bool(final_item.get("can_show_as_defect")):
-                            has_issue = True
                     items_by_rule[final_rule_id].append(final_item)
 
                 if record_llm_call_count is None:
@@ -3783,8 +3769,6 @@ async def _run_batch_attempt(
                     "failed_by_rule": failed_by_rule,
                     "rule_stats": rule_stats,
                     "executed_rule_ids": sorted(executed_rule_ids),
-                    "issue_record": has_issue,
-                    "uncertain_record": has_uncertain,
                     "failed_record": any(bool(value) for value in failed_by_rule.values()),
                     "total_tokens": record_total_tokens,
                     "total_prompt_tokens": record_total_prompt_tokens,
@@ -3842,8 +3826,6 @@ async def _run_batch_attempt(
                     "failed_by_rule": failed_by_rule,
                     "rule_stats": rule_stats,
                     "executed_rule_ids": sorted(executed_rule_ids),
-                    "issue_record": False,
-                    "uncertain_record": False,
                     "failed_record": True,
                     "total_tokens": 0,
                     "total_prompt_tokens": 0,
@@ -4102,10 +4084,6 @@ async def _run_batch_attempt(
             record_id = str(
                 record_result.get("record_key") or record_result.get("record_id") or ""
             ).strip()
-            if record_result.get("issue_record") is True:
-                issue_record_ids.add(record_id)
-            if record_result.get("uncertain_record") is True:
-                uncertain_record_ids.add(record_id)
             if record_result.get("failed_record") is True:
                 failed_record_ids.add(record_id)
 
@@ -4652,16 +4630,6 @@ async def _run_batch_attempt(
                 merged_failures=all_failed_records,
                 total_records=total_records,
             )
-            issue_record_ids, uncertain_record_ids = set(), set()
-            for item in all_items:
-                key = str(item.get("record_key") or item.get("record_id") or "").strip()
-                if not key:
-                    continue
-                status = str(item.get("status") or "").strip().lower()
-                if status in {"non_compliant", "ai_suggested_non_compliant"}:
-                    issue_record_ids.add(key)
-                elif status == "uncertain":
-                    uncertain_record_ids.add(key)
             failed_record_ids = {
                 key for item in all_failed_records
                 if (key := str(item.get("record_key") or item.get("record_id") or "").strip())
@@ -4742,7 +4710,7 @@ async def _run_batch_attempt(
         postprocess_summary = summarize_postprocessed_results(all_items) if should_postprocess_job else {}
         display_status_counts = dict(postprocess_summary.get("display_status_counts") or {})
         postprocess_label_counts = dict(postprocess_summary.get("postprocess_label_counts") or {})
-        stats = batch_status_summary(all_items, all_failed_records, total_records)
+        stats = batch_status_summary(all_items, all_failed_records, total_records, postprocessed=should_postprocess_job)
         final_wall_clock_time = max(0.0, time.perf_counter() - job_wall_started)
         performance_profile = _build_batch_performance_profile(
             job_id=job_id,
@@ -4779,7 +4747,7 @@ async def _run_batch_attempt(
             "failed_record_count": len(failed_record_ids),
             "failed_count": len(all_failed_records),
             "postprocess_summary": postprocess_summary,
-            "confirmed_defect_count": int(postprocess_summary.get("confirmed_defect_count") or len(issue_record_ids)),
+            "confirmed_defect_count": int(postprocess_summary.get("confirmed_defect_count", stats["issue_records"])),
             "qc_review_candidate_count": int(postprocess_summary.get("qc_review_candidate_count") or 0),
             "needs_review_count": int(postprocess_summary.get("needs_review_count") or 0),
             "data_quality_gap_count": int(postprocess_summary.get("data_quality_gap_count") or 0),

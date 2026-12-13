@@ -734,7 +734,7 @@ def _build_record_status_counts(
     return counts
 
 
-def _index_item_statuses(items: list[dict[str, Any]], *, final: bool):
+def _index_item_statuses(items: list[dict[str, Any]], *, final: bool, postprocessed=False):
     status_keys = [
         "non_compliant",
         "ai_suggested_non_compliant",
@@ -757,9 +757,18 @@ def _index_item_statuses(items: list[dict[str, Any]], *, final: bool):
         key = str(item.get("record_key") or item.get("record_id") or "")
         ref = str(item.get("record_key") or "").strip() or str(item.get("record_id") or "").strip()
         if ref:
-            by_record.setdefault(ref, set()).add(status)
+            # 旧正式 SC 保留原子状态供审计，病例计数只采纳后处理已确认的缺陷。
+            record_status = status
+            if postprocessed:
+                if display_status == "confirmed_defect" or item.get("can_show_as_defect") is True:
+                    record_status = "non_compliant"
+                elif display_status == "data_quality_gap":
+                    record_status = "data_gap"
+                elif status in RECORD_PROBLEM_STATUSES:
+                    record_status = "not_executed"
+            by_record.setdefault(ref, set()).add(record_status)
         # 进度只统计规则状态，终态另计历史结果中的展示分类。
-        if final and key:
+        if (final or postprocessed) and key:
             if shown in display:
                 display[shown].add(key)
             if raw == "data_gap":
@@ -779,12 +788,12 @@ def _index_item_statuses(items: list[dict[str, Any]], *, final: bool):
     return counts, by_record, display
 
 
-def batch_status_summary(items, failures, total_records, *, final=True):
+def batch_status_summary(items, failures, total_records, *, final=True, postprocessed=False):
     """执行进度、终态和补跑共用状态统计，不重算单项结论。"""
-    counts, by_record, display = _index_item_statuses(items, final=final)
+    counts, by_record, display = _index_item_statuses(items, final=final, postprocessed=postprocessed)
     neutral_na, neutral_paused, _ = classify_record_statuses(by_record)
-    issues = {k for k, statuses in by_record.items() if statuses & {"non_compliant", "ai_suggested_non_compliant"}}
-    uncertain = {k for k, statuses in by_record.items() if statuses & {"uncertain", "ai_suggested_compliant"}}
+    issues = {k for k, statuses in by_record.items() if "non_compliant" in statuses}
+    uncertain = {k for k, statuses in by_record.items() if statuses & {"uncertain", "ai_suggested_non_compliant", "ai_suggested_compliant"}}
     failed = {str(r.get("record_key") or r.get("record_id") or "").strip() for r in failures}
     records = _build_record_status_counts(
         total_records=total_records, issue_record_ids=issues, uncertain_record_ids=uncertain,
