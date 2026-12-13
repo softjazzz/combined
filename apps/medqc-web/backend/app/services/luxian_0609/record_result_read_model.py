@@ -31,13 +31,14 @@ def _record_ids(job: Mapping[str, Any]) -> set[str]:
         for value in list(job.get("record_ids") or [])
         if _text(value)
     }
-    raw_result_refs = _filters(job).get("result_record_refs")
-    if isinstance(raw_result_refs, list):
-        for ref in raw_result_refs:
-            if isinstance(ref, Mapping):
-                visit_id = _text(ref.get("visit_id"))
-                if visit_id:
-                    ids.add(visit_id)
+    for refs_key in ("result_record_refs", "effective_result_record_refs"):
+        raw_result_refs = _filters(job).get(refs_key)
+        if isinstance(raw_result_refs, list):
+            for ref in raw_result_refs:
+                if isinstance(ref, Mapping):
+                    visit_id = _text(ref.get("visit_id"))
+                    if visit_id:
+                        ids.add(visit_id)
     return ids
 
 

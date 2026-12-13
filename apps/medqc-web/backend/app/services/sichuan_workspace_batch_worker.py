@@ -1462,14 +1462,17 @@ class _OrderedAsyncProgressWriter:
                 int,
                 Dict[str, Any],
                 Optional[asyncio.Future[Optional[Dict[str, Any]]]],
+                Optional[Callable[[Optional[Dict[str, Any]]], None]],
             ]
         ] = deque()
         self._worker_task: Optional[asyncio.Task[None]] = None
+        self._state_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._seq = 0
         self._latest_committed_seq = 0
         self._closed = False
         self._canceled_observed = False
+        self._last_error: Optional[BaseException] = None
 
     @property
     def closed(self) -> bool:
@@ -1479,9 +1482,37 @@ class _OrderedAsyncProgressWriter:
     def canceled_observed(self) -> bool:
         return self._canceled_observed
 
-    def _execute_serialized(self, seq: int, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    @property
+    def last_error(self) -> Optional[BaseException]:
+        return self._last_error
+
+    def has_pending_non_coalesced(self) -> bool:
+        with self._state_lock:
+            return any(not entry[0] for entry in self._queue)
+
+    def has_pending_flush_now(self) -> bool:
+        with self._state_lock:
+            return any(not entry[0] and entry[3] is not None for entry in self._queue)
+
+    @staticmethod
+    def _chain_callbacks(
+        first: Optional[Callable[[Optional[Dict[str, Any]]], None]],
+        second: Optional[Callable[[Optional[Dict[str, Any]]], None]],
+    ) -> Optional[Callable[[Optional[Dict[str, Any]]], None]]:
+        if first is not None and second is not None:
+            return lambda res, _a=first, _b=second: (_a(res), _b(res), None)[-1]
+        return second or first
+
+    def _execute_serialized(
+        self,
+        seq: int,
+        payload: Dict[str, Any],
+        *,
+        coalesce: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """串行落盘执行：仅可合并预览（coalesce=True）允许因旧序号跳过；不可合并写入绝不跳过。"""
         with self._write_lock:
-            if seq < self._latest_committed_seq:
+            if coalesce and seq < self._latest_committed_seq:
                 return None
             result = self._write_fn(**payload)
             self._latest_committed_seq = max(self._latest_committed_seq, seq)
@@ -1505,37 +1536,106 @@ class _OrderedAsyncProgressWriter:
         return merged
 
     def _resolve_and_clear_pending(self) -> None:
-        while self._queue:
-            _coalesce, _seq, _payload, future = self._queue.popleft()
+        with self._state_lock:
+            drained = list(self._queue)
+            self._queue.clear()
+        for _coalesce, _seq, _payload, future, _on_complete in drained:
             if future is not None and not future.done():
                 future.set_result(None)
 
-    def submit(self, payload: Dict[str, Any], *, coalesce: bool = True) -> bool:
-        if self._closed:
-            return False
-        self._seq += 1
-        seq = self._seq
-        if coalesce and self._queue and self._queue[-1][0]:
-            _prev_coalesce, _prev_seq, prev_payload, _prev_future = self._queue.pop()
-            snapshot = self._merge_coalesced_payload(prev_payload, payload)
-        else:
-            snapshot = dict(payload)
-        self._queue.append((coalesce, seq, snapshot, None))
+    def submit(
+        self,
+        payload: Dict[str, Any],
+        *,
+        coalesce: bool = True,
+        on_complete: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
+    ) -> bool:
+        with self._state_lock:
+            if self._closed:
+                return False
+            self._seq += 1
+            seq = self._seq
+            if coalesce and self._queue and self._queue[-1][0]:
+                _prev_coalesce, _prev_seq, prev_payload, _prev_future, prev_cb = self._queue.pop()
+                snapshot = self._merge_coalesced_payload(prev_payload, payload)
+                merged_cb = self._chain_callbacks(prev_cb, on_complete)
+            else:
+                snapshot = dict(payload)
+                merged_cb = on_complete
+            self._queue.append((coalesce, seq, snapshot, None, merged_cb))
         self._ensure_worker_running()
         return True
 
-    def write_sync_serialized(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """同步串行写入（仅用于首条结果立即落盘），避免与在途异步写入乱序竞争。"""
-        if self._closed:
+    def write_sync_serialized(
+        self,
+        payload: Dict[str, Any],
+        *,
+        on_complete: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """同步预览写入：不得插队越过队列中的不可合并 flush_now、不得丢弃队尾合并项与回调、不得阻塞事件循环线程。"""
+        with self._state_lock:
+            if self._closed:
+                return None
+            self._seq += 1
+            seq = self._seq
+            has_non_coalesced = any(not entry[0] for entry in self._queue)
+            # 先收集并合并队尾可合并项，保留其已携带字段与回调，绝不静默丢弃。
+            popped_coalesced: List[
+                tuple[Dict[str, Any], Optional[Callable[[Optional[Dict[str, Any]]], None]]]
+            ] = []
+            while self._queue and self._queue[-1][0]:
+                _prev_coalesce, _prev_seq, prev_payload, _prev_future, prev_cb = self._queue.pop()
+                popped_coalesced.append((prev_payload, prev_cb))
+            popped_coalesced.reverse()
+            snapshot = dict(payload)
+            merged_cb = on_complete
+            if popped_coalesced:
+                combined_prev, combined_cb = popped_coalesced[0]
+                for next_prev, next_cb in popped_coalesced[1:]:
+                    combined_prev = self._merge_coalesced_payload(combined_prev, next_prev)
+                    combined_cb = self._chain_callbacks(combined_cb, next_cb)
+                snapshot = self._merge_coalesced_payload(combined_prev, snapshot)
+                merged_cb = self._chain_callbacks(combined_cb, on_complete)
+            if has_non_coalesced:
+                # 队列中已有不可合并的 flush_now/非合并写入：严格按序排在后面，严禁插队导致旧 seq 后执行覆盖新 seq。
+                self._queue.append((True, seq, snapshot, None, merged_cb))
+                deferred_to_queue = True
+            else:
+                deferred_to_queue = False
+
+        if deferred_to_queue:
+            self._ensure_worker_running()
             return None
-        self._seq += 1
-        seq = self._seq
-        while self._queue and self._queue[-1][0]:
-            self._queue.pop()
-        result = self._execute_serialized(seq, dict(payload))
+
+        in_event_loop = False
+        try:
+            asyncio.get_running_loop()
+            in_event_loop = True
+        except RuntimeError:
+            in_event_loop = False
+
+        if in_event_loop:
+            # 绝不在事件循环线程上阻塞等待后台写锁：锁忙时退化为同队列有序异步提交。
+            if not self._write_lock.acquire(blocking=False):
+                with self._state_lock:
+                    if not self._closed:
+                        self._queue.append((True, seq, snapshot, None, merged_cb))
+                self._ensure_worker_running()
+                return None
+            try:
+                result = self._write_fn(**snapshot)
+                self._latest_committed_seq = max(self._latest_committed_seq, seq)
+            finally:
+                self._write_lock.release()
+        else:
+            result = self._execute_serialized(seq, snapshot, coalesce=True)
+
+        if merged_cb is not None:
+            merged_cb(result)
         if isinstance(result, dict) and result.get("status") == "canceled":
             self._canceled_observed = True
-            self._closed = True
+            with self._state_lock:
+                self._closed = True
             self._resolve_and_clear_pending()
         return result
 
@@ -1552,41 +1652,72 @@ class _OrderedAsyncProgressWriter:
         )
 
     async def _run_loop(self) -> None:
-        while self._queue:
-            if self._closed:
+        while True:
+            with self._state_lock:
+                if self._closed:
+                    should_clear = True
+                    entry = None
+                elif not self._queue:
+                    should_clear = False
+                    entry = None
+                else:
+                    should_clear = False
+                    entry = self._queue.popleft()
+            if should_clear:
                 self._resolve_and_clear_pending()
                 return
-            _coalesce, seq, payload, future = self._queue.popleft()
+            if entry is None:
+                return
+            coalesce, seq, payload, future, on_complete = entry
             try:
                 if self._offload_to_thread:
                     result = await asyncio.to_thread(
-                        self._execute_serialized, seq, payload
+                        self._execute_serialized, seq, payload, coalesce=coalesce
                     )
                 else:
-                    result = self._execute_serialized(seq, payload)
+                    result = self._execute_serialized(seq, payload, coalesce=coalesce)
                     await asyncio.sleep(0)
-            except Exception:
-                logger.error("批量任务异步进度回写失败: job_id=%s", self._job_id)
+            except Exception as exc:
+                self._last_error = exc
+                logger.error(
+                    "批量任务异步进度回写失败: job_id=%s seq=%s coalesce=%s",
+                    self._job_id,
+                    seq,
+                    coalesce,
+                    exc_info=True,
+                )
                 if future is not None and not future.done():
-                    future.set_result(None)
+                    future.set_exception(exc)
                 continue
+            if on_complete is not None:
+                try:
+                    on_complete(result)
+                except Exception:
+                    logger.warning(
+                        "进度写入回调执行失败: job_id=%s seq=%s",
+                        self._job_id,
+                        seq,
+                        exc_info=True,
+                    )
             if future is not None and not future.done():
                 future.set_result(result)
             if isinstance(result, dict) and result.get("status") == "canceled":
                 self._canceled_observed = True
-                self._closed = True
+                with self._state_lock:
+                    self._closed = True
                 self._resolve_and_clear_pending()
                 return
 
     async def flush_now(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """入队不可合并快照并等待后台单消费者按序写完后返回结果。"""
-        if self._closed:
-            return None
+        """入队不可合并快照并等待后台单消费者按序写完后返回结果；写入异常回传给调用方。"""
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Optional[Dict[str, Any]]] = loop.create_future()
-        self._seq += 1
-        seq = self._seq
-        self._queue.append((False, seq, dict(payload), future))
+        with self._state_lock:
+            if self._closed:
+                return None
+            self._seq += 1
+            seq = self._seq
+            self._queue.append((False, seq, dict(payload), future, None))
         self._ensure_worker_running()
         return await future
 
@@ -2603,14 +2734,31 @@ async def _run_batch_attempt(
                 "items": preview,
                 "failed_records": preview_failures,
             }
-            if is_first_live_write:
-                # 首条通过正式合同的结果仍立即落盘，确保医生端首结果延迟不退化；
-                # 通过写锁与递增序号与异步写入器严格串行化，防止旧进度乱序覆盖。
-                result = progress_writer.write_sync_serialized(live_payload)
-                if result is not None and result.get("status") != "canceled":
+            def _record_first_family_write(write_res: Optional[Dict[str, Any]]) -> None:
+                nonlocal first_result_latency, first_result_source
+                if (
+                    first_result_latency is None
+                    and write_res is not None
+                    and write_res.get("status") != "canceled"
+                ):
                     first_result_latency = max(0.0, time.perf_counter() - job_wall_started)
                     first_result_source = "validated_family_write"
-                    last_live_flush["result"] = now
+                    last_live_flush["result"] = time.perf_counter()
+
+            if is_first_live_write and processed == 0 and not progress_writer.has_pending_flush_now():
+                # 尚未出现完整病例且无不可合并写入排队时，首条族结果走非阻塞有序写入，
+                # 既保持首结果即时可见，又绝不阻塞事件循环或覆盖/淘汰 flush_now。
+                last_live_flush["result"] = now
+                progress_writer.write_sync_serialized(
+                    live_payload, on_complete=_record_first_family_write
+                )
+            elif is_first_live_write:
+                last_live_flush["result"] = now
+                progress_writer.submit(
+                    live_payload,
+                    coalesce=True,
+                    on_complete=_record_first_family_write,
+                )
             else:
                 last_live_flush["result"] = now
                 progress_writer.submit(live_payload, coalesce=True)
@@ -3700,12 +3848,12 @@ async def _run_batch_attempt(
                         customer_message = eval_item.get("customer_message")
                         if isinstance(customer_message, str) and customer_message.strip():
                             issue_item["customer_message"] = customer_message.strip()
-                        for gap_key in ("missing_sources", "missing_fields"):
+                        for gap_key in ("missing_sources", "missing_fields", "required_document_types"):
                             gap_values = eval_item.get(gap_key)
                             if isinstance(gap_values, list):
                                 issue_item[gap_key] = list(gap_values)
                         data_gap_details = eval_item.get("data_gap_details")
-                        if isinstance(data_gap_details, dict):
+                        if isinstance(data_gap_details, (dict, list)) and data_gap_details:
                             issue_item["data_gap_details"] = _sanitize_trace_value(
                                 data_gap_details,
                                 set(),
@@ -4340,7 +4488,7 @@ async def _run_batch_attempt(
                     "processed_records": processed, "total_records": total_records,
                     "summary_patch": {}, "progress_patch": _record_runtime_progress(processed),
                 },
-                coalesce=total_records > 1,
+                coalesce=True,
             )
 
         async def _run_record(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -4600,6 +4748,61 @@ async def _run_batch_attempt(
                 progress_patch=material_failure_progress)
             raise SafeExecutionError(failure["code"]) from None
 
+        # 串并行结果合并后，先严格按冻结 record_refs 顺序与冻结 rule_ids 顺序做确定性排序，
+        # 保证串行与并行产出的 items、failed_records、rule_results 及 history_issue_summaries[:6] 完全一致。
+        _frozen_record_order: Dict[str, int] = {}
+        _frozen_visit_order: Dict[str, int] = {}
+        _ordered_source_refs: List[Any] = []
+        if is_unprocessed_record_retry and unprocessed_original_case_refs:
+            _ordered_source_refs.extend(unprocessed_original_case_refs)
+        for _raw_ref in list(filters.get("record_refs") or []):
+            if isinstance(_raw_ref, dict):
+                _ref = CaseRef.from_mapping(_raw_ref)
+                if all(_ref):
+                    _ordered_source_refs.append(_ref)
+        for _rec in hydrated_records:
+            if isinstance(_rec, dict):
+                _ref = CaseRef.from_mapping(_rec)
+                if all(_ref):
+                    _ordered_source_refs.append(_ref)
+        for _ref in _ordered_source_refs:
+            _rk = _ref.as_key()
+            if _rk not in _frozen_record_order:
+                _frozen_record_order[_rk] = len(_frozen_record_order)
+            if _ref.visit_id and _ref.visit_id not in _frozen_visit_order:
+                _frozen_visit_order[_ref.visit_id] = _frozen_record_order[_rk]
+
+        _frozen_rule_order: Dict[str, int] = {}
+        for _raw_rid in [
+            *list(filters.get("scoped_customer_rule_ids") or []),
+            *list(filters.get("rule_ids") or []),
+            *list(output_rule_ids),
+        ]:
+            _rid = str(_raw_rid or "").strip().upper()
+            if _rid and _rid not in _frozen_rule_order:
+                _frozen_rule_order[_rid] = len(_frozen_rule_order)
+
+        def _entry_sort_key(entry: Dict[str, Any]) -> tuple[int, int]:
+            _ref = CaseRef.from_mapping(entry)
+            _rk = _ref.as_key() if all(_ref) else str(entry.get("record_key") or "").strip()
+            _vid = _ref.visit_id or str(entry.get("visit_id") or entry.get("record_id") or "").strip()
+            _rec_idx = _frozen_record_order.get(
+                _rk, _frozen_visit_order.get(_vid, len(_frozen_record_order))
+            )
+            _rid = str(entry.get("rule_id") or entry.get("rule_code") or "").strip().upper()
+            _rule_idx = _frozen_rule_order.get(_rid, len(_frozen_rule_order))
+            return (_rec_idx, _rule_idx)
+
+        def _sort_collected_results() -> None:
+            all_items.sort(key=_entry_sort_key)
+            all_failed_records.sort(key=_entry_sort_key)
+            for _state in output_rule_states.values():
+                if isinstance(_state.get("items"), list):
+                    _state["items"].sort(key=_entry_sort_key)
+                if isinstance(_state.get("failed_records"), list):
+                    _state["failed_records"].sort(key=_entry_sort_key)
+
+        _sort_collected_results()
         rule_results = _build_rule_results_snapshot(
             processed_records_count=total_records,
             final=True,
@@ -4664,6 +4867,7 @@ async def _run_batch_attempt(
             )
             total_records = len(unprocessed_original_case_refs)
         if merge_retry_history or is_unprocessed_record_retry:
+            _sort_collected_results()
             rule_results = merge_failed_rule_retry_rule_results(
                 base_rule_results=list(retry_base_summary.get("rule_results") or []),
                 retry_rule_results=rule_results,
@@ -4689,6 +4893,7 @@ async def _run_batch_attempt(
         gate_failures = (
             current_attempt_failures if is_unprocessed_record_retry else all_failed_records
         )
+        gate_failure_diagnostics: list[dict[str, Any]] = []
         if (
             use_luxian_customer_results and failed_record_ids and gate_failures
             and any(
@@ -4697,9 +4902,6 @@ async def _run_batch_attempt(
             )
         ):
             first_failure = safe_failure_projection(gate_failures[0])
-            # 正式客户结果在任一病例失败时必须停止进入 Canonical，但不能丢失
-            # 失败定位信息；否则任务只会留下一个无法调试的“执行失败”。
-            failure_diagnostics: list[dict[str, Any]] = []
             seen_failure_diagnostics: set[tuple[str, str, str]] = set()
             for failed in all_failed_records:
                 diagnostic = {
@@ -4717,44 +4919,65 @@ async def _run_batch_attempt(
                 if key in seen_failure_diagnostics:
                     continue
                 seen_failure_diagnostics.add(key)
-                failure_diagnostics.append(diagnostic)
-                if len(failure_diagnostics) >= 40:
+                gate_failure_diagnostics.append(diagnostic)
+                if len(gate_failure_diagnostics) >= 40:
                     break
-            gate_failure_progress_kwargs: Dict[str, Any] = {}
-            gate_failure_extra_summary: Dict[str, Any] = {}
-            if is_unprocessed_record_retry:
-                gate_failure_progress_kwargs["items"] = all_items
-                gate_failure_progress_kwargs["failed_records"] = all_failed_records
-                gate_failure_extra_summary = {
-                    "rule_results": rule_results,
-                    "total_records": total_records,
-                    "execution_record_count": len(hydrated_records),
-                    "result_record_count": total_records,
-                }
-                if case_material_provenance:
-                    gate_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
-            workspace.update_batch_job_progress(
-                job_id=job_id,
-                **attempt_kwargs,
-                step_key="failed",
-                rule_index=len(output_rule_ids),
-                rule_count=total_rules,
-                processed_records=total_records,
-                total_records=total_records,
-                summary_patch={
-                    "failed_record_count": len(failed_record_ids),
-                    "failed_count": len(all_failed_records),
-                    "failure_diagnostics": failure_diagnostics,
-                    **gate_failure_extra_summary,
-                },
-                progress_patch=_record_runtime_progress(total_records),
-                **gate_failure_progress_kwargs,
+
+            # 混批保护：若已有病例形成合法完整交付结果，则不走空 fail_batch_job 毁掉完整病例，
+            # 改为继续走 complete_batch_job(execution_status="partial_failed") 落盘 rule_results、
+            # 仅对完整病例写入 Canonical Envelope，失败病例留痕于 failed_records（保持 not_retryable）。
+            from .qc_workspace.partial_record_delivery import select_complete_record_items
+
+            _deliverable_complete_items, _deliverable_complete_refs = select_complete_record_items(
+                items=all_items,
+                failures=all_failed_records,
+                expected_rule_ids=[
+                    *(filters.get("scoped_customer_rule_ids") or filters.get("rule_ids") or output_rule_ids),
+                    *(filters.get("gate_only_customer_rule_ids") or []),
+                    *(filters.get("paused_customer_rule_ids") or []),
+                ],
             )
-            logger.error(
-                "LX0609正式质控未形成可交付结果，停止进入Canonical: reason_code=%s",
+            if not _deliverable_complete_refs:
+                gate_failure_progress_kwargs: Dict[str, Any] = {}
+                gate_failure_extra_summary: Dict[str, Any] = {}
+                if is_unprocessed_record_retry:
+                    gate_failure_progress_kwargs["items"] = all_items
+                    gate_failure_progress_kwargs["failed_records"] = all_failed_records
+                    gate_failure_extra_summary = {
+                        "rule_results": rule_results,
+                        "total_records": total_records,
+                        "execution_record_count": len(hydrated_records),
+                        "result_record_count": total_records,
+                    }
+                    if case_material_provenance:
+                        gate_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
+                workspace.update_batch_job_progress(
+                    job_id=job_id,
+                    **attempt_kwargs,
+                    step_key="failed",
+                    rule_index=len(output_rule_ids),
+                    rule_count=total_rules,
+                    processed_records=total_records,
+                    total_records=total_records,
+                    summary_patch={
+                        "failed_record_count": len(failed_record_ids),
+                        "failed_count": len(all_failed_records),
+                        "failure_diagnostics": gate_failure_diagnostics,
+                        **gate_failure_extra_summary,
+                    },
+                    progress_patch=_record_runtime_progress(total_records),
+                    **gate_failure_progress_kwargs,
+                )
+                logger.error(
+                    "LX0609正式质控未形成可交付结果，停止进入Canonical: reason_code=%s",
+                    first_failure["reason_code"],
+                )
+                raise SafeExecutionError(first_failure["reason_code"], retryable=first_failure["retryable"]) from None
+            logger.warning(
+                "LX0609混批存在非模型阶段异常，但已有 %d 份完整病例可安全交付，转入 partial_failed 完成保存: reason_code=%s",
+                len(_deliverable_complete_refs),
                 first_failure["reason_code"],
             )
-            raise SafeExecutionError(first_failure["reason_code"], retryable=first_failure["retryable"]) from None
 
 
         postprocess_summary = summarize_postprocessed_results(all_items) if should_postprocess_job else {}
@@ -4866,6 +5089,8 @@ async def _run_batch_attempt(
             },
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        if gate_failure_diagnostics:
+            summary["failure_diagnostics"] = gate_failure_diagnostics
         if use_luxian_customer_results:
             normal_accounting = _build_batch_accounting_counts(all_items, all_failed_records)
             summary.update({

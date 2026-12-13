@@ -174,6 +174,114 @@ def sanitize_canonical_facts(value: Any) -> Any:
     return value
 
 
+def safe_data_gap_projection(
+    raw: Mapping[str, Any],
+    *,
+    fallback_message: str,
+    private_keys: Sequence[str],
+    text_is_safe: Callable[[str], bool],
+    reason_code_pattern: re.Pattern[str],
+) -> Dict[str, Any]:
+    """在客户安全投影中保留管理员可审计的资料缺口详情，同时剥离患者隐私与内部标识。"""
+
+    import json as _json
+
+    private_values = {
+        _safe_text(raw.get(key)) for key in private_keys if _safe_text(raw.get(key))
+    }
+
+    def _clean_list(raw_values: Any, limit: int = 32) -> List[str]:
+        if not isinstance(raw_values, (list, tuple)):
+            return []
+        safe_list: List[str] = []
+        seen: set[str] = set()
+        for raw_val in raw_values:
+            value = _safe_text(raw_val)
+            if not value or value in seen or any(pv in value for pv in private_values):
+                continue
+            if not (
+                re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", value)
+                or text_is_safe(value)
+            ):
+                continue
+            seen.add(value)
+            safe_list.append(value[:160])
+            if len(safe_list) >= limit:
+                break
+        return safe_list
+
+    out: Dict[str, Any] = {}
+    for list_key in ("missing_sources", "missing_fields", "required_document_types"):
+        if list_key in raw and isinstance(raw.get(list_key), (list, tuple)):
+            out[list_key] = _clean_list(raw.get(list_key))
+
+    raw_details = raw.get("data_gap_details")
+    if isinstance(raw_details, Mapping):
+        sanitized_details = sanitize_canonical_facts(dict(raw_details))
+        allowed_detail_keys = (
+            "reason_code",
+            "reason_label",
+            "missing_sources",
+            "missing_fields",
+            "required_sources",
+            "required_document_types",
+            "unavailable_sources",
+            "missing_evidence",
+            "source_availability",
+            "source_status",
+            "evidence_availability",
+            "customer_message",
+        )
+        safe_details: Dict[str, Any] = {}
+        for key in allowed_detail_keys:
+            if key not in sanitized_details:
+                continue
+            val = sanitized_details[key]
+            if val in (None, "", [], {}):
+                continue
+            if key == "customer_message":
+                msg = _safe_text(val)
+                safe_details[key] = msg if text_is_safe(msg) else fallback_message
+            elif key in (
+                "missing_sources",
+                "missing_fields",
+                "required_sources",
+                "required_document_types",
+                "unavailable_sources",
+                "missing_evidence",
+            ):
+                cleaned_list = _clean_list(val)
+                if cleaned_list:
+                    safe_details[key] = cleaned_list
+            elif key == "reason_code":
+                code = _safe_text(val)
+                if code and len(code) <= 64 and reason_code_pattern.fullmatch(code):
+                    safe_details[key] = code
+            elif isinstance(val, (dict, list, str, int, float, bool)):
+                serialized = _json.dumps(val, ensure_ascii=False, default=str)
+                if not any(pv in serialized for pv in private_values):
+                    safe_details[key] = val
+        if safe_details:
+            out["data_gap_details"] = safe_details
+            for list_key in ("missing_sources", "missing_fields", "required_document_types"):
+                if list_key not in out and isinstance(safe_details.get(list_key), list):
+                    out[list_key] = list(safe_details[list_key])
+    elif isinstance(raw_details, list) and raw_details:
+        safe_entries: List[Any] = []
+        for entry in raw_details[:32]:
+            sanitized_entry = sanitize_canonical_facts(entry)
+            serialized = _json.dumps(sanitized_entry, ensure_ascii=False, default=str)
+            if any(pv in serialized for pv in private_values):
+                continue
+            if isinstance(sanitized_entry, dict):
+                safe_entries.append(sanitized_entry)
+            elif isinstance(sanitized_entry, str) and text_is_safe(sanitized_entry):
+                safe_entries.append(sanitized_entry[:240])
+        if safe_entries:
+            out["data_gap_details"] = safe_entries
+    return out
+
+
 def _validate_recommendation_evidence_facts(value: Any) -> None:
     """Canonical 只接受已签名的逐建议证据引用。"""
 
@@ -470,8 +578,10 @@ def envelope_item_from_rule_result(
         "customer_evidence", "evidence_items", "evidence_refs", "evidence",
         "model_analysis", "medical_analysis", "semantic_analysis", "llm_analysis",
         "model_suggestion", "llm_suggestion", "data_gap_details", "missing_sources",
-        "missing_fields", "required_sources", "unavailable_sources", "missing_evidence",
+        "missing_fields", "required_sources", "required_document_types",
+        "unavailable_sources", "missing_evidence",
         "source_availability", "source_status", "evidence_availability",
+        "origin_job_id",
     }
     result = {
         key: item.get(key)
@@ -522,18 +632,21 @@ def envelope_item_from_rule_result(
     )
     if item_status in {"data_gap", "evaluation_unknown", "uncertain"}:
         gap_details = result.get("data_gap_details")
-        if not isinstance(gap_details, dict):
-            gap_details = {}
-        for key in (
-            "reason_code", "missing_sources", "missing_fields", "required_sources",
-            "unavailable_sources", "missing_evidence", "source_availability",
-            "source_status", "evidence_availability",
-        ):
-            value = result.get(key)
-            if value not in (None, "", [], {}):
-                gap_details.setdefault(key, value)
-        if gap_details:
+        if isinstance(gap_details, list) and gap_details:
             result["data_gap_details"] = gap_details
+        else:
+            if not isinstance(gap_details, dict):
+                gap_details = {}
+            for key in (
+                "reason_code", "missing_sources", "missing_fields", "required_sources",
+                "required_document_types", "unavailable_sources", "missing_evidence",
+                "source_availability", "source_status", "evidence_availability",
+            ):
+                value = result.get(key)
+                if value not in (None, "", [], {}):
+                    gap_details.setdefault(key, value)
+            if gap_details:
+                result["data_gap_details"] = gap_details
 
     if hmac_key is None:
         hmac_key = customer_safe_projection_key()
@@ -574,9 +687,17 @@ def envelope_item_from_rule_result(
     for key in ("customer_evidence", "evidence_items", "evidence_refs"):
         result.pop(key, None)
     result["evidence"] = evidence_rows
-    for key in ("customer_display_facts", "decision_facts"):
-        if isinstance(result.get(key), (dict, list)):
-            result[key] = sanitize_canonical_facts(result[key])
+    raw_display_facts = result.get("customer_display_facts")
+    raw_decision_facts = result.get("decision_facts")
+    if isinstance(raw_display_facts, (dict, list)):
+        sanitized_display_facts = sanitize_canonical_facts(raw_display_facts)
+        result["customer_display_facts"] = sanitized_display_facts
+        if raw_decision_facts is raw_display_facts:
+            result["decision_facts"] = sanitized_display_facts
+        elif isinstance(raw_decision_facts, (dict, list)):
+            result["decision_facts"] = sanitize_canonical_facts(raw_decision_facts)
+    elif isinstance(raw_decision_facts, (dict, list)):
+        result["decision_facts"] = sanitize_canonical_facts(raw_decision_facts)
     return result
 
 
@@ -637,8 +758,25 @@ class CanonicalResultStore:
         ):
             raise ValueError("Canonical Envelope 病例集合不完整，拒绝完成质控任务")
 
+        effective_scope = filters.get("effective_result_rule_scope")
+        effective_scope_rules = (
+            {
+                _safe_text(rule_id).upper()
+                for rule_id in list(effective_scope.get("rule_ids") or [])
+                if _safe_text(rule_id)
+            }
+            if isinstance(effective_scope, Mapping)
+            and _safe_text(effective_scope.get("schema_version")) == "effective-result-scope-v1"
+            else set()
+        )
+        effective_scope_per_case = (
+            effective_scope.get("record_rule_map")
+            if isinstance(effective_scope, Mapping)
+            and isinstance(effective_scope.get("record_rule_map"), Mapping)
+            else None
+        )
         scoped_rule_ids = list(filters.get("scoped_customer_rule_ids") or [])
-        expected_delivery_rule_ids = {
+        expected_delivery_rule_ids = effective_scope_rules or {
             _safe_text(rule_id).upper()
             for rule_id in [
                 *(scoped_rule_ids or list(filters.get("rule_ids") or [])),
@@ -648,12 +786,23 @@ class CanonicalResultStore:
             if _safe_text(rule_id)
         }
         for record_ref, record_items in grouped.items():
-            if rule_set_key == LUXIAN_0609_RULE_SET_KEY and expected_delivery_rule_ids:
+            case_expected_rules = expected_delivery_rule_ids
+            if isinstance(effective_scope_per_case, Mapping) and effective_scope_per_case:
+                case_raw_rules = effective_scope_per_case.get(
+                    record_ref.as_key(), effective_scope_per_case.get(record_ref.visit_id)
+                )
+                if isinstance(case_raw_rules, list) and case_raw_rules:
+                    case_expected_rules = {
+                        _safe_text(rule_id).upper()
+                        for rule_id in case_raw_rules
+                        if _safe_text(rule_id)
+                    }
+            if rule_set_key == LUXIAN_0609_RULE_SET_KEY and case_expected_rules:
                 delivered_rule_ids = {
                     _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
                     for item in record_items
                 }
-                if len(delivered_rule_ids) != len(record_items) or delivered_rule_ids != expected_delivery_rule_ids:
+                if len(delivered_rule_ids) != len(record_items) or delivered_rule_ids != case_expected_rules:
                     raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
             if not canonical_envelope_items_are_consistent(record_items):
                 raise ValueError("Canonical Envelope 状态字段不一致，拒绝完成质控任务")
@@ -910,11 +1059,16 @@ class CanonicalResultStore:
         if not isinstance(failures, list):
             raise ValueError("saved_partial_failure_invalid")
         partial_items: List[Dict[str, Any]] = []
+        allow_lineage_original = isinstance(filters.get("retry_lineage"), Mapping) and bool(
+            (filters.get("retry_lineage") or {}).get("original_scoped_customer_rule_ids")
+        )
         for ref in pending_refs:
             with activate_task_reference_catalogs(filters, ref.institute_id):
                 partial = read_saved_partial_record(
                     summary=summary, items=items, failures=failures, ref=ref,
-                    expected_rules=saved_record_rule_scope(filters, ref),
+                    expected_rules=saved_record_rule_scope(
+                        filters, ref, allow_lineage_original=allow_lineage_original
+                    ),
                     projection_key=projection_key,
                     # 与写入 Envelope 及单病历部分读取使用同一投影。
                     projector=lambda item: envelope_item_from_rule_result(item, hmac_key=projection_key),

@@ -721,11 +721,14 @@ def project_customer_safe_result_item(
     # 当前 LX0609 正式结果（v2 发布合同或其客户 DTO，且状态合同已校验）
     # 保留发布文案全文；其他规则集和旧形态继续走原有 360 字裁剪。
     preserve_published_text = is_current_luxian_result
+    conclusion_keys: Sequence[str] = (
+        ("conclusion", "customer_conclusion", "findings", "customer_message", "customer_summary")
+        if is_current_luxian_result and status == "data_gap" and raw.get("data_gap_details")
+        else _CUSTOMER_CONCLUSION_KEYS
+    )
     conclusion = _explicit_customer_text(
         raw,
-        _CUSTOMER_CONCLUSION_KEYS
-        if reuse_saved_customer_text
-        else (),
+        conclusion_keys if reuse_saved_customer_text else (),
         generic_conclusion,
         preserve_length=preserve_published_text,
     )
@@ -796,6 +799,17 @@ def project_customer_safe_result_item(
     model_analysis = _single_record_model_analysis(raw)
     if model_analysis:
         projected["model_analysis"] = model_analysis
+    from .qc_workspace.canonical_result_store import safe_data_gap_projection
+
+    gap_projection = safe_data_gap_projection(
+        raw,
+        fallback_message=generic_conclusion,
+        private_keys=_CUSTOMER_TEXT_PRIVATE_KEYS,
+        text_is_safe=lambda value: _customer_text_is_safe(value, identity=raw),
+        reason_code_pattern=_REASON_CODE_PATTERN,
+    )
+    if gap_projection:
+        projected.update(gap_projection)
     return projected
 
 
@@ -1500,8 +1514,17 @@ def project_customer_safe_batch_job(
                 ref for ref in case_keys_by_ref if ref.as_key() in raw_case_rule_map
             ]
         try:
+            scope_filters = filters
+            if (
+                not isinstance(filters.get("effective_result_rule_scope"), Mapping)
+                and isinstance(filters.get("retry_lineage"), Mapping)
+                and (filters.get("retry_lineage") or {}).get("original_scoped_customer_rule_ids")
+            ):
+                from .qc_workspace.effective_result_ledger import extract_root_scope_filters
+
+                scope_filters = extract_root_scope_filters(filters)
             resolved_scopes = resolve_frozen_batch_rule_scopes(
-                filters,
+                scope_filters,
                 verified_refs=verified_refs,
                 case_keys_by_ref=case_keys_by_ref,
             )
@@ -1617,6 +1640,11 @@ def project_customer_safe_batch_job(
                 _to_int(raw_automatic_retry.get("recovered_rule_count")),
             )
         safe_summary["automatic_failed_rule_retry"] = safe_automatic_retry
+    from .qc_workspace.effective_result_ledger import project_safe_effective_result_summary
+
+    safe_effective_summary = project_safe_effective_result_summary(raw_summary)
+    if safe_effective_summary is not None:
+        safe_summary["effective_result_summary"] = safe_effective_summary
     model_counts = _normalize_luxian_model_execution_stats(raw_summary.get("model_execution_stats"))
     if model_counts is not None:
         safe_summary["model_execution_stats"] = _build_luxian_model_execution_summary(model_counts)
@@ -2981,15 +3009,37 @@ class CustomQCWorkspaceService:
             },
         }
 
+    def _overlay_effective_retry_view(
+        self,
+        session: Session,
+        job: Dict[str, Any],
+        *,
+        include_items: bool = True,
+    ) -> Dict[str, Any]:
+        from .qc_workspace.effective_result_ledger import overlay_effective_retry_view
+
+        return overlay_effective_retry_view(
+            session,
+            batch_job_table=self._batch_job_table,
+            job=job,
+            include_items=include_items,
+        )
+
     def _aggregate_parent_job(
         self,
         session: Session,
         parent_job: Dict[str, Any],
         *,
         include_items: bool = True,
+        overlay_effective: bool = True,
     ) -> Dict[str, Any]:
         if str(parent_job.get("job_kind") or "").strip().lower() != "parent":
-            return self._overlay_automatic_retry_successor(session, parent_job)
+            overlaid = self._overlay_automatic_retry_successor(session, parent_job)
+            if not overlay_effective:
+                return overlaid
+            return self._overlay_effective_retry_view(
+                session, overlaid, include_items=include_items
+            )
         aggregate, _, _ = self._parent_delivery(session, parent_job, include_items=include_items)
         return aggregate
 
@@ -3210,8 +3260,52 @@ class CustomQCWorkspaceService:
                         session, job_row=dict(row), items=delivery_items, now=now,
                         expected_record_refs=delivery_refs,
                     )
-                    if status == "completed" and delivery_items:
-                        self._notify_saved_result(session, job_row=dict(row), now=now)
+                    if delivery_items:
+                        notify_parent_row = {
+                            **dict(row),
+                            "status": status,
+                            "summary_json": values.get("summary_json", row.get("summary_json")),
+                        }
+                        try:
+                            nested_notify = (
+                                session.begin_nested()
+                                if hasattr(session, "begin_nested")
+                                else None
+                            )
+                            try:
+                                self._notify_saved_result(session, job_row=notify_parent_row, now=now)
+                                if nested_notify is not None:
+                                    nested_notify.commit()
+                            except Exception:
+                                if nested_notify is not None:
+                                    nested_notify.rollback()
+                                raise
+                        except Exception:
+                            logging.getLogger(__name__).warning(
+                                "result_ready notification write failed for parent job_id=%s; "
+                                "parent completion and Canonical Envelopes will still commit",
+                                normalized_parent_id,
+                                exc_info=True,
+                            )
+                            parent_summary = _safe_json_loads(
+                                values.get("summary_json"), {}
+                            )
+                            if not isinstance(parent_summary, dict):
+                                parent_summary = {}
+                            parent_summary["notification_delivery"] = {
+                                "status": "failed",
+                                "reason_code": "notification_write_failed",
+                                "retryable": True,
+                                "failed_at": now.isoformat(),
+                            }
+                            session.execute(
+                                update(self._batch_job_table)
+                                .where(self._batch_job_table.c.id == normalized_parent_id)
+                                .values(
+                                    summary_json=_safe_json_dumps(parent_summary),
+                                    updated_at=now,
+                                )
+                            )
             session.commit()
         finally:
             session.close()
@@ -3843,7 +3937,9 @@ class CustomQCWorkspaceService:
             ).mappings().first()
             if not row:
                 return None
-            job = self._aggregate_parent_job(session, _row_to_batch_job(dict(row)))
+            job = self._aggregate_parent_job(
+                session, _row_to_batch_job(dict(row)), overlay_effective=False
+            )
             return {**job, "_claim_filters_json": row.get("filters_json")}
         finally:
             session.close()
@@ -4399,6 +4495,7 @@ class CustomQCWorkspaceService:
                     self._batch_job_table.c.created_at,
                     self._batch_job_table.c.status,
                     sa.literal(False).label("saved_partial_attempt"),
+                    self._record_result_envelope_table.c.result_count.label("envelope_result_count"),
                 )
                 .join(
                     self._record_result_envelope_table,
@@ -4435,6 +4532,7 @@ class CustomQCWorkspaceService:
                         self._batch_job_table.c.created_at,
                         self._batch_job_table.c.status,
                         sa.literal(True).label("saved_partial_attempt"),
+                        sa.literal(0).label("envelope_result_count"),
                     ).where(and_(
                         self._batch_job_table.c.status == "failed",
                         or_(self._batch_job_table.c.parent_job_id.is_(None),
@@ -4451,11 +4549,43 @@ class CustomQCWorkspaceService:
         )
         candidates = []
         canonical_job_ids = {row["id"] for row in root_rows if not row.get("saved_partial_attempt")}
+        from .qc_workspace.effective_result_ledger import (
+            is_converged_partial_retry_envelope,
+            resolve_record_result_candidate_scope,
+        )
+
+        # 记录已产出完整 Canonical Envelope 的血缘 root_job_id（含混批 partial_failed 中已完整收敛单病例）：
+        # 同血缘的迟到/失败尝试绝不可替代已收敛信封。
+        converged_lineage_roots: set[str] = set()
+        for row in root_rows:
+            if row.get("saved_partial_attempt"):
+                continue
+            row_status = _safe_text(row.get("status")).lower()
+            row_filters = _safe_json_loads(row.get("filters_json"), {})
+            if not isinstance(row_filters, dict):
+                continue
+            row_lineage = row_filters.get("retry_lineage")
+            row_root_id = (
+                _safe_text(row_lineage.get("root_job_id"))
+                if isinstance(row_lineage, Mapping) and _safe_text(row_lineage.get("root_job_id"))
+                else _safe_text(row.get("id"))
+            )
+            if row_status == "completed" or (
+                row_status == "failed"
+                and is_converged_partial_retry_envelope(
+                    filters=row_filters,
+                    case_ref=case_ref,
+                    envelope_result_count=_to_int(row.get("envelope_result_count")),
+                )
+            ):
+                converged_lineage_roots.add(row_root_id)
+
         for row in root_rows:
             # 先用轻量身份与冻结范围选轮，只加载选中任务的结果大字段。
             candidate = _row_to_batch_job(dict(row))
             filters = candidate.get("filters") or {}
             saved_partial_attempt = bool(row.get("saved_partial_attempt"))
+            envelope_result_count = _to_int(row.get("envelope_result_count"))
             if saved_partial_attempt:
                 if row["id"] in canonical_job_ids:
                     continue
@@ -4468,20 +4598,31 @@ class CustomQCWorkspaceService:
                 if rejected_out is not None:
                     rejected_out.append(str(row.get("id") or ""))
                 continue
-            try:
-                scope = saved_record_rule_scope(filters, case_ref)
-            except (ValueError, TypeError):
-                if saved_partial_attempt:
-                    continue
-                scope = []  # 无冻结范围的旧 Envelope 保留原合同兼容读取。
-            candidate["result_rule_scope"] = scope
+            resolved_scope = resolve_record_result_candidate_scope(
+                filters=filters,
+                case_ref=case_ref,
+                saved_partial_attempt=saved_partial_attempt,
+                envelope_result_count=envelope_result_count,
+                converged_lineage_roots=converged_lineage_roots,
+                load_attempt_state=lambda _cid=candidate["id"]: (
+                    session.execute(
+                        select(
+                            self._batch_job_table.c.items_json,
+                            self._batch_job_table.c.summary_json,
+                        ).where(self._batch_job_table.c.id == _cid)
+                    )
+                    .mappings()
+                    .first()
+                ),
+                allow_empty_scope_on_error=not saved_partial_attempt,
+            )
+            if resolved_scope.skip:
+                continue
+            candidate["result_rule_scope"] = resolved_scope.result_rule_scope
             candidate["saved_partial_attempt"] = saved_partial_attempt
             if saved_partial_attempt:
                 candidate["saved_filters_json"] = row["filters_json"]
-            candidate["result_scope_kind"] = (
-                "targeted" if filters.get("selected_rule_ids") or filters.get("record_rule_map")
-                else "full" if "selected_rule_ids" in filters else "unknown"
-            )
+            candidate["result_scope_kind"] = resolved_scope.result_scope_kind
             if not all(filters.get(key) for key in ("rule_set_key", "rule_set_version")):
                 # 仅旧任务缺少 filters 身份时加载 summary，保留逐字段兼容回退。
                 summary_rows = session.execute(
@@ -4546,34 +4687,86 @@ class CustomQCWorkspaceService:
                     rule_set_version=normalized_rule_set_version,
                 )
                 if not envelope and selected_job.get("saved_partial_attempt"):
-                    saved = session.execute(select(
-                        self._batch_job_table.c.items_json,
-                        self._batch_job_table.c.summary_json,
-                        self._batch_job_table.c.failed_records_json,
-                    ).where(and_(
-                        self._batch_job_table.c.id == selected_job["id"],
-                        self._batch_job_table.c.status == "failed",
-                        self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
-                    ))).mappings().one_or_none()
-                    if saved is None:
-                        raise ValueError("saved_partial_task_changed")
                     projection_key = customer_safe_projection_key()
-                    partial_details = read_saved_partial_record_row(
-                        saved, ref=case_ref, expected_rules=selected_job["result_rule_scope"],
-                        projection_key=projection_key,
-                        projector=lambda item: self._envelope_item_from_rule_result(item, hmac_key=projection_key),
+                    has_retry_lineage = (
+                        isinstance(selected_job_filters, Mapping)
+                        and isinstance(selected_job_filters.get("retry_lineage"), Mapping)
+                        and bool(_safe_text((selected_job_filters.get("retry_lineage") or {}).get("root_job_id")))
                     )
-                    if partial_details.get("failure_stage"):
-                        return {
-                            **_record_result_unselected(
-                                "technical_error", partial_details["reason_code"], expected_rule_ids_for_count,
-                            ),
-                            "failure_stage": partial_details["failure_stage"],
-                            "data_origin": "saved_partial_task",
-                            "job_id": _safe_text(selected_job.get("id")),
-                            "completed_at": _record_result_completed_at(selected_job),
-                        }
-                    envelope = partial_details
+                    if has_retry_lineage:
+                        from .qc_workspace.effective_result_ledger import (
+                            EffectiveLineageConflictError,
+                            read_effective_partial_record,
+                        )
+
+                        try:
+                            effective_partial = read_effective_partial_record(
+                                session,
+                                batch_job_table=self._batch_job_table,
+                                job_id=selected_job["id"],
+                                ref=case_ref,
+                                projection_key=projection_key,
+                                projector=lambda item: self._envelope_item_from_rule_result(
+                                    item, hmac_key=projection_key
+                                ),
+                            )
+                        except EffectiveLineageConflictError as conflict_exc:
+                            return {
+                                **_record_result_unselected(
+                                    "technical_error",
+                                    conflict_exc.reason_code,
+                                    expected_rule_ids_for_count,
+                                ),
+                                "data_origin": "saved_partial_task",
+                                "job_id": _safe_text(selected_job.get("id")),
+                            }
+                        if effective_partial is not None:
+                            if effective_partial.get("failure_stage"):
+                                return {
+                                    **_record_result_unselected(
+                                        "technical_error",
+                                        effective_partial["reason_code"],
+                                        expected_rule_ids_for_count,
+                                    ),
+                                    "failure_stage": effective_partial["failure_stage"],
+                                    "data_origin": "saved_partial_task",
+                                    "job_id": _safe_text(selected_job.get("id")),
+                                    "completed_at": _record_result_completed_at(selected_job),
+                                }
+                            partial_details = {
+                                k: v
+                                for k, v in effective_partial.items()
+                                if k not in {"raw_failures", "expected_rule_ids"}
+                            }
+                            envelope = partial_details
+                    if not envelope:
+                        saved = session.execute(select(
+                            self._batch_job_table.c.items_json,
+                            self._batch_job_table.c.summary_json,
+                            self._batch_job_table.c.failed_records_json,
+                        ).where(and_(
+                            self._batch_job_table.c.id == selected_job["id"],
+                            self._batch_job_table.c.status == "failed",
+                            self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
+                        ))).mappings().one_or_none()
+                        if saved is None:
+                            raise ValueError("saved_partial_task_changed")
+                        partial_details = read_saved_partial_record_row(
+                            saved, ref=case_ref, expected_rules=selected_job["result_rule_scope"],
+                            projection_key=projection_key,
+                            projector=lambda item: self._envelope_item_from_rule_result(item, hmac_key=projection_key),
+                        )
+                        if partial_details.get("failure_stage"):
+                            return {
+                                **_record_result_unselected(
+                                    "technical_error", partial_details["reason_code"], expected_rule_ids_for_count,
+                                ),
+                                "failure_stage": partial_details["failure_stage"],
+                                "data_origin": "saved_partial_task",
+                                "job_id": _safe_text(selected_job.get("id")),
+                                "completed_at": _record_result_completed_at(selected_job),
+                            }
+                        envelope = partial_details
         except ValueError as exc:
             # 已发布合同损坏沿用既有结构化失败，不变成未找到，也不吞其他错误。
             if str(exc) != LX0609_CUSTOMER_RESULT_CONTRACT_ERROR and not str(exc).startswith("saved_partial_"):
@@ -5151,7 +5344,8 @@ class CustomQCWorkspaceService:
             envelope_selection_columns = (
                 envelope_columns.id, envelope_columns.root_job_id, envelope_columns.institute_id,
                 envelope_columns.patient_id, envelope_columns.visit_id, envelope_columns.rule_set_key,
-                envelope_columns.rule_set_version, envelope_columns.updated_at,
+                envelope_columns.rule_set_version, envelope_columns.result_count,
+                envelope_columns.updated_at,
             )
             job_ids = list(jobs_by_id)
             envelope_batch_size = 500
@@ -5209,21 +5403,44 @@ class CustomQCWorkspaceService:
             for identity in identities:
                 _, _, visit_id = identity
                 exact_envelopes = envelopes_by_identity.get(identity, {})
+                from .qc_workspace.effective_result_ledger import (
+                    resolve_record_result_candidate_scope,
+                )
+
                 ready_candidates: list[Dict[str, Any]] = []
+                converged_lineage_roots: set[str] = set()
+                case_ref = CaseRef(*identity)
                 for job_id, record_envelopes in exact_envelopes.items():
                     if job_id not in jobs_by_id:
                         continue
                     candidate = dict(jobs_by_id[job_id])
+                    orig_status = _safe_text(candidate.get("status")).lower()
                     filters = candidate.get("filters") or {}
-                    try:
-                        candidate["result_rule_scope"] = saved_record_rule_scope(filters, CaseRef(*identity))
-                    except (ValueError, TypeError):
-                        candidate["result_rule_scope"] = []
-                    candidate["result_scope_kind"] = (
-                        "targeted" if filters.get("selected_rule_ids") or filters.get("record_rule_map")
-                        else "full" if "selected_rule_ids" in filters else "unknown"
+                    retry_lineage_meta = filters.get("retry_lineage")
+                    row_root_id = (
+                        _safe_text(retry_lineage_meta.get("root_job_id"))
+                        if isinstance(retry_lineage_meta, Mapping)
+                        and _safe_text(retry_lineage_meta.get("root_job_id"))
+                        else job_id
                     )
-                    if _safe_text(candidate.get("status")).lower() != "completed":
+                    env_result_count = max(
+                        (_to_int(env.get("result_count")) for env in record_envelopes),
+                        default=0,
+                    )
+                    resolved_scope = resolve_record_result_candidate_scope(
+                        filters=filters,
+                        case_ref=case_ref,
+                        saved_partial_attempt=False,
+                        envelope_result_count=env_result_count,
+                        converged_lineage_roots=converged_lineage_roots,
+                        load_attempt_state=lambda: None,
+                        allow_empty_scope_on_error=True,
+                    )
+                    if orig_status == "completed" or resolved_scope.converged_envelope:
+                        converged_lineage_roots.add(row_root_id)
+                    candidate["result_rule_scope"] = resolved_scope.result_rule_scope
+                    candidate["result_scope_kind"] = resolved_scope.result_scope_kind
+                    if orig_status != "completed":
                         # Canonical Envelope 的存在只代表这一份病历已经完整交付。
                         # 选择器仍坚持 completed 合同，因此在本次单病历选择范围内
                         # 将任务投影为完成，并用 Envelope 写入时间作为完成时间。
@@ -5246,18 +5463,28 @@ class CustomQCWorkspaceService:
                             continue
                         candidate = dict(job)
                         filters = candidate.get("filters") or {}
-                        try:
-                            candidate["result_rule_scope"] = saved_record_rule_scope(
-                                filters,
-                                CaseRef(*identity),
-                            )
-                        except (ValueError, TypeError):
-                            continue
-                        candidate["result_scope_kind"] = (
-                            "targeted"
-                            if filters.get("selected_rule_ids") or filters.get("record_rule_map")
-                            else "full" if "selected_rule_ids" in filters else "unknown"
+                        resolved_scope = resolve_record_result_candidate_scope(
+                            filters=filters,
+                            case_ref=case_ref,
+                            saved_partial_attempt=True,
+                            envelope_result_count=0,
+                            converged_lineage_roots=converged_lineage_roots,
+                            load_attempt_state=lambda _jid=job_id: (
+                                session.execute(
+                                    select(
+                                        self._batch_job_table.c.items_json,
+                                        self._batch_job_table.c.summary_json,
+                                    ).where(self._batch_job_table.c.id == _jid)
+                                )
+                                .mappings()
+                                .first()
+                            ),
+                            allow_empty_scope_on_error=False,
                         )
+                        if resolved_scope.skip:
+                            continue
+                        candidate["result_rule_scope"] = resolved_scope.result_rule_scope
+                        candidate["result_scope_kind"] = resolved_scope.result_scope_kind
                         candidate["saved_partial_attempt"] = True
                         candidate["saved_filters_json"] = candidate.get("filters_json")
                         candidate["status"] = "completed"
@@ -5365,15 +5592,61 @@ class CustomQCWorkspaceService:
                             with activate_task_reference_catalogs(
                                 selected_job_filters, identity[0]
                             ):
-                                partial = saved.read(
-                                    ref=CaseRef(*identity),
-                                    expected_rules=selected_job["result_rule_scope"],
-                                    projection_key=projection_key,
-                                    projector=lambda item: self._envelope_item_from_rule_result(
-                                        item,
-                                        hmac_key=projection_key,
-                                    ),
+                                partial = None
+                                has_retry_lineage = (
+                                    isinstance(selected_job_filters, Mapping)
+                                    and isinstance(selected_job_filters.get("retry_lineage"), Mapping)
+                                    and bool(
+                                        _safe_text(
+                                            (selected_job_filters.get("retry_lineage") or {}).get(
+                                                "root_job_id"
+                                            )
+                                        )
+                                    )
                                 )
+                                if has_retry_lineage:
+                                    from .qc_workspace.effective_result_ledger import (
+                                        EffectiveLineageConflictError,
+                                        read_effective_partial_record,
+                                    )
+
+                                    try:
+                                        effective_partial = read_effective_partial_record(
+                                            session,
+                                            batch_job_table=self._batch_job_table,
+                                            job_id=selected_job_id,
+                                            ref=CaseRef(*identity),
+                                            projection_key=projection_key,
+                                            projector=lambda item: self._envelope_item_from_rule_result(
+                                                item,
+                                                hmac_key=projection_key,
+                                            ),
+                                        )
+                                    except EffectiveLineageConflictError as conflict_exc:
+                                        projections[identity] = {
+                                            "status": "technical_error",
+                                            "reason_code": conflict_exc.reason_code,
+                                            "result_rule_scope": list(
+                                                selected_job["result_rule_scope"]
+                                            ),
+                                        }
+                                        continue
+                                    if effective_partial is not None:
+                                        partial = {
+                                            k: v
+                                            for k, v in effective_partial.items()
+                                            if k not in {"raw_failures", "expected_rule_ids"}
+                                        }
+                                if partial is None:
+                                    partial = saved.read(
+                                        ref=CaseRef(*identity),
+                                        expected_rules=selected_job["result_rule_scope"],
+                                        projection_key=projection_key,
+                                        projector=lambda item: self._envelope_item_from_rule_result(
+                                            item,
+                                            hmac_key=projection_key,
+                                        ),
+                                    )
                         except ValueError as exc:
                             if not str(exc).startswith("saved_partial_"):
                                 raise
@@ -6062,11 +6335,16 @@ class CustomQCWorkspaceService:
             "visit_id": ref.visit_id,
         }
 
+        has_retry_lineage_scope = isinstance(filters.get("retry_lineage"), Mapping) and bool(
+            (filters.get("retry_lineage") or {}).get("original_scoped_customer_rule_ids")
+        )
         scope_error = ""
         try:
             expected_rules = [
                 _safe_text(rule_id).upper()
-                for rule_id in saved_record_rule_scope(filters, ref)
+                for rule_id in saved_record_rule_scope(
+                    filters, ref, allow_lineage_original=has_retry_lineage_scope
+                )
                 if _safe_text(rule_id)
                 and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
@@ -6077,8 +6355,16 @@ class CustomQCWorkspaceService:
             scope_error = "saved_record_scope_invalid"
 
         paused_or_gate_ids: set[str] = set()
+        effective_scope_dict = (
+            filters.get("effective_result_rule_scope")
+            if isinstance(filters.get("effective_result_rule_scope"), Mapping)
+            else None
+        )
+        scope_source_for_paused = effective_scope_dict or filters
         for scope_field in ("paused_customer_rule_ids", "gate_only_customer_rule_ids"):
-            raw_ids = filters.get(scope_field)
+            raw_ids = scope_source_for_paused.get(scope_field)
+            if raw_ids is None and effective_scope_dict is None and has_retry_lineage_scope:
+                raw_ids = (filters.get("retry_lineage") or {}).get(f"original_{scope_field}")
             if raw_ids is None:
                 continue
             if not isinstance(raw_ids, (list, tuple)) or any(
@@ -6229,24 +6515,57 @@ class CustomQCWorkspaceService:
                     reason_code=scope_error,
                     data_origin="saved_partial_task",
                 )
-            strict_expected_rules = saved_record_rule_scope(filters, ref)
+            strict_expected_rules = saved_record_rule_scope(
+                filters, ref, allow_lineage_original=has_retry_lineage_scope
+            )
             expected_rules = [
                 _safe_text(rule_id).upper()
                 for rule_id in strict_expected_rules
                 if _safe_text(rule_id)
                 and _safe_text(rule_id).upper() not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
             ]
-            with activate_task_reference_catalogs(filters, ref.institute_id):
-                partial = SavedPartialRecordBatch.from_payload(
-                    summary=summary,
-                    items=raw_items,
-                    failures=raw_failures,
-                ).read(
-                    ref=ref,
-                    expected_rules=strict_expected_rules,
-                    projection_key=key,
-                    projector=lambda item: envelope_item_from_rule_result(item, hmac_key=key),
+            partial = None
+            if (
+                has_retry_lineage_scope
+                and getattr(self, "_batch_job_table", None) is not None
+            ):
+                from .qc_workspace.effective_result_ledger import (
+                    EffectiveLineageConflictError,
+                    read_effective_partial_record,
                 )
+
+                ledger_session = (session_factory or _session)()
+                try:
+                    with activate_task_reference_catalogs(filters, ref.institute_id):
+                        partial = read_effective_partial_record(
+                            ledger_session,
+                            batch_job_table=self._batch_job_table,
+                            job_id=resolved_job_id,
+                            ref=ref,
+                            projection_key=key,
+                            projector=lambda item: envelope_item_from_rule_result(item, hmac_key=key),
+                        )
+                except EffectiveLineageConflictError as conflict_exc:
+                    return _technical_error_payload(
+                        reason_code=conflict_exc.reason_code,
+                        data_origin="saved_partial_task",
+                    )
+                finally:
+                    ledger_session.close()
+                if partial is not None and isinstance(partial.get("raw_failures"), list):
+                    raw_failures = partial["raw_failures"]
+            if partial is None:
+                with activate_task_reference_catalogs(filters, ref.institute_id):
+                    partial = SavedPartialRecordBatch.from_payload(
+                        summary=summary,
+                        items=raw_items,
+                        failures=raw_failures,
+                    ).read(
+                        ref=ref,
+                        expected_rules=strict_expected_rules,
+                        projection_key=key,
+                        projector=lambda item: envelope_item_from_rule_result(item, hmac_key=key),
+                    )
             data_origin = "saved_partial_task"
             if partial.get("failure_stage"):
                 return _technical_error_payload(
@@ -6527,6 +6846,14 @@ class CustomQCWorkspaceService:
         filters = dict(current["filters"])
         previous = filters.get("retry_lineage")
         previous = previous or {}
+        from .qc_workspace.effective_result_ledger import capture_root_retry_scope
+
+        root_scope_meta = capture_root_retry_scope(
+            filters=filters,
+            scene=_safe_text(row.get("scene") or current.get("scene")),
+            previous_lineage=previous,
+            unprocessed_scope=unprocessed_scope,
+        )
         lineage = {
             "schema_version": "qc-retry-lineage-v1",
             "source_job_id": source_id,
@@ -6536,8 +6863,10 @@ class CustomQCWorkspaceService:
             "source_filters_sha256": source_hash,
             "attempt": max(0, _to_int(previous.get("attempt"))) + 1,
             "trigger": "automatic" if automatic else "manual",
+            **root_scope_meta,
         }
         filters["retry_lineage"] = lineage
+        filters.pop("effective_result_rule_scope", None)
         filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
         filters.pop(LX0609_LEASE_FILTER_KEY, None)
         filters.pop("parent_job_id", None)
@@ -7412,7 +7741,7 @@ class CustomQCWorkspaceService:
             statement = select(table) if recovery_baseline is not None else select(
                 columns.id, columns.created_by, columns.parent_job_id, columns.filters_json,
                 columns.rule_code, columns.scene, columns.draft_id, columns.started_at,
-                columns.job_kind, columns.rule_name,
+                columns.created_at, columns.job_kind, columns.rule_name,
             )
             statement = statement.where(columns.id == job_id)
             if recovery_baseline is not None:
@@ -7458,6 +7787,29 @@ class CustomQCWorkspaceService:
                 )
             elif execution_failed:
                 validate_failed_task_items(summary, items, failed_records)
+
+            from .qc_workspace.effective_result_ledger import resolve_completion_convergence
+
+            convergence = resolve_completion_convergence(
+                session,
+                batch_job_table=self._batch_job_table,
+                row=row,
+                filters=filters,
+                summary=summary,
+                items=items,
+                failed_records=failed_records,
+                final_status=final_status,
+                execution_failed=execution_failed,
+                parent_job_id=parent_job_id,
+                recovery_baseline=recovery_baseline,
+                merged_record_refs=merged_record_refs,
+            )
+            effective_ledger = convergence.ledger
+            effective_scope_for_envelope = convergence.effective_scope
+            converged_retry_items = list(convergence.converged_items)
+            converged_retry_refs = list(convergence.converged_refs)
+            is_independent_incremental_retry = convergence.is_incremental_retry
+
             merged_summary = {
                 **(summary or {}),
                 "progress": {
@@ -7472,11 +7824,18 @@ class CustomQCWorkspaceService:
                 },
                 "updated_at": now.isoformat(),
             }
+            if effective_ledger is not None:
+                merged_summary["effective_lineage"] = effective_ledger.to_summary_dict()
+                merged_summary["effective_result_summary"] = (
+                    effective_ledger.to_effective_result_summary()
+                )
             compact_summary, compact_items = compact_batch_job_storage_payload(
                 summary=merged_summary,
                 items=items,
                 fallback_rule_code=_safe_text(row.get("rule_code")),
             )
+            persisted_filters = dict(filters)
+            persisted_filters_json = row.get("filters_json")
             completion_values: Dict[str, Any] = dict(
                 status=final_status,
                 summary_json=_safe_json_dumps(compact_summary),
@@ -7487,6 +7846,16 @@ class CustomQCWorkspaceService:
                 finished_at=now,
                 updated_at=now,
             )
+            if (
+                is_independent_incremental_retry
+                and not execution_failed
+                and effective_scope_for_envelope is not None
+            ):
+                # 仅在已完成（无需触发自动补跑 CAS）的收敛补跑任务上持久化 effective_result_rule_scope，
+                # 既使 result_scope_kind="full" 生效，又不破坏失败补跑轮次的 attempt_filters_json 乐观锁。
+                persisted_filters["effective_result_rule_scope"] = effective_scope_for_envelope
+                persisted_filters_json = _safe_json_dumps(persisted_filters)
+                completion_values["filters_json"] = persisted_filters_json
             if error_message is not None:
                 completion_values["error_message"] = _safe_text(error_message)
             if merged_record_refs is not None:
@@ -7538,7 +7907,24 @@ class CustomQCWorkspaceService:
             envelope_record_refs: Optional[Sequence[CaseRef]] = (
                 list(merged_record_refs) if merged_record_refs is not None else None
             )
-            if execution_failed and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
+            envelope_filters = dict(persisted_filters)
+            if is_independent_incremental_retry:
+                if persist_record_envelopes and converged_retry_items and converged_retry_refs:
+                    envelope_items = converged_retry_items
+                    envelope_record_refs = converged_retry_refs
+                    if effective_scope_for_envelope is not None:
+                        envelope_filters["effective_result_rule_scope"] = effective_scope_for_envelope
+                elif persist_record_envelopes and not execution_failed and items and not failed_records:
+                    # 兼容定向补跑自身执行范围已完成、但根任务历史夹具未登记其他规则的场景：
+                    # 仅按本轮自身范围写入信封（不写入 effective_result_rule_scope，不冒充全量收敛）。
+                    envelope_items = items
+                    envelope_record_refs = (
+                        list(merged_record_refs) if merged_record_refs is not None else None
+                    )
+                else:
+                    envelope_items = ()
+                    envelope_record_refs = None
+            elif execution_failed and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
                 envelope_items, envelope_record_refs = _complete_records(filters, items, failed_records)
             if recovery_refs is not None:
                 # 只为本次补齐且已完整交付的病历写信封；其他成功病历的信封原行不动。
@@ -7547,7 +7933,7 @@ class CustomQCWorkspaceService:
             diagnostic_receipts = (
                 self._write_record_result_envelopes(
                     session,
-                    job_row={**row, "filters_json": filters},
+                    job_row={**row, "filters_json": envelope_filters},
                     items=envelope_items,
                     now=now,
                     expected_record_refs=envelope_record_refs,
@@ -7555,8 +7941,48 @@ class CustomQCWorkspaceService:
                 if envelope_items
                 else ()
             )
-            if envelope_items and not execution_failed:
-                self._notify_saved_result(session, job_row=dict(row), now=now)
+            if envelope_items:
+                notify_job_row = {
+                    **dict(row),
+                    "status": final_status,
+                    "filters_json": persisted_filters_json,
+                    "summary_json": completion_values["summary_json"],
+                }
+                try:
+                    nested_notify = (
+                        session.begin_nested()
+                        if hasattr(session, "begin_nested")
+                        else None
+                    )
+                    try:
+                        self._notify_saved_result(session, job_row=notify_job_row, now=now)
+                        if nested_notify is not None:
+                            nested_notify.commit()
+                    except Exception:
+                        if nested_notify is not None:
+                            nested_notify.rollback()
+                        raise
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "result_ready notification write failed for job_id=%s; "
+                        "formal job completion and Canonical Envelopes will still commit",
+                        job_id,
+                        exc_info=True,
+                    )
+                    compact_summary["notification_delivery"] = {
+                        "status": "failed",
+                        "reason_code": "notification_write_failed",
+                        "retryable": True,
+                        "failed_at": now.isoformat(),
+                    }
+                    session.execute(
+                        update(self._batch_job_table)
+                        .where(self._batch_job_table.c.id == job_id)
+                        .values(
+                            summary_json=_safe_json_dumps(compact_summary),
+                            updated_at=now,
+                        )
+                    )
             if not is_sample_validation_batch_job(filters):
                 try:
                     nested = (
@@ -7616,6 +8042,75 @@ class CustomQCWorkspaceService:
             session, job_row=job_row, jobs=self._batch_job_table,
             envelopes=self._record_result_envelope_table, now=now,
         )
+
+    def retry_pending_result_ready_notification(self, *, job_id: str) -> bool:
+        """对 notification_delivery.status == 'failed' 的已提交任务幂等重放结果就绪通知。"""
+
+        session = _session()
+        try:
+            row = (
+                session.execute(
+                    select(self._batch_job_table)
+                    .where(self._batch_job_table.c.id == job_id)
+                    .with_for_update()
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                return False
+            if _safe_text(row.get("status")).lower() not in {"completed", "failed"}:
+                return False
+            summary = _safe_json_loads(row.get("summary_json"), {})
+            if not isinstance(summary, dict):
+                return False
+            delivery = summary.get("notification_delivery")
+            if not isinstance(delivery, dict) or _safe_text(delivery.get("status")).lower() != "failed":
+                return False
+            now = _now_utc()
+            try:
+                nested = session.begin_nested() if hasattr(session, "begin_nested") else None
+                try:
+                    self._notify_saved_result(session, job_row=dict(row), now=now)
+                    if nested is not None:
+                        nested.commit()
+                except Exception:
+                    if nested is not None:
+                        nested.rollback()
+                    raise
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "retry_pending_result_ready_notification failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+                session.rollback()
+                return False
+            next_summary = {
+                **summary,
+                "notification_delivery": {
+                    "status": "delivered",
+                    "delivered_at": now.isoformat(),
+                    **(
+                        {"recovered_from_failed_at": delivery["failed_at"]}
+                        if delivery.get("failed_at")
+                        else {}
+                    ),
+                },
+                "updated_at": now.isoformat(),
+            }
+            session.execute(
+                update(self._batch_job_table)
+                .where(self._batch_job_table.c.id == job_id)
+                .values(summary_json=_safe_json_dumps(next_summary), updated_at=now)
+            )
+            session.commit()
+            return True
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
 
     def _write_record_result_envelopes(
         self,
@@ -7838,7 +8333,21 @@ class CustomQCWorkspaceService:
             _safe_text(job.get("status")) == "failed"
             and _safe_text(summary.get("execution_status")) == "partial_failed"
         )
-        return self._load_batch_job_canonical_items(job=job, allow_partial=allow_partial)
+        canonical_items = self._load_batch_job_canonical_items(job=job, allow_partial=allow_partial)
+        filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
+        is_failed_rule_retry_attempt = (
+            isinstance(filters.get("retry_lineage"), Mapping)
+            and bool(_safe_text((filters.get("retry_lineage") or {}).get("root_job_id")))
+            and isinstance(filters.get(FAILED_RULE_RETRY_FILTER_KEY), Mapping)
+        )
+        if allow_partial and is_failed_rule_retry_attempt:
+            partial_items = CanonicalResultStore.load_saved_partial_items(
+                job=job,
+                delivered_items=canonical_items,
+                projection_key=customer_safe_projection_key(),
+            )
+            return [*canonical_items, *partial_items]
+        return canonical_items
 
     def publish_draft(self, *, draft_id: str, created_by: str) -> Dict[str, Any]:
         session = _session()

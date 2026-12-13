@@ -22,7 +22,21 @@ from .case_ledger import (
 )
 
 
-def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[str]:
+def saved_record_rule_scope(
+    filters: Mapping[str, Any],
+    ref: CaseRef,
+    *,
+    allow_lineage_original: bool = False,
+) -> list[str]:
+    from .effective_result_ledger import effective_record_rule_scope
+
+    effective_scope = effective_record_rule_scope(
+        filters,
+        ref,
+        allow_lineage_original=allow_lineage_original,
+    )
+    if effective_scope is not None:
+        return effective_scope
     scope = frozen_luxian_0609_delivery_scope(filters)
     mapping = filters.get("record_rule_map")
     if not isinstance(mapping, Mapping) or not mapping:
@@ -73,8 +87,17 @@ def resolve_frozen_batch_rule_scopes(
       映射无效的病例不会误计为完整。
     """
 
-    default_scope = tuple(frozen_luxian_0609_delivery_scope(filters))
-    mapping = filters.get("record_rule_map")
+    effective_scope = filters.get("effective_result_rule_scope")
+    if isinstance(effective_scope, Mapping) and effective_scope.get("rule_ids"):
+        default_scope = tuple(
+            str(item or "").strip().upper()
+            for item in effective_scope.get("rule_ids") or ()
+            if str(item or "").strip()
+        )
+        mapping = effective_scope.get("record_rule_map")
+    else:
+        default_scope = tuple(frozen_luxian_0609_delivery_scope(filters))
+        mapping = filters.get("record_rule_map")
     if not isinstance(mapping, Mapping) or not mapping:
         return FrozenBatchRuleScopes(
             default_rules=default_scope,

@@ -187,41 +187,16 @@ def merge_failed_rule_retry_results(
     retry_items: Sequence[Mapping[str, Any]],
     retry_failures: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """只允许补跑结果替换原失败病例规则对，避免改写既有有效结果。"""
+    """只允许补跑结果替换原失败病例规则对，统一委托给 effective_result_ledger 避免改写既有有效结果。"""
 
-    pending = {_result_key(value): dict(value) for value in base_failures}
-    if any(not all(key) for key in pending):
-        raise ValueError("失败规则补跑合并缺少完整病例三坐标或规则号")
+    from .effective_result_ledger import merge_legacy_retry_attempt_items
 
-    retried_items: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    retried_failures: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for raw_item in retry_items:
-        item = dict(raw_item)
-        key = _result_key(item)
-        if key not in pending:
-            raise ValueError("失败规则补跑返回了范围外的临床结果")
-        if key in retried_items:
-            raise ValueError("失败规则补跑对同一病例规则返回了重复结果")
-        retried_items[key] = item
-    for raw_failure in retry_failures:
-        failure = dict(raw_failure)
-        key = _result_key(failure)
-        if key not in pending:
-            raise ValueError("失败规则补跑返回了范围外的失败项")
-        if key in retried_failures:
-            raise ValueError("失败规则补跑对同一病例规则返回了重复失败项")
-        retried_failures[key] = failure
-    if set(retried_items) & set(retried_failures):
-        raise ValueError("失败规则补跑对同一病例规则同时返回结果和失败")
-
-    merged_items = [dict(value) for value in base_items]
-    merged_items.extend(retried_items.values())
-    merged_failures = [
-        retried_failures.get(key, original)
-        for key, original in pending.items()
-        if key not in retried_items
-    ]
-    return merged_items, merged_failures
+    return merge_legacy_retry_attempt_items(
+        base_items=base_items,
+        base_failures=base_failures,
+        retry_items=retry_items,
+        retry_failures=retry_failures,
+    )
 
 
 def merge_failed_rule_retry_rule_results(
