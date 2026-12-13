@@ -191,6 +191,51 @@ _RULE_DATA_GAP_EXPLANATIONS = {
         "missing_sources": [],
         "missing_fields": [],
     },
+    ("LX0609-06-01-03", "source_readiness_unproven"): {
+        "reason_label": "检查范围待确认",
+        "missing_sources": ["检查主记录"],
+        "missing_fields": [],
+    },
+    ("LX0609-06-01-03", "source_unavailable"): {
+        "reason_label": "检查主记录缺失",
+        "missing_sources": ["检查主记录"],
+        "missing_fields": [],
+    },
+    ("LX0609-06-01-03", "target_report_missing"): {
+        "reason_label": "未见对应正式检查报告",
+        "missing_sources": ["对应的正式CT/MRI检查报告"],
+        "missing_fields": [],
+    },
+    ("LX0609-06-01-03", "required_field_missing"): {
+        "reason_label": "检查执行状态未确认",
+        "missing_sources": [],
+        "missing_fields": ["检查实际完成状态或正式报告"],
+    },
+    ("LX0609-06-01-03", "association_failed"): {
+        "reason_label": "检查与报告关联歧义",
+        "missing_sources": [],
+        "missing_fields": ["检查与报告的唯一关联标识"],
+    },
+    ("LX0609-06-04-01", "linkage_unresolved"): {
+        "reason_label": "仅见超6小时处置，首次有效处置时间未确认",
+        "missing_sources": [],
+        "missing_fields": ["6小时内首次有效危急值处置时间"],
+    },
+    ("LX0609-06-04-01", "source_empty"): {
+        "reason_label": "本次材料中未见对应处置记录",
+        "missing_sources": ["危急值处置记录", "病程记录"],
+        "missing_fields": [],
+    },
+    ("LX0609-06-04-01", "association_failed"): {
+        "reason_label": "危急值与处置记录关联歧义",
+        "missing_sources": [],
+        "missing_fields": ["危急值报告与处置记录的唯一关联标识"],
+    },
+    ("LX0609-06-04-01", "source_readiness_unproven"): {
+        "reason_label": "危急值处置资料不足",
+        "missing_sources": [],
+        "missing_fields": [],
+    },
 }
 
 _DEFAULT_DATA_GAP_EXPLANATION = {
@@ -226,6 +271,7 @@ _CUSTOMER_SOURCE_LABELS = {
     "postsurg_firstcourse_record": "术后首次病程记录",
     "exam_attention_report": "检查危急值报告",
     "lab_attention_report": "检验危急值报告",
+    "crisis_value_record": "危急值处置记录",
 }
 
 _PRIVATE_CUSTOMER_FACT_KEYS = frozenset(
@@ -1299,7 +1345,8 @@ def finalize_luxian_0609_reduced_customer_result(
 
     rule_id = decision.rule_id
     if (
-        decision.evaluator_version in {"cdm-auto-scope-v1", "applicability-source-guard-v1"}
+        rule_id not in {"LX0609-06-01-03", "LX0609-06-04-01"}
+        and decision.evaluator_version in {"cdm-auto-scope-v1", "applicability-source-guard-v1"}
         and decision.reason_code == "source_readiness_unproven"
     ):
         # 自动取材范围不足的待核结果严禁透传执行器原始缺陷清单或完成计数；
@@ -1449,7 +1496,8 @@ def finalize_luxian_0609_reduced_customer_result(
             f"{base_conclusion}{LX0609_074_NO_EVIDENCE_LOCATION_NOTE}"
         )
     if (
-        decision.final_state.value == "data_gap"
+        rule_id not in {"LX0609-06-01-03", "LX0609-06-04-01"}
+        and decision.final_state.value == "data_gap"
         and decision.reason_code == "source_readiness_unproven"
     ):
         _attach_safe_readiness_gap_context(
@@ -1758,6 +1806,10 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
             defaults = {**defaults, "reason_label": "手术实施目的记录冲突"}
         else:
             defaults = {**defaults, "reason_label": "手术实施目的资料不足"}
+    if rule_id in {"LX0609-06-01-03", "LX0609-06-04-01"}:
+        rendered_findings = str(result.get("findings") or "").strip()
+        if rendered_findings:
+            default_customer_message = rendered_findings
     customer_message = str(
         consistent_value("customer_message", default_customer_message)
     ).strip()

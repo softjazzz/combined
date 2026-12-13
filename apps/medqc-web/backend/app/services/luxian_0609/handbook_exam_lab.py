@@ -88,7 +88,19 @@ _CURRENT_PENDING_CONTEXT = re.compile(
 _REPORT_CLAUSE_BOUNDARY = re.compile(r"[\r\n。；;！？!?]+")
 _NAME_FIELDS = ("order_name", "exam_name", "exam_item_name", "item_name", "lab_item_name", "labtest_subject", "exam_type", "modality", "lab_type", "test_type")
 _REPORT_FIELDS = ("exam_result", "exam_impression", "exam_conclusion", "impression", "conclusion", "description", "result", "record_content")
+_REPORT_RESULT_PRIORITY_FIELDS = ("exam_impression", "exam_conclusion", "impression", "conclusion", "exam_result", "result", "description", "record_content")
 _COURSE_FIELDS = ("case_characteristic", "diagnose_based_on", "differential_diagnosis", "treatment_plan", "record_content", "content")
+MAX_NON_TARGET_REPORTS = 32
+_SCOPE_GAP_KINDS = frozenset({
+    "exam_master_missing",
+    "exam_master_unconfirmed",
+    "exam_master_truncated",
+    "report_source_unavailable",
+    "report_source_truncated",
+    "order_source_unavailable",
+    "order_source_truncated",
+})
+_NON_TARGET_REPORT_STATUSES = frozenset({"formal_report", "pending_or_unavailable"})
 
 
 def clean(value: Any) -> str:
@@ -238,12 +250,83 @@ def _formal_report(row: Mapping[str, Any]) -> bool:
     return _report_released(row) and _body(row)
 
 
+def _display_exam_name(rows: Sequence[tuple[str, Mapping[str, Any]]], *, fallback: str = "") -> str:
+    """提取干净的检查名称用于医生/管理员展示，避免拼接冗余 modality 后缀（如 '胸部CT CT'）。"""
+    for field in ("exam_name", "order_name", "exam_item_name", "item_name"):
+        for _, row in rows:
+            value = clean(row.get(field))
+            if value:
+                return re.sub(r"[\n\r\x00]+", " ", value).strip()[:200]
+    for _, row in rows:
+        value = clean(_names(row))
+        if value:
+            return re.sub(r"[\n\r\x00]+", " ", value).strip()[:200]
+    return fallback
+
+
+def _report_result_summary(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+    """提取报告的核心结论/描述短文本，剥离控制字符并限制长度。"""
+    parts: list[str] = []
+    for _, row in rows:
+        for field in _REPORT_RESULT_PRIORITY_FIELDS:
+            value = clean(row.get(field))
+            if (
+                not value
+                or _PLACEHOLDER.fullmatch(value)
+                or _PENDING_REPORT_BODY.fullmatch(value)
+            ):
+                continue
+            sanitized = re.sub(r"[\n\r\x00]+", " ", value).strip()
+            if sanitized and sanitized not in parts:
+                parts.append(sanitized)
+            break
+    if not parts:
+        return ""
+    joined = "；".join(parts)
+    if len(joined) > 300:
+        return joined[:297].rstrip() + "..."
+    return joined
+
+
+def _report_time_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+    for _, row in rows:
+        for field in ("report_time", "report_datetime"):
+            raw = clean(row.get(field))
+            if not raw:
+                continue
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.tzinfo is not None:
+                from datetime import timedelta, timezone
+                parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+            return parsed.strftime("%Y-%m-%d %H:%M:%S")
+    return ""
+
+
+def _event_order_status(event: "HandbookEvent") -> str:
+    statuses = list(
+        dict.fromkeys(
+            clean(row.get("order_status"))
+            for _, row in event.orders
+            if clean(row.get("order_status"))
+        )
+    )
+    if not statuses:
+        return ""
+    text = re.sub(r"[\n\r\x00]+", " ", "/".join(statuses)).strip()
+    return text[:40]
+
+
 @dataclass(frozen=True, repr=False)
 class SourceRows:
     rows: tuple[tuple[str, Mapping[str, Any]], ...]
     complete: bool
     truncated: bool = False
     unavailable: bool = False
+    error: bool = False
+    query_complete: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -310,6 +393,9 @@ class HandbookFinding:
     issue: str
     refs: tuple[str, ...] = ()
     name: str = ""
+    report_result: str = ""
+    report_time: str = ""
+    order_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -318,20 +404,28 @@ class HandbookEvaluation:
     status: str
     reason_code: str
     refs: tuple[str, ...]
-    display_facts: Mapping[str, Any]
+    display_facts: Mapping[str, Any] | None
     positive_document_refs: tuple[str, ...] = ()
 
 
 def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore, key: str) -> SourceRows:
     observation = next((item for item in snapshot.observations if item.source_key == key), None)
-    if observation is None or observation.query_state.value not in {"available", "empty"}:
+    if observation is None:
+        return SourceRows((), False, unavailable=True)
+    if observation.query_state.value == "error":
+        return SourceRows((), False, unavailable=True, error=True)
+    if observation.query_state.value not in {"available", "empty"}:
         return SourceRows((), False, unavailable=True)
     if observation.completeness is SourceCompleteness.TRUNCATED:
         return SourceRows((), False, truncated=True)
     if observation.completeness is not SourceCompleteness.COMPLETE:
         return SourceRows((), False)
     try:
-        return SourceRows(materials.document_rows(key, snapshot=snapshot), materials.permits_absence(key))
+        return SourceRows(
+            materials.document_rows(key, snapshot=snapshot),
+            materials.permits_absence(key),
+            query_complete=True,
+        )
     except EvidenceMaterialTruncated:
         return SourceRows((), False, truncated=True)
     except (EvidenceMaterialUnavailable, ValueError):
@@ -472,12 +566,68 @@ def evaluation_horizon(
     return (basis, moment) if basis else ("", None)
 
 
+def _collect_non_target_exam_reports(
+    sources: Mapping[str, SourceRows],
+) -> tuple[list[dict[str, str]], tuple[str, ...]]:
+    """收集检查报告表中的非CT/MRI正式或待出报告（如彩超、DR），绝不与目标医嘱配对。"""
+    orders: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    for ref, row in sources[ORDER_SOURCE].rows:
+        if target_name("exam", _names(row)):
+            orders.setdefault(clean(row.get("order_id")) or f"missing:{ref}", []).append((ref, row))
+    masters: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    reports: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    for destination, source in ((masters, "exam_master"), (reports, "exam_item_report")):
+        for ref, row in sources[source].rows:
+            destination.setdefault(clean(row.get("exam_id")) or f"missing:{ref}", []).append((ref, row))
+
+    items: list[dict[str, str]] = []
+    extra_refs: list[str] = []
+    for key in sorted(set(masters) | set(reports)):
+        master_rows = tuple(masters.get(key, ()))
+        report_rows = tuple(reports.get(key, ()))
+        if not report_rows:
+            continue
+        linked_ids: set[str] = set()
+        for _, row in (*master_rows, *report_rows):
+            linked_ids.update(resolve_exam_master_order_ids(row, known_order_ids=tuple(orders)))
+        linked = tuple(item for order_id in sorted(linked_ids) for item in orders[order_id])
+        all_rows = (*master_rows, *report_rows, *linked)
+        if any(target_name("exam", _names(row)) for _, row in all_rows):
+            continue
+        valid_reports = tuple((ref, row) for ref, row in report_rows if not _EXCLUDED.search(_status(row)))
+        if not valid_reports:
+            continue
+        exam_name = _display_exam_name((*valid_reports, *master_rows), fallback="非CT/MRI检查")
+        release_blocked = any(_report_pending(row) for _, row in (*master_rows, *valid_reports))
+        formal_present = not release_blocked and any(_formal_report(row) for _, row in valid_reports)
+        entry: dict[str, str] = {
+            "exam_name": exam_name,
+            "report_status": "formal_report" if formal_present else "pending_or_unavailable",
+        }
+        report_result = _report_result_summary(valid_reports)
+        if report_result:
+            entry["report_result"] = report_result
+        report_time = _report_time_text(valid_reports)
+        if report_time:
+            entry["report_time"] = report_time
+        items.append(entry)
+        for ref, row in valid_reports:
+            if any(clean(row.get(field)) for field in ("document_id", "exam_id", "order_id", "id")):
+                extra_refs.append(ref)
+        if len(items) >= MAX_NON_TARGET_REPORTS:
+            break
+    return items, tuple(dict.fromkeys(extra_refs))
+
+
 def finish_evaluation(
     rule_id: str,
     findings: Sequence[HandbookFinding],
     *,
     complete: bool,
     incomplete_reason: str = "source_truncated",
+    scope_gap_kind: str = "",
+    non_target_reports: Sequence[Mapping[str, str]] = (),
+    extra_refs: Sequence[str] = (),
 ) -> HandbookEvaluation:
     findings = tuple(findings)
     if not complete and len(findings) < MAX_EVENTS:
@@ -489,40 +639,184 @@ def finish_evaluation(
         else "not_applicable"
     )
     issue = next((item.issue for item in findings if item.status == status), "no_performed_event")
+    if rule_id == "LX0609-06-01-03" and status == "data_gap":
+        if not complete:
+            if incomplete_reason == "source_truncated":
+                gap_reason = "source_truncated"
+            elif any(item.issue == "association_unresolved" for item in findings):
+                gap_reason = "association_failed"
+            elif any(item.issue == "report_missing" for item in findings):
+                gap_reason = "target_report_missing"
+            else:
+                gap_reason = incomplete_reason or "source_readiness_unproven"
+        else:
+            gap_reason = (
+                "association_failed" if issue == "association_unresolved"
+                else "target_report_missing" if issue in {"report_missing", "report_content_unavailable"}
+                else "required_field_missing"
+            )
+    else:
+        gap_reason = (
+            (incomplete_reason or "source_readiness_unproven") if not complete else "association_failed" if issue == "association_unresolved"
+            else "target_report_missing" if issue in {"report_missing", "report_content_unavailable"}
+            else "source_readiness_unproven" if issue in {"course_without_order", "executed_order_without_course"}
+            else "required_field_missing"
+        )
     reason = {
         "compliant": "requirement_satisfied", "non_compliant": "requirement_violated",
         "not_applicable": (
             "evaluation_window_not_mature"
             if any(item.issue == "report_not_yet_due" for item in findings)
             else "performed_event_absent"
-        ), "data_gap": (
-            (incomplete_reason or "source_readiness_unproven") if not complete else "association_failed" if issue == "association_unresolved"
-            else "target_report_missing" if issue in {"report_missing", "report_content_unavailable"}
-            else "source_readiness_unproven" if issue in {"course_without_order", "executed_order_without_course"}
-            else "required_field_missing"
-        ),
+        ), "data_gap": gap_reason,
     }[status]
     family = REPORT_RULES[rule_id]
-    display = {
+    event_results = []
+    for index, item in enumerate(findings, 1):
+        event_dict: dict[str, Any] = {
+            "event_position": index,
+            "event_status": item.status,
+            "issue_kind": item.issue,
+        }
+        if item.name:
+            event_dict["event_name"] = item.name
+        if rule_id == "LX0609-06-01-03":
+            if item.report_result:
+                event_dict["report_result"] = item.report_result
+            if item.report_time:
+                event_dict["report_time"] = item.report_time
+            if item.order_status:
+                event_dict["order_status"] = item.order_status
+        event_results.append(event_dict)
+    display: dict[str, Any] = {
         "verification_kind": "handbook_exam_lab_review",
         "subject": "ct_mri" if family == "exam" else "microbiology_culture",
         "requirement": "report_completeness",
         "checked_sources": ["exam_lab_order", FAMILY_SOURCES[family][0], "exam_lab_report"],
         "event_count": len(findings),
-        "event_results": [
-            {"event_position": index, "event_status": item.status, "issue_kind": item.issue, **({"event_name": item.name} if item.name else {})}
-            for index, item in enumerate(findings, 1)
-        ],
+        "event_results": event_results,
         "review_scope_complete": complete,
     }
-    refs = tuple(dict.fromkeys(ref for item in findings for ref in item.refs))[:128]
+    if rule_id == "LX0609-06-01-03":
+        if scope_gap_kind and not complete:
+            display["scope_gap_kind"] = scope_gap_kind
+        if non_target_reports:
+            display["non_target_reports"] = [dict(item) for item in non_target_reports[:MAX_NON_TARGET_REPORTS]]
+    ref_sources = [ref for item in findings for ref in item.refs]
+    if rule_id == "LX0609-06-01-03" and status != "not_applicable":
+        ref_sources.extend(extra_refs)
+    refs = tuple(dict.fromkeys(ref_sources))[:128]
     return HandbookEvaluation(rule_id, status, reason, refs, display)
+
+
+def _evaluate_ct_mri_report_completeness(
+    rule_id: str, ledger: HandbookLedger,
+) -> HandbookEvaluation:
+    """LX0609-06-01-03 证据优先口径：有材料即直接读取并逐项展示，不因 coverage='unknown' 阻断。"""
+    exam_events = ledger.events["exam"]
+    master_src = ledger.sources["exam_master"]
+    report_src = ledger.sources["exam_item_report"]
+    order_src = ledger.sources[ORDER_SOURCE]
+
+    pacs_complete_and_matched = (
+        master_src.query_complete
+        and report_src.query_complete
+        and "exam" not in ledger.overflow
+        and bool(exam_events)
+        and all(
+            ev.excluded or (
+                bool(ev.rows) and bool(ev.reports) and ev.formal_report_present and ev.association_resolved
+            )
+            for ev in exam_events
+        )
+    )
+    if (
+        report_src.error
+        or master_src.error
+        or (order_src.error and not pacs_complete_and_matched)
+    ):
+        return HandbookEvaluation(rule_id, "technical_error", "source_query_error", (), None)
+
+    findings: list[HandbookFinding] = []
+    for event in exam_events:
+        report_result = ""
+        report_time = ""
+        order_status = _event_order_status(event)
+        if event.excluded:
+            status, issue = "not_applicable", "no_performed_event"
+        elif not event.association_resolved:
+            status, issue = "data_gap", "association_unresolved"
+            if event.reports:
+                report_result = _report_result_summary(event.reports)
+                report_time = _report_time_text(event.reports)
+        elif not event.performed:
+            status, issue = "data_gap", "execution_unconfirmed"
+        elif event.reports and event.formal_report_present:
+            status, issue = "compliant", "report_present"
+            report_result = _report_result_summary(event.reports)
+            report_time = _report_time_text(event.reports)
+        elif event.reports:
+            status, issue = "data_gap", "report_content_unavailable"
+            report_time = _report_time_text(event.reports)
+        else:
+            status, issue = "data_gap", "report_missing"
+        findings.append(
+            HandbookFinding(
+                status,
+                issue,
+                event.refs,
+                _display_exam_name((*event.reports, *event.rows, *event.orders), fallback=event.name),
+                report_result=report_result,
+                report_time=report_time,
+                order_status=order_status,
+            )
+        )
+
+    orphan_formal_report = any(
+        not ev.rows and ev.reports and ev.formal_report_present and not ev.excluded
+        for ev in exam_events
+    )
+    if "exam" in ledger.overflow or report_src.truncated:
+        complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "report_source_truncated"
+    elif master_src.truncated:
+        complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "exam_master_truncated"
+    elif report_src.unavailable:
+        complete, incomplete_reason, scope_gap_kind = False, "source_unavailable", "report_source_unavailable"
+    elif master_src.unavailable:
+        if order_src.truncated:
+            complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "order_source_truncated"
+        else:
+            complete, incomplete_reason, scope_gap_kind = False, "source_unavailable", "exam_master_missing"
+    elif orphan_formal_report:
+        complete, incomplete_reason, scope_gap_kind = False, "source_readiness_unproven", "exam_master_unconfirmed"
+    elif not pacs_complete_and_matched and (order_src.truncated or order_src.unavailable):
+        if order_src.truncated:
+            complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "order_source_truncated"
+        else:
+            complete, incomplete_reason, scope_gap_kind = False, "source_unavailable", "order_source_unavailable"
+    else:
+        complete = master_src.query_complete and report_src.query_complete and (order_src.query_complete or pacs_complete_and_matched)
+        incomplete_reason = "" if complete else "source_readiness_unproven"
+        scope_gap_kind = "" if complete else "exam_master_unconfirmed"
+
+    non_target_reports, non_target_refs = _collect_non_target_exam_reports(ledger.sources)
+    return finish_evaluation(
+        rule_id,
+        findings,
+        complete=complete,
+        incomplete_reason=incomplete_reason,
+        scope_gap_kind=scope_gap_kind,
+        non_target_reports=non_target_reports,
+        extra_refs=non_target_refs,
+    )
 
 
 def evaluate_report_completeness(
     rule_id: str, ledger: HandbookLedger, *, horizon_basis: str = "",
 ) -> HandbookEvaluation:
     """horizon_basis 仅对培养生效：discharge=出院终末，running=在院运行中。"""
+    if rule_id == "LX0609-06-01-03":
+        return _evaluate_ct_mri_report_completeness(rule_id, ledger)
     culture = REPORT_RULES[rule_id] == "culture"
     findings: list[HandbookFinding] = []
     for event in ledger.events[REPORT_RULES[rule_id]]:
@@ -560,12 +854,24 @@ def evaluate_report_completeness(
     )
 
 
+def _safe_single_line_text(value: Any, *, max_len: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not value.strip() or len(value) > max_len or any(char in value for char in "\n\r\x00"):
+        return None
+    return value
+
+
 def safe_handbook_display_facts(rule_id: str, raw: Any) -> dict[str, Any] | None:
     if rule_id not in REPORT_RULES or not isinstance(raw, Mapping):
         return None
     family = REPORT_RULES[rule_id]
-    keys = {"verification_kind", "subject", "requirement", "checked_sources", "event_count", "event_results", "review_scope_complete"}
-    if set(raw) != keys or raw.get("verification_kind") != "handbook_exam_lab_review":
+    required_keys = {"verification_kind", "subject", "requirement", "checked_sources", "event_count", "event_results", "review_scope_complete"}
+    optional_top_keys = {"scope_gap_kind", "non_target_reports"} if rule_id == "LX0609-06-01-03" else set()
+    raw_keys = set(raw)
+    if not required_keys.issubset(raw_keys) or raw_keys - required_keys - optional_top_keys:
+        return None
+    if raw.get("verification_kind") != "handbook_exam_lab_review":
         return None
     if raw.get("subject") != ("ct_mri" if family == "exam" else "microbiology_culture"):
         return None
@@ -578,13 +884,63 @@ def safe_handbook_display_facts(rule_id: str, raw: Any) -> dict[str, Any] | None
         return None
     if type(count) is not int or not 0 <= count <= MAX_EVENTS or not isinstance(items, list) or len(items) != count:
         return None
+    allowed_item_keys = (
+        {"event_position", "event_status", "issue_kind", "event_name", "report_result", "report_time", "order_status"}
+        if rule_id == "LX0609-06-01-03"
+        else {"event_position", "event_status", "issue_kind", "event_name"}
+    )
+    required_item_keys = {"event_position", "event_status", "issue_kind"}
     safe_items = []
     for position, item in enumerate(items, 1):
-        if not isinstance(item, Mapping) or set(item) not in ({"event_position", "event_status", "issue_kind"}, {"event_position", "event_status", "issue_kind", "event_name"}):
+        if not isinstance(item, Mapping):
+            return None
+        item_keys = set(item)
+        if not required_item_keys.issubset(item_keys) or item_keys - allowed_item_keys:
             return None
         if type(item.get("event_position")) is not int or item["event_position"] != position or item.get("event_status") not in FINAL_STATES or item.get("issue_kind") not in ISSUE_KINDS:
             return None
-        if "event_name" in item and (not isinstance(item["event_name"], str) or not item["event_name"].strip() or len(item["event_name"]) > 200 or any(char in item["event_name"] for char in "\n\r\x00")):
+        if "event_name" in item and _safe_single_line_text(item["event_name"], max_len=200) is None:
+            return None
+        if "report_result" in item and _safe_single_line_text(item["report_result"], max_len=300) is None:
+            return None
+        if "report_time" in item and _safe_single_line_text(item["report_time"], max_len=40) is None:
+            return None
+        if "order_status" in item and _safe_single_line_text(item["order_status"], max_len=40) is None:
             return None
         safe_items.append(dict(item))
-    return {**raw, "checked_sources": list(expected_sources), "event_results": safe_items}
+    result: dict[str, Any] = {
+        "verification_kind": raw["verification_kind"],
+        "subject": raw["subject"],
+        "requirement": raw["requirement"],
+        "checked_sources": list(expected_sources),
+        "event_count": count,
+        "event_results": safe_items,
+        "review_scope_complete": raw["review_scope_complete"],
+    }
+    if "scope_gap_kind" in raw:
+        scope_gap = raw.get("scope_gap_kind")
+        if scope_gap not in _SCOPE_GAP_KINDS:
+            return None
+        result["scope_gap_kind"] = scope_gap
+    if "non_target_reports" in raw:
+        raw_non_targets = raw.get("non_target_reports")
+        if not isinstance(raw_non_targets, list) or len(raw_non_targets) > MAX_NON_TARGET_REPORTS:
+            return None
+        safe_non_targets = []
+        for nt in raw_non_targets:
+            if not isinstance(nt, Mapping):
+                return None
+            nt_keys = set(nt)
+            if not {"exam_name", "report_status"}.issubset(nt_keys) or nt_keys - {"exam_name", "report_status", "report_result", "report_time"}:
+                return None
+            if _safe_single_line_text(nt.get("exam_name"), max_len=200) is None:
+                return None
+            if nt.get("report_status") not in _NON_TARGET_REPORT_STATUSES:
+                return None
+            if "report_result" in nt and _safe_single_line_text(nt.get("report_result"), max_len=300) is None:
+                return None
+            if "report_time" in nt and _safe_single_line_text(nt.get("report_time"), max_len=40) is None:
+                return None
+            safe_non_targets.append(dict(nt))
+        result["non_target_reports"] = safe_non_targets
+    return result

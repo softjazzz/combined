@@ -1281,6 +1281,12 @@ export function useSemanticRulesBatchResultDrawerController(
     )
     if (exists) {
       items = items.filter((item) => resolveIssueRecordKey(item) === selectedIssueRecordKey.value)
+    } else if (
+      selectedIssueRecordKey.value !== ALL_RECORDS_KEY &&
+      (issueViewMode.value === 'compare' ||
+        recordIdentities.value.has(selectedIssueRecordKey.value))
+    ) {
+      return []
     } else if (issueRecordGroups.value.length > 1) {
       const fallbackKey = issueRecordGroups.value[0]?.key
       if (fallbackKey) {
@@ -1414,29 +1420,41 @@ export function useSemanticRulesBatchResultDrawerController(
     const selectedCard = allBusinessIssueCards.value.find(
       (item) => resolveIssueStableKey(item) === selectedBusinessIssueKey.value,
     )
+    const selectedRecordKey =
+      selectedIssueRecordKey.value && selectedIssueRecordKey.value !== ALL_RECORDS_KEY
+        ? String(selectedIssueRecordKey.value).trim()
+        : ''
     const candidates = [selectedCard, ...allBusinessIssueCards.value].filter(Boolean)
     const matchedRecordRef =
       normalizedFocusRecordRef.value ||
+      selectedRecordKey ||
       String(selectedCard?.record_ref || '').trim() ||
       candidates.map((item) => String(item?.record_ref || '').trim()).find(Boolean) ||
       ''
+    const scopedCandidates = selectedRecordKey
+      ? candidates.filter(
+          (item) =>
+            resolveIssueRecordKey(item) === selectedRecordKey ||
+            String(item?.record_ref || '').trim() === selectedRecordKey,
+        )
+      : candidates
     const matchedIdentity = matchedRecordRef
       ? recordIdentities.value.get(matchedRecordRef)
       : undefined
     const visitId =
       normalizedFocusVisitId.value ||
-      candidates.map((item) => String(item?.visit_id || '').trim()).find(Boolean) ||
       String(matchedIdentity?.visit_id || '').trim() ||
+      scopedCandidates.map((item) => String(item?.visit_id || '').trim()).find(Boolean) ||
       ''
     const instituteId =
       String(props.focusInstituteId || '').trim() ||
-      candidates.map((item) => String(item?.institute_id || '').trim()).find(Boolean) ||
       String(matchedIdentity?.institute_id || '').trim() ||
+      scopedCandidates.map((item) => String(item?.institute_id || '').trim()).find(Boolean) ||
       ''
     const patientId =
       String(props.focusPatientId || '').trim() ||
-      candidates.map((item) => String(item?.patient_id || '').trim()).find(Boolean) ||
       String(matchedIdentity?.patient_id || '').trim() ||
+      scopedCandidates.map((item) => String(item?.patient_id || '').trim()).find(Boolean) ||
       ''
     const jobId = String(props.batchJobDetail?.id || '').trim()
     return {
@@ -1516,6 +1534,7 @@ export function useSemanticRulesBatchResultDrawerController(
       const key = resolveIssueStableKey(item)
       const status = resolveIssueCanonicalStatus(item)
       const normalized = normalizeCustomerQcResult(item)
+      const displayModel = item.customer_display ?? buildCustomerQcDisplayModel(item)
       const existingEvidences = buildRecordCompareEvidence(item, key)
       const controlledEvidences = normalized.display.evidenceSources.map((source, index) => ({
         key: `${key}-controlled-evidence-${index}`,
@@ -1524,6 +1543,16 @@ export function useSemanticRulesBatchResultDrawerController(
         section_field_path: source.fieldPath,
         quote: source.label,
       }))
+      const summary = displayModel.isEnhanced
+        ? displayModel.conclusion
+        : item.customer_findings_text
+          ? sanitizeCustomerVisibleText(displayModel.conclusion) || displayModel.conclusion
+          : displayModel.conclusion
+      const suggestion = displayModel.isEnhanced
+        ? displayModel.suggestion
+        : item.customer_suggestion_text ||
+          (item.suggestion ? sanitizeCustomerVisibleText(displayModel.suggestion) : '') ||
+          displayModel.suggestion
       return {
         key,
         rule_code: String(item.rule_code || item.rule_id || '未知规则'),
@@ -1532,11 +1561,11 @@ export function useSemanticRulesBatchResultDrawerController(
         status_text: resolveDisplayStatusText(item) || resolveStatusText(status),
         result_kind_text: resolveIssueResultKindText(item),
         conclusion: item.customer_findings_text || item.findings || item.conclusion || '未返回结论',
-        summary: normalized.display.summary,
-        detail: normalized.display.detail,
-        requirement: normalized.display.requirement,
-        actual_value: normalized.display.actualValue,
-        suggestion: normalized.display.suggestion,
+        summary,
+        detail: displayModel.detail,
+        requirement: displayModel.requirement,
+        actual_value: displayModel.actualValue,
+        suggestion,
         target_document_type: String(item.target_document_type || item.document_type || ''),
         customer_display_facts: item.customer_display_facts,
         evidences: existingEvidences.length ? existingEvidences : controlledEvidences,
@@ -2547,10 +2576,10 @@ export function useSemanticRulesBatchResultDrawerController(
       if (confirmedResultsOnly.value) {
         return {
           tone: 'completed',
-          title: '任务已完成',
+          title: issueRecords > 0 ? '任务已完成' : '任务已完成，本次未发现已确认的质控问题',
           description: issueRecords > 0
             ? `当前展示 ${issueRecords} 条确定问题。`
-            : '当前没有可展示的确定问题。',
+            : '本次未发现已确认的质控问题。',
           meta,
           pulse: false,
         }
@@ -2978,7 +3007,7 @@ export function useSemanticRulesBatchResultDrawerController(
     const currentItems = displayIssueItems.value
     const total = currentItems.length
     if (confirmedResultsOnly.value) {
-      return total > 0 ? `当前展示 ${total} 条确定问题。` : '当前没有可展示的确定问题。'
+      return total > 0 ? `当前展示 ${total} 条确定问题。` : '本次未发现已确认的质控问题。'
     }
     if (!total) {
       return showAllStatuses.value
@@ -3025,7 +3054,7 @@ export function useSemanticRulesBatchResultDrawerController(
   )
 
   const emptyIssueText = computed(() =>
-    confirmedResultsOnly.value ? '当前没有可展示的确定问题' : isLuxian0609BatchJob.value
+    confirmedResultsOnly.value ? '本次未发现已确认的质控问题' : isLuxian0609BatchJob.value
       ? `暂无 LX0609 ${QC_RESULT_STATUS_LABELS.non_compliant}、${QC_RESULT_STATUS_LABELS.data_gap}或${QC_RESULT_STATUS_LABELS.uncertain}结果`
       : isPostprocessedFormalResult.value
         ? '暂无确认缺陷、数据缺口或系统驳回项'

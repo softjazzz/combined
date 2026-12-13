@@ -44,7 +44,16 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
     if not isinstance(value, (list, tuple)) or not value or len(value) > 100:
         return None
     allowed_outcomes = (
-        {"timely", "overdue", "unhandled", "window_not_mature", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
+        {
+            "timely",
+            "overdue",
+            "late_disposition_unconfirmed",
+            "unhandled",
+            "window_not_mature",
+            "association_failed",
+            "authoritative_time_missing",
+            "authoritative_time_conflict",
+        }
         if timing_rule
         else {"handled", "unhandled", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
     )
@@ -78,7 +87,7 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
             "outcome": outcome,
         }
         needs_disposition = outcome in (
-            {"timely", "overdue"} if timing_rule else {"handled"}
+            {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
         )
         allowed_keys = set(safe_event)
         disposition_time = item.get("disposition_time")
@@ -96,7 +105,7 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
             allowed_keys.add("disposition_time")
         elif disposition_time is not None:
             return None
-        if timing_rule and outcome in {"timely", "overdue"}:
+        if timing_rule and outcome in {"timely", "overdue", "late_disposition_unconfirmed"}:
             if (
                 not isinstance(interval_hours, (int, float))
                 or isinstance(interval_hours, bool)
@@ -173,7 +182,13 @@ def _safe_source_unavailable(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         set(raw) != {"failure_kind", "missing_source", "issue"}
         or raw.get("failure_kind") != "critical_value_source_unavailable"
         or type(raw.get("missing_source")) is not str
-        or raw["missing_source"] not in {"labtest_item_report", "crisis_value_record"}
+        or raw["missing_source"]
+        not in {
+            "labtest_item_report",
+            "crisis_value_record",
+            "daily_course_record",
+            "senior_course_record",
+        }
         or type(raw.get("issue")) is not str
         or raw["issue"] not in {"source_unavailable", "source_truncated"}
     ):
@@ -405,7 +420,7 @@ def _has_confirmed_critical_violation(*, rule_id: str, facts: Mapping[str, Any])
     if any(value in {"authoritative_time_missing", "authoritative_time_conflict"}
            for value in outcomes):
         return False
-    return "unhandled" in outcomes
+    return False
 
 
 def safe_critical_value_customer_display_facts(
@@ -476,8 +491,20 @@ def _published_window_consistent(raw: dict[str, Any], *, date_only: bool) -> boo
 def _published_events(value: Any, *, timing_rule: bool) -> bool:
     if type(value) is not list or not 0 < len(value) <= 100:
         return False
-    outcomes = ({"timely", "overdue", "unhandled", "window_not_mature", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
-                if timing_rule else {"handled", "unhandled", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"})
+    outcomes = (
+        {
+            "timely",
+            "overdue",
+            "late_disposition_unconfirmed",
+            "unhandled",
+            "window_not_mature",
+            "association_failed",
+            "authoritative_time_missing",
+            "authoritative_time_conflict",
+        }
+        if timing_rule
+        else {"handled", "unhandled", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
+    )
     base = {"critical_item_names", "critical_flags", "report_time", "outcome"}
     for event in value:
         if type(event) is not dict or not base <= set(event):
@@ -492,13 +519,15 @@ def _published_events(value: Any, *, timing_rule: bool) -> bool:
                 or type(outcome) is not str or outcome not in outcomes):
             return False
         expected = set(base)
-        if outcome in ({"timely", "overdue"} if timing_rule else {"handled"}):
+        if outcome in (
+            {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
+        ):
             expected.add("disposition_time")
             disposition = event.get("disposition_time")
             if (type(disposition) is not str or not disposition or len(disposition) > 32
                     or "\n" in disposition or "\r" in disposition):
                 return False
-        if timing_rule and outcome in {"timely", "overdue"}:
+        if timing_rule and outcome in {"timely", "overdue", "late_disposition_unconfirmed"}:
             expected.add("interval_hours")
             interval = event.get("interval_hours")
             if not _published_number(interval) or interval < 0:
@@ -644,6 +673,8 @@ def critical_value_customer_fact_status_is_valid(
         return normalized_status == "non_compliant"
     if any(value in {"authoritative_time_missing", "authoritative_time_conflict"}
                for value in outcomes):
+        return normalized_status == "data_gap"
+    if "late_disposition_unconfirmed" in outcomes or "unhandled" in outcomes:
         return normalized_status == "data_gap"
     if "window_not_mature" in outcomes:
         return (

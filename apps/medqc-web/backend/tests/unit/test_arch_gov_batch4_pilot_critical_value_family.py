@@ -116,7 +116,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 2),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "linkage_unresolved", 2),
             "LX0609-06-04-02": ("applicable", "sufficient", "satisfied", "requirement_satisfied", 2),
         },
     ),
@@ -152,7 +152,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 1),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "source_empty", 1),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 1),
         },
     ),
@@ -170,7 +170,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 1),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "source_empty", 1),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 1),
         },
     ),
@@ -212,7 +212,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 3),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "source_empty", 3),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 3),
         },
     ),
@@ -570,7 +570,7 @@ async def test_critical_value_cross_report_evidence_refs_bind_exact_documents() 
     by_rule = {item.rule_id: item for item in res.decisions}
     for rule_id in CRITICAL_VALUE_RULE_IDS:
         decision = by_rule[rule_id]
-        assert decision.qc_direction.value == "defect"
+        assert decision.qc_direction.value == ("unknown" if rule_id == "LX0609-06-04-01" else "defect")
         cited_doc_ids = {ref_to_doc_id[ref] for ref in decision.fact_refs}
         assert cited_doc_ids == {"lab-R7A", "lab-R7B", "C7-MATCH"}
         assert "C7-UNRELATED" not in cited_doc_ids

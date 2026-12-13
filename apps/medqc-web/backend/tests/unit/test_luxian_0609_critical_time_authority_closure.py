@@ -14,16 +14,22 @@ CONFLICT = {"report_time": "2026-06-01 08:00:00", "report_datetime": "2026-06-02
 NORMAL = {"report_time": "2026-06-01 08:00:00"}
 
 
-def mixed_rows(gap_fields, disposition_time=False, *, reverse=False):
+def mixed_rows(gap_fields, disposition_time=False, *, reverse=False, is_first_disposition=False):
     items = [
         {"test_id": "A", "item_name": "血钾A", "abnormal_indicator": "PH",
          "report_time": "2026-06-01 08:00:00"},
         {"test_id": "B", "item_name": "血钾B", "abnormal_indicator": "PL", **gap_fields},
     ]
+    crisis_row = (
+        {"test_id": "A", "record_time": disposition_time, "record_content": "已完成对应处置。"}
+        if disposition_time is not False
+        else None
+    )
+    if crisis_row is not None and is_first_disposition:
+        crisis_row["is_first_disposition"] = True
     return {
         "labtest_item_report": list(reversed(items)) if reverse else items,
-        "crisis_value_record": [] if disposition_time is False else [
-            {"test_id": "A", "record_time": disposition_time, "record_content": "已完成对应处置。"}],
+        "crisis_value_record": [] if crisis_row is None else [crisis_row],
         "evaluation_context.horizon": [{"horizon_datetime": "2026-06-03 12:00:00",
                                         "basis": "evaluation_as_of"}],
     }
@@ -235,12 +241,14 @@ async def test_report_conflict_delivers_only_safe_summary_and_actual_report_refe
                                             (CONFLICT, "authoritative_time_conflict")])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("time,states", [
-    (False, ("non_compliant", "non_compliant")),
+    (False, ("data_gap", "non_compliant")),
     ("2026-06-01 15:00:00", ("non_compliant", "data_gap")),
     ("2026-06-01 09:00:00", ("data_gap", "data_gap")),
 ])
 async def test_independent_confirmed_violation_survives_report_gap_and_input_order(gap_fields, issue, reverse, time, states):
-    execution, reduced, canonical = await evaluate_rows(mixed_rows(gap_fields, time, reverse=reverse))
+    execution, reduced, canonical = await evaluate_rows(
+        mixed_rows(gap_fields, time, reverse=reverse, is_first_disposition=(time == "2026-06-01 15:00:00"))
+    )
     assert [item.final_state.value for item in reduced] == list(states)
     assert [item["status"] for item in canonical] == list(states)
     for result in canonical:
@@ -289,7 +297,12 @@ async def test_mixed_violation_and_report_gap_rejects_inconsistent_status(rule, 
     from app.services.luxian_0609.canonical_result_finalizer import (
         validate_luxian_0609_published_customer_display_facts,
     )
-    _, _, canonical = await evaluate_rows(mixed_rows(CONFLICT))
+    rows = (
+        mixed_rows(CONFLICT, "2026-06-01 15:00:00", is_first_disposition=True)
+        if rule == RULES[0]
+        else mixed_rows(CONFLICT)
+    )
+    _, _, canonical = await evaluate_rows(rows)
     result = next(item for item in canonical if item["rule_id"] == rule)
     with pytest.raises(ValueError, match="解释合同不完整"):
         validate_luxian_0609_published_customer_display_facts(
@@ -305,7 +318,9 @@ async def test_report_gap_summary_cannot_forge_a_confirmed_violation_or_publish_
     from app.services.luxian_0609.canonical_result_finalizer import (
         validate_luxian_0609_published_customer_display_facts,
     )
-    _, _, canonical = await evaluate_rows(mixed_rows(CONFLICT))
+    _, _, canonical = await evaluate_rows(
+        mixed_rows(CONFLICT, "2026-06-01 15:00:00", is_first_disposition=True)
+    )
     facts = deepcopy(canonical[0]["customer_display_facts"])
     if change == "no_violation":
         _, _, normal = await evaluate(NORMAL)

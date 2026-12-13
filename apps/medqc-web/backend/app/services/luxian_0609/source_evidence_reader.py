@@ -724,6 +724,10 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "crisis_value_record": (
         "document_id",
+        "report_id",
+        "test_id",
+        "first_disposition_time",
+        "is_first_disposition",
         "document_title",
         *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
         "record_datetime",

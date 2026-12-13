@@ -68,7 +68,7 @@
               >
             </span>
           </button>
-          <p v-if="!visibleRecords.length" class="record-review__empty">{{ confirmedOnly ? '当前筛选下没有可展示的病历，可切换“全部”查看' : '没有符合条件的病历' }}</p>
+          <p v-if="!visibleRecords.length" class="record-review__empty">{{ confirmedOnly ? (records.length === 0 ? '本次未发现已确认的质控问题' : '当前筛选下没有可展示的病历，可切换“全部”查看') : '没有符合条件的病历' }}</p>
         </div>
       </aside>
 
@@ -231,7 +231,10 @@
         </template>
         <p v-else class="record-review__empty">
           <template v-if="confirmedOnly && activeStatus === 'non_compliant' && matchedActiveRecordResult">
-            该病例本轮已保存 {{ activeSavedCount }} 项结果<template v-if="activeExecutableCount !== null">（正式启用 {{ activeExecutableCount }} 项）</template>，当前无确定问题。
+            该病例本轮已保存 {{ activeSavedCount }} 项结果<template v-if="activeExecutableCount !== null">（正式启用 {{ activeExecutableCount }} 项）</template>，本次未发现已确认的质控问题。
+          </template>
+          <template v-else-if="confirmedOnly && activeStatus === 'non_compliant'">
+            本次未发现已确认的质控问题。
           </template>
           <template v-else>
             这份病历没有“{{ REVIEW_STATUS_LABELS[activeStatus] }}”类结果。

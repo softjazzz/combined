@@ -1,0 +1,699 @@
+"""LX0609-06-04-01 (危急值 6 小时处置) 与双试点共享 scope/finalizer 证据优先契约测试。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import nullcontext
+from datetime import datetime
+import re
+from typing import Any
+
+import pytest
+from sqlalchemy import Column, MetaData, String, Table, create_engine, insert
+
+from app.services import automatic_material_scope as auto_scope
+from app.services import case_material_snapshot as snapshot_ctx
+from app.services.luxian_0609 import source_evidence_reader as reader
+from app.services.luxian_0609.applicability_receipt import (
+    validate_applicability_receipt,
+)
+from app.services.luxian_0609.canonical_result_finalizer import (
+    luxian_0609_customer_result_contract_holds,
+    validate_luxian_0609_published_customer_display_facts,
+)
+from app.services.luxian_0609.decision_binding import (
+    bind_and_reduce_luxian_0609_rule_decisions,
+)
+from app.services.luxian_0609.decision_model import (
+    ApplicabilityState,
+    EvidenceState,
+    QcDirection,
+    RuleDecision,
+)
+from app.services.luxian_0609.evidence_snapshot_provider import (
+    SnapshotSourceRows,
+    SourceEvidenceQueryError,
+    SourceEvidenceUnavailable,
+    build_luxian_0609_evidence_read_session,
+)
+from app.services.luxian_0609.native_extended_document_execution import (
+    execute_luxian_0609_native_extended_document_rules,
+)
+from app.services.luxian_0609_result_aggregator import (
+    CANONICAL_RESULT_DELIVERY_MODE,
+    aggregate_luxian_0609_results,
+)
+from app.services.qc_workspace.canonical_result_store import envelope_item_from_rule_result
+
+RULE_01 = "LX0609-06-04-01"
+RULE_02 = "LX0609-06-04-02"
+CRITICAL_SOURCES = (
+    "labtest_master",
+    "labtest_item_report",
+    "crisis_value_record",
+    "daily_course_record",
+    "senior_course_record",
+)
+FORBIDDEN_CUSTOMER_TEXT_PATTERN = re.compile(
+    r"LLM|prompt|raw_response|medical_text|record_content|documents|bundle|embedding|\braw\b|\bevidence\b",
+    re.IGNORECASE,
+)
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_and_no_network(monkeypatch):
+    import httpx
+    import socket
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    def _blocked(*_args, **_kwargs):
+        raise AssertionError("证据优先单元测试禁止外部网络调用")
+
+    def _sqlite_only(connection, *_args):
+        assert connection.dialect.name == "sqlite"
+
+    monkeypatch.setattr(socket, "create_connection", _blocked)
+    monkeypatch.setattr(httpx.Client, "send", _blocked)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _blocked)
+    event.listen(Engine, "before_cursor_execute", _sqlite_only)
+    yield
+    event.remove(Engine, "before_cursor_execute", _sqlite_only)
+
+
+def _unknown_scope(*, status: str, row_count: int) -> dict[str, Any]:
+    return {
+        "protocol": auto_scope.PROTOCOL,
+        "status": status,
+        "coverage": "unknown",
+        "can_judge_clinical_absence": False,
+        "row_count": row_count,
+        "publication": "receipt_unverified",
+    }
+
+
+def _assert_clean_customer_copy(result: Mapping[str, Any]) -> None:
+    assert luxian_0609_customer_result_contract_holds(result)
+    envelope = envelope_item_from_rule_result(result, hmac_key="pilot-test-key")
+    assert envelope["status"] == result["status"]
+    for field in ("findings", "evidence", "suggestion", "customer_message"):
+        text = str(result.get(field) or "")
+        assert not FORBIDDEN_CUSTOMER_TEXT_PATTERN.search(text), f"{field} leaked forbidden token: {text}"
+        assert "同步覆盖未知" not in text, f"{field} leaked 同步覆盖未知: {text}"
+        assert "数据同步状态未确认" not in text, f"{field} leaked 数据同步状态未确认: {text}"
+        assert "人工复核" not in text, f"{field} leaked 人工复核: {text}"
+
+
+async def _run_pilot_pipeline(
+    *,
+    sources: dict[str, list[dict[str, Any]]],
+    rule_ids: tuple[str, ...] = (RULE_01,),
+    unavailable: set[str] = frozenset(),
+    truncated: set[str] = frozenset(),
+    query_errors: set[str] = frozenset(),
+    with_unknown_coverage: bool = True,
+    evaluation_as_of_date: str | None = None,
+    created_at: str = "2026-06-03T12:00:00+08:00",
+) -> tuple[Any, dict[str, dict[str, Any]]]:
+    if evaluation_as_of_date is None:
+        evaluation_as_of_date = "2026-06-03"
+
+    scopes: dict[str, dict[str, Any]] = {}
+    if with_unknown_coverage:
+        for key in CRITICAL_SOURCES:
+            if key in unavailable or key in query_errors:
+                scopes[key] = _unknown_scope(status="table_missing", row_count=0)
+            else:
+                rows = sources.get(key, ())
+                scopes[key] = _unknown_scope(
+                    status="available" if rows else "empty_unconfirmed",
+                    row_count=len(rows),
+                )
+
+    def _read_source(**kwargs: Any) -> SnapshotSourceRows:
+        source_key = kwargs["source_key"]
+        if source_key in query_errors:
+            raise SourceEvidenceQueryError(f"{source_key} simulated query failure")
+        if source_key in unavailable:
+            raise SourceEvidenceUnavailable(f"{source_key} table_missing")
+        rows = tuple(dict(row) for row in sources.get(source_key, ()))
+        return SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=rows,
+            truncated=source_key in truncated,
+            limit_rows=len(rows) if source_key in truncated and rows else 200,
+            material_scope=scopes.get(source_key) if with_unknown_coverage else None,
+        )
+
+    ctx = (
+        snapshot_ctx.activate(
+            {"automatic_material": {"protocol": auto_scope.PROTOCOL, "sources": scopes}}
+        )
+        if with_unknown_coverage
+        else nullcontext()
+    )
+    with ctx:
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=rule_ids,
+            institute_id="INST-01",
+            patient_id="PAT-01",
+            visit_id="VIS-01",
+            source_schema="cdm",
+            created_at=created_at,
+            evaluation_as_of_date=evaluation_as_of_date,
+            evaluation_horizon_policy="frozen_task_date",
+            row_reader=_read_source,
+        )
+        execution = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=rule_ids,
+            decision_rule_ids=rule_ids,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            llm_client=None,
+        )
+        assert execution.llm_call_count == 0
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=execution.decisions,
+            expected_rule_ids=rule_ids,
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+        canonical = aggregate_luxian_0609_results(
+            wrapper_rules=[{"rule_id": rule_id} for rule_id in rule_ids],
+            execution_results=[],
+            reduced_decisions=reduced,
+            delivery_mode=CANONICAL_RESULT_DELIVERY_MODE,
+            customer_display_facts=execution.customer_display_facts,
+            audit_context={
+                "evidence_snapshot": session.snapshot,
+                "evidence_materials": session.materials,
+            },
+        )
+    by_rule = {item["rule_id"]: item for item in canonical}
+    for result in by_rule.values():
+        _assert_clean_customer_copy(result)
+        validate_luxian_0609_published_customer_display_facts(
+            rule_id=result["rule_id"],
+            raw=result.get("customer_display_facts"),
+            status=result["status"],
+            reason_code=result["reason_code"],
+        )
+    return reduced, by_rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dispositions", "expected_interval"),
+    [
+        (
+            [{"document_id": "CV-1", "test_id": "T1", "record_time": "2026-06-01 12:00:00", "record_content": "已完成血钾危急值复查及补钾处置。"}],
+            2.0,
+        ),
+        (
+            [{"document_id": "CV-2", "test_id": "T1", "record_time": "2026-06-01 16:00:00", "record_content": "已完成血钾危急值复查及补钾处置。"}],
+            6.0,
+        ),
+        (
+            [
+                {"document_id": "CV-EARLY", "test_id": "T1", "record_time": "2026-06-01 12:00:00", "record_content": "已完成血钾危急值复查及补钾处置。"},
+                {"document_id": "CV-LATE", "test_id": "T1", "record_time": "2026-06-01 18:00:00", "record_content": "再次复查血钾并记录危急值处置。"},
+            ],
+            2.0,
+        ),
+    ],
+)
+async def test_scenario1_timely_exact_6h_and_earlier_disposition_compliant(dispositions, expected_interval):
+    sources = {
+        "labtest_master": [{"test_id": "T1", "labtest_subject": "电解质"}],
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "result": "2.6",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "crisis_value_record": dispositions,
+        "daily_course_record": [],
+        "senior_course_record": [],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    res = by_rule[RULE_01]
+    assert (res["status"], res["reason_code"]) == ("compliant", "requirement_within_threshold")
+    assert res["customer_display_facts"]["actual_interval_hours"] == [expected_interval]
+    assert res["customer_display_facts"]["event_results"][0]["outcome"] == "timely"
+    if len(dispositions) == 2:
+        doc_ids = {item["source_document_id"] for item in res["customer_evidence"]}
+        assert doc_ids == {"LAB-1", "CV-EARLY"}
+
+
+@pytest.mark.asyncio
+async def test_scenario1_one_second_over_6h_with_explicit_first_is_overdue():
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [
+            {"document_id": "CV-1", "test_id": "T1", "record_time": "2026-06-01 16:00:01", "is_first_disposition": True, "record_content": "首次危急值处置。"}
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    assert (by_rule[RULE_01]["status"], by_rule[RULE_01]["reason_code"]) == ("non_compliant", "threshold_exceeded")
+
+
+@pytest.mark.asyncio
+async def test_scenario8_coverage_metadata_stripped_control_matches_unknown_coverage():
+    sources = {
+        "labtest_master": [{"test_id": "T1", "labtest_subject": "电解质"}],
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PH", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [
+            {"document_id": "CV-1", "test_id": "T1", "record_time": "2026-06-01 12:00:00", "record_content": "已予降钾处置并复查。"}
+        ],
+    }
+    _, with_unknown = await _run_pilot_pipeline(sources=sources, with_unknown_coverage=True)
+    _, stripped = await _run_pilot_pipeline(sources=sources, with_unknown_coverage=False)
+    for key in ("status", "reason_code", "findings", "evidence", "suggestion", "customer_display_facts", "customer_evidence"):
+        assert with_unknown[RULE_01][key] == stripped[RULE_01][key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_course", [False, True])
+async def test_scenario2a_only_1800_disposition_without_explicit_first_is_reviewable_data_gap(use_course):
+    sources = {
+        "labtest_master": [{"test_id": "T1", "labtest_subject": "电解质"}],
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "result": "2.6", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [] if use_course else [
+            {"document_id": "CV-18", "test_id": "T1", "record_time": "2026-06-01 18:00:00", "record_content": "已予补钾并复查血钾。"}
+        ],
+        "daily_course_record": [
+            {
+                "document_id": "DC-18",
+                "document_title": "危急值处理记录",
+                "record_time": "2026-06-01 18:00:00",
+                "record_content": "接血钾危急值2.6mmol/L，已予补钾并复查电解质。",
+            }
+        ] if use_course else [],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    res = by_rule[RULE_01]
+    assert (res["status"], res["reason_code"]) == ("data_gap", "linkage_unresolved")
+    assert res["status"] != "non_compliant"  # 医生端仅展示 non_compliant 问题，不得误报医生超时
+    event = res["customer_display_facts"]["event_results"][0]
+    assert event["outcome"] == "late_disposition_unconfirmed"
+    assert event["disposition_time"] == "2026-06-01 18:00:00"
+    assert event["interval_hours"] == 8.0
+    assert "血钾" in res["findings"]
+    assert "2026-06-01 10:00:00" in res["findings"]
+    assert "已见处置距报告 8 小时，首次有效处置时间未确认" in res["findings"]
+    assert "本次材料中未见 6 小时内的处置记录，请复核" in res["findings"]
+    doc_ids = {item["source_document_id"] for item in res["customer_evidence"]}
+    assert doc_ids == {"LAB-1", "DC-18" if use_course else "CV-18"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("crisis_row", "expected_status", "expected_reason", "expected_hours"),
+    [
+        (
+            {"document_id": "CV-EX1", "test_id": "T1", "record_time": "2026-06-01 18:00:00", "is_first_disposition": True, "record_content": "已予危急值处理。"},
+            "non_compliant",
+            "threshold_exceeded",
+            8.0,
+        ),
+        (
+            {"document_id": "CV-EX2", "test_id": "T1", "record_time": "2026-06-01 19:00:00", "first_disposition_time": "2026-06-01 18:00:00", "record_content": "已予危急值处理。"},
+            "non_compliant",
+            "threshold_exceeded",
+            8.0,
+        ),
+        (
+            {"document_id": "CV-EX3", "test_id": "T1", "record_time": "2026-06-01 19:00:00", "record_content": "首次处置时间：2026-06-01 18:00:00，予以补钾处置。"},
+            "non_compliant",
+            "threshold_exceeded",
+            8.0,
+        ),
+        (
+            {"document_id": "CV-EX4", "test_id": "T1", "record_time": "2026-06-01 12:00:00", "record_content": "首次危急值处置：已予补钾并复查。"},
+            "compliant",
+            "requirement_within_threshold",
+            2.0,
+        ),
+    ],
+)
+async def test_scenario2b_explicit_first_disposition_judged_directly_without_coverage(
+    crisis_row, expected_status, expected_reason, expected_hours
+):
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [crisis_row],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,), with_unknown_coverage=False)
+    res = by_rule[RULE_01]
+    assert (res["status"], res["reason_code"]) == (expected_status, expected_reason)
+    assert res["customer_display_facts"]["actual_interval_hours"] == [expected_hours]
+
+
+@pytest.mark.asyncio
+async def test_scenario4_no_disposition_is_data_gap_source_empty_while_060402_stays_non_compliant():
+    sources = {
+        "labtest_master": [{"test_id": "T1", "labtest_subject": "电解质"}],
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PH", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [],
+        "daily_course_record": [],
+    }
+    _, by_rule_cov = await _run_pilot_pipeline(
+        sources=sources,
+        rule_ids=(RULE_01, RULE_02),
+        unavailable={"senior_course_record"},
+        with_unknown_coverage=True,
+    )
+    r1 = by_rule_cov[RULE_01]
+    assert (r1["status"], r1["reason_code"]) == ("data_gap", "source_empty")
+    assert "血钾" in r1["findings"]
+    assert "2026-06-01 10:00:00" in r1["findings"]
+    assert "本次材料中未见对应处置记录" in r1["findings"]
+    # 非试点 06-04-02 在未知同步覆盖下保持原有 coverage 守卫；不依赖 coverage 时仍为 non_compliant
+    assert (by_rule_cov[RULE_02]["status"], by_rule_cov[RULE_02]["reason_code"]) == (
+        "data_gap",
+        "source_readiness_unproven",
+    )
+
+    _, by_rule_direct = await _run_pilot_pipeline(
+        sources=sources,
+        rule_ids=(RULE_01, RULE_02),
+        with_unknown_coverage=False,
+    )
+    assert (by_rule_direct[RULE_01]["status"], by_rule_direct[RULE_01]["reason_code"]) == (
+        "data_gap",
+        "source_empty",
+    )
+    assert (by_rule_direct[RULE_02]["status"], by_rule_direct[RULE_02]["reason_code"]) == (
+        "non_compliant",
+        "required_document_missing",
+    )
+
+
+@pytest.mark.asyncio
+async def test_scenario4_immature_window_is_not_applicable():
+    sources = {
+        "labtest_master": [{"test_id": "T1", "labtest_subject": "电解质"}],
+        "labtest_item_report": [
+            {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+        ],
+        "crisis_value_record": [],
+    }
+    _, by_rule = await _run_pilot_pipeline(
+        sources=sources,
+        rule_ids=(RULE_01,),
+        created_at="2026-06-01T14:00:00+08:00",
+        evaluation_as_of_date="2026-06-01",
+    )
+    assert (by_rule[RULE_01]["status"], by_rule[RULE_01]["reason_code"]) == (
+        "not_applicable",
+        "evaluation_window_not_mature",
+    )
+
+
+@pytest.mark.asyncio
+async def test_scenario5_multiple_critical_values_ambiguous_linkage():
+    sources = {
+        "labtest_item_report": [
+            {"document_id": "LAB-K", "test_id": "TK", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"},
+            {"document_id": "LAB-NA", "test_id": "TNA", "item_name": "血钠", "abnormal_indicator": "PH", "report_time": "2026-06-01 11:00:00"},
+        ],
+        "crisis_value_record": [
+            {"document_id": "CV-AMB", "record_time": "2026-06-01 12:00:00", "record_content": "已对本次危急值处置。"}
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    res = by_rule[RULE_01]
+    assert (res["status"], res["reason_code"]) == ("data_gap", "association_failed")
+    assert "血钾" in res["findings"] and "血钠" in res["findings"]
+    assert "2026-06-01 10:00:00" in res["findings"] and "2026-06-01 11:00:00" in res["findings"]
+
+
+@pytest.mark.asyncio
+async def test_scenario6_zero_critical_values_query_error_and_truncated():
+    # 0 PL/PH critical values under coverage="unknown"
+    reduced_na, by_rule_na = await _run_pilot_pipeline(
+        sources={
+            "labtest_item_report": [
+                {"document_id": "LAB-N", "test_id": "TN", "item_name": "血钾", "abnormal_indicator": "N", "report_time": "2026-06-01 10:00:00"}
+            ],
+            "crisis_value_record": [],
+        },
+        rule_ids=(RULE_01,),
+    )
+    assert (by_rule_na[RULE_01]["status"], by_rule_na[RULE_01]["reason_code"]) == ("not_applicable", "trigger_absent_complete")
+    assert "本次材料中未见" in by_rule_na[RULE_01]["findings"]
+    assert reduced_na[0].final_state.value == "not_applicable"
+    assert reduced_na[0].reason_code == "trigger_absent_complete"
+
+    # Query error -> technical_error / source_query_error
+    _, by_rule_err = await _run_pilot_pipeline(
+        sources={
+            "labtest_item_report": [
+                {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+            ]
+        },
+        rule_ids=(RULE_01,),
+        query_errors={"crisis_value_record"},
+    )
+    assert (by_rule_err[RULE_01]["status"], by_rule_err[RULE_01]["reason_code"]) == ("technical_error", "source_query_error")
+    assert "本次读取失败" in by_rule_err[RULE_01]["findings"]
+
+    # Truncated -> data_gap / source_truncated
+    _, by_rule_trunc = await _run_pilot_pipeline(
+        sources={
+            "labtest_item_report": [
+                {"document_id": "LAB-1", "test_id": "T1", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"}
+            ],
+            "crisis_value_record": [
+                {"document_id": "CV-OTHER", "record_time": "2026-06-01 11:00:00", "record_content": "一般护理巡视记录。"}
+            ],
+        },
+        rule_ids=(RULE_01,),
+        truncated={"crisis_value_record"},
+    )
+    assert (by_rule_trunc[RULE_01]["status"], by_rule_trunc[RULE_01]["reason_code"]) == ("data_gap", "source_truncated")
+    assert "读取结果截断" in by_rule_trunc[RULE_01]["findings"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_capture_projects_report_id_test_id_and_first_disposition_fields(monkeypatch):
+    for required in ("report_id", "test_id", "first_disposition_time", "is_first_disposition"):
+        assert required in reader._SNAPSHOT_SOURCE_FIELDS["crisis_value_record"]
+
+    engine = create_engine("sqlite:///:memory:")
+    metadata = MetaData()
+    lab_table = Table(
+        "labtest_item_report",
+        metadata,
+        Column("id", String, primary_key=True),
+        Column("institute_id", String),
+        Column("patient_id", String),
+        Column("visit_id", String),
+        Column("document_id", String),
+        Column("test_id", String),
+        Column("item_name", String),
+        Column("result", String),
+        Column("abnormal_indicator", String),
+        Column("report_time", String),
+    )
+    crisis_table = Table(
+        "crisis_value_record",
+        metadata,
+        Column("id", String, primary_key=True),
+        Column("institute_id", String),
+        Column("patient_id", String),
+        Column("visit_id", String),
+        Column("document_id", String),
+        Column("report_id", String),
+        Column("test_id", String),
+        Column("record_time", String),
+        Column("first_disposition_time", String),
+        Column("is_first_disposition", String),
+        Column("document_title", String),
+        Column("record_content", String),
+    )
+    metadata.create_all(engine)
+    inst, pat, vis = "INST-SQL", "PAT-SQL", "VIS-SQL"
+    with engine.begin() as conn:
+        conn.execute(
+            insert(lab_table).values(
+                id="L-1",
+                institute_id=inst,
+                patient_id=pat,
+                visit_id=vis,
+                document_id="LAB-SQL-1",
+                test_id="TEST-100",
+                item_name="血钾",
+                result="2.5",
+                abnormal_indicator="PL",
+                report_time="2026-06-01 10:00:00",
+            )
+        )
+        conn.execute(
+            insert(crisis_table).values(
+                id="C-1",
+                institute_id=inst,
+                patient_id=pat,
+                visit_id=vis,
+                document_id="CV-SQL-1",
+                report_id="REP-100",
+                test_id="TEST-100",
+                record_time="2026-06-01 19:00:00",
+                first_disposition_time="2026-06-01 18:00:00",
+                is_first_disposition="true",
+                document_title="危急值处置记录",
+                record_content="已予补钾处置。",
+            )
+        )
+
+    bundle_assembly = reader.bundle_assembly
+    table_columns = {
+        "labtest_item_report": [c.name for c in lab_table.columns],
+        "crisis_value_record": [c.name for c in crisis_table.columns],
+    }
+    monkeypatch.setattr(bundle_assembly, "_source_engine", lambda _schema: engine)
+    monkeypatch.setattr(bundle_assembly, "_get_table_columns", lambda _s, t: table_columns.get(t, ()))
+    monkeypatch.setattr(bundle_assembly, "_qualified_table", lambda _s, t: bundle_assembly._quote_ident(t))
+    monkeypatch.setattr(reader, "_case_source_schema", lambda **_kw: "main")
+    monkeypatch.setattr(snapshot_ctx, "source_binding", lambda _identity: "sqlite-capture-binding")
+
+    try:
+        with engine.begin() as conn:
+            state: dict[str, Any] = {
+                "identity": [inst, pat, vis],
+                "binding": "sqlite-capture-binding",
+                "schema": "main",
+                "engine": engine,
+                "connection": conn,
+                "columns": dict(table_columns),
+                "tables": {},
+                "queries": {},
+            }
+            args = {"institute_id": inst, "patient_id": pat, "visit_id": vis, "source_schema": "main"}
+            catalog = reader.capture_source_catalog()
+            with snapshot_ctx.recording(state):
+                rows_res = reader.read_luxian_0609_snapshot_source_rows(source_key="crisis_value_record", **args)
+                assert rows_res.rows[0]["report_id"] == "REP-100"
+                assert rows_res.rows[0]["test_id"] == "TEST-100"
+                assert rows_res.rows[0]["first_disposition_time"] == "2026-06-01 18:00:00"
+                assert rows_res.rows[0]["is_first_disposition"] == "true"
+                for key in catalog["snapshot_source_keys"]:
+                    try:
+                        reader.read_luxian_0609_snapshot_source_rows(source_key=key, **args)
+                    except (reader.SourceEvidenceUnavailable, reader.SourceEvidenceQueryError):
+                        pass
+
+        captured_with_cov = {k: v for k, v in state.items() if k not in {"engine", "connection"}}
+        captured_no_cov = {k: v for k, v in captured_with_cov.items() if k != "automatic_material"}
+
+        async def _eval_frozen(frozen_state: Mapping[str, Any]) -> dict[str, Any]:
+            with snapshot_ctx.activate(frozen_state):
+                session = build_luxian_0609_evidence_read_session(
+                    selected_rule_ids=(RULE_01,),
+                    institute_id=inst,
+                    patient_id=pat,
+                    visit_id=vis,
+                    source_schema="main",
+                    created_at="2026-06-03T12:00:00+08:00",
+                )
+                execution = await execute_luxian_0609_native_extended_document_rules(
+                    rule_ids=(RULE_01,),
+                    decision_rule_ids=(RULE_01,),
+                    evidence_snapshot=session.snapshot,
+                    evidence_materials=session.materials,
+                    llm_client=None,
+                )
+                reduced = bind_and_reduce_luxian_0609_rule_decisions(
+                    decisions=execution.decisions,
+                    expected_rule_ids=(RULE_01,),
+                    snapshot=session.snapshot,
+                    evidence_materials=session.materials,
+                )
+                canonical = aggregate_luxian_0609_results(
+                    wrapper_rules=[{"rule_id": RULE_01}],
+                    execution_results=[],
+                    reduced_decisions=reduced,
+                    delivery_mode=CANONICAL_RESULT_DELIVERY_MODE,
+                    customer_display_facts=execution.customer_display_facts,
+                    audit_context={"evidence_snapshot": session.snapshot, "evidence_materials": session.materials},
+                )
+            return canonical[0]
+
+        res_cov = await _eval_frozen(captured_with_cov)
+        res_no_cov = await _eval_frozen(captured_no_cov)
+        assert (res_cov["status"], res_cov["reason_code"]) == ("non_compliant", "threshold_exceeded")
+        assert res_cov["customer_display_facts"]["actual_interval_hours"] == [8.0]
+        assert res_cov["findings"] == res_no_cov["findings"]
+        assert res_cov["customer_display_facts"] == res_no_cov["customer_display_facts"]
+    finally:
+        engine.dispose()
+
+
+def test_scenario7_non_pilot_rules_keep_existing_coverage_guard():
+    scopes = {
+        "inpat_registration": _unknown_scope(status="empty_unconfirmed", row_count=0),
+        "admission_record": _unknown_scope(status="empty_unconfirmed", row_count=0),
+        "daily_course_record": _unknown_scope(status="empty_unconfirmed", row_count=0),
+        "senior_course_record": _unknown_scope(status="empty_unconfirmed", row_count=0),
+        "inpat_nondrug_order": _unknown_scope(status="empty_unconfirmed", row_count=0),
+    }
+
+    def _read_empty(**kwargs: Any) -> SnapshotSourceRows:
+        key = kwargs["source_key"]
+        return SnapshotSourceRows.create(
+            source_key=key,
+            rows=(),
+            truncated=False,
+            limit_rows=200,
+            material_scope=scopes.get(key) or _unknown_scope(status="empty_unconfirmed", row_count=0),
+        )
+
+    with snapshot_ctx.activate({"automatic_material": {"protocol": auto_scope.PROTOCOL, "sources": scopes}}):
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=("LX0609-02-01-03",),
+            institute_id="INST-01",
+            patient_id="PAT-01",
+            visit_id="VIS-01",
+            source_schema="cdm",
+            created_at="2026-06-03T12:00:00+08:00",
+            row_reader=_read_empty,
+        )
+        snapshot_fact_refs = tuple(
+            obs.snapshot_ref.removeprefix("sha256:")
+            for obs in session.snapshot.observations
+            if obs.source_key == "daily_course_record"
+        )
+        decision = RuleDecision(
+            rule_id="LX0609-02-01-03",
+            snapshot_hash=session.snapshot.snapshot_hash,
+            applicability=ApplicabilityState.NOT_APPLICABLE,
+            evidence_state=EvidenceState.SUFFICIENT,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="trigger_absent_complete",
+            fact_refs=snapshot_fact_refs,
+            evaluator_version="1.0",
+            confidence=None,
+            criterion_results=(),
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=(decision,),
+            expected_rule_ids=("LX0609-02-01-03",),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+    assert reduced[0].final_state.value == "data_gap"
+    assert reduced[0].reason_code == "source_readiness_unproven"

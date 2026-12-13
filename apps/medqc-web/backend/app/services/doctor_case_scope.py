@@ -9,10 +9,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import re
 from typing import Any
 
 from fastapi import HTTPException, Request
-from sqlalchemy import and_, func, or_, select, tuple_
+from sqlalchemy import and_, func, or_, select, text, tuple_
 
 from ..core.roles import DEPARTMENT_READONLY_ROLES
 from ..database.connection import SessionLocal
@@ -424,6 +426,61 @@ def get_doctor_case_scope(request: Request) -> DepartmentCaseScope | DoctorCaseS
     return get_case_access_scope(request)
 
 
+_DOCTOR_BATCH_JOB_READ_PATTERNS = (
+    re.compile(r"^/api/v1/qc/sichuan/workspace/batch-jobs/(?P<job_id>[^/]+)$"),
+    re.compile(r"^/api/v1/qc/sichuan/workspace/batch-jobs/(?P<job_id>[^/]+)/record-identities$"),
+    re.compile(r"^/api/v1/qc/sichuan/workspace/batch-jobs/(?P<job_id>[^/]+)/records/[^/]+/result$"),
+)
+
+
+def _match_doctor_batch_job_read_id(path: str, method: str) -> str | None:
+    if method != "GET":
+        return None
+    for pattern in _DOCTOR_BATCH_JOB_READ_PATTERNS:
+        matched = pattern.match(path)
+        if matched:
+            return matched.group("job_id")
+    return None
+
+
+def _require_doctor_owned_batch_job_in_scope(
+    *,
+    job_id: str,
+    actor_id: str,
+    scope: DoctorCaseScope,
+    session_factory=None,
+) -> None:
+    from .clinical_sources import _qc_table
+    from .qc_workspace.canonical_result_store import CanonicalResultStore
+
+    factory = session_factory or SessionLocal
+    if factory is None:
+        raise HTTPException(503, "账号授权来源暂不可用")
+    with factory() as session:
+        jobs_table = _qc_table("custom_qc_batch_jobs", session)
+        row = session.execute(
+            text(f"SELECT id, created_by, filters_json FROM {jobs_table} WHERE id = :id"),
+            {"id": job_id},
+        ).mappings().first()
+    if row is None:
+        raise HTTPException(404, "批量任务不存在或无权限")
+    if str(row.get("created_by") or "").strip() != actor_id.strip():
+        raise HTTPException(403, "仅可查看本人名下病历")
+    try:
+        filters = json.loads(row.get("filters_json") or "{}")
+    except Exception:
+        filters = {}
+    if not isinstance(filters, dict):
+        filters = {}
+    record_refs = CanonicalResultStore._frozen_result_record_refs(filters)
+    allowed_refs = set(scope.case_refs)
+    if not record_refs or any(
+        (ref.institute_id, ref.patient_id, ref.visit_id) not in allowed_refs
+        for ref in record_refs
+    ):
+        raise HTTPException(403, "仅可查看本人名下病历")
+
+
 async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> None:
     """医生与科室只读角色均按默认拒绝放行已接入入口，旧全院入口与写入口失败关闭。"""
     from starlette.concurrency import run_in_threadpool
@@ -521,6 +578,9 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         "/api/medical-records/stats",
         "/api/medical-records/departments",
     }
+    doctor_batch_job_id = (
+        None if is_dept_readonly else _match_doctor_batch_job_read_id(path, request.method)
+    )
     is_eligible_path = (
         (path in query_paths and request.method == "GET")
         or (path == "/api/medical-records/workstation/qc-summary" and request.method == "POST")
@@ -532,6 +592,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or is_remediation_copy_read
         or is_patient_panorama_skeleton_read
         or is_patient_panorama_summary_read
+        or doctor_batch_job_id is not None
     )
     if not is_eligible_path:
         if is_dept_readonly:
@@ -547,6 +608,15 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
 
     if is_remediation_copy_read or is_patient_panorama_summary_read:
         # 逐病历三坐标位于 JSON 请求体中，由路由解析后在任何结果或材料读取前立即调用 scope.require_case 校验。
+        return
+
+    if doctor_batch_job_id is not None and isinstance(scope, DoctorCaseScope):
+        await run_in_threadpool(
+            _require_doctor_owned_batch_job_in_scope,
+            job_id=doctor_batch_job_id,
+            actor_id=str(user.get("id") or ""),
+            scope=scope,
+        )
         return
 
     if is_patient_panorama_skeleton_read:

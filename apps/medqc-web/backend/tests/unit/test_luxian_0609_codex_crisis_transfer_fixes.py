@@ -140,8 +140,8 @@ async def test_codex_1a_unhandled_or_pending_crisis_note_is_rejected(title: str,
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
-    assert finals["LX0609-06-04-01"]["reason_code"] == "threshold_exceeded"
+    assert finals["LX0609-06-04-01"]["status"] == "data_gap"
+    assert finals["LX0609-06-04-01"]["reason_code"] == "source_empty"
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     assert finals["LX0609-06-04-02"]["reason_code"] == "required_document_missing"
 
@@ -246,7 +246,8 @@ async def test_codex_1b_two_same_item_reports_note_only_for_first_does_not_cover
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    assert finals["LX0609-06-04-01"]["status"] == "data_gap"
+    assert finals["LX0609-06-04-01"]["reason_code"] == "source_empty"
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]
@@ -298,7 +299,8 @@ async def test_codex_1b_later_event_note_does_not_backfill_earlier_same_item_eve
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    assert finals["LX0609-06-04-01"]["status"] == "data_gap"
+    assert finals["LX0609-06-04-01"]["reason_code"] == "source_empty"
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]

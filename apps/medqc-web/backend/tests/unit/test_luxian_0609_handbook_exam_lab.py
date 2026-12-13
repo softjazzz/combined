@@ -508,7 +508,7 @@ def test_current_pending_statement_wins_over_resolved_history(
     assert result.display_facts["event_results"][0]["issue_kind"] == "report_content_unavailable"
 
 
-@pytest.mark.parametrize("state", ["unavailable", "error", "truncated"])
+@pytest.mark.parametrize("state", ["unavailable", "truncated"])
 def test_incomplete_report_source_is_data_gap(state):
     result, _, _ = _evaluate(
         CT_RULE,
@@ -517,6 +517,15 @@ def test_incomplete_report_source_is_data_gap(state):
     )
     assert result.status == "data_gap"
     assert result.display_facts["review_scope_complete"] is False
+
+
+def test_error_report_source_is_technical_error():
+    result, _, _ = _evaluate(
+        CT_RULE,
+        rows={"exam_master": ({"exam_id": "E1", "exam_name": "胸部CT", "exam_time": "2026-09-01 09:00:00"},)},
+        source_states={"exam_item_report": "error"},
+    )
+    assert (result.status, result.reason_code) == ("technical_error", "source_query_error")
 
 
 def test_no_target_event_in_complete_sources_is_not_applicable():

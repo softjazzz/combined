@@ -1203,6 +1203,9 @@ def _can_export_record_results(current_user: Optional[Dict[str, Any]]) -> bool:
 
 
 _DEMO_FULL_RESULT_ROLES = frozenset({"sync_admin", "super_admin", "developer"})
+_CONFIRMED_ISSUES_FULL_RESULT_ROLES = frozenset(
+    {"admin", "qc_manager", "qc_staff", "sync_admin", "super_admin", "developer"}
+)
 _BATCH_JOB_SUPER_ADMIN_ROLES = frozenset({"super_admin", "sync_admin"})
 _QC_SICHUAN_ADMIN_ROLES = frozenset({"admin", "super_admin", "sync_admin"})
 _QC_SICHUAN_OPERATOR_ROLES = frozenset({"admin", "qc_manager", "sync_admin", "super_admin"})
@@ -1226,6 +1229,16 @@ def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
     if current_user.get("is_demo_account") is not True:
         return False
     return not bool(_extract_user_roles(current_user).intersection(_DEMO_FULL_RESULT_ROLES))
+
+
+def _is_confirmed_issues_only_viewer(current_user: Optional[Dict[str, Any]]) -> bool:
+    """受限演示账号或纯医生账号仅看已确认问题（non_compliant）；保留授权计数与病历原文可读。"""
+    if _is_restricted_demo_account(current_user):
+        return True
+    if not isinstance(current_user, dict):
+        return False
+    roles = _extract_user_roles(current_user)
+    return "doctor" in roles and not bool(roles.intersection(_CONFIRMED_ISSUES_FULL_RESULT_ROLES))
 
 
 def _reject_restricted_demo_account(
@@ -3203,7 +3216,7 @@ async def list_workspace_batch_jobs(
             if _is_workspace_batch_job(item)
         ]
     )
-    if _is_restricted_demo_account(current_user):
+    if _is_confirmed_issues_only_viewer(current_user):
         items = [_trim_batch_job_for_demo_account(item) for item in items]
     return success_response(
         data={
@@ -3287,7 +3300,7 @@ async def get_workspace_batch_job(
             detail=exc.detail,
             headers={**(exc.headers or {}), BATCH_JOB_STATUS_HEADER: job_status},
         ) from exc
-    if _is_restricted_demo_account(current_user):
+    if _is_confirmed_issues_only_viewer(current_user):
         response_data = _trim_batch_job_for_demo_account(response_data)
     return success_response(
         data=response_data,
@@ -4575,8 +4588,28 @@ async def get_workspace_batch_job_record_identities(
         collect_records=workspace.collect_records,
         case_refs=case_refs,
     )
-    if _is_batch_job_super_admin(current_user):
-        resolved_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))
+    doctor_scope = (
+        getattr(request.state, "doctor_case_scope", None)
+        if request is not None
+        else None
+    )
+    allowed_doctor_refs = (
+        set(getattr(doctor_scope, "case_refs", ()) or ())
+        if doctor_scope is not None
+        and _is_confirmed_issues_only_viewer(current_user)
+        and not _is_restricted_demo_account(current_user)
+        else set()
+    )
+    resolved_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))
+    include_doctor_coords = bool(
+        allowed_doctor_refs
+        and resolved_refs
+        and all(
+            (ref.institute_id, ref.patient_id, ref.visit_id) in allowed_doctor_refs
+            for ref in resolved_refs
+        )
+    )
+    if _is_batch_job_super_admin(current_user) or include_doctor_coords:
         projection_key = customer_safe_projection_key()
         coords_by_record_ref = {
             keyed_ref("rec", ref.as_key(), hmac_key=projection_key): ref.as_dict()
@@ -4667,7 +4700,7 @@ async def get_workspace_batch_job_record_result(
     if str(result.get("state") or "") == "not_found":
         raise HTTPException(status_code=404, detail="该病历在当前任务中暂无可查看的已保存结果")
 
-    if _is_restricted_demo_account(current_user):
+    if _is_confirmed_issues_only_viewer(current_user):
         result = _trim_batch_job_record_result_for_demo_account(result)
 
     return success_response(

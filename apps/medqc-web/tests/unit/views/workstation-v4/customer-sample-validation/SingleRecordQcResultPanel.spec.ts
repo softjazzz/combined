@@ -1871,7 +1871,7 @@ describe('演示账号质控结果范围', () => {
   it('没有确定问题时不宣称合规或全部通过', async () => {
     await setViewer('demo', [UserRole.ADMIN])
     const wrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems.slice(1) } })
-    expect(wrapper.text()).toContain('当前没有可展示的确定问题')
+    expect(wrapper.text()).toContain('本次未发现已确认的质控问题')
     expect(wrapper.text()).not.toContain('全部通过')
   })
 })

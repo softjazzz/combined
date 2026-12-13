@@ -86,7 +86,7 @@
               <span v-if="(sec.issueCount ?? 0) > 0" class="result-tag result-tag--issues"
                 >{{ sec.issueCount }} 个问题</span
               >
-              <span v-else class="result-tag result-tag--pass">全部通过</span>
+              <span v-else class="result-tag result-tag--pass">本次未发现已确认的质控问题</span>
             </div>
             <!-- 发现的问题逐条展示 -->
             <div

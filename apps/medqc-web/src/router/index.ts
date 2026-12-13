@@ -930,7 +930,7 @@ const routes: RouteRecordRaw[] = [
         props: { entryMode: 'task' },
         meta: {
           title: '质控任务详情',
-          permission: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
+          permission: ['admin', 'qc_manager', 'qc_staff', 'doctor', 'sync_admin', 'super_admin'],
         },
       },
       {
@@ -939,7 +939,7 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/workstation/NotificationQcResult.vue'),
         meta: {
           title: '质控任务结果',
-          permission: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
+          permission: ['admin', 'qc_manager', 'qc_staff', 'doctor', 'sync_admin', 'super_admin'],
         },
       },
       {

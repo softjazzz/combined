@@ -13,6 +13,7 @@ SPECIFIC_DATA_GAPS = frozenset({
     "semantic_extraction_unresolved",
 })
 UNSUPPLIED_SOURCE_STATES = frozenset({"table_missing", "columns_missing", "not_supplied"})
+EVIDENCE_FIRST_PILOT_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
 
 
 def validate_read_contract(report):
@@ -105,6 +106,33 @@ def guard_decision(decision, source_keys, *, consumed_observations=()):
         decision.applicability is ApplicabilityState.ERROR
         or decision.evidence_state is EvidenceState.TECHNICAL_ERROR
     ):
+        return decision
+    if decision.rule_id in EVIDENCE_FIRST_PILOT_RULES:
+        if any(item.query_state.value == "error" for item in consumed_observations):
+            return replace(
+                decision,
+                applicability=ApplicabilityState.ERROR,
+                evidence_state=EvidenceState.TECHNICAL_ERROR,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="source_query_error",
+                criterion_results=(),
+                positive_document_refs=(),
+                confidence=None,
+                evaluator_version="cdm-auto-scope-v1",
+            )
+        if any(item.completeness.value == "truncated" for item in consumed_observations):
+            return replace(
+                decision,
+                applicability=ApplicabilityState.UNKNOWN,
+                evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="source_truncated",
+                criterion_results=(),
+                positive_document_refs=(),
+                affirmative_applicability=False,
+                confidence=None,
+                evaluator_version="cdm-auto-scope-v1",
+            )
         return decision
     scoped_sources = [
         (key, scope)

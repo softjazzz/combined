@@ -6,11 +6,17 @@ export interface QcResultViewer {
 }
 
 const FULL_RESULT_ROLES = new Set(['sync_admin', 'super_admin', 'developer'])
+const NON_DEMO_FULL_RESULT_ROLES = new Set(['admin', 'qc_manager', 'qc_staff'])
 
 export function canViewAllQcResults(user: QcResultViewer | null | undefined): boolean {
   if (!user) return false
-  const roles = Array.isArray(user.roles) ? user.roles : user.role ? [user.role] : []
+  const roles = (Array.isArray(user.roles) ? user.roles : user.role ? [user.role] : [])
+    .map((role) => String(role).trim().toLowerCase())
+    .filter(Boolean)
   // 内置sync_admin也带演示标记，开发权限必须优先判断。
-  if (roles.some((role) => FULL_RESULT_ROLES.has(String(role).trim().toLowerCase()))) return true
-  return user.is_demo_account === false
+  if (roles.some((role) => FULL_RESULT_ROLES.has(role))) return true
+  if (user.is_demo_account === false) {
+    return roles.some((role) => NON_DEMO_FULL_RESULT_ROLES.has(role))
+  }
+  return false
 }

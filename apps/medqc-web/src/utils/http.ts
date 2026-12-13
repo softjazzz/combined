@@ -11,7 +11,11 @@ export const http = axios.create({
 })
 
 http.interceptors.request.use((config) => {
-  const source = clinicalSourceForRequest(config.url, config.method)
+  const source = clinicalSourceForRequest(
+    config.url,
+    config.method,
+    config.params as Record<string, unknown> | undefined,
+  )
   if (source) {
     config.headers = config.headers || {}
     config.headers['X-Clinical-Source'] = source

@@ -112,7 +112,7 @@
     <div v-if="!hasVisibleResults" class="empty-state">
       {{
         confirmedResultsOnly
-          ? '当前没有可展示的确定问题'
+          ? '本次未发现已确认的质控问题'
           : viewItems.length
             ? '当前分类下没有质控结果'
             : '当前没有可展示的质控结果'
@@ -1151,7 +1151,9 @@ const conclusionCount = computed(() =>
   confirmedResultsOnly.value ? viewItems.value.length : presentation.value.counts.nonCompliant,
 )
 const conclusionHeadline = computed(() => {
-  if (conclusionCount.value === 0) return '未发现确定问题'
+  if (conclusionCount.value === 0) {
+    return confirmedResultsOnly.value ? '本次未发现已确认的质控问题' : '未发现确定问题'
+  }
   const documents = presentation.value.sectionsByTab.non_compliant
     .map((group) => group.sourceDocument)
     // 无文书归属的兜底分组名不进入结论句

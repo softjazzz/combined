@@ -1504,7 +1504,7 @@ _RULE_NOT_APPLICABLE_MESSAGES = {
         "无需按本质控点处理。",
     ),
     ("LX0609-06-04-01", "trigger_absent_complete"): (
-        "本次未发现带PL或PH标志的危急值",
+        "本次材料中未见带PL或PH标志的危急值",
         "已核对检验结果及异常标志，未触发6小时处置时限要求。",
         "无需按本质控点处理。",
     ),
@@ -3834,7 +3834,11 @@ def customer_finding_from_controlled_facts(
             source_label = {
                 "labtest_item_report": "检验结果明细",
                 "crisis_value_record": "危急值处置记录",
+                "daily_course_record": "日常病程记录",
+                "senior_course_record": "上级医师查房记录",
             }.get(str(facts.get("missing_source")), "核对资料")
+            if str(facts.get("issue") or "") == "source_truncated":
+                return f"当前{source_label}读取结果截断，暂无法核对危急值报告与对应处置记录。"
             return f"当前{source_label}未能完整读取，暂无法核对危急值报告与对应处置记录。"
         if kind == "critical_value_report_time_conflict":
             items = joined("critical_item_names") or "已标记 PL/PH 的检验项目"
@@ -3860,6 +3864,16 @@ def customer_finding_from_controlled_facts(
             isinstance(item, Mapping) and item.get("outcome") == "association_failed"
             for item in event_results
         ):
+            if rule_id == "LX0609-06-04-01":
+                event_desc = "、".join(
+                    (
+                        f"{'、'.join(str(n) for n in item.get('critical_item_names', ()) if n) or '危急值项目'}"
+                        + (f"（报告时间 {item.get('report_time')}）" if item.get("report_time") else "")
+                    )
+                    for item in event_results
+                    if isinstance(item, Mapping)
+                )
+                return f"危急值项目：{event_desc}；已检出危急值处置记录，但无法与各次危急值报告唯一对应，暂无法逐项核对 6 小时处置时限。"
             return "处置记录存在，但无法与各次危急值报告唯一对应，暂无法核对。"
         if isinstance(event_results, list) and any(
             isinstance(item, Mapping) and item.get("outcome") in {
@@ -3922,7 +3936,7 @@ def customer_finding_from_controlled_facts(
             failures = [
                 "、".join(item.get("critical_item_names", [])) + (
                     "：处置已超过报告后6小时时限。" if item.get("outcome") == "overdue"
-                    else "：报告后6小时内未找到对应处置记录。" if rule_id == "LX0609-06-04-01"
+                    else "：本次材料中未见对应处置记录。" if rule_id == "LX0609-06-04-01"
                     else "：报告后未找到对应处置记录。"
                 )
                 for item in events if item.get("outcome") in {"overdue", "unhandled"}
@@ -3937,10 +3951,33 @@ def customer_finding_from_controlled_facts(
             ]
             return "已确认问题：" + "".join(failures) + "另有" + "；".join(pending) + "，暂无法核对这些项目的报告后处置。"
         if rule_id == "LX0609-06-04-01":
+            def _fmt_interval_hours(raw_val: Any) -> str:
+                try:
+                    num = float(raw_val)
+                    return f"{num:g}"
+                except (TypeError, ValueError):
+                    return str(raw_val)
+            late_events = [
+                item for item in (event_results or ())
+                if isinstance(item, Mapping) and item.get("outcome") == "late_disposition_unconfirmed"
+            ] if isinstance(event_results, list) else []
+            if late_events:
+                hour_strs = [
+                    _fmt_interval_hours(item.get("interval_hours"))
+                    for item in late_events
+                    if item.get("interval_hours") is not None
+                ]
+                elapsed_phrase = "、".join(f"{h} 小时" for h in hour_strs) if hour_strs else "超过 6 小时"
+                return (
+                    f"危急值项目：{items}；报告时间：{reports}；处置时间：{dispositions}；"
+                    f"已见处置距报告 {elapsed_phrase}，首次有效处置时间未确认；"
+                    "本次材料中未见 6 小时内的处置记录，请复核。"
+                )
             intervals = joined("actual_interval_hours")
             if dispositions and intervals:
-                return f"危急值项目：{items}；报告时间：{reports}；处置时间：{dispositions}；实际间隔 {intervals} 小时，规定时限 6 小时。"
-            return f"危急值项目：{items}；报告时间：{reports}；未找到 6 小时内的危急值处置记录。"
+                fmt_intervals = "、".join(_fmt_interval_hours(v) for v in facts.get("actual_interval_hours", ()))
+                return f"危急值项目：{items}；报告时间：{reports}；处置时间：{dispositions}；实际间隔 {fmt_intervals} 小时，规定时限 6 小时。"
+            return f"危急值项目：{items}；报告时间：{reports}；本次材料中未见对应处置记录。"
         if dispositions:
             return f"危急值项目：{items}；报告后已找到危急值处置记录（{dispositions}）。"
         return f"危急值项目：{items}；报告时间：{reports}；未找到报告后的危急值处置记录。"
@@ -5055,6 +5092,186 @@ def preop_summary_customer_message(
     )
 
 
+def _format_exam_060103_item(item: Mapping[str, Any]) -> str:
+    name = str(item.get("event_name") or "CT/MRI检查").strip()
+    issue = str(item.get("issue_kind") or "")
+    result_text = str(item.get("report_result") or "").strip()
+    report_time = str(item.get("report_time") or "").strip()
+    order_status = str(item.get("order_status") or "").strip()
+    time_part = f"，报告时间 {report_time}" if report_time else ""
+    if issue == "report_present":
+        return f"{name}：已见正式报告" + (f"（检查结果：{result_text}{time_part}）" if result_text else f"（已审核发布{time_part}）")
+    if issue == "report_missing":
+        return f"{name} 未匹配到对应报告（已执行检查，本次材料中未见对应的{name}报告）"
+    if issue == "execution_unconfirmed":
+        if order_status:
+            return f"{name} 医嘱未匹配到对应报告（医嘱状态为“{order_status}”，尚不能确认是否已完成检查，本次材料中未见对应的{name}报告）"
+        return f"{name} 医嘱未匹配到对应报告（检查是否已执行尚待确认，本次材料中未见对应的{name}报告）"
+    if issue == "report_content_unavailable":
+        return f"{name}：已有报告记录但尚无有效正式报告正文"
+    if issue == "association_unresolved":
+        return f"{name}：存在关联歧义，需复核" + (f"（候选报告结果：{result_text}{time_part}）" if result_text else "")
+    if issue == "no_performed_event":
+        return f"{name}：已取消或未实施，无需报告"
+    return f"{name}：状态待核"
+
+
+def _format_non_target_060103_item(item: Mapping[str, Any]) -> str:
+    name = str(item.get("exam_name") or "非CT/MRI检查").strip()
+    status_label = "正式报告" if item.get("report_status") == "formal_report" else "报告待完善"
+    result_text = str(item.get("report_result") or "").strip()
+    report_time = str(item.get("report_time") or "").strip()
+    time_part = f"，报告时间 {report_time}" if report_time else ""
+    res_part = f"，结果：{result_text}" if result_text else ""
+    return f"{name}（{status_label}{res_part}{time_part}，非CT/MRI检查，未与CT/MRI医嘱配对）"
+
+
+def _ct_mri_report_completeness_customer_message(
+    *,
+    status: str,
+    facts: Mapping[str, Any],
+) -> tuple[str, str, str] | None:
+    event_count = facts.get("event_count")
+    if type(event_count) is not int or event_count < 0:
+        return None
+    event_results = [
+        item for item in facts.get("event_results", ())
+        if isinstance(item, Mapping)
+    ]
+    target_items = [
+        item for item in event_results
+        if item.get("issue_kind") != "source_scope_incomplete"
+    ]
+    present_items = [
+        item for item in target_items
+        if item.get("event_status") == "compliant"
+        and item.get("issue_kind") == "report_present"
+    ]
+    missing_items = [
+        item for item in target_items
+        if item.get("issue_kind") in {"report_missing", "execution_unconfirmed", "report_content_unavailable"}
+    ]
+    ambig_items = [
+        item for item in target_items
+        if item.get("issue_kind") == "association_unresolved"
+    ]
+    active_items = [
+        item for item in target_items
+        if item.get("issue_kind") != "no_performed_event"
+    ]
+    non_target_items = [
+        item for item in (facts.get("non_target_reports") or ())
+        if isinstance(item, Mapping)
+    ]
+    scope_gap_kind = str(facts.get("scope_gap_kind") or "")
+    review_scope_complete = facts.get("review_scope_complete") is True
+
+    detail_lines: list[str] = [
+        f"{idx}. {_format_exam_060103_item(item)}"
+        for idx, item in enumerate(active_items, 1)
+    ]
+    for nt in non_target_items:
+        detail_lines.append(f"另见非CT/MRI检查报告：{_format_non_target_060103_item(nt)}")
+
+    if status == "compliant":
+        checked = len(present_items) or event_count
+        if checked == 1 and present_items:
+            item0 = present_items[0]
+            name = str(item0.get("event_name") or "CT/MRI检查").strip()
+            res = str(item0.get("report_result") or "").strip()
+            findings = f"已核对 1 次{name}，已找到可读取的对应正式报告" + (f"（检查结果：{res}）" if res else "") + "。"
+        else:
+            findings = f"已核对{checked}次CT/MRI检查，均找到可读取的对应报告。"
+        evidence = (
+            "逐项核对结果：\n" + "\n".join(detail_lines)
+            if detail_lines
+            else "系统已按本次住院的业务键逐次关联检查主记录与正式报告。"
+        )
+        return findings, evidence, ""
+
+    if status == "not_applicable":
+        if non_target_items:
+            nt_desc = "；".join(_format_non_target_060103_item(nt) for nt in non_target_items)
+            findings = f"本次材料中未见需要核对报告完整性的CT/MRI检查事件；另见非目标检查报告：{nt_desc}。"
+        else:
+            findings = "本次材料中未见需要核对报告完整性的CT/MRI检查事件。"
+        evidence = "检查医嘱、检查主记录及检查报告本次均已读取，未见已实施的CT/MRI检查。"
+        if detail_lines:
+            evidence += "\n" + "\n".join(detail_lines)
+        return findings, evidence, ""
+
+    if status == "data_gap":
+        if scope_gap_kind in {"report_source_truncated", "exam_master_truncated", "order_source_truncated"}:
+            prefix = f"本次材料中已见 {len(present_items)} 份CT/MRI正式报告；" if present_items else ""
+            findings = prefix + "因相关检查资料本次读取结果截断，当前无法完整确认CT/MRI检查报告是否齐全。"
+        elif ambig_items:
+            ambig_names = "、".join(str(it.get("event_name") or "CT/MRI检查") for it in ambig_items)
+            if present_items:
+                present_desc = "、".join(
+                    f"{it.get('event_name') or 'CT/MRI检查'}"
+                    + (f"（{it.get('report_result')}）" if it.get("report_result") else "")
+                    for it in present_items
+                )
+                findings = f"共核对 {len(active_items)} 项CT/MRI检查：已见 {len(present_items)} 份对应正式报告（{present_desc}），但 {ambig_names} 存在关联歧义，需复核。"
+            else:
+                findings = f"共核对 {len(active_items)} 项CT/MRI检查：{ambig_names} 存在关联歧义（业务键或医嘱对应不唯一），需复核。"
+        elif len(active_items) >= 2 and present_items and missing_items:
+            present_desc = "、".join(
+                f"{it.get('event_name') or 'CT/MRI检查'}"
+                + (f"（{it.get('report_result')}）" if it.get("report_result") else "")
+                for it in present_items
+            )
+            unmatched_names = "、".join(str(it.get("event_name") or "CT/MRI检查") for it in missing_items)
+            findings = f"共核对 {len(active_items)} 项CT/MRI检查：已见 {len(present_items)} 份正式报告（{present_desc}），{len(missing_items)} 项未匹配到对应正式报告（{unmatched_names}）。"
+            if not review_scope_complete and scope_gap_kind in {"exam_master_missing", "exam_master_unconfirmed"}:
+                findings += "另检查主记录（exam_master）缺失或未确认，整次住院是否还有其他CT/MRI检查无法确认。"
+        elif present_items and not missing_items and not ambig_items:
+            if len(present_items) == 1:
+                item0 = present_items[0]
+                ename = str(item0.get("event_name") or "CT/MRI").strip()
+                eres = str(item0.get("report_result") or "").strip()
+                findings = (
+                    f"本次材料中已见 1 份{ename}正式报告"
+                    + (f"（检查结果：{eres}）" if eres else "")
+                    + "，但检查主记录（exam_master）缺失或未确认，整次住院是否还有其他CT/MRI检查无法确认。"
+                )
+            else:
+                names_desc = "、".join(
+                    f"{it.get('event_name') or 'CT/MRI检查'}"
+                    + (f"（{it.get('report_result')}）" if it.get("report_result") else "")
+                    for it in present_items
+                )
+                findings = f"本次材料中已见 {len(present_items)} 份CT/MRI正式报告（{names_desc}），但检查主记录（exam_master）缺失或未确认，整次住院是否还有其他CT/MRI检查无法确认。"
+        elif missing_items:
+            unmatched_desc = "；".join(_format_exam_060103_item(it) for it in missing_items)
+            if non_target_items:
+                nt_desc = "；".join(_format_non_target_060103_item(nt) for nt in non_target_items)
+                findings = f"{unmatched_desc}；另见非目标检查报告：{nt_desc}。"
+            else:
+                findings = f"{unmatched_desc}。"
+            if not review_scope_complete and scope_gap_kind in {"exam_master_missing", "exam_master_unconfirmed"}:
+                findings += "（检查主记录缺失或未确认，整次住院检查范围尚不能完全确认。）"
+        elif scope_gap_kind == "exam_master_missing":
+            if non_target_items:
+                nt_desc = "；".join(_format_non_target_060103_item(nt) for nt in non_target_items)
+                findings = f"检查主记录（exam_master）缺失或不可用，本次材料中未见CT/MRI检查医嘱或正式报告，整次住院是否还有其他CT/MRI检查无法确认；另见非目标检查报告：{nt_desc}。"
+            else:
+                findings = "检查主记录（exam_master）缺失或不可用，本次材料中未见CT/MRI检查医嘱或正式报告，整次住院是否还有其他CT/MRI检查无法确认。"
+        elif scope_gap_kind == "report_source_unavailable":
+            findings = "检查报告来源不可用，当前无法核对CT/MRI检查报告是否齐全。"
+        else:
+            findings = "当前无法完整确认CT/MRI检查报告是否齐全。"
+
+        if detail_lines:
+            evidence = "逐项核对明细：\n" + "\n".join(detail_lines) + "\n说明：资料缺口不等同于临床漏报告；检查主记录缺失或未确认时不能确认整次住院所有报告齐全。"
+        else:
+            evidence = "已核对当前可读取的检查资料，但存在检查主记录缺失、报告来源不可用或读取范围缺口；这不等同于临床漏报告。"
+        suggestion = "请核对源系统报告、检查主记录（exam_master）及业务键，资料完整后重新质控；不得据此补写未核实的报告。"
+        return findings, evidence, suggestion
+
+    return None
+
+
 def handbook_customer_message(
     *,
     rule_id: str,
@@ -5067,6 +5284,11 @@ def handbook_customer_message(
         return None
     normalized_rule_id = str(rule_id or "").strip().upper()
     normalized_status = str(status or "").strip().lower()
+    if normalized_rule_id == "LX0609-06-01-03":
+        return _ct_mri_report_completeness_customer_message(
+            status=normalized_status,
+            facts=facts,
+        )
     if normalized_rule_id == "LX0609-06-01-01":
         count = facts.get("event_count")
         if type(count) is not int or facts.get("verification_kind") != "ct_order_course_review":
@@ -5458,6 +5680,38 @@ def render_luxian_0609_customer_result(
             if rule_gap is not None:
                 rule_finding, evidence, suggestion = rule_gap
                 findings = f"{findings}；{rule_finding}"
+        elif decision.rule_id == "LX0609-06-04-01":
+            controlled_finding = customer_finding_from_controlled_facts(
+                rule_id=decision.rule_id,
+                facts=safe_customer_display_facts,
+                status=status,
+            )
+            if decision.reason_code == "linkage_unresolved":
+                findings = controlled_finding or "已检出超出 6 小时的危急值处置记录，首次有效处置时间未确认，本次材料中未见 6 小时内的处置记录，请复核。"
+                evidence = "已核对危急值报告及本次材料中的处置记录；已检出超出 6 小时的处置记录，但未见明确首次有效处置声明，且本次材料中未见 6 小时内的处置记录，暂不判定为超时处置。"
+                suggestion = "请复核危急值首次有效处置时间及 6 小时内处置记录；确认后重新评估。"
+            elif decision.reason_code == "source_empty":
+                findings = controlled_finding or "本次材料中未见对应处置记录。"
+                evidence = "已核对带 PL/PH 标志的危急值报告与处置记录及病程相关记录，本次材料中未见对应处置记录，暂不直接判定为未处置。"
+                suggestion = "请复核实际危急值处置情况及对应记录是否完整归档后重新评估；请勿据此直接判定超时未处置。"
+            elif decision.reason_code == "association_failed":
+                findings = controlled_finding or "已检出危急值处置记录，但无法与各次危急值报告唯一对应，暂无法逐项核对 6 小时处置时限。"
+                evidence = "已读取多条危急值报告与处置记录，但缺乏唯一对应标识或明确项目指向，暂无法将处置记录唯一归属至具体危急值项目。"
+                suggestion = "请核对并补充各次危急值报告与处置记录的对应关联信息后重新评估。"
+            elif decision.reason_code == "source_truncated":
+                findings = controlled_finding or "当前危急值处置相关材料读取结果截断，暂无法完整核对 6 小时处置时限。"
+                evidence = "本次材料读取结果存在截断，未基于不完整结果作出临床结论。"
+                suggestion = "请排查或缩小单次读取范围以获取完整记录后重新质控。"
+            elif decision.reason_code == "source_unavailable":
+                findings = controlled_finding or "当前危急值核对材料未能完整读取，暂无法核对危急值报告与对应处置记录。"
+                evidence = "部分危急值核对材料不可用或关键报告字段存在缺失/冲突，暂无法完成 6 小时时限核对。"
+                suggestion = "请核对相关检验报告或处置记录字段后重新质控。"
+            elif controlled_finding:
+                findings = controlled_finding
+                evidence = controlled_finding
+                suggestion = "请核对相关危急值报告时间、处置记录时间及关联关系后重新评估。"
+            elif rule_gap is not None:
+                findings, evidence, suggestion = rule_gap
         elif rule_gap is not None:
             findings, evidence, suggestion = rule_gap
         else:
@@ -5543,6 +5797,16 @@ def render_luxian_0609_customer_result(
             elif failure_kind == "surgeon_not_in_preop_discussion":
                 findings = "已找到同台术前讨论记录，但术者未参加"
                 evidence = "已确认实施手术并找到同台术前讨论记录，核实同台文书未见以紧急抢救生命为目的的依据，但术者未在讨论参加人员中。"
+        if decision.rule_id == "LX0609-06-04-01":
+            controlled_finding = customer_finding_from_controlled_facts(
+                rule_id=decision.rule_id,
+                facts=safe_customer_display_facts,
+                status=status,
+            )
+            if controlled_finding:
+                findings = controlled_finding
+                evidence = "已核对带 PL/PH 标志的危急值报告及明确首次有效处置时间，实际处置间隔超过 6 小时时限。"
+                suggestion = "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
         if decision.rule_id == "LX0609-01-01-02":
             findings = _lx018_criterion_finding(decision.criterion_results) or findings
             evidence = "已分别核对主诉字数及主诉与入院第一诊断的诊断指向。"
@@ -5552,6 +5816,15 @@ def render_luxian_0609_customer_result(
             rule_id=decision.rule_id, reason_code=decision.reason_code,
             facts=safe_customer_display_facts,
         )
+    elif decision.final_state is CustomerFinalState.TECHNICAL_ERROR:
+        if decision.rule_id == "LX0609-06-01-03" and decision.reason_code == "source_query_error":
+            findings = "CT/MRI 检查相关数据源本次读取失败，暂无法完成报告完整性核对。"
+            evidence = "本次执行中检查主记录、检查报告或检查医嘱查询发生异常，未形成临床结论。"
+            suggestion = "请排查数据源查询故障后重新质控。"
+        elif decision.rule_id == "LX0609-06-04-01" and decision.reason_code == "source_query_error":
+            findings = "危急值处置相关数据源本次读取失败，暂无法完成 6 小时处置时限核对。"
+            evidence = "本次执行中检验结果明细、危急值处置记录或病程记录查询发生异常，未形成临床结论。"
+            suggestion = "请排查数据源查询故障后重新质控。"
     elif decision.final_state is CustomerFinalState.EVALUATION_UNKNOWN:
         findings, evidence, suggestion = _RULE_UNCERTAIN_MESSAGES.get(
             decision.rule_id,
@@ -5646,6 +5919,13 @@ def render_luxian_0609_customer_result(
                 ("LX0609-07-01-03", "source_readiness_unproven"),
                 ("LX0609-04-01-01", "source_readiness_unproven"),
                 ("LX0609-07-01-03", "candidate_scope_incomplete"),
+                ("LX0609-06-04-01", "linkage_unresolved"),
+                ("LX0609-06-04-01", "source_empty"),
+                ("LX0609-06-04-01", "association_failed"),
+                ("LX0609-06-04-01", "source_unavailable"),
+                ("LX0609-06-04-01", "source_truncated"),
+                ("LX0609-06-04-01", "authoritative_time_missing"),
+                ("LX0609-06-04-01", "authoritative_time_conflict"),
             }
         )
     ):

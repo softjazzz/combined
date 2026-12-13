@@ -151,7 +151,13 @@
             v-else
             class="preview-conclusion__note"
           >
-            {{ previewIssueCount ? '请逐项复核确定问题' : '未发现确定问题' }}
+            {{
+              previewIssueCount
+                ? '请逐项复核确定问题'
+                : confirmedResultsOnly
+                  ? '本次未发现已确认的质控问题'
+                  : '未发现确定问题'
+            }}
           </p>
         </section>
         <div class="status-tabs">
@@ -176,7 +182,7 @@
             v-if="!filteredItems.length"
             class="preview-state"
           >
-            {{ confirmedResultsOnly ? '当前没有可展示的确定问题' : '该状态暂无质控项' }}
+            {{ confirmedResultsOnly ? '本次未发现已确认的质控问题' : '该状态暂无质控项' }}
           </p>
           <article
             v-for="item in filteredItems.slice(0, 3)"

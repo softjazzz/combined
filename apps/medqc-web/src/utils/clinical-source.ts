@@ -35,12 +35,19 @@ const FALLBACK_AWARE_CLINICAL_API_RE =
   /^\/api\/v1\/(?:workstation|frontpage-qc|quality-reports|core-system-reports|custom-qc\/workspace)(?:\/|\?|$)/u
 
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */
-export function clinicalSourceForRequest(url?: string, method = 'GET'): string | undefined {
+export function clinicalSourceForRequest(
+  url?: string,
+  method = 'GET',
+  params?: Record<string, unknown>,
+): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
   const isOrdinaryClinicalPath = ORDINARY_CLINICAL_API_RE.test(url)
   const isFallbackAwareClinicalPath = FALLBACK_AWARE_CLINICAL_API_RE.test(url)
   if (!isOrdinaryClinicalPath && !isFallbackAwareClinicalPath) return undefined
   const request = new URL(url, window.location.origin)
+  const hasJobIdParam = Boolean(
+    params && typeof params === 'object' && String(params.job_id ?? '').trim(),
+  )
   if (isOrdinaryClinicalPath) {
     if (
       method.toUpperCase() === 'GET' &&
@@ -51,7 +58,11 @@ export function clinicalSourceForRequest(url?: string, method = 'GET'): string |
     ) {
       return undefined
     }
-    if (request.pathname.includes('/workspace/batch-jobs/') || request.searchParams.has('job_id')) {
+    if (
+      request.pathname.includes('/workspace/batch-jobs/') ||
+      request.searchParams.has('job_id') ||
+      hasJobIdParam
+    ) {
       return undefined
     }
   }

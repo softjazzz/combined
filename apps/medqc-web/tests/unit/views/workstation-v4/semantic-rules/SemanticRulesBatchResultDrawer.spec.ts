@@ -2086,7 +2086,8 @@ describe('演示账号的批量结果', () => {
     // 非空顶层是当前权威结果；过滤为零不能回退到嵌套的过期确定问题。
     await wrapper.setProps({ batchJobDetail: { ...props.batchJobDetail, items: mixed.filter((item) => item.status !== 'non_compliant'), rule_results: [{ id: 'stale', rule_code: 'LX0609-01-01-01', rule_name: '过期结果', status: 'completed', items: [mixed[0]] }] } })
     expect(wrapper.text()).not.toContain('only-non_compliant')
-    expect(wrapper.text()).toContain('当前没有可展示的确定问题')
+    expect(wrapper.text()).toContain('本次未发现已确认的质控问题')
+    expect(wrapper.text()).not.toContain('全部通过')
     await wrapper.setProps({ batchJobDetail: props.batchJobDetail })
     // 只改变账号，原任务数据未被修改；开发账号恢复完整视图。
     vi.spyOn(ApiService, 'updateProfile').mockResolvedValue({ success: true, data: { id: 'dev', roles: ['sync_admin'], is_demo_account: true } })

@@ -27,8 +27,10 @@ from ..extended_document_critical_value import (
     CriticalValueOutcome,
     effective_disposition_elapsed_seconds,
     evaluate_critical_value_rules,
+    extract_explicit_first_disposition,
     select_critical_value_fact_refs,
 )
+from ..source_manifest import QueryStatus
 from .family_runtime import (
     ExtendedDocumentFamilyOutcome,
     SourceRowsCache,
@@ -106,7 +108,8 @@ _CRITICAL_VALUE_HANDLING_ACTION_PATTERN = re.compile(
     r"加强.{0,6}(?:治疗|抗感染|气道管理)|抗感染|予以|给予|加用|改用|换用|停用|"
     r"维持目前|继续(?:当前|目前|无创|加强|合血|预约|动态|密切|观察|治疗|利尿)|"
     r"(?:与|向)(?:患者)?(?:及其)?家属沟通|请.{0,8}会诊|联系输血科|"
-    r"(?:经|已予|已|积极|紧急|及时)(?:处理|处置)"
+    r"(?:经|已予|已|积极|紧急|及时)(?:处理|处置)|"
+    r"首次(?:危急值)?(?:有效)?(?:处置|处理)"
 )
 _CRITICAL_VALUE_CLOCK_PATTERN = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
 _CRITICAL_VALUE_NON_LAB_UNIT_PATTERN = re.compile(
@@ -285,13 +288,51 @@ def _critical_value_item_from_row(row: Mapping[str, Any]) -> CriticalValueItem:
     )
 
 
+def _lab_event_key_aliases(
+    lab_item_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, str]:
+    """为同一检验报告的不同主键（report_id / test_id）建立唯一映射，避免双键并存时误判关联失败。"""
+
+    field_to_events: dict[str, set[str]] = {}
+    for row in lab_item_rows:
+        canonical = _critical_value_event_key("labtest_item_report", row)
+        if canonical is None:
+            continue
+        for field in ("report_id", "test_id", "document_id"):
+            value = _clean(row.get(field))
+            if value:
+                field_to_events.setdefault(f"{field}:{value}", set()).add(canonical)
+    return {
+        alias: next(iter(canonicals))
+        for alias, canonicals in field_to_events.items()
+        if len(canonicals) == 1
+    }
+
+
 def _critical_value_disposition_from_row(
     row: Mapping[str, Any],
+    *,
+    lab_key_aliases: Mapping[str, str] | None = None,
 ) -> CriticalValueDisposition | None:
-    disposition_time = _row_time(row)
+    disposition_time, is_first_disposition, _ = extract_explicit_first_disposition(
+        row, _row_time(row)
+    )
+    resolved_key: str | None = None
+    if lab_key_aliases:
+        for field in ("report_id", "test_id"):
+            value = _clean(row.get(field))
+            if not value:
+                continue
+            candidate = f"{field}:{value}"
+            if candidate in lab_key_aliases:
+                resolved_key = lab_key_aliases[candidate]
+                break
+    if resolved_key is None:
+        resolved_key = _critical_value_event_key("crisis_value_record", row)
     return CriticalValueDisposition(
         disposition_time=disposition_time,
-        event_key=_critical_value_event_key("crisis_value_record", row),
+        event_key=resolved_key,
+        is_first_disposition=is_first_disposition,
     )
 
 
@@ -836,9 +877,11 @@ def _course_critical_value_disposition_refs(
     conflicting_keys = {key for key, times in times_by_key.items() if len(times) > 1}
 
     single_event = len(grouped) == 1
-    parsed_courses: list[tuple[str, str, datetime, str, str, str, bool]] = []
+    parsed_courses: list[tuple[str, str, datetime, str, str, str, bool, bool]] = []
     for source_key, reference, row in course_ref_rows:
-        disposition_time = _row_time(row)
+        disposition_time, is_first_disposition, _ = extract_explicit_first_disposition(
+            row, _row_time(row)
+        )
         if disposition_time is None:
             continue
         title = _clean(row.get("document_title"))
@@ -854,7 +897,7 @@ def _course_critical_value_disposition_refs(
         )
         normalized_body = _normalize_critical_value_number_text(body)
         parsed_courses.append(
-            (source_key, reference, disposition_time, title, normalized_body, normalized_body.lower(), is_crisis_doc)
+            (source_key, reference, disposition_time, title, normalized_body, normalized_body.lower(), is_crisis_doc, is_first_disposition)
         )
     if not parsed_courses:
         return ()
@@ -863,7 +906,7 @@ def _course_critical_value_disposition_refs(
     event_tokens: dict[tuple[str | None, datetime], frozenset[str]] = {}
     candidates_by_course: dict[
         int,
-        list[tuple[tuple[str | None, datetime], str, str, datetime, float, float, bool, bool, bool]],
+        list[tuple[tuple[str | None, datetime], str, str, datetime, float, float, bool, bool, bool, bool]],
     ] = {}
     for (event_key, report_time), pairs in grouped.items():
         if event_key is not None and event_key in conflicting_keys:
@@ -886,6 +929,7 @@ def _course_critical_value_disposition_refs(
             body,
             lower_body,
             is_crisis_doc,
+            is_first_disposition,
         ) in enumerate(parsed_courses):
             delta_seconds = effective_disposition_elapsed_seconds(disposition_time, report_time)
             if delta_seconds is None:
@@ -902,13 +946,14 @@ def _course_critical_value_disposition_refs(
                 if tokens
             )
             if is_crisis_doc:
-                # 专用《危急值处理记录/危急值记录》放宽至报告后24h以便 06-04-01 准确判超时、06-04-02 判已处置；
+                # 专用《危急值处理记录/危急值记录》放宽至报告后24h（显式首次处置不限24h）
+                # 以便 06-04-01 准确识别迟处置线索或确认超时、06-04-02 判已处置；
                 # 必须匹配项目关键词（或单事件6h内专用危急值标题且非血培养等无关项目）。
-                if delta_hours > 24.0:
+                if delta_hours > 24.0 and not is_first_disposition:
                     continue
                 generic_single_crisis_title = (
                     single_event
-                    and delta_hours <= 6.0
+                    and (delta_hours <= 6.0 or is_first_disposition)
                     and bool(_CRITICAL_VALUE_TITLE_PATTERN.search(title))
                     and "血培养" not in body
                 )
@@ -916,8 +961,8 @@ def _course_critical_value_disposition_refs(
                     continue
             else:
                 generic_single_crisis_title = False
-                # 普通日常病程/上级查房严格限定 6h 内，且必须同时命中项目关键词 + 实测危急值 + 明确临床处置动作。
-                if delta_hours > 6.0:
+                # 普通日常病程/上级查房严格限定 6h 内（显式首次处置除外），且必须同时命中项目关键词 + 实测危急值 + 明确临床处置动作。
+                if delta_hours > 6.0 and not is_first_disposition:
                     continue
                 if not (item_hit and value_hit):
                     continue
@@ -936,7 +981,7 @@ def _course_critical_value_disposition_refs(
                 continue
             clock_hit = _text_mentions_critical_report_clock(body, report_time)
             candidates_by_course.setdefault(course_index, []).append(
-                (event_id, source_key, reference, disposition_time, delta_seconds, delta_hours, is_crisis_doc, value_hit, clock_hit)
+                (event_id, source_key, reference, disposition_time, delta_seconds, delta_hours, is_crisis_doc, value_hit, clock_hit, is_first_disposition)
             )
 
     matched_refs: list[tuple[str, str, CriticalValueDisposition]] = []
@@ -951,7 +996,7 @@ def _course_critical_value_disposition_refs(
             cands = [cand for cand in cands if cand[5] <= 6.0 or cand[7]]
         # 同一病程若仍命中多个同项目危急值事件，仅当两事件实测值互不相交且均命中数值时允许同记；
         # 否则（均未写数值或同数值重复报告）按报告时刻精确归属，无时刻则仅归属最近一次报告，严禁一条病程双计两事件。
-        kept: list[tuple[tuple[str | None, datetime], str, str, datetime, float, float, bool, bool, bool]] = []
+        kept: list[tuple[tuple[str | None, datetime], str, str, datetime, float, float, bool, bool, bool, bool]] = []
         used = [False] * len(cands)
         for index in range(len(cands)):
             if used[index]:
@@ -987,7 +1032,7 @@ def _course_critical_value_disposition_refs(
                 clock_group = [member for member in group if member[8]]
                 pool = clock_group if clock_group else group
                 kept.append(min(pool, key=lambda member: member[4]))
-        for event_id, source_key, reference, disposition_time, *_ in kept:
+        for event_id, source_key, reference, disposition_time, *_rest, is_first_disposition in kept:
             event_key, _report_time = event_id
             dedupe_key = (event_key, disposition_time, reference)
             if dedupe_key not in seen:
@@ -999,6 +1044,7 @@ def _course_critical_value_disposition_refs(
                         CriticalValueDisposition(
                             disposition_time=disposition_time,
                             event_key=event_key,
+                            is_first_disposition=is_first_disposition,
                         ),
                     )
                 )
@@ -1051,6 +1097,7 @@ def _critical_value_document_refs(
     master_rows = rows("labtest_master")
     daily_course_rows = rows("daily_course_record")
     senior_course_rows = rows("senior_course_record")
+    lab_key_aliases = _lab_event_key_aliases(tuple(row for _ref, row in item_rows))
     selected_refs = select_critical_value_fact_refs(
         outcome=outcome,
         item_refs=tuple(
@@ -1061,7 +1108,9 @@ def _critical_value_document_refs(
             *tuple(
                 (reference, disposition)
                 for reference, row in disposition_rows
-                for disposition in (_critical_value_disposition_from_row(row),)
+                for disposition in (
+                    _critical_value_disposition_from_row(row, lab_key_aliases=lab_key_aliases),
+                )
                 if disposition is not None
             ),
             *tuple(
@@ -1117,6 +1166,14 @@ def execute_critical_value_family(
         else (None, None, None)
     )
 
+    observation_by_source = {
+        obs.source_key: obs for obs in evidence_snapshot.observations
+    }
+
+    def _query_errored(source_key: str) -> bool:
+        obs = observation_by_source.get(source_key)
+        return obs is not None and obs.query_state is QueryStatus.ERROR
+
     crisis_rows, crisis_error = _source_rows(
         evidence_materials, "crisis_value_record", cache=source_cache
     )
@@ -1127,14 +1184,22 @@ def execute_critical_value_family(
         evidence_materials, "labtest_master", cache=source_cache
     )
 
+    lab_key_aliases = _lab_event_key_aliases(lab_item_rows)
     crisis_dispositions = tuple(
         disposition
         for row in crisis_rows
-        for disposition in (_critical_value_disposition_from_row(row),)
+        for disposition in (
+            _critical_value_disposition_from_row(row, lab_key_aliases=lab_key_aliases),
+        )
         if disposition is not None
     )
     course_crisis_ref_rows: list[tuple[str, str, Mapping[str, Any]]] = []
+    course_query_errors: list[str] = []
+    course_truncated_sources: list[str] = []
     for course_source_key in ("daily_course_record", "senior_course_record"):
+        if _query_errored(course_source_key):
+            course_query_errors.append(course_source_key)
+            continue
         try:
             course_crisis_ref_rows.extend(
                 (course_source_key, reference, dict(row))
@@ -1142,7 +1207,9 @@ def execute_critical_value_family(
                     course_source_key, snapshot=evidence_snapshot
                 )
             )
-        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        except EvidenceMaterialTruncated:
+            course_truncated_sources.append(course_source_key)
+        except EvidenceMaterialUnavailable:
             continue
     course_crisis_matches = _course_critical_value_disposition_refs(
         lab_item_rows=lab_item_rows,
@@ -1190,20 +1257,85 @@ def execute_critical_value_family(
             outcome.reason_code == "evaluation_window_not_mature"
             and bool(lab_master_error)
         )
-        if blocked_pending_window:
-            outcome = replace(
-                outcome,
-                final_state="data_gap",
-                reason_code=lab_master_error,
+        error_source_keys: tuple[str, ...] = ()
+        if _query_errored("labtest_item_report"):
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id,
+                final_state="technical_error",
+                reason_code="source_query_error",
                 display_facts=None,
             )
+            error_source_keys = ("labtest_item_report",)
+        elif (
+            _query_errored("crisis_value_record")
+            and outcome.final_state not in {"compliant", "not_applicable"}
+        ):
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id,
+                final_state="technical_error",
+                reason_code="source_query_error",
+                display_facts=None,
+            )
+            error_source_keys = ("crisis_value_record",)
+        elif (
+            rule_id == "LX0609-06-04-01"
+            and course_query_errors
+            and outcome.final_state not in {"compliant", "not_applicable"}
+            and outcome.reason_code != "threshold_exceeded"
+        ):
+            error_course_key = course_query_errors[0]
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id,
+                final_state="technical_error",
+                reason_code="source_query_error",
+                display_facts=None,
+            )
+            error_source_keys = (error_course_key,)
+        elif blocked_pending_window:
+            if _query_errored("labtest_master"):
+                outcome = CriticalValueOutcome(
+                    rule_id=rule_id,
+                    final_state="technical_error",
+                    reason_code="source_query_error",
+                    display_facts=None,
+                )
+            else:
+                outcome = replace(
+                    outcome,
+                    final_state="data_gap",
+                    reason_code=lab_master_error,
+                    display_facts=None,
+                )
+            error_source_keys = ("labtest_master",)
+        elif (
+            rule_id == "LX0609-06-04-01"
+            and course_truncated_sources
+            and outcome.final_state == "data_gap"
+            and outcome.reason_code in {"source_empty", "linkage_unresolved"}
+        ):
+            truncated_key = course_truncated_sources[0]
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id,
+                final_state="data_gap",
+                reason_code="source_truncated",
+                display_facts={
+                    "failure_kind": "critical_value_source_unavailable",
+                    "missing_source": truncated_key,
+                    "issue": "source_truncated",
+                },
+            )
+            error_source_keys = (truncated_key,)
         if outcome.display_facts is not None:
             display.append((rule_id, outcome.display_facts))
-        document_refs = _critical_value_document_refs(
-            snapshot=evidence_snapshot,
-            materials=evidence_materials,
-            outcome=outcome,
-            course_disposition_refs=course_crisis_disposition_refs,
+        document_refs = (
+            ()
+            if outcome.final_state == "technical_error"
+            else _critical_value_document_refs(
+                snapshot=evidence_snapshot,
+                materials=evidence_materials,
+                outcome=outcome,
+                course_disposition_refs=course_crisis_disposition_refs,
+            )
         )
         horizon_refs = (
             _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
@@ -1220,8 +1352,8 @@ def execute_critical_value_family(
                 # 完整资料已读取但确无任何检验明细时，不适用结论仍需一个
                 # snapshot 级负向证据；它不会被投影为客户文书。
                 source_keys=(
-                    ("labtest_master",)
-                    if blocked_pending_window
+                    error_source_keys
+                    if error_source_keys
                     else ("labtest_item_report",)
                     if not document_refs and outcome.final_state == "not_applicable"
                     else ()

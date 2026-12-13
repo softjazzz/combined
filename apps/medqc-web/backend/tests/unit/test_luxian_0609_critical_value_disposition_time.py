@@ -86,9 +86,9 @@ async def test_documented_disposition_time_gap_survives_delivery(time, reason):
 @pytest.mark.parametrize(
     "times,expected",
     [
-        ([], ("non_compliant", "non_compliant")),
+        ([], ("data_gap", "non_compliant")),
         (["2026-06-01 16:00:00"], ("compliant", "compliant")),
-        (["2026-06-01 21:00:00"], ("non_compliant", "compliant")),
+        (["2026-06-01 21:00:00"], ("data_gap", "compliant")),
         ([None, "2026-06-01 16:00:00"], ("compliant", "compliant")),
         ([None, "2026-06-01 21:00:00"], ("data_gap", "compliant")),
     ],
@@ -254,7 +254,7 @@ def test_d2_pure_function_table_cases_preserve_confirmed_overdue():
     )
 
     item_a = _d2_item("血钾A", "PH", datetime(2026, 7, 15, 8, 0), "KA")
-    disp_a = CriticalValueDisposition(datetime(2026, 7, 15, 20, 0), "KA")
+    disp_a = CriticalValueDisposition(datetime(2026, 7, 15, 20, 0), "KA", is_first_disposition=True)
     item_b = _d2_item("血钠B", "PL", datetime(2026, 7, 15, 9, 0), "KB")
 
     # 1. 只有 A：确认超时
@@ -497,7 +497,7 @@ async def test_d2_overdue_survives_sibling_disposition_time_issue_through_delive
 
     *_, reduced, canonical = await evaluate(
         [
-            disposition("2026-06-01 22:00:00", "REPORT-A"),
+            {**disposition("2026-06-01 22:00:00", "REPORT-A"), "is_first_disposition": True},
             disposition(b_disp_time, "REPORT-B"),
         ],
         (
@@ -588,7 +588,7 @@ async def test_d2_overdue_survives_sibling_disposition_time_issue_through_delive
 async def test_d2_overdue_with_both_disposition_and_report_time_gaps_survives_delivery():
     *_, reduced, canonical = await evaluate(
         [
-            disposition("2026-06-01 22:00:00", "REPORT-A"),
+            {**disposition("2026-06-01 22:00:00", "REPORT-A"), "is_first_disposition": True},
             disposition(None, "REPORT-B"),
         ],
         (

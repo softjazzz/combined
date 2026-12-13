@@ -580,7 +580,8 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(30))
     expect(wrapper.get('[data-testid="record-review-completeness-badge"]').text()).toBe('结果齐全')
     expect(wrapper.get('[data-testid="record-review-job-record-summary"]').text()).toContain('已保存 83/83 项')
-    expect(wrapper.text()).toContain('当前无确定问题')
+    expect(wrapper.text()).toContain('本次未发现已确认的质控问题')
+    expect(wrapper.text()).not.toContain('全部通过')
 
     // 演示账号查看缺 2 项病例：保留授权计数“未完成 2 项”，但不展示逐规则诊断明细
     await wrapper.get('[data-testid="record-review-record-93"]').trigger('click')
