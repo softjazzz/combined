@@ -1645,7 +1645,29 @@ def overlay_effective_retry_view(
     current_refs = _safe_case_refs(filters.get("record_refs"))
     target_refs = current_refs or list(ledger.original_record_refs)
     merged_items, merged_failures = ledger.effective_items_and_failures_for_refs(target_refs)
+    status_counts: Dict[str, int] = {}
+    issue_record_keys: set[str] = set()
+    paused_count = 0
+    for item in merged_items:
+        item_status = _safe_text(item.get("status") or item.get("result_status")).lower()
+        if item_status:
+            status_counts[item_status] = status_counts.get(item_status, 0) + 1
+        if item_status == "not_executed":
+            paused_count += 1
+        if item_status == "non_compliant":
+            ref_key = CaseRef.from_mapping(item).as_key()
+            if ref_key:
+                issue_record_keys.add(ref_key)
+    confirmed_issue_count = status_counts.get("non_compliant", 0)
     next_summary["completed_rule_count"] = len(merged_items)
+    next_summary["result_count"] = len(merged_items)
+    next_summary["executable_result_count"] = max(0, len(merged_items) - paused_count)
+    next_summary["paused_placeholder_count"] = paused_count
+    next_summary["confirmed_issue_count"] = confirmed_issue_count
+    next_summary["issue_records"] = len(issue_record_keys)
+    next_summary["data_quality_gap_count"] = status_counts.get("data_gap", 0)
+    next_summary["status_counts"] = status_counts
+    next_summary["result_status_counts"] = dict(status_counts)
     next_summary["failed_rule_count"] = len(merged_failures)
     next_summary["failed_rule_ids"] = sorted(
         {
@@ -1654,10 +1676,15 @@ def overlay_effective_retry_view(
             if _safe_text(row.get("rule_id") or row.get("rule_code"))
         }
     )
-    if len(target_refs) == 1 and target_refs[0] in ledger.cases:
-        expected_total = len(ledger.cases[target_refs[0]].expected_rule_ids)
-        if expected_total > 0:
-            next_summary["rule_count"] = expected_total
+    expected_rule_ids_union: set[str] = set()
+    for target_ref in target_refs:
+        if target_ref in ledger.cases:
+            expected_rule_ids_union.update(ledger.cases[target_ref].expected_rule_ids)
+    if expected_rule_ids_union:
+        expected_total = len(expected_rule_ids_union)
+        next_summary["rule_count"] = expected_total
+        next_summary["customer_rule_count"] = expected_total
+        next_summary["execution_rule_count"] = max(0, expected_total - paused_count)
     if status == "failed":
         next_summary["execution_status"] = "partial_failed" if merged_items else "failed"
     return {

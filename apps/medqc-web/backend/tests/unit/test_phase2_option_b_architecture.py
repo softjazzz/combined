@@ -1070,12 +1070,26 @@ async def test_s06_multi_round_auto_recovery_round_by_round(tmp_path: Path) -> N
             call_idx = len(attempt_calls)
             out = []
             if "LX0609-01-01-01" in rids:
-                out.append(_build_legal_customer_item("LX0609-01-01-01", ref, conclusion="J0-R1 通过"))
+                out.append(
+                    _build_legal_customer_item(
+                        "LX0609-01-01-01",
+                        ref,
+                        status="non_compliant",
+                        conclusion="J0-R1 确定超时",
+                    )
+                )
             if "LX0609-06-01-04" in rids:
                 if call_idx == 1:
                     out.append(_build_technical_error_item("LX0609-06-01-04"))
                 else:
-                    out.append(_build_legal_customer_item("LX0609-06-01-04", ref, conclusion="J1-R2 恢复"))
+                    out.append(
+                        _build_legal_customer_item(
+                            "LX0609-06-01-04",
+                            ref,
+                            status="data_gap",
+                            conclusion="J1-R2 资料待核实",
+                        )
+                    )
             if "LX0609-06-01-05" in rids:
                 if call_idx <= 2:
                     out.append(_build_technical_error_item("LX0609-06-01-05"))
@@ -1143,8 +1157,32 @@ async def test_s06_multi_round_auto_recovery_round_by_round(tmp_path: Path) -> N
 
         j2_job = env.service.get_batch_job(job_id=j2_row["id"])
         assert j2_job["summary"]["execution_status"] == "completed"
+        assert j2_job["summary"]["rule_count"] == 3
+        assert j2_job["summary"]["customer_rule_count"] == 3
+        assert j2_job["summary"]["execution_rule_count"] == 3
+        assert j2_job["summary"]["executable_result_count"] == 3
+        assert j2_job["summary"]["confirmed_issue_count"] == 1
+        assert j2_job["summary"]["issue_records"] == 1
+        assert j2_job["summary"]["data_quality_gap_count"] == 1
+        assert j2_job["summary"]["status_counts"] == {
+            "non_compliant": 1,
+            "data_gap": 1,
+            "compliant": 1,
+        }
+        assert j2_job["summary"]["result_status_counts"] == {
+            "non_compliant": 1,
+            "data_gap": 1,
+            "compliant": 1,
+        }
         j2_safe = project_customer_safe_batch_job(j2_job, hmac_key=HMAC_KEY)
         assert {x["rule_id"] for x in j2_safe["items"]} == set(rule_ids)
+        assert j2_safe["summary"]["confirmed_issue_count"] == 1
+        assert j2_safe["summary"]["customer_rule_count"] == 3
+        assert j2_safe["summary"]["status_counts"] == {
+            "non_compliant": 1,
+            "data_gap": 1,
+            "compliant": 1,
+        }
 
         csv_rows = _parse_csv_detail_rows(env.service.export_batch_job_csv(job=j2_job).getvalue())
         assert len(csv_rows) == 3
