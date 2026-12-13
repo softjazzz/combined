@@ -275,7 +275,9 @@ def _load_ready_batch_result(job_id, actor_id):
 
     workspace = CustomQCWorkspaceService(readonly=True)
     job = workspace.get_batch_job(job_id=job_id, created_by=actor_id)
-    if not _is_workspace_batch_job(job) or job.get("status") != "completed":
+    from ..services.qc_result_ready_notification import deliverable
+
+    if not _is_workspace_batch_job(job) or not deliverable(job.get("status"), job.get("summary") or {}):
         raise RectificationError("结果通知已失效，请重新查询任务", 404)
     if (job.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
         job = _hydrate_luxian_canonical_batch_job_or_409(workspace=workspace, job=job)

@@ -64,6 +64,15 @@ def _same_scope(job: Mapping, filters: dict, source: Mapping, source_filters: di
         raise MaterialLineageError("retry_lineage_clinical_source_mismatch")
 
 
+def retry_successor_id(source: Mapping) -> str:
+    """派生、合并和历史签名校验使用同一个确定性后继键。"""
+    raw = source.get("filters_json", source.get("_claim_filters_json"))
+    if not isinstance(raw, str):
+        raise MaterialLineageError("retry_lineage_source_filters_unavailable")
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"medqc:retry:v1:{source['id']}:{digest}"))
+
+
 def resolve_material_job_id(job: Mapping, lookup: Callable[[str], Mapping | None]) -> str:
     """校验完整重试链和原始父子关系；不能由任意 material_job_id 借用其他任务。"""
     seen: set[str] = set()
@@ -96,7 +105,7 @@ def resolve_material_job_id(job: Mapping, lookup: Callable[[str], Mapping | None
             if not isinstance(source_raw, str):
                 raise MaterialLineageError("retry_lineage_source_filters_unavailable")
             digest = hashlib.sha256(source_raw.encode("utf-8")).hexdigest()
-            expected_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"medqc:retry:v1:{source['id']}:{digest}"))
+            expected_id = retry_successor_id(source)
             if (job_id != expected_id or lineage.get("source_filters_sha256") != digest
                     or lineage.get("source_attempt") != (source_filters.get("_lx0609_attempt_id") or "")):
                 raise MaterialLineageError("retry_lineage_identity_mismatch")

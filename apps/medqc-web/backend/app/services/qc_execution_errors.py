@@ -25,6 +25,8 @@ _ERRORS = {
     "model_parse_error": ("model_output", False, "模型返回内容无法解析。"),
     "privacy_guard_blocked": ("privacy_guard", False, "模型请求未通过隐私保护检查。"),
     "product_not_active": ("execution", False, "产品尚未激活，请联系管理员。"),
+    "retry_material_identity_mismatch": ("execution", False, "补跑与原任务的材料标识不一致，已拒绝合并。"),
+    "retry_result_scope_mismatch": ("execution", False, "补跑与原任务的病例或规则范围不一致，已拒绝合并。"),
     "execution_program_error": ("execution", False, "规则执行异常，请联系管理员检查。"),
     "execution_failed": ("unknown", False, "规则执行未完成，请检查后重试。"),
     "executor_timeout": ("execution_timeout", True, "规则执行超时，可稍后重试。"),

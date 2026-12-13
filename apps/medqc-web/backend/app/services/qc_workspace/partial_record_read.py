@@ -136,7 +136,7 @@ class SavedPartialRecordBatch:
         *,
         summary: Any,
         items: Any,
-        failures: Any,
+        failures: Any, verified_retry: bool = False,
     ) -> SavedPartialRecordBatch:
         if not (isinstance(summary, Mapping) and isinstance(items, list) and isinstance(failures, list)):
             raise ValueError("saved_partial_result_invalid")
@@ -159,8 +159,16 @@ class SavedPartialRecordBatch:
             failures_by_ref,
             exact_identities,
             bool(summary.get("stale_attempt")),
-            isinstance(summary.get("unprocessed_record_retry"), Mapping),
+            verified_retry or isinstance(summary.get("unprocessed_record_retry"), Mapping),
             _is_material_failure_terminated(summary, failures),
+        )
+
+    @classmethod
+    def from_job(cls, job):
+        # 历史补跑可能没有根信封。只允许本次解析过完整派生链的结果使用此回退。
+        return cls.from_payload(
+            summary=job.get("summary"), items=job.get("items"), failures=job.get("failed_records"),
+            verified_retry=bool(job.get("_verified_retry_ids")),
         )
 
     @classmethod
@@ -221,52 +229,8 @@ def read_saved_partial_record(
     expected_rules: list[str], projection_key: str,
     projector: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
-    """从顶层权威成功项校验同病例、同范围；不重判、不拼接其他轮次。"""
-    stale_interrupted = isinstance(summary, Mapping) and bool(summary.get("stale_attempt"))
-    if (
-        not isinstance(summary, Mapping)
-        or not isinstance(items, list)
-        or not isinstance(failures, list)
-    ):
-        raise ValueError("saved_partial_result_invalid")
-    rows: list[dict[str, Any]] = []
-    exact_identities = True
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError("saved_partial_result_invalid")
-        exact_identities = exact_identities and has_exact_case_identity(item)
-        if CaseRef.from_mapping(item) == ref:
-            rows.append(item)
-    matching_failures = []
-    for failure in failures:
-        if not isinstance(failure, Mapping) or not all(CaseRef.from_mapping(failure)):
-            raise ValueError("saved_partial_failure_invalid")
-        exact_identities = exact_identities and has_exact_case_identity(failure)
-        if CaseRef.from_mapping(failure) == ref:
-            matching_failures.append(failure)
-    material_failure_recovery = bool(
-        exact_identities and _is_material_failure_terminated(summary, failures)
-    )
-    allow_complete_stale = bool(stale_interrupted and rows and not matching_failures)
-    allow_complete_preserved = bool(
-        (
-            stale_interrupted
-            or isinstance(summary.get("unprocessed_record_retry"), Mapping)
-            or material_failure_recovery
-        )
-        and rows
-        and not matching_failures
-    )
-    if (
-        not isinstance(summary.get("rule_results"), list)
-        and not allow_complete_stale
-        and not material_failure_recovery
-    ):
-        raise ValueError("saved_partial_result_invalid")
-    return _project_saved_partial_record(
-        items=rows, failures=matching_failures, ref=ref, expected_rules=expected_rules,
-        projection_key=projection_key, projector=projector,
-        allow_complete_stale_record=allow_complete_preserved,
+    return SavedPartialRecordBatch.from_payload(summary=summary, items=items, failures=failures).read(
+        ref=ref, expected_rules=expected_rules, projection_key=projection_key, projector=projector,
     )
 
 

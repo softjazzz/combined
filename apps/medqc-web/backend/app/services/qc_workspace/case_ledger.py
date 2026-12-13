@@ -684,3 +684,118 @@ def reconcile_batch_accounting(
         material_failed_record_keys=frozenset(material_failed_record_keys),
         unreconciled_record_keys=frozenset(unreconciled_keys_set),
     )
+
+
+# 病历级统计的统一合同（批处理 Worker 与客户 DTO 共用）：
+# 有问题状态的病历不算合规；只有中性状态的病历不算合规，其中全部不适用归“不适用”，
+# 含暂停未执行（全部暂停或暂停与不适用混合）归“未执行”（用户口径 2026-11-08）；其余为合规。
+# 单条规则的原始状态保持不变，这里只做病历级分类。
+RECORD_PROBLEM_STATUSES = frozenset({
+    "non_compliant", "ai_suggested_non_compliant", "ai_suggested_compliant", "uncertain", "data_gap", "technical_error",
+})
+RECORD_NEUTRAL_STATUSES = frozenset({"not_applicable", "not_executed"})
+
+
+def classify_record_statuses(statuses: Mapping[str, set[str]]) -> tuple[set[str], set[str], set[str]]:
+    """按同一份状态索引区分全部不适用、含暂停的中性病历和合规病历。"""
+    na, paused, compliant = set(), set(), set()
+    for ref, values in statuses.items():
+        if values and values <= RECORD_NEUTRAL_STATUSES:
+            (paused if "not_executed" in values else na).add(ref)
+        elif values and not values & RECORD_PROBLEM_STATUSES:
+            compliant.add(ref)
+    return na, paused, compliant
+
+
+def _build_record_status_counts(
+    *,
+    total_records: int,
+    issue_record_ids: set[str],
+    uncertain_record_ids: set[str],
+    data_gap_record_ids: set[str],
+    failed_record_ids: set[str],
+    not_applicable_record_ids: set[str] | None = None,
+    not_executed_record_ids: set[str] | None = None,
+) -> dict[str, int]:
+    # 按优先级互斥归类，同一病历只计入最高优先级。
+    claimed: set[str] = set()
+    counts = dict.fromkeys((
+        "non_compliant", "uncertain", "data_gap", "not_applicable", "not_executed", "failed", "compliant",
+    ), 0)
+    for status, refs in (
+        ("failed", failed_record_ids), ("non_compliant", issue_record_ids),
+        ("uncertain", uncertain_record_ids), ("data_gap", data_gap_record_ids),
+        ("not_executed", not_executed_record_ids), ("not_applicable", not_applicable_record_ids),
+    ):
+        before = len(claimed)
+        claimed.update(ref for item in refs or () if (ref := str(item or "").strip()))
+        counts[status] = len(claimed) - before
+    counts["compliant"] = max(0, int(total_records or 0) - len(claimed))
+    return counts
+
+
+def _index_item_statuses(items: list[dict[str, Any]], *, final: bool):
+    status_keys = [
+        "non_compliant",
+        "ai_suggested_non_compliant",
+        "ai_suggested_compliant",
+        "compliant",
+        "not_applicable",
+        "data_gap",
+        "uncertain",
+        "not_executed",
+        "technical_error",
+        "failed",
+    ]
+    counts = {key: 0 for key in status_keys}
+    by_record: dict[str, set[str]] = {}
+    display = {key: set() for key in ("data_quality_gap", "technical_error_internal", "rejected_by_system")}
+    for item in items:
+        raw = str(item.get("status") or "")
+        shown = str(item.get("display_status") or "")
+        status, display_status = raw.strip().lower(), shown.strip().lower()
+        key = str(item.get("record_key") or item.get("record_id") or "")
+        ref = str(item.get("record_key") or "").strip() or str(item.get("record_id") or "").strip()
+        if ref:
+            by_record.setdefault(ref, set()).add(status)
+        # 进度只统计规则状态，终态另计历史结果中的展示分类。
+        if final and key:
+            if shown in display:
+                display[shown].add(key)
+            if raw == "data_gap":
+                display["data_quality_gap"].add(key)
+        elif not final and status == "data_gap" and key.strip():
+            display["data_quality_gap"].add(key.strip())
+        if status in counts:
+            counts[status] += 1
+        elif display_status == "data_quality_gap":
+            counts["data_gap"] += 1
+        elif display_status == "technical_error_internal":
+            counts["technical_error"] += 1
+        elif display_status in {"unsupported", "not_run", "not_executed"}:
+            counts["not_executed"] += 1
+        elif display_status == "rejected_by_system":
+            counts["not_applicable"] += 1
+    return counts, by_record, display
+
+
+def batch_status_summary(items, failures, total_records, *, final=True):
+    """执行进度、终态和补跑共用状态统计，不重算单项结论。"""
+    counts, by_record, display = _index_item_statuses(items, final=final)
+    neutral_na, neutral_paused, _ = classify_record_statuses(by_record)
+    issues = {k for k, statuses in by_record.items() if statuses & {"non_compliant", "ai_suggested_non_compliant"}}
+    uncertain = {k for k, statuses in by_record.items() if statuses & {"uncertain", "ai_suggested_compliant"}}
+    failed = {str(r.get("record_key") or r.get("record_id") or "").strip() for r in failures}
+    records = _build_record_status_counts(
+        total_records=total_records, issue_record_ids=issues, uncertain_record_ids=uncertain,
+        failed_record_ids=failed, data_gap_record_ids=display["data_quality_gap"],
+        not_applicable_record_ids=neutral_na, not_executed_record_ids=neutral_paused,
+    )
+    return {
+        "issue_records": len(issues), "uncertain_records": len(uncertain),
+        "compliant_records": records["compliant"], "not_applicable_records": records["not_applicable"],
+        "not_executed_records": records["not_executed"], "data_quality_gap_records": len(display["data_quality_gap"]),
+        "technical_error_records": len(display["technical_error_internal"]),
+        "rejected_by_system_records": len(display["rejected_by_system"]),
+        "record_status_breakdown": records, "status_breakdown": counts,
+    }

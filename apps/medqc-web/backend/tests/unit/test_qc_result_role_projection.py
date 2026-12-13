@@ -46,6 +46,28 @@ def test_restricted_projection_filters_stale_flags_and_failure_details_in_all_co
     assert job == snapshot
 
 
+def test_nested_delivery_and_gap_diagnostics_are_admin_only():
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+
+    hidden = {
+        "data_quality_gap_records": 2,
+        "result_ready_pending": {"attempt": {"delivered_ids": ["internal"]}},
+        "retry_result_error": "retry_chain_invalid",
+    }
+    issue = {"rule_id": "synthetic", "status": "non_compliant"}
+    rows = [{**issue, **hidden}]
+    source = {
+        **hidden, "items": rows,
+        "summary": {**hidden, "stream_state": {**hidden, "recent_items": rows}},
+    }
+    original = deepcopy(source)
+    restricted = project_saved_result(source, restricted=True)
+    assert restricted == {"items": [issue], "summary": {"result_count": 1,
+                          "stream_state": {"recent_items": [issue]}}}
+    assert project_saved_result(source, restricted=False) == original
+    assert source == original
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("view", ["latest", "previous_valid"])
 async def test_latest_and_history_respect_restricted_demo_roles(monkeypatch, view):

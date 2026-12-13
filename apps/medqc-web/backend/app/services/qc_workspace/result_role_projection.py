@@ -8,6 +8,7 @@ from ..luxian_0609.customer_renderer import project_saved_item_for_role
 
 
 _DIAGNOSTICS = (
+    "retry_result_error", "result_ready_pending", "data_quality_gap_records", "data_gap_details",
     "debug", "error", "error_message", "execution_error", "review_report",
     "automatic_failed_rule_retry", "failed_rule_retry_material_failure",
     "material_failure", "semantic_extraction_failures",
@@ -21,6 +22,40 @@ _HIDDEN_COUNTS = (
     "uncertain_records", "data_quality_gap_count", "not_applicable_records",
     "not_executed_records", "rejected_by_system_count", "technical_error_internal_count",
 )
+
+
+def carry_safe_gap_details(raw: dict, projected: dict, *, is_safe) -> None:
+    """批详情沿用信封的资料缺口说明。仅接受公开字段并复用客户文本脱敏校验。"""
+    details = raw.get("data_gap_details")
+    if not isinstance(details, dict) or details.get("reason_code") != projected["reason_code"]:
+        # 旧导出只有未经结构化确认的 findings，仍按原合同返回通用文案。
+        return
+
+    def public(value):
+        return isinstance(value, str) and value.strip() and is_safe(value, identity=raw)
+
+    # 部分已保存结果只有 findings，通用 customer_message 不能替代该条的具体说明。
+    findings = raw.get("findings")
+    if not raw.get("conclusion") and not raw.get("customer_conclusion") and public(findings):
+        projected.update(conclusion=findings, findings=findings, customer_conclusion=findings)
+
+    safe = {"reason_code": projected["reason_code"]}
+    for key in ("reason_label", "customer_message", "trigger_reason_code"):
+        value = details.get(key)
+        if public(value):
+            safe[key] = value
+    for key in (
+        "missing_sources", "missing_fields", "required_document_types", "evaluation_window",
+        "required_sources", "unavailable_sources", "missing_evidence",
+    ):
+        values = details.get(key, raw.get(key))
+        if isinstance(values, list):
+            safe[key] = [value for value in values if public(value)]
+    count = details.get("window_available_count")
+    if type(count) is int and count >= 0:
+        safe["window_available_count"] = count
+    if len(safe) > 1:
+        projected["data_gap_details"] = safe
 
 
 def retry_material_counts(summary: dict) -> dict | None:
@@ -45,11 +80,17 @@ def _confirmed(row: Any) -> bool:
 
 def _project_rows(container: dict, key: str, restricted: bool) -> None:
     rows = container.get(key)
-    if isinstance(rows, list):
-        container[key] = [
-            project_saved_item_for_role(row, role="doctor" if restricted else "admin")
-            for row in rows if not restricted or _confirmed(row)
-        ]
+    if not isinstance(rows, list):
+        return
+    projected = []
+    for row in rows:
+        if restricted and not _confirmed(row):
+            continue
+        item = project_saved_item_for_role(row, role="doctor" if restricted else "admin")
+        if restricted:
+            _strip_diagnostics(item)
+        projected.append(item)
+    container[key] = projected
 
 
 def _strip_diagnostics(container: dict) -> None:

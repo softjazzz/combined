@@ -29,7 +29,6 @@ from .custom_qc_workspace_service import (
     CustomQCWorkspaceService,
     LX0609_ATTEMPT_FILTER_KEY,
     LX0609_LEASE_FILTER_KEY,
-    classify_record_statuses,
 )
 from .customer_rule_sets import CUSTOMER_LUXIAN_RULE_SET_KEY
 from .effect_priority_qc import (
@@ -111,7 +110,7 @@ from .qc_workspace.execution_failure import (
 )
 from .qc_workspace.case_ledger import (
     case_key_from_mapping as _ledger_case_key,
-    reconcile_batch_accounting,
+    reconcile_batch_accounting, batch_status_summary, _build_record_status_counts, _index_item_statuses,
     reconcile_rule_counts,
 )
 from .qc_workspace.failed_rule_retry import (
@@ -640,78 +639,6 @@ def _build_result_aggregation(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         "defect_level_breakdown": _to_breakdown_list(defect_counter, top_n=8),
         "status_breakdown": _to_breakdown_list(status_counter, top_n=6),
     }
-
-
-def _build_record_status_counts(
-    *,
-    total_records: int,
-    issue_record_ids: set[str],
-    uncertain_record_ids: set[str],
-    data_gap_record_ids: set[str],
-    failed_record_ids: set[str],
-    not_applicable_record_ids: Optional[set[str]] = None,
-    not_executed_record_ids: Optional[set[str]] = None,
-) -> Dict[str, int]:
-    # 按优先级互斥归类，同一病历只计入最高优先级。
-    claimed: set[str] = set()
-    counts = dict.fromkeys((
-        "non_compliant", "uncertain", "data_gap", "not_applicable", "not_executed", "failed", "compliant",
-    ), 0)
-    for status, refs in (
-        ("failed", failed_record_ids), ("non_compliant", issue_record_ids),
-        ("uncertain", uncertain_record_ids), ("data_gap", data_gap_record_ids),
-        ("not_executed", not_executed_record_ids), ("not_applicable", not_applicable_record_ids),
-    ):
-        before = len(claimed)
-        claimed.update(ref for item in refs or () if (ref := str(item or "").strip()))
-        counts[status] = len(claimed) - before
-    counts["compliant"] = max(0, int(total_records or 0) - len(claimed))
-    return counts
-
-
-def _index_item_statuses(items: List[Dict[str, Any]], *, final: bool):
-    status_keys = [
-        "non_compliant",
-        "ai_suggested_non_compliant",
-        "ai_suggested_compliant",
-        "compliant",
-        "not_applicable",
-        "data_gap",
-        "uncertain",
-        "not_executed",
-        "technical_error",
-        "failed",
-    ]
-    counts = {key: 0 for key in status_keys}
-    by_record: dict[str, set[str]] = {}
-    display = {key: set() for key in ("data_quality_gap", "technical_error_internal", "rejected_by_system")}
-    for item in items:
-        raw = str(item.get("status") or "")
-        shown = str(item.get("display_status") or "")
-        status, display_status = raw.strip().lower(), shown.strip().lower()
-        key = str(item.get("record_key") or item.get("record_id") or "")
-        ref = str(item.get("record_key") or "").strip() or str(item.get("record_id") or "").strip()
-        if ref:
-            by_record.setdefault(ref, set()).add(status)
-        # 进度只统计规则状态，终态另计历史结果中的展示分类。
-        if final and key:
-            if shown in display:
-                display[shown].add(key)
-            if raw == "data_gap":
-                display["data_quality_gap"].add(key)
-        elif not final and status == "data_gap" and key.strip():
-            display["data_quality_gap"].add(key.strip())
-        if status in counts:
-            counts[status] += 1
-        elif display_status == "data_quality_gap":
-            counts["data_gap"] += 1
-        elif display_status == "technical_error_internal":
-            counts["technical_error"] += 1
-        elif display_status in {"unsupported", "not_run", "not_executed"}:
-            counts["not_executed"] += 1
-        elif display_status == "rejected_by_system":
-            counts["not_applicable"] += 1
-    return counts, by_record, display
 
 
 def _performance_int(value: Any) -> int:
@@ -1716,7 +1643,7 @@ async def _run_batch_attempt(
         if isinstance(claim, str):
             attempt_filters_json = claim
             attempt_kwargs = {"attempt_filters_json": claim}
-            if callable(getattr(workspace, "renew_luxian_0609_batch_job_lease", None)):
+            if formal_0609_job and callable(getattr(workspace, "renew_luxian_0609_batch_job_lease", None)):
                 lease_stop = threading.Event()
                 threading.Thread(
                     target=_renew_luxian_0609_lease_until_stopped,
@@ -2357,19 +2284,9 @@ async def _run_batch_attempt(
         def _raise_if_cancelled() -> None:
             raise_if_cancelled(_is_cancelled)
 
-        def _status_summary(processed: int, *, final: bool = False):
-            counts, by_record, display = _index_item_statuses(all_items, final=final)
-            neutral_na, neutral_paused, _ = classify_record_statuses(by_record)
-            records = _build_record_status_counts(
-                total_records=processed, issue_record_ids=issue_record_ids,
-                uncertain_record_ids=uncertain_record_ids, failed_record_ids=failed_record_ids,
-                data_gap_record_ids=display["data_quality_gap"],
-                not_applicable_record_ids=neutral_na, not_executed_record_ids=neutral_paused,
-            )
-            return records, counts, display
-
         def _build_progress_patch(processed_records_count: int) -> Dict[str, Any]:
-            record_status_counts, result_status_counts, _ = _status_summary(processed_records_count)
+            stats = batch_status_summary(all_items, all_failed_records, processed_records_count, final=False)
+            record_status_counts, result_status_counts = stats["record_status_breakdown"], stats["status_breakdown"]
             patch: Dict[str, Any] = {
                 "rule_set_key": rule_set_key,
                 "rule_set_name": rule_set_name,
@@ -4268,6 +4185,8 @@ async def _run_batch_attempt(
                     state["items"].append(item)
                     all_items.append(item)
                 for failed in failed_by_rule.get(rule_id) or ():
+                    if record_result.get("case_material_fingerprint"):
+                        failed = {**failed, "case_material_fingerprint": record_result["case_material_fingerprint"]}
                     state["failed_records"].append(failed)
                     all_failed_records.append(failed)
 
@@ -4809,7 +4728,7 @@ async def _run_batch_attempt(
         postprocess_summary = summarize_postprocessed_results(all_items) if should_postprocess_job else {}
         display_status_counts = dict(postprocess_summary.get("display_status_counts") or {})
         postprocess_label_counts = dict(postprocess_summary.get("postprocess_label_counts") or {})
-        record_status_counts, result_status_counts, display_records = _status_summary(total_records, final=True)
+        stats = batch_status_summary(all_items, all_failed_records, total_records)
         final_wall_clock_time = max(0.0, time.perf_counter() - job_wall_started)
         performance_profile = _build_batch_performance_profile(
             job_id=job_id,
@@ -4828,6 +4747,7 @@ async def _run_batch_attempt(
         performance_profile["stage_timing"] = current_timing_snapshot()
 
         summary = {
+            **stats,
             "record_timing": summarize_record_timings(record_timing_attempts),
             "rule_set_key": rule_set_key,
             "rule_set_name": rule_set_name,
@@ -4844,9 +4764,6 @@ async def _run_batch_attempt(
             "success_count": max(0, total_records - len(failed_record_ids)),
             "failed_record_count": len(failed_record_ids),
             "failed_count": len(all_failed_records),
-            "issue_records": len(issue_record_ids),
-            "uncertain_records": len(uncertain_record_ids),
-            "compliant_records": record_status_counts["compliant"],
             "postprocess_summary": postprocess_summary,
             "confirmed_defect_count": int(postprocess_summary.get("confirmed_defect_count") or len(issue_record_ids)),
             "qc_review_candidate_count": int(postprocess_summary.get("qc_review_candidate_count") or 0),
@@ -4857,13 +4774,6 @@ async def _run_batch_attempt(
             "non_compliant_downgraded_count": int(postprocess_summary.get("non_compliant_downgraded_count") or 0),
             "display_status_counts": display_status_counts,
             "postprocess_label_counts": postprocess_label_counts,
-            "data_quality_gap_records": len(display_records["data_quality_gap"]),
-            "not_applicable_records": record_status_counts["not_applicable"],
-            "not_executed_records": record_status_counts["not_executed"],
-            "rejected_by_system_records": len(display_records["rejected_by_system"]),
-            "technical_error_records": len(display_records["technical_error_internal"]),
-            "record_status_breakdown": record_status_counts,
-            "status_breakdown": result_status_counts,
             "total_tokens": int(total_tokens),
             "total_prompt_tokens": int(total_prompt_tokens),
             "total_completion_tokens": int(total_completion_tokens),
@@ -4916,6 +4826,8 @@ async def _run_batch_attempt(
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         if use_luxian_customer_results:
+            from .qc_workspace.effective_retry import frozen_rule_versions
+            summary["frozen_rule_versions"] = frozen_rule_versions(output_rule_ids)
             normal_accounting = _build_batch_accounting_counts(all_items, all_failed_records)
             summary.update({
                 "execution_status": (

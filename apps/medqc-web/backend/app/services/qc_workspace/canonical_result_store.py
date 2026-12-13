@@ -653,6 +653,9 @@ class CanonicalResultStore:
                     _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
                     for item in record_items
                 }
+                if filters.get("record_rule_map"):
+                    from .partial_record_read import saved_record_rule_scope
+                    expected_delivery_rule_ids = set(saved_record_rule_scope(filters, record_ref))
                 if len(delivered_rule_ids) != len(record_items) or delivered_rule_ids != expected_delivery_rule_ids:
                     raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
             if not canonical_envelope_items_are_consistent(record_items):
@@ -879,11 +882,11 @@ class CanonicalResultStore:
         有成功项但校验不通过属完整性错误，抛出 ``ValueError`` 由调用方明确拒绝。
         """
 
-        from .partial_record_read import read_saved_partial_record, saved_record_rule_scope
+        from .partial_record_read import SavedPartialRecordBatch, saved_record_rule_scope
 
         status = _safe_text(job.get("status"))
         summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
-        if status != "failed" or _safe_text(summary.get("execution_status")) != "partial_failed":
+        if not job.get("_verified_retry_ids") and (status != "failed" or _safe_text(summary.get("execution_status")) != "partial_failed"):
             return []
         filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
         items = job.get("items") if isinstance(job.get("items"), list) else []
@@ -910,10 +913,11 @@ class CanonicalResultStore:
         if not isinstance(failures, list):
             raise ValueError("saved_partial_failure_invalid")
         partial_items: List[Dict[str, Any]] = []
+        saved = SavedPartialRecordBatch.from_job(job)
         for ref in pending_refs:
             with activate_task_reference_catalogs(filters, ref.institute_id):
-                partial = read_saved_partial_record(
-                    summary=summary, items=items, failures=failures, ref=ref,
+                partial = saved.read(
+                    ref=ref,
                     expected_rules=saved_record_rule_scope(filters, ref),
                     projection_key=projection_key,
                     # 与写入 Envelope 及单病历部分读取使用同一投影。
@@ -931,6 +935,7 @@ class CanonicalResultStore:
         job: Dict[str, Any],
         session_factory: Callable[[], Session],
         allow_partial: bool = False,
+        include_saved: bool = False, projection_key: str | None = None,
     ) -> List[Dict[str, Any]]:
         job_id = _safe_text(job.get("id"))
         parent_job_id = _safe_text(job.get("parent_job_id"))
@@ -1011,17 +1016,29 @@ class CanonicalResultStore:
                 )
 
         actual_refs = set(rows_by_ref)
-        if expected_refs and (
-            (not is_partial_failure and actual_refs != expected_refs)
-            or (is_partial_failure and not actual_refs.issubset(expected_refs))
-        ):
+        if not actual_refs.issubset(expected_refs) and expected_refs:
             raise ValueError("批量质控 Canonical Envelope 病历集合不完整")
-        if is_partial_failure and len(actual_refs) != _to_int(job.get("success_count")):
-            raise ValueError("批量质控 Canonical Envelope 成功病历数量不一致")
-        if (
-            not envelope_rows
-            and int(job.get("total_records") or 0) > 0
-            and not (is_partial_failure and _to_int(job.get("success_count")) == 0)
-        ):
-            raise ValueError("批量质控 Canonical Envelope 缺失")
+        expected_complete = _to_int(job.get("success_count")) if is_partial_failure else total_records
+        if job.get("_verified_retry_ids"):
+            # 历史子集补跑从未写过完整根信封，仅允许通过同一链路核账的病例回退。
+            missing = expected_refs - actual_refs
+            failed = {CaseRef.from_mapping(r) for r in job["failed_records"]}
+            if failed - missing or len(expected_refs - failed) != expected_complete:
+                raise ValueError("补跑结果与完整信封冲突")
+        elif expected_refs and len(actual_refs) != expected_complete:
+            raise ValueError("批量质控 Canonical Envelope 成功病历数量不一致" if is_partial_failure
+                             else "批量质控 Canonical Envelope 病历集合不完整")
+        if include_saved and (is_partial_failure or job.get("_verified_retry_ids")) and actual_refs != expected_refs:
+            canonical_items.extend(self.load_saved_partial_items(
+                job=job, delivered_items=canonical_items, projection_key=projection_key or customer_safe_projection_key(),
+            ))
+        # 并发提交和补跑会使物理行顺序不同，详情与导出均按冻结范围交付。
+        from .partial_record_read import saved_record_rule_scope
+        ordered_refs = self._frozen_result_record_refs(filters)
+        ranks = {(ref, rule): (i, j) for i, ref in enumerate(ordered_refs)
+                 if filters.get("scoped_customer_rule_ids") or filters.get("rule_ids")
+                 for j, rule in enumerate(saved_record_rule_scope(filters, ref))}
+        canonical_items.sort(key=lambda item: ranks.get(
+            (CaseRef.from_mapping(item), item.get("rule_id")), (len(ordered_refs), 0),
+        ))
         return canonical_items
