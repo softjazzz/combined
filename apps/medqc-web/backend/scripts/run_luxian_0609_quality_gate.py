@@ -118,6 +118,7 @@ _EXTENDED_EXTRA_TEST_FILES = (
     "tests/unit/test_lx0609_evidence_first_060401.py",
     "tests/unit/test_material_driven_continuity.py",
     "tests/unit/test_material_execution_entry.py",
+    "tests/unit/test_lx0609_timeliness_document_evidence.py",
     "tests/unit/test_material_release_52_end_to_end.py",
     "tests/unit/test_material_release_decision_contract.py",
     "tests/unit/test_pr187_real_db_dual_role_end_to_end.py",

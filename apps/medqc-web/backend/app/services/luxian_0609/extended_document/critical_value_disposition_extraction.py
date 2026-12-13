@@ -113,7 +113,7 @@ _TIME_WORDS_CLOCK_PATTERN = re.compile(
 # 无年时不把 2.8 等检验结果误读成日期。日期定位和解析使用同一语法。
 _DATE_PATTERN = re.compile(
     r"(?<!\d)(?:(?P<year>\d{4})\s*[年/.-]\s*)?(?P<month>\d{1,2})\s*"
-    r"(?(year)[月/.-]|[月/-])\s*(?P<day>\d{1,2})(?!\d)\s*日?"
+    r"(?(year)[月/.-]|(?:[月/-]|\.(?=\s*\d{1,2}\s*日)))\s*(?P<day>\d{1,2})(?!\d)\s*日?"
 )
 _DATE_FRAGMENT = re.compile(r"\d\s*[年月日号]|(?<!\d)\d{4}\s*[-/.]")
 
@@ -161,6 +161,7 @@ class CriticalValueDispositionFact:
     evidence_quote: str = ""
     matched_by_course_fallback: bool = False
     entry_index: int = -1
+    date_from_record: bool = False
 
 
 @dataclass(frozen=True)
@@ -564,6 +565,7 @@ def _merge_disposition(
         actual_disposition_time=when if state == "performed" else None,
         first_disposition_state=first if state == "performed" else "unknown",
         evidence_quote=semantic.evidence_quote,
+        date_from_record=semantic.date_from_record and base.actual_disposition_time is None,
     )
 
 
@@ -698,32 +700,36 @@ _DAY_OFFSETS = {"昨日": -1, "昨天": -1, "今日": 0, "今天": 0, "前日": 
 _CALENDAR_ANCHOR = re.compile(_DATE_PATTERN.pattern + "|" + "|".join(_DAY_OFFSETS))
 
 
-def _event_time(stamp: str, quote: str, doc: Mapping[str, Any]) -> datetime | None:
-    """时分可能是模型截取的子串。回到同一原句定位日期，歧义时不套用补记日期。"""
+def _event_time(
+    stamp: str, quote: str, doc: Mapping[str, Any],
+) -> tuple[datetime | None, bool]:
+    """日期在完整引文中取证，时刻在具体动作中定位。保留是否借用了记录日。"""
     recorded = _parse_datetime(doc["record_time_text"])
     body = doc["body"]
     clocks = list(_TIME_WORDS_CLOCK_PATTERN.finditer(stamp))
     if len(clocks) != 1:
-        return None
+        return None, False
     observed = set()
     for location in re.finditer(re.escape(quote), body):
+        # 模型可能只摘动作的半句。保留整段引文，并把首尾补到原文所在句的边界。
+        left = re.split(r"[。！？!?\r\n]", body[:location.start()])[-1]
+        right = re.split(r"[。！？!?\r\n]", body[location.end():], maxsplit=1)[0]
+        context = left + quote + ("" if quote.endswith(tuple("。！？!?\r\n")) else right)
+        anchors = list(_CALENDAR_ANCHOR.finditer(context))
+        if len(anchors) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", context)):
+            return None, False
+        anchor = anchors[0][0] if anchors else ""
+        if anchor in _DAY_OFFSETS:
+            if not recorded:
+                return None, False
+            anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
         for match in re.finditer(re.escape(stamp), quote):
             pos = location.start() + match.start() + clocks[0].start()
             clock = _TIME_WORDS_CLOCK_PATTERN.match(body, pos)
             if not clock or (pos and body[pos - 1].isdigit()):
-                return None
-            prefix = _SENTENCE_SPLIT_PATTERN.split(body[:pos])[-1]
-            anchors = list(_CALENDAR_ANCHOR.finditer(prefix))
-            # 不完整日期或相互冲突的日期，不得悄悄使用补记日。
-            if len(anchors) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", prefix)):
-                return None
-            anchor = anchors[0][0] if anchors else ""
-            if anchor in _DAY_OFFSETS:
-                if not recorded:
-                    return None
-                anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
-            observed.add(_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded))
-    return observed.pop() if len(observed) == 1 else None
+                return None, False
+            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), not anchor))
+    return observed.pop() if len(observed) == 1 else (None, False)
 
 
 def _has_order_excerpt(quote: str, basis: Any) -> bool:
@@ -773,6 +779,7 @@ def _parse_event(
     ref = doc["document_ref"]
     when = None
     field_name = "quote"
+    date_from_record = False
     try:
         if state == "unknown":
             if quote is not None or stamp is not None:
@@ -788,7 +795,8 @@ def _parse_event(
             stamp = _grounded(stamp, doc)
             if not legacy and stamp not in quote:
                 raise ValueError("event time outside its own quote")
-            # 旧版允许分别摘录动作与时间，也必须返回原文解析补记日期。
+            # 日期可能在动作所在分句以外，不能先裁掉它。
+            calendar_quote = quote if stamp in quote else stamp
             if not legacy:
                 unit = _timed_event_excerpt(quote, stamp, item.get("first_basis_quote"))
                 if unit is None:
@@ -798,7 +806,7 @@ def _parse_event(
                 else:
                     quote = unit
             if state == "performed":
-                when = _event_time(stamp, quote if stamp in quote else stamp, doc)
+                when, date_from_record = _event_time(stamp, calendar_quote, doc)
                 if when is None:
                     state = "unknown"
         elif legacy and not reviewing_material("LX0609-06-04-01"):
@@ -815,7 +823,7 @@ def _parse_event(
         )]) from error
     return CriticalValueDispositionFact(
         document_record_time=None, execution_state=state,
-        actual_disposition_time=when, evidence_quote=quote,
+        actual_disposition_time=when, evidence_quote=quote, date_from_record=date_from_record,
         first_disposition_state=first if state == "performed" else "unknown",
     )
 

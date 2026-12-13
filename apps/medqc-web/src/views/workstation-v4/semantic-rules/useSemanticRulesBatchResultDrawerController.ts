@@ -1130,6 +1130,10 @@ export function useSemanticRulesBatchResultDrawerController(
   function resolveIssueRecordLabel(item: SichuanBatchIssueItem) {
     if (isLuxian0609BatchJob.value) {
       const recordRef = String(item.record_ref || '').trim()
+      if (confirmedResultsOnly.value) {
+        const sequence = recordIdentities.value.get(recordRef)?.sequence
+        return sequence ? `病历 ${String(sequence).padStart(2, '0')}` : '当前病历'
+      }
       return recordRef ? `验收病历 ${recordRef}` : '当前验收病历'
     }
     const patientName = String(item.patient_name || '').trim()
@@ -1359,8 +1363,13 @@ export function useSemanticRulesBatchResultDrawerController(
     const customerEvidenceText =
       resolveLuxianSafeEvidenceText(item) ||
       resolveCustomerEvidenceText(resolveLegacyEvidenceText(item.evidence))
+    const documentType = item.target_document_type || item.document_type
+    const meta = confirmedResultsOnly.value && isLuxian0609BatchJob.value
+      ? [documentType, item.defect_level].filter(Boolean)
+      : [resolveIssueDisplayRecordRef(item), documentType || '未知文书域', resolveIssueSeverityText(item)]
     return {
       ...item,
+      display_meta: meta,
       customer_display: isLuxian0609BatchJob.value ? buildCustomerQcDisplayModel(item) : null,
       customer_findings_text: sanitizeCustomerVisibleText(
         isLuxian0609BatchJob.value ? item.conclusion || item.findings : item.findings,
@@ -1597,6 +1606,7 @@ export function useSemanticRulesBatchResultDrawerController(
     const item = selectedBusinessIssueCard.value
     if (!item) return null
     if (isLuxian0609BatchJob.value) {
+      if (confirmedResultsOnly.value) return null
       return {
         recordId: resolveIssueDisplayRecordRef(item),
         patientName: '验收病历',
@@ -1962,6 +1972,7 @@ export function useSemanticRulesBatchResultDrawerController(
     resolveTriggerFacts,
     sanitizeCustomerVisibleText,
   } = createIssueEvidencePresentation({
+    confirmedResultsOnly: () => confirmedResultsOnly.value,
     isLuxian0609BatchJob: () => isLuxian0609BatchJob.value,
     isLuxianNativeSliceBatchJob: () => isLuxianNativeSliceBatchJob.value,
     resolveStatusText,

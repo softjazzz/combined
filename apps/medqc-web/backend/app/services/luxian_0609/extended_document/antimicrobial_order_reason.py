@@ -39,6 +39,7 @@ from ..structured_output import (
     supports_strict_json_schema,
     unwrap_complete_json_fence,
 )
+from ..positive_evidence_admission import row_has_non_occurred_status
 from ..antimicrobial_freeze import freeze_key, load_payload, save_payload
 from ..judgement_examples import ANTIMICROBIAL_SELECTION_REASON_EXAMPLES
 from ..consultation_disposition_record import _split_into_source_segments
@@ -53,7 +54,6 @@ MAX_DOCUMENTS = 60
 MAX_DOCUMENT_CHARS = 8000
 MAX_PROMPT_CHARS = 80000
 MAX_COMPLETION_TOKENS = 4096
-_CANCELED_STATUSES = frozenset({"撤销", "已撤销", "作废", "已作废", "取消", "已取消"})
 _EVENT_KINDS = ("start", "combine", "switch")
 # 只能提供预防用药引文的来源。
 PROPHYLAXIS_ONLY_SOURCES = frozenset({"surgery_record", "anesthesia_record"})
@@ -123,15 +123,15 @@ def order_start_time(row: Mapping[str, Any]) -> datetime | None:
 def is_excluded_antimicrobial_order(row: Mapping[str, Any]) -> bool:
     """皮试、撤销的医嘱不算用药。"""
 
-    return _is_excluded_order(row)
+    return _clean(row.get("drug_apply_method")) == "皮试" or is_cancelled_antimicrobial_order(row)
 
 
-def _is_excluded_order(row: Mapping[str, Any]) -> bool:
-    return (
-        _clean(row.get("drug_apply_method")) == "皮试"
-        or _clean(row.get("order_status")) in _CANCELED_STATUSES
-        or bool(_clean(row.get("canceled_datetime")))
-    )
+def is_cancelled_antimicrobial_order(row: Mapping[str, Any]) -> bool:
+    """只看医嘱本身的状态和撤销时间。停止持续治疗不能说明此前未给药。"""
+    if any(_clean(row.get(field)) for field in ("canceled_datetime", "cancel_datetime", "cancel_time", "revoke_time")):
+        return True
+    status = _clean(row.get("order_status"))
+    return status not in {"停止", "已停止", "停用", "已停用"} and row_has_non_occurred_status({"order_status": status})
 
 
 def _chinese_number(text: str) -> int | None:
@@ -187,7 +187,7 @@ def derive_antimicrobial_use_events(
     missing: list[str] = []
     by_name: dict[str, list[tuple[datetime | None, datetime | None, Mapping[str, Any]]]] = {}
     for row in orders:
-        if _clean(row.get("drug_apply_method")) == "皮试" or (not exclusions_checked and _is_excluded_order(row)):
+        if _clean(row.get("drug_apply_method")) == "皮试" or (not exclusions_checked and is_cancelled_antimicrobial_order(row)):
             continue
         for name in names_in(row):
             by_name.setdefault(name, []).append((_start_time(row), _end_time(row), row))
@@ -751,6 +751,7 @@ __all__ = [
     "derive_antimicrobial_use_events",
     "extract_antimicrobial_reasons",
     "extract_special_antimicrobial_approvals",
+    "is_cancelled_antimicrobial_order",
     "is_excluded_antimicrobial_order",
     "order_start_time",
     "window_documents",

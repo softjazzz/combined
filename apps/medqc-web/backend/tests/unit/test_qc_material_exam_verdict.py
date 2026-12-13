@@ -323,3 +323,35 @@ async def test_doctor_filters_pending_sibling_order_and_shared_excerpt_without_r
     assert doctor["customer_display_facts"]["order_results"] == facts["order_results"][1:]
     assert doctor["customer_evidence"] == [{"decision_reference_positions": [2]}]
     assert len(row["customer_evidence"]) == 4
+
+
+@pytest.mark.parametrize("source", ["daily_course_record", "exam_item_report"])
+@pytest.mark.parametrize("invalid", [
+    {"document_status": "已撤回"},
+    {"document_title": "记录（已撤回）"},
+    {"document_status": "暂存"},
+    {"content_truncated": True},
+])
+async def test_withdrawn_or_unfinished_imaging_material_never_reaches_semantic_judge(source, invalid):
+    from test_qc_poc_material_to_verdict import COURSE, SemanticDouble
+
+    rows = imaging_rows()
+    rows[source][0].update(invalid)
+    model = SemanticDouble("D09")
+    result = await exercise((CT, COURSE), rows, model)
+    assert result[CT]["status"] == (GAP if source == "exam_item_report" else OK)
+    assert result[COURSE]["status"] == GAP
+    assert not model.prompts
+
+
+async def test_withdrawn_course_skipped_without_dropping_supported_observation():
+    from test_qc_poc_material_to_verdict import COURSE, SemanticDouble
+
+    rows = imaging_rows()
+    rows["daily_course_record"].insert(0, dict(document_id="VOID", document_title="病程（撤回）",
+        record_time=at(12), record_content="本次左膝CT，废弃旧文书。"))
+    model = SemanticDouble("D09")
+    result = await exercise((CT, COURSE), rows, model)
+    assert result[CT]["status"] == result[COURSE]["status"] == OK
+    assert len(model.prompts) == 1 and "废弃旧文书" not in model.prompts[0]
+    assert "VOID" not in str(result[COURSE])

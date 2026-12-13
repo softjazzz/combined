@@ -842,3 +842,21 @@ async def test_material_review_effect_clinical_record_combines_daily_and_senior_
     assert reduced.final_state == "compliant"
     assert display["effect_evaluation_intervals"] == [48.0]
     assert len(set(raw.fact_refs)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [
+    ("撤回", "not_applicable"), ("已撤回", "not_applicable"), ("已撤销", "not_applicable"),
+    ("已作废", "not_applicable"), ("未执行", "not_applicable"),
+    ("停止", "compliant"), ("已停止", "compliant"), ("已停用", "compliant"),
+])
+async def test_effect_withdrawn_order_does_not_trigger_evaluation(status, expected, monkeypatch, tmp_path):
+    from test_qc_poc_material_to_verdict import EFFECT, SemanticDouble, course_rows, exercise
+
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))
+    rows = course_rows("C01")
+    rows["inpat_drug_order"][0]["order_status"] = status
+    client = SemanticDouble("C01")
+    result = (await exercise((EFFECT,), rows, client))[EFFECT]
+    assert result["status"] == expected
+    assert len(client.prompts) == int(expected == "compliant")

@@ -17,8 +17,8 @@ from app.services.luxian_0609.native_course_quality_execution import (
     _MAX_CONTEXT_CHARS as _COPY_MAX_CONTEXT_CHARS,
     _MAX_ROW_CHARS as _COPY_MAX_ROW_CHARS,
     _normalized_for_similarity,
-    _row_text,
 )
+from app.services.luxian_0609.course_quality.shared import row_text as _row_text
 from app.services.luxian_0609.source_evidence_reader import read_luxian_0609_native_source_rows
 
 

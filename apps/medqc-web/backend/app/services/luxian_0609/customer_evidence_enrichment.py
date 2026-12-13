@@ -9,6 +9,7 @@ from .decision_reducer import ReducedRuleDecision
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .llm_prompt_privacy import PrivacyIdentityContextError, redact_luxian_0609_patient_privacy
+from .positive_evidence_admission import has_substantive_clinical_content
 from .privacy_request_scope import current_luxian_0609_redaction_identities
 from .source_evidence_reader import authoritative_document_time_value
 from .source_registry import resolve_luxian_0609_customer_document_type
@@ -56,6 +57,10 @@ _TIME_FIELDS = (
     "transfer_date",
     "diagnosis_datetime",
 )
+_STRUCTURED_BODY_FIELDS = {
+    "admission_record": ("history_of_present_illness", "chief_complaint"),
+    "first_course_record": ("case_characteristic",),
+}
 _EXCERPT_FIELDS = (
     "record_content",
     # 转入记录通用正文为空时，抗菌药处置写在转入诊疗计划（1019 C10）。
@@ -587,6 +592,16 @@ def enrich_customer_evidence(
             else _excerpt(matched)
         )
         preferred = (preferred_source_fields or {}).get(source_type)
+        # 正文仍是空模板时，从同一篇文书的实质栏目取证。保留显式定位和既有字段级追溯合同。
+        if (
+            not preferred and not evidence.get("field_path") and not evidence.get("evidence_excerpt")
+            and source_type in _STRUCTURED_BODY_FIELDS
+            and not has_substantive_clinical_content(matched.get("record_content"))
+        ):
+            preferred = next((
+                key for key in _STRUCTURED_BODY_FIELDS[source_type]
+                if has_substantive_clinical_content(matched.get(key))
+            ), None)
         if preferred and not explicit_discussion_field:
             value = matched.get(preferred)
             path = preferred

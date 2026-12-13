@@ -556,6 +556,7 @@
                 v-if="isSingleRecordIssueMode && selectedBusinessIssueCard"
                 class="issue-conclusion-card issue-detail-panel"
                 :class="selectedBusinessIssueCard.issue_card_class"
+                :data-record-ref="isLuxian0609BatchJob ? selectedBusinessIssueCard.record_ref : undefined"
               >
                 <div class="issue-detail-head">
                   <div>
@@ -570,14 +571,8 @@
                       <span class="issue-detail-title-separator">·</span>
                       <strong>{{ selectedBusinessIssueCard.rule_name || '未知质控点' }}</strong>
                     </div>
-                    <div class="issue-conclusion-meta">
-                      <span>{{ resolveIssueDisplayRecordRef(selectedBusinessIssueCard) }}</span>
-                      <span>{{
-                        selectedBusinessIssueCard.target_document_type ||
-                        selectedBusinessIssueCard.document_type ||
-                        '未知文书域'
-                      }}</span>
-                      <span>{{ resolveIssueSeverityText(selectedBusinessIssueCard) }}</span>
+                    <div v-if="selectedBusinessIssueCard.display_meta.length" class="issue-conclusion-meta">
+                      <span v-for="(label, i) in selectedBusinessIssueCard.display_meta" :key="i">{{ label }}</span>
                     </div>
                   </div>
                   <div class="issue-conclusion-status">
@@ -587,7 +582,7 @@
                     >
                       {{ resolveIssueResultKindText(selectedBusinessIssueCard) }}
                     </span>
-                    <a-tag class="aggregation-count-tag">
+                    <a-tag v-if="!confirmedResultsOnly" class="aggregation-count-tag">
                       {{
                         resolveDisplayStatusText(selectedBusinessIssueCard) ||
                         resolveStatusText(selectedBusinessIssueCard.status)
@@ -976,7 +971,7 @@
                   <div v-if="shouldShowIssueRecordGroupHeader" class="issue-record-result-head">
                     <div>
                       <strong>{{ group.label }}</strong>
-                      <span>{{ group.meta || '未返回科室/住院号' }}</span>
+                      <span v-if="!confirmedResultsOnly || !isLuxian0609BatchJob">{{ group.meta || '未返回科室/住院号' }}</span>
                     </div>
                     <div class="issue-record-result-stats">
                       <span>结果 {{ group.total }}</span>
@@ -994,6 +989,7 @@
                       :key="`conclusion-${resolveIssueStableKey(item)}`"
                       class="issue-conclusion-card"
                       :class="item.issue_card_class"
+                      :data-record-ref="isLuxian0609BatchJob ? item.record_ref : undefined"
                     >
                       <div class="issue-conclusion-head">
                         <div class="issue-conclusion-head-main">
@@ -1007,11 +1003,7 @@
                             </span>
                           </div>
                           <div class="issue-conclusion-meta">
-                            <span>{{ resolveIssueDisplayRecordRef(item) }}</span>
-                            <span>{{
-                              item.target_document_type || item.document_type || '未知文书域'
-                            }}</span>
-                            <span>{{ resolveIssueSeverityText(item) }}</span>
+                            <span v-for="(label, i) in item.display_meta" :key="i">{{ label }}</span>
                             <span v-if="item.refined">单条精审</span>
                           </div>
                         </div>
@@ -1022,7 +1014,7 @@
                           >
                             {{ resolveIssueResultKindText(item) }}
                           </span>
-                          <a-tag class="aggregation-count-tag">
+                          <a-tag v-if="!confirmedResultsOnly" class="aggregation-count-tag">
                             {{ resolveDisplayStatusText(item) || resolveStatusText(item.status) }}
                           </a-tag>
                         </div>
@@ -2220,7 +2212,6 @@ const {
   resolveIssueResultKindText,
   resolveIssueReviewNavClass,
   resolveIssueRowClassName,
-  resolveIssueSeverityText,
   resolveIssueStableKey,
   resolveMissingSources,
   resolveReviewRows,

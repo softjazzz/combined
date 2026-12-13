@@ -46,6 +46,22 @@ flowchart LR
 - 模型响应无法解析、输出截断和有效的语义未知分别处理。调用模型之前保护身份信息，草稿生成使用相同的隐私处理。保存信封与角色过滤属于交付边界。
 - 既有接口和冻结数据仍有兼容逻辑。部分规则保留旧原因码和旧数据读法。不得据此将所有受阻条件标作已经解决。
 
+## 本轮删除和保留的判断
+
+|位置|变化|保留的限制|
+|---|---|---|
+|case_material_capture、source_evidence_reader、automatic_material_scope|同一次取材按来源记录读数和失败。保留 v39 注册表和历史指纹读法，新增可选列时只读取存在的列|冻结、截断、病例归属必须可追溯。未获得的检查实例或实际书写时间不能用同步时间填补|
+|material_review、RuleDecision、decision_binding|沿用原执行器与判定对象。按任务隔离执行上下文，解析事实引用后复用文书索引，适用性校验与其他结论校验互斥|材料缺失不能单独支持缺陷。历史调用者使用原有语义，尚未删掉全部旧分支|
+|各规则家族|危急值 v3 对一篇文书提取多个动作，分别绑定原文、执行状态、时刻和事件。肿瘤出院计划用语义抽取。阶段小结复用同一轮判定。首程和入院记录区分实际书写与晚提交|模型引文校验只验证出处，无法保证语义总是正确。通用病程可合读查房，特定级别或指定文书仍有独立限制|
+|Canonical、customer_renderer、remediation_copy_service|结构错误可拒绝交付，已有事件和具体缺口分别呈现。整改说明引用已确认的结论，草稿请求沿用隐私包装|旧状态和旧文案映射仍兼容。旧规则仍有基于原因码的保护，不能将其整体移除|
+|custom_qc_workspace_service、角色投影、前端|读回已保存内容，在服务端隔离明细。启用结果、暂停占位、技术失败独立计数。界面不从提示文字反推是否完成|医生只读确定问题及证据建议。管理员核查未决事件、技术异常与病例执行情况。缺历史分母时不猜测|
+
+相对实验路径，移除 9 个不再调用的辅助函数。涉及危急值两处旧处置读取、检查上下文、入院材料与锚点、来源观测与失败判断、病理结果完整性和旧冻结范围。删除的是重复实现，原先由这些函数承担且仍有必要的校验由现行路径负责。
+
+- `_critical_value_disposition_from_row`、`_course_critical_value_dispositions`、`_typed_context`
+- `_admission_material_ready`、`_approved_admission_anchor_available`、`_has_source_observation`
+- `_snapshot_source_failed`、`_has_complete_pathology_result`、`_freeze_scope`
+
 ## 隔离验证
 
 在 apps/medqc-web/backend，使用项目已有依赖、合成身份和临时 SQLite，勿指向业务库。

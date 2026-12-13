@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 from app.services.material_review import material_review_active, reviewing_material
-from .affirmative_applicability_evidence import resolve_affirmative_short_stay_refs
-from .positive_evidence_admission import document_validity_issue, usable_documents
+from .affirmative_applicability_evidence import (
+    affirmative_row_validity_issue,
+    has_conflicting_duplicate_identity,
+    resolve_affirmative_short_stay_refs,
+)
+from .positive_evidence_admission import (
+    count_source_business_identities,
+    document_validity_issue,
+    has_unique_business_identity,
+    has_substantive_clinical_content,
+    usable_documents,
+)
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -183,7 +193,7 @@ class NativeBasicTimelinessExecutionResult(NativeExecutionResult):
 
 
 def _is_substantive_first_course_text(value: Any) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or (material_review_active() and not has_substantive_clinical_content(value)):
         return False
     normalized = re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
     shell_remainder = re.sub(
@@ -202,7 +212,7 @@ def _is_substantive_admission_record(row: Mapping[str, Any]) -> bool:
 
     for field in _ADMISSION_RECORD_BODY_FIELDS:
         value = row.get(field)
-        if not isinstance(value, str):
+        if not isinstance(value, str) or (material_review_active() and not has_substantive_clinical_content(value)):
             continue
         normalized = re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
         meaningful = _ADMISSION_RECORD_FIELD_LABEL_PATTERN.sub("", normalized)
@@ -736,7 +746,21 @@ def _typed_basic_decisions(
             gap(rule, "authoritative_time_conflict"), source_key=source, row=row,
         )
 
-    valid_admissions, admission_document_issue = usable_documents(admission_rows)
+    def timeliness_documents(
+        documents: Sequence[Mapping[str, Any]],
+    ) -> tuple[tuple[Mapping[str, Any], ...], str]:
+        usable, issue = usable_documents(documents)
+        # 同一编号出现不同有效版本时，不能自行采用较早版本证明按时。
+        if material_review_active() and has_conflicting_duplicate_identity(usable):
+            return (), "linkage_unresolved"
+        return usable, issue
+
+    if material_review_active():
+        registration_rows = tuple(
+            row for row in registration_rows
+            if not affirmative_row_validity_issue(row, source_key="inpat_registration")
+        )
+    valid_admissions, admission_document_issue = timeliness_documents(admission_rows)
     valid_discharges, _ = usable_documents(discharge_rows)
     # 001 的合规解释必须能回到实际被选中的入院记录。时间计算仍只使用
     # 权威 record time；这里额外保留同一行的内部文书 ID，供安全聚合层生成
@@ -932,6 +956,20 @@ def _typed_basic_decisions(
             return None
         return "submit"
 
+    def lateness_issue(
+        rule: str,
+        events: Sequence[tuple[datetime, str | None, Mapping[str, Any]]],
+        source: str,
+        selected: Mapping[str, Any],
+    ) -> str:
+        if not reviewing_material(rule):
+            return ""
+        if any(document_time_basis(row) == "submit" for _, _, row in events):
+            return "document_completion_time_missing"
+        # 冻结行的内部摘要不能代替保存后可定位的具体文书。
+        counts = count_source_business_identities((source, row) for row in rows(source))
+        return "" if has_unique_business_identity(source, selected, counts) else "linkage_unresolved"
+
     def timeliness_fact(
         *,
         rule_id: str,
@@ -1010,7 +1048,7 @@ def _typed_basic_decisions(
                 reason, technical = first_course_issue
                 decisions.append(gap(rule_id, reason, technical=technical))
                 continue
-            first_course_rows, first_document_issue = usable_documents(first_course_rows)
+            first_course_rows, first_document_issue = timeliness_documents(first_course_rows)
             first_courses, first_conflict = visible_events(first_course_rows)
             if not first_courses and first_conflict is not None:
                 decisions.append(clock_conflict(rule_id, "first_course_record", first_conflict))
@@ -1119,9 +1157,6 @@ def _typed_basic_decisions(
                 )
             elif complete_events:
                 # 晚提交不能证明晚完成。只使用正式记录时间判定超过时限。
-                if reviewing_material(rule_id) and any(document_time_basis(row) == "submit" for _, _, row in complete_events):
-                    decisions.append(gap(rule_id, "document_completion_time_missing"))
-                    continue
                 sources = consumed_timeliness_sources(
                     rule_id, anchor_source, "first_course_record",
                 )
@@ -1129,6 +1164,9 @@ def _typed_basic_decisions(
                     complete_events,
                     key=lambda item: item[0],
                 )
+                if issue := lateness_issue(rule_id, complete_events, "first_course_record", selected_row):
+                    decisions.append(gap(rule_id, issue))
+                    continue
                 decision = attach_selected_row(
                     conclusive(
                         rule_id,
@@ -1610,10 +1648,10 @@ def _typed_basic_decisions(
             elif delta_state == "ambiguous":
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
             else:
-                if reviewing_material(rule_id) and any(document_time_basis(row) == "submit" for _, _, row in admission_record_events):
-                    decisions.append(gap(rule_id, "document_completion_time_missing"))
-                    continue
                 observed, source_document_id, selected_row = admission_record_events[0]
+                if issue := lateness_issue(rule_id, admission_record_events, "admission_record", selected_row):
+                    decisions.append(gap(rule_id, issue))
+                    continue
                 decision = attach_selected_row(
                     conclusive(
                         rule_id, QcDirection.DEFECT, "threshold_exceeded"

@@ -29,6 +29,8 @@ CRITICAL_VALUE_TIMELINESS_SOURCE_KEYS = (
     "evaluation_context.horizon",
 )
 _CRITICAL_MARKERS = ("PL", "PH")
+# 只认可明确的非危急标志，不把空值、未知编码或仅有正文当作阴性。
+_NON_CRITICAL_MARKERS = frozenset({"N", "NORMAL", "正常", "H", "L", "HI", "LI"})
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class CriticalValueDisposition:
     conflicting_event_keys: tuple[str, ...] = ()
     execution_state: str = "performed"
     first_disposition_state: str | None = None
+    date_from_record: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,7 @@ class CriticalValueInput:
     evaluation_horizon_date: date | None = None
     evaluation_horizon_datetime: datetime | None = None
     evaluation_horizon_error: str | None = None
+    has_crisis_record: bool = False
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,7 @@ def _canonical_disposition_sort_key(disp: CriticalValueDisposition) -> tuple[obj
         disp.execution_state,
         disp.is_first_disposition,
         disp.first_disposition_state or "",
+        disp.date_from_record,
         disp.key_conflict,
         disp.conflicting_event_keys,
     )
@@ -463,7 +468,15 @@ def _select_event_disposition_and_outcome(
 ) -> tuple[datetime | None, float | None, str]:
     """同一事件只在此处选取处置和判定时限，时间缺口不能升级为未实施。"""
     presence = rule_id == "LX0609-06-04-02"
-    performed = [d for d in dispositions if d.execution_state == "performed"]
+    # 只有时分的补记不能作为跨日处置时间。按当前已关联的报告日逐项裁定，
+    # 不把某条文书的日期判断扩散到同篇中的其他动作或其他报告。
+    performed = [
+        replace(d, disposition_time=None)
+        if d.date_from_record and d.disposition_time and event.report_time
+        and d.disposition_time.date() != event.report_time.date()
+        else d
+        for d in dispositions if d.execution_state == "performed"
+    ]
     valid = [
         (d.disposition_time, elapsed, d)
         for d in performed
@@ -646,7 +659,15 @@ def evaluate_critical_value_rules(
                 "missing_source": "labtest_item_report",
             }
         elif not critical_items:
-            final_state, reason_code = "not_applicable", "trigger_absent_complete"
+            if reviewing_material(rule_id) and (inputs.has_crisis_record or inputs.dispositions):
+                final_state, reason_code = "data_gap", "association_failed"
+            elif reviewing_material(rule_id) and any(
+                item.display_flag.strip().upper() not in _NON_CRITICAL_MARKERS
+                for item in inputs.items
+            ):
+                final_state, reason_code = "data_gap", "required_field_missing"
+            else:
+                final_state, reason_code = "not_applicable", "trigger_absent_complete"
         elif critical_marker_conflict:
             final_state, reason_code = "data_gap", "required_field_missing"
         elif inputs.crisis_error and not (

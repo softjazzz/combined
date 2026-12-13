@@ -15,6 +15,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from .evidence_material import build_material_document_refs
+from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from .source_evidence_reader import canonical_source_evidence
 from .imaging_report_scope import is_guidance_only_imaging_rows
 from .exam_order_linkage import resolve_exam_master_order_ids
@@ -727,6 +728,10 @@ def build_exam_lab_text_projection(
                 continue
             text = _row_text(row)
             if source_key in COURSE_SOURCE_KEYS:
+                if material_review_active() and (
+                    document_validity_issue(row) or document_content_integrity_issue(row, texts=(text,))
+                ):
+                    continue
                 course_entries.append((source_position, source_key, row_index, row, text))
                 continue
             family = "exam" if source_key.startswith("exam") else "culture"

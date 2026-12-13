@@ -391,6 +391,7 @@ def _critical_value_disposition_from_fact(
         conflicting_event_keys=fact.conflicting_event_keys,
         execution_state=fact.execution_state,
         first_disposition_state=fact.first_disposition_state,
+        date_from_record=fact.date_from_record,
     )
 
 
@@ -990,7 +991,7 @@ def _course_critical_value_disposition_refs(
 
     single_event = len(grouped) == 1
     parsed_courses: list[
-        tuple[str, str, datetime | None, str, str, str, bool, bool, str, str]
+        tuple[str, str, datetime | None, str, str, str, bool, bool, str, bool, str]
     ] = []
     for raw_idx, (source_key, reference, row) in enumerate(course_ref_rows):
         title = _clean(row.get("document_title"))
@@ -1038,6 +1039,7 @@ def _course_critical_value_disposition_refs(
                 is_crisis_doc,
                 is_first_disposition,
                 execution_state,
+                fact.date_from_record,
                 fact.first_disposition_state,
             )
         )
@@ -1087,6 +1089,7 @@ def _course_critical_value_disposition_refs(
             is_crisis_doc,
             is_first_disposition,
             execution_state,
+            _date_from_record,
             _first_state,
         ) in enumerate(parsed_courses):
             item_hit = any(
@@ -1261,7 +1264,7 @@ def _course_critical_value_disposition_refs(
             execution_state,
         ) in kept:
             event_key, _report_time = event_id
-            first_state = parsed_courses[course_index][-1]
+            date_from_record, first_state = parsed_courses[course_index][-2:]
             dedupe_key = (event_key, disposition_time, reference, execution_state, first_state)
             if dedupe_key not in seen:
                 seen.add(dedupe_key)
@@ -1275,6 +1278,7 @@ def _course_critical_value_disposition_refs(
                             is_first_disposition=is_first_disposition,
                             execution_state=execution_state,
                             first_disposition_state=first_state,
+                            date_from_record=date_from_record,
                         ),
                     )
                 )
@@ -1583,6 +1587,7 @@ async def execute_critical_value_family(
                 crisis_error=crisis_error or None,
                 lab_report_count=len(lab_master_rows),
                 lab_detail_count=len(lab_item_rows),
+                has_crisis_record=bool(crisis_ref_rows),
                 items=lab_items,
                 dispositions=(*crisis_dispositions, *course_crisis_dispositions),
                 evaluation_horizon_date=critical_horizon_date,

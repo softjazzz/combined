@@ -332,3 +332,58 @@ async def test_full_deidentified_quote_is_only_mapped_when_unique(duplicates):
         assert result[TIME]["status"] == BAD and result[HAS]["status"] == OK
     else:
         assert all(r["status"] == ERR and r["reason_code"] == "model_invalid_output" for r in result.values())
+
+
+@pytest.mark.parametrize("quote,expected", [
+    ("2026-06-01\n12:00首次有效处置，已予补钾。", OK),
+    ("2026-06-01 10:00接报；12:00首次有效处置，已予补钾。", OK),
+    ("12:00首次有效处置，已予补钾（2026年6月1日）。", OK),
+    ("6.1日12:00首次有效处置，已予补钾。", OK),
+    ("6月1日；12:00首次有效处置，已予补钾。", OK),
+    ("12:00首次有效处置，已予补钾。", GAP),
+    ("昨晚12:00首次有效处置，已予补钾。", GAP),
+    ("6月2日，12:00首次有效处置，已予补钾（2026年6月1日）。", GAP),
+    ("12:00首次有效处置，已予补钾（2026年6月2日）。", BAD),
+])
+async def test_calendar_day_is_resolved_separately_from_action_excerpt(quote, expected):
+    action = event(quote, "12:00", "confirmed")
+    rows = material(action)
+    rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"calendar-{quote}")
+    timing = (await exercise((TIME, HAS), rows, client))[TIME]
+    assert timing["status"] == expected
+    ev, = timing["customer_display_facts"]["event_results"]
+    if expected == GAP:
+        assert not ev.get("disposition_time")
+    else:
+        assert ev["interval_hours"] == (2 if expected == OK else 26)
+
+
+@pytest.mark.parametrize("source", ["daily_course_record", "senior_course_record"])
+async def test_course_only_clock_does_not_prove_next_day_implementation(source):
+    action = event("血钾危急值2.8，12:00首次有效处置，已予补钾。", "12:00", "confirmed")
+    rows = material(action, source=source)
+    rows[source][0]["record_time"] = at(19, day=2)
+    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"calendar-{source}")
+    timing = (await exercise((TIME, HAS), rows, client))[TIME]
+    assert timing["status"] == GAP
+    assert timing["reason_code"] == "authoritative_time_missing"
+
+
+@pytest.mark.parametrize("flag", [None, "", "UNK"])
+async def test_unknown_lab_flag_does_not_prove_absent_trigger(flag):
+    rows = {"labtest_item_report": [dict(LAB, abnormal_indicator=flag)]}
+    result = await exercise((TIME, HAS), rows)
+    assert all((r["status"], r["reason_code"]) == (GAP, "required_field_missing") for r in result.values())
+
+
+@pytest.mark.parametrize("flag", ["N", "H", "L", "HI", "LI"])
+async def test_noncritical_flag_only_excludes_trigger_without_crisis_record(flag):
+    rows = {"labtest_item_report": [dict(LAB, abnormal_indicator=flag)]}
+    result = await exercise((TIME, HAS), rows)
+    assert all(r["status"] == "not_applicable" for r in result.values())
+    rows["crisis_value_record"] = [
+        {"document_id": "C1", "record_content": "10:00接到血钾危急值，立即处置。", "record_datetime": at(11)}
+    ]
+    result = await exercise((TIME, HAS), rows)
+    assert all((r["status"], r["reason_code"]) == (GAP, "association_failed") for r in result.values())

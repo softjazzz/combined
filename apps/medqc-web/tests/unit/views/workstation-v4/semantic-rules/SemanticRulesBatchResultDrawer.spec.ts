@@ -454,6 +454,48 @@ beforeEach(async () => {
 })
 
 describe('SemanticRulesBatchResultDrawer', () => {
+  it.each([true, false])('单病例质控卡按角色显示引用与占位信息，医生模式 %s', async (doctor) => {
+    if (doctor) {
+      vi.spyOn(ApiService, 'updateProfile').mockResolvedValue({
+        success: true, data: { id: 'doctor', roles: [UserRole.DOCTOR], is_demo_account: false },
+      })
+      await useAuthStore().updateProfile({})
+    }
+    const props = buildProps()
+    const recordRef = 'rec_0123456789abcdef01234567'
+    props.batchJobDetail = {
+      ...props.batchJobDetail, status: 'completed', rule_set_key: 'luxian_0609_qc_v1',
+      total_records: 1, summary: { ...props.batchJobDetail.summary!, total_records: 1 },
+      items: [{
+        rule_id: 'LX0609-06-04-01', rule_name: '危急值处置', status: 'non_compliant',
+        record_ref: recordRef, conclusion: '已记录首次处置间隔 8 小时。', is_compliant: false,
+        evidence: [
+          { source_type: 'crisis_value_record', source_ref: 'src_sample_a' },
+          { source_type: 'labtest_item_report', source_ref: 'src_sample_b' },
+        ],
+      }],
+      rule_results: [],
+    }
+    const wrapper = mount(SemanticRulesBatchResultDrawer, {
+      props, global: { stubs: { ...drawerStubs, QcRemediationCopyToggle: true, QcRemediationSuggestion: true } },
+    })
+    await flushPromises()
+    const panel = wrapper.get('.issue-detail-panel')
+    expect(panel.attributes('data-record-ref')).toBe(recordRef)
+    expect(panel.text()).toContain('首次处置间隔 8 小时')
+    if (doctor) {
+      expect(panel.text()).toContain('危急值记录')
+      expect(panel.text()).toContain('检验报告')
+      expect(panel.text()).not.toMatch(/rec_|src_|未分级|未知文书域|验收病历/)
+      expect(panel.find('.aggregation-count-tag').exists()).toBe(false)
+    } else {
+      expect(panel.text()).toContain(recordRef)
+      expect(panel.text()).toContain('src_sample_a')
+      expect(panel.text()).toContain('src_sample_b')
+    }
+    wrapper.unmount()
+  })
+
   it('返回样本验证和右上角关闭按钮复用同一关闭逻辑', async () => {
     const props = buildProps()
     const wrapper = mount(SemanticRulesBatchResultDrawer, {

@@ -7,6 +7,8 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
+from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
+
 
 IMAGING_PATTERN = re.compile(r"(?<![A-Za-z])(?:CTA?|MR[IA]?)(?![A-Za-z])|计算机断层|磁共振|核磁", re.I)
 _SUPPLY = re.compile(r"胶片|光盘|耗材|打印|刻录")
@@ -37,6 +39,8 @@ def is_imaging_supply(name: str) -> bool:
 
 def report_status_blocks_release(row: Mapping[str, Any]) -> bool:
     """正式状态不能覆盖同一行中的冲突状态。状态缺失时继续由事实层检查时间和内容。"""
+    if document_validity_issue(row) or document_content_integrity_issue(row):
+        return True
     return any(
         state not in FINAL_REPORT_STATES and state != "正常"
         for key in DOCUMENT_STATUS_FIELDS

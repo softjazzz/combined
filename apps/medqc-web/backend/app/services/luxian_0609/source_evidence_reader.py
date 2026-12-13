@@ -391,6 +391,7 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "exam_item_report": (
         "modality",
+        "document_title",
         "document_id",
         "exam_id",
         "exam_no",

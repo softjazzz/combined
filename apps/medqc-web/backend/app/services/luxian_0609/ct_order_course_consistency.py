@@ -18,6 +18,7 @@ from typing import Any, Mapping
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .decision_model import _MAX_FACT_REFS
+from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from .source_evidence_reader import authoritative_document_time_value
 from .source_manifest import QueryStatus
 from .handbook_exam_lab import (
@@ -71,6 +72,7 @@ _ISSUE_STATES = {
     "course_without_order": "data_gap",
     "source_scope_incomplete": "data_gap",
     "course_content_unavailable": "data_gap",
+    "report_content_unavailable": "data_gap",
     "semantic_fact_unknown": "data_gap",
     "no_performed_event": "not_applicable",
 }
@@ -80,6 +82,7 @@ _GAP_REASONS = {
     "executed_order_without_course": "authoritative_time_missing",
     "course_without_order": "association_failed",
     "course_content_unavailable": "required_field_missing",
+    "report_content_unavailable": "required_field_missing",
     "semantic_fact_unknown": "semantic_extraction_unresolved",
     "source_scope_incomplete": "source_readiness_unproven",
 }
@@ -209,6 +212,15 @@ def build_ct_review_input(
         complete = complete and (rows.query_complete if observed_only else rows.complete)
         for ref, row in rows.rows:
             document_position += 1
+            if observed_only:
+                # 不让失效文书进入分句或占用模型预算。其余可独立归属的有效病程继续核对。
+                if document_validity_issue(row):
+                    missing_content_sources.add(source)
+                    continue
+                if document_content_integrity_issue(row, texts=(row.get(field) for field in _COURSE_FIELDS)):
+                    complete = False
+                    truncated_sources.add(source)
+                    continue
             fields = []
             seen_bodies: set[str] = set()
             for field in _COURSE_FIELDS:
@@ -245,6 +257,9 @@ def build_ct_review_input(
             "no_performed_event" if event.excluded
             else "association_unresolved" if not event.association_resolved or not event.orders
             else "execution_unconfirmed" if not event.performed
+            # 检查执行与报告正式发布是两项事实，沿用台账的判定，不向模型转交暂存或撤回的报告。
+            else "report_content_unavailable" if observed_only and not event.formal_report_present
+            else "course_content_unavailable" if observed_only and not clauses and missing_content_sources
             else "executed_order_without_course" if not clauses
             else None
         )

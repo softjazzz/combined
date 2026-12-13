@@ -2,6 +2,7 @@ import { resolveIssueCanonicalStatus } from './batchResultStatus'
 import type { SichuanBatchIssueItem, SichuanBatchSafeEvidenceRef } from './types'
 
 export interface IssueEvidencePresentationOptions {
+  confirmedResultsOnly?: () => boolean
   isLuxian0609BatchJob: () => boolean
   isLuxianNativeSliceBatchJob: () => boolean
   resolveStatusText: (status?: string) => string
@@ -318,9 +319,21 @@ export function createIssueEvidencePresentation(options: IssueEvidencePresentati
 
   function resolveLuxianSafeEvidenceText(item: Partial<SichuanBatchIssueItem>) {
     if (!isLuxian0609BatchJob.value || !Array.isArray(item.evidence)) return ''
-    return item.evidence
-      .filter(isSafeEvidenceRef)
-      .slice(0, 6)
+    const refs = item.evidence.filter(isSafeEvidenceRef).slice(0, 6)
+    if (options.confirmedResultsOnly?.()) {
+      const labels: Record<string, string> = {
+        admission_record: '入院记录',
+        first_course_record: '首次病程记录',
+        discharge_record: '出院记录',
+        crisis_value_record: '危急值记录',
+        labtest_item_report: '检验报告',
+        exam_item_report: '检查报告',
+      }
+      return refs.map(({ source_type }) =>
+        labels[source_type.trim().toLowerCase()] || resolveLuxianEvidenceSourceLabel(source_type),
+      ).join('；')
+    }
+    return refs
       .map(
         (evidence) =>
           `${resolveLuxianEvidenceSourceLabel(evidence.source_type)} · ${evidence.source_ref.trim()}`,

@@ -47,6 +47,7 @@ from .antimicrobial_order_reason import (
     derive_antimicrobial_use_events,
     extract_antimicrobial_reasons,
     extract_special_antimicrobial_approvals,
+    is_cancelled_antimicrobial_order,
     is_excluded_antimicrobial_order,
     is_planned_stop,
     order_start_time,
@@ -273,11 +274,7 @@ def _exclude_unperformed_antimicrobial_orders(
             row for row in (order, *linked_rows)
             if re.search(r"(?:未实际给药|未实际使用|从未给药|未曾给药)", _material_text(row))
         )
-        cancelled = _clean(order.get("order_status")) in {
-            "取消", "已取消", "作废", "已作废", "撤销", "未执行",
-        }
-        cancelled = cancelled or any(_clean(order.get(field)) for field in ("canceled_datetime", "cancel_datetime", "cancel_time", "revoke_time"))
-        if not performed and (cancelled or unperformed_rows):
+        if not performed and (is_cancelled_antimicrobial_order(order) or unperformed_rows):
             excluded_evidence.extend((order, *unperformed_rows))
         else:
             kept.append(order)
