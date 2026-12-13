@@ -334,19 +334,26 @@ async def test_full_deidentified_quote_is_only_mapped_when_unique(duplicates):
         assert all(r["status"] == ERR and r["reason_code"] == "model_invalid_output" for r in result.values())
 
 
-@pytest.mark.parametrize("quote,expected", [
-    ("2026-06-01\n12:00首次有效处置，已予补钾。", OK),
-    ("2026-06-01 10:00接报；12:00首次有效处置，已予补钾。", OK),
-    ("12:00首次有效处置，已予补钾（2026年6月1日）。", OK),
-    ("6.1日12:00首次有效处置，已予补钾。", OK),
-    ("6月1日；12:00首次有效处置，已予补钾。", OK),
-    ("12:00首次有效处置，已予补钾。", GAP),
-    ("昨晚12:00首次有效处置，已予补钾。", GAP),
-    ("6月2日，12:00首次有效处置，已予补钾（2026年6月1日）。", GAP),
-    ("12:00首次有效处置，已予补钾（2026年6月2日）。", BAD),
+@pytest.mark.parametrize("quote,time_span,expected", [
+    ("2026-06-01\n12:00首次有效处置，已予补钾。", "12:00", OK),
+    ("2026-06-01 10:00接报；12:00首次有效处置，已予补钾。", "12:00", GAP),
+    ("12:00首次有效处置，已予补钾（2026年6月1日）。", "12:00", GAP),
+    ("6.1日12:00首次有效处置，已予补钾。", "12:00", OK),
+    ("6月1日；12:00首次有效处置，已予补钾。", "12:00", GAP),
+    ("12:00首次有效处置，已予补钾。", "12:00", GAP),
+    ("昨晚12:00首次有效处置，已予补钾。", "12:00", GAP),
+    ("6月2日，12:00首次有效处置，已予补钾（2026年6月1日）。", "12:00", GAP),
+    ("12:00首次有效处置，已予补钾（2026年6月2日）。", "12:00", GAP),
+    # 相同正文，只有实际时间引文明确把日期和动作一起定位，才支持跨日判断。
+    ("12:00首次有效处置，已予补钾（2026年6月1日）。", "12:00首次有效处置，已予补钾（2026年6月1日）", OK),
+    ("12:00首次有效处置，已予补钾（2026年6月2日）。", "12:00首次有效处置，已予补钾（2026年6月2日）", BAD),
+    ("6月1日12:00首次有效处置，已予补钾。", "6月1日12:00", OK),
+    ("2026-06-01 10:00接报；6月1日12:00首次有效处置，已予补钾。", "6月1日12:00", OK),
+    ("12:00首次补钾，计划复查（6月2日）。", "12:00", GAP),
+    ("12:00首次补钾，补记（6月2日）。", "12:00", GAP),
 ])
-async def test_calendar_day_is_resolved_separately_from_action_excerpt(quote, expected):
-    action = event(quote, "12:00", "confirmed")
+async def test_calendar_day_is_resolved_separately_from_action_excerpt(quote, time_span, expected):
+    action = event(quote, time_span, "confirmed")
     rows = material(action)
     rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"calendar-{quote}")
@@ -392,6 +399,8 @@ async def test_noncritical_flag_only_excludes_trigger_without_crisis_record(flag
     ("", "，6月2日补记。", GAP),
     ("", "，计划6月2日复查。", GAP),
     ("6月2日补记：", "。", GAP),
+    ("补记日期为6月2日，", "。", GAP),
+    ("计划复查日期6月2日，", "。", GAP),
     ("6月2日补记：", "，已予补钾。", GAP),
     ("", "，复查（6月2日）。", GAP),
     ("6月1日", "。", OK),

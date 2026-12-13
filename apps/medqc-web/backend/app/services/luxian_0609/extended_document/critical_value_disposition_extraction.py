@@ -700,32 +700,26 @@ _DAY_OFFSETS = {"昨日": -1, "昨天": -1, "今日": 0, "今天": 0, "前日": 
 _CALENDAR_ANCHOR = re.compile(_DATE_PATTERN.pattern + "|" + "|".join(_DAY_OFFSETS))
 
 
-def _action_calendar(
-    context: str, quote_start: int, quote_end: int, clock: re.Match[str],
-) -> tuple[str, bool] | None:
-    """只绑定时间戳、动作自身日期注记或引文内的日期标题。自由文本中的日期不能相互借用。"""
-    anchors = list(_CALENDAR_ANCHOR.finditer(context))
-    if len(anchors) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", context)):
+def _action_calendar(context: str, stamp: str, pos: int) -> str | None:
+    """实际时刻引文是唯一日期依据。只允许补回被截成时分的同一个连续时间戳。
+
+    返回空串表示只有时分，可在同日使用记录日。返回 None 表示归属有歧义，
+    禁止套用记录日。正文其他位置出现的日期只可提示歧义，不可当处置日期。
+    """
+    explicit = list(_CALENDAR_ANCHOR.finditer(stamp))
+    if len(explicit) > 1 or _DATE_FRAGMENT.search(_CALENDAR_ANCHOR.sub("", stamp)):
         return None
-    if not anchors:
-        return "", True
-    anchor, = anchors
-    if anchor.end() <= clock.start():
-        link = context[anchor.end():clock.start()].strip()
-        if not link or link in {"，", ",", "；", ";"}:
-            return anchor[0], False
-        # 多时刻共用的日标题只可作为同日参考，不能据此推断次日首次处置。
-        if (anchor.start() >= quote_start and link.endswith((";", "；"))
-                and _TIME_WORDS_CLOCK_PATTERN.match(link)):
-            return anchor[0], True
-    elif clock.end() <= anchor.start() and anchor.end() < quote_end:
-        # 后置日期须是本动作原引文内独立的日期注记。多分句无法确定注记对象。
-        before = context[clock.end():anchor.start()].rstrip()
-        after = context[anchor.end():quote_end].strip()
-        if (before.endswith(("（", "(")) and after.rstrip("。.!！") in {"）", ")"}
-                and len(re.split(r"[,，；;。！？!?\n]", before)) <= 2):
-            return anchor[0], False
-    return None
+    if explicit:
+        return explicit[0][0]
+    previous = context[:pos].rstrip()
+    dates = list(_CALENDAR_ANCHOR.finditer(previous))
+    if dates and dates[-1].end() == len(previous):
+        if len(dates) > 1 and not _TIME_WORDS_CLOCK_PATTERN.search(previous[dates[-2].end():]):
+            return None
+        return dates[-1][0]
+    if _CALENDAR_ANCHOR.search(context) or _DATE_FRAGMENT.search(context):
+        return None
+    return ""
 
 
 def _event_time(
@@ -747,15 +741,14 @@ def _event_time(
             clock = _TIME_WORDS_CLOCK_PATTERN.match(context, pos)
             if not clock or (pos and context[pos - 1].isdigit()):
                 return None, False
-            bound = _action_calendar(context, len(left), len(left) + len(quote), clock)
-            if bound is None:
+            anchor = _action_calendar(context, stamp, pos)
+            if anchor is None:
                 return None, False
-            anchor, inferred = bound
             if anchor in _DAY_OFFSETS:
                 if not recorded:
                     return None, False
                 anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
-            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), inferred))
+            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), not anchor))
     return observed.pop() if len(observed) == 1 else (None, False)
 
 
