@@ -404,4 +404,60 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
     expect(adminWrapper.text()).toContain('8 小时')
     expect(adminWrapper.text()).toContain('另有待复核项：血钠')
   })
+
+  it('C07 管理员在 record-review-failed-rules 直接展示已保留 CT 报告与 exam_master 失败原因，纯医生全部隐藏且重开一致', () => {
+    const preservedFindings =
+      '本次材料中已见 1 份胸部CT正式报告（检查结果：肺部结节待随访）；检查执行清单（exam_master）本次读取失败，暂无法确认住院期间全部应查项目是否齐全。'
+    const c07Result = makeFailedResult({
+      state: 'technical_error',
+      reason_code: 'source_query_error',
+      failure_stage: undefined,
+      failed_rule_ids: ['LX0609-06-01-03'],
+      failed_rule_count: 1,
+      failed_rules: [
+        {
+          rule_id: 'LX0609-06-01-03',
+          reason_code: 'source_query_error',
+          findings: preservedFindings,
+        },
+      ],
+    })
+
+    const adminWrapper = mount(BatchRecordReviewPanel, {
+      props: {
+        records: [makeRecord({ failedCount: 1 })],
+        jobId: 'job-1',
+        confirmedOnly: false,
+        activeRecordLoading: false,
+        activeRecordResult: c07Result,
+      },
+    })
+    const failedList = adminWrapper.find('[data-testid="record-review-failed-rules"]')
+    expect(failedList.exists()).toBe(true)
+    expect(failedList.text()).toContain('LX0609-06-01-03')
+    expect(failedList.text()).toContain('数据源读取失败')
+    expect(failedList.find('[data-testid="record-review-failed-rule-findings"]').text()).toBe(
+      preservedFindings,
+    )
+
+    // C08: 纯医生首次打开与刷新/重开后结果一致，隐藏失败明细并显示中性提示
+    for (const pass of [1, 2]) {
+      const doctorWrapper = mount(BatchRecordReviewPanel, {
+        props: {
+          records: [makeRecord({ failedCount: 1 })],
+          jobId: 'job-1',
+          confirmedOnly: true,
+          showAuthorizedIncompleteCounts: false,
+          activeRecordLoading: false,
+          activeRecordResult: pass === 1 ? c07Result : { ...c07Result, failed_rules: [] },
+        },
+      })
+      expect(doctorWrapper.find('[data-testid="record-review-failed-rules"]').exists()).toBe(false)
+      expect(doctorWrapper.find('[data-testid="record-review-unavailable-notice"]').text()).toBe(
+        '本次结果暂不可查看',
+      )
+      expect(doctorWrapper.text()).not.toContain('胸部CT')
+      expect(doctorWrapper.text()).not.toContain('本次未发现已确认的质控问题')
+    }
+  })
 })

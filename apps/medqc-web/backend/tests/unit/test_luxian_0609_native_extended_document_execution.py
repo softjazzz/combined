@@ -4912,6 +4912,7 @@ async def test_052_window_not_mature_survives_binding_aggregator_and_renderer() 
             "critical_flags": ["PH"],
             "report_time": "2026-06-01 14:00:00",
             "outcome": "window_not_mature",
+            "event_status": "not_applicable",
         }],
         "evaluation_window_mature": False,
         "deadline_times": ["2026-06-01 20:00:00"],
@@ -4936,6 +4937,7 @@ async def test_052_window_not_mature_survives_binding_aggregator_and_renderer() 
                 "critical_flags": ["PH"],
                 "report_time": "2026-06-01 14:00:00",
                 "outcome": "unhandled",
+                "event_status": "non_compliant",
             }],
         },
     )
@@ -5047,6 +5049,7 @@ async def test_critical_value_rules_use_one_public_execution_with_timely_disposi
             "disposition_time": "2026-06-01 16:00:00",
             "interval_hours": 2.0,
             "outcome": "timely",
+            "event_status": "compliant",
         }],
     }
     assert display["LX0609-06-04-02"] == {
@@ -5061,6 +5064,7 @@ async def test_critical_value_rules_use_one_public_execution_with_timely_disposi
             "report_time": "2026-06-01 14:00:00",
             "disposition_time": "2026-06-01 16:00:00",
             "outcome": "handled",
+            "event_status": "compliant",
         }],
     }
     assert all(item.fact_refs for item in result.decisions)
@@ -5115,6 +5119,7 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
                 "report_time": "2026-06-01 08:00:00",
                 "disposition_time": "2026-06-01 10:00:00",
                 "outcome": "timely",
+                "event_status": "compliant",
                 "interval_hours": 2.0,
             },
             {
@@ -5122,6 +5127,7 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
                 "critical_flags": ["PL"],
                 "report_time": "2026-06-01 09:00:00",
                 "outcome": "unhandled",
+                "event_status": "data_gap",
             },
         ],
         "LX0609-06-04-02": [
@@ -5131,12 +5137,14 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
                 "report_time": "2026-06-01 08:00:00",
                 "disposition_time": "2026-06-01 10:00:00",
                 "outcome": "handled",
+                "event_status": "compliant",
             },
             {
                 "critical_item_names": ["血钙"],
                 "critical_flags": ["PL"],
                 "report_time": "2026-06-01 09:00:00",
                 "outcome": "unhandled",
+                "event_status": "non_compliant",
             },
         ],
     }
@@ -5180,6 +5188,7 @@ async def test_critical_value_single_report_rejects_explicitly_mismatched_dispos
             "critical_flags": ["PH"],
             "report_time": "2026-06-01 08:00:00",
             "outcome": "association_failed",
+            "event_status": "data_gap",
         }]
     assert result.llm_call_count == 0
     assert result.total_tokens == 0
@@ -5210,7 +5219,7 @@ async def test_critical_value_same_report_items_can_share_one_disposition() -> N
     ]
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
         facts = dict(result.customer_display_facts)[rule_id]
-        assert facts["event_results"][0]["critical_item_names"] == ["血钾", "血钙"]
+        assert facts["event_results"][0]["critical_item_names"] == ["血钙", "血钾"]
         assert facts["event_results"][0]["report_time"] == "2026-06-01 08:00:00"
     assert result.llm_call_count == 0
     assert result.total_tokens == 0
@@ -5579,6 +5588,7 @@ async def test_critical_value_rules_preserve_canonical_customer_delivery() -> No
                 "disposition_time": "2026-06-01 16:00:00",
                 "interval_hours": 2.0,
                 "outcome": "timely",
+                "event_status": "compliant",
             }],
         },
         {
@@ -5593,6 +5603,7 @@ async def test_critical_value_rules_preserve_canonical_customer_delivery() -> No
                 "report_time": "2026-06-01 14:00:00",
                 "disposition_time": "2026-06-01 16:00:00",
                 "outcome": "handled",
+                "event_status": "compliant",
             }],
         },
     ]

@@ -13,6 +13,13 @@ from datetime import datetime
 import re
 from typing import Any, Mapping, Sequence
 
+from .critical_value_disposition_extraction import (
+    CriticalValueDispositionExtractionResult,
+    CriticalValueDispositionFact,
+    _extract_deterministic_fact,
+    extract_critical_value_disposition_facts,
+    extract_explicit_first_disposition_compat,
+)
 from ..evidence_material import (
     EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
@@ -27,7 +34,6 @@ from ..extended_document_critical_value import (
     CriticalValueOutcome,
     effective_disposition_elapsed_seconds,
     evaluate_critical_value_rules,
-    extract_explicit_first_disposition,
     select_critical_value_fact_refs,
 )
 from ..source_manifest import QueryStatus
@@ -315,16 +321,15 @@ def _lab_event_key_profile(
     return unique_aliases, event_fields, field_to_events
 
 
-def _critical_value_disposition_from_row(
+def _resolve_crisis_row_binding(
     row: Mapping[str, Any],
     *,
     lab_key_aliases: Mapping[str, str] | None = None,
     lab_event_fields: Mapping[str, Mapping[str, set[str]]] | None = None,
     field_to_events: Mapping[str, set[str]] | None = None,
-) -> CriticalValueDisposition | None:
-    disposition_time, is_first_disposition, _ = extract_explicit_first_disposition(
-        row, _row_time(row)
-    )
+) -> tuple[str | None, bool, tuple[str, ...]]:
+    """解析危急值处置行对检验事件的事件键绑定及多键冲突。"""
+
     provided_fields = {
         field: value
         for field in ("report_id", "test_id")
@@ -340,13 +345,7 @@ def _critical_value_disposition_from_row(
 
     unique_matched = tuple(dict.fromkeys(matched_canonicals))
     if len(unique_matched) > 1:
-        return CriticalValueDisposition(
-            disposition_time=disposition_time,
-            event_key=unique_matched[0],
-            is_first_disposition=is_first_disposition,
-            key_conflict=True,
-            conflicting_event_keys=unique_matched,
-        )
+        return unique_matched[0], True, unique_matched
 
     if len(unique_matched) == 1:
         target_key = unique_matched[0]
@@ -360,18 +359,8 @@ def _critical_value_disposition_from_row(
                 if field_to_events:
                     conflicts.extend(sorted(field_to_events.get(f"{field}:{value}", ())))
         if has_conflict:
-            return CriticalValueDisposition(
-                disposition_time=disposition_time,
-                event_key=target_key,
-                is_first_disposition=is_first_disposition,
-                key_conflict=True,
-                conflicting_event_keys=tuple(dict.fromkeys(conflicts)),
-            )
-        return CriticalValueDisposition(
-            disposition_time=disposition_time,
-            event_key=target_key,
-            is_first_disposition=is_first_disposition,
-        )
+            return target_key, True, tuple(dict.fromkeys(conflicts))
+        return target_key, False, ()
 
     # 未形成单键唯一命中时，也检查 report_id 与 test_id 是否指向互不相交的两个事件集合
     if field_to_events and "report_id" in provided_fields and "test_id" in provided_fields:
@@ -379,19 +368,52 @@ def _critical_value_disposition_from_row(
         test_targets = field_to_events.get(f"test_id:{provided_fields['test_id']}", set())
         if rep_targets and test_targets and rep_targets.isdisjoint(test_targets):
             combined = tuple(dict.fromkeys((*sorted(rep_targets), *sorted(test_targets))))
-            return CriticalValueDisposition(
-                disposition_time=disposition_time,
-                event_key=combined[0],
-                is_first_disposition=is_first_disposition,
-                key_conflict=True,
-                conflicting_event_keys=combined,
-            )
+            return combined[0], True, combined
 
-    resolved_key = _critical_value_event_key("crisis_value_record", row)
+    return _critical_value_event_key("crisis_value_record", row), False, ()
+
+
+def _critical_value_disposition_from_fact(
+    fact: CriticalValueDispositionFact,
+) -> CriticalValueDisposition:
+    """将第二层受控事实转换为第三层判定器使用的处置记录。"""
+
+    is_performed = fact.execution_state == "performed"
+    return CriticalValueDisposition(
+        disposition_time=fact.actual_disposition_time if is_performed else None,
+        event_key=fact.event_key,
+        is_first_disposition=(
+            is_performed and fact.first_disposition_state == "confirmed"
+        ),
+        key_conflict=fact.key_conflict,
+        conflicting_event_keys=fact.conflicting_event_keys,
+        execution_state=fact.execution_state,
+        first_disposition_state=fact.first_disposition_state,
+    )
+
+
+def _critical_value_disposition_from_row(
+    row: Mapping[str, Any],
+    *,
+    lab_key_aliases: Mapping[str, str] | None = None,
+    lab_event_fields: Mapping[str, Mapping[str, set[str]]] | None = None,
+    field_to_events: Mapping[str, set[str]] | None = None,
+) -> CriticalValueDisposition | None:
+    disposition_time, is_first_disposition, _ = extract_explicit_first_disposition_compat(
+        row, _row_time(row)
+    )
+    event_key, key_conflict, conflicting_event_keys = _resolve_crisis_row_binding(
+        row,
+        lab_key_aliases=lab_key_aliases,
+        lab_event_fields=lab_event_fields,
+        field_to_events=field_to_events,
+    )
     return CriticalValueDisposition(
         disposition_time=disposition_time,
-        event_key=resolved_key,
+        event_key=event_key,
         is_first_disposition=is_first_disposition,
+        key_conflict=key_conflict,
+        conflicting_event_keys=conflicting_event_keys,
     )
 
 
@@ -897,10 +919,32 @@ def _text_mentions_critical_report_clock(body: str, report_time: datetime) -> bo
     return False
 
 
+def _canonical_row_sort_key(
+    row: Mapping[str, Any], reference: str = ""
+) -> tuple[Any, ...]:
+    row_dt = _row_time(row)
+    report_dt = _parse_datetime(row.get("report_time") or row.get("report_datetime"))
+    serialized = tuple(sorted((str(k), repr(v)) for k, v in row.items()))
+    return (
+        str(report_dt or ""),
+        str(row_dt or ""),
+        _clean(row.get("report_id")),
+        _clean(row.get("test_id")),
+        _clean(row.get("document_id")),
+        _clean(row.get("item_name") or row.get("item_code")),
+        _clean(row.get("document_title")),
+        _material_text(row),
+        serialized,
+        reference,
+    )
+
+
 def _course_critical_value_disposition_refs(
     *,
     lab_item_rows: Sequence[Mapping[str, Any]],
     course_ref_rows: Sequence[tuple[str, str, Mapping[str, Any]]],
+    fact_by_course_index: Mapping[int, CriticalValueDispositionFact] | None = None,
+    llm_semantic_active: bool = False,
 ) -> tuple[tuple[str, str, CriticalValueDisposition], ...]:
     """从日常病程与上级查房记录中识别危急值处置，并返回精确来源与文书引用。"""
 
@@ -936,27 +980,56 @@ def _course_critical_value_disposition_refs(
     conflicting_keys = {key for key, times in times_by_key.items() if len(times) > 1}
 
     single_event = len(grouped) == 1
-    parsed_courses: list[tuple[str, str, datetime, str, str, str, bool, bool]] = []
-    for source_key, reference, row in course_ref_rows:
-        disposition_time, is_first_disposition, _ = extract_explicit_first_disposition(
-            row, _row_time(row)
-        )
-        if disposition_time is None:
-            continue
+    parsed_courses: list[
+        tuple[str, str, datetime | None, str, str, str, bool, bool, str]
+    ] = []
+    for raw_idx, (source_key, reference, row) in enumerate(course_ref_rows):
         title = _clean(row.get("document_title"))
         body = _material_text(row)
         if not body:
             continue
-        # 无论是否专用《危急值处理记录》，均须排除“尚未处理/未处理/等待医师”等未处置表述并要求明确临床处置动作。
-        if not _has_affirmative_critical_value_handling(body):
-            continue
+        fact = (
+            fact_by_course_index.get(raw_idx)
+            if fact_by_course_index is not None
+            else None
+        )
+        if fact is None:
+            fact = _extract_deterministic_fact(
+                row,
+                source_key=source_key,
+                reference=reference,
+                event_key=None,
+                key_conflict=False,
+                conflicting_event_keys=(),
+                matched_by_course_fallback=True,
+            )
+        execution_state = fact.execution_state
+        if execution_state == "performed" and not llm_semantic_active:
+            if not _has_affirmative_critical_value_handling(body):
+                execution_state = "unperformed"
+        disposition_time = (
+            fact.actual_disposition_time if execution_state == "performed" else None
+        )
+        is_first_disposition = (
+            execution_state == "performed" and fact.first_disposition_state == "confirmed"
+        )
         is_crisis_doc = bool(
             _CRITICAL_VALUE_TITLE_PATTERN.search(title)
             or _CRITICAL_VALUE_TITLE_PATTERN.search(body)
         )
         normalized_body = _normalize_critical_value_number_text(body)
         parsed_courses.append(
-            (source_key, reference, disposition_time, title, normalized_body, normalized_body.lower(), is_crisis_doc, is_first_disposition)
+            (
+                source_key,
+                reference,
+                disposition_time,
+                title,
+                normalized_body,
+                normalized_body.lower(),
+                is_crisis_doc,
+                is_first_disposition,
+                execution_state,
+            )
         )
     if not parsed_courses:
         return ()
@@ -965,7 +1038,21 @@ def _course_critical_value_disposition_refs(
     event_tokens: dict[tuple[str | None, datetime], frozenset[str]] = {}
     candidates_by_course: dict[
         int,
-        list[tuple[tuple[str | None, datetime], str, str, datetime, float, float, bool, bool, bool, bool]],
+        list[
+            tuple[
+                tuple[str | None, datetime],
+                str,
+                str,
+                datetime | None,
+                float,
+                float,
+                bool,
+                bool,
+                bool,
+                bool,
+                str,
+            ]
+        ],
     ] = {}
     for (event_key, report_time), pairs in grouped.items():
         if event_key is not None and event_key in conflicting_keys:
@@ -989,11 +1076,8 @@ def _course_critical_value_disposition_refs(
             lower_body,
             is_crisis_doc,
             is_first_disposition,
+            execution_state,
         ) in enumerate(parsed_courses):
-            delta_seconds = effective_disposition_elapsed_seconds(disposition_time, report_time)
-            if delta_seconds is None:
-                continue
-            delta_hours = delta_seconds / 3600.0
             item_hit = any(
                 _text_mentions_critical_keyword(lower_body, keywords)
                 for keywords, _tokens in event_specs
@@ -1004,6 +1088,66 @@ def _course_critical_value_disposition_refs(
                 for keywords, tokens in event_specs
                 if tokens
             )
+            if execution_state in {"unperformed", "unknown"}:
+                generic_single_crisis_title = (
+                    single_event
+                    and bool(_CRITICAL_VALUE_TITLE_PATTERN.search(title))
+                    and "血培养" not in body
+                )
+                if not (item_hit or generic_single_crisis_title or (is_crisis_doc and single_event)):
+                    continue
+                if not is_crisis_doc and not (item_hit and value_hit):
+                    continue
+                clock_hit = _text_mentions_critical_report_clock(body, report_time)
+                candidates_by_course.setdefault(course_index, []).append(
+                    (
+                        event_id,
+                        source_key,
+                        reference,
+                        None,
+                        0.0,
+                        0.0,
+                        is_crisis_doc,
+                        value_hit,
+                        clock_hit,
+                        False,
+                        execution_state,
+                    )
+                )
+                continue
+            if disposition_time is None:
+                # 已确认为 performed 但缺少实际时间，必须绑定并暴露 authoritative_time_missing。
+                generic_single_crisis_title = (
+                    single_event
+                    and bool(_CRITICAL_VALUE_TITLE_PATTERN.search(title))
+                    and "血培养" not in body
+                )
+                if not (item_hit or generic_single_crisis_title):
+                    continue
+                if not is_crisis_doc and not (item_hit and value_hit):
+                    continue
+                clock_hit = _text_mentions_critical_report_clock(body, report_time)
+                candidates_by_course.setdefault(course_index, []).append(
+                    (
+                        event_id,
+                        source_key,
+                        reference,
+                        None,
+                        0.0,
+                        0.0,
+                        is_crisis_doc,
+                        value_hit,
+                        clock_hit,
+                        is_first_disposition,
+                        "performed",
+                    )
+                )
+                continue
+
+            delta_seconds = effective_disposition_elapsed_seconds(disposition_time, report_time)
+            if delta_seconds is None:
+                continue
+            delta_hours = delta_seconds / 3600.0
             if is_crisis_doc:
                 # 专用《危急值处理记录/危急值记录》放宽至报告后24h（显式首次处置不限24h）
                 # 以便 06-04-01 准确识别迟处置线索或确认超时、06-04-02 判已处置；
@@ -1025,8 +1169,8 @@ def _course_critical_value_disposition_refs(
                     continue
                 if not (item_hit and value_hit):
                     continue
-            # 按目标危急值事件绑定逐句核验已执行处置，防止“未予补钾。另因发热予以退热治疗”借无关治疗过关。
-            if not _has_affirmative_handling_for_critical_event(
+            # 确定性路径下按目标危急值事件绑定逐句核验已执行处置，防止“未予补钾。另因发热予以退热治疗”借无关治疗过关。
+            if not llm_semantic_active and not _has_affirmative_handling_for_critical_event(
                 body,
                 lower_body,
                 tuple(event_keywords[event_id]),
@@ -1040,22 +1184,38 @@ def _course_critical_value_disposition_refs(
                 continue
             clock_hit = _text_mentions_critical_report_clock(body, report_time)
             candidates_by_course.setdefault(course_index, []).append(
-                (event_id, source_key, reference, disposition_time, delta_seconds, delta_hours, is_crisis_doc, value_hit, clock_hit, is_first_disposition)
+                (
+                    event_id,
+                    source_key,
+                    reference,
+                    disposition_time,
+                    delta_seconds,
+                    delta_hours,
+                    is_crisis_doc,
+                    value_hit,
+                    clock_hit,
+                    is_first_disposition,
+                    "performed",
+                )
             )
 
     matched_refs: list[tuple[str, str, CriticalValueDisposition]] = []
-    seen: set[tuple[str | None, datetime, str]] = set()
+    seen: set[tuple[str | None, datetime | None, str, str]] = set()
     for cands in candidates_by_course.values():
         # 若该病程记录已精确命中某事件的实测数值（value_hit=True），不得再串配给未命中数值的其他事件。
         if any(cand[7] for cand in cands):
             cands = [cand for cand in cands if cand[7]]
         # 若该专用危急值记录已精准归属某后续危急值事件的 6h 窗内，且未提及早先事件的具体数值，
         # 不得跨事件借用为早先事件的“超时处置”。
-        if any(cand[5] <= 6.0 for cand in cands):
-            cands = [cand for cand in cands if cand[5] <= 6.0 or cand[7]]
+        if any(cand[10] == "performed" and cand[5] <= 6.0 for cand in cands):
+            cands = [
+                cand
+                for cand in cands
+                if (cand[10] == "performed" and cand[5] <= 6.0) or cand[7]
+            ]
         # 同一病程若仍命中多个同项目危急值事件，仅当两事件实测值互不相交且均命中数值时允许同记；
         # 否则（均未写数值或同数值重复报告）按报告时刻精确归属，无时刻则仅归属最近一次报告，严禁一条病程双计两事件。
-        kept: list[tuple[tuple[str | None, datetime], str, str, datetime, float, float, bool, bool, bool, bool]] = []
+        kept: list[Any] = []
         used = [False] * len(cands)
         for index in range(len(cands)):
             if used[index]:
@@ -1091,9 +1251,17 @@ def _course_critical_value_disposition_refs(
                 clock_group = [member for member in group if member[8]]
                 pool = clock_group if clock_group else group
                 kept.append(min(pool, key=lambda member: member[4]))
-        for event_id, source_key, reference, disposition_time, *_rest, is_first_disposition in kept:
+        for (
+            event_id,
+            source_key,
+            reference,
+            disposition_time,
+            *_rest,
+            is_first_disposition,
+            execution_state,
+        ) in kept:
             event_key, _report_time = event_id
-            dedupe_key = (event_key, disposition_time, reference)
+            dedupe_key = (event_key, disposition_time, reference, execution_state)
             if dedupe_key not in seen:
                 seen.add(dedupe_key)
                 matched_refs.append(
@@ -1104,6 +1272,10 @@ def _course_critical_value_disposition_refs(
                             disposition_time=disposition_time,
                             event_key=event_key,
                             is_first_disposition=is_first_disposition,
+                            execution_state=execution_state,
+                            first_disposition_state=(
+                                "confirmed" if is_first_disposition else "unknown"
+                            ),
                         ),
                     )
                 )
@@ -1136,6 +1308,7 @@ def _critical_value_document_refs(
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
     outcome: CriticalValueOutcome,
+    crisis_disposition_refs: Sequence[tuple[str, CriticalValueDisposition]] = (),
     course_disposition_refs: Sequence[tuple[str, CriticalValueDisposition]] = (),
 ) -> tuple[str, ...]:
     """返回危急值判定实际消费的逐行证据；评价终点不属于客户文书证据。"""
@@ -1156,9 +1329,6 @@ def _critical_value_document_refs(
     master_rows = rows("labtest_master")
     daily_course_rows = rows("daily_course_record")
     senior_course_rows = rows("senior_course_record")
-    lab_key_aliases, lab_event_fields, field_to_events = _lab_event_key_profile(
-        tuple(row for _ref, row in item_rows)
-    )
     selected_refs = select_critical_value_fact_refs(
         outcome=outcome,
         item_refs=tuple(
@@ -1168,16 +1338,8 @@ def _critical_value_document_refs(
         disposition_refs=(
             *tuple(
                 (reference, disposition)
-                for reference, row in disposition_rows
-                for disposition in (
-                    _critical_value_disposition_from_row(
-                        row,
-                        lab_key_aliases=lab_key_aliases,
-                        lab_event_fields=lab_event_fields,
-                        field_to_events=field_to_events,
-                    ),
-                )
-                if disposition is not None
+                for reference, disposition in crisis_disposition_refs
+                if reference
             ),
             *tuple(
                 (reference, disposition)
@@ -1205,7 +1367,22 @@ def _critical_value_document_refs(
     return selected_refs
 
 
-def execute_critical_value_family(
+def _is_course_critical_candidate(
+    row: Mapping[str, Any],
+    *,
+    critical_keywords: Sequence[str],
+) -> bool:
+    body = _material_text(row)
+    if not body:
+        return False
+    title = _clean(row.get("document_title"))
+    if _CRITICAL_VALUE_TITLE_PATTERN.search(title) or _CRITICAL_VALUE_TITLE_PATTERN.search(body):
+        return True
+    lower_body = _normalize_critical_value_number_text(body).lower()
+    return _text_mentions_critical_keyword(lower_body, critical_keywords)
+
+
+async def execute_critical_value_family(
     *,
     rule_ids: Sequence[str],
     evidence_snapshot: Luxian0609EvidenceSnapshot,
@@ -1213,6 +1390,7 @@ def execute_critical_value_family(
     horizon_rows: Sequence[Mapping[str, Any]],
     horizon_error: str,
     source_cache: SourceRowsCache | None = None,
+    llm_client: Any = None,
 ) -> ExtendedDocumentFamilyOutcome:
     """执行 LX0609 危急值规则族（06-04-01 时效性 / 06-04-02 处置记录完整性）。"""
 
@@ -1240,6 +1418,17 @@ def execute_critical_value_family(
         obs = observation_by_source.get(source_key)
         return obs is not None and obs.query_state is QueryStatus.ERROR
 
+    def _doc_ref_rows(source_key: str) -> tuple[tuple[str, Mapping[str, Any]], ...]:
+        try:
+            return tuple(
+                (reference, dict(row))
+                for reference, row in evidence_materials.document_rows(
+                    source_key, snapshot=evidence_snapshot
+                )
+            )
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            return ()
+
     crisis_rows, crisis_error = _source_rows(
         evidence_materials, "crisis_value_record", cache=source_cache
     )
@@ -1250,20 +1439,14 @@ def execute_critical_value_family(
         evidence_materials, "labtest_master", cache=source_cache
     )
 
-    lab_key_aliases, lab_event_fields, field_to_events = _lab_event_key_profile(lab_item_rows)
-    crisis_dispositions = tuple(
-        disposition
-        for row in crisis_rows
-        for disposition in (
-            _critical_value_disposition_from_row(
-                row,
-                lab_key_aliases=lab_key_aliases,
-                lab_event_fields=lab_event_fields,
-                field_to_events=field_to_events,
-            ),
-        )
-        if disposition is not None
+    lab_item_rows = tuple(sorted(lab_item_rows, key=lambda row: _canonical_row_sort_key(row)))
+    crisis_ref_rows = _doc_ref_rows("crisis_value_record")
+    if not crisis_ref_rows and crisis_rows:
+        crisis_ref_rows = tuple(("", dict(row)) for row in crisis_rows)
+    crisis_ref_rows = tuple(
+        sorted(crisis_ref_rows, key=lambda pair: _canonical_row_sort_key(pair[1], pair[0]))
     )
+
     course_crisis_ref_rows: list[tuple[str, str, Mapping[str, Any]]] = []
     course_query_errors: list[str] = []
     course_truncated_sources: list[str] = []
@@ -1272,19 +1455,113 @@ def execute_critical_value_family(
             course_query_errors.append(course_source_key)
             continue
         try:
-            course_crisis_ref_rows.extend(
+            source_course_rows = [
                 (course_source_key, reference, dict(row))
                 for reference, row in evidence_materials.document_rows(
                     course_source_key, snapshot=evidence_snapshot
                 )
+            ]
+            source_course_rows.sort(
+                key=lambda item: _canonical_row_sort_key(item[2], item[1])
             )
+            course_crisis_ref_rows.extend(source_course_rows)
         except EvidenceMaterialTruncated:
             course_truncated_sources.append(course_source_key)
         except EvidenceMaterialUnavailable:
             continue
+
+    from ..extended_document_critical_value import _is_critical_item
+
+    lab_items = tuple(_critical_value_item_from_row(row) for row in lab_item_rows)
+    has_critical_items = any(_is_critical_item(item) for item in lab_items)
+    lab_key_aliases, lab_event_fields, field_to_events = _lab_event_key_profile(lab_item_rows)
+
+    all_critical_keywords = tuple(
+        dict.fromkeys(
+            kw
+            for row, item in zip(lab_item_rows, lab_items)
+            if _is_critical_item(item)
+            for kw in _critical_value_item_keywords(item.item_name)
+        )
+    )
+
+    extraction = CriticalValueDispositionExtractionResult()
+    llm_semantic_active = False
+    crisis_disposition_refs: tuple[tuple[str, CriticalValueDisposition], ...] = ()
+    course_fact_map: dict[int, CriticalValueDispositionFact] = {}
+
+    if has_critical_items and not lab_item_error and not _query_errored("labtest_item_report"):
+        layer2_entries: list[dict[str, Any]] = []
+        crisis_entry_count = 0
+        for reference, row in crisis_ref_rows:
+            event_key, key_conflict, conflicting_event_keys = _resolve_crisis_row_binding(
+                row,
+                lab_key_aliases=lab_key_aliases,
+                lab_event_fields=lab_event_fields,
+                field_to_events=field_to_events,
+            )
+            layer2_entries.append(
+                {
+                    "row": row,
+                    "source_key": "crisis_value_record",
+                    "reference": reference,
+                    "event_key": event_key,
+                    "key_conflict": key_conflict,
+                    "conflicting_event_keys": conflicting_event_keys,
+                    "matched_by_course_fallback": False,
+                }
+            )
+            crisis_entry_count += 1
+        course_entry_indexes: list[int] = []
+        for course_index, (source_key, reference, row) in enumerate(course_crisis_ref_rows):
+            if not _is_course_critical_candidate(row, critical_keywords=all_critical_keywords):
+                continue
+            layer2_entries.append(
+                {
+                    "row": row,
+                    "source_key": source_key,
+                    "reference": reference,
+                    "event_key": None,
+                    "key_conflict": False,
+                    "conflicting_event_keys": (),
+                    "matched_by_course_fallback": True,
+                }
+            )
+            course_entry_indexes.append(course_index)
+
+        use_llm = llm_client is not None and callable(getattr(llm_client, "generate", None))
+        extraction = await extract_critical_value_disposition_facts(
+            layer2_entries,
+            llm_client=llm_client,
+        )
+        if extraction.technical_failure:
+            det_extraction = await extract_critical_value_disposition_facts(
+                layer2_entries,
+                llm_client=None,
+            )
+            facts_source = det_extraction.facts
+            llm_semantic_active = False
+        else:
+            facts_source = extraction.facts
+            llm_semantic_active = use_llm
+
+        crisis_disposition_refs = tuple(
+            (fact.reference, _critical_value_disposition_from_fact(fact))
+            for fact in facts_source[:crisis_entry_count]
+        )
+        for offset, course_index in enumerate(course_entry_indexes):
+            fact_idx = crisis_entry_count + offset
+            if fact_idx < len(facts_source):
+                course_fact_map[course_index] = facts_source[fact_idx]
+
+    crisis_dispositions = tuple(
+        disposition for _reference, disposition in crisis_disposition_refs
+    )
     course_crisis_matches = _course_critical_value_disposition_refs(
         lab_item_rows=lab_item_rows,
         course_ref_rows=course_crisis_ref_rows,
+        fact_by_course_index=course_fact_map,
+        llm_semantic_active=llm_semantic_active,
     )
     course_crisis_dispositions = tuple(
         dict.fromkeys(
@@ -1309,9 +1586,7 @@ def execute_critical_value_family(
                 crisis_error=crisis_error or None,
                 lab_report_count=len(lab_master_rows),
                 lab_detail_count=len(lab_item_rows),
-                items=tuple(
-                    _critical_value_item_from_row(row) for row in lab_item_rows
-                ),
+                items=lab_items,
                 dispositions=(*crisis_dispositions, *course_crisis_dispositions),
                 evaluation_horizon_date=critical_horizon_date,
                 evaluation_horizon_datetime=critical_horizon_datetime,
@@ -1337,6 +1612,13 @@ def execute_critical_value_family(
                 display_facts=None,
             )
             error_source_keys = ("labtest_item_report",)
+        elif rule_id == "LX0609-06-04-01" and extraction.technical_failure:
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id,
+                final_state="technical_error",
+                reason_code=extraction.reason_code,
+                display_facts=None,
+            )
         elif (
             _query_errored("crisis_value_record")
             and outcome.final_state not in {"compliant", "not_applicable"}
@@ -1405,6 +1687,7 @@ def execute_critical_value_family(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
                 outcome=outcome,
+                crisis_disposition_refs=crisis_disposition_refs,
                 course_disposition_refs=course_crisis_disposition_refs,
             )
         )
@@ -1439,4 +1722,9 @@ def execute_critical_value_family(
     return ExtendedDocumentFamilyOutcome(
         decisions=tuple(decisions),
         display_facts=tuple(display),
+        llm_call_count=extraction.llm_call_count,
+        prompt_tokens=extraction.prompt_tokens,
+        completion_tokens=extraction.completion_tokens,
+        total_tokens=extraction.total_tokens,
+        api_time=extraction.api_time,
     )

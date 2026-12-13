@@ -188,6 +188,8 @@ export type BatchJobRecordResultFailedRule = {
   error_category?: string
   error_phase?: string
   retryable?: boolean
+  findings?: string
+  customer_display_facts?: Record<string, unknown>
 }
 
 export type BatchJobRecordResultPayload = {

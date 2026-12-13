@@ -1059,3 +1059,344 @@ async def test_06_01_03_master_query_error_preserves_read_reports_and_display_fa
         status="technical_error",
         reason_code="source_query_error",
     ) == facts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_field", ["document_status", "record_status", "report_status", "exam_result_status"])
+async def test_06_01_03_b05_b06_b07_pending_status_fields_block_formal_compliance(status_field: str) -> None:
+    """B05/B06/B07: 四个状态字段之一为待审核时统一阻止判合规，单变量改已审核才通过。"""
+    base_rows = {
+        ORDER_SOURCE: ({"order_id": "O-PEND-1", "order_name": "胸部CT平扫", "order_status": "已执行"},),
+        "exam_master": ({"exam_id": "EX-PEND-1", "order_id": "O-PEND-1", "exam_name": "胸部CT平扫", "exam_time": "2026-06-03 09:00:00"},),
+        "exam_item_report": (
+            {
+                "document_id": "R-PEND-1",
+                "exam_id": "EX-PEND-1",
+                "exam_name": "胸部CT平扫",
+                "report_time": "2026-06-03 10:00:00",
+                status_field: "待审核",
+                "exam_impression": "双肺未见明显异常。",
+            },
+        ),
+    }
+    _, c_pending, _, _ = await _run_060103(rows_by_source=base_rows)
+    assert (c_pending["status"], c_pending["reason_code"]) == ("data_gap", "target_report_missing")
+    assert c_pending["customer_display_facts"]["event_results"][0]["issue_kind"] == "report_content_unavailable"
+
+    ok_rows = {
+        **base_rows,
+        "exam_item_report": ({**base_rows["exam_item_report"][0], status_field: "已审核"},),
+    }
+    _, c_ok, _, _ = await _run_060103(rows_by_source=ok_rows)
+    assert (c_ok["status"], c_ok["reason_code"]) == ("compliant", "requirement_satisfied")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_field", "void_value"), [("document_status", "作废"), ("record_status", "作废"), ("document_status", "撤销")])
+async def test_06_01_03_b08_voided_mri_does_not_pollute_valid_ct_same_exam_id(
+    status_field: str, void_value: str,
+) -> None:
+    """B08: 同 exam_id 下有效胸部CT报告 + 作废/撤销腰椎MRI行不被污染；改正常则立即冲突。"""
+    ct_plus_void_mri = {
+        ORDER_SOURCE: ({"order_id": "O-B08-1", "order_name": "胸部CT平扫", "order_status": "已执行"},),
+        "exam_master": ({"exam_id": "EX-B08", "order_id": "O-B08-1", "exam_name": "胸部CT平扫", "modality": "CT", "exam_time": "2026-06-03 09:00:00"},),
+        "exam_item_report": (
+            {
+                "document_id": "R-B08-CT",
+                "exam_id": "EX-B08",
+                "exam_name": "胸部CT平扫",
+                "modality": "CT",
+                "document_status": "正常",
+                "report_time": "2026-06-03 10:00:00",
+                "exam_impression": "双肺未见明显实变影。",
+            },
+            {
+                "document_id": "R-B08-VOID-MRI",
+                "exam_id": "EX-B08",
+                "exam_name": "腰椎MRI平扫",
+                "modality": "MR",
+                status_field: void_value,
+                "report_time": "2026-06-03 09:30:00",
+                "exam_impression": "作废误传MRI内容。",
+            },
+        ),
+    }
+    _, c_clean, _, _ = await _run_060103(rows_by_source=ct_plus_void_mri)
+    assert (c_clean["status"], c_clean["reason_code"]) == ("compliant", "requirement_satisfied")
+    assert c_clean["customer_display_facts"]["event_results"][0]["event_name"] == "胸部CT平扫"
+    assert c_clean["customer_display_facts"]["event_results"][0]["report_result"] == "双肺未见明显实变影。"
+    assert "作废误传MRI内容" not in c_clean["findings"]
+
+    # 单变量反对照：同键作废 MRI 改为正常即触发关联冲突
+    ct_plus_active_mri = {
+        **ct_plus_void_mri,
+        "exam_item_report": (
+            ct_plus_void_mri["exam_item_report"][0],
+            {**ct_plus_void_mri["exam_item_report"][1], status_field: "正常"},
+        ),
+    }
+    _, c_conflict, _, _ = await _run_060103(rows_by_source=ct_plus_active_mri)
+    assert (c_conflict["status"], c_conflict["reason_code"]) == ("data_gap", "association_failed")
+
+
+@pytest.mark.asyncio
+async def test_06_01_03_b09_b10_findings_and_exam_findings_equivalence_and_reader_projection(monkeypatch) -> None:
+    """B09/B10: findings 与 exam_findings 均视为有效正文且抽取结果一致；reader 投影包含 exam_findings 与 record_status。"""
+    from sqlalchemy import create_engine, text
+    from app.services.luxian_0609 import source_evidence_reader as reader
+
+    bundle_assembly = reader.bundle_assembly
+    assert "exam_findings" in reader._NATIVE_SOURCE_FIELDS["exam_item_report"]
+    assert "record_status" in reader._NATIVE_SOURCE_FIELDS["exam_item_report"]
+    assert "record_status" in reader._NATIVE_SOURCE_FIELDS["exam_master"]
+
+    outputs = []
+    for body_field in ("findings", "exam_findings"):
+        _, canonical, _, _ = await _run_060103(
+            rows_by_source={
+                ORDER_SOURCE: ({"order_id": f"O-{body_field}", "order_name": "胸部CT平扫", "order_status": "已执行"},),
+                "exam_master": ({"exam_id": f"EX-{body_field}", "order_id": f"O-{body_field}", "exam_name": "胸部CT平扫", "exam_time": "2026-06-03 09:00:00"},),
+                "exam_item_report": (
+                    {
+                        "document_id": f"R-{body_field}",
+                        "exam_id": f"EX-{body_field}",
+                        "exam_name": "胸部CT平扫",
+                        "record_status": "已审核",
+                        body_field: "右肺下叶见条索影。",
+                    },
+                ),
+            },
+        )
+        assert (canonical["status"], canonical["reason_code"]) == ("compliant", "requirement_satisfied")
+        assert canonical["customer_display_facts"]["event_results"][0]["report_result"] == "右肺下叶见条索影。"
+        outputs.append((canonical["status"], canonical["reason_code"], canonical["findings"]))
+    assert outputs[0] == outputs[1]
+
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE exam_item_report ("
+                "institute_id TEXT, patient_id TEXT, visit_id TEXT, "
+                "document_id TEXT, exam_id TEXT, exam_name TEXT, "
+                "report_time TEXT, exam_findings TEXT, record_status TEXT)"
+            ))
+            conn.execute(text(
+                "INSERT INTO exam_item_report VALUES "
+                "('I1', 'P1', 'V1', 'R1', 'EX1', '胸部CT', '2026-06-03 10:00:00', '双肺见斑片影。', '已审核')"
+            ))
+        monkeypatch.setattr(bundle_assembly, "engine", engine)
+        monkeypatch.setattr(bundle_assembly, "_default_source_schema", lambda: "main")
+        monkeypatch.setattr(
+            bundle_assembly,
+            "_get_table_columns",
+            lambda _schema, table: (
+                ["institute_id", "patient_id", "visit_id", "document_id", "exam_id", "exam_name", "report_time", "exam_findings", "record_status"]
+                if table == "exam_item_report" else []
+            ),
+        )
+        res = reader.read_luxian_0609_snapshot_source_rows(
+            source_key="exam_item_report",
+            institute_id="I1",
+            patient_id="P1",
+            visit_id="V1",
+            source_schema="main",
+        )
+        assert res.rows[0]["exam_findings"] == "双肺见斑片影。"
+        assert res.rows[0]["record_status"] == "已审核"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.usefixtures("workspace_tables_without_database")
+@pytest.mark.asyncio
+async def test_06_01_03_c07_batch_job_failure_persistence_and_readback_preserves_ct_report(
+    monkeypatch, tmp_path,
+) -> None:
+    """C07: LX0609-06-01-03 + technical_error(exam_master 读取失败) 经真实批任务保存与读回仍保留已读到 CT 报告。"""
+    import json
+    from datetime import datetime, timezone
+    import sqlalchemy as sa
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.services import custom_qc_workspace_service as workspace
+    from app.services.case_identity import CaseRef
+    from app.services.qc_workspace.canonical_result_store import keyed_ref
+    from app.services.qc_workspace.execution_failure import _build_luxian_execution_failure_record
+
+    _, canonical_err, _, _ = await _run_060103(
+        rows_by_source={
+            ORDER_SOURCE: (),
+            "exam_master": (),
+            "exam_item_report": (
+                {
+                    "document_id": "RPT-C07-CT",
+                    "exam_id": "EX-C07-CT",
+                    "exam_name": "胸部CT平扫",
+                    "report_time": "2026-06-03 10:15:00",
+                    "exam_impression": "右下肺微小结节，建议随访。",
+                },
+            ),
+        },
+        error_sources=frozenset({"exam_master"}),
+        with_unknown_coverage=True,
+    )
+    assert "本次材料中已见 1 份胸部CT平扫正式报告" in canonical_err["findings"]
+    assert "检查执行清单（exam_master）本次读取失败" in canonical_err["findings"]
+
+    ref = CaseRef("INST-C07", "PAT-C07", "VIS-C07")
+    failure_row = _build_luxian_execution_failure_record(
+        rule_job_id="job-c07",
+        rule_id=CT_RULE,
+        rule_code=CT_RULE,
+        rule_name="CT/MRI 报告完整性",
+        record_id=ref.visit_id,
+        record_key=ref.as_key(),
+        institute_id=ref.institute_id,
+        patient_id=ref.patient_id,
+        visit_id=ref.visit_id,
+        raw_status=canonical_err["status"],
+        eval_item=canonical_err,
+        metadata={},
+    )
+    assert failure_row["customer_display_facts"] == canonical_err["customer_display_facts"]
+    assert failure_row["findings"] == canonical_err["findings"]
+
+    # 其他规则（非 06-01-03）不得透传原始 findings 或展示事实
+    other_failure = _build_luxian_execution_failure_record(
+        rule_job_id="job-c07",
+        rule_id="LX0609-06-01-01",
+        rule_code="LX0609-06-01-01",
+        rule_name="CT医嘱病程一致",
+        record_id=ref.visit_id,
+        record_key=ref.as_key(),
+        institute_id=ref.institute_id,
+        patient_id=ref.patient_id,
+        visit_id=ref.visit_id,
+        raw_status="technical_error",
+        eval_item={"status": "technical_error", "reason_code": "model_timeout", "findings": "SECRET_RAW_TRACE", "customer_display_facts": {"raw": "secret"}},
+        metadata={},
+    )
+    assert "findings" not in other_failure
+    assert "customer_display_facts" not in other_failure
+
+    service = workspace.CustomQCWorkspaceService()
+    metadata = sa.MetaData()
+    batch_table = service._batch_job_table.to_metadata(metadata, schema=None)
+    envelope_table = service._record_result_envelope_table.to_metadata(metadata, schema=None)
+    engine = create_engine(f"sqlite:///{tmp_path / 'c07_partial_readback.db'}")
+    try:
+        metadata.create_all(engine)
+        factory = sessionmaker(bind=engine)
+        service._batch_job_table = batch_table
+        service._record_result_envelope_table = envelope_table
+        monkeypatch.setattr(workspace, "_session", factory)
+
+        other_rule = "LX0609-06-03-02"
+        record_ref = keyed_ref("rec", ref.as_key(), hmac_key="test-c07-hmac")
+        compliant_item = {
+            **ref.as_dict(),
+            "record_id": ref.visit_id,
+            "record_ref": record_ref,
+            "rule_id": other_rule,
+            "rule_code": other_rule,
+            "rule_name": "微生物培养报告完整性",
+            "rule_version": "2026-06-09",
+            "schema_version": "lx0609-customer-result-v2",
+            "status": "not_applicable",
+            "result_status": "not_applicable",
+            "display_status": "not_applicable",
+            "is_compliant": None,
+            "reason_code": "trigger_absent_complete",
+            "findings": "本次材料中未见微生物培养检查记录。",
+            "conclusion": "本次材料中未见微生物培养检查记录。",
+            "suggestion": "",
+            "customer_display_facts": {
+                "verification_kind": "handbook_exam_lab_review",
+                "subject": "microbiology_culture",
+                "requirement": "report_completeness",
+                "checked_sources": ["exam_lab_order", "labtest_master", "exam_lab_report"],
+                "event_count": 0,
+                "event_results": [],
+                "review_scope_complete": True,
+            },
+        }
+        now = datetime(2026, 6, 5, 12, 0, tzinfo=timezone.utc)
+        filters = {
+            "rule_set_key": "luxian_0609_qc_v1",
+            "rule_set_version": "2026-06-09",
+            "rule_ids": [CT_RULE, other_rule],
+            "selected_rule_ids": [CT_RULE, other_rule],
+            "customer_rule_ids": [CT_RULE, other_rule],
+            "execution_rule_ids": [CT_RULE, other_rule],
+            "record_refs": [ref.as_dict()],
+        }
+        with engine.begin() as conn:
+            conn.execute(
+                batch_table.insert().values(
+                    id="job-c07",
+                    draft_id="sichuan-rule-library",
+                    created_by="admin-c07",
+                    status="queued",
+                    rule_code="LX0609",
+                    rule_name="双试点隔离任务",
+                    scope="final",
+                    total_records=1,
+                    filters_json=json.dumps(filters, ensure_ascii=False),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        claim = service.mark_batch_job_running(job_id="job-c07")
+        summary = {
+            "execution_status": "partial_failed",
+            "total_records": 1,
+            "success_count": 0,
+            "failed_count": 1,
+            "issue_records": 0,
+            "compliant_records": 0,
+            "completed_rule_count": 1,
+            "failed_rule_count": 1,
+            "failed_rule_ids": [CT_RULE],
+            "rule_results": [
+                {"rule_code": other_rule, "items": [compliant_item]},
+                {"rule_code": CT_RULE, "items": []},
+            ],
+        }
+        assert service.complete_batch_job(
+            job_id="job-c07",
+            attempt_filters_json=claim,
+            summary=summary,
+            items=[compliant_item],
+            failed_records=[failure_row],
+        )
+
+        # 1. 管理员读回批任务明细与单病历失败详情均保留 CT 报告 findings 与 customer_display_facts
+        stored_job = service.get_batch_job(job_id="job-c07")
+        assert stored_job is not None
+        safe_job = workspace.project_customer_safe_batch_job(stored_job, hmac_key="test-c07-hmac")
+        assert len(safe_job["failed_records"]) == 1
+        assert safe_job["failed_records"][0]["rule_id"] == CT_RULE
+        assert "本次材料中已见 1 份胸部CT平扫正式报告" in safe_job["failed_records"][0]["findings"]
+        assert safe_job["failed_records"][0]["customer_display_facts"]["scope_gap_kind"] == "exam_master_query_error"
+
+        record_result = service.get_batch_job_luxian_0609_record_result(
+            job=stored_job,
+            ref=ref,
+            projection_key="test-c07-hmac",
+            session_factory=factory,
+        )
+        assert record_result["execution_status"] == "partial_failed"
+        assert len(record_result["failed_rules"]) == 1
+        failed_entry = record_result["failed_rules"][0]
+        assert failed_entry["rule_id"] == CT_RULE
+        assert failed_entry["reason_code"] == "source_query_error"
+        assert failed_entry["error_category"] == "material"
+        assert failed_entry["retryable"] is False
+        assert failed_entry["error"] == "数据源读取失败，请排查数据源查询状态后重试。"
+        assert "本次材料中已见 1 份胸部CT平扫正式报告" in failed_entry["findings"]
+        assert "检查执行清单（exam_master）本次读取失败" in failed_entry["findings"]
+        assert failed_entry["customer_display_facts"]["scope_gap_kind"] == "exam_master_query_error"
+        assert failed_entry["customer_display_facts"]["event_results"][0]["report_result"] == "右下肺微小结节，建议随访。"
+    finally:
+        engine.dispose()

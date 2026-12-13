@@ -40,6 +40,22 @@ def _safe_text_list(
     return list(value)
 
 
+def _expected_event_status(*, outcome: str, timing_rule: bool) -> str:
+    if outcome == "window_not_mature":
+        return "not_applicable"
+    if timing_rule:
+        if outcome == "timely":
+            return "compliant"
+        if outcome == "overdue":
+            return "non_compliant"
+        return "data_gap"
+    if outcome == "handled":
+        return "compliant"
+    if outcome == "unhandled":
+        return "non_compliant"
+    return "data_gap"
+
+
 def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | None:
     if not isinstance(value, (list, tuple)) or not value or len(value) > 100:
         return None
@@ -48,6 +64,7 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
             "timely",
             "overdue",
             "late_disposition_unconfirmed",
+            "unperformed_only",
             "unhandled",
             "window_not_mature",
             "association_failed",
@@ -90,6 +107,18 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
             {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
         )
         allowed_keys = set(safe_event)
+        if "event_status" in item:
+            ev_status = item.get("event_status")
+            expected_ev_status = _expected_event_status(outcome=outcome, timing_rule=timing_rule)
+            allowed_ev_statuses = (
+                {"not_applicable", "data_gap"}
+                if outcome == "window_not_mature"
+                else {expected_ev_status}
+            )
+            if type(ev_status) is not str or ev_status not in allowed_ev_statuses:
+                return None
+            safe_event["event_status"] = ev_status
+            allowed_keys.add("event_status")
         disposition_time = item.get("disposition_time")
         interval_hours = item.get("interval_hours")
         if needs_disposition:
@@ -496,6 +525,7 @@ def _published_events(value: Any, *, timing_rule: bool) -> bool:
             "timely",
             "overdue",
             "late_disposition_unconfirmed",
+            "unperformed_only",
             "unhandled",
             "window_not_mature",
             "association_failed",
@@ -519,6 +549,17 @@ def _published_events(value: Any, *, timing_rule: bool) -> bool:
                 or type(outcome) is not str or outcome not in outcomes):
             return False
         expected = set(base)
+        if "event_status" in event:
+            ev_status = event.get("event_status")
+            expected_ev_status = _expected_event_status(outcome=outcome, timing_rule=timing_rule)
+            allowed_ev_statuses = (
+                {"not_applicable", "data_gap"}
+                if outcome == "window_not_mature"
+                else {expected_ev_status}
+            )
+            if type(ev_status) is not str or ev_status not in allowed_ev_statuses:
+                return False
+            expected.add("event_status")
         if outcome in (
             {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
         ):
@@ -674,7 +715,7 @@ def critical_value_customer_fact_status_is_valid(
     if any(value in {"authoritative_time_missing", "authoritative_time_conflict"}
                for value in outcomes):
         return normalized_status == "data_gap"
-    if "late_disposition_unconfirmed" in outcomes or "unhandled" in outcomes:
+    if "late_disposition_unconfirmed" in outcomes or "unperformed_only" in outcomes or "unhandled" in outcomes:
         return normalized_status == "data_gap"
     if "window_not_mature" in outcomes:
         return (

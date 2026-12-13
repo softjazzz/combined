@@ -45,6 +45,7 @@ for _code in (
 ):
     _ERRORS[_code] = ("execution", False, "规则执行未形成符合交付要求的结果。")
 _ERRORS["candidate_scope_incomplete"] = ("material", False, "当前候选材料范围不满足执行要求。")
+_ERRORS["source_query_error"] = ("material", False, "数据源读取失败，请排查数据源查询状态后重试。")
 
 _GATEWAY_REASONS = {
     "gateway_request_timeout": "model_timeout",

@@ -157,6 +157,13 @@
                 <code class="mq-mono">{{ failure.rule_id }}</code>
                 <span>{{ failedRuleReasonLabel(failure) }}</span>
                 <code v-if="failure.reason_code" class="mq-mono">{{ failure.reason_code }}</code>
+                <p
+                  v-if="failureFindingsText(failure)"
+                  class="record-review__failed-rule-findings"
+                  data-testid="record-review-failed-rule-findings"
+                >
+                  {{ failureFindingsText(failure) }}
+                </p>
               </li>
             </ul>
           </div>
@@ -521,7 +528,12 @@ function failedRuleReasonLabel(failure: BatchJobRecordResultFailedRule): string 
   }
   if (failure.reason_code === 'model_transport_error') return '模型请求失败'
   if (failure.reason_code === 'model_invalid_output') return '模型响应不符合合同'
+  if (failure.reason_code === 'source_query_error') return '数据源读取失败'
   return '执行未完成，未形成质控结论'
+}
+
+function failureFindingsText(failure: BatchJobRecordResultFailedRule): string {
+  return typeof failure.findings === 'string' ? failure.findings.trim() : ''
 }
 
 // “未完成判定”只在有时出现，避免给客户制造没有内容的分类。

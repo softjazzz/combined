@@ -101,7 +101,7 @@
         </p>
       </template>
       <p
-        v-if="confirmedResultsOnly && technicalFailureCount"
+        v-if="confirmedResultsOnly && showAuthorizedIncompleteCounts && technicalFailureCount"
         class="result-system-status"
         data-testid="single-record-execution-failure"
       >
@@ -112,7 +112,9 @@
     <div v-if="!hasVisibleResults" class="empty-state">
       {{
         confirmedResultsOnly
-          ? '本次未发现已确认的质控问题'
+          ? hasRestrictedUnavailableState
+            ? '本次结果暂不可查看'
+            : '本次未发现已确认的质控问题'
           : viewItems.length
             ? '当前分类下没有质控结果'
             : '当前没有可展示的质控结果'
@@ -702,6 +704,10 @@ const props = withDefaults(
     items: SingleRecordQcResultItem[]
     selectedKey?: string
     presentationMode?: 'flat' | 'grouped'
+    loading?: boolean
+    error?: string
+    incomplete?: boolean
+    ready?: boolean
     feedbackByRule?: Record<string, QcResultFeedbackRecord>
     feedbackEnabled?: boolean
     feedbackLoading?: boolean
@@ -712,6 +718,10 @@ const props = withDefaults(
   }>(),
   {
     presentationMode: 'flat',
+    loading: false,
+    error: '',
+    incomplete: false,
+    ready: true,
     feedbackByRule: () => ({}),
     feedbackEnabled: false,
     feedbackLoading: false,
@@ -1111,7 +1121,7 @@ const DetailBlock = defineComponent({
   },
 })
 
-const { confirmedResultsOnly } = useQcResultVisibility()
+const { confirmedResultsOnly, showAuthorizedIncompleteCounts } = useQcResultVisibility()
 const allViewItems = computed(() => buildSingleRecordQcResultItems(props.items))
 const viewItems = computed(() =>
   confirmedResultsOnly.value
@@ -1137,8 +1147,20 @@ async function copySingleDebugResult(item: SingleRecordQcResultViewItem) {
 
 const isGroupedPresentation = computed(() => props.presentationMode === 'grouped')
 const presentation = computed(() => buildSingleRecordQcPresentation(props.items))
+const hasRestrictedUnavailableState = computed(() => {
+  if (!confirmedResultsOnly.value || viewItems.value.length > 0) return false
+  return (
+    Boolean(props.loading) ||
+    Boolean(String(props.error || '').trim()) ||
+    props.ready === false ||
+    Boolean(props.incomplete) ||
+    technicalFailureCount.value > 0
+  )
+})
 const resultExecutionSummary = computed(() => {
-  if (confirmedResultsOnly.value) return `${viewItems.value.length} 条确定问题`
+  if (confirmedResultsOnly.value) {
+    return hasRestrictedUnavailableState.value ? '暂不可查看' : `${viewItems.value.length} 条确定问题`
+  }
   const total = viewItems.value.length
   const notExecuted = viewItems.value.filter((item) => item.status === 'not_executed').length
   const executed = total - notExecuted
@@ -1152,7 +1174,12 @@ const conclusionCount = computed(() =>
 )
 const conclusionHeadline = computed(() => {
   if (conclusionCount.value === 0) {
-    return confirmedResultsOnly.value ? '本次未发现已确认的质控问题' : '未发现确定问题'
+    if (confirmedResultsOnly.value) {
+      return hasRestrictedUnavailableState.value
+        ? '本次结果暂不可查看'
+        : '本次未发现已确认的质控问题'
+    }
+    return '未发现确定问题'
   }
   const documents = presentation.value.sectionsByTab.non_compliant
     .map((group) => group.sourceDocument)

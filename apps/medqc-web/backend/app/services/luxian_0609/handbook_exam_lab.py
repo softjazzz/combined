@@ -89,8 +89,38 @@ _CURRENT_PENDING_CONTEXT = re.compile(
 )
 _REPORT_CLAUSE_BOUNDARY = re.compile(r"[\r\n。；;！？!?]+")
 _NAME_FIELDS = ("order_name", "exam_name", "exam_item_name", "item_name", "lab_item_name", "labtest_subject", "exam_type", "modality", "lab_type", "test_type")
-_REPORT_FIELDS = ("exam_result", "exam_impression", "exam_conclusion", "impression", "conclusion", "findings", "description", "result", "record_content")
-_REPORT_RESULT_PRIORITY_FIELDS = ("exam_impression", "exam_conclusion", "impression", "conclusion", "exam_result", "result", "findings", "description", "record_content")
+_DOCUMENT_STATUS_FIELDS = (
+    "document_status",
+    "record_status",
+    "report_status",
+    "exam_result_status",
+    "labtest_result_status",
+)
+_ALL_STATUS_FIELDS = ("order_status", *_DOCUMENT_STATUS_FIELDS)
+_REPORT_FIELDS = (
+    "exam_result",
+    "exam_impression",
+    "exam_conclusion",
+    "impression",
+    "conclusion",
+    "exam_findings",
+    "findings",
+    "description",
+    "result",
+    "record_content",
+)
+_REPORT_RESULT_PRIORITY_FIELDS = (
+    "exam_impression",
+    "exam_conclusion",
+    "impression",
+    "conclusion",
+    "exam_result",
+    "result",
+    "exam_findings",
+    "findings",
+    "description",
+    "record_content",
+)
 _COURSE_FIELDS = ("case_characteristic", "diagnose_based_on", "differential_diagnosis", "treatment_plan", "record_content", "content")
 MAX_NON_TARGET_REPORTS = 32
 _SCOPE_GAP_KINDS = frozenset({
@@ -177,6 +207,7 @@ def _identity_conflicts(
     family: str, rows: Sequence[tuple[str, Mapping[str, Any]]], *,
     report_refs: frozenset[str] = frozenset(),
     modality_check_refs: frozenset[str] | None = None,
+    facts_by_ref: Mapping[str, ExamReportFact] | None = None,
 ) -> bool:
     """同键目标事件出现明确反证或混合身份时，保留为关联缺口。
 
@@ -208,14 +239,15 @@ def _identity_conflicts(
             )
             if state == "non_target" or (state == "unknown" and target_name(family, value)):
                 return True
-            if family == "exam":
-                row_modalities = _explicit_exam_modalities(value, field=field)
-                if len(row_modalities) > 1:
+        if family == "exam":
+            fact = facts_by_ref.get(ref) if facts_by_ref is not None else None
+            row_modalities = fact.modalities if fact is not None else extract_exam_report_fact(ref, row).modalities
+            if len(row_modalities) > 1:
+                return True
+            if modality_check_refs is None or ref in modality_check_refs:
+                exam_modalities.update(row_modalities)
+                if len(exam_modalities) > 1:
                     return True
-                if modality_check_refs is None or ref in modality_check_refs:
-                    exam_modalities.update(row_modalities)
-                    if len(exam_modalities) > 1:
-                        return True
     return False
 
 
@@ -229,45 +261,7 @@ def _time(value: Any) -> bool:
         return False
 
 
-def _body(row: Mapping[str, Any]) -> bool:
-    return any(
-        value
-        and not _PLACEHOLDER.fullmatch(value)
-        and not _PENDING_REPORT_BODY.fullmatch(value)
-        for field in _REPORT_FIELDS
-        if (value := clean(row.get(field)))
-    )
-
-
-def _status(row: Mapping[str, Any]) -> str:
-    return " ".join(
-        clean(row.get(field)).lower()
-        for field in (
-            "order_status",
-            "exam_result_status",
-            "labtest_result_status",
-            "report_status",
-            "document_status",
-            "record_status",
-        )
-        if clean(row.get(field))
-    )
-
-
-def _performed(row: Mapping[str, Any]) -> bool:
-    return bool(
-        any(clean(row.get(field)).lower() in _PERFORMED for field in ("order_status", "exam_result_status", "labtest_result_status", "report_status"))
-        or any(_time(row.get(field)) for field in ("exam_time", "exam_datetime", "performed_datetime", "specimen_collection_datetime"))
-    )
-
-
-def _report_pending(row: Mapping[str, Any]) -> bool:
-    statuses = (
-        clean(row.get(field)).lower()
-        for field in ("exam_result_status", "labtest_result_status", "report_status")
-    )
-    if any(status in _PENDING_REPORT_STATES for status in statuses if status):
-        return True
+def _has_pending_body_clause(row: Mapping[str, Any]) -> bool:
     for field in _REPORT_FIELDS:
         raw_value = str(row.get(field) or "")
         for part in _REPORT_CLAUSE_BOUNDARY.split(raw_value):
@@ -286,20 +280,77 @@ def _report_pending(row: Mapping[str, Any]) -> bool:
     return False
 
 
-def _report_released(row: Mapping[str, Any]) -> bool:
-    if _report_pending(row):
-        return False
-    return bool(
-        any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
-        or any(
-            clean(row.get(field)).lower() in _FINAL_REPORT_STATES
-            for field in ("exam_result_status", "labtest_result_status", "report_status")
-        )
+@dataclass(frozen=True)
+class ExamReportFact:
+    """第二层单一权威检查/检验记录状态与展示摘要提取结构。"""
+
+    ref: str
+    excluded: bool
+    pending: bool
+    released: bool
+    has_body: bool
+    formal_report: bool
+    performed: bool
+    modalities: frozenset[str]
+    display_name: str
+    report_result_summary: str
+    report_time_text: str
+
+
+def extract_exam_report_fact(ref: str, row: Mapping[str, Any]) -> ExamReportFact:
+    """统一抽取单行检查/检验记录的作废、待审核、发布、正文、执行、模态与展示摘要。"""
+    all_statuses = tuple(
+        clean(row.get(field)).lower()
+        for field in _ALL_STATUS_FIELDS
+        if clean(row.get(field))
     )
-
-
-def _formal_report(row: Mapping[str, Any]) -> bool:
-    return _report_released(row) and _body(row)
+    doc_statuses = tuple(
+        clean(row.get(field)).lower()
+        for field in _DOCUMENT_STATUS_FIELDS
+        if clean(row.get(field))
+    )
+    excluded = bool(_EXCLUDED.search(" ".join(all_statuses)))
+    pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or _has_pending_body_clause(row)
+    has_body = any(
+        value
+        and not _PLACEHOLDER.fullmatch(value)
+        and not _PENDING_REPORT_BODY.fullmatch(value)
+        for field in _REPORT_FIELDS
+        if (value := clean(row.get(field)))
+    )
+    released = not pending and (
+        any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
+        or any(s in _FINAL_REPORT_STATES for s in doc_statuses)
+    )
+    formal_report = not excluded and released and has_body
+    performed = (
+        any(s in _PERFORMED for s in all_statuses)
+        or any(_time(row.get(field)) for field in ("exam_time", "exam_datetime", "performed_datetime", "specimen_collection_datetime"))
+    )
+    name_values = tuple(
+        (field, clean(row.get(field)))
+        for field in ("modality", "exam_type", "order_name", "exam_name", "exam_item_name", "item_name")
+        if clean(row.get(field))
+    )
+    if not name_values:
+        dept = clean(row.get("performed_dept"))
+        name_values = (("performed_dept", dept),) if dept else ()
+    modalities: set[str] = set()
+    for field, value in name_values:
+        modalities.update(_explicit_exam_modalities(value, field=field))
+    return ExamReportFact(
+        ref=ref,
+        excluded=excluded,
+        pending=pending,
+        released=released,
+        has_body=has_body,
+        formal_report=formal_report,
+        performed=performed,
+        modalities=frozenset(modalities),
+        display_name=_display_exam_name(((ref, row),)),
+        report_result_summary=_report_result_summary(((ref, row),)),
+        report_time_text=_report_time_text(((ref, row),)),
+    )
 
 
 def _display_exam_name(rows: Sequence[tuple[str, Mapping[str, Any]]], *, fallback: str = "") -> str:
@@ -502,9 +553,17 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
     for key in sorted(set(masters) | set(reports)):
         master_rows = tuple(masters.get(key, ()))
         report_rows = tuple(reports.get(key, ()))
+        facts_by_ref: dict[str, ExamReportFact] = {
+            ref: extract_exam_report_fact(ref, row)
+            for ref, row in (*master_rows, *report_rows)
+        }
+        active_masters = tuple((ref, row) for ref, row in master_rows if not facts_by_ref[ref].excluded)
+        valid_reports = tuple((ref, row) for ref, row in report_rows if not facts_by_ref[ref].excluded)
         linked_ids: set[str] = set()
         unresolved = False
-        linkage_rows = (*master_rows, *report_rows) if family == "exam" else master_rows
+        linkage_rows = (
+            (*active_masters, *valid_reports) if family == "exam" else active_masters
+        )
         for _, row in linkage_rows:
             if family == "exam":
                 ids = resolve_exam_master_order_ids(row, known_order_ids=tuple(orders))
@@ -515,26 +574,37 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             if family != "exam" and clean(row.get("order_id")) and not ids:
                 unresolved = True
         linked = tuple(item for order_id in sorted(linked_ids) for item in orders[order_id])
-        all_rows = (*master_rows, *report_rows, *linked)
-        names = tuple(_names(row) for _, row in all_rows)
+        for ref, row in linked:
+            facts_by_ref.setdefault(ref, extract_exam_report_fact(ref, row))
+        has_active_records = bool(active_masters or valid_reports)
+        effective_rows = (
+            (*active_masters, *valid_reports, *linked)
+            if has_active_records
+            else (*master_rows, *report_rows, *linked)
+        )
+        names = tuple(_names(row) for _, row in effective_rows)
         if not any(target_name(family, name) for name in names):
             continue
-        # 业务键相同不能覆盖主记录、报告或关联医嘱的明确身份冲突。
-        # 保留全部事件引用，由共用台账消费者在语义调用前交付关联缺口。
-        unresolved = unresolved or _identity_conflicts(
-            family, all_rows, report_refs=frozenset(ref for ref, _ in report_rows),
-            modality_check_refs=(
-                frozenset(ref for ref, _ in (*master_rows, *report_rows))
-                if family == "exam" and "^" in key
-                else None
-            ),
-        )
+        # 先过滤作废/撤销行，再仅对有效记录校验身份与模态冲突，避免作废行污染有效报告。
+        # 保留全部有效事件引用，由共用台账消费者在语义调用前交付关联缺口。
+        if has_active_records:
+            unresolved = unresolved or _identity_conflicts(
+                family,
+                effective_rows,
+                report_refs=frozenset(ref for ref, _ in valid_reports),
+                modality_check_refs=(
+                    frozenset(ref for ref, _ in (*active_masters, *valid_reports))
+                    if family == "exam" and "^" in key
+                    else None
+                ),
+                facts_by_ref=facts_by_ref,
+            )
         used_orders.update(linked_ids)
         for oid in linked_ids:
             order_event_keys.setdefault(oid, set()).add(key)
         # 一个业务键可以有多条明细和重复导入；不同检查仍由业务键分开。
         # 多个不相同的原始医嘱号不能被静默合并，显式 ^ 合并键由既有函数验证。
-        raw_order_ids = {clean(row.get("order_id")) for _, row in master_rows if clean(row.get("order_id"))}
+        raw_order_ids = {clean(row.get("order_id")) for _, row in active_masters if clean(row.get("order_id"))}
         if family != "exam" and len(raw_order_ids) > 1 and "^" not in key:
             unresolved = True
         raw_exam_order_ids = {clean(row.get("order_id")) for _, row in linkage_rows if clean(row.get("order_id"))}
@@ -544,24 +614,23 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             unresolved = True
         if any(len({_names(row) for _, row in orders[oid]}) > 1 for oid in linked_ids):
             unresolved = True
-        valid_reports = tuple((ref, row) for ref, row in report_rows if not _EXCLUDED.search(_status(row)))
         release_blocked = any(
-            _report_pending(row) for _, row in (*master_rows, *valid_reports)
+            facts_by_ref[ref].pending for ref, _ in (*active_masters, *valid_reports)
         )
         formal_report_present = not release_blocked and any(
-            _formal_report(row) for _, row in valid_reports
+            facts_by_ref[ref].formal_report for ref, _ in valid_reports
         )
         performed = (
-            any(_performed(row) for _, row in (*master_rows, *linked))
+            any(facts_by_ref[ref].performed for ref, _ in (*active_masters, *linked))
             or formal_report_present
         )
         excluded = (
-            (bool(linked) and all(_EXCLUDED.search(_status(row)) for _, row in linked))
-            or (not master_rows and not linked and bool(report_rows) and not valid_reports)
+            (bool(linked) and all(facts_by_ref[ref].excluded for ref, _ in linked))
+            or (not has_active_records and not linked)
         ) and not performed
         events.append(HandbookEvent(
             family, key, next((name for name in names if target_name(family, name)), "")[:200],
-            master_rows, linked, valid_reports, performed, formal_report_present, excluded,
+            active_masters, linked, valid_reports, performed, formal_report_present, excluded,
             not key.startswith("missing:") and not unresolved,
         ))
     if family == "exam":
@@ -582,8 +651,9 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
     )
     for order_id in sorted(set(orders) - used_orders):
         rows = tuple(orders[order_id])
-        performed = any(_performed(row) for _, row in rows)
-        excluded = all(_EXCLUDED.search(_status(row)) for _, row in rows) and not performed
+        order_facts = {ref: extract_exam_report_fact(ref, row) for ref, row in rows}
+        performed = any(order_facts[ref].performed for ref, _ in rows)
+        excluded = all(order_facts[ref].excluded for ref, _ in rows) and not performed
         ambiguous_against_unlinked_record = family == "exam" and performed and has_unlinked_exam_record
         events.append(HandbookEvent(
             family, f"order:{order_id}", _names(rows[0][1])[:200], (), rows, (),
@@ -591,7 +661,7 @@ def _build_family_events(family: str, sources: Mapping[str, SourceRows]) -> tupl
             not order_id.startswith("missing:")
             and not ambiguous_against_unlinked_record
             and len({_names(row) for _, row in rows}) == 1
-            and not _identity_conflicts(family, rows),
+            and not _identity_conflicts(family, rows, facts_by_ref=order_facts),
         ))
     return tuple(events)
 
@@ -654,12 +724,14 @@ def _collect_non_target_exam_reports(
         all_rows = (*master_rows, *report_rows, *linked)
         if any(target_name("exam", _names(row)) for _, row in all_rows):
             continue
-        valid_reports = tuple((ref, row) for ref, row in report_rows if not _EXCLUDED.search(_status(row)))
+        row_facts = {ref: extract_exam_report_fact(ref, row) for ref, row in (*master_rows, *report_rows)}
+        active_masters = tuple((ref, row) for ref, row in master_rows if not row_facts[ref].excluded)
+        valid_reports = tuple((ref, row) for ref, row in report_rows if not row_facts[ref].excluded)
         if not valid_reports:
             continue
-        exam_name = _display_exam_name((*valid_reports, *master_rows), fallback="非CT/MRI检查")
-        release_blocked = any(_report_pending(row) for _, row in (*master_rows, *valid_reports))
-        formal_present = not release_blocked and any(_formal_report(row) for _, row in valid_reports)
+        exam_name = _display_exam_name((*valid_reports, *active_masters), fallback="非CT/MRI检查")
+        release_blocked = any(row_facts[ref].pending for ref, _ in (*active_masters, *valid_reports))
+        formal_present = not release_blocked and any(row_facts[ref].formal_report for ref, _ in valid_reports)
         entry: dict[str, str] = {
             "exam_name": exam_name,
             "report_status": "formal_report" if formal_present else "pending_or_unavailable",
@@ -907,7 +979,7 @@ def evaluate_report_completeness(
         elif event.reports and event.formal_report_present:
             status, issue = "compliant", "report_present"
         elif event.reports:
-            pending = any(_report_pending(row) for _, row in (*event.rows, *event.reports))
+            pending = any(extract_exam_report_fact(ref, row).pending for ref, row in (*event.rows, *event.reports))
             status, issue = (
                 ("not_applicable", "report_not_yet_due")
                 if culture and pending and horizon_basis == "running"

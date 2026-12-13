@@ -386,6 +386,7 @@ _NATIVE_SOURCE_FIELDS = {
         "report_datetime",
         "exam_result_status",
         "report_status",
+        "record_status",
         "record_content",
     ),
     "exam_item_report": (
@@ -404,10 +405,12 @@ _NATIVE_SOURCE_FIELDS = {
         "exam_conclusion",
         "impression",
         "conclusion",
+        "exam_findings",
         "findings",
         "exam_result_status",
         "report_status",
         "document_status",
+        "record_status",
         "record_content",
     ),
     "labtest_master": (

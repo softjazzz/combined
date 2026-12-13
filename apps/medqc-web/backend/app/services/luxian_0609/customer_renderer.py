@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from math import ceil
 import re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from ..luxian_0609_rule_catalog import (
     LUXIAN_0609_RULE_SET_KEY,
@@ -2213,8 +2213,21 @@ def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str
     event_results = facts.get("event_results")
     if not isinstance(event_results, list):
         return None
+    verification_kind = str(facts.get("verification_kind") or "").strip()
+    is_presence_check = verification_kind == "critical_value_disposition_presence_check"
+    allow_legacy_unhandled = not verification_kind or is_presence_check
     has_confirmed = any(
-        isinstance(item, Mapping) and item.get("outcome") in {"overdue", "unhandled"}
+        isinstance(item, Mapping)
+        and (
+            item.get("event_status") == "non_compliant"
+            or item.get("outcome") == "overdue"
+            or (
+                allow_legacy_unhandled
+                and item.get("event_status") is None
+                and item.get("outcome") == "unhandled"
+            )
+            or (is_presence_check and item.get("outcome") == "unhandled")
+        )
         for item in event_results
     )
     if not has_confirmed:
@@ -2228,6 +2241,13 @@ def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str
         if not isinstance(item, Mapping):
             continue
         outcome = str(item.get("outcome") or "")
+        ev_status = item.get("event_status")
+        if (
+            ev_status in {"compliant", "not_applicable", "non_compliant"}
+            or outcome in {"timely", "handled", "window_not_mature", "overdue"}
+            or (is_presence_check and outcome == "unhandled")
+        ):
+            continue
         names = _item_names(item)
         rep = str(item.get("report_time") or "").strip()
         rep_note = f"（报告时间 {rep}）" if rep else ""
@@ -2242,6 +2262,14 @@ def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str
             pending_parts.append(
                 f"{names}{rep_note}{disp_note}已见处置距报告 {h_str}，首次有效处置时间未确认，本次材料中未见 6 小时内的处置记录，请复核"
             )
+        elif outcome == "unperformed_only":
+            pending_parts.append(
+                f"{names}{rep_note}：已见未实施或计划性记录，本次材料中未见实际有效处置记录，请核实"
+            )
+        elif outcome == "unhandled":
+            pending_parts.append(
+                f"{names}{rep_note}：本次材料中未见有效处置记录，请核实"
+            )
         elif outcome in {"association_failed", "key_conflict"}:
             pending_parts.append(
                 f"{names}{rep_note}存在处置记录归属或关键标识冲突，尚未唯一确认"
@@ -2250,6 +2278,8 @@ def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str
             pending_parts.append(f"{names}{rep_note}的处置时间早于报告时间，暂无法核对")
         elif outcome == "authoritative_time_missing":
             pending_parts.append(f"{names}{rep_note}的处置时间缺失或无法解析，暂无法核对")
+        elif ev_status == "data_gap":
+            pending_parts.append(f"{names}{rep_note}：本次材料尚待核对处置记录，请核实")
 
     gaps = facts.get("report_time_gaps")
     if isinstance(gaps, list):
@@ -2268,6 +2298,182 @@ def critical_value_admin_pending_summary(facts: Mapping[str, Any] | None) -> str
     if not pending_parts:
         return None
     return "另有待复核项：" + "；".join(pending_parts) + "。"
+
+
+_CRITICAL_VALUE_OVERDUE_SUGGESTION = (
+    "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
+)
+_CRITICAL_VALUE_GAP_SUGGESTION_MARKERS = (
+    "报告时间",
+    "时间缺口",
+    "标志冲突",
+    "字段冲突",
+    "缺失或无法解析",
+    "未确认",
+    "请复核",
+    "待复核",
+    "6 小时内的处置记录",
+)
+
+
+def _is_lx0609_060401_non_compliant_item(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    rule_id = str(
+        item.get("rule_id") or item.get("rule_code") or item.get("qc_point_id") or ""
+    ).strip().upper()
+    if rule_id != "LX0609-06-04-01":
+        return False
+    status = str(
+        item.get("status")
+        or item.get("result_status")
+        or item.get("canonical_status")
+        or item.get("display_status")
+        or ""
+    ).strip().lower()
+    return status == "non_compliant"
+
+
+def _filter_confirmed_critical_value_facts(facts: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+    copied = dict(facts)
+    copied.pop("report_time_gaps", None)
+    raw_events = copied.get("event_results")
+    if not isinstance(raw_events, list):
+        return copied, False, False
+    confirmed_events = [
+        dict(ev)
+        for ev in raw_events
+        if isinstance(ev, Mapping)
+        and (
+            ev.get("event_status") == "non_compliant"
+            or (ev.get("event_status") is None and ev.get("outcome") == "overdue")
+        )
+    ]
+    copied["event_results"] = confirmed_events
+    if confirmed_events:
+        names: list[str] = []
+        flags: list[str] = []
+        report_times: list[str] = []
+        disposition_times: list[str] = []
+        intervals: list[Any] = []
+        for ev in confirmed_events:
+            ev_names = [str(n or "").strip() for n in (ev.get("critical_item_names") or ())]
+            ev_flags = [str(f or "").strip() for f in (ev.get("critical_flags") or ())]
+            for idx, item_name in enumerate(ev_names):
+                if item_name and item_name not in names:
+                    names.append(item_name)
+                    if idx < len(ev_flags) and ev_flags[idx]:
+                        flags.append(ev_flags[idx])
+            rep = str(ev.get("report_time") or "").strip()
+            if rep and rep not in report_times:
+                report_times.append(rep)
+            disp = str(ev.get("disposition_time") or "").strip()
+            if disp and disp not in disposition_times:
+                disposition_times.append(disp)
+            if ev.get("interval_hours") is not None:
+                intervals.append(ev.get("interval_hours"))
+        copied["critical_value_items"] = names
+        if "critical_item_names" in copied:
+            copied["critical_item_names"] = names
+        if "critical_flags" in copied and len(flags) == len(names):
+            copied["critical_flags"] = flags
+        copied["report_times"] = report_times
+        copied["disposition_times"] = disposition_times
+        copied["actual_interval_hours"] = intervals
+    return copied, True, bool(confirmed_events)
+
+
+def _append_admin_pending_summary(text: Any, pending_summary: str) -> Any:
+    if not isinstance(text, str):
+        return text
+    stripped = text.strip()
+    if not stripped:
+        return pending_summary
+    if pending_summary in stripped or "另有待复核项：" in stripped:
+        return text
+    if stripped[-1] in "。；;！？!":
+        return f"{stripped}{pending_summary}"
+    return f"{stripped}。{pending_summary}"
+
+
+def project_critical_value_item_for_role(
+    item: Any, *, role: Literal["doctor", "admin"]
+) -> Any:
+    """危急值 06-04-01 第四层单一权威结构化角色投影入口；先过滤结构化事件再重渲染文本。"""
+
+    if role not in {"doctor", "admin"}:
+        raise ValueError(f"unsupported role: {role!r}")
+    if not _is_lx0609_060401_non_compliant_item(item):
+        return dict(item) if isinstance(item, Mapping) else item
+
+    projected = dict(item)
+    if role == "admin":
+        facts = (
+            projected.get("customer_display_facts")
+            if isinstance(projected.get("customer_display_facts"), Mapping)
+            else projected.get("display_facts")
+            if isinstance(projected.get("display_facts"), Mapping)
+            else projected.get("decision_facts")
+            if isinstance(projected.get("decision_facts"), Mapping)
+            else None
+        )
+        pending_summary = critical_value_admin_pending_summary(facts)
+        if not pending_summary:
+            return projected
+        projected["admin_pending_summary"] = pending_summary
+        for text_key in ("findings", "conclusion", "customer_conclusion"):
+            if text_key in projected or text_key in ("findings", "conclusion"):
+                projected[text_key] = _append_admin_pending_summary(
+                    projected.get(text_key, ""),
+                    pending_summary,
+                )
+        return projected
+
+    projected.pop("admin_pending_summary", None)
+    has_event_facts = False
+    has_confirmed = False
+    for facts_key in ("customer_display_facts", "display_facts", "decision_facts"):
+        raw_facts = projected.get(facts_key)
+        if isinstance(raw_facts, Mapping):
+            filtered, saw_events, saw_confirmed = _filter_confirmed_critical_value_facts(
+                raw_facts
+            )
+            has_event_facts = has_event_facts or saw_events
+            has_confirmed = has_confirmed or saw_confirmed
+            projected[facts_key] = filtered
+
+    if has_event_facts and has_confirmed:
+        effective_facts = (
+            projected.get("customer_display_facts")
+            if isinstance(projected.get("customer_display_facts"), Mapping)
+            else projected.get("display_facts")
+            if isinstance(projected.get("display_facts"), Mapping)
+            else projected.get("decision_facts")
+            if isinstance(projected.get("decision_facts"), Mapping)
+            else None
+        )
+        if isinstance(effective_facts, Mapping):
+            recomputed_finding = customer_finding_from_controlled_facts(
+                rule_id="LX0609-06-04-01",
+                facts=effective_facts,
+                status="non_compliant",
+            )
+            for text_key in (
+                "findings",
+                "conclusion",
+                "customer_conclusion",
+                "customer_findings_text",
+            ):
+                if text_key in projected or text_key in ("findings", "conclusion"):
+                    projected[text_key] = recomputed_finding
+
+    for sug_key in ("suggestion", "customer_suggestion", "customer_suggestion_text"):
+        raw_sug = projected.get(sug_key)
+        if isinstance(raw_sug, str) and any(
+            marker in raw_sug for marker in _CRITICAL_VALUE_GAP_SUGGESTION_MARKERS
+        ):
+            projected[sug_key] = _CRITICAL_VALUE_OVERDUE_SUGGESTION
+    return projected
 
 
 def _format_critical_interval_hours(raw_val: Any) -> str:
@@ -4099,6 +4305,17 @@ def customer_finding_from_controlled_facts(
                     f"已见处置距报告 {elapsed_phrase}，首次有效处置时间未确认；"
                     "本次材料中未见 6 小时内的处置记录，请复核。"
                 )
+            unperformed_events = [
+                item for item in events_list if item.get("outcome") == "unperformed_only"
+            ]
+            if unperformed_events:
+                ev_items = _joined_event_field(unperformed_events, "critical_item_names") or items
+                ev_reports = _joined_event_field(unperformed_events, "report_time") or reports
+                rep_part = f"报告时间：{ev_reports}；" if ev_reports else ""
+                return (
+                    f"危急值项目：{ev_items}；{rep_part}"
+                    "已见未实施或计划性记录，本次材料中未见实际有效处置记录，请复核。"
+                )
             intervals = joined("actual_interval_hours")
             if dispositions and intervals:
                 fmt_intervals = "、".join(_format_critical_interval_hours(v) for v in facts.get("actual_interval_hours", ()))
@@ -5890,6 +6107,10 @@ def render_luxian_0609_customer_result(
                 findings = controlled_finding or "当前危急值核对材料未能完整读取，暂无法核对危急值报告与对应处置记录。"
                 evidence = "部分危急值核对材料不可用或关键报告字段存在缺失/冲突，暂无法完成 6 小时时限核对。"
                 suggestion = "请核对相关检验报告或处置记录字段后重新质控。"
+            elif decision.reason_code == "positive_assertion_not_explicit":
+                findings = "已检出危急值相关记录，但本次材料中未见明确的已实施处置记录，暂无法确认 6 小时内处置情况，请复核。"
+                evidence = "已核对危急值报告及关联处置/病程文本，现有表述未明确是否已完成有效处置，暂不直接判定超时或合规。"
+                suggestion = "请复核实际危急值处置状态及处置时间后重新评估。"
             elif controlled_finding:
                 findings = controlled_finding
                 evidence = controlled_finding
@@ -6110,6 +6331,7 @@ def render_luxian_0609_customer_result(
                 ("LX0609-06-04-01", "source_truncated"),
                 ("LX0609-06-04-01", "authoritative_time_missing"),
                 ("LX0609-06-04-01", "authoritative_time_conflict"),
+                ("LX0609-06-04-01", "positive_assertion_not_explicit"),
             }
         )
     ):

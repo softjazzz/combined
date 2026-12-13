@@ -1364,6 +1364,15 @@ def _safe_failed_task_diagnostic(item: Dict[str, Any]) -> Dict[str, Any]:
     phase = _safe_text(item.get("error_phase"))
     if phase in {"material_capture", "material_assembly", "evaluate_document", "result_write"}:
         diagnostic["error_phase"] = phase
+    from .qc_workspace.execution_failure import _safe_preserved_060103_failure_details
+
+    diagnostic.update(
+        _safe_preserved_060103_failure_details(
+            rule_id=_safe_text(item.get("rule_id") or item.get("rule_code")),
+            failure_status=_safe_text(item.get("failure_status") or item.get("status") or "technical_error"),
+            item=item,
+        )
+    )
     return diagnostic
 
 

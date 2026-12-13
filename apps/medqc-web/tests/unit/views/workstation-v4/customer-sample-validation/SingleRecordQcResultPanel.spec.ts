@@ -1829,9 +1829,14 @@ describe('SingleRecordQcResultPanel', () => {
 })
 
 
-async function setViewer(id: string, roles: AuthUserRole[]) {
+async function setViewer(
+  id: string,
+  roles: AuthUserRole[],
+  isDemoAccount = true,
+) {
   vi.spyOn(ApiService, 'updateProfile').mockResolvedValue({
-    success: true, data: { id, roles, is_demo_account: true },
+    success: true,
+    data: { id, roles, is_demo_account: isDemoAccount },
   })
   await useAuthStore().updateProfile({})
 }
@@ -1841,37 +1846,101 @@ describe('演示账号质控结果范围', () => {
     rule_id: `LX0609-01-01-${String(index + 1).padStart(2, '0')}`,
     rule_name: `only-${status}`, status, conclusion: `conclusion-${status}`,
   }))
-  it.each(['flat', 'grouped'] as const)('%s面板仅保留确定问题及计数，失败仍提示', async (presentationMode) => {
-    await setViewer('demo', [UserRole.ADMIN])
-    const wrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems, presentationMode } })
-    expect(wrapper.findAll('[data-testid="single-record-result-toggle"]')).toHaveLength(1)
-    expect(wrapper.text()).toContain('1 条确定问题')
-    expect(wrapper.text()).toContain('only-non_compliant')
+  it.each(['flat', 'grouped'] as const)('%s面板演示质控管理员仅保留确定问题且保留未完成提示，普通演示账号隐藏失败计数', async (presentationMode) => {
+    await setViewer('demo-manager', [UserRole.QC_MANAGER], true)
+    const managerWrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems, presentationMode } })
+    expect(managerWrapper.findAll('[data-testid="single-record-result-toggle"]')).toHaveLength(1)
+    expect(managerWrapper.text()).toContain('1 条确定问题')
+    expect(managerWrapper.text()).toContain('only-non_compliant')
     for (const status of ['compliant', 'data_gap', 'not_applicable', 'uncertain', 'not_executed', 'technical_error']) {
-      expect(wrapper.find(`[data-testid="single-record-result-tab-${status}"]`).exists()).toBe(false)
-      expect(wrapper.find(`[data-testid="single-record-report-tab-${status}"]`).exists()).toBe(false)
-      expect(wrapper.text()).not.toContain(`only-${status}`)
+      expect(managerWrapper.find(`[data-testid="single-record-result-tab-${status}"]`).exists()).toBe(false)
+      expect(managerWrapper.find(`[data-testid="single-record-report-tab-${status}"]`).exists()).toBe(false)
+      expect(managerWrapper.text()).not.toContain(`only-${status}`)
     }
-    expect(wrapper.find('[data-testid="single-record-report-tab-all"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="single-record-execution-failure"]').exists()).toBe(true)
+    expect(managerWrapper.find('[data-testid="single-record-report-tab-all"]').exists()).toBe(false)
+    expect(managerWrapper.find('[data-testid="single-record-execution-failure"]').exists()).toBe(true)
+
+    await setViewer('demo-admin', [UserRole.ADMIN], true)
+    const adminDemoWrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems, presentationMode } })
+    expect(adminDemoWrapper.find('[data-testid="single-record-execution-failure"]').exists()).toBe(false)
     expect(demoItems).toHaveLength(8)
   })
   it('同一面板切换开发和演示身份立即重算，不能保留已打开的非问题分类', async () => {
     const wrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems } })
     await wrapper.get('[data-testid="single-record-result-tab-pending"]').trigger('click')
     expect(wrapper.text()).toContain('only-data_gap')
-    await setViewer('demo', [UserRole.ADMIN])
+    await setViewer('demo', [UserRole.ADMIN], true)
     await wrapper.vm.$nextTick()
     expect(wrapper.text()).not.toContain('only-data_gap')
     expect(wrapper.text()).toContain('only-non_compliant')
-    await setViewer('dev', ['sync_admin'])
+    await setViewer('dev', ['sync_admin'], true)
     await wrapper.vm.$nextTick()
     expect(wrapper.find('[data-testid="single-record-result-tab-pending"]').exists()).toBe(true)
   })
-  it('没有确定问题时不宣称合规或全部通过', async () => {
-    await setViewer('demo', [UserRole.ADMIN])
-    const wrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems.slice(1) } })
-    expect(wrapper.text()).toContain('本次未发现已确认的质控问题')
-    expect(wrapper.text()).not.toContain('全部通过')
+  it('零确定问题但存在技术失败时展示中性暂不可查看，无故障零问题时不宣称全部通过', async () => {
+    await setViewer('demo', [UserRole.ADMIN], true)
+    const failedWrapper = mount(SingleRecordQcResultPanel, { props: { items: demoItems.slice(1) } })
+    expect(failedWrapper.text()).toContain('本次结果暂不可查看')
+    expect(failedWrapper.text()).not.toContain('本次未发现已确认的质控问题')
+    expect(failedWrapper.text()).not.toContain('全部通过')
+
+    const healthyZeroItems = demoItems.filter(
+      (item) => item.status !== 'non_compliant' && item.status !== 'technical_error',
+    )
+    const healthyWrapper = mount(SingleRecordQcResultPanel, { props: { items: healthyZeroItems } })
+    expect(healthyWrapper.text()).toContain('本次未发现已确认的质控问题')
+    expect(healthyWrapper.text()).not.toContain('全部通过')
+  })
+
+  it('纯医生单病例视图覆盖 C04-C06 失败/加载/错误兜底、混合保真与无问题收口', async () => {
+    await setViewer('doctor-1', [UserRole.DOCTOR], false)
+
+    // C04/C06: 仅 technical_error、loading、error、incomplete、!ready 时不宣称未发现问题
+    const techOnlyWrapper = mount(SingleRecordQcResultPanel, {
+      props: { items: demoItems.filter((item) => item.status === 'technical_error') },
+    })
+    expect(techOnlyWrapper.find('[data-testid="single-record-execution-failure"]').exists()).toBe(false)
+    expect(techOnlyWrapper.text()).toContain('本次结果暂不可查看')
+    expect(techOnlyWrapper.text()).not.toContain('本次未发现已确认的质控问题')
+
+    for (const badProps of [
+      { loading: true },
+      { error: 'internal error trace' },
+      { incomplete: true },
+      { ready: false },
+    ]) {
+      const stateWrapper = mount(SingleRecordQcResultPanel, {
+        props: { items: [], ...badProps },
+      })
+      expect(stateWrapper.text()).toContain('本次结果暂不可查看')
+      expect(stateWrapper.text()).not.toContain('本次未发现已确认的质控问题')
+      expect(stateWrapper.text()).not.toContain('internal error trace')
+    }
+
+    // C05: 同病例存在确定问题 + 其他规则技术失败，隐藏未完成计数，正常保留确定问题
+    const mixedWrapper = mount(SingleRecordQcResultPanel, {
+      props: { items: demoItems },
+    })
+    expect(mixedWrapper.find('[data-testid="single-record-execution-failure"]').exists()).toBe(false)
+    expect(mixedWrapper.text()).toContain('only-non_compliant')
+    expect(mixedWrapper.text()).not.toContain('本次结果暂不可查看')
+
+    // 正常完成且零确定问题
+    const cleanZeroWrapper = mount(SingleRecordQcResultPanel, {
+      props: {
+        items: demoItems.filter(
+          (item) => item.status !== 'non_compliant' && item.status !== 'technical_error',
+        ),
+      },
+    })
+    expect(cleanZeroWrapper.text()).toContain('本次未发现已确认的质控问题')
+    expect(cleanZeroWrapper.text()).not.toContain('全部通过')
+
+    // C09: 非演示 admin 保留完整视图
+    await setViewer('admin-1', [UserRole.ADMIN], false)
+    const adminWrapper = mount(SingleRecordQcResultPanel, {
+      props: { items: demoItems },
+    })
+    expect(adminWrapper.find('[data-testid="single-record-result-tab-pending"]').exists()).toBe(true)
   })
 })

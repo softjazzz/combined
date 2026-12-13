@@ -392,7 +392,7 @@ async def test_critical_value_family_matches_native_executor_verdict_reason_and_
     horizon_rows, horizon_error = family_runtime.source_rows(
         materials, "evaluation_context.horizon"
     )
-    direct = cvf.execute_critical_value_family(
+    direct = await cvf.execute_critical_value_family(
         rule_ids=CRITICAL_VALUE_RULE_IDS,
         evidence_snapshot=snapshot,
         evidence_materials=materials,

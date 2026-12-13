@@ -909,13 +909,14 @@ async def _execute_extended_document_group(
         rule_id for rule_id in selected if rule_id in CRITICAL_VALUE_RULE_IDS
     )
     critical_value_family_outcome = (
-        execute_critical_value_family(
+        await execute_critical_value_family(
             rule_ids=critical_value_rules,
             evidence_snapshot=evidence_snapshot,
             evidence_materials=evidence_materials,
             horizon_rows=horizon_rows,
             horizon_error=horizon_error,
             source_cache=group_source_cache,
+            llm_client=llm_client,
         )
         if critical_value_rules
         else None
@@ -2041,6 +2042,7 @@ async def _execute_extended_document_group(
         llm_call_count=sum(
             item.llm_call_count
             for item in (
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2056,6 +2058,7 @@ async def _execute_extended_document_group(
         prompt_tokens=sum(
             item.prompt_tokens
             for item in (
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2071,6 +2074,7 @@ async def _execute_extended_document_group(
         completion_tokens=sum(
             item.completion_tokens
             for item in (
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2086,6 +2090,7 @@ async def _execute_extended_document_group(
         total_tokens=sum(
             item.total_tokens
             for item in (
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2101,6 +2106,7 @@ async def _execute_extended_document_group(
         api_time=sum(
             item.api_time
             for item in (
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,

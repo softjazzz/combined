@@ -1,11 +1,12 @@
 """任务执行失败分流与检查检验模型计数，不判定临床语义。"""
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from ..qc_execution_errors import safe_failure_projection
 from .canonical_result_store import (
     canonical_envelope_items_are_consistent,
+    sanitize_canonical_facts,
     validated_customer_explanation,
 )
 
@@ -96,6 +97,50 @@ def _safe_luxian_failure_reason_code(
     return "execution_failed"
 
 
+def _safe_preserved_060103_failure_details(
+    *,
+    rule_id: str,
+    failure_status: str,
+    item: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """为 LX0609-06-01-03 技术错误安全保留已校验脱敏的客户展示事实与读到的报告说明。"""
+    normalized_rule_id = str(rule_id or "").strip().upper()
+    normalized_status = str(failure_status or "").strip().lower()
+    if normalized_rule_id != "LX0609-06-01-03":
+        return {}
+    if normalized_status and normalized_status != "technical_error":
+        return {}
+    raw_facts = item.get("customer_display_facts") or item.get("display_facts")
+    if not isinstance(raw_facts, Mapping):
+        return {}
+    from ..luxian_0609.exam_lab_result_mapping import (
+        exam_lab_customer_fact_status_is_valid,
+    )
+    from ..luxian_0609.handbook_exam_lab import safe_handbook_display_facts
+
+    sanitized_facts = sanitize_canonical_facts(dict(raw_facts))
+    safe_facts = safe_handbook_display_facts("LX0609-06-01-03", sanitized_facts)
+    if safe_facts is None or not exam_lab_customer_fact_status_is_valid(
+        rule_id="LX0609-06-01-03",
+        status="technical_error",
+        safe_facts=safe_facts,
+    ):
+        return {}
+    preserved: Dict[str, Any] = {"customer_display_facts": safe_facts}
+    raw_findings = str(item.get("findings") or item.get("conclusion") or "").strip()
+    lowered_findings = raw_findings.lower()
+    if (
+        raw_findings
+        and "\x00" not in raw_findings
+        and not any(
+            token in lowered_findings
+            for token in ("http://", "https://", "bearer ", "secret", "token=")
+        )
+    ):
+        preserved["findings"] = raw_findings[:2000]
+    return preserved
+
+
 def _build_luxian_execution_failure_record(
     *,
     rule_job_id: str,
@@ -111,9 +156,15 @@ def _build_luxian_execution_failure_record(
     eval_item: Dict[str, Any],
     metadata: Dict[str, Any],
 ) -> Dict[str, Any]:
-    return {
+    normalized_rule_id = str(rule_id or "").strip().upper()
+    failure_status = (
+        str(raw_status or eval_item.get("status") or "execution_failed")
+        .strip()
+        .lower()
+    )
+    record: Dict[str, Any] = {
         "rule_job_id": rule_job_id,
-        "rule_id": str(rule_id or "").strip().upper(),
+        "rule_id": normalized_rule_id,
         "rule_code": str(rule_code or rule_id or "").strip().upper(),
         "rule_name": str(rule_name or rule_id or "").strip(),
         "record_id": record_id,
@@ -122,14 +173,20 @@ def _build_luxian_execution_failure_record(
         "patient_id": patient_id,
         "visit_id": visit_id,
         "error_phase": "result_status",
-        "failure_status": str(raw_status or eval_item.get("status") or "execution_failed")
-        .strip()
-        .lower(),
+        "failure_status": failure_status,
         **safe_failure_projection({
             "reason_code": _safe_luxian_failure_reason_code(eval_item, metadata),
             "retryable": eval_item.get("retryable", metadata.get("retryable")),
         }),
     }
+    record.update(
+        _safe_preserved_060103_failure_details(
+            rule_id=normalized_rule_id,
+            failure_status=failure_status,
+            item=eval_item,
+        )
+    )
+    return record
 
 
 def _build_luxian_model_execution_summary(

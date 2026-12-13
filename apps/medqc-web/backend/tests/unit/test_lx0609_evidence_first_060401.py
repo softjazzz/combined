@@ -114,6 +114,8 @@ async def _run_pilot_pipeline(
     with_unknown_coverage: bool = True,
     evaluation_as_of_date: str | None = None,
     created_at: str = "2026-06-03T12:00:00+08:00",
+    llm_client: Any = None,
+    execution_out: list[Any] | None = None,
 ) -> tuple[Any, dict[str, dict[str, Any]]]:
     if evaluation_as_of_date is None:
         evaluation_as_of_date = "2026-06-03"
@@ -169,9 +171,12 @@ async def _run_pilot_pipeline(
             decision_rule_ids=rule_ids,
             evidence_snapshot=session.snapshot,
             evidence_materials=session.materials,
-            llm_client=None,
+            llm_client=llm_client,
         )
-        assert execution.llm_call_count == 0
+        if llm_client is None:
+            assert execution.llm_call_count == 0
+        if execution_out is not None:
+            execution_out.append(execution)
         reduced = bind_and_reduce_luxian_0609_rule_decisions(
             decisions=execution.decisions,
             expected_rule_ids=rule_ids,
@@ -736,15 +741,15 @@ def test_p1_extract_explicit_first_disposition_unknown_and_planned_guards(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "record_content",
+    ("record_content", "expected_reason", "expected_outcome"),
     [
-        "首次处置时间不详。已予补钾处理。",
-        "首次处置尚未实施，计划复查。",
-        "首次处置，尚未实施。",
+        ("首次处置时间不详。已予补钾处理。", "linkage_unresolved", "late_disposition_unconfirmed"),
+        ("首次处置尚未实施，计划复查。", "source_empty", "unperformed_only"),
+        ("首次处置，尚未实施。", "source_empty", "unperformed_only"),
     ],
 )
 async def test_p1_unknown_or_planned_first_disposition_stays_data_gap_in_pipeline(
-    record_content: str,
+    record_content: str, expected_reason: str, expected_outcome: str
 ) -> None:
     sources = {
         "labtest_item_report": [
@@ -756,8 +761,9 @@ async def test_p1_unknown_or_planned_first_disposition_stays_data_gap_in_pipelin
     }
     _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
     res = by_rule[RULE_01]
-    assert (res["status"], res["reason_code"]) == ("data_gap", "linkage_unresolved")
-    assert res["customer_display_facts"]["event_results"][0]["outcome"] == "late_disposition_unconfirmed"
+    assert (res["status"], res["reason_code"]) == ("data_gap", expected_reason)
+    assert res["customer_display_facts"]["event_results"][0]["outcome"] == expected_outcome
+    assert res["customer_display_facts"]["event_results"][0]["event_status"] == "data_gap"
 
 
 @pytest.mark.asyncio
@@ -886,3 +892,696 @@ def test_060103_technical_error_preserves_read_reports_and_gap_source_in_rendere
     )
     assert rendered_empty is not None
     assert rendered_empty[0] == expected_error_phrase
+
+
+def _fake_generate_response(
+    content: str,
+    *,
+    prompt_tokens: int = 12,
+    completion_tokens: int = 8,
+    api_time: float = 0.015,
+) -> dict[str, Any]:
+    return {
+        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+        "_api_time": api_time,
+    }
+
+
+class _ScriptedFakeLlmClient:
+    def __init__(self, responses: list[Any], *, model: str = "fake-cv-model") -> None:
+        self._responses = list(responses)
+        self.model = model
+        self.calls: list[str] = []
+
+    async def generate(self, prompt: str, **_kwargs: Any) -> Any:
+        self.calls.append(prompt)
+        if not self._responses:
+            raise AssertionError("unexpected extra LLM call")
+        next_item = self._responses.pop(0)
+        if isinstance(next_item, Exception):
+            raise next_item
+        return next_item
+
+
+def _llm_json_doc(
+    *,
+    document_ref: str = "cv1",
+    execution_state: str,
+    first_disposition_state: str = "unknown",
+    quote: str | None = None,
+    disposition_time_quote: str | None = None,
+) -> str:
+    import json
+    from app.services.luxian_0609.extended_document.critical_value_disposition_extraction import (
+        SCHEMA_VERSION,
+    )
+
+    return json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "documents": [
+                {
+                    "document_ref": document_ref,
+                    "execution_state": execution_state,
+                    "first_disposition_state": first_disposition_state,
+                    "quote": quote,
+                    "disposition_time_quote": disposition_time_quote,
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "record_time", "record_content"),
+    [
+        (
+            "首次危急值处置记录",
+            "2026-06-01 18:00:00",
+            "12:00 血钾 2.8 已补钾。首次危急值处置时间 12:00",
+        ),
+        (
+            "首次危急值处置记录",
+            "2026-06-01 18:00:00",
+            "12:00 已予补钾处理",
+        ),
+    ],
+)
+async def test_a07_a08_content_overrides_document_title_first_disposition(
+    title: str, record_time: str, record_content: str
+) -> None:
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-A07",
+                "test_id": "T1",
+                "document_title": title,
+                "record_time": record_time,
+                "record_content": record_content,
+            }
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01, RULE_02))
+    r01 = by_rule[RULE_01]
+    assert (r01["status"], r01["reason_code"]) == ("compliant", "requirement_within_threshold")
+    ev0 = r01["customer_display_facts"]["event_results"][0]
+    assert ev0["disposition_time"] == "2026-06-01 12:00:00"
+    assert ev0["interval_hours"] == 2.0
+    assert ev0["outcome"] == "timely"
+    assert ev0["event_status"] == "compliant"
+    assert by_rule[RULE_02]["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("record_time", "record_content"),
+    [
+        ("2026-06-01 12:00:00", "已通知医师，拟复查，未予处置"),
+        ("2026-06-01 18:00:00", "计划复查血钾，尚未处置"),
+    ],
+)
+async def test_a09_a10_unperformed_or_planned_never_treated_as_performed(
+    record_time: str, record_content: str
+) -> None:
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-UNPERF",
+                "test_id": "T1",
+                "record_time": record_time,
+                "record_content": record_content,
+            }
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(
+        sources=sources, rule_ids=(RULE_01, RULE_02), with_unknown_coverage=False
+    )
+    r01 = by_rule[RULE_01]
+    assert (r01["status"], r01["reason_code"]) == ("data_gap", "source_empty")
+    facts01 = r01["customer_display_facts"]
+    assert facts01["disposition_times"] == []
+    assert facts01["actual_interval_hours"] == []
+    assert facts01["event_results"][0]["outcome"] == "unperformed_only"
+    assert facts01["event_results"][0]["event_status"] == "data_gap"
+    assert "已见未实施或计划性记录" in r01["findings"]
+    assert "处置时间" not in r01["findings"]
+    assert "8 小时" not in r01["findings"]
+    assert by_rule[RULE_02]["status"] == "non_compliant"
+    assert by_rule[RULE_02]["reason_code"] == "required_document_missing"
+    assert by_rule[RULE_02]["customer_display_facts"]["event_results"][0]["event_status"] == "non_compliant"
+
+
+@pytest.mark.asyncio
+async def test_a14_unhandled_event_status_is_data_gap_on_060401_and_non_compliant_on_060402() -> None:
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 08:00:00",
+            },
+            {
+                "document_id": "LAB-2",
+                "test_id": "T2",
+                "item_name": "血钠",
+                "abnormal_indicator": "PH",
+                "report_time": "2026-06-01 09:00:00",
+            },
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-1",
+                "test_id": "T1",
+                "record_time": "2026-06-01 10:00:00",
+                "record_content": "已予补钾处理",
+            }
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(
+        sources=sources, rule_ids=(RULE_01, RULE_02), with_unknown_coverage=False
+    )
+    ev01 = by_rule[RULE_01]["customer_display_facts"]["event_results"]
+    assert ev01[0]["outcome"] == "timely"
+    assert ev01[0]["event_status"] == "compliant"
+    assert ev01[1]["outcome"] == "unhandled"
+    assert ev01[1]["event_status"] == "data_gap"
+    ev02 = by_rule[RULE_02]["customer_display_facts"]["event_results"]
+    assert ev02[1]["outcome"] == "unhandled"
+    assert ev02[1]["event_status"] == "non_compliant"
+
+
+@pytest.mark.asyncio
+async def test_a15_input_row_order_swap_produces_identical_conclusion_and_evidence() -> None:
+    lab_rows = [
+        {
+            "document_id": "LAB-2",
+            "report_id": "R2",
+            "test_id": "T2",
+            "item_name": "血钙",
+            "abnormal_indicator": "PL",
+            "report_time": "2026-06-01 09:00:00",
+        },
+        {
+            "document_id": "LAB-1",
+            "report_id": "R1",
+            "test_id": "T1",
+            "item_name": "血钾",
+            "abnormal_indicator": "PH",
+            "report_time": "2026-06-01 08:00:00",
+        },
+        {
+            "document_id": "LAB-1B",
+            "report_id": "R1",
+            "test_id": "T1",
+            "item_name": "肌酐",
+            "abnormal_indicator": "PH",
+            "report_time": "2026-06-01 08:00:00",
+        },
+    ]
+    crisis_rows = [
+        {
+            "document_id": "CV-18",
+            "report_id": "R1",
+            "record_time": "2026-06-01 18:00:00",
+            "record_content": "复测血钾后继续随访",
+        },
+        {
+            "document_id": "CV-10",
+            "report_id": "R1",
+            "record_time": "2026-06-01 10:00:00",
+            "record_content": "已予降钾治疗",
+        },
+    ]
+    course_rows = [
+        {
+            "document_id": "DC-2",
+            "record_time": "2026-06-01 19:00:00",
+            "document_title": "日常病程记录",
+            "record_content": "继续观察。",
+        },
+        {
+            "document_id": "DC-1",
+            "record_time": "2026-06-01 11:00:00",
+            "document_title": "危急值处理记录",
+            "record_content": "患者血钙 PL，已予静推葡萄糖酸钙处理。",
+        },
+    ]
+    forward_exec: list[Any] = []
+    reverse_exec: list[Any] = []
+    forward_reduced, forward_by_rule = await _run_pilot_pipeline(
+        sources={
+            "labtest_item_report": list(lab_rows),
+            "crisis_value_record": list(crisis_rows),
+            "daily_course_record": list(course_rows),
+        },
+        rule_ids=(RULE_01, RULE_02),
+        execution_out=forward_exec,
+    )
+    reverse_reduced, reverse_by_rule = await _run_pilot_pipeline(
+        sources={
+            "labtest_item_report": list(reversed(lab_rows)),
+            "crisis_value_record": list(reversed(crisis_rows)),
+            "daily_course_record": list(reversed(course_rows)),
+        },
+        rule_ids=(RULE_01, RULE_02),
+        execution_out=reverse_exec,
+    )
+    for rid in (RULE_01, RULE_02):
+        for key in ("status", "reason_code", "customer_display_facts", "findings", "evidence", "suggestion"):
+            assert forward_by_rule[rid][key] == reverse_by_rule[rid][key], f"{rid}.{key}"
+    assert [
+        (d.rule_id, d.final_state if hasattr(d, "final_state") else d.qc_direction.value, d.reason_code)
+        for d in forward_reduced
+    ] == [
+        (d.rule_id, d.final_state if hasattr(d, "final_state") else d.qc_direction.value, d.reason_code)
+        for d in reverse_reduced
+    ]
+
+
+@pytest.mark.asyncio
+async def test_layer2_fake_llm_performed_cache_and_structured_skip() -> None:
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-LLM-1",
+                "test_id": "T1",
+                "document_title": "危急值处置记录",
+                "record_time": "2026-06-01 18:00:00",
+                "record_content": "患者低钾危急值，护理协助于 12:00 予口服氯化钾缓释片（缓存唯一标识K1）。",
+            }
+        ],
+    }
+    client = _ScriptedFakeLlmClient(
+        [
+            _fake_generate_response(
+                _llm_json_doc(
+                    execution_state="performed",
+                    first_disposition_state="confirmed",
+                    quote="12:00 予口服氯化钾缓释片",
+                    disposition_time_quote="12:00",
+                ),
+                prompt_tokens=30,
+                completion_tokens=15,
+            )
+        ],
+        model="fake-perf-model",
+    )
+    executions: list[Any] = []
+    _, first_run = await _run_pilot_pipeline(
+        sources=sources, rule_ids=(RULE_01,), llm_client=client, execution_out=executions
+    )
+    assert first_run[RULE_01]["status"] == "compliant"
+    assert first_run[RULE_01]["customer_display_facts"]["event_results"][0]["interval_hours"] == 2.0
+    assert executions[0].llm_call_count == 1
+    assert executions[0].prompt_tokens == 30
+    assert executions[0].completion_tokens == 15
+    assert executions[0].total_tokens == 45
+    assert len(client.calls) == 1
+
+    # 同模型 + 同 redacted 文书缓存命中，二次执行 0 LLM 调用
+    _, second_run = await _run_pilot_pipeline(
+        sources=sources, rule_ids=(RULE_01,), llm_client=client, execution_out=executions
+    )
+    assert second_run[RULE_01]["status"] == "compliant"
+    assert executions[1].llm_call_count == 0
+    assert len(client.calls) == 1
+
+    # 结构化字段齐全时，即使传入 llm_client 也跳过 LLM（0 次调用）
+    structured_sources = {
+        "labtest_item_report": sources["labtest_item_report"],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-STRUCT",
+                "test_id": "T1",
+                "record_time": "2026-06-01 18:00:00",
+                "first_disposition_time": "2026-06-01 12:00:00",
+                "is_first_disposition": True,
+                "record_content": "结构化优先跳过大模型",
+            }
+        ],
+    }
+    strict_unused_client = _ScriptedFakeLlmClient([], model="strict-unused")
+    _, struct_run = await _run_pilot_pipeline(
+        sources=structured_sources,
+        rule_ids=(RULE_01,),
+        llm_client=strict_unused_client,
+        execution_out=executions,
+    )
+    assert struct_run[RULE_01]["status"] == "compliant"
+    assert executions[2].llm_call_count == 0
+    assert len(strict_unused_client.calls) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exec_state", "first_state", "quote", "expected_status", "expected_reason", "expected_outcome"),
+    [
+        ("unperformed", "unknown", "拟稍后复查电解质再评估", "data_gap", "source_empty", "unperformed_only"),
+        ("unknown", "unknown", None, "data_gap", "positive_assertion_not_explicit", "unhandled"),
+        ("performed", "not_first", "后续继续密切监测", "data_gap", "linkage_unresolved", "late_disposition_unconfirmed"),
+    ],
+)
+async def test_layer2_fake_llm_semantic_states_and_060402_independence(
+    exec_state: str,
+    first_state: str,
+    quote: str | None,
+    expected_status: str,
+    expected_reason: str,
+    expected_outcome: str,
+) -> None:
+    content = quote or "已接危急值电话，请示上级医师待后续决定"
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": f"CV-{exec_state}-{first_state}",
+                "test_id": "T1",
+                "record_time": "2026-06-01 18:00:00",
+                "record_content": f"{content}（tag={exec_state}-{first_state}）",
+            }
+        ],
+    }
+    client = _ScriptedFakeLlmClient(
+        [
+            _fake_generate_response(
+                _llm_json_doc(
+                    execution_state=exec_state,
+                    first_disposition_state=first_state,
+                    quote=quote,
+                    disposition_time_quote=None,
+                )
+            )
+        ],
+        model=f"fake-sem-{exec_state}-{first_state}",
+    )
+    _, by_rule = await _run_pilot_pipeline(
+        sources=sources, rule_ids=(RULE_01, RULE_02), llm_client=client
+    )
+    r01 = by_rule[RULE_01]
+    assert (r01["status"], r01["reason_code"]) == (expected_status, expected_reason)
+    assert r01["customer_display_facts"]["event_results"][0]["outcome"] == expected_outcome
+    assert r01["customer_display_facts"]["event_results"][0]["event_status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses", "expected_reason"),
+    [
+        (["not valid json", "still invalid"], "model_invalid_output"),
+        (
+            [
+                _llm_json_doc(
+                    execution_state="performed",
+                    first_disposition_state="confirmed",
+                    quote="这段文本并不存在于原始正文中",
+                ),
+                _llm_json_doc(
+                    execution_state="performed",
+                    first_disposition_state="confirmed",
+                    quote="仍然不存在于正文",
+                ),
+            ],
+            "model_invalid_output",
+        ),
+        ([TimeoutError("llm timed out")], "model_timeout"),
+        ([ConnectionError("connection reset")], "model_transport_error"),
+    ],
+)
+async def test_layer2_fake_llm_technical_failures_only_fail_060401_and_keep_060402(
+    responses: list[Any], expected_reason: str
+) -> None:
+    wrapped = [
+        _fake_generate_response(item) if isinstance(item, str) else item
+        for item in responses
+    ]
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            }
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "CV-ERR",
+                "test_id": "T1",
+                "record_time": "2026-06-01 12:00:00",
+                "record_content": f"已予补钾处置（err={expected_reason}-{len(wrapped)}）。",
+            }
+        ],
+    }
+    client = _ScriptedFakeLlmClient(wrapped, model=f"fake-err-{expected_reason}")
+    _, by_rule = await _run_pilot_pipeline(
+        sources=sources, rule_ids=(RULE_01, RULE_02), llm_client=client
+    )
+    assert (by_rule[RULE_01]["status"], by_rule[RULE_01]["reason_code"]) == (
+        "technical_error",
+        expected_reason,
+    )
+    assert by_rule[RULE_02]["status"] == "compliant"
+
+
+def test_critical_value_result_mapping_rejects_mismatched_event_status() -> None:
+    from app.services.luxian_0609.critical_value_result_mapping import (
+        safe_critical_value_customer_display_facts,
+    )
+
+    valid_unhandled = {
+        "verification_kind": "critical_value_timeliness_check",
+        "critical_item_names": ["血钾"],
+        "critical_flags": ["PL"],
+        "report_times": ["2026-06-01 10:00:00"],
+        "disposition_times": [],
+        "threshold_hours": 6,
+        "actual_interval_hours": [],
+        "event_results": [
+            {
+                "critical_item_names": ["血钾"],
+                "critical_flags": ["PL"],
+                "report_time": "2026-06-01 10:00:00",
+                "outcome": "unhandled",
+                "event_status": "data_gap",
+            }
+        ],
+    }
+    assert safe_critical_value_customer_display_facts(rule_id=RULE_01, raw=valid_unhandled) is not None
+
+    forged = {
+        **valid_unhandled,
+        "event_results": [{**valid_unhandled["event_results"][0], "event_status": "non_compliant"}],
+    }
+    assert safe_critical_value_customer_display_facts(rule_id=RULE_01, raw=forged) is None
+
+
+@pytest.mark.asyncio
+async def test_phase2a_a14_mixed_overdue_and_unhandled_role_projection() -> None:
+    from app.services.luxian_0609.customer_renderer import (
+        critical_value_admin_pending_summary,
+        project_critical_value_item_for_role,
+    )
+
+    sources = {
+        "labtest_item_report": [
+            {
+                "document_id": "LAB-1",
+                "test_id": "T1",
+                "item_name": "血钾",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            },
+            {
+                "document_id": "LAB-2",
+                "test_id": "T2",
+                "item_name": "血钠",
+                "abnormal_indicator": "PL",
+                "report_time": "2026-06-01 10:00:00",
+            },
+        ],
+        "crisis_value_record": [
+            {
+                "document_id": "C1",
+                "test_id": "T1",
+                "record_time": "2026-06-01 18:00:00",
+                "record_content": "首次有效处置时间：18:00，已予补钾。",
+            }
+        ],
+    }
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    raw_item = {
+        **by_rule[RULE_01],
+        "conclusion": by_rule[RULE_01]["findings"],
+        "customer_conclusion": by_rule[RULE_01]["findings"],
+        "customer_suggestion": by_rule[RULE_01]["suggestion"],
+    }
+    assert raw_item["status"] == "non_compliant"
+    assert raw_item["reason_code"] == "threshold_exceeded"
+
+    pending = critical_value_admin_pending_summary(raw_item["customer_display_facts"])
+    assert pending == "另有待复核项：血钠（报告时间 2026-06-01 10:00:00）：本次材料中未见有效处置记录，请核实。"
+
+    doctor_item = project_critical_value_item_for_role(raw_item, role="doctor")
+    assert "admin_pending_summary" not in doctor_item
+    assert [ev["critical_item_names"] for ev in doctor_item["customer_display_facts"]["event_results"]] == [["血钾"]]
+    assert doctor_item["customer_display_facts"]["critical_value_items"] == ["血钾"]
+    assert doctor_item["customer_display_facts"]["disposition_times"] == ["2026-06-01 18:00:00"]
+    assert doctor_item["customer_display_facts"]["actual_interval_hours"] == [8.0]
+    assert "血钠" not in doctor_item["findings"]
+    assert "另有待复核项" not in doctor_item["findings"]
+    assert "血钾" in doctor_item["findings"]
+    assert "8 小时" in doctor_item["findings"]
+
+    admin_item = project_critical_value_item_for_role(raw_item, role="admin")
+    assert admin_item["admin_pending_summary"] == pending
+    assert "另有待复核项：血钠" in admin_item["findings"]
+    assert "另有待复核项：血钠" in admin_item["conclusion"]
+    assert len(admin_item["customer_display_facts"]["event_results"]) == 2
+    admin_again = project_critical_value_item_for_role(admin_item, role="admin")
+    assert admin_again["findings"].count("另有待复核项：") == 1
+    assert "admin_pending_summary" not in raw_item
+
+    # 单纯 unhandled (06-04-01 data_gap) 不应触发管理员混合待复核摘要
+    assert (
+        critical_value_admin_pending_summary(
+            {
+                "verification_kind": "critical_value_timeliness_check",
+                "event_results": [
+                    {
+                        "critical_item_names": ["血钠"],
+                        "critical_flags": ["PL"],
+                        "report_time": "2026-06-01 10:00:00",
+                        "outcome": "unhandled",
+                        "event_status": "data_gap",
+                    }
+                ],
+            }
+        )
+        is None
+    )
+
+
+def test_phase2a_role_projection_handles_unperformed_gaps_and_legacy_c10_records() -> None:
+    from app.services.luxian_0609.customer_renderer import (
+        critical_value_admin_pending_summary,
+        project_critical_value_item_for_role,
+    )
+
+    mixed_item = {
+        "rule_id": RULE_01,
+        "status": "non_compliant",
+        "reason_code": "threshold_exceeded",
+        "findings": "已确认问题：血钾：处置已超过报告后6小时时限。另有血氯的报告时间缺失或无法解析，暂无法核对这些项目的报告后处置。",
+        "conclusion": "已确认问题：血钾：处置已超过报告后6小时时限。",
+        "suggestion": "请核对并整改上述已确认的危急值处置问题；对另列的报告时间缺口项目，先核查源系统时间及同步情况。",
+        "customer_suggestion": "请核对并整改上述已确认的危急值处置问题；对另列的报告时间缺口项目，先核查源系统时间及同步情况。",
+        "customer_display_facts": {
+            "verification_kind": "critical_value_timeliness_check",
+            "critical_item_names": ["血钾", "血钠", "血镁"],
+            "critical_flags": ["PL", "PH", "PL"],
+            "report_times": ["2026-06-01 08:00:00", "2026-06-01 09:00:00", "2026-06-01 10:00:00"],
+            "disposition_times": ["2026-06-01 16:00:00"],
+            "actual_interval_hours": [8.0],
+            "report_time_gaps": [{"critical_item_names": ["血氯"], "issue": "authoritative_time_missing"}],
+            "event_results": [
+                {
+                    "critical_item_names": ["血钾"],
+                    "critical_flags": ["PL"],
+                    "report_time": "2026-06-01 08:00:00",
+                    "disposition_time": "2026-06-01 16:00:00",
+                    "interval_hours": 8.0,
+                    "outcome": "overdue",
+                    "event_status": "non_compliant",
+                },
+                {
+                    "critical_item_names": ["血钠"],
+                    "critical_flags": ["PH"],
+                    "report_time": "2026-06-01 09:00:00",
+                    "outcome": "unperformed_only",
+                    "event_status": "data_gap",
+                },
+                {
+                    "critical_item_names": ["血镁"],
+                    "critical_flags": ["PL"],
+                    "report_time": "2026-06-01 10:00:00",
+                    "disposition_time": "2026-06-01 19:00:00",
+                    "interval_hours": 9.0,
+                    "outcome": "late_disposition_unconfirmed",
+                    "event_status": "data_gap",
+                },
+            ],
+        },
+    }
+    summary = critical_value_admin_pending_summary(mixed_item["customer_display_facts"])
+    assert summary is not None
+    assert "血钠（报告时间 2026-06-01 09:00:00）：已见未实施或计划性记录" in summary
+    assert "血镁（报告时间 2026-06-01 10:00:00）" in summary
+    assert "血氯的报告时间缺失或无法解析" in summary
+
+    doctor_proj = project_critical_value_item_for_role(mixed_item, role="doctor")
+    assert "血钠" not in doctor_proj["findings"]
+    assert "血镁" not in doctor_proj["findings"]
+    assert "血氯" not in doctor_proj["findings"]
+    assert doctor_proj["suggestion"] == "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
+    assert "report_time_gaps" not in doctor_proj["customer_display_facts"]
+
+    # C10 历史旧库记录完全缺 event_results 时，仅做安全字段保留兼容
+    legacy_c10 = {
+        "rule_id": RULE_01,
+        "status": "non_compliant",
+        "findings": "危急值项目：血钾；实际间隔 8 小时，规定时限 6 小时。",
+        "admin_pending_summary": "legacy",
+        "customer_display_facts": {"critical_item_names": ["血钾"], "report_time_gaps": [{"issue": "x"}]},
+    }
+    legacy_doc = project_critical_value_item_for_role(legacy_c10, role="doctor")
+    assert "admin_pending_summary" not in legacy_doc
+    assert "report_time_gaps" not in legacy_doc["customer_display_facts"]
+    assert legacy_doc["findings"] == legacy_c10["findings"]
+
+    with pytest.raises(ValueError, match="unsupported role"):
+        project_critical_value_item_for_role(mixed_item, role="guest")  # type: ignore[arg-type]

@@ -231,6 +231,11 @@ _RULE_DATA_GAP_EXPLANATIONS = {
         "missing_sources": [],
         "missing_fields": ["危急值报告与处置记录的唯一关联标识"],
     },
+    ("LX0609-06-04-01", "positive_assertion_not_explicit"): {
+        "reason_label": "危急值处置实际实施情况未确认",
+        "missing_sources": [],
+        "missing_fields": ["明确的危急值已实施处置依据"],
+    },
     ("LX0609-06-04-01", "source_readiness_unproven"): {
         "reason_label": "危急值处置资料不足",
         "missing_sources": [],
