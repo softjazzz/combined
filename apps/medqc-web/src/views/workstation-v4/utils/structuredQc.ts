@@ -1,3 +1,4 @@
+import { AI_REVIEW_LABELS, isAiSuggestion } from '@/domain/customer-qc/status-policy'
 import type {
   StructuredQCFilterState,
   StructuredQCDisplayStatus,
@@ -15,9 +16,8 @@ import type {
 
 const STATUS_LABEL_MAP: Record<StructuredQCStatus, string> = {
   non_compliant: '不合规',
-  ai_suggested_non_compliant: 'AI判断：疑似问题',
+  ...AI_REVIEW_LABELS,
   uncertain: 'AI判断',
-  ai_suggested_compliant: 'AI判断：未见问题',
   compliant: '合规',
   not_applicable: '不适用',
   data_gap: '数据不足',
@@ -94,12 +94,12 @@ function normalizeDisplayStatus(
   fallbackStatus: StructuredQCStatus,
 ): StructuredQCDisplayStatus {
   const normalized = toText(value).toLowerCase() as StructuredQCDisplayStatus
+  if (isAiSuggestion(fallbackStatus)) return 'qc_review_candidate'
   if (DISPLAY_STATUS_SET.has(normalized)) return normalized
   if (fallbackStatus === 'non_compliant') return ''
-  if (fallbackStatus === 'uncertain' || fallbackStatus === 'ai_suggested_non_compliant') {
+  if (fallbackStatus === 'uncertain') {
     return 'qc_review_candidate'
   }
-  if (fallbackStatus === 'ai_suggested_compliant') return 'compliant'
   if (fallbackStatus === 'compliant' || fallbackStatus === 'not_applicable') return fallbackStatus
   return ''
 }

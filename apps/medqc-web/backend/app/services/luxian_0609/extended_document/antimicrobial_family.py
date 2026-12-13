@@ -776,47 +776,32 @@ async def execute_antimicrobial_family(
         antimicrobial_horizon_datetime or antimicrobial_horizon_date
     )
 
-    registration_rows, _registration_error = _source_rows(
-        evidence_materials, "inpat_registration", cache=source_cache
-    )
+    # 单条补跑只读取所选规则的依赖。合跑时按并集读取，保留同一行对象供证据归属核验。
+    needs_reason = bool(_ANTIMICROBIAL_REASON_RULES.intersection(selected_set))
+    needs_specimen = "LX0609-05-01-04" in selected_set
+    needs_daily = needs_reason or "LX0609-05-01-03" in selected_set
+    needs_support = needs_daily or "LX0609-05-01-06" in selected_set
+    needs_labs = needs_reason or needs_specimen
+
+    def read_if(needed: bool, key: str) -> tuple[tuple[Mapping[str, Any], ...], str]:
+        return _source_rows(evidence_materials, key, cache=source_cache) if needed else ((), "")
+
+    registration_rows, _ = read_if(needs_reason, "inpat_registration")
     drug_order_rows, drug_order_error = _source_rows(
         evidence_materials, "inpat_drug_order", cache=source_cache
     )
-    daily_rows, daily_error = _source_rows(
-        evidence_materials, "daily_course_record", cache=source_cache
-    )
-    daily_scope_complete = evidence_materials.permits_absence("daily_course_record")
-    senior_rows, senior_error = _source_rows(
-        evidence_materials, "senior_course_record", cache=source_cache
-    )
-    consultation_rows, consultation_error = _source_rows(
-        evidence_materials, "consultation_record", cache=source_cache
-    )
-    surgery_record_rows, _surgery_record_error = _source_rows(
-        evidence_materials, "surgery_record", cache=source_cache
-    )
-    transfer_in_rows, transfer_in_error = _source_rows(
-        evidence_materials, "transfer_in_record", cache=source_cache
-    )
-    nondrug_order_rows, _nondrug_order_error = _source_rows(
-        evidence_materials, "inpat_nondrug_order", cache=source_cache
-    )
-    lab_item_rows, lab_item_error = _source_rows(
-        evidence_materials, "labtest_item_report", cache=source_cache
-    )
-    lab_master_rows, lab_master_error = _source_rows(
-        evidence_materials, "labtest_master", cache=source_cache
-    )
-    anesthesia_record_rows, _anesthesia_record_error = (
-        _source_rows(evidence_materials, "anesthesia_record", cache=source_cache)
-        if _ANTIMICROBIAL_REASON_RULES.intersection(selected_set)
-        else ((), "")
-    )
-    first_course_rows, first_course_error = (
-        _source_rows(evidence_materials, "first_course_record", cache=source_cache)
-        if _ANTIMICROBIAL_REASON_RULES.intersection(selected_set)
-        else ((), "")
-    )
+    daily_rows, daily_error = read_if(needs_daily, "daily_course_record")
+    daily_scope_complete = needs_daily and evidence_materials.permits_absence("daily_course_record")
+    senior_rows, senior_error = read_if(needs_support, "senior_course_record")
+    consultation_rows, consultation_error = read_if(needs_support, "consultation_record")
+    surgery_record_rows, _ = read_if(needs_reason, "surgery_record")
+    transfer_in_rows, transfer_in_error = read_if(needs_reason, "transfer_in_record")
+    nondrug_order_rows, _ = read_if(needs_specimen, "inpat_nondrug_order")
+    lab_item_rows, lab_item_error = read_if(needs_labs, "labtest_item_report")
+    lab_master_rows, lab_master_error = read_if(needs_labs, "labtest_master")
+    anesthesia_record_rows, _ = read_if(needs_reason, "anesthesia_record")
+    first_course_rows, first_course_error = read_if(needs_reason, "first_course_record")
+
 
     # 055 以可用病程证明评价。单独缺一种病程来源不能否定另一种来源的实质评价。
     effect_courses = medication_course_rows(daily_rows, senior_rows) if "LX0609-05-01-03" in selected_set else ()

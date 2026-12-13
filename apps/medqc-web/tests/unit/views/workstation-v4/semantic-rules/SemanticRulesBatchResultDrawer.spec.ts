@@ -1180,6 +1180,39 @@ describe('SemanticRulesBatchResultDrawer', () => {
     expect(issueCard?.text()).not.toContain('映射执行规则')
   })
 
+  it.each([
+    ['ai_suggested_compliant', 'AI判断：未见问题'],
+    ['ai_suggested_non_compliant', 'AI判断：疑似问题'],
+  ])('AI 建议独立分类，不计入合格、不适用或确定问题 %s', async (status, label) => {
+    const props = buildProps()
+    props.batchJobDetail.rule_set_key = 'luxian_0609_qc_v1'
+    const first = props.batchJobDetail.rule_results?.[0]?.items?.[0]
+    Object.assign(first || {}, {
+      rule_code: 'LX0609-06-02-03',
+      rule_id: 'LX0609-06-02-03',
+      rule_set_key: 'luxian_0609_qc_v1',
+      status, result_status: status, display_status: status, is_compliant: null,
+      conclusion: '合成建议供人工复核。',
+    })
+    const wrapper = mount(SemanticRulesBatchResultDrawer, {
+      props, global: { stubs: drawerStubs },
+    })
+    const panel = wrapper.get('[data-testid="batch-record-review"]')
+    await panel.get('[data-testid="record-review-scope-all"]').trigger('click')
+    for (const record of panel.findAll('[data-testid^="record-review-record-"]')) {
+      await record.trigger('click')
+      if (panel.text().includes(label)) break
+    }
+    const tab = panel.get(`[data-testid="record-review-tab-${status}"]`)
+    expect(tab.text()).toContain(`${label} 1`)
+    await tab.trigger('click')
+    expect(panel.get('.record-review__item').text()).toContain(label)
+    for (const key of ['not_applicable', 'compliant', 'non_compliant']) {
+      await panel.get(`[data-testid="record-review-tab-${key}"]`).trigger('click')
+      expect(panel.text()).not.toContain('合成建议供人工复核。')
+    }
+  })
+
   it('data_gap 结果摘要应展示数据缺口，不应展示门控关键词', async () => {
     const props = buildProps()
     props.batchJobDetail.rule_set_key = 'luxian_0609_qc_v1'

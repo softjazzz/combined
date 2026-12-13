@@ -204,11 +204,11 @@ describe('single-record-result-model 病历质控报告分组', () => {
     expect(presentation.counts).toEqual({
       nonCompliant: 1,
       dataGap: 1,
-      uncertain: 3,
+      uncertain: 4,
       compliant: 1,
       notApplicable: 1,
       technicalError: 1,
-      other: 2,
+      other: 1,
     })
     expect(
       presentation.sectionsByTab.non_compliant
@@ -224,7 +224,7 @@ describe('single-record-result-model 病历质控报告分组', () => {
       presentation.sectionsByTab.uncertain
         .flatMap((group) => group.items)
         .map((item) => item.status),
-    ).toEqual(['uncertain', 'evaluation_unknown', 'ai_suggested_non_compliant'])
+    ).toEqual(['uncertain', 'evaluation_unknown', 'ai_suggested_non_compliant', 'ai_suggested_compliant'])
     expect(
       presentation.sectionsByTab.compliant
         .flatMap((group) => group.items)

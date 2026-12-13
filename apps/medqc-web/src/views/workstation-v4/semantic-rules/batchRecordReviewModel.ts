@@ -6,7 +6,10 @@
  */
 import type { BatchJobRecordIdentity } from '@/services/sichuan-rule-workspace-service'
 
+import { AI_REVIEW_LABELS, isAiSuggestion } from '@/domain/customer-qc/status-policy'
+
 export type ReviewStatusKey =
+  | keyof typeof AI_REVIEW_LABELS
   | 'non_compliant'
   | 'data_gap'
   | 'compliant'
@@ -17,6 +20,8 @@ export type ReviewStatusKey =
 export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
   'non_compliant',
   'data_gap',
+  'ai_suggested_non_compliant',
+  'ai_suggested_compliant',
   'compliant',
   'not_applicable',
   'pending',
@@ -24,6 +29,7 @@ export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
 ]
 
 export const REVIEW_STATUS_LABELS: Record<ReviewStatusKey, string> = {
+  ...AI_REVIEW_LABELS,
   non_compliant: '问题',
   data_gap: '需补资料',
   compliant: '合格',
@@ -36,6 +42,8 @@ export const REVIEW_STATUS_TONES: Record<
   ReviewStatusKey,
   'danger' | 'warning' | 'success' | 'neutral'
 > = {
+  ai_suggested_non_compliant: 'warning',
+  ai_suggested_compliant: 'neutral',
   non_compliant: 'danger',
   data_gap: 'warning',
   compliant: 'success',
@@ -92,14 +100,12 @@ export type ReviewRecord = {
 export type TopIssueRule = { ruleCode: string; title: string; recordCount: number }
 
 export function reviewStatusOf(canonicalStatus: string): ReviewStatusKey {
-  if (canonicalStatus === 'non_compliant' || canonicalStatus === 'ai_suggested_non_compliant') {
-    return 'non_compliant'
-  }
+  if (isAiSuggestion(canonicalStatus)) return canonicalStatus
+  if (canonicalStatus === 'non_compliant') return 'non_compliant'
   // 与服务端 paused_placeholder_count 一致，失败或未知状态仍单独展示。
   if (canonicalStatus === 'not_executed') return 'paused'
   if (canonicalStatus === 'data_gap') return 'data_gap'
-  if (canonicalStatus === 'compliant' || canonicalStatus === 'ai_suggested_compliant')
-    return 'compliant'
+  if (canonicalStatus === 'compliant') return 'compliant'
   if (canonicalStatus === 'not_applicable') return 'not_applicable'
   return 'pending'
 }
@@ -119,7 +125,10 @@ export function cleanRuleTitle(name: string): string {
 }
 
 export function emptyReviewCounts(): Record<ReviewStatusKey, number> {
-  return { non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0 }
+  return {
+    non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0,
+    ai_suggested_non_compliant: 0, ai_suggested_compliant: 0,
+  }
 }
 
 function formatDate(value: string): string {

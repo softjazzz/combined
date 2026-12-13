@@ -1,3 +1,4 @@
+import { isAiSuggestion } from '@/domain/customer-qc/status-policy'
 import { QC_RESULT_STATUS_LABELS } from '../utils/qcResultStatusLabels'
 import type { QcMaterialFailureStage } from '../types'
 export type SingleRecordQcStatus =
@@ -574,18 +575,13 @@ export function buildSingleRecordQcResultItems(
   return (items || []).map(toSingleRecordQcResultViewItem)
 }
 
-const REPORT_UNCERTAIN_STATUSES = new Set<SingleRecordQcStatus>([
-  'uncertain',
-  'evaluation_unknown',
-  'ai_suggested_non_compliant',
-])
-
 function resolveSingleRecordQcReportTab(
   item: Pick<SingleRecordQcResultItem, 'status'>,
 ): Exclude<SingleRecordQcResultReportTab, 'all'> | null {
   if (item.status === 'non_compliant') return 'non_compliant'
   if (item.status === 'data_gap') return 'data_gap'
-  if (REPORT_UNCERTAIN_STATUSES.has(item.status)) return 'uncertain'
+  if (item.status === 'uncertain' || item.status === 'evaluation_unknown' || isAiSuggestion(item.status))
+    return 'uncertain'
   if (item.status === 'compliant') return 'compliant'
   if (item.status === 'not_applicable') return 'not_applicable'
   return null

@@ -1845,11 +1845,11 @@ function ruleSpecificDescriptor(
  * 通用“发现问题”占位文案不得通过该质量门。
  */
 export function hasActionableCustomerExplanation(raw: RawCustomerQcResult): boolean {
-  if (controlledDescriptorFromSafeDto(raw)) return true
-  const ruleId = resolveRuleId(raw)
-  const facts = extractCustomerDisplayFacts(raw)
-  if (criterionDescriptor(raw, facts.primaryDiagnosisAvailable)) return true
-  if (
+  return normalizeCustomerQcPresentation(raw).isEnhanced
+}
+
+function hasDiagnosisExplanation(ruleId: string, reasonCode?: string): boolean {
+  return (
     ruleId === 'LX0609-01-01-02' &&
     [
       'complaint_or_primary_diagnosis_unavailable',
@@ -1859,10 +1859,8 @@ export function hasActionableCustomerExplanation(raw: RawCustomerQcResult): bool
       'complaint_lacks_diagnostic_clue',
       'complaint_primary_diagnosis_mismatch',
       'threshold_exceeded',
-    ].includes(asString(raw.reason_code) || '')
+    ].includes(reasonCode || '')
   )
-    return true
-  return ruleSpecificDescriptor(ruleId, facts, resolveCustomerQcStatus(resolveRawStatus(raw))) !== undefined
 }
 
 function evidenceSourcesFor(facts: CustomerDisplayFacts): CustomerQcEvidenceSource[] {
@@ -1895,6 +1893,14 @@ function explanationIncompleteDescriptor(): CustomerReasonDescriptor {
  * 结果解释的唯一入口：从不返回原始对象，也不复制自由文本字段。
  */
 export function normalizeCustomerQcResult(raw: RawCustomerQcResult): CustomerQcResult {
+  return normalizeCustomerQcPresentation(raw).normalized
+}
+
+/** 同一次解析生成展示结果和增强标记，卡片无需再次提取事实或匹配规则。 */
+export function normalizeCustomerQcPresentation(raw: RawCustomerQcResult): {
+  normalized: CustomerQcResult
+  isEnhanced: boolean
+} {
   const ruleId = resolveRuleId(raw)
   const rawDecisionStatus = resolveCustomerQcStatus(resolveRawStatus(raw))
   const reasonCode = asString(raw.reason_code)
@@ -1935,10 +1941,13 @@ export function normalizeCustomerQcResult(raw: RawCustomerQcResult): CustomerQcR
             : undefined)
 
   return {
-    ruleId,
-    decisionStatus,
-    evidenceAvailability: resolveEvidenceAvailability(decisionStatus, raw.evidence_problem_type),
-    ...(effectiveReasonCode ? { reasonCode: effectiveReasonCode } : {}),
-    display: buildCustomerDisplay(descriptor, evidenceSources, actualValue, decisionStatus),
+    isEnhanced: Boolean(actionableDescriptor) || hasDiagnosisExplanation(ruleId, reasonCode),
+    normalized: {
+      ruleId,
+      decisionStatus,
+      evidenceAvailability: resolveEvidenceAvailability(decisionStatus, raw.evidence_problem_type),
+      ...(effectiveReasonCode ? { reasonCode: effectiveReasonCode } : {}),
+      display: buildCustomerDisplay(descriptor, evidenceSources, actualValue, decisionStatus),
+    },
   }
 }

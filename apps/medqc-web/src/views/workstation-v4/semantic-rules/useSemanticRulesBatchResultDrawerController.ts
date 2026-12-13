@@ -2,6 +2,7 @@ import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import { useWorkstationConfirmation } from '@/components/layout/workstationConfirmation'
 import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
+import { AI_REVIEW_LABELS, isAiSuggestion } from '@/domain/customer-qc/status-policy'
 import { QC_RESULT_STATUS_LABELS } from '../utils/qcResultStatusLabels'
 import { parseQcTaskTime } from '../utils/qcTaskTime'
 import type {
@@ -1665,6 +1666,12 @@ export function useSemanticRulesBatchResultDrawerController(
         className: 'issue-review-nav-group--warning',
         items: [] as SichuanBatchIssueItem[],
       },
+      ...Object.entries(AI_REVIEW_LABELS).map(([key, title]) => ({
+        key,
+        title,
+        className: 'issue-review-nav-group--review',
+        items: [] as SichuanBatchIssueItem[],
+      })),
       {
         key: 'not_applicable',
         title: '无需处理：不适用',
@@ -1682,15 +1689,7 @@ export function useSemanticRulesBatchResultDrawerController(
     displayIssueItems.value.forEach((item) => {
       const status = resolveIssueCanonicalStatus(item)
       const group =
-        groupMap.get(
-          status === 'ai_suggested_non_compliant'
-            ? 'uncertain'
-            : status === 'ai_suggested_compliant'
-              ? 'not_applicable'
-              : status === 'not_executed'
-                ? 'uncertain'
-                : status,
-        ) || groupMap.get('other')
+        groupMap.get(status === 'not_executed' ? 'uncertain' : status) || groupMap.get('other')
       group?.items.push(item)
     })
     return groups.filter((group) => group.items.length > 0)
@@ -1708,8 +1707,8 @@ export function useSemanticRulesBatchResultDrawerController(
       return 'issue-review-nav-item--warning'
     if (status === 'not_executed' || status === 'not_applicable')
       return 'issue-review-nav-item--muted'
-    if (status === 'compliant' || status === 'ai_suggested_compliant')
-      return 'issue-review-nav-item--ok'
+    if (status === 'ai_suggested_compliant') return 'issue-review-nav-item--muted'
+    if (status === 'compliant') return 'issue-review-nav-item--ok'
     return ''
   }
 
@@ -2069,7 +2068,8 @@ export function useSemanticRulesBatchResultDrawerController(
       counts.set(key, Number(counts.get(key) || 0) + 1)
     })
     const authoritativeIssues = batchJobSummaryCounts.value.confirmedIssueCount
-    if (authoritativeIssues !== null) {
+    // 概览使用任务总数。当前明细的各柱必须来自同一批条目，不能只替换确定问题柱。
+    if (!sourceItems.length && authoritativeIssues !== null) {
       counts.set('non_compliant', authoritativeIssues)
     }
     return LUXIAN_0609_STATUS_ORDER
@@ -2086,7 +2086,7 @@ export function useSemanticRulesBatchResultDrawerController(
               key === 'ai_suggested_non_compliant' ||
               key === 'not_executed'
             ? 'is-warning'
-            : key === 'compliant' || key === 'ai_suggested_compliant'
+            : key === 'compliant'
               ? 'is-success'
               : 'is-muted',
     }))
@@ -2324,7 +2324,8 @@ export function useSemanticRulesBatchResultDrawerController(
   )
 
   function toCustomerReviewItem(item: SichuanBatchIssueItem): ReviewItem {
-    const card = enrichBusinessIssueCard(item)
+    // 审阅列表只需摘要，不再构造整张卡片后丢弃其元数据、样式和证据副本。
+    const display = buildCustomerQcDisplayModel(item)
     const ruleCode = String(item.rule_code || item.rule_id || '').trim()
     return {
       key: resolveIssueStableKey(item),
@@ -2332,8 +2333,8 @@ export function useSemanticRulesBatchResultDrawerController(
       title: cleanRuleTitle(String(item.rule_name || '')),
       status: reviewStatusOf(resolveIssueCanonicalStatus(item)),
       chapter: ruleChapterName(ruleCode),
-      summary: String(card.customer_display?.conclusion || card.customer_findings_text || ''),
-      suggestion: String(card.customer_suggestion_text || ''),
+      summary: display.conclusion || sanitizeCustomerVisibleText(item.conclusion || item.findings),
+      suggestion: sanitizeCustomerVisibleText(item.suggestion),
       evidence: resolveEvidenceChainItems(item, 600)
         .slice(0, 4)
         .map((evidence) => ({
@@ -2406,8 +2407,7 @@ export function useSemanticRulesBatchResultDrawerController(
       .trim()
       .toLowerCase()
     if (normalized === 'non_compliant') return QC_RESULT_STATUS_LABELS.non_compliant
-    if (normalized === 'ai_suggested_non_compliant') return 'AI判断：疑似问题'
-    if (normalized === 'ai_suggested_compliant') return 'AI判断：未见问题'
+    if (isAiSuggestion(normalized)) return AI_REVIEW_LABELS[normalized]
     if (normalized === 'compliant') return '合规'
     if (normalized === 'not_applicable') return '不适用'
     if (normalized === 'data_gap') return QC_RESULT_STATUS_LABELS.data_gap
@@ -3415,9 +3415,8 @@ export function useSemanticRulesBatchResultDrawerController(
     if (kind === 'status') {
       const map: Record<string, string> = {
         ...QC_RESULT_STATUS_LABELS,
-        ai_suggested_non_compliant: 'AI判断：疑似问题',
+        ...AI_REVIEW_LABELS,
         compliant: '合规',
-        ai_suggested_compliant: 'AI判断：未见问题',
         not_applicable: '不适用',
         failed: '失败',
       }
@@ -3431,9 +3430,8 @@ export function useSemanticRulesBatchResultDrawerController(
       .trim()
       .toLowerCase()
     if (normalized === 'non_compliant') return QC_RESULT_STATUS_LABELS.non_compliant
-    if (normalized === 'ai_suggested_non_compliant') return 'AI判断：疑似问题'
+    if (isAiSuggestion(normalized)) return AI_REVIEW_LABELS[normalized]
     if (normalized === 'uncertain') return QC_RESULT_STATUS_LABELS.uncertain
-    if (normalized === 'ai_suggested_compliant') return 'AI判断：未见问题'
     if (normalized === 'not_applicable') return '不适用'
     if (normalized === 'data_gap') return QC_RESULT_STATUS_LABELS.data_gap
     if (normalized === 'not_executed') return '未执行'

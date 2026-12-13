@@ -3,7 +3,7 @@ import { mount } from '@vue/test-utils'
 import BatchRecordReviewPanel from '@/views/workstation-v4/semantic-rules/components/BatchRecordReviewPanel.vue'
 import { buildCustomerQcDisplayModel } from '@/views/workstation-v4/semantic-rules/customer-qc-display-model'
 import type { BatchJobRecordResultPayload } from '@/services/sichuan-rule-workspace-service'
-import type { ReviewItem, ReviewRecord } from '@/views/workstation-v4/semantic-rules/batchRecordReviewModel'
+import { emptyReviewCounts, type ReviewItem, type ReviewRecord } from '@/views/workstation-v4/semantic-rules/batchRecordReviewModel'
 
 type LoadedResult = BatchJobRecordResultPayload & { reviewItems: ReviewItem[] }
 
@@ -17,14 +17,7 @@ function makeRecord(overrides: Partial<ReviewRecord> = {}): ReviewRecord {
     doctor: '张医生',
     admissionDate: '2026-06-01',
     dischargeDate: '2026-06-05',
-    counts: {
-      non_compliant: 0,
-      data_gap: 0,
-      compliant: 0,
-      not_applicable: 0,
-      pending: 0,
-      paused: 0,
-    },
+    counts: emptyReviewCounts(),
     failedCount: 0,
     items: [],
     ...overrides,
@@ -236,14 +229,7 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
         records: [
           makeRecord({
             failedCount: 1,
-            counts: {
-              non_compliant: 1,
-              data_gap: 0,
-              compliant: 0,
-              not_applicable: 0,
-              pending: 0,
-              paused: 0,
-            },
+            counts: { ...emptyReviewCounts(), non_compliant: 1 },
             items: [issueItem],
           }),
         ],
@@ -342,7 +328,7 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
       props: {
         records: [
           makeRecord({
-            counts: { non_compliant: 1, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0 },
+            counts: { ...emptyReviewCounts(), non_compliant: 1 },
             items: [doctorItem],
           }),
         ],
@@ -377,7 +363,7 @@ describe('BatchRecordReviewPanel 医生受限视图与未完成兜底', () => {
       props: {
         records: [
           makeRecord({
-            counts: { non_compliant: 1, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0 },
+            counts: { ...emptyReviewCounts(), non_compliant: 1 },
             items: [adminItem],
           }),
         ],

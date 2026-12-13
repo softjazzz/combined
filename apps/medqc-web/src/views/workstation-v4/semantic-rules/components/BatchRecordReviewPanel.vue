@@ -522,7 +522,8 @@ const statusTabs = computed(() =>
   REVIEW_STATUS_ORDER.filter((status) =>
     props.confirmedOnly
       ? status === 'non_compliant'
-      : !['pending', 'paused'].includes(status) || effectiveCounts.value[status] > 0,
+      : !['pending', 'paused', 'ai_suggested_non_compliant', 'ai_suggested_compliant'].includes(status) ||
+        effectiveCounts.value[status] > 0,
   ),
 )
 
