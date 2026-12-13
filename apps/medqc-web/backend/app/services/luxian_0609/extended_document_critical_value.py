@@ -53,7 +53,7 @@ class CriticalValueDisposition:
     conflicting_event_keys: tuple[str, ...] = ()
     execution_state: str = "performed"
     first_disposition_state: str | None = None
-    date_from_record: bool = False
+    inferred_calendar_day: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,7 +161,7 @@ def _canonical_disposition_sort_key(disp: CriticalValueDisposition) -> tuple[obj
         disp.execution_state,
         disp.is_first_disposition,
         disp.first_disposition_state or "",
-        disp.date_from_record,
+        disp.inferred_calendar_day,
         disp.key_conflict,
         disp.conflicting_event_keys,
     )
@@ -468,11 +468,11 @@ def _select_event_disposition_and_outcome(
 ) -> tuple[datetime | None, float | None, str]:
     """同一事件只在此处选取处置和判定时限，时间缺口不能升级为未实施。"""
     presence = rule_id == "LX0609-06-04-02"
-    # 只有时分的补记不能作为跨日处置时间。按当前已关联的报告日逐项裁定，
+    # 仅当处置时间引文本身含有日期或有结构化时间时才可跨日。按当前已关联的报告日逐项裁定，
     # 不把某条文书的日期判断扩散到同篇中的其他动作或其他报告。
     performed = [
         replace(d, disposition_time=None)
-        if d.date_from_record and d.disposition_time and event.report_time
+        if d.inferred_calendar_day and d.disposition_time and event.report_time
         and d.disposition_time.date() != event.report_time.date()
         else d
         for d in dispositions if d.execution_state == "performed"

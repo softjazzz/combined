@@ -161,7 +161,7 @@ class CriticalValueDispositionFact:
     evidence_quote: str = ""
     matched_by_course_fallback: bool = False
     entry_index: int = -1
-    date_from_record: bool = False
+    inferred_calendar_day: bool = False
 
 
 @dataclass(frozen=True)
@@ -565,7 +565,7 @@ def _merge_disposition(
         actual_disposition_time=when if state == "performed" else None,
         first_disposition_state=first if state == "performed" else "unknown",
         evidence_quote=semantic.evidence_quote,
-        date_from_record=semantic.date_from_record and base.actual_disposition_time is None,
+        inferred_calendar_day=semantic.inferred_calendar_day and base.actual_disposition_time is None,
     )
 
 
@@ -731,6 +731,8 @@ def _event_time(
     clocks = list(_TIME_WORDS_CLOCK_PATTERN.finditer(stamp))
     if len(clocks) != 1:
         return None, False
+    # 日期归属随每个动作保存。即使正文有相邻日期，它也不能替代模型的实际处置时间引文。
+    inferred = _CALENDAR_ANCHOR.search(stamp) is None
     observed = set()
     for location in re.finditer(re.escape(quote), body):
         left = re.split(r"[。！？!?\r\n]", body[:location.start()])[-1]
@@ -748,7 +750,7 @@ def _event_time(
                 if not recorded:
                     return None, False
                 anchor = (recorded.date() + timedelta(days=_DAY_OFFSETS[anchor])).isoformat()
-            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), not anchor))
+            observed.add((_parse_time_quote(f"{anchor} {clock[0]}".strip(), recorded), inferred))
     return observed.pop() if len(observed) == 1 else (None, False)
 
 
@@ -799,7 +801,7 @@ def _parse_event(
     ref = doc["document_ref"]
     when = None
     field_name = "quote"
-    date_from_record = False
+    inferred_calendar_day = False
     try:
         if state == "unknown":
             if quote is not None or stamp is not None:
@@ -827,7 +829,7 @@ def _parse_event(
                     quote = unit
             if state == "performed":
                 # 已实施与可定时是两个事实。日期错误只影响时间，不抹掉实施依据。
-                when, date_from_record = _event_time(stamp, calendar_quote, doc)
+                when, inferred_calendar_day = _event_time(stamp, calendar_quote, doc)
         elif legacy and not reviewing_material("LX0609-06-04-01"):
             when = _parse_datetime(doc["record_time"])
         if first == "confirmed" and (
@@ -842,7 +844,7 @@ def _parse_event(
         )]) from error
     return CriticalValueDispositionFact(
         document_record_time=None, execution_state=state,
-        actual_disposition_time=when, evidence_quote=quote, date_from_record=date_from_record,
+        actual_disposition_time=when, evidence_quote=quote, inferred_calendar_day=inferred_calendar_day,
         first_disposition_state=first if state == "performed" else "unknown",
     )
 

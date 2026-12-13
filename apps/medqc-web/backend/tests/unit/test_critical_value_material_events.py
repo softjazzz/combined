@@ -348,6 +348,7 @@ async def test_full_deidentified_quote_is_only_mapped_when_unique(duplicates):
     ("12:00首次有效处置，已予补钾（2026年6月1日）。", "12:00首次有效处置，已予补钾（2026年6月1日）", OK),
     ("12:00首次有效处置，已予补钾（2026年6月2日）。", "12:00首次有效处置，已予补钾（2026年6月2日）", BAD),
     ("6月1日12:00首次有效处置，已予补钾。", "6月1日12:00", OK),
+    ("6月2日12:00首次有效处置，已予补钾。", "6月2日12:00", BAD),
     ("2026-06-01 10:00接报；6月1日12:00首次有效处置，已予补钾。", "6月1日12:00", OK),
     ("12:00首次补钾，计划复查（6月2日）。", "12:00", GAP),
     ("12:00首次补钾，补记（6月2日）。", "12:00", GAP),
@@ -404,7 +405,13 @@ async def test_noncritical_flag_only_excludes_trigger_without_crisis_record(flag
     ("6月2日补记：", "，已予补钾。", GAP),
     ("", "，复查（6月2日）。", GAP),
     ("6月1日", "。", OK),
-    ("6月2日", "。", BAD),
+    # 时刻引文只有 12:00，不能由其外部的任何日期单独证成跨日超时。
+    ("6月2日", "。", GAP),
+    ("补记日期为6月2日\n", "。", GAP),
+    ("补记日期为6月2日 ", "。", GAP),
+    ("计划复查日期6月2日\n", "。", GAP),
+    ("计划复查日期6月2日", "。", GAP),
+    ("6月2日\n", "。", GAP),
 ])
 @pytest.mark.parametrize("whole", [False, True])
 async def test_disposition_date_must_belong_to_action_timestamp(before, after, expected, whole):

@@ -391,7 +391,7 @@ def _critical_value_disposition_from_fact(
         conflicting_event_keys=fact.conflicting_event_keys,
         execution_state=fact.execution_state,
         first_disposition_state=fact.first_disposition_state,
-        date_from_record=fact.date_from_record,
+        inferred_calendar_day=fact.inferred_calendar_day,
     )
 
 
@@ -1039,7 +1039,7 @@ def _course_critical_value_disposition_refs(
                 is_crisis_doc,
                 is_first_disposition,
                 execution_state,
-                fact.date_from_record,
+                fact.inferred_calendar_day,
                 fact.first_disposition_state,
             )
         )
@@ -1089,7 +1089,7 @@ def _course_critical_value_disposition_refs(
             is_crisis_doc,
             is_first_disposition,
             execution_state,
-            _date_from_record,
+            _inferred_calendar_day,
             _first_state,
         ) in enumerate(parsed_courses):
             item_hit = any(
@@ -1264,7 +1264,7 @@ def _course_critical_value_disposition_refs(
             execution_state,
         ) in kept:
             event_key, _report_time = event_id
-            date_from_record, first_state = parsed_courses[course_index][-2:]
+            inferred_calendar_day, first_state = parsed_courses[course_index][-2:]
             dedupe_key = (event_key, disposition_time, reference, execution_state, first_state)
             if dedupe_key not in seen:
                 seen.add(dedupe_key)
@@ -1278,7 +1278,7 @@ def _course_critical_value_disposition_refs(
                             is_first_disposition=is_first_disposition,
                             execution_state=execution_state,
                             first_disposition_state=first_state,
-                            date_from_record=date_from_record,
+                            inferred_calendar_day=inferred_calendar_day,
                         ),
                     )
                 )
