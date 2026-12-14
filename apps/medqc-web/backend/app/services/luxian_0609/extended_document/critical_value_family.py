@@ -308,13 +308,16 @@ def _lab_event_key_profile(
         if canonical is None:
             continue
         fields_map = event_fields.setdefault(
-            canonical, {"report_id": set(), "test_id": set(), "document_id": set()}
+            canonical, {"report_id": set(), "test_id": set(), "document_id": set(), "test_no": set()}
         )
         for field in ("report_id", "test_id", "document_id"):
             value = _clean(row.get(field))
             if value:
                 field_to_events.setdefault(f"{field}:{value}", set()).add(canonical)
                 fields_map[field].add(value)
+        test_no_val = _clean(row.get("test_no"))
+        if test_no_val:
+            fields_map["test_no"].add(test_no_val)
     unique_aliases = {
         alias: next(iter(canonicals))
         for alias, canonicals in field_to_events.items()
@@ -354,12 +357,28 @@ def _resolve_crisis_row_binding(
         target_fields = (lab_event_fields or {}).get(target_key, {})
         conflicts: list[str] = [target_key]
         has_conflict = False
+        # 逐个按真实字段语义核查处置行提供的每个关联键：
+        # 1) 目标检验事件具备同名字段时，值必须属于该事件，否则构成直接冲突；
+        # 2) 目标检验表缺少该字段列（如 20261211 labtest_item_report 无 report_id）时，
+        #    不跨字段做正向绑定，但若该键值命中其他检验事件的已知业务键，
+        #    属于相互矛盾的证据，不得静默忽略，必须将涉及事件一并标为关联冲突。
         for field, value in provided_fields.items():
             known_values = target_fields.get(field)
-            if known_values and value not in known_values:
-                has_conflict = True
-                if field_to_events:
-                    conflicts.extend(sorted(field_to_events.get(f"{field}:{value}", ())))
+            if known_values:
+                if value not in known_values:
+                    has_conflict = True
+                    if field_to_events:
+                        conflicts.extend(sorted(field_to_events.get(f"{field}:{value}", ())))
+            else:
+                cross_event_hits = sorted(
+                    ev_key
+                    for ev_key, ev_map in (lab_event_fields or {}).items()
+                    if ev_key != target_key
+                    and any(value in ev_vals for ev_vals in ev_map.values())
+                )
+                if cross_event_hits:
+                    has_conflict = True
+                    conflicts.extend(cross_event_hits)
         if has_conflict:
             return target_key, True, tuple(dict.fromkeys(conflicts))
         return target_key, False, ()

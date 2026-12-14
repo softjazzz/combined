@@ -888,8 +888,9 @@ async def test_biz52_priority_060401_schema_attribution_and_discovered_key_confl
     )
     assert r_conf_both["LX0609-06-04-01"]["status"] == "data_gap"
 
-    # 4. 固定 BIZ52 实测发现的 P0 假阳性证据：labtest_item_report 无 report_id（20261211 现网表结构）
-    #    而 crisis_value_record 同时提供冲突的 report_id=LAB-K1 与 test_id=LAB-NA1 时，现行代码错判血钠超时
+    # 4. 修复后验证（原 060401_ext_key_conflict_k_vs_na）：labtest_item_report 无 report_id（20261211 结构），
+    #    crisis_value_record 同时提供冲突的 report_id=LAB-K1 与 test_id=LAB-NA1 时，必须拦截为 association_failed，
+    #    管理员可见具体关联冲突原因，医生端零错误指控。
     d_conf_prod = _base_visit()
     d_conf_prod["labtest_master"] = [lm, lm_na]
     d_conf_prod["labtest_item_report"] = [li, li_na]
@@ -905,8 +906,381 @@ async def test_biz52_priority_060401_schema_attribution_and_discovered_key_confl
         extra_columns=ext_cols,
         llm_responder=_stub_cv([[_cv_ev("18:00首次有效处置，予处理。", "18:00", first="confirmed", basis="首次有效处置")]]),
     )
-    assert r_conf_prod["LX0609-06-04-01"]["status"] == "non_compliant"
-    assert "血清钠" in r_conf_prod["LX0609-06-04-01"]["findings"]
+    item_conf = r_conf_prod["LX0609-06-04-01"]
+    assert item_conf["status"] == "data_gap"
+    assert item_conf["reason_code"] == "association_failed"
+    assert "冲突" in item_conf["findings"] or "关联" in item_conf["findings"]
+    ev_outcomes = {
+        ev["critical_item_names"][0]: (ev["outcome"], ev["event_status"])
+        for ev in item_conf["published"]["customer_display_facts"]["event_results"]
+    }
+    assert ev_outcomes == {
+        "血清钾": ("association_failed", "data_gap"),
+        "血清钠": ("association_failed", "data_gap"),
+    }
+    adm_items, doc_items = _role_views(item_conf["safe_item"], rule_id="LX0609-06-04-01")
+    assert len(adm_items) == 1 and adm_items[0]["reason_code"] == "association_failed"
+    assert doc_items == []
+
+
+@pytest.mark.asyncio
+async def test_biz52_060401_key_association_matrix_order_invariance_and_dual_role_api(tmp_path: Path) -> None:
+    """06-04-01 键关联全矩阵对照 + 输入反序不变性 + 真实保存与双角色 HTTP API 隔离验证。"""
+    lm_k = {
+        "test_id": "LAB-K1", "labtest_subject": "急诊电解质", "specimen": "血清",
+        "request_datetime": "2026-11-24 09:00:00", "report_datetime": "2026-11-24 10:00:00",
+    }
+    li_k = {
+        "document_id": "LIR-LAB-K1", "test_id": "LAB-K1", "test_no": "LAB-K1",
+        "item_code": "K", "item_name": "血清钾", "result": "6.8", "unit": "mmol/L",
+        "abnormal_indicator": "PH", "report_time": "2026-11-24 10:00:00",
+    }
+    lm_na = {
+        "test_id": "LAB-NA1", "labtest_subject": "急诊电解质", "specimen": "血清",
+        "request_datetime": "2026-11-24 09:00:00", "report_datetime": "2026-11-24 10:00:00",
+    }
+    li_na = {
+        "document_id": "LIR-LAB-NA1", "test_id": "LAB-NA1", "test_no": "LAB-NA1",
+        "item_code": "NA", "item_name": "血清钠", "result": "118", "unit": "mmol/L",
+        "abnormal_indicator": "PL", "report_time": "2026-11-24 10:00:00",
+    }
+    lm_ca = {
+        "test_id": "LAB-CA1", "labtest_subject": "急诊电解质", "specimen": "血清",
+        "request_datetime": "2026-11-24 09:00:00", "report_datetime": "2026-11-24 10:00:00",
+    }
+    li_ca = {
+        "document_id": "LIR-LAB-CA1", "test_id": "LAB-CA1", "test_no": "LAB-CA1",
+        "item_code": "CA", "item_name": "血清钙", "result": "1.55", "unit": "mmol/L",
+        "abnormal_indicator": "PL", "report_time": "2026-11-24 10:00:00",
+    }
+    ext_cv = {"crisis_value_record": ("report_id", "test_id")}
+    ext_both = {"crisis_value_record": ("report_id", "test_id"), "labtest_item_report": ("report_id",)}
+
+    def _cv_row(doc_id: str, dt: str, text: str, **keys: Any) -> dict[str, Any]:
+        return {
+            "document_id": doc_id,
+            "document_title": "危急值处置记录",
+            "document_status": "Save",
+            "record_datetime": dt,
+            "submit_datetime": dt,
+            "record_content": text,
+            **keys,
+        }
+
+    # (1) 仅 report_id（但检验表无 report_id，仅含同名 test_id=LAB-K1）：不得假设不同类型编号同值即对应 -> association_failed
+    d_only_rep_no_col = _base_visit()
+    d_only_rep_no_col["labtest_master"], d_only_rep_no_col["labtest_item_report"] = [lm_k], [li_k]
+    d_only_rep_no_col["crisis_value_record"] = [
+        _cv_row("CV-REP-ONLY", "2026-11-24 12:00:00", "2026-11-24 12:00已予降钾处理。", report_id="LAB-K1")
+    ]
+    r1, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=d_only_rep_no_col,
+        extra_columns=ext_cv,
+        llm_responder=_stub_cv([[_cv_ev("2026-11-24 12:00已予降钾处理。", "2026-11-24 12:00")]]),
+    )
+    assert (r1["LX0609-06-04-01"]["status"], r1["LX0609-06-04-01"]["reason_code"]) == ("data_gap", "association_failed")
+
+    # (2) 仅 report_id 且检验表含 report_id：单键关联不被误拦 -> compliant
+    d_only_rep_ok = _base_visit()
+    d_only_rep_ok["labtest_master"] = [lm_k]
+    d_only_rep_ok["labtest_item_report"] = [{**li_k, "report_id": "REP-K1"}]
+    d_only_rep_ok["crisis_value_record"] = [
+        _cv_row("CV-REP-OK", "2026-11-24 16:00:00", "2026-11-24 16:00已予降钾处理。", report_id="REP-K1")
+    ]
+    r2, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=d_only_rep_ok,
+        extra_columns=ext_both,
+        llm_responder=_stub_cv([[_cv_ev("2026-11-24 16:00已予降钾处理。", "2026-11-24 16:00")]]),
+    )
+    assert r2["LX0609-06-04-01"]["status"] == "compliant"  # 恰好 6 小时合规
+
+    # (3) 仅 test_id（检验表有/无 report_id 均可正常单键关联）：早晚并存合规 + 仅晚未明示首次待核
+    d_early_late = _base_visit()
+    d_early_late["labtest_master"], d_early_late["labtest_item_report"] = [lm_k], [li_k]
+    d_early_late["crisis_value_record"] = [
+        _cv_row("CV-E", "2026-11-24 12:00:00", "2026-11-24 12:00已予静推葡萄糖酸钙。", test_id="LAB-K1"),
+        _cv_row("CV-L", "2026-11-24 18:00:00", "2026-11-24 18:00复查血钾下降。", test_id="LAB-K1"),
+    ]
+    r3, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=d_early_late,
+        extra_columns=ext_cv,
+        llm_responder=_stub_cv([
+            [_cv_ev("2026-11-24 12:00已予静推葡萄糖酸钙。", "2026-11-24 12:00")],
+            [_cv_ev("2026-11-24 18:00复查血钾下降。", "2026-11-24 18:00", first="not_first")],
+        ]),
+    )
+    assert r3["LX0609-06-04-01"]["status"] == "compliant"
+
+    d_late_only = _base_visit()
+    d_late_only["labtest_master"], d_late_only["labtest_item_report"] = [lm_k], [li_k]
+    d_late_only["crisis_value_record"] = [
+        _cv_row("CV-LO", "2026-11-24 18:00:00", "2026-11-24 18:00予降钾治疗。", test_id="LAB-K1"),
+    ]
+    r3b, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=d_late_only,
+        extra_columns=ext_cv,
+        llm_responder=_stub_cv([[_cv_ev("2026-11-24 18:00予降钾治疗。", "2026-11-24 18:00", first="unknown")]]),
+    )
+    assert r3b["LX0609-06-04-01"]["status"] == "data_gap"
+
+    # (4) 双表均含 report_id 且双键一致（report_id=REP-K1, test_id=LAB-K1）：正常判确定超时
+    d_dual_ok = _base_visit()
+    d_dual_ok["labtest_master"] = [lm_k]
+    d_dual_ok["labtest_item_report"] = [{**li_k, "report_id": "REP-K1"}]
+    d_dual_ok["crisis_value_record"] = [
+        _cv_row("CV-DUAL-OK", "2026-11-24 18:00:00", "2026-11-24 18:00首次有效处置，予降钾治疗。", report_id="REP-K1", test_id="LAB-K1")
+    ]
+    r4, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=d_dual_ok,
+        extra_columns=ext_both,
+        llm_responder=_stub_cv([[_cv_ev("2026-11-24 18:00首次有效处置，予降钾治疗。", "2026-11-24 18:00", first="confirmed", basis="首次有效处置")]]),
+    )
+    assert (r4["LX0609-06-04-01"]["status"], r4["LX0609-06-04-01"]["reason_code"]) == ("non_compliant", "threshold_exceeded")
+
+    # (5) 双键冲突输入反序对照（[K, Na] vs [Na, K]）：输出结论、原因码与事件明细完全一致
+    def _conflict_tables(reversed_order: bool) -> dict[str, list[dict[str, Any]]]:
+        d = _base_visit()
+        d["labtest_master"] = [lm_na, lm_k] if reversed_order else [lm_k, lm_na]
+        d["labtest_item_report"] = [li_na, li_k] if reversed_order else [li_k, li_na]
+        d["crisis_value_record"] = [
+            _cv_row("CV-CONF-ORD", "2026-11-24 18:00:00", "18:00首次有效处置，予处理。", report_id="LAB-K1", test_id="LAB-NA1")
+        ]
+        return d
+
+    r_fwd, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=_conflict_tables(False),
+        extra_columns=ext_cv,
+        llm_responder=_stub_cv([[_cv_ev("18:00首次有效处置，予处理。", "18:00", first="confirmed", basis="首次有效处置")]]),
+    )
+    r_rev, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=_conflict_tables(True),
+        extra_columns=ext_cv,
+        llm_responder=_stub_cv([[_cv_ev("18:00首次有效处置，予处理。", "18:00", first="confirmed", basis="首次有效处置")]]),
+    )
+    assert r_fwd["LX0609-06-04-01"]["status"] == r_rev["LX0609-06-04-01"]["status"] == "data_gap"
+    assert r_fwd["LX0609-06-04-01"]["reason_code"] == r_rev["LX0609-06-04-01"]["reason_code"] == "association_failed"
+    assert r_fwd["LX0609-06-04-01"]["findings"] == r_rev["LX0609-06-04-01"]["findings"]
+    assert (
+        r_fwd["LX0609-06-04-01"]["published"]["customer_display_facts"]["event_results"]
+        == r_rev["LX0609-06-04-01"]["published"]["customer_display_facts"]["event_results"]
+    )
+
+    # (6) 不同事件隔离：血钾/血钠存在冲突处置，同时独立的血钙有唯一键确认超时 -> 仅血钙报超时，血钾与血钠均保持 association_failed
+    d_three = _base_visit()
+    d_three["labtest_master"] = [lm_k, lm_na, lm_ca]
+    d_three["labtest_item_report"] = [li_k, li_na, li_ca]
+    d_three["crisis_value_record"] = [
+        _cv_row("CV-CONF-KNA", "2026-11-24 18:00:00", "18:00首次有效处置，予处理。", report_id="LAB-K1", test_id="LAB-NA1"),
+        _cv_row("CV-CA-8H", "2026-11-24 18:00:00", "2026-11-24 18:00首次有效处置，静推补钙。", test_id="LAB-CA1"),
+    ]
+    def _stub_three(prompt: str) -> dict[str, Any]:
+        pairs = re.findall(r'"document_ref"\s*:\s*"([^"]+)"[^}]*?"body"\s*:\s*"((?:[^"\\]|\\.)*)"', prompt)
+        docs = []
+        for ref, raw_c in pairs:
+            if "静推补钙" in raw_c:
+                docs.append({"document_ref": ref, "events": [_cv_ev("2026-11-24 18:00首次有效处置，静推补钙。", "2026-11-24 18:00", first="confirmed", basis="首次有效处置")]})
+            else:
+                docs.append({"document_ref": ref, "events": [_cv_ev("18:00首次有效处置，予处理。", "18:00", first="confirmed", basis="首次有效处置")]})
+        return {"schema_version": "lx0609-critical-value-disposition-v3", "documents": docs}
+
+    r_three, _ = await _evaluate_rules(
+        rule_ids=["LX0609-06-04-01"],
+        tables=d_three,
+        extra_columns=ext_cv,
+        llm_responder=_stub_three,
+    )
+    three_res = r_three["LX0609-06-04-01"]
+    assert three_res["status"] == "non_compliant"
+    three_ev = {
+        ev["critical_item_names"][0]: (ev["outcome"], ev["event_status"])
+        for ev in three_res["published"]["customer_display_facts"]["event_results"]
+    }
+    assert three_ev == {
+        "血清钾": ("association_failed", "data_gap"),
+        "血清钠": ("association_failed", "data_gap"),
+        "血清钙": ("overdue", "non_compliant"),
+    }
+    assert "血清钙" in three_res["findings"]
+    assert "血清钠" not in three_res["findings"]
+
+    # (7) 真实 067 SQLite 落库、跨会话重读与双角色投影校验（冲突结果仅管理员可见，医生端零错误指控）
+    ref = CaseRef(*_IDENTITY)
+    saved_item = {**r_fwd["LX0609-06-04-01"]["safe_item"], **ref.as_dict(), "record_id": ref.visit_id}
+    db_path = tmp_path / "biz52_060401_conflict_067.db"
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}", future=True)
+    sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    ws = ws_mod.CustomQCWorkspaceService()
+    ws._batch_job_table.metadata.create_all(engine)
+    ws._record_result_envelope_table.metadata.create_all(engine)
+    job_id = "job-060401-key-conflict"
+    now = datetime.now(timezone.utc)
+    rec_ref = keyed_ref("rec", ref.as_key(), hmac_key=_HMAC_KEY)
+    envelope = {
+        "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
+        "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+        "job_id": job_id,
+        "root_job_id": job_id,
+        "record_ref": rec_ref,
+        "record_id": ref.visit_id,
+        "institute_id": ref.institute_id,
+        "patient_id": ref.patient_id,
+        "visit_id": ref.visit_id,
+        "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": RULE_SET_VERSION,
+        "items": [saved_item],
+    }
+    try:
+        with sessions() as write_db:
+            write_db.execute(
+                sa.insert(ws._batch_job_table).values(
+                    id=job_id,
+                    draft_id="sichuan-rule-library",
+                    job_kind="leaf",
+                    rule_code=LUXIAN_0609_RULE_SET_KEY,
+                    rule_name="060401键冲突回归",
+                    scene="final",
+                    scope="selected_records",
+                    status="completed",
+                    total_records=1,
+                    success_count=1,
+                    failed_count=0,
+                    created_by="biz52-admin",
+                    created_at=now,
+                    updated_at=now,
+                    finished_at=now,
+                    filters_json=json.dumps({
+                        "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                        "rule_set_version": RULE_SET_VERSION,
+                        "selected_rule_ids": ["LX0609-06-04-01"],
+                        "rule_ids": ["LX0609-06-04-01"],
+                        "record_refs": [ref.as_dict()],
+                        "customer_rule_count": 1,
+                    }, ensure_ascii=False),
+                    record_ids_json=json.dumps([ref.visit_id]),
+                    summary_json=json.dumps({"execution_status": "completed", "total_records": 1, "rule_count": 1}),
+                    items_json=json.dumps([saved_item], ensure_ascii=False),
+                    failed_records_json="[]",
+                )
+            )
+            write_db.execute(
+                sa.insert(ws._record_result_envelope_table).values(
+                    id="env-060401-conf-1",
+                    job_id=job_id,
+                    root_job_id=job_id,
+                    created_by="biz52-admin",
+                    record_id=ref.visit_id,
+                    institute_id=ref.institute_id,
+                    patient_id=ref.patient_id,
+                    visit_id=ref.visit_id,
+                    rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                    rule_set_version=RULE_SET_VERSION,
+                    envelope_json=json.dumps(envelope, ensure_ascii=False),
+                    result_count=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            write_db.commit()
+
+        with (
+            patch.object(ws_mod, "_session", sessions),
+            patch.object(ws_mod, "customer_safe_projection_key", return_value=_HMAC_KEY),
+        ):
+            job = ws.get_batch_job(job_id=job_id, created_by="biz52-admin")
+            assert job is not None
+            hydrated = ws._load_batch_job_canonical_items(job=job, allow_partial=False)
+            admin_view = project_saved_result({"items": hydrated, "failed_records": []}, restricted=False)
+            doctor_view = project_saved_result({"items": hydrated, "failed_records": []}, restricted=True)
+            assert len(admin_view["items"]) == 1
+            assert admin_view["items"][0]["status"] == "data_gap"
+            assert admin_view["items"][0]["reason_code"] == "association_failed"
+            assert doctor_view["items"] == []
+
+        # (8) 真实 FastAPI 双角色 HTTP API（管理员 vs 受限演示/医生）：核对具体关联冲突归属与零误指控
+        from fastapi.testclient import TestClient
+        from app.core import security as security_mod
+        from app.main import create_app
+        from app.routers import qc_sichuan as qc_sichuan_router
+        from app.services import clinical_sources, doctor_case_scope, saved_result_access
+
+        async def _allow_doctor_case(_req: Any, _user: Any) -> None:
+            return None
+
+        admin_user = {
+            "id": "biz52-admin", "username": "admin_060401", "account": "admin_060401",
+            "role": "admin", "roles": ["admin"], "institute_id": ref.institute_id,
+            "department": "医务质控科", "is_active": True, "is_demo_account": False, "token_version": 1,
+        }
+        demo_user = {
+            "id": "biz52-admin", "username": "demo", "account": "demo",
+            "role": "admin", "roles": ["admin"], "institute_id": ref.institute_id,
+            "department": "呼吸内科", "is_active": True, "is_demo_account": True, "token_version": 1,
+        }
+        doctor_user = {
+            "id": "biz52-doctor", "username": "doc_060401", "account": "doc_060401",
+            "role": "doctor", "roles": ["doctor"], "institute_id": ref.institute_id,
+            "department": "呼吸内科", "is_active": True, "is_demo_account": False, "token_version": 1,
+        }
+        users_by_sub = {
+            "admin_060401": admin_user,
+            "demo_060401": demo_user,
+            "doc_060401": doctor_user,
+        }
+        adm_tok = security_mod.create_access_token({"sub": "admin_060401", "role": "admin", "roles": ["admin"], "ver": 1})
+        demo_tok = security_mod.create_access_token({"sub": "demo_060401", "role": "admin", "roles": ["admin"], "ver": 1})
+        doc_tok = security_mod.create_access_token({"sub": "doc_060401", "role": "doctor", "roles": ["doctor"], "ver": 1})
+
+        with (
+            patch.object(ws_mod, "_session", sessions),
+            patch.object(ws_mod, "customer_safe_projection_key", return_value=_HMAC_KEY),
+            patch.object(qc_sichuan_router, "_sichuan_workspace_service", return_value=ws),
+            patch.object(qc_sichuan_router, "customer_safe_projection_key", return_value=_HMAC_KEY),
+            patch.object(clinical_sources, "prepare_request", return_value=None),
+            patch.object(clinical_sources, "job_matches", return_value=True),
+            patch.object(doctor_case_scope, "enforce_doctor_case_access", _allow_doctor_case),
+            patch.object(saved_result_access, "saved_result_institute_scope", return_value=ref.institute_id),
+            patch.object(security_mod, "resolve_user_by_subject", side_effect=lambda sub: users_by_sub.get(sub)),
+            patch.object(security_mod, "_load_persistent_user_scope", return_value=None),
+        ):
+            client = TestClient(create_app())
+            # 管理员：单病例接口可见具体关联冲突原因及血钾/血钠明细
+            resp_adm = client.get(
+                f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/records/{rec_ref}/result",
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            )
+            assert resp_adm.status_code == 200, resp_adm.text
+            adm_data = resp_adm.json()["data"]
+            adm_rule_items = adm_data.get("items") or []
+            assert len(adm_rule_items) == 1
+            assert adm_rule_items[0]["status"] == "data_gap"
+            assert adm_rule_items[0]["reason_code"] == "association_failed"
+            assert "血清钾" in adm_rule_items[0]["findings"] and "血清钠" in adm_rule_items[0]["findings"]
+
+            # 受限演示角色：单病例接口零确定违规指控、不泄露待核明细
+            resp_demo = client.get(
+                f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/records/{rec_ref}/result",
+                headers={"Authorization": f"Bearer {demo_tok}"},
+            )
+            assert resp_demo.status_code == 200, resp_demo.text
+            demo_data = resp_demo.json()["data"]
+            assert (demo_data.get("items") or []) == []
+
+            # 医生角色：跨用户批任务单病例接口不可越权读回（403/404），且绝不返回错误指控
+            resp_doc = client.get(
+                f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/records/{rec_ref}/result",
+                headers={"Authorization": f"Bearer {doc_tok}"},
+            )
+            assert resp_doc.status_code in (403, 404)
+            assert "threshold_exceeded" not in resp_doc.text
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
