@@ -796,3 +796,656 @@ def test_p1_legacy_missing_and_corrupted_db_diagnostics_degrade_safely(
             assert "delivery_contract_diagnostics" not in row
     finally:
         engine.dispose()
+
+
+@pytest.mark.unit
+def test_p1_rejects_regex_valid_pseudo_identifiers_on_write_and_legacy_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """合法格式伪标识（patient_synthetic_123 / patient.synthetic.123）在写入与旧记录读回均必须被拒绝。"""
+    pseudo_cases = [
+        {
+            "failure_kind": "display_facts_contract_violation",
+            "original_status": "non_compliant",
+            "original_reason_code": "patient_synthetic_123",
+            "original_evidence_count": 1,
+            "original_fact_ref_count": 1,
+            "original_evidence": [{"source_type": "first_course_record", "record_time": "2026-11-01 18:00:00"}],
+        },
+        {
+            "failure_kind": "display_facts_contract_violation",
+            "original_status": "non_compliant",
+            "original_reason_code": "threshold_exceeded",
+            "original_evidence_count": 1,
+            "original_fact_ref_count": 1,
+            "original_evidence": [{"source_type": "patient_synthetic_123"}],
+        },
+        {
+            "failure_kind": "display_facts_contract_violation",
+            "original_status": "non_compliant",
+            "original_reason_code": "threshold_exceeded",
+            "original_evidence_count": 1,
+            "original_fact_ref_count": 1,
+            "original_evidence": [{"source_table": "patient.synthetic.123"}],
+        },
+        {
+            "failure_kind": "display_facts_contract_violation",
+            "original_status": "non_compliant",
+            "original_reason_code": "threshold_exceeded",
+            "original_evidence_count": 1,
+            "original_fact_ref_count": 1,
+            "original_evidence": [{"source_key": "patient.synthetic.123"}],
+        },
+    ]
+
+    # 1. 写入端校验：sanitize 与 _build_luxian_execution_failure_record 均拒绝伪标识
+    for bad_diag in pseudo_cases:
+        assert sanitize_delivery_contract_diagnostics(bad_diag) is None
+        rec = _build_luxian_execution_failure_record(
+            rule_job_id="rj-pseudo",
+            rule_id=_RULE_FAIL,
+            rule_code=_RULE_FAIL,
+            rule_name="首次病程",
+            record_id=_REF.visit_id,
+            record_key=_REF.as_key(),
+            institute_id=_REF.institute_id,
+            patient_id=_REF.patient_id,
+            visit_id=_REF.visit_id,
+            raw_status="technical_error",
+            eval_item={"status": "technical_error", "reason_code": CUSTOMER_RESULT_CONTRACT_VIOLATION},
+            metadata={"delivery_contract_diagnostics": bad_diag},
+        )
+        assert "delivery_contract_diagnostics" not in rec
+        assert "patient_synthetic_123" not in json.dumps(rec, ensure_ascii=False)
+        assert "patient.synthetic.123" not in json.dumps(rec, ensure_ascii=False)
+
+    # 2. 合法受控字段 + 未知字段：未知字段（自由文本/原始标识/整包 metadata）被安全剔除，合法受控字段保留
+    mixed_valid = {
+        "failure_kind": "display_facts_contract_violation",
+        "original_status": "non_compliant",
+        "original_reason_code": "threshold_exceeded",
+        "original_evidence_count": 1,
+        "original_fact_ref_count": 1,
+        "raw_text": "病历敏感原文",
+        "patient_id": "patient_synthetic_123",
+        "metadata": {"dump": "patient.synthetic.123"},
+        "original_evidence": [
+            {
+                "source_type": "first_course_record",
+                "source_table": "first_course_record",
+                "source_key": "first_course_record",
+                "record_time": "2026-11-01 18:00:00",
+                "decision_reference_positions": [1],
+                "document_id": "patient_synthetic_123",
+                "excerpt": "不应透传的自由文本",
+            }
+        ],
+    }
+    cleaned = sanitize_delivery_contract_diagnostics(mixed_valid)
+    assert cleaned is not None
+    assert cleaned["original_reason_code"] == "threshold_exceeded"
+    assert cleaned["original_evidence"] == [
+        {
+            "source_type": "first_course_record",
+            "source_table": "first_course_record",
+            "source_key": "first_course_record",
+            "record_time": "2026-11-01 18:00:00",
+            "decision_reference_positions": [1],
+        }
+    ]
+    cleaned_dump = json.dumps(cleaned, ensure_ascii=False)
+    assert "patient_synthetic_123" not in cleaned_dump
+    assert "patient.synthetic.123" not in cleaned_dump
+    assert "病历敏感原文" not in cleaned_dump
+
+    # 3. 旧记录读回端校验：即使历史 DB 中残留伪标识诊断，读回时一律剥离且记录本身仍可读
+    engine, SessionLocal, ws = _setup_isolated_workspace(tmp_path, monkeypatch)
+    try:
+        now = datetime.now(timezone.utc)
+        job_id = "job-p1-legacy-pseudo-id"
+        legacy_rule_ids = [
+            "LX0609-01-01-01",
+            "LX0609-01-02-01",
+            "LX0609-04-02-01",
+            "LX0609-09-01-01",
+        ]
+        legacy_tampered = [
+            {
+                **_REF.as_dict(),
+                "rule_id": rid,
+                "rule_code": rid,
+                "record_id": _REF.visit_id,
+                "record_key": _REF.as_key(),
+                "failure_status": "technical_error",
+                "reason_code": CUSTOMER_RESULT_CONTRACT_VIOLATION,
+                "delivery_contract_diagnostics": bad_diag,
+            }
+            for rid, bad_diag in zip(legacy_rule_ids, pseudo_cases)
+        ]
+        filters = {
+            "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+            "rule_set_version": RULE_SET_VERSION,
+            "selected_rule_ids": legacy_rule_ids,
+            "rule_ids": legacy_rule_ids,
+            "record_refs": [_REF.as_dict()],
+            "record_rule_map": {_REF.as_key(): legacy_rule_ids},
+            "customer_rule_count": len(legacy_rule_ids),
+        }
+        summary = {
+            "execution_status": "failed",
+            "total_records": 1,
+            "success_count": 0,
+            "failed_count": 1,
+            "completed_rule_count": 0,
+            "failed_rule_count": len(legacy_tampered),
+            "failed_rule_ids": legacy_rule_ids,
+            "rule_results": [
+                {"rule_id": rid, "items": [], "failed_records": [row]}
+                for rid, row in zip(legacy_rule_ids, legacy_tampered)
+            ],
+            "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+            "rule_set_version": RULE_SET_VERSION,
+        }
+        with SessionLocal() as write_db:
+            write_db.execute(
+                sa.insert(ws._batch_job_table).values(
+                    id=job_id,
+                    draft_id="draft-p1-pseudo",
+                    job_kind="sichuan_batch",
+                    rule_code=LUXIAN_0609_RULE_SET_KEY,
+                    rule_name="LX0609",
+                    scene="final",
+                    scope="selected_records",
+                    status="failed",
+                    total_records=1,
+                    success_count=0,
+                    failed_count=1,
+                    created_by="admin-owner",
+                    created_at=now,
+                    updated_at=now,
+                    finished_at=now,
+                    filters_json=json.dumps(filters, ensure_ascii=False),
+                    record_ids_json=json.dumps([_REF.visit_id]),
+                    summary_json=json.dumps(summary, ensure_ascii=False),
+                    items_json="[]",
+                    failed_records_json=json.dumps(legacy_tampered, ensure_ascii=False),
+                )
+            )
+            write_db.commit()
+
+        loaded = ws.get_batch_job(job_id=job_id)
+        projected = ws_mod.project_customer_safe_batch_job(loaded, hmac_key=_HMAC_KEY)
+        assert len(projected["failed_records"]) == len(pseudo_cases)
+        for row in projected["failed_records"]:
+            assert "delivery_contract_diagnostics" not in row
+        dump_batch = json.dumps(projected, ensure_ascii=False)
+        assert "patient_synthetic_123" not in dump_batch
+        assert "patient.synthetic.123" not in dump_batch
+
+        single = ws.get_batch_job_luxian_0609_record_result(
+            job=loaded, ref=_REF, projection_key=_HMAC_KEY, session_factory=SessionLocal,
+        )
+        assert len(single["failed_rules"]) == len(pseudo_cases)
+        for row in single["failed_rules"]:
+            assert "delivery_contract_diagnostics" not in row
+        dump_single = json.dumps(single, ensure_ascii=False)
+        assert "patient_synthetic_123" not in dump_single
+        assert "patient.synthetic.123" not in dump_single
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_p1_real_service_worker_db_commit_fresh_session_mixed_batch_and_dual_role_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实 service → worker → 067 事务提交 → 关原会话 → 新会话重查 failed_records_json → 全角色/导出/通知/统计端到端证明。
+
+    绝不手拼最终失败记录、绝不直接 INSERT 评估结果、绝不 mock 保存函数。
+    """
+    from app.core.settings import Settings
+    from app.services import (
+        sample_programmatic_evidence as prog_ev_mod,
+        sichuan_workspace_batch_worker as worker,
+    )
+    from app.services.luxian_0609 import (
+        evidence_snapshot_provider as esp_mod,
+        native_basic_timeliness as nbt_mod,
+    )
+    from app.services.sichuan_qc_service import SichuanQCService
+
+    from app.services.luxian_0609 import rule_decision_settings as task_identity
+
+    db_path = tmp_path / "p1_real_worker_067.db"
+    write_engine = sa.create_engine(
+        f"sqlite:///{db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    WriteSession = sessionmaker(bind=write_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    monkeypatch.setattr(ws_mod, "engine", write_engine)
+    monkeypatch.setattr(ws_mod, "_draft_schema", lambda: None)
+    monkeypatch.setattr(ws_mod, "_sync_batch_job_parent_columns", lambda **_kw: None)
+    monkeypatch.setattr(ws_mod, "_session", WriteSession)
+    monkeypatch.setattr(ws_mod, "customer_safe_projection_key", lambda: _HMAC_KEY)
+    monkeypatch.setattr(qc_sichuan, "customer_safe_projection_key", lambda: _HMAC_KEY)
+    ws_mod._drafts_table.cache_clear()
+    ws_mod._batch_jobs_table.cache_clear()
+    ws_mod._record_result_envelopes_table.cache_clear()
+
+    ws = ws_mod.CustomQCWorkspaceService()
+    ws._draft_table.metadata.create_all(write_engine)
+    ws._batch_job_table.metadata.create_all(write_engine)
+    ws._record_result_envelope_table.metadata.create_all(write_engine)
+    create_qc_evaluation_items_table(write_engine)
+
+    class _AllowActivation:
+        def enforce(self) -> None:
+            return None
+
+    monkeypatch.setattr(worker, "get_product_activation_service", lambda: _AllowActivation())
+
+    ref_corrupt = CaseRef(institute_id="INST-P1-W", patient_id="PAT-W-CORRUPT", visit_id="VIS-W-CORRUPT")
+    ref_normal = CaseRef(institute_id="INST-P1-W", patient_id="PAT-W-NORMAL", visit_id="VIS-W-NORMAL")
+    selected_rules = [_RULE_OK, _RULE_FAIL]
+
+    cfg_for_job = Settings(
+        _env_file=None,
+        JWT_SECRET="p1-real-worker-secret-32-chars-ok",
+        LUXIAN_0609_CUSTOMER_AGGREGATION_ENABLED=True,
+        LUXIAN_0609_MAINLINE_RULE_DECISION_ENABLED=True,
+        LUXIAN_0609_UNIFIED_ENGINE_ENABLED=True,
+        LUXIAN_0609_NATIVE_BASIC_TIMELINESS_ENABLED=True,
+        LUXIAN_0609_TRIGGER_GATE_ENABLED=False,
+    )
+    monkeypatch.setattr(worker, "get_settings", lambda: cfg_for_job)
+    monkeypatch.setattr(
+        task_identity,
+        "_PROCESS_RUNTIME_BUILD",
+        {"available": True, "build_id": "p1-worker-test-build", "git_commit": "a" * 40},
+    )
+    llm_cfg_dict = {
+        "provider_code": "alibaba",
+        "api_endpoint": "https://example.invalid/llm",
+        "api_key": "synthetic-test-secret",
+        "model": "p1-worker-stub",
+        "source": "test",
+    }
+    svc_for_meta = SichuanQCService(llm_cfg_dict)
+
+    from app.services.luxian_0609.evaluation_horizon import build_record_evaluation_horizon_snapshot
+
+    records_by_visit = {
+        ref_corrupt.visit_id: {
+            **ref_corrupt.as_dict(),
+            "record_id": ref_corrupt.visit_id,
+            "patient_name": "合成病例甲",
+            "department": "呼吸内科",
+            "scope": "final",
+            "admission_datetime": "2026-11-01 08:00:00",
+            "discharge_datetime": "2026-11-08 10:00:00",
+        },
+        ref_normal.visit_id: {
+            **ref_normal.as_dict(),
+            "record_id": ref_normal.visit_id,
+            "patient_name": "合成病例乙",
+            "department": "呼吸内科",
+            "scope": "final",
+            "admission_datetime": "2026-11-01 08:00:00",
+            "discharge_datetime": "2026-11-08 10:00:00",
+        },
+    }
+    frozen_horizons = build_record_evaluation_horizon_snapshot(
+        list(records_by_visit.values()),
+        task_frozen_date="2026-12-10",
+    )
+
+    # 1. 经真实 create_batch_job 建单（非直接 INSERT 评估结果）
+    draft = {
+        "id": "sichuan-rule-library",
+        "rule_code": LUXIAN_0609_RULE_SET_KEY,
+        "name": "LX0609 混批真实 Worker 端到端",
+        "scene": "final",
+        "department": "呼吸内科",
+    }
+    created = ws.create_batch_job(
+        draft=draft,
+        created_by="admin-owner",
+        scope="final",
+        filters={
+            "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+            "rule_set_version": RULE_SET_VERSION,
+            "selected_rule_ids": selected_rules,
+            "rule_ids": selected_rules,
+            "scoped_customer_rule_ids": selected_rules,
+            "active_customer_rule_ids": selected_rules,
+            "pending_customer_rule_ids": [],
+            "paused_customer_rule_ids": [],
+            "record_refs": [ref_corrupt.as_dict(), ref_normal.as_dict()],
+            "record_rule_map": {
+                ref_corrupt.as_key(): selected_rules,
+                ref_normal.as_key(): selected_rules,
+            },
+            "record_evaluation_snapshot": frozen_horizons,
+            "validation_mode": "programmatic",
+            "customer_rule_count": len(selected_rules),
+            "execution_rule_count": len(selected_rules),
+            "pending_rule_count": 0,
+            "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+            task_identity.LX0609_TASK_SETTINGS_FILTER_KEY: task_identity.capture_luxian_0609_task_settings(
+                task_identity.resolve_mainline_rule_decision_settings(cfg_for_job)
+            ),
+            task_identity.LX0609_TASK_RUNTIME_FILTER_KEY: task_identity.capture_luxian_0609_task_runtime(svc_for_meta),
+        },
+        record_ids=[ref_corrupt.visit_id, ref_normal.visit_id],
+        record_refs=[ref_corrupt, ref_normal],
+        total_records=2,
+        draft_ids=selected_rules,
+        rule_count=len(selected_rules),
+    )
+    job_id = str(created["id"])
+
+    # 2. 仅对外部临床数据源与模型做离线替身；规则执行、结果聚合、合同降级、worker 分流与 067 保存全走真实代码
+    monkeypatch.setattr(ws, "collect_records", lambda **_kw: list(records_by_visit.values()))
+    monkeypatch.setattr(
+        ws,
+        "hydrate_records_with_medical_text",
+        lambda recs: [{**r, "medical_text": "合成病历正文"} for r in recs],
+    )
+    monkeypatch.setattr(
+        worker,
+        "load_running_final_bundle",
+        lambda **kw: {
+            "scene": "final",
+            "visit_id": kw["visit_id"],
+            "institute_id": kw["institute_id"],
+            "patient_id": kw["patient_id"],
+            "record_id": kw["visit_id"],
+            "source_schema": "cdm",
+            "medical_text": "合成病历正文",
+            "structured_context": {},
+            "document_hits": {},
+            "text_available": True,
+        },
+    )
+    monkeypatch.setattr(prog_ev_mod, "_fetch_source_table_fallback_items", lambda *_a, **_k: ([], {}))
+    monkeypatch.setattr(prog_ev_mod, "_fetch_detail_service_fallback_items", lambda *_a, **_k: [])
+
+    def _rows_for_visit(visit_id: str, source_key: str) -> tuple[dict[str, Any], ...]:
+        pid = ref_corrupt.patient_id if visit_id == ref_corrupt.visit_id else ref_normal.patient_id
+        base_ids = {"institute_id": ref_corrupt.institute_id, "patient_id": pid, "visit_id": visit_id}
+        if source_key == "inpat_registration":
+            return ({**base_ids, "admission_datetime": "2026-11-01 08:00:00", "discharge_datetime": "2026-11-08 10:00:00"},)
+        if source_key == "admission_record":
+            return (
+                {
+                    **base_ids,
+                    "document_id": f"ADM-{visit_id}",
+                    "document_title": "入院记录",
+                    "document_status": "Save",
+                    "admission_datetime": "2026-11-01 08:00:00",
+                    "record_datetime": "2026-11-01 12:00:00",
+                    "submit_datetime": "2026-11-01 12:00:00",
+                    "record_content": "主诉：发热咳嗽3天。现病史：入院诊断肺炎。",
+                },
+            )
+        if source_key == "first_course_record":
+            # 病例甲：10h 超时首程（真实规则判 non_compliant / threshold_exceeded）；病例乙：4h 按时首程（compliant）
+            t = "2026-11-01 18:00:00" if visit_id == ref_corrupt.visit_id else "2026-11-01 12:00:00"
+            return (
+                {
+                    **base_ids,
+                    "document_id": f"FC-{visit_id}",
+                    "document_title": "首次病程记录",
+                    "document_status": "Save",
+                    "record_datetime": t,
+                    "submit_datetime": t,
+                    "record_content": "一、病例特点：发热咳嗽3天。二、初步诊断：肺炎。三、诊疗计划：抗感染。",
+                },
+            )
+        return ()
+
+    orig_build_session = esp_mod.build_luxian_0609_evidence_read_session
+
+    def _patched_build_session(**kwargs: Any) -> Any:
+        vid = str(kwargs.get("visit_id") or "")
+
+        def _row_reader(**query: Any) -> SnapshotSourceRows:
+            skey = str(query["source_key"])
+            rows = _rows_for_visit(vid, skey)
+            scope = {
+                "protocol": auto_scope.PROTOCOL,
+                "status": "available",
+                "coverage": "unknown",
+                "can_judge_clinical_absence": False,
+                "row_count": len(rows),
+                "publication": "receipt_unverified",
+            }
+            return SnapshotSourceRows.create(
+                source_key=skey, rows=rows, truncated=False, limit_rows=200, material_scope=scope,
+            )
+
+        return orig_build_session(**kwargs, row_reader=_row_reader)
+
+    from app.services.luxian_0609 import execution as exec_mod
+    monkeypatch.setattr(esp_mod, "build_luxian_0609_evidence_read_session", _patched_build_session)
+    monkeypatch.setattr(exec_mod, "build_luxian_0609_evidence_read_session", _patched_build_session)
+
+    # 仅对病例甲的 01-02-01 注入“展示事实损坏”故障，验证真实 finalizer 降级 + 真实 worker 落库；病例乙不受影响
+    orig_exec_bt = nbt_mod.execute_luxian_0609_native_basic_timeliness
+
+    def _corrupt_bt_res(res: Any) -> Any:
+        from dataclasses import replace as dc_replace
+        corrupted_pairs = tuple(
+            (
+                rid,
+                {
+                    "verification_kind": "corrupted_unknown",
+                    "raw_private_excerpt": "RAW-PRIVATE-EXCERPT-NEVER-LEAK",
+                },
+            )
+            if rid == _RULE_FAIL
+            else (rid, facts)
+            for rid, facts in res.customer_display_facts
+        )
+        return dc_replace(res, customer_display_facts=corrupted_pairs)
+
+    def _fault_injected_bt(*args: Any, **kwargs: Any) -> Any:
+        res = orig_exec_bt(*args, **kwargs)
+        vid = str(kwargs.get("visit_id") or getattr(kwargs.get("evidence_snapshot"), "visit_id", "") or "")
+        if vid != ref_corrupt.visit_id:
+            return res
+        if hasattr(res, "__await__"):
+            async def _corrupt_async() -> Any:
+                return _corrupt_bt_res(await res)
+            return _corrupt_async()
+        return _corrupt_bt_res(res)
+
+    monkeypatch.setattr(nbt_mod, "execute_luxian_0609_native_basic_timeliness", _fault_injected_bt)
+    monkeypatch.setattr(exec_mod, "execute_luxian_0609_native_basic_timeliness", _fault_injected_bt)
+
+    async def _qc_provider() -> SichuanQCService:
+        svc = SichuanQCService(llm_cfg_dict)
+
+        async def _forbid_llm(*_a: Any, **_k: Any) -> Any:
+            raise AssertionError("P1 端到端回归禁止调用真实 LLM")
+
+        svc.client.generate = _forbid_llm
+        return svc
+
+    # 3. 执行真实 worker 完整主链并提交 067 事务
+    await worker.run_sichuan_workspace_batch_job(
+        job_id,
+        workspace=ws,
+        qc_service_provider=_qc_provider,
+    )
+
+    # 4. 彻底关闭原写引擎与会话，建立全新独立引擎与新会话重读 DB 落盘数据
+    write_engine.dispose()
+
+    read_engine = sa.create_engine(
+        f"sqlite:///{db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    ReadSession = sessionmaker(bind=read_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    try:
+        with ReadSession() as fresh_db:
+            raw_row = fresh_db.execute(
+                sa.select(
+                    ws._batch_job_table.c.status,
+                    ws._batch_job_table.c.failed_records_json,
+                    ws._batch_job_table.c.summary_json,
+                ).where(ws._batch_job_table.c.id == job_id)
+            ).mappings().one()
+            raw_failures = json.loads(raw_row["failed_records_json"] or "[]")
+            assert len(raw_failures) == 1
+            persisted_fail = raw_failures[0]
+            assert persisted_fail["rule_id"] == _RULE_FAIL
+            assert persisted_fail["visit_id"] == ref_corrupt.visit_id
+            assert persisted_fail["failure_status"] == "technical_error"
+            p_diag = persisted_fail.get("delivery_contract_diagnostics")
+            assert isinstance(p_diag, dict), f"真实 worker 落库后缺少诊断: {persisted_fail}"
+            assert p_diag["failure_kind"] == "display_facts_contract_violation"
+            assert p_diag["original_status"] == "non_compliant"
+            assert p_diag["original_reason_code"] == "threshold_exceeded"
+            assert p_diag["original_evidence_count"] >= 1
+            assert any(
+                ev.get("source_type") == "first_course_record"
+                for ev in p_diag.get("original_evidence") or []
+            )
+            assert "合成病历正文" not in json.dumps(p_diag, ensure_ascii=False)
+            assert f"FC-{ref_corrupt.visit_id}" not in json.dumps(p_diag, ensure_ascii=False)
+
+        # 5. 新会话下验证真实 FastAPI 全角色接口、通知、CSV 导出、科室统计及混批正常病例
+        monkeypatch.setattr(ws_mod, "_session", ReadSession)
+        monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda **_kw: ws)
+        monkeypatch.setattr(clinical_sources, "prepare_request", lambda *_a, **_k: None)
+        monkeypatch.setattr(clinical_sources, "job_matches", lambda *_a, **_k: True)
+
+        users_by_sub = {
+            "admin-owner": {
+                "id": "admin-owner", "username": "admin_owner", "account": "admin_owner",
+                "role": "admin", "roles": ["admin"], "institute_id": ref_corrupt.institute_id,
+                "is_active": True, "is_demo_account": False, "token_version": 1,
+            },
+            "admin-demo": {
+                "id": "admin-owner", "username": "demo", "account": "demo",
+                "role": "admin", "roles": ["admin"], "institute_id": ref_corrupt.institute_id,
+                "is_active": True, "is_demo_account": True, "token_version": 1,
+            },
+            "doctor-1": {
+                "id": "doctor-1", "username": "doctor_1", "account": "doctor_1",
+                "role": "doctor", "roles": ["doctor"], "institute_id": ref_corrupt.institute_id,
+                "is_active": True, "is_demo_account": False, "token_version": 1,
+            },
+        }
+        monkeypatch.setattr(security_mod, "resolve_user_by_subject", lambda sub: users_by_sub.get(str(sub)))
+        monkeypatch.setattr(
+            saved_result_access,
+            "saved_result_institute_scope",
+            lambda _actor_id: ref_corrupt.institute_id,
+        )
+        monkeypatch.setattr(security_mod, "_load_persistent_user_scope", lambda _uid: None)
+
+        async def _allow_doc(_req: Any, _user: Any) -> None:
+            return None
+
+        monkeypatch.setattr(doctor_case_scope, "enforce_doctor_case_access", _allow_doc)
+
+        def _hdr(sub: str) -> dict[str, str]:
+            tok = security_mod.create_access_token({"sub": sub, "tv": 1})
+            return {"Authorization": f"Bearer {tok}"}
+
+        corrupt_rec_ref = keyed_ref("rec", ref_corrupt.as_key(), hmac_key=_HMAC_KEY)
+        normal_rec_ref = keyed_ref("rec", ref_normal.as_key(), hmac_key=_HMAC_KEY)
+        client = TestClient(create_app())
+
+        # 5a. 管理员批详情：可见合法受控诊断，且仍为技术失败而非确定问题
+        r_adm = client.get(f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}", headers=_hdr("admin-owner"))
+        assert r_adm.status_code == 200, r_adm.text
+        adm_job = r_adm.json()["data"]
+        assert len(adm_job["failed_records"]) == 1
+        adm_diag = adm_job["failed_records"][0].get("delivery_contract_diagnostics")
+        assert adm_diag is not None
+        assert adm_diag["original_status"] == "non_compliant"
+        assert adm_diag["original_reason_code"] == "threshold_exceeded"
+        assert adm_job["failed_records"][0]["reason_code"] == CUSTOMER_RESULT_CONTRACT_VIOLATION
+        assert all(it["status"] != "non_compliant" for it in adm_job.get("items") or [])
+
+        # 5b. 管理员单病例：故障病例带诊断，混批正常病例 2/2 compliant 且无失败
+        r_adm_fail = client.get(
+            f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/records/{corrupt_rec_ref}/result",
+            headers=_hdr("admin-owner"),
+        )
+        assert r_adm_fail.status_code == 200, r_adm_fail.text
+        fail_data = r_adm_fail.json()["data"]
+        assert len(fail_data["failed_rules"]) == 1
+        assert fail_data["failed_rules"][0]["delivery_contract_diagnostics"]["original_reason_code"] == "threshold_exceeded"
+        assert [it["status"] for it in fail_data["items"]] == ["compliant"]
+
+        r_adm_ok = client.get(
+            f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/records/{normal_rec_ref}/result",
+            headers=_hdr("admin-owner"),
+        )
+        assert r_adm_ok.status_code == 200, r_adm_ok.text
+        ok_data = r_adm_ok.json()["data"]
+        assert ok_data.get("failed_rules", []) == []
+        assert sorted(it["rule_id"] for it in ok_data["items"]) == sorted(selected_rules)
+        assert all(it["status"] == "compliant" for it in ok_data["items"])
+
+        # 5c. 受限演示账号与医生角色：零 failed_records / failed_rules / delivery_contract_diagnostics
+        r_demo_batch = client.get(f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}", headers=_hdr("admin-demo"))
+        assert r_demo_batch.status_code == 200, r_demo_batch.text
+        assert r_demo_batch.json()["data"]["failed_records"] == []
+        assert "delivery_contract_diagnostics" not in r_demo_batch.text
+
+        r_demo_rec = client.get(
+            f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/records/{corrupt_rec_ref}/result",
+            headers=_hdr("admin-demo"),
+        )
+        assert r_demo_rec.status_code == 200, r_demo_rec.text
+        assert r_demo_rec.json()["data"]["failed_rules"] == []
+        assert all(it.get("status") != "non_compliant" for it in r_demo_rec.json()["data"].get("items") or [])
+        assert "delivery_contract_diagnostics" not in r_demo_rec.text
+        assert "threshold_exceeded" not in r_demo_rec.text
+
+        r_doc_batch = client.get(f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}", headers=_hdr("doctor-1"))
+        assert r_doc_batch.status_code in (403, 404)
+        assert "delivery_contract_diagnostics" not in r_doc_batch.text
+
+        # 5d. CSV 导出：零诊断泄露
+        r_csv = client.get(
+            f"/api/v1/qc/sichuan/workspace/batch-jobs/{job_id}/export",
+            headers=_hdr("admin-owner"),
+        )
+        assert r_csv.status_code == 200, r_csv.text
+        assert "delivery_contract_diagnostics" not in r_csv.text
+        assert "display_facts_contract_violation" not in r_csv.text
+
+        # 5e. 通知/概览投影 & 科室统计：技术失败绝不进入医生确定问题通知或缺陷统计
+        overview_text = json.dumps(ws_mod.project_batch_job_overview(adm_job), ensure_ascii=False)
+        assert "delivery_contract_diagnostics" not in overview_text
+        assert "threshold_exceeded" not in overview_text
+        loaded_job = ws.get_batch_job(job_id=job_id)
+        doc_proj = project_saved_result(
+            {"items": loaded_job.get("items") or [], "failed_records": loaded_job.get("failed_records") or []},
+            restricted=True,
+        )
+        assert all(it.get("status") != "non_compliant" for it in doc_proj.get("items") or [])
+        assert doc_proj.get("failed_records") == []
+        assert "delivery_contract_diagnostics" not in json.dumps(doc_proj, ensure_ascii=False)
+
+        with ReadSession() as stats_db:
+            dept_rows = query_department_defect_summary(
+                stats_db,
+                institute_id=ref_corrupt.institute_id,
+            )
+            assert len(dept_rows) == 1
+            assert dept_rows[0]["total_items"] == 4
+            assert dept_rows[0]["evaluated_items"] == 3
+            assert dept_rows[0]["defect_items"] == 0
+            assert dept_rows[0]["technical_error_items"] == 1
+    finally:
+        read_engine.dispose()

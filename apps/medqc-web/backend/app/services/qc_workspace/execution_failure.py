@@ -1,7 +1,8 @@
 """任务执行失败分流与检查检验模型计数，不判定临床语义。"""
 
+from functools import lru_cache
 import re
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, FrozenSet, Mapping, Optional
 
 from ..qc_execution_errors import safe_failure_projection
 from .canonical_result_store import (
@@ -39,12 +40,56 @@ _ALLOWED_ORIGINAL_STATUSES = frozenset(
         "evaluation_unknown",
     }
 )
-_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_SOURCE_IDENT_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SAFE_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
 _MAX_DIAGNOSTIC_COUNT = 1000
 _MAX_DIAGNOSTIC_EVIDENCE_ITEMS = 32
 _MAX_DIAGNOSTIC_POSITIONS = 16
+
+
+@lru_cache(maxsize=1)
+def _allowed_original_reason_codes() -> FrozenSet[str]:
+    """复用 LX0609 受控原因码注册表，拒绝任意符合正则格式的伪造标识。"""
+    from ..luxian_0609.decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE
+
+    codes = set(_DELIVERY_CONTRACT_REASON_CODES)
+    for group in ALLOWED_REASON_CODES_BY_FINAL_STATE.values():
+        for code in group:
+            normalized = str(code or "").strip().lower()
+            if normalized:
+                codes.add(normalized)
+    return frozenset(codes)
+
+
+@lru_cache(maxsize=1)
+def _allowed_diagnostic_source_identifiers() -> FrozenSet[str]:
+    """复用 LX0609 合法来源键与临床表集合，拒绝伪标识与未知来源名。"""
+    from ..luxian_0609 import canonical_result_finalizer, source_evidence_reader, source_registry
+
+    identifiers: set[str] = set()
+    for entry in (
+        *source_registry._HISTORICAL_SOURCE_ENTRIES,
+        *source_registry._INTERNAL_SOURCE_ENTRIES,
+    ):
+        for key in getattr(entry, "source_keys", ()) or ():
+            cleaned = str(key or "").strip().lower()
+            if cleaned:
+                identifiers.add(cleaned)
+        for attr in ("table_name", "physical_table", "source_type"):
+            val = getattr(entry, attr, None)
+            if val:
+                cleaned = str(val).strip().lower()
+                if cleaned:
+                    identifiers.add(cleaned)
+    for key in (
+        *source_evidence_reader._SNAPSHOT_SOURCE_FIELDS.keys(),
+        *source_evidence_reader._NATIVE_SOURCE_FIELDS.keys(),
+        *source_evidence_reader._RUNTIME_CAPTURE_SOURCE_KEYS,
+        *canonical_result_finalizer._CUSTOMER_SOURCE_LABELS.keys(),
+    ):
+        cleaned = str(key or "").strip().lower()
+        if cleaned:
+            identifiers.add(cleaned)
+    return frozenset(identifiers)
 _LUXIAN_MODEL_EXECUTION_COUNT_KEYS = (
     "requested_rule_count",
     "first_success_rule_count",
@@ -185,7 +230,7 @@ def sanitize_delivery_contract_diagnostics(raw: Any) -> Optional[Dict[str, Any]]
     if not isinstance(original_reason_code, str):
         return None
     normalized_reason = original_reason_code.strip().lower()
-    if normalized_reason and not _REASON_CODE_RE.fullmatch(normalized_reason):
+    if normalized_reason and normalized_reason not in _allowed_original_reason_codes():
         return None
     evidence_count = raw.get("original_evidence_count")
     if type(evidence_count) is not int or not (0 <= evidence_count <= _MAX_DIAGNOSTIC_COUNT):
@@ -197,6 +242,7 @@ def sanitize_delivery_contract_diagnostics(raw: Any) -> Optional[Dict[str, Any]]
     if not isinstance(raw_evidence, list) or len(raw_evidence) > _MAX_DIAGNOSTIC_EVIDENCE_ITEMS:
         return None
 
+    allowed_sources = _allowed_diagnostic_source_identifiers()
     safe_evidence: list[Dict[str, Any]] = []
     for entry in raw_evidence:
         if not isinstance(entry, Mapping):
@@ -208,7 +254,7 @@ def sanitize_delivery_contract_diagnostics(raw: Any) -> Optional[Dict[str, Any]]
                 if not isinstance(val, str):
                     return None
                 cleaned = val.strip().lower()
-                if not cleaned or not _SOURCE_IDENT_RE.fullmatch(cleaned):
+                if not cleaned or cleaned not in allowed_sources:
                     return None
                 descriptor[field_name] = cleaned
         if "record_time" in entry and entry["record_time"] is not None:

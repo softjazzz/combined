@@ -1089,25 +1089,39 @@ def _safe_delivery_contract_diagnostics(
     *, failure_kind: str, original_status: str, original_reason_code: str,
     evidence: Any = None, fact_ref_count: int = 0,
 ) -> dict[str, Any]:
-    """仅保留脱敏的原始判定状态、首因与非敏感证据结构摘要，绝不透传私密 ID 或病历原文。"""
+    """仅保留脱敏的受控原始状态、受控首因与合法来源摘要，绝不透传私密 ID、伪标识或病历原文。"""
+    from ..qc_workspace.execution_failure import (
+        _allowed_diagnostic_source_identifiers,
+        _allowed_original_reason_codes,
+    )
+
+    allowed_sources = _allowed_diagnostic_source_identifiers()
+    allowed_reasons = _allowed_original_reason_codes()
     source_rows = evidence if isinstance(evidence, list) else []
     safe_evidence: list[dict[str, Any]] = []
     for entry in source_rows:
         if not isinstance(entry, Mapping):
             continue
-        desc = {k: v[:64].lower() for k in ("source_type", "source_table", "source_key") if (v := str(entry.get(k) or "").strip())}
+        desc: dict[str, Any] = {}
+        for k in ("source_type", "source_table", "source_key"):
+            v = str(entry.get(k) or "").strip().lower()
+            if v and v in allowed_sources:
+                desc[k] = v
         rt = str(entry.get("record_time") or "").strip()
-        if rt:
-            desc["record_time"] = rt[:32]
+        if rt and len(rt) <= 32:
+            desc["record_time"] = rt
         pos = entry.get("decision_reference_positions")
-        if isinstance(pos, list) and (safe_pos := [p for p in pos if type(p) is int and p >= 0]):
+        if isinstance(pos, list) and (safe_pos := [p for p in pos if type(p) is int and 0 <= p <= 10000][:16]):
             desc["decision_reference_positions"] = safe_pos
         if desc:
             safe_evidence.append(desc)
+    normalized_reason = str(original_reason_code or "").strip().lower()
+    if normalized_reason not in allowed_reasons:
+        normalized_reason = ""
     return {
         "failure_kind": str(failure_kind or "display_facts_contract_violation").strip(),
         "original_status": str(original_status or "").strip().lower(),
-        "original_reason_code": str(original_reason_code or "").strip(),
+        "original_reason_code": normalized_reason,
         "original_evidence_count": len(safe_evidence) or len(source_rows),
         "original_evidence": safe_evidence,
         "original_fact_ref_count": fact_ref_count if isinstance(fact_ref_count, int) and fact_ref_count >= 0 else 0,
