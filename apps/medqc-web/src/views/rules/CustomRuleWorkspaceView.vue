@@ -969,14 +969,6 @@
                 >
                   停止
                 </a-button>
-                <a-button
-                  v-else-if="!confirmedResultsOnly"
-                  size="small"
-                  :loading="retryingBatchJobId === record.id"
-                  @click="retryBatchJob(record.id)"
-                >
-                  重试
-                </a-button>
               </div>
             </template>
           </template>
@@ -1097,7 +1089,6 @@
 </template>
 <script setup lang="ts">
 import { serializeCaseRecordKey } from '@/views/workstation-v4/utils/caseRecordKey'
-import { retryTargetJobId } from '@/utils/batchJobRetryIdentity'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import dayjs from 'dayjs'
@@ -1128,7 +1119,6 @@ import {
   listWorkspaceBatchJobs,
   listWorkspaceDrafts,
   publishWorkspaceDraft,
-  retryWorkspaceBatchJob,
   runWorkspaceSingleTest,
   updateWorkspaceDraft,
 } from '@/services/custom-rule-workspace-service'
@@ -2069,7 +2059,6 @@ const batchJobs = ref<CustomRuleBatchJob[]>([])
 const activeBatchJob = ref<CustomRuleBatchJob | null>(null)
 const activeBatchJobId = ref('')
 const cancellingBatchJobId = ref('')
-const retryingBatchJobId = ref('')
 
 const batchJobQuery = reactive({
   keyword: '',
@@ -2240,26 +2229,6 @@ async function cancelBatchJob(jobId: string) {
     message.error(error?.message || '取消任务失败')
   } finally {
     cancellingBatchJobId.value = ''
-  }
-}
-
-async function retryBatchJob(jobId: string) {
-  if (confirmedResultsOnly.value || !jobId || retryingBatchJobId.value) return
-  retryingBatchJobId.value = jobId
-  try {
-    const response = await retryWorkspaceBatchJob(jobId)
-    if (!response.success || !response.data) {
-      throw new Error(response.message || '重试任务失败')
-    }
-    const targetId = retryTargetJobId(jobId, response.data)
-    stopBatchJobPolling()
-    message.success(targetId === jobId ? '任务已重新入队' : '已创建独立重试任务，原任务与结果保留')
-    await Promise.all([loadBatchJobs(), fetchBatchJobDetail(targetId, true)])
-    startBatchJobPolling(targetId)
-  } catch (error: any) {
-    message.error(error?.message || '重试任务失败')
-  } finally {
-    retryingBatchJobId.value = ''
   }
 }
 

@@ -370,7 +370,6 @@ const canceledSubnote = computed(() =>
     ? '已完成结果已保留，其余不再继续'
     : '未完成的病历不会继续执行',
 )
-const automaticRetrying = computed(() => isActive.value && currentJob.value?.status === 'failed')
 const autoRetryRecovered = computed(() => isBatchJobAutoRetryRecovered(currentJob.value))
 const isPartialCompleted = computed(() => isBatchJobPartialCompleted(currentJob.value))
 const recoveredRecordCount = computed(() =>
@@ -524,7 +523,6 @@ const statusTitle = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return '质控结果暂不可查看'
   if (issuesOnly.value && status === 'failed') return resolveBatchJobDisplayStatus(currentJob.value, true).label
-  if (automaticRetrying.value) return '正在自动补跑失败项'
   if (autoRetryRecovered.value) return '质控任务已完成（已补跑）'
   if (status === 'queued') return '质控任务已进入队列'
   if (status === 'running') return '正在执行质控'
@@ -573,7 +571,6 @@ const workflowStages = computed<WorkflowStageItem[]>(() => {
               : 2
   const terminalCompleted = status === 'completed' || autoRetryRecovered.value
   const terminalError =
-    !automaticRetrying.value &&
     !autoRetryRecovered.value &&
     (status === 'failed' || status === 'canceled')
   const stateFor = (index: number): WorkflowStageState => {
@@ -625,11 +622,11 @@ const stageText = computed(() => {
   const status = currentJob.value?.status
   if (resultReadError.value) return resultReadError.value
   if (status === 'failed') {
-    if (issuesOnly.value) return '正在执行质控'
+    if (issuesOnly.value) return resolveBatchJobDisplayStatus(currentJob.value, true).label
     const retry = getBatchJobRetryMessage(currentJob.value)
     if (!isPartialCompleted.value) return retry
     const message = getBatchJobPartialCompletionMessage(currentJob.value)
-    return !confirmedResultsOnly.value && currentJob.value?.summary?.automatic_failed_rule_retry
+    return !confirmedResultsOnly.value && retry
       ? `${message}${retry}`
       : message
   }
@@ -678,7 +675,6 @@ const tone = computed(() => {
   if (issuesOnly.value && status === 'failed') return isActive.value ? 'active' : 'muted'
   if (resultReadError.value) return 'danger'
   if (status === 'completed' || autoRetryRecovered.value) return 'success'
-  if (automaticRetrying.value) return 'active'
   if (status === 'canceled') return 'muted'
   if (status === 'failed') return isPartialCompleted.value ? 'warning' : 'danger'
   return 'active'

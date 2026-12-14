@@ -14,10 +14,8 @@ import {
   getSichuanWorkspaceBatchJob,
   getSichuanWorkspaceBatchJobDebugSnapshot,
   listSichuanWorkspaceBatchJobs,
-  retrySichuanWorkspaceBatchJob,
 } from '@/services/sichuan-rule-workspace-service'
 import { isBatchJobPollingActive } from '@/views/workstation-v4/semantic-rules/utils/batchJobStatus'
-import { retryTargetJobId } from '@/utils/batchJobRetryIdentity'
 import {
   decidePollReadFailure,
   pollReadFailureMessage,
@@ -92,7 +90,6 @@ export function useSichuanBatchJobs() {
   const batchJobDetailLoading = ref(false)
   const batchJobDebugLoading = ref(false)
   const cancellingBatchJobId = ref('')
-  const retryingBatchJobId = ref('')
   const batchJobs = ref<SichuanBatchJob[]>([])
   const batchJobDetail = ref<SichuanBatchJob | null>(null)
   const batchJobDebugSnapshot = ref<SichuanBatchJobDebugSnapshot | null>(null)
@@ -415,39 +412,6 @@ export function useSichuanBatchJobs() {
     }
   }
 
-  async function executeRetryBatchJob(jobId: string) {
-    if (!jobId || retryingBatchJobId.value) return
-    retryingBatchJobId.value = jobId
-    stopBatchJobPolling()
-    const retrySession = batchJobPollSession
-    try {
-      const response = await retrySichuanWorkspaceBatchJob(jobId)
-      if (retrySession !== batchJobPollSession) return
-      if (!response.success || !response.data) {
-        throw new Error(response.message || '重试批量任务失败')
-      }
-      const targetId = retryTargetJobId(jobId, response.data)
-      latestBatchJobDetailRequest = ++batchJobDetailRequestSequence
-      latestBatchJobDebugRequest = ++batchJobDebugRequestSequence
-      batchJobDetail.value = response.data
-      batchJobDebugSnapshot.value = null
-      await loadBatchJobs()
-      if (retrySession !== batchJobPollSession) return
-      await fetchBatchJobDetail(targetId, { includeDebugSnapshot: true })
-      if (retrySession !== batchJobPollSession) return
-      startBatchJobPolling(targetId)
-      message.success(
-        targetId !== jobId ? '已创建独立重试任务，原任务与结果保留' : response.data.summary?.execution_status === 'partial_failed'
-          ? '失败项已重新入队，已有有效结果将继续保留'
-          : '批量任务已重新入队',
-      )
-    } catch (error: any) {
-      message.error(error?.message || '重试批量任务失败')
-    } finally {
-      retryingBatchJobId.value = ''
-    }
-  }
-
   async function exportBatchJobReport(format: 'xlsx' | 'csv' | 'html' = 'html') {
     if (!activeBatchJob.value) {
       message.info('请先选择一个批量任务')
@@ -546,7 +510,6 @@ export function useSichuanBatchJobs() {
     batchJobDetailLoading,
     batchJobDebugLoading,
     cancellingBatchJobId,
-    retryingBatchJobId,
     batchJobs,
     batchJobDetail,
     batchJobDebugSnapshot,
@@ -563,7 +526,6 @@ export function useSichuanBatchJobs() {
     fetchBatchJobDetail,
     fetchBatchJobDebugSnapshot,
     executeCancelBatchJob,
-    executeRetryBatchJob,
     exportBatchJobReport,
     resetBatchJobs,
     prependBatchJob,

@@ -2536,7 +2536,6 @@ export function useSemanticRulesBatchResultDrawerController(
     const dataQualityGapRecords = ruleLevelSummary.value.dataQualityGapCount
     const finishedAt = detail.finished_at || detail.updated_at
     const meta: string[] = []
-    const automaticRetrying = isBatchJobPollingActive(detail) && status === 'failed'
     if (totalRecords > 0) {
       meta.push(`已处理 ${processedRecords}/${totalRecords} 份病历`)
     }
@@ -2562,7 +2561,7 @@ export function useSemanticRulesBatchResultDrawerController(
         meta.push(`完成于 ${props.formatDateTime(finishedAt)}`)
       }
     }
-    if (status === 'failed' && !automaticRetrying && detail.error_message) {
+    if (status === 'failed' && detail.error_message) {
       meta.push('请优先查看下方失败原因与调试快照')
     }
     if (status === 'canceled' && finishedAt) {
@@ -2580,20 +2579,11 @@ export function useSemanticRulesBatchResultDrawerController(
     }
     if (issuesOnly.value && status === 'failed') {
       return {
-        tone: automaticRetrying ? 'running' : 'warning',
+        tone: 'warning',
         title: batchJobDisplayStatus.value.label,
         description: '',
         meta: [],
-        pulse: automaticRetrying,
-      }
-    }
-    if (automaticRetrying) {
-      return {
-        tone: 'running',
-        title: '失败项正在自动补跑',
-        description: '已有有效结果会继续保留，补跑完成后当前抽屉会自动更新，无需人工操作。',
-        meta,
-        pulse: true,
+        pulse: false,
       }
     }
     if (status === 'running') {

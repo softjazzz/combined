@@ -406,7 +406,6 @@ export function buildBatchJobPresentation(
     .trim()
     .toLowerCase()
   const isRunning = isBatchJobPollingActive(job)
-  const automaticRetrying = isRunning && normalizedStatus === 'failed'
   const autoRetryRecovered = isBatchJobAutoRetryRecovered(job)
   const recoveredRecordCount = getBatchJobAutoRetryRecoveredRecordCount(job)
   const retryMessage = getBatchJobRetryMessage(job)
@@ -590,7 +589,7 @@ export function buildBatchJobPresentation(
 
   let phaseText = '任务状态待返回。'
   if (normalizedStatus === 'queued') phaseText = '等待后台领取任务，请勿重复发起。'
-  else if (automaticRetrying || autoRetryRecovered) phaseText = retryMessage
+  else if (autoRetryRecovered) phaseText = retryMessage
   else if (normalizedStatus === 'failed')
     phaseText = [
       executionFailureText || job.error_message || '本次任务执行失败。',
@@ -611,7 +610,7 @@ export function buildBatchJobPresentation(
     overviewText = (confirmedIssueCount ?? statusCounts.non_compliant ?? 0) > 0
       ? `确定问题 ${confirmedIssueCount ?? statusCounts.non_compliant} 条`
       : statusLabel
-  } else if (automaticRetrying || autoRetryRecovered) overviewText = retryMessage
+  } else if (autoRetryRecovered) overviewText = retryMessage
   else if (normalizedStatus === 'failed') overviewText = phaseText
   else if (isRunning) {
     overviewText =

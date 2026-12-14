@@ -360,16 +360,6 @@ export async function cancelSichuanWorkspaceBatchJob(jobId: string) {
   )
 }
 
-export async function retrySichuanWorkspaceBatchJob(jobId: string) {
-  return requestEnvelope<SichuanBatchJob>(
-    {
-      method: 'POST',
-      url: `/api/v1/qc/sichuan/workspace/batch-jobs/${encodeURIComponent(jobId)}/retry`,
-    },
-    '重试四川规则批量任务失败',
-  )
-}
-
 export async function reviewSichuanWorkspaceBatchJob(jobId: string) {
   return requestEnvelope<{
     job: SichuanBatchJob

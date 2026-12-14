@@ -303,16 +303,6 @@ export async function cancelWorkspaceBatchJob(jobId: string) {
   )
 }
 
-export async function retryWorkspaceBatchJob(jobId: string) {
-  return requestEnvelope<CustomRuleBatchJob>(
-    {
-      method: 'POST',
-      url: `/api/v1/custom-qc/workspace/batch-jobs/${encodeURIComponent(jobId)}/retry`,
-    },
-    '重试批量任务失败',
-  )
-}
-
 export async function exportWorkspaceBatchJob({
   job_id,
   format = 'xlsx',

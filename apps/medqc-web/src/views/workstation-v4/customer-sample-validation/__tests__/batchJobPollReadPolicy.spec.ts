@@ -18,12 +18,16 @@ describe('batchJobPollReadPolicy', () => {
     },
   )
 
-  it.each(['running', 'queued', 'retrying', 'RUNNING'])(
+  it.each(['running', 'queued', 'RUNNING'])(
     '409 且任务仍在执行（%s）：继续重试',
     (jobStatus) => {
       expect(decidePollReadFailure(409, 1, jobStatus)).toBe('retry')
     },
   )
+
+  it('409 且已废弃的 retrying 状态不再视为活动执行态，立即停止', () => {
+    expect(decidePollReadFailure(409, 1, 'retrying')).toBe('stop_terminal')
+  })
 
   it.each([
     ['completed', 'completed'],
@@ -34,7 +38,7 @@ describe('batchJobPollReadPolicy', () => {
     expect(resolveTerminalBatchJobStatus(jobStatus)).toBe(expected)
   })
 
-  it.each(['running', 'queued', 'retrying'])('不把执行态 %s 改写为终态', (jobStatus) => {
+  it.each(['running', 'queued'])('不把执行态 %s 改写为终态', (jobStatus) => {
     expect(resolveTerminalBatchJobStatus(jobStatus)).toBeUndefined()
   })
 
