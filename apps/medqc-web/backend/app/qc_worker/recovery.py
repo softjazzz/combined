@@ -109,6 +109,20 @@ class WorkerRecovery:
         generation = int(getattr(dispatch, "generation", 0) or 0)
         if generation <= 0:
             return RecoveryOutcome.SKIPPED
+        if getattr(dispatch, "recovery_reason_code", None) == "retry_successor_created":
+            verifier = getattr(self._repository, "verify_legacy_retry_successor", None)
+            if verifier is None:
+                raise RuntimeError("legacy_retry_successor_unverifiable")
+            ok, reason = verifier(job_id, generation)
+            if ok:
+                return RecoveryOutcome.SKIPPED
+            logger.warning(
+                "历史补跑后继核验失败，拒绝覆盖为终态死信: job_id=%s generation=%s reason=%s",
+                job_id,
+                generation,
+                reason,
+            )
+            raise RuntimeError(f"legacy_retry_successor_invalid:{reason}")
         if getattr(dispatch, "last_failure_code", None):
             return RecoveryOutcome.TERMINAL_FAILURE
 

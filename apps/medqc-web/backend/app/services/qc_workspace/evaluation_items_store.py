@@ -559,22 +559,31 @@ def query_job_rule_breakdown(
 def _resolve_verified_multi_attempt_lineage_filter(
     session: Any,
     tbl: Table,
-    base_conditions: Sequence[Any],
+    *,
+    scope_conditions: Sequence[Any],
+    window_conditions: Sequence[Any],
 ) -> Optional[Any]:
-    """仅对历史上存在多尝试（COUNT(DISTINCT job_id) > 1）的根任务调用唯一历史核验入口。
+    """基于窗口命中的候选根，在同授权范围全时段识别子尝试并调用唯一历史核验入口。
 
-    - 新架构单次独立运行任务恒有 COUNT(DISTINCT job_id) == 1，直接走零历史遍历快路径。
-    - 正常初始分块父任务（job_kind='parent'）及已完成任务返回 None（不限制子分块）。
-    - 物理失败的历史多轮补跑根任务，经 CustomQCWorkspaceService.resolve_effective_batch_job_lineages
-      核验后仅允许合法派生链的 job_id；失信链失败闭合仅认 (root_job_id,)。
+    - 先用命中窗口（window_conditions）的记录定位候选 root_job_id；
+    - 再在同一授权范围（scope_conditions，不含时间窗与科室筛选）检查该根是否存在任意
+      子尝试明细（job_id != root_job_id），覆盖“根在窗外、子在窗内”与“仅子任务有明细”两类场景；
+    - 新架构单次独立运行任务恒满足 job_id == root_job_id，直接走零历史遍历快路径；
+    - 正常初始分块父任务（job_kind='parent'）及已完成任务在 resolve_effective_batch_job_lineages
+      中返回 None（不限制子分块）；
+    - 物理失败的历史多轮补跑根任务经唯一入口核验后仅允许合法派生链的 job_id；失信链失败闭合仅认 (root_job_id,)。
     """
-    multi_stmt = (
-        select(tbl.c.root_job_id)
-        .group_by(tbl.c.root_job_id)
-        .having(func.count(func.distinct(tbl.c.job_id)) > 1)
-    )
-    if base_conditions:
-        multi_stmt = multi_stmt.where(and_(*base_conditions))
+    has_extra_window = len(window_conditions) > len(scope_conditions)
+    if has_extra_window:
+        window_roots_subq = (
+            select(tbl.c.root_job_id)
+            .distinct()
+            .where(and_(*window_conditions))
+        )
+        candidate_clauses = [*scope_conditions, tbl.c.job_id != tbl.c.root_job_id, tbl.c.root_job_id.in_(window_roots_subq)]
+    else:
+        candidate_clauses = [*scope_conditions, tbl.c.job_id != tbl.c.root_job_id]
+    multi_stmt = select(tbl.c.root_job_id).distinct().where(and_(*candidate_clauses))
     multi_roots = [
         str(rid).strip()
         for rid in session.scalars(multi_stmt).all()
@@ -632,17 +641,24 @@ def query_department_defect_summary(
     """按整例最新合法根任务聚合科室缺陷与技术失败统计，杜绝跨独立运行拼盘与失信补跑链混入。"""
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
-    base_conditions: List[Any] = []
+    scope_conditions: List[Any] = []
     if institute_id:
-        base_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
+        scope_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     if rule_set_key:
-        base_conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
+        scope_conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
     if scene:
-        base_conditions.append(tbl.c.scene == _safe_str(scene, max_len=32))
+        scope_conditions.append(tbl.c.scene == _safe_str(scene, max_len=32))
+
+    base_conditions: List[Any] = list(scope_conditions)
     if since is not None:
         base_conditions.append(tbl.c.evaluated_at >= _utc_dt(since))
 
-    lineage_guard = _resolve_verified_multi_attempt_lineage_filter(session, tbl, base_conditions)
+    lineage_guard = _resolve_verified_multi_attempt_lineage_filter(
+        session,
+        tbl,
+        scope_conditions=scope_conditions,
+        window_conditions=base_conditions,
+    )
     if lineage_guard is not None:
         base_conditions.append(lineage_guard)
 

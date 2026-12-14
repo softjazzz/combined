@@ -4090,39 +4090,107 @@ class CustomQCWorkspaceService:
             and _safe_text(lineage.get("root_job_id"))
         )
 
-    def _select_list_page_ids(
+    def _has_legacy_retry_children(self, session: Session) -> bool:
+        """探测库内是否存在历史子集补跑子任务（新无补跑架构下恒为 False，可走单 SQL CTE 快路径）。"""
+        table = self._batch_job_table
+        return (
+            session.execute(
+                select(table.c.id)
+                .where(
+                    and_(
+                        table.c.filters_json.is_not(None),
+                        table.c.filters_json.like(f'%"{FAILED_RULE_RETRY_FILTER_KEY}"%'),
+                        table.c.filters_json.like('%"retry_lineage"%'),
+                    )
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+    def _fetch_consistent_list_page(
         self,
         session: Session,
         where_clause: Any,
         *,
+        columns: Sequence[Any],
         status: Optional[str],
         exclude_validation: bool,
         include_children: bool,
         offset: int,
         page_size: int,
         unpaged: bool = False,
-    ) -> tuple[List[str], int, Dict[str, Dict[str, Any]]]:
-        """任务列表与概览的唯一筛选分页入口：先按同一权威核验口径过滤，再分页。
+    ) -> tuple[List[Dict[str, Any]], int, Dict[str, Dict[str, Any]]]:
+        """任务列表与概览的唯一一致性分页入口：单 SQL 快照同时输出筛选、总数、排序与当前页行。
 
-        消除第二套“仅看信封行数判完成”的逻辑；同步排除失败规则补跑子尝试的重复计数，
-        并仅对确实拥有后继链的失败根批量探查，杜绝逐根 N+1。
+        彻底移除“先查 ID 再二次回查整行 + 四次重试抛 RuntimeError”的两段式竞态窗口：
+        - 常规路径（无样本验证排除且无历史补跑子尝试）：单条 SQL CTE (ROW_NUMBER + COUNT + OUTER JOIN)
+          在同一次语句快照中完成筛选、计数、稳定排序与当前页列读取，绝不扫描非本页大字段；
+        - 历史兼容/验证排除路径：单条 SQL 流式读取全部所需列并在同一次游标快照内完成精确过滤与切片，
+          零二次回查、零重试循环；仅对确实需要恢复判定的历史失败根调用批量 _recovered_rows。
         """
         table = self._batch_job_table
-        # 流式遍历候选元数据，按 (created_at DESC, id DESC) 稳定排序；
-        # 仅在命中子集补跑/样本验证线索时反序列化 filters_json，且非失败根不滞留 filters_json 原文，降低内存与 CPU 开销。
-        cursor = session.execute(
-            select(
-                table.c.id,
-                table.c.status,
-                table.c.job_kind,
-                table.c.parent_job_id,
-                table.c.filters_json,
+        state = _safe_text(status).lower()
+        need_legacy_check = (not include_children) or (state in {"completed", "failed", ""})
+        has_legacy_children = self._has_legacy_retry_children(session) if need_legacy_check else False
+
+        if not exclude_validation and not has_legacy_children:
+            sql_conditions: List[Any] = [where_clause]
+            if state:
+                sql_conditions.append(func.lower(table.c.status) == state)
+            filtered = (
+                select(
+                    table.c.id.label("_page_id"),
+                    func.row_number()
+                    .over(order_by=(desc(table.c.created_at), desc(table.c.id)))
+                    .label("_rn"),
+                )
+                .where(and_(*sql_conditions))
+                .cte("consistent_list_page")
             )
+            totals = (
+                select(func.count().label("_total_count"))
+                .select_from(filtered)
+                .cte("consistent_list_total")
+            )
+            page_join_cond = (
+                sa.true()
+                if unpaged
+                else and_(filtered.c._rn > offset, filtered.c._rn <= offset + page_size)
+            )
+            stmt = (
+                select(*columns, totals.c._total_count)
+                .select_from(
+                    totals.outerjoin(filtered, page_join_cond).outerjoin(
+                        table, table.c.id == filtered.c._page_id
+                    )
+                )
+                .order_by(filtered.c._rn.asc())
+            )
+            fetched = session.execute(stmt).mappings().all()
+            total = int(fetched[0]["_total_count"] or 0) if fetched else 0
+            rows = [
+                {k: v for k, v in dict(row).items() if k != "_total_count"}
+                for row in fetched
+                if row.get("id") is not None
+            ]
+            return rows, total, {}
+
+        # 单条 SQL 流式快照读取：包含本次所需的全部列，杜绝选页与回查之间的二次查询窗口。
+        col_names = {col.key for col in columns}
+        extra_cols = [
+            col
+            for col in (table.c.id, table.c.status, table.c.job_kind, table.c.parent_job_id, table.c.filters_json)
+            if col.key not in col_names
+        ]
+        select_cols = [*columns, *extra_cols]
+        cursor = session.execute(
+            select(*select_cols)
             .where(where_clause)
             .order_by(desc(table.c.created_at), desc(table.c.id))
         ).mappings()
-        visible: List[Dict[str, Any]] = []
-        for row in cursor:
+
+        def _row_visible(row: Mapping[str, Any]) -> bool:
             raw_filters = row.get("filters_json")
             maybe_subset = (
                 not include_children
@@ -4142,35 +4210,26 @@ class CustomQCWorkspaceService:
             if maybe_subset or maybe_validation:
                 filters = _safe_json_loads(raw_filters, {}) or {}
                 if not include_children and self._is_subset_retry_child_filters(filters):
-                    continue
+                    return False
                 if exclude_validation and is_sample_validation_batch_job(filters):
-                    continue
-            row_status = _safe_text(row.get("status")).lower()
-            is_failed_root = (
-                row_status == "failed"
-                and not row.get("parent_job_id")
-                and row.get("job_kind") != "parent"
-            )
-            visible.append(
-                {
-                    "id": row["id"],
-                    "status": row["status"],
-                    "job_kind": row.get("job_kind"),
-                    "parent_job_id": row.get("parent_job_id"),
-                    "filters_json": raw_filters if is_failed_root else None,
-                }
-            )
+                    return False
+            return True
 
-        state = _safe_text(status).lower()
         overrides: Dict[str, Dict[str, Any]] = {}
-        if state in {"completed", "failed"}:
-            failed_roots = [
-                row
-                for row in visible
-                if _safe_text(row.get("status")).lower() == "failed"
-                and not row.get("parent_job_id")
-                and row.get("job_kind") != "parent"
-            ]
+        if state in {"completed", "failed"} and has_legacy_children:
+            visible_rows: List[Dict[str, Any]] = []
+            failed_roots: List[Dict[str, Any]] = []
+            for raw_row in cursor:
+                if not _row_visible(raw_row):
+                    continue
+                row_dict = dict(raw_row)
+                visible_rows.append(row_dict)
+                if (
+                    _safe_text(row_dict.get("status")).lower() == "failed"
+                    and not row_dict.get("parent_job_id")
+                    and row_dict.get("job_kind") != "parent"
+                ):
+                    failed_roots.append(row_dict)
             overrides = self._recovered_rows(session, failed_roots)
             recovered_completed = {
                 jid for jid, job in overrides.items() if _safe_text(job.get("status")).lower() == "completed"
@@ -4178,65 +4237,43 @@ class CustomQCWorkspaceService:
             if state == "completed":
                 matched = [
                     row
-                    for row in visible
+                    for row in visible_rows
                     if _safe_text(row.get("status")).lower() == "completed"
                     or row["id"] in recovered_completed
                 ]
             else:
                 matched = [
                     row
-                    for row in visible
+                    for row in visible_rows
                     if _safe_text(row.get("status")).lower() == "failed"
                     and row["id"] not in recovered_completed
                 ]
             total = len(matched)
             selected_rows = matched if unpaged else matched[offset : offset + page_size]
-            return [str(row["id"]) for row in selected_rows], total, overrides
+            return selected_rows, total, overrides
 
-        if state:
-            matched = [row for row in visible if _safe_text(row.get("status")).lower() == state]
-        else:
-            matched = visible
-        total = len(matched)
-        selected_rows = matched if unpaged else matched[offset : offset + page_size]
-        if not state:
-            overrides = self._recovered_rows(session, selected_rows)
-        return [str(row["id"]) for row in selected_rows], total, overrides
-
-    def _hydrated_list_rows_consistent(
-        self,
-        *,
-        selected_ids: Sequence[str],
-        rows: Sequence[Mapping[str, Any]],
-        overrides: Mapping[str, Mapping[str, Any]],
-        expected_status: str,
-        include_children: bool,
-    ) -> bool:
-        """校验分页选出的任务行在二次读回时仍处于同一状态快照，杜绝选页与读行间取消/变更导致的脏页。"""
-        if len(rows) != len(selected_ids):
-            return False
-        for raw_row in rows:
-            jid = str(raw_row.get("id") or "")
-            raw_status = _safe_text(raw_row.get("status")).lower()
-            override = overrides.get(jid)
-            if override is not None and raw_status != "failed":
-                return False
-            effective_status = _safe_text(
-                (override or {}).get("status") or raw_status
-            ).lower()
-            if expected_status and effective_status != expected_status:
-                return False
-            if not include_children:
-                raw_filters = raw_row.get("filters_json")
-                if (
-                    isinstance(raw_filters, str)
-                    and FAILED_RULE_RETRY_FILTER_KEY in raw_filters
-                    and "retry_lineage" in raw_filters
-                ):
-                    parsed = _safe_json_loads(raw_filters, {}) or {}
-                    if self._is_subset_retry_child_filters(parsed):
-                        return False
-        return True
+        # 流式计数并仅保留目标页行（O(page_size) 内存）。
+        selected_rows: List[Dict[str, Any]] = []
+        total = 0
+        for raw_row in cursor:
+            if not _row_visible(raw_row):
+                continue
+            if state and _safe_text(raw_row.get("status")).lower() != state:
+                continue
+            if unpaged or (offset <= total < offset + page_size):
+                selected_rows.append(dict(raw_row))
+            total += 1
+        if not state and has_legacy_children and selected_rows:
+            failed_on_page = [
+                row
+                for row in selected_rows
+                if _safe_text(row.get("status")).lower() == "failed"
+                and not row.get("parent_job_id")
+                and row.get("job_kind") != "parent"
+            ]
+            if failed_on_page:
+                overrides = self._recovered_rows(session, failed_on_page)
+        return selected_rows, total, overrides
 
     def list_batch_job_overviews(
         self,
@@ -4280,6 +4317,7 @@ class CustomQCWorkspaceService:
             table.c.scope,
             table.c.status,
             table.c.job_kind,
+            table.c.parent_job_id,
             table.c.filters_json,
             table.c.created_at,
             table.c.started_at,
@@ -4292,45 +4330,21 @@ class CustomQCWorkspaceService:
             table.c.compliant_records,
         )
         offset = max(page - 1, 0) * page_size
-        expected_status = _safe_text(status).lower()
         session = _session()
         try:
-            rows: List[Mapping[str, Any]] = []
-            total = 0
-            overrides: Dict[str, Dict[str, Any]] = {}
-            max_attempts = 4
-            for attempt in range(max_attempts):
-                selected_ids, total, overrides = self._select_list_page_ids(
-                    session,
-                    where_clause,
-                    status=status,
-                    exclude_validation=exclude_validation,
-                    include_children=include_children,
-                    offset=offset,
-                    page_size=page_size,
-                    unpaged=False,
-                )
-                if not selected_ids:
-                    return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
-                fetched = (
-                    session.execute(select(*columns).where(table.c.id.in_(selected_ids)))
-                    .mappings()
-                    .all()
-                )
-                by_id = {str(row["id"]): row for row in fetched}
-                rows = [by_id[key] for key in selected_ids if key in by_id]
-                if self._hydrated_list_rows_consistent(
-                    selected_ids=selected_ids,
-                    rows=rows,
-                    overrides=overrides,
-                    expected_status=expected_status,
-                    include_children=include_children,
-                ):
-                    break
-                if attempt + 1 < max_attempts:
-                    session.rollback()
-                    continue
-                raise RuntimeError("list_batch_job_overviews_concurrent_transition")
+            rows, total, overrides = self._fetch_consistent_list_page(
+                session,
+                where_clause,
+                columns=columns,
+                status=status,
+                exclude_validation=exclude_validation,
+                include_children=include_children,
+                offset=offset,
+                page_size=page_size,
+                unpaged=False,
+            )
+            if not rows:
+                return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
         finally:
             session.close()
         items: List[Dict[str, Any]] = []
@@ -4443,43 +4457,20 @@ class CustomQCWorkspaceService:
 
             offset = max(page - 1, 0) * page_size
             table = self._batch_job_table
-            expected_status = _safe_text(status).lower()
-            rows: List[Mapping[str, Any]] = []
-            total = 0
-            overrides: Dict[str, Dict[str, Any]] = {}
-            max_attempts = 4
-            for attempt in range(max_attempts):
-                selected_ids, total, overrides = self._select_list_page_ids(
-                    session,
-                    where_clause,
-                    status=status,
-                    exclude_validation=exclude_validation,
-                    include_children=include_children,
-                    offset=offset,
-                    page_size=page_size,
-                    unpaged=enable_runtime_filter,
-                )
-                if not selected_ids:
-                    return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
-                rows_by_id: Dict[str, Any] = {}
-                for chunk_offset in range(0, len(selected_ids), 500):
-                    chunk = selected_ids[chunk_offset : chunk_offset + 500]
-                    for row in session.execute(select(table).where(table.c.id.in_(chunk))).mappings().all():
-                        rows_by_id[str(row["id"])] = row
-                rows = [rows_by_id[key] for key in selected_ids if key in rows_by_id]
-                if self._hydrated_list_rows_consistent(
-                    selected_ids=selected_ids,
-                    rows=rows,
-                    overrides=overrides,
-                    expected_status=expected_status,
-                    include_children=include_children,
-                ):
-                    break
-                if attempt + 1 < max_attempts:
-                    session.rollback()
-                    continue
-                raise RuntimeError("list_batch_jobs_concurrent_transition")
-            # 本页全部失败根已由 _select_list_page_ids 批量探查完后继链，传入 prefetched={} 避免逐行重复发 SQL。
+            rows, total, overrides = self._fetch_consistent_list_page(
+                session,
+                where_clause,
+                columns=tuple(table.c),
+                status=status,
+                exclude_validation=exclude_validation,
+                include_children=include_children,
+                offset=offset,
+                page_size=page_size,
+                unpaged=enable_runtime_filter,
+            )
+            if not rows:
+                return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
+            # 本页全部失败根已由 _fetch_consistent_list_page 批量探查完后继链，传入 prefetched={} 避免逐行重复发 SQL。
             filtered_items = [
                 overrides.get(row["id"])
                 or self._current_delivery(session, row, include_items=False, prefetched={})

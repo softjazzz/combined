@@ -196,6 +196,21 @@ class BatchConsumer:
         envelope: BatchDispatchEnvelope,
         dispatch: Any,
     ) -> ConsumerDecision | None:
+        if getattr(dispatch, "recovery_reason_code", None) == "retry_successor_created":
+            verifier = getattr(self._repository, "verify_legacy_retry_successor", None)
+            if verifier is None:
+                raise DispatchPersistenceError("legacy_retry_successor_unverifiable")
+            ok, reason = verifier(envelope.job_id, envelope.generation)
+            if ok:
+                await delivery.ack()
+                return ConsumerDecision.ACK_RECOVERY_REGISTERED
+            logger.warning(
+                "历史补跑后继核验失败，拒绝盲目确认: job_id=%s generation=%s reason=%s",
+                envelope.job_id,
+                envelope.generation,
+                reason,
+            )
+            raise DispatchPersistenceError(f"legacy_retry_successor_invalid:{reason}")
         recovery_kind = str(getattr(dispatch, "recovery_kind", "") or "")
         if recovery_kind in _ACKABLE_RECOVERY_KINDS:
             await delivery.ack()

@@ -26,6 +26,9 @@ from .outbox import (
 
 
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_LEGACY_SUCCESSOR_RECOVERY_KINDS = frozenset(
+    {"failed_scope", "unprocessed_records", "unstarted"}
+)
 
 
 class QCDispatchSchemaUnavailable(RuntimeError):
@@ -176,6 +179,121 @@ class QCDispatchRepository:
             return active.execute(
                 select(self.job_table.c.status).where(self.job_table.c.id == job_id)
             ).scalar_one_or_none()
+        finally:
+            if own:
+                active.close()
+
+    def verify_legacy_retry_successor(
+        self,
+        job_id: str,
+        generation: int,
+        *,
+        session: Session | None = None,
+    ) -> tuple[bool, str]:
+        """只读核验历史 retry_successor_created 调度记录与后继任务的完整性、归属与 generation。
+
+        仅当旧任务确为 failed、generation 一致、recovery_kind 属于历史后继类型、后继任务与
+        MQ 调度记录均已持久化且归属/谱系不矛盾时返回 (True, "ok")；否则返回受控诊断码，
+        杜绝盲目 ACK 或覆盖写入死信。
+        """
+        if type(generation) is not int or generation <= 0:
+            return False, "invalid_generation"
+        own = session is None
+        active = session or self._session_factory()
+        try:
+            dispatch = self.get_dispatch(job_id, session=active)
+            if dispatch is None or dispatch.mode != "rabbitmq":
+                return False, "dispatch_missing_or_wrong_mode"
+            if int(dispatch.generation or 0) != generation:
+                return False, "generation_mismatch"
+            if dispatch.status != "failed":
+                return False, "dispatch_not_failed"
+            if dispatch.recovery_reason_code != "retry_successor_created":
+                return False, "not_legacy_successor_recovery"
+            if dispatch.recovery_kind not in _LEGACY_SUCCESSOR_RECOVERY_KINDS:
+                return False, "invalid_recovery_kind"
+
+            raw_scope = dispatch.recovery_scope_json
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                return False, "invalid_recovery_scope"
+            try:
+                scope = json.loads(raw_scope)
+            except (TypeError, ValueError):
+                return False, "invalid_recovery_scope"
+            if not isinstance(scope, Mapping):
+                return False, "invalid_recovery_scope"
+            retry_job_id = str(scope.get("retry_job_id") or "").strip()
+            if not retry_job_id:
+                return False, "invalid_recovery_scope"
+            if retry_job_id == job_id:
+                return False, "self_referencing_successor"
+
+            src_job = active.execute(
+                select(self.job_table).where(self.job_table.c.id == job_id)
+            ).mappings().first()
+            if src_job is None:
+                return False, "source_job_missing"
+            if str(src_job.get("status") or "").strip().lower() != "failed":
+                return False, "source_job_not_failed"
+
+            succ_job = active.execute(
+                select(self.job_table).where(self.job_table.c.id == retry_job_id)
+            ).mappings().first()
+            if succ_job is None:
+                return False, "successor_job_missing"
+
+            succ_dispatch = self.get_dispatch(retry_job_id, session=active)
+            if (
+                succ_dispatch is None
+                or succ_dispatch.mode != "rabbitmq"
+                or int(succ_dispatch.generation or 0) <= 0
+            ):
+                return False, "successor_dispatch_missing"
+
+            if "created_by" in self.job_table.c:
+                src_owner = str(src_job.get("created_by") or "").strip()
+                succ_owner = str(succ_job.get("created_by") or "").strip()
+                if (src_owner or succ_owner) and src_owner != succ_owner:
+                    return False, "successor_owner_mismatch"
+
+            if "filters_json" in self.job_table.c:
+                try:
+                    src_filters = json.loads(src_job.get("filters_json") or "{}")
+                    succ_filters = json.loads(succ_job.get("filters_json") or "{}")
+                except (TypeError, ValueError):
+                    return False, "successor_filters_invalid"
+                if not isinstance(src_filters, Mapping) or not isinstance(succ_filters, Mapping):
+                    return False, "successor_filters_invalid"
+                src_rsk = str(src_filters.get("rule_set_key") or "").strip()
+                succ_rsk = str(succ_filters.get("rule_set_key") or "").strip()
+                if src_rsk and succ_rsk and src_rsk != succ_rsk:
+                    return False, "successor_rule_set_mismatch"
+                lineage = succ_filters.get("retry_lineage")
+                if isinstance(lineage, Mapping):
+                    lineage_source = str(lineage.get("source_job_id") or "").strip()
+                    lineage_root = str(lineage.get("root_job_id") or "").strip()
+                    if (
+                        (lineage_source and lineage_source != job_id)
+                        and (not lineage_root or lineage_root != job_id)
+                    ):
+                        return False, "successor_lineage_mismatch"
+                src_refs = src_filters.get("record_refs")
+                succ_refs = succ_filters.get("record_refs")
+                if isinstance(src_refs, list) and isinstance(succ_refs, list):
+                    src_insts = {
+                        str(r.get("institute_id") or "").strip()
+                        for r in src_refs
+                        if isinstance(r, Mapping) and str(r.get("institute_id") or "").strip()
+                    }
+                    succ_insts = {
+                        str(r.get("institute_id") or "").strip()
+                        for r in succ_refs
+                        if isinstance(r, Mapping) and str(r.get("institute_id") or "").strip()
+                    }
+                    if src_insts and succ_insts and not succ_insts.issubset(src_insts):
+                        return False, "successor_institute_mismatch"
+
+            return True, "ok"
         finally:
             if own:
                 active.close()
