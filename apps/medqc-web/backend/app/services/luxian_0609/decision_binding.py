@@ -229,11 +229,10 @@ def bind_and_reduce_luxian_0609_rule_decisions(
         for rule_id in expected_rule_ids
     )
 
-    from ..automatic_material_scope import guard_decision
+    from ..automatic_material_scope import guard_bound_rule_decision
     from ..material_review import material_review_active
-    from .applicability_receipt import guard_not_applicable_sources
 
-    # 同一批只建一次索引。不适用与其他结果共用实际绑定的观察，不重扫来源。
+    # 同一批只建一次索引，并经唯一来源护栏核验一次，不跨模块重复判断。
     observations = {item.source_key: item for item in snapshot.observations}
     contracts = {item.rule_id: item for item in load_luxian_0609_rule_contracts()}
     reduced: list[ReducedRuleDecision] = []
@@ -264,18 +263,19 @@ def bind_and_reduce_luxian_0609_rule_decisions(
         else:
             consumed_keys = frozenset(bound_refs.values())
             selected = tuple(observations[key] for key in consumed_keys if key in observations)
-            if decision.applicability is ApplicabilityState.NOT_APPLICABLE:
-                bound = guard_not_applicable_sources(
-                    decision, snapshot=snapshot, materials=evidence_materials,
-                    source_keys=consumed_keys, selected=selected,
-                )
-            else:
-                keys = consumed_keys
-                if not keys and not material_review_active():
-                    keys = _allowed_source_keys(decision.rule_id)
-                bound = guard_decision(
-                    decision, keys, materials=evidence_materials, consumed_observations=selected,
-                )
+            fallback_keys = (
+                _allowed_source_keys(decision.rule_id)
+                if not consumed_keys and not material_review_active()
+                else frozenset()
+            )
+            bound = guard_bound_rule_decision(
+                decision,
+                snapshot=snapshot,
+                materials=evidence_materials,
+                source_keys=consumed_keys,
+                selected=selected,
+                fallback_source_keys=fallback_keys,
+            )
         try:
             reduced.append(reduce_luxian_0609_rule_decision(bound))
         except (TypeError, ValueError):

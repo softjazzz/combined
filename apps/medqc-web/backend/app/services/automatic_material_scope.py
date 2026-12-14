@@ -181,33 +181,105 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
     return "source_empty" if all(item.query_state.value == "empty" for item in observations) else "source_unavailable"
 
 
+def _query_health_failure_reason(observations, *, check_unavailable: bool, unavailable_before_truncated: bool = False):
+    """统一读取健康状态判定：查询异常、不可用与截断只在一处定义。"""
+    if any(item.query_state.value == "error" for item in observations):
+        return "source_query_error"
+    has_unavail = check_unavailable and any(item.query_state.value == "unavailable" for item in observations)
+    if unavailable_before_truncated and has_unavail:
+        return "source_unavailable"
+    if any(item.completeness.value == "truncated" for item in observations):
+        return "source_truncated"
+    return "source_unavailable" if has_unavail else None
+
+
+def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys, selected):
+    """不适用判定的来源护栏：新任务按正向事实判断，零行保留为本次未见；旧入口兼容原协议。"""
+    from .luxian_0609 import source_registry
+    from .luxian_0609.applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+    from .luxian_0609.evidence_snapshot import SourceCompleteness
+    from .luxian_0609.fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
+    from .luxian_0609.source_manifest import QueryStatus
+    from .material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES
+
+    reason = (
+        "source_query_error" if any(item.query_state is QueryStatus.ERROR for item in selected)
+        else "source_readiness_unproven" if not source_keys or len(selected) != len(source_keys)
+        else _query_health_failure_reason(selected, check_unavailable=True, unavailable_before_truncated=True)
+    )
+    if reason is None and any(item.completeness is not SourceCompleteness.COMPLETE for item in selected):
+        reason = "source_readiness_unproven"
+    elif reason is None and decision.affirmative_applicability:
+        refs = set(decision.fact_refs)
+        affirmed = {
+            fact.source_key for fact in snapshot.facts
+            if fact.fact_id in refs and fact.assertion is Assertion.AFFIRMED
+            and fact.trigger_scope is TriggerScope.CURRENT_VISIT
+            and fact.current_visit_relevance is CurrentVisitRelevance.RELEVANT
+            and fact.event_status not in {EventStatus.CANCELLED, EventStatus.PLANNED}
+        }
+        controlled = affirmed.intersection(source_registry.resolve_luxian_0609_controlled_fact_source_keys((decision.rule_id,)))
+        if not (refs & set(snapshot.document_refs) or affirmed) or any(
+            item.query_state is not QueryStatus.AVAILABLE or (
+                item.source_key not in controlled and (
+                    materials is None or not materials.has_source(item.source_key)
+                    or ((scope := bound_scope(item.source_key, materials)) is not None
+                        and scope.get("status") not in AFFIRMATIVE_SCOPE_STATES)
+                )
+            )
+            for item in selected
+        ):
+            reason = "source_readiness_unproven"
+    elif reason is None and material_review_active() and decision.rule_id in TRIGGER_SOURCES and decision.reason_code == "trigger_absent_complete":
+        sources = TRIGGER_SOURCES[decision.rule_id]
+        if any(
+            item.record_count and item.source_key in sources
+            and ((scope := bound_scope(item.source_key, materials)) is None or scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
+            for item in selected
+        ):
+            return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
+        reason = "source_unavailable" if any(item.record_count and item.source_key in sources for item in selected) else "source_empty"
+    elif reason is None and material_review_active():
+        reason = "source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected) else "source_readiness_unproven"
+    elif reason is None and decision.rule_id not in EVENT_LEDGER_RULES and any(
+        (scope := bound_scope(key, materials)) is not None
+        and (scope.get("can_judge_clinical_absence") is not True or scope.get("status") not in {*AFFIRMATIVE_SCOPE_STATES, "empty"})
+        for key in source_keys
+    ):
+        reason = "source_readiness_unproven"
+    if reason is None:
+        return decision
+    origin = decision.guard_origin_reason_code or (
+        decision.reason_code if reason == _UNPROVEN and decision.reason_code != _UNPROVEN else ""
+    )
+    return downgrade_source_decision(decision, reason, version="applicability-source-guard-v1", origin=origin)
+
+
 def guard_decision(decision, source_keys, *, consumed_observations=(), materials=None):
     """新任务只检查绑定的读取结果与缺失指控，不查询同步完整性。"""
     from .luxian_0609.decision_model import ApplicabilityState, EvidenceState
 
-    if (decision.applicability is ApplicabilityState.ERROR
-            or decision.evidence_state is EvidenceState.TECHNICAL_ERROR):
+    if decision.applicability is ApplicabilityState.ERROR or decision.evidence_state is EvidenceState.TECHNICAL_ERROR:
         return decision
-
-    observed = uses_observed_material(decision.rule_id)
-    active = material_review_active()
+    observed, active = uses_observed_material(decision.rule_id), material_review_active()
     gap = decision.evidence_state in {EvidenceState.DATA_GAP, EvidenceState.CONFLICT}
-    reason = None
-    if any(item.query_state.value == "error" for item in consumed_observations):
-        reason = "source_query_error"
-    elif any(item.completeness.value == "truncated" for item in consumed_observations):
-        reason = "source_truncated"
-    elif gap and not observed and any(item.query_state.value == "unavailable" for item in consumed_observations):
-        reason = "source_unavailable"
-
+    reason = _query_health_failure_reason(consumed_observations, check_unavailable=bool(gap and not observed))
     if not active and not observed:
         reason = _legacy_source_reason(decision, source_keys, materials, reason)
     elif not reason and active:
         reason = _material_source_reason(decision, observed, gap, consumed_observations, materials, source_keys)
-
     if not reason or decision.reason_code == reason:
         return decision
-    return downgrade_source_decision(
-        decision, reason, version="cdm-auto-scope-v1",
-        origin=decision.reason_code if reason == _UNPROVEN else "",
-    )
+    return downgrade_source_decision(decision, reason, version="cdm-auto-scope-v1", origin=decision.reason_code if reason == _UNPROVEN else "")
+
+
+def guard_bound_rule_decision(decision, *, snapshot, materials, source_keys, selected, fallback_source_keys=()):
+    """唯一来源护栏入口：所有已绑定裁决只经过此处一次来源核验，不跨模块重复判断。"""
+    from .luxian_0609 import applicability_receipt
+    from .luxian_0609.decision_model import ApplicabilityState
+
+    if decision.applicability is ApplicabilityState.NOT_APPLICABLE:
+        return applicability_receipt.guard_not_applicable_sources(
+            decision, snapshot=snapshot, materials=materials, source_keys=source_keys, selected=selected,
+        )
+    return guard_decision(decision, source_keys or fallback_source_keys, materials=materials, consumed_observations=selected)

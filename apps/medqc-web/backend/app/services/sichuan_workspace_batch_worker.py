@@ -398,93 +398,6 @@ def _should_postprocess_formal_qc_results(
     )
 
 
-def _has_meaningful_first_course_text_for_batch(*, eval_item: Dict[str, Any], record: Dict[str, Any]) -> bool:
-    def _meaningful(text: Any) -> bool:
-        normalized = "".join(str(text or "").split())
-        return bool(normalized and normalized not in {"首次病程记录", "首次病程"} and len(normalized) >= 20)
-
-    metadata = eval_item.get("metadata") if isinstance(eval_item.get("metadata"), dict) else {}
-    timeline = metadata.get("programmatic_timeline") if isinstance(metadata, dict) else None
-    if isinstance(timeline, dict):
-        docs = timeline.get("documents")
-        if isinstance(docs, dict):
-            first_courses = [item for item in list(docs.get("first_course_record") or []) if isinstance(item, dict)]
-            if not first_courses:
-                return False
-            return any(
-                _meaningful(
-                    "\n".join(
-                        str(item.get(key) or "").strip()
-                        for key in (
-                            "case_characteristic",
-                            "content",
-                            "raw_text",
-                            "content_preview",
-                        )
-                        if str(item.get(key) or "").strip()
-                    )
-                )
-                for item in first_courses
-            )
-
-    medical_text = str(record.get("medical_text") or "")
-    for marker in ("首次病程记录", "首次病程"):
-        start = 0
-        while True:
-            position = medical_text.find(marker, start)
-            if position < 0:
-                break
-            window = medical_text[position: position + 600]
-            cleaned = re.sub(r"(首次病程记录|首次病程|记录时间|提交时间|正文|文书类型|文书编号|[:：\s\d\-T]+)", "", window)
-            if _meaningful(cleaned):
-                return True
-            start = position + len(marker)
-    return False
-
-
-def _guard_luxian_copy_result_for_batch(
-    *,
-    rule_id: str,
-    eval_item: Dict[str, Any],
-    record: Dict[str, Any],
-) -> Dict[str, Any]:
-    normalized_rule_id = str(rule_id or eval_item.get("rule_id") or eval_item.get("rule_code") or "").strip().upper()
-    if normalized_rule_id != "LX0609-12-01-01":
-        return eval_item
-    display_facts = eval_item.get("customer_display_facts")
-    if (
-        isinstance(display_facts, dict)
-        and display_facts.get("failure_kind")
-        == "admission_first_course_copy_detected"
-    ):
-        return eval_item
-    if _has_meaningful_first_course_text_for_batch(eval_item=eval_item, record=record):
-        return eval_item
-    guarded = dict(eval_item)
-    metadata = dict(guarded.get("metadata") or {})
-    metadata.update(
-        {
-            "executor_type": "program",
-            "copy_rule_priority_guard": "first_course_missing",
-            "data_gap_reason": "首次病程记录缺失或正文为空，无法进行复制病历比对",
-        }
-    )
-    guarded.update(
-        {
-            "rule_id": normalized_rule_id,
-            "rule_code": normalized_rule_id,
-            "status": "data_gap",
-            "is_compliant": False,
-            "findings": "首次病程记录缺失或正文为空，无法判断是否存在复制病历内容。",
-            "evidence": "数据缺口：首次病程记录正文为空；复制病历比对未执行。",
-            "suggestion": "请先补齐首次病程记录正文，再复核是否与入院记录或其他病程存在复制。",
-            "confidence": max(float(guarded.get("confidence") or 0.0), 0.9),
-            "metadata": metadata,
-        }
-    )
-    return guarded
-
-
 def _build_result_aggregation(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     clusters: Dict[str, Dict[str, Any]] = {}
     rule_counter: Dict[str, int] = {}
@@ -3131,12 +3044,6 @@ async def _run_batch_attempt(
                                 }
                         else:
                             continue
-                    if not use_luxian_customer_results:
-                        eval_item = _guard_luxian_copy_result_for_batch(
-                            rule_id=normalized_rule_id,
-                            eval_item=eval_item,
-                            record=record,
-                        )
 
                     raw_status = str(
                         eval_item.get("status")

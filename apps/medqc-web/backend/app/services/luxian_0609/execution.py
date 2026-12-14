@@ -151,8 +151,11 @@ def _published_family_results(*, outcome, snapshot, materials, wrapper_rules, ty
     published = aggregate_luxian_0609_orchestrated_results(
         orchestrated={"results": []}, context=context, visit_id="", model_name="", evidence_payload=None,
     )
-    return [row for row in published["results"]
-            if row.get("status") not in {"technical_error", "uncertain"}]
+    rows = [
+        row for row in published["results"]
+        if row.get("status") not in {"technical_error", "uncertain"}
+    ]
+    return reduced, rows
 
 
 @dataclass
@@ -518,6 +521,8 @@ async def prepare_luxian_0609_execution(
             surgery_mdt=execute_luxian_0609_native_mdt_rule,
             extended_document=execute_luxian_0609_native_extended_document_rules,
         )
+    published_reduced_by_rule_id: dict[str, ReducedRuleDecision] = {}
+    published_reduced_duplicate = False
     if unified_engine_enabled and evidence_snapshot is not None and package_plan.native_executor_batches:
         # 按固定顺序稳定排序，未登记的族仍交给引擎报告合同错误。
         order = {key: index for index, key in enumerate(LEGACY_NATIVE_EXECUTION_ORDER)}
@@ -531,14 +536,20 @@ async def prepare_luxian_0609_execution(
                 if getattr(settings, "LUXIAN_0609_MAINLINE_RULE_DECISION_ENABLED", False) else None)
 
         def publish_family(outcome):
+            nonlocal published_reduced_duplicate
             if sink is not None and not is_cancelled():
-                rows = _published_family_results(
+                family_reduced, rows = _published_family_results(
                     outcome=outcome, snapshot=evidence_snapshot, materials=evidence_materials,
                     wrapper_rules=wrapper_rules, typed_rule_ids=typed_decision_rule_ids,
                     delivery_mode=(CANONICAL_RESULT_DELIVERY_MODE
                         if getattr(settings, "LUXIAN_0609_MAINLINE_RULE_DECISION_ENABLED", False)
                         else "legacy_compatible"),
                 )
+                for item in family_reduced:
+                    if item.rule_id in published_reduced_by_rule_id:
+                        published_reduced_duplicate = True
+                    else:
+                        published_reduced_by_rule_id[item.rule_id] = item
                 if rows:
                     sink(outcome.executor_key, rows)
 
@@ -639,12 +650,27 @@ async def prepare_luxian_0609_execution(
                 decisions_by_rule_id[rule_id]
                 for rule_id in typed_decision_rule_ids
             ]
-        reduced_decisions = bind_and_reduce_luxian_0609_rule_decisions(
-            decisions=tuple(native_rule_decisions),
-            expected_rule_ids=typed_decision_rule_ids,
-            snapshot=evidence_snapshot,
-            evidence_materials=evidence_materials,
+        can_reuse_published_reduced = (
+            unified_engine_used
+            and bool(published_reduced_by_rule_id)
+            and not published_reduced_duplicate
+            and len(decisions_by_rule_id) == len(native_rule_decisions)
+            and set(decisions_by_rule_id) == set(typed_decision_rule_ids)
+            and set(published_reduced_by_rule_id) == set(typed_decision_rule_ids)
         )
+        if can_reuse_published_reduced:
+            # 实时旁路已用同一快照与材料仓完成绑定归约，终盘直接复用，避免二次绑定和二次门控。
+            reduced_decisions = tuple(
+                published_reduced_by_rule_id[rule_id]
+                for rule_id in typed_decision_rule_ids
+            )
+        else:
+            reduced_decisions = bind_and_reduce_luxian_0609_rule_decisions(
+                decisions=tuple(native_rule_decisions),
+                expected_rule_ids=typed_decision_rule_ids,
+                snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+            )
         native_results = [
             item
             for item in native_results
