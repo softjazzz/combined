@@ -512,3 +512,168 @@ def test_custom_qc_router_enforces_unified_role_projection_and_demo_export_block
     with pytest.raises(HTTPException) as exc_info:
         custom_qc._reject_restricted_demo_account(demo_admin, "演示账号禁止导出批量质控结果")
     assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_custom_qc_workspace_batch_routes_protect_demo_and_doctor_no_phi_or_tokens(monkeypatch):
+    """阶段一第二轮：custom_qc 批量任务路由对受限演示账号剥离原始三坐标/filters/provenance/tokens，医生 403，跨院 403。"""
+    import httpx
+    from fastapi import FastAPI
+    from app.routers import custom_qc as cq
+    from app.services import saved_result_access
+    from app.services.custom_qc_workspace_service import WorkspaceBatchJobListResult
+    from app.services.luxian_0609_rule_catalog import LUXIAN_0609_RULE_SET_KEY
+
+    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _actor: None)
+
+    def _lx_job(inst: str = "H1") -> dict:
+        return {
+            "id": f"job-lx-{inst}",
+            "draft_id": "sichuan-rule-library",
+            "rule_code": "LX0609",
+            "rule_name": "泸县质控",
+            "scene": "running",
+            "scope": "running",
+            "status": "completed",
+            "created_by": "owner",
+            "total_records": 1,
+            "success_count": 1,
+            "failed_count": 0,
+            "total_tokens": 999,
+            "record_ids": ["V-SECRET-1"],
+            "filters": {
+                "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                "rule_set_version": "2026-06-09",
+                "rule_ids": ["LX0609-01-02-01"],
+                "selected_rule_ids": ["LX0609-01-02-01"],
+                "record_refs": [{"institute_id": inst, "patient_id": "P-SECRET-99", "visit_id": "V-SECRET-1"}],
+                "record_evaluation_snapshot": [
+                    {"institute_id": inst, "patient_id": "P-SECRET-99", "visit_id": "V-SECRET-1"}
+                ],
+                "clinical_source": {"url": "postgresql://reader@secret.invalid/db"},
+            },
+            "summary": {
+                "execution_status": "completed",
+                "total_tokens": 999,
+                "material_provenance": {"key": {"material_fingerprint": "abc"}},
+            },
+            "items": [
+                {
+                    "institute_id": inst,
+                    "patient_id": "P-SECRET-99",
+                    "visit_id": "V-SECRET-1",
+                    "rule_id": "LX0609-01-02-01",
+                    "rule_code": "LX0609-01-02-01",
+                    "rule_name": "首次病程记录",
+                    "status": "non_compliant",
+                    "is_confirmed_issue": True,
+                    "findings": "首次病程记录超时",
+                    "conclusion": "首次病程记录超时",
+                    "suggestion": "请及时补记",
+                    "total_tokens": 999,
+                },
+                {
+                    "institute_id": inst,
+                    "patient_id": "P-SECRET-99",
+                    "visit_id": "V-SECRET-1",
+                    "rule_id": "LX0609-06-01-03",
+                    "rule_code": "LX0609-06-01-03",
+                    "rule_name": "检查报告",
+                    "status": "data_gap",
+                    "findings": "缺检查表",
+                },
+            ],
+            "failed_records": [],
+        }
+
+    def _custom_job(inst: str = "H1") -> dict:
+        return {
+            "id": f"job-cust-{inst}",
+            "draft_id": "draft-1",
+            "rule_code": "CUST-01",
+            "rule_name": "自定义规则",
+            "scene": "final",
+            "scope": "final",
+            "status": "completed",
+            "created_by": "owner",
+            "total_records": 1,
+            "total_tokens": 888,
+            "record_ids": ["V-CUST-1"],
+            "filters": {
+                "record_refs": [{"institute_id": inst, "patient_id": "P-CUST-77", "visit_id": "V-CUST-1"}],
+            },
+            "summary": {"total_tokens": 888, "material_provenance": {"k": "v"}},
+            "items": [
+                {
+                    "institute_id": inst,
+                    "patient_id": "P-CUST-77",
+                    "visit_id": "V-CUST-1",
+                    "rule_id": "CUST-01",
+                    "status": "non_compliant",
+                    "findings": "自定义缺陷",
+                    "total_tokens": 888,
+                }
+            ],
+            "failed_records": [],
+        }
+
+    jobs_map = {
+        "job-lx-H1": _lx_job("H1"),
+        "job-lx-H2": _lx_job("H2"),
+        "job-cust-H1": _custom_job("H1"),
+    }
+
+    class _FakeWorkspace:
+        def get_batch_job(self, *, job_id: str, created_by: str):
+            return deepcopy(jobs_map.get(job_id))
+
+        def list_batch_jobs(self, **kwargs):
+            inst = kwargs.get("institute_id")
+            items = [
+                deepcopy(v)
+                for v in jobs_map.values()
+                if not inst or v["filters"]["record_refs"][0]["institute_id"] == inst
+            ]
+            return WorkspaceBatchJobListResult(items=items, total=len(items), page=1, page_size=10)
+
+    app = FastAPI()
+    app.include_router(cq.router)
+    active_user: dict = {"id": "owner", "role": "doctor", "roles": ["doctor"], "institute_id": "H1"}
+    app.dependency_overrides[cq.get_current_user] = lambda: active_user
+    app.dependency_overrides[cq.get_workspace_service] = lambda: _FakeWorkspace()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://local",
+    ) as client:
+        # 1. 普通医生仍 403
+        r_doc = await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1")
+        assert r_doc.status_code == 403
+
+        # 2. 受限演示管理员：本院 LX0609 与自定义任务详情/列表均不含 PHI、filters、provenance、tokens
+        active_user.update(role="admin", roles=["admin"], is_demo_account=True, institute_id="H1")
+        for path in (
+            f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1",
+            f"{cq.router.prefix}/workspace/batch-jobs/job-cust-H1",
+            f"{cq.router.prefix}/workspace/batch-jobs",
+        ):
+            resp = await client.get(path)
+            assert resp.status_code == 200
+            for forbidden in (
+                "patient_id",
+                "P-SECRET-99",
+                "P-CUST-77",
+                "V-SECRET-1",
+                "V-CUST-1",
+                "material_provenance",
+                "total_tokens",
+                "clinical_source",
+                "record_evaluation_snapshot",
+                "data_gap",
+            ):
+                assert forbidden not in resp.text, f"{forbidden} leaked in {path}"
+
+        # 3. 跨院仍 403，取消/导出仍 403
+        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2")).status_code == 403
+        assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/cancel")).status_code == 403
+        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/export")).status_code == 403

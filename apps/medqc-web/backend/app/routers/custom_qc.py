@@ -274,15 +274,49 @@ def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
     return is_restricted_demo_account(current_user)
 
 
+def _is_luxian_0609_workspace_job(job: Mapping[str, Any]) -> bool:
+    filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
+    summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
+    candidates = {
+        str(filters.get("rule_set_key") or "").strip(),
+        str(filters.get("rule_set_id") or "").strip(),
+        str(summary.get("rule_set_key") or "").strip(),
+        str(summary.get("rule_set_id") or "").strip(),
+        str(job.get("rule_set_key") or "").strip(),
+        str(job.get("rule_set_id") or "").strip(),
+        str(job.get("rule_code") or "").strip(),
+    }
+    return LUXIAN_0609_RULE_SET_KEY in candidates
+
+
 def _project_workspace_job_for_viewer(
     job: Dict[str, Any], current_user: Optional[Dict[str, Any]]
 ) -> Dict[str, Any]:
+    from ..services.custom_qc_workspace_service import (
+        LX0609_CUSTOMER_RESULT_CONTRACT_ERROR,
+        customer_safe_projection_key,
+        project_customer_safe_batch_job,
+    )
     from ..services.qc_workspace.result_role_projection import (
         is_restricted_result_viewer,
         project_saved_result,
     )
 
-    return project_saved_result(job, restricted=is_restricted_result_viewer(current_user))
+    restricted = is_restricted_result_viewer(current_user)
+    projected_job = job
+    if restricted and _is_luxian_0609_workspace_job(job):
+        try:
+            projected_job = project_customer_safe_batch_job(
+                job, hmac_key=customer_safe_projection_key()
+            )
+        except ValueError as exc:
+            if str(exc) != LX0609_CUSTOMER_RESULT_CONTRACT_ERROR:
+                raise
+            raise HTTPException(
+                status_code=409,
+                detail="历史质控结果交付合同不完整，无法安全展示",
+            ) from exc
+    return project_saved_result(projected_job, restricted=restricted)
 
 
 def _reject_restricted_demo_account(

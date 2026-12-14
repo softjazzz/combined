@@ -54,6 +54,16 @@ _DIAGNOSTICS = (
     "debug", "error", "error_message", "execution_error", "review_report",
     "automatic_failed_rule_retry", "failed_rule_retry_material_failure",
     "material_failure", "semantic_extraction_failures",
+    "material_provenance", "_storage_compaction", "_verified_retry_ids", "_interrupted_retry_id",
+    "total_tokens", "tokens_total", "prompt_tokens", "completion_tokens",
+    "token_usage", "token_profile", "performance_results",
+    "filters", "record_ids", "record_refs", "record_evaluation_snapshot",
+    "clinical_source", "lx0609_task_runtime", "lx0609_task_settings",
+    "lx0609_reference_catalogs", "created_by",
+)
+_RESTRICTED_ITEM_PRIVATE_KEYS = (
+    "patient_id", "patient_name", "visit_id", "institute_id",
+    "record_key", "case_identity", "case_material_fingerprint", "applicability_receipt",
 )
 _RECORD_DETAILS = (
     "failed_rules", "failed_rule_ids", "missing_rule_ids",
@@ -134,6 +144,8 @@ def _project_rows(container: dict, key: str, restricted: bool) -> None:
         item = project_saved_item_for_role(row, role="doctor" if restricted else "admin")
         if restricted:
             _strip_diagnostics(item)
+            for private_key in _RESTRICTED_ITEM_PRIVATE_KEYS:
+                item.pop(private_key, None)
         projected.append(item)
     container[key] = projected
 

@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -60,6 +61,7 @@ from ..services.sys_governance import (
 )
 
 router = APIRouter(prefix="/api/v1/qc/analytics", tags=["qc-analytics"])
+logger = logging.getLogger(__name__)
 
 _SUPER_ADMIN_ROLES = {"sync_admin", "super_admin"}
 _DEMO_FULL_RESULT_ROLES = {"sync_admin", "super_admin", "developer"}
@@ -249,9 +251,15 @@ def _authorize_batch_job_access(
             ).resolve_effective_batch_job_lineage(session, root_job_id)
             if eff_status:
                 job_payload["status"] = eff_status
-            allowed_job_ids = verified_lineage
+            allowed_job_ids = verified_lineage or (root_job_id,)
         except Exception:
-            pass
+            # 派生链核验异常时必须失败闭合，仅限定根尝试本身，绝不放宽为 None。
+            logger.warning(
+                "分析接口解析失败根任务派生链异常，失败闭合仅保留根尝试: root_job_id=%s",
+                root_job_id,
+                exc_info=True,
+            )
+            allowed_job_ids = (root_job_id,)
 
     institute_filter = None if is_super_admin else _resolve_strict_institute_scope(current_user)
     return {

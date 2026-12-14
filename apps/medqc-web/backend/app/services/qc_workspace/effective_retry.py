@@ -20,6 +20,54 @@ def _pair(entry):
     return CaseRef.from_mapping(entry), rule_id_from_mapping(entry)
 
 
+def _require_mapping(value, reason_code: str) -> Mapping:
+    if not isinstance(value, Mapping):
+        raise SafeExecutionError(reason_code)
+    return value
+
+
+def _optional_mapping(value, reason_code: str) -> Mapping:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise SafeExecutionError(reason_code)
+    return value
+
+
+def _require_list(value, reason_code: str) -> list:
+    if not isinstance(value, list):
+        raise SafeExecutionError(reason_code)
+    return value
+
+
+def _optional_str(value, reason_code: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise SafeExecutionError(reason_code)
+    return value
+
+
+def unrecovered_case_refs_for_delivery(job) -> set[CaseRef]:
+    """根据当前权威有效交付返回仍未恢复的病例集合。
+
+    物理状态为 failed 的根任务，只有当前有效交付确认某病例已不在 failed_records 中，
+    才允许采信该病例对应的根 Canonical Envelope；不再以是否写入 retry_result_error 推断。
+    """
+    if not isinstance(job, Mapping):
+        return set()
+    raw_failures = job.get("failed_records")
+    if not isinstance(raw_failures, list):
+        return set()
+    refs: set[CaseRef] = set()
+    for row in raw_failures:
+        if isinstance(row, Mapping):
+            ref = CaseRef.from_mapping(row)
+            if all(ref):
+                refs.add(ref)
+    return refs
+
+
 def frozen_rule_versions(rule_ids):
     from ..luxian_0609_rule_catalog import load_luxian_0609_rules
 
@@ -28,12 +76,17 @@ def frozen_rule_versions(rule_ids):
 
 
 def _frozen_versions_map(job) -> dict[str, str]:
-    raw = (job.get("summary") or {}).get("frozen_rule_versions")
-    if not isinstance(raw, Mapping):
+    summary = _optional_mapping(job.get("summary"), "retry_result_scope_mismatch")
+    raw = summary.get("frozen_rule_versions")
+    if raw is None:
         return {}
+    if not isinstance(raw, Mapping):
+        raise SafeExecutionError("retry_result_scope_mismatch")
     result: dict[str, str] = {}
     for key, value in raw.items():
-        rule_id = str(key or "").strip().upper()
+        if not isinstance(key, str) or (value is not None and not isinstance(value, str)):
+            raise SafeExecutionError("retry_result_scope_mismatch")
+        rule_id = key.strip().upper()
         version = str(value or "").strip()
         if rule_id and version:
             result[rule_id] = version
@@ -48,32 +101,49 @@ def _attempt_pairs(
     *,
     require_item_version: bool = False,
 ):
-    filters = job["filters"]
-    refs = [CaseRef.from_mapping(r) for r in filters["record_refs"]]
+    filters = _require_mapping(job.get("filters"), "retry_result_scope_mismatch")
+    summary = _optional_mapping(job.get("summary"), "retry_result_scope_mismatch")
+    raw_refs = filters.get("record_refs")
+    if not isinstance(raw_refs, list) or any(not isinstance(r, Mapping) for r in raw_refs):
+        raise ValueError("retry_case_identity_mismatch")
+    refs = [CaseRef.from_mapping(r) for r in raw_refs]
     if not refs or len(set(refs)) != len(refs) or not all(all(ref) for ref in refs):
         raise ValueError("retry_case_identity_mismatch")
     order = [(ref, rule) for ref in refs for rule in saved_record_rule_scope(filters, ref)]
-    actual = [*job["items"], *job["failed_records"]]
-    if (not all(has_exact_case_identity(row) for row in actual) or not order
+    raw_items = _require_list(job.get("items"), "retry_result_scope_mismatch")
+    raw_failures = _require_list(job.get("failed_records"), "retry_result_scope_mismatch")
+    actual = [*raw_items, *raw_failures]
+    if (any(not isinstance(row, Mapping) for row in actual)
+            or not all(has_exact_case_identity(row) for row in actual) or not order
             or len(actual) != len(order) or set(map(_pair, actual)) != set(order)):
         raise SafeExecutionError("retry_result_scope_mismatch")
 
     # 首轮全部规则失败时也保留取材指纹。旧协议没有指纹时仅允许同一已核验材料链。
-    provenance = (job.get("summary") or {}).get("material_provenance") or {}
+    provenance = _optional_mapping(
+        summary.get("material_provenance"), "retry_material_identity_mismatch"
+    )
     fingerprints = {ref: set() for ref in refs}
     for ref in refs:
-        source = provenance.get(ref.as_key()) or {}
+        source = _optional_mapping(
+            provenance.get(ref.as_key()), "retry_material_identity_mismatch"
+        )
         if source.get("origin_batch_job_id") not in (None, material_job_id):
             raise SafeExecutionError("retry_material_identity_mismatch")
-        if source.get("material_fingerprint"):
-            fingerprints[ref].add(source["material_fingerprint"])
-    item_count = len(job["items"])
+        source_fp = _optional_str(
+            source.get("material_fingerprint"), "retry_material_identity_mismatch"
+        )
+        if source_fp:
+            fingerprints[ref].add(source_fp)
+    item_count = len(raw_items)
     for idx, row in enumerate(actual):
         is_delivered_item = idx < item_count
         ref, rule_id = _pair(row)
         if row.get("record_key") not in (None, "", ref.as_key()):
             raise ValueError("retry_case_identity_mismatch")
-        rule_version = str(row.get("rule_version") or "").strip()
+        raw_rule_version = row.get("rule_version")
+        if raw_rule_version is not None and not isinstance(raw_rule_version, str):
+            raise SafeExecutionError("retry_result_scope_mismatch")
+        rule_version = str(raw_rule_version or "").strip()
         if not require_item_version:
             # 根尝试：仅按本 rule_id 记录持久化版本，严禁跨规则共享版本集合或回退实时目录。
             if rule_version:
@@ -90,8 +160,13 @@ def _attempt_pairs(
                 raise SafeExecutionError("retry_result_scope_mismatch")
             if rule_version and rule_version != expected_version:
                 raise SafeExecutionError("retry_result_scope_mismatch")
-        receipt = row.get("applicability_receipt") or {}
-        for value in (row.get("case_material_fingerprint"), receipt.get("material_fingerprint")):
+        receipt = _optional_mapping(
+            row.get("applicability_receipt"), "retry_material_identity_mismatch"
+        )
+        for value in (
+            _optional_str(row.get("case_material_fingerprint"), "retry_material_identity_mismatch"),
+            _optional_str(receipt.get("material_fingerprint"), "retry_material_identity_mismatch"),
+        ):
             if value:
                 fingerprints[ref].add(value)
     for ref, values in fingerprints.items():
@@ -103,8 +178,9 @@ def _attempt_pairs(
 
 def effective_batch(attempts, *, material_job_id, include_rule_results: bool = True):
     """上游校验不可变派生关系。这里校验规则、材料和待恢复集合，按根范围核账。"""
-    root = attempts[0]
-    filters = root["filters"]
+    root = _require_mapping(attempts[0], "retry_result_scope_mismatch")
+    filters = _require_mapping(root.get("filters"), "retry_result_scope_mismatch")
+    root_summary = _optional_mapping(root.get("summary"), "retry_result_scope_mismatch")
     material_ids = {}
     # 绝不回退读取当前实时规则目录，也绝不用跨规则版本集合背书；仅按 rule_id 采信根尝试持久化版本。
     root_frozen_versions = _frozen_versions_map(root)
@@ -117,7 +193,8 @@ def effective_batch(attempts, *, material_job_id, include_rule_results: bool = T
     items, failures = root["items"], root["failed_records"]
     templates = []
     for retry in attempts[1:]:
-        new = retry["filters"]
+        retry = _require_mapping(retry, "retry_result_scope_mismatch")
+        new = _require_mapping(retry.get("filters"), "retry_result_scope_mismatch")
         if (any(root.get(k) != retry.get(k) for k in ("scope", "scene", "created_by"))
                 or any(filters.get(k) != new.get(k) for k in (
                     "rule_set_key", "rule_set_version", "lx0609_task_settings",
@@ -125,12 +202,15 @@ def effective_batch(attempts, *, material_job_id, include_rule_results: bool = T
                     "record_evaluation_snapshot", "evaluation_horizon", "query_scope",
                 ))):
             raise SafeExecutionError("retry_result_scope_mismatch")
-        scope = new[FAILED_RULE_RETRY_FILTER_KEY]
+        scope = new.get(FAILED_RULE_RETRY_FILTER_KEY)
         if (not isinstance(scope, Mapping) or scope.get("schema_version") != FAILED_RULE_RETRY_SCHEMA_VERSION
                 or any(scope.get(k) != new.get(k) for k in ("rule_ids", "record_refs", "record_rule_map"))):
             raise SafeExecutionError("retry_result_scope_mismatch")
         own = _frozen_versions_map(retry)
-        retry_rule_ids = {str(r or "").strip().upper() for r in (new.get("rule_ids") or ()) if str(r or "").strip()}
+        raw_retry_rule_ids = new.get("rule_ids")
+        if not isinstance(raw_retry_rule_ids, (list, tuple)):
+            raise SafeExecutionError("retry_result_scope_mismatch")
+        retry_rule_ids = {str(r or "").strip().upper() for r in raw_retry_rule_ids if str(r or "").strip()}
         if root_frozen_versions and not retry_rule_ids.issubset(own.keys()):
             raise SafeExecutionError("retry_result_scope_mismatch")
         if any(not versions.get(key) or versions.get(key) != value for key, value in own.items()):
@@ -146,44 +226,53 @@ def effective_batch(attempts, *, material_job_id, include_rule_results: bool = T
             retry_items=retry["items"], retry_failures=retry["failed_records"],
         )
         if include_rule_results:
-            templates.extend(retry["rule_results"])
+            retry_rr = _require_list(retry.get("rule_results"), "retry_result_scope_mismatch")
+            templates.extend(retry_rr)
 
     rank = {key: n for n, key in enumerate(order)}
     items.sort(key=lambda row: rank[_pair(row)])
     failures.sort(key=lambda row: rank[_pair(row)])
     scopes = resolve_frozen_batch_rule_scopes(filters, verified_refs=refs)
+    root_rule_ids = filters.get("rule_ids")
+    if not isinstance(root_rule_ids, (list, tuple)):
+        raise SafeExecutionError("retry_result_scope_mismatch")
     ledger = reconcile_batch_accounting(
         batch_items=items, batch_failures=failures, expected_rules=scopes.default_rules,
         expected_rules_by_case=scopes.expected_rules_by_case or None, strict_per_case=scopes.strict_per_case,
-        execution_rule_count=len(filters["rule_ids"]), customer_rule_count=len(scopes.default_rules),
+        execution_rule_count=len(root_rule_ids), customer_rule_count=len(scopes.default_rules),
     )
     if ledger.unreconciled_record_keys:
         raise SafeExecutionError("retry_result_scope_mismatch")
     rules = (
         merge_failed_rule_retry_rule_results(
-            base_rule_results=root["rule_results"], retry_rule_results=templates,
+            base_rule_results=_require_list(root.get("rule_results"), "retry_result_scope_mismatch"),
+            retry_rule_results=templates,
             merged_items=items, merged_failures=failures, total_records=len(refs),
         )
         if include_rule_results
         else []
     )
     stats = batch_status_summary(items, failures, len(refs))
-    summary = dict(root["summary"])
+    summary = dict(root_summary)
     summary.update(stats, **ledger.as_summary_counts())
     status = "failed" if failures else "completed"
     latest = attempts[-1]
+    latest_summary = _optional_mapping(latest.get("summary"), "retry_result_scope_mismatch")
+    raw_stream_state = summary.get("stream_state")
+    stream_state = dict(raw_stream_state) if isinstance(raw_stream_state, Mapping) else {}
     summary.update(
         execution_status=("partial_failed" if items and failures else status),
         rule_results=rules, failed_rule_ids=list(dict.fromkeys(rule_id_from_mapping(r) for r in failures)),
         success_count=ledger.complete_record_count, failed_count=len(failures),
         failed_record_count=len(refs) - ledger.complete_record_count,
         confirmed_defect_count=ledger.confirmed_issue_count,
-        stream_state={**(summary.get("stream_state") or {}), "partial_item_count": len(items),
+        stream_state={**stream_state, "partial_item_count": len(items),
                       "partial_rule_result_count": len(rules)},
     )
     for key in ("failure_diagnostics", "failure_stage", "failure_reason_code", "_storage_compaction"):
         summary.pop(key, None)
-    plan = dict((latest.get("summary") or {}).get("automatic_failed_rule_retry") or {})
+    raw_plan = latest_summary.get("automatic_failed_rule_retry")
+    plan = dict(raw_plan) if isinstance(raw_plan, Mapping) else {}
     if not failures:
         plan.update(status="completed", should_retry=False)
     elif not latest["failed_records"]:
@@ -234,21 +323,24 @@ def resolve_current(
         if successor is None:
             break
         child = decode(dict(successor))
-        if not child["filters"].get(FAILED_RULE_RETRY_FILTER_KEY):
+        child_filters = _require_mapping(child.get("filters"), "retry_result_scope_mismatch")
+        if not child_filters.get(FAILED_RULE_RETRY_FILTER_KEY):
             break
-        if not child["filters"].get("retry_lineage"):
+        if not isinstance(child_filters.get("retry_lineage"), Mapping):
             raise ValueError("retry_lineage_invalid")
-        summary = child.get("summary") or {}
+        summary = _optional_mapping(child.get("summary"), "retry_result_scope_mismatch")
+        child_items = _require_list(child.get("items"), "retry_result_scope_mismatch")
+        child_failures = _require_list(child.get("failed_records"), "retry_result_scope_mismatch")
         # 增量预览即使碰巧含全部条目，也没有终态事务的交付资格。
-        expected = ("completed" if not child["failed_records"] else
-                    "partial_failed" if child["items"] else "failed")
+        expected = ("completed" if not child_failures else
+                    "partial_failed" if child_items else "failed")
         if (summary.get("execution_status") != expected or summary.get("execution_error")
                 or child["status"] != ("completed" if expected == "completed" else "failed")
-                or not (child["items"] or child["failed_records"])):
+                or not (child_items or child_failures)):
             # 已终止且没有交付资格的轮次只参与身份链。它不能贡献预览，
             # 也不能占住手动补跑的入口。运行中的任务仍返回原后继。
             if child["status"] == "canceled" or (child["status"] == "failed" and
-                    (summary.get("execution_error") or not (child["items"] or child["failed_records"]))):
+                    (summary.get("execution_error") or not (child_items or child_failures))):
                 interrupted = child
                 rows.append(successor)
                 continue
@@ -258,8 +350,8 @@ def resolve_current(
         rows.append(successor)
         interrupted = None
         attempts.append(child)
-        recovered += len(child["items"])
-        if not child["failed_records"] and recovered >= len(root["failed_records"]):
+        recovered += len(child_items)
+        if not child_failures and recovered >= len(root["failed_records"]):
             break
         if committing == child["id"]:
             break
@@ -269,7 +361,8 @@ def resolve_current(
         return None
     origin = resolve_material_job_id(successor if pending else rows[-1], lookup)
     attempts.insert(0, root or decode(dict(root_row)))
-    if len(rows) > 1 and not isinstance((attempts[0]["summary"] or {}).get("rule_results"), list):
+    root_summary = _optional_mapping(attempts[0].get("summary"), "retry_result_scope_mismatch")
+    if len(rows) > 1 and not isinstance(root_summary.get("rule_results"), list):
         return None
     current = (
         effective_batch(
@@ -287,18 +380,25 @@ def resolve_current(
 
 def _pending_plan(current, pending):
     """只显示运行信息。没有可核账条目时，不得将后继的终态当作临床结果。"""
-    lineage = pending["filters"]["retry_lineage"]
-    if lineage.get("trigger") != "automatic" or not current.get("summary"):
+    pending_filters = pending.get("filters") if isinstance(pending, Mapping) else None
+    lineage = pending_filters.get("retry_lineage") if isinstance(pending_filters, Mapping) else None
+    current_summary = current.get("summary") if isinstance(current, Mapping) else None
+    if (not isinstance(lineage, Mapping) or lineage.get("trigger") != "automatic"
+            or not isinstance(current_summary, dict) or not current_summary):
         return
-    plan = dict(current["summary"].get("automatic_failed_rule_retry") or {})
+    attempt_no = lineage.get("attempt")
+    if not isinstance(attempt_no, int) or isinstance(attempt_no, bool):
+        return
+    raw_plan = current_summary.get("automatic_failed_rule_retry")
+    plan = dict(raw_plan) if isinstance(raw_plan, Mapping) else {}
     status = pending["status"]
     active = status in {"queued", "running"}
     plan.update(status=status if active else "interrupted", should_retry=active,
                 successor_job_id=pending["id"], successor_status=status,
-                completed_attempts=lineage["attempt"] - int(active))
+                completed_attempts=attempt_no - int(active))
     if active:
-        plan.update(next_attempt=lineage["attempt"])
+        plan.update(next_attempt=attempt_no)
     else:
         plan.pop("next_attempt", None)
         plan["reason_code"] = "retry_execution_interrupted"
-    current["summary"]["automatic_failed_rule_retry"] = plan
+    current_summary["automatic_failed_rule_retry"] = plan

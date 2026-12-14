@@ -1441,3 +1441,215 @@ async def test_stage1_analytics_unified_role_policy_and_child_attempt_lineage(ba
         active_user.update(id="other-user", role="qc_manager", roles=["qc_manager"])
         r_other = await client.get(f"{child}/items")
         assert r_other.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "control",
+        "two",
+        "terminal",
+        "marker",
+        "error",
+        "malformed_provenance",
+        "malformed_versions",
+        "malformed_receipt",
+    ],
+)
+async def test_stage1_r2_boundary_matrix_unified_delivery_and_analytics_fail_closed(
+    batch, http, monkeypatch, mode
+):
+    """阶段一第二轮：缺终态/缺补跑标记/畸形元数据/解析异常全部按单一权威有效交付失败闭合，全入口一致。"""
+    from app.routers import qc_analytics as q
+    from app.services.qc_workspace.evaluation_items_store import create_qc_evaluation_items_table
+
+    create_qc_evaluation_items_table(batch.engine)
+    http._transport.raise_app_exceptions = False
+    batch.seed()
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {r: "model_invalid_output" for r in RULES[1:]}}
+    if mode == "two":
+        batch.faults[REF.visit_id][2] = {RULES[2]: "model_invalid_output"}
+    await batch.run()
+    child = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    await batch.run(child)
+    if mode == "two":
+        child2 = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+        await batch.run(child2)
+
+    j = batch.jobs()[1]
+    t = service._batch_job_table
+    with batch.engine.begin() as db:
+        if mode == "terminal":
+            sm = json.loads(j["summary_json"])
+            sm.pop("execution_status")
+            db.execute(t.update().where(t.c.id == child).values(summary_json=json.dumps(sm)))
+        elif mode == "marker":
+            f = json.loads(j["filters_json"])
+            f.pop("failed_rule_retry")
+            db.execute(t.update().where(t.c.id == child).values(filters_json=json.dumps(f)))
+        elif mode == "error":
+            rows = json.loads(j["items_json"])
+            rows[0]["case_material_fingerprint"] = "b" * 64
+            db.execute(t.update().where(t.c.id == child).values(items_json=json.dumps(rows)))
+        elif mode == "malformed_provenance":
+            sm = json.loads(j["summary_json"])
+            sm["material_provenance"] = ["legacy"]
+            db.execute(t.update().where(t.c.id == child).values(summary_json=json.dumps(sm)))
+        elif mode == "malformed_versions":
+            sm = json.loads(j["summary_json"])
+            sm["frozen_rule_versions"] = ["2026-06-09"]
+            db.execute(t.update().where(t.c.id == child).values(summary_json=json.dumps(sm)))
+        elif mode == "malformed_receipt":
+            rows = json.loads(j["items_json"])
+            rows[0]["applicability_receipt"] = ["corrupt"]
+            db.execute(t.update().where(t.c.id == child).values(items_json=json.dumps(rows)))
+
+    is_complete_expected = mode in ("control", "two")
+    expected_status = "completed" if is_complete_expected else "failed"
+    expected_rules = list(RULES) if is_complete_expected else [RULES[0]]
+
+    async with http:
+        det = await http.get("batch-jobs/root")
+        assert det.status_code == 200
+        detail = det.json()["data"]
+        assert detail["status"] == expected_status
+        assert [i["rule_id"] for i in detail["items"]] == expected_rules
+
+        for path in (
+            f"batch-jobs/root/records/{_ref(REF)}/result",
+            f"records/{REF.visit_id}/latest-result?institute_id={REF.institute_id}&patient_id={REF.patient_id}",
+        ):
+            rec_resp = await http.get(path)
+            assert rec_resp.status_code == 200
+            rec = rec_resp.json()["data"]
+            assert rec["job_id"] == "root"
+            assert rec["is_complete"] is is_complete_expected
+            assert [i["rule_id"] for i in rec["items"]] == expected_rules
+
+        export = await http.get("batch-jobs/root/export?format=csv")
+        assert export.status_code == 200
+        exported_rules = [r[1] for r in csv.reader(export.text.splitlines()) if r and r[0] == _ref(REF)]
+        assert exported_rules == expected_rules
+
+        for view_qs in ("", "&view=overview"):
+            comp = await _data(http, f"batch-jobs?status=completed{view_qs}")
+            fail = await _data(http, f"batch-jobs?status=failed{view_qs}")
+            comp_root_ids = [i["id"] for i in comp["items"] if i["id"] == "root"]
+            fail_root_ids = [i["id"] for i in fail["items"] if i["id"] == "root"]
+            assert comp_root_ids == (["root"] if is_complete_expected else [])
+            assert fail_root_ids == ([] if is_complete_expected else ["root"])
+            if mode != "marker":
+                assert comp["total"] == (1 if is_complete_expected else 0)
+                assert fail["total"] == (0 if is_complete_expected else 1)
+
+    # 病历池摘要严格口径与部分口径一致。
+    summary_strict = service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=[REF.as_dict()], include_latest_partial=False
+    )[(REF.institute_id, REF.patient_id, REF.visit_id)]
+    if is_complete_expected:
+        assert summary_strict["status"] == "ready"
+        assert summary_strict["executable_result_count"] == 3
+    elif mode == "marker":
+        # marker 剥离了 J1 的 failed_rule_retry，root 的 3 项旧根信封已被拒信（不会出现 3 项）。
+        assert summary_strict.get("executable_result_count") != 3
+    else:
+        assert summary_strict["status"] == "not_run"
+    summary_partial = service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=[REF.as_dict()], include_latest_partial=True
+    )[(REF.institute_id, REF.patient_id, REF.visit_id)]
+    assert summary_partial["status"] == "ready"
+    assert summary_partial["executable_result_count"] == len(expected_rules)
+
+    # 分析路由：即便派生链解析抛运行时异常（error），仍必须失败闭合仅返回根尝试结果。
+    app = FastAPI()
+    app.include_router(q.router)
+    mgr = {"id": "owner", "role": "qc_manager", "roles": ["qc_manager"], "institute_id": REF.institute_id}
+    app.dependency_overrides[q.get_current_user] = lambda: mgr
+    if mode == "error":
+        def _boom(*args, **kwargs):
+            raise RuntimeError("offline resolution failure")
+
+        monkeypatch.setattr(type(service), "resolve_effective_batch_job_lineage", _boom)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://local",
+    ) as ac:
+        r_items = await ac.get(f"{q.router.prefix}/jobs/root/items")
+        assert r_items.status_code == 200
+        assert len(r_items.json()["data"]["items"]) == len(expected_rules)
+        r_br = await ac.get(f"{q.router.prefix}/jobs/root/rule-breakdown")
+        assert r_br.status_code == 200
+        assert r_br.json()["data"]["total_items"] == len(expected_rules)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_state", ["running", "terminal", "marker"])
+async def test_stage1_r2_partial_batch_preserves_complete_case_while_isolating_unrecovered_case(
+    batch, http, retry_state
+):
+    """混批中首轮已成功的病例 A 与补跑进行中/缺终态/缺标记的病例 B 互不串扰。"""
+    batch.seed(refs=(REF, OTHER))
+    service = batch.service
+    batch.faults[OTHER.visit_id] = {1: {r: "model_invalid_output" for r in RULES[1:]}}
+    await batch.run()
+    child = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    t = service._batch_job_table
+    if retry_state == "running":
+        with batch.engine.begin() as db:
+            db.execute(t.update().where(t.c.id == child).values(status="running"))
+    else:
+        await batch.run(child)
+        j = [row for row in batch.jobs() if row["id"] == child][0]
+        with batch.engine.begin() as db:
+            if retry_state == "terminal":
+                sm = json.loads(j["summary_json"])
+                sm.pop("execution_status")
+                db.execute(t.update().where(t.c.id == child).values(summary_json=json.dumps(sm)))
+            else:
+                f = json.loads(j["filters_json"])
+                f.pop("failed_rule_retry")
+                db.execute(t.update().where(t.c.id == child).values(filters_json=json.dumps(f)))
+
+    async with http:
+        det = await _data(http, "batch-jobs/root")
+        assert det["status"] == "failed"
+        ref_items = [i["rule_id"] for i in det["items"] if i["record_ref"] == _ref(REF)]
+        other_items = [i["rule_id"] for i in det["items"] if i["record_ref"] == _ref(OTHER)]
+        assert ref_items == list(RULES)
+        assert other_items == [RULES[0]]
+
+        rec_ok = await _data(
+            http, f"records/{REF.visit_id}/latest-result?institute_id={REF.institute_id}&patient_id={REF.patient_id}"
+        )
+        assert rec_ok["is_complete"] is True and [i["rule_id"] for i in rec_ok["items"]] == list(RULES)
+
+        rec_partial = await _data(
+            http,
+            f"records/{OTHER.visit_id}/latest-result?institute_id={OTHER.institute_id}&patient_id={OTHER.patient_id}",
+        )
+        assert rec_partial["is_complete"] is False and [i["rule_id"] for i in rec_partial["items"]] == [RULES[0]]
+
+
+@pytest.mark.asyncio
+async def test_stage1_r2_same_timestamp_pagination_has_deterministic_tie_breaker(batch):
+    """相同 created_at 的多个任务分页排序稳定，按 (created_at DESC, id DESC) 无重复、无漏项。"""
+    service = batch.service
+    fixed_ts = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
+    job_ids = [f"job-tie-{idx:02d}" for idx in range(6)]
+    for jid in job_ids:
+        batch.seed(job_id=jid)
+    t = service._batch_job_table
+    with batch.engine.begin() as db:
+        db.execute(t.update().where(t.c.id.in_(job_ids)).values(created_at=fixed_ts))
+
+    expected_order = sorted(job_ids, reverse=True)
+    for fn in (service.list_batch_jobs, service.list_batch_job_overviews):
+        collected = []
+        for page in (1, 2, 3):
+            res = fn(created_by="owner", page=page, page_size=2)
+            assert res.total == 6
+            collected.extend(item["id"] for item in res.items)
+        assert collected == expected_order
