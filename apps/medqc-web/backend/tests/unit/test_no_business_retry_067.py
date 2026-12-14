@@ -612,11 +612,14 @@ async def test_legacy_retry_chain_all_four_read_paths_agree_and_zero_db_writes(
 @pytest.mark.parametrize("transition", [False, True])
 def test_list_pagination_snapshot_consistency_single_row_cancel(
     isolated_067_workspace,
-    monkeypatch: pytest.MonkeyPatch,
     view: str,
     transition: bool,
 ) -> None:
+    """真实查询边界单行取消：单 SQL 快照下在查询执行前取消，总数与返回行严格一致，无二次水合竞态。"""
     service, engine = isolated_067_workspace
+    assert not hasattr(service, "_select_list_page_ids")
+    assert not hasattr(service, "_hydrated_list_rows_consistent")
+
     t0 = datetime(2026, 12, 12, 9, 0, 0, tzinfo=timezone.utc)
     _insert_batch_job(
         service,
@@ -630,33 +633,111 @@ def test_list_pagination_snapshot_consistency_single_row_cancel(
         created_at=t0,
     )
 
-    original = service._select_list_page_ids
-    fired = False
+    fired: list[str] = []
 
-    def _select_with_cancel(*args: Any, **kwargs: Any):
-        nonlocal fired
-        result = original(*args, **kwargs)
-        if transition and not fired and "queued-single" in result[0]:
-            fired = True
+    def _before_list_sql(_conn, _cursor, statement, *_args):
+        stmt = (statement or "").lower()
+        if transition and not fired and "consistent_list_page" in stmt:
+            fired.append("queued-single")
             canceled = service.cancel_batch_job(job_id="queued-single", created_by="owner")
             assert canceled is not None and canceled["status"] == "canceled"
-        return result
 
-    monkeypatch.setattr(service, "_select_list_page_ids", _select_with_cancel)
-    page = getattr(service, view)(created_by="owner", status="queued", page=1, page_size=10)
+    sa.event.listen(engine, "before_cursor_execute", _before_list_sql)
+    try:
+        page = getattr(service, view)(created_by="owner", status="queued", page=1, page_size=10)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", _before_list_sql)
 
+    assert len(fired) == (1 if transition else 0)
     assert len(page.items) == page.total
     assert all(row["status"] == "queued" for row in page.items)
     assert page.total == (0 if transition else 1)
 
 
 @pytest.mark.parametrize("view", ["list_batch_jobs", "list_batch_job_overviews"])
+@pytest.mark.parametrize("changes", [1, 4])
+@pytest.mark.parametrize("boundary", ["before_snapshot", "after_snapshot"])
+def test_list_pagination_continuous_cancel_five_queued_jobs_single_query_boundary(
+    isolated_067_workspace,
+    view: str,
+    changes: int,
+    boundary: str,
+) -> None:
+    """五个排队任务连续取消 1 个或 4 个：在真实 SQL 快照前后边界触发确定性并发取消，
+    绝不抛 RuntimeError、不漏行、不错报状态，且明确校验快照前/后两种可接受一致状态。"""
+    service, engine = isolated_067_workspace
+    t0 = datetime(2026, 12, 12, 9, 0, 0, tzinfo=timezone.utc)
+    for idx in range(5):
+        _insert_batch_job(
+            service,
+            engine,
+            job_id=f"job{idx}",
+            status="queued",
+            filters=_base_filters(),
+            summary={"execution_status": "queued", "total_records": 1},
+            items=[],
+            failed_records=[],
+            created_at=t0 + timedelta(seconds=idx),
+        )
+
+    fired: list[str] = []
+    targets = [f"job{4 - k}" for k in range(changes)]
+    list_sql_count = 0
+
+    def _on_before(_conn, _cursor, statement, *_args):
+        nonlocal list_sql_count
+        stmt = (statement or "").lower()
+        if "consistent_list_page" not in stmt:
+            return
+        list_sql_count += 1
+        if boundary == "before_snapshot" and not fired:
+            for jid in targets:
+                res = service.cancel_batch_job(job_id=jid, created_by="owner")
+                assert res is not None and res["status"] == "canceled"
+                fired.append(jid)
+
+    def _on_after(_conn, _cursor, statement, *_args):
+        stmt = (statement or "").lower()
+        if boundary == "after_snapshot" and "consistent_list_page" in stmt and not fired:
+            for jid in targets:
+                res = service.cancel_batch_job(job_id=jid, created_by="owner")
+                assert res is not None and res["status"] == "canceled"
+                fired.append(jid)
+
+    sa.event.listen(engine, "before_cursor_execute", _on_before)
+    sa.event.listen(engine, "after_cursor_execute", _on_after)
+    try:
+        page = getattr(service, view)(created_by="owner", status="queued", page=1, page_size=1)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", _on_before)
+        sa.event.remove(engine, "after_cursor_execute", _on_after)
+
+    assert list_sql_count == 1, f"应仅执行一次单查询快照，实际={list_sql_count}"
+    assert fired == targets, f"真实查询边界并发钩子必须完整触发: {fired}"
+    assert len(page.items) == 1
+    assert page.items[0]["status"] == "queued"
+    if boundary == "before_snapshot":
+        # 取消发生在快照前：返回剩余队列中的最新一条（job3 或 job0），total 同步收敛为 5 - changes。
+        assert page.total == 5 - changes
+        assert page.items[0]["id"] == f"job{4 - changes}"
+        assert page.items[0]["id"] not in fired
+    else:
+        # 取消发生在快照后：本次返回取消前一致快照（total=5, job4=queued），随后新读取立即看到剩余 5 - changes 条。
+        assert page.total == 5
+        assert page.items[0]["id"] == "job4"
+        after_page = getattr(service, view)(created_by="owner", status="queued", page=1, page_size=1)
+        assert after_page.total == 5 - changes
+        assert len(after_page.items) == 1
+        assert after_page.items[0]["id"] == f"job{4 - changes}"
+        assert after_page.items[0]["status"] == "queued"
+
+
+@pytest.mark.parametrize("view", ["list_batch_jobs", "list_batch_job_overviews"])
 def test_list_pagination_multi_row_cancel_barrier_returns_remaining_row_without_drop(
     isolated_067_workspace,
-    monkeypatch: pytest.MonkeyPatch,
     view: str,
 ) -> None:
-    """确定性双行取消屏障：page_size=1 时首行在选页与水合间被取消，重快照必须稳定返回次行而非空页或 canceled。"""
+    """确定性双行取消屏障：page_size=1 时首行在查询快照前被取消，必须稳定返回次行而非空页或 canceled。"""
     service, engine = isolated_067_workspace
     t0 = datetime(2026, 12, 12, 9, 0, 0, tzinfo=timezone.utc)
     _insert_batch_job(
@@ -682,20 +763,20 @@ def test_list_pagination_multi_row_cancel_barrier_returns_remaining_row_without_
         created_at=t0 + timedelta(seconds=5),
     )
 
-    original = service._select_list_page_ids
     fired = False
 
-    def _select_with_barrier(*args: Any, **kwargs: Any):
+    def _cancel_newer_before_snapshot(_conn, _cursor, statement, *_args):
         nonlocal fired
-        result = original(*args, **kwargs)
-        if not fired and result[0] == ["queued-newer"]:
+        if not fired and "consistent_list_page" in (statement or "").lower():
             fired = True
             canceled = service.cancel_batch_job(job_id="queued-newer", created_by="owner")
             assert canceled is not None and canceled["status"] == "canceled"
-        return result
 
-    monkeypatch.setattr(service, "_select_list_page_ids", _select_with_barrier)
-    page = getattr(service, view)(created_by="owner", status="queued", page=1, page_size=1)
+    sa.event.listen(engine, "before_cursor_execute", _cancel_newer_before_snapshot)
+    try:
+        page = getattr(service, view)(created_by="owner", status="queued", page=1, page_size=1)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", _cancel_newer_before_snapshot)
 
     assert fired is True
     assert page.total == 1
@@ -889,3 +970,459 @@ async def test_new_independent_rerun_and_single_run_analytics_fast_path(
     assert groups[0]["total_items"] == 3
     assert groups[0]["defect_items"] == 0
     assert groups[0]["technical_error_items"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_one_day", "expected_all"),
+    [
+        ("control", 2, 3),
+        ("fingerprint", 0, 1),
+        ("identity", 0, 1),
+        ("empty", 0, 1),
+    ],
+)
+async def test_department_analytics_window_legacy_chain_root_3d_child_1h_and_zero_writes(
+    isolated_067_workspace,
+    mode: str,
+    expected_one_day: int,
+    expected_all: int,
+) -> None:
+    """时间窗过滤下先定位候选根并在同授权范围全时段核验完整历史链，再按窗口与科室统计（零写）。
+
+    复现 Codex test_window 反例：根任务明细 3 天前、子任务明细 1 小时前：
+    - 合法链 control：最近 1 天=2，全时段=3；
+    - 失信链 fingerprint/identity/empty：最近 1 天=0，全时段=1。
+    """
+    service, engine = isolated_067_workspace
+    _seed_legacy_retry_chain(service, engine, mode)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    t_root = now - timedelta(days=3)
+    t_child = now - timedelta(hours=1)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE qc_evaluation_items SET evaluated_at = :ts WHERE job_id = 'root'"
+            ),
+            {"ts": t_root},
+        )
+        conn.execute(
+            sa.text(
+                "UPDATE qc_evaluation_items SET evaluated_at = :ts WHERE job_id != 'root'"
+            ),
+            {"ts": t_child},
+        )
+
+    writes: list[str] = []
+
+    def _track_writes(_conn, _cursor, statement, *_args):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            writes.append(statement)
+
+    sa.event.listen(engine, "before_cursor_execute", _track_writes)
+    try:
+        app = FastAPI()
+        app.include_router(qc_analytics_router.router)
+        user = {
+            "id": "owner",
+            "role": "qc_manager",
+            "roles": ["qc_manager"],
+            "institute_id": REF.institute_id,
+        }
+        app.dependency_overrides[qc_analytics_router.get_current_user] = lambda: user
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://local"
+        ) as client:
+            items_resp = await client.get(f"{qc_analytics_router.router.prefix}/jobs/root/items")
+            all_resp = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary")
+            day1_resp = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary?days=1")
+
+        assert items_resp.status_code == 200
+        assert all_resp.status_code == 200
+        assert day1_resp.status_code == 200
+
+        n_items = len(items_resp.json()["data"]["items"])
+        n_all = sum(g["total_items"] for g in all_resp.json()["data"]["groups"])
+        n_day1 = sum(g["total_items"] for g in day1_resp.json()["data"]["groups"])
+        assert n_items == expected_all
+        assert n_all == expected_all
+        assert n_day1 == expected_one_day
+        assert writes == [], f"窗口科室统计产生了非法写操作: {writes}"
+
+        # 跨机构严格隔离：另一机构用户绝不可见本机构历史链数据。
+        other_user = {
+            "id": "other-owner",
+            "role": "qc_manager",
+            "roles": ["qc_manager"],
+            "institute_id": "OTHER-INST",
+        }
+        app.dependency_overrides[qc_analytics_router.get_current_user] = lambda: other_user
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://local"
+        ) as client:
+            other_all = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary")
+            other_day1 = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary?days=1")
+        assert other_all.status_code == 200 and other_all.json()["data"]["groups"] == []
+        assert other_day1.status_code == 200 and other_day1.json()["data"]["groups"] == []
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", _track_writes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_count"),
+    [
+        ("control", 2),
+        ("fingerprint", 0),
+        ("identity", 0),
+        ("empty", 0),
+    ],
+)
+async def test_department_analytics_child_only_eval_items_still_verifies_full_legacy_chain(
+    isolated_067_workspace,
+    mode: str,
+    expected_count: int,
+) -> None:
+    """仅子任务有 qc_evaluation_items 明细（根任务在明细表为 0 行）：仍须凭 job_id != root_job_id 触发全链核验。"""
+    service, engine = isolated_067_workspace
+    _seed_legacy_retry_chain(service, engine, mode)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    t_child = now - timedelta(hours=1)
+    with engine.begin() as conn:
+        conn.execute(sa.text("DELETE FROM qc_evaluation_items WHERE job_id = 'root'"))
+        conn.execute(
+            sa.text("UPDATE qc_evaluation_items SET evaluated_at = :ts"),
+            {"ts": t_child},
+        )
+
+    app = FastAPI()
+    app.include_router(qc_analytics_router.router)
+    user = {
+        "id": "owner",
+        "role": "qc_manager",
+        "roles": ["qc_manager"],
+        "institute_id": REF.institute_id,
+    }
+    app.dependency_overrides[qc_analytics_router.get_current_user] = lambda: user
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        all_resp = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary")
+        day1_resp = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary?days=1")
+
+    assert all_resp.status_code == 200
+    assert day1_resp.status_code == 200
+    assert sum(g["total_items"] for g in all_resp.json()["data"]["groups"]) == expected_count
+    assert sum(g["total_items"] for g in day1_resp.json()["data"]["groups"]) == expected_count
+
+
+@pytest.mark.asyncio
+async def test_department_analytics_preserves_initial_batch_chunking_parent_child(
+    isolated_067_workspace,
+) -> None:
+    """正常初始分块（job_kind='parent' + 多个子分块 job_id != root_job_id）在全时段与时间窗内均正常统计。"""
+    service, engine = isolated_067_workspace
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    t_child = now - timedelta(hours=2)
+    ref2 = CaseRef(REF.institute_id, "PAT-002", "VISIT-002")
+
+    with Session(engine) as session:
+        session.execute(
+            service._batch_job_table.insert().values(
+                id="chunk-parent",
+                draft_id="sichuan-rule-library",
+                rule_code="SC-BATCH",
+                rule_name="初始分块父任务",
+                scene="final",
+                scope="final",
+                status="completed",
+                filters_json=json.dumps(_base_filters(), ensure_ascii=False),
+                record_ids_json=json.dumps([REF.visit_id, ref2.visit_id]),
+                summary_json=json.dumps({"execution_status": "completed", "total_records": 2}),
+                items_json="[]",
+                failed_records_json="[]",
+                created_by="owner",
+                created_at=t_child,
+                updated_at=t_child,
+                finished_at=t_child,
+                total_records=2,
+                success_count=2,
+                failed_count=0,
+                issue_records=0,
+                compliant_records=2,
+                total_tokens=0,
+                total_processing_time=0.1,
+                job_kind="parent",
+                parent_job_id=None,
+                child_job_ids_json=json.dumps(["chunk-c1", "chunk-c2"]),
+                child_summary_json="{}",
+            )
+        )
+        session.commit()
+
+    c1_items = [_make_item(RULES[0], ref=REF, status="compliant", material_job_id="chunk-c1")]
+    c2_items = [_make_item(RULES[0], ref=ref2, status="compliant", material_job_id="chunk-c2")]
+    _sync_eval_items(engine, job_id="chunk-c1", root_job_id="chunk-parent", items=c1_items, failed_records=[], evaluated_at=t_child)
+    _sync_eval_items(engine, job_id="chunk-c2", root_job_id="chunk-parent", items=c2_items, failed_records=[], evaluated_at=t_child)
+
+    app = FastAPI()
+    app.include_router(qc_analytics_router.router)
+    user = {"id": "owner", "role": "qc_manager", "roles": ["qc_manager"], "institute_id": REF.institute_id}
+    app.dependency_overrides[qc_analytics_router.get_current_user] = lambda: user
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        resp = await client.get(f"{qc_analytics_router.router.prefix}/departments/defect-summary?days=1")
+    assert resp.status_code == 200
+    assert sum(g["total_items"] for g in resp.json()["data"]["groups"]) == 2
+
+
+def _build_isolated_dispatch_repo():
+    from sqlalchemy.orm import sessionmaker
+    from app.services.qc_dispatch.outbox import qc_dispatch_tables
+    from app.services.qc_dispatch.repository import QCDispatchRepository
+
+    engine = sa.create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    meta = sa.MetaData()
+    jobs = sa.Table(
+        "custom_qc_batch_jobs",
+        meta,
+        sa.Column("id", sa.String(36), primary_key=True),
+        sa.Column("status", sa.String(20), nullable=False),
+        sa.Column("filters_json", sa.Text, nullable=False),
+        sa.Column("items_json", sa.Text),
+        sa.Column("failed_records_json", sa.Text),
+        sa.Column("job_kind", sa.String(20)),
+        sa.Column("parent_job_id", sa.String(36)),
+        sa.Column("created_by", sa.String(64)),
+    )
+    meta.create_all(engine)
+    tables = qc_dispatch_tables(schema=None)
+    tables.dispatch.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    return QCDispatchRepository(sessions, jobs, None), sessions, jobs, tables, engine
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [None, "failed_scope", "unprocessed_records", "unstarted"])
+async def test_legacy_retry_successor_created_mq_redelivery_acks_idempotently(kind: str | None) -> None:
+    """历史任务已有合法 retry_successor_created 与持久化后继时，三种历史类型消息重投均幂等 ACK（不执行、不写死信、不断连循环）；普通失败正常结算。"""
+    import uuid
+    from types import SimpleNamespace
+    from app.qc_worker.batch_consumer import BatchConsumer, ConsumerDecision
+    from app.qc_worker.recovery import WorkerRecovery
+    from app.services.qc_dispatch.contracts import BatchDispatchEnvelope, dispatch_filter_payload
+
+    repo, sessions, jobs, tables, engine = _build_isolated_dispatch_repo()
+    try:
+        j, k = str(uuid.uuid4()), str(uuid.uuid4())
+        with sessions.begin() as s:
+            s.execute(
+                jobs.insert().values(
+                    id=j,
+                    status="failed",
+                    filters_json=json.dumps({"rule_set_key": RULE_SET_KEY, "qc_dispatch": dispatch_filter_payload("rabbitmq")}),
+                    job_kind="leaf",
+                    created_by="owner",
+                )
+            )
+            repo.add_dispatch(s, job_id=j, mode="rabbitmq")
+            s.execute(tables.dispatch.update().where(tables.dispatch.c.job_id == j).values(status="failed"))
+            if kind:
+                s.execute(
+                    jobs.insert().values(
+                        id=k,
+                        status="queued",
+                        filters_json=json.dumps({"rule_set_key": RULE_SET_KEY, "qc_dispatch": dispatch_filter_payload("rabbitmq")}),
+                        job_kind="leaf",
+                        created_by="owner",
+                    )
+                )
+                repo.add_dispatch(s, job_id=k, mode="rabbitmq")
+                s.execute(
+                    tables.dispatch.update()
+                    .where(tables.dispatch.c.job_id == j)
+                    .values(
+                        recovery_kind=kind,
+                        recovery_reason_code="retry_successor_created",
+                        recovery_scope_json=json.dumps({"retry_job_id": k}),
+                    )
+                )
+
+        async def _forbidden(*_args):
+            raise AssertionError("历史已失败/已建后继任务绝不应重复执行")
+
+        class _Delivery:
+            def __init__(self, body: bytes) -> None:
+                self.body = body
+                self.acked = False
+                self.rejected = False
+
+            async def ack(self) -> None:
+                self.acked = True
+
+            async def reject(self, *, requeue: bool = False) -> None:
+                self.rejected = True
+
+        recovery = WorkerRecovery(
+            repository=repo,
+            workspace=SimpleNamespace(get_batch_job_for_processing=lambda **kw: {"summary": {}}),
+        )
+        consumer = BatchConsumer(
+            repository=repo,
+            execute_job=_forbidden,
+            recover_failed_job=recovery.recover_failed_job,
+        )
+        delivery = _Delivery(BatchDispatchEnvelope.new(job_id=j, generation=1).to_bytes())
+        decision = await consumer.handle_delivery(delivery)
+
+        assert delivery.acked is True
+        assert delivery.rejected is False
+        with sessions() as s:
+            dead_rows = s.execute(
+                sa.select(tables.outbox).where(
+                    sa.and_(tables.outbox.c.job_id == j, tables.outbox.c.target == "dead")
+                )
+            ).all()
+        if kind is None:
+            assert decision == ConsumerDecision.ACK_FAILED_RECORDED
+            assert len(dead_rows) == 1
+        else:
+            assert decision == ConsumerDecision.ACK_RECOVERY_REGISTERED
+            assert dead_rows == [], "合法历史后继幂等 ACK 不得写入死信 Outbox"
+            assert repo.get_dispatch(j).last_failure_code is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defect_case,expected_reason",
+    [
+        ("successor_job_missing", "successor_job_missing"),
+        ("successor_dispatch_missing", "successor_dispatch_missing"),
+        ("successor_owner_mismatch", "successor_owner_mismatch"),
+        ("successor_lineage_mismatch", "successor_lineage_mismatch"),
+        ("self_referencing_successor", "self_referencing_successor"),
+        ("invalid_recovery_scope", "invalid_recovery_scope"),
+        ("invalid_recovery_kind", "invalid_recovery_kind"),
+    ],
+)
+async def test_legacy_retry_successor_missing_or_contradictory_refuses_blind_ack(
+    defect_case: str,
+    expected_reason: str,
+) -> None:
+    """后继缺失、归属矛盾、谱系矛盾、自引用或 scope/kind 非法时，严禁盲目 ACK 或写死信，须返回受控诊断。"""
+    import uuid
+    from types import SimpleNamespace
+    from app.qc_worker.batch_consumer import BatchConsumer, DispatchPersistenceError
+    from app.qc_worker.recovery import WorkerRecovery
+    from app.services.qc_dispatch.contracts import BatchDispatchEnvelope, dispatch_filter_payload
+
+    repo, sessions, jobs, tables, engine = _build_isolated_dispatch_repo()
+    try:
+        j, k = str(uuid.uuid4()), str(uuid.uuid4())
+        with sessions.begin() as s:
+            s.execute(
+                jobs.insert().values(
+                    id=j,
+                    status="failed",
+                    filters_json=json.dumps({"rule_set_key": RULE_SET_KEY, "qc_dispatch": dispatch_filter_payload("rabbitmq")}),
+                    job_kind="leaf",
+                    created_by="owner-a",
+                )
+            )
+            repo.add_dispatch(s, job_id=j, mode="rabbitmq")
+            s.execute(tables.dispatch.update().where(tables.dispatch.c.job_id == j).values(status="failed"))
+
+            scope_json = json.dumps({"retry_job_id": j if defect_case == "self_referencing_successor" else k})
+            rec_kind = "delivery" if defect_case == "invalid_recovery_kind" else "failed_scope"
+            if defect_case == "invalid_recovery_scope":
+                scope_json = "{not-json"
+
+            if defect_case not in {"successor_job_missing", "self_referencing_successor", "invalid_recovery_scope"}:
+                succ_owner = "owner-b" if defect_case == "successor_owner_mismatch" else "owner-a"
+                succ_filters: dict[str, Any] = {
+                    "rule_set_key": RULE_SET_KEY,
+                    "qc_dispatch": dispatch_filter_payload("rabbitmq"),
+                }
+                if defect_case == "successor_lineage_mismatch":
+                    succ_filters["retry_lineage"] = {
+                        "schema_version": "qc-retry-lineage-v1",
+                        "source_job_id": "unrelated-source",
+                        "root_job_id": "unrelated-root",
+                    }
+                s.execute(
+                    jobs.insert().values(
+                        id=k,
+                        status="queued",
+                        filters_json=json.dumps(succ_filters),
+                        job_kind="leaf",
+                        created_by=succ_owner,
+                    )
+                )
+                if defect_case != "successor_dispatch_missing":
+                    repo.add_dispatch(s, job_id=k, mode="rabbitmq")
+
+            s.execute(
+                tables.dispatch.update()
+                .where(tables.dispatch.c.job_id == j)
+                .values(
+                    recovery_kind=rec_kind,
+                    recovery_reason_code="retry_successor_created",
+                    recovery_scope_json=scope_json,
+                )
+            )
+
+        async def _forbidden(*_args):
+            raise AssertionError("矛盾后继绝不应触发执行")
+
+        class _Delivery:
+            def __init__(self, body: bytes) -> None:
+                self.body = body
+                self.acked = False
+                self.rejected = False
+
+            async def ack(self) -> None:
+                self.acked = True
+
+            async def reject(self, *, requeue: bool = False) -> None:
+                self.rejected = True
+
+        recovery = WorkerRecovery(
+            repository=repo,
+            workspace=SimpleNamespace(get_batch_job_for_processing=lambda **kw: {"summary": {}}),
+        )
+        consumer = BatchConsumer(
+            repository=repo,
+            execute_job=_forbidden,
+            recover_failed_job=recovery.recover_failed_job,
+        )
+        delivery = _Delivery(BatchDispatchEnvelope.new(job_id=j, generation=1).to_bytes())
+        with pytest.raises(DispatchPersistenceError, match=f"legacy_retry_successor_invalid:{expected_reason}"):
+            await consumer.handle_delivery(delivery)
+
+        assert delivery.acked is False
+        assert delivery.rejected is False
+
+        with pytest.raises(RuntimeError, match=f"legacy_retry_successor_invalid:{expected_reason}"):
+            recovery.recover_failed_job(j)
+
+        with sessions() as s:
+            dead_rows = s.execute(
+                sa.select(tables.outbox).where(
+                    sa.and_(tables.outbox.c.job_id == j, tables.outbox.c.target == "dead")
+                )
+            ).all()
+        assert dead_rows == [], "后继核验失败不得覆盖写入死信"
+        assert repo.get_dispatch(j).last_failure_code is None
+    finally:
+        engine.dispose()

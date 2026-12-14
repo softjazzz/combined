@@ -409,6 +409,53 @@ def test_missing_attempt_cannot_write_claimed_formal_job_and_token_is_private(st
         assert connection.execute(sa.select(table.c.error_message)).scalar_one() is None
 
 
+def test_preclaim_failure_cannot_fail_other_workers_running_attempt(storage):
+    service, engine, table = storage
+    # 1. Worker A 领取后，另一路径的领取前失败 (queued_only=True) 绝不得覆盖正在执行的任务。
+    before_claim = service.get_batch_job_for_processing(job_id="attempt-job")
+    assert before_claim is not None
+    stale_queued_snapshot = before_claim["_claim_filters_json"]
+    assert isinstance(service.mark_batch_job_running(job_id="attempt-job"), str)
+    service.fail_batch_job(job_id="attempt-job", error_message="activation", queued_only=True)
+    assert _status(engine, table) == "running"
+    service.fail_batch_job(
+        job_id="attempt-job",
+        error_message="late-activation",
+        queued_only=True,
+        expected_queued_filters_json=stale_queued_snapshot,
+    )
+    assert _status(engine, table) == "running"
+
+    # 2. 对独立排队任务，只有携带匹配原 queued 快照的领取前失败才能落地，不匹配快照必须拒绝。
+    with engine.begin() as connection:
+        connection.execute(table.insert().values(
+            id="queued-job-2", draft_id="sichuan-rule-library", created_by="tester",
+            status="queued", rule_code="LX0609", rule_name="排队任务2", scope="final",
+            total_records=1, created_at=datetime(2026, 9, 25), updated_at=datetime(2026, 9, 25),
+            filters_json=json.dumps({
+                "rule_set_key": "luxian_0609_qc_v1",
+                "rule_ids": ["LX0609-06-01-04"],
+                "record_refs": [{"institute_id": "test-i", "patient_id": "test-p", "visit_id": "test-v2"}],
+            }),
+        ))
+    queued = service.get_batch_job_for_processing(job_id="queued-job-2")
+    assert queued is not None
+    service.fail_batch_job(
+        job_id="queued-job-2",
+        error_message="wrong-snapshot",
+        queued_only=True,
+        expected_queued_filters_json=stale_queued_snapshot,
+    )
+    assert _status(engine, table, "queued-job-2") == "queued"
+    service.fail_batch_job(
+        job_id="queued-job-2",
+        error_message="activation",
+        queued_only=True,
+        expected_queued_filters_json=queued["_claim_filters_json"],
+    )
+    assert _status(engine, table, "queued-job-2") == "failed"
+
+
 def test_parent_cancel_marks_running_child_usage_observation_incomplete(storage):
     service, engine, table = storage
     with engine.begin() as connection:
