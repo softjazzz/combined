@@ -264,34 +264,29 @@ class QCDispatchRepository:
                     return False, "successor_filters_invalid"
                 if not isinstance(src_filters, Mapping) or not isinstance(succ_filters, Mapping):
                     return False, "successor_filters_invalid"
-                src_rsk = str(src_filters.get("rule_set_key") or "").strip()
-                succ_rsk = str(succ_filters.get("rule_set_key") or "").strip()
-                if src_rsk and succ_rsk and src_rsk != succ_rsk:
-                    return False, "successor_rule_set_mismatch"
-                lineage = succ_filters.get("retry_lineage")
-                if isinstance(lineage, Mapping):
-                    lineage_source = str(lineage.get("source_job_id") or "").strip()
-                    lineage_root = str(lineage.get("root_job_id") or "").strip()
-                    if (
-                        (lineage_source and lineage_source != job_id)
-                        and (not lineage_root or lineage_root != job_id)
-                    ):
+
+                # 兼容历史缺省 retry_lineage，同时严格拦截显式类型或指向矛盾，支持两跳链 J0 -> J1 -> J2。
+                # 消息层不再重复比对 rule_set_key 与 record_refs 院区集合（由结果核验层统一把关）。
+                expected_root = job_id
+                src_lineage = src_filters.get("retry_lineage")
+                if src_lineage is not None:
+                    if not isinstance(src_lineage, Mapping):
+                        return False, "source_lineage_malformed"
+                    raw_src_root = src_lineage.get("root_job_id")
+                    if not isinstance(raw_src_root, str) or not raw_src_root.strip():
+                        return False, "source_lineage_malformed"
+                    expected_root = raw_src_root.strip()
+
+                succ_lineage = succ_filters.get("retry_lineage")
+                if succ_lineage is not None:
+                    if not isinstance(succ_lineage, Mapping):
+                        return False, "successor_lineage_malformed"
+                    raw_source = succ_lineage.get("source_job_id")
+                    raw_root = succ_lineage.get("root_job_id")
+                    if not isinstance(raw_source, str) or raw_source.strip() != job_id:
                         return False, "successor_lineage_mismatch"
-                src_refs = src_filters.get("record_refs")
-                succ_refs = succ_filters.get("record_refs")
-                if isinstance(src_refs, list) and isinstance(succ_refs, list):
-                    src_insts = {
-                        str(r.get("institute_id") or "").strip()
-                        for r in src_refs
-                        if isinstance(r, Mapping) and str(r.get("institute_id") or "").strip()
-                    }
-                    succ_insts = {
-                        str(r.get("institute_id") or "").strip()
-                        for r in succ_refs
-                        if isinstance(r, Mapping) and str(r.get("institute_id") or "").strip()
-                    }
-                    if src_insts and succ_insts and not succ_insts.issubset(src_insts):
-                        return False, "successor_institute_mismatch"
+                    if not isinstance(raw_root, str) or raw_root.strip() != expected_root:
+                        return False, "successor_lineage_mismatch"
 
             return True, "ok"
         finally:

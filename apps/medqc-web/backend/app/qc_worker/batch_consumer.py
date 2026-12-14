@@ -199,18 +199,27 @@ class BatchConsumer:
         if getattr(dispatch, "recovery_reason_code", None) == "retry_successor_created":
             verifier = getattr(self._repository, "verify_legacy_retry_successor", None)
             if verifier is None:
-                raise DispatchPersistenceError("legacy_retry_successor_unverifiable")
+                logger.warning(
+                    "历史补跑后继核验器不可用，拒绝消息: job_id=%s generation=%s",
+                    envelope.job_id,
+                    envelope.generation,
+                )
+                await delivery.reject(requeue=False)
+                return ConsumerDecision.REJECT_INVALID
+            # 瞬时数据库/网络异常向外传播走基础设施重试；持久化确认的交接矛盾按无效消息拒收，
+            # 避免盲目 ACK、重复执行、覆盖历史行或在 prefetch=1 下触发断连重投循环。
             ok, reason = verifier(envelope.job_id, envelope.generation)
             if ok:
                 await delivery.ack()
                 return ConsumerDecision.ACK_RECOVERY_REGISTERED
             logger.warning(
-                "历史补跑后继核验失败，拒绝盲目确认: job_id=%s generation=%s reason=%s",
+                "历史补跑后继核验失败，拒绝消息并保持历史记录只读: job_id=%s generation=%s reason=%s",
                 envelope.job_id,
                 envelope.generation,
                 reason,
             )
-            raise DispatchPersistenceError(f"legacy_retry_successor_invalid:{reason}")
+            await delivery.reject(requeue=False)
+            return ConsumerDecision.REJECT_INVALID
         recovery_kind = str(getattr(dispatch, "recovery_kind", "") or "")
         if recovery_kind in _ACKABLE_RECOVERY_KINDS:
             await delivery.ack()

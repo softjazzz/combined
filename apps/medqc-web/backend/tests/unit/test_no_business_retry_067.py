@@ -1311,6 +1311,9 @@ async def test_legacy_retry_successor_created_mq_redelivery_acks_idempotently(ki
         ("successor_dispatch_missing", "successor_dispatch_missing"),
         ("successor_owner_mismatch", "successor_owner_mismatch"),
         ("successor_lineage_mismatch", "successor_lineage_mismatch"),
+        ("wrong_source_only", "successor_lineage_mismatch"),
+        ("wrong_root_only", "successor_lineage_mismatch"),
+        ("malformed_lineage", "successor_lineage_malformed"),
         ("self_referencing_successor", "self_referencing_successor"),
         ("invalid_recovery_scope", "invalid_recovery_scope"),
         ("invalid_recovery_kind", "invalid_recovery_kind"),
@@ -1320,11 +1323,12 @@ async def test_legacy_retry_successor_missing_or_contradictory_refuses_blind_ack
     defect_case: str,
     expected_reason: str,
 ) -> None:
-    """后继缺失、归属矛盾、谱系矛盾、自引用或 scope/kind 非法时，严禁盲目 ACK 或写死信，须返回受控诊断。"""
+    """后继缺失、归属矛盾、谱系矛盾/畸形、自引用或 scope/kind 非法时，安全记录原因后 reject(requeue=False)
+    返回 REJECT_INVALID，不盲目 ACK、不执行、不覆盖写入死信，recovery 返回 SKIPPED 不崩协程。"""
     import uuid
     from types import SimpleNamespace
-    from app.qc_worker.batch_consumer import BatchConsumer, DispatchPersistenceError
-    from app.qc_worker.recovery import WorkerRecovery
+    from app.qc_worker.batch_consumer import BatchConsumer, ConsumerDecision
+    from app.qc_worker.recovery import RecoveryOutcome, WorkerRecovery
     from app.services.qc_dispatch.contracts import BatchDispatchEnvelope, dispatch_filter_payload
 
     repo, sessions, jobs, tables, engine = _build_isolated_dispatch_repo()
@@ -1360,6 +1364,20 @@ async def test_legacy_retry_successor_missing_or_contradictory_refuses_blind_ack
                         "source_job_id": "unrelated-source",
                         "root_job_id": "unrelated-root",
                     }
+                elif defect_case == "wrong_source_only":
+                    succ_filters["retry_lineage"] = {
+                        "schema_version": "qc-retry-lineage-v1",
+                        "source_job_id": "another",
+                        "root_job_id": j,
+                    }
+                elif defect_case == "wrong_root_only":
+                    succ_filters["retry_lineage"] = {
+                        "schema_version": "qc-retry-lineage-v1",
+                        "source_job_id": j,
+                        "root_job_id": "another",
+                    }
+                elif defect_case == "malformed_lineage":
+                    succ_filters["retry_lineage"] = ["bad"]
                 s.execute(
                     jobs.insert().values(
                         id=k,
@@ -1390,12 +1408,18 @@ async def test_legacy_retry_successor_missing_or_contradictory_refuses_blind_ack
                 self.body = body
                 self.acked = False
                 self.rejected = False
+                self.requeue: bool | None = None
 
             async def ack(self) -> None:
                 self.acked = True
 
             async def reject(self, *, requeue: bool = False) -> None:
                 self.rejected = True
+                self.requeue = requeue
+
+        ok, reason = repo.verify_legacy_retry_successor(j, 1)
+        assert ok is False
+        assert reason == expected_reason
 
         recovery = WorkerRecovery(
             repository=repo,
@@ -1407,14 +1431,13 @@ async def test_legacy_retry_successor_missing_or_contradictory_refuses_blind_ack
             recover_failed_job=recovery.recover_failed_job,
         )
         delivery = _Delivery(BatchDispatchEnvelope.new(job_id=j, generation=1).to_bytes())
-        with pytest.raises(DispatchPersistenceError, match=f"legacy_retry_successor_invalid:{expected_reason}"):
-            await consumer.handle_delivery(delivery)
+        decision = await consumer.handle_delivery(delivery)
 
+        assert decision == ConsumerDecision.REJECT_INVALID
         assert delivery.acked is False
-        assert delivery.rejected is False
-
-        with pytest.raises(RuntimeError, match=f"legacy_retry_successor_invalid:{expected_reason}"):
-            recovery.recover_failed_job(j)
+        assert delivery.rejected is True
+        assert delivery.requeue is False
+        assert recovery.recover_failed_job(j) == RecoveryOutcome.SKIPPED
 
         with sessions() as s:
             dead_rows = s.execute(
@@ -1426,3 +1449,377 @@ async def test_legacy_retry_successor_missing_or_contradictory_refuses_blind_ack
         assert repo.get_dispatch(j).last_failure_code is None
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_retry_successor_two_hop_poison_pill_and_transient_retry() -> None:
+    """验证两跳链 J0->J1->J2、单医院单规则集 MQ 交接契约、prefetch=1 坏消息不阻塞后续正常任务，以及瞬时存储错误仍外抛重试。"""
+    import uuid
+    from types import SimpleNamespace
+    from app.qc_worker.batch_consumer import BatchConsumer, ConsumerDecision
+    from app.qc_worker.recovery import WorkerRecovery
+    from app.services.qc_dispatch.contracts import BatchDispatchEnvelope, dispatch_filter_payload
+
+    repo, sessions, jobs, tables, engine = _build_isolated_dispatch_repo()
+    try:
+        j0, j1, j2, j_bad, k_bad, j_good = [str(uuid.uuid4()) for _ in range(6)]
+        base_f = {
+            "rule_set_key": RULE_SET_KEY,
+            "record_refs": [{"institute_id": "HOSP-A"}],
+            "qc_dispatch": dispatch_filter_payload("rabbitmq"),
+        }
+        with sessions.begin() as s:
+            # 1. 合法两跳链 J0 -> J1 -> J2（J2.source=J1, J2.root=J0）
+            f1 = {**base_f, "retry_lineage": {"schema_version": "qc-retry-lineage-v1", "source_job_id": j0, "root_job_id": j0, "attempt": 1}}
+            f2 = {
+                **base_f,
+                # 单医院单规则集定案：MQ 交接层不再重复拦截 rule_set_key / record_refs 院区
+                "rule_set_key": "other-ruleset",
+                "record_refs": [{"institute_id": "HOSP-B"}],
+                "retry_lineage": {"schema_version": "qc-retry-lineage-v1", "source_job_id": j1, "root_job_id": j0, "attempt": 2},
+            }
+            s.execute(jobs.insert().values(id=j0, status="failed", filters_json=json.dumps(base_f), job_kind="leaf", created_by="owner"))
+            s.execute(jobs.insert().values(id=j1, status="failed", filters_json=json.dumps(f1), job_kind="leaf", created_by="owner"))
+            s.execute(jobs.insert().values(id=j2, status="queued", filters_json=json.dumps(f2), job_kind="leaf", created_by="owner"))
+            for jid in (j0, j1, j2):
+                repo.add_dispatch(s, job_id=jid, mode="rabbitmq")
+            s.execute(tables.dispatch.update().where(tables.dispatch.c.job_id == j0).values(
+                status="failed", recovery_kind="failed_scope", recovery_reason_code="retry_successor_created",
+                recovery_scope_json=json.dumps({"retry_job_id": j1}),
+            ))
+            s.execute(tables.dispatch.update().where(tables.dispatch.c.job_id == j1).values(
+                status="failed", recovery_kind="failed_scope", recovery_reason_code="retry_successor_created",
+                recovery_scope_json=json.dumps({"retry_job_id": j2}),
+            ))
+
+            # 2. 队首坏消息 j_bad（两跳/单跳根矛盾）+ 队尾正常排队任务 j_good
+            s.execute(jobs.insert().values(id=j_bad, status="failed", filters_json=json.dumps(base_f), job_kind="leaf", created_by="owner"))
+            s.execute(jobs.insert().values(
+                id=k_bad, status="queued",
+                filters_json=json.dumps({**base_f, "retry_lineage": {"schema_version": "qc-retry-lineage-v1", "source_job_id": j_bad, "root_job_id": "wrong-root"}}),
+                job_kind="leaf", created_by="owner",
+            ))
+            s.execute(jobs.insert().values(id=j_good, status="queued", filters_json=json.dumps(base_f), job_kind="leaf", created_by="owner"))
+            for jid in (j_bad, k_bad, j_good):
+                repo.add_dispatch(s, job_id=jid, mode="rabbitmq")
+            s.execute(tables.dispatch.update().where(tables.dispatch.c.job_id == j_bad).values(
+                status="failed", recovery_kind="failed_scope", recovery_reason_code="retry_successor_created",
+                recovery_scope_json=json.dumps({"retry_job_id": k_bad}),
+            ))
+
+        class _Delivery:
+            def __init__(self, body: bytes) -> None:
+                self.body = body
+                self.acked = False
+                self.rejected = False
+                self.requeue: bool | None = None
+
+            async def ack(self) -> None:
+                self.acked = True
+
+            async def reject(self, *, requeue: bool = False) -> None:
+                self.rejected = True
+                self.requeue = requeue
+
+        executed_ids: list[str] = []
+
+        async def _execute(env: BatchDispatchEnvelope) -> None:
+            executed_ids.append(env.job_id)
+            with sessions.begin() as s:
+                s.execute(jobs.update().where(jobs.c.id == env.job_id).values(status="completed"))
+
+        recovery = WorkerRecovery(repository=repo, workspace=SimpleNamespace(get_batch_job_for_processing=lambda **kw: {"summary": {}}))
+        consumer = BatchConsumer(repository=repo, execute_job=_execute, recover_failed_job=recovery.recover_failed_job)
+
+        # 两跳链重投 J1 应幂等 ACK
+        d_2hop = _Delivery(BatchDispatchEnvelope.new(job_id=j1, generation=1).to_bytes())
+        assert await consumer.handle_delivery(d_2hop) == ConsumerDecision.ACK_RECOVERY_REGISTERED
+        assert d_2hop.acked is True and d_2hop.rejected is False
+
+        # 篡改 J2.root_job_id=j1（与 J1.root_job_id=j0 矛盾）应拒绝
+        with sessions.begin() as s:
+            f2_bad = {**f2, "retry_lineage": {**f2["retry_lineage"], "root_job_id": j1}}
+            s.execute(jobs.update().where(jobs.c.id == j2).values(filters_json=json.dumps(f2_bad)))
+        d_2hop_bad = _Delivery(BatchDispatchEnvelope.new(job_id=j1, generation=1).to_bytes())
+        assert await consumer.handle_delivery(d_2hop_bad) == ConsumerDecision.REJECT_INVALID
+        assert d_2hop_bad.acked is False and d_2hop_bad.rejected is True and d_2hop_bad.requeue is False
+
+        # prefetch=1 顺序消费 [j_bad, j_good]：坏消息被拒收，正常任务立即执行完成
+        d_bad = _Delivery(BatchDispatchEnvelope.new(job_id=j_bad, generation=1).to_bytes())
+        d_good = _Delivery(BatchDispatchEnvelope.new(job_id=j_good, generation=1).to_bytes())
+        assert await consumer.handle_delivery(d_bad) == ConsumerDecision.REJECT_INVALID
+        assert await consumer.handle_delivery(d_good) == ConsumerDecision.ACK_TERMINAL
+        assert d_bad.rejected is True and d_bad.requeue is False
+        assert d_good.acked is True
+        assert executed_ids == [j_good]
+
+        # 瞬时数据库/网络异常不被吞成 REJECT_INVALID，保持外抛给基础设施重投
+        def _boom(_jid: str, _gen: int):
+            raise ConnectionError("transient db error")
+
+        repo_flaky = SimpleNamespace(
+            get_dispatch=repo.get_dispatch,
+            get_job_status=repo.get_job_status,
+            record_terminal_failure=repo.record_terminal_failure,
+            verify_legacy_retry_successor=_boom,
+        )
+        d_flaky = _Delivery(BatchDispatchEnvelope.new(job_id=j_bad, generation=1).to_bytes())
+        with pytest.raises(ConnectionError, match="transient db error"):
+            await BatchConsumer(repository=repo_flaky, execute_job=_execute).handle_delivery(d_flaky)
+        assert d_flaky.acked is False and d_flaky.rejected is False
+    finally:
+        engine.dispose()
+
+
+def test_department_analytics_excludes_missing_root_unlisted_chunk_and_spoofed_leaf_child(
+    isolated_067_workspace,
+) -> None:
+    """科室统计：缺根孤儿排除、分块父任务显式 child_job_ids_json 排除未登记子任务、已完成叶任务拦截伪造子行。"""
+    from app.services.qc_workspace.evaluation_items_store import query_department_defect_summary
+
+    service, engine = isolated_067_workspace
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    ref2 = CaseRef(REF.institute_id, "PAT-002", "VISIT-002")
+    ref3 = CaseRef(REF.institute_id, "PAT-003", "VISIT-003")
+    ref4 = CaseRef(REF.institute_id, "PAT-004", "VISIT-004")
+
+    with Session(engine) as sess:
+        # 1. 缺失根任务的孤儿明细
+        _sync_eval_items(
+            engine,
+            job_id="orphan-child",
+            root_job_id="deleted-root",
+            items=[_make_item(RULES[0], ref=REF, status="non_compliant", material_job_id="orphan-child")],
+            failed_records=[],
+            evaluated_at=now,
+        )
+        # 2. 初始分块父任务只登记 chunk-1/chunk-2，额外挂靠未登记 unlisted-chunk
+        sess.execute(
+            service._batch_job_table.insert().values(
+                id="chunk-parent",
+                draft_id="sichuan-rule-library",
+                rule_code="SC-BATCH",
+                rule_name="分块父",
+                scene="final",
+                scope="final",
+                status="completed",
+                filters_json=json.dumps(_base_filters(), ensure_ascii=False),
+                record_ids_json=json.dumps([REF.visit_id, ref2.visit_id]),
+                summary_json=json.dumps({"execution_status": "completed", "total_records": 2}),
+                items_json="[]",
+                failed_records_json="[]",
+                created_by="owner",
+                created_at=now,
+                updated_at=now,
+                finished_at=now,
+                total_records=2,
+                success_count=2,
+                failed_count=0,
+                issue_records=0,
+                compliant_records=2,
+                total_tokens=0,
+                total_processing_time=0.1,
+                job_kind="parent",
+                parent_job_id=None,
+                child_job_ids_json=json.dumps(["chunk-1", "chunk-2"]),
+                child_summary_json="{}",
+            )
+        )
+        # 3. 已完成单次叶任务 + 伪造子行
+        sess.execute(
+            service._batch_job_table.insert().values(
+                id="leaf-done",
+                draft_id="sichuan-rule-library",
+                rule_code="SC-BATCH",
+                rule_name="单次叶",
+                scene="final",
+                scope="final",
+                status="completed",
+                filters_json=json.dumps(_base_filters(), ensure_ascii=False),
+                record_ids_json=json.dumps([REF.visit_id]),
+                summary_json=json.dumps({"execution_status": "completed", "total_records": 1}),
+                items_json="[]",
+                failed_records_json="[]",
+                created_by="owner",
+                created_at=now,
+                updated_at=now,
+                finished_at=now,
+                total_records=1,
+                success_count=1,
+                failed_count=0,
+                issue_records=0,
+                compliant_records=1,
+                total_tokens=0,
+                total_processing_time=0.1,
+                job_kind="leaf",
+                parent_job_id=None,
+                child_job_ids_json="[]",
+                child_summary_json="{}",
+            )
+        )
+        sess.commit()
+
+    _sync_eval_items(engine, job_id="chunk-1", root_job_id="chunk-parent", items=[_make_item(RULES[0], ref=REF, status="compliant", material_job_id="chunk-1")], failed_records=[], evaluated_at=now)
+    _sync_eval_items(engine, job_id="chunk-2", root_job_id="chunk-parent", items=[_make_item(RULES[0], ref=ref2, status="compliant", material_job_id="chunk-2")], failed_records=[], evaluated_at=now)
+    _sync_eval_items(engine, job_id="unlisted-chunk", root_job_id="chunk-parent", items=[_make_item(RULES[0], ref=ref3, status="non_compliant", material_job_id="unlisted-chunk")], failed_records=[], evaluated_at=now)
+    _sync_eval_items(engine, job_id="leaf-done", root_job_id="leaf-done", items=[_make_item(RULES[1], ref=ref4, status="compliant", material_job_id="leaf-done")], failed_records=[], evaluated_at=now)
+    _sync_eval_items(engine, job_id="spoofed-leaf-child", root_job_id="leaf-done", items=[_make_item(RULES[1], ref=ref3, status="non_compliant", material_job_id="spoofed-leaf-child")], failed_records=[], evaluated_at=now)
+
+    with Session(engine) as sess:
+        lineages = service.resolve_effective_batch_job_lineages(
+            sess, ["deleted-root", "chunk-parent", "leaf-done"]
+        )
+        assert lineages["deleted-root"] == ()
+        assert lineages["chunk-parent"] == ("chunk-parent", "chunk-1", "chunk-2")
+        assert lineages["leaf-done"] == ("leaf-done",)
+
+        rows = query_department_defect_summary(sess, institute_id=REF.institute_id)
+        # 仅统计 chunk-1 (REF, R0)、chunk-2 (ref2, R0) 和 leaf-done (REF, R1)，共 3 项；
+        # 缺根孤儿、未登记分块子任务与伪造叶任务子行全部排除（0 项 defect_items）。
+        assert sum(r["total_items"] for r in rows) == 3
+        assert sum(r["defect_items"] for r in rows) == 0
+
+
+def test_list_unified_cte_no_global_switch_compacted_parity_and_cross_day_recovery(
+    isolated_067_workspace,
+) -> None:
+    """验证删除全局 _has_legacy_retry_children 后：统一 CTE 支持跨日历史恢复、压缩列表语义等价且详情不受裁剪影响。"""
+    import hashlib
+    from app.services.clinical_sources import legacy_snapshot
+    from app.services.material_job_lineage import retry_successor_id
+    from app.services.qc_workspace.failed_rule_retry import (
+        FAILED_RULE_RETRY_FILTER_KEY,
+        FAILED_RULE_RETRY_SCHEMA_VERSION,
+    )
+
+    service, engine = isolated_067_workspace
+    assert not hasattr(service, "_has_legacy_retry_children")
+
+    t_day1 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    t_day2 = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+    ref_key = REF.as_key()
+    two_rules = RULES[:2]
+    root_filters = {
+        **_base_filters(refs=(REF,), rules=two_rules),
+        "record_rule_map": {ref_key: list(two_rules)},
+        "clinical_source": legacy_snapshot(),
+        "_lx0609_attempt_id": "att-cross-root",
+    }
+    root_filters_json = json.dumps(root_filters, ensure_ascii=False, sort_keys=True)
+    root_hash = hashlib.sha256(root_filters_json.encode("utf-8")).hexdigest()
+    root_items = [{**_make_item(two_rules[0], ref=REF, status="compliant", material_job_id="cross-root", fingerprint="fp-1"), "rule_version": "v1"}]
+    root_failures = [
+        {
+            **REF.as_dict(),
+            "record_id": REF.visit_id,
+            "record_key": ref_key,
+            "rule_id": two_rules[1],
+            "rule_code": two_rules[1],
+            "rule_name": two_rules[1],
+            "rule_version": "v1",
+            "error_code": "timeout",
+            "case_material_fingerprint": "fp-1",
+        }
+    ]
+    root_summary = {
+        "execution_status": "partial_failed",
+        "total_records": 1,
+        "rule_count": 2,
+        "frozen_rule_versions": {two_rules[0]: "v1", two_rules[1]: "v1"},
+        "material_provenance": {ref_key: {"origin_batch_job_id": "cross-root", "material_fingerprint": "fp-1"}},
+        "rule_results": [
+            {"rule_id": two_rules[0], "rule_code": two_rules[0], "rule_name": two_rules[0], "total_records": 1, "compliant_records": 1, "issue_records": 0},
+            {"rule_id": two_rules[1], "rule_code": two_rules[1], "rule_name": two_rules[1], "total_records": 1, "compliant_records": 0, "issue_records": 0},
+        ],
+    }
+    _insert_batch_job(
+        service, engine, job_id="cross-root", status="failed",
+        filters=root_filters, summary=root_summary, items=root_items,
+        failed_records=root_failures, created_at=t_day1,
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            service._batch_job_table.update()
+            .where(service._batch_job_table.c.id == "cross-root")
+            .values(filters_json=root_filters_json)
+        )
+    child_id = retry_successor_id({"id": "cross-root", "filters_json": root_filters_json})
+    child_scope = {
+        "schema_version": FAILED_RULE_RETRY_SCHEMA_VERSION,
+        "rule_ids": [RULES[1]],
+        "record_refs": [REF.as_dict()],
+        "record_rule_map": {ref_key: [RULES[1]]},
+        "pending_count": 1,
+    }
+    child_filters = {
+        **root_filters,
+        "rule_ids": [RULES[1]],
+        "selected_rule_ids": [RULES[1]],
+        "scoped_customer_rule_ids": [RULES[1]],
+        "record_rule_map": {ref_key: [RULES[1]]},
+        FAILED_RULE_RETRY_FILTER_KEY: child_scope,
+        "retry_lineage": {
+            "schema_version": "qc-retry-lineage-v1",
+            "source_job_id": "cross-root",
+            "root_job_id": "cross-root",
+            "material_job_id": "cross-root",
+            "source_attempt": "att-cross-root",
+            "source_filters_sha256": root_hash,
+            "attempt": 1,
+            "trigger": "automatic",
+        },
+        "_lx0609_attempt_id": f"att-{child_id}",
+    }
+    child_items = [{**_make_item(two_rules[1], ref=REF, status="compliant", material_job_id="cross-root", fingerprint="fp-1"), "rule_version": "v1"}]
+    child_summary = {
+        "execution_status": "completed",
+        "total_records": 1,
+        "rule_count": 1,
+        "frozen_rule_versions": {RULES[1]: "v1"},
+        "material_provenance": {ref_key: {"origin_batch_job_id": "cross-root", "material_fingerprint": "fp-1"}},
+        "rule_results": [
+            {"rule_id": RULES[1], "rule_code": RULES[1], "rule_name": RULES[1], "total_records": 1, "compliant_records": 1, "issue_records": 0},
+        ],
+    }
+    _insert_batch_job(
+        service, engine, job_id=child_id, status="completed",
+        filters=child_filters, summary=child_summary, items=child_items,
+        failed_records=[], created_at=t_day2,
+    )
+    # 压缩存储标记任务：验证条件列裁剪下列表仍按需恢复 rule_results，且详情完整返回 items
+    compacted_summary = {
+        "execution_status": "completed",
+        "total_records": 1,
+        "rule_count": 1,
+        "_storage_compaction": {"rule_results_items_omitted": True},
+        "rule_results": [{"rule_id": RULES[0], "rule_code": RULES[0], "rule_name": RULES[0], "total_records": 1, "compliant_records": 1, "issue_records": 0}],
+    }
+    _insert_batch_job(
+        service, engine, job_id="compacted-done", status="completed",
+        filters=_base_filters(refs=(REF,), rules=(RULES[0],)),
+        summary=compacted_summary,
+        items=[_make_item(RULES[0], ref=REF, status="compliant", material_job_id="compacted-done")],
+        failed_records=[],
+        created_at=t_day1 + timedelta(minutes=5),
+    )
+
+    page_day1 = service.list_batch_jobs(
+        created_by="owner", status="completed",
+        created_start_date="2026-12-01", created_end_date="2026-12-01",
+        include_children=False,
+    )
+    assert page_day1.total == 2
+    assert [row["id"] for row in page_day1.items] == ["compacted-done", "cross-root"]
+    assert all(row["status"] == "completed" for row in page_day1.items)
+    assert page_day1.items[0]["rule_results"][0]["rule_id"] == RULES[0]
+
+    page_fail = service.list_batch_jobs(
+        created_by="owner", status="failed",
+        created_start_date="2026-12-01", created_end_date="2026-12-01",
+        include_children=False,
+    )
+    assert page_fail.total == 0
+
+    # 详情读取不受列表列裁剪影响，仍完整返回 items
+    detail = service.get_batch_job(job_id="compacted-done", created_by="owner")
+    assert detail is not None and len(detail["items"]) == 1

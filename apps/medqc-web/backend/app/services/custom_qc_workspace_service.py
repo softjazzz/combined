@@ -30,6 +30,7 @@ from sqlalchemy import (
     case,
     desc,
     func,
+    not_,
     or_,
     select,
     text,
@@ -3967,9 +3968,12 @@ class CustomQCWorkspaceService:
     ) -> Dict[str, Optional[tuple[str, ...]]]:
         """批量解析根任务的合法派生链 job_id 集合（供科室汇总、分析接口与任务详情共用唯一口径）。
 
-        - 非 failed、有 parent_job_id 或 job_kind=='parent' 的任务返回 None（不限制子分块）。
-        - 物理 failed 的独立根任务经唯一 _current_delivery 核验，返回已核验的合法 job_id 元组；
-          失信链或异常时失败闭合，仅返回 (root_job_id,)。
+        复用现有返回类型表达四态：
+        - ``()``：根任务在 ``custom_qc_batch_jobs`` 中缺失/无法核实（失败闭合，排除孤儿明细）；
+        - ``None``：已核实的合法分块父/子任务且未显式列出子任务清单时，不限子分块；
+          若 ``job_kind=='parent'`` 明确列出非空 ``child_job_ids_json``，仅允许父任务及已列子任务；
+        - ``(root_job_id, ...)``：物理 failed 独立根经唯一 ``_current_delivery`` 核验后的合法链；
+        - ``(root_job_id,)``：失败根失信/异常，或单次非父叶任务（只认自身，拦截未授权伪造子行）。
         """
         unique_ids = list(dict.fromkeys(_safe_text(jid) for jid in root_job_ids if _safe_text(jid)))
         if not unique_ids:
@@ -3999,15 +4003,30 @@ class CustomQCWorkspaceService:
         for jid in unique_ids:
             row = rows_by_id.get(jid)
             if row is None:
+                result[jid] = ()
+                continue
+            if _safe_text(row.get("job_kind")).lower() == "parent":
+                raw_children = row.get("child_job_ids_json")
+                parsed_children = (
+                    _safe_json_loads(raw_children, None) if raw_children is not None else None
+                )
+                if isinstance(parsed_children, list):
+                    listed_children = [
+                        _safe_text(cid)
+                        for cid in parsed_children
+                        if isinstance(cid, str) and _safe_text(cid)
+                    ]
+                    if listed_children:
+                        result[jid] = tuple(dict.fromkeys([jid, *listed_children]))
+                        continue
+                result[jid] = None
+                continue
+            if row.get("parent_job_id"):
                 result[jid] = None
                 continue
             raw_status = _safe_text(row.get("status")).lower()
-            if (
-                raw_status != "failed"
-                or row.get("parent_job_id")
-                or _safe_text(row.get("job_kind")).lower() == "parent"
-            ):
-                result[jid] = None
+            if raw_status != "failed":
+                result[jid] = (jid,)
                 continue
             try:
                 current = self._current_delivery(
@@ -4090,22 +4109,22 @@ class CustomQCWorkspaceService:
             and _safe_text(lineage.get("root_job_id"))
         )
 
-    def _has_legacy_retry_children(self, session: Session) -> bool:
-        """探测库内是否存在历史子集补跑子任务（新无补跑架构下恒为 False，可走单 SQL CTE 快路径）。"""
-        table = self._batch_job_table
-        return (
-            session.execute(
-                select(table.c.id)
-                .where(
-                    and_(
-                        table.c.filters_json.is_not(None),
-                        table.c.filters_json.like(f'%"{FAILED_RULE_RETRY_FILTER_KEY}"%'),
-                        table.c.filters_json.like('%"retry_lineage"%'),
-                    )
-                )
-                .limit(1)
-            ).first()
-            is not None
+    @staticmethod
+    def _chunked_in_expr(col: Any, ids: Sequence[str], chunk_size: int = 400) -> Any:
+        id_list = list(ids)
+        if len(id_list) <= chunk_size:
+            return col.in_(id_list)
+        return or_(
+            *(col.in_(id_list[i : i + chunk_size]) for i in range(0, len(id_list), chunk_size))
+        )
+
+    @staticmethod
+    def _chunked_not_in_expr(col: Any, ids: Sequence[str], chunk_size: int = 400) -> Any:
+        id_list = list(ids)
+        if len(id_list) <= chunk_size:
+            return col.notin_(id_list)
+        return and_(
+            *(col.notin_(id_list[i : i + chunk_size]) for i in range(0, len(id_list), chunk_size))
         )
 
     def _fetch_consistent_list_page(
@@ -4114,6 +4133,7 @@ class CustomQCWorkspaceService:
         where_clause: Any,
         *,
         columns: Sequence[Any],
+        created_by: Optional[str] = None,
         status: Optional[str],
         exclude_validation: bool,
         include_children: bool,
@@ -4121,159 +4141,217 @@ class CustomQCWorkspaceService:
         page_size: int,
         unpaged: bool = False,
     ) -> tuple[List[Dict[str, Any]], int, Dict[str, Dict[str, Any]]]:
-        """任务列表与概览的唯一一致性分页入口：单 SQL 快照同时输出筛选、总数、排序与当前页行。
+        """任务列表与概览的唯一一致性分页入口：统一单 SQL CTE 快照输出筛选、总数、排序与本页行。
 
-        彻底移除“先查 ID 再二次回查整行 + 四次重试抛 RuntimeError”的两段式竞态窗口：
-        - 常规路径（无样本验证排除且无历史补跑子尝试）：单条 SQL CTE (ROW_NUMBER + COUNT + OUTER JOIN)
-          在同一次语句快照中完成筛选、计数、稳定排序与当前页列读取，绝不扫描非本页大字段；
-        - 历史兼容/验证排除路径：单条 SQL 流式读取全部所需列并在同一次游标快照内完成精确过滤与切片，
-          零二次回查、零重试循环；仅对确实需要恢复判定的历史失败根调用批量 _recovered_rows。
+        删除全局探针与全表 visible_rows 物化退化路径：
+        - 仅以轻量元数据探针（id, filters_json）按当前属主显式收窄定位真实历史补跑子尝试，
+          不按日期截断子尝试以保留跨日历史恢复，绝不读取非本页大字段；
+        - 仅当按 completed/failed 筛选且存在候选历史失败根时，分小批核验有效终态并立即释放大载荷；
+        - 所有场景统一走同一条 consistent_list_page CTE，保证过滤先于分页、total 精确且并发取消单快照一致。
         """
         table = self._batch_job_table
         state = _safe_text(status).lower()
-        need_legacy_check = (not include_children) or (state in {"completed", "failed", ""})
-        has_legacy_children = self._has_legacy_retry_children(session) if need_legacy_check else False
+        owner_scope = _safe_text(created_by) or None
+        need_legacy_children = (not include_children) or (state in {"completed", "failed", ""})
 
-        if not exclude_validation and not has_legacy_children:
-            sql_conditions: List[Any] = [where_clause]
-            if state:
-                sql_conditions.append(func.lower(table.c.status) == state)
-            filtered = (
-                select(
-                    table.c.id.label("_page_id"),
-                    func.row_number()
-                    .over(order_by=(desc(table.c.created_at), desc(table.c.id)))
-                    .label("_rn"),
+        hidden_child_ids: List[str] = []
+        false_positive_child_ids: List[str] = []
+        candidate_root_ids: List[str] = []
+        subset_like_expr = and_(
+            table.c.filters_json.is_not(None),
+            table.c.filters_json.like(f'%"{FAILED_RULE_RETRY_FILTER_KEY}"%'),
+            table.c.filters_json.like('%"retry_lineage"%'),
+        )
+
+        if need_legacy_children:
+            probe_conds: List[Any] = [subset_like_expr]
+            if owner_scope is not None:
+                probe_conds.append(table.c.created_by == owner_scope)
+            suspect_rows = (
+                session.execute(
+                    select(table.c.id, table.c.filters_json).where(and_(*probe_conds))
                 )
-                .where(and_(*sql_conditions))
-                .cte("consistent_list_page")
+                .mappings()
+                .all()
             )
-            totals = (
-                select(func.count().label("_total_count"))
-                .select_from(filtered)
-                .cte("consistent_list_total")
-            )
-            page_join_cond = (
-                sa.true()
-                if unpaged
-                else and_(filtered.c._rn > offset, filtered.c._rn <= offset + page_size)
-            )
-            stmt = (
-                select(*columns, totals.c._total_count)
-                .select_from(
-                    totals.outerjoin(filtered, page_join_cond).outerjoin(
-                        table, table.c.id == filtered.c._page_id
+            seen_roots: set[str] = set()
+            for srow in suspect_rows:
+                filters = _safe_json_loads(srow.get("filters_json"), {})
+                if self._is_subset_retry_child_filters(filters):
+                    hidden_child_ids.append(str(srow["id"]))
+                    rid = _safe_text((filters.get("retry_lineage") or {}).get("root_job_id"))
+                    if rid and rid not in seen_roots:
+                        seen_roots.add(rid)
+                        candidate_root_ids.append(rid)
+                else:
+                    false_positive_child_ids.append(str(srow["id"]))
+
+        validation_excluded_ids: List[str] = []
+        validation_fp_ids: List[str] = []
+        validation_like_expr = and_(
+            table.c.filters_json.is_not(None),
+            or_(
+                table.c.filters_json.like('%"sample_pool_id"%'),
+                table.c.filters_json.like('%"source"%'),
+                table.c.filters_json.like("%sample_validation%"),
+            ),
+        )
+        if exclude_validation:
+            val_rows = (
+                session.execute(
+                    select(table.c.id, table.c.filters_json).where(
+                        and_(where_clause, validation_like_expr)
                     )
                 )
-                .order_by(filtered.c._rn.asc())
+                .mappings()
+                .all()
             )
-            fetched = session.execute(stmt).mappings().all()
-            total = int(fetched[0]["_total_count"] or 0) if fetched else 0
-            rows = [
-                {k: v for k, v in dict(row).items() if k != "_total_count"}
-                for row in fetched
-                if row.get("id") is not None
-            ]
-            return rows, total, {}
+            for vrow in val_rows:
+                filters = _safe_json_loads(vrow.get("filters_json"), {})
+                if is_sample_validation_batch_job(filters):
+                    validation_excluded_ids.append(str(vrow["id"]))
+                else:
+                    validation_fp_ids.append(str(vrow["id"]))
 
-        # 单条 SQL 流式快照读取：包含本次所需的全部列，杜绝选页与回查之间的二次查询窗口。
-        col_names = {col.key for col in columns}
-        extra_cols = [
-            col
-            for col in (table.c.id, table.c.status, table.c.job_kind, table.c.parent_job_id, table.c.filters_json)
-            if col.key not in col_names
-        ]
-        select_cols = [*columns, *extra_cols]
-        cursor = session.execute(
-            select(*select_cols)
-            .where(where_clause)
-            .order_by(desc(table.c.created_at), desc(table.c.id))
-        ).mappings()
+        recovered_completed_ids: set[str] = set()
+        if state in {"completed", "failed"} and candidate_root_ids:
+            matched_failed_root_ids: List[str] = []
+            for i in range(0, len(candidate_root_ids), 400):
+                chunk = candidate_root_ids[i : i + 400]
+                matched_failed_root_ids.extend(
+                    str(rid)
+                    for rid in session.scalars(
+                        select(table.c.id).where(
+                            and_(
+                                where_clause,
+                                table.c.id.in_(chunk),
+                                func.lower(table.c.status) == "failed",
+                                table.c.parent_job_id.is_(None),
+                                or_(table.c.job_kind.is_(None), table.c.job_kind != "parent"),
+                            )
+                        )
+                    ).all()
+                )
+            for i in range(0, len(matched_failed_root_ids), 50):
+                batch_ids = matched_failed_root_ids[i : i + 50]
+                root_batch = (
+                    session.execute(select(table).where(table.c.id.in_(batch_ids)))
+                    .mappings()
+                    .all()
+                )
+                _, prefetched = self._prefetch_retry_chains(session, root_batch)
+                for rrow in root_batch:
+                    cur = self._current_delivery(
+                        session,
+                        rrow,
+                        include_items=False,
+                        prefetched=prefetched,
+                        include_rule_results=False,
+                    )
+                    if _safe_text(cur.get("status")).lower() == "completed":
+                        recovered_completed_ids.add(str(rrow["id"]))
 
-        def _row_visible(row: Mapping[str, Any]) -> bool:
-            raw_filters = row.get("filters_json")
-            maybe_subset = (
-                not include_children
-                and isinstance(raw_filters, str)
-                and FAILED_RULE_RETRY_FILTER_KEY in raw_filters
-                and "retry_lineage" in raw_filters
+        sql_conditions: List[Any] = [where_clause]
+        if not include_children and hidden_child_ids:
+            if len(hidden_child_ids) <= 200:
+                sql_conditions.append(table.c.id.notin_(hidden_child_ids))
+            elif false_positive_child_ids:
+                sql_conditions.append(
+                    or_(
+                        not_(subset_like_expr),
+                        self._chunked_in_expr(table.c.id, false_positive_child_ids),
+                    )
+                )
+            else:
+                sql_conditions.append(not_(subset_like_expr))
+
+        if exclude_validation and validation_excluded_ids:
+            if len(validation_excluded_ids) <= 200:
+                sql_conditions.append(table.c.id.notin_(validation_excluded_ids))
+            elif validation_fp_ids:
+                sql_conditions.append(
+                    or_(
+                        not_(validation_like_expr),
+                        self._chunked_in_expr(table.c.id, validation_fp_ids),
+                    )
+                )
+            else:
+                sql_conditions.append(not_(validation_like_expr))
+
+        if state == "completed":
+            if recovered_completed_ids:
+                sql_conditions.append(
+                    or_(
+                        func.lower(table.c.status) == "completed",
+                        self._chunked_in_expr(table.c.id, sorted(recovered_completed_ids)),
+                    )
+                )
+            else:
+                sql_conditions.append(func.lower(table.c.status) == "completed")
+        elif state == "failed":
+            if recovered_completed_ids:
+                sql_conditions.append(
+                    and_(
+                        func.lower(table.c.status) == "failed",
+                        self._chunked_not_in_expr(table.c.id, sorted(recovered_completed_ids)),
+                    )
+                )
+            else:
+                sql_conditions.append(func.lower(table.c.status) == "failed")
+        elif state:
+            sql_conditions.append(func.lower(table.c.status) == state)
+
+        filtered = (
+            select(
+                table.c.id.label("_page_id"),
+                func.row_number()
+                .over(order_by=(desc(table.c.created_at), desc(table.c.id)))
+                .label("_rn"),
             )
-            maybe_validation = (
-                exclude_validation
-                and isinstance(raw_filters, str)
-                and (
-                    "sample_pool_id" in raw_filters
-                    or "source" in raw_filters
-                    or "sample_validation" in raw_filters
+            .where(and_(*sql_conditions))
+            .cte("consistent_list_page")
+        )
+        totals = (
+            select(func.count().label("_total_count"))
+            .select_from(filtered)
+            .cte("consistent_list_total")
+        )
+        page_join_cond = (
+            sa.true()
+            if unpaged
+            else and_(filtered.c._rn > offset, filtered.c._rn <= offset + page_size)
+        )
+        stmt = (
+            select(*columns, totals.c._total_count)
+            .select_from(
+                totals.outerjoin(filtered, page_join_cond).outerjoin(
+                    table, table.c.id == filtered.c._page_id
                 )
             )
-            if maybe_subset or maybe_validation:
-                filters = _safe_json_loads(raw_filters, {}) or {}
-                if not include_children and self._is_subset_retry_child_filters(filters):
-                    return False
-                if exclude_validation and is_sample_validation_batch_job(filters):
-                    return False
-            return True
+            .order_by(filtered.c._rn.asc())
+        )
+        fetched = session.execute(stmt).mappings().all()
+        total = int(fetched[0]["_total_count"] or 0) if fetched else 0
+        rows = [
+            {k: v for k, v in dict(row).items() if k != "_total_count"}
+            for row in fetched
+            if row.get("id") is not None
+        ]
 
         overrides: Dict[str, Dict[str, Any]] = {}
-        if state in {"completed", "failed"} and has_legacy_children:
-            visible_rows: List[Dict[str, Any]] = []
-            failed_roots: List[Dict[str, Any]] = []
-            for raw_row in cursor:
-                if not _row_visible(raw_row):
-                    continue
-                row_dict = dict(raw_row)
-                visible_rows.append(row_dict)
-                if (
-                    _safe_text(row_dict.get("status")).lower() == "failed"
-                    and not row_dict.get("parent_job_id")
-                    and row_dict.get("job_kind") != "parent"
-                ):
-                    failed_roots.append(row_dict)
-            overrides = self._recovered_rows(session, failed_roots)
-            recovered_completed = {
-                jid for jid, job in overrides.items() if _safe_text(job.get("status")).lower() == "completed"
-            }
-            if state == "completed":
-                matched = [
-                    row
-                    for row in visible_rows
-                    if _safe_text(row.get("status")).lower() == "completed"
-                    or row["id"] in recovered_completed
-                ]
-            else:
-                matched = [
-                    row
-                    for row in visible_rows
-                    if _safe_text(row.get("status")).lower() == "failed"
-                    and row["id"] not in recovered_completed
-                ]
-            total = len(matched)
-            selected_rows = matched if unpaged else matched[offset : offset + page_size]
-            return selected_rows, total, overrides
-
-        # 流式计数并仅保留目标页行（O(page_size) 内存）。
-        selected_rows: List[Dict[str, Any]] = []
-        total = 0
-        for raw_row in cursor:
-            if not _row_visible(raw_row):
-                continue
-            if state and _safe_text(raw_row.get("status")).lower() != state:
-                continue
-            if unpaged or (offset <= total < offset + page_size):
-                selected_rows.append(dict(raw_row))
-            total += 1
-        if not state and has_legacy_children and selected_rows:
-            failed_on_page = [
+        if candidate_root_ids and rows:
+            candidate_set = set(candidate_root_ids)
+            page_candidate_failed = [
                 row
-                for row in selected_rows
-                if _safe_text(row.get("status")).lower() == "failed"
+                for row in rows
+                if str(row.get("id") or "") in candidate_set
+                and _safe_text(row.get("status")).lower() == "failed"
                 and not row.get("parent_job_id")
-                and row.get("job_kind") != "parent"
+                and _safe_text(row.get("job_kind")).lower() != "parent"
             ]
-            if failed_on_page:
-                overrides = self._recovered_rows(session, failed_on_page)
-        return selected_rows, total, overrides
+            if page_candidate_failed:
+                overrides = self._recovered_rows(session, page_candidate_failed)
+        return rows, total, overrides
 
     def list_batch_job_overviews(
         self,
@@ -4336,6 +4414,7 @@ class CustomQCWorkspaceService:
                 session,
                 where_clause,
                 columns=columns,
+                created_by=created_by,
                 status=status,
                 exclude_validation=exclude_validation,
                 include_children=include_children,
@@ -4457,10 +4536,32 @@ class CustomQCWorkspaceService:
 
             offset = max(page - 1, 0) * page_size
             table = self._batch_job_table
+            # 轻量列表恒以 include_items=False 解码：failed_records_json 不使用，
+            # items_json 仅在压缩标记 rule_results_items_omitted 存在时按需读取，详情与导出不受影响。
+            list_columns = tuple(
+                sa.literal(None).label("failed_records_json")
+                if col.key == "failed_records_json"
+                else (
+                    sa.case(
+                        (
+                            and_(
+                                table.c.summary_json.is_not(None),
+                                table.c.summary_json.like("%rule_results_items_omitted%"),
+                            ),
+                            table.c.items_json,
+                        ),
+                        else_=None,
+                    ).label("items_json")
+                    if col.key == "items_json"
+                    else col
+                )
+                for col in table.c
+            )
             rows, total, overrides = self._fetch_consistent_list_page(
                 session,
                 where_clause,
-                columns=tuple(table.c),
+                columns=list_columns,
+                created_by=created_by,
                 status=status,
                 exclude_validation=exclude_validation,
                 include_children=include_children,
