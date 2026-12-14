@@ -375,14 +375,14 @@ function buildOverview(
       summary.needs_review_count ??
       summary.uncertain_count ??
       summary.uncertain_records,
-    (counter.uncertain || 0) + (counter.ai_suggested_non_compliant || 0),
+    (counter.uncertain || 0) +
+      (counter.ai_suggested_non_compliant || 0) +
+      (counter.ai_suggested_compliant || 0),
   )
   const failedCount = toNumber(summary.failed_count, counter.failed || 0)
   const issueCount = toNumber(
     summary.confirmed_defect_count ?? summary.issues_found ?? summary.issue_records,
-    (counter.non_compliant || 0) +
-      (counter.ai_suggested_non_compliant || 0) +
-      (counter.uncertain || 0),
+    counter.non_compliant || 0,
   )
   const hasExplicitComplianceRate = Object.prototype.hasOwnProperty.call(
     summary,

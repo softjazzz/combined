@@ -1195,7 +1195,13 @@ export function useSemanticRulesBatchResultDrawerController(
         group.nonCompliant += 1
       }
       if (status === 'data_gap') group.dataGap += 1
-      if (status === 'uncertain' || status === 'ai_suggested_non_compliant') group.uncertain += 1
+      if (
+        status === 'uncertain' ||
+        status === 'ai_suggested_non_compliant' ||
+        status === 'ai_suggested_compliant'
+      ) {
+        group.uncertain += 1
+      }
       if (status === 'technical_error') group.technicalError += 1
     })
     return Array.from(map.values())
@@ -1305,9 +1311,7 @@ export function useSemanticRulesBatchResultDrawerController(
     if (confirmedResultsOnly.value) return []
     if (isLuxian0609BatchJob.value) {
       let items = canonicalLuxianIssueSourceItems.value.filter((item) =>
-        ['compliant', 'not_applicable', 'ai_suggested_compliant'].includes(
-          resolveIssueCanonicalStatus(item),
-        ),
+        ['compliant', 'not_applicable'].includes(resolveIssueCanonicalStatus(item)),
       )
       if (selectedDebugRuleJobId.value) {
         items = items.filter(
@@ -2430,7 +2434,11 @@ export function useSemanticRulesBatchResultDrawerController(
   function isNeedsReviewItem(item: SichuanBatchIssueItem): boolean {
     if (isLuxian0609BatchJob.value) {
       const status = resolveIssueCanonicalStatus(item)
-      return status === 'uncertain' || status === 'ai_suggested_non_compliant'
+      return (
+        status === 'uncertain' ||
+        status === 'ai_suggested_non_compliant' ||
+        status === 'ai_suggested_compliant'
+      )
     }
     if (isPostprocessedFormalResult.value) {
       return false

@@ -38,7 +38,7 @@ _LEGACY_PREPARATION_CODES = frozenset({
     "material_source_contract_incomplete",
     "material_identity_or_source_mismatch",
 })
-EXPLICIT_COMPLIANT_STATUSES = frozenset({"compliant", "ai_suggested_compliant"})
+EXPLICIT_COMPLIANT_STATUSES = frozenset({"compliant"})
 _SAVED_PARTIAL_ITEM_SCHEMAS = frozenset({"lx0609-customer-result-v2", "customer-qc-result-v1"})
 
 
@@ -298,7 +298,7 @@ def _default_needs_review(item: Mapping[str, Any]) -> bool:
     if display_status in {"rejected_by_system", "data_quality_gap"}:
         return False
     return (
-        normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant"}
+        normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant", "ai_suggested_compliant"}
         or display_status == "needs_review"
     )
 

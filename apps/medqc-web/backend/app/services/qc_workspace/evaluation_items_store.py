@@ -45,9 +45,9 @@ _PG_SCHEMA = "qc"
 
 _STATUS_NORMALIZATION = {
     "confirmed_defect": "non_compliant",
-    "ai_suggested_non_compliant": "non_compliant",
-    "needs_manual_review": "non_compliant",
-    "ai_suggested_compliant": "compliant",
+    "ai_suggested_non_compliant": "uncertain",
+    "needs_manual_review": "uncertain",
+    "ai_suggested_compliant": "uncertain",
     "data_quality_gap": "data_gap",
     "technical_error_internal": "technical_error",
     "rejected_by_system": "technical_error",
@@ -392,30 +392,61 @@ def sync_job_evaluation_items_if_ready(
 def query_job_rule_breakdown(
     session: Any, *, root_job_id: str, institute_id: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    """Aggregate per-rule status counts and tokens directly via SQL index scan."""
+    """Aggregate per-rule status counts and tokens directly via SQL index scan.
+
+    同一 root_job_id 下若有补跑尝试（如 J0 失败后 J1 补齐），按 (institute_id, patient_id,
+    visit_id, rule_id) 去重并优先保留最新非 technical_error 结论，避免重复计数。
+    """
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
     conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
     if institute_id:
         conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
-    stmt = (
+    tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
+    ranked = (
         select(
             tbl.c.rule_id,
-            func.max(tbl.c.rule_name).label("rule_name"),
-            func.count().label("total_count"),
-            func.sum(case((tbl.c.status == "compliant", 1), else_=0)).label("compliant"),
-            func.sum(case((tbl.c.status == "non_compliant", 1), else_=0)).label("non_compliant"),
-            func.sum(case((tbl.c.status == "not_applicable", 1), else_=0)).label("not_applicable"),
-            func.sum(case((tbl.c.status == "data_gap", 1), else_=0)).label("data_gap"),
-            func.sum(case((tbl.c.status == "technical_error", 1), else_=0)).label("technical_error"),
-            func.sum(case((tbl.c.status == "not_executed", 1), else_=0)).label("not_executed"),
-            func.sum(tbl.c.tokens_total).label("tokens_total"),
+            tbl.c.rule_name,
+            tbl.c.status,
+            tbl.c.tokens_total,
+            func.row_number()
+            .over(
+                partition_by=(
+                    tbl.c.institute_id,
+                    tbl.c.patient_id,
+                    tbl.c.visit_id,
+                    tbl.c.rule_id,
+                ),
+                order_by=(
+                    tech_error_rank.asc(),
+                    tbl.c.evaluated_at.desc(),
+                    tbl.c.id.desc(),
+                ),
+            )
+            .label("rn"),
         )
         .where(and_(*conditions))
-        .group_by(tbl.c.rule_id)
+        .subquery("ranked_job_eval_items")
+    )
+    stmt = (
+        select(
+            ranked.c.rule_id,
+            func.max(ranked.c.rule_name).label("rule_name"),
+            func.count().label("total_count"),
+            func.sum(case((ranked.c.status == "compliant", 1), else_=0)).label("compliant"),
+            func.sum(case((ranked.c.status == "non_compliant", 1), else_=0)).label("non_compliant"),
+            func.sum(case((ranked.c.status == "uncertain", 1), else_=0)).label("uncertain"),
+            func.sum(case((ranked.c.status == "not_applicable", 1), else_=0)).label("not_applicable"),
+            func.sum(case((ranked.c.status == "data_gap", 1), else_=0)).label("data_gap"),
+            func.sum(case((ranked.c.status == "technical_error", 1), else_=0)).label("technical_error"),
+            func.sum(case((ranked.c.status == "not_executed", 1), else_=0)).label("not_executed"),
+            func.sum(ranked.c.tokens_total).label("tokens_total"),
+        )
+        .where(ranked.c.rn == 1)
+        .group_by(ranked.c.rule_id)
         .order_by(
-            func.sum(case((tbl.c.status == "non_compliant", 1), else_=0)).desc(),
-            tbl.c.rule_id.asc(),
+            func.sum(case((ranked.c.status == "non_compliant", 1), else_=0)).desc(),
+            ranked.c.rule_id.asc(),
         )
     )
     results: List[Dict[str, Any]] = []
@@ -430,6 +461,7 @@ def query_job_rule_breakdown(
                 "total_count": int(r.total_count or 0),
                 "compliant": compliant,
                 "non_compliant": non_compliant,
+                "uncertain": int(r.uncertain or 0),
                 "not_applicable": int(r.not_applicable or 0),
                 "data_gap": int(r.data_gap or 0),
                 "technical_error": int(r.technical_error or 0),
@@ -567,6 +599,70 @@ def query_evaluation_items_page(
 
     safe_page = max(1, int(page))
     safe_size = max(1, min(500, int(page_size)))
+    if root_job_id:
+        base_conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
+        if institute_id:
+            base_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
+        if rule_id:
+            base_conditions.append(tbl.c.rule_id == _safe_str(rule_id, max_len=128).upper())
+        tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
+        ranked = (
+            select(
+                tbl,
+                func.row_number()
+                .over(
+                    partition_by=(
+                        tbl.c.institute_id,
+                        tbl.c.patient_id,
+                        tbl.c.visit_id,
+                        tbl.c.rule_id,
+                    ),
+                    order_by=(
+                        tech_error_rank.asc(),
+                        tbl.c.evaluated_at.desc(),
+                        tbl.c.id.desc(),
+                    ),
+                )
+                .label("rn"),
+            )
+            .where(and_(*base_conditions))
+            .subquery("ranked_eval_page_items")
+        )
+        outer_conditions = [ranked.c.rn == 1]
+        if department:
+            outer_conditions.append(
+                ranked.c.department == _safe_str(normalize_department_name(department), max_len=128)
+            )
+        if status:
+            outer_conditions.append(ranked.c.status == _safe_str(status, max_len=32).lower())
+        if reason_code:
+            outer_conditions.append(ranked.c.reason_code == _safe_str(reason_code, max_len=128))
+        where_clause = and_(*outer_conditions)
+        total = int(
+            session.execute(
+                select(func.count()).select_from(ranked).where(where_clause)
+            ).scalar()
+            or 0
+        )
+        data_cols = [col for col in ranked.c if col.name != "rn"]
+        rows = (
+            session.execute(
+                select(*data_cols)
+                .where(where_clause)
+                .order_by(ranked.c.evaluated_at.desc(), ranked.c.rule_id.asc(), ranked.c.id.asc())
+                .offset((safe_page - 1) * safe_size)
+                .limit(safe_size)
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            "total": total,
+            "page": safe_page,
+            "page_size": safe_size,
+            "items": [dict(r) for r in rows],
+        }
+
     count_stmt = select(func.count()).select_from(tbl)
     data_stmt = select(tbl)
     if conditions:

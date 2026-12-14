@@ -182,16 +182,27 @@ def _authorize_batch_job_access(
     actor_id = str(current_user.get("id") or current_user.get("user_id") or "").strip()
     owner_id = str(row.get("created_by") or "").strip()
     root_job_id = str(row.get("parent_job_id") or row.get("id") or "").strip()
+    job_payload = dict(row)
+    if str(job_payload.get("status") or "").strip().lower() == "failed" and not job_payload.get("parent_job_id"):
+        try:
+            from ..services.custom_qc_workspace_service import CustomQCWorkspaceService
+            resolved = CustomQCWorkspaceService(readonly=True).resolve_effective_batch_job_statuses(
+                session, [root_job_id]
+            )
+            if root_job_id in resolved:
+                job_payload["status"] = resolved[root_job_id]
+        except Exception:
+            pass
 
     if roles & _SUPER_ADMIN_ROLES:
-        return {"job": dict(row), "root_job_id": root_job_id, "institute_filter": None}
+        return {"job": job_payload, "root_job_id": root_job_id, "institute_filter": None}
 
     if not actor_id or not owner_id or actor_id != owner_id:
         # Uniform 404 prevents job_id existence enumeration across users/institutes
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
 
     institute_scope = _resolve_strict_institute_scope(current_user)
-    return {"job": dict(row), "root_job_id": root_job_id, "institute_filter": institute_scope}
+    return {"job": job_payload, "root_job_id": root_job_id, "institute_filter": institute_scope}
 
 
 @router.get("/jobs/{job_id}/rule-breakdown")

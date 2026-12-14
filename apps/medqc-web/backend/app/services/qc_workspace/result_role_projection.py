@@ -9,6 +9,7 @@ from ..luxian_0609.customer_renderer import project_saved_item_for_role
 
 _DIAGNOSTICS = (
     "retry_result_error", "result_ready_pending", "data_quality_gap_records", "data_gap_details",
+    "record_status_breakdown", "missing_sources", "missing_fields",
     "debug", "error", "error_message", "execution_error", "review_report",
     "automatic_failed_rule_retry", "failed_rule_retry_material_failure",
     "material_failure", "semantic_extraction_failures",
@@ -56,6 +57,9 @@ def carry_safe_gap_details(raw: dict, projected: dict, *, is_safe) -> None:
         safe["window_available_count"] = count
     if len(safe) > 1:
         projected["data_gap_details"] = safe
+        for top_key in ("missing_sources", "missing_fields"):
+            if safe.get(top_key) and not projected.get(top_key):
+                projected[top_key] = list(safe[top_key])
 
 
 def retry_material_counts(summary: dict) -> dict | None:

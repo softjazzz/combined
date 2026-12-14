@@ -1206,6 +1206,8 @@ def _can_view_result_trace(current_user: Optional[Dict[str, Any]]) -> bool:
 def _can_export_record_results(current_user: Optional[Dict[str, Any]]) -> bool:
     if not current_user:
         return False
+    if _is_restricted_demo_account(current_user):
+        return False
     return bool(
         _extract_user_roles(current_user).intersection(
             {"admin", "qc_manager", "sync_admin", "super_admin"}
@@ -4670,7 +4672,7 @@ async def cancel_workspace_batch_job(
     if not _is_workspace_batch_job(job):
         raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
     return success_response(
-        data=job,
+        data=_project_saved_result_for_viewer(_workspace_batch_response_item(job), current_user),
         message="批量任务已取消",
         trace_id=get_trace_id(request),
     )
