@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from math import ceil
 import re
+from types import NotImplementedType
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 from ..luxian_0609_rule_catalog import (
@@ -26,6 +27,7 @@ from .surgery_gate_result_mapping import surgery_timeliness_gap_display
 from .course_quality_result_mapping import course_gap_display
 from .continuity_result_mapping import (
     consultation_business_time_gap_display,
+    physician_signature_gap_fields,
     transfer_event_association_gap_display,
 )
 from .discharge_result_mapping import (
@@ -6139,12 +6141,57 @@ LX0609_074_NO_EVIDENCE_LOCATION_NOTE = (
 )
 
 
+_COURSE_GAP_RULE_IDS = frozenset({
+    "LX0609-02-01-01", "LX0609-02-01-02", "LX0609-02-01-03", "LX0609-02-01-04", "LX0609-02-01-05",
+})
+
+
+def resolve_luxian_0609_family_data_gap_display(
+    *, rule_id: str, reason_code: str, safe_facts: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """按规则族一次解析受控资料缺口展示信息，供渲染器与定稿器共享，避免重复调用各族映射。"""
+    rid = str(rule_id or "").strip().upper()
+    rc = str(reason_code or "").strip().lower()
+    out: dict[str, Any] = {}
+    if rid == "LX0609-04-02-01" and (g := surgery_timeliness_gap_display(safe_facts)) is not None:
+        out.update(surgery_gap=g, missing_fields=g[0], customer_message=g[1])
+    elif rid in _COURSE_GAP_RULE_IDS and (g := course_gap_display(rid, rc, safe_facts)) is not None:
+        label = (
+            "病程或查房记录时限待核实" if rc == "positive_assertion_not_explicit"
+            else "稳定组适用性待核实" if isinstance(safe_facts, Mapping) and safe_facts.get("gap_kind") == "coverage_unproven"
+            else "查房间隔核对资料不足"
+        )
+        out.update(course_gap=g, missing_sources=g[0], missing_fields=g[1], reason_label=label, customer_message=g[2])
+    elif rid in {"LX0609-06-02-03", "LX0609-06-02-02"} and (f := pathology_report_gap_missing_fields(safe_facts)) is not None:
+        out["pathology_report_gap_fields"] = f
+        if rc == "required_field_missing":
+            out.update(missing_sources=[], missing_fields=f, reason_label="病理报告字段不完整", use_controlled_finding_message=True)
+    elif rid == "LX0609-10-01-01" and rc == "required_field_missing" and (f := physician_signature_gap_fields(safe_facts)) is not None:
+        out.update(signature_gap_fields=f, missing_fields=f, use_controlled_finding_message=True)
+    elif rid in {"LX0609-10-02-01", "LX0609-10-02-02"} and (g := transfer_event_association_gap_display(safe_facts)) is not None:
+        out["transfer_association_gap"] = g
+        if rc == "association_failed":
+            out.update(reason_label="转科事件与文书关联信息不足", missing_sources=[], missing_fields=g[0], customer_message=g[1])
+    elif rid == "LX0609-04-02-07" and rc == "authoritative_time_missing" and (g := consultation_business_time_gap_display(safe_facts)) is not None:
+        out.update(consultation_time_gap=g, reason_label="会诊业务时间缺失", missing_sources=[], missing_fields=g[0], customer_message=g[1])
+    elif rid in {"LX0609-08-02-01", "LX0609-08-02-02"}:
+        if (g := discharge_course_body_gap_display(rid, safe_facts)) is not None:
+            out.update(discharge_body_gap=g, missing_sources=[], missing_fields=g[0], customer_message=g[1])
+        if (g := discharge_course_time_gap_display(rid, safe_facts)) is not None:
+            out.update(discharge_time_gap=g, missing_sources=[], missing_fields=g[0])
+            out.setdefault("customer_message", g[1])
+        if (g := discharge_approval_gap_display(rid, safe_facts)) is not None:
+            out.update(discharge_approval_gap=g, missing_sources=g[0], missing_fields=g[1], reason_label=g[2], customer_message=g[3])
+    return out
+
+
 def render_luxian_0609_customer_result(
     *,
     decision: ReducedRuleDecision,
     safe_customer_display_facts: Mapping[str, Any] | None = None,
     trace_sink: SafeTraceSink | None = None,
     for_publication: bool = False,
+    _resolved_family_gap: Mapping[str, Any] | None | NotImplementedType = NotImplemented,
 ) -> dict[str, Any]:
     """从可信目录和 reducer 决策零构造 DTO，不接受任意展示字符串。"""
 
@@ -6200,27 +6247,25 @@ def render_luxian_0609_customer_result(
             if decision.rule_id in {"LX0609-06-02-03", "LX0609-06-02-02"}
             else ""
         )
+        family_gap = (
+            resolve_luxian_0609_family_data_gap_display(
+                rule_id=decision.rule_id,
+                reason_code=decision.reason_code,
+                safe_facts=safe_customer_display_facts,
+            )
+            if _resolved_family_gap is NotImplemented
+            else (_resolved_family_gap or {})
+        )
         pathology_report_gap_fields = (
-            pathology_report_gap_missing_fields(safe_customer_display_facts)
-            if pathology_report_gap
-            else None
+            family_gap.get("pathology_report_gap_fields") if pathology_report_gap else None
         )
-        transfer_association_gap = (
-            transfer_event_association_gap_display(safe_customer_display_facts)
-            if decision.rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"}
-            else None
-        )
-        consultation_time_gap = (
-            consultation_business_time_gap_display(safe_customer_display_facts)
-            if decision.rule_id == "LX0609-04-02-07"
-            and decision.reason_code == "authoritative_time_missing"
-            else None
-        )
-        surgery_gap = surgery_timeliness_gap_display(safe_customer_display_facts) if decision.rule_id == "LX0609-04-02-01" else None
-        course_gap = course_gap_display(decision.rule_id, decision.reason_code, safe_customer_display_facts)
-        discharge_time_gap = discharge_course_time_gap_display(decision.rule_id, safe_customer_display_facts)
-        discharge_body_gap = discharge_course_body_gap_display(decision.rule_id, safe_customer_display_facts)
-        discharge_approval_gap = discharge_approval_gap_display(decision.rule_id, safe_customer_display_facts)
+        transfer_association_gap = family_gap.get("transfer_association_gap")
+        consultation_time_gap = family_gap.get("consultation_time_gap")
+        surgery_gap = family_gap.get("surgery_gap")
+        course_gap = family_gap.get("course_gap")
+        discharge_time_gap = family_gap.get("discharge_time_gap")
+        discharge_body_gap = family_gap.get("discharge_body_gap")
+        discharge_approval_gap = family_gap.get("discharge_approval_gap")
         if consultation_time_gap is not None:
             missing_times = "、".join(consultation_time_gap[0])
             findings = consultation_time_gap[1]

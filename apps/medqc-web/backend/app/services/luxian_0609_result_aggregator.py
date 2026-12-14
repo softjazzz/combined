@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_DEFAULT_FINALIZE_REDUCED_RESULT = finalize_luxian_0609_reduced_customer_result
 
 
 # 旧单测和外部诊断脚本仍从本模块导入这些私有名称；真实兼容职责已经迁至
@@ -140,17 +141,28 @@ def aggregate_luxian_0609_results(
 
     decisions = gate_decisions or {}
     customer_results: list[dict[str, Any]] = []
+    finalizer_is_default = (
+        finalize_luxian_0609_reduced_customer_result is _DEFAULT_FINALIZE_REDUCED_RESULT
+    )
     for wrapper_id, wrapper in wrappers:
         reduced = reduced_by_rule.get(wrapper_id)
+        contract_checked_at_boundary = False
         try:
             if reduced is not None:
+                enforce_at_boundary = (
+                    delivery_mode == CANONICAL_RESULT_DELIVERY_MODE
+                    and finalizer_is_default
+                )
                 published = finalize_luxian_0609_reduced_customer_result(
                     decision=reduced,
                     raw_customer_display_facts=raw_display_facts_by_rule.get(wrapper_id),
                     evidence_snapshot=(audit_context or {}).get("evidence_snapshot"),
                     evidence_materials=(audit_context or {}).get("evidence_materials"),
                     trace_sink=decision_trace_sink,
+                    **({"enforce_contract": True} if enforce_at_boundary else {}),
                 )
+                # 默认定稿器已在唯一发布边界完成展示事实与解释合同核验，不再二次重验。
+                contract_checked_at_boundary = enforce_at_boundary
             elif delivery_mode == CANONICAL_RESULT_DELIVERY_MODE:
                 canonical = canonical_by_rule.get(wrapper_id)
                 published = (
@@ -158,6 +170,7 @@ def aggregate_luxian_0609_results(
                     if canonical is not None
                     else finalize_luxian_0609_missing_decision_result(wrapper=wrapper)
                 )
+                contract_checked_at_boundary = canonical is None
             else:
                 published = adapt_luxian_0609_legacy_customer_result(
                     wrapper=wrapper,
@@ -177,13 +190,25 @@ def aggregate_luxian_0609_results(
                 wrapper_id,
                 type(error).__name__,
             )
-            published = finalize_luxian_0609_missing_decision_result(
-                wrapper=wrapper,
-                reason_code=CUSTOMER_RESULT_CONTRACT_VIOLATION,
+            failure_diagnostics = (
+                {
+                    "failure_kind": "finalizer_contract_exception",
+                    "original_status": reduced.final_state.customer_status,
+                    "original_reason_code": str(getattr(reduced, "reason_code", "") or ""),
+                    "original_evidence_count": 0,
+                    "original_evidence": [],
+                    "original_fact_ref_count": len(getattr(reduced, "fact_refs", ()) or ()),
+                }
+                if reduced is not None and hasattr(reduced, "final_state")
+                else None
             )
+            published = finalize_luxian_0609_missing_decision_result(
+                wrapper=wrapper, reason_code=CUSTOMER_RESULT_CONTRACT_VIOLATION, diagnostics=failure_diagnostics,
+            )
+            contract_checked_at_boundary = True
         customer_results.append(
             enforce_luxian_0609_customer_result_contract(published, wrapper=wrapper)
-            if delivery_mode == CANONICAL_RESULT_DELIVERY_MODE
+            if delivery_mode == CANONICAL_RESULT_DELIVERY_MODE and not contract_checked_at_boundary
             else published
         )
     return customer_results
