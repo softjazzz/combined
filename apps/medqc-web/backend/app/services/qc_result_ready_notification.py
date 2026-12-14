@@ -110,6 +110,7 @@ def deliverable(status, summary):
 
 
 _PENDING = "result_ready_pending"
+_SKIPPED_INELIGIBLE = "ineligible"
 
 
 def publish_result_ready(
@@ -171,11 +172,23 @@ def publish_result_ready(
         )
         sent = False
     else:
-        if not failed or not sent:
-            return bool(sent)
-        del pending[delivery_key]
-        if not pending:
-            del summary[_PENDING]
+        if sent == _SKIPPED_INELIGIBLE:
+            if not failed:
+                return False
+            # 失权或停用期间不发信、不标 delivered，记录跳过原因供调度退避；复权后仍可恢复重投。
+            pending[delivery_key] = {
+                **failed,
+                "last_skip_reason": "recipient_ineligible",
+                "ineligible_attempts": int(failed.get("ineligible_attempts") or 0) + 1,
+                "last_attempt_at": now.isoformat(),
+            }
+            sent = False
+        else:
+            if not failed or not sent:
+                return bool(sent)
+            del pending[delivery_key]
+            if not pending:
+                del summary[_PENDING]
     session.execute(jobs.update().where(jobs.c.id == row["id"]).values(
         summary_json=json.dumps(summary, ensure_ascii=False)
     ))
@@ -291,10 +304,10 @@ def _publish(session, *, job_row, jobs, envelopes, now, delivered_ids):
         execution_options=user_owner_options(session),
     ).scalar_one_or_none()
     if not recipient:
-        return
+        return _SKIPPED_INELIGIBLE
     roles = _effective_persistent_roles(recipient.role, recipient.roles_json)
     if not roles & ROLES:
-        return
+        return _SKIPPED_INELIGIBLE
     rows = (
         session.execute(
             select(envelopes)
@@ -327,9 +340,9 @@ def _publish(session, *, job_row, jobs, envelopes, now, delivered_ids):
         return
     if recipient.institute_id and "sync_admin" not in roles:
         if any(row["institute_id"] != recipient.institute_id for row in rows):
-            return
+            return _SKIPPED_INELIGIBLE
     elif not roles & {"admin", "super_admin"}:
-        return
+        return _SKIPPED_INELIGIBLE
     if delivered_ids is not None:
         selected = set(delivered_ids)
         rows = [row for row in rows if row["id"] in selected]

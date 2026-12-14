@@ -1468,7 +1468,13 @@ class _OrderedAsyncProgressWriter:
             payload = self._merge_coalesced_payload(self._queue.pop()[2], payload)
         self._seq += 1
         seq = self._seq
-        result = self._execute_serialized(seq, dict(payload))
+        try:
+            result = self._execute_serialized(seq, dict(payload))
+        except Exception as exc:
+            self._write_error = exc
+            self._closed = True
+            self._resolve_and_clear_pending()
+            raise
         if isinstance(result, dict) and result.get("status") == "canceled":
             self._canceled_observed = True
             self._closed = True
@@ -1540,6 +1546,8 @@ class _OrderedAsyncProgressWriter:
         while True:
             task = self._worker_task
             if task is None:
+                if self._write_error is not None:
+                    raise self._write_error
                 if not self._queue or self._closed:
                     return
                 self._ensure_worker_running()

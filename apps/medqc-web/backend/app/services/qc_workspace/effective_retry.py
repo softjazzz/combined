@@ -27,7 +27,28 @@ def frozen_rule_versions(rule_ids):
     return {r["rule_id"]: r["rule_version"] for r in load_luxian_0609_rules() if r["rule_id"] in wanted}
 
 
-def _attempt_pairs(job, material_ids, material_job_id, versions):
+def _frozen_versions_map(job) -> dict[str, str]:
+    raw = (job.get("summary") or {}).get("frozen_rule_versions")
+    if not isinstance(raw, Mapping):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        rule_id = str(key or "").strip().upper()
+        version = str(value or "").strip()
+        if rule_id and version:
+            result[rule_id] = version
+    return result
+
+
+def _attempt_pairs(
+    job,
+    material_ids,
+    material_job_id,
+    versions,
+    *,
+    legacy_versions: set[str] | None = None,
+    require_item_version: bool = False,
+):
     filters = job["filters"]
     refs = [CaseRef.from_mapping(r) for r in filters["record_refs"]]
     if not refs or len(set(refs)) != len(refs) or not all(all(ref) for ref in refs):
@@ -47,13 +68,30 @@ def _attempt_pairs(job, material_ids, material_job_id, versions):
             raise SafeExecutionError("retry_material_identity_mismatch")
         if source.get("material_fingerprint"):
             fingerprints[ref].add(source["material_fingerprint"])
-    for row in actual:
-        ref, _ = _pair(row)
+    item_count = len(job["items"])
+    for idx, row in enumerate(actual):
+        is_delivered_item = idx < item_count
+        ref, rule_id = _pair(row)
         if row.get("record_key") not in (None, "", ref.as_key()):
             raise ValueError("retry_case_identity_mismatch")
-        expected_version = versions.get(rule_id_from_mapping(row))
-        if row.get("rule_version") not in (None, "", expected_version):
-            raise SafeExecutionError("retry_result_scope_mismatch")
+        rule_version = str(row.get("rule_version") or "").strip()
+        if versions:
+            expected_version = versions.get(rule_id)
+            if not expected_version:
+                raise SafeExecutionError("retry_result_scope_mismatch")
+            if is_delivered_item and require_item_version and not rule_version:
+                raise SafeExecutionError("retry_result_scope_mismatch")
+            if rule_version and rule_version != expected_version:
+                raise SafeExecutionError("retry_result_scope_mismatch")
+        elif legacy_versions is not None:
+            if is_delivered_item and require_item_version:
+                if not rule_version or not legacy_versions or rule_version not in legacy_versions:
+                    raise SafeExecutionError("retry_result_scope_mismatch")
+            elif rule_version:
+                if require_item_version and (not legacy_versions or rule_version not in legacy_versions):
+                    raise SafeExecutionError("retry_result_scope_mismatch")
+                if not require_item_version:
+                    legacy_versions.add(rule_version)
         receipt = row.get("applicability_receipt") or {}
         for value in (row.get("case_material_fingerprint"), receipt.get("material_fingerprint")):
             if value:
@@ -70,10 +108,13 @@ def effective_batch(attempts, *, material_job_id):
     root = attempts[0]
     filters = root["filters"]
     material_ids = {}
-    versions = root["summary"].get("frozen_rule_versions") or frozen_rule_versions(
-        filters.get("scoped_customer_rule_ids") or filters["rule_ids"]
+    # 绝不回退读取当前实时规则目录冒充历史冻结版本；仅采信持久化冻结版本或根尝试实存版本。
+    versions = _frozen_versions_map(root)
+    legacy_versions: set[str] = set()
+    order = _attempt_pairs(
+        root, material_ids, material_job_id, versions,
+        legacy_versions=legacy_versions, require_item_version=False,
     )
-    order = _attempt_pairs(root, material_ids, material_job_id, versions)
     refs = list(material_ids)
     items, failures = root["items"], root["failed_records"]
     templates = []
@@ -83,17 +124,27 @@ def effective_batch(attempts, *, material_job_id):
                 or any(filters.get(k) != new.get(k) for k in (
                     "rule_set_key", "rule_set_version", "lx0609_task_settings",
                     "sample_pool_id", "validation_mode", "lx0609_reference_catalogs",
-                    "record_evaluation_snapshot", "query_scope",
+                    "record_evaluation_snapshot", "evaluation_horizon", "query_scope",
                 ))):
             raise SafeExecutionError("retry_result_scope_mismatch")
         scope = new[FAILED_RULE_RETRY_FILTER_KEY]
         if (not isinstance(scope, Mapping) or scope.get("schema_version") != FAILED_RULE_RETRY_SCHEMA_VERSION
                 or any(scope.get(k) != new.get(k) for k in ("rule_ids", "record_refs", "record_rule_map"))):
             raise SafeExecutionError("retry_result_scope_mismatch")
-        own = retry["summary"].get("frozen_rule_versions") or {}
-        if any(versions.get(key) != value for key, value in own.items()):
-            raise SafeExecutionError("retry_result_scope_mismatch")
-        pairs = _attempt_pairs(retry, material_ids, material_job_id, versions)
+        own = _frozen_versions_map(retry)
+        retry_rule_ids = {str(r or "").strip().upper() for r in (new.get("rule_ids") or ()) if str(r or "").strip()}
+        if versions:
+            if not retry_rule_ids.issubset(own.keys()):
+                raise SafeExecutionError("retry_result_scope_mismatch")
+            if any(versions.get(key) != value for key, value in own.items()):
+                raise SafeExecutionError("retry_result_scope_mismatch")
+        elif own:
+            if not legacy_versions or any(value not in legacy_versions for value in own.values()):
+                raise SafeExecutionError("retry_result_scope_mismatch")
+        pairs = _attempt_pairs(
+            retry, material_ids, material_job_id, versions,
+            legacy_versions=legacy_versions, require_item_version=True,
+        )
         if len(pairs) != scope.get("pending_count"):
             raise SafeExecutionError("retry_result_scope_mismatch")
         items, failures = merge_failed_rule_retry_results(
@@ -153,15 +204,18 @@ def effective_batch(attempts, *, material_job_id):
     }
 
 
-def resolve_current(session, table, root_row, *, decode, committing=None):
+def resolve_current(session, table, root_row, *, decode, committing=None, prefetched=None):
     """沿唯一后继键读取；旧轮和未落定轮均不提供新结果。写入验证失败交事务回滚。"""
     from sqlalchemy import select
     from ..material_job_lineage import resolve_material_job_id, retry_successor_id
 
-    found = {root_row["id"]: root_row}
+    found = dict(prefetched) if prefetched else {}
+    found[root_row["id"]] = root_row
 
     def lookup(job_id):
         if job_id not in found:
+            if prefetched is not None:
+                return None
             row = session.execute(select(table).where(table.c.id == job_id)).mappings().first()
             if row is None:
                 return None

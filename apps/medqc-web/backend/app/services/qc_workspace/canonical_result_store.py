@@ -1018,6 +1018,20 @@ class CanonicalResultStore:
         actual_refs = set(rows_by_ref)
         if not actual_refs.issubset(expected_refs) and expected_refs:
             raise ValueError("批量质控 Canonical Envelope 病历集合不完整")
+        if is_partial_failure and summary.get("retry_result_error") and not job.get("_verified_retry_ids"):
+            # 补跑链核验失败降级回原尝试时，排除原尝试失败病例对应的失信根信封，仅保留原合法结果与诊断。
+            root_failed_refs = {
+                CaseRef.from_mapping(row)
+                for row in (job.get("failed_records") or ())
+                if isinstance(row, dict)
+            }
+            if root_failed_refs & actual_refs:
+                actual_refs -= root_failed_refs
+                canonical_items = [
+                    item
+                    for item in canonical_items
+                    if CaseRef.from_mapping(item) not in root_failed_refs
+                ]
         expected_complete = _to_int(job.get("success_count")) if is_partial_failure else total_records
         if job.get("_verified_retry_ids"):
             # 历史子集补跑从未写过完整根信封，仅允许通过同一链路核账的病例回退。
