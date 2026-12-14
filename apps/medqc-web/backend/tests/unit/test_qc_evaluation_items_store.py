@@ -339,8 +339,22 @@ def test_m2_ai_suggested_excluded_rules_severity_dedup_and_cross_job_latest() ->
             evaluated_at=t1,
         )
         assert written1 == 2
+        session.commit()
 
-        # Job 2: re-evaluates the exact same case+rule (P1, V1, LX0609-08-01-05) as compliant at t2.
+        # 第 1 轮后：ai_suggested_* 不升级为确定评价，科室汇总为 total=2 / evaluated=0 / technical_error=0
+        summary1 = query_department_defect_summary(
+            session, institute_id="HOSP1", rule_set_key=LUXIAN_0609_RULE_SET_KEY
+        )
+        assert len(summary1) == 1
+        assert summary1[0]["department"] == "呼吸内科"
+        assert (
+            summary1[0]["total_items"],
+            summary1[0]["evaluated_items"],
+            summary1[0]["technical_error_items"],
+            summary1[0]["defect_items"],
+        ) == (2, 0, 0, 0)
+
+        # Job 2: 同一病例 (P1, V1) 的新独立任务仅评价 LX0609-08-01-05=compliant（t2）
         sync_job_evaluation_items_if_ready(
             session,
             job_id="job-m2-2",
@@ -361,9 +375,24 @@ def test_m2_ai_suggested_excluded_rules_severity_dedup_and_cross_job_latest() ->
             ],
             evaluated_at=t2,
         )
+        session.commit()
 
-        # Job 3: later technical_error on same case+rule must NOT supersede valid t2 result,
-        # and non-final scene must be excluded from default final department summary.
+        # 第 2 轮后：按病例取最新合法独立任务 job-m2-2，不跨轮借用第 1 轮的 LX0609-06-01-03，
+        # 科室汇总为 total=1 / evaluated=1 / technical_error=0
+        summary2 = query_department_defect_summary(
+            session, institute_id="HOSP1", rule_set_key=LUXIAN_0609_RULE_SET_KEY
+        )
+        assert len(summary2) == 1
+        assert summary2[0]["department"] == "呼吸内科"
+        assert (
+            summary2[0]["total_items"],
+            summary2[0]["evaluated_items"],
+            summary2[0]["technical_error_items"],
+            summary2[0]["defect_items"],
+        ) == (1, 1, 0, 0)
+        assert summary2[0]["defect_rate"] == 0.0
+
+        # Job 3: 更新的独立任务发生 technical_error（t3），另写一条非终末场景 in_progress 验证场景隔离
         sync_job_evaluation_items_if_ready(
             session,
             job_id="job-m2-3",
@@ -415,18 +444,28 @@ def test_m2_ai_suggested_excluded_rules_severity_dedup_and_cross_job_latest() ->
         assert b1["LX0609-06-01-03"]["compliant"] == 0
         assert b1["LX0609-06-01-03"]["uncertain"] == 1
 
-        # Cross-job department summary deduplicates (P1, V1, LX0609-08-01-05) to latest valid (t2 compliant)
-        # and excludes in_progress scene by default
-        summary = query_department_defect_summary(
+        # 第 3 轮后：按病例取最新独立任务 job-m2-3（total=1 / evaluated=0 / technical_error=1），
+        # 技术失败不计入临床有效评价或确定缺陷，且排除 in_progress 场景；第 2 轮有效结果仍可按原任务读回
+        summary3 = query_department_defect_summary(
             session, institute_id="HOSP1", rule_set_key=LUXIAN_0609_RULE_SET_KEY
         )
-        assert len(summary) == 1
-        assert summary[0]["department"] == "呼吸内科"
-        assert summary[0]["total_items"] == 2
-        # LX0609-06-01-03 为 ai_suggested_compliant，不再升级为已确认合规，故仅 t2 的 compliant 计入 evaluated_items
-        assert summary[0]["evaluated_items"] == 1
-        assert summary[0]["defect_items"] == 0
-        assert summary[0]["defect_rate"] == 0.0
+        assert len(summary3) == 1
+        assert summary3[0]["department"] == "呼吸内科"
+        assert (
+            summary3[0]["total_items"],
+            summary3[0]["evaluated_items"],
+            summary3[0]["technical_error_items"],
+            summary3[0]["defect_items"],
+        ) == (1, 0, 1, 0)
+        assert summary3[0]["defect_rate"] == 0.0
+
+        b2 = {r["rule_id"]: r for r in query_job_rule_breakdown(session, root_job_id="job-m2-2")}
+        assert b2["LX0609-08-01-05"]["compliant"] == 1
+        assert b2["LX0609-08-01-05"]["non_compliant"] == 0
+        page2 = query_evaluation_items_page(session, root_job_id="job-m2-2", page=1, page_size=10)
+        assert page2["total"] == 1
+        assert page2["items"][0]["job_id"] == "job-m2-2"
+        assert page2["items"][0]["status"] == "compliant"
     engine.dispose()
 
 
