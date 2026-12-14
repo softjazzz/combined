@@ -483,3 +483,32 @@ def test_cancel_route_projects_for_doctor_and_demo_admin_blocked_from_record_exp
     assert "record_status_breakdown" not in projected
     assert "retry_result_error" not in (projected.get("summary") or {})
     assert projected["items"] == []
+
+
+def test_custom_qc_router_enforces_unified_role_projection_and_demo_export_block():
+    """阶段一 ③：custom_qc 路由批量任务投影与演示账号导出拦截复用统一角色策略。"""
+    from fastapi import HTTPException
+    from app.routers import custom_qc
+
+    doctor = {"id": "doc", "roles": ["doctor"], "role": "doctor"}
+    demo_admin = {"id": "demo", "roles": ["admin"], "is_demo_account": True}
+    raw_job = {
+        "id": "job-custom-1",
+        "status": "failed",
+        "failed_records": [{"record_ref": "r1", "error": "boom"}],
+        "record_status_breakdown": {"failed": 1},
+        "summary": {"retry_result_error": "retry_result_scope_mismatch"},
+        "items": [
+            {"rule_id": "R1", "status": "data_gap", "data_gap_details": {"missing_sources": ["S1"]}},
+            {"rule_id": "R2", "status": "non_compliant", "findings": "确定缺陷"},
+        ],
+    }
+    projected = custom_qc._project_workspace_job_for_viewer(raw_job, doctor)
+    assert projected["failed_records"] == []
+    assert "record_status_breakdown" not in projected
+    assert "retry_result_error" not in (projected.get("summary") or {})
+    assert [i["rule_id"] for i in projected["items"]] == ["R2"]
+
+    with pytest.raises(HTTPException) as exc_info:
+        custom_qc._reject_restricted_demo_account(demo_admin, "演示账号禁止导出批量质控结果")
+    assert exc_info.value.status_code == 403

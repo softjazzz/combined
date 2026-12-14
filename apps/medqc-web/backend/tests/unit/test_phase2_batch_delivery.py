@@ -1265,3 +1265,179 @@ def test_native_fast_path_and_owned_finalizer_preserve_immutability_and_contract
     assert out_canon is not sample
     assert out_canon["result_status"] == "compliant"
     assert out_canon["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["normal", "invalid", "version", "legacy", "legacy_no_evidence"])
+async def test_stage1_unified_status_filter_and_version_proof_across_all_views(batch, http, mode):
+    """阶段一 ①+②+F-13：统一当前有效状态、逐规则版本核验与零子集重复计数，全读入口完全一致。"""
+    batch.seed()
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {r: "model_invalid_output" for r in RULES[1:]}}
+    await batch.run()
+    child = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    await batch.run(child)
+
+    t = service._batch_job_table
+    j0, j1 = batch.jobs()
+    rows = json.loads(j1["items_json"])
+    sm = json.loads(j1["summary_json"])
+    with batch.engine.begin() as db:
+        if mode == "invalid":
+            rows[0]["case_material_fingerprint"] = "b" * 64
+        elif mode == "version":
+            sm.pop("frozen_rule_versions", None)
+            for r in rows:
+                r.pop("rule_version", None)
+        elif mode == "legacy":
+            # 旧根任务缺 frozen_rule_versions 且失败规则记录为 vPrevious，绝不能被同轮其他规则版本背书。
+            root_sm = json.loads(j0["summary_json"])
+            root_sm.pop("frozen_rule_versions", None)
+            failed = json.loads(j0["failed_records_json"])
+            failed[0]["rule_version"] = "vPrevious"
+            db.execute(
+                t.update()
+                .where(t.c.id == "root")
+                .values(summary_json=json.dumps(root_sm), failed_records_json=json.dumps(failed))
+            )
+        elif mode == "legacy_no_evidence":
+            # 旧根任务既无 frozen_rule_versions 又无失败规则 rule_version，无证据禁止自动合并。
+            root_sm = json.loads(j0["summary_json"])
+            root_sm.pop("frozen_rule_versions", None)
+            failed = json.loads(j0["failed_records_json"])
+            for r in failed:
+                r.pop("rule_version", None)
+            db.execute(
+                t.update()
+                .where(t.c.id == "root")
+                .values(summary_json=json.dumps(root_sm), failed_records_json=json.dumps(failed))
+            )
+        db.execute(
+            t.update()
+            .where(t.c.id == child)
+            .values(items_json=json.dumps(rows), summary_json=json.dumps(sm))
+        )
+
+    expected_status = "completed" if mode == "normal" else "failed"
+    expected_count = 3 if mode == "normal" else 1
+    expected_rules = list(RULES) if mode == "normal" else [RULES[0]]
+
+    async with http:
+        detail = await _data(http, "batch-jobs/root")
+        assert detail["status"] == expected_status
+        assert [i["rule_id"] for i in detail["items"]] == expected_rules
+
+        # 普通列表与 overview 必须先于分页按同一权威状态筛选，且不把补跑子集重复计入主列表（F-13）。
+        for view in ("", "overview"):
+            for st in ("completed", "failed"):
+                page = await _data(http, f"batch-jobs?view={view}&status={st}")
+                roots = [j["status"] for j in page["items"] if j["id"] == "root"]
+                assert roots == ([st] if expected_status == st else []), (mode, view, st, page)
+                assert page["total"] == (1 if expected_status == st else 0), (mode, view, st, page)
+                assert child not in {j["id"] for j in page["items"]}
+
+        # 最新单病例、批内单病例与导出均与根详情保持一致，不采信已失信的旧根信封。
+        for path in (
+            f"batch-jobs/root/records/{_ref(REF)}/result",
+            f"records/{REF.visit_id}/latest-result?institute_id={REF.institute_id}&patient_id={REF.patient_id}",
+        ):
+            rec = await _data(http, path)
+            assert rec["job_id"] == "root"
+            assert rec["is_complete"] is (mode == "normal")
+            assert [i["rule_id"] for i in rec["items"]] == expected_rules
+
+        export = await http.get("batch-jobs/root/export?format=csv")
+        assert export.status_code == 200
+        exported_rules = [r[1] for r in csv.reader(export.text.splitlines()) if r and r[0] == _ref(REF)]
+        assert exported_rules == expected_rules
+
+    # 旁路状态解析与病历池摘要同样与单一权威状态一致。
+    with sessionmaker(bind=batch.engine)() as s:
+        assert service.resolve_effective_batch_job_statuses(s, ["root"])["root"] == expected_status
+    summary_strict = service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=[REF.as_dict()], include_latest_partial=False
+    )[(REF.institute_id, REF.patient_id, REF.visit_id)]
+    if mode == "normal":
+        assert summary_strict["status"] == "ready"
+        assert summary_strict["executable_result_count"] == 3
+    else:
+        assert summary_strict["status"] == "not_run"
+    summary_partial = service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=[REF.as_dict()], include_latest_partial=True
+    )[(REF.institute_id, REF.patient_id, REF.visit_id)]
+    assert summary_partial["status"] == "ready"
+    assert summary_partial["executable_result_count"] == expected_count
+
+
+@pytest.mark.asyncio
+async def test_stage1_analytics_unified_role_policy_and_child_attempt_lineage(batch):
+    """阶段一 ③+④：分析路由统一医生角色策略，区分根任务合法派生链与子任务原轮详情，防止跨用户越权。"""
+    from app.routers import qc_analytics as q
+    from app.services.qc_workspace.evaluation_items_store import create_qc_evaluation_items_table
+
+    create_qc_evaluation_items_table(batch.engine)
+    batch.seed()
+    batch.faults[REF.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run()
+    child = batch.service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    await batch.run(child)
+
+    app = FastAPI()
+    app.include_router(q.router)
+    active_user = {"id": "owner", "roles": ["doctor"], "role": "doctor", "institute_id": REF.institute_id}
+    app.dependency_overrides[q.get_current_user] = lambda: active_user
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://local/api/v1/qc/analytics/jobs/",
+    ) as client:
+        # 1. 普通医生访问本人任务：不得返回 data_gap/technical_error，且 rule-breakdown 不把未完成写成合规。
+        for query in ("", "?status=data_gap", "?status=technical_error"):
+            r_doc = await client.get(f"root/items{query}")
+            assert r_doc.status_code == 200
+            doc_items = r_doc.json()["data"]["items"]
+            assert not any(
+                it["status"] in ("data_gap", "technical_error", "uncertain", "not_executed")
+                for it in doc_items
+            )
+        r_doc_br = await client.get("root/rule-breakdown")
+        assert r_doc_br.status_code == 200
+        for row in r_doc_br.json()["data"]["rules"]:
+            assert row["data_gap"] == 0 and row["technical_error"] == 0 and row["compliant"] == 0
+
+        # 2. 质控管理员查看根任务（完整合法派生链 3 项）与补跑子任务（仅本轮原轮 1 项，不为空且不混入根尝试）。
+        active_user.update(role="qc_manager", roles=["qc_manager"])
+        r_root = await client.get("root/items")
+        assert r_root.status_code == 200
+        root_items = r_root.json()["data"]["items"]
+        assert len(root_items) == 3
+        assert {it["rule_id"] for it in root_items} == set(RULES)
+
+        r_child = await client.get(f"{child}/items")
+        assert r_child.status_code == 200
+        child_items = r_child.json()["data"]["items"]
+        assert len(child_items) == 1
+        assert child_items[0]["rule_id"] == RULES[1]
+        assert child_items[0]["job_id"] == child
+
+        r_child_br = await client.get(f"{child}/rule-breakdown")
+        assert r_child_br.status_code == 200
+        assert [r["rule_id"] for r in r_child_br.json()["data"]["rules"]] == [RULES[1]]
+
+        # 3. 篡改子任务材料指纹使派生链失信后，根任务 /items 仅保留原轮 2 项，不得混入失信子任务结果。
+        t = batch.service._batch_job_table
+        j1 = [row for row in batch.jobs() if row["id"] == child][0]
+        tampered_rows = json.loads(j1["items_json"])
+        tampered_rows[0]["case_material_fingerprint"] = "b" * 64
+        with batch.engine.begin() as db:
+            db.execute(t.update().where(t.c.id == child).values(items_json=json.dumps(tampered_rows)))
+        r_root_degraded = await client.get("root/items")
+        assert r_root_degraded.status_code == 200
+        degraded_items = r_root_degraded.json()["data"]["items"]
+        assert len(degraded_items) == 2
+        assert {it["rule_id"] for it in degraded_items} == {RULES[0], RULES[2]}
+
+        # 4. 非本人账号访问子任务返回统一 404，防止跨用户/跨机构越权。
+        active_user.update(id="other-user", role="qc_manager", roles=["qc_manager"])
+        r_other = await client.get(f"{child}/items")
+        assert r_other.status_code == 404
