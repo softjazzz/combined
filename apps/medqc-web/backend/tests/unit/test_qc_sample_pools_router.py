@@ -27,8 +27,36 @@ def _run_record_ref(
     }
 
 
+# 以客户交付范围冻结测试期望，避免从被测路由反推执行清单。
+_PAUSED = {f"LX0609-{suffix}" for suffix in (
+    "03-01-01 03-01-02 03-01-03 03-01-04 03-02-01 04-01-03 04-01-04 04-01-05 "
+    "04-02-02 04-02-03 04-02-04 04-02-05 04-02-07 04-04-01 04-04-02 04-05-01 "
+    "04-05-02 05-01-01 05-01-02 05-01-05 05-03-01 07-01-01 07-01-02 07-01-03 "
+    "07-02-01 07-02-02 07-03-01 07-04-01 07-04-02 08-01-03 12-02-01"
+).split()}
+
+
+def _pool_admin():
+    # 该组无账号库，使用有权查看全部合成样本的明确测试身份。
+    return {"id": "tester", "role": "admin"}
+
+
 @pytest.fixture(autouse=True)
 def _capture_detached_tasks(monkeypatch):
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "legacy_compat")
+
+    async def local_config(**_kwargs):
+        return {"custom_parameters": {"execution_concurrency": {"max_parallel_records": 16}}}
+
+    async def local_service():
+        return SimpleNamespace()
+
+    monkeypatch.setattr(qc_sample_pools.LLMConfigLoader, "load_config", staticmethod(local_config))
+    monkeypatch.setattr(qc_sample_pools, "get_qc_service", local_service)
+    monkeypatch.setattr(qc_sample_pools, "capture_catalog_snapshots_for_institutes", lambda *_args: {})
+    monkeypatch.setattr(qc_sample_pools, "capture_luxian_0609_task_runtime", lambda _: {
+        "first_pass": {"model": "stub-model", "temperature": 0.2, "top_p": 0.9, "max_tokens": 16384},
+    })
     submitted_tasks: list[dict[str, object]] = []
 
     def _fake_submit_detached_task(name, func, *args, **kwargs):
@@ -488,7 +516,7 @@ def test_sample_validation_pseudo_draft_ids_should_fit_batch_job_columns():
 async def test_list_sample_validation_rule_set_catalog_should_expose_customer_and_formal_sets():
     response = await qc_sample_pools.list_sample_validation_rule_set_catalog(
         request=_build_request(),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     items = response["data"]["items"]
@@ -621,7 +649,7 @@ async def test_download_luxian_0609_evaluation_report_should_return_generated_fi
     response = await qc_sample_pools.download_luxian_0609_evaluation_report(
         request=_build_request(),
         format="md",
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response.filename == "泸县0609质控点评估报告.md"
@@ -660,7 +688,7 @@ async def test_create_test_record_should_forward_source_metadata(monkeypatch):
                 source_item_ids=["item-1"],
             ),
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["data"]["visit_id"] == "CUSTOMER_TEST_EDIT_COPY"
@@ -681,7 +709,7 @@ async def test_sync_sample_pool_records_should_not_persist_default_table_groups(
         pool_id="pool-1",
         payload=qc_sample_pools.SamplePoolSyncRequest(),
         background_tasks=BackgroundTasks(),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -722,7 +750,7 @@ async def test_sync_sample_pool_by_admission_should_create_filtered_job(monkeypa
             departments=["内科", "内科", "外科"],
         ),
         background_tasks=BackgroundTasks(),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -751,7 +779,7 @@ async def test_sync_sample_pool_by_admission_should_reject_more_than_31_days(mon
                 end_date=date(2026, 8, 1),
             ),
             background_tasks=BackgroundTasks(),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -773,7 +801,7 @@ async def test_preview_hospitalization_scope_should_return_counts_and_department
             discharge_end_date=date(2026, 7, 30),
             departments=[],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -797,7 +825,7 @@ async def test_sync_by_hospitalization_should_create_scope_job(monkeypatch):
             departments=["重症医学科（ICU）"],
         ),
         background_tasks=BackgroundTasks(),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -1017,7 +1045,7 @@ async def test_run_sample_pool_intrinsic_validation_should_forward_record_ids_sa
         max_tokens=1600,
         validation_mode="sc",
     )
-    current_user = {"id": "tester"}
+    current_user = _pool_admin()
 
     response = await qc_sample_pools.run_sample_pool_intrinsic_validation(
         request=request,
@@ -1134,7 +1162,7 @@ async def test_run_sample_pool_rejects_legacy_record_ids_before_selection(monkey
                 record_ids=["V001"],
                 validation_mode="sc",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -1178,7 +1206,7 @@ async def test_run_sample_pool_rejects_record_ref_drift_from_selected_sample(mon
                 record_refs=[_run_record_ref()],
                 validation_mode="sc",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -1211,7 +1239,7 @@ async def test_run_sample_pool_rejects_partial_explicit_selection_identity(
                 validation_mode="sc",
                 **selection_payload,
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -1259,7 +1287,7 @@ async def test_run_sample_pool_keeps_two_triple_identities_with_the_same_visit(m
             ],
             validation_mode="sc",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
@@ -1281,7 +1309,7 @@ async def test_run_sample_pool_filter_only_freezes_all_runnable_record_refs(monk
         request=_build_request(),
         pool_id="pool-1",
         payload=qc_sample_pools.SamplePoolRunRequest(validation_mode="sc"),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
@@ -1382,11 +1410,15 @@ async def test_sample_pool_worker_rejects_missing_record_refs_without_collecting
     monkeypatch.setattr(qc_sichuan, "get_qc_service", _qc_service_stub)
     monkeypatch.setattr(batch_worker.logger, "exception", lambda *_args, **_kwargs: None)
 
-    await qc_sample_pools._run_sichuan_workspace_batch_job("job-sample-worker")
+    from unittest.mock import patch
+    with patch.object(batch_worker, "safe_exception_failure", wraps=batch_worker.safe_exception_failure) as captured:
+        await qc_sample_pools._run_sichuan_workspace_batch_job("job-sample-worker")
 
     assert workspace.collect_records_calls == []
     assert workspace.failed_calls
-    assert "record_refs" in str(workspace.failed_calls[0]["error_message"])
+    assert "record_refs" in str(captured.call_args.args[0])
+    assert workspace.failed_calls[0]["execution_error"]["reason_code"] == "execution_program_error"
+    assert "record_refs" not in workspace.failed_calls[0]["error_message"]
 
 
 @pytest.mark.asyncio
@@ -1409,14 +1441,15 @@ async def test_non_sample_historical_worker_keeps_record_id_compatibility(monkey
 
 
 @pytest.mark.asyncio
-async def test_import_list_records_and_run_should_form_sample_pool_validation_chain(monkeypatch):
+async def test_import_list_records_and_run_should_form_sample_pool_validation_chain(monkeypatch, tmp_path):
     sample_service = _SamplePoolLifecycleServiceStub()
     workspace_service = _WorkspaceServiceStub()
 
     monkeypatch.setattr(qc_sample_pools, "_service", lambda: sample_service)
     monkeypatch.setattr(qc_sample_pools, "_workspace_service", lambda: workspace_service)
     monkeypatch.setattr(qc_sample_pools, "_run_sichuan_workspace_batch_job", lambda job_id: None)
-    monkeypatch.setattr(qc_sample_pools.os.path, "exists", lambda _: True)
+    (tmp_path / "manual_cases.xlsx").touch()
+    monkeypatch.setattr(qc_sample_pools, "_allowed_manual_sheet_roots", lambda: (tmp_path,))
     monkeypatch.setattr(
         qc_sample_pools,
         "load_manual_case_rows_from_excel",
@@ -1427,13 +1460,13 @@ async def test_import_list_records_and_run_should_form_sample_pool_validation_ch
     )
 
     request = _build_request()
-    current_user = {"id": "tester"}
+    current_user = _pool_admin()
 
     import_response = await qc_sample_pools.import_manual_sheet(
         request=request,
         payload=qc_sample_pools.SamplePoolImportRequest(
             pool_name="手工问题样本池-链路测试",
-            source_file="D:/docs/manual_cases.xlsx",
+            source_file="manual_cases.xlsx",
             source_sheet="Sheet2",
             description="链路测试",
             scene="running",
@@ -1507,7 +1540,7 @@ async def test_match_sample_pool_should_match_against_source_database(monkeypatc
     response = await qc_sample_pools.match_sample_pool(
         request=_build_request(),
         pool_id="pool-imported",
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -1536,7 +1569,7 @@ async def test_run_sample_pool_intrinsic_validation_should_fallback_to_all_scope
         max_parallel_records=2,
         validation_mode="sc",
     )
-    current_user = {"id": "tester"}
+    current_user = _pool_admin()
 
     response = await qc_sample_pools.run_sample_pool_intrinsic_validation(
         request=request,
@@ -1603,7 +1636,7 @@ async def test_run_sample_pool_intrinsic_validation_should_use_customer_rule_pac
             sample_item_ids=["item-1"],
             max_parallel_records=2,
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
@@ -1634,7 +1667,7 @@ async def test_run_sample_pool_intrinsic_validation_should_use_luxian_0916_witho
             max_parallel_records=2,
             rule_set_key="luxian_0916_qc_v1",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
@@ -1667,13 +1700,83 @@ async def test_run_sample_pool_luxian_0916_requires_explicit_sample_selection(mo
             payload=qc_sample_pools.SamplePoolRunRequest(
                 rule_set_key="luxian_0916_qc_v1",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
     assert "选择病历" in str(exc_info.value.detail)
     assert sample_service.get_runnable_items_calls == []
     assert workspace_service.create_batch_job_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected", [
+    ("fixed_donghua_cdm", "independent_cdm"),
+    ("legacy_compat", "legacy_pg"),
+])
+async def test_sample_pool_selection_and_job_freeze_share_the_authorized_source(monkeypatch, mode, expected):
+    from app.database import clinical_connection as clinical
+    from app.services import clinical_sources as sources
+
+    seen = []
+
+    class BoundWorkspace(_WorkspaceServiceStub):
+        def collect_records(self, **kwargs):
+            seen.append(("read", clinical.current_selection()["id"]))
+            if seen[-1][1] != expected:
+                return []
+            return super().collect_records(**kwargs)
+
+        def create_batch_job(self, **kwargs):
+            frozen = {"sample_pool_id": "pool-1", "record_refs": [_run_record_ref()]}
+            sources.freeze(frozen)
+            seen.append(("freeze", frozen["clinical_source"]["id"]))
+            assert frozen["clinical_source"] == clinical.current_selection()
+            return super().create_batch_job(**kwargs)
+
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", mode)
+    monkeypatch.setattr(sources, "ordinary_snapshot", lambda: {"id": "independent_cdm", "binding": "cdm-A"})
+    monkeypatch.setattr(qc_sample_pools, "_service", _SamplePoolServiceStub)
+    monkeypatch.setattr(qc_sample_pools, "_workspace_service", BoundWorkspace)
+    with clinical.selected(sources.legacy_snapshot()):
+        response = await qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(), pool_id="pool-1",
+            payload=qc_sample_pools.SamplePoolRunRequest(
+                sample_item_ids=["item-1"], record_refs=[_run_record_ref()],
+                rule_set_key="luxian_0609_qc_v1",
+            ),
+            current_user=_pool_admin(),
+        )
+        assert clinical.current_selection() == sources.legacy_snapshot()
+    assert seen == [("read", expected), ("freeze", expected)]
+    assert response["data"]["execution_rule_count"] == 52
+    assert response["data"]["customer_rule_count"] == 83
+
+
+@pytest.mark.asyncio
+async def test_sample_pool_unconfigured_cdm_cannot_fall_back_to_business_db(monkeypatch):
+    from app.services import clinical_sources as sources
+    from app.services.data_pipeline_settings import PipelineError
+
+    def unavailable():
+        raise PipelineError("clinical_source_disabled", 409)
+
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "fixed_donghua_cdm")
+    monkeypatch.setattr(sources, "ordinary_snapshot", unavailable)
+    monkeypatch.setattr(qc_sample_pools, "_service", _SamplePoolServiceStub)
+    workspace = _WorkspaceServiceStub()
+    monkeypatch.setattr(qc_sample_pools, "_workspace_service", lambda: workspace)
+    with pytest.raises(HTTPException) as err:
+        await qc_sample_pools.run_sample_pool_intrinsic_validation(
+            request=_build_request(), pool_id="pool-1",
+            payload=qc_sample_pools.SamplePoolRunRequest(
+                sample_item_ids=["item-1"], record_refs=[_run_record_ref()],
+                rule_set_key="luxian_0609_qc_v1",
+            ),
+            current_user=_pool_admin(),
+        )
+    assert (err.value.status_code, err.value.detail) == (409, "clinical_source_disabled")
+    assert workspace.collect_records_calls == workspace.create_batch_job_calls == []
 
 
 @pytest.mark.asyncio
@@ -1703,27 +1806,17 @@ async def test_run_sample_pool_intrinsic_validation_should_use_luxian_0609_rule_
             max_parallel_records=2,
             rule_set_key="luxian_0609_qc_v1",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
     expected_task_rule_ids = [
         rule_id
         for rule_id in luxian_rule_set.rule_ids
-        if rule_id not in {
-            "LX0609-03-01-01",
-            "LX0609-03-01-02",
-            "LX0609-03-01-03",
-            "LX0609-04-02-04",
-            "LX0609-05-01-01",
-            "LX0609-04-04-01",
-            "LX0609-07-04-02",
-            "LX0609-05-01-04",
-            "LX0609-05-03-01",
-            "LX0609-10-03-01",
-        } | qc_sample_pools.get_luxian_0609_acceptance_only_rule_ids()
+        if rule_id not in _PAUSED | qc_sample_pools.get_luxian_0609_acceptance_only_rule_ids()
+
     ]
-    assert len(luxian_rule_set.rule_ids) == 79
+    assert len(luxian_rule_set.rule_ids) == 85
     assert sample_service.get_runnable_items_calls[0]["validation_mode"] == "customer"
     assert created["draft_ids"] == expected_task_rule_ids
     assert created["filters"]["validation_mode"] == "customer"
@@ -1731,21 +1824,11 @@ async def test_run_sample_pool_intrinsic_validation_should_use_luxian_0609_rule_
     assert created["filters"]["rule_set_name"] == "泸县0609质控点验证 v1"
     assert created["filters"]["rule_set_version"] == luxian_rule_set.version
     assert created["filters"]["rule_count"] == len(expected_task_rule_ids)
-    assert created["filters"]["customer_rule_count"] == 74
+    assert created["filters"]["customer_rule_count"] == 83
     assert created["filters"]["execution_rule_count"] == len(expected_task_rule_ids)
-    assert set(created["filters"]["paused_customer_rule_ids"]) == {
-        "LX0609-03-01-01",
-        "LX0609-03-01-02",
-        "LX0609-03-01-03",
-        "LX0609-04-02-04",
-        "LX0609-05-01-01",
-        "LX0609-04-04-01",
-        "LX0609-07-04-02",
-        "LX0609-05-01-04",
-        "LX0609-05-03-01",
-        "LX0609-10-03-01",
-    }
-    assert created["filters"]["paused_customer_rule_count"] == 10
+    assert set(created["filters"]["paused_customer_rule_ids"]) == _PAUSED
+
+    assert created["filters"]["paused_customer_rule_count"] == 31
     assert created["filters"]["selected_rule_ids"] == []
     expected_delivery = set(luxian_rule_set.rule_ids) - qc_sample_pools.get_luxian_0609_acceptance_only_rule_ids()
     assert set(created["filters"]["scoped_customer_rule_ids"]) == expected_delivery
@@ -1754,7 +1837,7 @@ async def test_run_sample_pool_intrinsic_validation_should_use_luxian_0609_rule_
     assert response["data"]["validation_mode"] == "customer"
     assert response["data"]["rule_set_key"] == "luxian_0609_qc_v1"
     assert response["data"]["rule_count"] == len(expected_task_rule_ids)
-    assert response["data"]["customer_rule_count"] == 74
+    assert response["data"]["customer_rule_count"] == 83
     assert response["data"]["execution_rule_count"] == len(expected_task_rule_ids)
     assert response["data"]["selected_rule_ids"] == []
     assert set(response["data"]["scoped_customer_rule_ids"]) == expected_delivery
@@ -1772,23 +1855,11 @@ def test_luxian_0609_default_rule_set_must_follow_phase_scope_and_preserve_pendi
     assert excluded_ids == frozenset(
         {"LX0609-11-01-01", "LX0609-11-02-01", "LX0609-11-02-02", "LX0609-11-03-01", "LX0609-11-03-02"}
     )
-    assert len(rule_set.rule_ids) == 79
-    assert len(executable_ids) == 74
+    assert len(rule_set.rule_ids) == 85
+    assert len(executable_ids) == 54
     assert set(excluded_ids).isdisjoint(set(rule_set.rule_ids))
-    assert pending_ids == (
-        "LX0609-03-01-01",
-        "LX0609-03-01-02",
-        "LX0609-03-01-03",
-        "LX0609-04-02-04",
-        "LX0609-05-01-01",
-        "LX0609-04-04-01",
-        "LX0609-07-04-02",
-        "LX0609-05-01-04",
-        "LX0609-05-03-01",
-        "LX0609-10-03-01",
-    )
-    assert set(pending_ids).issubset(set(all_ids))
-
+    assert len(pending_ids) == 36
+    assert set(pending_ids) == _PAUSED | excluded_ids
 
 @pytest.mark.asyncio
 async def test_luxian_0609_rules_api_count_matches_default_rule_set():
@@ -1823,7 +1894,7 @@ async def test_run_sample_pool_luxian_0609_requires_explicit_sample_selection(mo
             payload=qc_sample_pools.SamplePoolRunRequest(
                 rule_set_key="luxian_0609_qc_v1",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -1850,26 +1921,16 @@ async def test_run_sample_pool_should_skip_paused_customer_rules_but_keep_catalo
             sample_item_ids=["item-1"],
             rule_set_key="luxian_0609_qc_v1",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
-    paused = {
-        "LX0609-03-01-01",
-        "LX0609-03-01-02",
-        "LX0609-03-01-03",
-        "LX0609-04-02-04",
-        "LX0609-05-01-01",
-        "LX0609-04-04-01",
-        "LX0609-07-04-02",
-        "LX0609-05-01-04",
-        "LX0609-05-03-01",
-        "LX0609-10-03-01",
-    }
+    paused = _PAUSED
+
     created = workspace_service.create_batch_job_calls[0]
     assert paused.isdisjoint(created["filters"]["rule_ids"])
-    assert created["filters"]["rule_count"] == 64
-    assert response["data"]["rule_count"] == 64
-    assert len(sample_validation_rule_sets.get_luxian_0609_sample_validation_rule_set().rule_ids) == 79
+    assert created["filters"]["rule_count"] == 52
+    assert response["data"]["rule_count"] == 52
+    assert len(sample_validation_rule_sets.get_luxian_0609_sample_validation_rule_set().rule_ids) == 85
 
 
 @pytest.mark.asyncio
@@ -1888,20 +1949,20 @@ async def test_run_sample_pool_should_filter_paused_customer_rules_from_explicit
             record_refs=[_run_record_ref()],
             sample_item_ids=["item-1"],
             rule_set_key="luxian_0609_qc_v1",
-            selected_rule_ids=["LX0609-03-01-04", "LX0609-07-04-02"],
+            selected_rule_ids=["LX0609-03-01-05", "LX0609-07-04-02"],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
-    assert created["filters"]["rule_ids"] == ["LX0609-03-01-04"]
-    assert created["filters"]["selected_rule_ids"] == ["LX0609-03-01-04"]
-    assert created["filters"]["scoped_customer_rule_ids"] == ["LX0609-03-01-04", "LX0609-07-04-02"]
+    assert created["filters"]["rule_ids"] == ["LX0609-03-01-05"]
+    assert created["filters"]["selected_rule_ids"] == ["LX0609-03-01-05"]
+    assert created["filters"]["scoped_customer_rule_ids"] == ["LX0609-03-01-05", "LX0609-07-04-02"]
     assert created["filters"]["customer_rule_count"] == 2
     assert created["filters"]["paused_customer_rule_ids"] == ["LX0609-07-04-02"]
     assert response["data"]["rule_count"] == 1
     assert response["data"]["customer_rule_count"] == 2
-    assert response["data"]["scoped_customer_rule_ids"] == ["LX0609-03-01-04", "LX0609-07-04-02"]
+    assert response["data"]["scoped_customer_rule_ids"] == ["LX0609-03-01-05", "LX0609-07-04-02"]
 
 
 @pytest.mark.asyncio
@@ -1924,12 +1985,12 @@ async def test_run_sample_pool_should_reject_scope_with_only_paused_customer_rul
                     "LX0609-04-02-04",
                     "LX0609-05-01-01",
                     "LX0609-07-04-02",
-                    "LX0609-05-01-04",
-                    "LX0609-05-03-01",
-                    "LX0609-10-03-01",
+                    "LX0609-05-01-02", "LX0609-05-03-01", "LX0609-12-02-01",
+
+
                 ],
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -1953,30 +2014,30 @@ async def test_run_sample_pool_intrinsic_validation_should_scope_luxian_0609_sel
             sample_item_ids=["item-1"],
             max_parallel_records=1,
             rule_set_key="luxian_0609_qc_v1",
-            selected_rule_ids=["lx0609-03-01-04", "LX0609-04-02-03", "LX0609-03-01-04"],
+            selected_rule_ids=["lx0609-03-01-05", "LX0609-04-02-01", "LX0609-03-01-05"],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
-    expected_execution_rule_ids = ["LX0609-03-01-04", "LX0609-04-02-03"]
+    expected_execution_rule_ids = ["LX0609-03-01-05", "LX0609-04-02-01"]
     created = workspace_service.create_batch_job_calls[0]
     assert response["success"] is True
     assert created["draft_ids"] == expected_execution_rule_ids
     assert created["rule_count"] == len(expected_execution_rule_ids)
     assert created["filters"]["rule_ids"] == expected_execution_rule_ids
-    assert created["filters"]["selected_rule_ids"] == ["LX0609-03-01-04", "LX0609-04-02-03"]
+    assert created["filters"]["selected_rule_ids"] == ["LX0609-03-01-05", "LX0609-04-02-01"]
     assert created["filters"]["record_rule_map"] == {
         CaseRef("I001", "P001", "V001").as_key(): expected_execution_rule_ids,
     }
-    assert created["filters"]["scoped_customer_rule_ids"] == ["LX0609-03-01-04", "LX0609-04-02-03"]
+    assert created["filters"]["scoped_customer_rule_ids"] == ["LX0609-03-01-05", "LX0609-04-02-01"]
     assert created["filters"]["customer_rule_count"] == 2
     assert created["filters"]["execution_rule_count"] == len(expected_execution_rule_ids)
     assert created["filters"]["gate_only_customer_rule_ids"] == []
     assert response["data"]["rule_count"] == len(expected_execution_rule_ids)
     assert response["data"]["customer_rule_count"] == 2
     assert response["data"]["execution_rule_count"] == len(expected_execution_rule_ids)
-    assert response["data"]["selected_rule_ids"] == ["LX0609-03-01-04", "LX0609-04-02-03"]
-    assert response["data"]["scoped_customer_rule_ids"] == ["LX0609-03-01-04", "LX0609-04-02-03"]
+    assert response["data"]["selected_rule_ids"] == ["LX0609-03-01-05", "LX0609-04-02-01"]
+    assert response["data"]["scoped_customer_rule_ids"] == ["LX0609-03-01-05", "LX0609-04-02-01"]
     assert response["data"]["record_rule_map"] == {
         CaseRef("I001", "P001", "V001").as_key(): expected_execution_rule_ids,
     }
@@ -2000,7 +2061,7 @@ async def test_run_sample_pool_should_return_safe_execution_identity(monkeypatch
             rule_set_key="luxian_0609_qc_v1",
             selected_rule_ids=["LX0609-01-01-01"],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     data = response["data"]
@@ -2038,7 +2099,7 @@ async def test_run_sample_pool_should_reuse_recent_identical_operation(monkeypat
         request=_build_request(),
         pool_id="pool-1",
         payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
     first_job = workspace_service.create_batch_job_calls[0]
     workspace_service.recent_jobs = [
@@ -2056,7 +2117,7 @@ async def test_run_sample_pool_should_reuse_recent_identical_operation(monkeypat
         request=_build_request(),
         pool_id="pool-1",
         payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert len(workspace_service.create_batch_job_calls) == 1
@@ -2074,7 +2135,7 @@ async def test_run_sample_pool_should_reuse_recent_identical_operation(monkeypat
     )
     third = await qc_sample_pools.run_sample_pool_intrinsic_validation(
         request=_build_request(), pool_id="pool-1", payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
     assert len(workspace_service.create_batch_job_calls) == 2
     assert third["data"]["execution_scope_hash"] != first["data"]["execution_scope_hash"]
@@ -2119,7 +2180,7 @@ async def test_record_evaluation_snapshot_must_change_sample_validation_identity
         request=_build_request(),
         pool_id="pool-1",
         payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
     first_job = workspace_service.create_batch_job_calls[0]
     workspace_service.recent_jobs = [
@@ -2138,7 +2199,7 @@ async def test_record_evaluation_snapshot_must_change_sample_validation_identity
         request=_build_request(),
         pool_id="pool-1",
         payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     second_job = workspace_service.create_batch_job_calls[1]
@@ -2169,7 +2230,7 @@ async def test_native_customer_rule_selection_must_change_execution_identity(mon
             rule_set_key="luxian_0609_qc_v1",
             selected_rule_ids=["LX0609-01-01-01"],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
     first_call = workspace_service.create_batch_job_calls[0]
     workspace_service.recent_jobs = [
@@ -2190,7 +2251,7 @@ async def test_native_customer_rule_selection_must_change_execution_identity(mon
             rule_set_key="luxian_0609_qc_v1",
             selected_rule_ids=["LX0609-01-02-01"],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
     full_scope = await qc_sample_pools.run_sample_pool_intrinsic_validation(
         request=_build_request(),
@@ -2200,7 +2261,7 @@ async def test_native_customer_rule_selection_must_change_execution_identity(mon
             sample_item_ids=["item-1"],
             rule_set_key="luxian_0609_qc_v1",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert len(workspace_service.create_batch_job_calls) == 3
@@ -2241,7 +2302,7 @@ async def test_run_sample_pool_should_not_reuse_terminal_or_expired_operation(
         request=_build_request(),
         pool_id="pool-1",
         payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
     first_call = workspace_service.create_batch_job_calls[0]
     workspace_service.recent_jobs = [
@@ -2257,7 +2318,7 @@ async def test_run_sample_pool_should_not_reuse_terminal_or_expired_operation(
         request=_build_request(),
         pool_id="pool-1",
         payload=payload,
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert len(workspace_service.create_batch_job_calls) == 2
@@ -2302,7 +2363,7 @@ async def test_run_sample_pool_should_reject_mixed_unready_selection(
                 rule_set_key="luxian_0609_qc_v1",
                 selected_rule_ids=["LX0609-01-01-01"],
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -2327,7 +2388,7 @@ async def test_run_sample_pool_should_reject_explicit_blank_scope(monkeypatch):
                 rule_set_key="luxian_0609_qc_v1",
                 selected_rule_ids=[" "],
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -2350,10 +2411,10 @@ async def test_family_jobs_should_share_safe_identity_and_keep_scope_order(monke
             record_refs=[_run_record_ref()],
             sample_item_ids=["item-1"],
             rule_set_key="luxian_0609_qc_v1",
-            selected_rule_ids=["LX0609-01-01-01", "LX0609-03-01-04"],
+            selected_rule_ids=["LX0609-01-01-01", "LX0609-03-01-05"],
             group_by_luxian_family=True,
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     data = response["data"]
@@ -2401,10 +2462,10 @@ async def test_family_jobs_inherit_requested_record_concurrency(monkeypatch):
             sample_item_ids=["item-1"],
             max_parallel_records=2,
             rule_set_key="luxian_0609_qc_v1",
-            selected_rule_ids=["LX0609-01-01-01", "LX0609-03-01-04"],
+            selected_rule_ids=["LX0609-01-01-01", "LX0609-03-01-05"],
             group_by_luxian_family=True,
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     calls = workspace_service.create_batch_job_calls
@@ -2429,20 +2490,20 @@ async def test_run_sample_pool_intrinsic_validation_should_execute_selected_luxi
             sample_item_ids=["item-1"],
             max_parallel_records=1,
             rule_set_key="luxian_0609_qc_v1",
-            selected_rule_ids=["LX0609-03-01-04"],
+            selected_rule_ids=["LX0609-03-01-05"],
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
     assert response["success"] is True
-    assert created["filters"]["selected_rule_ids"] == ["LX0609-03-01-04"]
-    assert created["filters"]["scoped_customer_rule_ids"] == ["LX0609-03-01-04"]
+    assert created["filters"]["selected_rule_ids"] == ["LX0609-03-01-05"]
+    assert created["filters"]["scoped_customer_rule_ids"] == ["LX0609-03-01-05"]
     assert created["filters"]["customer_rule_count"] == 1
     assert created["filters"]["execution_rule_count"] == 1
     assert created["filters"]["gate_only_customer_rule_ids"] == []
     assert created["filters"]["record_rule_map"] == {
-        CaseRef("I001", "P001", "V001").as_key(): ["LX0609-03-01-04"],
+        CaseRef("I001", "P001", "V001").as_key(): ["LX0609-03-01-05"],
     }
     assert response["data"]["gate_only_customer_rule_ids"] == []
 
@@ -2463,10 +2524,10 @@ async def test_run_sample_pool_intrinsic_validation_should_create_luxian_parent_
             record_refs=[_run_record_ref()],
             sample_item_ids=["item-1"],
             rule_set_key="luxian_0609_qc_v1",
-            selected_rule_ids=["LX0609-01-01-01", "LX0609-03-01-04"],
+            selected_rule_ids=["LX0609-01-01-01", "LX0609-03-01-05"],
             group_by_luxian_family=True,
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -2486,7 +2547,7 @@ async def test_run_sample_pool_intrinsic_validation_should_create_luxian_parent_
     )
     assert parent_call["filters"]["scoped_customer_rule_ids"] == [
         "LX0609-01-01-01",
-        "LX0609-03-01-04",
+        "LX0609-03-01-05",
     ]
 
     assert [call["job_kind"] for call in child_calls] == ["child", "child"]
@@ -2494,7 +2555,7 @@ async def test_run_sample_pool_intrinsic_validation_should_create_luxian_parent_
     assert [call["family_name"] for call in child_calls] == ["基础时限", "会诊质量"]
     assert [call["filters"]["scoped_customer_rule_ids"] for call in child_calls] == [
         ["LX0609-01-01-01"],
-        ["LX0609-03-01-04"],
+        ["LX0609-03-01-05"],
     ]
     expected_record_refs = [CaseRef("I001", "P001", "V001")]
     assert parent_call["record_refs"] == expected_record_refs
@@ -2539,7 +2600,7 @@ async def test_grouped_full_luxian_run_assigns_paused_rules_to_family_delivery_s
             rule_set_key="luxian_0609_qc_v1",
             group_by_luxian_family=True,
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["success"] is True
@@ -2547,70 +2608,32 @@ async def test_grouped_full_luxian_run_assigns_paused_rules_to_family_delivery_s
     children_by_family = {call["family_key"]: call for call in child_calls}
 
     surgery = children_by_family["surgery_anesthesia"]["filters"]
-    assert set(surgery["rule_ids"]) == {
-        "LX0609-04-02-01",
-        "LX0609-04-02-03",
-        "LX0609-04-01-01",
-        "LX0609-04-02-02",
-        "LX0609-04-02-05",
-        "LX0609-04-03-01",
-        "LX0609-04-04-02",
-        "LX0609-04-04-03",
-        "LX0609-04-01-02",
-        "LX0609-04-01-03",
-        "LX0609-04-01-04",
-        "LX0609-04-01-05",
-    }
-    assert set(surgery["scoped_customer_rule_ids"]) == {
-        "LX0609-04-02-01",
-        "LX0609-04-02-03",
-        "LX0609-04-02-04",
-        "LX0609-05-01-01",
-        "LX0609-04-01-01",
-        "LX0609-04-02-02",
-        "LX0609-04-02-05",
-        "LX0609-04-03-01",
-        "LX0609-04-04-01",
-        "LX0609-04-04-02",
-        "LX0609-04-04-03",
-        "LX0609-04-01-02",
-        "LX0609-04-01-03",
-        "LX0609-04-01-04",
-        "LX0609-04-01-05",
-    }
+    assert set(surgery["rule_ids"]) == {"LX0609-04-02-01", "LX0609-04-01-01", "LX0609-04-04-03"}
     assert set(surgery["paused_customer_rule_ids"]) == {
-        "LX0609-04-02-04",
-        "LX0609-05-01-01",
-        "LX0609-04-04-01",
+        "LX0609-04-01-03", "LX0609-04-01-04", "LX0609-04-01-05",
+        "LX0609-04-02-02", "LX0609-04-02-03", "LX0609-04-02-04", "LX0609-04-02-05",
+        "LX0609-04-04-01", "LX0609-04-04-02", "LX0609-05-01-01",
     }
+    assert set(surgery["scoped_customer_rule_ids"]) == set(
+        surgery["rule_ids"] + surgery["paused_customer_rule_ids"]
+    )
+    # 整族暂停不启动独立子任务，交付占位由首个活动子任务携带。
+    assert "transfusion" not in children_by_family
+    assert "LX0609-07-01-03" in children_by_family["extended_document"]["filters"]["paused_customer_rule_ids"]
+    assert {rid for rid in _PAUSED if rid.startswith("LX0609-07-") and rid != "LX0609-07-01-03"} <= set(
+        child_calls[0]["filters"]["paused_customer_rule_ids"]
+    )
+    delivery_ids = [rid for child in child_calls for rid in child["filters"]["scoped_customer_rule_ids"]]
+    assert len(delivery_ids) == len(set(delivery_ids)) == 83
+    all_delivery_rule_ids = set(delivery_ids)
 
-    transfusion = children_by_family["transfusion"]["filters"]
-    assert set(transfusion["rule_ids"]) == {
-        "LX0609-07-01-01",
-        "LX0609-07-01-02",
-        "LX0609-07-02-01",
-        "LX0609-07-02-02",
-        "LX0609-07-03-01",
-        "LX0609-07-04-01",
-    }
-    assert set(transfusion["scoped_customer_rule_ids"]) == {
-        *transfusion["rule_ids"],
-        "LX0609-07-04-02",
-    }
-    assert transfusion["paused_customer_rule_ids"] == ["LX0609-07-04-02"]
-
-    all_delivery_rule_ids = {
-        rule_id
-        for child in child_calls
-        for rule_id in child["filters"]["scoped_customer_rule_ids"]
-    }
     all_execution_rule_ids = {
         rule_id
         for child in child_calls
         for rule_id in child["filters"]["rule_ids"]
     }
-    assert len(all_delivery_rule_ids) == 74
-    assert len(all_execution_rule_ids) == 64
+    assert len(all_delivery_rule_ids) == 83
+    assert len(all_execution_rule_ids) == 52
     assert all_delivery_rule_ids == set(
         sample_validation_rule_sets.get_luxian_0609_sample_validation_rule_set().rule_ids
     ) - qc_sample_pools.get_luxian_0609_acceptance_only_rule_ids()
@@ -2639,7 +2662,7 @@ async def test_run_sample_pool_intrinsic_validation_should_reject_unknown_rule_s
                 sample_item_ids=["item-1"],
                 rule_set_key="unknown_rule_set",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -2666,7 +2689,7 @@ async def test_run_sample_pool_intrinsic_validation_should_use_fixed_programmati
             max_parallel_records=2,
             validation_mode="programmatic",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
@@ -2699,7 +2722,7 @@ async def test_run_sample_pool_intrinsic_validation_should_use_formal_fast_scree
             validation_mode="formal_fast_screen_full",
             rule_set_key="sc_content_full_v1",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     formal_rule_set = get_sichuan_rule_set("sc_content_full_v1")
@@ -2754,7 +2777,7 @@ async def test_run_sample_pool_intrinsic_validation_formal_mode_requires_selecte
                 validation_mode="formal_fast_screen_full",
                 rule_set_key="sc_content_full_v1",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 422
@@ -2787,7 +2810,7 @@ async def test_run_sample_pool_intrinsic_validation_formal_mode_should_not_fallb
                 validation_mode="formal_fast_screen_full",
                 rule_set_key="sc_content_full_v1",
             ),
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert getattr(exc_info.value, "detail", "") == "选中病历未同步为终末病历，无法发起正式终末质控"
@@ -2838,7 +2861,7 @@ async def test_run_sample_pool_intrinsic_validation_should_fallback_to_standard_
             max_parallel_records=2,
             validation_mode="sc",
         ),
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     created = workspace_service.create_batch_job_calls[0]
@@ -2857,7 +2880,7 @@ async def test_delete_sample_pool_returns_deleted_counts(monkeypatch):
     response = await qc_sample_pools.delete_sample_pool(
         request=_build_request(),
         pool_id="pool-1",
-        current_user={"id": "tester"},
+        current_user=_pool_admin(),
     )
 
     assert response["data"]["deleted"] is True
@@ -2873,7 +2896,7 @@ async def test_delete_sample_pool_rejects_active_sync_job(monkeypatch):
         await qc_sample_pools.delete_sample_pool(
             request=_build_request(),
             pool_id="pool-active",
-            current_user={"id": "tester"},
+            current_user=_pool_admin(),
         )
 
     assert exc_info.value.status_code == 409

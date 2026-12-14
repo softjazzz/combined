@@ -52,13 +52,16 @@ export function useQcResultFeedback(
         .trim()
         .toLowerCase() === 'admin@medqc.com',
   )
-  const isEnabled = computed(() =>
+  const missingDemoRecord = ref(false)
+  const canQuery = computed(() =>
     Boolean(
       (isDemoAccount.value || authStore?.userRoles?.includes('sync_admin')) &&
         rootJobId.value &&
         recordRef.value,
     ),
   )
+
+  const isEnabled = computed(() => canQuery.value && !missingDemoRecord.value)
 
   async function load() {
     const generation = ++requestGeneration.value
@@ -67,7 +70,8 @@ export function useQcResultFeedback(
     errorByRule.value = {}
     savingRuleId.value = ''
     loading.value = false
-    if (!isEnabled.value) return
+    missingDemoRecord.value = false
+    if (!canQuery.value) return
 
     loading.value = true
     try {
@@ -76,6 +80,11 @@ export function useQcResultFeedback(
         recordRef: recordRef.value,
       })
       if (generation !== requestGeneration.value) return
+      // 同步管理员也能打开普通任务。这些结果不属于演示反馈集合。
+      if (!result.success && result.status === 404 && !isDemoAccount.value) {
+        missingDemoRecord.value = true
+        return
+      }
       if (!result.success || !result.data) {
         error.value = '反馈暂时无法使用，质控结果仍可正常查看。'
         return
@@ -151,7 +160,7 @@ export function useQcResultFeedback(
   }
 
   watch(
-    [isEnabled, rootJobId, recordRef],
+    [canQuery, rootJobId, recordRef],
     () => {
       void load()
     },

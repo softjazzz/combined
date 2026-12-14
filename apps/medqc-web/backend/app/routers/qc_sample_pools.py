@@ -17,7 +17,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from ..database.clinical_connection import ClinicalSourceConfigurationError
+from ..database.clinical_connection import ClinicalSourceConfigurationError, selected as selected_source
+from ..services.clinical_sources import new_task_source
 from ..services.data_pipeline_settings import PipelineError
 from ..services.luxian_0609.phase_scope import get_luxian_0609_acceptance_only_rule_ids
 from ..core.response import get_trace_id, success_response
@@ -1708,7 +1709,19 @@ async def run_sample_pool_intrinsic_validation(
             )
         )
 
+        # 样本目录归业务库，目录中已授权的病例则与任务冻结时使用同一临床来源。
+        try:
+            source = new_task_source({
+                "sample_pool_id": pool_id,
+                "record_refs": [ref.as_dict() for ref in record_refs],
+            })
+        except PipelineError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.code) from None
+        except ClinicalSourceConfigurationError:
+            raise HTTPException(status_code=503, detail="clinical_source_configuration_invalid") from None
+
         return {
+            "source": source,
             "service": service,
             "pool": pool,
             "validation_mode": validation_mode,
@@ -1907,7 +1920,8 @@ async def run_sample_pool_intrinsic_validation(
         }
 
     stage_t2 = time.perf_counter()
-    snap = await run_in_threadpool(_stage_collect_records_and_snapshots)
+    with selected_source(sel["source"]):
+        snap = await run_in_threadpool(_stage_collect_records_and_snapshots)
     collect_snapshot_ms = (time.perf_counter() - stage_t2) * 1000.0
     workspace = snap["workspace"]
     effective_max_parallel_records = snap["effective_max_parallel_records"]
@@ -2102,6 +2116,7 @@ async def run_sample_pool_intrinsic_validation(
                 **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
                 **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
                 **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
+                "clinical_source_binding": sel["source"]["binding"],
                 "model_code": payload.model_code,
                 "temperature": payload.temperature,
                 "top_p": payload.top_p,
@@ -2404,7 +2419,8 @@ async def run_sample_pool_intrinsic_validation(
                 }, "正式质控任务已创建" if is_formal_fast_screen_full else "客户样本验证任务已创建")
 
     stage_t4 = time.perf_counter()
-    response_data, response_message = await run_in_threadpool(_stage_persist_and_dispatch)
+    with selected_source(sel["source"]):
+        response_data, response_message = await run_in_threadpool(_stage_persist_and_dispatch)
     persist_dispatch_ms = (time.perf_counter() - stage_t4) * 1000.0
     total_admit_ms = (time.perf_counter() - admit_started) * 1000.0
     logger.info(

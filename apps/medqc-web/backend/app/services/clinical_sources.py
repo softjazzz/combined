@@ -500,7 +500,8 @@ def source_for_saved_job(request: Request, job_id: str) -> dict:
         raise PipelineError("clinical_source_job_unavailable", 503) from None
 
 
-def freeze(filters: dict) -> None:
+def new_task_source(filters: dict) -> dict:
+    """样本准入、冻结与执行共用同一来源，登记副本与普通病历不能混用。"""
     if fixed_cdm():
         local_material = _local_material_filters(filters)
         source = legacy_snapshot() if local_material else (
@@ -513,6 +514,11 @@ def freeze(filters: dict) -> None:
     refs = [ref for ref in refs if isinstance(ref, dict)] if isinstance(refs, list) else []
     if not fixed_cdm() and (filters.get("sample_pool_id") or (refs and all(str(ref.get("patient_id", "")).startswith("pdfp_") and str(ref.get("visit_id", "")).startswith("pdfv_") for ref in refs))):
         source = legacy_snapshot()
+    return source
+
+
+def freeze(filters: dict) -> None:
+    source = new_task_source(filters)
     existing = filters.get(TASK_KEY)
     if existing is not None and existing != source:
         raise ValueError("clinical_source_task_override_forbidden")

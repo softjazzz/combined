@@ -690,8 +690,10 @@ export function buildSingleRecordQcStatusSummary(
 }
 
 export function resolveSingleRecordQcResultTab(
-  item: Pick<SingleRecordQcResultViewItem, 'status'>,
-): Exclude<SingleRecordQcResultTabKey, 'all'> {
+  item: Pick<SingleRecordQcResultViewItem, 'status' | 'reason_code'>,
+): SingleRecordQcResultTabKey {
+  // 暂停项只在“全部”中保留；技术失败和其他未执行项仍需处理。
+  if (item.status === 'not_executed' && item.reason_code === 'policy_definition_pending') return 'all'
   if (item.status === 'non_compliant') return 'non_compliant'
   if (item.status === 'not_applicable') return 'not_applicable'
   if (item.status === 'compliant') return 'compliant'

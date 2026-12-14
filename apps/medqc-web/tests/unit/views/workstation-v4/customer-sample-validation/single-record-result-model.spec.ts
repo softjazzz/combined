@@ -3,10 +3,25 @@ import {
   buildSingleRecordQcPresentation,
   buildSingleRecordQcResultItems,
   buildSingleRecordQcStatusTabs,
+  resolveSingleRecordQcResultTab,
   type SingleRecordQcResultItem,
 } from '@/views/workstation-v4/customer-sample-validation/single-record-result-model'
 
 describe('single-record-result-model canonical 直通展示', () => {
+  it('本次待处理跳过暂停占位，全部仍保留暂停项和实际未执行项', () => {
+    const items = buildSingleRecordQcResultItems([
+      { rule_id: 'paused', rule_name: 'paused', status: 'not_executed', reason_code: 'policy_definition_pending' },
+      { rule_id: 'gap', rule_name: 'gap', status: 'data_gap', reason_code: 'source_empty' },
+      { rule_id: 'not-run', rule_name: 'not-run', status: 'not_executed' },
+      { rule_id: 'failed', rule_name: 'failed', status: 'technical_error' },
+    ])
+    expect(items.filter((i) => resolveSingleRecordQcResultTab(i) === 'pending')
+      .map((i) => i.rule_id).sort()).toEqual(['failed', 'gap', 'not-run'])
+    const tabs = buildSingleRecordQcStatusTabs(items)
+    expect(tabs.find((t) => t.key === 'pending')?.count).toBe(3)
+    expect(tabs.find((t) => t.key === 'all')?.count).toBe(4)
+  })
+
   it('保持引擎返回的业务字段，不用前端受控事实重写结论', () => {
     const source: SingleRecordQcResultItem = {
       rule_id: 'LX0609-04-02-04',

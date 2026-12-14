@@ -163,6 +163,8 @@ export async function getQcResultFeedbackDemo(params: {
     {
       method: 'GET',
       url: FEEDBACK_PATH,
+      // 反馈是结果之外的可选信息。由反馈组件处理错误，避免误报病历结果不存在。
+      skipErrorToast: true,
       params: {
         root_job_id: params.rootJobId,
         record_ref: params.recordRef,
