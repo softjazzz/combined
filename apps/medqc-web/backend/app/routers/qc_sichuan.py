@@ -2392,38 +2392,12 @@ def recover_stale_legacy_luxian_0609_jobs(
     stale_before: Optional[datetime] = None,
     submit_job: Any = None,
 ) -> dict[str, tuple[str, ...]]:
-    """巡检失联 legacy 任务；对有可证明未处理病例的任务自动生成续跑并投递。"""
-
+    """巡检失联 legacy 任务；仅做租约过期围栏终结，不再自动派生业务续跑任务。"""
+    _ = submit_job
     svc = workspace if workspace is not None else _sichuan_workspace_service()
     cutoff = stale_before if stale_before is not None else (datetime.utcnow() - _LX0609_LEASE_STALE_AFTER)
     expired = tuple(svc.fail_stale_luxian_0609_running_jobs(stale_before=cutoff))
-    resumed: list[str] = []
-    dispatcher = submit_job or (
-        lambda target_job_id: submit_detached_task(
-            "sichuan_workspace_batch_job_stale_resume",
-            _run_sichuan_workspace_batch_job,
-            target_job_id,
-        )
-    )
-    for job_id in expired:
-        try:
-            job = svc.get_batch_job_for_processing(job_id=job_id)
-            if not isinstance(job, dict):
-                continue
-            retried = svc.retry_batch_job(
-                job_id=job_id,
-                created_by=str(job.get("created_by") or "") or None,
-                automatic=True,
-                expected_attempt_filters_json=job.get("_claim_filters_json"),
-            )
-            if retried and str(retried.get("status") or "") == "queued":
-                retried_id = str(retried.get("id") or "").strip()
-                if retried_id:
-                    dispatcher(retried_id)
-                    resumed.append(retried_id)
-        except Exception:
-            logger.warning("失联 LX0609 任务自动续跑未触发: job_id=%s", job_id)
-    return {"expired": expired, "resumed": tuple(resumed)}
+    return {"expired": expired, "resumed": ()}
 
 
 async def _monitor_luxian_0609_stale_attempts() -> None:
@@ -2433,9 +2407,8 @@ async def _monitor_luxian_0609_stale_attempts() -> None:
             outcome = await asyncio.to_thread(recover_stale_legacy_luxian_0609_jobs)
             if outcome["expired"]:
                 logger.warning(
-                    "已停止 %d 个续约过期的 LX0609 执行尝试，自动续跑 %d 个",
+                    "已停止 %d 个续约过期的 LX0609 执行尝试",
                     len(outcome["expired"]),
-                    len(outcome["resumed"]),
                 )
         except asyncio.CancelledError:
             raise
@@ -3107,20 +3080,9 @@ async def list_workspace_batch_jobs(
 
 
 def _batch_job_status_for_header(job: Dict[str, Any]) -> str:
-    """任务状态响应头取值：失败但自动补跑仍在进行时报告 retrying，避免前端误判已结束。"""
+    """任务状态响应头取值：无业务自动补跑，直接反映任务当前状态。"""
 
-    status = str(job.get("status") or "").strip().lower() or "unknown"
-    if status != "failed":
-        return status
-    summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
-    retry = summary.get("automatic_failed_rule_retry")
-    if (
-        isinstance(retry, dict)
-        and retry.get("should_retry") is True
-        and str(retry.get("status") or "").strip().lower() in {"queued", "running"}
-    ):
-        return "retrying"
-    return status
+    return str(job.get("status") or "").strip().lower() or "unknown"
 
 
 @router.get("/workspace/batch-jobs/{job_id}")
@@ -4669,75 +4631,6 @@ async def cancel_workspace_batch_job(
     return success_response(
         data=_project_saved_result_for_viewer(_workspace_batch_response_item(job), current_user),
         message="批量任务已取消",
-        trace_id=get_trace_id(request),
-    )
-
-
-@router.post("/workspace/batch-jobs/{job_id}/retry")
-async def retry_workspace_batch_job(
-    request: Request,
-    job_id: str,
-    current_user: Dict[str, Any] = Depends(require_product_activation),
-):
-    _reject_restricted_demo_account(current_user, "演示账号禁止重试批量任务")
-    workspace = _sichuan_workspace_service()
-    owner_filter = _batch_job_owner_filter(current_user)
-    existing = workspace.get_batch_job(job_id=job_id, created_by=owner_filter)
-    if not _is_workspace_batch_job(existing):
-        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-    try:
-        runtime_snapshot = None
-        if (existing.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
-            from ..services.saved_result_access import require_retry_record_institutes
-            await run_in_threadpool(require_retry_record_institutes, _current_user_id(current_user),
-                                    existing["filters"].get("record_refs"))
-            runtime_snapshot = capture_luxian_0609_task_runtime(await get_qc_service())
-        else:
-            from ..services.saved_result_access import saved_result_institute_scope
-
-            institute_scope = await run_in_threadpool(
-                saved_result_institute_scope, _current_user_id(current_user)
-            )
-            if not _job_belongs_to_institute_scope(existing, institute_scope):
-                raise HTTPException(status_code=403, detail="无权重试其他机构批量任务")
-        job = workspace.retry_batch_job(job_id=job_id, created_by=owner_filter,
-                                        task_runtime_snapshot=runtime_snapshot)
-    except QCDispatchSchemaUnavailable as exc:
-        raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if not _is_workspace_batch_job(job):
-        existing = workspace.get_batch_job(job_id=job_id, created_by=owner_filter)
-        if _is_workspace_batch_job(existing) and (
-            (existing.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
-        ):
-            raise HTTPException(status_code=409, detail="任务已在排队或执行中，不能重复入队")
-        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-    new_job_id = str(job["id"])
-    submit_legacy = should_submit_detached_qc_task(job) and not job.get("idempotency_reused")
-    if submit_legacy and str(job.get("job_kind") or "").strip().lower() == "parent":
-        child_jobs = list(job.get("child_jobs") or job.get("children") or [])
-        if not child_jobs:
-            child_jobs = workspace.get_child_batch_jobs(parent_job_id=new_job_id, created_by=owner_filter)
-        if not all(should_submit_detached_qc_task(child_job) for child_job in child_jobs):
-            raise HTTPException(status_code=503, detail="父子任务调度身份不一致")
-        for child_job in child_jobs:
-            child_job_id = str(child_job.get("id") or "").strip()
-            if child_job_id:
-                submit_detached_task(
-                    "sichuan_workspace_child_batch_job_retry",
-                    _run_sichuan_workspace_batch_job,
-                    child_job_id,
-                )
-    elif submit_legacy:
-        submit_detached_task(
-            "sichuan_workspace_batch_job_retry",
-            _run_sichuan_workspace_batch_job,
-            new_job_id,
-        )
-    return success_response(
-        data=_project_saved_result_for_viewer(_workspace_batch_response_item(job), current_user),
-        message="批量任务已重新入队",
         trace_id=get_trace_id(request),
     )
 

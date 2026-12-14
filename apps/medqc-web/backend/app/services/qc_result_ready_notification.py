@@ -206,71 +206,6 @@ def retry_pending_result_ready(session, *, job_id, now, delivery_job_id=None):
     )
 
 
-def _delivered_scope(rows):
-    return {
-        (row["institute_id"], row["patient_id"], row["visit_id"], row["rule_set_key"],
-         row["rule_set_version"], item["rule_id"], item.get("rule_version"))
-        for row in rows for item in json.loads(row["envelope_json"])["items"]
-    }
-
-
-def _retire_superseded(session, job_row, jobs, envelopes, rows, now):
-    """只有已交付范围覆盖同一材料的旧通知时才退出未读。旧链接仍指向原始任务。"""
-    if not json.loads(job_row["filters_json"] or "{}").get("retry_lineage"):
-        return
-    from .doctor_notification_service import Notification
-    from .material_job_lineage import resolve_material_job_id
-
-    ancestors = {}
-
-    def lookup(job_id):
-        # 交付和重投都先锁本轮，再沿唯一前驱链向旧轮加锁，避免旧重投与替代同时提交。
-        row = session.execute(select(
-            jobs.c.id, jobs.c.created_by, jobs.c.scene, jobs.c.parent_job_id,
-            jobs.c.job_kind, jobs.c.filters_json, jobs.c.summary_json,
-        ).where(
-            jobs.c.id == job_id, jobs.c.created_by == job_row["created_by"],
-        ).with_for_update()).mappings().first()
-        ancestors[job_id] = row
-        return row
-
-    resolve_material_job_id(job_row, lookup)
-    current = _delivered_scope(rows)
-    for previous in ancestors.values():
-        if previous["scene"] != job_row["scene"] or previous["job_kind"] == "parent":
-            continue
-        prior = session.execute(select(envelopes).where(
-            envelopes.c.job_id == previous["id"],
-            envelopes.c.root_job_id == previous["id"],
-            envelopes.c.created_by == job_row["created_by"],
-        )).mappings().all()
-        if not prior or not _delivered_scope(prior) <= current:
-            continue
-        prior_ids = {row["id"] for row in prior}
-        # 旧通知尚未成功入库也可能已经被替代，不能让滞后的重投重新制造未读。
-        summary = json.loads(previous["summary_json"] or "{}")
-        pending = summary.get(_PENDING) or {}
-        replaced = [
-            key for key, marker in pending.items()
-            if marker.get("delivered_ids") and set(marker["delivered_ids"]) <= prior_ids
-        ]
-        if replaced:
-            for key in replaced:
-                del pending[key]
-            if not pending:
-                del summary[_PENDING]
-            session.execute(jobs.update().where(jobs.c.id == previous["id"]).values(
-                summary_json=json.dumps(summary, ensure_ascii=False)
-            ))
-        session.execute(update(Notification).where(
-            Notification.source_key == SOURCE,
-            Notification.record_id == previous["id"],
-            Notification.recipient_id == job_row["created_by"],
-            Notification.related_id.in_(prior_ids),
-            Notification.is_read.is_(False),
-        ).values(is_read=True, read_at=now))
-
-
 def _publish(session, *, job_row, jobs, envelopes, now, delivered_ids):
     """只由成功写入正式结果的事务调用，叶子子任务不得单独提醒。"""
     if (
@@ -406,6 +341,4 @@ def _publish(session, *, job_row, jobs, envelopes, now, delivered_ids):
         )
     )
     session.flush()
-    if job_row["status"] == "completed":
-        _retire_superseded(session, job_row, jobs, envelopes, rows, now)
     return True

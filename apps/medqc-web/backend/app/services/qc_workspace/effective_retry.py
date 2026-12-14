@@ -49,23 +49,77 @@ def _optional_str(value, reason_code: str) -> str:
 
 
 def unrecovered_case_refs_for_delivery(job) -> set[CaseRef]:
-    """根据当前权威有效交付返回仍未恢复的病例集合。
+    """根据当前权威有效交付返回不可采信完整信封（仍未完整恢复）的病例集合。
 
-    物理状态为 failed 的根任务，只有当前有效交付确认某病例已不在 failed_records 中，
-    才允许采信该病例对应的根 Canonical Envelope；不再以是否写入 retry_result_error 推断。
+    1. 凡仍在 ``failed_records`` 中的病例一律视为未恢复；
+    2. 若历史补跑链核验失信（``summary.retry_result_error`` 非空），或某病例在 ``items``
+       中已有部分条目但未覆盖该病例冻结应交付规则范围 ``saved_record_rule_scope``，
+       同样拒绝采信该病例对应的根 Canonical Envelope，防止清空/损坏 ``failed_records``
+       后误采旧完整信封；
+    3. 正常单次运行部分失败且无 ``retry_result_error`` 时，已完成病例（其 ``items_json``
+       可能已按列表压缩为空，结果保存在独立 Canonical Envelope 中）不被误标为未恢复。
     """
     if not isinstance(job, Mapping):
         return set()
     raw_failures = job.get("failed_records")
-    if not isinstance(raw_failures, list):
-        return set()
-    refs: set[CaseRef] = set()
-    for row in raw_failures:
-        if isinstance(row, Mapping):
+    raw_items = job.get("items")
+    filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
+    summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
+    chain_degraded = bool(summary.get("retry_result_error"))
+
+    unrecovered: set[CaseRef] = set()
+    all_case_refs: set[CaseRef] = set()
+
+    if isinstance(raw_failures, list):
+        for row in raw_failures:
+            if isinstance(row, Mapping):
+                ref = CaseRef.from_mapping(row)
+                if all(ref):
+                    unrecovered.add(ref)
+                    all_case_refs.add(ref)
+
+    delivered_rules_by_ref: dict[CaseRef, list[str]] = {}
+    if isinstance(raw_items, list):
+        for row in raw_items:
+            if not isinstance(row, Mapping):
+                continue
             ref = CaseRef.from_mapping(row)
-            if all(ref):
-                refs.add(ref)
-    return refs
+            if not all(ref):
+                continue
+            all_case_refs.add(ref)
+            rule_id = rule_id_from_mapping(row)
+            if rule_id:
+                delivered_rules_by_ref.setdefault(ref, []).append(rule_id)
+
+    for field in ("record_refs", "result_record_refs"):
+        raw_refs = filters.get(field)
+        if isinstance(raw_refs, list):
+            for entry in raw_refs:
+                if isinstance(entry, Mapping):
+                    ref = CaseRef.from_mapping(entry)
+                    if all(ref):
+                        all_case_refs.add(ref)
+
+    for ref in all_case_refs:
+        if ref in unrecovered:
+            continue
+        delivered = delivered_rules_by_ref.get(ref, [])
+        if not chain_degraded and not delivered:
+            continue
+        try:
+            expected_rules = saved_record_rule_scope(filters, ref)
+        except (ValueError, TypeError):
+            if chain_degraded:
+                unrecovered.add(ref)
+            continue
+        if not expected_rules:
+            if chain_degraded:
+                unrecovered.add(ref)
+            continue
+        if len(delivered) != len(expected_rules) or set(delivered) != set(expected_rules):
+            unrecovered.add(ref)
+
+    return unrecovered
 
 
 def frozen_rule_versions(rule_ids):

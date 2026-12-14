@@ -113,20 +113,6 @@ from .qc_workspace.case_ledger import (
     reconcile_batch_accounting, batch_status_summary, _build_record_status_counts, _index_item_statuses,
     reconcile_rule_counts,
 )
-from .qc_workspace.failed_rule_retry import (
-    FAILED_RULE_RETRY_FILTER_KEY,
-    FAILED_RULE_RETRY_SCHEMA_VERSION,
-    build_failed_rule_auto_retry_plan,
-    merge_failed_rule_retry_results,
-    merge_failed_rule_retry_rule_results,
-)
-from .qc_workspace.unprocessed_record_retry import (
-    UNPROCESSED_RECORD_RETRY_FILTER_KEY,
-    UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION,
-    extract_preserved_unprocessed_retry_results,
-    merge_unprocessed_record_retry_results,
-)
-from .qc_dispatch.contracts import qc_dispatch_mode_from_filters
 
 logger = logging.getLogger(__name__)
 
@@ -143,69 +129,6 @@ def _bind_item_material(item, fingerprint):
             raise MaterialSnapshotError("material_identity_or_source_mismatch")
         bound["applicability_receipt"] = {**deepcopy(receipt), "material_fingerprint": fingerprint}
     return bound
-
-
-def _capture_frozen_pdf_identities(collector, identity, frozen):
-    """重放原始身份防护字段，仅从已冻结完整行恢复请求内存中的脱敏集合。"""
-    from types import SimpleNamespace
-    from .case_material_snapshot import MaterialSnapshotError
-    for table in ("inpat_registration", "admission_record", "discharge_record"):
-        source = frozen.get("programmatic_sources", {}).get(table)
-        if not isinstance(source, dict) or ("rows" not in source and not source.get("unavailable")):
-            raise MaterialSnapshotError("uncaptured_programmatic_source")
-        for row in source.get("rows", ()):
-            if tuple(row.get(key) for key in ("institute_id", "patient_id", "visit_id")) != identity:
-                raise MaterialSnapshotError("material_identity_or_source_mismatch")
-            collector.capture(table, SimpleNamespace(**row))
-
-
-def _enqueue_automatic_failed_rule_retry(
-    *,
-    workspace: CustomQCWorkspaceService,
-    job_id: str,
-    created_by: str,
-    expected_attempt_filters_json: str | None,
-    retry_delay_seconds: float | None = None,
-    preserve_terminal_job: bool = False,
-) -> Optional[Dict[str, Any]]:
-    """独立尝试入队失败不改原终态；旧同 ID 路径仍用 CAS 撤销 planned。"""
-
-    retry_method = getattr(workspace, "retry_batch_job", None)
-    mark_failed = getattr(workspace, "mark_failed_rule_auto_retry_enqueue_failed", None)
-
-    def _mark_failed() -> None:
-        if not preserve_terminal_job and callable(mark_failed) and expected_attempt_filters_json is not None:
-            mark_failed(
-                job_id=job_id,
-                expected_attempt_filters_json=expected_attempt_filters_json,
-            )
-
-    if not created_by or not callable(retry_method):
-        _mark_failed()
-        return None
-    try:
-        retried_job = retry_method(
-            job_id=job_id,
-            created_by=created_by,
-            automatic=True,
-            **(
-                {"expected_attempt_filters_json": expected_attempt_filters_json}
-                if expected_attempt_filters_json is not None
-                else {}
-            ),
-            **(
-                {"retry_delay_seconds": retry_delay_seconds}
-                if retry_delay_seconds is not None
-                else {}
-            ),
-        )
-    except Exception:
-        _mark_failed()
-        raise
-    if not retried_job or str(retried_job.get("status") or "") != "queued":
-        _mark_failed()
-        return None
-    return retried_job
 
 
 def _ordered_luxian_0609_customer_rule_ids(
@@ -1588,21 +1511,16 @@ async def run_sichuan_workspace_batch_job(
     external_cancellation_check: Callable[[], bool] | None = None,
     expected_dispatch_generation: int | None = None,
 ) -> None:
-    while True:
-        follow_up = await _run_batch_attempt(
-            job_id, workspace=workspace, qc_service_provider=qc_service_provider,
-            diagnostic_capture=diagnostic_capture, record_concurrency_limit=record_concurrency_limit,
-            external_cancellation_check=external_cancellation_check,
-            expected_dispatch_generation=expected_dispatch_generation,
-        )
-        if follow_up is None:
-            return
-        next_id, delay = follow_up
-        if next_id != job_id:
-            expected_dispatch_generation = None
-        job_id, diagnostic_capture = next_id, None
-        if delay:
-            await asyncio.sleep(delay)
+    """单次独立执行入口：不再进行业务级自动补跑或跨尝试派生。"""
+    await _run_batch_attempt(
+        job_id,
+        workspace=workspace,
+        qc_service_provider=qc_service_provider,
+        diagnostic_capture=diagnostic_capture,
+        record_concurrency_limit=record_concurrency_limit,
+        external_cancellation_check=external_cancellation_check,
+        expected_dispatch_generation=expected_dispatch_generation,
+    )
 
 
 @observe_worker_timing
@@ -1618,7 +1536,7 @@ async def _run_batch_attempt(
     record_concurrency_limit: int | None = None,
     external_cancellation_check: Callable[[], bool] | None = None,
     expected_dispatch_generation: int | None = None,
-) -> tuple[str, float] | None:
+) -> None:
     job_wall_started = time.perf_counter()
     job = initial_job
     if not job:
@@ -1673,122 +1591,10 @@ async def _run_batch_attempt(
             return
         current = workspace.get_batch_job_for_processing(job_id=job_id) or job
         filters = dict(current.get("filters") or {})
-        validated_material_job_id = None
-        if filters.get("retry_lineage") is not None:
-            from .material_job_lineage import resolve_material_job_id
-            validated_material_job_id = resolve_material_job_id(
-                current, lambda source_id: workspace.get_batch_job_for_processing(job_id=source_id),
-            )
         if filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
             filters["scoped_customer_rule_ids"] = frozen_luxian_0609_delivery_scope(filters)
         filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
         filters.pop(LX0609_LEASE_FILTER_KEY, None)
-        failed_rule_retry_scope = (
-            dict(filters.get(FAILED_RULE_RETRY_FILTER_KEY) or {})
-            if isinstance(filters.get(FAILED_RULE_RETRY_FILTER_KEY), dict)
-            else {}
-        )
-        is_failed_rule_retry = (
-            failed_rule_retry_scope.get("schema_version")
-            == FAILED_RULE_RETRY_SCHEMA_VERSION
-        )
-        if (
-            filters.get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
-            and is_failed_rule_retry
-            and not set(failed_rule_retry_scope.get("rule_ids") or []).issubset(
-                filters["scoped_customer_rule_ids"]
-            )
-        ):
-            raise TaskExecutionContractError("task_scope_invalid", "失败规则超出原任务冻结范围，请新建质控任务")
-        retry_lineage = filters.get("retry_lineage") if isinstance(filters.get("retry_lineage"), dict) else {}
-        unprocessed_record_retry_scope = (
-            dict(filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY) or {})
-            if isinstance(filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY), dict)
-            else {}
-        )
-        is_unprocessed_record_retry = (
-            not is_failed_rule_retry
-            and unprocessed_record_retry_scope.get("schema_version")
-            == UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION
-        )
-        unprocessed_base_items: List[Dict[str, Any]] = []
-        unprocessed_base_failures: List[Dict[str, Any]] = []
-        unprocessed_original_case_refs: List[CaseRef] = []
-        unprocessed_pure_case_refs: set[CaseRef] = set()
-        unprocessed_prior_capture_job_ids: List[str] = []
-        case_material_provenance: Dict[str, Dict[str, Any]] = {}
-        if is_unprocessed_record_retry:
-            source_job_id = str(
-                unprocessed_record_retry_scope.get("source_job_id")
-                or retry_lineage.get("source_job_id")
-                or ""
-            ).strip()
-            source_job = (
-                workspace.get_batch_job_for_processing(job_id=source_job_id)
-                if source_job_id
-                else None
-            )
-            if not isinstance(source_job, dict):
-                raise TaskExecutionContractError(
-                    "unprocessed_retry_source_unavailable",
-                    "未处理病例补跑无法读取原任务已保存结果，请新建质控任务",
-                )
-            try:
-                unprocessed_base_items, unprocessed_base_failures = (
-                    extract_preserved_unprocessed_retry_results(
-                        source_job=source_job,
-                        retry_scope=unprocessed_record_retry_scope,
-                        expected_rule_ids=filters["scoped_customer_rule_ids"],
-                    )
-                )
-            except ValueError as exc:
-                raise TaskExecutionContractError(
-                    str(exc),
-                    "未处理病例补跑无法校验原任务已保存结果，请新建质控任务",
-                ) from None
-            unprocessed_original_case_refs = [
-                CaseRef.from_mapping(ref)
-                for ref in list(unprocessed_record_retry_scope.get("original_record_refs") or [])
-                if isinstance(ref, dict) and all(CaseRef.from_mapping(ref))
-            ]
-            unprocessed_pure_case_refs = {
-                CaseRef.from_mapping(ref)
-                for ref in list(
-                    unprocessed_record_retry_scope.get("unprocessed_record_refs") or []
-                )
-                if isinstance(ref, dict) and all(CaseRef.from_mapping(ref))
-            }
-            unprocessed_prior_capture_job_ids = [
-                str(cid).strip()
-                for cid in list(
-                    unprocessed_record_retry_scope.get("material_capture_job_ids") or []
-                )
-                if str(cid or "").strip()
-            ]
-            prev_summary = (
-                source_job.get("summary")
-                if isinstance(source_job.get("summary"), dict)
-                else {}
-            )
-            prev_provenance = prev_summary.get("material_provenance")
-            if isinstance(prev_provenance, dict):
-                for key, entry in prev_provenance.items():
-                    if isinstance(key, str) and isinstance(entry, dict):
-                        case_material_provenance[key] = dict(entry)
-            if not unprocessed_original_case_refs:
-                raise TaskExecutionContractError(
-                    "unprocessed_record_retry_scope_invalid",
-                    "未处理病例补跑缺少原任务完整病例范围",
-                )
-        # 独立补跑只统计自身执行；仅旧的同 ID 重试恢复历史结果。
-        merge_retry_history = is_failed_rule_retry and not retry_lineage.get("source_job_id")
-        retry_base_items = list(current.get("items") or []) if merge_retry_history else []
-        retry_base_failures = (
-            list(current.get("failed_records") or []) if merge_retry_history else []
-        )
-        retry_base_summary = (
-            dict(current.get("summary") or {}) if merge_retry_history else {}
-        )
         record_evaluation_snapshot_by_id = {
             str(item.get("record_key") or item.get("record_id") or "").strip(): dict(item)
             for item in list(filters.get("record_evaluation_snapshot") or [])
@@ -1797,11 +1603,7 @@ async def _run_batch_attempt(
         }
         requested_rule_ids = [
             str(item).strip().upper()
-            for item in (
-                failed_rule_retry_scope.get("rule_ids")
-                if is_failed_rule_retry
-                else filters.get("rule_ids")
-            ) or []
+            for item in (filters.get("rule_ids") or [])
             if str(item).strip()
         ]
         gate_only_customer_rule_ids_for_validation = [
@@ -1943,11 +1745,7 @@ async def _run_batch_attempt(
                 block_batch=True,
             )
 
-        persisted_record_refs = (
-            failed_rule_retry_scope.get("record_refs")
-            if is_failed_rule_retry
-            else filters.get("record_refs")
-        )
+        persisted_record_refs = filters.get("record_refs")
         has_persisted_record_refs = isinstance(persisted_record_refs, list) and bool(
             persisted_record_refs
         )
@@ -1956,35 +1754,18 @@ async def _run_batch_attempt(
             raise ValueError(
                 "样本池任务缺少 filters.record_refs，拒绝按 record_ids 回退"
             )
-        from .case_material_capture import pdf_retry_materials
-        retry_pdf = pdf_retry_materials(current, lambda source_id: workspace.get_batch_job_for_processing(job_id=source_id))
-        if retry_pdf is not None:
-            from . import case_material_snapshot as materials
-            from .validation_material_source import material_copy_display
-            records = []
-            for identity, frozen in retry_pdf.items():
-                coordinates = dict(zip(("institute_id", "patient_id", "visit_id"), identity))
-                with materials.activate(frozen):
-                    display = material_copy_display(**coordinates)
-                if identity_collector is not None:
-                    _capture_frozen_pdf_identities(identity_collector, identity, frozen)
-                records.append({**display, **coordinates, "record_id": identity[2],
-                    "record_key": CaseRef(*identity).as_key(), "scope": str(current.get("scope") or "all"),
-                    "admission_datetime": display["admission_time"], "discharge_datetime": display["discharge_time"],
-                    "medical_text": ""})
-        else:
-            records = workspace.collect_records(
-                scope=str(current.get("scope") or "all"),
-                department=filters.get("department"),
-                doctor=filters.get("doctor"),
-                date_field=filters.get("date_field") or "admission",
-                start_date=filters.get("start_date"),
-                end_date=filters.get("end_date"),
-                keyword=filters.get("keyword"),
-                record_ids=None if has_persisted_record_refs else current.get("record_ids") or None,
-                record_refs=persisted_record_refs if has_persisted_record_refs else None,
-                **({"_private_identity_collector": identity_collector.capture} if identity_collector is not None else {}),
-            )
+        records = workspace.collect_records(
+            scope=str(current.get("scope") or "all"),
+            department=filters.get("department"),
+            doctor=filters.get("doctor"),
+            date_field=filters.get("date_field") or "admission",
+            start_date=filters.get("start_date"),
+            end_date=filters.get("end_date"),
+            keyword=filters.get("keyword"),
+            record_ids=None if has_persisted_record_refs else current.get("record_ids") or None,
+            record_refs=persisted_record_refs if has_persisted_record_refs else None,
+            **({"_private_identity_collector": identity_collector.capture} if identity_collector is not None else {}),
+        )
         if rule_set_key == LUXIAN_0609_RULE_SET_KEY and has_persisted_record_refs:
             accepted_refs = set(normalize_case_refs(persisted_record_refs))
             collected_refs = set(case_refs_from_records(records)) if records else set()
@@ -2003,7 +1784,7 @@ async def _run_batch_attempt(
                 "total_records": len(records),
             },
         )
-        hydrated_records = records if retry_pdf is not None else workspace.hydrate_records_with_medical_text(records)
+        hydrated_records = workspace.hydrate_records_with_medical_text(records)
         if identity_collector is not None:
             for record in hydrated_records:
                 identity_collector.capture_hydrated_record(record)
@@ -2021,13 +1802,6 @@ async def _run_batch_attempt(
         total_processing_time = 0.0
         first_result_latency: Optional[float] = None
         first_result_source = ""
-        if is_failed_rule_retry and retry_base_summary.get("first_result_source") in {
-            "validated_family_write", "validated_record_write",
-        }:
-            prior_latency = float(retry_base_summary.get("first_result_latency") or 0.0)
-            if prior_latency > 0:
-                first_result_latency = prior_latency
-                first_result_source = retry_base_summary["first_result_source"]
         live_buffer = LiveResultBuffer()
         last_live_flush = {"result": 0.0, "phase": 0.0}
         offload_progress = _workspace_supports_off_loop_writes(workspace)
@@ -2123,12 +1897,7 @@ async def _run_batch_attempt(
         )
         scoped_customer_rule_ids = {
             str(rule_id or "").strip().upper()
-            for rule_id in list(
-                failed_rule_retry_scope.get("rule_ids")
-                if is_failed_rule_retry
-                else filters.get("scoped_customer_rule_ids")
-                or []
-            )
+            for rule_id in list(filters.get("scoped_customer_rule_ids") or [])
             if str(rule_id or "").strip()
         }
         gate_only_customer_rule_ids = {
@@ -2183,14 +1952,7 @@ async def _run_batch_attempt(
                     "executor_native": 0,
                 }
             total_rules = max(1, len(output_rule_ids))
-        record_rule_map_raw = dict(
-            failed_rule_retry_scope.get("record_rule_map")
-            if is_failed_rule_retry
-            else unprocessed_record_retry_scope.get("record_rule_map")
-            if is_unprocessed_record_retry and unprocessed_record_retry_scope.get("record_rule_map")
-            else filters.get("record_rule_map")
-            or {}
-        )
+        record_rule_map_raw = dict(filters.get("record_rule_map") or {})
         record_rule_map: Dict[str, List[str]] = {}
         for raw_record_id, raw_rule_ids in record_rule_map_raw.items():
             normalized_record_id = str(raw_record_id or "").strip()
@@ -2461,26 +2223,8 @@ async def _run_batch_attempt(
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
 
-        def _merge_saved_retry(rows):
-            return merge_failed_rule_retry_results(
-                base_items=retry_base_items,
-                base_failures=retry_base_failures,
-                retry_items=rows,
-                retry_failures=[
-                    row for row in all_failed_records
-                    if row.get("error_phase") != "material_capture"
-                ],
-            )
-
         def _live_items_and_failures(*, include_live_retry=True):
-            # 病例完成时只合并已落定的补跑项，流式预览才能带上在途结果。
-            if merge_retry_history and not include_live_retry:
-                return _merge_saved_retry(all_items)
-            rows = live_buffer.combine(all_items)
-            if merge_retry_history:
-                return _merge_saved_retry(rows)
-            if is_unprocessed_record_retry:
-                return [*unprocessed_base_items, *rows], [*unprocessed_base_failures, *all_failed_records]
+            rows = live_buffer.combine(all_items) if include_live_retry else list(all_items)
             return rows, list(all_failed_records)
 
         def _preview_saved():
@@ -2524,7 +2268,7 @@ async def _run_batch_attempt(
                 return
             live_buffer.add(rows)
             now = time.perf_counter()
-            is_first_live_write = first_result_latency is None and not is_failed_rule_retry and not last_live_flush["result"]
+            is_first_live_write = first_result_latency is None and not last_live_flush["result"]
             if (
                 not is_first_live_write
                 and last_live_flush["result"]
@@ -2761,20 +2505,7 @@ async def _run_batch_attempt(
                 for rule_id in active_rule_ids
                 if isinstance(rule_states[rule_id].get("rule"), dict)
             ]
-            result_rule_ids = (
-                active_rule_ids
-                if use_luxian_customer_results
-                and (
-                    is_failed_rule_retry
-                    or (
-                        is_unprocessed_record_retry
-                        and bool(unprocessed_record_retry_scope.get("record_rule_map"))
-                    )
-                )
-                else output_rule_ids
-                if use_luxian_customer_results
-                else active_rule_ids
-            )
+            result_rule_ids = output_rule_ids if use_luxian_customer_results else active_rule_ids
             result_rule_states = output_rule_states if use_luxian_customer_results else rule_states
             items_by_rule: Dict[str, List[Dict[str, Any]]] = {rule_id: [] for rule_id in result_rule_ids}
             failed_by_rule: Dict[str, List[Dict[str, Any]]] = {rule_id: [] for rule_id in result_rule_ids}
@@ -3874,9 +3605,7 @@ async def _run_batch_attempt(
                         **safe_failure_projection({"reason_code": failure["code"]}),
                         "error": failure["code"]}}
 
-        record_timing_attempts = list(
-            (retry_base_summary.get("record_timing") or {}).get("attempts") or []
-        )
+        record_timing_attempts: List[Dict[str, Any]] = []
 
         @timed("record_execution")
         async def _evaluate_single_record(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -3897,7 +3626,7 @@ async def _run_batch_attempt(
                 or filters.get("parent_job_id")
                 or job_id
             ).strip()
-            material_job_id = str(validated_material_job_id or root_job_id).strip()
+            material_job_id = root_job_id
             identity_scope = (
                 luxian_0609_case_identity_scope(
                     case_coordinates=(institute_id, patient_id, visit_id),
@@ -3934,101 +3663,14 @@ async def _run_batch_attempt(
                                 frozen = None
                                 if all(identity) and (is_material_copy(patient_id, visit_id) or material_clinical.configured() or backed_by_pg):
                                     try:
-                                        case_ref_obj = CaseRef(*identity)
-                                        case_key_str = case_ref_obj.as_key()
-                                        if not retry_lineage and not is_failed_rule_retry and not is_unprocessed_record_retry:
-                                            await asyncio.to_thread(materials.mark_capture_tracking_enabled, material_job_id)
-                                            await asyncio.to_thread(materials.mark_capture_started, material_job_id, identity)
-                                            frozen = await obtain_for_batch(
-                                                material_job_id,
-                                                identity,
-                                                retry=False,
-                                                cancellation_check=_raise_if_cancelled,
-                                            )
-                                        elif is_unprocessed_record_retry:
-                                            # 三态材料来源合同：
-                                            # 1. 原任务或前序续跑已有完整可校验快照 -> 严格复用（0 次 CDM 重读）；
-                                            # 2. 有可靠追踪证明该未处理病例从未开始取材 -> 允许在当前续跑任务首次取材并记录实际时间与来源；
-                                            # 3. 已开始取材但缺快照/损坏，或无法证明从未开始 -> 严格 fail-closed。
-                                            candidate_material_jobs = list(
-                                                dict.fromkeys([material_job_id, *unprocessed_prior_capture_job_ids])
-                                            )
-                                            matched_owner_job_id = None
-                                            for candidate_job_id in candidate_material_jobs:
-                                                loaded = await asyncio.to_thread(
-                                                    materials.load, candidate_job_id, identity
-                                                )
-                                                if loaded is not None:
-                                                    frozen = loaded
-                                                    matched_owner_job_id = candidate_job_id
-                                                    break
-                                            if frozen is not None and matched_owner_job_id is not None:
-                                                ref_meta = await asyncio.to_thread(
-                                                    materials.load_reference, matched_owner_job_id, identity
-                                                )
-                                                case_material_provenance[case_key_str] = {
-                                                    "material_capture_mode": (
-                                                        "origin_snapshot_reused"
-                                                        if matched_owner_job_id == material_job_id
-                                                        else "prior_resume_snapshot_reused"
-                                                    ),
-                                                    "material_origin_job_id": matched_owner_job_id,
-                                                    "origin_batch_job_id": material_job_id,
-                                                    "material_captured_at": (ref_meta or {}).get("captured_at"),
-                                                    "material_fingerprint": frozen.get("fingerprint"),
-                                                }
-                                            else:
-                                                origin_tracked = await asyncio.to_thread(
-                                                    materials.is_capture_tracking_enabled, material_job_id
-                                                )
-                                                started_anywhere = False
-                                                if origin_tracked:
-                                                    for candidate_job_id in candidate_material_jobs:
-                                                        if await asyncio.to_thread(
-                                                            materials.has_capture_started,
-                                                            candidate_job_id,
-                                                            identity,
-                                                        ):
-                                                            started_anywhere = True
-                                                            break
-                                                if (
-                                                    case_ref_obj in unprocessed_pure_case_refs
-                                                    and origin_tracked
-                                                    and not started_anywhere
-                                                ):
-                                                    await asyncio.to_thread(
-                                                        materials.mark_capture_tracking_enabled, job_id
-                                                    )
-                                                    await asyncio.to_thread(
-                                                        materials.mark_capture_started, job_id, identity
-                                                    )
-                                                    frozen = await obtain_for_batch(
-                                                        job_id,
-                                                        identity,
-                                                        retry=False,
-                                                        cancellation_check=_raise_if_cancelled,
-                                                    )
-                                                    ref_meta = await asyncio.to_thread(
-                                                        materials.load_reference, job_id, identity
-                                                    )
-                                                    case_material_provenance[case_key_str] = {
-                                                        "material_capture_mode": "resume_first_capture",
-                                                        "material_origin_job_id": job_id,
-                                                        "origin_batch_job_id": material_job_id,
-                                                        "material_captured_at": (ref_meta or {}).get("captured_at"),
-                                                        "material_fingerprint": frozen.get("fingerprint"),
-                                                    }
-                                                else:
-                                                    raise materials.MaterialSnapshotError(
-                                                        "original_task_material_not_retained"
-                                                    )
-                                        else:
-                                            frozen = await obtain_for_batch(
-                                                material_job_id,
-                                                identity,
-                                                retry=bool(retry_lineage) or is_failed_rule_retry,
-                                                cancellation_check=_raise_if_cancelled,
-                                            )
+                                        await asyncio.to_thread(materials.mark_capture_tracking_enabled, material_job_id)
+                                        await asyncio.to_thread(materials.mark_capture_started, material_job_id, identity)
+                                        frozen = await obtain_for_batch(
+                                            material_job_id,
+                                            identity,
+                                            retry=False,
+                                            cancellation_check=_raise_if_cancelled,
+                                        )
                                     except materials.MaterialSnapshotError as error:
                                         return _material_failed_record(record, identity, str(error), stage="capture")
                                 with materials.activate(frozen):
@@ -4054,7 +3696,7 @@ async def _run_batch_attempt(
                         finally:
                             record_timing_attempts.append({
                                 "record_key": CaseRef(institute_id, patient_id, visit_id).as_key(),
-                                "attempt_kind": "retry" if is_failed_rule_retry else "initial",
+                                "attempt_kind": "initial",
                                 "started_at": started_at,
                                 "finished_at": datetime.now(timezone.utc).isoformat(),
                                 "execution_seconds": round(max(0.0, time.perf_counter() - started_clock), 4),
@@ -4202,7 +3844,6 @@ async def _run_batch_attempt(
             now = time.perf_counter()
             needs_first_result_write = bool(
                 enable_incremental_results
-                and not is_failed_rule_retry
                 and first_result_latency is None
                 and all_items
             )
@@ -4213,7 +3854,7 @@ async def _run_batch_attempt(
                 progress_items, progress_failures = _live_items_and_failures(include_live_retry=False)
                 summary_patch["stream_state"] = _build_stream_state(
                     record_result, processed_records_count,
-                    len(progress_items) if is_failed_rule_retry else len(all_items),
+                    len(all_items),
                 )
                 summary_patch["updated_at"] = datetime.now(timezone.utc).isoformat()
                 update_kwargs = {
@@ -4242,7 +3883,7 @@ async def _run_batch_attempt(
             else:
                 progress_writer.submit(
                     record_progress_payload,
-                    coalesce=not is_failed_rule_retry and total_records > 1,
+                    coalesce=total_records > 1,
                 )
 
         initial_progress_patch = _build_progress_patch(0)
@@ -4256,22 +3897,13 @@ async def _run_batch_attempt(
                     "latest_record_id": "",
                     "latest_visit_id": "",
                     "latest_result_count": 0,
-                    "partial_item_count": len(retry_base_items)
-                    if is_failed_rule_retry
-                    else 0,
+                    "partial_item_count": 0,
                     "partial_rule_result_count": len(output_rule_ids),
                     "started_at": job_started_at.isoformat(),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 },
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            if is_failed_rule_retry:
-                # 自动补跑期间页面仍可从顶层 items 读取已完成结果；清空历史
-                # 嵌套副本和性能明细，避免每次进度更新重复序列化几十 MB。
-                # retry_base_summary 已在本次执行内存中保留，最终汇总会完整恢复。
-                initial_progress_patch["rule_results"] = []
-                initial_progress_patch["performance_profile"] = {}
-                initial_progress_patch["last_retry_performance_profile"] = {}
 
         workspace.update_batch_job_progress(
             job_id=job_id,
@@ -4375,21 +4007,8 @@ async def _run_batch_attempt(
 
                 scope_filters: Mapping[str, Any] = filters
                 refs = filters.get("record_refs")
-                if is_unprocessed_record_retry:
-                    refs = unprocessed_original_case_refs
-                elif is_failed_rule_retry and not merge_retry_history:
+                if not isinstance(refs, (list, tuple)) or not refs:
                     refs = hydrated_records
-                    retry_case_map = failed_rule_retry_scope.get("record_rule_map")
-                    scope_filters = {
-                        **filters,
-                        "scoped_customer_rule_ids": list(output_rule_ids),
-                        "record_rule_map": retry_case_map if isinstance(retry_case_map, Mapping) else {},
-                    }
-                elif not isinstance(refs, (list, tuple)) or not refs:
-                    refs = (
-                        [*hydrated_records, *retry_base_items, *retry_base_failures]
-                        if merge_retry_history else hydrated_records
-                    )
                 verified_refs = _valid_case_refs(refs)
                 try:
                     resolved_scopes = resolve_frozen_batch_rule_scopes(
@@ -4421,7 +4040,6 @@ async def _run_batch_attempt(
             failure = safe_material_failure(material_failures[0]["error"])
             preserved_items, preserved_failures = all_items, all_failed_records
             material_failure_total_records = total_records
-            material_failure_extra_summary: Dict[str, Any] = {}
             material_blocked_keys = [
                 key
                 for row in material_failures
@@ -4432,74 +4050,10 @@ async def _run_batch_attempt(
                 final=True,
                 material_blocked_record_ids=material_blocked_keys,
             )
-            if merge_retry_history:
-                preserved_items, preserved_failures = _merge_saved_retry(all_items)
-                material_failure_total_records = int(
-                    retry_base_summary.get("total_records")
-                    or current.get("total_records")
-                    or total_records
-                )
-            elif is_unprocessed_record_retry:
-                preserved_items = [*unprocessed_base_items, *all_items]
-                preserved_failures = [*unprocessed_base_failures, *all_failed_records]
-                material_failure_total_records = len(unprocessed_original_case_refs)
-                material_failure_extra_summary = {
-                    "total_records": material_failure_total_records,
-                    "execution_record_count": total_records,
-                    "result_record_count": material_failure_total_records,
-                    "unprocessed_record_retry": {
-                        "status": "failed",
-                        "attempt": int(unprocessed_record_retry_scope.get("attempt") or 1),
-                        "max_attempts": int(unprocessed_record_retry_scope.get("max_attempts") or 3),
-                        "preserved_count": int(unprocessed_record_retry_scope.get("preserved_count") or 0),
-                        "remaining_count": int(unprocessed_record_retry_scope.get("remaining_count") or 0),
-                        "source_job_id": str(unprocessed_record_retry_scope.get("source_job_id") or ""),
-                    },
-                }
-                if case_material_provenance:
-                    material_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
-            if merge_retry_history or is_unprocessed_record_retry:
-                material_failure_rule_results = merge_failed_rule_retry_rule_results(
-                    base_rule_results=list(retry_base_summary.get("rule_results") or []),
-                    retry_rule_results=material_failure_rule_results,
-                    merged_items=preserved_items,
-                    merged_failures=[*preserved_failures, *material_failures] if merge_retry_history else preserved_failures,
-                    total_records=material_failure_total_records,
-                )
-
             accounting = _build_batch_accounting_counts(
                 preserved_items,
                 preserved_failures,
-                extra_material_failures=material_failures if merge_retry_history else (),
             )
-            if merge_retry_history:
-                # 合并结果分母使用原任务冻结规则范围，不拿本次补跑子集作分母；
-                # 另附本次补跑取材失败结构，供前端与病例合并结果分行展示。
-                original_customer_rule_count = (
-                    len(filters.get("scoped_customer_rule_ids") or [])
-                    or int(filters.get("customer_rule_count") or 0)
-                    or len(output_rule_ids)
-                )
-                original_execution_rule_count = (
-                    len(filters.get("rule_ids") or [])
-                    or int(filters.get("execution_rule_count") or 0)
-                    or len(rule_ids)
-                )
-                retry_attempted_item_count = sum(
-                    len(rules)
-                    for rules in (failed_rule_retry_scope.get("record_rule_map") or {}).values()
-                    if isinstance(rules, (list, tuple))
-                ) or len(rule_ids)
-                material_failure_extra_summary = {
-                    **material_failure_extra_summary,
-                    "customer_rule_count": original_customer_rule_count,
-                    "execution_rule_count": original_execution_rule_count,
-                    "failed_rule_retry_material_failure": {
-                        "attempted_item_count": retry_attempted_item_count,
-                        "material_failed_record_count": accounting["material_failed_record_count"],
-                        "preserved_results_readable": bool(preserved_items),
-                    },
-                }
             material_failure_progress = {
                 **_record_runtime_progress(total_records),
                 "step_key": "failed",
@@ -4528,12 +4082,10 @@ async def _run_batch_attempt(
                     and row.get("rule_id")
                     and row.get("error_phase") != "material_capture"
                 }),
-                "automatic_failed_rule_retry": {"status": "not_retryable", "should_retry": False},
                 "progress": material_failure_progress,
                 **accounting,
-                **material_failure_extra_summary,
             }
-            if use_luxian_customer_results and preserved_items and not merge_retry_history:
+            if use_luxian_customer_results and preserved_items:
                 # 混合批次按病例粒度为本批完整病例落 Canonical 信封，同时保留
                 # 失败任务状态、取材失败标记与已保存部分结果，不连累同批已完成病例。
                 with diagnostic_capture.result_scope() if diagnostic_capture else nullcontext():
@@ -4571,81 +4123,7 @@ async def _run_batch_attempt(
             processed_records_count=total_records,
             final=True,
         )
-        if merge_retry_history:
-            all_items, all_failed_records = _merge_saved_retry(all_items)
-            total_records = int(
-                retry_base_summary.get("total_records")
-                or current.get("total_records")
-                or total_records
-            )
-            total_tokens += int(retry_base_summary.get("total_tokens") or 0)
-            total_prompt_tokens += int(retry_base_summary.get("total_prompt_tokens") or 0)
-            total_completion_tokens += int(retry_base_summary.get("total_completion_tokens") or 0)
-            total_processing_time += float(
-                retry_base_summary.get("total_processing_time") or 0.0
-            )
-            base_executor_breakdown = dict(
-                retry_base_summary.get("executor_breakdown") or {}
-            )
-            executor_program += int(base_executor_breakdown.get("program") or 0)
-            executor_llm += int(base_executor_breakdown.get("llm") or 0)
-            executor_native += int(base_executor_breakdown.get("native") or 0)
-            base_cache_breakdown = dict(retry_base_summary.get("cache_breakdown") or {})
-            cache_hit += int(base_cache_breakdown.get("hit") or 0)
-            cache_miss += int(base_cache_breakdown.get("miss") or 0)
-            model_execution_stats_total = _merge_luxian_model_execution_stats(
-                _normalize_luxian_model_execution_stats(
-                    retry_base_summary.get("model_execution_stats")
-                ),
-                model_execution_stats_total,
-            )
-            base_observed = retry_base_summary.get("luxian_0609_usage_observation_complete")
-            if isinstance(base_observed, bool):
-                usage_observation_complete = (
-                    base_observed if usage_observation_complete is None
-                    else usage_observation_complete and base_observed
-                )
-            base_unknown_keys = retry_base_summary.get("luxian_0609_usage_unknown_executor_keys")
-            if isinstance(base_unknown_keys, (list, tuple)):
-                usage_unknown_executor_keys.update(
-                    key for key in base_unknown_keys if isinstance(key, str) and key
-                )
-
-        current_attempt_failures = list(all_failed_records)
-        if is_unprocessed_record_retry:
-            all_items, all_failed_records = merge_unprocessed_record_retry_results(
-                preserved_items=unprocessed_base_items,
-                preserved_failures=unprocessed_base_failures,
-                retry_items=all_items,
-                retry_failures=all_failed_records,
-                preserved_record_refs=list(
-                    unprocessed_record_retry_scope.get("preserved_record_refs") or []
-                ),
-                remaining_record_refs=list(
-                    unprocessed_record_retry_scope.get("record_refs") or []
-                ),
-                failed_record_refs=list(
-                    unprocessed_record_retry_scope.get("failed_record_refs") or []
-                ),
-                record_rule_map=unprocessed_record_retry_scope.get("record_rule_map") or None,
-            )
-            total_records = len(unprocessed_original_case_refs)
-        if merge_retry_history or is_unprocessed_record_retry:
-            rule_results = merge_failed_rule_retry_rule_results(
-                base_rule_results=list(retry_base_summary.get("rule_results") or []),
-                retry_rule_results=rule_results,
-                merged_items=all_items,
-                merged_failures=all_failed_records,
-                total_records=total_records,
-            )
-            failed_record_ids = {
-                key for item in all_failed_records
-                if (key := str(item.get("record_key") or item.get("record_id") or "").strip())
-            }
-
-        gate_failures = (
-            current_attempt_failures if is_unprocessed_record_retry else all_failed_records
-        )
+        gate_failures = all_failed_records
         if (
             use_luxian_customer_results and failed_record_ids and gate_failures
             and any(
@@ -4680,17 +4158,6 @@ async def _run_batch_attempt(
                     break
             gate_failure_progress_kwargs: Dict[str, Any] = {}
             gate_failure_extra_summary: Dict[str, Any] = {}
-            if is_unprocessed_record_retry:
-                gate_failure_progress_kwargs["items"] = all_items
-                gate_failure_progress_kwargs["failed_records"] = all_failed_records
-                gate_failure_extra_summary = {
-                    "rule_results": rule_results,
-                    "total_records": total_records,
-                    "execution_record_count": len(hydrated_records),
-                    "result_record_count": total_records,
-                }
-                if case_material_provenance:
-                    gate_failure_extra_summary["material_provenance"] = dict(case_material_provenance)
             workspace.update_batch_job_progress(
                 job_id=job_id,
                 **attempt_kwargs,
@@ -4845,126 +4312,15 @@ async def _run_batch_attempt(
                 usage_observation_complete = total_records == 0
             summary["luxian_0609_usage_observation_complete"] = usage_observation_complete
             summary["luxian_0609_usage_unknown_executor_keys"] = sorted(usage_unknown_executor_keys)
-        automatic_retry_plan = build_failed_rule_auto_retry_plan(
-            summary=summary,
-            failures=all_failed_records,
-            retry_scope=failed_rule_retry_scope,
-        )
-        summary["automatic_failed_rule_retry"] = automatic_retry_plan
-        if is_unprocessed_record_retry:
-            summary["unprocessed_record_retry"] = {
-                "status": "completed" if not all_failed_records else "partial_failed",
-                "attempt": int(unprocessed_record_retry_scope.get("attempt") or 1),
-                "max_attempts": int(unprocessed_record_retry_scope.get("max_attempts") or 3),
-                "preserved_count": int(unprocessed_record_retry_scope.get("preserved_count") or 0),
-                "remaining_count": int(unprocessed_record_retry_scope.get("remaining_count") or 0),
-                "source_job_id": str(unprocessed_record_retry_scope.get("source_job_id") or ""),
-                "execution_record_count": len(hydrated_records),
-                "result_record_count": total_records,
-            }
-            if case_material_provenance:
-                summary["material_provenance"] = dict(case_material_provenance)
-        if is_failed_rule_retry:
-            original_rule_count = int(
-                retry_base_summary.get("rule_count")
-                or len(retry_base_summary.get("rule_results") or [])
-                or len(rule_results)
-            )
-            summary.update(
-                {
-                    "rule_count": original_rule_count,
-                    "execution_rule_count": int(
-                        retry_base_summary.get("execution_rule_count")
-                        or original_rule_count
-                    ),
-                    "processed_rule_count": original_rule_count,
-                    "rule_results": rule_results,
-                    "retry_status": "completed"
-                    if not all_failed_records
-                    else "partial_failed",
-                    "retry_attempt": int(failed_rule_retry_scope.get("attempt") or 1),
-                    "retry_pending_count": int(
-                        failed_rule_retry_scope.get("pending_count") or 0
-                    ),
-                    "retry_remaining_count": len(all_failed_records),
-                    "retry_recovered_count": max(
-                        0,
-                        int(failed_rule_retry_scope.get("pending_count") or 0)
-                        - sum(
-                            str(failure.get("rule_id") or "") in
-                            (failed_rule_retry_scope.get("record_rule_map") or {}).get(
-                                CaseRef.from_mapping(failure).as_key(), ())
-                            for failure in all_failed_records
-                        ),
-                    ),
-                    "last_retry_performance_profile": performance_profile,
-                    "performance_profile": retry_base_summary.get("performance_profile")
-                    or performance_profile,
-                    "stream_state": {
-                        **dict(summary.get("stream_state") or {}),
-                        "processed_records": total_records,
-                        "total_records": total_records,
-                        "partial_item_count": len(all_items),
-                        "partial_rule_result_count": original_rule_count,
-                    },
-                }
-            )
         # 明细和汇总已齐，交给终态事务一次落库，避免先写入尚无交付结果的终态计数。
-        complete_extra_kwargs: Dict[str, Any] = {}
-        if is_unprocessed_record_retry and unprocessed_original_case_refs:
-            complete_extra_kwargs["merged_record_refs"] = unprocessed_original_case_refs
         with diagnostic_capture.result_scope() if diagnostic_capture else nullcontext():
-            completed = workspace.complete_batch_job(
+            workspace.complete_batch_job(
                 job_id=job_id,
                 **attempt_kwargs,
                 summary=summary,
                 items=all_items,
                 failed_records=all_failed_records,
-                **complete_extra_kwargs,
             )
-        if attempt_filters_json is not None and completed is not True:
-            return
-        if automatic_retry_plan.get("should_retry") is True:
-            created_by = str(current.get("created_by") or "").strip()
-            delay_seconds = max(
-                0.0,
-                float(automatic_retry_plan.get("delay_seconds") or 0.0),
-            )
-            is_rabbitmq_dispatch = (
-                qc_dispatch_mode_from_filters(filters) == "rabbitmq"
-            )
-            try:
-                retried_job = _enqueue_automatic_failed_rule_retry(
-                    workspace=workspace,
-                    job_id=job_id,
-                    created_by=created_by,
-                    expected_attempt_filters_json=attempt_filters_json,
-                    retry_delay_seconds=(delay_seconds if is_rabbitmq_dispatch else None),
-                    preserve_terminal_job=formal_0609_job,
-                )
-            except Exception:
-                # 原轮次已经保存终态；补跑权限/来源准入或入队故障属于新尝试，
-                # 不能冒泡到外层 fail_batch_job 覆盖原结果及失败原因。
-                logger.warning("自动补跑未入队: job_id=%s reason_code=retry_enqueue_failed", job_id)
-                return
-            if not retried_job:
-                logger.error(
-                    "部分失败任务无法自动补跑: job_id=%s created_by_present=%s",
-                    job_id,
-                    bool(created_by),
-                )
-                return
-            logger.warning(
-                "部分失败任务自动补跑: job_id=%s attempt=%s/%s failed_items=%s delay_seconds=%.1f",
-                job_id,
-                automatic_retry_plan.get("next_attempt"),
-                automatic_retry_plan.get("max_attempts"),
-                len(all_failed_records),
-                delay_seconds,
-            )
-            # 队列由 Outbox 派发。进程内补跑先退出本轮租约、诊断和计时作用域。
-            if not is_rabbitmq_dispatch:
-                return str(retried_job.get("id") or job_id), delay_seconds
     except QCJobCancelled:
         logger.info("四川规则批量任务 %s 已取消，后台执行已停止", job_id)
     except ProviderConfigurationError:

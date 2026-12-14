@@ -126,18 +126,14 @@ from .qc_workspace.execution_failure import (
 )
 from .qc_workspace.failed_rule_retry import (
     FAILED_RULE_RETRY_FILTER_KEY,
-    build_failed_rule_retry_scope,
 )
-from .qc_workspace.unprocessed_record_retry import (
-    UNPROCESSED_RECORD_RETRY_FILTER_KEY,
-    UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION,
-    build_unprocessed_record_retry_scope,
-    is_unprocessed_record_retry_budget_exhausted,
-)
+
+_LEGACY_UNPROCESSED_RETRY_FILTER_KEY = "unprocessed_record_retry"
+_LEGACY_UNPROCESSED_RETRY_SCHEMA_VERSION = "unprocessed-record-retry-v1"
 
 
 def _saved_partial_candidate_case_refs(filters: Mapping[str, Any]) -> set[CaseRef]:
-    """返回部分失败读模型认可的持久三坐标集合（含未处理病例补跑的可查询结果病例范围）。"""
+    """返回部分失败读模型认可的持久三坐标集合（兼容历史只读未处理病例范围）。"""
 
     result: set[CaseRef] = set()
     for field in ("record_refs", "result_record_refs"):
@@ -148,10 +144,10 @@ def _saved_partial_candidate_case_refs(filters: Mapping[str, Any]) -> set[CaseRe
                     parsed = CaseRef.from_mapping(ref)
                     if all(parsed):
                         result.add(parsed)
-    unprocessed_scope = filters.get(UNPROCESSED_RECORD_RETRY_FILTER_KEY)
+    unprocessed_scope = filters.get(_LEGACY_UNPROCESSED_RETRY_FILTER_KEY)
     if (
         isinstance(unprocessed_scope, Mapping)
-        and unprocessed_scope.get("schema_version") == UNPROCESSED_RECORD_RETRY_SCHEMA_VERSION
+        and unprocessed_scope.get("schema_version") == _LEGACY_UNPROCESSED_RETRY_SCHEMA_VERSION
     ):
         original_refs = unprocessed_scope.get("original_record_refs")
         if isinstance(original_refs, list):
@@ -2787,12 +2783,20 @@ class CustomQCWorkspaceService:
         try:
             current = resolve_current(session, self._batch_job_table, row, decode=_row_to_batch_job)
         except (KeyError, TypeError, ValueError, SafeExecutionError) as exc:
+            reason_code = (
+                getattr(exc, "reason_code", None)
+                or (str(exc).strip() if isinstance(exc, ValueError) and str(exc).strip() else "")
+                or "retry_chain_invalid"
+            )
             logging.getLogger(__name__).warning(
-                "单病历部分结果读取遇到失信补跑链，降级保留原尝试: job_id=%s error_type=%s",
+                "单病历部分结果读取遇到失信补跑链，降级保留原尝试: job_id=%s error_type=%s reason_code=%s",
                 row.get("id"),
                 type(exc).__name__,
+                reason_code,
             )
-            return SavedPartialRecordBatch.from_row(row)
+            fallback = _row_to_batch_job(dict(row))
+            fallback["summary"] = {**(fallback.get("summary") or {}), "retry_result_error": reason_code}
+            return SavedPartialRecordBatch.from_job(fallback)
         if current is None:
             return SavedPartialRecordBatch.from_row(row)
         return SavedPartialRecordBatch.from_job(current)
@@ -2849,46 +2853,6 @@ class CustomQCWorkspaceService:
         if filters.get("rule_set_key") != LUXIAN_0609_RULE_SET_KEY and job["job_kind"] != "parent":
             return self._legacy_retry_progress(session, job)
         return self._aggregate_parent_job(session, job, include_items=include_items)
-
-    def _deliver_recovered(self, session, *, job_id, filters, now):
-        from .qc_workspace.effective_retry import resolve_current
-        from .qc_result_ready_notification import publish_result_ready
-
-        jobs = self._batch_job_table
-        root = session.execute(select(jobs).where(
-            jobs.c.id == filters["retry_lineage"]["root_job_id"]
-        ).with_for_update()).mappings().one()
-        current = resolve_current(session, jobs, root, decode=_row_to_batch_job, committing=job_id)
-        if current is None:
-            # 缺少根任务逐规则交付范围的旧协议仅保留子任务原始结果，绝不提升根任务。
-            return None
-        table = self._record_result_envelope_table
-        # 原尝试只读。补齐病例只新增根信封，不替换早已交付的其他病例。
-        scope = table.c.job_id == root["id"]
-        def identities():
-            return {CaseRef(r[1], r[2], r[3]): r[0] for r in session.execute(select(
-                table.c.id, table.c.institute_id, table.c.patient_id, table.c.visit_id,
-            ).where(scope))}
-
-        existing = identities()
-        failed = {CaseRef.from_mapping(r) for r in current["failed_records"]}
-        refs = [ref for row in filters["record_refs"]
-                if (ref := CaseRef.from_mapping(row)) not in failed and ref not in existing]
-        if not refs:
-            return ()
-        wanted = set(refs)
-        receipts = self._write_record_result_envelopes(
-            session, job_row=dict(root), expected_record_refs=refs, now=now,
-            items=[item for item in current["items"] if CaseRef.from_mapping(item) in wanted],
-        )
-        saved = identities()
-        publish_result_ready(
-            session, jobs=jobs, envelopes=table, now=now, delivery_job_id=job_id,
-            delivered_ids=[saved[ref] for ref in refs],
-            job_row={"id": root["id"], "status": current["status"],
-                     "summary_json": _safe_json_dumps(current["summary"])},
-        )
-        return receipts
 
     def _aggregate_parent_job(
         self,
@@ -3953,19 +3917,15 @@ class CustomQCWorkspaceService:
             for row in root_rows
         }
 
-    def _unrecovered_refs_for_failed_root_jobs(
+    def _resolve_failed_root_deliveries_and_unrecovered(
         self, session: Session, root_job_ids: Sequence[str]
-    ) -> Dict[str, set[CaseRef]]:
-        """对物理失败根任务运行唯一权威派生链核验，返回各任务当前仍未恢复的病例集合。
-
-        供单病例读回与批量摘要共用：无论后继是失信、缺终态、缺标记还是进行中，
-        凡在权威有效交付中仍位于 failed_records 的病例，均不得继续采信旧根信封。
-        """
+    ) -> tuple[Dict[str, Dict[str, Any]], Dict[str, set[CaseRef]]]:
+        """对物理失败根任务运行唯一权威派生链核验，同步返回有效交付对象及不可采信信封的病例集合。"""
         from .qc_workspace.effective_retry import unrecovered_case_refs_for_delivery
 
         unique_ids = list(dict.fromkeys(_safe_text(jid) for jid in root_job_ids if _safe_text(jid)))
         if not unique_ids:
-            return {}
+            return {}, {}
         table = self._batch_job_table
         root_rows: List[Any] = []
         for offset in range(0, len(unique_ids), 500):
@@ -3978,9 +3938,10 @@ class CustomQCWorkspaceService:
                 .all()
             )
         if not root_rows:
-            return {}
+            return {}, {}
         _, prefetched = self._prefetch_retry_chains(session, root_rows)
-        result: Dict[str, set[CaseRef]] = {}
+        deliveries: Dict[str, Dict[str, Any]] = {}
+        unrecovered: Dict[str, set[CaseRef]] = {}
         for root_row in root_rows:
             current = self._current_delivery(
                 session,
@@ -3989,7 +3950,80 @@ class CustomQCWorkspaceService:
                 prefetched=prefetched,
                 include_rule_results=False,
             )
-            result[str(root_row["id"])] = unrecovered_case_refs_for_delivery(current)
+            rid = str(root_row["id"])
+            deliveries[rid] = current
+            unrecovered[rid] = unrecovered_case_refs_for_delivery(current)
+        return deliveries, unrecovered
+
+    def _unrecovered_refs_for_failed_root_jobs(
+        self, session: Session, root_job_ids: Sequence[str]
+    ) -> Dict[str, set[CaseRef]]:
+        """对物理失败根任务运行唯一权威派生链核验，返回各任务当前仍未完整恢复的病例集合。"""
+        _, unrecovered = self._resolve_failed_root_deliveries_and_unrecovered(session, root_job_ids)
+        return unrecovered
+
+    def resolve_effective_batch_job_lineages(
+        self, session: Session, root_job_ids: Sequence[str]
+    ) -> Dict[str, Optional[tuple[str, ...]]]:
+        """批量解析根任务的合法派生链 job_id 集合（供科室汇总、分析接口与任务详情共用唯一口径）。
+
+        - 非 failed、有 parent_job_id 或 job_kind=='parent' 的任务返回 None（不限制子分块）。
+        - 物理 failed 的独立根任务经唯一 _current_delivery 核验，返回已核验的合法 job_id 元组；
+          失信链或异常时失败闭合，仅返回 (root_job_id,)。
+        """
+        unique_ids = list(dict.fromkeys(_safe_text(jid) for jid in root_job_ids if _safe_text(jid)))
+        if not unique_ids:
+            return {}
+        table = self._batch_job_table
+        rows: List[Any] = []
+        for offset in range(0, len(unique_ids), 500):
+            chunk = unique_ids[offset : offset + 500]
+            rows.extend(
+                session.execute(select(table).where(table.c.id.in_(chunk)))
+                .mappings()
+                .all()
+            )
+        rows_by_id = {str(r["id"]): r for r in rows}
+        failed_roots = [
+            r
+            for r in rows
+            if _safe_text(r.get("status")).lower() == "failed"
+            and not r.get("parent_job_id")
+            and _safe_text(r.get("job_kind")).lower() != "parent"
+        ]
+        prefetched: Dict[str, List[Mapping[str, Any]]] = {}
+        if failed_roots:
+            _, prefetched = self._prefetch_retry_chains(session, failed_roots)
+
+        result: Dict[str, Optional[tuple[str, ...]]] = {}
+        for jid in unique_ids:
+            row = rows_by_id.get(jid)
+            if row is None:
+                result[jid] = None
+                continue
+            raw_status = _safe_text(row.get("status")).lower()
+            if (
+                raw_status != "failed"
+                or row.get("parent_job_id")
+                or _safe_text(row.get("job_kind")).lower() == "parent"
+            ):
+                result[jid] = None
+                continue
+            try:
+                current = self._current_delivery(
+                    session,
+                    row,
+                    include_items=False,
+                    prefetched=prefetched,
+                    include_rule_results=False,
+                )
+                verified_ids = current.get("_verified_retry_ids")
+                if verified_ids:
+                    result[jid] = tuple(str(x) for x in verified_ids)
+                else:
+                    result[jid] = (jid,)
+            except Exception:
+                result[jid] = (jid,)
         return result
 
     def resolve_effective_batch_job_lineage(
@@ -4169,6 +4203,41 @@ class CustomQCWorkspaceService:
             overrides = self._recovered_rows(session, selected_rows)
         return [str(row["id"]) for row in selected_rows], total, overrides
 
+    def _hydrated_list_rows_consistent(
+        self,
+        *,
+        selected_ids: Sequence[str],
+        rows: Sequence[Mapping[str, Any]],
+        overrides: Mapping[str, Mapping[str, Any]],
+        expected_status: str,
+        include_children: bool,
+    ) -> bool:
+        """校验分页选出的任务行在二次读回时仍处于同一状态快照，杜绝选页与读行间取消/变更导致的脏页。"""
+        if len(rows) != len(selected_ids):
+            return False
+        for raw_row in rows:
+            jid = str(raw_row.get("id") or "")
+            raw_status = _safe_text(raw_row.get("status")).lower()
+            override = overrides.get(jid)
+            if override is not None and raw_status != "failed":
+                return False
+            effective_status = _safe_text(
+                (override or {}).get("status") or raw_status
+            ).lower()
+            if expected_status and effective_status != expected_status:
+                return False
+            if not include_children:
+                raw_filters = raw_row.get("filters_json")
+                if (
+                    isinstance(raw_filters, str)
+                    and FAILED_RULE_RETRY_FILTER_KEY in raw_filters
+                    and "retry_lineage" in raw_filters
+                ):
+                    parsed = _safe_json_loads(raw_filters, {}) or {}
+                    if self._is_subset_retry_child_filters(parsed):
+                        return False
+        return True
+
     def list_batch_job_overviews(
         self,
         *,
@@ -4223,27 +4292,45 @@ class CustomQCWorkspaceService:
             table.c.compliant_records,
         )
         offset = max(page - 1, 0) * page_size
+        expected_status = _safe_text(status).lower()
         session = _session()
         try:
-            selected_ids, total, overrides = self._select_list_page_ids(
-                session,
-                where_clause,
-                status=status,
-                exclude_validation=exclude_validation,
-                include_children=include_children,
-                offset=offset,
-                page_size=page_size,
-                unpaged=False,
-            )
-            if not selected_ids:
-                return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
-            fetched = (
-                session.execute(select(*columns).where(table.c.id.in_(selected_ids)))
-                .mappings()
-                .all()
-            )
-            by_id = {str(row["id"]): row for row in fetched}
-            rows = [by_id[key] for key in selected_ids if key in by_id]
+            rows: List[Mapping[str, Any]] = []
+            total = 0
+            overrides: Dict[str, Dict[str, Any]] = {}
+            max_attempts = 4
+            for attempt in range(max_attempts):
+                selected_ids, total, overrides = self._select_list_page_ids(
+                    session,
+                    where_clause,
+                    status=status,
+                    exclude_validation=exclude_validation,
+                    include_children=include_children,
+                    offset=offset,
+                    page_size=page_size,
+                    unpaged=False,
+                )
+                if not selected_ids:
+                    return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
+                fetched = (
+                    session.execute(select(*columns).where(table.c.id.in_(selected_ids)))
+                    .mappings()
+                    .all()
+                )
+                by_id = {str(row["id"]): row for row in fetched}
+                rows = [by_id[key] for key in selected_ids if key in by_id]
+                if self._hydrated_list_rows_consistent(
+                    selected_ids=selected_ids,
+                    rows=rows,
+                    overrides=overrides,
+                    expected_status=expected_status,
+                    include_children=include_children,
+                ):
+                    break
+                if attempt + 1 < max_attempts:
+                    session.rollback()
+                    continue
+                raise RuntimeError("list_batch_job_overviews_concurrent_transition")
         finally:
             session.close()
         items: List[Dict[str, Any]] = []
@@ -4356,24 +4443,42 @@ class CustomQCWorkspaceService:
 
             offset = max(page - 1, 0) * page_size
             table = self._batch_job_table
-            selected_ids, total, overrides = self._select_list_page_ids(
-                session,
-                where_clause,
-                status=status,
-                exclude_validation=exclude_validation,
-                include_children=include_children,
-                offset=offset,
-                page_size=page_size,
-                unpaged=enable_runtime_filter,
-            )
-            if not selected_ids:
-                return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
-            rows_by_id: Dict[str, Any] = {}
-            for chunk_offset in range(0, len(selected_ids), 500):
-                chunk = selected_ids[chunk_offset : chunk_offset + 500]
-                for row in session.execute(select(table).where(table.c.id.in_(chunk))).mappings().all():
-                    rows_by_id[str(row["id"])] = row
-            rows = [rows_by_id[key] for key in selected_ids if key in rows_by_id]
+            expected_status = _safe_text(status).lower()
+            rows: List[Mapping[str, Any]] = []
+            total = 0
+            overrides: Dict[str, Dict[str, Any]] = {}
+            max_attempts = 4
+            for attempt in range(max_attempts):
+                selected_ids, total, overrides = self._select_list_page_ids(
+                    session,
+                    where_clause,
+                    status=status,
+                    exclude_validation=exclude_validation,
+                    include_children=include_children,
+                    offset=offset,
+                    page_size=page_size,
+                    unpaged=enable_runtime_filter,
+                )
+                if not selected_ids:
+                    return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
+                rows_by_id: Dict[str, Any] = {}
+                for chunk_offset in range(0, len(selected_ids), 500):
+                    chunk = selected_ids[chunk_offset : chunk_offset + 500]
+                    for row in session.execute(select(table).where(table.c.id.in_(chunk))).mappings().all():
+                        rows_by_id[str(row["id"])] = row
+                rows = [rows_by_id[key] for key in selected_ids if key in rows_by_id]
+                if self._hydrated_list_rows_consistent(
+                    selected_ids=selected_ids,
+                    rows=rows,
+                    overrides=overrides,
+                    expected_status=expected_status,
+                    include_children=include_children,
+                ):
+                    break
+                if attempt + 1 < max_attempts:
+                    session.rollback()
+                    continue
+                raise RuntimeError("list_batch_jobs_concurrent_transition")
             # 本页全部失败根已由 _select_list_page_ids 批量探查完后继链，传入 prefetched={} 避免逐行重复发 SQL。
             filtered_items = [
                 overrides.get(row["id"])
@@ -4465,9 +4570,39 @@ class CustomQCWorkspaceService:
                     from fastapi import HTTPException
                     raise HTTPException(403, "缺少可核验的历史结果机构归属")
                 return _record_result_unselected(selection.state, selection.reason_code, expected_rule_ids_for_count)
-            return self._luxian_0609_record_result_for_job(
+            dto = self._luxian_0609_record_result_for_job(
                 session, request, selection.job, require_donghua_proof=require_donghua_proof,
             )
+            # 当最新任务未完整交付时，显式提示是否存在更早的完整结果任务，供医生/管理员按需切换查看，绝不混拼。
+            if dto.get("state") == "ready" and dto.get("is_complete") is False:
+                latest_gen = _generation_key(selection.job)
+                earlier = [
+                    c for c in candidates
+                    if c.get("id") != selection.job.get("id") and _generation_key(c) < latest_gen
+                ]
+                prev_complete_id: Optional[str] = None
+                while earlier:
+                    prev_sel = select_latest_authoritative_record_result_job(
+                        earlier,
+                        record_id=request["visit_id"],
+                        rule_set_key=request["rule_set_key"],
+                        rule_set_version=request["rule_set_version"],
+                        prefer_full_scope=True,
+                    )
+                    if prev_sel.state != "ready" or not isinstance(prev_sel.job, dict):
+                        break
+                    prev_cand = prev_sel.job
+                    earlier = [c for c in earlier if c.get("id") != prev_cand.get("id")]
+                    if prev_cand.get("raw_status") == "completed" or not prev_cand.get("saved_partial_attempt"):
+                        prev_dto = self._luxian_0609_record_result_for_job(
+                            session, request, prev_cand, require_donghua_proof=False,
+                        )
+                        if prev_dto.get("state") == "ready" and prev_dto.get("is_complete") is True:
+                            prev_complete_id = _safe_text(prev_cand.get("id")) or None
+                            break
+                dto["previous_complete_result_available"] = bool(prev_complete_id)
+                dto["previous_complete_job_id"] = prev_complete_id
+            return dto
         finally:
             session.close()
 
@@ -4729,35 +4864,32 @@ class CustomQCWorkspaceService:
                     rule_set_version=normalized_rule_set_version,
                 )
                 saved_partial_attempt = bool(selected_job.get("saved_partial_attempt"))
-                degraded_root_row = None
+                degraded_current_delivery: Optional[Dict[str, Any]] = None
                 if envelope and _safe_text(selected_job.get("raw_status")).lower() == "failed":
-                    # 物理状态为 failed 的根任务，仅当唯一权威派生链确认该病例已不在 failed_records 时
-                    # 才可采信根信封；缺终态、缺补跑标记、失信降级或补跑未完成一律回退原尝试。
-                    unrecovered_refs = self._unrecovered_refs_for_failed_root_jobs(
-                        session, [selected_job["id"]]
-                    ).get(_safe_text(selected_job.get("id")), set())
-                    if case_ref in unrecovered_refs:
+                    # 物理状态为 failed 的根任务，由唯一权威派生链与正向完整性校验共同裁决是否可采信根信封。
+                    sel_id = _safe_text(selected_job.get("id"))
+                    deliveries_map, unrecovered_map = self._resolve_failed_root_deliveries_and_unrecovered(
+                        session, [sel_id]
+                    )
+                    if case_ref in unrecovered_map.get(sel_id, set()):
                         envelope = None
                         saved_partial_attempt = True
-                        degraded_root_row = session.execute(
-                            select(self._batch_job_table).where(
-                                self._batch_job_table.c.id == selected_job["id"]
-                            )
-                        ).mappings().one_or_none()
+                        degraded_current_delivery = deliveries_map.get(sel_id)
                 if not envelope and saved_partial_attempt:
-                    if degraded_root_row is not None:
-                        saved = degraded_root_row
+                    projection_key = customer_safe_projection_key()
+                    from .qc_workspace.partial_record_read import SavedPartialRecordBatch
+                    if degraded_current_delivery is not None:
+                        partial_batch = SavedPartialRecordBatch.from_job(degraded_current_delivery)
                     else:
                         saved = session.execute(select(self._batch_job_table).where(and_(
                             self._batch_job_table.c.id == selected_job["id"],
                             self._batch_job_table.c.status == "failed",
                             self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
                         ))).mappings().one_or_none()
-                    if saved is None:
-                        raise ValueError("saved_partial_task_changed")
-                    projection_key = customer_safe_projection_key()
-                    from .qc_workspace.partial_record_read import SavedPartialRecordBatch
-                    partial_details = self._saved_partial_batch(session, saved).read(
+                        if saved is None:
+                            raise ValueError("saved_partial_task_changed")
+                        partial_batch = self._saved_partial_batch(session, saved)
+                    partial_details = partial_batch.read(
                         ref=case_ref, expected_rules=selected_job["result_rule_scope"],
                         projection_key=projection_key,
                         projector=lambda item: self._envelope_item_from_rule_result(item, hmac_key=projection_key),
@@ -4951,7 +5083,10 @@ class CustomQCWorkspaceService:
                     latest_result = self._luxian_0609_record_result_for_job(
                         session, request, latest.job, require_donghua_proof=require_donghua_proof,
                     )
-                    if latest_result.get("failure_stage") not in MATERIAL_PREPARATION_FAILURE_STAGES:
+                    if (
+                        latest_result.get("failure_stage") not in MATERIAL_PREPARATION_FAILURE_STAGES
+                        and latest_result.get("is_complete") is not False
+                    ):
                         raise PreviousRecordResultAnchorChanged()
                 # 以默认轮次为界，即使无锚点也不把正常的最新结果标成历史。
                 latest_generation = _generation_key(latest.job)
@@ -6745,538 +6880,6 @@ class CustomQCWorkspaceService:
         finally:
             session.close()
 
-    def _create_retry_attempt(
-        self, session: Session, *, row: Mapping[str, Any], current: Dict[str, Any],
-        source_attempt: str, retry_scope_result: Optional[tuple[Dict[str, Any], List[Dict[str, Any]]]],
-        unprocessed_scope: Optional[Dict[str, Any]] = None,
-        automatic: bool, retry_delay_seconds: float,
-        task_runtime_snapshot: Optional[Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        """新尝试只保存本轮产出；原任务、材料及结果信封保持不变。"""
-        if _safe_text(current.get("job_kind")) == "parent":
-            raise ValueError("new_task_required_preserve_history：父任务请新建，原任务、结果与材料已保留")
-        from .material_job_lineage import resolve_material_job_id, retry_successor_id
-        def lookup_material_job(candidate_id):
-            candidate = session.execute(select(self._batch_job_table).where(
-                self._batch_job_table.c.id == candidate_id)).mappings().first()
-            return dict(candidate) if candidate is not None else None
-        is_subset_retry = bool(
-            current["filters"].get("retry_lineage")
-            and current["filters"].get(FAILED_RULE_RETRY_FILTER_KEY)
-        )
-        if not automatic and current["status"] == "completed" and is_subset_retry:
-            raise ValueError("请从原任务补跑剩余失败规则，已成功子集不能再次执行")
-        if is_subset_retry and (current["status"] == "canceled" or retry_scope_result is None):
-            # 已取消或主事务回滚失败的补跑子任务（无自身 failed_records）严禁剥离 failed_rule_retry
-            # 形成孤立子集并占用后继 ID；手动重试安全归根续补，自动重试 fail-closed 退出。
-            if automatic:
-                return None
-            lineage_ref = current["filters"].get("retry_lineage") or {}
-            root_id = str(lineage_ref.get("root_job_id") or "").strip()
-            root_row = (
-                session.execute(
-                    select(self._batch_job_table)
-                    .where(self._batch_job_table.c.id == root_id)
-                    .with_for_update()
-                )
-                .mappings()
-                .first()
-                if root_id
-                else None
-            )
-            if root_row is None or root_row["created_by"] != row["created_by"]:
-                raise ValueError("retry_lineage_source_unavailable")
-            root_current = _row_to_batch_job(dict(root_row))
-            root_current["filters"]["scoped_customer_rule_ids"] = frozen_luxian_0609_delivery_scope(
-                root_current["filters"]
-            )
-            root_retry_scope = build_failed_rule_retry_scope(root_current)
-            if not root_retry_scope:
-                raise ValueError("retry_result_scope_mismatch")
-            row = dict(root_row)
-            current = root_current
-            retry_scope_result = root_retry_scope
-            source_attempt = current["filters"].get(LX0609_ATTEMPT_FILTER_KEY) or ""
-        continuation = None
-        if not automatic and retry_scope_result and not current["filters"].get("retry_lineage"):
-            from .qc_workspace.effective_retry import resolve_current
-            effective = resolve_current(session, self._batch_job_table, row, decode=_row_to_batch_job)
-            if effective and not effective["failed_records"] and effective.get("_verified_retry_ids"):
-                tail_row = lookup_material_job(effective["_verified_retry_ids"][-1])
-                if tail_row is not None:
-                    if tail_row["created_by"] != row["created_by"]:
-                        raise ValueError("retry_identity_owner_mismatch")
-                    return {**_row_to_batch_job(dict(tail_row)), "idempotency_reused": True}
-            if effective and (effective.get("_interrupted_retry_id") or effective.get("_verified_retry_ids")) and effective["failed_records"]:
-                # 自动补跑可能只恢复了可自动重试的子集。手动按根任务剩余失败重建范围，
-                # 仍使用末次尝试的确定性后继 ID，重复请求只会取回同一后继。
-                row = lookup_material_job(effective.get("_interrupted_retry_id") or effective["_verified_retry_ids"][-1])
-                tail = _safe_json_loads(row["filters_json"], {})
-                if qc_dispatch_mode_from_filters(tail) != qc_dispatch_mode_from_filters(current["filters"]):
-                    raise ValueError("retry_dispatch_mismatch")
-                continuation = tail["retry_lineage"]
-                source_attempt = tail.get(LX0609_ATTEMPT_FILTER_KEY) or ""
-                retry_scope_result = build_failed_rule_retry_scope(effective)
-                if not retry_scope_result:
-                    raise ValueError("retry_result_scope_mismatch")
-                retry_scope_result[0]["attempt"] = continuation["attempt"] + 1
-        material_job_id = resolve_material_job_id(row, lookup_material_job)
-        source_id = str(row["id"])
-        source_hash = hashlib.sha256(str(row["filters_json"]).encode("utf-8")).hexdigest()
-        # 同一个源尝试只能派生一个后继；再次重试应针对返回的新任务。
-        new_id = retry_successor_id(row)
-        existing = session.execute(select(self._batch_job_table).where(
-            self._batch_job_table.c.id == new_id)).mappings().first()
-        if existing:
-            if existing["created_by"] != row["created_by"]:
-                raise ValueError("retry_identity_owner_mismatch")
-            return {**_row_to_batch_job(dict(existing)), "idempotency_reused": True}
-        filters = dict(current["filters"])
-        previous = continuation or filters.get("retry_lineage") or {}
-        lineage = {
-            "schema_version": "qc-retry-lineage-v1",
-            "source_job_id": source_id,
-            "root_job_id": previous.get("root_job_id") or source_id,
-            "material_job_id": material_job_id,
-            "source_attempt": source_attempt,
-            "source_filters_sha256": source_hash,
-            "attempt": max(0, _to_int(previous.get("attempt"))) + 1,
-            "trigger": "automatic" if automatic else "manual",
-        }
-        if continuation:
-            lineage["scope_job_id"] = current["id"]
-        filters["retry_lineage"] = lineage
-        filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
-        filters.pop(LX0609_LEASE_FILTER_KEY, None)
-        filters.pop("parent_job_id", None)
-        # 重试不是新的每日计划回执，也不继承旧聚合/范围哈希。
-        filters.pop("daily_schedule", None)
-        filters.pop("execution_scope_hash", None)
-        filters.pop("deduplicated", None)
-        if task_runtime_snapshot is not None:
-            filters[LX0609_TASK_RUNTIME_FILTER_KEY] = task_runtime_snapshot
-        if retry_scope_result is not None:
-            retry_scope, _ = retry_scope_result
-            if not set(retry_scope["rule_ids"]).issubset(filters["scoped_customer_rule_ids"]):
-                raise ValueError("失败规则超出原任务冻结范围，请新建质控任务")
-            filters[FAILED_RULE_RETRY_FILTER_KEY] = retry_scope
-            filters.pop(UNPROCESSED_RECORD_RETRY_FILTER_KEY, None)
-            filters.pop("result_record_refs", None)
-            filters["record_refs"] = retry_scope["record_refs"]
-            filters["rule_ids"] = retry_scope["rule_ids"]
-            filters["selected_rule_ids"] = retry_scope["rule_ids"]
-            filters["record_rule_map"] = retry_scope["record_rule_map"]
-            filters["scoped_customer_rule_ids"] = retry_scope["rule_ids"]
-            filters["paused_customer_rule_ids"] = []
-            filters["gate_only_customer_rule_ids"] = []
-        elif unprocessed_scope is not None:
-            filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
-            filters[UNPROCESSED_RECORD_RETRY_FILTER_KEY] = unprocessed_scope
-            # 执行范围严格限定为待补跑病例（record_refs / record_ids_json），
-            # 可查询结果范围单独登记在 result_record_refs，避免扩大执行范围导致重跑已保存病例。
-            filters["record_refs"] = unprocessed_scope["record_refs"]
-            filters["result_record_refs"] = unprocessed_scope["original_record_refs"]
-        else:
-            if (current["filters"].get("retry_lineage") or continuation) and current["filters"].get(FAILED_RULE_RETRY_FILTER_KEY):
-                raise ValueError("retry_result_scope_mismatch")
-            filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
-            filters.pop(UNPROCESSED_RECORD_RETRY_FILTER_KEY, None)
-            filters.pop("result_record_refs", None)
-        refs = normalize_case_refs(filters.get("record_refs") or [])
-        if not refs:
-            raise ValueError("重试任务缺少原始病历三坐标，请新建质控任务")
-        from .luxian_0609.phase_scope import get_luxian_0609_phase_scope
-        prior_paused_ids = {
-            str(item or "").strip().upper()
-            for item in list(filters.get("paused_customer_rule_ids") or [])
-            if str(item or "").strip()
-        }
-        prior_paused_reasons = normalize_luxian_0609_paused_rule_reasons(
-            filters.get(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY)
-        )
-        executable_rule_ids = {
-            str(item or "").strip().upper()
-            for item in list(filters.get("rule_ids") or [])
-            if str(item or "").strip()
-        }
-        paused_ids = []
-        for rule_id in filters["scoped_customer_rule_ids"]:
-            phase = get_luxian_0609_phase_scope(rule_id)
-            if phase is None:
-                raise ValueError("重试规则范围无法恢复，请新建质控任务")
-            normalized_rule_id = str(rule_id or "").strip().upper()
-            if phase.phase_status == "pending_definition" or (
-                retry_scope_result is None
-                and normalized_rule_id in prior_paused_ids
-                and normalized_rule_id not in executable_rule_ids
-            ):
-                paused_ids.append(rule_id)
-        if retry_scope_result is not None and len(paused_ids) == len(filters["scoped_customer_rule_ids"]):
-            raise ValueError("retry_rule_scope_paused：失败规则当前已暂停，请按当前可执行范围新建任务")
-        # 保留交付范围，暂停项由当前执行器交付“未启用”，不能借旧冻结范围执行。
-        filters["paused_customer_rule_ids"] = paused_ids
-        frozen_paused_reasons = freeze_luxian_0609_paused_rule_reasons(
-            paused_ids,
-            existing_reasons=prior_paused_reasons,
-        )
-        if frozen_paused_reasons:
-            filters[PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY] = frozen_paused_reasons
-        else:
-            filters.pop(PAUSED_CUSTOMER_RULE_REASONS_FILTER_KEY, None)
-        now = _now_utc()
-        rule_count = len(filters["scoped_customer_rule_ids"])
-        summary = {"rule_count": rule_count, "total_records": len(refs),
-                   "retry_status": "queued", "retry_attempt": lineage["attempt"],
-                   "retry_trigger": lineage["trigger"],
-                   "progress": {"step_key": "queued", "rule_index": 0,
-                                "rule_count": rule_count, "processed_records": 0, "total_records": len(refs)},
-                   "updated_at": now.isoformat()}
-        auto_plan = (current.get("summary") or {}).get("automatic_failed_rule_retry")
-        if automatic and isinstance(auto_plan, dict):
-            summary["automatic_failed_rule_retry"] = {**auto_plan, "status": "queued", "queued_at": now.isoformat()}
-        if unprocessed_scope is not None:
-            summary["unprocessed_record_retry"] = {
-                "status": "queued",
-                "attempt": unprocessed_scope["attempt"],
-                "max_attempts": unprocessed_scope["max_attempts"],
-                "preserved_count": unprocessed_scope["preserved_count"],
-                "remaining_count": unprocessed_scope["remaining_count"],
-                "queued_at": now.isoformat(),
-            }
-        payload = dict(row)
-        payload.update(id=new_id, filters_json=_safe_json_dumps(filters), status="queued",
-                       record_ids_json=_safe_json_dumps([ref.visit_id for ref in refs]),
-                       summary_json=_safe_json_dumps(summary), items_json=None, failed_records_json=None,
-                       error_message=None, created_at=now, updated_at=now, started_at=None, finished_at=None,
-                       total_records=len(refs), success_count=0, failed_count=0, issue_records=0,
-                       compliant_records=0, total_tokens=0, total_processing_time=0.0,
-                       job_kind="leaf", parent_job_id=None, child_job_ids_json="[]", child_summary_json="{}")
-        try:
-            session.execute(self._batch_job_table.insert().values(**payload))
-        except sa.exc.IntegrityError:
-            # SQLite无行锁；唯一主键同样裁决并发创建，失败事务不得留下半个attempt。
-            session.rollback()
-            winner = session.execute(select(self._batch_job_table).where(and_(
-                self._batch_job_table.c.id == new_id,
-                self._batch_job_table.c.created_by == row["created_by"],
-            ))).mappings().first()
-            if winner is None:
-                raise
-            return {**_row_to_batch_job(dict(winner)), "idempotency_reused": True}
-        if qc_dispatch_mode_from_filters(filters) == "rabbitmq":
-            self._qc_dispatch.assert_ready(session)
-            self._qc_dispatch.add_dispatch(session, job_id=new_id, mode="rabbitmq", enqueue_leaf=True,
-                                           available_at=_now_utc_aware() + timedelta(seconds=retry_delay_seconds))
-            source_dispatch = self._qc_dispatch.get_dispatch(source_id, session=session)
-            self._qc_dispatch.link_retry_successor(
-                session, source_job_id=source_id, source_generation=source_dispatch.generation,
-                successor_job_id=new_id, automatic=automatic,
-            )
-        session.commit()
-        return _row_to_batch_job(payload)
-
-    def retry_batch_job(
-        self,
-        *,
-        job_id: str,
-        created_by: Optional[str] = None,
-        automatic: bool = False,
-        expected_attempt_filters_json: str | None = None,
-        retry_delay_seconds: float = 0.0,
-        task_runtime_snapshot: Optional[Dict[str, Any]] = None,
-    ) -> Optional[Dict[str, Any]]:
-        if retry_delay_seconds < 0:
-            raise ValueError("retry_delay_seconds must not be negative")
-        session = _session()
-        try:
-            owner_clauses = (
-                [self._batch_job_table.c.created_by == created_by]
-                if created_by is not None
-                else []
-            )
-            row = session.execute(
-                select(self._batch_job_table).where(
-                    and_(self._batch_job_table.c.id == job_id, *owner_clauses)
-                ).with_for_update()
-            ).mappings().first()
-            if not row:
-                return None
-            raw_filters = _safe_json_loads(row.get("filters_json"), None)
-            if not isinstance(raw_filters, dict):
-                raise ValueError("任务调度身份不可读，禁止按legacy重试")
-            persisted_mode = qc_dispatch_mode_from_filters(raw_filters)
-            if persisted_mode == "rabbitmq" and (
-                raw_filters.get("rule_set_key") != LUXIAN_0609_RULE_SET_KEY
-            ):
-                raise ValueError("MQ任务缺少正式LX0609规则集身份")
-            if (
-                DISPATCH_FILTER_KEY not in raw_filters
-                and self._qc_dispatch.schema_is_available(session=session)
-            ):
-                linked_dispatch = self._qc_dispatch.get_dispatch(job_id, session=session)
-                if linked_dispatch is not None:
-                    raise ValueError("MQ任务持久调度身份损坏，禁止回退legacy重试")
-            current = _row_to_batch_job({**row, "filters_json": raw_filters})
-            formal_0609 = (current.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
-            if formal_0609 and created_by is not None:
-                from .saved_result_access import require_retry_record_institutes
-                require_retry_record_institutes(created_by, current["filters"].get("record_refs"))
-            dispatch_record = None
-            if persisted_mode == "rabbitmq":
-                dispatch_record = self._qc_dispatch.get_dispatch(job_id, session=session)
-                if dispatch_record is None:
-                    raise RuntimeError("MQ任务缺少持久调度身份")
-            original_filters_json = row.get("filters_json")
-            if current.get("status") not in {"canceled", "completed", "failed"}:
-                return None
-            if automatic and (formal_0609 or expected_attempt_filters_json is not None) and original_filters_json != expected_attempt_filters_json:
-                return None
-            if formal_0609:
-                current["filters"]["scoped_customer_rule_ids"] = frozen_luxian_0609_delivery_scope(current["filters"])
-            parent_job_id = _safe_text(current.get("parent_job_id"))
-            rule_count = int(current.get("rule_count") or 1)
-            total_records = int(current.get("total_records") or 0)
-            now = _now_utc()
-            if automatic and formal_0609:
-                from .qc_execution_errors import task_error_blocks_automatic_retry
-                # 行锁内复核；已登记的恢复意图不能覆盖后保存的任务级拒绝。
-                if task_error_blocks_automatic_retry(current.get("summary")):
-                    return None
-            unprocessed_scope: Optional[Dict[str, Any]] = None
-            if formal_0609:
-                unprocessed_budget = (
-                    dispatch_record.failure_budget if dispatch_record is not None else None
-                )
-                if is_unprocessed_record_retry_budget_exhausted(
-                    current, max_attempts=unprocessed_budget
-                ):
-                    if automatic:
-                        existing_summary = dict(current.get("summary") or {})
-                        existing_summary["unprocessed_record_retry"] = {
-                            "status": "exhausted",
-                            "reason_code": "retry_budget_exhausted",
-                            "updated_at": now.isoformat(),
-                        }
-                        session.execute(
-                            update(self._batch_job_table)
-                            .where(and_(
-                                self._batch_job_table.c.id == job_id,
-                                self._batch_job_table.c.status == "failed",
-                                self._batch_job_table.c.filters_json == original_filters_json,
-                            ))
-                            .values(
-                                summary_json=_safe_json_dumps(existing_summary),
-                                updated_at=now,
-                            )
-                        )
-                        session.commit()
-                        return None
-                else:
-                    candidate_unprocessed = build_unprocessed_record_retry_scope(
-                        current, max_attempts=unprocessed_budget
-                    )
-                    if candidate_unprocessed is not None:
-                        if not automatic:
-                            unprocessed_scope = candidate_unprocessed
-                        elif dispatch_record is not None:
-                            if (
-                                dispatch_record.status == "failed"
-                                and dispatch_record.recovery_kind == "unprocessed_records"
-                                and dispatch_record.recovery_registered_at is not None
-                                and 0 <= dispatch_record.failure_count < dispatch_record.failure_budget
-                            ):
-                                unprocessed_scope = candidate_unprocessed
-                        elif (
-                            current.get("status") == "failed"
-                            and bool((current.get("summary") or {}).get("stale_attempt"))
-                        ):
-                            unprocessed_scope = candidate_unprocessed
-            retry_scope_result = (
-                None
-                if unprocessed_scope is not None
-                else build_failed_rule_retry_scope(current, automatic_only=automatic)
-            )
-            if automatic and formal_0609 and retry_scope_result is None and unprocessed_scope is None:
-                # 仅持久恢复 owner 已登记的空产出 MQ 失败可自动完整重试。
-                # 请求 filters 不提供恢复权限；任务行锁与原始 attempt CAS 仍在上方裁决。
-                summary = current.get("summary") or {}
-                bounded_unstarted = (
-                    dispatch_record is not None
-                    and dispatch_record.status == "failed"
-                    and dispatch_record.recovery_kind == "unstarted"
-                    and dispatch_record.recovery_reason_code == "no_saved_results_after_stale_attempt"
-                    and dispatch_record.recovery_registered_at is not None
-                    and 0 <= dispatch_record.failure_count < dispatch_record.failure_budget
-                    and current.get("status") == "failed"
-                    and str(current.get("job_kind") or "").lower() != "parent"
-                    and not current.get("items")
-                    and not current.get("failed_records")
-                    and not current.get("rule_results")
-                    and not summary.get("rule_results")
-                    and int(current.get("success_count") or 0) == 0
-                    and int(summary.get("completed_rule_count") or 0) == 0
-                )
-                if not bounded_unstarted:
-                    return None
-                # 与新身份创建共用事务，直接查原信封，不能只凭 items_json 为空放行。
-                envelope = self._record_result_envelope_table
-                saved_envelope = session.execute(select(envelope.c.id).where(or_(
-                    envelope.c.job_id == job_id,
-                    envelope.c.root_job_id == (parent_job_id or job_id),
-                )).limit(1)).first()
-                if saved_envelope is not None:
-                    return None
-            if formal_0609:
-                if automatic and str(current.get("job_kind") or "").lower() == "parent":
-                    return None
-                return self._create_retry_attempt(
-                    session, row=row, current=current, retry_scope_result=retry_scope_result,
-                    source_attempt=raw_filters.get(LX0609_ATTEMPT_FILTER_KEY) or "",
-                    unprocessed_scope=unprocessed_scope,
-                    automatic=automatic, retry_delay_seconds=retry_delay_seconds,
-                    task_runtime_snapshot=task_runtime_snapshot,
-                )
-
-            # 仅历史任务进入原地重试，正式 0609 不可在此清空或改写原轮次。
-            is_parent = str(current.get("job_kind") or "").strip().lower() == "parent"
-
-            def child_scope():
-                child_ids = [
-                    str(item or "").strip()
-                    for item in list(current.get("child_job_ids") or [])
-                    if str(item or "").strip()
-                ]
-                child_where = self._batch_job_table.c.parent_job_id == job_id
-                if child_ids:
-                    child_where = or_(child_where, self._batch_job_table.c.id.in_(child_ids))
-                return and_(child_where, *owner_clauses)
-
-            current_filters = dict(current.get("filters") or {})
-            current_filters.pop(LX0609_ATTEMPT_FILTER_KEY, None)
-            if retry_scope_result is not None:
-                if current_filters.get("rule_set_key") != "luxian_0916_qc_v1":
-                    # 原地补跑也须换代。排队期间即拒绝上一轮无领取凭据的迟到写入。
-                    current_filters[LX0609_ATTEMPT_FILTER_KEY] = uuid.uuid4().hex
-                retry_scope, normalized_failures = retry_scope_result
-                current_filters[FAILED_RULE_RETRY_FILTER_KEY] = retry_scope
-                current_summary = dict(current.get("summary") or {})
-                automatic_retry_plan = current_summary.get("automatic_failed_rule_retry")
-                if (
-                    automatic
-                    and isinstance(automatic_retry_plan, dict)
-                    and automatic_retry_plan.get("should_retry") is True
-                    and _safe_text(automatic_retry_plan.get("status")).lower() == "planned"
-                ):
-                    automatic_retry_plan = {
-                        **automatic_retry_plan,
-                        "status": "queued",
-                        "queued_at": now.isoformat(),
-                    }
-                retry_rule_count = len(retry_scope["rule_ids"])
-                retry_record_count = len(retry_scope["record_refs"])
-                reset_values = dict(
-                    status="queued",
-                    filters_json=_safe_json_dumps(current_filters),
-                    summary_json=_safe_json_dumps(
-                        {
-                            **current_summary,
-                            "retry_status": "queued",
-                            "retry_trigger": "automatic" if automatic else "manual",
-                            **(
-                                {"automatic_failed_rule_retry": automatic_retry_plan}
-                                if automatic and isinstance(automatic_retry_plan, dict)
-                                else {}
-                            ),
-                            "retry_attempt": retry_scope["attempt"],
-                            "retry_pending_count": retry_scope["pending_count"],
-                            "progress": {
-                                "step_key": "queued",
-                                "rule_index": 0,
-                                "rule_count": retry_rule_count,
-                                "processed_records": 0,
-                                "total_records": retry_record_count,
-                            },
-                            "updated_at": now.isoformat(),
-                        }
-                    ),
-                    failed_records_json=_safe_json_dumps(normalized_failures),
-                    error_message=None,
-                    started_at=None,
-                    finished_at=None,
-                    updated_at=now,
-                )
-            else:
-                current_filters.pop(FAILED_RULE_RETRY_FILTER_KEY, None)
-                reset_values = dict(
-                    status="queued",
-                    filters_json=_safe_json_dumps(current_filters),
-                    summary_json=_safe_json_dumps(
-                        {
-                            "rule_count": max(1, rule_count),
-                            "progress": {
-                                "step_key": "queued",
-                                "rule_index": 0,
-                                "rule_count": max(1, rule_count),
-                                "processed_records": 0,
-                                "total_records": total_records,
-                            },
-                            "updated_at": now.isoformat(),
-                        }
-                    ),
-                    items_json=None,
-                    failed_records_json=None,
-                    error_message=None,
-                    started_at=None,
-                    finished_at=None,
-                    updated_at=now,
-                    success_count=0,
-                    failed_count=0,
-                    issue_records=0,
-                    compliant_records=0,
-                    total_tokens=0,
-                    total_processing_time=0.0,
-                )
-            retry_update = session.execute(
-                update(self._batch_job_table)
-                .where(
-                    and_(
-                        self._batch_job_table.c.id == job_id,
-                        *owner_clauses,
-                        self._batch_job_table.c.status == current.get("status"),
-                    )
-                )
-                .values(**reset_values)
-            )
-            if getattr(retry_update, "rowcount", 0) != 1:
-                session.rollback()
-                return None
-            # 子任务单独重试也会废弃父聚合的旧读取快照；与父刷新争用同一父行。
-            if is_parent:
-                child_reset = {key: value for key, value in reset_values.items() if key != "filters_json"}
-                child_rows = session.execute(
-                    select(self._batch_job_table.c.id, self._batch_job_table.c.status).where(child_scope())
-                ).mappings().all()
-                for child_row in child_rows:
-                    if child_row["status"] not in {"canceled", "completed", "failed"}:
-                        session.rollback()
-                        return None
-                    child_update = session.execute(
-                        update(self._batch_job_table)
-                        .where(and_(
-                            self._batch_job_table.c.id == child_row["id"],
-                            self._batch_job_table.c.status == child_row["status"],
-                        ))
-                        .values(**child_reset)
-                    )
-                    if getattr(child_update, "rowcount", 0) != 1:
-                        session.rollback()
-                        return None
-            session.commit()
-            self.refresh_parent_batch_job(parent_job_id=parent_job_id)
-            return self.get_batch_job(job_id=job_id, created_by=created_by)
-        finally:
-            session.close()
-
     def get_child_batch_jobs(self, *, parent_job_id: str, created_by: Optional[str] = None) -> List[Dict[str, Any]]:
         session = _session()
         try:
@@ -7328,19 +6931,6 @@ class CustomQCWorkspaceService:
             current_summary = _safe_json_loads(row.get("summary_json"), {})
             if not isinstance(current_summary, dict):
                 current_summary = {}
-            automatic_retry_plan = current_summary.get("automatic_failed_rule_retry")
-            if (
-                isinstance(automatic_retry_plan, dict)
-                and automatic_retry_plan.get("should_retry") is True
-                and _safe_text(automatic_retry_plan.get("status")).lower() == "queued"
-            ):
-                current_summary = {
-                    **current_summary,
-                    "automatic_failed_rule_retry": {
-                        **automatic_retry_plan,
-                        "status": "running",
-                    },
-                }
             progress_value = current_summary.get("progress")
             if not isinstance(progress_value, dict):
                 progress_value = {}
@@ -7397,71 +6987,7 @@ class CustomQCWorkspaceService:
                 session.rollback()
                 return False
             session.commit()
-            return next_filters_json if formal_0609 or (
-                LX0609_ATTEMPT_FILTER_KEY in current_filters and FAILED_RULE_RETRY_FILTER_KEY in current_filters
-            ) else True
-        finally:
-            session.close()
-
-    def mark_failed_rule_auto_retry_enqueue_failed(
-        self,
-        *,
-        job_id: str,
-        expected_attempt_filters_json: str,
-    ) -> bool:
-        """CAS 撤销未真正入队的自动补跑计划，不改动既有结果和尝试范围。"""
-
-        session = _session()
-        try:
-            row = session.execute(
-                select(
-                    self._batch_job_table.c.status,
-                    self._batch_job_table.c.filters_json,
-                    self._batch_job_table.c.summary_json,
-                ).where(self._batch_job_table.c.id == job_id)
-            ).mappings().first()
-            if (
-                row is None
-                or _safe_text(row.get("status")).lower() != "failed"
-                or row.get("filters_json") != expected_attempt_filters_json
-            ):
-                return False
-            summary = _safe_json_loads(row.get("summary_json"), {})
-            if not isinstance(summary, dict):
-                return False
-            retry_plan = summary.get("automatic_failed_rule_retry")
-            if (
-                not isinstance(retry_plan, dict)
-                or retry_plan.get("should_retry") is not True
-                or _safe_text(retry_plan.get("status")).lower() != "planned"
-            ):
-                return False
-            now = _now_utc()
-            updated_summary = {
-                **summary,
-                "automatic_failed_rule_retry": {
-                    **retry_plan,
-                    "status": "enqueue_failed",
-                    "should_retry": False,
-                    "reason_code": "retry_enqueue_failed",
-                },
-                "updated_at": now.isoformat(),
-            }
-            changed = session.execute(
-                update(self._batch_job_table)
-                .where(and_(
-                    self._batch_job_table.c.id == job_id,
-                    self._batch_job_table.c.status == "failed",
-                    self._batch_job_table.c.filters_json == expected_attempt_filters_json,
-                    self._batch_job_table.c.summary_json == row.get("summary_json"),
-                ))
-                .values(summary_json=_safe_json_dumps(updated_summary), updated_at=now)
-            )
-            if getattr(changed, "rowcount", 0) != 1:
-                session.rollback()
-                return False
-            session.commit()
-            return True
+            return next_filters_json if formal_0609 else True
         finally:
             session.close()
 
@@ -7705,6 +7231,26 @@ class CustomQCWorkspaceService:
         finally:
             session.close()
 
+    @staticmethod
+    def _validate_single_run_unique_rule_results(items: Sequence[Any]) -> None:
+        """单次独立执行写时守卫：同一病例同一规则严禁存在重复或冲突条目。"""
+        seen: set[tuple[str, str, str, str]] = set()
+        for entry in items:
+            if not isinstance(entry, Mapping):
+                continue
+            ref = CaseRef.from_mapping(entry)
+            rule_id = _safe_text(
+                entry.get("customer_rule_id")
+                or entry.get("rule_id")
+                or entry.get("rule_code")
+            ).upper()
+            if not all(ref) or not rule_id:
+                continue
+            pair = (*ref, rule_id)
+            if pair in seen:
+                raise ValueError(f"duplicate_rule_result_in_single_run:{rule_id}")
+            seen.add(pair)
+
     @timed("final_save")
     def complete_batch_job(
         self,
@@ -7715,34 +7261,20 @@ class CustomQCWorkspaceService:
         failed_records: List[Dict[str, Any]],
         persist_record_envelopes: bool = True,
         attempt_filters_json: str | None = None,
-        recovery_baseline: Dict[str, Any] | None = None,
-        merged_record_refs: Optional[Sequence[CaseRef]] = None,
         error_message: Optional[str] = None,
     ) -> bool | None:
         session = _session()
         try:
             table = self._batch_job_table
-            # 离线恢复需要比对旧载荷。正常完成只读取交付和通知所需的身份字段。
             columns = table.c
-            statement = select(table) if recovery_baseline is not None else select(
+            statement = select(
                 columns.id, columns.created_by, columns.parent_job_id, columns.filters_json,
                 columns.rule_code, columns.scene, columns.draft_id, columns.started_at,
                 columns.job_kind, columns.rule_name,
-            )
-            statement = statement.where(columns.id == job_id)
-            if recovery_baseline is not None:
-                statement = statement.with_for_update()
+            ).where(columns.id == job_id)
             row = session.execute(statement).mappings().first()
             if not row:
                 return
-            recovery_refs = None
-            if recovery_baseline is not None:
-                from .qc_workspace.offline_failure_recovery import validate_recovery_merge
-                # 在原任务锁内复核备份基线，避免覆盖并发恢复、取消或新一轮任务。
-                for field in ("id", "created_by", "status", "filters_json", "items_json", "failed_records_json", "summary_json", "updated_at"):
-                    if row.get(field) != recovery_baseline.get(field):
-                        raise ValueError("recovery_baseline_changed")
-                recovery_refs = validate_recovery_merge(recovery_baseline, items=items, failures=failed_records)
             parent_job_id = _safe_text(row.get("parent_job_id"))
             now = _now_utc()
             execution_failed = summary.get("execution_status") in {"partial_failed", "failed"}
@@ -7751,6 +7283,8 @@ class CustomQCWorkspaceService:
             filters = _safe_json_loads(row.get("filters_json"), {})
             filters = filters if isinstance(filters, dict) else {}
             rule_set_key = _safe_text(filters.get("rule_set_key"))
+            if rule_set_key == LUXIAN_0609_RULE_SET_KEY:
+                self._validate_single_run_unique_rule_results(items)
             if rule_set_key == LUXIAN_0916_RULE_SET_KEY:
                 configured_rule_ids = filters.get("rule_ids")
                 expected_rule_ids = (
@@ -7804,17 +7338,9 @@ class CustomQCWorkspaceService:
             )
             if error_message is not None:
                 completion_values["error_message"] = _safe_text(error_message)
-            if merged_record_refs is not None:
-                completion_values["record_ids_json"] = _safe_json_dumps(
-                    [ref.visit_id for ref in merged_record_refs]
-                )
             completion_update = session.execute(
                 update(self._batch_job_table)
-                .where(and_(
-                    self._batch_job_table.c.id == job_id,
-                    self._batch_job_table.c.status == "failed",
-                    self._batch_job_table.c.filters_json == row.get("filters_json"),
-                ) if recovery_refs is not None else _batch_job_write_scope(
+                .where(_batch_job_write_scope(
                     self._batch_job_table, job_id=job_id, attempt_filters_json=attempt_filters_json,
                     observed_filters_json=row.get("filters_json"), observed_filters=filters,
                 ))
@@ -7834,12 +7360,7 @@ class CustomQCWorkspaceService:
                 to_status=final_status,
                 from_statuses=("queued", "running", "failed"),
             )
-            # 原始 0609 叶子根任务没有父任务刷新兜底：本次尝试的正式结果必须整体替换
-            # 该 root 的旧 Canonical，否则上一代已交付、本次未交付（含本次零交付）的病历
-            # 仍会被读取为当前交付。父任务 root 的整体替换由 refresh_parent_batch_job
-            # 负责，子任务保持逐病例写入，其它规则集不变；即使调用方本次不写
-            # Canonical（persist_record_envelopes=False）也不得留下上一代正式结果。
-            if rule_set_key == LUXIAN_0609_RULE_SET_KEY and not parent_job_id and recovery_refs is None:
+            if rule_set_key == LUXIAN_0609_RULE_SET_KEY and not parent_job_id:
                 session.execute(
                     self._record_result_envelope_table.delete().where(and_(
                         self._record_result_envelope_table.c.root_job_id == job_id,
@@ -7850,33 +7371,16 @@ class CustomQCWorkspaceService:
             envelope_items: Sequence[Dict[str, Any]] = (
                 items if persist_record_envelopes and not execution_failed else ()
             )
-            envelope_record_refs: Optional[Sequence[CaseRef]] = (
-                list(merged_record_refs) if merged_record_refs is not None else None
-            )
+            envelope_record_refs: Optional[Sequence[CaseRef]] = None
             if execution_failed and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
                 envelope_items, envelope_record_refs = _complete_records(filters, items, failed_records)
-            if recovery_refs is not None:
-                # 只为本次补齐且已完整交付的病历写信封；其他成功病历的信封原行不动。
-                envelope_items = [item for item in envelope_items if tuple(str(item.get(key) or "") for key in ("institute_id", "patient_id", "visit_id")) in recovery_refs]
-                envelope_record_refs = list(dict.fromkeys(CaseRef.from_mapping(item) for item in envelope_items))
-            scoped_retry = (filters.get("retry_lineage") and filters.get(FAILED_RULE_RETRY_FILTER_KEY)
-                            and rule_set_key == LUXIAN_0609_RULE_SET_KEY)
             diagnostic_receipts = ()
-            recovered_promoted = False
-            if scoped_retry and (items or failed_records):
-                recovered_receipts = self._deliver_recovered(
-                    session, job_id=job_id, filters=filters, now=now,
-                )
-                recovered_promoted = recovered_receipts is not None
-                diagnostic_receipts = recovered_receipts or ()
             if envelope_items:
-                # 子集信封只供该尝试的历史详情/导出；整例交付与通知只认上面的根信封。
                 diagnostic_receipts += self._write_record_result_envelopes(
                     session, job_row={**row, "filters_json": filters}, items=envelope_items,
                     expected_record_refs=envelope_record_refs, now=now,
                 )
-                if not scoped_retry:
-                    self._notify_saved_result(session, job_row=dict(row), now=now)
+                self._notify_saved_result(session, job_row=dict(row), now=now)
             if not is_sample_validation_batch_job(filters):
                 try:
                     nested = (
@@ -7885,19 +7389,10 @@ class CustomQCWorkspaceService:
                         else None
                     )
                     try:
-                        lineage_root_id = (
-                            _safe_text(
-                                (filters.get("retry_lineage") or {}).get("root_job_id")
-                                if isinstance(filters.get("retry_lineage"), dict)
-                                else ""
-                            )
-                            if (not scoped_retry or recovered_promoted)
-                            else ""
-                        )
                         sync_job_evaluation_items_if_ready(
                             session,
                             job_id=job_id,
-                            root_job_id=lineage_root_id or parent_job_id or job_id,
+                            root_job_id=parent_job_id or job_id,
                             scene=_safe_text(row.get("scene"), "final"),
                             rule_set_key=rule_set_key,
                             rule_set_version=_safe_text(
@@ -7906,6 +7401,7 @@ class CustomQCWorkspaceService:
                             ),
                             fallback_rule_code=_safe_text(row.get("rule_code")),
                             items=items,
+                            failed_records=failed_records,
                             evaluated_at=now,
                         )
                         if nested is not None:

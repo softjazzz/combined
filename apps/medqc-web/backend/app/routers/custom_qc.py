@@ -1936,42 +1936,6 @@ async def cancel_workspace_batch_job(
     )
 
 
-@router.post("/workspace/batch-jobs/{job_id}/retry")
-async def retry_workspace_batch_job(
-    request: Request,
-    job_id: str,
-    background_tasks: BackgroundTasks,
-    current_user: Dict[str, Any] = Depends(require_product_activation),
-    workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
-):
-    _reject_restricted_demo_account(current_user, "演示账号禁止重试批量质控任务")
-    existing = await run_in_threadpool(
-        workspace.get_batch_job,
-        job_id=job_id,
-        created_by=_current_user_id(current_user),
-    )
-    if not existing:
-        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-    if _wrong_workspace_batch_owner(existing):
-        raise HTTPException(status_code=409, detail="该任务须从四川规则任务入口重试，或规则集身份缺失")
-    institute_scope = await _resolve_workspace_institute_scope(current_user)
-    if not _workspace_job_belongs_to_institute_scope(existing, institute_scope):
-        raise HTTPException(status_code=403, detail="无权重试其他机构批量任务")
-    job = await run_in_threadpool(
-        workspace.retry_batch_job,
-        job_id=job_id,
-        created_by=_current_user_id(current_user),
-    )
-    if not job:
-        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-    background_tasks.add_task(_run_workspace_batch_job, job_id)
-    return success_response(
-        data=job,
-        message="批量任务已重新入队",
-        trace_id=get_trace_id(request),
-    )
-
-
 @router.get("/workspace/batch-jobs/{job_id}/export")
 async def export_workspace_batch_job(
     job_id: str,
