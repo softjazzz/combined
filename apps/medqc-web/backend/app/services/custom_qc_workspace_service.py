@@ -2786,8 +2786,13 @@ class CustomQCWorkspaceService:
 
         try:
             current = resolve_current(session, self._batch_job_table, row, decode=_row_to_batch_job)
-        except (KeyError, TypeError, ValueError, SafeExecutionError):
-            raise ValueError("saved_partial_retry_invalid") from None
+        except (KeyError, TypeError, ValueError, SafeExecutionError) as exc:
+            logging.getLogger(__name__).warning(
+                "单病历部分结果读取遇到失信补跑链，降级保留原尝试: job_id=%s error_type=%s",
+                row.get("id"),
+                type(exc).__name__,
+            )
+            return SavedPartialRecordBatch.from_row(row)
         if current is None:
             return SavedPartialRecordBatch.from_row(row)
         return SavedPartialRecordBatch.from_job(current)
@@ -2807,6 +2812,7 @@ class CustomQCWorkspaceService:
                     row,
                     decode=_row_to_batch_job,
                     prefetched=prefetched,
+                    include_rule_results=include_items,
                 )
             except (KeyError, ValueError, TypeError, SafeExecutionError) as exc:
                 reason_code = (
@@ -3927,6 +3933,31 @@ class CustomQCWorkspaceService:
             for row in root_rows
         }
 
+    def resolve_effective_batch_job_lineage(
+        self, session: Session, job_id: str
+    ) -> tuple[str, Optional[tuple[str, ...]]]:
+        """返回单个根任务的当前有效状态及已核验的合法派生链 job_id 集合（供分析等旁路共用）。"""
+        jid = _safe_text(job_id)
+        if not jid:
+            return "", None
+        table = self._batch_job_table
+        row = (
+            session.execute(select(table).where(table.c.id == jid))
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return "", None
+        raw_status = _safe_text(row.get("status")).lower()
+        if raw_status != "failed" or row.get("parent_job_id") or row.get("job_kind") == "parent":
+            return raw_status, None
+        current = self._current_delivery(session, row, include_items=False)
+        eff_status = _safe_text(current.get("status"), raw_status).lower()
+        verified_ids = current.get("_verified_retry_ids")
+        if verified_ids:
+            return eff_status, tuple(str(x) for x in verified_ids)
+        return eff_status, (jid,)
+
     def resolve_effective_batch_job_statuses(
         self, session: Session, job_ids: Sequence[str]
     ) -> Dict[str, str]:
@@ -3954,66 +3985,101 @@ class CustomQCWorkspaceService:
             resolved[jid] = _safe_text(job.get("status")).lower()
         return resolved
 
-    def _recovered_by_envelopes_expr(self):
-        table = self._batch_job_table
-        env = self._record_result_envelope_table
-        return and_(
-            table.c.status == "failed",
-            table.c.parent_job_id.is_(None),
-            table.c.job_kind != "parent",
-            table.c.total_records > 0,
-            sa.exists(
-                select(env.c.job_id)
-                .where(
-                    and_(
-                        env.c.job_id == table.c.id,
-                        env.c.root_job_id == table.c.id,
-                        env.c.result_count > 0,
-                    )
-                )
-                .group_by(env.c.job_id)
-                .having(func.count(env.c.id) >= table.c.total_records)
-            ),
+    @staticmethod
+    def _is_subset_retry_child_filters(filters: Any) -> bool:
+        """判定是否为独立失败规则补跑子尝试（历史审计直达可见，不与根任务重复计入主列表）。"""
+        if not isinstance(filters, Mapping):
+            return False
+        lineage = filters.get("retry_lineage")
+        return bool(
+            filters.get(FAILED_RULE_RETRY_FILTER_KEY)
+            and isinstance(lineage, Mapping)
+            and _safe_text(lineage.get("root_job_id"))
         )
 
-    def _filter_current_status(self, session, where, status):
-        """状态过滤先于分页。优先复用 067 根信封 SQL 索引判定已恢复根任务，避免逐根全库加载。"""
-        state = _safe_text(status).lower()
+    def _select_list_page_ids(
+        self,
+        session: Session,
+        where_clause: Any,
+        *,
+        status: Optional[str],
+        exclude_validation: bool,
+        include_children: bool,
+        offset: int,
+        page_size: int,
+        unpaged: bool = False,
+    ) -> tuple[List[str], int, Dict[str, Dict[str, Any]]]:
+        """任务列表与概览的唯一筛选分页入口：先按同一权威核验口径过滤，再分页。
+
+        消除第二套“仅看信封行数判完成”的逻辑；同步排除失败规则补跑子尝试的重复计数，
+        并仅对确实拥有后继链的失败根批量探查，杜绝逐根 N+1。
+        """
         table = self._batch_job_table
-        if state not in {"failed", "completed"}:
-            return and_(where, table.c.status == state) if state else where, {}
-        recovered_by_envelopes = self._recovered_by_envelopes_expr()
-        # 仅对尚未落根信封的历史失败根（如 #190 遗留库）探测后继键，零 items_json 预加载。
-        unenveloped_failed = session.execute(
-            select(
-                table.c.id,
-                table.c.filters_json,
-                table.c.status,
-                table.c.job_kind,
-                table.c.parent_job_id,
-            ).where(
-                and_(
-                    where,
-                    table.c.status == "failed",
-                    table.c.parent_job_id.is_(None),
-                    table.c.job_kind != "parent",
-                    ~recovered_by_envelopes,
+        candidates = (
+            session.execute(
+                select(
+                    table.c.id,
+                    table.c.status,
+                    table.c.job_kind,
+                    table.c.parent_job_id,
+                    table.c.filters_json,
                 )
+                .where(where_clause)
+                .order_by(desc(table.c.created_at))
             )
-        ).mappings().all()
-        overrides = self._recovered_rows(session, unenveloped_failed)
-        legacy_completed = [key for key, job in overrides.items() if job["status"] == "completed"]
-        recovered_expr = (
-            or_(recovered_by_envelopes, table.c.id.in_(legacy_completed))
-            if legacy_completed
-            else recovered_by_envelopes
+            .mappings()
+            .all()
         )
-        match = (
-            or_(table.c.status == "completed", recovered_expr)
-            if state == "completed"
-            else and_(table.c.status == "failed", ~recovered_expr)
-        )
-        return and_(where, match), overrides
+        visible: List[Any] = []
+        for row in candidates:
+            filters = _safe_json_loads(row.get("filters_json"), {}) or {}
+            if not include_children and self._is_subset_retry_child_filters(filters):
+                continue
+            if exclude_validation and is_sample_validation_batch_job(filters):
+                continue
+            visible.append(row)
+
+        state = _safe_text(status).lower()
+        overrides: Dict[str, Dict[str, Any]] = {}
+        if state in {"completed", "failed"}:
+            failed_roots = [
+                row
+                for row in visible
+                if _safe_text(row.get("status")).lower() == "failed"
+                and not row.get("parent_job_id")
+                and row.get("job_kind") != "parent"
+            ]
+            overrides = self._recovered_rows(session, failed_roots)
+            recovered_completed = {
+                jid for jid, job in overrides.items() if _safe_text(job.get("status")).lower() == "completed"
+            }
+            if state == "completed":
+                matched = [
+                    row
+                    for row in visible
+                    if _safe_text(row.get("status")).lower() == "completed"
+                    or row["id"] in recovered_completed
+                ]
+            else:
+                matched = [
+                    row
+                    for row in visible
+                    if _safe_text(row.get("status")).lower() == "failed"
+                    and row["id"] not in recovered_completed
+                ]
+            total = len(matched)
+            selected_rows = matched if unpaged else matched[offset : offset + page_size]
+            return [str(row["id"]) for row in selected_rows], total, overrides
+
+        if state:
+            matched = [row for row in visible if _safe_text(row.get("status")).lower() == state]
+        else:
+            matched = visible
+        total = len(matched)
+        selected_rows = matched if unpaged else matched[offset : offset + page_size]
+        if not state:
+            overrides = self._recovered_rows(session, selected_rows)
+        return [str(row["id"]) for row in selected_rows], total, overrides
 
     def list_batch_job_overviews(
         self,
@@ -4026,6 +4092,7 @@ class CustomQCWorkspaceService:
         created_end_date: Optional[str] = None,
         record_id: Optional[str] = None,
         exclude_validation: bool = False,
+        include_children: bool = False,
         page: int = 1,
         page_size: int = DEFAULT_BATCH_JOB_PAGE_SIZE,
     ) -> WorkspaceBatchJobListResult:
@@ -4045,6 +4112,7 @@ class CustomQCWorkspaceService:
             created_start_date=created_start_date,
             created_end_date=created_end_date,
             record_id=record_id,
+            include_children=include_children,
         )
         columns = (
             table.c.id,
@@ -4066,48 +4134,28 @@ class CustomQCWorkspaceService:
             table.c.issue_records,
             table.c.compliant_records,
         )
+        offset = max(page - 1, 0) * page_size
         session = _session()
         try:
-            where_clause, overrides = self._filter_current_status(session, where_clause, status)
-            if not exclude_validation:
-                total = int(
-                    session.execute(select(func.count()).select_from(table).where(where_clause)).scalar()
-                    or 0
-                )
-                rows = (
-                    session.execute(
-                        select(*columns)
-                        .where(where_clause)
-                        .order_by(desc(table.c.created_at))
-                        .offset(max(page - 1, 0) * page_size)
-                        .limit(page_size)
-                    )
-                    .mappings()
-                    .all()
-                )
-            else:
-                all_rows = (
-                    session.execute(
-                        select(*columns)
-                        .where(where_clause)
-                        .order_by(desc(table.c.created_at))
-                    )
-                    .mappings()
-                    .all()
-                )
-                filtered_rows = [
-                    raw_row
-                    for raw_row in all_rows
-                    if not is_sample_validation_batch_job(
-                        _safe_json_loads(raw_row.get("filters_json"), {})
-                    )
-                ]
-                total = len(filtered_rows)
-                offset = max(page - 1, 0) * page_size
-                rows = filtered_rows[offset : offset + page_size]
-            page_missing = [r for r in rows if r["id"] not in overrides]
-            if page_missing:
-                overrides = {**overrides, **self._recovered_rows(session, page_missing)}
+            selected_ids, total, overrides = self._select_list_page_ids(
+                session,
+                where_clause,
+                status=status,
+                exclude_validation=exclude_validation,
+                include_children=include_children,
+                offset=offset,
+                page_size=page_size,
+                unpaged=False,
+            )
+            if not selected_ids:
+                return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
+            fetched = (
+                session.execute(select(*columns).where(table.c.id.in_(selected_ids)))
+                .mappings()
+                .all()
+            )
+            by_id = {str(row["id"]): row for row in fetched}
+            rows = [by_id[key] for key in selected_ids if key in by_id]
         finally:
             session.close()
         items: List[Dict[str, Any]] = []
@@ -4210,7 +4258,6 @@ class CustomQCWorkspaceService:
                 record_id=record_id,
                 include_children=include_children,
             )
-            where_clause, overrides = self._filter_current_status(session, where_clause, status)
             executor_value = _safe_text(executor_type).lower()
             institute_scope = _safe_text(institute_id) or None
             enable_runtime_filter = (
@@ -4221,36 +4268,25 @@ class CustomQCWorkspaceService:
 
             offset = max(page - 1, 0) * page_size
             table = self._batch_job_table
-            if exclude_validation:
-                # 样本任务需按筛选参数排除。先查轻量索引，再按原顺序读取目标任务。
-                candidates = session.execute(
-                    select(table.c.id, table.c.filters_json)
-                    .where(where_clause).order_by(desc(table.c.created_at))
-                ).mappings().all()
-                ids = [
-                    str(row["id"]) for row in candidates
-                    if not is_sample_validation_batch_job(_safe_json_loads(row.get("filters_json"), {}))
-                ]
-                total = len(ids)
-                selected = ids if enable_runtime_filter else ids[offset : offset + page_size]
-                if not selected:
-                    return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
-                fetched = session.execute(select(table).where(table.c.id.in_(selected))).mappings().all()
-                by_id = {str(row["id"]): row for row in fetched}
-                rows = [by_id[key] for key in selected if key in by_id]
-            else:
-                query_rows = select(table).where(where_clause).order_by(desc(table.c.created_at))
-                if not enable_runtime_filter:
-                    total = int(session.execute(
-                        select(func.count()).select_from(table).where(where_clause)
-                    ).scalar() or 0)
-                    query_rows = query_rows.offset(offset).limit(page_size)
-                rows = session.execute(query_rows).mappings().all()
-
-            page_missing = [r for r in rows if r["id"] not in overrides]
-            if page_missing:
-                overrides = {**overrides, **self._recovered_rows(session, page_missing)}
-            # 本页全部失败根已由 _recovered_rows 批量探查完后继链，传入 prefetched={} 避免逐行重复发 SQL。
+            selected_ids, total, overrides = self._select_list_page_ids(
+                session,
+                where_clause,
+                status=status,
+                exclude_validation=exclude_validation,
+                include_children=include_children,
+                offset=offset,
+                page_size=page_size,
+                unpaged=enable_runtime_filter,
+            )
+            if not selected_ids:
+                return WorkspaceBatchJobListResult(items=[], total=total, page=page, page_size=page_size)
+            rows_by_id: Dict[str, Any] = {}
+            for chunk_offset in range(0, len(selected_ids), 500):
+                chunk = selected_ids[chunk_offset : chunk_offset + 500]
+                for row in session.execute(select(table).where(table.c.id.in_(chunk))).mappings().all():
+                    rows_by_id[str(row["id"])] = row
+            rows = [rows_by_id[key] for key in selected_ids if key in rows_by_id]
+            # 本页全部失败根已由 _select_list_page_ids 批量探查完后继链，传入 prefetched={} 避免逐行重复发 SQL。
             filtered_items = [
                 overrides.get(row["id"])
                 or self._current_delivery(session, row, include_items=False, prefetched={})
@@ -4549,7 +4585,9 @@ class CustomQCWorkspaceService:
                     summary_rows[0].get("summary_json") if summary_rows else None, None
                 )
                 candidate["summary"] = summary if isinstance(summary, dict) else None
-            if _safe_text(candidate.get("status")).lower() != "completed":
+            raw_status = _safe_text(candidate.get("status")).lower()
+            candidate = {**candidate, "raw_status": raw_status}
+            if raw_status != "completed":
                 # 选择器使用 completed 表示可选读。独立 Envelope 或失败任务的
                 # 结果校验在后面分别完成；部分失败通过 execution_status 明示，
                 # 不修改持久任务状态或声称整例已经交付。
@@ -4602,12 +4640,36 @@ class CustomQCWorkspaceService:
                     rule_set_key=normalized_rule_set_key,
                     rule_set_version=normalized_rule_set_version,
                 )
-                if not envelope and selected_job.get("saved_partial_attempt"):
-                    saved = session.execute(select(self._batch_job_table).where(and_(
-                        self._batch_job_table.c.id == selected_job["id"],
-                        self._batch_job_table.c.status == "failed",
-                        self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
-                    ))).mappings().one_or_none()
+                saved_partial_attempt = bool(selected_job.get("saved_partial_attempt"))
+                degraded_root_row = None
+                if envelope and _safe_text(selected_job.get("raw_status")).lower() == "failed":
+                    # 若根任务物理状态为 failed 且其补跑链当前已失信降级，则原失败病例不得继续采信旧根信封。
+                    raw_root_row = session.execute(
+                        select(self._batch_job_table).where(
+                            self._batch_job_table.c.id == selected_job["id"]
+                        )
+                    ).mappings().one_or_none()
+                    if raw_root_row is not None:
+                        current_root = self._current_delivery(session, raw_root_row, include_items=False)
+                        if (current_root.get("summary") or {}).get("retry_result_error"):
+                            root_failed_refs = {
+                                CaseRef.from_mapping(row)
+                                for row in _safe_json_loads(raw_root_row.get("failed_records_json"), [])
+                                if isinstance(row, dict)
+                            }
+                            if case_ref in root_failed_refs:
+                                envelope = None
+                                saved_partial_attempt = True
+                                degraded_root_row = raw_root_row
+                if not envelope and saved_partial_attempt:
+                    if degraded_root_row is not None:
+                        saved = degraded_root_row
+                    else:
+                        saved = session.execute(select(self._batch_job_table).where(and_(
+                            self._batch_job_table.c.id == selected_job["id"],
+                            self._batch_job_table.c.status == "failed",
+                            self._batch_job_table.c.filters_json == selected_job["saved_filters_json"],
+                        ))).mappings().one_or_none()
                     if saved is None:
                         raise ValueError("saved_partial_task_changed")
                     projection_key = customer_safe_projection_key()
@@ -5259,12 +5321,61 @@ class CustomQCWorkspaceService:
                     if not current_envelopes_by_job_visit.get((_safe_text(job.get("id")), visit_id), [])
                 ]
 
+            # 若物理状态为 failed 的根任务已落根信封但其补跑链现已失信降级，则原失败病例不得继续采信旧根信封。
+            enveloped_failed_root_ids = [
+                jid
+                for id_map in envelopes_by_identity.values()
+                for jid in id_map
+                if jid in jobs_by_id and _safe_text(jobs_by_id[jid].get("status")).lower() == "failed"
+            ]
+            degraded_failed_refs_by_job: Dict[str, set[CaseRef]] = {}
+            if enveloped_failed_root_ids:
+                unique_failed_ids = list(dict.fromkeys(enveloped_failed_root_ids))
+                failed_meta = [
+                    {
+                        "id": jid,
+                        "status": "failed",
+                        "job_kind": "leaf",
+                        "parent_job_id": None,
+                        "filters_json": jobs_by_id[jid].get("filters_json"),
+                    }
+                    for jid in unique_failed_ids
+                ]
+                verified_failed = self._recovered_rows(session, failed_meta)
+                degraded_ids = [
+                    jid
+                    for jid, resolved in verified_failed.items()
+                    if (resolved.get("summary") or {}).get("retry_result_error")
+                ]
+                if degraded_ids:
+                    for raw_fr in (
+                        session.execute(
+                            select(
+                                self._batch_job_table.c.id,
+                                self._batch_job_table.c.failed_records_json,
+                            ).where(self._batch_job_table.c.id.in_(degraded_ids))
+                        )
+                        .mappings()
+                        .all()
+                    ):
+                        degraded_failed_refs_by_job[str(raw_fr["id"])] = {
+                            CaseRef.from_mapping(row)
+                            for row in _safe_json_loads(raw_fr.get("failed_records_json"), [])
+                            if isinstance(row, dict)
+                        }
+
             projections: Dict[tuple[str, str, str], Dict[str, Any]] = {}
             saved_partial_batches: dict[str, SavedPartialRecordBatch | str] = {}
             selected_canonical = []
             for identity in identities:
                 _, _, visit_id = identity
-                exact_envelopes = envelopes_by_identity.get(identity, {})
+                raw_exact_envelopes = envelopes_by_identity.get(identity, {})
+                case_ref_obj = CaseRef(*identity)
+                exact_envelopes = {
+                    jid: envs
+                    for jid, envs in raw_exact_envelopes.items()
+                    if case_ref_obj not in degraded_failed_refs_by_job.get(jid, set())
+                }
                 ready_candidates: list[Dict[str, Any]] = []
                 for job_id, record_envelopes in exact_envelopes.items():
                     if job_id not in jobs_by_id:
@@ -6243,8 +6354,17 @@ class CustomQCWorkspaceService:
         envelope_root_job_id = parent_job_id or resolved_job_id
         envelope_child_job_id = resolved_job_id if parent_job_id else None
 
+        retry_degraded_failed_ref = bool(
+            _safe_text(job.get("status")).lower() == "failed"
+            and summary.get("retry_result_error")
+            and not job.get("_verified_retry_ids")
+            and any(
+                isinstance(row, Mapping) and CaseRef.from_mapping(row) == ref
+                for row in (job.get("failed_records") or ())
+            )
+        )
         envelope: Dict[str, Any] = {}
-        if getattr(self, "_record_result_envelope_table", None) is not None:
+        if not retry_degraded_failed_ref and getattr(self, "_record_result_envelope_table", None) is not None:
             session = (session_factory or _session)()
             try:
                 envelope = CanonicalResultStore(self._record_result_envelope_table).load_selected(

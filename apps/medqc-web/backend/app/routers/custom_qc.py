@@ -269,11 +269,20 @@ def _extract_user_roles(current_user: Optional[Dict[str, Any]]) -> set[str]:
 
 
 def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
-    if not isinstance(current_user, dict):
-        return False
-    if current_user.get("is_demo_account") is not True:
-        return False
-    return not bool(_extract_user_roles(current_user).intersection(_DEMO_FULL_ROLES))
+    from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
+
+    return is_restricted_demo_account(current_user)
+
+
+def _project_workspace_job_for_viewer(
+    job: Dict[str, Any], current_user: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    from ..services.qc_workspace.result_role_projection import (
+        is_restricted_result_viewer,
+        project_saved_result,
+    )
+
+    return project_saved_result(job, restricted=is_restricted_result_viewer(current_user))
 
 
 def _reject_restricted_demo_account(
@@ -1821,9 +1830,13 @@ async def list_workspace_batch_jobs(
             res_page = page
             res_page_size = page_size
 
+    projected_items = [
+        _project_workspace_job_for_viewer(item, current_user)
+        for item in items
+    ]
     return success_response(
         data={
-            "items": items,
+            "items": projected_items,
             "total": total,
             "page": res_page,
             "page_size": res_page_size,
@@ -1851,7 +1864,7 @@ async def get_workspace_batch_job(
     if not _workspace_job_belongs_to_institute_scope(job, institute_scope):
         raise HTTPException(status_code=403, detail="无权读取其他机构批量任务结果")
     return success_response(
-        data=job,
+        data=_project_workspace_job_for_viewer(job, current_user),
         message="获取批量任务详情成功",
         trace_id=get_trace_id(request),
     )
@@ -1883,7 +1896,7 @@ async def cancel_workspace_batch_job(
     if not job:
         raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
     return success_response(
-        data=job,
+        data=_project_workspace_job_for_viewer(job, current_user),
         message="批量任务已取消",
         trace_id=get_trace_id(request),
     )
@@ -1933,6 +1946,7 @@ async def export_workspace_batch_job(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
+    _reject_restricted_demo_account(current_user, "演示账号禁止导出批量质控结果")
     institute_scope = await _resolve_workspace_institute_scope(current_user)
     job = await run_in_threadpool(
         workspace.get_batch_job,
@@ -1943,6 +1957,7 @@ async def export_workspace_batch_job(
         raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
     if not _workspace_job_belongs_to_institute_scope(job, institute_scope):
         raise HTTPException(status_code=403, detail="无权导出其他机构批量任务结果")
+    job = _project_workspace_job_for_viewer(job, current_user)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     try:

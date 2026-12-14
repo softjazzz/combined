@@ -21,6 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -44,6 +45,11 @@ from ..services.qc_workspace.evaluation_items_store import (
     query_department_defect_summary,
     query_evaluation_items_page,
     query_job_rule_breakdown,
+)
+from ..services.qc_workspace.failed_rule_retry import FAILED_RULE_RETRY_FILTER_KEY
+from ..services.qc_workspace.result_role_projection import (
+    is_restricted_demo_account,
+    is_restricted_result_viewer,
 )
 from ..services.report_institute_scope import authorized_report_institute
 from ..services.sys_governance import (
@@ -70,12 +76,7 @@ def _session_factory():
 
 
 def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
-    if not isinstance(current_user, dict):
-        return False
-    if current_user.get("is_demo_account") is not True:
-        return False
-    roles = set(effective_roles(current_user.get("roles")))
-    return not bool(roles & _DEMO_FULL_RESULT_ROLES)
+    return is_restricted_demo_account(current_user)
 
 
 def _resolve_strict_institute_scope(current_user: Dict[str, Any]) -> Optional[str]:
@@ -117,7 +118,9 @@ def _hmac_record_ref(item: Dict[str, Any]) -> str:
     return hmac.new(secret, raw_key, hashlib.sha256).hexdigest()[:24]
 
 
-def _project_safe_evaluation_item(item: Dict[str, Any]) -> Dict[str, Any]:
+def _project_safe_evaluation_item(
+    item: Dict[str, Any], *, restricted: bool = False
+) -> Dict[str, Any]:
     """Strict allowlist projection: replaces 3-coordinates with HMAC record_ref and omits facts_json."""
     evaluated_at = item.get("evaluated_at")
     return {
@@ -131,12 +134,12 @@ def _project_safe_evaluation_item(item: Dict[str, Any]) -> Dict[str, Any]:
         "rule_id": str(item.get("rule_id") or ""),
         "rule_name": str(item.get("rule_name") or ""),
         "status": str(item.get("status") or ""),
-        "reason_code": str(item.get("reason_code") or ""),
+        "reason_code": "" if restricted else str(item.get("reason_code") or ""),
         "defect_level": str(item.get("defect_level") or ""),
         "score_deduct": float(item.get("score_deduct") or 0.0),
-        "executor_type": str(item.get("executor_type") or ""),
-        "tokens_total": int(item.get("tokens_total") or 0),
-        "duration_seconds": float(item.get("duration_seconds") or 0.0),
+        "executor_type": "" if restricted else str(item.get("executor_type") or ""),
+        "tokens_total": 0 if restricted else int(item.get("tokens_total") or 0),
+        "duration_seconds": 0.0 if restricted else float(item.get("duration_seconds") or 0.0),
         "evaluated_at": evaluated_at.isoformat() if isinstance(evaluated_at, datetime) else str(evaluated_at or ""),
     }
 
@@ -159,15 +162,30 @@ def _resolve_batch_jobs_table_sql(session: Any) -> Optional[str]:
 def _authorize_batch_job_access(
     session: Any, *, job_id: str, current_user: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Enforce exact owner-or-super-admin contract; return uniform 404 when unauthorized."""
+    """Enforce exact owner-or-super-admin contract; return uniform 404 when unauthorized.
+
+    同时区分两类查询目标：
+    - 独立补跑子尝试（携带 failed_rule_retry + retry_lineage）：按该次原轮 job_id 查询本轮交付明细；
+    - 根任务 / 父任务：按根任务已核验合法派生链查询当前有效结果，失信补跑轮次不混入。
+    """
     q_jobs = _resolve_batch_jobs_table_sql(session)
     if not q_jobs:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
 
+    insp = sa.inspect(session.connection())
+    table_name = "custom_qc_batch_jobs"
+    schema_name = "qc" if q_jobs.startswith('"qc".') else ("public" if q_jobs.startswith('"public".') else None)
+    available_cols = {c["name"] for c in insp.get_columns(table_name, schema=schema_name)}
+    select_cols = ["id", "parent_job_id", "created_by", "status", "rule_code", "scene"]
+    if "filters_json" in available_cols:
+        select_cols.append("filters_json")
+    if "job_kind" in available_cols:
+        select_cols.append("job_kind")
+
     row = (
         session.execute(
             text(
-                f"SELECT id, parent_job_id, created_by, status, rule_code, scene "
+                f"SELECT {', '.join(select_cols)} "
                 f"FROM {q_jobs} WHERE id = :job_id LIMIT 1"
             ),
             {"job_id": str(job_id).strip()},
@@ -179,30 +197,71 @@ def _authorize_batch_job_access(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
 
     roles = set(effective_roles(current_user.get("roles")))
+    is_super_admin = bool(roles & _SUPER_ADMIN_ROLES)
     actor_id = str(current_user.get("id") or current_user.get("user_id") or "").strip()
     owner_id = str(row.get("created_by") or "").strip()
-    root_job_id = str(row.get("parent_job_id") or row.get("id") or "").strip()
-    job_payload = dict(row)
-    if str(job_payload.get("status") or "").strip().lower() == "failed" and not job_payload.get("parent_job_id"):
-        try:
-            from ..services.custom_qc_workspace_service import CustomQCWorkspaceService
-            resolved = CustomQCWorkspaceService(readonly=True).resolve_effective_batch_job_statuses(
-                session, [root_job_id]
-            )
-            if root_job_id in resolved:
-                job_payload["status"] = resolved[root_job_id]
-        except Exception:
-            pass
-
-    if roles & _SUPER_ADMIN_ROLES:
-        return {"job": job_payload, "root_job_id": root_job_id, "institute_filter": None}
-
-    if not actor_id or not owner_id or actor_id != owner_id:
+    if not is_super_admin and (not actor_id or not owner_id or actor_id != owner_id):
         # Uniform 404 prevents job_id existence enumeration across users/institutes
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
 
-    institute_scope = _resolve_strict_institute_scope(current_user)
-    return {"job": job_payload, "root_job_id": root_job_id, "institute_filter": institute_scope}
+    raw_filters = row.get("filters_json")
+    try:
+        filters = json.loads(raw_filters) if isinstance(raw_filters, str) and raw_filters.strip() else {}
+    except Exception:
+        filters = {}
+    if not isinstance(filters, dict):
+        filters = {}
+
+    lineage = filters.get("retry_lineage") if isinstance(filters.get("retry_lineage"), dict) else {}
+    lineage_root_id = str(lineage.get("root_job_id") or "").strip()
+    is_retry_child = bool(
+        filters.get(FAILED_RULE_RETRY_FILTER_KEY)
+        and lineage_root_id
+        and lineage_root_id != str(row.get("id") or "").strip()
+    )
+
+    job_payload = {k: v for k, v in dict(row).items() if k != "filters_json"}
+    root_job_id = lineage_root_id if is_retry_child else str(row.get("parent_job_id") or row.get("id") or "").strip()
+    query_mode = "attempt" if is_retry_child else "root"
+    attempt_job_id: Optional[str] = str(row.get("id") or "").strip() if is_retry_child else None
+    allowed_job_ids: Optional[tuple[str, ...]] = None
+
+    if is_retry_child:
+        # 核实派生根任务存在且归属同一创建者（超级管理员除外），防止伪造派生链越权读取。
+        root_owner_row = (
+            session.execute(
+                text(f"SELECT id, created_by FROM {q_jobs} WHERE id = :root_id LIMIT 1"),
+                {"root_id": lineage_root_id},
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if root_owner_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
+        root_owner = str(root_owner_row.get("created_by") or "").strip()
+        if not is_super_admin and root_owner != actor_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在")
+    elif str(job_payload.get("status") or "").strip().lower() == "failed" and not job_payload.get("parent_job_id"):
+        try:
+            from ..services.custom_qc_workspace_service import CustomQCWorkspaceService
+            eff_status, verified_lineage = CustomQCWorkspaceService(
+                readonly=True
+            ).resolve_effective_batch_job_lineage(session, root_job_id)
+            if eff_status:
+                job_payload["status"] = eff_status
+            allowed_job_ids = verified_lineage
+        except Exception:
+            pass
+
+    institute_filter = None if is_super_admin else _resolve_strict_institute_scope(current_user)
+    return {
+        "job": job_payload,
+        "root_job_id": root_job_id,
+        "query_mode": query_mode,
+        "attempt_job_id": attempt_job_id,
+        "allowed_job_ids": allowed_job_ids,
+        "institute_filter": institute_filter,
+    }
 
 
 @router.get("/jobs/{job_id}/rule-breakdown")
@@ -212,7 +271,7 @@ async def get_job_rule_breakdown(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Per-rule defect & token breakdown for a batch job via SQL index scan."""
-    demo_restricted = _is_restricted_demo_account(current_user)
+    restricted_viewer = is_restricted_result_viewer(current_user)
 
     def _run():
         with _session_factory()() as session:
@@ -230,28 +289,31 @@ async def get_job_rule_breakdown(
                 }
             rules = query_job_rule_breakdown(
                 session,
-                root_job_id=authz["root_job_id"],
+                root_job_id=None if authz["query_mode"] == "attempt" else authz["root_job_id"],
+                job_id=authz["attempt_job_id"],
+                allowed_job_ids=authz["allowed_job_ids"],
                 institute_id=authz["institute_filter"],
             )
-            if demo_restricted:
+            if restricted_viewer:
                 trimmed = []
                 for r in rules:
                     nc = int(r["non_compliant"] or 0)
-                    comp = int(r["compliant"] or 0)
-                    evaluated = nc + comp
+                    if nc <= 0:
+                        continue
                     trimmed.append(
                         {
                             "rule_id": r["rule_id"],
                             "rule_name": r["rule_name"],
-                            "total_count": evaluated,
-                            "compliant": comp,
+                            "total_count": nc,
+                            "compliant": 0,
                             "non_compliant": nc,
+                            "uncertain": 0,
                             "not_applicable": 0,
                             "data_gap": 0,
                             "technical_error": 0,
                             "not_executed": 0,
-                            "tokens_total": int(r["tokens_total"] or 0),
-                            "defect_rate": round(nc / evaluated, 4) if evaluated > 0 else 0.0,
+                            "tokens_total": 0,
+                            "defect_rate": None,
                         }
                     )
                 rules = trimmed
@@ -285,8 +347,9 @@ async def get_job_evaluation_items(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Filtered, paginated SQL query over customer-safe evaluation item projections."""
-    demo_restricted = _is_restricted_demo_account(current_user)
-    effective_status = "non_compliant" if demo_restricted else item_status
+    restricted_viewer = is_restricted_result_viewer(current_user)
+    effective_status = "non_compliant" if restricted_viewer else item_status
+    effective_reason_code = None if restricted_viewer else reason_code
 
     def _run():
         with _session_factory()() as session:
@@ -304,12 +367,14 @@ async def get_job_evaluation_items(
             norm_dept = normalize_department_name(department) if department else None
             result = query_evaluation_items_page(
                 session,
-                root_job_id=authz["root_job_id"],
+                root_job_id=None if authz["query_mode"] == "attempt" else authz["root_job_id"],
+                job_id=authz["attempt_job_id"],
+                allowed_job_ids=authz["allowed_job_ids"],
                 institute_id=authz["institute_filter"],
                 department=norm_dept,
                 rule_id=rule_id,
                 status=effective_status,
-                reason_code=reason_code,
+                reason_code=effective_reason_code,
                 page=page,
                 page_size=page_size,
             )
@@ -318,7 +383,10 @@ async def get_job_evaluation_items(
                 "total": result["total"],
                 "page": result["page"],
                 "page_size": result["page_size"],
-                "items": [_project_safe_evaluation_item(row) for row in result["items"]],
+                "items": [
+                    _project_safe_evaluation_item(row, restricted=restricted_viewer)
+                    for row in result["items"]
+                ],
             }
 
     data = await run_in_threadpool(_run)

@@ -46,7 +46,6 @@ def _attempt_pairs(
     material_job_id,
     versions,
     *,
-    legacy_versions: set[str] | None = None,
     require_item_version: bool = False,
 ):
     filters = job["filters"]
@@ -75,23 +74,22 @@ def _attempt_pairs(
         if row.get("record_key") not in (None, "", ref.as_key()):
             raise ValueError("retry_case_identity_mismatch")
         rule_version = str(row.get("rule_version") or "").strip()
-        if versions:
+        if not require_item_version:
+            # 根尝试：仅按本 rule_id 记录持久化版本，严禁跨规则共享版本集合或回退实时目录。
+            if rule_version:
+                existing_version = versions.get(rule_id)
+                if existing_version and existing_version != rule_version:
+                    raise SafeExecutionError("retry_result_scope_mismatch")
+                versions[rule_id] = rule_version
+        else:
+            # 补跑尝试：对应 rule_id 必须在根尝试已有持久化版本证据且完全一致；无证据或冲突一律拒合。
             expected_version = versions.get(rule_id)
             if not expected_version:
                 raise SafeExecutionError("retry_result_scope_mismatch")
-            if is_delivered_item and require_item_version and not rule_version:
+            if is_delivered_item and not rule_version:
                 raise SafeExecutionError("retry_result_scope_mismatch")
             if rule_version and rule_version != expected_version:
                 raise SafeExecutionError("retry_result_scope_mismatch")
-        elif legacy_versions is not None:
-            if is_delivered_item and require_item_version:
-                if not rule_version or not legacy_versions or rule_version not in legacy_versions:
-                    raise SafeExecutionError("retry_result_scope_mismatch")
-            elif rule_version:
-                if require_item_version and (not legacy_versions or rule_version not in legacy_versions):
-                    raise SafeExecutionError("retry_result_scope_mismatch")
-                if not require_item_version:
-                    legacy_versions.add(rule_version)
         receipt = row.get("applicability_receipt") or {}
         for value in (row.get("case_material_fingerprint"), receipt.get("material_fingerprint")):
             if value:
@@ -103,17 +101,17 @@ def _attempt_pairs(
     return order
 
 
-def effective_batch(attempts, *, material_job_id):
+def effective_batch(attempts, *, material_job_id, include_rule_results: bool = True):
     """上游校验不可变派生关系。这里校验规则、材料和待恢复集合，按根范围核账。"""
     root = attempts[0]
     filters = root["filters"]
     material_ids = {}
-    # 绝不回退读取当前实时规则目录冒充历史冻结版本；仅采信持久化冻结版本或根尝试实存版本。
-    versions = _frozen_versions_map(root)
-    legacy_versions: set[str] = set()
+    # 绝不回退读取当前实时规则目录，也绝不用跨规则版本集合背书；仅按 rule_id 采信根尝试持久化版本。
+    root_frozen_versions = _frozen_versions_map(root)
+    versions = dict(root_frozen_versions)
     order = _attempt_pairs(
         root, material_ids, material_job_id, versions,
-        legacy_versions=legacy_versions, require_item_version=False,
+        require_item_version=False,
     )
     refs = list(material_ids)
     items, failures = root["items"], root["failed_records"]
@@ -133,17 +131,13 @@ def effective_batch(attempts, *, material_job_id):
             raise SafeExecutionError("retry_result_scope_mismatch")
         own = _frozen_versions_map(retry)
         retry_rule_ids = {str(r or "").strip().upper() for r in (new.get("rule_ids") or ()) if str(r or "").strip()}
-        if versions:
-            if not retry_rule_ids.issubset(own.keys()):
-                raise SafeExecutionError("retry_result_scope_mismatch")
-            if any(versions.get(key) != value for key, value in own.items()):
-                raise SafeExecutionError("retry_result_scope_mismatch")
-        elif own:
-            if not legacy_versions or any(value not in legacy_versions for value in own.values()):
-                raise SafeExecutionError("retry_result_scope_mismatch")
+        if root_frozen_versions and not retry_rule_ids.issubset(own.keys()):
+            raise SafeExecutionError("retry_result_scope_mismatch")
+        if any(not versions.get(key) or versions.get(key) != value for key, value in own.items()):
+            raise SafeExecutionError("retry_result_scope_mismatch")
         pairs = _attempt_pairs(
             retry, material_ids, material_job_id, versions,
-            legacy_versions=legacy_versions, require_item_version=True,
+            require_item_version=True,
         )
         if len(pairs) != scope.get("pending_count"):
             raise SafeExecutionError("retry_result_scope_mismatch")
@@ -151,7 +145,8 @@ def effective_batch(attempts, *, material_job_id):
             base_items=items, base_failures=failures,
             retry_items=retry["items"], retry_failures=retry["failed_records"],
         )
-        templates.extend(retry["rule_results"])
+        if include_rule_results:
+            templates.extend(retry["rule_results"])
 
     rank = {key: n for n, key in enumerate(order)}
     items.sort(key=lambda row: rank[_pair(row)])
@@ -164,9 +159,13 @@ def effective_batch(attempts, *, material_job_id):
     )
     if ledger.unreconciled_record_keys:
         raise SafeExecutionError("retry_result_scope_mismatch")
-    rules = merge_failed_rule_retry_rule_results(
-        base_rule_results=root["rule_results"], retry_rule_results=templates,
-        merged_items=items, merged_failures=failures, total_records=len(refs),
+    rules = (
+        merge_failed_rule_retry_rule_results(
+            base_rule_results=root["rule_results"], retry_rule_results=templates,
+            merged_items=items, merged_failures=failures, total_records=len(refs),
+        )
+        if include_rule_results
+        else []
     )
     stats = batch_status_summary(items, failures, len(refs))
     summary = dict(root["summary"])
@@ -204,7 +203,9 @@ def effective_batch(attempts, *, material_job_id):
     }
 
 
-def resolve_current(session, table, root_row, *, decode, committing=None, prefetched=None):
+def resolve_current(
+    session, table, root_row, *, decode, committing=None, prefetched=None, include_rule_results: bool = True
+):
     """沿唯一后继键读取；旧轮和未落定轮均不提供新结果。写入验证失败交事务回滚。"""
     from sqlalchemy import select
     from ..material_job_lineage import resolve_material_job_id, retry_successor_id
@@ -270,7 +271,13 @@ def resolve_current(session, table, root_row, *, decode, committing=None, prefet
     attempts.insert(0, root or decode(dict(root_row)))
     if len(rows) > 1 and not isinstance((attempts[0]["summary"] or {}).get("rule_results"), list):
         return None
-    current = effective_batch(attempts, material_job_id=origin) if len(attempts) > 1 else attempts[0]
+    current = (
+        effective_batch(
+            attempts, material_job_id=origin, include_rule_results=include_rule_results
+        )
+        if len(attempts) > 1
+        else attempts[0]
+    )
     if interrupted:
         current["_interrupted_retry_id"] = interrupted["id"]
     if pending or interrupted:

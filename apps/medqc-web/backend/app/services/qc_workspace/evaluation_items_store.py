@@ -390,16 +390,33 @@ def sync_job_evaluation_items_if_ready(
 
 
 def query_job_rule_breakdown(
-    session: Any, *, root_job_id: str, institute_id: Optional[str] = None
+    session: Any,
+    *,
+    root_job_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    allowed_job_ids: Optional[Sequence[str]] = None,
+    institute_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Aggregate per-rule status counts and tokens directly via SQL index scan.
 
-    同一 root_job_id 下若有补跑尝试（如 J0 失败后 J1 补齐），按 (institute_id, patient_id,
-    visit_id, rule_id) 去重并优先保留最新非 technical_error 结论，避免重复计数。
+    - 传入 ``job_id`` 时仅查该次原轮尝试（如补跑子任务原轮详情），不混入根任务或其他轮次；
+    - 传入 ``root_job_id`` 时查该根任务当前合法派生链（可由 ``allowed_job_ids`` 进一步限定已核验轮次），
+      并按 (institute_id, patient_id, visit_id, rule_id) 去重，优先保留最新非 technical_error 结论。
     """
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
-    conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
+    conditions = []
+    if job_id:
+        conditions.append(tbl.c.job_id == _safe_str(job_id, max_len=64))
+    elif root_job_id:
+        conditions.append(tbl.c.root_job_id == _safe_str(root_job_id, max_len=64))
+    else:
+        return []
+    if allowed_job_ids is not None:
+        safe_allowed = [_safe_str(jid, max_len=64) for jid in allowed_job_ids if _safe_str(jid, max_len=64)]
+        if not safe_allowed:
+            return []
+        conditions.append(tbl.c.job_id.in_(safe_allowed))
     if institute_id:
         conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
@@ -572,6 +589,8 @@ def query_evaluation_items_page(
     session: Any,
     *,
     root_job_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    allowed_job_ids: Optional[Sequence[str]] = None,
     institute_id: Optional[str] = None,
     department: Optional[str] = None,
     rule_id: Optional[str] = None,
@@ -583,13 +602,25 @@ def query_evaluation_items_page(
     """Filtered, paginated SQL query over normalized evaluation items."""
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
+    safe_page = max(1, int(page))
+    safe_size = max(1, min(500, int(page_size)))
+    safe_allowed: Optional[List[str]] = None
+    if allowed_job_ids is not None:
+        safe_allowed = [_safe_str(jid, max_len=64) for jid in allowed_job_ids if _safe_str(jid, max_len=64)]
+        if not safe_allowed:
+            return {"total": 0, "page": safe_page, "page_size": safe_size, "items": []}
+
     conditions = []
-    if root_job_id:
+    if job_id:
+        conditions.append(tbl.c.job_id == _safe_str(job_id, max_len=64))
+    elif root_job_id:
         conditions.append(tbl.c.root_job_id == _safe_str(root_job_id, max_len=64))
+    if safe_allowed is not None:
+        conditions.append(tbl.c.job_id.in_(safe_allowed))
     if institute_id:
         conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     if department:
-        conditions.append(tbl.c.department == _safe_str(department, max_len=128))
+        conditions.append(tbl.c.department == _safe_str(normalize_department_name(department), max_len=128))
     if rule_id:
         conditions.append(tbl.c.rule_id == _safe_str(rule_id, max_len=128).upper())
     if status:
@@ -597,10 +628,10 @@ def query_evaluation_items_page(
     if reason_code:
         conditions.append(tbl.c.reason_code == _safe_str(reason_code, max_len=128))
 
-    safe_page = max(1, int(page))
-    safe_size = max(1, min(500, int(page_size)))
-    if root_job_id:
+    if root_job_id and not job_id:
         base_conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
+        if safe_allowed is not None:
+            base_conditions.append(tbl.c.job_id.in_(safe_allowed))
         if institute_id:
             base_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
         if rule_id:

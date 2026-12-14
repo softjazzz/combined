@@ -1236,22 +1236,17 @@ def _batch_job_owner_filter(current_user: Dict[str, Any]) -> Optional[str]:
 
 
 def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
-    """仅对显式 is_demo_account == True 且非 sync_admin/super_admin/developer 的演示账号生效。"""
-    if not isinstance(current_user, dict):
-        return False
-    if current_user.get("is_demo_account") is not True:
-        return False
-    return not bool(_extract_user_roles(current_user).intersection(_DEMO_FULL_RESULT_ROLES))
+    """委托统一后端角色策略模块判定受限演示账号。"""
+    from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
+
+    return is_restricted_demo_account(current_user)
 
 
 def _is_confirmed_issues_only_viewer(current_user: Optional[Dict[str, Any]]) -> bool:
-    """受限演示账号或纯医生账号仅看已确认问题（non_compliant）；保留授权计数与病历原文可读。"""
-    if _is_restricted_demo_account(current_user):
-        return True
-    if not isinstance(current_user, dict):
-        return False
-    roles = _extract_user_roles(current_user)
-    return "doctor" in roles and not bool(roles.intersection(_CONFIRMED_ISSUES_FULL_RESULT_ROLES))
+    """委托统一后端角色策略模块判定仅看已确认问题的角色（受限演示账号或纯医生）。"""
+    from ..services.qc_workspace.result_role_projection import is_restricted_result_viewer
+
+    return is_restricted_result_viewer(current_user)
 
 
 def _reject_restricted_demo_account(

@@ -2,9 +2,50 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Optional
 
+from ...core.roles import effective_roles
 from ..luxian_0609.customer_renderer import project_saved_item_for_role
+
+_DEMO_FULL_RESULT_ROLES = frozenset({"sync_admin", "super_admin", "developer"})
+_CONFIRMED_ISSUES_FULL_RESULT_ROLES = frozenset(
+    {"admin", "qc_manager", "qc_staff", "sync_admin", "super_admin", "developer"}
+)
+
+
+def extract_viewer_roles(current_user: Optional[Mapping[str, Any]]) -> set[str]:
+    if not isinstance(current_user, Mapping):
+        return set()
+    raw_roles = current_user.get("roles")
+    roles: set[str] = set()
+    if isinstance(raw_roles, (list, tuple, set, frozenset)):
+        roles.update(effective_roles([str(r) for r in raw_roles if r]))
+    elif isinstance(raw_roles, str) and raw_roles.strip():
+        roles.update(effective_roles([raw_roles.strip()]))
+    single = str(current_user.get("role") or "").strip()
+    if single:
+        roles.update(effective_roles([single]))
+    return {r.strip().lower() for r in roles if isinstance(r, str) and r.strip()}
+
+
+def is_restricted_demo_account(current_user: Optional[Mapping[str, Any]]) -> bool:
+    """统一受限演示账号判定：显式 is_demo_account==True 且不具备全局运维角色。"""
+    if not isinstance(current_user, Mapping):
+        return False
+    if current_user.get("is_demo_account") is not True:
+        return False
+    return not bool(extract_viewer_roles(current_user).intersection(_DEMO_FULL_RESULT_ROLES))
+
+
+def is_restricted_result_viewer(current_user: Optional[Mapping[str, Any]]) -> bool:
+    """统一后端结果可见角色策略：受限演示账号或纯医生仅可看已确认问题，不得暴露资料缺口与技术诊断。"""
+    if is_restricted_demo_account(current_user):
+        return True
+    if not isinstance(current_user, Mapping):
+        return False
+    roles = extract_viewer_roles(current_user)
+    return "doctor" in roles and not bool(roles.intersection(_CONFIRMED_ISSUES_FULL_RESULT_ROLES))
 
 
 _DIAGNOSTICS = (
