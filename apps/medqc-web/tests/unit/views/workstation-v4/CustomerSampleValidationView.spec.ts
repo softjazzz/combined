@@ -1177,7 +1177,7 @@ describe('CustomerSampleValidationView', () => {
   }
 
 
-  it('LX0609补跑完成后主状态条和结果抽屉刷新为新items与summary', async () => {
+  it('LX0609轮询从排队到完成后主状态条和结果抽屉刷新为新items与summary', async () => {
     vi.useFakeTimers()
     const success = { rule_id: 'LX0609-01-01-01', record_id: 'SYNTHETIC-V', status: 'compliant', is_compliant: true }
     const recovered = { ...success, rule_id: 'LX0609-01-02-01' }
@@ -1186,26 +1186,26 @@ describe('CustomerSampleValidationView', () => {
       record_ids: ['SYNTHETIC-V'], customer_rule_count: 2,
       filters: { selected_rule_ids: [success.rule_id, recovered.rule_id] },
     }
-    const initial = { ...base, status: 'failed', items: [success], summary: {
-      execution_status: 'partial_failed', completed_rule_count: 1, failed_rule_count: 1,
-      status_counts: { compliant: 1 }, automatic_failed_rule_retry: { status: 'queued', should_retry: true },
+    const running = { ...base, status: 'running', items: [success], summary: {
+      execution_status: 'running', completed_rule_count: 1, failed_rule_count: 0,
+      status_counts: { compliant: 1 },
     } }
-    const queued = { ...initial, status: 'queued' }
+    const queued = { ...running, status: 'queued' }
     const completed = { ...base, status: 'completed', items: [success, recovered], summary: {
       execution_status: 'completed', completed_rule_count: 2, failed_rule_count: 0,
-      status_counts: { compliant: 2 }, automatic_failed_rule_retry: { status: 'completed', should_retry: false },
+      status_counts: { compliant: 2 },
     } }
     getSichuanWorkspaceBatchJob.mockReset().mockImplementation(async (id: string) => {
       expect(id).toBe('job-1')
       throw new Error('未列出的任务详情请求')
-    }).mockResolvedValueOnce({ success: true, data: initial })
+    }).mockResolvedValueOnce({ success: true, data: running })
       .mockResolvedValueOnce({ success: true, data: queued })
       .mockResolvedValueOnce({ success: true, data: completed })
       .mockResolvedValueOnce({ success: true, data: completed })
       .mockResolvedValueOnce({ success: true, data: completed })
     const wrapper = await mountView()
     const statusBar = wrapper.get('[data-testid="customer-sample-qc-task-status"]')
-    expect(statusBar.text()).toContain('补跑')
+    expect(statusBar.text()).toContain('执行中')
     await vi.advanceTimersByTimeAsync(5000)
     await flushPromises()
     expect(statusBar.text()).toContain('排队中')

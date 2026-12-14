@@ -123,67 +123,6 @@ def test_startup_queued_job_ensures_current_generation_delivery():
     assert repository.ensured == [("job-1", 3, "main")]
 
 
-@pytest.mark.parametrize("stage", ["registration", "terminal"])
-def test_manual_successor_wins_recovery_cas_without_stopping_owner(stage):
-    from types import SimpleNamespace
-    repository = _Repository(dispatch=_Dispatch(failure_budget=0 if stage == "terminal" else 2))
-    workspace = _Workspace(_job())
-    original_get = repository.get_dispatch
-
-    def lookup(job_id):
-        if job_id == "job-2":
-            return SimpleNamespace(job_id="job-2", mode="rabbitmq")
-        return original_get(job_id)
-
-    def manual_wins(*_args, **_kwargs):
-        repository.dispatch.recovery_reason_code = "retry_successor_created"
-        repository.dispatch.recovery_scope_json = json.dumps({"retry_job_id": "job-2"})
-        return False
-
-    repository.get_dispatch = lookup
-    if stage == "registration":
-        repository.register_recovery = manual_wins
-    else:
-        repository.record_terminal_failure = manual_wins
-    result = WorkerRecovery(repository=repository, workspace=workspace).recover_failed_job("job-1")
-    assert result == RecoveryOutcome.RETRY_SCHEDULED
-    assert workspace.retry_calls == []
-
-
-@pytest.mark.parametrize("status,expected", [(403, RecoveryOutcome.MANUAL_SCOPE_REQUIRED),
-                                             (503, RecoveryOutcome.SKIPPED),
-                                             ("retry_rule_scope_paused", RecoveryOutcome.MANUAL_SCOPE_REQUIRED),
-                                             ("retry_lineage_identity_mismatch", RecoveryOutcome.MANUAL_SCOPE_REQUIRED)])
-def test_permission_failure_does_not_stop_later_recovery_candidates(status, expected):
-    from fastapi import HTTPException
-    from types import SimpleNamespace
-    repository = _Repository()
-    repository.candidates = [SimpleNamespace(job_id="job-1"), SimpleNamespace(job_id="job-2")]
-    # 两个任务的持久恢复状态相互独立。
-    repository.register_recovery = lambda job_id, generation, **kwargs: (
-        repository.recoveries.append((job_id, generation, kwargs)) or True)
-
-    class Workspace:
-        def get_batch_job_for_processing(self, *, job_id):
-            return {**_job(), "id": job_id}
-        def list_record_result_case_refs(self, *, job_id):
-            return ()
-        def retry_batch_job(self, *, job_id, **kwargs):
-            if job_id == "job-1":
-                if isinstance(status, str):
-                    raise ValueError(status)
-                raise HTTPException(status, "controlled permission error")
-            return {"id": "new-job-2", "status": "queued"}
-
-    outcomes = WorkerRecovery(repository=repository, workspace=Workspace()).recover_failed_candidates()
-    assert outcomes == {"job-1": expected, "job-2": RecoveryOutcome.RETRY_SCHEDULED}
-    assert repository.terminal == []
-    if status == 403:
-        assert any(item[2].get("reason_code") == "retry_permission_revoked" for item in repository.recoveries)
-    if isinstance(status, str):
-        assert any(item[2].get("reason_code") == "retry_contract_rejected" for item in repository.recoveries)
-
-
 def test_startup_recovery_reopens_confirmed_delivery_with_same_message_id():
     engine = create_engine(
         "sqlite://",
@@ -347,24 +286,16 @@ async def test_unsupported_existing_mq_job_is_dead_lettered_once_and_acknowledge
         engine.dispose()
 
 
-def test_stale_attempt_with_saved_success_requires_manual_scope_and_never_retries_all():
+def test_failed_job_settles_as_terminal_failure_without_business_retry():
     repository = _Repository()
     workspace = _Workspace(_job(items=[{"rule_id": "R1"}]))
     outcome = WorkerRecovery(repository=repository, workspace=workspace).recover_failed_job("job-1")
-    assert outcome == RecoveryOutcome.MANUAL_SCOPE_REQUIRED
+    assert outcome == RecoveryOutcome.TERMINAL_FAILURE
     assert workspace.retry_calls == []
-    assert repository.recoveries[0][2] == "manual_scope_required"
+    assert repository.terminal == [("job-1", 1, "worker_failed")]
 
 
-def test_stale_attempt_with_canonical_success_also_blocks_full_replay():
-    repository = _Repository()
-    workspace = _Workspace(_job(), saved_refs=("case-key",))
-    outcome = WorkerRecovery(repository=repository, workspace=workspace).recover_failed_job("job-1")
-    assert outcome == RecoveryOutcome.MANUAL_SCOPE_REQUIRED
-    assert workspace.retry_calls == []
-
-
-def test_failed_candidate_survives_crash_between_stale_fence_and_retry():
+def test_failed_candidate_settles_as_terminal_failure_on_candidate_sweep():
     repository = _Repository()
     repository.dispatch.job_id = "job-1"
     repository.candidates = [repository.dispatch]
@@ -374,51 +305,12 @@ def test_failed_candidate_survives_crash_between_stale_fence_and_retry():
         repository=repository,
         workspace=workspace,
     ).recover_failed_candidates()
-    assert outcomes == {"job-1": RecoveryOutcome.RETRY_SCHEDULED}
-    assert len(workspace.retry_calls) == 1
-
-
-def test_no_saved_success_can_schedule_one_bounded_new_generation():
-    repository = _Repository()
-    workspace = _Workspace(_job())
-    outcome = WorkerRecovery(
-        repository=repository,
-        workspace=workspace,
-        retry_delay_seconds=7,
-    ).recover_failed_job("job-1")
-    assert outcome == RecoveryOutcome.RETRY_SCHEDULED
-    assert repository.recoveries[0][2] == "unstarted"
-    assert workspace.retry_calls == [{
-        "job_id": "job-1",
-        "created_by": "tester",
-        "automatic": True,
-        "expected_attempt_filters_json": "attempt-v1",
-        "retry_delay_seconds": 7.0,
-    }]
-
-
-def test_explicit_failed_scope_preserves_success_and_uses_scoped_retry():
-    repository = _Repository()
-    workspace = _Workspace(_job(
-        items=[{"rule_id": "R0"}],
-        failures=[{"rule_id": "R1", "record_id": "opaque-record-key"}],
-    ))
-    outcome = WorkerRecovery(repository=repository, workspace=workspace).recover_failed_job("job-1")
-    assert outcome == RecoveryOutcome.RETRY_SCHEDULED
-    assert repository.recoveries[0][2] == "failed_scope"
-    assert len(workspace.retry_calls) == 1
-
-
-def test_exhausted_failure_budget_becomes_durable_terminal_failure():
-    repository = _Repository(dispatch=_Dispatch(failure_count=2, failure_budget=2))
-    workspace = _Workspace(_job())
-    outcome = WorkerRecovery(repository=repository, workspace=workspace).recover_failed_job("job-1")
-    assert outcome == RecoveryOutcome.TERMINAL_FAILURE
-    assert repository.terminal == [("job-1", 1, "retry_budget_exhausted")]
+    assert outcomes == {"job-1": RecoveryOutcome.TERMINAL_FAILURE}
     assert workspace.retry_calls == []
+    assert repository.terminal == [("job-1", 1, "worker_failed")]
 
 
-def test_stale_scan_is_strictly_scoped_to_rabbitmq_jobs():
+def test_stale_scan_is_strictly_scoped_to_rabbitmq_jobs_and_records_lease_expiry():
     repository = _Repository()
     workspace = _Workspace(_job())
     outcomes = WorkerRecovery(
@@ -427,7 +319,9 @@ def test_stale_scan_is_strictly_scoped_to_rabbitmq_jobs():
         stale_after_seconds=60,
     ).recover_stale_once(now=datetime(2026, 10, 30, 12, 0, 0))
     assert workspace.stale_mode == "rabbitmq"
-    assert outcomes["job-1"] == RecoveryOutcome.RETRY_SCHEDULED
+    assert outcomes["job-1"] == RecoveryOutcome.TERMINAL_FAILURE
+    assert repository.terminal == [("job-1", 1, "worker_lease_expired")]
+    assert workspace.retry_calls == []
 
 
 def test_legacy_dispatch_is_not_recovered_by_independent_worker():

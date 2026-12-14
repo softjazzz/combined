@@ -10,7 +10,6 @@ const {
   getSichuanWorkspaceBatchJobMock,
   getSichuanWorkspaceBatchJobDebugSnapshotMock,
   listSichuanWorkspaceBatchJobsMock,
-  retrySichuanWorkspaceBatchJobMock,
   messageErrorMock,
   messageInfoMock,
   messageSuccessMock,
@@ -21,7 +20,6 @@ const {
   getSichuanWorkspaceBatchJobMock: vi.fn(),
   getSichuanWorkspaceBatchJobDebugSnapshotMock: vi.fn(),
   listSichuanWorkspaceBatchJobsMock: vi.fn(),
-  retrySichuanWorkspaceBatchJobMock: vi.fn(),
   messageErrorMock: vi.fn(),
   messageInfoMock: vi.fn(),
   messageSuccessMock: vi.fn(),
@@ -48,7 +46,6 @@ vi.mock('@/services/sichuan-rule-workspace-service', () => ({
   getSichuanWorkspaceBatchJob: getSichuanWorkspaceBatchJobMock,
   getSichuanWorkspaceBatchJobDebugSnapshot: getSichuanWorkspaceBatchJobDebugSnapshotMock,
   listSichuanWorkspaceBatchJobs: listSichuanWorkspaceBatchJobsMock,
-  retrySichuanWorkspaceBatchJob: retrySichuanWorkspaceBatchJobMock,
 }))
 
 import { useSichuanBatchJobs } from '@/views/workstation-v4/semantic-rules/composables/useSichuanBatchJobs'
@@ -148,7 +145,6 @@ describe('useSichuanBatchJobs', () => {
         page_size: 5,
       },
     })
-    retrySichuanWorkspaceBatchJobMock.mockResolvedValue(batchJobResponse)
     cancelSichuanWorkspaceBatchJobMock.mockResolvedValue(batchJobResponse)
     exportSichuanWorkspaceBatchJobMock.mockResolvedValue({
       success: true,
@@ -176,92 +172,10 @@ describe('useSichuanBatchJobs', () => {
     expect(batchJobDebugSnapshot.value).toEqual(debugSnapshot)
   })
 
-  it('独立重试应读取并轮询新任务，保留原任务结果', async () => {
-    const nextJob = {
-      ...baseJob, id: 'job-2', status: 'queued' as const, items: [],
-      retry_lineage: { source_job_id: 'job-1', root_job_id: 'job-1', source_attempt: "a".repeat(32), attempt: 1 },
-    }
-    retrySichuanWorkspaceBatchJobMock.mockResolvedValue({ success: true, data: nextJob })
-    getSichuanWorkspaceBatchJobMock.mockResolvedValue({ success: true, data: nextJob })
-    getSichuanWorkspaceBatchJobDebugSnapshotMock.mockResolvedValue({ success: true, data: { ...debugSnapshot, job_id: 'job-2' } })
-    const setIntervalSpy = vi.spyOn(window, 'setInterval')
-    const state = useSichuanBatchJobs()
-    state.batchJobDetail.value = baseJob
-    await state.executeRetryBatchJob('job-1')
-    expect(getSichuanWorkspaceBatchJobMock).toHaveBeenCalledWith('job-2')
-    expect(getSichuanWorkspaceBatchJobMock).not.toHaveBeenCalledWith('job-1')
-    expect(state.batchJobDetail.value?.id).toBe('job-2')
-    expect(baseJob.id).toBe('job-1')
-    expect(baseJob.summary?.total_tokens).toBe(1200)
-    expect(setIntervalSpy).toHaveBeenCalled()
-    state.stopBatchJobPolling()
-  })
-
-  it('重试响应关联其他任务时拒绝切换和轮询', async () => {
-    retrySichuanWorkspaceBatchJobMock.mockResolvedValue({ success: true, data: {
-      ...baseJob, id: 'job-2', retry_lineage: { source_job_id: 'other-job', root_job_id: 'other-job', source_attempt: "a".repeat(32), attempt: 1 },
-    } })
-    const timer = vi.spyOn(window, 'setInterval')
-    const state = useSichuanBatchJobs()
-    state.batchJobDetail.value = baseJob
-    await state.executeRetryBatchJob('job-1')
-    expect(getSichuanWorkspaceBatchJobMock).not.toHaveBeenCalled()
-    expect(timer).not.toHaveBeenCalled()
-    expect(state.batchJobDetail.value?.id).toBe('job-1')
-    expect(messageErrorMock).toHaveBeenCalled()
-  })
-
-  it('重试后的详情响应属于旧任务时不展示旧结果', async () => {
-    retrySichuanWorkspaceBatchJobMock.mockResolvedValue({ success: true, data: {
-      ...baseJob, id: 'job-2', items: [], summary: null,
-      retry_lineage: { source_job_id: 'job-1', root_job_id: 'job-1', source_attempt: "a".repeat(32), attempt: 1 },
-    } })
-    vi.spyOn(window, 'setInterval')
-    const state = useSichuanBatchJobs()
-    await state.executeRetryBatchJob('job-1')
-    expect(state.batchJobDetail.value?.id).toBe('job-2')
-    expect(state.batchJobDetail.value?.summary).toBeNull()
-    expect(messageErrorMock).toHaveBeenCalled()
-    state.stopBatchJobPolling()
-  })
-
-  it('页面重置后迟到的重试响应不能恢复旧账号任务', async () => {
-    let resolveRetry!: (value: unknown) => void
-    retrySichuanWorkspaceBatchJobMock.mockReturnValue(new Promise(resolve => { resolveRetry = resolve }))
-    const timer = vi.spyOn(window, 'setInterval')
-    const state = useSichuanBatchJobs()
-    const pending = state.executeRetryBatchJob('job-1')
-    state.resetBatchJobs()
-    resolveRetry({ success: true, data: { ...baseJob, id: 'job-2',
-      retry_lineage: { source_job_id: 'job-1', root_job_id: 'job-1', source_attempt: 'a'.repeat(32), attempt: 1 },
-    } })
-    await pending
-    expect(state.batchJobDetail.value).toBeNull()
-    expect(getSichuanWorkspaceBatchJobMock).not.toHaveBeenCalled()
-    expect(timer).not.toHaveBeenCalled()
-  })
-
-  it('executeRetryBatchJob 应重新入队并刷新详情与调试快照', async () => {
-    const fakeTimer = {} as ReturnType<typeof window.setInterval>
-    const setIntervalSpy = vi.spyOn(window, 'setInterval').mockReturnValue(fakeTimer)
-
-    const { executeRetryBatchJob, retryingBatchJobId, batchJobDetail, batchJobDebugSnapshot } =
-      useSichuanBatchJobs()
-
-    await executeRetryBatchJob('job-1')
-
-    expect(retrySichuanWorkspaceBatchJobMock).toHaveBeenCalledWith('job-1')
-    expect(listSichuanWorkspaceBatchJobsMock).toHaveBeenCalled()
-    expect(getSichuanWorkspaceBatchJobMock).toHaveBeenCalledWith('job-1')
-    expect(getSichuanWorkspaceBatchJobDebugSnapshotMock).toHaveBeenCalledWith('job-1', {
-      rule_job_id: undefined,
-      item_limit: undefined,
-    })
-    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 3000)
-    expect(retryingBatchJobId.value).toBe('')
-    expect(batchJobDetail.value).toEqual(baseJob)
-    expect(batchJobDebugSnapshot.value).toEqual(debugSnapshot)
-    expect(messageSuccessMock).toHaveBeenCalledWith('批量任务已重新入队')
+  it('无业务补跑架构下不再暴露 executeRetryBatchJob 或 retryingBatchJobId', () => {
+    const state = useSichuanBatchJobs() as Record<string, unknown>
+    expect(state.executeRetryBatchJob).toBeUndefined()
+    expect(state.retryingBatchJobId).toBeUndefined()
   })
 
   it('resetBatchJobs 应清理详情、调试快照并停止轮询', () => {
@@ -309,7 +223,7 @@ describe('useSichuanBatchJobs', () => {
     await Promise.all([firstTick, overlappingTick])
   })
 
-  it('自动补跑排队的短暂 failed 状态不停止轮询也不发送失败通知', async () => {
+  it('failed 终态立即停止轮询（即使携带遗留 automatic_failed_rule_retry）', async () => {
     const clearIntervalSpy = vi.spyOn(window, 'clearInterval').mockImplementation(() => {})
     const fakeTimer = {} as ReturnType<typeof window.setInterval>
     let pollCallback: (() => Promise<void>) | undefined
@@ -333,8 +247,7 @@ describe('useSichuanBatchJobs', () => {
     startBatchJobPolling('job-1')
     await pollCallback?.()
 
-    expect(clearIntervalSpy).not.toHaveBeenCalledWith(fakeTimer)
-    expect(notificationErrorMock).not.toHaveBeenCalled()
+    expect(clearIntervalSpy).toHaveBeenCalledWith(fakeTimer)
   })
 
   it('loadBatchJobs 合并 compact=True 列表项时不得将已加载的 items/failed_records/rule_results 覆写为空数组', async () => {

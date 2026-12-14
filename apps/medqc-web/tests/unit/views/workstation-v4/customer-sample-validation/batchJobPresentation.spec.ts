@@ -67,8 +67,8 @@ describe('batchJobPresentation', () => {
     expect(view.savedResultCount).toBe(247)
     expect(view.resultCount).toBe(154)
     expect(view.resultProgressText).toContain('已返回 154 / 156 项')
-    expect(view.phaseText).toContain('不适合自动补跑')
-    expect(view.phaseText).not.toMatch(/247|任务失败|未返回自动补跑计划/u)
+    expect(view.phaseText).toContain('重新发起新的独立质控任务')
+    expect(view.phaseText).not.toMatch(/247|任务失败|未返回自动补跑计划|不适合自动补跑/u)
   })
 
   it('病历尚未完成时可显示已校验的规则族回写，并保持病历完成数为零', () => {
@@ -270,7 +270,7 @@ describe('batchJobPresentation', () => {
     expect(model.scopeText).toBe('选定 2 个质控点 · 待验收 1 条')
   })
 
-  it('自动补跑排队期间保持运行态，不展示最终失败', () => {
+  it('无业务补跑下即使存在遗留自动补跑排队字段也按质控部分完成终态展示', () => {
     const job = buildJob({ status: 'failed' })
     job.summary = {
       ...job.summary!,
@@ -286,11 +286,11 @@ describe('batchJobPresentation', () => {
 
     const model = buildBatchJobPresentation(job)
 
-    expect(model.isRunning).toBe(true)
-    expect(model.statusLabel).toBe('自动补跑中')
-    expect(model.statusClass).toBe('is-running')
-    expect(model.phaseText).toContain('已排队等待自动补跑')
-    expect(model.overviewText).toContain('已保存的结果不会被覆盖')
+    expect(model.isRunning).toBe(false)
+    expect(model.statusLabel).toBe('质控部分完成')
+    expect(model.statusClass).toBe('is-warning')
+    expect(model.phaseText).not.toContain('已排队等待自动补跑')
+    expect(model.overviewText).toContain('已保存的结果保留')
   })
 
   it('部分执行失败保留有效结果并明确未完成项数', () => {
@@ -306,7 +306,8 @@ describe('batchJobPresentation', () => {
     expect(model.isRunning).toBe(false)
     expect(model.statusLabel).toBe('质控部分完成')
     expect(model.phaseText).toContain('1 项质控执行未完成，已完成的 1 条结果仍可查看。')
-    expect(model.phaseText).toContain('未返回自动补跑计划')
+    expect(model.phaseText).toContain('重新发起新的独立质控任务')
+    expect(model.phaseText).not.toContain('未返回自动补跑计划')
     expect(model.overviewText).toBe(model.phaseText)
     expect(model.resultCount).toBe(1)
     expect(model.phaseText).not.toContain('无问题')
@@ -327,7 +328,7 @@ describe('batchJobPresentation', () => {
     expect(model.overviewText).toBe(model.phaseText)
   })
 
-  it('全部失败且补跑耗尽时不声称存在有效结果', () => {
+  it('全部失败且携带遗留补跑耗尽字段时不声称存在有效结果', () => {
     const job = buildJob({ status: 'failed' })
     Object.assign(job.summary!, {
       execution_status: 'failed',
@@ -336,8 +337,9 @@ describe('batchJobPresentation', () => {
       automatic_failed_rule_retry: { status: 'exhausted', should_retry: false },
     })
     const model = buildBatchJobPresentation(job)
-    expect(model.phaseText).toContain('自动补跑次数已用尽')
+    expect(model.phaseText).toContain('重新发起新的独立质控任务')
     expect(model.phaseText).not.toContain('已有有效结果')
+    expect(model.phaseText).not.toContain('未返回自动补跑计划')
     expect(model.isRunning).toBe(false)
   })
 

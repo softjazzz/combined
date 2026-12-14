@@ -144,8 +144,7 @@ def test_pdf_capture_validates_registry_in_the_single_readonly_transaction(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry", [False, True])
-async def test_worker_captures_pdf_and_binds_every_result_item(monkeypatch, business_source, retry):
+async def test_worker_captures_pdf_and_binds_every_result_item(monkeypatch, business_source):
     from app.services import sichuan_workspace_batch_worker as worker, case_material_capture as capture
     from app.services.bundles import assembly
     from test_qc_sichuan_batch_throughput import _WorkspaceStub, _ServiceStub
@@ -155,29 +154,6 @@ async def test_worker_captures_pdf_and_binds_every_result_item(monkeypatch, busi
     workspace.collect_records = lambda **_: [{**dict(zip(("institute_id", "patient_id", "visit_id"), IDENTITY)),
                                               "record_id": IDENTITY[2], "scope": "final"}]
     service = _ServiceStub(status_by_rule={key: "non_compliant" for key in ("SC-001", "SC-002", "SC-003")})
-    if retry:
-        from app.services import clinical_sources, validation_material_source as registry
-        from app.services.luxian_0609.clinical_material_policy import CLINICAL_MATERIAL_POLICY_VERSION
-        workspace.job["filters"]["record_refs"] = workspace.job["record_refs"]
-        workspace.job["filters"]["failed_rule_retry"] = {
-            "schema_version": "failed-rule-retry-v1", "record_refs": workspace.job["record_refs"],
-            "rule_ids": ["SC-001", "SC-002", "SC-003"], "record_rule_map": {},
-        }
-        workspace.job["failed_records"] = [
-            {**workspace.job["record_refs"][0], "record_id": IDENTITY[2], "rule_id": rule_id, "error": "synthetic_failure"}
-            for rule_id in ("SC-001", "SC-002", "SC-003")
-        ]
-        material.persist(workspace.job["id"], {
-            "protocol": material.PROTOCOL, "identity": list(IDENTITY), "binding": material.source_binding(IDENTITY),
-            "schema": "pdfmat_012345abcdef", "clinical_material_policy": CLINICAL_MATERIAL_POLICY_VERSION,
-            "validation_material": {"schema": "pdfmat_012345abcdef", "identity": list(IDENTITY)},
-            "tables": {"inpat_registration": [{"admission_datetime": "2026-11-01 08:00:00"}],
-                       "admission_record": [], "discharge_record": []},
-        })
-        monkeypatch.setattr(clinical_sources, "fixed_cdm", lambda: True)
-        monkeypatch.setattr(registry, "_registered_schema", lambda *_: pytest.fail("重试前置不得读当前登记"))
-        workspace.collect_records = lambda **_: pytest.fail("重试不得当前collect")
-        workspace.hydrate_records_with_medical_text = lambda *_: pytest.fail("重试不得当前hydrate")
     business_source.dialect = SimpleNamespace(name="postgresql")
     monkeypatch.setattr(assembly, "engine", business_source)
     captures = []
@@ -220,82 +196,6 @@ def test_worker_binds_receipt_without_overwriting_mismatched_material(saved):
         assert bound["case_material_fingerprint"] == bound["applicability_receipt"]["material_fingerprint"] == "a" * 64
         assert bound["applicability_receipt"] is not receipt
     assert receipt.get("material_fingerprint") == saved
-
-
-@pytest.mark.parametrize("condition", ["valid", "missing", "corrupt", "source", "lineage", "selection"])
-def test_pdf_retry_preflight_checks_original_task_and_material_without_live_registration(monkeypatch, business_source, condition):
-    import json
-    from app.services.case_material_capture import pdf_retry_materials
-    from app.services import validation_material_source as registry
-    from test_material_job_lineage import retry
-    ref = dict(zip(("institute_id", "patient_id", "visit_id"), IDENTITY))
-    original = {"id": "synthetic-origin", "created_by": "synthetic-owner", "filters_json": json.dumps({
-        "record_refs": [ref], "_lx0609_attempt_id": "a" * 32}), "parent_job_id": "", "job_kind": "leaf"}
-    attempt = retry(original)
-    monkeypatch.setattr(registry, "_registered_schema", lambda *_: pytest.fail("重试不得回当前登记"))
-    if condition != "missing":
-        frozen = material.persist(original["id"], {"protocol": material.PROTOCOL, "identity": list(IDENTITY),
-            "binding": material.source_binding(IDENTITY), "schema": "pdfmat_012345abcdef",
-            "validation_material": {"schema": "pdfmat_012345abcdef", "identity": list(IDENTITY)}})
-    if condition == "corrupt":
-        (material.storage_root() / "objects" / (frozen["fingerprint"] + ".json.gz")).write_bytes(b"broken")
-    if condition == "source":
-        business_source.url = make_url("postgresql://synthetic@invalid.test/other")
-    if condition == "lineage":
-        filters = json.loads(attempt["filters_json"])
-        filters["retry_lineage"]["material_job_id"] = "unrelated"
-        attempt["filters_json"] = json.dumps(filters)
-    if condition == "selection":
-        filters = json.loads(attempt["filters_json"])
-        filters["clinical_source"] = {"id": "independent_cdm", "binding": "invalid", "url": "postgresql://synthetic@invalid.test/other"}
-        attempt["filters_json"] = json.dumps(filters)
-    if condition == "valid":
-        assert pdf_retry_materials(attempt, {original["id"]: original}.get)[IDENTITY] == frozen
-    else:
-        with pytest.raises((material.MaterialSnapshotError, ValueError)):
-            pdf_retry_materials(attempt, {original["id"]: original}.get)
-
-
-def test_ordinary_retry_does_not_enter_pdf_snapshot_bypass(monkeypatch):
-    from app.services.case_material_capture import pdf_retry_materials
-    monkeypatch.setattr(material, "load", lambda *_: pytest.fail("普通来源不得借PDF准入"))
-    assert pdf_retry_materials({"id": "ordinary", "filters": {"retry_lineage": {},
-        "record_refs": [{"institute_id": "I", "patient_id": "P", "visit_id": "V"}]}}, lambda _: None) is None
-
-
-def test_pdf_retry_does_not_relabel_unknown_lookup_value_error():
-    from app.services.case_material_capture import pdf_retry_materials
-    from test_material_job_lineage import retry
-    import json
-    origin = {"id": "synthetic-origin", "created_by": "synthetic-owner", "filters_json": json.dumps({
-        "record_refs": [dict(zip(("institute_id", "patient_id", "visit_id"), IDENTITY))],
-        "_lx0609_attempt_id": "a" * 32}), "parent_job_id": "", "job_kind": "leaf"}
-    error = ValueError("retry_lineage_source_unavailable")
-    def unexpected(_):
-        raise error
-    with pytest.raises(ValueError) as caught:
-        pdf_retry_materials(retry(origin), unexpected)
-    assert caught.value is error and not isinstance(caught.value, material.MaterialSnapshotError)
-
-
-@pytest.mark.parametrize("wrong_identity", [False, True])
-def test_pdf_retry_restores_private_identity_only_from_frozen_full_rows(wrong_identity):
-    from app.services.sichuan_workspace_batch_worker import _capture_frozen_pdf_identities
-    from app.services.luxian_0609.privacy_identity_context import _Luxian0609IdentityCollector
-    from app.services.case_identity import CaseRef
-    row = {**dict(zip(("institute_id", "patient_id", "visit_id"), IDENTITY)),
-           "name": "合成姓名", "contact_name": "合成联系人", "contact_address": "合成地址"}
-    if wrong_identity:
-        row["patient_id"] = "pdfp_OTHER"
-    state = {"programmatic_sources": {key: {"rows": [row] if key == "admission_record" else []}
-             for key in ("inpat_registration", "admission_record", "discharge_record")}}
-    collector = _Luxian0609IdentityCollector()
-    if wrong_identity:
-        with pytest.raises(material.MaterialSnapshotError, match="source_mismatch"):
-            _capture_frozen_pdf_identities(collector, IDENTITY, state)
-    else:
-        _capture_frozen_pdf_identities(collector, IDENTITY, state)
-        assert {"合成姓名", "合成联系人", "合成地址"}.issubset(collector.provider_for_case(CaseRef(*IDENTITY))())
 
 
 @pytest.mark.asyncio

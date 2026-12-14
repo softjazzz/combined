@@ -128,9 +128,6 @@ def test_dispatch_changes_keep_auth_and_activation_dependencies() -> None:
     create_parameters = inspect.signature(
         qc_sichuan.create_workspace_batch_job
     ).parameters
-    retry_parameters = inspect.signature(
-        qc_sichuan.retry_workspace_batch_job
-    ).parameters
 
     assert sample_parameters["current_user"].default.dependency is get_current_user
     assert sample_parameters["_"].default.dependency is require_product_activation
@@ -138,10 +135,7 @@ def test_dispatch_changes_keep_auth_and_activation_dependencies() -> None:
         create_parameters["current_user"].default.dependency
         is require_product_activation
     )
-    assert (
-        retry_parameters["current_user"].default.dependency
-        is require_product_activation
-    )
+    assert not hasattr(qc_sichuan, "retry_workspace_batch_job")
 
 
 def test_new_task_mode_requires_gateway_only_for_eligible_luxian_leaf() -> None:
@@ -343,68 +337,6 @@ def retry_account_store(monkeypatch):
                             role="qc_manager", institute_id="synthetic-institute", is_active=True))
     yield
     engine.dispose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("persisted_mode", "expected_submit_count"),
-    [("legacy", 1), ("rabbitmq", 0)],
-)
-async def test_retry_uses_persisted_task_mode(
-    monkeypatch, retry_account_store,
-    persisted_mode: str,
-    expected_submit_count: int,
-) -> None:
-    filters = {"rule_set_key": qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
-               "record_refs": [{"institute_id": "synthetic-institute",
-                                "patient_id": "synthetic-patient", "visit_id": "synthetic-visit"}]}
-    if persisted_mode == "rabbitmq":
-        filters["qc_dispatch"] = {"schema_version": 1, "mode": "rabbitmq"}
-    job = {
-        "id": "retry-successor",
-        "draft_id": "sichuan-rule-library",
-        "status": "queued",
-        "job_kind": "leaf",
-        "filters": filters,
-    }
-
-    qc_service = _gateway_service()
-    accepted_runtime = qc_sichuan.capture_luxian_0609_task_runtime(qc_service)
-
-    class _RetryWorkspace:
-        def get_batch_job(self, *, job_id: str, created_by: str) -> dict[str, Any]:
-            assert (job_id, created_by) == ("retry-job", "tester")
-            return {**job, "id": "retry-job", "status": "failed"}
-
-        def retry_batch_job(self, **kwargs: Any) -> dict[str, Any]:
-            assert kwargs["job_id"] == "retry-job"
-            assert kwargs["task_runtime_snapshot"] == accepted_runtime
-            return job
-
-    async def provider():
-        return qc_service
-
-    monkeypatch.setattr(qc_sichuan, "get_qc_service", provider)
-
-    submitted: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", _RetryWorkspace)
-    monkeypatch.setattr(
-        qc_sichuan,
-        "submit_detached_task",
-        lambda *args, **_kwargs: submitted.append(args),
-    )
-
-    response = await qc_sichuan.retry_workspace_batch_job(
-        request=SimpleNamespace(state=SimpleNamespace()),  # type: ignore[arg-type]
-        job_id="retry-job",
-        current_user={"id": "tester"},
-    )
-
-    assert response["data"]["status"] == "queued"
-    assert len(submitted) == expected_submit_count
-    assert response["data"]["id"] == "retry-successor"
-    if submitted:
-        assert submitted[0][2] == "retry-successor"
 
 
 def test_web_startup_resume_uses_repository_legacy_filter(monkeypatch) -> None:

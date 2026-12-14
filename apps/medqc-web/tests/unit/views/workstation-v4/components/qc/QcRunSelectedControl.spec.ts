@@ -178,31 +178,30 @@ describe('QcRunSelectedControl', () => {
   })
 
   it.each(['queued', 'running'])(
-    '失败首轮的自动补跑 %s 时继续轮询，最终只刷新一次',
+    'failed 终态立即停止轮询并刷新已有结果（即使携带遗留 %s 补跑字段）',
     async (retryStatus) => {
       vi.useFakeTimers()
       mocks.createJob.mockResolvedValue({ success: true, data: { id: 'retry', status: 'queued' } })
-      mocks.getJob
-        .mockResolvedValueOnce({
-          success: true,
-          data: {
-            id: 'retry',
-            status: 'failed',
-            summary: { automatic_failed_rule_retry: { status: retryStatus, should_retry: true } },
+      mocks.getJob.mockResolvedValueOnce({
+        success: true,
+        data: {
+          id: 'retry',
+          status: 'failed',
+          summary: {
+            execution_status: 'partial_failed',
+            completed_rule_count: 10,
+            failed_rule_count: 1,
+            automatic_failed_rule_retry: { status: retryStatus, should_retry: true },
           },
-        })
-        .mockResolvedValueOnce({ success: true, data: { id: 'retry', status: 'completed' } })
+        },
+      })
       const wrapper = mount(QcRunSelectedControl, { props: { carePhase: 'inpatient', recordRefs } })
       await clickAndConfirmRunSelected(wrapper)
-      expect(wrapper.emitted('results-updated')).toBeUndefined()
-      expect(wrapper.get('[data-testid="run-selected-qc-trigger"]').attributes('disabled')).toBe('')
-      await vi.advanceTimersByTimeAsync(3000)
-      await flushPromises()
-      expect(mocks.getJob).toHaveBeenCalledTimes(2)
       expect(wrapper.emitted('results-updated')).toHaveLength(1)
-      expect(wrapper.emitted('completed')).toHaveLength(1)
+      expect(wrapper.emitted('completed')).toBeUndefined()
       await vi.advanceTimersByTimeAsync(6000)
-      expect(mocks.getJob).toHaveBeenCalledTimes(2)
+      await flushPromises()
+      expect(mocks.getJob).toHaveBeenCalledTimes(1)
     },
   )
 

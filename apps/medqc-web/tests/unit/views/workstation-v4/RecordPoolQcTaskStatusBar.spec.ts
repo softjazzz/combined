@@ -112,7 +112,8 @@ describe('RecordPoolQcTaskStatusBar', () => {
       expect(text).toContain('质控部分完成')
       expect(text).toContain('已返回 154 个规则项，2 项未完成')
       expect(text).toContain('正式启用 52 条，应返回 156 项')
-      expect(text).toContain('后台判定本次失败不适合自动补跑')
+      expect(text).toContain('重新发起新的独立质控任务')
+      expect(text).not.toContain('自动补跑')
     }
     wrapper.unmount()
   })
@@ -202,11 +203,7 @@ describe('RecordPoolQcTaskStatusBar', () => {
     expect(mocks.getSichuanWorkspaceBatchJob).not.toHaveBeenCalled()
   })
 
-  it('continues polling through the transient failed state used by automatic retry', async () => {
-    mocks.getSichuanWorkspaceBatchJob.mockResolvedValue({
-      success: true,
-      data: job({ status: 'completed', success_count: 20, failed_count: 0 }),
-    })
+  it('treats failed state as terminal even when legacy automatic_failed_rule_retry metadata exists', async () => {
     const wrapper = mount(RecordPoolQcTaskStatusBar, {
       props: {
         job: job({
@@ -227,13 +224,11 @@ describe('RecordPoolQcTaskStatusBar', () => {
       global: { stubs: { AProgress: true } },
     })
 
-    expect(wrapper.text()).toContain('正在自动补跑失败项')
+    expect(wrapper.text()).toContain('质控部分完成')
+    expect(wrapper.text()).not.toContain('正在自动补跑失败项')
     await flushPromises()
 
-    expect(mocks.getSichuanWorkspaceBatchJob).toHaveBeenCalledWith('job-1')
-    expect(wrapper.text()).toContain('质控任务已完成')
-    expect(wrapper.emitted('completed')).toHaveLength(1)
-    expect(wrapper.emitted('results-updated')).toHaveLength(1)
+    expect(mocks.getSichuanWorkspaceBatchJob).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -694,7 +689,7 @@ it('全批无结果走原有失败提示，整批成功走原有完成提示', (
     },
   })
   expect(allFailed.get('.record-pool-qc-status__heading strong').text()).toBe('质控任务执行失败')
-  expect(allFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务失败')
+  expect(allFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务执行失败')
   expect(allFailed.classes()).toContain('record-pool-qc-status--danger')
   allFailed.unmount()
 
@@ -728,7 +723,7 @@ it('全批无结果走原有失败提示，整批成功走原有完成提示', (
     },
   })
   expect(pausedOnlyFailed.get('.record-pool-qc-status__heading strong').text()).toBe('质控任务执行失败')
-  expect(pausedOnlyFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务失败')
+  expect(pausedOnlyFailed.get('.record-pool-qc-status__refresh-note').text()).toContain('任务执行失败')
   expect(pausedOnlyFailed.text()).toContain('尚无有效结果，52 项未完成')
   expect(pausedOnlyFailed.text()).not.toContain('31')
   expect(pausedOnlyFailed.text()).not.toContain('1 份部分完成')

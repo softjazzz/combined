@@ -224,43 +224,24 @@ def test_parent_child_and_repeated_refresh_have_one_notice_and_preserve_read(sto
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 1
 
 
-def test_retry_preserves_old_notice_without_retargeting_new_round(storage, monkeypatch):
-    from app.services import saved_result_access
-    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: "I")
+def test_independent_rerun_keeps_previous_notice_and_creates_new_notice(storage):
     service, sessions, notifications = storage
-    insert_job(storage)
-    stale = complete(storage)
-    old = notifications.list("owner")["items"][0]["id"]
-    retry = service.retry_batch_job(job_id="J", created_by="owner")
-    assert retry and retry["id"] != "J"
-    assert notifications.list("owner")["unread_count"] == 1
-    assert notifications.list("owner")["total"] == 1
-    assert notifications.result_ready("owner", old, lambda job, _: job) == "J"
-    assert (
-        service.complete_batch_job(
-            job_id="J",
-            attempt_filters_json=stale,
-            summary={"total_records": 1},
-            items=[legal_item()],
-            failed_records=[],
-        )
-        is False
-    )
-    complete(storage, job_id=retry["id"])
+    insert_job(storage, job_id="J1")
+    complete(storage, job_id="J1")
+    first = notifications.list("owner")["items"][0]["id"]
+    insert_job(storage, job_id="J2")
+    complete(storage, job_id="J2")
     page = notifications.list("owner")
     assert page["total"] == 2
+    assert page["unread_count"] == 2
     targets = {
         row["id"]: notifications.result_ready("owner", row["id"], lambda job, _: job)
         for row in page["items"]
     }
-    assert targets[old] == "J"
-    assert set(targets.values()) == {"J", retry["id"]}
+    assert targets[first] == "J1"
+    assert set(targets.values()) == {"J1", "J2"}
     with sessions() as session:
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 2
-    assert page["unread_count"] == 1
-    assert next(row for row in page["items"] if row["id"] == old)["is_read"]
-    notifications.mark_read("owner", old)
-    assert notifications.list("owner")["unread_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -383,14 +364,11 @@ def test_notice_write_failure_preserves_results_and_recovers_once(storage):
     assert notifications.list("owner")["total"] == 1
 
 
-def test_superseded_pending_notice_cannot_return_as_unread(storage, monkeypatch):
-    from app.services import saved_result_access
+def test_pending_notice_delivery_retry_still_succeeds_after_db_recovery(storage):
     from app.services.qc_result_ready_notification import retry_pending_result_ready
 
-    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: "I")
     service, sessions, notifications = storage
     insert_job(storage)
-    table = service._batch_job_table
     with sessions.begin() as session:
         session.execute(sa.text("""
             CREATE TRIGGER block_notice BEFORE INSERT ON notifications
@@ -399,17 +377,11 @@ def test_superseded_pending_notice_cannot_return_as_unread(storage, monkeypatch)
     complete(storage)
     with sessions.begin() as session:
         session.execute(sa.text("DROP TRIGGER block_notice"))
-    retry = service.retry_batch_job(job_id="J", created_by="owner")
     with sessions.begin() as session:
-        stmt = sa.select(table.c.summary_json).where(table.c.id == "J")
-        assert json.loads(session.scalar(stmt))["result_ready_pending"]["J"]["attempts"] == 1
-    complete(storage, job_id=retry["id"])
-    with sessions.begin() as session:
-        assert "result_ready_pending" not in json.loads(session.scalar(stmt))
-        assert not retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 2))
+        assert retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 2))
     page = notifications.list("owner")
     assert page["total"] == page["unread_count"] == 1
-    assert notifications.result_ready("owner", page["items"][0]["id"], lambda job, _: job) == retry["id"]
+    assert notifications.result_ready("owner", page["items"][0]["id"], lambda job, _: job) == "J"
 
 
 def test_failed_partial_delivery_retry_only_notifies_original_cases(storage):
@@ -454,17 +426,14 @@ def test_failed_partial_delivery_retry_only_notifies_original_cases(storage):
     assert notifications.list("owner")["unread_count"] == 2
 
 
-def test_failed_retry_and_unrelated_success_never_clear_source_notice(storage, monkeypatch):
-    from app.services import saved_result_access
-
-    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _: "I")
-    service, _, notifications = storage
-    insert_job(storage)
-    complete(storage)
+def test_failed_independent_run_never_clears_source_notice(storage):
+    _, _, notifications = storage
+    insert_job(storage, job_id="J")
+    complete(storage, job_id="J")
     original = notifications.list("owner")["items"][0]
-    child = service.retry_batch_job(job_id="J", created_by="owner")
-    complete(storage, child["id"], summary={"execution_status": "failed", "total_records": 1,
-                                            "completed_rule_count": 0, "failed_rule_count": 1},
+    insert_job(storage, job_id="J-failed")
+    complete(storage, "J-failed", summary={"execution_status": "failed", "total_records": 1,
+                                           "completed_rule_count": 0, "failed_rule_count": 1},
              items=[], failed_records=[_failure("P", "V")])
     assert notifications.list("owner")["unread_count"] == 1
     insert_job(storage, job_id="independent")

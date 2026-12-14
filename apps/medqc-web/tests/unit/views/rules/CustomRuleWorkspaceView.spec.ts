@@ -87,7 +87,6 @@ vi.mock('@/services/custom-rule-workspace-service', () => ({
     },
   }),
   publishWorkspaceDraft: vi.fn(),
-  retryWorkspaceBatchJob: vi.fn(),
   runWorkspaceSingleTest: vi.fn(),
   updateWorkspaceDraft: mocks.updateWorkspaceDraft,
 }))

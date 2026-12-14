@@ -940,7 +940,7 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
   }, 20_000)
 
   it.each(['queued', 'running'] as const)(
-    '对照：自动补跑 %s 时概览与失败摘要统一显示自动补跑中，不出现任务执行失败冲突文案',
+    '对照：遗留自动补跑 %s 元数据不再误判为自动补跑中，统一显示质控部分完成',
     async (retryStatus) => {
       const jobId = `syn-job-auto-retry-${retryStatus}`
       const job = buildPartial94Job(jobId)
@@ -961,8 +961,9 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
       })
 
       const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
-      expect(wrapper.find('.result-review-status-chip').text()).toBe('自动补跑中')
-      expect(wrapper.get('[data-testid="batch-task-failure"] h3').text()).toBe('自动补跑中')
+      expect(wrapper.find('.result-review-status-chip').text()).toBe('质控部分完成')
+      expect(wrapper.get('[data-testid="batch-task-failure"] h3').text()).toBe('质控部分完成')
+      expect(wrapper.text()).not.toContain('自动补跑中')
       expect(wrapper.text()).not.toContain('任务执行失败')
       expect(wrapper.text()).not.toContain('执行失败')
       wrapper.unmount()

@@ -11038,7 +11038,6 @@ async def test_056_counts_distinct_key_antimicrobials_from_hospital_list(orders,
 @pytest.mark.asyncio
 async def test_056_defect_explanation_allows_partial_task_save_and_retry():
     from app.services.qc_workspace.execution_failure import validate_failed_task_items
-    from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
 
     rule = "LX0609-05-01-04"
     outcome, reduced = await _evaluate(rule, _056_rows(
@@ -11057,7 +11056,6 @@ async def test_056_defect_explanation_allows_partial_task_save_and_retry():
     validate_failed_task_items(summary, [result], failures)
     assert result["customer_display_facts"]["key_drug_count"] == 2
     assert result["customer_display_facts"]["specimen_before_first_order"] is False
-    assert build_failed_rule_auto_retry_plan(summary=summary, failures=failures)["should_retry"] is True
 
 
 @pytest.mark.parametrize(("count", "before", "status"), [(True, False, "non_compliant"), (1, False, "non_compliant"), (2, True, "non_compliant"), (2, False, "compliant")])

@@ -19,7 +19,6 @@ from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
 from app.services.sichuan_qc_service import SichuanQCService
 from app.services.llm_observability import current_llm_observation_context
 from app.services.qc_rule_sets import SC_CONTENT_V1_RULE_IDS
-from app.services.qc_workspace.failed_rule_retry import build_failed_rule_retry_scope
 from app.services.luxian_0609_rule_catalog import get_luxian_0609_rule
 from app.services.luxian_0609 import runtime_shadow_input_provider
 from app.services.sample_validation_rule_sets import LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
@@ -4860,11 +4859,9 @@ async def test_workspace_batch_long_text_fallback_preserves_native_source_coordi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recover_on_call", [2, None], ids=["recovers", "exhausted"])
 @pytest.mark.parametrize("dispatch_mode", ["legacy", "rabbitmq"])
-async def test_formal_customer_sample_model_failure_automatically_retries_failed_rule(
+async def test_formal_customer_sample_model_failure_settles_partial_failed_without_auto_retry(
     monkeypatch: pytest.MonkeyPatch,
-    recover_on_call: int | None,
     dispatch_mode: str,
 ) -> None:
     workspace = _WorkspaceStub()
@@ -4902,33 +4899,6 @@ async def test_formal_customer_sample_model_failure_automatically_retries_failed
             workspace.failed_records = list(failed_records)
 
     workspace.update_batch_job_progress = _update_incremental_progress  # type: ignore[method-assign]
-    retry_calls: list[dict[str, Any]] = []
-
-    def _retry_batch_job(
-        *,
-        job_id: str,
-        created_by: str,
-        automatic: bool = False,
-        retry_delay_seconds: float | None = None,
-    ) -> Dict[str, Any] | None:
-        assert job_id == workspace.job["id"]
-        assert created_by == "tester"
-        scope_result = build_failed_rule_retry_scope(workspace.job)
-        assert scope_result is not None
-        retry_scope, normalized_failures = scope_result
-        workspace.job["filters"] = {
-            **dict(workspace.job["filters"]),
-            "failed_rule_retry": retry_scope,
-        }
-        workspace.job["failed_records"] = normalized_failures
-        workspace.job["status"] = "queued"
-        retry_calls.append({
-            "automatic": automatic, "scope": retry_scope,
-            "retry_delay_seconds": retry_delay_seconds,
-        })
-        return dict(workspace.job)
-
-    workspace.retry_batch_job = _retry_batch_job  # type: ignore[attr-defined]
     service = _ServiceStub()
     task_settings = _freeze_formal_customer_batch_fixture_runtime(workspace, service)
     model_calls: list[tuple[str, ...]] = []
@@ -4936,31 +4906,6 @@ async def test_formal_customer_sample_model_failure_automatically_retries_failed
     async def _evaluate_running_final_bundle_input(**kwargs: Any) -> Dict[str, Any]:
         active_rule_ids = tuple(kwargs["rule_ids"])
         model_calls.append(active_rule_ids)
-        if recover_on_call is not None and len(model_calls) >= recover_on_call:
-            return {
-                "evaluation_results": [
-                    {
-                        "rule_id": "LX0609-06-01-05",
-                        "status": "compliant",
-                        "result_status": "compliant",
-                        "display_status": "compliant",
-                        "is_compliant": True,
-                        "metadata": {"executor_type": "program"},
-                    }
-                ],
-                "token_usage": {
-                    "total_tokens": 0,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                },
-                "model_execution_stats": {
-                    "requested_rule_count": 1,
-                    "first_success_rule_count": 1,
-                    "retried_rule_count": 0,
-                    "recovered_rule_count": 0,
-                    "failed_rule_count": 0,
-                },
-            }
         evaluation_results = []
         if "LX0609-06-01-04" in active_rule_ids:
             evaluation_results.append(
@@ -4974,28 +4919,26 @@ async def test_formal_customer_sample_model_failure_automatically_retries_failed
                 }
             )
         evaluation_results.append(
-                {
-                    "rule_id": "LX0609-06-01-05",
-                    "status": "technical_error",
-                    "result_status": "technical_error",
-                    "display_status": "technical_error",
-                    "is_compliant": None,
-                    "reason_code": "model_transport_error",
-                    "metadata": {
-                        "executor_type": "program",
-                        "technical_error_internal": True,
-                    },
-                }
+            {
+                "rule_id": "LX0609-06-01-05",
+                "status": "technical_error",
+                "result_status": "technical_error",
+                "display_status": "technical_error",
+                "is_compliant": None,
+                "reason_code": "model_transport_error",
+                "metadata": {
+                    "executor_type": "program",
+                    "technical_error_internal": True,
+                },
+            }
         )
-        requested_count = len(active_rule_ids)
-        first_success_count = 1 if "LX0609-06-01-04" in active_rule_ids else 0
         return {
             "evaluation_results": evaluation_results,
             "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
             "model_execution_stats": {
-                "requested_rule_count": requested_count,
-                "first_success_rule_count": first_success_count,
-                "retried_rule_count": 1,
+                "requested_rule_count": len(active_rule_ids),
+                "first_success_rule_count": 1 if "LX0609-06-01-04" in active_rule_ids else 0,
+                "retried_rule_count": 0,
                 "recovered_rule_count": 0,
                 "failed_rule_count": 1,
             },
@@ -5009,10 +4952,6 @@ async def test_formal_customer_sample_model_failure_automatically_retries_failed
 
     monkeypatch.setattr(qc_sichuan, "get_qc_service", _get_qc_service)
     monkeypatch.setattr(batch_worker, "get_settings", lambda: task_settings)
-    async def _skip_retry_delay(_: float) -> None:
-        return None
-
-    monkeypatch.setattr(batch_worker.asyncio, "sleep", _skip_retry_delay)
     monkeypatch.setattr(
         batch_worker,
         "load_luxian_0609_rules",
@@ -5022,38 +4961,13 @@ async def test_formal_customer_sample_model_failure_automatically_retries_failed
     await qc_sichuan._run_sichuan_workspace_batch_job("job-throughput-001")
 
     assert workspace.summary is not None
-    if dispatch_mode == "rabbitmq":
-        # 正式 Worker 只登记下一代投递后返回，不在当前 delivery 递归补跑。
-        assert workspace.job["status"] == "queued"
-        assert model_calls == [("LX0609-06-01-04", "LX0609-06-01-05")]
-        assert len(retry_calls) == 1
-        assert retry_calls[0]["retry_delay_seconds"] == 0.0
-        assert [item["rule_id"] for item in workspace.items] == ["LX0609-06-01-04"]
-        assert [item["rule_id"] for item in workspace.failed_records] == ["LX0609-06-01-05"]
-    elif recover_on_call is not None:
-        assert workspace.job["status"] == "completed"
-        assert workspace.summary["execution_status"] == "completed"
-        assert workspace.summary["failed_rule_count"] == 0
-        assert workspace.summary["completed_rule_count"] == 2
-        assert workspace.summary["failed_rule_ids"] == []
-        assert workspace.summary["retry_recovered_count"] == 1
-        assert model_calls == [("LX0609-06-01-04", "LX0609-06-01-05"), ("LX0609-06-01-05",)]
-        assert len(retry_calls) == 1
-        assert [item["rule_id"] for item in workspace.items] == [
-            "LX0609-06-01-04",
-            "LX0609-06-01-05",
-        ]
-        assert workspace.failed_records == []
-    else:
-        assert workspace.job["status"] == "failed"
-        assert workspace.summary["execution_status"] == "partial_failed"
-        assert workspace.summary["automatic_failed_rule_retry"]["status"] == "exhausted"
-        assert len(model_calls) == 4
-        assert len(retry_calls) == 3
-        assert [item["rule_id"] for item in workspace.items] == ["LX0609-06-01-04"]
-        assert [item["rule_id"] for item in workspace.failed_records] == ["LX0609-06-01-05"]
-    assert all(call["automatic"] is True for call in retry_calls)
-    assert all(call["scope"]["pending_count"] == 1 for call in retry_calls)
+    # 无业务补跑契约：两种投递模式下均只执行一次并直接落盘部分完成结果，不派生补跑任务。
+    assert model_calls == [("LX0609-06-01-04", "LX0609-06-01-05")]
+    assert workspace.job["status"] == "failed"
+    assert workspace.summary["execution_status"] == "partial_failed"
+    assert [item["rule_id"] for item in workspace.items] == ["LX0609-06-01-04"]
+    assert [item["rule_id"] for item in workspace.failed_records] == ["LX0609-06-01-05"]
+    assert "automatic_failed_rule_retry" not in workspace.summary
 
 
 def _freeze_formal_customer_batch_fixture_runtime(
@@ -5356,206 +5270,29 @@ async def test_formal_customer_sample_model_stats_sum_two_records_and_failed_rec
 
 
 @pytest.mark.asyncio
-async def test_partial_failed_retry_executes_only_failed_pairs_and_merges_to_completed(
+async def test_run_sichuan_workspace_batch_job_executes_single_attempt_without_retry_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.core.settings import Settings
-    from app.services.luxian_0609.rule_decision_settings import (
-        LX0609_TASK_SETTINGS_FILTER_KEY,
-        LX0609_TASK_RUNTIME_FILTER_KEY,
-        capture_luxian_0609_task_settings,
-        capture_luxian_0609_task_runtime,
-        resolve_mainline_rule_decision_settings,
-    )
-
-    workspace = _WorkspaceStub()
-    all_rule_ids = ["LX0609-06-01-04", "LX0609-06-01-05", "LX0609-04-01-03"]
-    _configure_formal_customer_sample_batch_fixture(
-        workspace,
-        rule_ids=all_rule_ids,
-        record_ids=["visit-001", "visit-002"],
-    )
-    original_update_progress = workspace.update_batch_job_progress
-    persisted_item_counts: list[int] = []
-
-    def _update_incremental_progress(**kwargs: Any) -> None:
-        items = kwargs.pop("items", None)
-        failed_records = kwargs.pop("failed_records", None)
-        original_update_progress(**kwargs)
-        if items is not None:
-            workspace.items = list(items)
-            persisted_item_counts.append(len(workspace.items))
-        if failed_records is not None:
-            workspace.failed_records = list(failed_records)
-
-    workspace.update_batch_job_progress = _update_incremental_progress  # type: ignore[method-assign]
-    refs = list(workspace.job["filters"]["record_refs"])
-    retry_scope = {
-        "schema_version": "failed-rule-retry-v1",
-        "attempt": 1,
-        "record_refs": refs,
-        "rule_ids": ["LX0609-06-01-05", "LX0609-04-01-03"],
-        "record_rule_map": {
-            CaseRef.from_mapping(refs[0]).as_key(): ["LX0609-06-01-05"],
-            CaseRef.from_mapping(refs[1]).as_key(): ["LX0609-04-01-03"],
-        },
-        "pending_count": 2,
-    }
-    workspace.job["filters"]["failed_rule_retry"] = retry_scope
-    # 模拟正式接纳时已保存的配置；重试保留它，不绕过 Worker 配置门禁。
-    task_settings = Settings(_env_file=None, JWT_SECRET="retry-probe-only", **vars(_luxian_native_settings()))
-    workspace.job["filters"][LX0609_TASK_SETTINGS_FILTER_KEY] = capture_luxian_0609_task_settings(
-        resolve_mainline_rule_decision_settings(task_settings)
-    )
-
-    def _item(visit_id: str, rule_id: str, status: str = "compliant") -> Dict[str, Any]:
-        ref = next(ref for ref in refs if ref["visit_id"] == visit_id)
-        return {
-            **ref,
-            "record_id": visit_id,
-            "record_key": CaseRef.from_mapping(ref).as_key(),
-            "rule_id": rule_id,
-            "rule_code": rule_id,
-            "rule_name": rule_id,
-            "status": status,
-            "result_status": status,
-            "display_status": status,
-            "is_compliant": status == "compliant",
-            "schema_version": "lx0609-customer-result-v2",
-            "rule_version": "2026-06-09",
-            "reason_code": "verified",
-            "findings": "已形成合法结果",
-        }
-
-    base_items = [
-        _item("visit-001", "LX0609-06-01-04"),
-        _item("visit-001", "LX0609-04-01-03"),
-        _item("visit-002", "LX0609-06-01-04"),
-        _item("visit-002", "LX0609-06-01-05"),
-    ]
-    base_failures = [
-        {**_item("visit-001", "LX0609-06-01-05"), "error_phase": "result_status"},
-        {**_item("visit-002", "LX0609-04-01-03"), "error_phase": "result_status"},
-    ]
-    base_rule_results = [
-        {
-            "rule_code": rule_id,
-            "rule_name": rule_id,
-            "status": "failed" if rule_id in {"LX0609-06-01-05", "LX0609-04-01-03"} else "completed",
-        }
-        for rule_id in all_rule_ids
-    ]
-    workspace.job.update(
-        {
-            "items": base_items,
-            "failed_records": base_failures,
-            "summary": {
-                "execution_status": "partial_failed",
-                "first_result_latency": 9.25,
-                "first_result_source": "validated_family_write",
-                "total_records": 2,
-                "rule_count": 3,
-                "execution_rule_count": 3,
-                "completed_rule_count": 4,
-                "failed_rule_count": 2,
-                "rule_results": base_rule_results,
-                "model_execution_stats": {
-                    "scope": "exam_lab",
-                    "requested_rule_count": 2,
-                    "first_success_rule_count": 1,
-                    "retried_rule_count": 1,
-                    "recovered_rule_count": 0,
-                    "failed_rule_count": 1,
-                },
-                "luxian_0609_usage_observation_complete": False,
-                "luxian_0609_usage_unknown_executor_keys": ["exam_lab"],
-            },
-            "total_records": 2,
-        }
-    )
-    workspace.items = list(base_items)
-    workspace.failed_records = list(base_failures)
-    service = _ServiceStub()
-    workspace.job["filters"][LX0609_TASK_RUNTIME_FILTER_KEY] = capture_luxian_0609_task_runtime(
-        service
-    )
-    calls: list[tuple[str, tuple[str, ...]]] = []
-
-    async def _evaluate_running_final_bundle_input(**kwargs: Any) -> Dict[str, Any]:
-        visit_id = str(kwargs["bundle"]["visit_id"])
-        active_rule_ids = tuple(kwargs["rule_ids"])
-        calls.append((visit_id, active_rule_ids))
-        return {
-            "evaluation_results": [
-                _customer_batch_eval_item(rule_id, "compliant")
-                for rule_id in active_rule_ids
-            ],
-            "token_usage": {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0},
-            "luxian_0609_usage_observation_complete": True,
-            "luxian_0609_usage_unknown_executor_keys": [],
-        }
-
-    service.evaluate_running_final_bundle_input = _evaluate_running_final_bundle_input  # type: ignore[attr-defined]
-    monkeypatch.setattr(batch_worker, "get_settings", lambda: task_settings)
-    monkeypatch.setattr(
-        batch_worker,
-        "load_luxian_0609_rules",
-        lambda: [get_luxian_0609_rule(rule_id) for rule_id in all_rule_ids],
-    )
-
-    async def _get_qc_service() -> _ServiceStub:
-        return service
-
-    await batch_worker.run_sichuan_workspace_batch_job(
-        workspace.job["id"],
-        workspace=workspace,
-        qc_service_provider=_get_qc_service,
-    )
-
-    assert calls == [
-        ("visit-001", ("LX0609-06-01-05",)),
-        ("visit-002", ("LX0609-04-01-03",)),
-    ]
-    assert persisted_item_counts
-    assert min(persisted_item_counts) >= len(base_items)
-    assert workspace.job["status"] == "completed"
-    assert len(workspace.items) == 6
-    assert workspace.failed_records == []
-    assert workspace.summary is not None
-    assert workspace.summary["execution_status"] == "completed"
-    assert workspace.summary["first_result_latency"] == 9.25
-    assert workspace.summary["first_result_source"] == "validated_family_write"
-    assert workspace.summary["rule_count"] == 3
-    assert workspace.summary["retry_recovered_count"] == 2
-    assert workspace.summary["retry_remaining_count"] == 0
-    assert workspace.summary["model_execution_stats"]["requested_rule_count"] == 2
-    assert workspace.summary["luxian_0609_usage_observation_complete"] is False
-    assert workspace.summary["luxian_0609_usage_unknown_executor_keys"] == ["exam_lab"]
-
-
-@pytest.mark.asyncio
-async def test_local_retry_releases_attempt_before_wait_and_resets_new_job_generation(monkeypatch):
-    events = []
+    events: list[tuple[Any, ...]] = []
     capture = object()
 
-    async def attempt(job_id, **kwargs):
+    async def attempt(job_id: str, **kwargs: Any) -> None:
         events.append((job_id, kwargs["expected_dispatch_generation"], kwargs["diagnostic_capture"]))
-        try:
-            return {"original": ("retry", 3), "retry": ("last", 0)}.get(job_id)
-        finally:
-            events.append(("released", job_id))
+        events.append(("released", job_id))
 
-    async def wait(seconds):
-        events.append(("wait", seconds))
+    async def _forbid_sleep(seconds: float) -> None:
+        raise AssertionError(f"无业务补跑架构不应等待重跑退避: {seconds}")
 
     monkeypatch.setattr(batch_worker, "_run_batch_attempt", attempt)
-    monkeypatch.setattr(batch_worker.asyncio, "sleep", wait)
+    monkeypatch.setattr(batch_worker.asyncio, "sleep", _forbid_sleep)
     await batch_worker.run_sichuan_workspace_batch_job(
-        "original", workspace=_WorkspaceStub(), qc_service_provider=_ServiceStub,
-        diagnostic_capture=capture, expected_dispatch_generation=7,
+        "original",
+        workspace=_WorkspaceStub(),
+        qc_service_provider=_ServiceStub,
+        diagnostic_capture=capture,
+        expected_dispatch_generation=7,
     )
     assert events == [
-        ("original", 7, capture), ("released", "original"), ("wait", 3),
-        ("retry", None, None), ("released", "retry"),
-        ("last", None, None), ("released", "last"),
+        ("original", 7, capture),
+        ("released", "original"),
     ]

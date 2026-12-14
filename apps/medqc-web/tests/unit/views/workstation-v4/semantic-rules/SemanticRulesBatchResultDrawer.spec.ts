@@ -551,35 +551,13 @@ describe('SemanticRulesBatchResultDrawer', () => {
   })
 
   it.each([
-    { retry: undefined, expected: '未返回自动补跑计划，请查看失败原因。' },
-    {
-      retry: { status: 'planned', should_retry: true },
-      expected: '补跑计划尚未进入执行队列',
-    },
-    { retry: { status: 'queued', should_retry: true }, expected: '已排队等待自动补跑' },
-    { retry: { status: 'running', should_retry: true }, expected: '正在自动补跑失败项' },
-    {
-      retry: {
-        status: 'enqueue_failed',
-        should_retry: false,
-        reason_code: 'retry_enqueue_failed',
-      },
-      expected: '自动补跑未能进入执行队列',
-    },
-    {
-      retry: {
-        status: 'interrupted',
-        should_retry: false,
-        reason_code: 'retry_execution_interrupted',
-      },
-      expected: '自动补跑已中断，已保存结果保留',
-    },
-    { retry: { status: 'not_retryable', should_retry: false }, expected: '不适合自动补跑' },
-    { retry: { status: 'exhausted', should_retry: false }, expected: '自动补跑次数已用尽' },
-    { retry: { status: 'completed', should_retry: false }, expected: '自动补跑已结束' },
-    { retry: { status: 'queued', should_retry: false }, expected: '后台未确认自动补跑计划' },
-    { retry: { status: 'unknown', should_retry: true }, expected: '后台未确认自动补跑计划' },
-  ])('部分失败说明按后台重试状态显示：$expected', ({ retry, expected }) => {
+    { label: '新部分失败无补跑字段', retry: undefined },
+    { label: '遗留planned字段', retry: { status: 'planned', should_retry: true } },
+    { label: '遗留queued字段', retry: { status: 'queued', should_retry: true } },
+    { label: '遗留running字段', retry: { status: 'running', should_retry: true } },
+    { label: '遗留not_retryable字段', retry: { status: 'not_retryable', should_retry: false } },
+    { label: '遗留exhausted字段', retry: { status: 'exhausted', should_retry: false } },
+  ])('部分失败说明统一提示保留结果并支持发起新任务，不展示自动补跑计划：$label', ({ retry }) => {
     const props = buildProps()
     props.batchJobDetail.status = 'failed'
     props.batchJobDetail.rule_set_key = 'luxian_0609_qc_v1'
@@ -592,36 +570,15 @@ describe('SemanticRulesBatchResultDrawer', () => {
     props.batchJobDetail.failed_records = [{ rule_id: 'LX0609-07-01-02', record_ref: 'safe-case' }]
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
     const notice = wrapper.get('[data-testid="partial-failure-notice"]')
-    expect(notice.text()).toContain(expected)
+    expect(notice.text()).toContain('重新发起新的独立质控任务')
     expect(notice.text()).toContain('已保存 2,050 条规则记录')
     expect(notice.text()).toContain('有 2 项质控点本次未能完成判定')
-    expect(notice.text()).not.toMatch(/任务失败；|任务仍为失败状态|项有效结果/u)
+    expect(notice.text()).not.toMatch(/未返回自动补跑计划|后台未确认自动补跑计划|任务失败；|任务仍为失败状态|项有效结果/u)
     expect(notice.text()).not.toContain('系统会自动重试')
     wrapper.unmount()
   })
 
-  it.each([
-    {
-      retry: { status: 'planned', should_retry: true },
-      expected: '补跑计划尚未进入执行队列',
-    },
-    {
-      retry: {
-        status: 'enqueue_failed',
-        should_retry: false,
-        reason_code: 'retry_enqueue_failed',
-      },
-      expected: '自动补跑未能进入执行队列',
-    },
-    {
-      retry: {
-        status: 'interrupted',
-        should_retry: false,
-        reason_code: 'retry_execution_interrupted',
-      },
-      expected: '自动补跑已中断，已保存结果保留',
-    },
-  ])('非LX0609任务Hero按$retry.status展示真实失败状态', ({ retry, expected }) => {
+  it('非LX0609部分失败任务Hero展示真实计数且不出现补跑计划文案', () => {
     const props = buildProps()
     props.batchJobDetail.status = 'failed'
     props.batchJobDetail.rule_set_key = 'custom_qc_v1'
@@ -629,7 +586,6 @@ describe('SemanticRulesBatchResultDrawer', () => {
       execution_status: 'partial_failed',
       completed_rule_count: 75,
       failed_rule_count: 1,
-      automatic_failed_rule_retry: retry,
     })
     props.batchJobDetail.failed_records = [{ rule_id: 'CUSTOM-001', record_ref: 'safe-case' }]
 
@@ -637,10 +593,8 @@ describe('SemanticRulesBatchResultDrawer', () => {
     const description = wrapper.get('.status-hero-desc').text()
     expect(description).toContain('已返回 75 个规则项')
     expect(description).toContain('1 个规则项未完成')
-    expect(description).not.toMatch(/模型执行失败|任务仍为失败状态/u)
-    expect(description).toContain(expected)
-    expect(description).not.toContain('已排队')
-    expect(description).not.toContain('系统会自动只重试失败项')
+    expect(description).toContain('重新发起新的独立质控任务')
+    expect(description).not.toMatch(/补跑计划|模型执行失败|任务仍为失败状态/u)
     wrapper.unmount()
   })
 
