@@ -169,4 +169,20 @@ describe('structuredQc mapper', () => {
     })
     expect(mixedOmitted.overview.complianceRate).toBe(50)
   })
+
+  it('ai_suggested_compliant 与 ai_suggested_non_compliant 均计入待核而不是确定合规或确定缺陷', () => {
+    const mapped = mapSichuanEvaluationToStructuredQC({
+      evaluation_summary: {
+        total_rules: 3,
+      },
+      evaluation_results: [
+        { rule_id: 'R1', status: 'ai_suggested_compliant', findings: 'AI 建议合规，待人工复核' },
+        { rule_id: 'R2', status: 'ai_suggested_non_compliant', findings: 'AI 建议不合规，待人工复核' },
+        { rule_id: 'R3', status: 'non_compliant', findings: '确定缺陷' },
+      ],
+    })
+    expect(mapped.overview.issueCount).toBe(1)
+    expect(mapped.overview.compliantCount).toBe(0)
+    expect(mapped.overview.uncertainCount).toBe(2)
+  })
 })

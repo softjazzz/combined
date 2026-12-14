@@ -406,11 +406,14 @@ def test_m2_ai_suggested_excluded_rules_severity_dedup_and_cross_job_latest() ->
         )
         session.commit()
 
-        # Job 1 breakdown preserves severity dedup (non_compliant) & excluded rule omission
+        # Job 1 breakdown preserves severity dedup (uncertain > compliant, ai_suggested_* 不升级确定结论)
+        # & excluded rule omission
         b1 = {r["rule_id"]: r for r in query_job_rule_breakdown(session, root_job_id="job-m2-1")}
         assert excluded_rule not in b1
-        assert b1["LX0609-08-01-05"]["non_compliant"] == 1
-        assert b1["LX0609-06-01-03"]["compliant"] == 1
+        assert b1["LX0609-08-01-05"]["non_compliant"] == 0
+        assert b1["LX0609-08-01-05"]["uncertain"] == 1
+        assert b1["LX0609-06-01-03"]["compliant"] == 0
+        assert b1["LX0609-06-01-03"]["uncertain"] == 1
 
         # Cross-job department summary deduplicates (P1, V1, LX0609-08-01-05) to latest valid (t2 compliant)
         # and excludes in_progress scene by default
@@ -420,7 +423,8 @@ def test_m2_ai_suggested_excluded_rules_severity_dedup_and_cross_job_latest() ->
         assert len(summary) == 1
         assert summary[0]["department"] == "呼吸内科"
         assert summary[0]["total_items"] == 2
-        assert summary[0]["evaluated_items"] == 2
+        # LX0609-06-01-03 为 ai_suggested_compliant，不再升级为已确认合规，故仅 t2 的 compliant 计入 evaluated_items
+        assert summary[0]["evaluated_items"] == 1
         assert summary[0]["defect_items"] == 0
         assert summary[0]["defect_rate"] == 0.0
     engine.dispose()

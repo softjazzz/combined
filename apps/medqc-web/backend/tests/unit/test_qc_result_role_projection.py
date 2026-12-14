@@ -398,3 +398,88 @@ def test_authoritative_record_counts_survive_restricted_list_and_detail(failures
         else:
             assert summary["status_counts"]["not_executed"] == 31
             assert summary.get("failed_rule_ids", []) == active[:failures]
+
+
+def test_ai_suggested_compliant_stays_needs_review_and_admin_doctor_gap_parity():
+    """F-08 & F-16 & #192 吸收项：ai_suggested_compliant 不升级合规；医生端剥离敏感诊断，管理员端保留顶层缺口字段。"""
+    from app.services.qc_workspace.case_ledger import reconcile_rule_counts
+    from app.services.qc_workspace.result_role_projection import carry_safe_gap_details, project_saved_result
+
+    ledger = reconcile_rule_counts(
+        rule_items=[
+            {"institute_id": "I", "patient_id": "P1", "visit_id": "V1", "rule_id": "R1", "status": "ai_suggested_compliant"},
+            {"institute_id": "I", "patient_id": "P2", "visit_id": "V2", "rule_id": "R1", "status": "ai_suggested_non_compliant"},
+            {"institute_id": "I", "patient_id": "P3", "visit_id": "V3", "rule_id": "R1", "status": "compliant"},
+        ],
+        rule_failures=[],
+        total_records=3,
+        full_item_mode=True,
+    )
+    assert ledger.compliant_records == 1
+    assert ledger.uncertain_records == 2
+    assert ledger.issue_records == 0
+
+    payload = {
+        "record_status_breakdown": {"failed": 1, "complete": 2},
+        "items": [
+            {
+                "rule_id": "LX0609-01-01-01",
+                "status": "data_gap",
+                "reason_code": "source_empty",
+                "data_gap_details": {
+                    "missing_sources": ["入院记录"],
+                    "missing_fields": ["入院时间"],
+                },
+            }
+        ],
+    }
+    doctor = project_saved_result(payload, restricted=True)
+    assert "record_status_breakdown" not in doctor
+    assert doctor["items"] == []
+
+    projected_admin_item = {"rule_id": "LX0609-01-01-01", "status": "data_gap", "reason_code": "source_empty"}
+    carry_safe_gap_details(
+        {
+            "rule_id": "LX0609-01-01-01",
+            "reason_code": "source_empty",
+            "data_gap_details": {
+                "reason_code": "source_empty",
+                "missing_sources": ["入院记录"],
+                "missing_fields": ["入院时间"],
+            },
+        },
+        projected_admin_item,
+        is_safe=lambda text, **_: bool(text),
+    )
+    assert projected_admin_item["missing_sources"] == ["入院记录"]
+    assert projected_admin_item["missing_fields"] == ["入院时间"]
+    doctor_stripped = project_saved_result({"items": [projected_admin_item]}, restricted=True)
+    assert doctor_stripped["items"] == []
+
+
+def test_cancel_route_projects_for_doctor_and_demo_admin_blocked_from_record_export():
+    """F-10 & F-11: 取消路由对医生套用角色投影，受限演示账号禁止调用单病例/选中病例导出。"""
+    from app.routers import qc_sichuan
+
+    demo_admin = {"id": "demo", "roles": ["admin"], "is_demo_account": True}
+    normal_admin = {"id": "adm", "roles": ["admin"], "is_demo_account": False}
+    assert qc_sichuan._can_export_record_results(demo_admin) is False
+    assert qc_sichuan._can_export_record_results(normal_admin) is True
+
+    raw_job = {
+        "id": "job-c1",
+        "status": "canceled",
+        "filters": {"secret_internal": "x"},
+        "failed_records": [{"record_ref": "r1", "error": "boom"}],
+        "record_status_breakdown": {"failed": 1},
+        "summary": {"failed_rule_count": 1, "retry_result_error": "internal_code"},
+        "items": [{"rule_id": "R1", "status": "data_gap", "data_gap_details": {"missing_sources": ["S1"]}}],
+    }
+    projected = qc_sichuan._project_saved_result_for_viewer(
+        qc_sichuan._workspace_batch_response_item(raw_job),
+        {"id": "doc", "roles": ["doctor"]},
+    )
+    assert projected["failed_records"] == []
+    assert "record_status_breakdown" not in projected
+    assert "retry_result_error" not in (projected.get("summary") or {})
+    assert projected["items"] == []

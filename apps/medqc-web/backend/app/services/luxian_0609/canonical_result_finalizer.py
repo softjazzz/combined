@@ -831,13 +831,14 @@ def finalizer_validates_missing_executor_customer_display_facts(rule_id: str) ->
     return requires_missing_facts_status_validation(rule_id)
 
 
-def finalize_luxian_0609_executor_customer_display_facts(
+def _finalize_luxian_0609_executor_customer_display_facts_impl(
     *,
     result: Mapping[str, Any],
     raw_facts: Any,
     contract_failure: bool = False,
     preserve_legacy_exception: bool = False,
     _validated_facts: dict[str, Any] | None | NotImplementedType = NotImplemented,
+    copy: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """在单规则边界收敛执行器客户事实合同失败。
 
@@ -846,7 +847,9 @@ def finalize_luxian_0609_executor_customer_display_facts(
     ``technical_error``；不得把技术失败误交付成临床结论或资料不足。
     """
 
-    finalized = deepcopy(dict(result))
+    finalized = (
+        result if (not copy and isinstance(result, dict)) else deepcopy(dict(result))
+    )
     if not finalizer_owns_executor_customer_display_facts(
         str(finalized.get("rule_id") or finalized.get("rule_code") or "")
     ):
@@ -1076,6 +1079,60 @@ def finalize_luxian_0609_executor_customer_display_facts(
     return finalized, True
 
 
+def finalize_luxian_0609_executor_customer_display_facts(
+    *,
+    result: Mapping[str, Any],
+    raw_facts: Any,
+    contract_failure: bool = False,
+    preserve_legacy_exception: bool = False,
+    _validated_facts: dict[str, Any] | None | NotImplementedType = NotImplemented,
+) -> tuple[dict[str, Any], bool]:
+    """公开入口保持原签名与深拷贝语义不变。"""
+
+    return _finalize_luxian_0609_executor_customer_display_facts_impl(
+        result=result,
+        raw_facts=raw_facts,
+        contract_failure=contract_failure,
+        preserve_legacy_exception=preserve_legacy_exception,
+        _validated_facts=_validated_facts,
+        copy=True,
+    )
+
+
+_DEFAULT_FINALIZE_EXECUTOR_DISPLAY_FACTS = (
+    finalize_luxian_0609_executor_customer_display_facts
+)
+
+
+def _finalize_owned_executor_display_facts(
+    *,
+    result: dict[str, Any],
+    raw_facts: Any,
+    contract_failure: bool = False,
+    preserve_legacy_exception: bool = False,
+    _validated_facts: dict[str, Any] | None | NotImplementedType = NotImplemented,
+) -> tuple[dict[str, Any], bool]:
+    if (
+        finalize_luxian_0609_executor_customer_display_facts
+        is _DEFAULT_FINALIZE_EXECUTOR_DISPLAY_FACTS
+    ):
+        return _finalize_luxian_0609_executor_customer_display_facts_impl(
+            result=result,
+            raw_facts=raw_facts,
+            contract_failure=contract_failure,
+            preserve_legacy_exception=preserve_legacy_exception,
+            _validated_facts=_validated_facts,
+            copy=False,
+        )
+    return finalize_luxian_0609_executor_customer_display_facts(
+        result=result,
+        raw_facts=raw_facts,
+        contract_failure=contract_failure,
+        preserve_legacy_exception=preserve_legacy_exception,
+        _validated_facts=_validated_facts,
+    )
+
+
 def _with_applicability_receipt(
     published: dict[str, Any],
     *,
@@ -1158,7 +1215,7 @@ def finalize_luxian_0609_reduced_customer_result(
             evidence_snapshot=evidence_snapshot,
             evidence_materials=evidence_materials,
         )
-        return finalize_luxian_0609_canonical_result(rendered)
+        return _finalize_owned_canonical_result(rendered)
     safe_facts = None
     validated_facts = NotImplemented
     if raw_customer_display_facts is not None:
@@ -1184,7 +1241,7 @@ def finalize_luxian_0609_reduced_customer_result(
         raw_customer_display_facts is not None
         or finalizer_validates_missing_executor_customer_display_facts(rule_id)
     ):
-        result, handled = finalize_luxian_0609_executor_customer_display_facts(
+        result, handled = _finalize_owned_executor_display_facts(
             result=result,
             raw_facts=raw_customer_display_facts,
             preserve_legacy_exception=True,
@@ -1193,7 +1250,7 @@ def finalize_luxian_0609_reduced_customer_result(
         )
         if handled and "customer_display_facts" not in result:
             return _with_applicability_receipt(
-                finalize_luxian_0609_canonical_result(result),
+                _finalize_owned_canonical_result(result),
                 decision=decision, evidence_snapshot=evidence_snapshot, evidence_materials=evidence_materials,
             )
 
@@ -1620,8 +1677,10 @@ def _complete_data_gap_explanation(result: dict[str, Any]) -> None:
     result["data_gap_details"] = completed_details
 
 
-def finalize_luxian_0609_canonical_result(
+def _finalize_luxian_0609_canonical_result_impl(
     result: Mapping[str, Any],
+    *,
+    copy: bool = True,
 ) -> dict[str, Any]:
     """补齐状态兼容字段与资料缺口说明，不重新判定业务状态。"""
 
@@ -1634,7 +1693,9 @@ def finalize_luxian_0609_canonical_result(
     if status not in CANONICAL_RESULT_STATUSES:
         raise ValueError("canonical result has invalid status")
 
-    finalized = deepcopy(dict(result))
+    finalized = (
+        result if (not copy and isinstance(result, dict)) else deepcopy(dict(result))
+    )
     finalized["rule_id"] = rule_id
     finalized["status"] = status
     finalized["result_status"] = status
@@ -1643,6 +1704,23 @@ def finalize_luxian_0609_canonical_result(
     if status == "data_gap":
         _complete_data_gap_explanation(finalized)
     return finalized
+
+
+def finalize_luxian_0609_canonical_result(
+    result: Mapping[str, Any],
+) -> dict[str, Any]:
+    """公开入口保持原签名与深拷贝语义不变。"""
+
+    return _finalize_luxian_0609_canonical_result_impl(result, copy=True)
+
+
+_DEFAULT_FINALIZE_CANONICAL_RESULT = finalize_luxian_0609_canonical_result
+
+
+def _finalize_owned_canonical_result(result: dict[str, Any]) -> dict[str, Any]:
+    if finalize_luxian_0609_canonical_result is _DEFAULT_FINALIZE_CANONICAL_RESULT:
+        return _finalize_luxian_0609_canonical_result_impl(result, copy=False)
+    return finalize_luxian_0609_canonical_result(result)
 
 
 def finalize_luxian_0609_missing_decision_result(

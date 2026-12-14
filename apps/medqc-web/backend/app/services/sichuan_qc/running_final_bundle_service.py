@@ -120,18 +120,21 @@ async def _evaluate_running_final_bundle_input_in_scope(
 ) -> Dict[str, Any]:
     from ..qc_input_adapters import adapt_bundle_to_sichuan_eval_args
     from ..qc_input_adapters import extract_bundle_documents
+    from ..qc_input_adapters.running_final_bundle_adapter import (
+        ADAPTER_VERSION,
+        adapt_bundle_to_sichuan_eval_args as _default_adapt_bundle_to_sichuan_eval_args,
+    )
 
     host_module = _resolve_facade_module(host)
     scene = str((bundle or {}).get("scene") or "").strip().lower()
     if scene not in {"running", "final"}:
         raise ValueError(f"仅支持 running/final bundle，当前 scene={scene or 'unknown'}")
 
-    eval_args = adapt_bundle_to_sichuan_eval_args(bundle, rule_ids=rule_ids or [])
-    document_id = str(eval_args["document_id"])
-    document_type = str(eval_args["document_type"])
-    content = str(eval_args["content"])
-    resolved_rule_ids = list(eval_args.get("rule_ids") or [])
-    evidence_payload = dict(eval_args.get("evidence_payload") or {})
+    resolved_rule_ids = [
+        str(item or "").strip()
+        for item in (rule_ids or [])
+        if str(item or "").strip()
+    ]
     normalized_rule_set_key = str(rule_set_key or "").strip()
     quality_profile_normalized = host_module.normalize_quality_profile(quality_profile)
     settings = (
@@ -186,6 +189,42 @@ async def _evaluate_running_final_bundle_input_in_scope(
                     )
                 )
 
+    bundle_institute_id = str((bundle or {}).get("institute_id") or "").strip()
+    bundle_patient_id = str((bundle or {}).get("patient_id") or "").strip()
+    bundle_visit_id = str((bundle or {}).get("visit_id") or "").strip()
+
+    # 纯原生 LX0609 正式主链由冻结证据会话供数，不消费旧四川 medical_text / bundle_documents；
+    # 未被 monkeypatch 替换时跳过重型 bundle 适配，且零跳过任何规则合同校验。
+    use_lightweight_native_input = (
+        normalized_rule_set_key == LUXIAN_0609_RULE_SET_KEY
+        and package_plan is not None
+        and not resolved_rule_ids
+        and not settings.LUXIAN_0609_TRIGGER_GATE_ENABLED
+        and bool(getattr(settings, "LUXIAN_0609_UNIFIED_ENGINE_ENABLED", False))
+        and bool(getattr(settings, "LUXIAN_0609_MAINLINE_RULE_DECISION_ENABLED", False))
+        and bool(bundle_institute_id and bundle_patient_id and bundle_visit_id)
+        and adapt_bundle_to_sichuan_eval_args is _default_adapt_bundle_to_sichuan_eval_args
+    )
+    if use_lightweight_native_input:
+        document_id = bundle_visit_id
+        document_type = "出院记录" if scene == "final" else "病程记录"
+        content = ""
+        evidence_payload: Dict[str, Any] = {}
+        eval_args: Dict[str, Any] = {
+            "metadata": {
+                "adapter_version": ADAPTER_VERSION,
+                "compat_strategy": "dual-read-single-write",
+            }
+        }
+    else:
+        eval_args = adapt_bundle_to_sichuan_eval_args(bundle, rule_ids=rule_ids or [])
+        document_id = str(eval_args["document_id"])
+        document_type = str(eval_args["document_type"])
+        content = str(eval_args["content"])
+        if package_plan is None and selected_customer_rule_ids is None:
+            resolved_rule_ids = list(eval_args.get("rule_ids") or [])
+        evidence_payload = dict(eval_args.get("evidence_payload") or {})
+
     selected_rules: List[Dict[str, Any]] = []
     if resolved_rule_ids:
         for rid in resolved_rule_ids:
@@ -213,15 +252,20 @@ async def _evaluate_running_final_bundle_input_in_scope(
             rule_ids=resolved_rule_ids,
         )
 
-    bundle_documents = [
-        dict(item)
-        for item in extract_bundle_documents(bundle)
-        if str(item.get("content") or "").strip()
-    ]
+    bundle_documents_cache: Optional[List[Dict[str, Any]]] = None
+
+    def _load_bundle_documents() -> List[Dict[str, Any]]:
+        nonlocal bundle_documents_cache
+        if bundle_documents_cache is None:
+            bundle_documents_cache = [
+                dict(item)
+                for item in extract_bundle_documents(bundle)
+                if str(item.get("content") or "").strip()
+            ]
+        return bundle_documents_cache
 
     luxian_context = None
     execution_rules = selected_rules
-    bundle_visit_id = str((bundle or {}).get("visit_id") or "").strip()
     if (
         normalized_rule_set_key == LUXIAN_0609_RULE_SET_KEY
         and settings.LUXIAN_0609_CUSTOMER_AGGREGATION_ENABLED
@@ -236,7 +280,7 @@ async def _evaluate_running_final_bundle_input_in_scope(
                 source_schema=source_schema or None,
                 consent_document_present=host._has_luxian_0609_033_consent_document(
                     selected_rules=selected_rules,
-                    bundle_documents=bundle_documents,
+                    bundle_documents=_load_bundle_documents(),
                 ),
             )
         raise_if_cancelled(cancellation_check)
@@ -265,8 +309,6 @@ async def _evaluate_running_final_bundle_input_in_scope(
         )
         raise_if_cancelled(cancellation_check)
 
-    bundle_institute_id = str((bundle or {}).get("institute_id") or "").strip()
-    bundle_patient_id = str((bundle or {}).get("patient_id") or "").strip()
     raw_bundle_source_schema = (bundle or {}).get("source_schema")
     bundle_source_schema = (
         str(raw_bundle_source_schema).strip()
@@ -288,7 +330,7 @@ async def _evaluate_running_final_bundle_input_in_scope(
             "refine_details": [],
             "refine_summary": {},
         }
-    elif not execution_rules or not bundle_documents:
+    elif not execution_rules or not _load_bundle_documents():
         orchestrated = await host._evaluate_rules_orchestrated(
             document_id=document_id,
             content=content,
@@ -313,6 +355,7 @@ async def _evaluate_running_final_bundle_input_in_scope(
             cancellation_check=cancellation_check,
         )
     else:
+        bundle_documents = _load_bundle_documents()
         grouped_rules: Dict[str, Dict[str, Any]] = {}
         result_items: List[Dict[str, Any]] = []
         total_tokens = 0

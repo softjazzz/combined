@@ -928,3 +928,340 @@ async def test_canceled_retry_requires_explicit_root_request(batch, http):
     assert service.get_batch_job_attempt(job_id=first)["status"] == "canceled"
     async with http:
         await _assert_current_views(http, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["invalid", "version"])
+async def test_invalid_retry_chain_degrades_gracefully_across_detail_list_overview_and_siblings(
+    batch, http, mode
+):
+    """F-01 & F-06: 损坏或缺失版本的补跑链降级保留根尝试，所有读入口与健康兄弟任务均不 500/409。"""
+    http._transport.raise_app_exceptions = False
+    batch.seed(job_id="root", refs=(REF,))
+    batch.seed(job_id="sibling-ok", refs=(OTHER,))
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {r: "model_invalid_output" for r in RULES[1:]}}
+    await batch.run("root")
+    await batch.run("sibling-ok")
+    child = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    await batch.run(child)
+
+    t = service._batch_job_table
+    j = [row for row in batch.jobs() if row["id"] == child][0]
+    rows = json.loads(j["items_json"])
+    summary = json.loads(j["summary_json"])
+    if mode == "invalid":
+        rows[0]["case_material_fingerprint"] = "b" * 64
+    else:
+        summary.pop("frozen_rule_versions", None)
+        for r in rows:
+            r.pop("rule_version", None)
+    with batch.engine.begin() as db:
+        db.execute(
+            t.update()
+            .where(t.c.id == child)
+            .values(items_json=json.dumps(rows), summary_json=json.dumps(summary))
+        )
+
+    svc_root = service.get_batch_job(job_id="root")
+    assert svc_root["status"] == "failed"
+    assert svc_root["summary"].get("retry_result_error") in {
+        "retry_material_identity_mismatch",
+        "retry_result_scope_mismatch",
+    }
+
+    async with http:
+        detail_resp = await http.get("batch-jobs/root")
+        assert detail_resp.status_code == 200, detail_resp.text
+        detail_data = detail_resp.json()["data"]
+        assert detail_data["status"] == "failed"
+        assert len(detail_data["items"]) == 1
+        assert detail_data["items"][0]["rule_id"] == RULES[0]
+
+        sibling_resp = await http.get("batch-jobs/sibling-ok")
+        assert sibling_resp.status_code == 200, sibling_resp.text
+        assert sibling_resp.json()["data"]["status"] == "completed"
+
+        for url in ("batch-jobs", "batch-jobs?view=overview"):
+            resp = await http.get(url)
+            assert resp.status_code == 200, f"{url}: {resp.text}"
+            by_id = {row["id"]: row for row in resp.json()["data"]["items"]}
+            assert by_id["root"]["status"] == "failed"
+            assert by_id["sibling-ok"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cancel", "rollback"])
+async def test_direct_retry_of_canceled_or_rolled_back_child_rebases_to_root_and_converges(
+    batch, http, mode
+):
+    """F-02: 直接对已取消或落库回滚的补跑子任务发起重试，必须回到根任务补齐且不污染 latest-result。"""
+    from datetime import datetime, timedelta
+
+    batch.seed()
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {r: "model_invalid_output" for r in RULES[1:]}}
+    await batch.run()
+    child = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+
+    if mode == "cancel":
+        service.cancel_batch_job(job_id=child, created_by="owner")
+    else:
+        def fail(conn, cursor, stmt, *args):
+            if stmt.lower().startswith("insert into") and service._record_result_envelope_table.name in stmt:
+                raise RuntimeError("synthetic envelope failure")
+
+        sa.event.listen(batch.engine, "before_cursor_execute", fail)
+        try:
+            await batch.run(child)
+        finally:
+            sa.event.remove(batch.engine, "before_cursor_execute", fail)
+
+    nxt = service.retry_batch_job(job_id=child, created_by="owner")
+    assert "failed_rule_retry" in nxt["filters"]
+    assert nxt["filters"]["retry_lineage"]["root_job_id"] == "root"
+    await batch.run(nxt["id"])
+
+    # 即使子任务时间戳晚 60 秒，latest-result 仍必须指向完整 3 规则的根任务，不得退化成 2 规则子集。
+    later = datetime.utcnow() + timedelta(seconds=60)
+    with batch.engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE custom_qc_batch_jobs SET created_at = :t, finished_at = :t, updated_at = :t WHERE id = :id"
+            ),
+            {"t": later, "id": nxt["id"]},
+        )
+        conn.execute(
+            sa.text(
+                "UPDATE luxian_0609_record_result_envelopes SET created_at = :t, updated_at = :t WHERE job_id = :id"
+            ),
+            {"t": later, "id": nxt["id"]},
+        )
+
+    root = service.get_batch_job(job_id="root")
+    latest = service.build_latest_single_record_result_dto(**REF.as_dict())
+    redo = service.retry_batch_job(job_id="root", created_by="owner")
+    assert root["status"] == "completed" and len(root["items"]) == 3
+    assert latest["job_id"] == "root" and len(latest["items"]) == 3 and latest["is_complete"] is True
+    assert redo["id"] == nxt["id"] and redo["status"] == "completed"
+    assert redo.get("idempotency_reused") is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_root_without_frozen_versions_rejects_live_catalog_drift(batch, monkeypatch):
+    """F-07: 旧根任务缺 frozen_rule_versions 时严禁回退实时规则目录把不同版本结果静默合入。"""
+    from app.services import luxian_0609_rule_catalog as cat
+    from app.services.qc_workspace import effective_retry as er
+
+    batch.seed()
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {RULES[1]: "model_invalid_output", RULES[2]: "model_invalid_output"}}
+    await batch.run()
+
+    # 剥离旧根任务的 frozen_rule_versions 与 failed_records.rule_version，模拟 #190 历史库形态
+    t = service._batch_job_table
+    with batch.engine.begin() as conn:
+        j0 = dict(conn.execute(sa.select(t).where(t.c.id == "root")).mappings().one())
+        s0 = json.loads(j0["summary_json"])
+        s0.pop("frozen_rule_versions", None)
+        fr0 = json.loads(j0["failed_records_json"])
+        for row in fr0:
+            row.pop("rule_version", None)
+        conn.execute(
+            t.update().where(t.c.id == "root").values(
+                summary_json=json.dumps(s0), failed_records_json=json.dumps(fr0)
+            )
+        )
+
+    orig_load = cat.load_luxian_0609_rules
+
+    def bumped_catalog():
+        rows = [dict(r) for r in orig_load()]
+        for r in rows:
+            if r["rule_id"] in (RULES[1], RULES[2]):
+                r["rule_version"] = "v999-live-drift"
+        return rows
+
+    monkeypatch.setattr(cat, "load_luxian_0609_rules", bumped_catalog)
+    j1 = service.retry_batch_job(job_id="root", created_by="owner")
+    await batch.run(j1["id"])
+    # 即使写入阶段已拦截或手工篡改版本，resolve_current 均不得把 v999-live-drift 合入完成状态
+    with batch.engine.begin() as conn:
+        j1_row = dict(conn.execute(sa.select(t).where(t.c.id == j1["id"])).mappings().one())
+        if j1_row["items_json"]:
+            items1 = json.loads(j1_row["items_json"])
+            for it in items1:
+                it["rule_version"] = "v999-live-drift"
+            s1 = json.loads(j1_row["summary_json"] or "{}")
+            s1["frozen_rule_versions"] = {RULES[1]: "v999-live-drift", RULES[2]: "v999-live-drift"}
+            conn.execute(
+                t.update().where(t.c.id == j1["id"]).values(
+                    items_json=json.dumps(items1), summary_json=json.dumps(s1)
+                )
+            )
+
+    root_after = service.get_batch_job(job_id="root")
+    assert root_after["status"] == "failed"
+    assert all(it.get("rule_version") != "v999-live-drift" for it in root_after["items"])
+    with sessionmaker(bind=batch.engine)() as s:
+        row0 = s.execute(sa.select(t).where(t.c.id == "root")).mappings().one()
+        try:
+            resolved = er.resolve_current(s, t, row0, decode=workspace._row_to_batch_job)
+        except Exception:
+            resolved = None
+        if resolved is not None:
+            assert resolved["status"] == "failed"
+            assert all(it.get("rule_version") != "v999-live-drift" for it in resolved["items"])
+
+
+@pytest.mark.asyncio
+async def test_top_level_evaluation_horizon_mismatch_blocks_retry_merge(batch):
+    """F-14: 顶层 filters.evaluation_horizon 被篡改时必须拒绝合并。"""
+    batch.seed()
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run()
+    j1 = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    await batch.run(j1)
+    t = service._batch_job_table
+    with batch.engine.begin() as conn:
+        row = dict(conn.execute(sa.select(t).where(t.c.id == j1)).mappings().one())
+        f1 = json.loads(row["filters_json"])
+        f1["evaluation_horizon"] = "2020-01-01"
+        conn.execute(t.update().where(t.c.id == j1).values(filters_json=json.dumps(f1)))
+    root = service.get_batch_job(job_id="root")
+    assert root["status"] == "failed"
+    assert root["summary"].get("retry_result_error") == "retry_result_scope_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_recovered_root_aligned_across_eval_items_sample_pool_analytics_and_legacy_workstation(batch):
+    """F-03, F-04, F-05: 补齐根任务在明细表、样本池、分析鉴权与旧库工作站摘要全部一致可见。"""
+    from app.routers import qc_analytics
+    from app.services.qc_workspace.evaluation_items_store import (
+        create_qc_evaluation_items_table,
+        query_evaluation_items_page,
+        query_job_rule_breakdown,
+    )
+
+    create_qc_evaluation_items_table(batch.engine)
+    batch.seed()
+    service = batch.service
+    batch.faults[REF.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run()
+    j1 = service.retry_batch_job(job_id="root", created_by="owner")["id"]
+    await batch.run(j1)
+
+    with sessionmaker(bind=batch.engine)() as s:
+        # F-03: qc_evaluation_items 按 root_job_id 聚合必须含补跑后的全部 3 条规则且无重复计数
+        breakdown = query_job_rule_breakdown(s, root_job_id="root")
+        assert {row["rule_id"] for row in breakdown} == set(RULES)
+        assert sum(row["total_count"] for row in breakdown) == 3
+        page = query_evaluation_items_page(s, root_job_id="root", page=1, page_size=20)
+        assert page["total"] == 3
+        assert {row["rule_id"] for row in page["items"]} == set(RULES)
+
+        # F-04: resolve_effective_batch_job_statuses 与 qc_analytics._authorize_batch_job_access 均识别为 completed
+        statuses = service.resolve_effective_batch_job_statuses(s, ["root"])
+        assert statuses["root"] == "completed"
+        row_info = qc_analytics._authorize_batch_job_access(
+            s,
+            job_id="root",
+            current_user={"id": "owner", "roles": ["admin"], "institute_id": REF.institute_id},
+        )
+        assert row_info["job"]["status"] == "completed"
+
+    # F-05: 移除根信封模拟 #190 历史库，include_latest_partial=False 仍须只读识别补齐后的 completed 根任务
+    with batch.engine.begin() as conn:
+        conn.execute(sa.text("DELETE FROM luxian_0609_record_result_envelopes WHERE job_id = 'root'"))
+    summaries = service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=[REF.as_dict()], include_latest_partial=False
+    )
+    entry = summaries[(REF.institute_id, REF.patient_id, REF.visit_id)]
+    assert entry["status"] == "ready"
+    assert entry["job_id"] == "root"
+    assert entry["execution_status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_status_pagination_filter_on_mixed_recovered_failed_and_legacy_jobs(batch):
+    """S4 分页优化正确性：含已补齐根任务、真正失败任务、完成任务与旧库无信封补齐根任务时的总数、分页与隔离。"""
+    batch.seed(job_id="job-ok", refs=(REF,))
+    batch.seed(job_id="job-fail", refs=(OTHER,))
+    batch.seed(job_id="job-rec-env", refs=(REF,))
+    batch.seed(job_id="job-rec-legacy", refs=(OTHER,))
+    service = batch.service
+
+    batch.faults[REF.visit_id] = {1: {}}
+    await batch.run("job-ok")
+
+    batch.faults[OTHER.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run("job-fail")
+
+    batch.faults[REF.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run("job-rec-env")
+    j1 = service.retry_batch_job(job_id="job-rec-env", created_by="owner")["id"]
+    batch.faults[REF.visit_id] = {1: {}}
+    await batch.run(j1)
+
+    batch.faults[OTHER.visit_id] = {1: {RULES[1]: "model_invalid_output"}}
+    await batch.run("job-rec-legacy")
+    j2 = service.retry_batch_job(job_id="job-rec-legacy", created_by="owner")["id"]
+    batch.faults[OTHER.visit_id] = {1: {}}
+    await batch.run(j2)
+    # 模拟 #190 历史库：移除 job-rec-legacy 的根信封，验证无信封路径同样可被状态筛选识别为 completed
+    with batch.engine.begin() as conn:
+        conn.execute(
+            sa.text("DELETE FROM luxian_0609_record_result_envelopes WHERE job_id = 'job-rec-legacy'")
+        )
+
+    comp = service.list_batch_job_overviews(status="completed", page=1, page_size=2, created_by="owner")
+    comp_all = service.list_batch_job_overviews(status="completed", page=1, page_size=20, created_by="owner")
+    comp_ids = {item["id"] for item in comp_all.items}
+    assert {"job-ok", "job-rec-env", "job-rec-legacy"}.issubset(comp_ids)
+    assert "job-fail" not in comp_ids
+    assert comp.total == comp_all.total
+    assert len(comp.items) == 2
+
+    failed = service.list_batch_job_overviews(status="failed", page=1, page_size=20, created_by="owner")
+    failed_ids = {item["id"] for item in failed.items}
+    assert "job-fail" in failed_ids
+    assert not ({"job-ok", "job-rec-env", "job-rec-legacy"} & failed_ids)
+
+    # 租户/创建者隔离：other-owner 看不到 owner 的任务
+    other_owner = service.list_batch_job_overviews(status="completed", page=1, page_size=20, created_by="other-owner")
+    assert other_owner.total == 0 and other_owner.items == []
+
+
+def test_native_fast_path_and_owned_finalizer_preserve_immutability_and_contracts():
+    """验证吸收自 #192 的 owned finalizer 不污染调用方入参且不跳过任何合同校验。"""
+    from copy import deepcopy
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        finalize_luxian_0609_canonical_result,
+        finalize_luxian_0609_executor_customer_display_facts,
+    )
+
+    sample = {
+        "rule_id": "LX0609-01-01-01",
+        "rule_code": "LX0609-01-01-01",
+        "rule_name": "入院记录24小时内完成",
+        "status": "compliant",
+        "result_status": "compliant",
+        "display_status": "compliant",
+        "is_compliant": True,
+        "reason_code": "requirement_within_threshold",
+        "findings": "入院记录在24小时内完成。",
+        "customer_display_facts": {"hours": 3.5},
+    }
+    before = deepcopy(sample)
+    out_facts, _ = finalize_luxian_0609_executor_customer_display_facts(
+        result=sample, raw_facts=sample["customer_display_facts"]
+    )
+    assert sample == before, "公开函数 finalize_luxian_0609_executor_customer_display_facts 不得修改调用方入参"
+    assert out_facts is not sample["customer_display_facts"]
+
+    out_canon = finalize_luxian_0609_canonical_result(sample)
+    assert sample == before, "公开函数 finalize_luxian_0609_canonical_result 不得修改调用方入参"
+    assert out_canon is not sample
+    assert out_canon["result_status"] == "compliant"
+    assert out_canon["status"] == "compliant"

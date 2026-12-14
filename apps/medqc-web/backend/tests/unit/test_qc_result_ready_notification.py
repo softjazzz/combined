@@ -653,3 +653,34 @@ def test_workstation_batch_and_record_http_apply_same_visibility(storage, monkey
                 row = data["data"]["items"][0]
                 assert row["data_gap_details"] == gap
                 assert row["conclusion"] == item["findings"]
+
+
+def test_ineligible_recipient_records_skip_reason_without_marking_delivered(storage):
+    """F-17: 收件人停用或失权时，不插通知、不误标 delivered，并写入可观测的 last_skip_reason。"""
+    from app.services.qc_result_ready_notification import retry_pending_result_ready
+
+    service, sessions, notifications = storage
+    insert_job(storage)
+    table = service._batch_job_table
+    # 先用真实 INSERT 触发器制造待重投标记
+    with sessions.begin() as session:
+        session.execute(sa.text("""
+            CREATE TRIGGER block_notice_f17 BEFORE INSERT ON notifications
+            BEGIN SELECT RAISE(ABORT, '合成消息写入失败'); END
+        """))
+    complete(storage)
+    with sessions.begin() as session:
+        session.execute(sa.text("DROP TRIGGER block_notice_f17"))
+        session.get(SysUser, "owner").is_active = False
+        assert not retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 1))
+    with sessions.begin() as session:
+        assert session.scalar(sa.text("SELECT COUNT(*) FROM notifications")) == 0
+        summary = json.loads(session.scalar(sa.select(table.c.summary_json)))
+        marker = summary["result_ready_pending"]["J"]
+        assert marker.get("last_skip_reason") == "recipient_ineligible"
+        assert int(marker.get("ineligible_attempts") or 0) >= 1
+        assert "J" not in (summary.get("result_ready_delivered") or {})
+        # 恢复账号权限后仍可重投成功一次
+        session.get(SysUser, "owner").is_active = True
+        assert retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 2))
+    assert notifications.list("owner")["total"] == 1
