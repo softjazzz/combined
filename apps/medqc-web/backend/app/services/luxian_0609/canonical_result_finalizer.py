@@ -1095,7 +1095,10 @@ def _safe_delivery_contract_diagnostics(
     for entry in source_rows:
         if not isinstance(entry, Mapping):
             continue
-        desc = {k: v[:64] for k in ("source_type", "source_table", "document_type", "source_label", "source_key", "record_time") if (v := str(entry.get(k) or "").strip())}
+        desc = {k: v[:64].lower() for k in ("source_type", "source_table", "source_key") if (v := str(entry.get(k) or "").strip())}
+        rt = str(entry.get("record_time") or "").strip()
+        if rt:
+            desc["record_time"] = rt[:32]
         pos = entry.get("decision_reference_positions")
         if isinstance(pos, list) and (safe_pos := [p for p in pos if type(p) is int and p >= 0]):
             desc["decision_reference_positions"] = safe_pos

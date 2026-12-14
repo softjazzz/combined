@@ -286,8 +286,30 @@ def _project_saved_partial_record(
             raise ValueError("saved_partial_scope_invalid") from None
         failed_rules = list(degraded_missing_rules)
         execution_status = "partial_failed"
-    # 失败详情只暴露规则身份，不输出原始异常或患者坐标。
-    safe_failures = [{"rule_id": rule_id} for rule_id in failed_rules]
+    # 失败详情只暴露规则身份与经白名单校验的交付合同诊断，不输出原始异常、原文或患者坐标。
+    from .execution_failure import _safe_preserved_delivery_contract_diagnostics
+
+    failure_by_rule: dict[str, Mapping[str, Any]] = {}
+    for failure in failures:
+        if not isinstance(failure, Mapping):
+            continue
+        rid = rule_id_from_mapping(failure)
+        if rid and rid not in failure_by_rule:
+            failure_by_rule[rid] = failure
+    safe_failures: list[dict[str, Any]] = []
+    for rule_id in failed_rules:
+        entry: dict[str, Any] = {"rule_id": rule_id}
+        raw_failure = failure_by_rule.get(rule_id)
+        if raw_failure is not None:
+            preserved_diag = _safe_preserved_delivery_contract_diagnostics(
+                failure_status=str(raw_failure.get("failure_status") or raw_failure.get("status") or "technical_error"),
+                reason_code=str(raw_failure.get("reason_code") or ""),
+                item=raw_failure,
+            )
+            if preserved_diag:
+                entry["reason_code"] = str(raw_failure.get("reason_code") or "").strip().lower()
+                entry.update(preserved_diag)
+        safe_failures.append(entry)
     record_ref = keyed_ref("rec", ref.as_key(), hmac_key=projection_key)
     projected = []
     for item in items:

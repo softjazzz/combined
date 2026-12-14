@@ -13,6 +13,38 @@ from .canonical_result_store import (
 _LUXIAN_EXECUTION_FAILURE_STATUSES = frozenset(
     {"technical_error", "uncertain", "evaluation_unknown", "model_failure"}
 )
+_DELIVERY_CONTRACT_REASON_CODES = frozenset(
+    {"customer_result_contract_violation", "model_invalid_output", "decision_contract_violation"}
+)
+_ALLOWED_DELIVERY_FAILURE_KINDS = frozenset(
+    {
+        "display_facts_contract_violation",
+        "evidence_location_contract_violation",
+        "explanation_contract_unsatisfied",
+        "published_contract_violation",
+        "finalizer_contract_exception",
+    }
+)
+_ALLOWED_ORIGINAL_STATUSES = frozenset(
+    {
+        "compliant",
+        "non_compliant",
+        "not_applicable",
+        "data_gap",
+        "technical_error",
+        "uncertain",
+        "not_executed",
+        "ai_suggested_non_compliant",
+        "ai_suggested_compliant",
+        "evaluation_unknown",
+    }
+)
+_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SOURCE_IDENT_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+_SAFE_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
+_MAX_DIAGNOSTIC_COUNT = 1000
+_MAX_DIAGNOSTIC_EVIDENCE_ITEMS = 32
+_MAX_DIAGNOSTIC_POSITIONS = 16
 _LUXIAN_MODEL_EXECUTION_COUNT_KEYS = (
     "requested_rule_count",
     "first_success_rule_count",
@@ -138,6 +170,105 @@ def _safe_preserved_060103_failure_details(
     return preserved
 
 
+def sanitize_delivery_contract_diagnostics(raw: Any) -> Optional[Dict[str, Any]]:
+    """严格白名单校验交付合同失败诊断摘要，不透传原文、患者标识、原始坐标或自由文本。"""
+
+    if not isinstance(raw, Mapping):
+        return None
+    failure_kind = raw.get("failure_kind")
+    if not isinstance(failure_kind, str) or failure_kind.strip() not in _ALLOWED_DELIVERY_FAILURE_KINDS:
+        return None
+    original_status = raw.get("original_status")
+    if not isinstance(original_status, str) or original_status.strip().lower() not in _ALLOWED_ORIGINAL_STATUSES:
+        return None
+    original_reason_code = raw.get("original_reason_code", "")
+    if not isinstance(original_reason_code, str):
+        return None
+    normalized_reason = original_reason_code.strip().lower()
+    if normalized_reason and not _REASON_CODE_RE.fullmatch(normalized_reason):
+        return None
+    evidence_count = raw.get("original_evidence_count")
+    if type(evidence_count) is not int or not (0 <= evidence_count <= _MAX_DIAGNOSTIC_COUNT):
+        return None
+    fact_ref_count = raw.get("original_fact_ref_count")
+    if type(fact_ref_count) is not int or not (0 <= fact_ref_count <= _MAX_DIAGNOSTIC_COUNT):
+        return None
+    raw_evidence = raw.get("original_evidence")
+    if not isinstance(raw_evidence, list) or len(raw_evidence) > _MAX_DIAGNOSTIC_EVIDENCE_ITEMS:
+        return None
+
+    safe_evidence: list[Dict[str, Any]] = []
+    for entry in raw_evidence:
+        if not isinstance(entry, Mapping):
+            return None
+        descriptor: Dict[str, Any] = {}
+        for field_name in ("source_type", "source_table", "source_key"):
+            if field_name in entry and entry[field_name] is not None:
+                val = entry[field_name]
+                if not isinstance(val, str):
+                    return None
+                cleaned = val.strip().lower()
+                if not cleaned or not _SOURCE_IDENT_RE.fullmatch(cleaned):
+                    return None
+                descriptor[field_name] = cleaned
+        if "record_time" in entry and entry["record_time"] is not None:
+            rt = entry["record_time"]
+            if not isinstance(rt, str):
+                return None
+            cleaned_rt = rt.strip()
+            if cleaned_rt:
+                if not _SAFE_TIME_RE.fullmatch(cleaned_rt):
+                    return None
+                descriptor["record_time"] = cleaned_rt
+        if "decision_reference_positions" in entry and entry["decision_reference_positions"] is not None:
+            positions = entry["decision_reference_positions"]
+            if not isinstance(positions, list) or len(positions) > _MAX_DIAGNOSTIC_POSITIONS:
+                return None
+            if any(type(pos) is not int or not (0 <= pos <= 10000) for pos in positions):
+                return None
+            if positions:
+                descriptor["decision_reference_positions"] = list(positions)
+        if descriptor:
+            safe_evidence.append(descriptor)
+    if evidence_count < len(safe_evidence):
+        return None
+
+    return {
+        "failure_kind": failure_kind.strip(),
+        "original_status": original_status.strip().lower(),
+        "original_reason_code": normalized_reason,
+        "original_evidence_count": evidence_count,
+        "original_evidence": safe_evidence,
+        "original_fact_ref_count": fact_ref_count,
+    }
+
+
+def _safe_preserved_delivery_contract_diagnostics(
+    *,
+    failure_status: str,
+    reason_code: str,
+    item: Mapping[str, Any],
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """仅对交付合同技术失败保留经白名单校验的诊断摘要，其余或损坏记录安全省略。"""
+
+    normalized_status = str(failure_status or "").strip().lower()
+    if normalized_status and normalized_status != "technical_error":
+        return {}
+    normalized_reason = str(reason_code or "").strip().lower()
+    if normalized_reason not in _DELIVERY_CONTRACT_REASON_CODES:
+        return {}
+    candidate = item.get("delivery_contract_diagnostics")
+    if candidate is None and isinstance(metadata, Mapping):
+        candidate = metadata.get("delivery_contract_diagnostics")
+    if candidate is None and isinstance(item.get("metadata"), Mapping):
+        candidate = item["metadata"].get("delivery_contract_diagnostics")
+    safe_diag = sanitize_delivery_contract_diagnostics(candidate)
+    if safe_diag is None:
+        return {}
+    return {"delivery_contract_diagnostics": safe_diag}
+
+
 def _build_luxian_execution_failure_record(
     *,
     rule_job_id: str,
@@ -159,6 +290,7 @@ def _build_luxian_execution_failure_record(
         .strip()
         .lower()
     )
+    reason_code = _safe_luxian_failure_reason_code(eval_item, metadata)
     record: Dict[str, Any] = {
         "rule_job_id": rule_job_id,
         "rule_id": normalized_rule_id,
@@ -172,7 +304,7 @@ def _build_luxian_execution_failure_record(
         "error_phase": "result_status",
         "failure_status": failure_status,
         **safe_failure_projection({
-            "reason_code": _safe_luxian_failure_reason_code(eval_item, metadata),
+            "reason_code": reason_code,
             "retryable": eval_item.get("retryable", metadata.get("retryable")),
         }),
     }
@@ -181,6 +313,14 @@ def _build_luxian_execution_failure_record(
             rule_id=normalized_rule_id,
             failure_status=failure_status,
             item=eval_item,
+        )
+    )
+    record.update(
+        _safe_preserved_delivery_contract_diagnostics(
+            failure_status=failure_status,
+            reason_code=reason_code,
+            item=eval_item,
+            metadata=metadata,
         )
     )
     return record

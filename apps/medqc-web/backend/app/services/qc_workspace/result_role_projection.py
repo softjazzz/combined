@@ -50,6 +50,7 @@ def is_restricted_result_viewer(current_user: Optional[Mapping[str, Any]]) -> bo
 
 _DIAGNOSTICS = (
     "retry_result_error", "result_ready_pending", "data_quality_gap_records", "data_gap_details",
+    "delivery_contract_diagnostics",
     "record_status_breakdown", "missing_sources", "missing_fields",
     "debug", "error", "error_message", "execution_error", "review_report",
     "automatic_failed_rule_retry", "failed_rule_retry_material_failure",
