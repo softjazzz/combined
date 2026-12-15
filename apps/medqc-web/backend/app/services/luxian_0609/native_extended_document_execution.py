@@ -69,7 +69,15 @@ from .extended_document.antimicrobial_action_extraction import (
 )
 from .extended_document.transfusion_performance_extraction import extract_transfusion_performance
 from .transfusion_course_presence import classify_transfusion_course_records, select_transfusion_course_candidates
-from .extended_document.physician_handoff import evaluate_physician_handoff
+from .extended_document.physician_handoff import (
+    collect_ambiguous_daily_course_candidates,
+    evaluate_physician_handoff,
+    routine_daily_course_rows,
+    sample_has_stable_daily_signatures,
+)
+from .extended_document.physician_handoff_llm import (
+    classify_non_routine_daily_courses,
+)
 from .extended_document.rule_076 import death_time_from_body, evaluate_rule_076
 from .extended_document.shared import _clean, _parse_datetime, _row_time, row_time_upper_bound
 from .extended_document.transfer_documentation import (
@@ -668,6 +676,7 @@ async def _execute_extended_document_group(
     invasive_extractions: list[Any] = []
     transfusion_performance_extraction = None
     transfusion_course_extraction = None
+    handoff_course_classification = None
     requested = tuple(
         dict.fromkeys(
             str(item or "").strip().upper()
@@ -967,6 +976,7 @@ async def _execute_extended_document_group(
     async def _run_extended_rule(target_rule_id: str) -> None:
         nonlocal diagnosis_scope_extraction, diagnosis_equivalence_extraction
         nonlocal transfusion_performance_extraction, transfusion_course_extraction
+        nonlocal handoff_course_classification
         for rule_id in (target_rule_id,):
             if rule_id in DISCHARGE_RULE_IDS:
                 discharge_outcome = await execute_discharge_family(
@@ -1876,6 +1886,30 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-01-01":
+                excluded_non_routine_indices: frozenset[int] = frozenset()
+                ambiguous_daily_candidates = collect_ambiguous_daily_course_candidates(
+                    physician_change_rows=physician_change_rows,
+                    nondrug_order_rows=nondrug_order_rows,
+                    daily_course_rows=daily_rows,
+                    daily_course_error=daily_error,
+                )
+                if ambiguous_daily_candidates and llm_client is not None:
+                    handoff_course_classification = await classify_non_routine_daily_courses(
+                        ambiguous_daily_candidates,
+                        llm_client=llm_client,
+                    )
+                    if handoff_course_classification.privacy_blocked:
+                        decisions.append(
+                            _decision(
+                                rule_id=rule_id,
+                                snapshot=evidence_snapshot,
+                                source_keys=("daily_course_record",),
+                                final_state="technical_error",
+                                reason_code="privacy_guard_blocked",
+                            )
+                        )
+                        continue
+                    excluded_non_routine_indices = handoff_course_classification.non_routine_indices
                 outcome = evaluate_physician_handoff(
                     physician_change_rows=physician_change_rows,
                     physician_change_error=physician_change_error,
@@ -1890,6 +1924,7 @@ async def _execute_extended_document_group(
                     handover_error=handover_error,
                     evaluation_horizon_datetime=antimicrobial_evaluation_horizon,
                     evaluation_horizon_error=antimicrobial_horizon_error or "",
+                    excluded_non_routine_indices=excluded_non_routine_indices,
                 )
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
@@ -1901,6 +1936,31 @@ async def _execute_extended_document_group(
                     display_facts=outcome.display_facts,
                     daily_course_rows=daily_rows,
                 )
+                stable_daily_refs: tuple[str, ...] = ()
+                if (
+                    outcome.final_state == "not_applicable"
+                    and outcome.reason_code == "trigger_absent_complete"
+                    and outcome.change_source_key == "daily_course_record"
+                    and material_review_active()
+                    and excluded_non_routine_indices
+                    and sample_has_stable_daily_signatures(
+                        evidence_materials,
+                        excluded_non_routine_indices=excluded_non_routine_indices,
+                    )
+                ):
+                    stable_rows = routine_daily_course_rows(
+                        daily_rows,
+                        excluded_non_routine_indices=excluded_non_routine_indices,
+                    )
+                    stable_binding = bind_consumed_continuity_document_rows(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        consumed_rows=tuple(
+                            ("daily_course_record", row) for row in stable_rows
+                        ),
+                    )
+                    if not stable_binding.binding_failed and stable_binding.document_refs:
+                        stable_daily_refs = stable_binding.document_refs
                 pending_handoff_refs: tuple[str, ...] = ()
                 if outcome.pending_change_rows and outcome.pending_binding_facts:
                     pending_facts = outcome.pending_binding_facts
@@ -1940,14 +2000,16 @@ async def _execute_extended_document_group(
                         rule_id=rule_id,
                         snapshot=evidence_snapshot,
                         source_keys=(
-                            (outcome.change_source_key, "evaluation_context.horizon")
+                            ("daily_course_record",)
+                            if stable_daily_refs
+                            else (outcome.change_source_key, "evaluation_context.horizon")
                         ),
-                        document_refs=pending_handoff_refs or handoff_binding.document_refs,
+                        document_refs=pending_handoff_refs or stable_daily_refs or handoff_binding.document_refs,
                         # physician_change_event 尚未纳入客户文书投影白名单。保留它的
                         # snapshot 判定锚点，并只让已匹配的交/接班文书进入公共证据；
                         # 兼容字段待后续结构提交统一删除。
-                        exact_document_refs=bool(pending_handoff_refs),
-                        affirmative_applicability=bool(pending_handoff_refs),
+                        exact_document_refs=bool(pending_handoff_refs or stable_daily_refs),
+                        affirmative_applicability=bool(pending_handoff_refs or stable_daily_refs),
                         final_state=(
                             "technical_error"
                             if handoff_binding.binding_failed
@@ -2077,6 +2139,7 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
             )
             if item is not None
@@ -2093,6 +2156,7 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
             )
             if item is not None
@@ -2109,6 +2173,7 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
             )
             if item is not None
@@ -2125,6 +2190,7 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
             )
             if item is not None
@@ -2141,6 +2207,7 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
             )
             if item is not None
