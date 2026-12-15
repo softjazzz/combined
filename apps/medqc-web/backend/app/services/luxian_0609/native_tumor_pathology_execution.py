@@ -9,7 +9,12 @@ from .model_io import (
     render_rule_prompt as _prompt,
     response_text as _response_text,
 )
-from ..material_review import material_review_active, sample_without_pathology_trigger
+from ..material_review import (
+    material_review_active,
+    sample_course_candidates_read,
+    sample_without_pathology_trigger,
+)
+from .pathology_trigger_absence import resolve_sample_without_pathology_trigger
 from .medication_course import medication_course_rows
 from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
 from .oncology_plan_facts import plan_sentences, plan_state, read_plan
@@ -20,7 +25,7 @@ from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import logging
 import re
@@ -1440,12 +1445,54 @@ def _pathology_events(
     return tuple(events)
 
 
+def _pathology_result_course_absence_confirmed(
+    *,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None,
+    surgery_record_empty: bool,
+    surgical_procedure_evidenced: bool,
+    unmet_report_times: Sequence[datetime],
+) -> bool:
+    """登记客户副本中所有候选病程均完整可读且未记录结果不可能藏在缺失手术记录中时，允许确认缺陷。"""
+    if evidence_materials is None or not unmet_report_times:
+        return False
+    if not sample_course_candidates_read(
+        evidence_materials, ("daily_course_record", "senior_course_record")
+    ):
+        return False
+    if not surgery_record_empty:
+        return sample_course_candidates_read(
+            evidence_materials,
+            ("surgery_record", "daily_course_record", "senior_course_record"),
+        )
+    if not surgical_procedure_evidenced:
+        return True
+    # 确有手术但缺手术记录时：只有当未记录的病理报告时间严格晚于术后首次病程记录 24 小时以上
+    # （可确定非术中冰冻报告，不可能写入手术记录），才允许据此认定病程漏记缺陷。
+    from .. import case_material_snapshot as material
+
+    state = material.current()
+    postsurg_rows = (state or {}).get("tables", {}).get("postsurg_firstcourse_record") or ()
+    if not postsurg_rows:
+        return False
+    postsurg_times: list[datetime] = []
+    for row in postsurg_rows:
+        if not isinstance(row, Mapping):
+            return False
+        moment = _pathology_link_time(row.get("record_time") or row.get("record_datetime"))
+        if moment is None:
+            return False
+        postsurg_times.append(moment)
+    latest_postsurg = max(postsurg_times)
+    return any(report_time > latest_postsurg + timedelta(hours=24) for report_time in unmet_report_times)
+
+
 async def _typed_pathology_documentation(
     *, rule_id: str, master: SourceMaterial, report: SourceMaterial,
     targets: Mapping[str, SourceMaterial], llm_client: Any,
     horizon: datetime | date | None = None, horizon_basis: str = "", horizon_error: str = "authoritative_time_missing",
     surgery_record_empty: bool = False,
     surgical_procedure_evidenced: bool = False,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None = None,
 ) -> _PathologyDocumentationOutcome:
     """模型逐次检查抽取取材/结果记录及原文引用，程序核验时间并判定。"""
 
@@ -1544,7 +1591,18 @@ async def _typed_pathology_documentation(
             return _PathologyDocumentationOutcome(
                 "data_gap", "source_empty", checked=tuple(checked), **usage,
             )
-        if missing_alternative or material_review_active():
+        if missing_alternative or (
+            material_review_active()
+            and not (
+                not sampling
+                and _pathology_result_course_absence_confirmed(
+                    evidence_materials=evidence_materials,
+                    surgery_record_empty=surgery_record_empty,
+                    surgical_procedure_evidenced=surgical_procedure_evidenced,
+                    unmet_report_times=unmet_report_times,
+                )
+            )
+        ):
             return _PathologyDocumentationOutcome(
                 "data_gap", "tumor_target_projection_unavailable" if missing_alternative else "candidate_scope_incomplete",
                 checked=tuple(checked), cited=tuple(cited), **usage,
@@ -2413,9 +2471,21 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     llm_call_count = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
 
-    sample_no_pathology = any(r in selected for r in (
+    sample_no_pathology = False
+    if any(r in selected for r in (
         "LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03",
-    )) and sample_without_pathology_trigger()
+    )):
+        absence_resolution = await resolve_sample_without_pathology_trigger(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            llm_client=llm_client,
+        )
+        sample_no_pathology = absence_resolution.confirmed_absent
+        llm_call_count += absence_resolution.llm_call_count
+        prompt_tokens += absence_resolution.prompt_tokens
+        completion_tokens += absence_resolution.completion_tokens
+        total_tokens += absence_resolution.total_tokens
+        api_time += absence_resolution.api_time
     for rule_id in selected:
         typed_rule = rule_id in typed_requested
         source_for_rule = typed_source if typed_rule else source
@@ -3090,10 +3160,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     if sampling_rule else target_materials
                 ),
                 llm_client=llm_client,
-                surgery_record_empty=sampling_rule and target_materials["surgery_record"].state == "empty",
+                surgery_record_empty=target_materials["surgery_record"].state == "empty",
                 surgical_procedure_evidenced=(
-                    sampling_rule
-                    and target_materials["surgery_record"].state == "empty"
+                    target_materials["surgery_record"].state == "empty"
                     and _has_surgical_procedure_evidence(
                         pathology_master=master,
                         pathology_report=report,
@@ -3101,6 +3170,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                         evidence_materials=evidence_materials,
                     )
                 ),
+                evidence_materials=evidence_materials,
                 **horizon_kwargs,
             )
             llm_call_count += documentation.llm_call_count

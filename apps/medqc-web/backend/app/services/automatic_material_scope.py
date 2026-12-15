@@ -175,6 +175,14 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                     "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
                 )):
                     return None
+            if (
+                decision.rule_id == "LX0609-06-02-03"
+                and decision.reason_code == "requirement_violated"
+                and decision.fact_refs
+            ):
+                from .material_review import sample_course_candidates_read
+                if sample_course_candidates_read(materials, ("daily_course_record", "senior_course_record")):
+                    return None
             return _UNPROVEN
     if observed or gap:
         return None
@@ -252,8 +260,12 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
     elif reason is None and material_review_active():
         from .material_review import sample_has_only_non_surgery_orders, sample_without_pathology_trigger
         if decision.reason_code == "trigger_absent_complete":
-            if decision.rule_id in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"} and sample_without_pathology_trigger():
-                return decision
+            if decision.rule_id in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"}:
+                from .luxian_0609.pathology_trigger_absence import is_verified_pathology_absence
+                if sample_without_pathology_trigger() or is_verified_pathology_absence(
+                    snapshot=snapshot, materials=materials,
+                ):
+                    return decision
             if decision.rule_id == "LX0609-10-01-01" and "daily_course_record" in source_keys:
                 from .luxian_0609.extended_document.physician_handoff import sample_has_stable_daily_signatures
                 if sample_has_stable_daily_signatures(materials):
