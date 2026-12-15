@@ -224,12 +224,25 @@ def make_stable_id(prefix: str, *parts: Any) -> str:
     return f"{prefix}-{hashlib.sha256(payload.encode('utf8')).hexdigest()[:16]}"
 
 
-def canonical_lab_metric(item_code: str, item_name: str) -> str:
-    """按规范名与编码严格区分 HGB / PLT / WBC / RBC / HCT / MCH / MCHC / HBA1C，防止错误/复用编码误归。"""
+_NON_BLOOD_SPECIMEN = re.compile(
+    r"尿|粪|大便|便|痰|胸水|胸腔积液|腹水|腹腔积液|脑脊液|穿刺液|引流液|分泌物|拭子|灌洗液|支气管|体液|关节液|心包积液",
+    re.I,
+)
+
+
+def canonical_lab_metric(item_code: str, item_name: str, *, specimen: str = "") -> str:
+    """按标本、规范名与编码归类检验指标，隔离非血液标本并防止复用编码与近似词误归。"""
     code = str(item_code or "").strip().upper()
     clean = str(item_name or "").lstrip("*").strip()
     if clean in ("备注", "报告备注", "检验备注"):
         return clean
+    sample = str(specimen or "").strip()
+    if sample and _NON_BLOOD_SPECIMEN.search(sample):
+        # 非血液标本（尿液/胸腹水/脑脊液/粪便等）不归入血液/血清规范码，保留原始事实但不串题。
+        norm = re.sub(r"测定$", "", clean) if len(clean) >= 4 else clean
+        if norm:
+            return norm
+        return f"{sample}:{code}" if code else ""
     # 明确中文/临床项目名优先于易被复用的短编码（如 item_name='氧分压' 不得被默认 code='HB' 归为 HGB）。
     if re.search(r"平均(?:红细胞)?血红蛋白浓度", clean):
         return "MCHC"
@@ -280,7 +293,7 @@ def canonical_lab_metric(item_code: str, item_name: str) -> str:
     if re.fullmatch(r"pH", clean, re.I):
         return "PH"
 
-    # 若项目名为空或纯编码/缩写，再按 item_code 归类。
+    # 若项目名为纯编码/缩写，仅按项目名自身查码表；仅当项目名为空时回退到 item_code，防止 U-ALB 等被复用编码误归类。
     if not clean or re.fullmatch(r"[A-Za-z0-9_.\-]+", clean):
         code_map = {
             "MCHC": "MCHC",
@@ -313,8 +326,9 @@ def canonical_lab_metric(item_code: str, item_name: str) -> str:
             "PCO2": "PCO2",
             "PH": "PH",
         }
-        if code in code_map:
-            return code_map[code]
+        lookup = clean.upper() if clean else code
+        if lookup in code_map:
+            return code_map[lookup]
     norm = re.sub(r"测定$", "", clean) if len(clean) >= 4 else clean
     if code and not clean:
         return code

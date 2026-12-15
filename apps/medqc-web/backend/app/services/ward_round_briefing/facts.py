@@ -66,8 +66,8 @@ def deadlines(events: list[Event], admission: datetime | None, end: datetime, ga
     return result
 
 
-def canonical_lab_id(row: Row, item: str) -> str:
-    return canonical_lab_metric(first(row, "item_code"), item)
+def canonical_lab_id(row: Row, item: str, *, specimen: str = "") -> str:
+    return canonical_lab_metric(first(row, "item_code"), item, specimen=specimen)
 
 
 def _format_delta(delta: Decimal) -> str:
@@ -97,7 +97,7 @@ def _lab_fact(
     test_id = first(row, "test_id")
     master = masters.get(test_id, {})
     sample = first(row, "specimen") or first(master, "specimen")
-    metric = canonical_lab_metric(first(row, "item_code"), item)
+    metric = canonical_lab_metric(first(row, "item_code"), item, specimen=sample)
     key = (metric, sample, unit)
     flag = first(row, "abnormal_indicator")
     is_abnormal = flag.upper() in ABNORMAL_FLAGS

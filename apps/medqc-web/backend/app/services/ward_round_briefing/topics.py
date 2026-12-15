@@ -174,10 +174,19 @@ def _matches_text(text: str):
             yield name
 
 
+_STRUCTURED_ONLY_LAB_TOPICS: frozenset[str] = frozenset({"肝功能与蛋白"})
+
+
 def match_fact_topics(fact: Fact) -> tuple[str, ...]:
-    """统一主题归属：检验优先按规范 metric 映射，消除 MCH/MCHC 与血小板伴随项污染。"""
-    if fact.kind == "检验" and fact.metric in _LAB_METRIC_TOPICS:
-        return _LAB_METRIC_TOPICS[fact.metric]
+    """统一主题归属：检验优先按规范 metric 映射；肝功能与蛋白对结构化检验只认经标本和规范码验证的指标。"""
+    if fact.kind == "检验":
+        if fact.metric in _LAB_METRIC_TOPICS:
+            return _LAB_METRIC_TOPICS[fact.metric]
+        return tuple(
+            name
+            for name in _matches_text(fact.kind + " " + render_fact_text(fact))
+            if name not in _STRUCTURED_ONLY_LAB_TOPICS
+        )
     return tuple(_matches_text(fact.kind + " " + render_fact_text(fact)))
 
 

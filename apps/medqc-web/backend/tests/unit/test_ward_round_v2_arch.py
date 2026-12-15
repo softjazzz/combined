@@ -406,3 +406,73 @@ def test_liver_function_and_albumin_general_topic_and_canonical_metrics(case_row
     texts = [q["evidence"]["text"] for q in res["questions"]]
     assert any("白蛋白" in t for t in texts) and any("丙氨酸氨基转移酶" in t for t in texts)
 
+
+def test_liver_topic_specimen_isolation_and_structured_only_lab_matching(case_rows):
+    """固化 c4a306c64 复审两项 P1：非血液标本隔离（正反时序均不挤掉血清白蛋白）+ 肝功能主题检验禁文本兜底。"""
+    case_rows["nursing_record"] = []
+    case_rows["senior_course_record"] = [_record(2, "查房记录，病情平稳。", dept_name="消化内科")]
+
+    # 1) P1-2：非目标检验与非血液标本即使命中名称/编码关键词，均不得进入肝功能与蛋白主题卡或追问
+    excluded_cases = [
+        ("PA", "前白蛋白", "血清", "g/L"),
+        ("MALB", "尿微量白蛋白", "尿液", "mg/L"),
+        ("ALB", "白蛋白", "尿液", "mg/L"),
+        ("MALB", "微量白蛋白", "尿液", "mg/L"),
+        ("UACR", "尿白蛋白/肌酐比值", "尿液", ""),
+        ("A/G", "白蛋白／球蛋白比值", "血清", ""),
+        ("AST/ALT", "AST/ALT", "血清", ""),
+        ("FIB4", "肝纤维化风险指数", "血清", ""),
+        ("ALB", "U-ALB", "尿液", "mg/L"),
+    ]
+    for code, item, spec, unit in excluded_cases:
+        case_rows["labtest_item_report"] = [
+            _lab(3, "47", document_id=f"ex-{code}", item_name=item, item_code=code, specimen=spec, unit=unit, abnormal_indicator="H")
+        ]
+        ctx = _ctx()
+        assert ctx.facts, f"原始检验事实应保留: {item}"
+        assert ctx.facts[0].metric not in ("ALB", "ALT", "AST", "TBIL", "DBIL"), f"误归类规范码: {item} -> {ctx.facts[0].metric}"
+        review = render_brief(ctx)["review"]
+        assert not any(t["name"] == "肝功能与蛋白" for t in review["topics"]), f"误入肝功能主题卡: {item}"
+        assert not any(c["name"] == "肝功能与蛋白" for c in review["checks"]), f"误生肝功能追问: {item}"
+
+    # 2) P1-1：同项目名“白蛋白”、不同标本（血清 22 g/L vs 尿液 47 mg/L），正反时间顺序均保留原始尿液事实且绝不挤掉血清白蛋白
+    for serum_time, urine_time in (
+        ("2026-04-03T06:00:00", "2026-04-03T06:30:00"),
+        ("2026-04-03T06:30:00", "2026-04-03T06:00:00"),
+    ):
+        case_rows["labtest_item_report"] = [
+            _lab(
+                3,
+                "22",
+                document_id="serum-alb",
+                test_id="b1",
+                item_name="白蛋白",
+                item_code="ALB",
+                specimen="血清",
+                unit="g/L",
+                abnormal_indicator="L",
+                report_time=serum_time,
+                update_time=serum_time,
+            ),
+            _lab(
+                3,
+                "47",
+                document_id="urine-alb",
+                test_id="b2",
+                item_name="白蛋白",
+                item_code="ALB",
+                specimen="尿液",
+                unit="mg/L",
+                abnormal_indicator="H",
+                report_time=urine_time,
+                update_time=urine_time,
+            ),
+        ]
+        ctx = _ctx()
+        assert len(ctx.facts) == 2
+        rendered = render_brief(ctx)
+        assert any("47 mg/L" in f["text"] for f in rendered["facts"])
+        card = next(t["evidence"]["text"] for t in rendered["review"]["topics"] if t["name"] == "肝功能与蛋白")
+        assert "22 g/L" in card and "47" not in card
+        check = next(c["question"] for c in rendered["review"]["checks"] if c["name"] == "肝功能与蛋白")
+        assert "白蛋白" in check
