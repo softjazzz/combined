@@ -16,12 +16,12 @@ from ..case_material_snapshot import source_binding
 from ..clinical_source_contract import KEYS
 from ..detached_task_runner import submit_detached_task
 from . import context
-from .access import generation_enabled
+from .access import generation_enabled, reauthorize
 from .draft import DraftError
 from .extraction import Budget, ExtractionFailed, extract_facts
 from .jobs import JobQueue, Lease
 from .pipeline import generate_draft
-from .privacy import ModelFailure, PrivacyBlocked, model_key
+from .privacy import GenerationRevoked, ModelFailure, PrivacyBlocked, model_key
 from .repository import MaterialRepository
 
 logger = logging.getLogger(__name__)
@@ -45,10 +45,7 @@ def _authorize(lease: Lease, case: dict):
         raise PermissionError
     if source_binding(tuple(case[k] for k in KEYS)) != lease.binding:
         raise HTTPException(409, "mdt_source_changed")
-    scope = doctor_case_scope.resolve_case_access_scope(lease.actor_id, clinical_author_only=True)
-    if scope is None:
-        raise PermissionError
-    scope.require_case(**case)
+    scope = reauthorize(lease.actor_id, case)
     role = "dept_director" if isinstance(scope, doctor_case_scope.DepartmentCaseScope) else "doctor"
     return {"id": lease.actor_id, "roles": [role]}
 
@@ -75,7 +72,14 @@ class _JobClient:
         from .quota import model_slot
 
         async with model_slot(self.queue.engine, self.lease, total=self.total, per_case=self.concurrency):
-            await asyncio.to_thread(_verify_current, self.lease, self.case)
+            try:
+                await asyncio.to_thread(_verify_current, self.lease, self.case)
+            except PermissionError:
+                raise GenerationRevoked() from None
+            except HTTPException as exc:
+                if exc.status_code == 403:
+                    raise GenerationRevoked() from None
+                raise
             return await self.client.generate(prompt, **options)
 
 

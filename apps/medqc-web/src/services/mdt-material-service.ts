@@ -21,7 +21,14 @@ interface Anchor {
   anchor_record_id: string | null
 }
 
+interface HistoryOnly {
+  history_only: true
+  generation_enabled: false
+  review_enabled: boolean
+}
+
 export interface PreparedCase {
+  history_only?: false
   generation_enabled?: boolean
   source_token?: string
   nominations?: { rules?: Nomination[]; anomalies?: Nomination[] }
@@ -203,6 +210,7 @@ export interface MdtDraft
   revision: number
   status: 'draft' | 'reviewed' | 'archived'
   review_enabled: boolean
+  history_only?: boolean
   rule_details?: Array<{
     rule_id: string
     name: string
@@ -254,7 +262,7 @@ function requireCase(input: PanoramaCaseRef) {
 
 async function request<T>(
   url: string,
-  input: PrepareRequest & { fact_ids?: string },
+  input: PrepareRequest & { fact_ids?: string; before_version?: number },
   body?: (MdtInputs & { confirmed?: boolean }) | { revision: number; alert_id?: string },
   method: 'patch' | 'post' = 'post',
 ): Promise<T> {
@@ -293,8 +301,9 @@ async function request<T>(
   throw new MdtPrepareError('未取得有效结果，请重试。')
 }
 
-export async function prepareMdt(input: PrepareRequest): Promise<PreparedCase> {
-  const result = await request<PreparedCase>(MDT_PREPARE_PATH, input)
+export async function prepareMdt(input: PrepareRequest) {
+  const result = await request<PreparedCase | HistoryOnly>(MDT_PREPARE_PATH, input)
+  if (result.history_only === true) return result
   if (result.source_content_hash && result.selected?.cutoff_time) return result
   throw new MdtPrepareError('未取得有效的取材范围，请重新加载。')
 }
@@ -311,8 +320,16 @@ export function submitMdt(input: MdtInputs & { confirmed: true }) {
   return request<MdtJobRef>(MDT_PATH, identity(input), input)
 }
 
-export function listMdtVersions(caseRef: PanoramaCaseRef) {
-  return request<{ materials: MdtVersion[]; review_enabled?: boolean }>(MDT_PATH, identity(caseRef))
+export function listMdtVersions(caseRef: PanoramaCaseRef, beforeVersion?: number) {
+  return request<{
+    materials: MdtVersion[]
+    review_enabled?: boolean
+    history_only?: boolean
+    next_before_version?: number | null
+  }>(MDT_PATH, {
+    ...identity(caseRef),
+    ...(beforeVersion === undefined ? {} : { before_version: beforeVersion }),
+  })
 }
 
 export function getMdtJob(caseRef: PanoramaCaseRef, id: string) {

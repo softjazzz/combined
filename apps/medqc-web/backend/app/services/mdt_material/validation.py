@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
+from .evidence_conflicts import evidence_conflicts
+
 _QUOTES = str.maketrans({**dict.fromkeys("“”„「」『』＂", '"'), **dict.fromkeys("‘’＇", "'")})
 _NEGATION = re.compile(
     r"无明显|未发现|未出现|未提示|不伴有?|未见|否认|不支持|已排除|未诉|未|无|不|否|未予|未再"
@@ -354,6 +356,13 @@ def _verify(block, references, disputed, own_alert, *, notes_by_issue: dict[str,
             refs.append(ref)
             if _negation_conflict(text, ref):
                 add("citation_unverified", "句中否定含义与原文不符")
+    # 题面可佐证医生的问题，不能抵消临床引文里的明确差异。
+    for note in evidence_conflicts(
+        text,
+        (ref.original for ref in refs if ref.source_ids),
+        (ref.row["drug_name"] for ref in refs if ref.row and ref.row.get("drug_name")),
+    ):
+        add("citation_unverified", note)
     if (
         refs
         and not _shares_terms(text, refs)

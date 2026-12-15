@@ -1,4 +1,4 @@
-"""阶段 2 的风险和异常提名，仅使用合成片段。"""
+"""MDT 风险和异常提名及三轮一致性评估，仅使用合成片段。"""
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -38,30 +38,66 @@ def run(docs=(), labs=(), orders=(), stopped=(), availability="available", warni
     return result
 
 
+def stable_rules(**inputs):
+    """同一合成例连续运行三轮，比较完整提名、顺序、时序、证据与排除理由。"""
+    first, second, third = [run(**inputs) for _ in range(3)]
+    assert first == second == third
+    return first
+
+
+def rule_cases(rid, drug, issue, reported_drug, reported_issue):
+    """每条规则分别对照在用、仅见用药史，以及否定、历史和单侧证据。"""
+    active = order(drug)
+    row = doc(DAY, issue)
+    mention = doc(2 * DAY, f"曾用{reported_drug}")
+    current = doc(DAY, reported_issue)
+    return [
+        pytest.param(rid, dict(docs=[row], orders=[active]), "active", id=f"{rid}-P1-active"),
+        pytest.param(
+            rid, dict(docs=[mention, current], availability="missing"), "unknown", id=f"{rid}-P2-unknown"
+        ),
+        pytest.param(
+            rid, dict(docs=[doc(DAY, "否认" + issue)], orders=[active]), None, id=f"{rid}-N1-denied"
+        ),
+        pytest.param(
+            rid,
+            dict(docs=[doc(DAY, "既往" + reported_issue)], orders=[order(reported_drug)]),
+            None,
+            id=f"{rid}-N2-history",
+        ),
+        pytest.param(rid, dict(docs=[mention]), None, id=f"{rid}-N3-drug-only"),
+        pytest.param(
+            rid, dict(docs=[doc(DAY, f"既往无{drug}用药史。{issue}")]), None, id=f"{rid}-N4-no-exposure"
+        ),
+    ]
+
+
 @pytest.mark.parametrize(
-    "rid,drug,issue",
+    "rid,inputs,status",
     [
-        ("R01", "信迪利单抗", "新发肺炎"),
-        ("R02", "帕博利珠单抗", "转氨酶升高"),
-        ("R03", "依诺肝素钠", "呕血"),
-        ("R04", "阿司匹林", "拟行气管切开"),
-        ("R05", "甲泼尼龙", "真菌"),
-        ("R06", "万古霉素", "急性肾损伤"),
-        ("R07", "地西泮", "肝性脑病"),
+        *rule_cases("R01", "信迪利单抗", "新发肺炎", "纳武利尤单抗", "呼吸困难"),
+        *rule_cases("R02", "帕博利珠单抗", "转氨酶升高", "替雷利珠单抗", "心肌炎"),
+        *rule_cases("R03", "依诺肝素钠", "呕血", "利伐沙班", "黑便"),
+        *rule_cases("R04", "阿司匹林", "拟行气管切开", "替格瑞洛", "已行深静脉置管"),
+        *rule_cases("R05", "甲泼尼龙", "真菌", "地塞米松", "肺孢子感染"),
+        *rule_cases("R06", "万古霉素", "急性肾损伤", "阿米卡星", "肾功能不全"),
+        *rule_cases("R07", "地西泮", "肝性脑病", "咪达唑仑", "肝硬化失代偿"),
     ],
 )
-def test_pair_and_provenance(rid, drug, issue):
-    row = doc(DAY, issue)
-    (hit,) = run([row], orders=[order(drug)])["rules"]
-    assert hit["rule_id"] == rid and hit["timeline"][0]["status"] == "active"
-    assert set(hit["document_ids"]) == {row["document_id"], "O-" + drug}
+def test_rule_evaluation(rid, inputs, status):
+    result = stable_rules(**inputs)
+    assert not result["rules_excluded"]
+    if status is None:
+        assert not result["rules"]
+        return
+    (hit,) = result["rules"]
+    assert hit["rule_id"] == rid
+    expected_ids = {row["document_id"] for row in inputs["docs"]}
+    expected_ids.update(row["record_id"] for row in inputs.get("orders", []))
+    assert set(hit["document_ids"]) == expected_ids
     assert len(hit["matched_drugs"]) == 1
-    mention = doc(2 * DAY, f"曾用{drug}")
-    (unknown,) = run([mention, row], availability="missing")["rules"]
-    assert unknown["timeline"][0]["status"] == "unknown"
-    assert not run([mention])["rules"]
-    assert not run([doc(DAY, "否认" + issue)], orders=[order(drug)])["rules"]
-    assert not run([doc(DAY, f"既往无{drug}用药史。{issue}")])["rules"]
+    (timeline,) = hit["timeline"]
+    assert timeline["status"] == status
 
 
 @pytest.mark.parametrize(
@@ -73,10 +109,14 @@ def test_pair_and_provenance(rid, drug, issue):
 )
 def test_cutoff_boundaries_require_positive_stop_evidence(rid, drug, issue, window):
     notes = [doc(2 * DAY, issue)]
-    assert run(notes, stopped=[order(drug, window)])["rules"][0]["rule_id"] == rid
+    boundary = stable_rules(docs=notes, stopped=[order(drug, window)])
+    (hit,) = boundary["rules"]
+    assert hit["rule_id"] == rid and hit["timeline"][0]["status"] == "stopped"
+    assert not boundary["rules_excluded"]
     old = order(drug, window + SECOND)
-    excluded = run(notes, stopped=[old])
-    assert not excluded["rules"] and excluded["rules_excluded"][0]["excluded_reason"]
+    excluded = stable_rules(docs=notes, stopped=[old])
+    (entry,) = excluded["rules_excluded"]
+    assert not excluded["rules"] and entry["rule_id"] == rid and entry["excluded_reason"]
     assert run(notes, stopped=[old], warnings=["文书缺失"])["rules"]
     assert run(notes + [doc(DAY, drug)], stopped=[old])["rules"]
     assert run(notes + [doc(20 * DAY, drug)], availability="empty")["rules"]

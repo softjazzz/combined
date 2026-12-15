@@ -30,6 +30,10 @@ class ModelFailure(RuntimeError):
         super().__init__("mdt_model_failed")
 
 
+class GenerationRevoked(PermissionError):
+    """排队期间停用或撤权，禁止按上游故障重试。"""
+
+
 @dataclass(frozen=True, repr=False)
 class IdentityScope:
     case_coordinates: tuple[str, str, str]
@@ -163,6 +167,8 @@ async def call_json(
                 info["calls"] += 1
             try:
                 response = await client.generate(prompt, **options)
+            except GenerationRevoked:
+                raise
             except Exception as exc:
                 if is_luxian_0609_privacy_block(exc):
                     raise PrivacyBlocked() from None
@@ -170,7 +176,7 @@ async def call_json(
             finally:
                 if stats is not None:
                     info["elapsed_ms"] += round((monotonic() - started) * 1000)
-    except ModelFailure:
+    except (ModelFailure, GenerationRevoked):
         raise
     except Exception:
         raise PrivacyBlocked() from None

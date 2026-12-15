@@ -11,7 +11,7 @@ from ...schemas.mdt_material import GenerateRequest
 from .. import doctor_case_scope
 from ..case_material_snapshot import fingerprint
 from . import context, review_blocks, review_evidence
-from .access import review_enabled
+from .access import history_only, reauthorize, review_enabled
 from .length import blocks
 from .repository import _scope, as_json, audit, request_key
 
@@ -80,10 +80,11 @@ class ReviewService:
         self.roles = roles
         self.case = identity
         self.actor = owner["actor_id"]
+        self.history_only = history_only(scope)
         self.director = "dept_director" in roles and isinstance(scope, doctor_case_scope.DepartmentCaseScope)
         self.params = dict(_scope(identity=identity, **owner), director=self.director)
 
-    def recent(self):
+    def recent(self, *, before_version=None, limit=10):
         with self.engine.connect() as conn:
             result = conn.execute(
                 text(f"""
@@ -93,9 +94,12 @@ class ReviewService:
                         SELECT 1 FROM qc.mdt_material_event e
                         WHERE e.material_id=m.material_id AND e.event_type='first_review'
                     )) AS pending_director
-                FROM qc.mdt_material m WHERE {_VISIBLE} ORDER BY version DESC LIMIT 10
+                FROM qc.mdt_material m WHERE {_VISIBLE}
+                    AND (NOT :history OR status IN ('draft','reviewed','archived'))
+                    AND version < :before
+                ORDER BY version DESC LIMIT :count
             """),
-                self.params,
+                dict(self.params, history=self.history_only, before=before_version or 2**31, count=limit),
             ).mappings()
             return [dict(row) for row in result]
 
@@ -124,7 +128,7 @@ class ReviewService:
             raise HTTPException(404, "未找到材料")
         return dict(row)
 
-    def load_context(self, row, *, for_export=False):
+    def _validated_inputs(self, row):
         body = GenerateRequest.model_validate(row["inputs_json"])
         if (
             any(self.case[key] != getattr(body, key) for key in self.case)
@@ -138,6 +142,10 @@ class ReviewService:
             or row["source_content_hash"] != body.source_content_hash
         ):
             raise HTTPException(409, "mdt_source_changed")
+        return body
+
+    def load_context(self, row, *, for_export=False):
+        body = self._validated_inputs(row)
         return context.revalidate(
             body,
             user=self.user,
@@ -147,13 +155,7 @@ class ReviewService:
             for_export=for_export,
         )
 
-    def reauthorize(self):
-        scope = doctor_case_scope.resolve_case_access_scope(self.actor, clinical_author_only=True)
-        if scope is None or (self.director and not isinstance(scope, doctor_case_scope.DepartmentCaseScope)):
-            raise HTTPException(403, "无权审核此病例")
-        scope.require_case(**self.case)
-
-    def lock_version(self, session, row, *, writing=False):
+    def lock_version(self, session, row, *, writing=False, history_read=False):
         lock = "FOR UPDATE" if writing else "FOR SHARE"
         current = (
             session.execute(
@@ -170,7 +172,7 @@ class ReviewService:
             raise HTTPException(409, "mdt_revision_conflict")
         if not review_enabled():
             raise HTTPException(404, "未开放审核")
-        self.reauthorize()
+        reauthorize(self.actor, self.case, director=self.director, history_read=history_read)
 
     def _view(self, row, ctx, first):
         from .export_service import can_export, review_declaration
@@ -179,14 +181,16 @@ class ReviewService:
         inputs = row["inputs_json"]
         draft = row["status"] == "draft"
         pending = draft and first is not None
-        outdated = not review_evidence.same_scope(row, ctx)
+        outdated = not self.history_only and not review_evidence.same_scope(row, ctx)
         reasons = _blockers(row["content_json"], stats, outdated) if draft else []
-        if pending:
+        if self.history_only:
+            reasons = ["当前仅可查看历史材料，未重新核对原始资料。"]
+        elif pending:
             if not self.director or first["operator"] == self.actor:
                 reasons.append("请由另一位有权的科主任复签。")
         elif draft and not (self.director or _attending(row["institute_id"], self.actor)):
             reasons.append("未核定签署资格，请由本院获授权的主治及以上医师或科主任签署。")
-        editable = draft and not pending and not outdated
+        editable = draft and not pending and not outdated and not self.history_only
         return {
             **{
                 k: row[k]
@@ -201,8 +205,9 @@ class ReviewService:
                 )
             },
             **{k: inputs.get(k) for k in ("scene", "length", "anchor")},
-            "content_json": _display_content(row),
-            "rule_details": review_evidence.rule_details(row),
+            "content_json": row["content_json"] if self.history_only else _display_content(row),
+            "rule_details": [] if self.history_only else review_evidence.rule_details(row),
+            "history_only": self.history_only,
             "stats_json": stats,
             "review_enabled": True,
             "review_declaration": review_declaration(row),
@@ -212,11 +217,13 @@ class ReviewService:
             "source_outdated": outdated,
             "permissions": {
                 "can_edit": editable,
-                "can_export": can_export(row),
+                "can_export": not self.history_only and can_export(row),
                 "can_review": draft and not reasons,
-                "can_archive": self.director and row["status"] == "reviewed",
-                "can_compare": not outdated and review_evidence.can_replay_comparison(row, ctx),
-                "can_regenerate": row["status"] != "archived" and not pending,
+                "can_archive": not self.history_only and self.director and row["status"] == "reviewed",
+                "can_compare": not self.history_only
+                and not outdated
+                and review_evidence.can_replay_comparison(row, ctx),
+                "can_regenerate": not self.history_only and row["status"] != "archived" and not pending,
             },
             "blockers": reasons,
             "block_actions": review_blocks.block_actions(
@@ -228,11 +235,17 @@ class ReviewService:
 
     def execute(self, material_id, action, *, revision=None, fact_ids=None, **fields):
         row = self.load_material(material_id)
-        ctx = self.load_context(row)
+        if self.history_only:
+            if action != "view":
+                raise HTTPException(403, "仅可查看历史材料")
+            self._validated_inputs(row)
+            ctx = None
+        else:
+            ctx = self.load_context(row)
         writing = revision is not None
         if writing and revision != row["revision"]:
             raise HTTPException(409, "mdt_revision_conflict")
-        outdated = not review_evidence.same_scope(row, ctx)
+        outdated = not self.history_only and not review_evidence.same_scope(row, ctx)
         if action in ("evidence", "replay_comparison") and outdated:
             raise HTTPException(409, "mdt_source_outdated")
         result = None
@@ -243,7 +256,7 @@ class ReviewService:
             if not result:
                 raise HTTPException(404, "未找到可对照的实际会诊意见")
         with Session(self.engine) as session, session.begin():
-            self.lock_version(session, row, writing=writing)
+            self.lock_version(session, row, writing=writing, history_read=self.history_only)
             first = session.execute(text(_FIRST), {"id": material_id}).mappings().first()
             if (
                 first

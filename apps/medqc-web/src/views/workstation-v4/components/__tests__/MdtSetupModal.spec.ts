@@ -90,8 +90,9 @@ function snapshot(id: 'A' | 'B' = 'B'): PreparedCase {
   }
 }
 
-function show(regeneration?: { materialId: string; revision: number; hintId: string }) {
+function show(regeneration?: { materialId: string; revision: number; hintId: string }, attachTo?: HTMLElement) {
   return mount(MdtSetupModal, {
+    attachTo,
     props: { open: true, caseRef, regeneration },
     global: {
       stubs: {
@@ -309,6 +310,200 @@ describe('MDT 生成设置', () => {
     }
     return detail
   }
+
+  const stopped = { history_only: true, generation_enabled: false, review_enabled: true } as const
+  const history = {
+    ...job,
+    version: 3,
+    status: 'draft',
+    created_at: afternoon,
+    mode: 'replay',
+    cutoff_time: afternoon,
+  } as const
+
+  it('停用后只展示已授权历史材料，从列表直接只读查看，不查询任务', async () => {
+    prepare.mockResolvedValueOnce(stopped)
+    vi.mocked(listMdtVersions).mockResolvedValueOnce({
+      ...stopped,
+      materials: [history, { ...history, material_id: 'M-2', status: 'generating' }],
+    })
+    const wrapper = show(undefined, document.body)
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[aria-label="关闭"]').element)
+    expect(listMdtVersions).toHaveBeenCalledWith(caseRef)
+    expect(wrapper.text()).toContain('仅可查看已授权的历史材料')
+    expect(wrapper.text()).toContain('第 3 版')
+    expect(wrapper.text()).not.toMatch(/生成材料|进入审核|查看进度|补充建议|取材范围/)
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    await action(wrapper, '查看材料').trigger('click')
+    expect(wrapper.emitted('review')).toEqual([['M-1']])
+    expect(getMdtJob).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  const firstPage = { ...stopped, materials: [history], next_before_version: 3 }
+  const older = { ...history, material_id: 'M-0', version: 1 }
+
+  it('历史翻页失败保留已加载的材料，按原游标重试可查看更早版本', async () => {
+    prepare.mockResolvedValueOnce(stopped)
+    vi.mocked(listMdtVersions)
+      .mockResolvedValueOnce(firstPage)
+      .mockRejectedValueOnce(new Error('SYN-PRIVATE'))
+      .mockResolvedValueOnce({ ...stopped, materials: [older], next_before_version: null })
+    const wrapper = show()
+    await flushPromises()
+    await action(wrapper, '加载更早版本').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 3 版')
+    expect(wrapper.text()).not.toContain('SYN-PRIVATE')
+    await action(wrapper, '重新读取').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(listMdtVersions).mock.calls).toEqual([[caseRef], [caseRef, 3], [caseRef, 3]])
+    expect(wrapper.text()).toContain('第 1 版')
+    expect(wrapper.text()).not.toContain('加载更早版本')
+    const actions = wrapper.findAll('details button')
+    expect(actions).toHaveLength(2)
+    await actions[1].trigger('click')
+    expect(wrapper.emitted('review')).toEqual([['M-0']])
+    wrapper.unmount()
+  })
+
+  it('旧入口翻页跨过无可查看草稿的一页，预览返回后保留已加载版本', async () => {
+    const legacy = { ...stopped, review_enabled: false }
+    prepare.mockResolvedValueOnce(legacy)
+    vi.mocked(listMdtVersions)
+      .mockResolvedValueOnce({
+        ...legacy,
+        materials: [{ ...history, status: 'failed' }],
+        next_before_version: 3,
+      })
+      .mockResolvedValueOnce({ ...legacy, materials: [older], next_before_version: null })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce({
+      ...syntheticDraft(),
+      material_id: older.material_id,
+      history_only: true,
+    })
+    const wrapper = show()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('暂无可查看')
+    await action(wrapper, '加载更早版本').trigger('click')
+    await flushPromises()
+    await action(wrapper, '查看草稿').trigger('click')
+    await flushPromises()
+    await action(wrapper, '返回历史材料').trigger('click')
+    expect(wrapper.text()).toContain('第 1 版')
+    expect(listMdtVersions).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it.each(['恢复启用', '审核权限变更', '病例变更', '临床来源变更'])(
+    '历史翻页期间%s，禁止混入上一页或迟到结果',
+    async (change) => {
+      prepare.mockResolvedValue(stopped)
+      let release!: (page: Awaited<ReturnType<typeof listMdtVersions>>) => void
+      vi.mocked(listMdtVersions)
+        .mockResolvedValueOnce(firstPage)
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            release = resolve
+          }),
+        )
+        .mockResolvedValueOnce({ ...stopped, materials: [] })
+      const wrapper = show()
+      try {
+        await flushPromises()
+        const load = action(wrapper, '加载更早版本')
+        await load.trigger('click')
+        expect(load.element.disabled).toBe(true)
+        if (change === '病例变更')
+          await wrapper.setProps({ caseRef: { ...caseRef, visit_id: 'MDT-S02' } })
+        if (change === '临床来源变更') setClinicalSourceMode('legacy_compat', 'legacy_pg')
+        release({
+          history_only: change !== '恢复启用',
+          review_enabled: change !== '审核权限变更',
+          materials: [older],
+        })
+        await flushPromises()
+        expect(wrapper.text()).not.toMatch(/第 [13] 版|查看材料|查看草稿|加载更早版本|进入审核/)
+        if (change === '恢复启用' || change === '审核权限变更') {
+          expect(wrapper.text()).toContain('请重新打开')
+        }
+      } finally {
+        wrapper.unmount()
+        resetClinicalSourceMode()
+      }
+    },
+  )
+
+  it('启用状态的最近任务不允许翻页', async () => {
+    vi.mocked(listMdtVersions).mockResolvedValueOnce({ ...firstPage, history_only: false })
+    const wrapper = await enabled()
+    expect(wrapper.text()).toContain('第 3 版')
+    expect(wrapper.text()).not.toContain('加载更早版本')
+    wrapper.unmount()
+  })
+
+  it('审核未启用时只读预览发起人的草稿，返回历史不开放设置', async () => {
+    prepare.mockResolvedValueOnce({ ...stopped, review_enabled: false })
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      history_only: true,
+      review_enabled: false,
+      materials: [history, { ...history, material_id: 'M-2', status: 'reviewed' }],
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...syntheticDraft(), history_only: true })
+    const wrapper = show()
+    await flushPromises()
+    expect(wrapper.text()).not.toMatch(/已审核|查看材料|进入审核/)
+    await action(wrapper, '查看草稿').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="只读草稿"]').text()).toContain('测试概述')
+    expect(getMdtJob).not.toHaveBeenCalled()
+    await action(wrapper, '返回历史材料').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toMatch(/测试概述|取材范围|生成材料/)
+    wrapper.unmount()
+  })
+
+  it.each(['详情', '取材', '列表'])(
+    '重新生成期间%s返回停用时，清空原稿和取材信息',
+    async (step) => {
+      const draft = syntheticDraft()
+      draft.review_enabled = true
+      draft.permissions.can_regenerate = true
+      draft.history_only = step === '详情'
+      vi.mocked(getMdtDraft).mockResolvedValueOnce(draft)
+      prepare.mockResolvedValueOnce(step === '取材' ? stopped : ready)
+      vi.mocked(listMdtVersions).mockResolvedValueOnce({ ...stopped, materials: [] })
+      const wrapper = show({ materialId: 'M-1', revision: 1, hintId: '' })
+      await flushPromises()
+      expect(wrapper.text()).toContain('暂无可查看的历史材料')
+      expect(wrapper.text()).not.toMatch(/测试问题|心血管内科|LVEF|生成新版本/)
+      expect(wrapper.find('textarea').exists()).toBe(false)
+      if (step === '详情') expect(prepare).not.toHaveBeenCalled()
+      expect(submitMdt).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
+
+  it('切换病例后丢弃上一个病例迟到的历史列表，撤权后不显示就诊号', async () => {
+    prepare.mockResolvedValue(stopped)
+    let release!: (value: { materials: (typeof history)[] }) => void
+    vi.mocked(listMdtVersions)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve
+        }),
+      )
+      .mockRejectedValueOnce(new MdtPrepareError('已撤权', 403))
+    const wrapper = show()
+    await flushPromises()
+    await wrapper.setProps({ caseRef: { ...caseRef, visit_id: 'MDT-S02' } })
+    release({ materials: [history] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权访问此材料')
+    expect(wrapper.text()).not.toMatch(/MDT-S0|第 3 版|查看草稿/)
+    wrapper.unmount()
+  })
 
   it('待二审从列表直达正式审核，不请求他人的任务进度', async () => {
     vi.mocked(listMdtVersions).mockResolvedValueOnce({

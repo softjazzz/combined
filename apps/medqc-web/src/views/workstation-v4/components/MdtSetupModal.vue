@@ -55,6 +55,7 @@ const availabilityLabels = { available: '可用', empty: '时段内无记录', m
 
 const calendar = shallowRef<Calendar>()
 const prepared = shallowRef<PreparedCase>()
+const historyOnly = ref(false)
 const loading = ref(false)
 const blockedReason = ref('')
 const failure = ref('')
@@ -70,6 +71,8 @@ const departments = ref<string[]>([])
 const length = ref<MdtInputs['length']>('standard')
 const scene = ref<MdtInputs['scene']>('internal')
 const questionsEl = ref<HTMLElement>()
+const recentEl = ref<HTMLDetailsElement>()
+const closeButton = ref<HTMLButtonElement>()
 let requestVersion = 0
 let questionId = 0
 let lastScope: Scope = {}
@@ -84,6 +87,8 @@ const {
   suggestionHint,
   submitHint,
   listError,
+  listLoading,
+  nextBefore,
   versions,
   selection,
   discardOffers,
@@ -99,6 +104,9 @@ const {
 } = useMdtGeneration({
   caseRef: () => props.caseRef,
   prepared,
+  historyOnly,
+  switchToHistory,
+  historyChanged,
   questions,
   departments,
   length,
@@ -169,6 +177,7 @@ const counts = computed(() => {
 function reset() {
   ++requestVersion
   resetGeneration()
+  historyOnly.value = false
   calendar.value = prepared.value = activeEvent.value = undefined
   cutoff.value = liveLimit.value = failure.value = ''
   loading.value = confirmed.value = recheck.value = false
@@ -178,6 +187,46 @@ function reset() {
   length.value = 'standard'
   scene.value = 'internal'
   lastScope = {}
+}
+
+function switchToHistory() {
+  // 包括重新生成、修改时点和在途列表返回停用时，先清空原稿及所有取材状态。
+  reset()
+  historyOnly.value = true
+  // 直接打开历史时没有问题输入框，切换中原控件也可能被移除。
+  void nextTick(() => {
+    if (props.open && historyOnly.value) closeButton.value?.focus({ preventScroll: true })
+  })
+}
+
+function historyChanged() {
+  reset()
+  blockedReason.value = 'MDT 材料访问范围已变化，请重新打开。'
+}
+
+function focusVersion(index: number) {
+  void nextTick(() => {
+    recentEl.value?.querySelectorAll<HTMLButtonElement>('[data-version] button')[index]?.focus()
+  })
+}
+
+async function loadEarlier() {
+  const version = requestVersion
+  const count = versions.value.length
+  await refreshVersions()
+  if (version === requestVersion && historyOnly.value && count < versions.value.length)
+    focusVersion(count)
+}
+
+function backToList() {
+  const id = selection.value?.material_id
+  showVersion()
+  if (historyOnly.value) focusVersion(versions.value.findIndex((item) => item.material_id === id))
+}
+
+function openHistory() {
+  switchToHistory()
+  void refreshVersions()
 }
 
 function invalidateRange() {
@@ -209,6 +258,10 @@ async function prepare(scope: Scope) {
   try {
     const result = await prepareMdt({ ...props.caseRef, ...scope })
     if (version !== requestVersion || !sourceUnchanged()) return
+    if (result.history_only === true) {
+      openHistory()
+      return
+    }
     const { admission_time, discharge_time, anchors, default_anchor_record_id, selected } = result
     calendar.value = { admission_time, discharge_time, anchors, default_anchor_record_id }
     mode.value = selected.mode
@@ -264,6 +317,10 @@ async function initialize() {
   try {
     const draft = await getMdtDraft(props.caseRef, request.materialId)
     if (version !== requestVersion || !sourceUnchanged()) return
+    if (draft.material_id === request.materialId && draft.history_only) {
+      openHistory()
+      return
+    }
     if (
       draft.material_id !== request.materialId ||
       !draft.review_enabled ||
@@ -278,7 +335,7 @@ async function initialize() {
     }
     const { mode, cutoff_time, anchor, content_json: content } = draft
     const result = await prepare({ mode, cutoff_time, ...anchor })
-    if (!result || prepared.value !== result) return
+    if (!result || prepared.value !== result || !enabled.value) return
     const selected = result.selected
     const stale =
       draft.source_outdated ||
@@ -450,10 +507,17 @@ function undoQuestion(index: number) {
         />
         <div>
           <h2 class="mq-card__title">
-            {{ selection ? 'MDT 讨论材料' : '生成 MDT 讨论材料' }}
+            {{ historyOnly ? 'MDT 历史材料' : calendar && !selection ? '生成 MDT 讨论材料' : 'MDT 讨论材料' }}
           </h2>
           <p
-            v-if="calendar"
+            v-if="historyOnly"
+            class="mq-card__desc"
+            role="status"
+          >
+            就诊号 {{ caseRef.visit_id }} · 当前仅可查看已授权的历史材料。
+          </p>
+          <p
+            v-else-if="calendar"
             class="mq-card__desc"
           >
             就诊号 {{ caseRef.visit_id }}
@@ -469,6 +533,7 @@ function undoQuestion(index: number) {
           </p>
         </div>
         <button
+          ref="closeButton"
           type="button"
           class="mq-btn mdt-square"
           aria-label="关闭"
@@ -495,20 +560,23 @@ function undoQuestion(index: number) {
     <MdtTaskPanel
       v-else-if="selection"
       :selection="selection"
+      :history-only="historyOnly"
       :case-ref="caseRef"
       :source-unchanged="sourceUnchanged"
       :handle-error="handleError"
       @close="emit('update:open', false)"
-      @back="showVersion()"
+      @back="backToList"
+      @history="openHistory"
       @review="review"
     />
     <div
       v-else
       class="mdt-body"
-      :aria-busy="loading"
+      :class="{ 'mdt-task': historyOnly }"
+      :aria-busy="loading || listLoading"
     >
       <div
-        v-if="!calendar"
+        v-if="!calendar && !historyOnly"
         class="mq-soft mdt-notice"
         role="status"
       >
@@ -527,11 +595,20 @@ function undoQuestion(index: number) {
           class="mdt-form"
           :inert="submitting"
         >
-          <details
-            v-if="versions.length || listError"
-            class="mq-soft mdt-recent"
+          <p
+            v-if="historyOnly && !versions.length && !listError && !nextBefore"
+            class="mq-soft mdt-notice"
+            role="status"
           >
-            <summary>最近任务 · {{ versions.length }} 个版本</summary>
+            {{ listLoading ? '正在读取历史材料…' : '暂无可查看的历史材料。' }}
+          </p>
+          <details
+            v-if="versions.length || listError || nextBefore"
+            ref="recentEl"
+            class="mq-soft mdt-recent"
+            :open="historyOnly"
+          >
+            <summary>{{ historyOnly ? '历史材料' : '最近任务' }} · {{ versions.length }} 个版本</summary>
             <div
               v-if="listError"
               class="mdt-row"
@@ -541,7 +618,7 @@ function undoQuestion(index: number) {
               }}<button
                 class="mq-btn"
                 type="button"
-                @click="refreshVersions"
+                @click="loadEarlier"
               >
                 重新读取
               </button>
@@ -550,6 +627,7 @@ function undoQuestion(index: number) {
               v-for="item in versions"
               :key="item.material_id"
               class="mdt-row"
+              :data-version="item.version"
             >
               <span>第 {{ item.version }} 版 · {{ modeLabels[item.mode] }} · 截至
                 {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}
@@ -567,7 +645,7 @@ function undoQuestion(index: number) {
                 type="button"
                 @click="review(item.material_id)"
               >
-                {{ item.status === 'draft' ? '进入审核' : '查看材料' }}
+                {{ !historyOnly && item.status === 'draft' ? '进入审核' : '查看材料' }}
               </button>
               <button
                 v-else
@@ -584,8 +662,24 @@ function undoQuestion(index: number) {
                 }}
               </button>
             </div>
+            <div
+              v-if="historyOnly && nextBefore && !listError"
+              class="mdt-row"
+            >
+              <button
+                class="mq-btn"
+                type="button"
+                :disabled="listLoading"
+                @click="loadEarlier"
+              >
+                {{ listLoading ? '正在读取历史材料…' : '加载更早版本' }}
+              </button>
+            </div>
           </details>
-          <section class="mdt-block">
+          <section
+            v-if="calendar"
+            class="mdt-block"
+          >
             <div class="mdt-row">
               <h3>取材范围</h3>
               <div
@@ -700,6 +794,7 @@ function undoQuestion(index: number) {
             </p>
           </section>
           <section
+            v-if="calendar"
             ref="questionsEl"
             class="mdt-block"
           >
@@ -865,7 +960,10 @@ function undoQuestion(index: number) {
               </label>
             </div>
           </section>
-          <section class="mdt-block">
+          <section
+            v-if="calendar"
+            class="mdt-block"
+          >
             <h3>拟请科室</h3>
             <a-select
               :key="prepared?.source_content_hash"
@@ -919,6 +1017,7 @@ function undoQuestion(index: number) {
         </div>
 
         <aside
+          v-if="calendar"
           class="mq-soft mdt-clues"
           aria-live="polite"
         >

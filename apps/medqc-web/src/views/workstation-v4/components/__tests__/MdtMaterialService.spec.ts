@@ -65,6 +65,58 @@ it('通过真实拦截器透传三键和临床源，开启调试时请求、响�
   }
 })
 
+it('仅停用时接受无取材字段的准备结果', async () => {
+  const { apiClient } = await import('@/services/apiService')
+  const { prepareMdt } = await import('@/services/mdt-material-service')
+  const original = apiClient.defaults.adapter
+  try {
+    const data = { history_only: true, generation_enabled: false, review_enabled: true }
+    apiClient.defaults.adapter = async (config) => ({
+      config,
+      headers: {},
+      status: 200,
+      statusText: 'OK',
+      data: { success: true, data },
+    })
+    await expect(prepareMdt(patient)).resolves.toEqual(data)
+    data.history_only = false
+    await expect(prepareMdt(patient)).rejects.toThrow('未取得有效的取材范围')
+  } finally {
+    apiClient.defaults.adapter = original
+  }
+})
+
+it('历史列表首次仅传病例三键，翻页时保留来源并增加版本游标', async () => {
+  const { apiClient } = await import('@/services/apiService')
+  const { listMdtVersions } = await import('@/services/mdt-material-service')
+  const original = apiClient.defaults.adapter
+  const calls: unknown[] = []
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      calls.push([config.headers.get('X-Clinical-Source'), config.params])
+      return {
+        config,
+        headers: {},
+        status: 200,
+        statusText: 'OK',
+        data: {
+          success: true,
+          data: { history_only: true, materials: [], next_before_version: 4 },
+        },
+      }
+    }
+    const input = { ...patient, extra: 'SYN-PRIVATE' }
+    const first = await listMdtVersions(input)
+    await listMdtVersions(input, first.next_before_version ?? undefined)
+    expect(calls).toEqual([
+      ['independent_cdm', patient],
+      ['independent_cdm', { ...patient, before_version: 4 }],
+    ])
+  } finally {
+    apiClient.defaults.adapter = original
+  }
+})
+
 it('审核读写仅携带三键、来源和当前动作，版本冲突保留 409', async () => {
   const { apiClient } = await import('@/services/apiService')
   const {

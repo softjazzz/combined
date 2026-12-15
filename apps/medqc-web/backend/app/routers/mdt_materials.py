@@ -22,7 +22,15 @@ from ..services.case_material_snapshot import source_binding
 from ..services.clinical_source_contract import KEYS
 from ..services.doctor_case_scope import get_case_access_scope
 from ..services.mdt_material import context
-from ..services.mdt_material.access import ROOT, PREPARE_PATH, authorize, review_enabled
+from ..services.mdt_material.access import (
+    PREPARE_PATH,
+    ROOT,
+    authorize,
+    generation_enabled,
+    history_only,
+    reauthorize,
+    review_enabled,
+)
 from ..services.mdt_material.export import ExportOptions
 from ..services.mdt_material.export_service import export_reviewed
 from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
@@ -93,6 +101,12 @@ def prepare_mdt(
 ):
     case = dict(institute_id=institute_id, patient_id=patient_id, visit_id=visit_id)
     roles = authorize(request, current_user, case)
+    if generation_enabled() and history_only(get_case_access_scope(request)):
+        return _result(
+            request,
+            response,
+            {"history_only": True, "generation_enabled": False, "review_enabled": review_enabled()},
+        )
     ctx = context.read_case(
         case=case,
         user=current_user,
@@ -103,6 +117,8 @@ def prepare_mdt(
         anchor_type=anchor_type,
         anchor_record_id=anchor_record_id,
     )
+    if ctx.prepared.generation_enabled:
+        reauthorize(str(current_user["id"]), case)
     return _result(request, response, ctx.prepared)
 
 
@@ -114,8 +130,9 @@ def suggestions(
     user: dict = Depends(get_current_user),
 ):
     with _safe_errors():
-        _, roles, owner = _access(request, user, body)
+        case, roles, owner = _access(request, user, body)
         ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], for_model=True)
+        reauthorize(owner["actor_id"], case)
         result = asyncio.run(
             suggest(
                 prepared=ctx.prepared.model_dump(mode="json"),
@@ -124,6 +141,7 @@ def suggestions(
                 client=context.model_client(),
             )
         )
+        reauthorize(owner["actor_id"], case)
         return _result(request, response, result)
 
 
@@ -135,28 +153,45 @@ def submit(
     user: dict = Depends(get_current_user),
 ):
     with _safe_errors():
-        _, roles, owner = _access(request, user, body)
+        case, roles, owner = _access(request, user, body)
         ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], for_model=True)
         if ctx.sources.binding_key != owner["binding"]:
             raise HTTPException(409, "mdt_source_changed")
         data = body.model_dump(mode="json")
         data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
+        reauthorize(owner["actor_id"], case)
         ref = repository().submit_material(**owner, request=data)
         return _result(request, response, ref)
 
 
 @router.get(ROOT)
-def recent(request: Request, response: Response, user: dict = Depends(get_current_user)):
+def recent(
+    request: Request,
+    response: Response,
+    before_version: int | None = Query(None, ge=1, le=2147483647),
+    user: dict = Depends(get_current_user),
+):
     with _safe_errors():
-        if review_enabled():
-            materials = _review_service(request, user).recent()
+        service = _review_service(request, user) if review_enabled() else None
+        if service:
+            history = service.history_only
         else:
             case, _, owner = _access(request, user)
-            materials = repository().list_materials(**owner, identity=case)
+            history = history_only(get_case_access_scope(request))
+        page = dict(limit=11 if history else 10, before_version=before_version if history else None)
+        if service:
+            materials = service.recent(**page)
+        else:
+            materials = repository().list_materials(**owner, identity=case, history=history, **page)
         return _result(
             request,
             response,
-            {"materials": materials, "review_enabled": review_enabled()},
+            {
+                "materials": materials[:10],
+                "next_before_version": materials[9]["version"] if len(materials) > 10 else None,
+                "review_enabled": service is not None,
+                "history_only": history,
+            },
         )
 
 
@@ -190,13 +225,13 @@ def get_draft(
                 _review_service(request, user).execute(material_id, "view"),
             )
         case, roles, owner = _access(request, user)
-        row = repository().get_material(material_id, **owner, identity=case)
+        history = history_only(get_case_access_scope(request))
+        row = repository().get_material(material_id, **owner, identity=case, history=history)
         if not row or row["status"] != "draft":
             raise HTTPException(404, "未找到草稿")
         body = GenerateRequest.model_validate(row["inputs_json"])
         if any(case[k] != getattr(body, k) for k in KEYS):
             raise HTTPException(409, "mdt_source_changed")
-        ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], check_hash=False)
         visible = {
             k: row[k]
             for k in (
@@ -208,7 +243,14 @@ def get_draft(
                 "stats_json",
             )
         }
-        visible["source_outdated"] = ctx.prepared.source_content_hash != row["source_content_hash"]
+        visible["history_only"] = history
+        if history:
+            visible["source_outdated"] = False
+        else:
+            ctx = context.revalidate(
+                body, user=user, roles=roles, source_id=owner["source_id"], check_hash=False
+            )
+            visible["source_outdated"] = ctx.prepared.source_content_hash != row["source_content_hash"]
         return _result(request, response, visible)
 
 

@@ -39,6 +39,18 @@ export function useMdtReviewWindow(patient: () => PanoramaCaseRef | undefined) {
     mdtOpen.value = true
   }
 
+  // 仅在用户主动关闭设置或从审核页返回时复位，打开新窗口或切换病例时不抢焦点。
+  function restoreTrigger() {
+    void nextTick(() => {
+      if (!mdtOpen.value && trigger?.isConnected) trigger.focus({ preventScroll: true })
+    })
+  }
+
+  function closeSetup() {
+    mdtOpen.value = false
+    restoreTrigger()
+  }
+
   function review(id: string) {
     const nextSource = clinicalSourceForRequest(MDT_PATH)
     if (!mdtCaseKey(patient()) || !nextSource || !/^[\w-]+$/u.test(id)) {
@@ -79,7 +91,7 @@ export function useMdtReviewWindow(patient: () => PanoramaCaseRef | undefined) {
       regeneration.value = { materialId, revision: data.revision, hintId: data.hintId }
       mdtOpen.value = true
     } else {
-      void nextTick(() => trigger?.focus({ preventScroll: true }))
+      restoreTrigger()
     }
   }
 
@@ -101,5 +113,5 @@ export function useMdtReviewWindow(patient: () => PanoramaCaseRef | undefined) {
     window.removeEventListener('pagehide', disconnect)
   })
 
-  return { mdtOpen, regeneration, windowError, setup, review }
+  return { mdtOpen, regeneration, windowError, setup, closeSetup, review }
 }

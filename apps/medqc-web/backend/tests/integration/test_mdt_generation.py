@@ -65,6 +65,7 @@ def environment(prepared, pg, monkeypatch):  # noqa: F811
     monkeypatch.setattr(suggestions, "SUGGESTION_CACHE", MemoryCache(capacity=32, ttl=600))
     monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED", raising=False)
     monkeypatch.setenv("MEDQC_MDT_GENERATION_ENABLED", "1")
+    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", '{"H-A":["内科"]}')
     monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "legacy_compat")
     client = env["mdt_client"]
     client.headers["Authorization"] = "Bearer doctor-a"

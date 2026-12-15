@@ -1,7 +1,9 @@
 """MDT 准备只开放给具备临床职责的账号，兼任管理角色不能扩大权限。"""
 
+import json
 import os
 import re
+from pathlib import Path
 
 from fastapi import HTTPException, Request
 
@@ -24,6 +26,60 @@ def review_enabled() -> bool:
 
 def export_enabled() -> bool:
     return review_enabled() and os.getenv("MEDQC_MDT_EXPORT_ENABLED") == "1"
+
+
+def _unique_sites(pairs):
+    sites = dict(pairs)
+    if len(sites) != len(pairs):
+        raise ValueError("duplicate institute")
+    return sites
+
+
+def history_only(scope) -> bool:
+    """灰度范围只认持久账号的授权机构和科室。没有明确放行时保留历史只读。"""
+    try:
+        policy = os.getenv("MEDQC_MDT_ROLLOUT", "{}")
+        if policy.startswith("@"):
+            # API 和独立 worker 可挂载同一份只读配置。逐次读取，故障时不能复用旧的放行结果。
+            path = Path(policy[1:])
+            if not path.is_absolute():
+                return True
+            policy = path.read_text(encoding="utf-8")
+        sites = json.loads(policy, object_pairs_hook=_unique_sites)
+    except (OSError, ValueError, RecursionError):
+        return True
+    if not isinstance(sites, dict) or not scope or not scope.department or not scope.institute_id:
+        return True
+    for site, departments in sites.items():
+        if (
+            not site.strip()
+            or site != site.strip()
+            or site == "*"
+            or not isinstance(departments, list)
+            or any(not isinstance(d, str) or not d.strip() or d != d.strip() for d in departments)
+            or ("*" in departments and departments != ["*"])
+        ):
+            return True
+    allowed = sites.get(scope.institute_id, [])
+    return allowed != ["*"] and scope.department not in allowed
+
+
+def require_active(scope) -> None:
+    if not generation_enabled() or history_only(scope):
+        raise HTTPException(403, "MDT 已停用，仅允许查看历史材料")
+
+
+def reauthorize(actor_id, case, *, director=False, history_read=False):
+    """慢操作之后用持久授权重查，不能沿用请求开始时的账号范围。"""
+    from ..doctor_case_scope import DepartmentCaseScope, resolve_case_access_scope
+
+    scope = resolve_case_access_scope(actor_id, clinical_author_only=True)
+    if scope is None or (director and not isinstance(scope, DepartmentCaseScope)):
+        raise HTTPException(403, "无权访问此病例的 MDT 材料")
+    scope.require_case(**case)
+    if not history_read:
+        require_active(scope)
+    return scope
 
 
 def is_export(request: Request) -> bool:
@@ -83,4 +139,6 @@ def authorize(request: Request, user: dict, identity: dict[str, str]) -> set[str
     if not roles & AUTHOR_ROLES or scope is None:
         raise HTTPException(403, "无权准备此病例的 MDT 材料")
     scope.require_case(**identity)
+    if request.method != "GET" or is_review(request) or is_export(request):
+        require_active(scope)
     return roles

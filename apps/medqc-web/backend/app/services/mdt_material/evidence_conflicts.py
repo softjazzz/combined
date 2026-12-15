@@ -1,0 +1,109 @@
+"""仅比较本句有效引文中的明确短语，不从时间先后、同义词或临床知识推定事实。"""
+
+import re
+from collections.abc import Iterable, Iterator
+
+_BOUNDARY = re.compile(r"[。；;，,！!\r\n]")
+_UNCERTAIN = re.compile(r"是否|有无|能否|可能|尚未|未能|未确诊|否认|[?？]")
+_LEAD = re.compile(r"^(?:查体示?|主诉|复查示?|提示|患者本人|患者|本人)[：:]?")
+# 侧别只比较部位和发现。两侧都有同名发现时，数值错配交给原有逐项数值校验。
+_SIDE = re.compile(r"([^左右双]*)([左右双])侧?([^左右双\d]{2,})(?:\d.*)?")
+_PERSON = re.compile(
+    r"(本人|患者|病人|母亲|父亲|父母|兄弟|姐妹|儿子|女儿|家族中?)"
+    r"(?:既往|曾)?(?:患有|有|患|对)(\w{2,})$"
+)
+_FAMILY = re.compile(r"家族史[：:](?:有)?(\w{2,})$")
+# 让后置的状态词先匹配完整，避免把「已暂缓」的「已」当作对象的一部分。
+_OBJECT = r"(\w{2,40}?)"
+
+
+def _event(before: str, after: str) -> re.Pattern:
+    # 仅比较动词和对象紧邻的两种语序，如「已行某检查」「某检查已完成」。
+    return re.compile(rf"(?:{before})[：:]?{_OBJECT}$|^{_OBJECT}(?:{after})$")
+
+
+_DONE = _event(r"已经?(?:顺利)?(?:完成|施行|实施|进行|行|做)", r"已经?(?:顺利)?(?:完成|实施|施行)")
+_PLAN = _event(r"(?:拟|计划|暂缓|推迟|待)(?:进行|实施|行|做)?", r"(?:已)?(?:暂缓|推迟|延期|待行)")
+_DIAGNOSED = _event(r"确诊为?|(?:明确|最终|修正)诊断为?|改诊为", r"已?确诊|诊断已明确")
+_POSSIBLE = _event(r"考虑|待排(?:诊断)?|疑似|拟诊为?", r"(?:诊断)?(?:待明确|待排|待查)")
+_GIVEN = _event(r"已(?:实际)?(?:给予|给药|执行)", r"(?:医嘱)?已(?:实际)?(?:执行|给予|给药)")
+_ORDERED = _event(r"开立", r"(?:医嘱)?执行(?:情况)?(?:待查|待核|不明)")
+_WHOLE = re.compile(rf"全程(?:行|采用)?{_OBJECT}$")
+_SWITCH = re.compile(rf"术中(?:中转|转|改)(?:为|行)?{_OBJECT}$")
+
+
+def _clauses(text: str) -> Iterator[str]:
+    for part in _BOUNDARY.split(text):
+        part = "".join(part.split())
+        if part and not _UNCERTAIN.search(part):
+            yield part
+
+
+def _person(part: str) -> tuple[str, bool] | None:
+    # 以明确陈述病史的主语为准。「母亲代诉患者有…」的陈述对象仍是患者。
+    if match := _PERSON.search(part):
+        return match[2], match[1] in ("患者", "本人", "病人")
+    if match := _FAMILY.search(part):
+        return match[1], False
+    return None
+
+
+def _objects(pattern: re.Pattern, parts: list[str]) -> set[str]:
+    objects = set()
+    for part in parts:
+        if match := pattern.search(_LEAD.sub("", part)):
+            value = match[1] or match[2]
+            if pattern in (_GIVEN, _ORDERED):
+                value = value.removesuffix("医嘱")
+            if value:
+                objects.add(value)
+    return objects
+
+
+def evidence_conflicts(text: str, originals: Iterable[str], ordered: Iterable[str]) -> Iterator[str]:
+    """同一对象另有相符引文时，不根据单条不同的记载裁定冲突。提示不复制病历原文。"""
+    claims = list(_clauses(text))
+    sources = [part for original in originals for part in _clauses(original)]
+    sides = [m.groups() for part in sources if (m := _SIDE.fullmatch(_LEAD.sub("", part)))]
+    histories = {pair for part in sources if (pair := _person(part))}
+    for part in claims:
+        if match := _SIDE.fullmatch(_LEAD.sub("", part)):
+            site, side, finding = match.groups()
+            opposite = "右" if side == "左" else "左"
+            supported = any(a == site and b in (side, "双") and c.startswith(finding) for a, b, c in sides)
+            if side != "双" and not supported and (site, opposite, finding) in sides:
+                yield "相同描述的侧别与引文不同，请核对部位及侧别"
+        if pair := _person(part):
+            history, personal = pair
+            if pair not in histories and (history, not personal) in histories:
+                yield "同一病史的陈述对象不同，请核对本人和亲属的病史归属"
+
+    for asserted, tentative, note in (
+        (_DONE, _PLAN, "引文涉及计划或暂缓，请核对是否已有实施记录"),
+        (_DIAGNOSED, _POSSIBLE, "引文中的诊断尚有待明确的表述，请核对确诊或改诊依据"),
+        (_GIVEN, _ORDERED, "开立记录或执行待查不能证明已经给药，请核对执行依据"),
+    ):
+        asserted_objects = _objects(asserted, claims)
+        if not asserted_objects:
+            continue
+        tentative_objects = _objects(tentative, sources)
+        if asserted is _GIVEN:
+            tentative_objects.update("".join(name.split()) for name in ordered)
+        if (asserted_objects & tentative_objects) - _objects(asserted, sources):
+            yield note
+
+    # 仅在有同名计划、术中明确转换且动作末尾相同的情况下提醒，避免把麻醉方式等变化混入。
+    for part in claims:
+        if match := _WHOLE.search(part):
+            operation = match[1]
+            if operation not in _objects(_PLAN, sources) or any(
+                (whole := _WHOLE.search(src)) and whole[1] == operation for src in sources
+            ):
+                continue
+            if any(
+                (change := _SWITCH.search(src))
+                and change[1] != operation
+                and change[1].endswith(operation[-2:])
+                for src in sources
+            ):
+                yield "引文提到术中转换，请核对是否全程采用同一术式"

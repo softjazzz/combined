@@ -145,7 +145,9 @@ class MaterialRepository:
             audit(session, material_id, actor_id, "generate", job_id=job_id)
         return {"material_id": material_id, "job_id": job_id}
 
-    def list_materials(self, *, actor_id, source_id, binding, identity, limit=10) -> list[dict]:
+    def list_materials(
+        self, *, actor_id, source_id, binding, identity, limit=10, history=False, before_version=None
+    ) -> list[dict]:
         """仅用于未开启审核的准备页，不把已签署的版本误显示为失败任务。"""
         params = _scope(actor_id, source_id, binding, identity)
         with self.engine.connect() as conn:
@@ -153,26 +155,33 @@ class MaterialRepository:
                 text(f"""
                 SELECT {_SUMMARY} FROM qc.mdt_material WHERE {_SCOPE}
                     AND status IN ('generating','draft','failed')
+                    AND (NOT :history OR status='draft')
+                    AND version < :before
                 ORDER BY version DESC LIMIT :count
             """),
-                dict(params, count=max(1, min(50, limit))),
+                dict(params, count=max(1, min(50, limit)), history=history, before=before_version or 2**31),
             ).mappings()
             return [dict(row) for row in rows]
 
-    def get_material(self, material_id, *, actor_id, source_id, binding, identity) -> dict | None:
+    def get_material(
+        self, material_id, *, actor_id, source_id, binding, identity, history=False
+    ) -> dict | None:
         params = _scope(actor_id, source_id, binding, identity)
-        with self.engine.connect() as conn:
+        with self.engine.begin() as conn:
             row = (
                 conn.execute(
                     text(f"""
                 SELECT {_SUMMARY},revision,content_json,stats_json,inputs_json,source_content_hash
                 FROM qc.mdt_material WHERE {_SCOPE} AND material_id=:id
+                {"AND status='draft' FOR SHARE" if history else ""}
             """),
                     dict(params, id=material_id),
                 )
                 .mappings()
                 .first()
             )
+            if history and row:
+                audit(conn, material_id, actor_id, "view", revision=row["revision"])
             return dict(row) if row else None
 
     def get_job(self, job_id, *, actor_id, source_id, binding, identity) -> dict | None:

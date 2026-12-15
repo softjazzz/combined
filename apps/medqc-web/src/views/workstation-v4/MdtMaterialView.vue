@@ -27,6 +27,8 @@ const {
   editable,
   signReason,
   canArchive,
+  canRegenerate,
+  canEvidence,
   canCompare,
   canDelete,
   close,
@@ -119,7 +121,7 @@ async function returnToQueue() {
   panel.value?.focusQueue()
 }
 function regenerate(hint?: MdtBlock) {
-  if (draft.value?.permissions.can_regenerate && !busy.value && !conflict.value)
+  if (draft.value && canRegenerate.value && !busy.value && !conflict.value && review.current())
     emit('regenerate', draft.value, hint?.block_id ?? '')
 }
 const signLabel = computed(() =>
@@ -314,7 +316,7 @@ function cancel() {
         }}</span>
         <strong v-if="draft.source_outdated">病历已有更新，本版材料保持不变。</strong>
         <button
-          v-if="draft.source_outdated && draft.permissions.can_regenerate"
+          v-if="draft.source_outdated && canRegenerate"
           class="mq-btn"
           :disabled="busy || conflict"
           @click="regenerate()"
@@ -411,7 +413,7 @@ function cancel() {
           :draft="draft"
           :readonly="!editable"
           :busy="busy"
-          :can-evidence="!draft.source_outdated"
+          :can-evidence="canEvidence"
           @edit="edit"
           @confirm="confirmIssue"
           @evidence="readEvidence"

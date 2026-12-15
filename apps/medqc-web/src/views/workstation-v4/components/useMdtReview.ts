@@ -42,6 +42,7 @@ export function useMdtReview(props: Input) {
   const editable = computed(() =>
     Boolean(
       draft.value?.review_enabled &&
+        !draft.value.history_only &&
         draft.value.status === 'draft' &&
         !draft.value.pending_director &&
         draft.value.permissions.can_edit &&
@@ -50,6 +51,7 @@ export function useMdtReview(props: Input) {
   )
   const signReason = computed(() => {
     const d = draft.value
+    if (d?.history_only) return '历史材料只读，不能修改或签署。'
     if (!d || d.status !== 'draft') return '本版已锁定。'
     if (conflict.value) return '材料版本已变化，请重新加载。'
     if (d.blockers?.length) return d.blockers.join(' ')
@@ -63,14 +65,19 @@ export function useMdtReview(props: Input) {
     () =>
       draft.value?.status === 'reviewed' &&
       draft.value.review_enabled &&
+      !draft.value.history_only &&
       draft.value.permissions.can_archive &&
       !conflict.value,
   )
+  const canEvidence = computed(() =>
+    Boolean(draft.value && !draft.value.history_only && !draft.value.source_outdated),
+  )
   const canCompare = computed(
     () =>
-      draft.value?.mode === 'replay' &&
-      !draft.value.source_outdated &&
-      draft.value.permissions?.can_compare,
+      canEvidence.value && draft.value?.mode === 'replay' && draft.value.permissions?.can_compare,
+  )
+  const canRegenerate = computed(() =>
+    Boolean(draft.value && !draft.value.history_only && draft.value.permissions.can_regenerate),
   )
   const canDelete = computed(
     () =>
@@ -172,7 +179,7 @@ export function useMdtReview(props: Input) {
   // 写操作串行执行。任何一项提交均以提交前的版本为准，只用服务端复验后的整稿替换。
   async function submit(request: (d: MdtDraft) => Promise<MdtDraft>) {
     const d = draft.value
-    if (!d || busy.value || conflict.value || !current()) return
+    if (!d || d.history_only || busy.value || conflict.value || !current()) return
     const ticket = generation
     busy.value = true
     error.value = ''
@@ -239,7 +246,7 @@ export function useMdtReview(props: Input) {
 
   // 原文与回放分别按需读取，关闭即释放。引用对象同时作为请求令牌，防止重开时迟到回填。
   async function readEvidence(ids = factIds) {
-    if (!draft.value || draft.value.source_outdated || !ids.length || !current()) return
+    if (!canEvidence.value || !ids.length || !current()) return
     factIds = ids
     dialog.value = 'evidence'
     const request = (evidence.value = { loading: true })
@@ -285,6 +292,8 @@ export function useMdtReview(props: Input) {
     editable,
     signReason,
     canArchive,
+    canRegenerate,
+    canEvidence,
     canCompare,
     canDelete,
     close,

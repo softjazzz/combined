@@ -41,7 +41,11 @@ def _alert(kind, item, text, ids, suspect, *, context=(), values=()):
 
 
 _RESULT = r"未查见|未检出|未见|阴性|查见|检出|阳性"
-_QUAL = re.compile(rf"([\u4e00-\u9fffA-Za-z()（）\-]{{2,24}})\s*[：:]\s*({_RESULT})")
+# 英文项目允许数字后缀，日期里的数字不并入名称。“为”只接句末明确结论，排除“为阳性时复核”等条件句。
+_QUAL = re.compile(
+    rf"([\u4e00-\u9fffA-Za-z()（）\-]{{2,24}}(?:(?<=[A-Za-z])\d{{1,4}})?)\s*"
+    rf"(?:[：:]|为(?=[ \t]*(?:{_RESULT})[ \t]*(?:[。；;\n]|$)))\s*({_RESULT})"
+)
 _NEGATIVE = {"未查见", "未检出", "未见", "阴性"}
 
 

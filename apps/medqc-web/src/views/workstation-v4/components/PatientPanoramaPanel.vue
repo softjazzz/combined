@@ -207,10 +207,11 @@
       <!-- 材料准备只依赖病例授权，未生成速读时仍可进入。 -->
       <MdtSetupModal
         v-if="skeleton.can_prepare_mdt && mdtOpen"
-        v-model:open="mdtOpen"
+        :open="mdtOpen"
         :case-ref="skeleton.case_ref"
         :regeneration="regeneration"
         :window-error="windowError"
+        @update:open="closeSetup"
         @review="review"
       />
       <button
@@ -220,7 +221,7 @@
         data-testid="mdt-prepare"
         @click="openMdt"
       >
-        准备 MDT 讨论材料
+        MDT 讨论材料
       </button>
       <!-- 3a. 未生成时的汇报稿占位条：告诉用户三类汇报稿在生成后可用 -->
       <div
@@ -268,7 +269,7 @@
             data-testid="mdt-prepare"
             @click="openMdt"
           >
-            准备 MDT 讨论材料
+            MDT 讨论材料
           </button>
           <span
             v-if="isDegradedState"
@@ -736,7 +737,7 @@ const diagnosisSectionRef = ref<HTMLElement | null>(null)
 const turningSectionRef = ref<HTMLElement | null>(null)
 const qcSectionRef = ref<HTMLElement | null>(null)
 const skeleton = ref<PanoramaSkeletonData | null>(null)
-const { mdtOpen, regeneration, windowError, setup: openMdt, review } = useMdtReviewWindow(
+const { mdtOpen, regeneration, windowError, setup: openMdt, closeSetup, review } = useMdtReviewWindow(
   () => skeleton.value?.can_prepare_mdt ? skeleton.value.case_ref : undefined,
 )
 const skeletonLoading = ref(false)

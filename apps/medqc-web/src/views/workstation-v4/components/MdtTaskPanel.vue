@@ -13,11 +13,12 @@ import MdtDraftPreview from './MdtDraftPreview.vue'
 
 const props = defineProps<{
   selection: MdtSelection
+  historyOnly: boolean
   caseRef: PanoramaCaseRef
   sourceUnchanged: () => boolean
   handleError: (error: unknown) => boolean
 }>()
-defineEmits<{ back: []; close: []; review: [id: string] }>()
+const emit = defineEmits<{ back: []; close: []; history: []; review: [id: string] }>()
 const stages: Record<string, string> = {
   S1: '准备病例',
   S2: '核对异常线索',
@@ -107,6 +108,10 @@ async function poll() {
       !isComplete(detail)
     )
       throw new Error()
+    if (detail.history_only !== undefined && detail.history_only !== props.historyOnly) {
+      emit('history')
+      return
+    }
     draft.value = detail
   } catch (e) {
     if (current() && !props.handleError(e)) {
@@ -165,7 +170,7 @@ onBeforeUnmount(() => {
         type="button"
         @click="$emit('review', draft.material_id)"
       >
-        {{ draft.status === 'draft' ? '进入审核' : '查看材料' }}
+        {{ !historyOnly && draft.status === 'draft' ? '进入审核' : '查看材料' }}
       </button>
     </section>
     <MdtDraftPreview
@@ -227,7 +232,7 @@ onBeforeUnmount(() => {
         class="mq-btn"
         @click="$emit('back')"
       >
-        {{ failed ? '返回设置重试' : '返回设置' }}
+        {{ historyOnly ? '返回历史材料' : failed ? '返回设置重试' : '返回设置' }}
       </button>
       <button
         type="button"

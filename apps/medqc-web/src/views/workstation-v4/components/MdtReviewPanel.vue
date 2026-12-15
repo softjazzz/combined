@@ -79,7 +79,7 @@ defineExpose({ focusQueue })
         已审核 · {{ formatPaddedQcTaskDateTime(draft.reviewed_at) }}
       </p>
       <p>{{ signReason || '请核对本版材料后签署。' }}</p>
-      <p v-if="draft.pending_director">
+      <p v-if="draft.pending_director && !draft.history_only">
         首签后正文已锁定，须由另一位获授权科主任复签。
       </p>
     </section>

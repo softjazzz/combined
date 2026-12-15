@@ -20,6 +20,7 @@ export function useMdtExport(
   const exportReason = computed(() => {
     const d = draft.value
     if (!d) return ''
+    if (d.history_only) return '当前仅可查看已授权的历史材料，不能复制或导出。'
     if (d.status === 'archived') return '已归档，禁止复制与导出。'
     if (d.pending_director) return '待主任复签，暂不可复制与导出。'
     if (d.status !== 'reviewed') return '审核通过前禁止复制与导出。'

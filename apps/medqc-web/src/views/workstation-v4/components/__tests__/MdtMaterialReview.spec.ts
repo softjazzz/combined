@@ -148,6 +148,66 @@ afterEach(() => {
   resetClinicalSourceMode()
 })
 describe('MDT 医生审核', () => {
+  it.each(['draft', 'reviewed'] as const)(
+    '停用后 %s 仅保留正文和核查定位，旧权限也不能触发操作',
+    async (status) => {
+      const draft = sample()
+      draft.history_only = true
+      draft.status = status
+      draft.permissions.can_export = draft.permissions.can_archive = true
+      draft.source_outdated = status === 'reviewed'
+      draft.content_json.extra_hints = [block('e', '新增提示')]
+      const w = await show(draft)
+      expect(w.text()).toContain('仅可查看已授权的历史材料')
+      expect(w.text()).not.toMatch(
+        /查看原文|实际会诊意见|重新生成新版本|修改此句|确认无误|采纳并返回设置|归档材料/,
+      )
+      for (const label of ['Word', 'PDF', '复制纯文本']) {
+        expect(action(w, label).element.disabled).toBe(true)
+      }
+      if (status === 'draft') expect(action(w, '审核通过').element.disabled).toBe(true)
+      await w.get('[data-testid="mdt-review-item"]').trigger('click')
+      await flushPromises()
+      expect(document.activeElement?.textContent).toContain('时间与数值待核')
+      const body = w.getComponent(MdtMaterialBody)
+      body.vm.$emit('adopt', draft.content_json.extra_hints[0])
+      body.vm.$emit('acknowledge', 'A1')
+      body.vm.$emit('evidence', ['S1'])
+      body.vm.$emit('confirm', draft.content_json.summary[0], 'citation_unverified')
+      expect(w.emitted('regenerate')).toBeUndefined()
+      expect(acknowledgeMdtAlert).not.toHaveBeenCalled()
+      expect(getMdtEvidence).not.toHaveBeenCalled()
+      expect(patchMdtBlock).not.toHaveBeenCalled()
+      w.unmount()
+    },
+  )
+
+  it('从审核切入只读历史时清空原文弹窗、回放意见和上一稿正文', async () => {
+    const w = await show()
+    vi.mocked(getMdtComparison).mockResolvedValueOnce({ text: '原稿意见', source: '会诊', time })
+    vi.mocked(getMdtEvidence).mockResolvedValueOnce({
+      items: [
+        { source: '查房', time, quote: '原稿证据', before: '', after: '', fact_id: 'S1', available: true },
+      ],
+    })
+    await action(w, '实际会诊意见').trigger('click')
+    await action(w, '查看原文').trigger('click')
+    await flushPromises()
+    expect(w.get('mark').text()).toBe('原稿证据')
+    expect(w.get('aside').text()).toContain('原稿意见')
+    const history = sample()
+    history.material_id = 'M2'
+    history.history_only = true
+    history.content_json.title.text = '历史版本'
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(history)
+    await w.setProps({ materialId: 'M2' })
+    await flushPromises()
+    expect(w.text()).toContain('历史版本')
+    expect(w.text()).not.toMatch(/原稿证据|原稿意见|心肾功能评估|查看原文|实际会诊意见/)
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+    w.unmount()
+  })
+
   it('清单按句计数，未阅异常另计，定位正文，指令不允许确认，草稿禁用导出', async () => {
     const w = await show()
     expect(w.text()).toContain('待确认 2／4 句')

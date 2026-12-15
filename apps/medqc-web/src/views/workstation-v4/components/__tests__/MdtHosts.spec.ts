@@ -82,7 +82,13 @@ async function checkMdt(wrapper: VueWrapper) {
     '/api/v1/patient-panorama/MDT-S01/skeleton',
     expect.objectContaining({ params: { institute_id: 'SYN-I01', patient_id: 'SYN-P01' } }),
   )
-  await wrapper.get('[data-testid="mdt-prepare"]').trigger('click')
+  const trigger = wrapper.get<HTMLButtonElement>('[data-testid="mdt-prepare"]')
+  await trigger.trigger('click')
+  wrapper.getComponent(MdtSetupModal).vm.$emit('update:open', false)
+  await flushPromises()
+  expect(document.activeElement).toBe(trigger.element)
+  await trigger.trigger('click')
+  trigger.element.blur()
   const modal = wrapper.getComponent(MdtSetupModal)
   expect(modal.props('open')).toBe(true)
   expect(modal.props('caseRef')).toEqual(skeleton.case_ref)
@@ -103,6 +109,7 @@ async function checkMdt(wrapper: VueWrapper) {
     '_blank',
   )
   expect(wrapper.findComponent(MdtSetupModal).exists()).toBe(false)
+  expect(document.activeElement).not.toBe(trigger.element)
   const ready = { type: 'mdt:ready', materialId: 'M-1', source: 'independent_cdm' }
   function send(data: object, origin = location.origin, sender: Window = tab as unknown as Window) {
     window.dispatchEvent(new MessageEvent('message', { source: sender, origin, data }))

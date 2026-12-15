@@ -8,6 +8,7 @@ from time import monotonic
 
 from fastapi.encoders import jsonable_encoder
 
+from .document_gaps import document_gaps
 from .draft import DraftError, add_focus, assemble, attach_sources, clean, direct_tables
 from .extraction import DEPT_CHECKLIST
 from .length import BASIS_TARGET, COUNTS, blocks, limits, overlong, preserves_quantities
@@ -124,7 +125,7 @@ def _require_review(block, note):
     block["verification_notes"].append(note)
 
 
-def _finalize(checked, inputs, prepared, tables, matches, snapshot):
+def _finalize(checked, inputs, prepared, tables, matches, snapshot, sources):
     for issue in checked["issues"]:
         for extra in issue["evidence"][BASIS_TARGET:]:
             _require_review(extra, "讨论依据超过目标条数，保留原文，请医生核对。")
@@ -139,7 +140,11 @@ def _finalize(checked, inputs, prepared, tables, matches, snapshot):
     checklist_gaps = [f"{dept} · {name}（病历未见）" for (dept, name), refs in matches.items() if not refs]
     gaps = {
         "qc": list(prepared.gaps.qc),
-        "department_checklist": list(prepared.gaps.department_checklist) + checklist_gaps[:6],
+        "department_checklist": [
+            *prepared.gaps.department_checklist,
+            *document_gaps(snapshot, sources),
+            *checklist_gaps[:6],
+        ],
     }
     checked.update(
         **tables,
@@ -269,7 +274,7 @@ async def generate_draft(
         )
         _patches(draft, response, {b["block_id"] for b in pending}, compress=False)
         checked = validate_draft(draft, **context)
-    counts = _finalize(checked, inputs, prepared, tables, matches, snapshot)
+    counts = _finalize(checked, inputs, prepared, tables, matches, snapshot, sources)
     info["draft_elapsed_ms"] = round((monotonic() - started) * 1000)
     await report("S7", 96)
     return jsonable_encoder(

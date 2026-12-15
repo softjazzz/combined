@@ -34,6 +34,9 @@ export interface MdtSelection extends MdtJobRef {
 interface Form {
   caseRef: () => PanoramaCaseRef
   prepared: Ref<PreparedCase | undefined>
+  historyOnly: Ref<boolean>
+  switchToHistory: () => void
+  historyChanged: () => void
   questions: Ref<MdtQuestion[]>
   departments: Ref<string[]>
   scene: Ref<MdtInputs['scene']>
@@ -46,7 +49,7 @@ interface Form {
 
 // 管理当前病例和取材范围内的候选与任务。每类在途请求用独立序号隔离。
 export function useMdtGeneration(form: Form) {
-  const { prepared, questions, departments, confirmed } = form
+  const { prepared, questions, departments, confirmed, historyOnly } = form
   const enabled = computed(
     () => prepared.value?.generation_enabled === true && Boolean(prepared.value.source_token),
   )
@@ -66,6 +69,9 @@ export function useMdtGeneration(form: Form) {
   const suggestionHint = ref('')
   const submitHint = ref('')
   const listError = ref('')
+  const listLoading = ref(false)
+  const nextBefore = ref<number>()
+  let historyReviewEnabled: boolean | undefined
   const versions = shallowRef<MdtVersion[]>([])
   const selection = shallowRef<MdtSelection>()
   let generation = 0
@@ -107,6 +113,9 @@ export function useMdtGeneration(form: Form) {
     adoptedDepts.value = []
     submitting.value = false
     submitHint.value = listError.value = ''
+    listLoading.value = false
+    nextBefore.value = undefined
+    historyReviewEnabled = undefined
     versions.value = []
     selection.value = undefined
     // 回放前调时恢复医生原话，既不保留采纳项，也不把候选改标为手填。
@@ -204,24 +213,60 @@ export function useMdtGeneration(form: Form) {
   }
 
   async function refreshVersions() {
-    if (!enabled.value || !form.sourceUnchanged()) return
+    if ((!enabled.value && !historyOnly.value) || !form.sourceUnchanged()) return
+    const before = historyOnly.value ? nextBefore.value : undefined
+    if (historyOnly.value && listLoading.value) return
     const seq = ++listSequence
+    listLoading.value = true
     listError.value = ''
     try {
-      const result = await listMdtVersions(form.caseRef())
-      if (seq === listSequence && form.sourceUnchanged()) versions.value = result.materials
+      const result = before
+        ? await listMdtVersions(form.caseRef(), before)
+        : await listMdtVersions(form.caseRef())
+      if (seq !== listSequence || !form.sourceUnchanged()) return
+      if (result.history_only && !historyOnly.value) form.switchToHistory()
+      if (!historyOnly.value) {
+        versions.value = result.materials
+        return
+      }
+      // 恢复启用会返回最近任务，审核开关变化会改变授权范围，均不可追加到旧列表。
+      if (
+        result.history_only === false ||
+        (before && (!result.history_only || result.review_enabled !== historyReviewEnabled))
+      ) {
+        form.historyChanged()
+        return
+      }
+      historyReviewEnabled = result.review_enabled
+      // 停用时不查任务。审核未开放的旧入口仅展示服务端已授权的只读草稿。
+      const items = result.materials
+        .map((item) => ({ ...item, review_enabled: item.review_enabled ?? result.review_enabled }))
+        .filter(
+          (item) =>
+            (!before || item.version < before) &&
+            (item.status === 'draft' ||
+              (item.review_enabled && ['reviewed', 'archived'].includes(item.status))),
+        )
+      versions.value = before ? [...versions.value, ...items] : items
+      const next = result.next_before_version
+      nextBefore.value =
+        next && Number.isSafeInteger(next) && next > 0 && (!before || next < before)
+          ? next
+          : undefined
     } catch (error) {
       if (seq === listSequence && form.sourceUnchanged() && !form.handleError(error)) {
-        versions.value = []
-        listError.value = '最近任务暂时无法读取。'
+        if (!before) versions.value = []
+        listError.value = historyOnly.value ? '历史材料暂时无法读取。' : '最近任务暂时无法读取。'
       }
+    } finally {
+      if (seq === listSequence) listLoading.value = false
     }
   }
 
   function showVersion(item?: MdtSelection) {
     if (submitting.value || !form.sourceUnchanged()) return
     selection.value = item
-    if (!item) void refreshVersions()
+    if (!item && !historyOnly.value) void refreshVersions()
   }
 
   const canSubmit = computed(
@@ -271,6 +316,8 @@ export function useMdtGeneration(form: Form) {
     suggestionHint,
     submitHint,
     listError,
+    listLoading,
+    nextBefore,
     versions,
     selection,
     discardOffers,
