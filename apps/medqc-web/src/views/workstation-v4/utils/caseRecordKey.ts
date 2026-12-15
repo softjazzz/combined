@@ -16,4 +16,5 @@ export function buildCaseRecordKey(
   const patient = patientId?.trim()
   const visit = visitId?.trim()
   if (institute && patient && visit) return serializeCaseRecordKey(institute, patient, visit)
+  return undefined
 }
