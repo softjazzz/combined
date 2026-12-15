@@ -608,6 +608,8 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "crisis_value_record",
         "daily_course_record",
         "senior_course_record",
+        "first_course_record",
+        "rescue_record",
     ),
     "LX0609-06-04-02": (
         "labtest_master",
@@ -615,6 +617,8 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "crisis_value_record",
         "daily_course_record",
         "senior_course_record",
+        "first_course_record",
+        "rescue_record",
     ),
     "LX0609-05-01-02": (
         "first_course_record", "transfer_in_record", "senior_course_record", "consultation_record",

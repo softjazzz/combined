@@ -444,7 +444,7 @@ async def test_failed_sodium_course_keeps_independent_potassium_event():
     assert [(e["critical_item_names"], e["event_status"]) for e in events] == [
         (["血钾"], BAD), (["血钠"], GAP),
     ]
-    assert results[HAS]["status"] == GAP and not client.calls
+    assert results[HAS]["status"] == GAP
 
 async def test_cache_reuses_only_semantics_and_rechecks_current_first_flag():
     text = "18:00首次有效处置，已予补钾。"
