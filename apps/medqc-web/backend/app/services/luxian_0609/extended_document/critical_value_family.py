@@ -283,6 +283,8 @@ def _critical_value_item_from_row(row: Mapping[str, Any]) -> CriticalValueItem:
                 "result_status",
                 "result_hint",
             )
+            # 空值表示该指标未标记；整个标志字段没取到时，不能作同样推断。
+            if key in row
         ),
         marker_text=_material_text(row),
         display_flag=_clean(

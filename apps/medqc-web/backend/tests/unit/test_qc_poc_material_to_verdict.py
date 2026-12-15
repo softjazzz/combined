@@ -498,7 +498,7 @@ async def test_observed_non_target_survives_save_without_pilot_context(rule):
 @pytest.mark.parametrize("ids,rows,label", [
     (PATH_RULES, {}, "未见可核对的病理检查及报告"),
     ((TIME, HAS), {}, "未见检验结果明细"),
-    ((TIME, HAS), {"labtest_item_report": [dict(LAB, abnormal_indicator="")]}, "危急值标志"),
+    ((TIME, HAS), {"labtest_item_report": [dict(LAB, abnormal_indicator="UNK")]}, "危急值标志"),
 ])
 async def test_trigger_material_gap_is_not_a_missing_disposition(ids, rows, label):
     for r in (await exercise(ids, rows)).values():

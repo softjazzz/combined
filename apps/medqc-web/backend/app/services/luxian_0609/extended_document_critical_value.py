@@ -29,8 +29,9 @@ CRITICAL_VALUE_TIMELINESS_SOURCE_KEYS = (
     "evaluation_context.horizon",
 )
 _CRITICAL_MARKERS = ("PL", "PH")
-# 只认可明确的非危急标志，不把空值、未知编码或仅有正文当作阴性。
-_NON_CRITICAL_MARKERS = frozenset({"N", "NORMAL", "正常", "H", "L", "HI", "LI"})
+# 院方只以 PH / PL 触发处置质控。其他明确的危急提示或未知状态保留待核，
+# 不把空白、一般异常或高低箭头当作危急，也不据此判断检验结果正常。
+_UNRESOLVED_MARKERS = frozenset({"UNK", "UNKNOWN", "HH", "LL", "危急高", "危急低", "危急", "危急值", "CRITICAL"})
 
 
 @dataclass(frozen=True)
@@ -668,7 +669,8 @@ def evaluate_critical_value_rules(
             if reviewing_material(rule_id) and (inputs.has_crisis_record or inputs.dispositions):
                 final_state, reason_code = "data_gap", "association_failed"
             elif reviewing_material(rule_id) and any(
-                item.display_flag.strip().upper() not in _NON_CRITICAL_MARKERS
+                not item.item_name or not item.flag_values
+                or any(value.strip().upper() in _UNRESOLVED_MARKERS for value in item.flag_values)
                 for item in inputs.items
             ):
                 final_state, reason_code = "data_gap", "required_field_missing"

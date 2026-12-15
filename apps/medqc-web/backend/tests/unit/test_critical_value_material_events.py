@@ -378,14 +378,14 @@ async def test_course_only_clock_does_not_prove_next_day_implementation(source):
     assert timing["reason_code"] == "authoritative_time_missing"
 
 
-@pytest.mark.parametrize("flag", [None, "", "UNK"])
+@pytest.mark.parametrize("flag", ["UNK", "HH", "LL", "危急值"])
 async def test_unknown_lab_flag_does_not_prove_absent_trigger(flag):
     rows = {"labtest_item_report": [dict(LAB, abnormal_indicator=flag)]}
     result = await exercise((TIME, HAS), rows)
     assert all((r["status"], r["reason_code"]) == (GAP, "required_field_missing") for r in result.values())
 
 
-@pytest.mark.parametrize("flag", ["N", "H", "L", "HI", "LI"])
+@pytest.mark.parametrize("flag", [None, "", "  ", "N", "H", "L", "A", "HI", "LI", "↑", "↓", "0", "1", "2"])
 async def test_noncritical_flag_only_excludes_trigger_without_crisis_record(flag):
     rows = {"labtest_item_report": [dict(LAB, abnormal_indicator=flag)]}
     result = await exercise((TIME, HAS), rows)
@@ -461,3 +461,35 @@ async def test_undated_action_does_not_override_proven_first_when_explicitly_sub
             assert (item["outcome"], item["interval_hours"]) == ("overdue", 8)
         else:
             assert item["outcome"] == "authoritative_time_missing"
+
+
+@pytest.mark.parametrize("protocol", [True, False])
+@pytest.mark.parametrize("marker", [None, "PH", "PL", "正文PH", "正文PL"])
+async def test_hospital_critical_markers_in_mixed_lab_items(protocol, marker):
+    # 同批大量未标记、普通异常，不能掩盖一项真正的 PH / PL。
+    items = [dict(LAB, document_id=f"n{i}", abnormal_indicator=flag)
+             for i, flag in enumerate([None, "", "A", "H", "L"])]
+    if marker:
+        item = dict(LAB, abnormal_indicator=None)
+        if marker.startswith("正文"):
+            item["record_content"] = f"血钾（{marker[-2:]}）"
+        else:
+            item["abnormal_indicator"] = marker
+        items.append(item)
+    for order in (items, items[::-1]):
+        results = await exercise((TIME, HAS), {"labtest_item_report": order}, protocol=protocol)
+        for result in results.values():
+            if marker:
+                assert result["status"] == GAP
+                assert result["reason_code"] != "trigger_absent_complete"
+            else:
+                assert (result["status"], result["reason_code"]) == ("not_applicable", "trigger_absent_complete")
+
+
+@pytest.mark.parametrize("row", [
+    {"document_id": "L1", "test_id": "T1", "item_name": "血钾", "report_time": at(10)},
+    {"document_id": "L1", "test_id": "T1", "abnormal_indicator": None},
+])
+async def test_missing_marker_column_or_unidentified_detail_is_not_an_unmarked_item(row):
+    results = await exercise((TIME, HAS), {"labtest_item_report": [row]})
+    assert all(r["status"] == GAP for r in results.values())
