@@ -77,13 +77,16 @@
           class="field"
           :data-section="field.key"
           :class="{ active: current?.key === field.key }"
-          @click="focus(field)"
-          @focusin="focus(field)"
+          @focusin="current = field"
         >
           <div class="field-head">
             <strong>{{ field.title }}</strong>
             <span
-              v-if="values[field.key] !== field.text"
+              v-if="field.key === 'medication' && !field.locked"
+              class="changed"
+            >{{ medicationLabel }}</span>
+            <span
+              v-else-if="values[field.key] !== field.text"
               class="changed"
             >人工编辑</span>
             <span
@@ -109,6 +112,13 @@
             class="changed"
           >
             {{ decision === 'none' ? '无出院带药（医生已明确选择）' : '暂未取得可用处方，请在自检区核实' }}
+            <button
+              class="source"
+              type="button"
+              @click="switchTab('check', true)"
+            >
+              查看带药核对项
+            </button>
           </p>
           <Input.TextArea
             v-else
@@ -122,18 +132,23 @@
           />
         </section>
       </main>
-      <aside class="review mq-card">
-        <div class="mq-segmented">
-          <button
-            v-for="tab in tabs"
-            :key="tab.key"
-            type="button"
-            class="mq-segmented__item"
-            :class="{ 'is-active': view === tab.key }"
-            @click="view = tab.key"
-          >
-            {{ tab.label }}{{ tab.key === 'check' && problems.length ? ' · ' + problems.length : '' }}
-          </button>
+      <aside
+        ref="sidebar"
+        class="review mq-card"
+      >
+        <div class="tab-bar">
+          <div class="mq-segmented">
+            <button
+              v-for="tab in tabs"
+              :key="tab.key"
+              type="button"
+              class="mq-segmented__item"
+              :class="{ 'is-active': view === tab.key }"
+              @click="switchTab(tab.key)"
+            >
+              {{ tab.label }}{{ tab.key === 'check' && problems.length ? ' · ' + problems.length : '' }}
+            </button>
+          </div>
         </div>
         <div
           v-if="view === 'check'"
@@ -144,7 +159,10 @@
             <section class="review-item">
               <strong>出院带药</strong>
               <template v-if="draft.verification.prescription === 'available'">
-                <p>有效处方已锁定，请核对左侧明细。</p>
+                <p>有效处方已锁定，请核对以下明细。</p>
+                <p class="text rx-lines">
+                  {{ values.medication }}
+                </p>
                 <Checkbox
                   :checked="decision === 'verify'"
                   :disabled="busy || !draft.can_review"
@@ -259,7 +277,7 @@
             >
               <strong>{{ field.title }}</strong>
               <span :class="{ changed: !values[field.key]?.trim() }">
-                {{ !values[field.key]?.trim() ? '需补录' : values[field.key] !== field.text ? '人工编辑' : field.source || field.evidence.length + ' 条依据' }}
+                {{ fieldStatus(field) }}
               </span>
             </button>
           </div>
@@ -434,6 +452,19 @@ const issues = ref<string[]>([])
 const confirmReset = ref(false)
 const view = ref('check')
 const paper = ref<HTMLElement>()
+const sidebar = ref<HTMLElement>()
+const medicationLabel = computed(() => {
+  if (draft.value?.verification?.prescription === 'unavailable') return '需重新取材'
+  if (decision.value === 'none') return reason.value.trim() ? '已确认无带药' : '需填写核实依据'
+  return '待核实'
+})
+
+function fieldStatus(field: DraftField) {
+  if (field.key === 'medication' && !field.locked) return medicationLabel.value
+  if (!values.value[field.key]?.trim()) return '需补录'
+  if (values.value[field.key] !== field.text) return '人工编辑'
+  return field.source || field.evidence.length + ' 条依据'
+}
 const edited = computed(() => draft.value?.fields.some(field => field.text !== values.value[field.key]))
 const reminders = computed(() => draft.value?.reminders?.filter(text => !text.endsWith('缺失或含占位符')) || [])
 const controller = new AbortController()
@@ -443,10 +474,29 @@ const tabs = computed(() => [
   ...(draft.value?.mode === 'replay' ? [{ key: 'original', label: '原件对照' }] : []),
 ])
 const originals = computed(() => props.documents.filter(d => d.document_type === 'discharge_record' && d.content))
-const problems = computed(() => [...new Set([
-  ...(draft.value?.blockers || []), ...issues.value,
-  ...(draft.value?.fields.filter(f => !values.value[f.key]?.trim()).map(f => f.title + '未填写') || []),
-])])
+const problems = computed(() => {
+  const data = draft.value
+  if (!data) return []
+  const messages = new Set([...data.blockers, ...issues.value])
+  for (const field of data.fields) {
+    if (values.value[field.key]?.trim()) continue
+    const missing = field.title + '缺失或含占位符'
+    if (field.key === 'medication' && !field.locked) {
+      // 具体处方阻断项已包含缺失原因，不再重复展示空栏提示。
+      if (data.verification?.prescription === 'unavailable' && data.blockers.length) {
+        messages.delete(missing)
+        messages.delete('暂未取得可核验处方，不能确认无带药')
+        continue
+      }
+      if (messages.has('请先查证处方，确无带药时须明确选择并填写核实依据')) {
+        messages.delete(missing)
+        continue
+      }
+    }
+    if (!messages.has(missing)) messages.add(field.title + '未填写')
+  }
+  return [...messages]
+})
 
 const allChecked = computed(() => checked.value && !problems.value.length &&
   Object.keys(checked.value.tasks).every(k => acknowledged.value.includes(k)))
@@ -464,9 +514,15 @@ function locate(field: DraftField) {
   focus(field)
 }
 
+function switchTab(tab: string, reveal = false) {
+  view.value = tab
+  if (sidebar.value) sidebar.value.scrollTop = 0
+  if (reveal) sidebar.value?.scrollIntoView?.({ block: 'nearest' })
+}
+
 function focus(field: DraftField) {
   current.value = field
-  view.value = 'source'
+  switchTab('source', true)
 }
 
 function resetReview() {
@@ -599,7 +655,10 @@ async function copyText() {
 .active strong, .source, summary { color: var(--mq-brand-600); }
 .source, summary { cursor: pointer; min-height: 36px; }
 .source { background: transparent; font-size: 13px; margin-left: auto; border: 0; }
-.review h3 { font-size: 16px; margin: 18px 0 12px; }
+.review h3 { font-size: 16px; margin: 6px 0 12px; }
+.tab-bar { position: sticky; top: -20px; z-index: 2; background: var(--mq-glass-bg-strong); margin: -20px -20px 0; padding: 14px 20px 10px; backdrop-filter: var(--mq-glass-blur); }
+.rx-lines { max-height: 9em; overflow: auto; padding: 8px; background: var(--mq-bg-muted); border-radius: 8px; }
+.review-item, .problem { scroll-margin-top: 68px; }
 .text { white-space: pre-wrap; margin-bottom: 4px; }
 .changed { color: var(--mq-warning-text); }
 .review-item { padding: 12px 0; border-top: 1px solid var(--mq-border); }
@@ -611,8 +670,13 @@ async function copyText() {
 .problem { background: var(--mq-danger-bg); color: var(--mq-danger-text); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
 .problem p { margin: 4px 0 0; }
 @media (max-width: 1180px) {
-  .discharge { overflow: auto; }
-  .workspace { grid-template-columns: 1fr; flex: none; }
+  .workspace { grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr); gap: 12px; }
+}
+@media (max-width: 900px) {
+  .workspace { display: block; overflow: auto; }
   .paper, .review { overflow: visible; }
+  .review { margin-top: 12px; }
+  .tab-bar { top: 0; }
+  .discharge { padding-inline: 12px; }
 }
 </style>

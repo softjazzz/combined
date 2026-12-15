@@ -8,11 +8,11 @@ vi.mock('@/services/apiService', () => ({ apiClient: { post } }))
 
 const identity = { institute_id: 'test', patient_id: 'synthetic', visit_id: 'visit-1' }
 const documents = [{ key: 'end', document_type: 'discharge_record', title: '出院记录', content: '原件独有内容' }]
-function open(canReview = true, empty = false) {
+function open(canReview = true, empty = false, unavailable = false) {
   post.mockClear()
   post.mockResolvedValueOnce({ data: { success: true, data: {
-    mode: 'replay', can_review: canReview, version: 'v1', blockers: [], warnings: [],
-    verification: { prescription: empty ? 'empty' : 'available', opinions: [], diagnoses: [] },
+    mode: 'replay', can_review: canReview, version: 'v1', blockers: unavailable ? ['处方不在取材时段'] : [], warnings: [],
+    verification: { prescription: unavailable ? 'unavailable' : empty ? 'empty' : 'available', opinions: [], diagnoses: [] },
     fields: [
       { key: 'course', title: '诊疗经过', text: '合成治疗', locked: false, evidence: [
         { quote: '合成治疗', title: '病程摘录', document_id: 'course' },
@@ -80,6 +80,35 @@ describe('标准出院记录', () => {
     await wrapper.get('.paper textarea').setValue('病程有更正')
     expect(wrapper.find('.review-task').exists()).toBe(false)
     expect(wrapper.text()).toContain('暂未取得可用处方')
+    wrapper.unmount()
+  })
+
+  it('编辑正文保留核对区，只有点击依据才切换，核对区直接展示处方', async () => {
+    const wrapper = open()
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    await wrapper.get('textarea').trigger('focusin')
+    await wrapper.get('textarea').trigger('click')
+    expect(wrapper.get('.rx-lines').text()).toBe('合成药')
+    await wrapper.get('.source').trigger('click')
+    expect(wrapper.text()).toContain('病程摘录')
+    wrapper.unmount()
+  })
+
+  it('处方不可用时只保留具体阻断原因，不提供无带药选项', async () => {
+    const wrapper = open(true, true, true)
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.review-item input').exists()).toBe(false)
+    expect(wrapper.text()).toContain('需重新取材')
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: ['处方不在取材时段', '出院带药缺失或含占位符', '暂未取得可核验处方，不能确认无带药'],
+      tasks: {}, check_id: 'check',
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.problem p').map(x => x.text())).toEqual(['处方不在取材时段'])
+    expect(wrapper.find('footer input').exists()).toBe(false)
     wrapper.unmount()
   })
 
