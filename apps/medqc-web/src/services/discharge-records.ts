@@ -29,11 +29,45 @@ export interface DraftField {
   evidence: Evidence[]
 }
 
+export interface AdviceAdmission {
+  admitted: boolean
+  candidate_count: number
+  reason: string
+  candidates: Evidence[]
+}
+
+export interface EventTimelineItem {
+  event_key: string
+  event: string
+  day: number
+  date: string
+  time: string
+  title: string
+  document_id: string
+  document_type: string
+  quote: string
+  status: 'covered' | 'ambiguous' | 'missing'
+  note: string
+}
+
+export interface DocumentIndexItem {
+  document_id: string
+  document_type: string
+  title: string
+  time: string
+  day: number
+  category: string
+  excerpt: string
+}
+
 export interface Verification {
   prescription: 'available' | 'empty' | 'unavailable'
   opinions: (Evidence & { timing: 'within' | 'late' | 'unknown'; suggested?: boolean })[]
   diagnoses: { title: string; document_id: string; text: string; differs: boolean }[]
   late_diagnosis: boolean
+  advice_admission?: AdviceAdmission
+  event_timeline?: EventTimelineItem[]
+  document_index?: DocumentIndexItem[]
 }
 
 export interface DischargeDraft {
@@ -55,6 +89,9 @@ export interface DischargeDraft {
     rejected: number
     local_sections: string[]
     elapsed_ms: number
+    pipeline?: 'flash_c' | 'selector'
+    advice_blocked?: boolean
+    event_summary?: { total: number; covered: number; ambiguous: number; missing: number }
   }
   can_review: boolean
   version: string
@@ -74,6 +111,7 @@ export interface CheckResult {
   issues: string[]
   check_id: string
   tasks: Record<string, string>
+  event_timeline?: EventTimelineItem[]
 }
 
 export interface CheckRequest extends DischargeCase {

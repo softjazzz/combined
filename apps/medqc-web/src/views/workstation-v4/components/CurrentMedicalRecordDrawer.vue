@@ -53,6 +53,7 @@
       :key="recordKey"
       :identity="{ institute_id: record.instituteId || '', patient_id: record.patientId || '', visit_id: record.visitId || '' }"
       :documents="documents"
+      @open-document="handleOpenPanoramaDocument"
     />
     <div
       v-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"

@@ -12,6 +12,7 @@ from ..frontpage_qc_v2.values import DISCHARGE_CONDITION, LEAVING_WAY, normalize
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from .facts import PLACEHOLDER, choose, collect, instant, normalize_offset, stamp, TARGET
 from .sources import Material, valid
+from .timeline import build_document_index, evaluate_advice_admission, evaluate_event_timeline
 from .verification import admission_candidates, review_material, verify_prescriptions
 
 TITLES = {
@@ -136,8 +137,15 @@ class Draft:
             if any(id(f) in rewritten for f in evidence):
                 fields[-1]["ai_written"] = True
         initial = {field["key"]: field["text"] for field in fields}
+        event_timeline = evaluate_event_timeline(self.facts, self.meta.get("admission"), initial["course"])
+        advice_admission = evaluate_advice_admission(self.facts)
+        verification = {
+            **self.meta["verification"],
+            "advice_admission": advice_admission,
+            "event_timeline": event_timeline,
+        }
         reminders = [msg for msg in self.check(initial) if msg not in self.meta["blockers"]]
-        return {**self.meta, "fields": fields, "reminders": reminders}
+        return {**self.meta, "verification": verification, "fields": fields, "reminders": reminders}
 
     def pending_fields(self, values):
         if (self.meta["mode"] == "inpatient" and not self.direct["discharge_dx"][1]
@@ -172,9 +180,9 @@ class Draft:
                 r"治疗|诊疗|化疗|放疗|靶向|免疫|手术", r"随访|复诊|复查", r"[\d一二三四五六七八九十两半]+\s*(?:日|天|周|个?月|年)|\d{4}-\d{1,2}-\d{1,2}",
             )):
                 errors.append("请核实肿瘤后续治疗安排、复诊时间及随访要求")
-        for fact in self.facts:
-            if fact["event"] and f"{fact['time'][:10]} {fact['quote']}" not in values["course"]:
-                errors.append(f"诊疗经过请保留 {fact['time']} 的{fact['event']}原文证据")
+        for item in evaluate_event_timeline(self.facts, self.meta.get("admission"), values["course"]):
+            if item["status"] == "missing":
+                errors.append(item["note"])
         for original in self.originals:
             compact = re.sub(r"\s", "", original)
             if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
@@ -199,7 +207,7 @@ def prepare(material: Material) -> Draft:
     diagnoses = [r for r in diagnoses if not TARGET.search(clean(r.get("diagnosis_source")))]
     warnings, blockers = [], []
     begin, end, source = _dates(reg, page, material.admission_anchor, warnings, blockers)
-    evidence = {"documents": set(), "opinions": []}
+    evidence = {"documents": set(), "opinions": [], "dated_docs": []}
     facts, originals = collect(material, begin, end, warnings, evidence)
     direct = {}
     candidates = admission_candidates(material, evidence, warnings)
@@ -224,8 +232,16 @@ def prepare(material: Material) -> Draft:
         # 来源冲突时保留首选值，允许医生在对照区裁决。最终必须确认核对任务。
         direct["admission_dx"] = (direct["admission_dx"][0], "")
     direct["medication"] = meds, "有效出院带药处方" if meds else ""
+    document_index = build_document_index(evidence.get("dated_docs", ()), begin)
+    advice_admission = evaluate_advice_admission(facts)
     meta = dict(
-        verification={**review, "prescription": rx_info},
+        verification={
+            **review,
+            "prescription": rx_info,
+            "advice_admission": advice_admission,
+            "event_timeline": [],
+            "document_index": document_index,
+        },
         mode="replay" if end else "inpatient", admission=str(begin or ""), discharge=str(end or ""),
         deadline=str(end + timedelta(hours=24)) if isinstance(end, datetime) else "",
         discharge_source={"inpat_registration.discharge_datetime": "住院登记",

@@ -81,11 +81,12 @@ def eligible(material: Material):
     return result
 
 
-def collect(material, admitted, discharged, warnings, review):
+def collect_dated_documents(material, admitted, discharged):
+    """按住院时间窗筛选并排序本次有效取材文书，排除目标出院记录与时间不明/超时文书。"""
     now = datetime.now(HOSPITAL_TIMEZONE).replace(tzinfo=None)
     cutoff = instant(discharged, end=True) if discharged else now
-    facts, seen, admission_texts = [], set(), []
-    incomplete = missing_time = False
+    missing_time = False
+    late_advice = False
     dated = []
     for doc in eligible(material):
         raw, kind = doc["raw"], doc["document_type"]
@@ -98,10 +99,21 @@ def collect(material, admitted, discharged, warnings, review):
         if clock > cutoff or (admitted and clock.date() < instant(admitted).date()):
             if (discharged and clock > cutoff and clock.date() == cutoff.date()
                     and kind in COURSES and PLAN.search(doc["content"])):
-                warnings.append("出院当日截止时点后另有病程含随访线索，未自动纳入，请核对时间及最终医嘱")
+                late_advice = True
             continue
         dated.append((clock, when, doc))
     dated.sort(key=lambda item: item[0])
+    return dated, cutoff, missing_time, late_advice
+
+
+def collect(material, admitted, discharged, warnings, review):
+    dated, cutoff, missing_time, late_advice = collect_dated_documents(material, admitted, discharged)
+    if late_advice:
+        warnings.append("出院当日截止时点后另有病程含随访线索，未自动纳入，请核对时间及最终医嘱")
+    if isinstance(review, dict):
+        review["dated_docs"] = dated
+    facts, seen, admission_texts = [], set(), []
+    incomplete = False
     progress_ids = [doc["document_id"] for _, _, doc in dated if doc["document_type"] in _PROGRESS
                     and not doc["raw"].get("projection_incomplete")]
     last_two = set(progress_ids[-2:])

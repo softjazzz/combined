@@ -157,4 +157,391 @@ describe('标准出院记录', () => {
     expect(wrapper.get('textarea').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
+
+  it('展示新版模型架构说明并将 Qwen3.8 Flash 标为推荐项', () => {
+    const wrapper = open()
+    const options = wrapper.findAll('.empty select option').map(opt => ({
+      value: (opt.element as HTMLOptionElement).value,
+      label: opt.text().trim(),
+    }))
+    expect(options).toContainEqual({ value: 'qwen3.8-flash', label: 'Qwen3.8 Flash（推荐）' })
+    expect(options).toContainEqual({ value: 'qwen4-35b-a3b', label: 'Qwen4 35B A3B' })
+    expect(wrapper.get('[data-testid="model-pipeline-notice"]').text()).toContain(
+      '采用脱敏完整病历一次成文，诊断、日期、带药由本地装配，出院医嘱与专项事件由独立质控核验',
+    )
+    expect(wrapper.text()).not.toContain('千问仅处理脱敏词和占位符')
+    wrapper.unmount()
+  })
+
+  it('出院医嘱未准入时在栏头、自检侧栏与依据侧栏提示拦截并要求补录', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v2', blockers: [], warnings: [],
+      generation: {
+        model: 'qwen3.8-flash', selected: 0, rewritten: 0, rejected: 0,
+        local_sections: ['medication'], elapsed_ms: 1200, pipeline: 'flash_c', advice_blocked: true,
+      },
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: false,
+          candidate_count: 0,
+          reason: '末期病程未检索到明确院外医嘱或复诊随访线索',
+          candidates: [],
+        },
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '合成诊疗经过', locked: false, evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    const blockedText = '末期未见明确院外医嘱线索，已拦截自动生成，请核对后补录'
+    expect(wrapper.get('[data-section="advice"] [data-testid="advice-blocked-badge"]').text()).toContain('已拦截')
+    expect(wrapper.get('[data-section="advice"] [data-testid="advice-blocked-banner"]').text()).toContain(blockedText)
+    expect(wrapper.get('[data-testid="advice-admission-card"]').text()).toContain(blockedText)
+
+    await wrapper.get('[data-section="advice"] .source').trigger('click')
+    expect(wrapper.get('[data-testid="source-advice-blocked"]').text()).toContain(blockedText)
+    wrapper.unmount()
+  })
+
+  it('出院医嘱准入通过时在自检与依据侧栏展示末期候选原句并支持定位原文', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v3', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: true,
+          candidate_count: 1,
+          reason: '末期查房记录包含明确复诊及生活方式医嘱',
+          candidates: [
+            {
+              document_id: 'doc-round-last',
+              document_type: 'progress_note',
+              title: '末次上级医师查房记录',
+              time: '2026-03-08 09:00',
+              quote: '出院后低盐低脂饮食，1周后心内科门诊复查血钾及心电图。',
+              event: '出院医嘱线索',
+            },
+          ],
+        },
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '合成诊疗经过', locked: false, evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '低盐低脂饮食，1周后门诊复查。', locked: false, evidence: [
+          {
+            document_id: 'doc-round-last',
+            document_type: 'progress_note',
+            title: '末次上级医师查房记录',
+            time: '2026-03-08 09:00',
+            quote: '出院后低盐低脂饮食，1周后心内科门诊复查血钾及心电图。',
+            event: '出院医嘱线索',
+          },
+        ] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    const card = wrapper.get('[data-testid="advice-admission-card"]')
+    expect(card.text()).toContain('已准入')
+    expect(card.text()).toContain('出院后低盐低脂饮食，1周后心内科门诊复查血钾及心电图。')
+    expect(wrapper.find('[data-testid="advice-blocked-banner"]').exists()).toBe(false)
+
+    await card.get('button').trigger('click')
+    expect(wrapper.emitted('open-document')?.[0]).toEqual([
+      { documentId: 'doc-round-last', documentType: 'progress_note' },
+    ])
+
+    await wrapper.get('[data-section="advice"] .source').trigger('click')
+    expect(wrapper.get('[data-testid="source-advice-candidates"]').text()).toContain(
+      '出院后低盐低脂饮食，1周后心内科门诊复查血钾及心电图。',
+    )
+    // 依据页签不与候选列表重复渲染同一条医嘱证据
+    expect(wrapper.findAll('aside article')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('专项事件时间线展示三态、支持定位原文、一键补入诊疗经过及复检转绿', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v4', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        event_timeline: [
+          {
+            event_key: 'evt-consult',
+            event: '会诊',
+            day: 2,
+            date: '2026-03-02',
+            time: '2026-03-02 14:20',
+            title: '心内科会诊记录',
+            document_id: 'doc-consult-1',
+            document_type: 'consultation',
+            quote: '请心内科会诊协助调整降压方案',
+            status: 'covered',
+            note: '已在第2天病程段落覆盖',
+          },
+          {
+            event_key: 'evt-critical',
+            event: '危急值',
+            day: 3,
+            date: '2026-03-03',
+            time: '2026-03-03 08:10',
+            title: '检验危急值处理记录',
+            document_id: 'doc-crit-1',
+            document_type: 'progress_note',
+            quote: '血钾 2.7 mmol/L 危急值予补钾复查',
+            status: 'ambiguous',
+            note: '正文提及补钾但未明确对应日期，请核对归属',
+          },
+          {
+            event_key: 'evt-surgery',
+            event: '手术',
+            day: 4,
+            date: '2026-03-04',
+            time: '2026-03-04 10:00',
+            title: '手术记录',
+            document_id: 'doc-surg-1',
+            document_type: 'operation_record',
+            quote: '全麻下行腹腔镜胆囊切除术，术程顺利',
+            status: 'missing',
+            note: '诊疗经过未检索到该手术事件',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '入院后予抗感染及对症支持治疗', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    const card = wrapper.get('[data-testid="event-timeline-card"]')
+    expect(card.get('[data-testid="event-timeline-item-covered"] .mq-status--success').text()).toBe('已覆盖')
+    expect(card.get('[data-testid="event-timeline-item-ambiguous"] .mq-status--warning').text()).toBe('归属待确认')
+    expect(card.get('[data-testid="event-timeline-item-missing"] .mq-status--danger').text()).toBe('疑似遗漏')
+    expect(card.text()).toContain('住院第 4 天')
+
+    // 点击 ambiguous 事件的「定位原文」触发 open-document
+    await card.get('[data-testid="event-timeline-item-ambiguous"] [data-testid="event-locate-btn"]').trigger('click')
+    expect(wrapper.emitted('open-document')?.[0]).toEqual([
+      { documentId: 'doc-crit-1', documentType: 'progress_note' },
+    ])
+
+    // 先做一次人工补充（末尾无标点），验证一键补入另起一段且独立首分句含日期与事件类别
+    const courseInput = wrapper.get('[aria-label="诊疗经过"]')
+    await courseInput.setValue('2026-03-01入院后抗感染治疗')
+    await card.get('[data-testid="event-timeline-item-missing"] [data-testid="event-append-course-btn"]').trigger('click')
+    const updatedCourse = (courseInput.element as HTMLTextAreaElement).value
+    expect(updatedCourse).toBe(
+      '2026-03-01入院后抗感染治疗。\n2026-03-04（住院第4天）手术，全麻下行腹腔镜胆囊切除术，术程顺利',
+    )
+
+    // 复检返回最新 event_timeline，状态更新为 covered
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: [],
+      tasks: { confirm_events: '已核对专项事件' },
+      check_id: 'c-timeline',
+      event_timeline: [
+        {
+          event_key: 'evt-consult', event: '会诊', day: 2, date: '2026-03-02', time: '2026-03-02 14:20',
+          title: '心内科会诊记录', document_id: 'doc-consult-1', document_type: 'consultation',
+          quote: '请心内科会诊协助调整降压方案', status: 'covered', note: '已覆盖',
+        },
+        {
+          event_key: 'evt-critical', event: '危急值', day: 3, date: '2026-03-03', time: '2026-03-03 08:10',
+          title: '检验危急值处理记录', document_id: 'doc-crit-1', document_type: 'progress_note',
+          quote: '血钾 2.7 mmol/L 危急值予补钾复查', status: 'covered', note: '已覆盖',
+        },
+        {
+          event_key: 'evt-surgery', event: '手术', day: 4, date: '2026-03-04', time: '2026-03-04 10:00',
+          title: '手术记录', document_id: 'doc-surg-1', document_type: 'operation_record',
+          quote: '全麻下行腹腔镜胆囊切除术，术程顺利', status: 'covered', note: '已覆盖',
+        },
+      ],
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="event-timeline-item-covered"]')).toHaveLength(3)
+    expect(wrapper.find('[data-testid="event-timeline-item-missing"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('一键补入在摘要含分号或他日日期时仍另起一段并保持首分句单一日期与事件类别', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v4-edge', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        event_timeline: [
+          {
+            event_key: 'evt-surg-semi',
+            event: '手术',
+            day: 3,
+            date: '2026-08-03',
+            time: '2026-08-03 10:00',
+            title: '手术记录',
+            document_id: 'doc-surg-semi',
+            document_type: 'operation_record',
+            quote: '麻醉满意；行腹腔镜手术',
+            status: 'missing',
+            note: '未检出手术记录',
+          },
+          {
+            event_key: 'evt-path-cross-date',
+            event: '病理',
+            day: 5,
+            date: '2026-08-05',
+            time: '2026-08-05 15:00',
+            title: '病理报告',
+            document_id: 'doc-path-1',
+            document_type: 'pathology_report',
+            quote: '2026-08-03送检阑尾标本，病理诊断急性化脓性阑尾炎。',
+            status: 'missing',
+            note: '未检出病理记录',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '2026-08-01入院后抗感染治疗', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    const buttons = wrapper.findAll('[data-testid="event-append-course-btn"]')
+    await buttons[0].trigger('click')
+    await buttons[1].trigger('click')
+    const finalCourse = (wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value
+    expect(finalCourse).toBe(
+      '2026-08-01入院后抗感染治疗。\n' +
+      '2026-08-03（住院第3天）手术，麻醉满意；行腹腔镜手术。\n' +
+      '2026-08-05（住院第5天）病理，2026-08-03送检阑尾标本，病理诊断急性化脓性阑尾炎。',
+    )
+    wrapper.unmount()
+  })
+
+  it('只读模式下专项事件漏项不提供一键补入按钮', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: false, version: 'v4-ro', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        event_timeline: [
+          {
+            event_key: 'evt-blood', event: '输血', day: 2, date: '2026-03-02', time: '2026-03-02 16:00',
+            title: '输血记录', document_id: 'doc-blood-1', document_type: 'transfusion_record',
+            quote: '输注悬浮红细胞 2U', status: 'missing', note: '未检出输血记录',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '合成诊疗经过', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="event-locate-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="event-append-course-btn"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('依据页签支持按需定位原文：关键词与类别过滤、展开本地正文与跳转原文', async () => {
+    const richDocs = [
+      ...documents,
+      {
+        key: 'doc-adm-1',
+        document_id: 'doc-adm-1',
+        document_type: 'admission_record',
+        title: '入院记录',
+        content: '主诉：反复右上腹痛3天。查体：墨菲征阳性。',
+      },
+      {
+        key: 'doc-surg-2',
+        document_id: 'doc-surg-2',
+        document_type: 'operation_record',
+        title: '腹腔镜手术记录',
+        content: '手术经过：气腹建立顺利，完整切除胆囊，出血约10ml。',
+      },
+    ]
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v5', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        document_index: [
+          {
+            document_id: 'doc-adm-1',
+            document_type: 'admission_record',
+            title: '入院记录',
+            time: '2026-03-01 10:00',
+            day: 1,
+            category: '入院',
+            excerpt: '反复右上腹痛3天，墨菲征阳性',
+          },
+          {
+            document_id: 'doc-surg-2',
+            document_type: 'operation_record',
+            title: '腹腔镜手术记录',
+            time: '2026-03-04 10:00',
+            day: 4,
+            category: '手术',
+            excerpt: '腹腔镜胆囊切除术，出血约10ml',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '合成诊疗经过', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity, documents: richDocs },
+      global: { stubs: { Modal: true } },
+    })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 切换到「依据」页签
+    await wrapper.findAll('.mq-segmented__item')[1].trigger('click')
+    expect(wrapper.findAll('[data-testid="doc-index-item"]')).toHaveLength(2)
+
+    // 类别过滤
+    await wrapper.get('[data-testid="doc-cat-手术"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="doc-index-item"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="doc-index-item"]').text()).toContain('腹腔镜手术记录')
+
+    // 重置类别并用关键词过滤
+    await wrapper.get('[data-testid="doc-cat-all"]').trigger('click')
+    await wrapper.get('[data-testid="doc-index-keyword"]').setValue('墨菲征')
+    expect(wrapper.findAll('[data-testid="doc-index-item"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="doc-index-item"]').text()).toContain('入院记录')
+
+    // 点击展开本地原始文书正文
+    await wrapper.get('[data-testid="doc-index-toggle"]').trigger('click')
+    expect(wrapper.get('[data-testid="doc-index-content"]').text()).toContain('主诉：反复右上腹痛3天。查体：墨菲征阳性。')
+
+    // 点击「定位原文」触发抽屉跳转事件
+    await wrapper.get('[data-testid="doc-index-open-btn"]').trigger('click')
+    expect(wrapper.emitted('open-document')?.[0]).toEqual([
+      { documentId: 'doc-adm-1', documentType: 'admission_record' },
+    ])
+    wrapper.unmount()
+  })
 })

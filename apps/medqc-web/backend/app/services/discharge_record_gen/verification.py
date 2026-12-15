@@ -14,6 +14,7 @@ from ..luxian_0609.extended_document.discharge_family import (
 )
 from .facts import PLACEHOLDER, TARGET, instant, stamp
 from .sources import valid
+from .timeline import evaluate_event_timeline
 
 
 def verify_prescriptions(material, begin, end, blockers):
@@ -216,7 +217,20 @@ def preflight(draft, payload, actor):
     issues.extend(errors)
     for index, label in enumerate(questions):
         tasks[f"rx_{index}"] = label
+    event_timeline = evaluate_event_timeline(
+        draft.facts, draft.meta.get("admission"), values.get("course", ""),
+    )
+    for index, item in enumerate(event_timeline):
+        if item["status"] == "ambiguous":
+            day_text = f"（住院第{item['day']}天）" if item["day"] >= 1 else ""
+            tasks[f"event_{index}"] = f"已核对 {item['date']}{day_text} {item['event']}事件：{item['note']}"
     fingerprint = [actor, payload.version, values, decision, payload.none_reason, tasks]
     data = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode()
     token = hmac.new(get_settings().JWT_SECRET.encode(), b"discharge-check-v1\0" + data, "sha256").hexdigest()
-    return dict(issues=list(dict.fromkeys(issues)), pending=pending, tasks=tasks, check_id=token)
+    return dict(
+        issues=list(dict.fromkeys(issues)),
+        pending=pending,
+        tasks=tasks,
+        check_id=token,
+        event_timeline=event_timeline,
+    )
