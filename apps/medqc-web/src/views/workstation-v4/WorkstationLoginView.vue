@@ -694,10 +694,11 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
 
 .login-building-stage {
   position: absolute;
-  right: 28px;
-  bottom: 24px;
+  right: 56px;
+  bottom: 52px;
   z-index: 1;
-  width: clamp(390px, 34vw, 488px);
+  width: clamp(280px, 24.5vw, 352px);
+  opacity: 0.74;
   pointer-events: none;
   user-select: none;
 }
@@ -707,6 +708,18 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
   width: 100%;
   height: auto;
   object-fit: contain;
+  mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.96) 0%,
+    rgba(0, 0, 0, 0.92) 76%,
+    rgba(0, 0, 0, 0.25) 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.96) 0%,
+    rgba(0, 0, 0, 0.92) 76%,
+    rgba(0, 0, 0, 0.25) 100%
+  );
 }
 
 .login-brand-footer {
@@ -719,8 +732,9 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
 
 @media (max-width: 1279px) {
   .login-building-stage {
-    right: 12px;
-    width: clamp(340px, 31vw, 410px);
+    right: 24px;
+    bottom: 44px;
+    width: clamp(240px, 22vw, 300px);
   }
 }
 
