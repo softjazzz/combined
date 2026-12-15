@@ -10,8 +10,8 @@ from tests.unit.test_luxian_0609_05_01_04_key_catalog_trigger import (
 )
 
 
-_SUPPORT = {"inpat_drug_order", "consultation_record", "senior_course_record"}
-_EFFECT = _SUPPORT | {"daily_course_record"}
+_SUPPORT = {"inpat_drug_order", "consultation_record", "senior_course_record", "daily_course_record"}
+_EFFECT = _SUPPORT
 _LABS = {"labtest_master", "labtest_item_report"}
 _SPECIMEN = _LABS | {"inpat_drug_order", "inpat_nondrug_order"}
 _REASON = _EFFECT | _LABS | {

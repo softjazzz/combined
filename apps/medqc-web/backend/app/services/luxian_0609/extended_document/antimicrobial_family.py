@@ -360,6 +360,34 @@ def _authorized_special_antimicrobial_header_spans(
     return tuple(spans)
 
 
+def _is_short_leadin_before_authorized_header(
+    prefix: str,
+    tail_after_header: str,
+) -> bool:
+    """判断授权专家落款前的前缀是否仅为极短背景导语（而非非授权发言人的独立陈述段）。
+
+    仅以纯结构与跨度边界判定：
+    1. 前缀无换行、句号、分号、冒号及用药申请段标记，且总长 <= 24；
+    2. 授权专家落款之后须具备实质意见正文（strip 后 >= 8 字）；
+    3. 若前缀中提及非授权角色（如“鉴于临床药学会诊意见,故请”），该提及之后至专家落款前
+       去除逗号与空白仅允许极短衔接语（<= 4 字），防止混入非授权人的具体用药建议。
+    """
+    if not prefix:
+        return True
+    if (
+        len(prefix) > 24
+        or "使用目的为" in prefix
+        or re.search(r"[\r\n。；;:：]", prefix)
+        or len(tail_after_header.strip()) < 8
+    ):
+        return False
+    for match in _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.finditer(prefix):
+        after_non_auth = re.sub(r"[\s,，]+", "", prefix[match.end():])
+        if len(after_non_auth) > 4:
+            return False
+    return True
+
+
 def _is_governed_by_non_authorized_speaker(
     text: str,
     position: int,
@@ -396,19 +424,15 @@ def _is_governed_by_non_authorized_speaker(
             for a_start, a_end in auth_spans
         ):
             continue
-        # 若该非授权发言人之后、且在引文起点之前（或引文以极短导语如“故请”直接引出授权专家落款）出现新授权专家落款，则已切换回授权专家。
+        # 若该非授权发言人之后、且在引文起点之前（或引文以极短导语直接引出授权专家落款）出现新授权专家落款，则已切换回授权专家。
         superseded_by_auth = any(
             na_end <= a_start
             and a_end <= quote_end
             and (
                 a_start <= position
-                or (
-                    a_start - position <= 8
-                    and not re.search(r"[\r\n。；;，,:：]", text[position:a_start])
-                    and not _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(
-                        text[position:a_start]
-                    )
-                    and bool(text[a_end:quote_end].strip())
+                or _is_short_leadin_before_authorized_header(
+                    text[position:a_start],
+                    text[a_end:quote_end],
                 )
             )
             for a_start, a_end in auth_spans
@@ -442,7 +466,13 @@ def _special_approval_by_authorized_expert(text: str, quote: str) -> bool:
             if (
                 "使用目的为" in prefix_in_quote
                 or "\n\n" in prefix_in_quote
-                or _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(prefix_in_quote)
+                or (
+                    _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(prefix_in_quote)
+                    and not _is_short_leadin_before_authorized_header(
+                        prefix_in_quote,
+                        text[header_end:quote_end],
+                    )
+                )
             ):
                 return False
             if not text[header_end:quote_end].strip():

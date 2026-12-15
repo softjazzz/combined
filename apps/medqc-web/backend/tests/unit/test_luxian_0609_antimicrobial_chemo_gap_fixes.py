@@ -656,3 +656,53 @@ async def test_05_02_01_empty_drug_orders_in_material_review_respects_malignancy
     if expected_status == "not_applicable":
         assert execution.decisions[0].affirmative_applicability is True
         assert execution.decisions[0].fact_refs
+
+
+@pytest.mark.parametrize(
+    ("case_id", "text", "quote", "expected"),
+    [
+        (
+            "short_pharmacy_leadin_before_icu_chief",
+            "查房记录：患者多耐药菌感染。鉴于临床药学会诊意见,故请ICU张主任医师就抗生素使用权限会诊,经会诊后指出:使用目的为:治疗-药敏,指征:重症肺部感染。故同意使用美罗培南加强抗感染治疗。",
+            "鉴于临床药学会诊意见,故请ICU张主任医师就抗生素使用权限会诊,经会诊后指出:使用目的为:治疗-药敏,指征:重症肺部感染。故同意使用美罗培南加强抗感染治疗。",
+            True,
+        ),
+        (
+            "short_pharmacy_leadin_after_preceding_pharmacist_note",
+            "临床药师查房记录：提示关注肾功能。\n鉴于临床药学会诊意见，故请ICU李副主任医师会诊，经评估后同意启用美罗培南抗感染治疗。",
+            "鉴于临床药学会诊意见，故请ICU李副主任医师会诊，经评估后同意启用美罗培南抗感染治疗。",
+            True,
+        ),
+        (
+            "reject_mixed_colon_pharmacist_opinion_paragraph",
+            "临床药学会诊意见：建议使用美罗培南。ICU张主任医师会诊：同意使用美罗培南抗感染治疗。",
+            "临床药学会诊意见：建议使用美罗培南。ICU张主任医师会诊：同意使用美罗培南抗感染治疗。",
+            False,
+        ),
+        (
+            "reject_pharmacist_recommendation_in_leadin",
+            "临床药师建议加用美罗培南抗感染，故请ICU张主任医师会诊，查房记录如上。",
+            "临床药师建议加用美罗培南抗感染，故请ICU张主任医师会诊，查房记录如上。",
+            False,
+        ),
+        (
+            "reject_empty_tail_after_expert_header",
+            "鉴于临床药学会诊意见，故请ICU张主任医师会诊。",
+            "鉴于临床药学会诊意见，故请ICU张主任医师会诊。",
+            False,
+        ),
+        (
+            "reject_switch_to_pharmacist_after_expert",
+            "鉴于临床药学会诊意见，故请ICU张主任医师会诊：查看患者病情。临床药师建议：加用美罗培南。",
+            "鉴于临床药学会诊意见，故请ICU张主任医师会诊：查看患者病情。临床药师建议：加用美罗培南。",
+            False,
+        ),
+    ],
+)
+def test_05_01_06_short_leadin_before_authorized_expert_boundaries(
+    case_id: str,
+    text: str,
+    quote: str,
+    expected: bool,
+) -> None:
+    assert amf._special_approval_by_authorized_expert(text, quote) is expected, case_id
