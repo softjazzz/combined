@@ -28,23 +28,34 @@
         </span>
       </div>
       <div
-        v-if="!loading && briefing && briefing.status !== 'empty'"
+        v-if="loading || (briefing && briefing.status !== 'empty')"
         class="ai-actions"
       >
+        <div
+          class="ai-mode-group"
+          role="group"
+          aria-label="AI 思考模式"
+        >
+          <button
+            v-for="opt in modeOptions"
+            :key="opt.value"
+            type="button"
+            class="ai-mode-btn"
+            :class="{ 'is-active': selectedMode === opt.value }"
+            :aria-pressed="selectedMode === opt.value"
+            :title="opt.hint"
+            @click="onSelectMode(opt.value)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
         <button
+          v-if="!loading && briefing && briefing.status !== 'empty'"
           type="button"
           class="mq-btn"
           @click="$emit('refresh')"
         >
           重新提炼
-        </button>
-        <button
-          v-if="briefing.status === 'ready' && briefing.thinking_mode === 'fast'"
-          type="button"
-          class="mq-btn"
-          @click="$emit('deep')"
-        >
-          深度分析
         </button>
       </div>
     </header>
@@ -237,18 +248,36 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { RoundAiBriefing, RoundSource } from '@/services/ward-round-service'
+import type { AiBriefingMode, RoundAiBriefing, RoundSource } from '@/services/ward-round-service'
 
-const props = defineProps<{
-  briefing?: RoundAiBriefing
-  loading: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    briefing?: RoundAiBriefing
+    loading: boolean
+    selectedMode?: AiBriefingMode
+  }>(),
+  {
+    briefing: undefined,
+    selectedMode: 'auto',
+  },
+)
 
-defineEmits<{
+const emit = defineEmits<{
   open: [documentId: string]
   refresh: []
-  deep: []
+  'change-mode': [mode: AiBriefingMode]
 }>()
+
+const modeOptions: { value: AiBriefingMode; label: string; hint: string }[] = [
+  { value: 'auto', label: '智能', hint: '重症、危急或多源复杂病例自动开启深度思考，其余走快速模式' },
+  { value: 'deep', label: '深度', hint: '开启深度思考，临床综合推理更细致（约 20 秒）' },
+  { value: 'fast', label: '快速', hint: '关闭深度思考，快速生成查房要点（约 6 秒）' },
+]
+
+function onSelectMode(mode: AiBriefingMode) {
+  if (mode === props.selectedMode) return
+  emit('change-mode', mode)
+}
 
 const modeBadge = computed(() => {
   const b = props.briefing
@@ -374,6 +403,28 @@ h4 {
 }
 .ai-mode--deep {
   color: var(--mq-brand-700);
+}
+.ai-mode-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-surface, #fff);
+}
+.ai-mode-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  border: none;
+  border-radius: calc(var(--mq-radius-control) - 2px);
+  background: transparent;
+  color: var(--mq-text-secondary);
+  cursor: pointer;
+}
+.ai-mode-btn.is-active {
+  background: var(--mq-brand-700);
+  color: #fff;
+  font-weight: 600;
 }
 .ai-foot,
 .ai-fallback {

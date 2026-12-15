@@ -120,9 +120,10 @@
         v-if="aiLoading || aiBriefing"
         :briefing="aiBriefing"
         :loading="aiLoading"
+        :selected-mode="aiMode"
         @open="open"
         @refresh="reloadAiBriefing(true)"
-        @deep="reloadAiBriefing(true, 'deep')"
+        @change-mode="setAiMode"
       />
       <WardRoundTopics
         v-if="brief.review && (brief.review.topics.length || brief.review.checks?.length || brief.review.availability || brief.review.continuing?.length)"
@@ -352,6 +353,7 @@ import {
   loadAiBriefing,
   loadRound,
   loadFocus,
+  type AiBriefingMode,
   type RoundAiBriefing,
   type RoundBrief,
   type RoundFocus,
@@ -377,6 +379,7 @@ const brief = ref<RoundBrief>()
 const focus = ref<RoundFocus>()
 const aiBriefing = ref<RoundAiBriefing>()
 const aiLoading = ref(false)
+const aiMode = ref<AiBriefingMode>('auto')
 const kind = ref('')
 const limit = ref(8)
 const critical = computed(() => brief.value?.facts.filter((f) => f.kind === '危急值') ?? [])
@@ -426,7 +429,14 @@ function showAllFacts() {
   kind.value = ''
   limit.value = Math.max(limit.value, changes.value.length, 24)
 }
-async function reloadAiBriefing(forceRefresh = false, mode: 'auto' | 'deep' | 'fast' = 'auto') {
+function setAiMode(mode: AiBriefingMode) {
+  aiMode.value = mode
+  if (brief.value) {
+    void reloadAiBriefing(false, mode)
+  }
+}
+
+async function reloadAiBriefing(forceRefresh = false, mode: AiBriefingMode = aiMode.value) {
   const currentBrief = brief.value
   if (!currentBrief) return
   aiController?.abort()
