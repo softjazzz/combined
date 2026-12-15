@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import re
 from typing import Any, Mapping, Sequence
 
 from ..source_evidence_reader import authoritative_document_time_value
@@ -46,6 +47,33 @@ def _discharge_record_completion_time(row: Mapping[str, Any]) -> datetime | None
     return parse_authoritative_datetime(authoritative_document_time_value(row))
 
 
+_BODY_RECORD_TIME_PATTERN = re.compile(
+    r"记录时间\s*[:：]+\s*"
+    r"(?P<year>\d{4})\s*[-/.年]\s*(?P<month>\d{1,2})\s*[-/.月]\s*(?P<day>\d{1,2})(?:\s*日)?"
+    r"\s+(?P<hour>\d{1,2})\s*[:：]\s*(?P<minute>\d{1,2})(?:\s*[:：]\s*(?P<second>\d{1,2}))?"
+)
+
+
+def _body_record_times(row: Mapping[str, Any]) -> set[datetime]:
+    """仅当结构化记录时间列均为空时，解析出院记录正文落款自带的精确「记录时间」。"""
+    content = str(row.get("record_content") or "")
+    if "记录时间" not in content:
+        return set()
+    parsed: set[datetime] = set()
+    for match in _BODY_RECORD_TIME_PATTERN.finditer(content):
+        try:
+            year = int(match.group("year"))
+            month = int(match.group("month"))
+            day = int(match.group("day"))
+            hour = int(match.group("hour"))
+            minute = int(match.group("minute"))
+            second = int(match.group("second") or 0)
+            parsed.add(datetime(year, month, day, hour, minute, second))
+        except ValueError:
+            continue
+    return parsed
+
+
 def _completion_times(
     rows: Sequence[Mapping[str, Any]], *, observed: bool,
 ) -> tuple[list[datetime], str]:
@@ -57,6 +85,12 @@ def _completion_times(
                 parse_authoritative_datetime(row[key]) for key in ("record_time", "record_datetime")
                 if row.get(key) is not None and str(row[key]).strip()
             }
+            if not values:
+                body_values = _body_record_times(row)
+                if len(body_values) > 1:
+                    return [], "authoritative_time_conflict"
+                if body_values:
+                    values = body_values
             if not values or None in values:
                 return [], "authoritative_time_missing"
             if len(values) > 1:

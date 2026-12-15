@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import asyncio
 from typing import Any, Mapping
 
@@ -94,6 +95,84 @@ def _event_row(row: Mapping[str, Any], source: str) -> bool:
     return True
 
 
+_RAPID_TRANSFER_SUPERSEDE_WINDOW = timedelta(minutes=15)
+_TRANSFER_IN_CORRELATION_WINDOW = timedelta(hours=2)
+
+
+def _transfer_order_dest(row: Mapping[str, Any]) -> str:
+    name = str(row.get("order_name") or "").strip()
+    if name.startswith("转入"):
+        return name[2:].strip()
+    if name.startswith("转"):
+        return name[1:].strip()
+    return name
+
+
+def _filter_superseded_transfer_orders(
+    order_rows: list[tuple[Any, Mapping[str, Any]]],
+    materials: Any,
+    snapshot: Any,
+) -> list[tuple[Any, Mapping[str, Any]]]:
+    """同一转科时点 15 分钟内连续改开的转科医嘱，若有明确转入科室文书证实后者执行则排除前者。"""
+    if len(order_rows) < 2:
+        return order_rows
+    from ..basic_timeliness_facts import parse_authoritative_datetime
+    from ..source_evidence_reader import authoritative_document_time_value
+
+    try:
+        transfer_in_rows = [
+            row for _, row in materials.document_rows("transfer_in_record", snapshot=snapshot)
+        ]
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
+        return order_rows
+    if not transfer_in_rows:
+        return order_rows
+
+    parsed_in: list[tuple[datetime | None, str]] = []
+    for row in transfer_in_rows:
+        dept = str(row.get("transferin_department") or "").strip()
+        if not dept:
+            continue
+        ts = parse_authoritative_datetime(
+            row.get("transfer_date") or authoritative_document_time_value(row)
+        )
+        parsed_in.append((ts, dept.lower()))
+    if not parsed_in:
+        return order_rows
+
+    order_meta = [
+        (
+            parse_authoritative_datetime(row.get("prescribed_datetime") or row.get("order_time")),
+            _transfer_order_dest(row).lower(),
+        )
+        for _, row in order_rows
+    ]
+    superseded: set[int] = set()
+    for i, (t_i, dest_i) in enumerate(order_meta):
+        if t_i is None or not dest_i:
+            continue
+        for j, (t_j, dest_j) in enumerate(order_meta):
+            if i == j or t_j is None or not dest_j or dest_i == dest_j:
+                continue
+            delta = t_j - t_i
+            if not (timedelta(0) <= delta <= _RAPID_TRANSFER_SUPERSEDE_WINDOW):
+                continue
+            later_confirmed = any(
+                dest_j in dept and dest_i not in dept
+                and (ts is None or (t_i <= ts <= t_j + _TRANSFER_IN_CORRELATION_WINDOW))
+                for ts, dept in parsed_in
+            )
+            earlier_confirmed = any(
+                dest_i in dept
+                and (ts is None or (t_i - timedelta(minutes=30) <= ts <= t_j + _TRANSFER_IN_CORRELATION_WINDOW))
+                for ts, dept in parsed_in
+            )
+            if later_confirmed and not earlier_confirmed:
+                superseded.add(i)
+                break
+    return [entry for idx, entry in enumerate(order_rows) if idx not in superseded]
+
+
 def _transfer_order_rows(materials: Any, snapshot: Any) -> list[tuple[Any, Mapping[str, Any]]]:
     """正式转科医嘱（复用 10-02 转科判定的筛选口径）；医嘱不可读时返回空，退回文书事件。"""
     try:
@@ -101,7 +180,8 @@ def _transfer_order_rows(materials: Any, snapshot: Any) -> list[tuple[Any, Mappi
     except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
         return []
     selected = {id(row) for row in select_transfer_order_rows([row for _, row in rows])}
-    return [(ref, row) for ref, row in rows if id(row) in selected]
+    matched = [(ref, row) for ref, row in rows if id(row) in selected]
+    return _filter_superseded_transfer_orders(matched, materials, snapshot)
 
 
 def _objective_events(docs: list[dict]) -> list[dict]:

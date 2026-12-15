@@ -476,6 +476,8 @@ def _passage_prompt(
         "opinion只允许approved/automatic_discharge/conditional/patient_request/denied/unknown。"
         "自动出院须区分三项事实：本次已办理自动出院、已请示上级医师、已经签署自动出院文书，"
         "仅当引用段落同时明确这三项且无矛盾时用automatic_discharge，role用senior。"
+        "病程常用简洁已完结表述如“家属要求自动出院，请示上级医师及签《自动出院书》后办理出院”"
+        "“请示上级医师并签署自动出院书后办理出院”（不含待/需/拟/才可等未完成前提词）同样表示三项手续均已完成，用automatic_discharge且role为senior，不得判为conditional。"
         "未签署、拟办理、尚待请示及仅有家属要求均不能认定手续完成。"
         "上级查房记录可支持上级身份，但其中转述的患者意愿不能归于上级医师。"
         "遇到患者或家属要求出院时，继续核对同一文书后续段落中的处置。"

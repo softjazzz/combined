@@ -361,6 +361,8 @@ class AffirmativeDeathExclusionCheck:
     outcome_conflict: bool
     discharge_record_conflict: bool
     invalid_identity: bool = False
+    registration_conflict: bool = False
+    candidate_proof_refs: tuple[str, ...] = ()
 
 
 def _collect_admission_bounds(
@@ -598,9 +600,12 @@ def evaluate_affirmative_death_exclusion(
         _discharge_row_conflicts_with_death(row) for row in discharge_rows
     )
     outcome_conflict = reg_conflict or discharge_conflict
+    unique_proof = tuple(dict.fromkeys(proof))
     return AffirmativeDeathExclusionCheck(
-        proof_refs=() if outcome_conflict else tuple(dict.fromkeys(proof)),
+        proof_refs=() if outcome_conflict else unique_proof,
         time_conflict=False,
         outcome_conflict=outcome_conflict,
         discharge_record_conflict=discharge_conflict,
+        registration_conflict=reg_conflict,
+        candidate_proof_refs=unique_proof,
     )
