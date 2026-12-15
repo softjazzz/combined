@@ -1688,6 +1688,7 @@ def _typed_basic_decisions(
         source_keys = ("daily_course_record", "senior_course_record")
         course_issue = source_issue(source_keys)
         # 未见早期查房不等于未查房。已见及时查房可独立证实，判断缺失时才需要排除遗漏。
+        from ..material_review import sample_course_candidates_read
         missing_round_unproven = material_review_active() or not all(
             materials.permits_absence(key) for key in source_keys
         )
@@ -1830,7 +1831,10 @@ def _typed_basic_decisions(
             decisions.append(clock_conflict(rule_id, *round_conflict))
         elif round_issue and not qualifying_events:
             decisions.append(gap(rule_id, round_issue))
-        elif missing_round_unproven:
+        elif missing_round_unproven and not (
+            qualifying_events and not (round_issue or inconsistent_record or qualifying_missing_time or ambiguous_round)
+            and sample_course_candidates_read(materials, source_keys)
+        ):
             # 终末病例可用确切的住院区间排除未到期的 48h/72h 要求。
             short_refs = None
             if (

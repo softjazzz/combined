@@ -791,8 +791,12 @@ def _rule_008_009_decision(
                     timed_record_points.append((parsed_date, document_ref))
 
     # 日常病程与查房记录共同补足病程。只见前后两条，不能断言中间未记录。
-    complete_records = not material_review_active() and all(
-        materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES
+    from ...material_review import sample_course_candidates_read
+    complete_records = (
+        not material_review_active() and all(materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES)
+    ) or (
+        rule_id == "LX0609-02-01-04" and not course_issue and bool(timed_record_points)
+        and sample_course_candidates_read(materials, _RULE_007_RECORD_SOURCES)
     )
     interval_gap_reason = (course_issue or "positive_assertion_not_explicit") if material_review_active() else "source_readiness_unproven"
     timed_record_dates = {item[0] for item in timed_record_points}

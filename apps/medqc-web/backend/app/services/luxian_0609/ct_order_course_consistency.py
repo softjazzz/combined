@@ -137,8 +137,12 @@ class CtReviewInput:
 
     @property
     def reference_budget_exceeded(self) -> bool:
-        return len({ref for event in self.events for ref in event.refs}
-                   | {clause.document_ref for clause in self.clauses}) > _MAX_FACT_REFS
+        # 候选病程只用于检索，并非每篇都将成为判定依据。新任务在核验
+        # 引文后再对实际使用的全部引用执行预算校验，不能截掉超限依据。
+        refs = {ref for event in self.events for ref in event.refs}
+        if not reviewing_material(RULE_ID):
+            refs.update(clause.document_ref for clause in self.clauses)
+        return len(refs) > _MAX_FACT_REFS
 
     @property
     def needs_model(self) -> bool:

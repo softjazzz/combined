@@ -258,6 +258,16 @@ def _source_issue(snapshot: Luxian0609EvidenceSnapshot, source: str) -> str:
     return ""
 
 
+def _sentence_options(visible: str, index: int) -> dict[str, str]:
+    """仅按已认可的整句边界编号。换行、冒号、分号、逗号都不切分上下文。"""
+    sentences = (part.strip() for part in re.split(r"(?<=[。！？!?])", visible))
+    return {
+        f"D{index}-S{number}": part
+        for number, part in enumerate(filter(None, sentences), 1)
+        if _has_evidence_content(LUXIAN_0609_REDACTION_PLACEHOLDER.sub("", part)) and visible.count(part) == 1
+    }
+
+
 def _prompt(
     documents: tuple[_Document, ...],
     *,
@@ -282,7 +292,9 @@ def _prompt(
         "明确区分：已实际实施抢救（包括抢救成功或抢救无效）为 occurred；"
         "拟实施/计划实施、拒绝/取消/未实施、既往抢救史、普通监护或常规治疗、单独出现药品名称或生命体征为 not_occurred；"
         "证据不足或表述矛盾为 unknown。"
-        "occurred 时 quote 必须逐字引用本篇 body 中唯一、连续、完整的抢救实施依据，保留否定、计划与条件上下文。"
+        "evidence_sentences 给出完整句编号、句首提示和在 body 中的 [起点,终点) 字符区间（从0起）。occurred 时请优先在 rescue_occurred.quote 仅填写本篇 evidence_sentences 中证明实际实施的完整句编号，"
+        "例如 D1-S2，不输出编号之外的任何字符。编号仅限事件依据，六项 fields 仍须逐字引用正文。"
+        "如果单句不足或重复，quote 必须逐字引用本篇 body 中唯一、连续、完整的多句抢救实施依据，保留否定、计划与条件上下文。"
         "从正文开头或句末标点（。！？!?）之后开始，至句末标点（含标点）或正文末尾。"
         "换行不截句；重复句请连同相邻完整句引用，无句末标点时引用全文。不得自行改写或提供坐标。"
         "not_occurred 或 unknown 时 quote 必须为 null。"
@@ -311,8 +323,14 @@ def _prompt(
                 "document_ref": doc.document_ref,
                 "body": prompt_body_by_ref[doc.document_ref],
                 "body_chars": len(doc.body),
+                "evidence_sentences": {
+                    key: {"start": prompt_body_by_ref[doc.document_ref].index(sentence),
+                          "end": prompt_body_by_ref[doc.document_ref].index(sentence) + len(sentence),
+                          "prefix": sentence[:10] if len(sentence) > 12 else ""}
+                    for key, sentence in _sentence_options(prompt_body_by_ref[doc.document_ref], index).items()
+                },
             }
-            for doc in documents
+            for index, doc in enumerate(documents, 1)
         ], ensure_ascii=False, separators=(",", ":"))
     )
 
@@ -430,8 +448,17 @@ def _parse(
         if not isinstance(ref, str) or ref not in by_ref or ref in resolved:
             raise ValueError("invalid rescue document reference")
         doc = by_ref[ref]
+        raw_occurrence = item["rescue_occurred"]
+        if isinstance(raw_occurrence, dict) and isinstance(raw_occurrence.get("quote"), str):
+            quote = raw_occurrence["quote"]
+            if re.fullmatch(r"D[0-9]+-S[0-9]+", quote):
+                # 编号按发送顺序绑定本篇，不能以模型返回顺序配对。展开后仍验原文及脱敏映射。
+                options = _sentence_options(prompt_body_by_ref[ref], list(by_ref).index(ref) + 1)
+                if quote not in options:
+                    raise ValueError("invalid rescue evidence sentence")
+                raw_occurrence = {**raw_occurrence, "quote": options[quote]}
         occurrence = _parse_rescue_occurrence(
-            item["rescue_occurred"], doc, prompt_body_by_ref[ref], ambiguous_targets
+            raw_occurrence, doc, prompt_body_by_ref[ref], ambiguous_targets
         )
         fields = item["fields"]
         if not isinstance(fields, dict) or set(fields) != set(RESCUE_CONTENT_FIELDS):

@@ -736,7 +736,14 @@ def evaluate_rule_007_typed(
         for document_ref in document_refs
     )
     # 住院区间与查房候选只读一次。未到 72 小时可独立判断，不能借空医嘱认定患者病情稳定。
-    if material_review_active() or (
+    from ...material_review import sample_course_candidates_read, sample_named_orders
+    # 仅核对已见查房之间的间隔。空医嘱、未识别医嘱、缺时或没有查房候选均不放行。
+    scoped_intervals = (
+        len(ordered_times) >= 2 and not missing_time_count
+        and sample_course_candidates_read(materials, RULE_007_RECORD_SOURCES)
+        and bool(sample_named_orders())
+    )
+    if (material_review_active() and not scoped_intervals) or (
         unstable_scope is not None and unstable_scope.get("can_judge_clinical_absence") is not True
     ):
         if not any_round and (unstable_scope or {}).get("status") not in {"table_missing", "columns_missing"}:

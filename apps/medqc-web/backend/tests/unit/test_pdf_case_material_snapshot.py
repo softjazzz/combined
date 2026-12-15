@@ -306,3 +306,115 @@ def test_capture_timeout_starts_after_connection_acquisition(monkeypatch, busine
     monkeypatch.setattr(assembly, "_select_records", slow_select)
     with pytest.raises(material.MaterialSnapshotError, match="material_capture_timeout"):
         capture.capture(identity=IDENTITY)
+
+
+@pytest.fixture
+def submitted_material(business_source):
+    from app.services.clinical_source_contract import KEYS
+    from app.services.material_review import _SAMPLE_SURGERY_SOURCES
+
+    schema = "pdfmat_012345abcdef"
+    keys = (*_SAMPLE_SURGERY_SOURCES, "inpat_nondrug_order", "admission_record", "inpat_registration",
+            "discharge_record", "daily_course_record", "senior_course_record")
+    state = {
+        "identity": list(IDENTITY), "binding": material.source_binding(IDENTITY), "schema": schema,
+        "validation_material": {"identity": list(IDENTITY), "schema": schema, "documents": []},
+        "read_contract": {"table_identity_columns": {k: list(KEYS) for k in keys}},
+        "tables": {k: [] for k in keys}, "columns": {k: list(KEYS) for k in keys},
+    }
+    state["tables"]["inpat_nondrug_order"] = [
+        dict(zip(KEYS, IDENTITY), order_id="o1", order_name="血常规", order_type="检验", order_status="执行"),
+    ]
+    return state
+
+
+@pytest.mark.parametrize("variant", ["other", "surgery", "unknown", "empty", "missing", "automatic", "candidate", "anesthesia"])
+def test_pdf_non_surgical_scope_requires_actual_orders_and_no_counter_evidence(submitted_material, variant):
+    from app.services.material_review import material_review, sample_has_only_non_surgery_orders
+
+    state = submitted_material
+    orders = state["tables"]["inpat_nondrug_order"]
+    if variant == "surgery":
+        orders[0]["order_type"] = "手术"
+    elif variant == "unknown":
+        orders[0]["order_status"] = ""
+    elif variant == "empty":
+        orders.clear()
+    elif variant == "missing":
+        del state["columns"]["surgery_record"]
+    elif variant == "automatic":
+        state["automatic_material"] = {"protocol": "cdm-auto-v1"}
+    elif variant == "candidate":
+        state["validation_material"]["documents"].append({"target_table": "surgery_record", "state": "held"})
+    elif variant == "anesthesia":
+        state["tables"]["anesthesia_record"].append({"document_id": "A"})
+    with material.activate(state):
+        assert not sample_has_only_non_surgery_orders()
+        with material_review():
+            assert sample_has_only_non_surgery_orders() is (variant == "other")
+
+
+@pytest.mark.parametrize("variant", ["dated", "empty", "no_clock", "truncated", "missing", "auto", "damaged", "filtered", "held"])
+def test_only_readable_dated_sample_courses_can_support_interval(submitted_material, variant):
+    from app.services.luxian_0609.evidence_material import EvidenceMaterialTruncated
+    from app.services.material_review import material_review, sample_course_candidates_read
+
+    keys = ("daily_course_record", "senior_course_record")
+    state = submitted_material
+    row = {"record_content": "完成查房记录。", "record_time": "2026-01-01 10:00:00"}
+    if variant == "no_clock":
+        del row["record_time"]
+    if variant == "held":
+        row["validation_material_state"] = "held"
+    if variant == "filtered":
+        state["tables"][keys[0]].append({"record_content": "另一条记录"})
+    if variant == "damaged":
+        row["content_truncated"] = True
+    if variant == "auto":
+        state["automatic_material"] = {}
+    if variant != "empty":
+        state["tables"][keys[1]].append(row)
+
+    def read(key):
+        if key == keys[0] and variant == "truncated":
+            raise EvidenceMaterialTruncated()
+        if variant == "filtered" and key == keys[0]:
+            return ()
+        return state["tables"][key]
+
+    store = SimpleNamespace(rows=read, has_source=lambda key: variant != "missing", permits_absence=lambda key: True)
+    with material.activate(state), material_review():
+        assert sample_course_candidates_read(store, keys) is (variant == "dated")
+
+
+@pytest.mark.parametrize("variant", ["normal", "wrong_date", "reversed", "death", "invalid", "live", "duplicate", "conflict"])
+def test_pdf_ordinary_discharge_fallback_binds_both_documents(submitted_material, variant):
+    from app.services.luxian_0609.affirmative_applicability_evidence import ordinary_discharge_refs
+    from app.services.material_review import material_review
+
+    state = submitted_material
+    reg = {}
+    admission = {"document_id": "A", "admission_datetime": "2026-01-01 10:00:00"}
+    discharge = {
+        "document_id": "D", "document_title": "出院记录", "discharge_time": "2026-01-04 10:00:00",
+        "discharge_condition": "好转出院", "discharge_order": "定期门诊复查",
+        "record_content": "治疗后症状明显改善，病情稳定，今日出院，嘱定期门诊复查。",
+    }
+    if variant == "conflict":
+        discharge["discharge_datetime"] = "2026-01-06 10:00:00"
+    if variant == "wrong_date":
+        discharge["admission_date"] = "2026-01-02"
+    if variant == "reversed":
+        admission["admission_datetime"] = "2026-01-09 10:00:00"
+    if variant == "death":
+        discharge["discharge_condition"] = "死亡"
+    if variant == "invalid":
+        admission["validation_material_state"] = "held"
+    if variant == "live":
+        state["automatic_material"] = {}
+    docs = {"admission_record": [("a", admission)] * (2 if variant == "duplicate" else 1),
+            "discharge_record": [("d", discharge)], "inpat_registration": [("r", reg)]}
+    store = SimpleNamespace(document_rows=lambda key, snapshot: docs[key])
+    snapshot = SimpleNamespace(created_at="2026-01-10 12:00:00")
+    with material.activate(state), material_review():
+        assert ordinary_discharge_refs(snapshot, store) == (("r", "d", "a") if variant == "normal" else ())

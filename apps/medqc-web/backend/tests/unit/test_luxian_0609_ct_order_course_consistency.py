@@ -1226,3 +1226,21 @@ def test_long_admission_rejects_omitted_clause_id_in_events_and_unmatched():
     bad_event = _payload(clauses=["C20"])
     with pytest.raises(ValueError, match="invalid CT clause identity"):
         evaluate_ct_review(review, bad_event, full_context=False)
+
+
+def test_new_task_counts_bound_ct_evidence_instead_of_all_course_candidates():
+    from app.services.material_review import material_review
+    event = replace(_event("E"), rows=(("m", {}),),
+                    orders=(("o", {"order_id": "O1", "order_name": "左膝CT"}),), reports=(("r", {}),))
+    clauses = tuple(CourseClause(f"C{i}", f"d{i}", "左膝CT完成。", field_path="record_content", end=7)
+                    for i in range(1, 140))
+    review = CtReviewInput((event,), (1,), clauses, {}, True)
+    payload = {"schema_version": SCHEMA_VERSION, "unmatched_current_clause_ids": [],
+               "events": [{"event_position": 1, "order_position": 1,
+                           "record_state": "consistent_description", "clause_ids": ["C1"]}]}
+    with material_review():
+        assert review.needs_model
+        result = evaluate_ct_review(review, payload)
+        assert result.status == "compliant" and set(result.refs) == {"m", "o", "r", "d1"}
+        too_many = replace(event, rows=tuple((f"m{i}", {}) for i in range(129)))
+        assert replace(review, events=(too_many,)).reference_budget_exceeded

@@ -683,13 +683,14 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     # Evidence Session。死亡与普通出院规则互相排斥，因此两类权威记录
     # 需要在同一快照内交叉确认适用性。
     "LX0609-09-02-01": (
+        "admission_record",
         "inpat_registration",
         "discharge_record",
         "evaluation_context.horizon",
     ),
-    "LX0609-04-02-06": ("inpat_registration", "discharge_record", "death_discussion"),
-    "LX0609-04-02-08": ("inpat_registration", "discharge_record", "death_discussion"),
-    "LX0609-04-02-09": ("inpat_registration", "discharge_record", "death_discussion"),
+    "LX0609-04-02-06": ("inpat_registration", "admission_record", "discharge_record", "death_discussion"),
+    "LX0609-04-02-08": ("inpat_registration", "admission_record", "discharge_record", "death_discussion"),
+    "LX0609-04-02-09": ("inpat_registration", "admission_record", "discharge_record", "death_discussion"),
     "LX0609-08-01-01": (
         "evaluation_context.horizon",
         "inpat_registration",

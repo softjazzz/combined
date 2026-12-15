@@ -246,7 +246,8 @@ def resolve_surgery_applicability(
             return SurgeryApplicability(
                 "data_gap", "source_truncated" if truncated else "source_unavailable", "unknown", evidence_refs=refs
             )
-        issue = surgery_document_issue(rows)
+        from ..material_review import sample_has_only_non_surgery_orders
+        issue = "" if not rows and sample_has_only_non_surgery_orders() else surgery_document_issue(rows)
         if not issue:
             issue = next((reason for row in rows if (reason := surgery_performance_issue(row))), "")
         if issue:

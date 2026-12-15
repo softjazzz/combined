@@ -1262,7 +1262,7 @@ def _chemo_discharge_material_session(
             source_key=source_key,
             rows=rows_by_source.get(source_key, ()),
             truncated=truncated_drug and source_key == "inpat_drug_order",
-            limit_rows=1 if truncated_drug and source_key == "inpat_drug_order" else 50,
+            limit_rows=1 if truncated_drug and source_key == "inpat_drug_order" else max(50, len(rows_by_source.get(source_key, ()))),
         )
 
     selected = ("LX0609-05-02-01",) if truncated_drug else ("LX0609-05-02-01", "LX0609-08-01-04")
@@ -3496,3 +3496,29 @@ async def test_material_review_oncology_plan_requires_full_quote(body, state, ex
         assert final["reason_code"] == "semantic_extraction_unresolved"
         assert "已读取出院记录，现有内容不足以确认出院后的肿瘤治疗或随访安排" in final["evidence"]
         assert "缺少恶性肿瘤诊断依据" not in str(final)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_tail", [False, True])
+async def test_large_non_chemo_order_set_retains_last_row_in_review(invalid_tail):
+    from app.services.material_review import material_review
+    orders = tuple({
+        "order_id": f"O{i}", "document_id": f"D{i}", "generic_name": "氯化钠注射液",
+        "drug_type": "" if invalid_tail and i == 447 else "普通药品", "order_status": "执行",
+    } for i in range(448))
+    session = _chemo_discharge_material_session(chemotherapy_orders=orders)
+    rule_id = "LX0609-05-02-01"
+    with material_review():
+        result = await tumor.execute_luxian_0609_native_tumor_pathology_rules(
+            rule_ids=(rule_id,), wrapper_rules=[_wrapper(rule_id)], evidence_payload={},
+            institute_id="safe-institute", patient_id="safe-patient", visit_id="safe-visit",
+            source_schema=None, llm_client=_Client([]), evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials, decision_rule_ids=(rule_id,),
+        )
+    decision, = result.decisions
+    assert reduce_luxian_0609_rule_decision(decision).final_state.value == (
+        "data_gap" if invalid_tail else "not_applicable"
+    )
+    obs = next(o for o in session.snapshot.observations if o.source_key == "inpat_drug_order")
+    assert obs.snapshot_ref.removeprefix("sha256:") in decision.fact_refs
+    assert len(decision.fact_refs) <= 2 and result.llm_call_count == 0

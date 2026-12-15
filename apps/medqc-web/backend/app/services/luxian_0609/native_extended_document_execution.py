@@ -1535,7 +1535,7 @@ async def _execute_extended_document_group(
             if rule_id in death_rules and ordinary_refs:
                 decisions.append(_decision(
                     rule_id=rule_id, snapshot=evidence_snapshot,
-                    source_keys=("inpat_registration", "discharge_record"),
+                    source_keys=("inpat_registration", "admission_record", "discharge_record"),
                     final_state="not_applicable", reason_code="trigger_absent_complete",
                     document_refs=ordinary_refs, exact_document_refs=True, affirmative_applicability=True,
                 ))

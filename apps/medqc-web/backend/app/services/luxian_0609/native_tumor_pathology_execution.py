@@ -36,6 +36,7 @@ from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
 from .basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
 from .decision_model import (
+    _MAX_FACT_REFS,
     DecisionDimensions,
     ALLOWED_REASON_CODES_BY_FINAL_STATE,
     ApplicabilityState,
@@ -2558,13 +2559,25 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     if material_review_active():
                         rows = chemotherapy_orders.rows
                         refs = typed_document_refs(("inpat_drug_order", rows))
-                        if not rows or len(refs) != len(rows) or any(
+                        # 先逐行校验，再决定回执的引用粒度。来源快照覆盖全部行，
+                        # 另附一条稳定的文书定位；不截断待核对的医嘱或丢弃末行异常。
+                        invalid = not rows or len(refs) != len(rows) or any(
                             not _clean(row.get("generic_name") or row.get("brand_name"))
                             or _clean(row.get("drug_type") or row.get("order_class") or row.get("order_category"))
                             in {"", "-", "其他", "未知", "无"}
                             or document_validity_issue(row)
                             for row in rows
-                        ):
+                        )
+                        if len(refs) > _MAX_FACT_REFS:
+                            source_refs = tuple(
+                                obs.snapshot_ref.removeprefix("sha256:")
+                                for obs in evidence_snapshot.observations
+                                if obs.source_key == "inpat_drug_order"
+                                and obs.record_count == len(rows)
+                            )
+                            invalid = invalid or len(source_refs) != 1
+                            refs = (*source_refs, min(refs)) if not invalid else source_refs
+                        if invalid:
                             emit_outcome(rule_id, "data_gap", "required_field_missing" if rows else "source_empty",
                                          executor_type="program", fact_refs=refs)
                             continue

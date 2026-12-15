@@ -9,7 +9,7 @@ from .model_io import (
     render_rule_prompt as _prompt,
     response_text as _response_text,
 )
-from app.services.material_review import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material, sample_course_candidates_read
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
@@ -3442,7 +3442,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     projection_gap_reason = "course_projection_incomplete"
             lx010_partial_semantic: tuple[dict[int, ExamLabEventFact], tuple[int, ...]] | None = None
             if projection is not None:
-                scope_complete = not material_review_active() and evidence_materials.permits_absence("daily_course_record")
+                scope_complete = (
+                    not material_review_active() and evidence_materials.permits_absence("daily_course_record")
+                ) or (
+                    bool(projection.course_texts) and not projection.course_projection_truncated
+                    and not projection.course_time_incomplete
+                    and sample_course_candidates_read(evidence_materials, _COURSE_SOURCE_KEYS)
+                    and all(key in rows_by_source for key in _COURSE_SOURCE_KEYS)
+                )
                 projection = replace(projection, course_scope_complete=scope_complete)
                 projection_batches = tuple(replace(batch, projection=replace(batch.projection, course_scope_complete=scope_complete)) for batch in projection_batches)
                 semantic_rule_ids: list[str] = []

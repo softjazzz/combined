@@ -1036,7 +1036,10 @@ def _typed_003_decision(
 
     # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
     if observed and not surgery_rows:
-        return decision("data_gap", "source_empty")
+        from ..material_review import sample_has_only_non_surgery_orders
+        if not sample_has_only_non_surgery_orders():
+            return decision("data_gap", "source_empty")
+        observed = False
     if observed:
         # 仅在唯一文书缺结束时点时，才尝试同台麻醉记录的结构化手术起止时间。
         need_end = len(surgery_rows) == 1 and _timeliness_surgery_end("surgery_record", surgery_rows[0]) == (None, "")

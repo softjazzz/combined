@@ -624,7 +624,16 @@ def _lx018_frozen_diagnosis_parent(
         return ""
     child_rows = materials.rows(child_source)
     if not matches_document_diagnoses(child_source, parent, child_rows):
-        return ""
+        # 已落表的结构化诊断带有自己的主键，不能要求它等于从正文派生的行。
+        # 仅接受本次副本中每一行均明确归属唯一入院文书的结构化诊断。
+        from ..material_review import submitted_sample_has_sources
+        from .positive_evidence_admission import usable_documents
+        if not (
+            child_rows and submitted_sample_has_sources("admission_record", child_source)
+            and not usable_documents((parent, *child_rows))[1]
+            and all(_clean(row.get("document_id")) == _clean(parent["document_id"]) for row in child_rows)
+        ):
+            return ""
     state, diagnosis = _lx018_primary_diagnosis_resolution({child_source: list(child_rows)})
     if state != "available" or (state, diagnosis) != _lx018_primary_diagnosis_resolution({
         child_source: list(child_rows), "diagnosis": list(materials.rows("diagnosis")),

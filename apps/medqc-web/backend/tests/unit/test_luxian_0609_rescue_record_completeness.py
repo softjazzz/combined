@@ -847,3 +847,18 @@ def test_full_prompt_never_reintroduces_multiline_private_values(label, value):
     prompt = _prompt((doc,))
     assert value not in prompt
     assert prompt.count("已实施抢救。") == 1
+
+
+@pytest.mark.parametrize("token", ["D1-S2", "D2-S2", "D1-S9", "D1-S0"])
+def test_rescue_occurrence_can_only_select_full_sentence_in_this_document(token):
+    body = "突发气促。已实施抢救，病情稳定。"
+    item = _atom_document(body)
+    response = _atom_payload(body, "突发气促", 0, 4)
+    response["content"]["documents"][0]["rescue_occurred"]["quote"] = token
+    if token != "D1-S2":
+        with pytest.raises(ValueError):
+            _parse(response, (item,))
+        return
+    assert "D1-S2" in _prompt((item,))
+    result = _parse(response, (item,))["bound-ref"]["rescue_occurred"]
+    assert body[result["start"]:result["end"]] == "已实施抢救，病情稳定。"

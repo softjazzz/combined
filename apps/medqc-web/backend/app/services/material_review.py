@@ -125,3 +125,104 @@ def material_execution(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitabl
             return await fn(*args, **kwargs)
 
     return run
+
+
+def submitted_sample_has_sources(*sources: str) -> bool:
+    """仅核对已登记客户副本中实际提交的材料，不推断医院同步范围。"""
+    from . import case_material_snapshot as material
+    from .validation_material_source import (
+        COPY_PATIENT_PREFIX, COPY_VISIT_PREFIX, _captured_validation_material,
+    )
+
+    state = material.current()
+    if not material_review_active() or not state or "automatic_material" in state or not sources:
+        return False
+    identity = state.get("identity")
+    if not (
+        isinstance(identity, list) and len(identity) == 3
+        and str(identity[1]).startswith(COPY_PATIENT_PREFIX)
+        and str(identity[2]).startswith(COPY_VISIT_PREFIX)
+        and str(state.get("binding")).startswith("pdf-material-v1:")
+    ):
+        return False
+    # 复用现有来源、院区和就诊校验；缺表不能解释成已检索零行。
+    if not _captured_validation_material(*identity):
+        return False
+    return all(
+        state.get("columns", {}).get(key)
+        and state.get("read_contract", {}).get("table_identity_columns", {}).get(key)
+        and isinstance(state.get("tables", {}).get(key), (list, tuple))
+        for key in sources
+    )
+
+
+_SAMPLE_SURGERY_SOURCES = (
+    "surgery_record", "surgery_application", "anesthesia_record", "postsurg_firstcourse_record",
+    "surgery_safecheck_record", "surgery_inventory_record", "surgery_risk_assessment",
+    "presurg_summary", "presurg_discussion", "surgery_inform_consent",
+)
+
+
+def sample_course_candidates_read(materials, keys) -> bool:
+    """只在提交副本内评价已读病程。缺来源、无正文、时间不明或截断都不能确认间隔。"""
+    from . import case_material_snapshot as material
+    from .luxian_0609.positive_evidence_admission import usable_documents
+    from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
+    from .luxian_0609.evidence_material import EvidenceMaterialUnavailable
+
+    if materials is None or not submitted_sample_has_sources(*keys):
+        return False
+    seen = False
+    for key in keys:
+        if not materials.has_source(key) or not materials.permits_absence(key):
+            return False
+        try:
+            rows = materials.rows(key)
+        except EvidenceMaterialUnavailable:
+            return False
+        if len(rows) != len(material.current()["tables"][key]) or usable_documents(rows)[1]:
+            return False
+        for row in rows:
+            if (
+                row.get("validation_material_state") in {"held", "version_review"}
+                or not str(row.get("record_content") or "").strip()
+                or not parse_authoritative_datetime(row.get("record_time") or row.get("record_datetime"))
+            ):
+                return False
+            seen = True
+    return seen
+
+
+def sample_named_orders():
+    """读取本次已核验副本的同次住院医嘱，不用空医嘱证明规则不适用。"""
+    from . import case_material_snapshot as material
+
+    key = "inpat_nondrug_order"
+    if not submitted_sample_has_sources(key):
+        return ()
+    state = material.current()
+    orders = material.frozen_rows(state["schema"], key, tuple(state["identity"]), 10001)
+    return orders if _identifiable_rows(key, orders) else ()
+
+
+def sample_has_only_non_surgery_orders() -> bool:
+    """非手术医嘱须可逐条识别，且副本的手术相关材料均无相反线索。"""
+    from . import case_material_snapshot as material
+    from .luxian_0609.evidence_snapshot_provider import KNOWN_NON_SURGERY_ORDER_TYPES
+    from .luxian_0609.surgery_procedure_catalog import is_non_surgical_procedure_order
+
+    if not submitted_sample_has_sources(*_SAMPLE_SURGERY_SOURCES):
+        return False
+    state = material.current()
+    if state["tables"].get("mr_surgery") or any(state["tables"][name] for name in _SAMPLE_SURGERY_SOURCES) or any(
+        doc.get("target_table") in _SAMPLE_SURGERY_SOURCES
+        for doc in state["validation_material"]["documents"]
+    ):
+        return False
+    orders = sample_named_orders()
+    non_surgical = KNOWN_NON_SURGERY_ORDER_TYPES - {"麻醉"}
+    return bool(orders) and all(
+        (kind := str(order.get("order_type") or "").strip()) in non_surgical
+        or (kind == "手术" and is_non_surgical_procedure_order(order))
+        for order in orders
+    )

@@ -165,6 +165,16 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
         if decision.reason_code == "required_document_missing":
             return _UNPROVEN
         if not observed and not gap and decision.reason_code in _ABSENCE_REASONS:
+            # 已逐事件核对提交的检查/检验和病程。不得把完整候选再次按整表缺失拦回。
+            if decision.rule_id in {
+                "LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05",
+                "LX0609-06-03-03", "LX0609-06-03-04",
+            } and decision.reason_code == "requirement_violated" and decision.fact_refs:
+                from .material_review import sample_course_candidates_read
+                if sample_course_candidates_read(materials, (
+                    "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
+                )):
+                    return None
             return _UNPROVEN
     if observed or gap:
         return None
@@ -240,6 +250,13 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
         reason = "source_unavailable" if any(item.record_count and item.source_key in sources for item in selected) else "source_empty"
     elif reason is None and material_review_active():
+        from .material_review import sample_has_only_non_surgery_orders
+        if (
+            decision.rule_id in {"LX0609-04-01-01", "LX0609-04-02-01", "LX0609-04-04-03", "LX0609-04-05-03"}
+            and decision.reason_code in {"performed_event_absent", "performed_anesthesia_absent", "trigger_absent_complete"}
+            and sample_has_only_non_surgery_orders()
+        ):
+            return decision
         reason = "source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected) else "source_readiness_unproven"
     elif reason is None and decision.rule_id not in EVENT_LEDGER_RULES and any(
         (scope := bound_scope(key, materials)) is not None

@@ -2620,6 +2620,10 @@ def _typed_terminal_outcome(
                             rule_id, "not_applicable", "local_anesthesia_exception", "program",
                             fact_refs=refs, exact_fact_refs=True,
                         )
+            if not procedures and not anesthetics:
+                from ..material_review import sample_has_only_non_surgery_orders
+                if sample_has_only_non_surgery_orders():
+                    return _SurgeryDocumentOutcome(rule_id, "not_applicable", "performed_anesthesia_absent", "program")
             if issue := surgery_document_issue(anesthetics, require_body=True):
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
             if len(procedures) == len(anesthetics) == 1:

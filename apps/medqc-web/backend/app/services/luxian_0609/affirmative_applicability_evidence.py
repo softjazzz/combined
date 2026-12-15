@@ -466,12 +466,41 @@ def ordinary_discharge_refs(
     end = parse_authoritative_datetime(reg.get("discharge_datetime") or reg.get("discharge_time"))
     documented = parse_authoritative_datetime(doc.get("discharge_time") or doc.get("discharge_datetime"))
     frozen = parse_authoritative_datetime(snapshot.created_at)
+    # 客户验证副本可能仅登记性别年龄。改用同次住院的原始入院/出院文书，
+    # 保留登记中的任何冲突或不可解析时间，不以正文关键词推算时间。
+    extra_refs = ()
+    if documented and not any(_clean(reg.get(k)) for k in (
+        "admission_datetime", "admission_time", "discharge_datetime", "discharge_time",
+    )):
+        from ..material_review import submitted_sample_has_sources
+        if not submitted_sample_has_sources("admission_record", "discharge_record", "inpat_registration"):
+            return ()
+        try:
+            admissions = materials.document_rows("admission_record", snapshot=snapshot)
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            return ()
+        if len(admissions) != 1:
+            return ()
+        ref, row = admissions[0]
+        if not _clean(row.get("document_id")) or affirmative_row_validity_issue(row, source_key="admission_record"):
+            return ()
+        admission = parse_authoritative_datetime(row.get("admission_datetime") or row.get("admission_time"))
+        if not admission or not frozen or any(
+            _clean(source.get(key)) and parse_authoritative_datetime(source[key]) != expected
+            for source, keys, expected in (
+                (row, ("admission_datetime", "admission_time"), admission),
+                (doc, ("discharge_datetime", "discharge_time"), documented),
+            ) for key in keys
+        ):
+            return ()
+        end = documented
+        extra_refs = (ref,)
     if not admission or not end or end < admission or documented != end or (frozen and end > frozen):
         return ()
     for key, expected in (("admission_date", admission), ("discharge_date", end)):
         if _clean(doc.get(key)) and parse_authoritative_date(doc[key]) != expected.date():
             return ()
-    return reg_ref, doc_ref
+    return reg_ref, doc_ref, *extra_refs
 
 
 def evaluate_affirmative_death_exclusion(
