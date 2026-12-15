@@ -86,7 +86,7 @@ from .exam_lab_window import (
     _evaluation_window_gap_reason,
     resolve_evaluation_window_state,
 )
-from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_order_linkage import resolve_exam_master_order_ids, sample_exam_groups
 from .exam_report_identity import IMAGING_PATTERN, is_imaging_supply
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .handbook_exam_lab import (
@@ -696,6 +696,68 @@ def _effective_target_orders(
         )
         and pattern.search(_clean(row.get("order_name")))
     )
+
+
+_NONFINAL_EXAM_REPORT_STATUS = re.compile(r"草稿|暂存|未发布|待发布|待报|撤回|作废|撤销|取消")
+_AFFIRMATIVE_EXAM_NA_RULES = frozenset({
+    "LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05",
+})
+_AFFIRMATIVE_EXAM_NA_REASONS = frozenset({
+    "admission_window_exempt", "evaluation_window_not_mature", "exam_lab_text_fact_absent",
+})
+
+
+def _is_formal_exam_report_row(row: Mapping[str, Any]) -> bool:
+    for field in ("report_status", "exam_result_status", "document_status", "status"):
+        if _NONFINAL_EXAM_REPORT_STATUS.search(_clean(row.get(field))):
+            return False
+    return any(
+        _clean(row.get(field))
+        for field in ("description", "impression", "exam_findings", "exam_conclusion", "record_content", "result")
+    )
+
+
+def _has_unmatched_effective_exam_orders(
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> bool:
+    """检查是否存在未关联到任何已观察正式报告的有效 CT/MRI 医嘱。
+
+    有已豁免/阴性报告但同时存在缺报告的目标医嘱时，不得把规则折叠为正向不适用。
+    """
+    orders = _effective_target_orders(rows_by_source, fact_kind="exam")
+    if not orders:
+        return False
+    order_ids = tuple(_clean(row.get("order_id")) for _, row in orders)
+    if any(not oid for oid in order_ids):
+        return True
+    known_ids = tuple(dict.fromkeys(order_ids))
+    formal_reports = tuple(
+        row for row in rows_by_source.get("exam_item_report", ())
+        if isinstance(row, Mapping) and _is_formal_exam_report_row(row)
+    )
+    formal_exam_ids = {
+        eid for row in formal_reports if (eid := _clean(row.get("exam_id")))
+    }
+    covered: set[str] = set()
+    for row in formal_reports:
+        oid = _clean(row.get("order_id"))
+        if oid in known_ids:
+            covered.add(oid)
+    masters = tuple(
+        row for row in rows_by_source.get("exam_master", ())
+        if isinstance(row, Mapping)
+    )
+    grouped = sample_exam_groups(masters, known_ids)
+    for row in masters:
+        eid = _clean(row.get("exam_id"))
+        if not eid or eid not in formal_exam_ids:
+            continue
+        key = (eid, _clean(row.get("order_id")))
+        linked = grouped.get(key) or resolve_exam_master_order_ids(
+            row, known_order_ids=known_ids,
+        )
+        covered.update(linked)
+    return any(oid not in covered for oid in known_ids)
 
 
 def _culture_orders_lack_report_material(
@@ -3117,9 +3179,20 @@ async def execute_luxian_0609_native_exam_lab_rules(
             }
         if display_facts is not None:
             customer_display_facts.append((rule_id, display_facts))
+        affirmative = (
+            material_review_active()
+            and rule_id in _AFFIRMATIVE_EXAM_NA_RULES
+            and status == "not_applicable"
+            and reason_code in _AFFIRMATIVE_EXAM_NA_REASONS
+            and bool(set(fact_refs) & set(evidence_snapshot.document_refs))
+            and not _has_unmatched_effective_exam_orders(display_rows_by_source)
+        )
         decisions.append(
             _decision_from_outcome(
-                outcome=_ExamLabOutcome(rule_id, status, reason_code, fact_refs, positive_document_refs),
+                outcome=_ExamLabOutcome(
+                    rule_id, status, reason_code, fact_refs, positive_document_refs,
+                    affirmative_applicability=affirmative,
+                ),
                 snapshot=evidence_snapshot,
             )
         )
@@ -3463,7 +3536,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     # 其它模态的报告只能排除这些报告本身，不能排除仍有医嘱的CT/MRI。
                     missing_exam_report = (
                         family == "exam"
-                        and rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"}
+                        and (
+                            rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"}
+                            or (rule_id == "LX0609-06-01-02" and material_review_active())
+                        )
                         and bool(_effective_target_orders(rows_by_source, fact_kind=family))
                         and (not events or all(event.target_explicitly_absent for event in events))
                     )
@@ -3483,24 +3559,53 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         )
                         typed_processed.add(rule_id)
                     elif not events or missing_culture_report or missing_exam_report:
-                        if rule_id == "LX0609-06-01-02":
+                        if rule_id == "LX0609-06-01-02" and not (material_review_active() and missing_exam_report):
                             # 010核对实际检查前理由；医嘱本身不证明检查已执行。
                             emit_typed(rule_id, "not_applicable", "trigger_absent_complete")
                         elif _effective_target_orders(rows_by_source, fact_kind=family):
-                            emit_typed(
-                                rule_id,
-                                "data_gap",
-                                "target_report_missing",
-                                _target_order_material_refs(
-                                    snapshot=evidence_snapshot,
-                                    materials=evidence_materials,
+                            if rule_id == "LX0609-06-01-02":
+                                trigger_orders = _trigger_order_summaries(
+                                    rows_by_source,
                                     fact_kind=family,
-                                ),
-                                display_facts=_target_report_missing_display_facts(
-                                    rule_id=rule_id,
-                                    rows_by_source=rows_by_source,
-                                ),
-                            )
+                                )
+                                missing_display_facts: Mapping[str, Any] | None = (
+                                    {
+                                        **_order_contract_display_facts(
+                                            _ExamLabOutcome(rule_id, "data_gap", "target_report_missing"),
+                                            rows_by_source=rows_by_source,
+                                        ),
+                                        "trigger_orders": trigger_orders,
+                                    }
+                                    if trigger_orders
+                                    else None
+                                )
+                                emit_typed(
+                                    rule_id,
+                                    "data_gap",
+                                    "target_report_missing",
+                                    _lx010_association_material_refs(
+                                        snapshot=evidence_snapshot,
+                                        materials=evidence_materials,
+                                    )
+                                    if trigger_orders
+                                    else (),
+                                    display_facts=missing_display_facts,
+                                )
+                            else:
+                                emit_typed(
+                                    rule_id,
+                                    "data_gap",
+                                    "target_report_missing",
+                                    _target_order_material_refs(
+                                        snapshot=evidence_snapshot,
+                                        materials=evidence_materials,
+                                        fact_kind=family,
+                                    ),
+                                    display_facts=_target_report_missing_display_facts(
+                                        rule_id=rule_id,
+                                        rows_by_source=rows_by_source,
+                                    ),
+                                )
                         else:
                             emit_typed(
                                 rule_id,

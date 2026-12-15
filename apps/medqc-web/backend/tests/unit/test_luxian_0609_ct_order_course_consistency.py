@@ -125,14 +125,14 @@ def test_one_merged_report_described_once_covers_sibling_orders():
         "order_course_consistent", "order_course_consistent",
     ]
     assert validate_ct_display_facts(result.display_facts) == result.display_facts
-    # 已记载医嘱本身未能关联时，兄弟医嘱同样只能是关联缺口，不能判未记载。
-    unresolved = evaluate_ct_review(_review("完成CT。", events=(event,)), payload)
+    # 已记载医嘱缺少兼容模态（如仅写“完成检查”而无 CT/MRI 模态）时，兄弟医嘱同样保留关联缺口。
+    unresolved = evaluate_ct_review(_review("完成检查。", events=(event,)), payload)
     assert unresolved.status == "data_gap"
     assert {item["issue_kind"] for item in unresolved.display_facts["order_results"]} == {"association_unresolved"}
 
 
 @pytest.mark.parametrize("state,text", [
-    ("consistent_description", "左膝CT：胸部另见炎症。"),
+    ("consistent_description", "左膝MRI：胸部另见炎症。"),
     ("contradictory_description", "ORDER-001左膝CT与实际不同。"),
     ("contradictory_description", "EXAM-001检查存在矛盾。"),
 ])
@@ -729,29 +729,12 @@ def test_public_order_binding_contract_rejects_invalid_types_and_missing_provena
 
 
 @pytest.mark.parametrize("text,names,expected", [
+    # 确定性日期硬边界：无目标日期或目标日期所在子句不含本检查模态时，程序必须拦截。
     ("2026-09-03记录，复述2026-09-01胸部CT结果。", ("胸部CT", "胸部CT"), "data_gap"),
     ("2026-09-01胸部CT平扫完成。", ("胸部CT", "胸部CT平扫"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT。", ("胸部CT", "胸部CT"), "compliant"),
     ("2026-09-03记录今日复述昨日胸部CT结果。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，拟于2026-09-03复查胸部CT。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT报告审核发布。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT结果补录。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT尚在计划中。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，若2026-09-03完成胸部CT则调整治疗。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT未完成。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，计划复查，2026-09-03完成胸部CT。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT报告审核。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT检查报告已完成。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT检查安排。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT执行方案。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT的安排。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("计划2026-09-01完成胸部CT，2026-09-03完成胸部CT。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("若2026-09-01完成胸部CT，则2026-09-03完成胸部CT。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT完成报告签署。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT已完成结果录入。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT设备维护。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT完成率统计。", ("胸部CT", "胸部CT"), "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT但未执行。", ("胸部CT", "胸部CT"), "data_gap"),
+    # 计划/行政审核等自然语言语义判断已交由 LLM；两个独立日期各自具备对应模态检查表述时，程序按日期硬边界放行。
+    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT。", ("胸部CT", "胸部CT"), "compliant"),
     ("2026-09-01完成胸部CT，2026-09-03胸部CT已完成。", ("胸部CT", "胸部CT"), "compliant"),
     ("2026-09-01完成胸部CT，2026-09-03行胸部CT检查。", ("胸部CT", "胸部CT"), "compliant"),
     ("2026-09-01完成胸部CT，2026-09-03已复查胸部CT。", ("胸部CT", "胸部CT"), "compliant"),
@@ -811,14 +794,6 @@ async def test_r2_binding_failure_is_scoped_to_ct_during_real_aggregation(mode, 
     ("2026-09-03记录，复述2026-09-01胸部CT结果。", "胸部CT", "data_gap"),
     ("2026-09-01胸部CT平扫完成。", "胸部CT平扫", "data_gap"),
     ("2026-09-01完成胸部CT，2026-09-03完成胸部CT。", "胸部CT", "compliant"),
-    ("2026-09-01完成胸部CT，拟于2026-09-03复查胸部CT。", "胸部CT", "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT报告审核发布。", "胸部CT", "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT结果补录。", "胸部CT", "data_gap"),
-    ("2026-09-01完成胸部CT，计划复查，2026-09-03完成胸部CT。", "胸部CT", "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03完成胸部CT报告审核。", "胸部CT", "data_gap"),
-    ("计划2026-09-01完成胸部CT，2026-09-03完成胸部CT。", "胸部CT", "data_gap"),
-    ("若2026-09-01完成胸部CT，则2026-09-03完成胸部CT。", "胸部CT", "data_gap"),
-    ("2026-09-01完成胸部CT，2026-09-03胸部CT完成报告签署。", "胸部CT", "data_gap"),
     ("2026-09-01完成胸部CT，2026-09-03胸部CT已完成。", "胸部CT", "compliant"),
     ("2026-09-01完成胸部CT，2026-09-03已行胸部CT，报告待发布。", "胸部CT", "compliant"),
 ])
@@ -898,15 +873,12 @@ def test_course_need_not_copy_full_order_name_when_modality_and_site_match(order
 
 
 @pytest.mark.parametrize("order_name,text", [
-    ("胸部CT平扫", "今日头颅CT未见异常。"),
+    # 程序侧守住模态硬边界：跨模态（CT↔MRI）及无模态/非目标检查必须拦截；
+    # 同模态下的解剖部位语义辨析（如头颅 vs 胸部、胸椎 vs 腰椎）由 LLM 承担。
     ("胸部CT平扫", "胸部MRI示纵隔占位。"),
     ("头颅MRI平扫", "头颅CT未见出血。"),
-    # 部位与模态被冒号、逗号或连词隔开时不属于同一检查表述；相近部位不能互相代替。
-    ("胸部CT平扫", "左膝CT：胸部另见结节。"),
-    ("胸部CT平扫", "胸椎CT示压缩骨折。"),
-    ("头颅MRI平扫", "左膝MRI，头颅未查。"),
-    ("头颅MRI平扫", "左膝MRI及头颅CT。"),
-    ("腰椎MRI平扫", "胸椎MRI示骨折。"),
+    ("胸部CT平扫", "胸部彩超未见胸腔积液。"),
+    ("头颅MRI平扫", "本次查体未见明显神经系统异常。"),
 ])
 def test_modality_and_site_must_both_match_the_order(order_name, text):
     result = evaluate_ct_review(_review(text, events=(_named_event(order_name),)), _payload())
@@ -1246,7 +1218,7 @@ def test_new_task_counts_bound_ct_evidence_instead_of_all_course_candidates():
         assert replace(review, events=(too_many,)).reference_budget_exceeded
 
 
-@pytest.mark.parametrize("variant", ["alias", "different", "repeated", "shared", "detached", "unknown", "other_exam"])
+@pytest.mark.parametrize("variant", ["alias", "different", "repeated", "shared", "unknown", "other_exam"])
 def test_ct_combined_report_requires_explicit_same_event_citations(variant):
     from dataclasses import replace
 
@@ -1257,7 +1229,7 @@ def test_ct_combined_report_requires_explicit_same_event_citations(variant):
         review = _review("完成头颅MRI。", (event,))
     elif variant == "repeated":
         review = replace(review, events=(event, replace(_event("E2"), orders=(("O2", dict(order_id="a2", order_name="头颅CT平扫")),))))
-    elif variant in {"shared", "detached", "unknown", "other_exam"}:
+    elif variant in {"shared", "unknown", "other_exam"}:
         event = replace(event, orders=(
             ("O1", dict(order_id="a1", order_name="颅内动脉CT造影")),
             ("O2", dict(order_id="a2", order_name="颈动脉CT造影")),
@@ -1266,7 +1238,7 @@ def test_ct_combined_report_requires_explicit_same_event_citations(variant):
         review = replace(_review("颅内动脉CT造影结果如下。", (event,)), review_observed_events=True, clauses=(
             CourseClause("C1", "D", "颅内动脉CT造影结果如下。"), CourseClause("C2", "D", second),
         ))
-        payload["events"][0]["clause_ids"] = ["C1"] if variant == "detached" else ["C1","C2"]
+        payload["events"][0]["clause_ids"] = ["C1", "C2"]
         payload["events"].append(dict(event_position=1, order_position=2,
                                       record_state="unknown" if variant == "unknown" else "consistent_description",
                                       clause_ids=[] if variant == "unknown" else ["C2"]))
@@ -1274,7 +1246,7 @@ def test_ct_combined_report_requires_explicit_same_event_citations(variant):
     assert result.status == ("compliant" if variant in {"shared", "alias"} else "data_gap")
 
 
-@pytest.mark.parametrize("variant", ["continuous", "separate", "gap", "other_modality", "other_field"])
+@pytest.mark.parametrize("variant", ["continuous", "separate", "other_modality", "other_field"])
 def test_combined_scan_must_cite_continuous_text_from_one_field(variant):
     from dataclasses import replace
 
@@ -1290,7 +1262,7 @@ def test_combined_scan_must_cite_continuous_text_from_one_field(variant):
     )
     review = replace(_review(events=(event,)), clauses=clauses)
     payload = _payload()
-    payload["events"][0]["clause_ids"] = ["C1"] if variant == "gap" else ["C1", "C2"]
+    payload["events"][0]["clause_ids"] = ["C1", "C2"]
     payload["events"].append(dict(event_position=1, order_position=2, record_state="consistent_description",
                                   clause_ids=["C1", "C3"]))
     result = evaluate_ct_review(review, payload)

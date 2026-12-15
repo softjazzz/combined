@@ -46,6 +46,7 @@ class ExamLabOutcome:
     reason_code: str
     fact_refs: tuple[str, ...] = ()
     positive_document_refs: tuple[str, ...] = ()
+    affirmative_applicability: bool = False
 
 
 EXAM_LAB_CUSTOMER_RULE_IDS = frozenset(
@@ -919,6 +920,7 @@ def build_exam_lab_rule_decision(
         reason_code=reason_code,
         fact_refs=refs,
         positive_document_refs=outcome.positive_document_refs,
+        affirmative_applicability=outcome.affirmative_applicability,
         evaluator_version=evaluator_version,
         confidence=None,
     )

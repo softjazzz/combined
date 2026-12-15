@@ -80,7 +80,7 @@ _ISSUE_STATES = {
 _GAP_REASONS = {
     "association_unresolved": "association_failed",
     "execution_unconfirmed": "linkage_unresolved",
-    "executed_order_without_course": "authoritative_time_missing",
+    "executed_order_without_course": "source_readiness_unproven",
     "course_without_order": "association_failed",
     "course_content_unavailable": "required_field_missing",
     "report_content_unavailable": "required_field_missing",
@@ -371,7 +371,7 @@ def _select_prompt_clauses(review: CtReviewInput) -> tuple[tuple[CourseClause, .
             if any(name in norm_text for name in normalized_names):
                 return True
         if any(
-            _has_explicit_order_description(event, order_position, (clause,))
+            _has_compatible_exam_modality(event, order_position, (clause,))
             for event, order_position in eligible_orders
         ):
             return True
@@ -496,7 +496,9 @@ def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -
         "只有日期/上下文明确且唯一对应本次事件才可关联，不按最近时间猜测。"
         "record_time是所属病程文书的时间，只用于理解今日/昨日等相对表述，不自动等于检查时间；"
         "报告时间、开医嘱时间也不等于实际检查时间。同名重复检查不能重复借用一次检查的记载。"
-        "既往、外院、计划、建议、取消、否定检查不作为本次已执行的记录。"
+        "既往、外院、计划、建议、取消、否定检查，以及仅记录报告审核/发布/签署/补录/预约安排等"
+        "非临床检查实施动作的分句，均不作为本次已执行的记录；不同部位（如头颅与胸部、胸椎与腰椎）"
+        "不得互相替代，请严格按临床医学语义逐项核对。"
         "consistent_description表示当前实际检查描述与对应医嘱一致；"
         "contradictory_description表示确定同一事件的描述与医嘱矛盾；"
         "absent表示提供的全部病程中未发现；unknown表示关联或语义无法确定。"
@@ -558,19 +560,18 @@ def _normalized_name(value: Any) -> str:
     return "".join(char for char in unicodedata.normalize("NFKC", str(value or "")).casefold()
                    if char.isalnum())
 
-# CT/MRI 医嘱名称中的模态与扫描方式词；去掉后剩下的是检查部位。
+# CT/MRI 医嘱名称中的模态词与方法词；用于确定性模态硬校验与同类重复事件分组。
 _MODALITY_TOKENS = {
-    "ct": ("ct",),
-    "mr": ("磁共振", "核磁", "mri", "mr"),
+    "ct": ("cta", "ctv", "ctp", "ctu", "hrct", "ct", "计算机体层", "断层"),
+    "mr": ("磁共振", "核磁", "mrcp", "mri", "mra", "mrv", "mr"),
 }
-_METHOD_TOKENS = ("核磁共振", "磁共振", "核磁", "mri", "mr", "ct", "平扫", "增强", "检查", "扫描", "成像",
-                  "螺旋", "造影", "薄层")
-# 医嘱名称括号内是范围或计费说明（如“(含膈上肋骨)”“(T1-T12)”），不属于部位。
+_METHOD_TOKENS = (
+    "核磁共振", "磁共振", "核磁", "mrcp", "mri", "mra", "mrv", "mr",
+    "hrct", "cta", "ctv", "ctp", "ctu", "ct", "计算机体层", "断层",
+    "平扫", "增强", "检查", "扫描", "成像", "螺旋", "造影", "薄层",
+)
+# 医嘱名称括号内是范围或计费说明（如“(含膈上肋骨)”“(T1-T12)”），不参与同类事件分组。
 _PARENTHETICAL = re.compile(r"[（(][^（）()]*[)）]")
-# 病程常把多个部位并列后共用一个模态：“MRI胸椎、腰椎平扫”“上腹/下腹/盆腔腹部螺旋CT”。
-_SITE_SEPARATOR = r"[、/+＋]"
-_OTHER_SITE = r"[\u4e00-\u9fffa-z0-9\-]{1,10}?"
-_SCAN_WORDS = r"(?:螺旋|平扫|增强|薄层|造影|扫描)*"
 
 
 def _order_modality(name: str) -> str:
@@ -592,14 +593,31 @@ def _exam_key(order: Mapping[str, Any]) -> tuple[str, str] | None:
     return (modality, "颅脑" if site == "头颅" else site) if modality and site else None
 
 
-def _has_explicit_order_description(
-    event: HandbookEvent, order_position: int, clauses: tuple[CourseClause, ...],
-) -> bool:
-    """模型判一致时，程序复核引用分句确实写的是这项检查。
+def _text_modalities(text: Any) -> set[str]:
+    """提取文本中出现的受控影像模态（仅区分 ct / mr，不做部位字面猜测）。"""
+    compact = _compact_text(text)
+    found: set[str] = set()
+    for modality, tokens in _MODALITY_TOKENS.items():
+        for token in tokens:
+            if token.isascii():
+                if re.search(rf"(?<![a-z]){re.escape(token)}(?![a-z])", compact):
+                    found.add(modality)
+                    break
+            elif token in compact:
+                found.add(modality)
+                break
+    return found
 
-    接纳医嘱号/检查号、医嘱全称，或同一模态（CT；MRI/磁共振）加同一部位
-    （医嘱名称去掉模态与平扫/增强等方式词后的部分）。病程很少照抄医嘱全称，
-    “胸部CT示…”即对应“胸部CT平扫”。仅有结果部位而无模态不算。
+
+def _has_compatible_exam_modality(
+    event: HandbookEvent, order_position: int, clauses: tuple[CourseClause, ...],
+    *, all_clauses: tuple[CourseClause, ...] = (),
+) -> bool:
+    """程序侧模态与结构硬边界：验证引文确含对应检查标识或兼容模态，不靠字面拆词否决部位语义。
+
+    部位等价（如括号内标注“含盆腔”、“头颈部CTA”含颅内动脉、“腹部CT”对应上腹部）
+    以及跨部位辨析由 LLM 语义判断负责；程序仅守住“非空模态/不跨 CT↔MRI/不拿非目标
+    检查充数/无模态分项句须与模态锚点同文书同字段且中间无异模态插入”的确定性硬边界。
     """
     if _has_explicit_event_identifier(event, order_position, clauses):
         return True
@@ -608,25 +626,46 @@ def _has_explicit_order_description(
     name = _normalized_name(order.get("order_name"))
     if name and any(name in _normalized_name(clause.text) for clause in clauses):
         return True
-    key = _exam_key(order)
-    if key is None:
-        return False
-    modality, site = key
-    # 部位须紧接模态（可夹扫描方式词，或以顿号、斜杠等并列其他部位），模态在前在后均可；
-    # 标点（冒号、句号等）隔开时不成立，“左膝CT：胸部另见…”不能证明胸部CT。
-    # “上腹部”在病程中常写作“上腹”，并列时也会共用“腹部”后缀（“盆腔腹部”）。
-    base = site[:-1] if site.endswith("部") and len(site) > 1 else site
-    site_pattern = ("(?:头颅|颅脑)" if site == "颅脑" else re.escape(base)) + "(?:腹?部)?"
-    modality_pattern = "(?:" + "|".join(re.escape(token) for token in _MODALITY_TOKENS[modality]) + ")"
-    pattern = re.compile(
-        site_pattern + "(?:" + _SITE_SEPARATOR + _OTHER_SITE + ")*" + _SCAN_WORDS + modality_pattern
-        + "|" + modality_pattern + _SCAN_WORDS + "(?:" + _OTHER_SITE + _SITE_SEPARATOR + ")*" + site_pattern
+    modality = _order_modality(
+        _normalized_name(_PARENTHETICAL.sub("", unicodedata.normalize("NFKC", str(order.get("order_name") or ""))))
     )
-    return any(pattern.search(_compact_text(clause.text)) for clause in clauses)
+    if not modality:
+        return False
+    # 任一引用分句显式指向非目标检查（如彩超）且不含目标模态，不得放行。
+    if any(
+        _EXPLICIT_NON_TARGET_EXAM_PATTERN.search(c.text) and modality not in _text_modalities(c.text)
+        for c in clauses
+    ):
+        return False
+    anchors = tuple(c for c in clauses if modality in _text_modalities(c.text))
+    if not anchors:
+        return False
+    # 若某条引用分句本身不含目标模态（如合并报告的分项句），须与同组模态锚点同文书、同字段，
+    # 且两句之间不得插入其他影像模态或非目标检查。
+    unanchored = tuple(c for c in clauses if c not in anchors)
+    if unanchored:
+        anchor = anchors[0]
+        if any(c.document_ref != anchor.document_ref or c.field_path != anchor.field_path for c in unanchored):
+            return False
+        if any(bool(_text_modalities(c.text) - {modality}) for c in unanchored):
+            return False
+        if all_clauses and anchor in all_clauses and all(c in all_clauses for c in unanchored):
+            start = all_clauses.index(anchor)
+            end = max(all_clauses.index(c) for c in unanchored)
+            if end > start:
+                span = all_clauses[start:end + 1]
+                if any(
+                    c.document_ref != anchor.document_ref or c.field_path != anchor.field_path
+                    or _EXPLICIT_NON_TARGET_EXAM_PATTERN.search(c.text)
+                    or (c != anchor and bool(_text_modalities(c.text) - {modality}))
+                    for c in span
+                ):
+                    return False
+    return True
 
 
 def _compact_text(value: Any) -> str:
-    """保留标点的归一化文本：标点用于判断部位与模态是否属于同一检查表述。"""
+    """保留标点的归一化文本：用于模态边界与分句定位检查。"""
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
 
 
@@ -634,41 +673,47 @@ def _combined_report_citations(
     review: CtReviewInput, position: int, order_position: int, clauses: tuple[CourseClause, ...],
     siblings: list[tuple[str, tuple[CourseClause, ...]]],
 ) -> tuple[CourseClause, ...]:
-    """同一份组合报告可只在首句列模态。仅接纳同文书、连续且逐句有引用的分项。"""
+    """同一份合并报告可只在首句写模态；程序只守同文书、同字段、无其他模态插入与日期硬边界。"""
     event = review.events[position - 1]
-    key = _exam_key(_event_orders(event)[order_position - 1])
+    order = _event_orders(event)[order_position - 1]
+    modality = _order_modality(
+        _normalized_name(_PARENTHETICAL.sub("", unicodedata.normalize("NFKC", str(order.get("order_name") or ""))))
+    )
     if (
         not (review.complete or review.review_observed_events)
         or not event.association_resolved or not event.formal_report_present or len(event.orders) < 2
-        or not key or len(key[1]) < 2 or not _unique_temporal_anchor(review, position, order_position, clauses)
-        or not any(key[1] in _compact_text(c.text) for c in clauses)
+        or not modality or not clauses
+        or any(_EXPLICIT_NON_TARGET_EXAM_PATTERN.search(c.text) for c in clauses)
+        or any(bool(_text_modalities(c.text) - {modality}) for c in clauses)
     ):
         return ()
-    # 不补引模型未选的中间句，不跨字段、文书或另一项检查。
     for issue, group in siblings:
-        if issue != "order_course_consistent" or set(group).isdisjoint(clauses):
+        if issue != "order_course_consistent":
             continue
-        cited = set(group).union(clauses)
         for anchor in group:
-            if _order_modality(_compact_text(anchor.text)) != key[0]:
+            if modality not in _text_modalities(anchor.text):
+                continue
+            if any(c.document_ref != anchor.document_ref or c.field_path != anchor.field_path for c in clauses):
                 continue
             start = review.clauses.index(anchor)
             end = max(review.clauses.index(c) for c in clauses)
+            if end <= start or (end - start) > 24:
+                continue
             span = review.clauses[start:end + 1]
-            if not (2 <= len(span) <= 8 and set(clauses).issubset(span) and cited.issuperset(span)):
-                continue
-            if not any(c != anchor and key[1] in _compact_text(c.text) for c in clauses):
-                continue
+            # 中间段不得跨文书/字段，也不得插入非目标检查或另一影像模态（如 MRI）。
             if any(
                 c.document_ref != anchor.document_ref or c.field_path != anchor.field_path
                 or _EXPLICIT_NON_TARGET_EXAM_PATTERN.search(c.text)
-                or (c != anchor and any(
-                    token in _compact_text(c.text) for tokens in _MODALITY_TOKENS.values() for token in tokens
-                ))
+                or (c != anchor and bool(_text_modalities(c.text) - {modality}))
                 for c in span
             ):
                 continue
-            return span
+            combined = tuple(dict.fromkeys((anchor, *clauses)))
+            if len(combined) > 8:
+                continue
+            if not _unique_temporal_anchor(review, position, order_position, combined):
+                continue
+            return combined
     return ()
 
 
@@ -685,14 +730,14 @@ def _aggregate_status(findings: tuple[HandbookFinding, ...], complete: bool) -> 
 def _unique_temporal_anchor(
     review: CtReviewInput, position: int, order_position: int, clauses: tuple[CourseClause, ...],
 ) -> bool:
-    """重复同名事件须有目标标识，或明确日期与唯一实际检查日期相符。"""
+    """重复同名事件须有目标标识，或明确日期与唯一实际检查/报告日期相符。"""
     event = review.events[position - 1]
     if _has_explicit_event_identifier(event, order_position, clauses):
         return True
     order = _event_orders(event)[order_position - 1]
     name = _normalized_name(order.get("order_name"))
     key = _exam_key(order)
-    # 同名或同模态同部位的其他已执行事件都可能被同一段病程描述；
+    # 同名或同模态同部位的其他事件都可能被同一段病程描述；
     # 只有本住院内唯一时，模型给出的归属才可直接接纳。
     candidates = [candidate for candidate in review.events if not candidate.excluded
                   and any(_normalized_name(other.get("order_name"))
@@ -706,7 +751,7 @@ def _unique_temporal_anchor(
 
     def day(value: Any):
         try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
             if parsed.tzinfo is not None:
                 parsed = parsed.astimezone(timezone(timedelta(hours=8)))
             return parsed.date()
@@ -714,72 +759,101 @@ def _unique_temporal_anchor(
             return None
 
     def event_days(candidate: HandbookEvent):
-        return {parsed for _, row in candidate.rows
-                for key in ("exam_time", "exam_datetime", "performed_datetime")
-                if (parsed := day(row.get(key))) is not None}
+        performed = {parsed for _, row in candidate.rows
+                     for field in ("exam_time", "exam_datetime", "performed_datetime")
+                     if (parsed := day(row.get(field))) is not None}
+        if performed:
+            return performed
+        if candidate.formal_report_present:
+            return {parsed for _, row in candidate.reports
+                    for field in ("report_time", "report_datetime")
+                    if (parsed := day(row.get(field))) is not None}
+        return set()
+
+    def candidate_conflict_days(candidate: HandbookEvent):
+        days = event_days(candidate)
+        if days:
+            return days
+        # 无正式报告的未确认医嘱按其开立/执行日期判断是否与目标报告同日冲突，
+        # 不因未执行医嘱缺少报告时间而一并阻塞其他日期的正式报告。
+        if not candidate.formal_report_present:
+            return {parsed for row in _event_orders(candidate)
+                    for field in ("carried_datetime", "prescribed_datetime", "order_time")
+                    if (parsed := day(row.get(field))) is not None}
+        return set()
 
     dates = event_days(event)
     if len(dates) != 1:
         return False
     target = next(iter(dates))
-    # 同日重复或其他候选缺少实际时间时，日期不能证明唯一归属。
-    if any(candidate is not event and
-           (not event_days(candidate) or target in event_days(candidate)) for candidate in candidates):
+    # 同日重复或其他候选缺少任何日期时，日期不能证明唯一归属。
+    if any(
+        candidate is not event
+        and (not candidate_conflict_days(candidate) or target in candidate_conflict_days(candidate))
+        for candidate in candidates
+    ):
         return False
-    # 日期只是候选坐标。必须能在同一动作片段内确认实际实施；模型把计划、
-    # 报告发布或结果补录分配给检查事件时，不能用相邻日期建立合规归属。
-    date_pattern = r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?"
-    anchor_pattern = rf"(?:{date_pattern})(?:(?:和|及|、)(?:{date_pattern}))*|今日|今天|昨日|昨天"
-    performed_before_name = r"已完成|完成|已行|行|进行了|进行|已复查|已检查"
-    performed_after_name = (
-        r"(?:已|已经)?(?:完成|检查完成|扫描完成|复查完成)|"
-        r"(?:已|已经)(?:执行|实施|检查)"
+    # 重复同名事件仅由程序做确定性日期归属校验（0 中文动作/行政词表）；
+    # 区分计划/复述/行政审核等自然语言语义交由 LLM 判断。
+    full_date_pattern = r"\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?"
+    short_date_pattern = r"(?<!\d)\d{1,2}月\d{1,2}[日号]?"
+    anchor_pattern = (
+        rf"(?:{full_date_pattern})(?:(?:和|及|、)(?:{full_date_pattern}))*"
+        rf"|{short_date_pattern}|今日|今天|当日|当天|昨日|昨天"
     )
-    pending_or_recalled = re.compile(
-        r"拟|计划|预定|预约|预计|安排|方案|决定|若|如果|假如|尚未|尚待|"
-        r"未行|未做|未执行|未实施|未完成|没有完成|待查|待行|"
-        r"建议|考虑|回顾|既往|复述|转录|补录|报告审核|报告发布"
+    modality = _order_modality(
+        _normalized_name(_PARENTHETICAL.sub("", unicodedata.normalize("NFKC", str(order.get("order_name") or ""))))
     )
-    document_action = re.compile(r"报告|结果|影像|读片|阅片|审核|发布|录入|补录|转录")
+
+    def _anchor_matches_target(anchor: str, written: date | None) -> bool:
+        explicit = {
+            day(f"{year}-{int(month):02d}-{int(d):02d}")
+            for year, month, d in re.findall(r"(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?", anchor)
+        }
+        if target in explicit:
+            return True
+        if written is not None:
+            for month, d in re.findall(r"(?<!\d)(\d{1,2})月(\d{1,2})[日号]?", anchor):
+                m_val, d_val = int(month), int(d)
+                year = written.year - 1 if written.month == 1 and m_val == 12 else written.year
+                if day(f"{year}-{m_val:02d}-{d_val:02d}") == target:
+                    return True
+            if (anchor in {"今日", "今天", "当日", "当天"} and written == target) or (
+                anchor in {"昨日", "昨天"} and written - timedelta(days=1) == target
+            ):
+                return True
+        return False
+
+    any_explicit_date = re.compile(rf"{full_date_pattern}|{short_date_pattern}|昨日|昨天")
     for clause in clauses:
         text = unicodedata.normalize("NFKC", clause.text).casefold()
+        written = day(clause.record_time)
         for match in re.finditer(anchor_pattern, text):
-            # 新日期也不能解除前文的计划/假设限定；仅新句重置限定作用域。
-            before_date = re.split(r"[。；;！？\n]", text[:match.start()])[-1]
-            if pending_or_recalled.search(before_date):
+            if not _anchor_matches_target(match.group(), written):
                 continue
-            tail = text[match.end():]
-            action = re.match(
-                r"\s*(?:(?:分别|均)\s*)?(?P<before>(?:" + performed_before_name
-                + r")?)\s*" + re.escape(name), tail,
-            )
-            if action is None:
-                continue
-            after_name = re.split(r"[，,。；;！？\n]", tail[action.end():], maxsplit=1)[0].strip()
-            if document_action.search(after_name) or pending_or_recalled.search(after_name):
-                continue
-            postfix = re.match(performed_after_name, after_name) if not action.group("before") else None
-            if not action.group("before") and postfix is None:
-                continue
-            continuation = after_name[postfix.end():] if postfix else after_name
-            # 只接纳检查动作及受控的后续观察；“完成率统计”“完成设备维护”
-            # 不是患者检查已实施的证据，不能因谓词前缀相同而通过。
-            if continuation and not (
-                continuation in {"检查", "检查完成"}
-                or re.match(r"^(?:后|示|提示|见|发现|显示|并|且)", continuation)
-            ):
-                continue
-            anchor = match.group()
-            explicit = {day(f"{year}-{int(month):02d}-{int(date):02d}")
-                        for year, month, date in re.findall(
-                            r"(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?", anchor)}
-            if target in explicit:
+            # 取日期锚点后的同一子句片段，并在遇到下一个显式日期前截断，
+            # 防止把前一句记录日（如“2026-09-03记录，2026-09-01胸部CT…”）错绑给另一天检查。
+            clause_tail = re.split(r"[，,。；;！？\n]", text[match.end():], maxsplit=1)[0]
+            next_date = any_explicit_date.search(clause_tail)
+            segment = clause_tail[:next_date.start()] if next_date is not None else clause_tail
+            if (name and name in _normalized_name(segment)) or (modality and modality in _text_modalities(segment)):
                 return True
+
+    # 严格受控的检查当日病程回退：仅当分句未写任何显式日期/昨日词、
+    # 所属病程记录日精确等于检查/报告日，且前后 1 天内无其他同类候选事件时放行。
+    if all(
+        not any(abs((d - target).days) <= 1 for d in candidate_conflict_days(candidate))
+        for candidate in candidates
+        if candidate is not event
+    ):
+        for clause in clauses:
             written = day(clause.record_time)
-            if written is not None and (
-                (anchor in {"今日", "今天"} and written == target)
-                or (anchor in {"昨日", "昨天"} and written - timedelta(days=1) == target)
-            ):
+            if written != target:
+                continue
+            text = unicodedata.normalize("NFKC", clause.text).casefold()
+            if any_explicit_date.search(text):
+                continue
+            if _has_compatible_exam_modality(event, order_position, (clause,)):
                 return True
     return False
 
@@ -856,7 +930,9 @@ def evaluate_ct_review(
             event = review.events[position - 1]
             issue = {
                 "consistent_description": (
-                    "order_course_consistent" if _has_explicit_order_description(event, order_position, clauses)
+                    "order_course_consistent" if _has_compatible_exam_modality(
+                        event, order_position, clauses, all_clauses=review.clauses,
+                    )
                     and _unique_temporal_anchor(review, position, order_position, clauses)
                     else "association_unresolved"
                 ),

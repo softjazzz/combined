@@ -16,12 +16,22 @@ _EVENT_TRIGGERS = {
     "LX0609-05-01-03": frozenset({"inpat_drug_order"}),
     "LX0609-08-02-02": frozenset({"discharge_record"}),
 }
+# CT/MRI 其余三条规则复用同一套已观察非目标检查触发集合，不加入 _EVENT_SCOPED_RULES，
+# 从而只放行基于非目标检查的 trigger_absent_complete，不改变缺失/缺陷的来源护栏。
+_OBSERVED_EXAM_TRIGGERS = {
+    "LX0609-06-01-02": _EXAMS,
+    "LX0609-06-01-04": _EXAMS,
+    "LX0609-06-01-05": _EXAMS,
+}
 # 事件时限与适用范围分开。新增“已看过非目标材料”不改变超时/缺失的判断依据。
 _EVENT_SCOPED_RULES = frozenset(_EVENT_TRIGGERS).union({"LX0609-01-01-01", "LX0609-01-02-01"})
 # 规则已经检查过本次医嘱或检验，且明确未命中目标。只读到就诊信息或空行不算。
 _NAMED_TRIGGERS = {
     "inpat_drug_order": ("generic_name", "brand_name"),
     "inpat_nondrug_order": ("order_name",),
+    "inpat_nondrug_order.exam_lab_order": ("order_name",),
+    "exam_master": ("exam_name", "item_name", "exam_item_name", "exam_type", "modality", "performed_dept", "description"),
+    "exam_item_report": ("item_name", "exam_name", "exam_item_name", "exam_type", "modality", "description", "impression", "record_content"),
     "labtest_master": ("labtest_subject",),
     "labtest_item_report": ("item_name",),
 }
@@ -37,7 +47,7 @@ _NAMED_TRIGGER_SOURCES = {
         "LX0609-06-03-02", "LX0609-06-03-03", "LX0609-06-03-04",
     )},
 }
-TRIGGER_SOURCES = {**_EVENT_TRIGGERS, **_NAMED_TRIGGER_SOURCES}
+TRIGGER_SOURCES = {**_EVENT_TRIGGERS, **_OBSERVED_EXAM_TRIGGERS, **_NAMED_TRIGGER_SOURCES}
 
 
 def _identifiable_rows(key, rows) -> bool:
@@ -57,6 +67,21 @@ def _identifiable_rows(key, rows) -> bool:
 
 def trigger_rows_identifiable(rule_id: str, materials, selected) -> bool:
     """只收窄已见材料的适用性。未命名的条目可能就是目标事件，不能放行。"""
+    if rule_id in _OBSERVED_EXAM_TRIGGERS:
+        sources = _OBSERVED_EXAM_TRIGGERS[rule_id]
+        if materials is None:
+            return False
+        checked = False
+        for item in selected:
+            if item.source_key not in sources or not item.record_count:
+                continue
+            if not materials.has_source(item.source_key):
+                return False
+            rows = materials.rows(item.source_key)
+            if len(rows) != item.record_count or not _identifiable_rows(item.source_key, rows):
+                return False
+            checked = True
+        return checked
     sources = _NAMED_TRIGGER_SOURCES.get(rule_id)
     if not sources:
         return True
