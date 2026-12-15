@@ -906,15 +906,33 @@ async def _execute_extended_document_group(
         death_state = "absent"
     # 只看普通出院的正向凭据。死亡讨论可阻止错误排除，但不能充当死亡记录或死亡时刻。
     death_rules = {"LX0609-09-02-01", "LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09"}
-    ordinary_refs = ()
+    ordinary_refs: tuple[str, ...] = ()
+    death_fallback_outcome = None
     if (
         material_review_active() and death_rules.intersection(selected)
         and death_state == "absent" and not discussion_rows
         and not (death_error or discussion_error or registration_error or discharge_error)
     ):
-        from .affirmative_applicability_evidence import ordinary_discharge_refs
+        from .affirmative_applicability_evidence import inspect_ordinary_discharge_refs
 
-        ordinary_refs = ordinary_discharge_refs(evidence_snapshot, evidence_materials)
+        ordinary_check = inspect_ordinary_discharge_refs(evidence_snapshot, evidence_materials)
+        if ordinary_check.refs and not ordinary_check.needs_alive_semantics:
+            ordinary_refs = ordinary_check.refs
+        elif (
+            ordinary_check.refs
+            and ordinary_check.needs_alive_semantics
+            and ordinary_check.discharge_row is not None
+        ):
+            from .extended_document.death_fallback_semantics import (
+                verify_ordinary_alive_discharge_semantics,
+            )
+
+            death_fallback_outcome = await verify_ordinary_alive_discharge_semantics(
+                discharge_row=ordinary_check.discharge_row,
+                llm_client=llm_client,
+            )
+            if death_fallback_outcome.verified:
+                ordinary_refs = ordinary_check.refs
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
     pending_results: list[Mapping[str, Any]] = []
@@ -1545,7 +1563,11 @@ async def _execute_extended_document_group(
             if rule_id in death_rules and ordinary_refs:
                 decisions.append(_decision(
                     rule_id=rule_id, snapshot=evidence_snapshot,
-                    source_keys=("inpat_registration", "admission_record", "discharge_record"),
+                    source_keys=(
+                        ("inpat_registration", "admission_record", "discharge_record")
+                        if registration_rows
+                        else ("admission_record", "discharge_record")
+                    ),
                     final_state="not_applicable", reason_code="trigger_absent_complete",
                     document_refs=ordinary_refs, exact_document_refs=True, affirmative_applicability=True,
                 ))
@@ -2131,6 +2153,7 @@ async def _execute_extended_document_group(
         llm_call_count=sum(
             item.llm_call_count
             for item in (
+                death_fallback_outcome,
                 critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
@@ -2148,6 +2171,7 @@ async def _execute_extended_document_group(
         prompt_tokens=sum(
             item.prompt_tokens
             for item in (
+                death_fallback_outcome,
                 critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
@@ -2165,6 +2189,7 @@ async def _execute_extended_document_group(
         completion_tokens=sum(
             item.completion_tokens
             for item in (
+                death_fallback_outcome,
                 critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
@@ -2182,6 +2207,7 @@ async def _execute_extended_document_group(
         total_tokens=sum(
             item.total_tokens
             for item in (
+                death_fallback_outcome,
                 critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
@@ -2199,6 +2225,7 @@ async def _execute_extended_document_group(
         api_time=sum(
             item.api_time
             for item in (
+                death_fallback_outcome,
                 critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,

@@ -436,56 +436,99 @@ def _registration_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
     return False
 
 
-def ordinary_discharge_refs(
+@dataclass(frozen=True)
+class OrdinaryDischargeRefCheck:
+    refs: tuple[str, ...]
+    needs_alive_semantics: bool = False
+    discharge_row: Mapping[str, Any] | None = None
+
+
+def inspect_ordinary_discharge_refs(
     snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
-) -> tuple[str, ...]:
-    """仅认可同次住院、时间一致的普通出院终末文书。空死亡表或登记状态本身不能替代文书。"""
+) -> OrdinaryDischargeRefCheck:
+    """校验同次住院、时间一致的普通出院终末文书，并区分快路径与需语义核验的死亡字样。
+
+    空死亡表或登记状态本身不能替代文书；仅在客户提交副本的登记表为完整空表且无读取错误时，
+    允许以同次住院有效入院记录与出院记录构成正向普通出院证据。
+    """
     from .extended_document.discharge_documentation import discharge_narrative_issue
 
+    empty = OrdinaryDischargeRefCheck(())
     try:
         registrations = materials.document_rows("inpat_registration", snapshot=snapshot)
         discharges = materials.document_rows("discharge_record", snapshot=snapshot)
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-        return ()
-    if len(registrations) != 1 or len(discharges) != 1:
-        return ()
-    reg_ref, reg = registrations[0]
+        return empty
+    if len(registrations) > 1 or len(discharges) != 1:
+        return empty
+
+    if len(registrations) == 1:
+        reg_ref: str | None = registrations[0][0]
+        reg: Mapping[str, Any] = registrations[0][1]
+    else:
+        observations = getattr(snapshot, "observations", None)
+        if observations is not None:
+            reg_obs = next(
+                (obs for obs in observations if obs.source_key == "inpat_registration"),
+                None,
+            )
+            if reg_obs is not None and (
+                reg_obs.query_state is not QueryStatus.EMPTY
+                or reg_obs.completeness is not SourceCompleteness.COMPLETE
+            ):
+                return empty
+        reg_scope = (
+            materials.scope("inpat_registration")
+            if hasattr(materials, "scope")
+            else None
+        )
+        if reg_scope is not None and reg_scope.get("status") in {
+            "table_missing",
+            "columns_missing",
+        }:
+            return empty
+        reg_ref = None
+        reg = {}
+
     doc_ref, doc = discharges[0]
     if (
-        affirmative_row_validity_issue(reg, source_key="inpat_registration")
+        (reg_ref is not None and affirmative_row_validity_issue(reg, source_key="inpat_registration"))
         or affirmative_row_validity_issue(doc, source_key="discharge_record")
         or discharge_narrative_issue((doc,))
         or _clean(doc.get("document_title")) not in {"出院记录", "出院小结"}
         or not _clean(doc.get("discharge_condition"))
         or is_empty_template_discharge_order(doc.get("discharge_order"))
+        or _is_explicit_death_outcome(_clean(doc.get("discharge_condition")))
+        or _is_explicit_death_outcome(_clean(doc.get("condition_transform")))
         or any(_clean(reg.get(key)) for key in ("death_datetime", "death_time"))
         or any(_is_explicit_death_outcome(_clean(reg.get(key))) for key in ("patient_status", "discharge_type", "discharge_status"))
-        or any(marker in _clean(doc.get(key)) for key in ("discharge_condition", "discharge_order", "record_content")
-               for marker in ("死亡", "病故", "去世"))
     ):
-        return ()
+        return empty
+
     admission = parse_authoritative_datetime(reg.get("admission_datetime") or reg.get("admission_time"))
     end = parse_authoritative_datetime(reg.get("discharge_datetime") or reg.get("discharge_time"))
     documented = parse_authoritative_datetime(doc.get("discharge_time") or doc.get("discharge_datetime"))
     frozen = parse_authoritative_datetime(snapshot.created_at)
-    # 客户验证副本可能仅登记性别年龄。改用同次住院的原始入院/出院文书，
+    # 客户验证副本可能仅登记性别年龄，或缺少登记表行。改用同次住院的原始入院/出院文书，
     # 保留登记中的任何冲突或不可解析时间，不以正文关键词推算时间。
-    extra_refs = ()
+    extra_refs: tuple[str, ...] = ()
     if documented and not any(_clean(reg.get(k)) for k in (
         "admission_datetime", "admission_time", "discharge_datetime", "discharge_time",
     )):
         from ..material_review import submitted_sample_has_sources
         if not submitted_sample_has_sources("admission_record", "discharge_record", "inpat_registration"):
-            return ()
+            return empty
+        if reg_ref is None and not _clean(doc.get("document_id")):
+            return empty
         try:
             admissions = materials.document_rows("admission_record", snapshot=snapshot)
         except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-            return ()
+            return empty
         if len(admissions) != 1:
-            return ()
+            return empty
         ref, row = admissions[0]
         if not _clean(row.get("document_id")) or affirmative_row_validity_issue(row, source_key="admission_record"):
-            return ()
+            return empty
         admission = parse_authoritative_datetime(row.get("admission_datetime") or row.get("admission_time"))
         if not admission or not frozen or any(
             _clean(source.get(key)) and parse_authoritative_datetime(source[key]) != expected
@@ -494,15 +537,34 @@ def ordinary_discharge_refs(
                 (doc, ("discharge_datetime", "discharge_time"), documented),
             ) for key in keys
         ):
-            return ()
+            return empty
         end = documented
         extra_refs = (ref,)
     if not admission or not end or end < admission or documented != end or (frozen and end > frozen):
-        return ()
+        return empty
     for key, expected in (("admission_date", admission), ("discharge_date", end)):
         if _clean(doc.get(key)) and parse_authoritative_date(doc[key]) != expected.date():
-            return ()
-    return reg_ref, doc_ref, *extra_refs
+            return empty
+
+    refs = (reg_ref, doc_ref, *extra_refs) if reg_ref is not None else (doc_ref, *extra_refs)
+    has_death_mention = any(
+        marker in _clean(doc.get(key))
+        for key in ("discharge_condition", "discharge_order", "record_content")
+        for marker in ("死亡", "病故", "去世")
+    )
+    return OrdinaryDischargeRefCheck(
+        refs=refs,
+        needs_alive_semantics=has_death_mention,
+        discharge_row=doc,
+    )
+
+
+def ordinary_discharge_refs(
+    snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
+) -> tuple[str, ...]:
+    """仅认可同次住院、时间一致的普通出院终末文书。空死亡表或登记状态本身不能替代文书。"""
+    check = inspect_ordinary_discharge_refs(snapshot, materials)
+    return check.refs if check.refs and not check.needs_alive_semantics else ()
 
 
 def evaluate_affirmative_death_exclusion(
