@@ -534,3 +534,412 @@ async def test_oncology_plan_read_plan_skips_enum_when_sentences_exceed_bound():
     await oncology_plan_facts.read_plan(_StrictClient(), many_sentences)
     quote_schema = captured["kwargs"]["response_format"]["json_schema"]["schema"]["properties"]["quote"]
     assert quote_schema == {"type": "string"}
+
+
+# ---------------------------------------------------------------------------
+# 7) 08-01-02 逐药 route 跨分号/跨药物借用硬边界（保留口服剂型院方口径）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_08_01_02_route_hard_boundary_rejects_cross_semicolon_and_drug_name_borrowing():
+    from app.services.luxian_0609.extended_document.discharge_medication_extraction import (
+        SCHEMA_VERSION,
+        extract_discharge_medications,
+    )
+
+    # 反例1：非口服注射剂缺给药途径，模型违规跨分号借用第2药的“服用”
+    text = "出院带药：注射用合成药甲 每次0.5g 一天2次；合成药乙片 每次1片 一天3次 餐前半小时服用。"
+    borrowed_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "state": "medications_present",
+        "items": [
+            {
+                "drug_name": {"state": "present", "quote": "注射用合成药甲"},
+                "dose": {"judgement": "complete", "quote": "每次0.5g", "evidence_quote": "注射用合成药甲 每次0.5g"},
+                "route": {"state": "present", "quote": "服用"},
+                "medication_time": {"state": "present", "quote": "一天2次"},
+            },
+            {
+                "drug_name": {"state": "present", "quote": "合成药乙片"},
+                "dose": {"judgement": "complete", "quote": "每次1片", "evidence_quote": "合成药乙片 每次1片"},
+                "route": {"state": "present", "quote": "餐前半小时服用"},
+                "medication_time": {"state": "present", "quote": "一天3次"},
+            },
+        ],
+    }
+    fixed_payload = {
+        **borrowed_payload,
+        "items": [
+            {**borrowed_payload["items"][0], "route": {"state": "missing", "quote": None}},
+            borrowed_payload["items"][1],
+        ],
+    }
+
+    # 持续借用时必须降级为 unverified，绝不能放行 present
+    stuck = await extract_discharge_medications(text, _StaticLLMClient(_openai_json(borrowed_payload)))
+    assert stuck.state == "unknown"
+    assert stuck.medications[0]["route"] is None
+    assert stuck.field_assertions[0]["route"] == "uncertain"
+    assert stuck.pending_reasons[0]["route"] == "unverified"
+    assert stuck.field_assertions[1]["route"] == "present"
+
+    # 补核修正为 missing 后恢复 ready 且第1药 route=missing
+    recovered = await extract_discharge_medications(
+        text, _StaticLLMClient([_openai_json(borrowed_payload), _openai_json(fixed_payload)])
+    )
+    assert recovered.state == "ready"
+    assert recovered.medications[0]["route"] is None
+    assert recovered.field_assertions[0]["route"] == "missing"
+    assert recovered.medications[1]["route"] == "餐前半小时服用"
+
+    # 反例2：从药名“合成口服液”内部截取“口服”作为显式给药途径，单药和多药均须拦截
+    liquid_text = "出院带药：合成口服液 每天两次，每次一支。"
+    liquid_borrowed = {
+        "schema_version": SCHEMA_VERSION,
+        "state": "medications_present",
+        "items": [
+            {
+                "drug_name": {"state": "present", "quote": "合成口服液"},
+                "dose": {"judgement": "complete", "quote": "每次一支", "evidence_quote": "合成口服液 每天两次，每次一支"},
+                "route": {"state": "present", "quote": "口服"},
+                "medication_time": {"state": "present", "quote": "每天两次"},
+            }
+        ],
+    }
+    liquid_res = await extract_discharge_medications(liquid_text, _StaticLLMClient(_openai_json(liquid_borrowed)))
+    assert liquid_res.state == "unknown"
+    assert liquid_res.medications[0]["route"] is None
+    assert liquid_res.pending_reasons[0]["route"] == "unverified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "dose_a_ev", "dose_b", "dose_b_ev", "route_a", "route_b"),
+    [
+        (
+            "院外口服带药：合成药甲 每次1片 一天1次；合成药乙 每次2粒 一天2次。",
+            "合成药甲 每次1片",
+            "每次2粒",
+            "合成药乙 每次2粒",
+            "口服",
+            "口服",
+        ),
+        (
+            "出院带药：合成药甲和合成药乙均口服，每种每次1片，每日1次。",
+            "合成药甲和合成药乙均口服，每种每次1片",
+            "每次1片",
+            "合成药甲和合成药乙均口服，每种每次1片",
+            "口服",
+            "口服",
+        ),
+        (
+            "出院带药：合成药甲 每次1片 一天1次；合成药乙 每次2粒 一天2次；以上药物均口服。",
+            "合成药甲 每次1片",
+            "每次2粒",
+            "合成药乙 每次2粒",
+            "口服",
+            "口服",
+        ),
+    ],
+)
+async def test_08_01_02_route_hard_boundary_allows_explicit_group_routes(
+    text, dose_a_ev, dose_b, dose_b_ev, route_a, route_b
+):
+    from app.services.luxian_0609.extended_document.discharge_medication_extraction import (
+        SCHEMA_VERSION,
+        extract_discharge_medications,
+    )
+
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "state": "medications_present",
+        "items": [
+            {
+                "drug_name": {"state": "present", "quote": "合成药甲"},
+                "dose": {"judgement": "complete", "quote": "每次1片", "evidence_quote": dose_a_ev},
+                "route": {"state": "present", "quote": route_a},
+                "medication_time": {"state": "present", "quote": "一天1次" if "一天1次" in text else "每日1次"},
+            },
+            {
+                "drug_name": {"state": "present", "quote": "合成药乙"},
+                "dose": {"judgement": "complete", "quote": dose_b, "evidence_quote": dose_b_ev},
+                "route": {"state": "present", "quote": route_b},
+                "medication_time": {"state": "present", "quote": "一天2次" if "一天2次" in text else "每日1次"},
+            },
+        ],
+    }
+    res = await extract_discharge_medications(text, _StaticLLMClient(_openai_json(payload)))
+    assert res.state == "ready"
+    assert res.field_assertions[0]["route"] == "present"
+    assert res.field_assertions[1]["route"] == "present"
+
+
+# ---------------------------------------------------------------------------
+# 8) 08-01-02 无出院带药双重硬边界：药嘱同步截断 + 出院前窗查房交叉核验
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_08_01_02_no_med_fallback_blocks_when_order_sync_truncated(monkeypatch):
+    import app.services.luxian_0609.extended_document.discharge_family as df_mod
+
+    monkeypatch.setattr(df_mod, "submitted_sample_has_sources", lambda *sources: True)
+    rows = {
+        "inpat_registration": [{"admission_datetime": "2026-09-08 15:00:00", "discharge_datetime": "2026-09-21 08:40:00"}],
+        "discharge_record": [
+            {
+                "document_id": "DIS-TRUNC",
+                "discharge_datetime": "2026-09-21 08:40:00",
+                "record_content": TEXT,
+                "discharge_order": "1.低盐低脂饮食，多饮水；2.术后1月返院取管，门诊随诊。",
+            }
+        ],
+        "inpat_prescription": [],
+        "inpat_prescription_item": [],
+        # 药嘱与非药医嘱均在 09-09 截断（早于出院 12 天），而 09-19/09-21 仍有正常查房记录
+        "inpat_drug_order": [
+            {"order_id": "DO-1", "generic_name": "合成抗菌药", "prescribed_datetime": "2026-09-09 16:40:00"}
+        ],
+        "inpat_nondrug_order": [
+            {"order_id": "NO-1", "order_name": "一级护理", "prescribed_datetime": "2026-09-09 16:38:00"}
+        ],
+        "senior_course_record": [
+            {
+                "document_id": "SR-1",
+                "record_time": "2026-09-19 09:50:00",
+                "document_title": "主治医师查房记录",
+                "record_content": "患者一般情况可，继续抗感染对症观察处理。",
+            }
+        ],
+    }
+    client = _StaticLLMClient(
+        _openai_json({"results": [{"doc_id": "D1", "status": "no_discharge_medication", "evidence_quote": "术后1月返院取管"}]})
+    )
+    finals, _, execution = await _eval_discharge_rules(("LX0609-08-01-02",), rows, client)
+    assert execution.llm_call_count == 0
+    assert finals["LX0609-08-01-02"]["status"] == "data_gap"
+    assert finals["LX0609-08-01-02"]["reason_code"] == "source_readiness_unproven"
+
+
+@pytest.mark.asyncio
+async def test_08_01_02_no_med_fallback_passes_predischarge_courses_and_blocks_contradiction(monkeypatch):
+    import app.services.luxian_0609.extended_document.discharge_family as df_mod
+
+    monkeypatch.setattr(df_mod, "submitted_sample_has_sources", lambda *sources: True)
+    rows = {
+        "inpat_registration": [{"admission_datetime": "2026-09-08 15:00:00", "discharge_datetime": "2026-09-21 08:40:00"}],
+        "discharge_record": [
+            {
+                "document_id": "DIS-CONTRA",
+                "discharge_datetime": "2026-09-21 08:40:00",
+                "record_content": TEXT,
+                "discharge_order": "1.低盐低脂饮食，多饮水；2.术后1月返院取管，门诊随诊。",
+            }
+        ],
+        "inpat_prescription": [],
+        "inpat_prescription_item": [],
+        # 医嘱同步覆盖至出院日，但出院当日查房明示“今日可出院继续口服抗炎治疗”
+        "inpat_drug_order": [
+            {"order_id": "DO-1", "generic_name": "合成抗菌药", "prescribed_datetime": "2026-09-16 08:30:00"}
+        ],
+        "inpat_nondrug_order": [
+            {"order_id": "NO-1", "order_name": "今日出院", "prescribed_datetime": "2026-09-21 08:30:00"}
+        ],
+        "senior_course_record": [
+            {
+                "document_id": "SR-DIS",
+                "record_time": "2026-09-21 09:20:00",
+                "document_title": "主任医师查房记录",
+                "record_content": "昨日复查电解质已纠正，病情好转，今日可出院继续口服抗炎治疗。",
+            }
+        ],
+    }
+    client = _StaticLLMClient(
+        _openai_json({"results": [{"doc_id": "D1", "status": "medication_mentioned", "evidence_quote": "今日可出院继续口服抗炎治疗"}]})
+    )
+    finals, _, execution = await _eval_discharge_rules(("LX0609-08-01-02",), rows, client)
+    assert execution.llm_call_count == 1
+    assert "今日可出院继续口服抗炎治疗" in client.prompts[0]
+    assert finals["LX0609-08-01-02"]["status"] == "data_gap"
+    assert finals["LX0609-08-01-02"]["reason_code"] == "semantic_extraction_unresolved"
+
+
+@pytest.mark.asyncio
+async def test_08_01_02_no_med_fallback_keeps_not_applicable_when_nondrug_orders_synced_to_discharge(monkeypatch):
+    import app.services.luxian_0609.extended_document.discharge_family as df_mod
+
+    monkeypatch.setattr(df_mod, "submitted_sample_has_sources", lambda *sources: True)
+    rows = {
+        "inpat_registration": [{"admission_datetime": "2026-08-19 08:55:00", "discharge_datetime": "2026-09-14 09:38:00"}],
+        "discharge_record": [
+            {
+                "document_id": "DIS-CLEAN",
+                "discharge_datetime": "2026-09-14 09:38:00",
+                "record_content": TEXT,
+                "discharge_order": "1.胸外科门诊随访；2.伤口定期换药拆线；3.术后1月复查胸部CT。",
+            }
+        ],
+        "inpat_prescription": [],
+        "inpat_prescription_item": [],
+        # 正向对照：末次药嘱早于出院 5 天（病情平稳停药），但非药医嘱完整同步至出院当日且查房无出院带药
+        "inpat_drug_order": [
+            {"order_id": "DO-1", "generic_name": "合成护胃药", "prescribed_datetime": "2026-09-09 08:30:00"}
+        ],
+        "inpat_nondrug_order": [
+            {"order_id": "NO-1", "order_name": "今日出院", "prescribed_datetime": "2026-09-14 09:30:00"}
+        ],
+        "senior_course_record": [
+            {
+                "document_id": "SR-CLEAN",
+                "record_time": "2026-09-14 08:35:00",
+                "document_title": "主任医师查房记录",
+                "record_content": "术后恢复良好，顺利拔除胸管，可安排出院，门诊随访复查胸部CT。",
+            }
+        ],
+    }
+    client = _StaticLLMClient(
+        _openai_json({"results": [{"doc_id": "D1", "status": "no_discharge_medication", "evidence_quote": "伤口定期换药拆线"}]})
+    )
+    finals, decisions, execution = await _eval_discharge_rules(("LX0609-08-01-02",), rows, client)
+    assert execution.llm_call_count == 1
+    assert finals["LX0609-08-01-02"]["status"] == "not_applicable"
+    assert finals["LX0609-08-01-02"]["reason_code"] == "trigger_absent_complete"
+    assert decisions["LX0609-08-01-02"].affirmative_applicability is True
+
+
+# ---------------------------------------------------------------------------
+# 9) 08-01-04 肿瘤计划提示词防模板页脚假合规 + 终末出院诊断优先排除既往入院待诊
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_oncology_plan_prompt_excludes_template_footer_and_past_mdt():
+    from app.services.luxian_0609 import oncology_plan_facts
+
+    doc = {
+        "document_id": "D-ONC-FOOTER",
+        "document_status": "Save",
+        "discharge_order": "建议外院继续治疗。随访方式:电话;随访周期:其他;随访时间:2026年01月06日。",
+        "record_content": (
+            "入院情况：半年前经院内多学科讨论建议新辅助免疫联合化疗并已完成4周期。\n"
+            "出院诊断：食管恶性肿瘤。\n"
+            "出院医嘱：建议外院继续治疗。随访方式:电话;随访周期:其他;随访时间:2026年01月06日。"
+        ),
+    }
+    sentences = oncology_plan_facts.plan_sentences(doc)
+    client = _StaticLLMClient(
+        _openai_json(
+            {
+                "schema_version": oncology_plan_facts.VERSION,
+                "state": "not_documented",
+                "quote": "建议外院继续治疗。",
+            }
+        )
+    )
+    resp = await oncology_plan_facts.read_plan(client, sentences)
+    prompt = client.prompts[0]
+    assert "随访方式" in prompt and "通用页脚" in prompt
+    assert "建议外院继续治疗" in prompt
+    assert "既往多学科讨论" in prompt
+    assert oncology_plan_facts.plan_state(
+        resp["choices"][0]["message"]["content"], sentences, document=doc
+    ) == "not_documented"
+
+    # 全角/半角标点或正文带“出院医嘱：”前缀的同句引用也应识别为出院医嘱引用
+    fullwidth_doc = {
+        "document_id": "D-ONC-FW",
+        "document_status": "Save",
+        "discharge_order": "建议外院继续治疗。随访方式:电话;随访周期:其他;随访时间:2026年01月06日。",
+        "record_content": (
+            "出院诊断：食管恶性肿瘤。\n"
+            "出院医嘱：:建议外院继续治疗。随访方式：电话；随访周期：其他；随访时间：2026年01月06日。"
+        ),
+    }
+    fw_sentences = oncology_plan_facts.plan_sentences(fullwidth_doc)
+    fw_payload = json.dumps(
+        {
+            "schema_version": oncology_plan_facts.VERSION,
+            "state": "not_documented",
+            "quote": "随访方式：电话；随访周期：其他；随访时间：2026年01月06日。",
+        },
+        ensure_ascii=False,
+    )
+    assert oncology_plan_facts.plan_state(fw_payload, fw_sentences, document=fullwidth_doc) == "not_documented"
+    # 反例：引用非出院医嘱的无关句子仍必须退回 unknown
+    unrelated_payload = json.dumps(
+        {
+            "schema_version": oncology_plan_facts.VERSION,
+            "state": "not_documented",
+            "quote": "出院诊断：食管恶性肿瘤。",
+        },
+        ensure_ascii=False,
+    )
+    assert oncology_plan_facts.plan_state(unrelated_payload, fw_sentences, document=fullwidth_doc) == "unknown"
+
+
+def test_malignancy_discharged_stage_prefers_final_discharge_diagnosis_over_admission_workup():
+    rows = (
+        {
+            "document_id": "D-1",
+            "diagnosis_type": "入院诊断",
+            "diagnosis_name": "1.脑出血；2.左肺结节待诊；3.右侧颞骨骨瘤？",
+        },
+        {
+            "document_id": "D-1",
+            "diagnosis_type": "出院诊断",
+            "diagnosis_name": "1.脑出血；2.肺结节病；3.右侧颞骨良性肿瘤",
+        },
+    )
+    sources = malignancy_fact.build_stage_malignancy_sources(
+        visit_stage="discharged",
+        admission_state="empty",
+        admission_rows=(),
+        diagnosis_state="empty",
+        diagnosis_rows=(),
+        discharge_diagnosis_state="available",
+        discharge_diagnosis_rows=rows,
+        pathology_state="empty",
+        pathology_rows=(),
+    )
+    assert len(sources) == 1
+    assert sources[0].source_key == "discharge_record_diagnosis"
+    assert len(sources[0].rows) == 1
+    assert sources[0].rows[0]["diagnosis_type"] == "出院诊断"
+
+    # 反例1：出院诊断本身仍含未定性占位/肿瘤待排时，必须保留出院诊断进入不确定判定
+    uncertain_rows = (
+        {"document_id": "D-2", "diagnosis_type": "入院诊断", "diagnosis_name": "咯血待诊：肿瘤？"},
+        {"document_id": "D-2", "diagnosis_type": "出院诊断", "diagnosis_name": "肺占位性病变；咯血待诊：肿瘤？"},
+    )
+    uncertain_sources = malignancy_fact.build_stage_malignancy_sources(
+        visit_stage="discharged",
+        admission_state="empty",
+        admission_rows=(),
+        diagnosis_state="empty",
+        diagnosis_rows=(),
+        discharge_diagnosis_state="available",
+        discharge_diagnosis_rows=uncertain_rows,
+        pathology_state="empty",
+        pathology_rows=(),
+    )
+    assert len(uncertain_sources[0].rows) == 1
+    assert "肺占位性病变" in uncertain_sources[0].rows[0]["diagnosis_name"]
+
+    # 反例2：未标明 diagnosis_type 时完整保留全部诊断行，不得丢行
+    untyped_rows = (
+        {"document_id": "D-3", "diagnosis_name": "脑出血"},
+        {"document_id": "D-3", "diagnosis_name": "肺占位性病变"},
+    )
+    untyped_sources = malignancy_fact.build_stage_malignancy_sources(
+        visit_stage="discharged",
+        admission_state="empty",
+        admission_rows=(),
+        diagnosis_state="empty",
+        diagnosis_rows=(),
+        discharge_diagnosis_state="available",
+        discharge_diagnosis_rows=untyped_rows,
+        pathology_state="empty",
+        pathology_rows=(),
+    )
+    assert len(untyped_sources[0].rows) == 2

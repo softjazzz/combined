@@ -264,12 +264,14 @@ async def verify_discharge_order_no_medications(
     *,
     discharge_rows: Sequence[Mapping[str, Any]],
     llm_client: Any,
+    predischarge_course_rows: Sequence[Mapping[str, Any]] = (),
 ) -> FallbackSemanticOutcome:
     """兜底核验：当正式出院处方为空且出院医嘱未触发带药抽取时，确认出院医嘱确无出院带药。
 
     硬边界：
     - 每条出院记录的 discharge_order 均须返回 no_discharge_medication 且逐字引文命中原文；
-    - 只要任一条提及具体药物、服药/用药安排、外带处方指引或语义不确定，均严格 fail-closed（verified=False）。
+    - 只要任一条提及具体药物、服药/用药安排、外带处方指引，或出院前窗查房/病程明示出院后继续用药/带药，
+      或语义不确定，均严格 fail-closed（verified=False）。
     """
     if not discharge_rows or llm_client is None:
         return FallbackSemanticOutcome(False, "unresolved")
@@ -285,18 +287,52 @@ async def verify_discharge_order_no_medications(
         redacted = redact_luxian_0609_patient_privacy(order_text)[:MAX_TEXT_CHARS]
         items_payload.append({"doc_id": slot, "discharge_order": redacted})
 
+    course_payload: list[dict[str, str]] = []
+    for idx, row in enumerate(predischarge_course_rows[:4], 1):
+        content = _clean(row.get("record_content"))
+        if not content:
+            continue
+        course_payload.append(
+            {
+                "course_id": f"C{idx}",
+                "record_time": _clean(
+                    row.get("record_datetime") or row.get("record_time") or row.get("create_time")
+                ),
+                "document_title": _clean(row.get("document_title")),
+                "content": redact_luxian_0609_patient_privacy(content)[:800],
+            }
+        )
+
+    course_section = ""
+    course_rule = ""
+    if course_payload:
+        course_section = (
+            f"\n出院前窗查房/病程摘要（仅作交叉核对，用于识别是否存在出院后继续用药/带药安排）：\n"
+            f"{json.dumps(course_payload, ensure_ascii=False, indent=2)}\n"
+        )
+        course_rule = (
+            "交叉核对要求：请同时核对下方「出院前窗查房/病程摘要」。"
+            "住院期间在院内/ICU执行的用药治疗（如住院静滴抗菌药、抢救用药、补液护胃等）不属于出院带药，不得据此拒绝；"
+            "但若出院前查房或病程明确指示**出院后/院外继续用药或带药**（例如“今日可出院继续口服抗炎治疗”“出院继续口服某药”“带药回家继续服药”），"
+            "而出院医嘱未列明对应药物，则必须判定为 medication_mentioned（禁止放行 no_discharge_medication）！\n"
+        )
+
     doc_ids = [item["doc_id"] for item in items_payload]
     prompt = (
         "你是医院病历质控语义核对助手。本次住院的正式出院带药处方表为空。\n"
         "请核对下方出院记录的「出院医嘱（discharge_order）」，判断每份出院医嘱是否确实**不包含任何出院带药或具体/隐含用药安排**。\n"
+        f"{course_rule}"
         "判定标准：\n"
         "1. no_discharge_medication：出院医嘱仅包含非药物性指导或处置（如饮食、休息、切口换药、拆线、拔管/取管、"
-        "门诊随访、复查检查、转入上级医院、泛泛的“院外继续治疗”且未提及任何药物或服药，或明确拒绝/无出院带药）。\n"
+        "门诊随访、复查检查、转入上级医院、泛泛的“院外继续治疗”且未提及任何药物或服药，或明确拒绝/无出院带药），"
+        "且出院前窗查房/病程中也不存在“出院后继续用药/带药”的明确安排。\n"
         "2. medication_mentioned：出院医嘱中提及了任何具体药品名称、药物类别、继续服药/按原方案用药、外用药、出院带药、"
-        "或指引查看另附处方（如“详见出院处方”“另附处方”等）。\n"
+        "或指引查看另附处方（如“详见出院处方”“另附处方”等）；"
+        "或出院前窗查房/病程明确提及出院后继续口服/使用药物或带药回家。\n"
         "3. uncertain：内容残缺或无法判断是否涉及出院带药。\n"
         "若返回 no_discharge_medication，evidence_quote 必须是从该 doc_id 对应 discharge_order 中原样连续截取的原文片段。\n\n"
-        f"待核对出院医嘱：\n{json.dumps(items_payload, ensure_ascii=False, indent=2)}\n\n"
+        f"待核对出院医嘱：\n{json.dumps(items_payload, ensure_ascii=False, indent=2)}\n"
+        f"{course_section}\n"
         '请只返回严格 JSON：{"results": [{"doc_id": "D1", "status": "no_discharge_medication|medication_mentioned|uncertain", "evidence_quote": "原文连续片段或空"}]}'
     )
     response_format = {
