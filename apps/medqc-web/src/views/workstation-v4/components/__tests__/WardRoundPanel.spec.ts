@@ -1,0 +1,119 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import WardRoundPanel from '../WardRoundPanel.vue'
+import { buildRoundCopy } from '@/services/ward-round-service'
+import type { RoundBrief, RoundFact } from '@/services/ward-round-service'
+
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
+vi.mock('@/services/apiService', () => ({ apiClient: { get, post } }))
+
+const props = { visitId: 'V-1', patientId: 'P-1', instituteId: 'H-1' }
+const source = {
+  title: '报告',
+  time: '2026-04-03T07:00:00',
+  document_id: 'lab-1',
+  table: 'labtest_item_report',
+}
+const fact: RoundFact = {
+  kind: '检验',
+  text: '血红蛋白 98 g/L',
+  previous: '112',
+  delta: '-14',
+  unit: 'g/L',
+  sources: [source, { ...source, document_id: 'lab-0' }],
+}
+const data: RoundBrief = {
+  mode: 'live',
+  version: 'v1',
+  start: '2026-04-02T09:00:00',
+  end: '2026-04-03T08:00:00',
+  anchor: '主治查房',
+  day: 3,
+  round_times: ['2026-04-02T09:00:00'],
+  facts: [fact],
+  tasks: [{ kind: '上次交代', text: '复查血红蛋白', state: '关联待核实', sources: [source] }],
+  reminders: ['72 小时'],
+  gaps: ['未取得护理记录数据'],
+}
+const response = (value: unknown) => ({ data: { success: true, data: value } })
+
+describe('单病例查房', () => {
+  it('复制仅包含受限数值，不携带文书、姓名、编号、时间和原文', () => {
+    const text = buildRoundCopy({ ...data, facts: [fact, { ...fact, text: '合成甲号 1234 g/L' }] })
+    expect(text).toContain('血红蛋白 98 g/L')
+    expect(text).not.toMatch(/合成甲号|复查血红蛋白|lab-1|2026-04/)
+  })
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    get.mockResolvedValue(response(data))
+    post.mockResolvedValue(
+      response({ status: 'ready', questions: [{ question: '有无后续记录？', evidence: fact }] }),
+    )
+  })
+
+  it('无需手动生成；两种视角共用资料，前值独立定位', async () => {
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('变化 -14 g/L')
+    expect(wrap.text()).toContain('资料范围有限')
+    expect(wrap.text()).toContain('有无后续记录？')
+    expect(wrap.text()).toContain('关联待核实')
+    await wrap.findAll('.mq-segmented__item')[1].trigger('click')
+    expect(wrap.find('aside h3').text()).toContain('床旁待核实')
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][1]).toEqual({
+      institute_id: 'H-1',
+      patient_id: 'P-1',
+      window: 'round',
+      replay_at: '',
+      version: 'v1',
+    })
+    await wrap.findAll('.changes article button')[1].trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-0' }]])
+  })
+
+  it('切换范围与回放重新取材，生成失败时事实仍可读', async () => {
+    post.mockRejectedValue(new Error('offline'))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    await wrap.get('[aria-label="查房时间范围"]').setValue('48')
+    await flushPromises()
+    await wrap.get('[aria-label="历史查房回放"]').setValue(data.round_times[0])
+    await flushPromises()
+    expect(get.mock.calls[2][1].params).toMatchObject({
+      window: '48',
+      replay_at: data.round_times[0],
+    })
+    expect(wrap.text()).toContain('AI 提炼暂不可用')
+    expect(wrap.text()).toContain('血红蛋白 98 g/L')
+  })
+
+  it('切床时清空旧内容并忽略迟到的提炼结果', async () => {
+    let finish!: (value: unknown) => void
+    post.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        }),
+    )
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('正在提炼')
+    get.mockResolvedValueOnce(response({ ...data, facts: [], tasks: [], round_times: [] }))
+    await wrap.setProps({ patientId: 'P-2', visitId: 'V-2' })
+    await flushPromises()
+    finish(response({ status: 'ready', questions: [{ question: '旧病例', evidence: fact }] }))
+    await flushPromises()
+    expect(post.mock.calls[0][2].signal.aborted).toBe(true)
+    expect(wrap.text()).not.toContain('旧病例')
+    expect(wrap.text()).not.toContain('血红蛋白')
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it('病例标识不完整时不请求', async () => {
+    const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
+    expect(wrap.text()).toContain('病例标识不完整')
+    expect(get).not.toHaveBeenCalled()
+  })
+})

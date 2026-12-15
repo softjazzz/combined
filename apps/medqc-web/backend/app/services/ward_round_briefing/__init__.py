@@ -1,0 +1,90 @@
+"""单病例查房前要点，独立于正式质控与全病程速读。"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta
+from typing import Literal
+
+from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
+from .facts import changes, deadlines, lab_masters, plans, stamp
+from .sources import (
+    LABELS, REPORTS, Case, Row, collect_events, first, hospital_now, load_rows, parse_time,
+)
+
+Window = Literal["round", "24", "48", "72"]
+
+
+class MissingRound(ValueError):
+    pass
+
+
+def build_brief(case: Case, window: Window, replay_at: str = "",
+                *, now: datetime | None = None) -> tuple[Row, list[Row]]:
+    rows, gaps = load_rows(case)
+    now = now or hospital_now()
+    registrations = rows.get("inpat_registration", [])
+    admission = extract_admission_anchor(
+        registration_rows=registrations, admission_rows=rows.get("admission_record", []),
+        discharge_rows=[], allow_date_fallback=False,
+    ).anchor_time
+    discharge = min((t for r in registrations if (
+        t := parse_time(first(r, "discharge_datetime", "discharge_time"))
+    )), default=None)
+    end = min(discharge, now) if discharge else now
+    replay = bool(replay_at)
+    # 选择器只列时间。回放时不返回目标记录、其他时点列表或未来内容。
+    if replay:
+        target = parse_time(replay_at)
+        if not target or target > end or (admission and target < admission) or not any(
+            e.is_round and e.time == target and e.visible <= end
+            for e in collect_events(rows, [], replay=False)
+        ):
+            raise MissingRound
+        end = target
+    if admission and admission > end:
+        admission = None
+    if not admission:
+        gaps.append("未能确认入院时间")
+    events = [
+        e for e in collect_events(rows, gaps, replay=replay)
+        if (e.visible < end if replay else e.visible <= end)
+        and (not admission or e.time >= admission)
+    ]
+    rounds = [e for e in events if e.is_round]
+    last = rounds[-1] if rounds else None
+    anchor = last if window == "round" else None
+    if anchor:
+        start, label = anchor.time, anchor.title
+    elif window == "round" and admission:
+        start, label = admission, "入院以来"
+        gaps.append("未定位到上次查房，已从入院时间起算")
+    else:
+        hours = 24 if window == "round" else int(window)
+        start, label = end - timedelta(hours=hours), f"近 {hours} 小时"
+        if admission and admission > start:
+            start, label = admission, "入院以来"
+        if window == "round":
+            gaps.append("查房与入院时间不明，已使用近 24 小时")
+
+    for key in (*REPORTS, "crisis_value_record", "nursing_record", "inpat_nondrug_order", "inpat_drug_order"):
+        if key in rows and not any(e.table == key for e in events):
+            gaps.append(f"未取得{LABELS[key]}数据")
+    masters = lab_masters(rows.get("labtest_master", []), end, replay)
+    facts = changes(events, start, anchor, masters, gaps)
+    tasks = plans(events, last, end, masters)
+    alerts = deadlines(events, admission, end, gaps)
+    mode = "replay" if replay else ("discharged" if discharge and discharge <= now else "live")
+    # 滚动窗口以实际纳入的事实决定缓存失效，不因每秒移动而重调模型。
+    version = hashlib.sha256(json.dumps(
+        ["ward-round-v1", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
+         else None, replay_at, facts, tasks], ensure_ascii=False, sort_keys=True,
+    ).encode()).hexdigest()
+    data = dict(
+        mode=mode, start=stamp(start), end=stamp(end), anchor=label, version=version,
+        day=(end.date() - admission.date()).days + 1 if admission else None,
+        round_times=[] if replay else list(dict.fromkeys(stamp(e.time) for e in reversed(rounds))),
+        facts=facts, tasks=tasks, reminders=alerts, gaps=list(dict.fromkeys(gaps)),
+    )
+    # 身份信息只用于出站校验，不序列化进接口。
+    return data, registrations + [e.row for e in events]

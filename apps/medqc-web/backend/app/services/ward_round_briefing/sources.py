@@ -1,0 +1,126 @@
+"""查房只读取材。沿用工作台的来源选择、病例隔离、生命周期过滤和投影。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from typing import Any
+
+from ..bundles import assembly
+from ..validation_material_source import material_source_schema
+from ..luxian_0609.basic_timeliness_facts import parse_authoritative_datetime as parse_time
+from ..luxian_0609.source_evidence_reader import authoritative_document_time_value
+from ..luxian_0609.course_quality.rule_007 import _is_round_record
+
+Case = tuple[str, str, str]
+Row = dict[str, Any]
+
+COURSES = ("senior_course_record", "daily_course_record")
+REPORTS = ("labtest_item_report", "exam_item_report", "pathology_exam_report")
+ORDERS = ("inpat_drug_order", "inpat_nondrug_order")
+LABELS = {
+    "inpat_registration": "住院登记", "admission_record": "入院记录",
+    "senior_course_record": "上级查房", "daily_course_record": "日常病程",
+    "consultation_record": "会诊", "nursing_record": "护理记录",
+    "crisis_value_record": "危急值", "rescue_record": "抢救记录",
+    "labtest_item_report": "检验", "exam_item_report": "检查",
+    "pathology_exam_report": "病理", "labtest_master": "检验申请",
+    "inpat_drug_order": "药品医嘱", "inpat_nondrug_order": "非药品医嘱",
+}
+LIMITS = {key: 500 for key in LABELS}
+LIMITS.update(inpat_registration=2, labtest_item_report=5000, exam_item_report=2000,
+              inpat_drug_order=5000, inpat_nondrug_order=5000)
+
+
+def hospital_now() -> datetime:
+    return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0)
+
+
+def load_rows(case: Case) -> tuple[dict[str, list[Row]], list[str]]:
+    coordinates = dict(zip(("institute_id", "patient_id", "visit_id"), case))
+    schema = material_source_schema(default_schema=assembly._default_source_schema(), **coordinates)
+    snapshot = assembly._build_material_snapshot(
+        **coordinates, source_schema=schema, table_limits={k: n + 1 for k, n in LIMITS.items()},
+    )
+    rows, gaps = {}, []
+    for key, limit in LIMITS.items():
+        raw = snapshot.rows_by_table.get(key, [])
+        if key in snapshot.errors_by_table or any(
+            any(str(row.get(field) or "").strip() != value for field, value in coordinates.items())
+            for row in raw
+        ):
+            gaps.append(f"{LABELS[key]}读取受限")
+            continue
+        if len(raw) > limit:
+            gaps.append(f"{LABELS[key]}仅读取部分记录")
+        rows[key] = raw[:limit]
+    return rows, gaps
+
+
+def first(row: Row, *fields: str) -> str:
+    return next((str(row[k]).strip() for k in fields
+                 if row.get(k) is not None and str(row[k]).strip()), "")
+
+
+@dataclass(frozen=True)
+class Event:
+    table: str
+    row: Row
+    time: datetime
+    visible: datetime
+    is_round: bool
+
+    @property
+    def doc_id(self) -> str:
+        return first(self.row, "document_id", "order_id", "pathology_id")
+
+    @property
+    def title(self) -> str:
+        return first(self.row, "document_title") or LABELS[self.table]
+
+    @property
+    def body(self) -> str:
+        return first(self.row, "record_content", "content")
+
+
+def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
+    events = []
+    for table, items in rows.items():
+        if table not in LABELS or table in ("inpat_registration", "admission_record", "labtest_master"):
+            continue
+        for row in items:
+            if any(first(row, field) in {
+                "已撤销", "撤销", "作废", "已作废", "取消", "已取消", "草稿", "未审核", "未发布",
+            } for field in ("report_status", "exam_result_status", "document_status")):
+                continue
+            if table in REPORTS:
+                raw = first(row, "report_time", "report_datetime")
+            elif table in ORDERS:
+                raw = row.get("prescribed_datetime")
+            elif table == "consultation_record":
+                raw = first(row, "consultation_time", "record_time", "submit_datetime")
+            elif table == "nursing_record":
+                raw = authoritative_document_time_value(row) or row.get("nurse_sign_datetime")
+            else:
+                raw = row.get("round_datetime") or authoritative_document_time_value(row)
+            time = parse_time(raw)
+            if not time:
+                gaps.append(f"{LABELS[table]}有记录缺少可靠时间，已略过")
+                continue
+            # 事件时间用于排列，提交/签署时间用于限制可见性。回放不能把更新后的版本带回过去。
+            fields = ["submit_datetime", "submit_time", "physician_sign_datetime",
+                      "nurse_sign_datetime", "seniorphy_sign_datetime", "review_datetime", "available_at"]
+            if replay:
+                fields.extend(("last_modified_datetime", "update_time", "create_time"))
+            times = [parse_time(row[k]) for k in fields if row.get(k)]
+            if replay and (None in times or not any(row.get(k) for k in (
+                "available_at", "submit_datetime", "submit_time", "review_datetime",
+                "update_time", "last_modified_datetime", "physician_sign_datetime", "nurse_sign_datetime",
+            ))):
+                gaps.append("历史版本可见时间不明的资料已排除")
+                continue
+            visible = max([time] + [dt for dt in times if dt])
+            is_round = table in COURSES and (
+                table == "senior_course_record" or bool(first(row, "document_title", "title"))
+            ) and _is_round_record(row, source_key=table)
+            events.append(Event(table, row, time, visible, is_round))
+    return sorted(events, key=lambda e: (e.time, e.table, e.doc_id))

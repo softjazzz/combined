@@ -1,0 +1,109 @@
+import {
+  PATIENT_PANORAMA_SKELETON_TIMEOUT_MS,
+  WARD_ROUND_FOCUS_TIMEOUT_MS,
+} from '@/config/requestTimeouts'
+import { apiClient, type ApiRequestConfig } from '@/services/apiService'
+import { normalizeApiSuccess } from '@/utils/api-envelope'
+
+export type RoundWindow = 'round' | '24' | '48' | '72'
+
+export interface RoundRequest {
+  visitId: string
+  patient_id: string
+  institute_id: string
+  window: RoundWindow
+  replay_at: string
+}
+
+export interface RoundSource {
+  document_id: string
+  title: string
+  time: string
+  table: string
+}
+
+export interface RoundFact {
+  kind: string
+  text: string
+  sources: RoundSource[]
+  state?: string
+  previous?: string
+  delta?: string
+  unit?: string
+  reference?: string
+  flag?: string
+}
+
+export interface RoundBrief {
+  mode: 'live' | 'discharged' | 'replay'
+  version: string
+  start: string
+  end: string
+  day: number | null
+  anchor: string
+  round_times: string[]
+  facts: RoundFact[]
+  tasks: RoundFact[]
+  reminders: string[]
+  gaps: string[]
+}
+
+export interface RoundFocus {
+  status: 'ready' | 'unavailable' | 'failed' | 'empty' | 'busy' | 'privacy_blocked' | 'stale'
+  questions: { question: string; evidence: RoundFact }[]
+}
+
+// 院外复制仅允许固定标签、计数和受限格式的检验数值。文书正文、标题、编号和日期均不进入剪贴板。
+export function buildRoundCopy(brief: RoundBrief): string {
+  const lines = [
+    brief.mode === 'replay' ? '查房准备（历史回放）' : '查房准备',
+    '新增记录 ' + brief.facts.length + ' 条，待核实计划 ' + brief.tasks.length + ' 项',
+    '危急值记录 ' + brief.facts.filter((item) => item.kind === '危急值').length + ' 条',
+  ]
+  const numericLab = /^(血红蛋白|白细胞|血小板|血钾|血钠|肌酐|血糖|C反应蛋白) \d{1,5}(?:\.\d{1,4})? (g\/L|mg\/L|mmol\/L|μmol\/L|10\^9\/L|×10⁹\/L)$/
+  for (const item of brief.facts) {
+    if (item.kind === '检验' && numericLab.test(item.text)) lines.push(item.text)
+  }
+  if (brief.gaps.length) lines.push('部分资料未取得')
+  lines.push('仅摘录部分数值，不含病历原文，请核对原始记录。')
+  return lines.join('\n')
+}
+
+function unpack<T>(body: unknown): T {
+  const result = normalizeApiSuccess<T>(body)
+  if (!result.success || !result.data) throw new Error('查房资料不可用')
+  return result.data
+}
+
+function endpoint(visit: string) {
+  return '/api/v1/patient-panorama/' + encodeURIComponent(visit) + '/ward-round'
+}
+
+export async function loadRound({ visitId, ...params }: RoundRequest, signal: AbortSignal) {
+  const config: ApiRequestConfig = {
+    params,
+    signal,
+    skipErrorToast: true,
+    timeout: PATIENT_PANORAMA_SKELETON_TIMEOUT_MS,
+  }
+  const response = await apiClient.get(endpoint(visitId), config)
+  return unpack<RoundBrief>(response.data)
+}
+
+export async function loadFocus(
+  { visitId, ...params }: RoundRequest,
+  version: string,
+  signal: AbortSignal,
+): Promise<RoundFocus> {
+  const config: ApiRequestConfig = {
+    signal,
+    skipErrorToast: true,
+    timeout: WARD_ROUND_FOCUS_TIMEOUT_MS,
+  }
+  const response = await apiClient.post(
+    endpoint(visitId) + '/focus',
+    { ...params, version },
+    config,
+  )
+  return unpack<RoundFocus>(response.data)
+}

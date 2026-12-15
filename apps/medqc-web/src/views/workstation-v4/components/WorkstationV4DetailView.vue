@@ -30,6 +30,18 @@
           </button>
           <button
             v-if="canViewPanorama"
+            :class="tabClass('ward-round')"
+            data-testid="detail-tab-ward-round"
+            @click="emit('update:detailMainTab', 'ward-round')"
+          >
+            <span class="detail-workspace-tab__icon"><MqIcon name="running" :size="16" /></span>
+            <span class="detail-workspace-tab__main">
+              <span class="detail-workspace-tab__title">查房要点</span>
+              <span class="detail-workspace-tab__desc">新增变化与上次交代</span>
+            </span>
+          </button>
+          <button
+            v-if="canViewPanorama"
             :class="tabClass('panorama')"
             data-testid="detail-tab-panorama"
             @click="emit('update:detailMainTab', 'panorama')"
@@ -111,6 +123,13 @@
               v-if="detailMainTab === 'records'"
               name="records"
             />
+            <WardRoundPanel
+              v-else-if="detailMainTab === 'ward-round' && canViewPanorama"
+              :visit-id="selectedRecord?.visitId"
+              :institute-id="selectedRecord?.instituteId"
+              :patient-id="selectedRecord?.patientId"
+              @open-document="handleOpenPanoramaDocument"
+            />
             <PatientPanoramaPanel
               v-else-if="detailMainTab === 'panorama' && canViewPanorama"
               :visit-id="selectedRecord?.visitId || ''"
@@ -145,6 +164,7 @@ import {
   MedicineBoxOutlined,
 } from '@ant-design/icons-vue'
 import { Sparkles } from 'lucide-vue-next'
+import { message } from 'ant-design-vue'
 import { computed } from 'vue'
 import {
   canActiveUserViewPatientPanorama,
@@ -155,9 +175,11 @@ import ClinicalCompletenessPanel from './ClinicalCompletenessPanel.vue'
 import DetailHeader from './DetailHeader.vue'
 import DetailSidebar from './DetailSidebar.vue'
 import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
+import MqIcon from '@/components/icons/MqIcon.vue'
+import WardRoundPanel from './WardRoundPanel.vue'
 import type { DocItem, DocTreeGroup, PatientRecord } from '../types'
 
-type DetailMainTab = 'records' | 'panorama' | 'frontpage' | 'settlement' | 'completeness'
+type DetailMainTab = 'records' | 'panorama' | 'ward-round' | 'frontpage' | 'settlement' | 'completeness'
 
 const canViewPanorama = computed(
   () => Boolean(props.selectedRecord?.visitId) && canActiveUserViewPatientPanorama(),
@@ -199,8 +221,21 @@ function tabClass(tab: DetailMainTab) {
 }
 
 function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
-  emit('update:detailMainTab', 'records')
   const targetId = String(payload.documentId || '').trim()
+  if (props.detailMainTab === 'ward-round') {
+    const matches = props.documentsList.filter((doc) =>
+      [doc.document_id, doc.doc_id, doc.id, doc.doc_key, doc.source_document_id].includes(targetId)
+      || doc.source_document_aliases?.some((alias) => alias.source_document_id === targetId),
+    )
+    if (matches.length !== 1) {
+      message.warning('无法唯一定位这条原文，请按来源时间核对。')
+      return
+    }
+    emit('update:detailMainTab', 'records')
+    emit('preview-doc', matches[0])
+    return
+  }
+  emit('update:detailMainTab', 'records')
   const matched =
     props.documentsList.find(
       (doc) =>

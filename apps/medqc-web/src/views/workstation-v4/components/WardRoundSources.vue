@@ -1,0 +1,45 @@
+<template>
+  <div class="sources">
+    <template
+      v-for="(source, i) in fact.sources"
+      :key="i"
+    >
+      <button
+        v-if="source.document_id"
+        type="button"
+        @click="emit('open', source.document_id)"
+      >
+        {{ i && fact.previous ? '前值' : source.title }} ·
+        {{ source.time.slice(5, 16).replace('T', ' ') }}
+      </button>
+      <span v-else>{{ source.title }} · {{ source.time.slice(5, 16).replace('T', ' ') }} ·
+        未提供原文编号</span>
+    </template>
+  </div>
+</template>
+<script setup lang="ts">
+import type { RoundFact } from '@/services/ward-round-service'
+defineProps<{ fact: RoundFact }>()
+const emit = defineEmits<{ open: [id: string] }>()
+</script>
+<style scoped>
+.sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--mq-text-tertiary);
+}
+button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mq-brand-700);
+  cursor: pointer;
+  text-align: left;
+}
+button:hover {
+  text-decoration: underline;
+}
+</style>

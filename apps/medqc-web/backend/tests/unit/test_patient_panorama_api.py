@@ -298,6 +298,31 @@ def test_doctor_and_dept_out_of_scope_rejected_403_before_reading_docs(panorama_
     assert load_calls == []
 
 
+def test_ward_round_authorization_and_version(panorama_env, monkeypatch):
+    client = panorama_env["client"]
+    path = "/api/v1/patient-panorama/V-own/ward-round"
+    headers = {"Authorization": "Bearer doctor-a"}
+    params = {"institute_id": "H-A", "patient_id": "P-own"}
+    calls = []
+
+    def synthetic(case, window, replay_at):
+        calls.append(case)
+        return {"version": "a" * 64, "facts": [], "tasks": []}, []
+
+    monkeypatch.setattr(patient_panorama, "build_brief", synthetic)
+    other = path.replace("V-own", "V-colleague")
+    denied = {**params, "patient_id": "P-colleague"}
+    assert client.get(other, params=denied, headers=headers).status_code == 403
+    assert client.post(other + "/focus", json={**denied, "version": "a" * 64}, headers=headers).status_code == 403
+    assert not calls
+    assert client.get(path, params=params, headers=headers).status_code == 200
+    assert calls == [("H-A", "P-own", "V-own")]
+    assert client.post(path + "/focus", json={**params, "version": "b" * 64}, headers=headers).status_code == 409
+    result = client.post(path + "/focus", json={**params, "version": "a" * 64}, headers=headers)
+    assert result.json()["data"]["status"] == "empty"
+    assert panorama_env["llm"].calls == 0
+
+
 def test_force_refresh_restricted_to_management_roles(panorama_env):
     client = panorama_env["client"]
     llm = panorama_env["llm"]
