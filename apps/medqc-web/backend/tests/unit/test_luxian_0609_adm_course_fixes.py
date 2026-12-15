@@ -479,6 +479,8 @@ async def test_077_falls_back_to_unique_admission_main_diagnosis_when_preliminar
 
     assert len(client.prompts) == 1
     assert "第一诊断：全血细胞减少" in client.prompts[0]
+    assert "未列出任何具体备选疾病" in client.prompts[0]
+    assert "不得将“诊断依据”或病史中的待排线索视作已写出的鉴别诊断" in client.prompts[0]
     assert reduced.final_state is CustomerFinalState.NON_COMPLIANT
     assert reduced.reason_code == "requirement_violated"
 
