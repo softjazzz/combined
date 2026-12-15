@@ -94,6 +94,11 @@ async def focus(case: Case, data: Row, rows: list[Row], cache: PatientPanoramaCa
                     allow_length_retry=False,
                 ), timeout=25)
             raw = result.get("content") or result.get("text")
+            # 正式客户端保留聊天补全响应外层，顶层正文兼容已有调用方。
+            if not raw:
+                choices = result.get("choices")
+                if isinstance(choices, list) and choices:
+                    raw = (choices[0].get("message") or {}).get("content")
             payload = json.loads(unwrap_complete_json_fence(raw)) if isinstance(raw, str) else raw
             return {"status": "ready", "indices": _validate(payload["indices"], len(items))}
         except (PrivacyIdentityContextError, PatientPrivacyViolation):

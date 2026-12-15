@@ -178,6 +178,31 @@ async def test_redaction_single_flight_and_no_free_text(rows, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content,status", [
+    ('{"indices":[0,1]}', "ready"),
+    ('```json\n{"indices":[1]}\n```', "ready"),
+    ('{"indices":[999]}', "failed"),
+    ('{"indices":[true]}', "failed"),
+    (None, "failed"),
+])
+async def test_chat_completion_envelope(rows, tmp_path, content, status):
+    data, identities = brief()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+
+    async def generate(*args, **kwargs):
+        return {"choices": [{"message": {"role": "assistant", "content": content},
+                             "finish_reason": "stop"}]}
+
+    result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=generate))
+    assert result["status"] == status
+    if status == "ready":
+        indices = [0, 1] if content.startswith("{") else [1]
+        assert [q["evidence"] for q in result["questions"]] == [data["tasks"][i] for i in indices]
+    else:
+        assert not result["questions"] and cache.get(data["version"]) is None
+
+
+@pytest.mark.asyncio
 async def test_privacy_failure_and_invalid_indices_never_cached(rows, tmp_path):
     data, identities = brief()
     cache = PatientPanoramaCache(cache_dir=tmp_path)
