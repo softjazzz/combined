@@ -440,3 +440,93 @@ def test_retrieve_full_visible_notes_without_promoting_history_or_sending_to_mod
     assert "听力" not in str(candidates(data))
     assert not any(x in str(data["review"]) for x in ("意识昏迷", "若有耳痛", "建议复查胃镜"))
     assert not topics["血气"]["evidence"]
+
+
+def test_continuity_is_separate_from_recent_evidence_and_followup_is_not_closure(rows):
+    rows["consultation_record"] = [record(1, "彩超提示双侧小腿肌间静脉血栓。", document_id="clot")]
+    rows["senior_course_record"] += [record(3, "目标查房，已拔除胃管。")]
+    rows["daily_course_record"] = [record(1, "胃管在位。", document_title="日常病程记录")]
+    rows["nursing_record"] = [
+        record(2, "拟拔除胃管。动态复查下肢静脉彩超。", record_datetime="2026-04-02T13:00:00"),
+        record(2, "胃管已拔除。", update_time="2026-04-04T11:00:00"),
+    ]
+    data, _ = brief(target="2026-04-03T07:00:00")
+    items = {t["name"]: t for t in data["review"]["continuing"]}
+    assert set(items) == {"下肢静脉血栓", "胃管"}
+    assert items["下肢静脉血栓"]["progress"]["text"] == "动态复查下肢静脉彩超"
+    assert items["下肢静脉血栓"]["origin"]["sources"][0]["document_id"] == "clot"
+    assert "肌间静脉血栓" not in str(candidates(data)) and "已拔除" not in str(items)
+    rows["nursing_record"][0]["record_content"] = "胃管已拔除。"
+    updated = brief(target="2026-04-03T07:00:00")[0]
+    assert updated["version"] != data["version"]
+    assert [x["name"] for x in updated["review"]["continuing"]] == ["下肢静脉血栓"]
+
+
+def test_negations_conditional_procedures_and_unrelated_removal(rows):
+    rows["consultation_record"] = [
+        record(1, "完善下肢静脉彩超检查排除静脉血栓。未见脑出血。若同意可行胸腔穿刺引流。商量后决定是否行胸腔穿刺引流。胃管在位。")
+    ]
+    rows["nursing_record"] = [record(3, "胃管通畅，已拔除尿管。")]
+    items = brief()[0]["review"]["continuing"]
+    assert [x["name"] for x in items] == ["胃管"]
+    assert items[0]["progress"]
+
+
+def test_prior_plan_survives_rounds_but_explicit_cancellation_retires_it(rows):
+    rows["senior_course_record"].insert(0, record(1, "明日复查肌酐。无需复查胃镜。"))
+    rows["labtest_item_report"] = [lab(3, "98", item_name="*肌酐测定", unit="umol/L")]
+    items = brief()[0]["review"]["continuing"]
+    assert [x["name"] for x in items] == ["肌酐复查"]
+    assert items[0]["progress"]["kind"] == "检验"
+    rows["nursing_record"] = [record(3, "取消复查肌酐。")]
+    assert not brief()[0]["review"]["continuing"]
+
+
+def test_availability_separates_orders_and_history_from_reported_results(rows):
+    rows["nursing_record"] = []
+    rows["labtest_item_report"] = [lab(2, "100"), lab(3, "90", update_time="2026-04-04T08:00:00")]
+    rows["senior_course_record"] = [record(2, "切口干燥。", dept_name="外科"), record(3, "目标")]
+    rows["inpat_nondrug_order"] = [dict(order_id="gas", prescribed_datetime="2026-04-02T15:00:00",
+                                        submit_datetime="2026-04-02T15:00:00", order_name="血气分析")]
+    review = brief(target="2026-04-03T07:00:00")[0]["review"]
+    assert review["availability"] == dict(history=2, notes=0, reports=0, orders=1, plans=0)
+    assert all(t["state"] != "current" for t in review["topics"])
+    assert {c["reason"] for c in review["checks"]} == {"历史线索", "相关医嘱"}
+    assert all(c["reference"]["sources"] for c in review["checks"])
+    assert not any("胃管" in c["question"] or "腹痛" in c["question"] for c in review["checks"])
+
+
+def test_questions_stay_with_specific_patient_terms_and_nonidentifying_text(rows):
+    rows["senior_course_record"] = [record(2, "患者合成甲号诉咽痛缓解。", dept_name="耳鼻喉科")]
+    rows["labtest_item_report"] = rows["nursing_record"] = []
+    review = brief()[0]["review"]
+    checks = review["checks"]
+    assert len(checks) == 1 and "咽痛" in checks[0]["question"]
+    assert all(t not in checks[0]["question"] for t in ("听力", "扁桃体", "合成甲号"))
+    assert all(t["history"] for t in review["topics"])
+
+
+def test_older_context_scoped_to_specialty_and_not_in_focus_candidates(rows):
+    rows["labtest_item_report"] = rows["nursing_record"] = []
+    rows["senior_course_record"] = [
+        record(1, "患者诉腹胀。拟行胃镜。"),
+        record(2, "精神尚可。", dept_name="消化内科"),
+        record(3, "目标内容"),
+    ]
+    data, _ = brief(target="2026-04-03T07:00:00")
+    assert not candidates(data) and not data["facts"]
+    assert any("胃镜" in x["question"] and x["reason"] == "历史线索" for x in data["review"]["checks"])
+    assert "目标内容" not in str(data)
+    rows["senior_course_record"][0]["update_time"] = "2026-04-03T08:00:00"
+    assert not brief(target="2026-04-03T07:00:00")[0]["review"]["checks"]
+
+
+def test_no_routine_normal_labs_or_multiple_order_only_questions(rows):
+    rows["senior_course_record"] = rows["nursing_record"] = []
+    rows["labtest_item_report"] = [lab(3, "130", abnormal_indicator="N")]
+    rows["inpat_nondrug_order"] = [
+        dict(order_id=str(i), order_name=name, prescribed_datetime="2026-04-02T10:00:00")
+        for i, name in enumerate(("血糖", "无创通气", "血气分析"))
+    ]
+    checks = brief()[0]["review"]["checks"]
+    assert len(checks) == 1 and checks[0]["reason"] == "相关医嘱"

@@ -7,7 +7,9 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
+from .availability import availability, material_window
 from .bedside import observations
+from .continuity import continuing_items
 from .facts import changes, deadlines, lab_masters, stamp
 from .plans import plans
 from .sources import (
@@ -85,14 +87,18 @@ def build_brief(case: Case, window: Window, replay_at: str = "",
     tasks = plans(core, last, end, masters)
     # 回退出发点过早或查房间隔超过一周时，保留完整明细，近期重点只取 72 小时。
     long_window = window == "round" and (not anchor or end - start > timedelta(days=7))
-    review = build_topics(events, last, admission, end, facts, bedside, tasks, start=start, anchor=anchor, long_window=long_window)
+    review = build_topics(events, last, admission, end, facts, bedside, tasks,
+                          start=start, anchor=anchor, long_window=long_window)
+    materials = list(material_window(events, start, anchor, end, long_window))
+    review["continuing"] = continuing_items(materials, last)
+    review["availability"] = availability(materials, facts, tasks, bedside, review)
     if any(f.get("background_only") for f in facts):
         gaps.append("窗口较长，超过 72 小时的事件只作背景，仍可在事实区核对")
     alerts = deadlines(events, admission, end, gaps)
     mode = "replay" if replay else ("discharged" if discharge and discharge <= now else "live")
     # 滚动窗口以实际纳入的事实决定缓存失效，不因每秒移动而重调模型。
     version = hashlib.sha256(json.dumps(
-        ["ward-round-v5", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
+        ["ward-round-v6", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
          else None, replay_at, facts, tasks, bedside, history, review], ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()
     data = dict(

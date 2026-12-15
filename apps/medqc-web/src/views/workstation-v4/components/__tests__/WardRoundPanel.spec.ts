@@ -210,6 +210,29 @@ describe('单病例查房', () => {
     expect(post).not.toHaveBeenCalled()
   })
 
+  it('持续关注与窗口资料分开，并允许核对追问依据', async () => {
+    const review = {
+      specialty: '综合',
+      stage: '在院随访',
+      basis: '病程线索',
+      topics: [],
+      availability: { reports: 0, notes: 0, orders: 1, history: 2, plans: 0 },
+      continuing: [{ name: '颅脑影像', origin: fact, progress: { ...fact, text: '已安排复查' } }],
+      checks: [{ name: '颅脑影像', reason: '历史线索', question: '头颅影像有无复查？', reference: fact }],
+    }
+    get.mockResolvedValue(response({ ...data, review, tasks: [], facts: [] }))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="可用资料"]').text()).toContain('不能确认当前情况')
+    const section = wrap.get('[aria-label="持续关注"]')
+    expect(section.text()).toContain('有后续线索')
+    expect(section.text()).toContain('已安排复查')
+    expect(section.text()).not.toContain('已完成')
+    await wrap.get('[aria-label="床旁追问"] details button').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-1' }]])
+    expect(post).not.toHaveBeenCalled()
+  })
+
   it('病例标识不完整时不请求', async () => {
     const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
     expect(wrap.text()).toContain('病例标识不完整')

@@ -219,11 +219,5 @@ def build_topics(events: list[Event], last: Event | None, admission: datetime | 
             topics.append(dict(name=name, state=state, evidence=evidence, history=history, plan=plan, order=order))
             if len(topics) == 6:
                 break
-        # 仅对已有专科或阶段线索的病例展示一条明确标注的缺项，不能当作患者事实。
-        if len(topics) < 6 and (stage in ("术前", "术后", "出院准备") or specialty != "综合"):
-            observed = current.keys() | past.keys() | follow.keys() | orders.keys()
-            missing = next((n for n in preferred if n not in observed), "")
-            if missing:
-                topics.append(dict(name=missing, state="pending", evidence=None, history=None, plan=None, order=None))
-    checks = bedside_checks(specialty, stage, preferred, current, past, follow, orders)
+    checks = bedside_checks(events, start, end, stage, preferred, current, past, follow, orders)
     return dict(specialty=specialty, stage=stage, basis=basis, topics=topics, checks=checks)

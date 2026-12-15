@@ -1,50 +1,164 @@
-"""床旁追问只从固定问句选择。线索、疑问与已经发生的事实分开。"""
+"""从单条可见依据中选取具体核对对象。科室和阶段只调整顺序，不凭空补题。"""
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta
 
-from .sources import Row
+from .facts import highlighted, source
+from .sources import COURSES, Event, Row
 
-# 只提出核实问题，不预设异常、诊断或治疗。括号中的选项不能作为已发生事件。
-_QUESTIONS = {
-    "气道与通气": "目前吸氧方式、流量或通气支持有何变化？如有气管导管，护理情况如何？",
-    "呼吸症状": "咳嗽、咳痰或气促有无变化？有无咯血或痰中带血？",
-    "胸部影像": "胸部影像有无新报告？肺部病灶或胸腔积液有何变化？",
-    "血气": "血气是否已复查？氧合和二氧化碳分压趋势如何？",
-    "出入量与排尿": "近 24 小时出入量、尿量及排尿情况如何？",
-    "引流与管路": "是否仍有留管？如有，引流量、性状及管路通畅情况如何？",
-    "创面与切口": "如有伤口，疼痛、敷料和愈合情况如何？有无红肿或渗液？",
-    "活动与康复": "患肢活动、感觉及负重限制有何变化？康复进展如何？",
-    "骨折与固定": "骨折部位有无复查影像？如有内固定或假体，位置如何？",
-    "手术与操作": "操作或手术方案是否明确？术前准备和评估进展如何？",
-    "腹部症状与查体": "有无腹痛、腹胀？腹部压痛及肠鸣音有何变化？",
-    "进食与排便": "进食、排气排便情况如何？有无呕吐或腹泻？",
-    "内镜与病理": "内镜或病理检查安排到哪一步？如有报告，结论如何？",
-    "神经状态": "意识、瞳孔和肢体反应有何变化？有无抽动？",
-    "颅脑影像": "头颅影像有无复查？与上次报告相比有何变化？",
-    "耳鼻喉症状": "有无耳痛、听力变化或咽痛？鼓膜、鼻黏膜和扁桃体查体如何？",
-    "疼痛与睡眠": "疼痛部位及程度有何变化？夜间睡眠如何？",
-    "出血与凝血": "有无新出血、淤青或黑便？血小板及凝血结果有无变化？",
-    "血常规与贫血": "血常规是否复查？血红蛋白有何变化？",
-    "体温与炎症": "体温及炎症指标有何变化？如在抗感染治疗，执行和反应如何？",
-    "心脏与循环": "心率、血压及心律如何？心电图或心肌标志物有无新结果？",
-    "肾功能": "肌酐、尿素有无复查？与前次相比有何变化？",
-    "电解质": "血钾、钠、氯是否复查？与上次结果相比有何变化？",
-    "血糖": "血糖监测结果及相关处理情况如何？",
-    "出院安排": "出院意愿、带药及复诊安排是否明确？",
-    "紧急事件": "危急事件的处置和复核结果是否已记录？",
-    "病原与定性结果": "相关定性检查或病原学报告有无新结果？",
+# 只使用固定词表，不能把姓名、自由文本或医嘱剂量拼进问句。
+_TERMS = {
+    "气道与通气": "气管插管|气管导管|气管切开|呼吸机|无创辅助通气|无创通气|辅助通气|高流量吸氧|吸氧|氧气吸入|拔管|呼吸支持",
+    "呼吸症状": "咯血|痰中带血|血痰|咳血|咳嗽|咳痰|气促|呼吸困难|喘息|鼻塞|流涕",
+    "胸部影像": "胸腔积液|胸水|肺结节|肿块|团片影|肺炎|肺部感染|胸部CT|胸部影像",
+    "血气": "血气|氧分压|碳酸氢根|碱剩余|pH",
+    "出入量与排尿": "出入量|入量|出量|尿量|尿色|排尿|尿潴留|导尿|小便",
+    "引流与管路": "引流管|引流|胸管|胃管|鼻饲|导管|管道",
+    "创面与切口": "切口|创口|伤口|创面|敷料|渗血|拆线|换药",
+    "活动与康复": "患肢|负重|肢体活动|下床|感觉运动|功能锻炼|活动受限|活动时|运动障碍|康复训练",
+    "骨折与固定": "内固定|假体|骨折|椎体成形|PKP",
+    "手术与操作": "活检|支气管镜|胃肠镜|麻醉评估|术前|手术|镜检",
+    "腹部症状与查体": "腹痛|腹胀|腹部胀痛|腹部不适|胃脘|腹软|腹平|压痛|肠鸣音|腹部体征",
+    "进食与排便": "鼻饲|进食|饮食|食欲|排气|排便|大便隐血|大便|便秘|腹泻|呕吐|营养支持",
+    "内镜与病理": "胃肠镜|胃镜|肠镜|病理|溃疡|穿孔",
+    "神经状态": "意识|神志|神清|昏睡|昏迷|清醒|嗜睡|瞳孔|肌力|抽动|抽搐|GCS",
+    "颅脑影像": "颅脑|头颅|脑挫伤|脑梗|脑出血|腔隙",
+    "耳鼻喉症状": "咽痛|扁桃体|听力|耳鸣|声带|耳痛|耳疼痛|鼓膜|鼻腔粘膜|鼻腔黏膜|鼻粘膜|鼻黏膜|鼻塞|流涕",
+    "疼痛与睡眠": "肩关节疼痛|髋关节疼痛|切口疼痛|肘关节疼痛|疼痛|头痛|关节痛|失眠|睡眠|眠可|夜休",
+    "出血与凝血": "出血|黑便|便血|血痰|瘀点|瘀斑|淤青|血尿|凝血|二聚体|血小板|血栓|抗凝|DIC",
+    "血常规与贫血": "血常规|血红蛋白|贫血|补铁|糖酐铁|红细胞计数",
+    "体温与炎症": "体温|发热|炎症|抗感染|感染|反应蛋白|CRP|降钙素原|白细胞计数|抗生素",
+    "病原与定性结果": "虫卵|细菌培养|病原|药敏",
+    "心脏与循环": "心电图|心律|房颤|心房颤动|心衰|肌钙蛋白|proBNP|BNP|利尿|心率|血压",
+    "肾功能": "肾功能|肾功|肌酐|尿素|透析",
+    "电解质": "电解质|血钾|血钠|血氯|血钙|血镁|低钾|高钾|钾测定|钠测定|氯测定|钙测定|镁测定",
+    "血糖": "血糖|糖化血红蛋白|胰岛素",
+    "出院安排": "出院|返院|门诊随访",
+}
+_PATTERNS = {name: re.compile(pattern, re.I) for name, pattern in _TERMS.items()}
+_WORDS = {word.lower(): word for pattern in _TERMS.values() for word in pattern.split("|")}
+_WORDS.update(dict.fromkeys(("神清", "昏迷", "昏睡", "嗜睡", "清醒"), "意识状态"))
+_WORDS.update({"眠可": "睡眠", "夜休": "睡眠", "腹平": "腹部查体", "腹软": "腹部查体",
+               "活动时": "活动", "活动受限": "活动", "反应蛋白": "C反应蛋白", "氧气吸入": "吸氧"})
+
+
+def _question(name: str, reference: Row, reason: str) -> str:
+    if name == "紧急事件":
+        return "危急事件的处置和复核结果是否已记录？"
+    pattern = _PATTERNS.get(name)
+    text = reference["text"]
+    if not pattern or re.search("鉴别诊断|家族史|如出现|若出现|风险告知", text):
+        return ""
+    if name == "内镜与病理":
+        text = re.sub("病理(?:反射|性|征)", "", text)
+    if name == "出血与凝血":
+        text = text.replace("血栓弹力图", "").replace("血栓防治", "")
+    if name == "血常规与贫血":
+        text = text.replace("糖化血红蛋白", "")
+    if name == "病原与定性结果" and re.search("血型|Rh血", text):
+        return ""
+    terms = list(dict.fromkeys(_WORDS[m.lower()] for m in pattern.findall(text)))
+    if not terms:
+        return ""
+    terms = [t for t in terms if not any(t != other and t in other for other in terms)]
+    if "电解质" in terms and len(terms) > 1:
+        terms.remove("电解质")
+    if "血气" in terms:
+        terms = ["血气"]
+    if "CRP" in terms and "C反应蛋白" in terms:
+        terms.remove("CRP")
+    subject = "、".join(terms[:4])
+    if name == "耳鼻喉症状":
+        if any(t in terms for t in ("鼓膜", "扁桃体", "鼻黏膜", "鼻粘膜", "鼻腔黏膜", "鼻腔粘膜")):
+            return f"{subject}的查体情况有何变化？"
+    if name == "出血与凝血" and any(t in terms for t in ("血小板", "凝血", "抗凝")):
+        return f"{subject}有何变化？有无出血表现？"
+    if name == "体温与炎症" and any(t in terms for t in ("发热", "抗感染", "感染")):
+        return "体温有何变化？" + ("抗感染医嘱的执行和反应如何？" if "抗感染" in terms else "相关观察有何变化？")
+    if name == "气道与通气" and "吸氧" in subject:
+        return "目前吸氧方式、流量及相关观察结果如何？"
+    if name == "出院安排":
+        return "出院意愿及后续复诊安排是否明确？" if "出院" in terms else "复诊时间和随访安排是否明确？"
+    if name == "活动与康复":
+        return "患肢活动及负重情况如何？" if "患肢" in terms or "负重" in terms else "活动能力及活动时的不适有何变化？"
+    if name == "内镜与病理" and "镜" in subject:
+        return f"{subject}的安排或检查结果如何？"
+    if name == "颅脑影像":
+        return "头颅影像有无复查？与上次报告相比有何变化？"
+    if name == "进食与排便" and "鼻饲" in terms:
+        return "鼻饲是否仍在进行？耐受情况如何？"
+    if name == "引流与管路" and "鼻饲" in terms and "胃管" not in terms:
+        return "鼻饲是否仍在进行？耐受情况如何？"
+    if name == "出血与凝血" and "血痰" in terms:
+        return "有无咯血或痰中带血？与上次记录相比有何变化？"
+    if reason == "相关医嘱":
+        return f"涉及{subject}的医嘱是否执行？有无后续记录？"
+    if reason == "计划追踪":
+        return f"计划中提到的{subject}，有无后续记录？"
+    if name == "创面与切口" and terms[0] in ("切口", "伤口", "创口", "创面"):
+        return f"{terms[0]}处疼痛、渗液及愈合情况如何？"
+    if name == "腹部症状与查体":
+        if any(t in terms for t in ("腹痛", "腹胀", "腹部胀痛", "胃脘", "腹部不适")):
+            return f"{terms[0]}有何变化？腹部查体如何？"
+        return f"{subject}与上次查体相比有何变化？"
+    if name == "骨折与固定":
+        return f"{subject}部位有无复查影像？结果如何？"
+    if name == "气道与通气" and "气管" in subject:
+        return f"{terms[0]}的当前状态及护理情况如何？"
+    if name == "引流与管路":
+        return f"{subject}的当前状态及相关护理记录如何？"
+    if name in ("胸部影像", "颅脑影像", "血气", "血常规与贫血", "肾功能", "电解质", "病原与定性结果"):
+        return f"{subject}有无复查？与前次结果相比有何变化？"
+    return f"{subject}与上次记录相比有何变化？"
+
+
+# 专科线索在上次查房中可能只剩查体模板。追问可回看同次住院最近一周的具体描述，
+# 仅作历史依据，不扩展事实窗口，也不把这些原句加入模型。
+_CONTEXT = {
+    "耳鼻喉症状": r"鼓膜|扁桃体|鼻腔?[黏粘]膜|听力",
+    "内镜与病理": r"胃镜|肠镜|内镜|病理结果",
+    "腹部症状与查体": r"腹痛|腹胀|腹部胀痛",
+    "呼吸症状": r"咯血|痰中带血|血痰|气促",
+    "创面与切口": r"伤口|切口|敷料",
+    "活动与康复": r"负重|患肢活动",
+    "进食与排便": r"进食|食欲|排气|排便",
+    "引流与管路": r"引流管|引流量|胸管|胃管",
+    "神经状态": r"意识|昏睡|昏迷|抽动",
+    "骨折与固定": r"内固定|假体",
+    "出血与凝血": r"便血|黑便|出血|淤青",
 }
 
 
-def bedside_checks(specialty: str, stage: str, preferred: tuple[str, ...], current: dict[str, Row],
+def _context(events: list[Event], start: datetime, end: datetime, preferred: tuple[str, ...]) -> dict[str, Row]:
+    signals = [(name, re.compile(_CONTEXT[name])) for name in dict.fromkeys(preferred) if name in _CONTEXT]
+    found: dict[str, Row] = {}
+    for event in reversed(events):
+        if event.time < end - timedelta(days=7) or len(found) == len(signals):
+            break
+        if event.time > start or event.table not in (*COURSES, "consultation_record", "nursing_record"):
+            continue
+        for part in re.split(r"[。；;\n]", event.body):
+            part = part.strip()
+            if not 3 <= len(part) <= 200 or re.search(
+                r"既往史|签名|住院号|身份证|电话|姓名|如有|若有|若出现|如出现|鉴别|家族史|风险|必要时", part
+            ):
+                continue
+            for name, pattern in signals:
+                if name not in found and pattern.search(part):
+                    found[name] = dict(kind="历史原句", text=part, sources=[source(event)])
+    return found
+
+
+def bedside_checks(events: list[Event], start: datetime, end: datetime, stage: str, preferred: tuple[str, ...], current: dict[str, Row],
                    past: dict[str, Row], follow: dict[str, Row], orders: dict[str, Row]) -> list[Row]:
-    if not (current or past or follow or orders):
-        return []
+    context = _context(events, start, end, preferred)
     names = list(dict.fromkeys([*preferred, *follow, *past, *current, *orders]))
 
     def priority(name: str) -> int:
         score = 5 * (name in preferred) + 4 * (name in follow) + 4 * (name in past)
+        if name in context:
+            score += 4
         if stage == "术后" and name in ("创面与切口", "活动与康复", "引流与管路"):
             score += 2
         if name in current:
@@ -56,29 +170,32 @@ def bedside_checks(specialty: str, stage: str, preferred: tuple[str, ...], curre
         return score
 
     checks = []
-    has_default = False
+    seen = set()
+    order_used = False
     for name in sorted(names, key=priority, reverse=True):
-        if name not in _QUESTIONS:
-            continue
-        reference = follow.get(name) or current.get(name) or past.get(name) or orders.get(name)
-        if not reference and (has_default or specialty == "综合" or name in (
-            "手术与操作", "活动与康复", "病原与定性结果", "骨折与固定",
-        )):
-            continue
-        if not reference:
-            if name in ("创面与切口", "引流与管路") and stage != "术后":
+        for reason, group in (("计划追踪", follow), ("近期记录", current), ("历史线索", context),
+                              ("历史线索", past), ("相关医嘱", orders)):
+            reference = group.get(name)
+            if name == "耳鼻喉症状" and group is current and name in context:
+                if not re.search(_CONTEXT[name], reference["text"] if reference else ""):
+                    continue
+            if not reference or (group is orders and order_used):
                 continue
-            has_default = True
-        question = _QUESTIONS[name]
-        if name == "活动与康复" and specialty != "骨科":
-            question = "下床和日常活动能力有何变化？活动时有无不适？"
-        if name == "进食与排便" and any(
-            re.search("胃管|鼻饲", d[name]["text"]) for d in (current, past, follow, orders) if name in d
-        ):
-            question = "胃管是否仍留置？鼻饲耐受及排气排便情况如何？"
-        reason = ("计划追踪" if name in follow else "近期记录" if name in current else
-                  "历史线索" if name in past else "相关医嘱" if name in orders else "专科参考")
-        checks.append(dict(name=name, question=question, reason=reason))
+            if len(checks) == 3 and name not in follow and name not in preferred and name not in context:
+                continue
+            if (reference["kind"] == "检验" and not highlighted(reference)
+                    and "；" not in reference["text"] and not (name in follow and reference.get("delta"))):
+                continue
+            if group is past and name not in preferred and name not in current and name not in follow:
+                if not re.search(r"较前|加重|缓解|异常|复查|随诊|随访|待查|监测", reference["text"]):
+                    continue
+            question = _question(name, reference, reason)
+            if not question or question in seen:
+                continue
+            seen.add(question)
+            order_used |= group is orders
+            checks.append(dict(name=name, question=question, reason=reason, reference=reference))
+            break
         if len(checks) == 4:
             break
     return checks

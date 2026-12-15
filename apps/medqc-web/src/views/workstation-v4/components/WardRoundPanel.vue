@@ -117,7 +117,7 @@
         />
       </div>
       <WardRoundTopics
-        v-if="brief.review && (brief.review.topics.length || brief.review.checks?.length)"
+        v-if="brief.review && (brief.review.topics.length || brief.review.checks?.length || brief.review.availability || brief.review.continuing?.length)"
         :key="brief.version"
         :review="brief.review"
         @open="open"

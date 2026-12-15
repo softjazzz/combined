@@ -8,6 +8,18 @@
       <span>{{ review.specialty }}方向 · {{ review.basis }} · {{ review.stage }}</span>
     </div>
     <div
+      v-if="review.availability"
+      class="hint"
+      aria-label="可用资料"
+    >
+      近期可展示 · 检验检查 {{ review.availability.reports }} 项 · 文书 {{ review.availability.notes }} 条
+      · 医嘱 {{ review.availability.orders }} 条 · 计划 {{ review.availability.plans }} 项
+      · 较早资料 {{ review.availability.history }} 条
+      <p v-if="!review.availability.reports && !review.availability.notes">
+        近期未取得可展示的报告或文书。医嘱、计划和既往记录不能确认当前情况。
+      </p>
+    </div>
+    <div
       v-if="review.topics.length"
       class="choices"
       role="group"
@@ -69,6 +81,37 @@
       >同主题医嘱仅作核对线索，不能证明计划已执行。</small>
     </div>
     <div
+      v-if="review.continuing?.length"
+      class="checks"
+      aria-label="持续关注"
+    >
+      <div class="heading">
+        <h3>持续关注</h3>
+        <span>来自较早记录，需核对当前状态</span>
+      </div>
+      <details
+        v-for="item in review.continuing"
+        :key="item.name"
+      >
+        <summary>
+          {{ item.name }} · {{ item.progress ? '有后续线索' : '未匹配到后续线索' }}
+        </summary>
+        <p>较早记录 · {{ item.origin.text }}</p>
+        <RoundSources
+          :fact="item.origin"
+          @open="emit('open', $event)"
+        />
+        <template v-if="item.progress">
+          <p>后续提及 · {{ item.progress.text }}</p>
+          <RoundSources
+            :fact="item.progress"
+            @open="emit('open', $event)"
+          />
+          <small class="hint">请核实两条记录是否相关及实际处理情况。</small>
+        </template>
+      </details>
+    </div>
+    <div
       v-if="review.checks?.length"
       class="checks"
       aria-label="床旁追问"
@@ -84,7 +127,17 @@
           class="line"
         >
           <span class="hint">{{ check.reason }}</span>
-          <span>{{ check.question }}</span>
+          <div>
+            {{ check.question }}
+            <details v-if="check.reference">
+              <summary>查看依据</summary>
+              <p>{{ check.reference.text }}</p>
+              <RoundSources
+                :fact="check.reference"
+                @open="emit('open', $event)"
+              />
+            </details>
+          </div>
         </li>
       </ul>
     </div>
@@ -165,6 +218,20 @@ const lines = computed(() => {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--mq-border);
+}
+.checks details {
+  margin-block: 6px;
+  overflow-wrap: anywhere;
+}
+.checks summary {
+  color: var(--mq-brand-700);
+  cursor: pointer;
+}
+.checks p {
+  margin: 6px 0;
+}
+.checks .line details {
+  font-size: 13px;
 }
 .checks ul,
 .checks .hint {
