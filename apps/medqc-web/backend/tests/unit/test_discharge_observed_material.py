@@ -85,8 +85,13 @@ async def test_discharge_own_fact_is_independent_of_unverified_surgery(event_sta
         assert final["customer_display_facts"]["review"]["unresolved_events"]
 
 
-@pytest.mark.parametrize("missing,expected", [(None, "data_gap"), ("evolution", "non_compliant")])
-@pytest.mark.parametrize("source", ["surgery_record", "discharge_record_diagnosis"])
+@pytest.mark.parametrize("source, missing, expected", [
+    ("surgery_record", None, "data_gap"),
+    ("surgery_record", "evolution", "non_compliant"),
+    # 诊断子表不产生独立的手术事件，缺子表不影响出院记录本身三项内容核对。
+    ("discharge_record_diagnosis", None, "compliant"),
+    ("discharge_record_diagnosis", "evolution", "non_compliant"),
+])
 async def test_unavailable_event_source_does_not_suppress_discharge_review(missing, expected, source):
     client = Client(payload(missing=missing))
     rows = {"discharge_record": [{**DISCHARGE, "record_content": NO_EVOLUTION if missing else TEXT}]}

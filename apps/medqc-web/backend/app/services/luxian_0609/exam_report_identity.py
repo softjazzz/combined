@@ -37,13 +37,80 @@ def is_imaging_supply(name: str) -> bool:
     return bool(_SUPPLY.search(re.sub(r"\(含胶片\)", "", normalized_name(name))))
 
 
-def report_status_blocks_release(row: Mapping[str, Any]) -> bool:
+_PLACEHOLDER = re.compile(r"^(?:无|暂无|无结果|待报告|待回报|培养中|未填写|未完成|待审核|未审核|[\s\-—/]+)$")
+_PENDING_REPORT_BODY = re.compile(
+    r"^(?:(?:初步结果|检查结果|报告结果)\s*[:：]?\s*)?"
+    r"(?:培养中|待(?:最终)?(?:报告|回报|审核|确认)|未(?:填写|完成|审核)|无结果)"
+    r"(?:[，,;；。\s]*(?:待(?:最终)?(?:报告|回报|审核|确认)))?[。.]?$"
+)
+_PENDING_REPORT_LABEL = re.compile(r"^初步(?:结果|报告)\s*[:：]", re.I)
+_PENDING_REPORT_DECLARATION = re.compile(
+    r"培养中|待(?:最终)?(?:报告|回报|审核|确认)|未(?:完成|审核|发布)", re.I
+)
+_HISTORICAL_CONTEXT = re.compile(r"此前|先前|之前|既往|历史|曾经|曾为|原(?:为|处于)?")
+_RESOLVED_CONTEXT = re.compile(
+    r"已(?:解除|结束|终止|完成|审核|发布|确认)|不再|现已(?:解除|结束|完成|审核|发布|确认)"
+)
+_CURRENT_PENDING_CONTEXT = re.compile(
+    r"当前|目前|现(?:仍|待|处于|在)|仍(?:然|在)?|尚(?:未|在)?|继续"
+)
+_REPORT_CLAUSE_BOUNDARY = re.compile(r"[\r\n。；;！？!?]+")
+REPORT_FIELDS = (
+    "exam_result",
+    "exam_impression",
+    "exam_conclusion",
+    "impression",
+    "conclusion",
+    "exam_findings",
+    "findings",
+    "description",
+    "result",
+    "record_content",
+)
+
+
+def substantive_report_value(value: str) -> bool:
+    return bool(value and not _PLACEHOLDER.fullmatch(value) and not _PENDING_REPORT_BODY.fullmatch(value))
+
+
+def has_pending_body_clause(row: Mapping[str, Any]) -> bool:
+    for field in REPORT_FIELDS:
+        raw_value = str(row.get(field) or "")
+        for part in _REPORT_CLAUSE_BOUNDARY.split(raw_value):
+            clause = clean(part)
+            if not clause:
+                continue
+            if _PENDING_REPORT_LABEL.match(clause):
+                return True
+            if not _PENDING_REPORT_DECLARATION.search(clause):
+                continue
+            if _CURRENT_PENDING_CONTEXT.search(clause):
+                return True
+            if _HISTORICAL_CONTEXT.search(clause) and _RESOLVED_CONTEXT.search(clause):
+                continue
+            return True
+    return False
+
+
+def report_status_blocks_release(row: Mapping[str, Any], *, imaging_report: bool = False) -> bool:
     """正式状态不能覆盖同一行中的冲突状态。状态缺失时继续由事实层检查时间和内容。"""
     if document_validity_issue(row) or document_content_integrity_issue(row):
         return True
+    # 东华的 Save 是文书保存状态。它不证明已发布，也不否认同份检查已有报告时间和实质结果。
+    # 此例外不适用于 report_status、检验或病理，仍由调用方核对正文和待报信息。
+    report_with_time = (
+        imaging_report
+        and clean(row.get("document_status")).lower() == "save"
+        and clean(row.get("exam_id") or row.get("exam_no"))
+        and report_time_text((("", row),))
+        and not has_pending_body_clause(row)
+        and any(substantive_report_value(clean(row.get(key)))
+                for key in ("exam_conclusion", "exam_impression", "exam_result", "exam_findings"))
+    )
     return any(
         state not in FINAL_REPORT_STATES and state != "正常"
         for key in DOCUMENT_STATUS_FIELDS
+        if not (key == "document_status" and report_with_time)
         if (state := clean(row.get(key)).lower())
     )
 

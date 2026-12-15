@@ -106,7 +106,10 @@ async def test_worker_rejects_bad_snapshot_before_plan_and_source(
     monkeypatch.setattr(workspace, "mark_batch_job_running", _claim)
     monkeypatch.setattr(workspace, "is_batch_job_canceled_or_missing", lambda **_kwargs: False, raising=False)
     monkeypatch.setattr(workspace, "fail_batch_job", _fail)
-    if damage != "legacy":
+    if damage == "legacy":
+        # 通用压测替身会为缺少配置的任务自动填入当前配置。这里须原样返回旧任务。
+        monkeypatch.setattr(workspace, "get_batch_job_for_processing", lambda *, job_id: dict(workspace.job))
+    else:
         frozen = _snapshot(settings)
         if damage == "invalid":
             frozen["flags"]["LUXIAN_0609_TRIGGER_GATE_ENABLED"] = "false"

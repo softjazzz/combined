@@ -617,7 +617,14 @@ def test_completed_record_envelope_from_incomplete_task_is_ready(monkeypatch, ta
             }],
         }),
     }
-    session = _ReadSession([[job], [envelope]])
+    # 失败批次还要复查根任务和历史后继。失败的是另一份病例。
+    extra_queries = []
+    if task_status == "failed":
+        other = {"institute_id": "inst-1", "patient_id": "patient-2", "visit_id": "visit-2"}
+        root = dict(job, failed_records_json=json.dumps([other]), failed_records=[other])
+        root.setdefault("filters_json", json.dumps(root.get("filters", {})))
+        extra_queries = [[root], []]
+    session = _ReadSession([[job], [envelope], *extra_queries])
     monkeypatch.setattr(workspace_module, "_session", lambda: session)
 
     result = CustomQCWorkspaceService().build_luxian_0609_completed_record_result_summaries(
@@ -966,19 +973,22 @@ def test_single_record_result_from_incomplete_task_is_ready_when_envelope_exists
         "record_ref": "rec_1234567890abcdef12345678",
         "items": [_published_pilot_item_for_read_boundary("LX0609-01-01-01")],
     }
+    # 失败批次还要复查根任务和历史后继。失败的是另一份病例。
+    extra_queries = []
+    if task_status == "failed":
+        other = {"institute_id": "inst-1", "patient_id": "patient-2", "visit_id": "visit-2"}
+        root = dict(selected_job, failed_records_json=json.dumps([other]), failed_records=[other])
+        root.setdefault("filters_json", json.dumps(root.get("filters", {})))
+        extra_queries = [[root], []]
     session = _ReadSession(
         [
             [selected_job],
             [{"envelope_json": json.dumps(envelope)}],
+            *extra_queries,
         ]
     )
     monkeypatch.setattr(workspace_module, "_session", lambda: session)
-    monkeypatch.setattr(workspace_module, "_row_to_batch_job", lambda row: dict(row))
-    monkeypatch.setattr(
-        CustomQCWorkspaceService,
-        "_aggregate_parent_job",
-        lambda _self, _session, job: job,
-    )
+    monkeypatch.setattr(workspace_module, "_row_to_batch_job", lambda row, **kwargs: dict(row))
 
     result = CustomQCWorkspaceService().get_latest_luxian_0609_record_result(
         institute_id="inst-1",

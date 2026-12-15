@@ -334,6 +334,11 @@ def _typed_decision_from_outcome(
         reason_code=reason_code,
         fact_refs=refs,
         evaluator_version=_TYPED_EVALUATOR_VERSION,
+        affirmative_applicability=(
+            outcome.rule_id == "LX0609-04-04-03"
+            and outcome.reason_code == "local_anesthesia_exception"
+            and outcome.exact_fact_refs and bool(outcome.fact_refs)
+        ),
         confidence=None,
     )
 
@@ -2593,6 +2598,28 @@ def _typed_terminal_outcome(
                 )
                 if not applicability.is_performed_surgery:
                     return _SurgeryDocumentOutcome(rule_id, applicability.state, applicability.reason_code, "program")
+                # 只有每台已实施手术都明确为单纯局麻时，才无需另取麻醉单。
+                # 术式、台次和文书身份已由上面的适用性校验核对。
+                if not anesthetics and all(
+                    _clean(row.get("anesthesia_method")) in _LOCAL_ANESTHESIA_VALUES
+                    for row in procedures
+                ):
+                    for row in procedures:
+                        labels = _ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(row.get("record_content")))
+                        method, sep, _ = _clean(row.get("surgery_process")).partition("下")
+                        # 术程起首另列“某麻醉方式下”时，两处结构化信息必须一致。
+                        if sep and method.endswith(("麻", "麻醉")):
+                            labels.append(method)
+                        if any(label not in _LOCAL_ANESTHESIA_VALUES for label in labels):
+                            return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+                    refs = _typed_document_refs(
+                        materials=materials, snapshot=snapshot, source_key="surgery_record",
+                    )
+                    if len(set(refs)) == len(procedures):
+                        return _SurgeryDocumentOutcome(
+                            rule_id, "not_applicable", "local_anesthesia_exception", "program",
+                            fact_refs=refs, exact_fact_refs=True,
+                        )
             if issue := surgery_document_issue(anesthetics, require_body=True):
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
             if len(procedures) == len(anesthetics) == 1:

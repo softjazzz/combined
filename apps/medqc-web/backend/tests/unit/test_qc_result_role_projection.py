@@ -117,7 +117,6 @@ async def test_output_cap_preserves_tokens_and_prevents_repeating_the_same_faile
         DischargeApprovalInput, extract_discharge_approval,
     )
     from app.services.qc_execution_errors import safe_failure_projection
-    from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
 
     class Client:
         async def generate(self, prompt, **kwargs):
@@ -137,12 +136,8 @@ async def test_output_cap_preserves_tokens_and_prevents_repeating_the_same_faile
     failure = safe_failure_projection({"reason_code": extraction.reason_code, "retryable": True})
     assert failure["error_category"] == "model_output"
     assert failure["retryable"] is False
-    plan = build_failed_rule_auto_retry_plan(
-        summary={"execution_status": "partial_failed"},
-        failures=[{**failure, "rule_id": "LX0609-08-02-02", "error_phase": "result_status"}],
-    )
-    assert plan["status"] == "not_retryable"
-    assert not plan["should_retry"]
+    assert failure["reason_code"] == "model_output_truncated"
+    assert "automatic_failed_rule_retry" not in failure
 
 
 @pytest.mark.asyncio

@@ -200,7 +200,7 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
     from .luxian_0609.evidence_snapshot import SourceCompleteness
     from .luxian_0609.fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
     from .luxian_0609.source_manifest import QueryStatus
-    from .material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES
+    from .material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, trigger_rows_identifiable
 
     reason = (
         "source_query_error" if any(item.query_state is QueryStatus.ERROR for item in selected)
@@ -232,7 +232,7 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             reason = "source_readiness_unproven"
     elif reason is None and material_review_active() and decision.rule_id in TRIGGER_SOURCES and decision.reason_code == "trigger_absent_complete":
         sources = TRIGGER_SOURCES[decision.rule_id]
-        if any(
+        if trigger_rows_identifiable(decision.rule_id, materials, selected) and any(
             item.record_count and item.source_key in sources
             and ((scope := bound_scope(item.source_key, materials)) is None or scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
             for item in selected

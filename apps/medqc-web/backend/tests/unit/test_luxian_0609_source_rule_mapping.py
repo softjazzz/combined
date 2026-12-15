@@ -15,7 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-EXPECTED_MAPPING_DIGEST = "2f6bdedab5f5e805ebdc0bab70cd5356c7821192a9a6773db63d337d336dd44d"
+# 物理查询版本未变。补充抢救、病危/病重的父医嘱与死亡讨论互斥证据。
+EXPECTED_MAPPING_DIGEST = "8e2b4204141fb150a90031b1cd38ec7e6a53b1ed0b7b13a6c7782497215abbaa"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:

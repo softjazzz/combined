@@ -2554,6 +2554,23 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     chemotherapy_orders.state == "present"
                     and not _typed_chemotherapy_orders(chemotherapy_orders)
                 ):
+                    # 已核验的非化疗用药只依赖药品医嘱，不绑定未使用的诊断、病理和病程。
+                    if material_review_active():
+                        rows = chemotherapy_orders.rows
+                        refs = typed_document_refs(("inpat_drug_order", rows))
+                        if not rows or len(refs) != len(rows) or any(
+                            not _clean(row.get("generic_name") or row.get("brand_name"))
+                            or _clean(row.get("drug_type") or row.get("order_class") or row.get("order_category"))
+                            in {"", "-", "其他", "未知", "无"}
+                            or document_validity_issue(row)
+                            for row in rows
+                        ):
+                            emit_outcome(rule_id, "data_gap", "required_field_missing" if rows else "source_empty",
+                                         executor_type="program", fact_refs=refs)
+                            continue
+                        emit_outcome(rule_id, "not_applicable", "chemotherapy_event_absent",
+                                     executor_type="program", fact_refs=refs, affirmative_applicability=True)
+                        continue
                     emit_outcome(
                         rule_id,
                         "not_applicable",
@@ -2766,11 +2783,23 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     )
                     continue
                 if malignancy.state == "absent":
+                    # 使用本次实际送审的诊断，未选择的诊断子表不能推翻已读诊断。
+                    refs = ()
+                    if material_review_active():
+                        reviewed = _malignancy_sources(source_for_rule, visit_stage=stage)
+                        refs = typed_document_refs(*((s.source_key, s.rows) for s in reviewed))
+                        if (not reviewed or not reviewed[0].rows
+                                or len(refs) != sum(len(s.rows) for s in reviewed)
+                                or any(document_validity_issue(row) for s in reviewed for row in s.rows)):
+                            emit_outcome(rule_id, "data_gap", "association_failed", executor_type="program")
+                            continue
                     emit_outcome(
                         rule_id,
                         "not_applicable",
                         "malignant_diagnosis_absent",
                         executor_type="program",
+                        fact_refs=refs,
+                        affirmative_applicability=bool(refs),
                     )
                     continue
                 if malignancy.state != "confirmed":
@@ -3146,7 +3175,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     api_time += elapsed
                     if safe_model_output_reason(response) == "model_output_truncated":
                         raise ValueError("truncated oncology plan")
-                    plan = plan_state(_response_text(response), sentences)
+                    plan = plan_state(_response_text(response), sentences, document=discharge.rows[0])
                 except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
                     emit_outcome(rule_id, "technical_error", safe_model_output_reason(response),
                                  executor_type="llm", fact_refs=refs)
@@ -3154,9 +3183,10 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 if plan == "unknown":
                     emit_outcome(rule_id, "data_gap", "semantic_extraction_unresolved", executor_type="llm", fact_refs=refs)
                     continue
+                missing = plan in {"explicit_no_plan", "not_documented"}
                 outcome = _discharge_plan_outcome(
                     plan in {"treatment", "both"}, plan in {"follow_up", "both"},
-                    plan != "explicit_no_plan", discharge.rows if plan == "explicit_no_plan" else (),
+                    not missing, discharge.rows if missing else (),
                 )
             else:
                 outcome = _legacy_discharge_plan_outcome(discharge)

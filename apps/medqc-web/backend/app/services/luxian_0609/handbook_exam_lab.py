@@ -26,6 +26,7 @@ from .exam_order_linkage import resolve_exam_master_order_ids
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
     clean, conflicting_order_label, imaging_link_conflict, is_imaging_supply, normalized_name,
+    REPORT_FIELDS, has_pending_body_clause, substantive_report_value,
     report_groups, report_status_blocks_release, report_time_text,
 )
 from .exam_lab_fact_extraction import (
@@ -53,12 +54,6 @@ _CT_MODALITY = re.compile(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", re.I
 _MRI_MODALITY = re.compile(r"(?<![A-Za-z])MR[IA]?(?![A-Za-z])|磁共振|核磁", re.I)
 _EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
 _PERFORMED = frozenset({"已执行", "已完成", "完成", "已报告", "已审核", "已发布", "performed", "completed", "final", "finalized", "reported", "released"})
-_PLACEHOLDER = re.compile(r"^(?:无|暂无|无结果|待报告|待回报|培养中|未填写|未完成|待审核|未审核|[\s\-—/]+)$")
-_PENDING_REPORT_BODY = re.compile(
-    r"^(?:(?:初步结果|检查结果|报告结果)\s*[:：]?\s*)?"
-    r"(?:培养中|待(?:最终)?(?:报告|回报|审核|确认)|未(?:填写|完成|审核)|无结果)"
-    r"(?:[，,;；。\s]*(?:待(?:最终)?(?:报告|回报|审核|确认)))?[。.]?$"
-)
 _PENDING_REPORT_STATES = frozenset(
     {
         "待报告",
@@ -78,32 +73,8 @@ _PENDING_REPORT_STATES = frozenset(
         "in progress",
     }
 )
-_PENDING_REPORT_LABEL = re.compile(r"^初步(?:结果|报告)\s*[:：]", re.I)
-_PENDING_REPORT_DECLARATION = re.compile(
-    r"培养中|待(?:最终)?(?:报告|回报|审核|确认)|未(?:完成|审核|发布)", re.I
-)
-_HISTORICAL_CONTEXT = re.compile(r"此前|先前|之前|既往|历史|曾经|曾为|原(?:为|处于)?")
-_RESOLVED_CONTEXT = re.compile(
-    r"已(?:解除|结束|终止|完成|审核|发布|确认)|不再|现已(?:解除|结束|完成|审核|发布|确认)"
-)
-_CURRENT_PENDING_CONTEXT = re.compile(
-    r"当前|目前|现(?:仍|待|处于|在)|仍(?:然|在)?|尚(?:未|在)?|继续"
-)
-_REPORT_CLAUSE_BOUNDARY = re.compile(r"[\r\n。；;！？!?]+")
 _NAME_FIELDS = ("order_name", "exam_name", "exam_item_name", "item_name", "lab_item_name", "labtest_subject", "exam_type", "modality", "lab_type", "test_type")
 _ALL_STATUS_FIELDS = ("order_status", *DOCUMENT_STATUS_FIELDS)
-_REPORT_FIELDS = (
-    "exam_result",
-    "exam_impression",
-    "exam_conclusion",
-    "impression",
-    "conclusion",
-    "exam_findings",
-    "findings",
-    "description",
-    "result",
-    "record_content",
-)
 _REPORT_RESULT_PRIORITY_FIELDS = (
     "exam_impression",
     "exam_conclusion",
@@ -248,25 +219,6 @@ def _time(value: Any) -> bool:
         return False
 
 
-def _has_pending_body_clause(row: Mapping[str, Any]) -> bool:
-    for field in _REPORT_FIELDS:
-        raw_value = str(row.get(field) or "")
-        for part in _REPORT_CLAUSE_BOUNDARY.split(raw_value):
-            clause = clean(part)
-            if not clause:
-                continue
-            if _PENDING_REPORT_LABEL.match(clause):
-                return True
-            if not _PENDING_REPORT_DECLARATION.search(clause):
-                continue
-            if _CURRENT_PENDING_CONTEXT.search(clause):
-                return True
-            if _HISTORICAL_CONTEXT.search(clause) and _RESOLVED_CONTEXT.search(clause):
-                continue
-            return True
-    return False
-
-
 @dataclass(frozen=True)
 class ExamReportFact:
     """第二层单一权威检查/检验记录状态与展示摘要提取结构。"""
@@ -295,15 +247,15 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         if clean(row.get(field))
     )
     excluded = bool(_EXCLUDED.search(" ".join(all_statuses)))
-    pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or _has_pending_body_clause(row)
+    pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
-        value
-        and not _PLACEHOLDER.fullmatch(value)
-        and not _PENDING_REPORT_BODY.fullmatch(value)
-        for field in _REPORT_FIELDS
+        substantive_report_value(value)
+        for field in REPORT_FIELDS
         if (value := clean(row.get(field)))
     )
-    release_blocked = (imaging or material_review_active()) and report_status_blocks_release(row)
+    release_blocked = (imaging or material_review_active()) and report_status_blocks_release(
+        row, imaging_report=imaging and material_review_active(),
+    )
     released = not release_blocked and not pending and (
         any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
         or any(s in FINAL_REPORT_STATES for s in doc_statuses)
@@ -359,8 +311,7 @@ def _report_result_summary(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str
             value = clean(row.get(field))
             if (
                 not value
-                or _PLACEHOLDER.fullmatch(value)
-                or _PENDING_REPORT_BODY.fullmatch(value)
+                or not substantive_report_value(value)
             ):
                 continue
             sanitized = re.sub(r"[\n\r\x00]+", " ", redact_luxian_0609_patient_privacy(value)).strip()

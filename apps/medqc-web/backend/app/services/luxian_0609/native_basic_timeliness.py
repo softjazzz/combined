@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, observed_nondrug_refs, reviewing_material
 from .course_row_material import usable_course_records
 from .affirmative_applicability_evidence import (
     affirmative_row_validity_issue,
@@ -1244,7 +1244,9 @@ def _typed_basic_decisions(
                     decisions.append(gap(rule_id, "required_field_missing"))
                     continue
                 if not rescue_orders:
-                    decisions.append(not_applicable(rule_id, "trigger_absent_complete"))
+                    result = not_applicable(rule_id, "trigger_absent_complete")
+                    checked = observed_nondrug_refs(snapshot, materials)
+                    decisions.append(replace(result, fact_refs=(*result.fact_refs, *checked)) if checked else result)
                     continue
                 decisions.append(
                     attach_selected_rows(
@@ -1829,10 +1831,13 @@ def _typed_basic_decisions(
         elif round_issue and not qualifying_events:
             decisions.append(gap(rule_id, round_issue))
         elif missing_round_unproven:
-            # 仅凭确定的住院区间排除 72h 未到期，不把缺时、归属不明或矛盾的候选记录当作零行。
+            # 终末病例可用确切的住院区间排除未到期的 48h/72h 要求。
             short_refs = None
             if (
-                rule_id == "LX0609-02-01-02"
+                (rule_id == "LX0609-02-01-02" or (
+                    material_review_active() and rule_id == "LX0609-02-01-01"
+                    and any(row.get("basis") == "discharge_date" for row in rows(EVALUATION_HORIZON_SOURCE_KEY))
+                ))
                 and not (inconsistent_record or qualifying_missing_time or ambiguous_round or elapsed_states)
             ):
                 short_refs = resolve_affirmative_short_stay_refs(

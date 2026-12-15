@@ -183,7 +183,15 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                 except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable) as error:
                     if not automatic or source == "discharge_record":
                         raise
-                    # 辅助诊断或外部事件源不可读时，仍可核对出院记录自身三项；不能由此确认整例合规。
+                    # 诊断子表仅辅助定位病理事件，不属于应核对的外部事件。
+                    # 无病理记录且医院未提供子表时，仍可核对已读取的全部事件及出院正文。
+                    if (source == "discharge_record_diagnosis" and material_review_active()
+                            and isinstance(error, EvidenceMaterialUnavailable)
+                            and any(o.source_key == source and o.query_state.value == "unavailable"
+                                    for o in snapshot.observations)
+                            and not any(doc["source"] == "pathology_exam_report" for doc in docs)):
+                        continue
+                    # 外部事件源不可读时仍可核对出院记录自身三项，不能由此确认整例合规。
                     if isinstance(error, EvidenceMaterialTruncated):
                         event_read_error = "source_truncated"
                     elif not event_read_error:

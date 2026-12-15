@@ -95,6 +95,7 @@ from .extended_document.postoperative_family import (
     POSTOPERATIVE_RULE_IDS,
     execute_postoperative_family,
 )
+from ..material_review import material_review_active
 from .extended_document.family_runtime import (
     ALIVE_DISCHARGE_MARKERS as _ALIVE_DISCHARGE_MARKERS,
     DEATH_MARKERS as _DEATH_MARKERS,
@@ -894,6 +895,17 @@ async def _execute_extended_document_group(
     ):
         # 本次住院存在，死亡/出院三类权威来源均已完整读取且无死亡事实。
         death_state = "absent"
+    # 只看普通出院的正向凭据。死亡讨论可阻止错误排除，但不能充当死亡记录或死亡时刻。
+    death_rules = {"LX0609-09-02-01", "LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09"}
+    ordinary_refs = ()
+    if (
+        material_review_active() and death_rules.intersection(selected)
+        and death_state == "absent" and not discussion_rows
+        and not (death_error or discussion_error or registration_error or discharge_error)
+    ):
+        from .affirmative_applicability_evidence import ordinary_discharge_refs
+
+        ordinary_refs = ordinary_discharge_refs(evidence_snapshot, evidence_materials)
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
     pending_results: list[Mapping[str, Any]] = []
@@ -1298,7 +1310,6 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-03-01":
-                from ..material_review import material_review_active
 
                 # 院方口径（2026-10-11）：有创操作目录为院方目录中的治疗性操作与介入治疗
                 # 共 92 项。运行病历只看医嘱（模型把不规范的医嘱名称归入目录）；终末质控
@@ -1521,6 +1532,24 @@ async def _execute_extended_document_group(
                 ))
                 continue
 
+            if rule_id in death_rules and ordinary_refs:
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=("inpat_registration", "discharge_record"),
+                    final_state="not_applicable", reason_code="trigger_absent_complete",
+                    document_refs=ordinary_refs, exact_document_refs=True, affirmative_applicability=True,
+                ))
+                continue
+            if (
+                rule_id in death_rules and material_review_active() and discussion_rows
+                and not death_rows and death_state != "present"
+            ):
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=("death_discussion", "death_record"),
+                    final_state="data_gap", reason_code=death_error or "source_empty",
+                ))
+                continue
             if rule_id == "LX0609-04-02-09":
                 from .extended_document.death_record_timeliness import evaluate_death_record_timeliness
 

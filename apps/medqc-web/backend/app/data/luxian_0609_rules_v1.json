@@ -1927,7 +1927,7 @@
     "execution_domain": "luxian_0609",
     "doc_scope": "单文书加语义判断",
     "rule_version": "2026-06-09",
-    "prompt_version": "lx0609-oncology-plan-v1",
+    "prompt_version": "lx0609-oncology-plan-v2",
     "mapped_rule_ids": ["SC-116", "SC-124"],
     "primary_execution_rule_id": "SC-116",
     "implementation_status": "implemented_native",

@@ -91,8 +91,11 @@ def _normalized(value: str) -> str:
     return re.sub(r"\s+", "", value)
 
 
-def _has_complete_generic_feedback(source: str, role: Mapping[str, Any]) -> bool:
+def _has_complete_generic_feedback(source: str, role: Mapping[str, Any], title: str = "") -> bool:
     """独立证据仅取能用已知角色边界无缺口复原全文的笼统回应。"""
+    # 只剥离取材时拼在正文前的同一篇文书标题，不截掉任何未被模型引用的正文。
+    if title:
+        source = source.removeprefix(redact_luxian_0609_patient_privacy(title) + "；")
     opinions, responses = role["opinion_quotes"], role["feedback_quotes"]
     if len(opinions) != 1 or len(responses) != 1:
         return False
@@ -100,13 +103,18 @@ def _has_complete_generic_feedback(source: str, role: Mapping[str, Any]) -> bool
     response = re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", _normalized(responses[0])).strip(_ROLE_SENTENCE_BOUNDARY)
     if (
         not opinion
-        or any(char in _ROLE_SENTENCE_BOUNDARY + "，,：:" for char in opinion)
         or not any(char.isalnum() for char in response)
         or not _GENERIC.fullmatch(response)
     ):
         return False
-    # 意见须为单句；两段之间只允许句读或明确回应栏目，禁止把漏摘的处置夹在中间。
-    boundary = rf"(?:[{_ROLE_SENTENCE_BOUNDARY}]+(?:{_FEEDBACK_ROLE_LABEL})?|{_FEEDBACK_ROLE_LABEL})"
+    # 多项意见必须逐字覆盖整个栏目，并以唯一的申请科室标签明确分隔。
+    # 无标签时仍只接受原先的单句边界，防止模型把具体处置并进意见引文。
+    if any(char in _ROLE_SENTENCE_BOUNDARY + "，,：:" for char in opinion):
+        if len(re.findall(_FEEDBACK_ROLE_LABEL, _normalized(source))) != 1:
+            return False
+        boundary = rf"[{_ROLE_SENTENCE_BOUNDARY}]*{_FEEDBACK_ROLE_LABEL}"
+    else:
+        boundary = rf"(?:[{_ROLE_SENTENCE_BOUNDARY}]+(?:{_FEEDBACK_ROLE_LABEL})?|{_FEEDBACK_ROLE_LABEL})"
     return bool(re.fullmatch(
         rf"(?:请?会诊执行记录[；;])?{_OPINION_ROLE_LABEL}{re.escape(opinion)}"
         rf"{boundary}{re.escape(response)}[{_ROLE_SENTENCE_BOUNDARY}]*",
@@ -689,7 +697,10 @@ def _parse_document_facts(
             "non_compliant", "requirement_violated", unique_defects,
             generic_feedback_refs=tuple(
                 ref for ref in dict.fromkeys(generic_feedback_refs)
-                if _has_complete_generic_feedback(sources[ref], roles[ref])
+                if _has_complete_generic_feedback(
+                    sources[ref], roles[ref],
+                    next((doc.get("document_title", "") for doc in documents if doc["ref"] == ref), ""),
+                )
             ),
             document_issues=tuple(
                 doc_issues_by_ref[ref] for ref in unique_defects if ref in doc_issues_by_ref

@@ -261,9 +261,15 @@ def test_complete_batch_job_commits_task_and_canonical_envelope_once(
     monkeypatch.setattr(workspace_module, "_session", lambda: session)
     service = CustomQCWorkspaceService()
     write_commit_counts: list[int] = []
+    notice_commit_counts: list[int] = []
+    monkeypatch.setattr(
+        service, "_notify_saved_result",
+        lambda *_args, **_kwargs: notice_commit_counts.append(session.commit_count),
+    )
 
-    def capture_envelope_write(*_args: Any, **_kwargs: Any) -> None:
+    def capture_envelope_write(*_args: Any, **_kwargs: Any) -> tuple:
         write_commit_counts.append(session.commit_count)
+        return ()
 
     monkeypatch.setattr(service, "_write_record_result_envelopes", capture_envelope_write)
 
@@ -283,6 +289,7 @@ def test_complete_batch_job_commits_task_and_canonical_envelope_once(
     )
 
     assert write_commit_counts == [0]
+    assert notice_commit_counts == [0]
     assert session.commit_count == 1
     assert session.rollback_count == 0
 
@@ -343,15 +350,16 @@ def test_refresh_parent_canceled_before_final_child_does_not_write_envelopes(
     """最后一个子任务迟到收尾时，已取消父任务不能交付 Canonical 结果。"""
 
     session = _ParentRefreshSession(
-        {"id": "parent-canceled", "job_kind": "parent", "status": "running", "summary_json": "{}"},
+        {"id": "parent-canceled", "job_kind": "parent", "status": "running", "summary_json": "{}",
+         "created_by": "reviewer-a", "filters_json": '{"rule_set_key":"luxian_0609_qc_v1"}'},
         parent_update_rowcount=0,
     )
     monkeypatch.setattr(workspace_module, "_session", lambda: session)
     service = CustomQCWorkspaceService()
     monkeypatch.setattr(
         service,
-        "_aggregate_parent_job",
-        lambda *_args, **_kwargs: {
+        "_parent_delivery",
+        lambda *_args, **_kwargs: ({
             "id": "parent-canceled",
             "job_kind": "parent",
             "status": "completed",
@@ -369,7 +377,7 @@ def test_refresh_parent_canceled_before_final_child_does_not_write_envelopes(
                     ]
                 }
             ],
-        },
+        }, [{"rule_id": "LX0609-01-01-01", "status": "compliant"}], []),
     )
     envelope_calls: list[dict[str, Any]] = []
     monkeypatch.setattr(
@@ -392,23 +400,29 @@ def test_refresh_parent_completed_writes_envelopes_before_single_commit(
     """未取消的父任务仍须在状态更新后、同一提交前交付 Canonical 结果。"""
 
     session = _ParentRefreshSession(
-        {"id": "parent-completed", "job_kind": "parent", "status": "running", "summary_json": "{}"},
+        {"id": "parent-completed", "job_kind": "parent", "status": "running", "summary_json": "{}",
+         "created_by": "reviewer-a", "filters_json": '{"rule_set_key":"luxian_0609_qc_v1"}'},
         parent_update_rowcount=1,
     )
     monkeypatch.setattr(workspace_module, "_session", lambda: session)
     service = CustomQCWorkspaceService()
     monkeypatch.setattr(
         service,
-        "_aggregate_parent_job",
-        lambda *_args, **_kwargs: {
+        "_parent_delivery",
+        lambda *_args, **_kwargs: ({
             "id": "parent-completed",
             "job_kind": "parent",
             "status": "completed",
             "summary": {"progress": {"step_key": "completed"}},
             "children": [{"items": [{"rule_id": "LX0609-01-01-01", "status": "compliant"}]}],
-        },
+        }, [{"rule_id": "LX0609-01-01-01", "status": "compliant"}], []),
     )
     write_commit_counts: list[int] = []
+    notice_commit_counts: list[int] = []
+    monkeypatch.setattr(
+        service, "_notify_saved_result",
+        lambda *_args, **_kwargs: notice_commit_counts.append(session.commit_count),
+    )
     monkeypatch.setattr(
         service,
         "_write_record_result_envelopes",
@@ -418,6 +432,7 @@ def test_refresh_parent_completed_writes_envelopes_before_single_commit(
     service.refresh_parent_batch_job(parent_job_id="parent-completed")
 
     assert write_commit_counts == [0]
+    assert notice_commit_counts == [0]
     assert session.commit_count == 1
     assert session.rollback_count == 0
 

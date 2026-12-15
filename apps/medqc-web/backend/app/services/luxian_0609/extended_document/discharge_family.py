@@ -1272,12 +1272,12 @@ async def execute_discharge_family(
                 ))
                 continue
             body_only_medication_scope = (
-                any(
-                    _clean(row.get("discharge_order_source")).startswith(
-                        "record_content:"
-                    )
-                    for row in discharge_rows
-                )
+                # 结构化出院医嘱和同篇正文提取的医嘱等价。只缺可选处方表时仍核对已见带药。
+                (any(_clean(row.get("discharge_order_source")).startswith("record_content:")
+                     for row in discharge_rows)
+                 or (observed and len(discharge_rows) == 1 and _clean(discharge_rows[0].get("discharge_order"))
+                     and all((source_scope(key) or {}).get("status") == "table_missing"
+                             for key in prescription_source_keys)))
                 and not formal_prescription_medications
                 and formal_prescription_error == "source_unavailable"
                 and all(

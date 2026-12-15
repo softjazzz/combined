@@ -157,6 +157,7 @@ def test_003_decision_support_loads_anesthesia_record_for_end_time() -> None:
 @pytest.mark.unit
 def test_009_decision_support_loads_daily_coverage_and_minimal_change_sources() -> None:
     assert set(resolve_luxian_0609_decision_support_source_keys(("LX0609-02-01-05",))) == {
+        "inpat_nondrug_order",  # 需要区分已读到其他医嘱与从未取得医嘱。
         "evaluation_context.horizon",
         "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.severity_order",

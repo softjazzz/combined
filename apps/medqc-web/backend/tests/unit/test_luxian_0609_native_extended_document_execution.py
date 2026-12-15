@@ -667,7 +667,7 @@ def test_death_and_ordinary_discharge_rules_bind_mutual_exclusion_sources() -> N
             "discharge_record",
             "evaluation_context.horizon",
         },
-        "LX0609-04-02-06": {"inpat_registration", "discharge_record"},
+        "LX0609-04-02-06": {"inpat_registration", "discharge_record", "death_discussion"},
         "LX0609-08-01-01": {
             "evaluation_context.horizon",
             "inpat_registration",

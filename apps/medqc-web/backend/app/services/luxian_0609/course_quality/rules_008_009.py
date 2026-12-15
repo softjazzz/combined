@@ -15,7 +15,7 @@ from ..llm_prompt_privacy import (
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..course_row_material import course_row_has_material, usable_course_records
-from ...material_review import material_review_active
+from ...material_review import material_review_active, observed_nondrug_refs
 from ..positive_evidence_admission import usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..decision_model import (
@@ -511,6 +511,8 @@ def _rule_008_009_decision(
         # 空的完整医嘱来源没有可投影文书；保留该来源 observation 作为“无
         # 触发事件”的受控否定事实，满足 Binding 的不适用证据合同。
         refs.add(order_observation.snapshot_ref.removeprefix("sha256:"))
+        if not target_rows:
+            refs.update(observed_nondrug_refs(snapshot, materials))
         return decision(
             applicability=ApplicabilityState.NOT_APPLICABLE,
             evidence_state=EvidenceState.SUFFICIENT,

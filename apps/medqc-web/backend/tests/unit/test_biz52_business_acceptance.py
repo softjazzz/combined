@@ -183,6 +183,11 @@ _PROD_CDM_20261211_TABLES: dict[str, tuple[str, ...]] = {
         *_BASE_KEYS, "document_id", "document_title", "document_status",
         "record_datetime", "submit_datetime", "record_content", "dept_name",
     ),
+    **{name: (
+        *_BASE_KEYS, "document_id", "document_title", "document_status",
+        "record_datetime", "submit_datetime", "record_content",
+        "transfer_date", "transferout_department", "transferin_department", "transfer_purpose",
+    ) for name in ("transfer_in_record", "transfer_out_record")},
     "transfer_record": (
         *_BASE_KEYS, "document_id", "document_title", "document_status",
         "record_datetime", "submit_datetime", "record_content", "dept_name",
@@ -357,6 +362,7 @@ def _capture_cdm_snapshot(
         t: tuple(dict.fromkeys([*cols, *(extra_cols_map.get(t) or ())]))
         for t, cols in _PROD_CDM_20261211_TABLES.items()
     }
+    assert not (set(tables_data) - set(effective_schema)), "合成表必须有对应结构，禁止静默漏读"
     eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, future=True)
     raw_conn = eng.connect()
     try:
@@ -1344,7 +1350,7 @@ async def test_biz52_priority_080101_schema_attribution_and_060305_060306_full_p
     assert r_lab["LX0609-06-03-05"]["status"] == "compliant"
     assert r_lab["LX0609-06-03-06"]["status"] == "compliant"
 
-    # 短住院 28h：06-03-05/06 准确判 not_applicable，而 02-01-01 返回 evaluation_window_not_mature
+    # 完整终末住院仅 28h，三项均未到适用时点，不据此推定临床缺失。
     d_short = _base_visit(admit="2026-11-22 08:00:00", discharge="2026-11-23 12:00:00")
     h_short = _horizon_final("2026-11-22 08:00:00", "2026-11-23 12:00:00")
     r_short, _ = await _evaluate_rules(
@@ -1354,7 +1360,7 @@ async def test_biz52_priority_080101_schema_attribution_and_060305_060306_full_p
     )
     assert r_short["LX0609-06-03-05"]["status"] == "not_applicable"
     assert r_short["LX0609-06-03-06"]["status"] == "not_applicable"
-    assert r_short["LX0609-02-01-01"]["status"] == "data_gap"
+    assert r_short["LX0609-02-01-01"]["status"] == "not_applicable"
     assert r_short["LX0609-02-01-01"]["reason_code"] == "evaluation_window_not_mature"
 
 
@@ -1390,3 +1396,183 @@ async def test_biz52_priority_120101_placeholder_anti_fp_and_120102_copy() -> No
     r_dup, _ = await _evaluate_rules(rule_ids=["LX0609-12-01-02"], tables=d_dup)
     assert r_dup["LX0609-12-01-02"]["status"] == "non_compliant"
     assert r_dup["LX0609-12-01-02"]["reason_code"] == "threshold_exceeded"
+
+
+def _final_discharge(advice: str = "出院后注意休息，按时用药。") -> dict[str, Any]:
+    course = "予头孢曲松抗感染，体温逐渐恢复正常，病情好转办理出院。"
+    return {
+        "document_id": "DIS-1", "document_title": "出院记录", "document_status": "Save",
+        "admission_date": "2026-11-22", "discharge_date": "2026-12-07",
+        "discharge_time": "2026-12-07 10:00:00", "submit_datetime": "2026-12-08 08:00:00",
+        "admission_condition": "发热咳嗽3天入院。", "treatment_course": course,
+        "discharge_condition": "症状缓解，一般情况良好。", "discharge_order": advice,
+        "record_content": f"入院情况：发热咳嗽3天入院。\n诊疗经过：{course}\n"
+                          f"出院情况：症状缓解，一般情况良好。\n出院医嘱：{advice}",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["ordinary", "cancelled", "inconsistent", "death", "discussion", "absent"])
+async def test_biz52_death_scope_is_based_on_the_terminal_document(change: str) -> None:
+    data = _base_visit()
+    doc = _final_discharge()
+    if change != "absent":
+        data["discharge_record"] = [doc]
+    if change == "cancelled":
+        doc["document_status"] = "作废"
+    elif change == "inconsistent":
+        doc["discharge_time"] = "2026-12-06 10:00:00"
+    elif change == "death":
+        doc["discharge_condition"] = "死亡"
+    elif change == "discussion":
+        data["death_discussion"] = [{
+            "document_id": "DD-1", "document_title": "死亡病例讨论记录", "document_status": "Save",
+            "submit_datetime": "2026-12-09 12:00:00", "record_content": "患者于12月7日死亡，科室组织讨论。",
+        }]
+    ids = ["LX0609-" + number for number in ("04-02-06", "04-02-08", "04-02-09", "09-02-01")]
+    cases, _ = await _evaluate_rules(rule_ids=ids, tables=data, horizon_snap=_horizon_final())
+    observed = {key: (c["status"], c["reason_code"]) for key, c in cases.items()}
+    assert set(observed) == set(ids)
+    assert {item[0] for item in observed.values()} == {
+        "not_applicable" if change == "ordinary" else "data_gap"
+    }, observed
+    if change == "discussion":
+        assert cases["LX0609-04-02-06"]["reason_code"] == "source_empty"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["local", "inconsistent", "other", "missing", "cancelled"])
+async def test_biz52_local_anesthesia_without_separate_form(kind: str) -> None:
+    data = _base_visit()
+    method = {"other": "全身麻醉", "missing": ""}.get(kind, "局部麻醉")
+    process = "全麻" if kind == "inconsistent" else method
+    data["surgery_record"] = [{
+        "document_id": "SURG-1", "document_title": "手术记录",
+        "document_status": "作废" if kind == "cancelled" else "Save",
+        "surgery_code": "86.3", "surgery_name": "体表脂肪瘤切除术",
+        "anesthesia_method": method,
+        "surgery_begin_time": "2026-11-25 09:00:00+08:00", "surgery_end_time": "2026-11-25 11:00:00+08:00",
+        "submit_datetime": "2026-11-26 10:00:00", "record_datetime": "2026-11-26 10:00:00",
+        "surgery_process": f"{process}下顺利行体表脂肪瘤切除术，术中出血少，安返病房。",
+        "record_content": f"手术名称：体表脂肪瘤切除术\n麻醉方式：{method}\n手术经过：顺利完成。",
+    }]
+    rid = "LX0609-04-04-03"
+    result, _ = await _evaluate_rules(rule_ids=[rid], tables=data, horizon_snap=_horizon_final())
+    assert result[rid]["status"] == ("not_applicable" if kind == "local" else "data_gap"), (
+        result[rid]["reason_code"], result[rid]["findings"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,expected", [
+    ("not_documented", "non_compliant"), ("unknown", "data_gap"), ("follow_up", "compliant"),
+])
+async def test_biz52_oncology_followup_whole_discharge_evidence(state: str, expected: str) -> None:
+    data = _base_visit(diag="右肺腺癌（恶性肿瘤）")
+    data["diagnosis"] = [{
+        "diagnosis_id": "DG-CA1", "diagnosis_name": "右肺恶性肿瘤", "diagnosis_code": "C34.900",
+        "main_diag_flag": "1", "diagnosis_type": "出院诊断",
+    }]
+    advice = "出院后两周返肿瘤科复查胸部CT。" if state == "follow_up" else "出院后注意休息，保持室内通风。"
+    data["discharge_record"] = [_final_discharge(advice)]
+    calls = []
+
+    def respond(prompt: str) -> dict:
+        if "lx0609_malignancy_v1" in prompt:
+            refs = dict.fromkeys(re.findall(r'"ref"\s*:\s*"([^"]+)"', prompt))
+            return {"schema_version": "lx0609_malignancy_v1",
+                    "results": [{"ref": ref, "state": "explicit_malignant"} for ref in refs]}
+        calls.append(prompt)
+        return {"schema_version": "lx0609-oncology-plan-v2", "state": state,
+                "quote": "" if state == "unknown" else advice}
+
+    rid = "LX0609-08-01-04"
+    result, _ = await _evaluate_rules(
+        rule_ids=[rid], tables=data, horizon_snap=_horizon_final(), llm_responder=respond,
+    )
+    assert len(calls) == 1 and advice in calls[0] and "lx0609-oncology-plan-v2" in calls[0]
+    assert result[rid]["status"] == expected, (result[rid]["reason_code"], result[rid]["findings"])
+
+
+def test_biz52_oncology_claim_requires_a_complete_discharge_order_in_current_protocol() -> None:
+    from app.services.luxian_0609.oncology_plan_facts import plan_sentences, plan_state
+
+    doc = _final_discharge()
+    payload = {"schema_version": "lx0609-oncology-plan-v2", "state": "not_documented",
+               "quote": doc["discharge_order"]}
+    for change in ({"record_content": ""}, {"document_status": "作废"}, {"discharge_order": ""}):
+        modified = {**doc, **change}
+        assert plan_state(json.dumps(payload), plan_sentences(doc), document=modified) == "unknown"
+    with pytest.raises(ValueError):
+        plan_state(json.dumps({**payload, "schema_version": "lx0609-oncology-plan-v1"}),
+                   plan_sentences(doc), document=doc)
+
+
+def test_biz52_consultation_requires_full_feedback_even_after_a_numbered_opinion() -> None:
+    from app.services.luxian_0609.consultation_disposition_record import _has_complete_generic_feedback
+
+    opinion = "1.完善心脏彩超；2.加用美托洛尔25mg bid控制心率。"
+    role = {"opinion_quotes": [opinion], "feedback_quotes": ["已按会诊意见处理。"]}
+    source = f"心内科会诊记录；会诊意见：{opinion}我科处理：已按会诊意见处理。"
+    assert _has_complete_generic_feedback(source, role, "心内科会诊记录")
+    assert not _has_complete_generic_feedback(source + "已完善心脏彩超。", role, "心内科会诊记录")
+    assert not _has_complete_generic_feedback(source.replace("我科处理：", ""), role, "心内科会诊记录")
+
+
+def test_biz52_save_is_not_itself_a_report_release_or_a_veto() -> None:
+    from app.services.luxian_0609.exam_report_identity import report_status_blocks_release
+
+    report = {"document_status": "Save", "report_time": "2026-11-23 12:00:00",
+              "exam_id": "EX-1", "exam_conclusion": "两肺纹理增多。"}
+    assert not report_status_blocks_release(report, imaging_report=True)
+    assert report_status_blocks_release(report)
+    for change in ({"report_time": ""}, {"report_time": "无效"}, {"exam_id": ""},
+                   {"exam_conclusion": "待审核"}, {"exam_conclusion": "未填写"},
+                   {"record_content": "初步报告：肺纹理增多。"}, {"report_status": "待确认"},
+                   {"document_status": "作废"}, {"truncated": True}):
+        assert report_status_blocks_release({**report, **change}, imaging_report=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("department,expected", [("呼吸内科", "compliant"), ("心内科", "data_gap")])
+async def test_biz52_transfer_short_order_still_checks_destination(department: str, expected: str) -> None:
+    data = _base_visit()
+    data["inpat_nondrug_order"] = [{
+        "order_id": "OR-T", "order_name": "转呼吸内科", "order_type": "长期医嘱",
+        "order_status": "执行", "prescribed_datetime": "2026-11-25 10:00:00",
+        "planned_start_datetime": "2026-11-25 10:00:00",
+    }]
+    for key, title, clock in (
+        ("transfer_out_record", "转出", "10:30:00"), ("transfer_in_record", "转入", "18:00:00")
+    ):
+        data[key] = [{
+            "document_id": "T-" + key, "document_title": title + "记录", "document_status": "Save",
+            "transfer_date": "2026-11-25 10:00:00", "record_datetime": "2026-11-25 " + clock,
+            "submit_datetime": "2026-11-25 " + clock, "transferout_department": "急诊科",
+            "transferin_department": department, "record_content": f"患者已{title}至{department}，完成交接。",
+        }]
+    ids = ["LX0609-10-02-01", "LX0609-10-02-02"]
+    result, _ = await _evaluate_rules(rule_ids=ids, tables=data, horizon_snap=_horizon_final())
+    assert {k: r["status"] for k, r in result.items()} == dict.fromkeys(ids, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["unrelated", "empty", "cancelled", "contradictory", "unidentified"])
+async def test_biz52_no_trigger_needs_identifiable_orders(scenario: str) -> None:
+    data = _base_visit()
+    order = {
+        "order_id": "OR-N", "order_name": "胸部CT平扫", "order_type": "长期医嘱", "order_status": "执行",
+        "prescribed_datetime": "2026-11-23 09:00:00", "planned_start_datetime": "2026-11-23 09:00:00",
+    }
+    data["inpat_nondrug_order"] = [] if scenario == "empty" else [order]
+    if scenario == "cancelled":
+        order["order_status"] = "作废"
+    if scenario == "contradictory":
+        order["canceled_datetime"] = "2026-11-24 08:00:00"
+    if scenario == "unidentified":
+        data["inpat_nondrug_order"].append({**order, "order_id": "OR-2", "order_name": ""})
+    ids = ["LX0609-" + suffix for suffix in
+           ("09-01-01", "09-01-02", "02-01-04", "02-01-05", "10-02-01", "10-02-02")]
+    result, _ = await _evaluate_rules(rule_ids=ids, tables=data, horizon_snap=_horizon_final())
+    expected = "not_applicable" if scenario == "unrelated" else "data_gap"
+    assert {k: r["status"] for k, r in result.items()} == dict.fromkeys(ids, expected)

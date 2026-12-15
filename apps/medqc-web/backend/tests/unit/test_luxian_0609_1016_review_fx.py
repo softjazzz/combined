@@ -8,7 +8,7 @@ from app.services.luxian_0609 import native_surgery_document_execution as surger
 from app.services.luxian_0609 import native_transfusion_execution as transfusion
 from app.services.luxian_0609 import transfusion_result_mapping as mapping
 from app.services.luxian_0609.decision_reducer import CustomerFinalState, reduce_luxian_0609_rule_decision
-from app.services.qc_workspace.failed_rule_retry import _automatic_retryable_failure
+from app.services.qc_execution_errors import safe_failure_projection
 from tests.unit.test_luxian_0609_native_surgery_document_execution import _typed_session
 
 R0402 = "LX0609-04-04-02"
@@ -93,9 +93,9 @@ def test_pretransfusion_items_complete_with_lab_item_name_only():
 
 def test_family_order_mismatch_is_not_auto_retried():
     """族输出顺序错误属确定性结构问题，不自动补跑（历史失败数据）。"""
-    assert not _automatic_retryable_failure(
-        {"rule_id": "LX0609-07-01-01", "reason_code": "family_result_order_mismatch"})
-    assert _automatic_retryable_failure({"rule_id": "LX0609-07-01-01", "reason_code": "model_timeout"})
+    assert not safe_failure_projection(
+        {"rule_id": "LX0609-07-01-01", "reason_code": "family_result_order_mismatch"})["retryable"]
+    assert safe_failure_projection({"rule_id": "LX0609-07-01-01", "reason_code": "model_timeout"})["retryable"]
 
 
 @pytest.mark.parametrize("rule_id", sorted(mapping._SYSTEM_GAP_REASONS))
@@ -130,18 +130,18 @@ async def test_043_empty_lab_source_holds_customer_contract():
 @pytest.mark.parametrize("reason", ["model_invalid_output", "model_parse_error"])
 def test_output_format_failure_is_not_auto_retried(reason):
     """模型输出格式错误在温度 0 下重跑无效，不自动补跑。"""
-    assert not _automatic_retryable_failure({"rule_id": "LX0609-08-01-04", "reason_code": reason})
+    assert not safe_failure_projection({"rule_id": "LX0609-08-01-04", "reason_code": reason})["retryable"]
 
 
 @pytest.mark.parametrize("reason", ["model_timeout", "model_transport_error", "model_rate_limited", "model_upstream_error"])
-def test_transient_model_failure_is_still_auto_retried(reason):
-    """超时、网络、限流等偶发错误仍自动补跑。"""
-    assert _automatic_retryable_failure({"rule_id": "LX0609-08-01-04", "reason_code": reason})
+def test_transient_model_failure_keeps_request_retry_classification(reason):
+    """保留请求级错误分类，不再自动派生业务任务。"""
+    assert safe_failure_projection({"rule_id": "LX0609-08-01-04", "reason_code": reason})["retryable"]
 
 
 def test_candidate_scope_incomplete_is_not_auto_retried():
     """候选范围超限由输入规模决定（03-01-04 存疑项），不自动补跑。"""
-    assert not _automatic_retryable_failure({"rule_id": "LX0609-03-01-04", "reason_code": "candidate_scope_incomplete"})
+    assert not safe_failure_projection({"rule_id": "LX0609-03-01-04", "reason_code": "candidate_scope_incomplete"})["retryable"]
 
 
 @pytest.mark.parametrize("example", ["急性意识障碍对脑出血", "呼吸困难对心力衰竭", "头昏、乏力伴心累、气促对缺铁性贫血",

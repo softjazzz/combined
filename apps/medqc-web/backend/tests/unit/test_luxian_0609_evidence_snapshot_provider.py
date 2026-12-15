@@ -1948,8 +1948,8 @@ def test_rescue_record_uses_bounded_reader_after_typed_migration() -> None:
         )
 
     snapshot = _build(selected_rule_ids=("LX0609-09-01-01",), row_reader=reader)
-    assert calls == [CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY, "rescue_record"]
-    assert len(snapshot.observations) == 2
+    assert calls == ["inpat_nondrug_order", CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY, "rescue_record"]
+    assert len(snapshot.observations) == 3
     assert {item.source_key for item in snapshot.observations} == set(calls)
     assert all(
         item.query_state is SourceQueryState.EMPTY

@@ -34,6 +34,8 @@ _TRANSFER_IN_DESTINATION_PATTERN = re.compile(
     r"转入(?:ICU|[\u4e00-\u9fffA-Za-z0-9]+科)",
     re.IGNORECASE,
 )
+# 东华也会把“转某科”作为独立的结构化医嘱名称。只对已执行、完整命名的医嘱使用。
+_TRANSFER_DESTINATION_ORDER = re.compile(r"转(?!诊|往|出|至|入|科)(ICU|[\u4e00-\u9fffA-Za-z0-9]{1,16}科)", re.I)
 _NON_CLINICAL_TRANSFER_MARKERS = ("药品", "病案")
 _NON_CURRENT_TRANSFER_PREFIX = re.compile(
     r"拟|计划|准备|考虑|建议|暂不|暂缓|不予|无需|未予|取消|拒绝|"
@@ -66,7 +68,13 @@ def select_transfer_order_rows(
     selected = []
     for row in rows:
         text = _clean(row.get("order_name") or row.get("record_content"))
-        if not _has_current_transfer_clause(text):
+        short_name = (
+            material_review_active() and _clean(row.get("order_id"))
+            and _clean(row.get("order_status")) in {"执行", "执行中", "已执行", "核实"}
+            and not _clean(row.get("canceled_datetime"))
+            and _TRANSFER_DESTINATION_ORDER.fullmatch(_clean(row.get("order_name")))
+        )
+        if not short_name and not _has_current_transfer_clause(text):
             continue
         if any(marker in text for marker in _NON_CLINICAL_TRANSFER_MARKERS):
             continue
@@ -201,6 +209,8 @@ def _target_department(order: Mapping[str, Any]) -> str:
         return re.sub(r"\s+", "", _clean(value)).upper()
     text = re.sub(r"\s+", "", _clean(order.get("order_name") or order.get("record_content")))
     match = re.search(r"(?:转科至|转科到|转入|转往|转至)[:：]?([\u4e00-\u9fffA-Za-z0-9]+?科|ICU)(?=$|[，,。；;（(])", text, re.IGNORECASE)
+    if not match and material_review_active():
+        match = _TRANSFER_DESTINATION_ORDER.fullmatch(_clean(order.get("order_name")))
     return match.group(1).upper() if match else ""
 
 
@@ -355,8 +365,11 @@ def evaluate_transfer_documentation(
         return outcome("data_gap", source_error)
     orders = select_transfer_order_rows(nondrug_order_rows)
     if not orders:
-        if material_review_active() and not nondrug_order_rows:
-            return outcome("data_gap", "source_empty")
+        if material_review_active():
+            if transfer_in_rows or transfer_out_rows:
+                return outcome("data_gap", "association_failed")
+            if not nondrug_order_rows:
+                return outcome("data_gap", "source_empty")
         return outcome("not_applicable", "trigger_absent_complete")
     consumed.extend(("inpat_nondrug_order", row) for row in orders)
     if rule_id == "LX0609-10-02-01":

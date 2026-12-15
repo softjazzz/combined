@@ -146,7 +146,7 @@ def resolve_affirmative_short_stay_refs(
 ) -> tuple[str, ...] | None:
     """统一校验短住院正向不适用证据（入院锚点文书 + 冻结评价终点），返回窄 fact_refs 或 None。
 
-    覆盖四条短住院规则（06-03-05、06-03-06、02-01-02、02-01-03）：
+    覆盖短住院规则（06-03-05、06-03-06、02-01-01 至 02-01-03）：
     1. 核验锚点来源与 horizon 的观测完整态及 scope 准入态；
     2. 核验锚点来源行无作废/撤销/草稿标题或状态、无 held/version_review、无截断、无重号冲突；
     3. 核验 inpat_registration 与 admission_record 之间不存在入院时间冲突；
@@ -432,6 +432,46 @@ def _registration_row_conflicts_with_death(row: Mapping[str, Any]) -> bool:
     ):
         return True
     return False
+
+
+def ordinary_discharge_refs(
+    snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
+) -> tuple[str, ...]:
+    """仅认可同次住院、时间一致的普通出院终末文书。空死亡表或登记状态本身不能替代文书。"""
+    from .extended_document.discharge_documentation import discharge_narrative_issue
+
+    try:
+        registrations = materials.document_rows("inpat_registration", snapshot=snapshot)
+        discharges = materials.document_rows("discharge_record", snapshot=snapshot)
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return ()
+    if len(registrations) != 1 or len(discharges) != 1:
+        return ()
+    reg_ref, reg = registrations[0]
+    doc_ref, doc = discharges[0]
+    if (
+        affirmative_row_validity_issue(reg, source_key="inpat_registration")
+        or affirmative_row_validity_issue(doc, source_key="discharge_record")
+        or discharge_narrative_issue((doc,))
+        or _clean(doc.get("document_title")) not in {"出院记录", "出院小结"}
+        or not _clean(doc.get("discharge_condition"))
+        or is_empty_template_discharge_order(doc.get("discharge_order"))
+        or any(_clean(reg.get(key)) for key in ("death_datetime", "death_time"))
+        or any(_is_explicit_death_outcome(_clean(reg.get(key))) for key in ("patient_status", "discharge_type", "discharge_status"))
+        or any(marker in _clean(doc.get(key)) for key in ("discharge_condition", "discharge_order", "record_content")
+               for marker in ("死亡", "病故", "去世"))
+    ):
+        return ()
+    admission = parse_authoritative_datetime(reg.get("admission_datetime") or reg.get("admission_time"))
+    end = parse_authoritative_datetime(reg.get("discharge_datetime") or reg.get("discharge_time"))
+    documented = parse_authoritative_datetime(doc.get("discharge_time") or doc.get("discharge_datetime"))
+    frozen = parse_authoritative_datetime(snapshot.created_at)
+    if not admission or not end or end < admission or documented != end or (frozen and end > frozen):
+        return ()
+    for key, expected in (("admission_date", admission), ("discharge_date", end)):
+        if _clean(doc.get(key)) and parse_authoritative_date(doc[key]) != expected.date():
+            return ()
+    return reg_ref, doc_ref
 
 
 def evaluate_affirmative_death_exclusion(

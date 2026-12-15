@@ -313,7 +313,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "inpat_registration",
     ),
-    "LX0609-09-01-01": ("rescue_record", "inpat_nondrug_order.rescue_order"),
+    "LX0609-09-01-01": ("rescue_record", "inpat_nondrug_order.rescue_order", "inpat_nondrug_order"),
     "LX0609-02-01-01": (
         "admission_record",
         "discharge_record",
@@ -337,6 +337,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "evaluation_context.horizon",
         "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.severity_order",
+        "inpat_nondrug_order",
         "daily_course_record",
         "senior_course_record",
     ),
@@ -344,6 +345,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "evaluation_context.horizon",
         "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.severity_order",
+        "inpat_nondrug_order",
         "daily_course_record",
         "senior_course_record",
         "exam_item_report",
@@ -359,7 +361,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_drug_order",
         "surgery_record",
     ),
-    "LX0609-09-01-02": ("rescue_record", "inpat_nondrug_order.rescue_order"),
+    "LX0609-09-01-02": ("rescue_record", "inpat_nondrug_order.rescue_order", "inpat_nondrug_order"),
     "LX0609-06-02-01": ("pathology_exam_master", "pathology_exam_report"),
     "LX0609-06-01-01": (
         # 时限未到（在院运行中）与出院终末须区分评价。
@@ -685,9 +687,9 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "discharge_record",
         "evaluation_context.horizon",
     ),
-    "LX0609-04-02-06": ("inpat_registration", "discharge_record"),
-    "LX0609-04-02-08": ("inpat_registration", "discharge_record"),
-    "LX0609-04-02-09": ("inpat_registration",),
+    "LX0609-04-02-06": ("inpat_registration", "discharge_record", "death_discussion"),
+    "LX0609-04-02-08": ("inpat_registration", "discharge_record", "death_discussion"),
+    "LX0609-04-02-09": ("inpat_registration", "discharge_record", "death_discussion"),
     "LX0609-08-01-01": (
         "evaluation_context.horizon",
         "inpat_registration",

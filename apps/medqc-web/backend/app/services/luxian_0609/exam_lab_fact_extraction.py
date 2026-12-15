@@ -797,7 +797,9 @@ def build_exam_lab_text_projection(
                 identity_conflict = (
                     identity_conflict or imaging_link_conflict(masters, reports) or len(report_groups(reports)) > 1
                 )
-            if any(report_status_blocks_release(row) for row in rows):
+            if any(report_status_blocks_release(
+                row, imaging_report=family == "exam" and non_course_entries[ref][1] == "exam_item_report",
+            ) for row, ref in pairs):
                 conflicts.add("report_not_final")
         if identity_conflict:
             # 同一业务键的主从身份互相否定，不能把合并后的行当作确定 CT/MRI。

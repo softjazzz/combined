@@ -2339,7 +2339,8 @@ _RUNTIME_CAPTURE_SOURCE_KEYS: tuple[str, ...] = (
 def capture_source_catalog() -> dict[str, tuple[str, ...]]:
     """对材料捕获方公开本次需采集的 0609 来源键清单（避免直接读取私有字段表）。"""
     return {
-        "native_source_keys": tuple(_NATIVE_SOURCE_FIELDS),
+        # 检查检验医嘱来自非药品医嘱的筛选结果，不能把派生键拿去查物理表。
+        "native_source_keys": tuple(key for key in _NATIVE_SOURCE_FIELDS if key != CURRENT_VISIT_EXAM_LAB_ORDER_SOURCE_KEY),
         "snapshot_source_keys": tuple(_SNAPSHOT_SOURCE_FIELDS),
         "runtime_source_keys": _RUNTIME_CAPTURE_SOURCE_KEYS,
     }
