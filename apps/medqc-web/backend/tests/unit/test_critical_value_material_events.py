@@ -1,4 +1,4 @@
-"""危急值文书按实际处置拆分，保留同一原文及其检验归属。"""
+"""危急值按记录书写时刻核对。旧模型的回复、正文动作日期及其引文不能改变书写时间。"""
 
 import json
 
@@ -52,16 +52,15 @@ PLAN = event("12:00拟补钾，因患者外出未实施。", None, state="unperf
     ([event("16:00已予补钾处置。", "16:00"), LATE], OK, 16),
     ([event("12:00首次有效处置，已补钾。18:00为补记时间。", "12:00", "confirmed")], OK, 12),
 ])
-async def test_event_time_comes_from_its_own_implementation(actions, status, hour):
+async def test_action_times_do_not_replace_document_time(actions, status, hour):
     client = _ScriptedFakeLlmClient([reply(("cv1", actions))], model=f"events-{hour}-{status}")
     for _ in range(2):
         result = await exercise((TIME, HAS), material(*actions), client)
-        assert result[TIME]["status"] == status
-        assert result[HAS]["status"] == OK
-        facts = result[TIME]["customer_display_facts"]["event_results"]
-        assert len(facts) == 1 and facts[0]["disposition_time"] == at(hour)
-        assert facts[0]["interval_hours"] == hour - 10
-    assert len(client.calls) == 1
+        assert result[TIME]["status"] == GAP and result[HAS]["status"] == OK
+        record, = result[TIME]["customer_display_facts"]["event_results"]
+        assert record["record_time"] == at(19) and record["interval_hours"] == 9
+        assert "disposition_time" not in record
+    assert not client.calls
 
 
 async def test_source_binding_and_all_actions_survive_cache_hits_and_reordering():
@@ -89,12 +88,11 @@ async def test_one_course_document_does_not_assign_both_actions_to_both_reports(
                event("血钠危急值，18:00首次有效处置，已补钠。", "18:00", "confirmed")]
     client = _ScriptedFakeLlmClient([reply(("cv1", actions))], model="multi-course-"+source)
     result = await exercise((TIME, HAS), material(*actions, source=source, labs=(LAB, L2)), client)
-    assert result[TIME]["status"] == BAD
-    assert result[HAS]["status"] == OK
-    assert [(e["critical_item_names"], e["disposition_time"], e["event_status"])
-            for e in result[TIME]["customer_display_facts"]["event_results"]] == [
-        (["血钾"], at(12), OK), (["血钠"], at(18), BAD),
-    ]
+    assert not client.calls
+    for row in result.values():
+        assert row["status"] == GAP
+        assert len(row["customer_display_facts"]["event_results"]) == 2
+        assert all("record_time" not in e for e in row["customer_display_facts"]["event_results"])
 
 
 async def test_same_item_two_reports_cannot_guess_by_time_proximity():
@@ -111,8 +109,9 @@ async def test_time_from_another_sentence_cannot_be_borrowed():
     response = reply(("cv1", [wrong]))
     client = _ScriptedFakeLlmClient([response, response], model="mismatched-quote")
     res = await exercise((TIME, HAS), material(PLAN, FIRST), client)
-    assert all((r["status"], r["reason_code"]) == (ERR, "model_invalid_output") for r in res.values())
-    assert len(client.calls) == 2
+    assert res[TIME]["status"] == GAP and res[HAS]["status"] == OK
+    assert res[TIME]["customer_display_facts"]["event_results"][0]["record_time"] == at(19)
+    assert not client.calls
 
 
 @pytest.mark.parametrize("source,field,value", [
@@ -154,7 +153,7 @@ async def test_conflicting_first_assertions_do_not_generate_a_defect(a, b):
     ("血钾2.8，2026.6.1 ", "12:00"),
 ])
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_earlier_action_date_not_replaced_by_later_document_date(prefix, stamp, legacy):
+async def test_earlier_action_does_not_move_later_document_date(prefix, stamp, legacy):
     action = event(f"{prefix}12:00首次有效处置，已予补钾。", stamp, "confirmed")
     rows = material(action)
     rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
@@ -166,8 +165,9 @@ async def test_earlier_action_date_not_replaced_by_later_document_date(prefix, s
     }, ensure_ascii=False)) if legacy else reply(("cv1", [action]))
     client = _ScriptedFakeLlmClient([response], model=f"date-{prefix}-{legacy}")
     result = await exercise((TIME, HAS), rows, client)
-    assert result[TIME]["status"] == OK
-    assert result[TIME]["customer_display_facts"]["event_results"][0]["disposition_time"] == at(12)
+    assert result[TIME]["status"] == GAP and result[HAS]["status"] == OK
+    assert result[TIME]["customer_display_facts"]["event_results"][0]["record_time"] == at(19, day=2)
+    assert not client.calls
 
 
 async def test_unlinked_crisis_document_requires_an_explicit_item_and_unique_value():
@@ -184,7 +184,8 @@ async def test_unlinked_crisis_document_requires_an_explicit_item_and_unique_val
         ([lab, dict(lab, document_id="L3", test_id="T3")], GAP),
     ]:
         result = await exercise((TIME, HAS), dict(rows, labtest_item_report=labs), client)
-        assert result[TIME]["status"] == result[HAS]["status"] == status
+        assert result[TIME]["status"] == GAP and result[HAS]["status"] == status
+        assert not client.calls
 
 
 async def test_document_key_cannot_claim_actions_for_another_critical_event():
@@ -193,7 +194,11 @@ async def test_document_key_cannot_claim_actions_for_another_critical_event():
     client = _ScriptedFakeLlmClient([reply(("cv1", actions))], model="mixed-actions")
     result = await exercise((TIME, HAS), material(*actions, labs=(LAB, L2)), client)
     assert result[TIME]["status"] == result[HAS]["status"] == GAP
-    assert result[TIME]["reason_code"] == "association_failed"
+    events = result[TIME]["customer_display_facts"]["event_results"]
+    assert [(ev["critical_item_names"], ev.get("record_time")) for ev in events] == [
+        (["血钾"], at(19)), (["血钠"], None),
+    ]
+    assert not client.calls
 
 
 async def test_truncated_answer_is_not_a_clinical_result():
@@ -201,7 +206,9 @@ async def test_truncated_answer_is_not_a_clinical_result():
     response["choices"][0]["finish_reason"] = "length"
     client = _ScriptedFakeLlmClient([response], model="length")
     result = await exercise((TIME, HAS), material(EARLY), client)
-    assert all((r["status"], r["reason_code"]) == (ERR, "model_output_truncated") for r in result.values())
+    assert not client.calls
+    assert result[TIME]["status"] == GAP and result[HAS]["status"] == OK
+    assert result[TIME]["customer_display_facts"]["event_results"][0]["record_time"] == at(19)
 
 
 async def test_independent_overdue_not_erased_by_conflict_of_other_reports():
@@ -244,8 +251,8 @@ async def test_unsupported_first_flag_preserves_action_without_accusing_delay(ba
     timing = result[TIME]
     assert (timing["status"], timing["reason_code"]) == (GAP, "linkage_unresolved")
     ev, = timing["customer_display_facts"]["event_results"]
-    assert (ev["outcome"], ev["disposition_time"]) == ("late_disposition_unconfirmed", at(18))
-    assert result[HAS]["status"] == OK and len(client.calls) == 1
+    assert (ev["outcome"], ev["record_time"]) == ("late_disposition_unconfirmed", at(19))
+    assert result[HAS]["status"] == OK and not client.calls
 
 
 @pytest.mark.parametrize("version", [LEGACY_SCHEMA_VERSION, MULTI_EVENT_V2, SCHEMA_VERSION])
@@ -261,16 +268,16 @@ async def test_missing_order_excerpt_cannot_upgrade_first_in_current_execution(v
     client = _ScriptedFakeLlmClient([response], model=version)
     result = await exercise((TIME, HAS), material(action), client)
     assert result[TIME]["status"] == GAP and result[HAS]["status"] == OK
-    assert len(client.calls) == 1
+    assert not client.calls
 
 
 @pytest.mark.parametrize("basis", ["第一次", "此前未做任何处置"])
-async def test_explicit_order_excerpt_need_not_be_one_literal_keyword(basis):
+async def test_model_order_excerpt_cannot_declare_first_record(basis):
     action = dict(event(f"{basis}，18:00已予补钾处置。", "18:00", "confirmed"), first_basis_quote=basis)
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=basis)
     result = await exercise((TIME, HAS), material(action), client)
-    assert (result[TIME]["status"], result[TIME]["reason_code"]) == (BAD, "threshold_exceeded")
-    assert result[HAS]["status"] == OK and len(client.calls) == 1
+    assert (result[TIME]["status"], result[TIME]["reason_code"]) == (GAP, "linkage_unresolved")
+    assert result[HAS]["status"] == OK and not client.calls
 
 
 @pytest.mark.parametrize("structured,hour,expected", [(False, 12, OK), (True, 18, BAD), (False, 18, GAP)])
@@ -281,8 +288,8 @@ async def test_no_order_excerpt_does_not_override_direct_time_evidence(structure
         rows["crisis_value_record"][0]["first_disposition_time"] = at(hour)
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"first-{hour}-{structured}")
     result = await exercise((TIME, HAS), rows, client)
-    assert result[TIME]["status"] == expected and result[HAS]["status"] == OK
-    assert len(client.calls) == 1
+    assert result[TIME]["status"] == (BAD if structured else GAP) and result[HAS]["status"] == OK
+    assert not client.calls
 
 
 @pytest.mark.parametrize("prefix", ["2026 年 2 月 30 日 ", "2026 年 6 月某日 ", "2026/06/xx ", "昨日今日"])
@@ -312,8 +319,8 @@ async def test_two_actions_in_the_same_sentence_preserve_separate_grounded_quote
     rows["crisis_value_record"][0]["record_content"] = one["quote"] + "，" + two["quote"] + "。"
     client = _ScriptedFakeLlmClient([reply(("cv1", [one, two]))], model="one-sentence")
     timing = (await exercise((TIME, HAS), rows, client))[TIME]
-    assert timing["status"] == OK
-    assert timing["customer_display_facts"]["event_results"][0]["disposition_time"] == at(12)
+    assert timing["status"] == GAP and not client.calls
+    assert timing["customer_display_facts"]["event_results"][0]["record_time"] == at(19)
 
 
 @pytest.mark.parametrize("duplicates", [1, 2])
@@ -326,12 +333,8 @@ async def test_full_deidentified_quote_is_only_mapped_when_unique(duplicates):
     client = _ScriptedFakeLlmClient([response, response], model=f"redacted-{duplicates}")
     result = await exercise((TIME, HAS), rows, client)
     assert "张测试" not in json.dumps(result, ensure_ascii=False)
-    assert all("张测试" not in prompt and quote in prompt for prompt in client.calls)
-    if duplicates == 1:
-        assert len(client.calls) == 1
-        assert result[TIME]["status"] == BAD and result[HAS]["status"] == OK
-    else:
-        assert all(r["status"] == ERR and r["reason_code"] == "model_invalid_output" for r in result.values())
+    assert not client.calls
+    assert result[TIME]["status"] == GAP and result[HAS]["status"] == OK
 
 
 @pytest.mark.parametrize("quote,time_span,expected", [
@@ -359,12 +362,10 @@ async def test_calendar_day_is_resolved_separately_from_action_excerpt(quote, ti
     rows["crisis_value_record"][0]["record_time"] = at(19, day=2)
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"calendar-{quote}")
     timing = (await exercise((TIME, HAS), rows, client))[TIME]
-    assert timing["status"] == expected
+    assert timing["status"] == GAP and not client.calls
     ev, = timing["customer_display_facts"]["event_results"]
-    if expected == GAP:
-        assert not ev.get("disposition_time")
-    else:
-        assert ev["interval_hours"] == (2 if expected == OK else 26)
+    assert ev["record_time"] == at(19, day=2) and ev["interval_hours"] == 33
+    assert not ev.get("disposition_time")
 
 
 @pytest.mark.parametrize("source", ["daily_course_record", "senior_course_record"])
@@ -375,7 +376,7 @@ async def test_course_only_clock_does_not_prove_next_day_implementation(source):
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"calendar-{source}")
     timing = (await exercise((TIME, HAS), rows, client))[TIME]
     assert timing["status"] == GAP
-    assert timing["reason_code"] == "authoritative_time_missing"
+    assert timing["reason_code"] == "source_empty" and not client.calls
 
 
 @pytest.mark.parametrize("flag", ["UNK", "HH", "LL", "危急值"])
@@ -422,13 +423,10 @@ async def test_disposition_date_must_belong_to_action_timestamp(before, after, e
     rows["crisis_value_record"][0].update(record_time=at(19, day=2), record_content=body)
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"attribution-{body}-{whole}")
     result = (await exercise((TIME, HAS), rows, client))[TIME]
-    assert result["status"] == expected
+    assert result["status"] == GAP and not client.calls
     ev, = result["customer_display_facts"]["event_results"]
-    if expected == GAP:
-        assert not ev.get("disposition_time")
-        assert result["reason_code"] == "authoritative_time_missing"
-    else:
-        assert ev["interval_hours"] == (2 if expected == OK else 26)
+    assert ev["record_time"] == at(19, day=2) and ev["interval_hours"] == 33
+    assert not ev.get("disposition_time")
 
 @pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize("sequence,expected", [
@@ -454,13 +452,13 @@ async def test_undated_action_does_not_override_proven_first_when_explicitly_sub
         response = reply(("cv2" if separate else "cv1", actions))
         client = _ScriptedFakeLlmClient([response], model=f"sibling-{sequence}-{reverse}-{separate}")
         result = await exercise((TIME, HAS), rows, client)
-        assert result[TIME]["status"] == expected
-        assert result[HAS]["status"] == OK
+        assert result[TIME]["status"] == (BAD if separate else GAP)
+        assert result[HAS]["status"] == OK and not client.calls
         item, = result[TIME]["customer_display_facts"]["event_results"]
-        if expected == BAD:
+        if separate:
             assert (item["outcome"], item["interval_hours"]) == ("overdue", 8)
         else:
-            assert item["outcome"] == "authoritative_time_missing"
+            assert item["record_time"] == at(19, day=2) and item["interval_hours"] == 33
 
 
 @pytest.mark.parametrize("protocol", [True, False])

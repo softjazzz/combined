@@ -120,13 +120,13 @@ async def test_ambiguous_round_note_cannot_cancel_a_separate_document():
         "daily_course_record": [note("接危急值报告，血钾2.8，已评估并复查。")],
         "senior_course_record": [dict(document_id="S", record_content=text, record_time=at(13))],
     }, client)
-    assert len(client.calls) == 1
+    assert not client.calls
     for row in result.values():
         assert row["status"] == GAP
         events = row["customer_display_facts"]["event_results"]
         assert events[0]["record_time"] == at(12)
         assert events[0]["event_status"] == OK
-        assert events[1]["outcome"] == "association_failed"
+        assert events[1]["outcome"] == ("unhandled" if row["rule_id"] == TIME else "record_unconfirmed")
 
 
 async def test_independent_written_evidence_survives_malformed_supplement():
@@ -138,9 +138,9 @@ async def test_independent_written_evidence_survives_malformed_supplement():
     other = dict(document_id="N", record_datetime=at(13), record_content="收到血钠危急值，已复查血钠。")
     rows = {"daily_course_record": [direct, other], "labtest_item_report": [K, L2]}
     out = await exercise((TIME, HAS), rows, client)
-    assert client.calls
+    assert not client.calls
     for result in out.values():
-        assert result["status"] == GAP and result["reason_code"] == "semantic_extraction_unresolved"
+        assert result["status"] == GAP and result["reason_code"] == "source_empty"
         facts = result["customer_display_facts"]
         assert len(facts["event_results"]) == 2
         assert facts["course_records"][0]["report_time"] == at(10)
@@ -155,3 +155,45 @@ async def test_unrelated_numbers_or_routine_lab_names_do_not_trigger_extraction(
     out = await exercise((TIME, HAS), {"daily_course_record": [unrelated], "labtest_item_report": [K]}, client)
     assert not client.calls
     assert all(r["status"] == GAP for r in out.values())
+
+
+async def test_textual_culture_result_needs_matching_item_and_result():
+    doc = note("于16:38接到微生物电话：血培养为：革兰氏阴性杆菌，已查看患者。", hour=17)
+    lab = dict(K, item_name="血培养", result="革兰氏阴性杆菌", report_time=at(16))
+    for sample, expected in [(lab, OK), (dict(lab, result="革兰氏阳性球菌"), GAP),
+                             (dict(lab, item_name="痰培养"), GAP)]:
+        for row in (await check([doc], [sample])).values():
+            assert row["status"] == expected
+            record = row["customer_display_facts"]["course_records"][0]
+            assert record["notice_clock"] == "16:38"
+            assert record.get("report_time") == (at(16) if expected == OK else None)
+
+
+async def test_earliest_writing_wins_in_either_order_without_model():
+    from test_lx0609_evidence_first_060401 import _ScriptedFakeLlmClient
+
+    docs = [note("血钾2.8，已查看患者。", hour=h, identifier=str(h)) for h in (18, 16)]
+    for ordered in (docs, docs[::-1]):
+        client = _ScriptedFakeLlmClient([], model="never-required")
+        result = await exercise((TIME, HAS), {"daily_course_record": ordered, "labtest_item_report": [K]}, client)
+        assert not client.calls
+        for row in result.values():
+            assert row["status"] == OK
+            assert row["customer_display_facts"]["event_results"][0]["record_time"] == at(16)
+
+
+async def test_unmatched_document_does_not_erase_an_independent_match():
+    good = note("血钾2.8，已查看患者。")
+    bad = dict(note("血钾2.8，已查看患者。", identifier="X"), test_id="other")
+    for ordered in ([good, bad], [bad, good]):
+        for row in (await check(ordered, [K])).values():
+            assert row["status"] == OK
+            assert sum("report_time" in r for r in row["customer_display_facts"]["course_records"]) == 1
+
+
+async def test_key_conflicts_with_named_result():
+    other = dict(K, test_id="T2", item_name="血钠", document_id="L2", result="110")
+    bad = dict(note("血钠110，已查看患者。"), test_id="T1")
+    for row in (await check([bad], [K, other])).values():
+        assert (row["status"], row["reason_code"]) == (GAP, "association_failed")
+        assert all("record_time" not in ev for ev in row["customer_display_facts"]["event_results"])

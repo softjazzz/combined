@@ -205,7 +205,9 @@ async def _run_058_full_pipeline(
 def test_codex_r4_1_affirmative_critical_value_handling_helper(
     body: str, expected: bool
 ) -> None:
-    assert cvf._has_affirmative_critical_value_handling(body) is expected
+    # 同一段叙述无论是否描述治疗，都不能自动变成一篇有书写时间的专篇。
+    rows = [("daily_course_record", "d", {"record_content": body, "record_time": "2026-06-01 10:00:00"})]
+    assert cvf._written_course_records(rows, [], []) == ({}, ())
 
 
 @pytest.mark.parametrize(
@@ -255,56 +257,48 @@ def test_codex_r4_1_affirmative_critical_value_handling_helper(
 def test_codex_r4_1_event_bound_critical_value_handling_helper(
     item_name: str, tokens: tuple[str, ...], body: str, expected: bool
 ) -> None:
-    keywords = cvf._critical_value_item_keywords(item_name)
-    assert (
-        cvf._has_affirmative_handling_for_critical_event(
-            body,
-            body.lower(),
-            keywords,
-            tokens,
-            is_crisis_doc=True,
-            single_event=True,
-            title="危急值处理记录",
-        )
-        is expected
+    # 该组文本均含项目与数值；检查不得借用其他处置时间。
+    lab = dict(item_name=item_name, test_id="T1", result=tokens[0], abnormal_indicator="PL",
+               report_time="2026-06-01 09:00:00")
+    doc = dict(document_title="危急值处理记录", record_content=body, record_time="2026-06-01 16:00:00")
+    records, actions = cvf._written_course_records(
+        [("daily_course_record", "d", doc)], [lab], [cvf._critical_value_item_from_row(lab)]
     )
+    assert records["d"][2] == {"record_time": doc["record_time"], "report_time": lab["report_time"]}
+    assert not actions
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("title", ["日常病程记录", "危急值处理记录"])
+@pytest.mark.parametrize("title,expected_status,expected_outcome", [
+    ("日常病程记录", "non_compliant", "unhandled"),
+    ("危急值处理记录", "compliant", "handled"),
+])
 @pytest.mark.parametrize(
-    "result_val,abnormal_flag,content,expected_status,expected_outcome",
+    "result_val,abnormal_flag,content",
     [
-        # Codex Round-4 精确反例 1：计划未执行 -> 0 处置 non_compliant
-        ("6.7", "PH", "血钾 6.7，拟复查，尚未执行", "non_compliant", "unhandled"),
-        ("6.7", "PH", "血钾 6.7，计划降钾，尚未执行", "non_compliant", "unhandled"),
-        ("6.7", "PH", "血钾 6.7，准备复查电解质", "non_compliant", "unhandled"),
-        ("6.7", "PH", "血钾 6.7，复查血钾，尚未执行", "non_compliant", "unhandled"),
-        # Codex Round-4 精确反例 2：延迟已执行 -> 1 处置 compliant
+        ("6.7", "PH", "血钾 6.7，拟复查，尚未执行"),
+        ("6.7", "PH", "血钾 6.7，计划降钾，尚未执行"),
+        ("6.7", "PH", "血钾 6.7，准备复查电解质"),
+        ("6.7", "PH", "血钾 6.7，复查血钾，尚未执行"),
         (
             "6.7",
             "PH",
             "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估",
-            "compliant",
-            "handled",
         ),
         (
             "6.7",
             "PH",
             "血钾 6.7。初报时尚未处理。随后已予对症处理并复查心电图",
-            "compliant",
-            "handled",
         ),
         # R1/R2/R3 关键案例全量回归保护
-        ("2.8", "PL", "血钾危急值 2.8，未予补钾。另因发热予以退热治疗", "non_compliant", "unhandled"),
-        ("2.8", "PL", "血钾危急值 2.8，未予补钾", "non_compliant", "unhandled"),
-        ("2.8", "PL", "血钾危急值 2.8，若再次下降再予补钾", "non_compliant", "unhandled"),
-        # 10:20 早于报告（15:00），不能记作报告后处置；15:20 才可正向归属。
-        ("2.8", "PL", "血钾 2.8，当时尚未处理；10:20 已静脉补钾", "non_compliant", "unhandled"),
-        ("2.8", "PL", "血钾 2.8，当时尚未处理；15:20 已静脉补钾", "compliant", "handled"),
-        ("6.7", "PH", "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", "compliant", "handled"),
-        ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质", "compliant", "handled"),
-        ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质，尚未执行", "compliant", "handled"),
+        ("2.8", "PL", "血钾危急值 2.8，未予补钾。另因发热予以退热治疗"),
+        ("2.8", "PL", "血钾危急值 2.8，未予补钾"),
+        ("2.8", "PL", "血钾危急值 2.8，若再次下降再予补钾"),
+        ("2.8", "PL", "血钾 2.8，当时尚未处理；10:20 已静脉补钾"),
+        ("2.8", "PL", "血钾 2.8，当时尚未处理；15:20 已静脉补钾"),
+        ("6.7", "PH", "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。"),
+        ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质"),
+        ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质，尚未执行"),
     ],
 )
 async def test_codex_r4_1_crisis_rules_end_to_end(
@@ -345,7 +339,7 @@ async def test_codex_r4_1_crisis_rules_end_to_end(
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    # 旧快照的处置记录存在性与超时分开断言。未证实有效处置，不足以认定首次处置超时。
+    # 本组各篇都有匹配数值，核对专篇书写，不根据正文反推治疗执行。
     timing = finals["LX0609-06-04-01"]
     assert (timing["status"], timing["reason_code"]) == (
         ("compliant", "requirement_within_threshold")

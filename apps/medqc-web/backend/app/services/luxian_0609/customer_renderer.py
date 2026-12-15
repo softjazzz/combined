@@ -4319,9 +4319,11 @@ def _pathology_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status
 def _critical_value_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id in {"LX0609-06-04-01", "LX0609-06-04-02"}:
         records = facts.get("course_records")
-        if records and status != "non_compliant":
+        if records and status != "non_compliant" and not any(
+            event.get("outcome") == "association_failed" for event in facts.get("event_results", ())
+        ):
             linked = sum("report_time" in row for row in records)
-            text = f"日常病程已见危急值处理记录 {len(records)} 份，其中 {linked} 份与报告对应。"
+            text = f"已见危急值处理记录 {len(records)} 份，其中 {linked} 份与报告对应。"
             if len(records) == 1 and records[0].get("record_time"):
                 text += f"记录时间 {records[0]['record_time']}。"
             if not facts.get("event_results"):
@@ -4333,6 +4335,10 @@ def _critical_value_finding(rule_id: str, facts: Mapping[str, Any], kind: str, s
             text += f"共核对 {len(events)} 次报告，其中 {confirmed} 次{label}。"
             if late:
                 text += f"另有 {late} 次仅见超过 6 小时的书写记录，待核实。"
+                if len(events) == 1:
+                    event = events[0]
+                    names = "、".join(event["critical_item_names"])
+                    text += f"{names}报告时间 {event['report_time']}，已见记录距报告 {event['interval_hours']:g} 小时。"
             return text
         if kind == "critical_value_source_unavailable":
             source_label = {

@@ -164,8 +164,9 @@ async def test_critical(case, docs, labs, expected):
             assert result[HAS]["status"] == OK
         if case in {"B08", "B09"}:
             events = r["customer_display_facts"]["event_results"]
-            assert [e["event_status"] for e in events] == [BAD, ERR if case == "B09" else GAP]
-            assert result[HAS]["status"] in {GAP, ERR}
+            assert [e["event_status"] for e in events] == [BAD, OK if case == "B09" else GAP]
+            assert result[HAS]["status"] == (OK if case == "B09" else GAP)
+            assert not client.calls
         if case in {"B07", "B10"}:
             assert result[HAS]["status"] == GAP
 
@@ -379,8 +380,8 @@ async def test_eight_rules_one_snapshot_and_persisted_role_views(monkeypatch, tm
     finally:
         engine.dispose()
 
-@pytest.mark.parametrize("hour,first,expected", [(12, False, OK), (18, False, GAP), (18, True, BAD)])
-async def test_only_quoted_action_time_counts(hour, first, expected):
+@pytest.mark.parametrize("hour,first", [(12, False), (18, False), (18, True)])
+async def test_action_quote_is_not_written_time(hour, first):
     # 仅正文提供处置时刻，记录时间恒为 19:00。这里固定关联号以隔离时间变量。
     stamp = f"{hour}:00"
     text = f"{stamp}已予补钾处置。" if not first else f"{stamp}首次有效处置，已予补钾。"
@@ -392,8 +393,8 @@ async def test_only_quoted_action_time_counts(hour, first, expected):
         {"document_id": "DA", "test_id": "T1", "record_content": text, "record_time": at(19)}
     ]}
     result = await exercise((TIME, HAS), rows, client)
-    assert result[TIME]["status"] == expected
-    assert result[TIME]["customer_display_facts"]["event_results"][0]["disposition_time"] == at(hour)
+    assert result[TIME]["status"] == GAP and not client.calls
+    assert result[TIME]["customer_display_facts"]["event_results"][0]["record_time"] == at(19)
 
 
 async def test_missing_query_error_truncation_and_legacy_isolation():
@@ -441,9 +442,9 @@ async def test_failed_sodium_course_keeps_independent_potassium_event():
     assert results[TIME]["status"] == BAD
     events = results[TIME]["customer_display_facts"]["event_results"]
     assert [(e["critical_item_names"], e["event_status"]) for e in events] == [
-        (["血钾"], BAD), (["血钠"], ERR),
+        (["血钾"], BAD), (["血钠"], GAP),
     ]
-    assert results[HAS]["status"] == ERR
+    assert results[HAS]["status"] == GAP and not client.calls
 
 async def test_cache_reuses_only_semantics_and_rechecks_current_first_flag():
     text = "18:00首次有效处置，已予补钾。"
@@ -455,7 +456,7 @@ async def test_cache_reuses_only_semantics_and_rechecks_current_first_flag():
     for flag, expected in [(True, BAD), (False, GAP), (0, GAP)]:
         rows = {"labtest_item_report": [LAB], "crisis_value_record": [dict(doc, is_first_disposition=flag)]}
         assert (await exercise((TIME,), rows, client))[TIME]["status"] == expected
-    assert len(client.calls) == 1
+    assert not client.calls
 
 
 async def test_long_document_does_not_erase_independent_action():
@@ -467,7 +468,7 @@ async def test_long_document_does_not_erase_independent_action():
     results = await exercise((TIME, HAS), rows, _ScriptedFakeLlmClient([]))
     assert results[TIME]["status"] == BAD
     events = results[TIME]["customer_display_facts"]["event_results"]
-    assert [e["event_status"] for e in events] == [BAD, GAP]
+    assert [e["event_status"] for e in events] == [BAD, OK]
 
 
 @pytest.mark.parametrize("rule", [ADM, FIRST, TIME, HAS, CT, COURSE, APPROVE, EFFECT])

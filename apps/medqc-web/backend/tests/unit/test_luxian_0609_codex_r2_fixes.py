@@ -56,20 +56,22 @@ from tests.unit.test_luxian_0609_s3_extended_doc_fixes import (
 def test_codex_r2_1a_affirmative_critical_value_handling_clause_semantics(
     body: str, expected: bool
 ) -> None:
-    assert cvf._has_affirmative_critical_value_handling(body) is expected
+    # 同一段叙述无论是否描述治疗，都不能自动变成一篇有书写时间的专篇。
+    rows = [("daily_course_record", "d", {"record_content": body, "record_time": "2026-06-01 10:00:00"})]
+    assert cvf._written_course_records(rows, [], []) == ({}, ())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "title,content,expected_status",
     [
-        ("危急值处理记录", "血钾危急值 2.8，未予补钾", "non_compliant"),
+        ("危急值处理记录", "血钾危急值 2.8，未予补钾", "compliant"),
         ("日常病程记录", "血钾危急值 2.8，未予补钾", "non_compliant"),
-        ("危急值处理记录", "血钾危急值 2.8，若再次下降再予补钾", "non_compliant"),
+        ("危急值处理记录", "血钾危急值 2.8，若再次下降再予补钾", "compliant"),
         ("日常病程记录", "血钾危急值 2.8，若再次下降，再予补钾", "non_compliant"),
         ("危急值处理记录", "收到血钾危急值，尚未处理，等待医师", "non_compliant"),
         ("危急值处理记录", "血钾危急值 2.8，当时尚未处理；10:20 已静脉补钾", "compliant"),
-        ("日常病程记录", "血钾危急值 2.8mmol/L，当时尚未处理；10:20 已静脉补钾", "compliant"),
+        ("日常病程记录", "血钾危急值 2.8mmol/L，当时尚未处理；10:20 已静脉补钾", "non_compliant"),
     ],
 )
 async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_executed(
@@ -101,7 +103,7 @@ async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_execu
         ),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    # 旧快照的处置记录存在性与超时分开断言。未证实有效处置，不足以认定首次处置超时。
+    # 旧快照仅专篇且项目和数值都匹配才认定有记录。
     timing = finals["LX0609-06-04-01"]
     assert (timing["status"], timing["reason_code"]) == (
         ("compliant", "requirement_within_threshold")
@@ -203,14 +205,17 @@ async def test_codex_r2_1b_two_potassium_reports_glucose_2_5_never_credits_secon
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
     timing = finals["LX0609-06-04-01"]
     assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
-    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == ["timely", "unhandled"]
+    dedicated = title == "危急值处理记录"
+    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == [
+        "timely" if dedicated else "unhandled", "unhandled",
+    ]
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]
         for ev in finals["LX0609-06-04-02"]["customer_display_facts"]["event_results"]
     }
     assert outcomes_by_time == {
-        "2026-06-01 08:00:00": "handled",
+        "2026-06-01 08:00:00": "handled" if dedicated else "unhandled",
         "2026-06-01 10:00:00": "unhandled",
     }
 

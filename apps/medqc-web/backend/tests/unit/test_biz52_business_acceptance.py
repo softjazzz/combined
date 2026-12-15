@@ -814,7 +814,7 @@ async def test_biz52_priority_060401_schema_attribution_and_discovered_key_confl
         "abnormal_indicator": "PL", "report_time": "2026-11-24 10:00:00",
     }
 
-    # 1. 20261211 现网结构（crisis_value_record 无 test_id/report_id）：无法唯一关联
+    # 1. 专表无编号，血清钾及结果唯一匹配时，按书写时间核对。
     d_prod = _base_visit()
     d_prod["labtest_master"], d_prod["labtest_item_report"] = [lm], [li]
     d_prod["crisis_value_record"] = [{
@@ -827,10 +827,10 @@ async def test_biz52_priority_060401_schema_attribution_and_discovered_key_confl
         tables=d_prod,
         llm_responder=_stub_cv([[_cv_ev("2026-11-24 15:59予葡萄糖酸钙静推降钾处理。", "2026-11-24 15:59")]]),
     )
-    assert r_prod["LX0609-06-04-01"]["status"] == "data_gap"
-    assert r_prod["LX0609-06-04-01"]["reason_code"] == "association_failed"
+    assert r_prod["LX0609-06-04-01"]["status"] == "compliant"
+    assert r_prod["LX0609-06-04-01"]["published"]["customer_display_facts"]["event_results"][0]["record_time"] == "2026-11-24 15:59:00"
 
-    # 2. 补齐 test_id 后的 5h59m（合规）、明确 18:00 首次处置（确定超时）、时间不详（防误报）
+    # 2. 书写在 5h59m 内合规。晚记不能从模型回复认定首次处置。
     ext_cols = {"crisis_value_record": ("report_id", "test_id")}
     d_ok = copy.deepcopy(d_prod)
     d_ok["crisis_value_record"][0]["test_id"] = "LAB-K1"
@@ -841,7 +841,7 @@ async def test_biz52_priority_060401_schema_attribution_and_discovered_key_confl
         llm_responder=_stub_cv([[_cv_ev("2026-11-24 15:59予葡萄糖酸钙静推降钾处理。", "2026-11-24 15:59")]]),
     )
     assert r_ok["LX0609-06-04-01"]["status"] == "compliant"
-    assert len(stub_ok.calls) == 1
+    assert not stub_ok.calls
 
     d_8h = _base_visit()
     d_8h["labtest_master"], d_8h["labtest_item_report"] = [lm], [li]
@@ -857,8 +857,8 @@ async def test_biz52_priority_060401_schema_attribution_and_discovered_key_confl
         extra_columns=ext_cols,
         llm_responder=_stub_cv([[_cv_ev("2026-11-24 18:00首次有效处置，予降钾治疗。", "2026-11-24 18:00", first="confirmed", basis="首次有效处置")]]),
     )
-    assert r_8h["LX0609-06-04-01"]["status"] == "non_compliant"
-    assert r_8h["LX0609-06-04-01"]["reason_code"] == "threshold_exceeded"
+    assert r_8h["LX0609-06-04-01"]["status"] == "data_gap"
+    assert r_8h["LX0609-06-04-01"]["published"]["customer_display_facts"]["event_results"][0]["interval_hours"] == 8
 
     d_unk = _base_visit()
     d_unk["labtest_master"], d_unk["labtest_item_report"] = [lm], [li]
@@ -1033,17 +1033,18 @@ async def test_biz52_060401_key_association_matrix_order_invariance_and_dual_rol
     )
     assert r3b["LX0609-06-04-01"]["status"] == "data_gap"
 
-    # (4) 双表均含 report_id 且双键一致（report_id=REP-K1, test_id=LAB-K1）：正常判确定超时
+    # (4) 双键一致且专表有首次时刻，才可确定超时
     d_dual_ok = _base_visit()
     d_dual_ok["labtest_master"] = [lm_k]
     d_dual_ok["labtest_item_report"] = [{**li_k, "report_id": "REP-K1"}]
     d_dual_ok["crisis_value_record"] = [
         _cv_row("CV-DUAL-OK", "2026-11-24 18:00:00", "2026-11-24 18:00首次有效处置，予降钾治疗。", report_id="REP-K1", test_id="LAB-K1")
     ]
+    d_dual_ok["crisis_value_record"][0]["first_disposition_time"] = "2026-11-24 18:00:00"
     r4, _ = await _evaluate_rules(
         rule_ids=["LX0609-06-04-01"],
         tables=d_dual_ok,
-        extra_columns=ext_both,
+        extra_columns={**ext_both, "crisis_value_record": (*ext_both["crisis_value_record"], "first_disposition_time")},
         llm_responder=_stub_cv([[_cv_ev("2026-11-24 18:00首次有效处置，予降钾治疗。", "2026-11-24 18:00", first="confirmed", basis="首次有效处置")]]),
     )
     assert (r4["LX0609-06-04-01"]["status"], r4["LX0609-06-04-01"]["reason_code"]) == ("non_compliant", "threshold_exceeded")
@@ -1096,10 +1097,11 @@ async def test_biz52_060401_key_association_matrix_order_invariance_and_dual_rol
                 docs.append({"document_ref": ref, "events": [_cv_ev("18:00首次有效处置，予处理。", "18:00", first="confirmed", basis="首次有效处置")]})
         return {"schema_version": "lx0609-critical-value-disposition-v3", "documents": docs}
 
+    d_three["crisis_value_record"][1]["first_disposition_time"] = "2026-11-24 18:00:00"
     r_three, _ = await _evaluate_rules(
         rule_ids=["LX0609-06-04-01"],
         tables=d_three,
-        extra_columns=ext_cv,
+        extra_columns={"crisis_value_record": (*ext_cv["crisis_value_record"], "first_disposition_time")},
         llm_responder=_stub_three,
     )
     three_res = r_three["LX0609-06-04-01"]

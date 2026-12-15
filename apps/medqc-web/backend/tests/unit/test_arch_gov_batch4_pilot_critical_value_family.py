@@ -127,7 +127,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
             "labtest_item_report": (_lab("R3", "血钾", "2.8", "PL", "2026-06-01 08:00:00"),),
             "crisis_value_record": (),
             "daily_course_record": (
-                _course("C3", "2026-06-01 09:00:00", "日常病程记录", "检验报危急值血钾：2.8 mmol/L，立即予以10%氯化钾静脉补钾并复查电解质。"),
+                _course("C3", "2026-06-01 09:00:00", "危急值处理记录", "检验报危急值血钾：2.8 mmol/L，立即予以10%氯化钾静脉补钾并复查电解质。"),
             ),
             "senior_course_record": (),
             "evaluation_context.horizon": HORIZON_MATURE,
@@ -181,7 +181,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
             "labtest_item_report": (_lab("R6", "血钾", "6.7", "PH", "2026-06-01 15:00:00"),),
             "crisis_value_record": (),
             "daily_course_record": (
-                _course("C6", "2026-06-01 15:28:00", "日常病程记录", "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估。"),
+                _course("C6", "2026-06-01 15:28:00", "危急值处理记录", "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估。"),
             ),
             "senior_course_record": (),
             "evaluation_context.horizon": HORIZON_MATURE,
@@ -205,7 +205,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
             ),
             "crisis_value_record": (),
             "daily_course_record": (
-                _course("C7", "2026-06-01 12:30:00", "日常病程记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
+                _course("C7", "2026-06-01 12:30:00", "危急值处理记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
             ),
             "senior_course_record": (),
             "evaluation_context.horizon": HORIZON_MATURE,
@@ -548,7 +548,7 @@ async def test_critical_value_cross_report_evidence_refs_bind_exact_documents() 
         ),
         "crisis_value_record": (),
         "daily_course_record": (
-            _course("C7-MATCH", "2026-06-01 12:30:00", "日常病程记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
+            _course("C7-MATCH", "2026-06-01 12:30:00", "危急值处理记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
             _course("C7-UNRELATED", "2026-06-01 13:00:00", "日常病程记录", "患者一般情况可，继续目前治疗。"),
         ),
         "senior_course_record": (),
