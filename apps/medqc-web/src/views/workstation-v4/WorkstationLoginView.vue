@@ -160,24 +160,6 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
               <span class="login-intro-title__line">医疗质控平台</span>
             </h1>
 
-            <div
-              class="login-brand-accent"
-              aria-hidden="true"
-            >
-              <span class="login-brand-accent__bar" />
-              <span class="login-brand-accent__dot" />
-            </div>
-
-            <div class="login-slogan-wrap">
-              <img
-                src="@/assets/images/login-slogan-calligraphy-v4.png"
-                alt="数智赋能诊疗，精细守护质量"
-                class="login-slogan-art"
-                width="764"
-                height="296"
-              >
-            </div>
-
             <p class="login-capability-line">
               <span>查房要点</span>
               <span
@@ -196,6 +178,24 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
               >·</span>
               <span>智能质控</span>
             </p>
+
+            <div
+              class="login-brand-accent"
+              aria-hidden="true"
+            >
+              <span class="login-brand-accent__bar" />
+              <span class="login-brand-accent__dot" />
+            </div>
+
+            <div class="login-slogan-wrap">
+              <img
+                src="@/assets/images/login-slogan-calligraphy-v4.png"
+                alt="数智赋能诊疗，精细守护质量"
+                class="login-slogan-art"
+                width="764"
+                height="296"
+              >
+            </div>
           </div>
 
           <div
@@ -209,7 +209,6 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
               width="887"
               height="871"
             >
-            <span class="login-building-horizon" />
           </div>
         </section>
 
@@ -611,9 +610,9 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
   align-self: stretch;
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  min-height: 600px;
-  padding: 0 0 72px;
+  justify-content: flex-start;
+  min-height: 620px;
+  padding: 28px 0 40px;
 }
 
 .login-brand-copy {
@@ -639,17 +638,35 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
   color: inherit !important;
 }
 
+.login-capability-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 0;
+  color: #466185;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: 0.08em;
+}
+
+.login-capability-line__sep {
+  color: rgba(10, 108, 255, 0.45);
+  font-weight: 600;
+}
+
 .login-brand-accent {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-top: 20px;
+  margin-top: 32px;
 }
 
 .login-brand-accent__bar {
   display: inline-block;
   width: 44px;
-  height: 3px;
+  height: 2.5px;
   border-radius: 999px;
   background: linear-gradient(90deg, #3b8bff 0%, #0a6cff 100%);
 }
@@ -663,41 +680,23 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
 }
 
 .login-slogan-wrap {
-  margin-top: 18px;
+  margin-top: 22px;
 }
 
 .login-slogan-art {
   display: block;
-  width: clamp(200px, 17.5vw, 252px);
+  width: clamp(196px, 17vw, 244px);
   height: auto;
   margin: 0;
   filter: none;
 }
 
-.login-capability-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  margin: 26px 0 0;
-  color: #466185;
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 1.6;
-  letter-spacing: 0.08em;
-}
-
-.login-capability-line__sep {
-  color: rgba(10, 108, 255, 0.45);
-  font-weight: 600;
-}
-
 .login-building-stage {
   position: absolute;
-  right: 16px;
-  bottom: 18px;
+  right: 20px;
+  bottom: 24px;
   z-index: 1;
-  width: clamp(420px, 37vw, 520px);
+  width: clamp(350px, 30vw, 430px);
   pointer-events: none;
   user-select: none;
 }
@@ -707,33 +706,18 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
   width: 100%;
   height: auto;
   object-fit: contain;
-  opacity: 0.28;
+  opacity: 0.25;
   mask-image: linear-gradient(
     to bottom,
-    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.94) 0%,
     rgba(0, 0, 0, 0.88) 72%,
     rgba(0, 0, 0, 0) 100%
   );
   -webkit-mask-image: linear-gradient(
     to bottom,
-    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.94) 0%,
     rgba(0, 0, 0, 0.88) 72%,
     rgba(0, 0, 0, 0) 100%
-  );
-}
-
-.login-building-horizon {
-  position: absolute;
-  right: -4%;
-  bottom: 14%;
-  left: -24%;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    rgba(10, 108, 255, 0) 0%,
-    rgba(10, 108, 255, 0.16) 28%,
-    rgba(10, 108, 255, 0.18) 76%,
-    rgba(10, 108, 255, 0) 100%
   );
 }
 
@@ -747,9 +731,9 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
 
 @media (max-width: 1279px) {
   .login-building-stage {
-    right: 4px;
-    bottom: 22px;
-    width: clamp(340px, 32vw, 420px);
+    right: 8px;
+    bottom: 24px;
+    width: clamp(300px, 27vw, 360px);
   }
 }
 
