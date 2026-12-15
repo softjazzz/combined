@@ -15,6 +15,16 @@
         <ReadonlyMedicalRecordHeader :context="recordContext" />
         <template v-if="canOpenPanorama">
           <button
+            v-if="activeDrawerTab === 'documents' && recordKey"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            type="button"
+            data-testid="drawer-tab-discharge"
+            @click="openedDischarge = true; activeDrawerTab = 'discharge'"
+          >
+            <MqIcon name="doc" :size="16" />
+            出院记录起草
+          </button>
+          <button
             v-if="activeDrawerTab === 'documents'"
             type="button"
             class="mq-btn mq-btn--primary current-medical-record-drawer__brief-btn"
@@ -37,6 +47,13 @@
         </template>
       </div>
     </template>
+    <DischargeRecordPanel
+      v-if="openedDischarge && canOpenPanorama && recordKey"
+      v-show="activeDrawerTab === 'discharge'"
+      :key="recordKey"
+      :identity="{ institute_id: record.instituteId || '', patient_id: record.patientId || '', visit_id: record.visitId || '' }"
+      :documents="documents"
+    />
     <div
       v-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"
       class="current-medical-record-drawer__panorama"
@@ -48,7 +65,7 @@
         @open-document="handleOpenPanoramaDocument"
       />
     </div>
-    <template v-else>
+    <template v-else-if="activeDrawerTab === 'documents'">
       <HospitalLoading v-if="showLoading" label="正在读取病历文书" fill />
       <div v-else-if="loadError" class="current-medical-record-drawer__error">
         <Alert
@@ -103,6 +120,7 @@ import {
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
 import QCRecordCompareWorkbench from '../semantic-rules/components/QCRecordCompareWorkbench.vue'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
+import DischargeRecordPanel from './DischargeRecordPanel.vue'
 import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
 import RecordViewCloseIcon from './RecordViewCloseIcon.vue'
 import ReadonlyMedicalRecordHeader from './ReadonlyMedicalRecordHeader.vue'
@@ -122,7 +140,8 @@ const loading = ref(false)
 const showLoading = useMinimumLoading(() => loading.value, () => Boolean(props.record))
 const loadError = ref('')
 const loadAttempt = ref(0)
-const activeDrawerTab = ref<'documents' | 'panorama'>('documents')
+const openedDischarge = ref(false)
+const activeDrawerTab = ref<'documents' | 'panorama' | 'discharge'>('documents')
 const workbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
@@ -170,6 +189,7 @@ watch(
   async ([record], _, onCleanup) => {
     let active = true
     onCleanup(() => { active = false })
+    openedDischarge.value = false
     documents.value = []
     loadError.value = ''
     loading.value = false

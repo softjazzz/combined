@@ -1,0 +1,272 @@
+"""合成材料回归。禁止访问真实临床源、真实模型或持久数据库。"""
+import asyncio
+from base64 import b64decode
+from io import BytesIO
+import json
+
+from docx import Document
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.testclient import TestClient
+import pytest
+
+from app.routers import discharge_records as api
+from app.services import doctor_case_scope as policy
+from app.services.discharge_record_gen.draft import NOTICE, prepare
+from app.services.discharge_record_gen.selector import select_facts
+from app.services.discharge_record_gen.sources import Material
+
+KEY = dict(institute_id="UNIT-A", patient_id="PAT-1234", visit_id="VIS-4567")
+
+
+def doc(kind, day, text):
+    return dict(doc_type=kind, document_id=f"{kind}-{day}", record_time=f"2026-02-{day:02d} 10:00:00",
+                document_title="合成病历", content=text)
+
+
+@pytest.fixture
+def case():
+    return Material(KEY, dict(name="模拟对象", admission_datetime="2026-02-01 09:00",
+                              discharge_datetime="2026-02-06 11:00", admission_dept_name="模拟科"),
+                    {}, [
+        dict(diagnosis_type="出院其他诊断", diagnosis_name="合成乙", diagnosis_no="10"),
+        dict(diagnosis_type="入院诊断", diagnosis_name="合成丙", diagnosis_no="1"),
+        dict(diagnosis_type="出院主要诊断", diagnosis_name="合成甲", diagnosis_no="2"),
+    ], [
+        doc("admission_record", 1, "主诉：发热2天。"),
+        doc("daily_course_record", 2, "模拟对象接受治疗后体温37.1℃。"),
+        doc("surgery_record", 3, "手术名称：合成手术。"),
+        doc("senior_course_record", 6, "病情好转，同意出院。出院后1周门诊复查。"),
+        doc("discharge_record", 5, "治疗后泄漏标记1。"),
+        doc("discharge_record_diagnosis", 5, "治疗后泄漏标记2。"),
+        dict(doc("daily_course_record", 4, "给予泄漏标记3。"), source_table="discharge_record"),
+        dict(doc("daily_course_record", 4, "给予泄漏标记4。"), document_status="作废"),
+        doc("daily_course_record", 7, "给予泄漏标记5。"),
+    ], {"availability_status": "available", "prescriptions": [{"items": [
+        dict(drug_name="合成药", single_dose="2", single_dose_display="2 mg", route="口服", frequency="每日一次"),
+    ]}]})
+
+
+def values(result):
+    return {f["key"]: f["text"] for f in result["fields"]}
+
+
+def test_replay_excludes_target_and_preserves_evidence(case):
+    draft = prepare(case)
+    rendered = draft.render()
+    assert "泄漏" not in str(rendered)
+    texts = values(rendered)
+    assert texts["discharge_dx"] == "合成甲\n合成乙"
+    assert texts["medication"] == "合成药，2 mg，口服，每日一次"
+    assert "37.1℃" in texts["course"] and "合成手术" in texts["course"]
+    assert draft.check(texts) == []
+    for field in rendered["fields"]:
+        for fact in field["evidence"]:
+            assert any(fact["quote"] in d["content"] and d["document_id"] == fact["document_id"]
+                       for d in case.documents)
+    case.documents[4]["content"] = "给予新治疗。"
+    assert draft.meta["version"] == prepare(case).meta["version"]
+    assert draft.check({**texts, "discharge_dx": "合成乙\n合成甲"})
+    assert draft.check({**texts, "medication": "无出院带药"})
+    assert draft.check({**texts, "course": "症状改善"})
+
+
+@pytest.mark.parametrize("kind", ["death_record", "daily_death_record", "daily_admission_record"])
+def test_special_templates(case, kind):
+    case.documents.append({"doc_type": kind})
+    with pytest.raises(HTTPException, match="记录模板"):
+        prepare(case)
+
+
+def test_death_and_time(case):
+    case.frontpage["leaving_hospital_way"] = "5"
+    with pytest.raises(HTTPException, match="死亡"):
+        prepare(case)
+    case.frontpage = {"discharge_datetime": "2026-02-07T03:00:00Z"}
+    assert prepare(case).meta["blockers"]
+    case.frontpage = {}
+    case.registration["discharge_datetime"] = "2026-02-02T00:59:59Z"
+    with pytest.raises(HTTPException, match="24"):
+        prepare(case)
+
+
+def test_inpatient_gaps_and_incomplete_prescriptions(case):
+    case.registration.pop("discharge_datetime")
+    case.diagnoses = []
+    case.prescriptions = {"availability_status": "empty"}
+    draft = prepare(case)
+    texts = values(draft.render())
+    assert draft.meta["mode"] == "inpatient"
+    assert not any(texts[k] for k in ("medication", "discharge_dx", "condition", "advice"))
+    assert draft.check(texts)
+    case.prescriptions = {"availability_status": "incomplete"}
+    assert prepare(case).meta["blockers"]
+
+
+def test_followup_and_dose(case):
+    case.diagnoses[0]["diagnosis_code"] = "C50"
+    draft = prepare(case)
+    texts = values(draft.render())
+    assert "肿瘤" in draft.check(texts)[0]
+    assert not draft.check({**texts, "advice": "1周后门诊随访并评估后续治疗。"})
+    case.prescriptions["prescriptions"][0]["items"][0]["single_dose_display"] = "2"
+    assert prepare(case).meta["blockers"]
+
+
+def test_long_course_preserves_events(case):
+    for i in range(80):
+        case.documents.append(doc("daily_course_record", 3, f"给予合成治疗{i}。"))
+    for kind, text in [("crisis_value_record", "危急值：合成数值。"), ("rescue_record", "实施抢救。"),
+                       ("bloodtrans_record", "输血记录详述。"), ("pathology_exam_report", "病理诊断：合成。"),
+                       ("transfer_out_record", "转出模拟科。")]:
+        case.documents.append(doc(kind, 4, text))
+    result = prepare(case).render()
+    assert len(next(x for x in result["fields"] if x["key"] == "course")["evidence"]) == 16
+
+
+def test_privacy_model_only_selects_verified_sentences(case):
+    calls = []
+
+    class Model:
+        answer = {"ids": [1]}
+
+        async def generate(self, prompt, **kwargs):
+            calls.append(prompt)
+            return {"content": json.dumps(self.answer)}
+
+    draft = prepare(case)
+    selected, status = asyncio.run(select_facts(case, draft, Model))
+    assert selected == {1}, status
+    assert len(calls) == 1 and all(k not in calls[0] for k in [*KEY.values(), "模拟对象", "泄漏"])
+    assert "37.1℃" in values(draft.render(selected))["course"]
+    Model.answer = {"ids": [1], "text": "伪造数值"}
+    assert asyncio.run(select_facts(case, draft, Model))[0] is None
+    case.registration.pop("name")
+    assert asyncio.run(select_facts(case, draft, Model))[0] is None
+    assert len(calls) == 2
+
+
+def test_api_scope_recheck_and_exports(case, monkeypatch):
+    monkeypatch.delenv("MEDQC_DISCHARGE_PROVIDER", raising=False)
+    user = dict(id="actor", roles=["doctor"], institute_id=KEY["institute_id"])
+    scope = policy.DoctorCaseScope("UNIT-A", "模拟科", "合成账号", (tuple(KEY.values()),))
+    monkeypatch.setattr(policy, "resolve_doctor_case_scope", lambda uid: scope)
+    reads = []
+    monkeypatch.setattr(api, "load_material", lambda ref: reads.append(ref) or case)
+
+    async def authorize(request: Request):
+        await policy.enforce_doctor_case_access(request, user)
+
+    app = FastAPI(dependencies=[Depends(authorize)])
+    app.dependency_overrides[api.get_current_user] = lambda: user
+    app.include_router(api.router)
+    client = TestClient(app)
+    base = "/api/v1/discharge-records/"
+    assert client.post(base + "generate", json={**KEY, "patient_id": "other"}).status_code == 403
+    assert client.post(base + "generate", json={**KEY, "patient_id": " "}).status_code == 422
+    assert not reads
+    response = client.post(base + "generate", json=KEY)
+    assert response.headers["cache-control"] == "no-store"
+    data = response.json()["data"]
+    assert reads == [KEY] and data["can_review"]
+    request = {**KEY, "version": data["version"], "values": values(data), "confirmed": True}
+    assert client.post(base + "review", json={**request, "confirmed": False}).status_code == 422
+    result = client.post(base + "review", json=request).json()["data"]["output"]
+    assert NOTICE in result["text"] and "泄漏" not in result["text"]
+    assert b64decode(result["pdf"]).startswith(b"%PDF")
+    assert NOTICE in Document(BytesIO(b64decode(result["docx"]))).paragraphs[1].text
+    case.diagnoses[0]["diagnosis_name"] = "已变更"
+    assert client.post(base + "review", json=request).status_code == 409
+    user["roles"] = ["admin"]
+    assert client.post(base + "review", json=request).status_code == 403
+    assert client.post(base + "generate", json={**KEY, "institute_id": "OTHER"}).status_code == 403
+
+
+def test_current_material_sqlite(monkeypatch):
+    """跨患者同就诊号，走真实当前文书装配和正式处方读取，不使用旧 bundle。"""
+    from sqlalchemy import create_engine, text
+    from app.services import clinical_sources
+    from app.services.bundles import assembly
+    from app.services.discharge_record_gen.sources import load_material
+
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(assembly, "engine", engine)
+    monkeypatch.setattr(assembly, "DB_SCHEMA_MODE", "split")
+    tables = {
+        "inpat_registration": {"admission_datetime": "2026-01-01 10:00", "discharge_datetime": "2026-01-04 11:00"},
+        "diagnosis": {"diagnosis_name": "合成诊断", "diagnosis_type": "出院诊断", "diagnosis_no": "1"},
+        "daily_course_record": {"document_id": "c1", "record_time": "2026-01-02 10:00", "record_content": "接受合成治疗。"},
+        "inpat_prescription": {"prescription_id": "rx", "order_type": "出院带药", "order_status": "执行"},
+        "inpat_prescription_item": {"prescription_id": "rx", "generic_name": "合成药", "single_dose": "3",
+                                    "single_dose_unit": "mg", "drug_apply_method": "口服", "drug_frequency": "每日一次"},
+    }
+    with engine.begin() as conn:
+        conn.execute(text("ATTACH DATABASE ':memory:' AS cdm"))
+        for name, row in tables.items():
+            fields = [*KEY, *row]
+            conn.execute(text(f"CREATE TABLE cdm.{name} ({','.join(fields)})"))
+            sql = text(f"INSERT INTO cdm.{name} VALUES ({','.join(':' + k for k in fields)})")
+            conn.execute(sql, {**KEY, **row})
+            conn.execute(sql, {**KEY, **row, "patient_id": "other"})
+    with assembly.clinical_connection.selected(clinical_sources.legacy_snapshot()):
+        material = load_material(KEY)
+    assert len(material.diagnoses) == 1
+    assert material.prescriptions["total_items"] == 1
+    texts = values(prepare(material).render())
+    assert texts["discharge_dx"] == "合成诊断"
+    assert texts["medication"] == "合成药，3 mg，口服，每日一次"
+    assert "接受合成治疗。" in texts["course"]
+
+
+def test_discharge_uses_clinical_selection(monkeypatch):
+    from app.services import clinical_sources as sources
+
+    monkeypatch.setattr(sources, "configuration", lambda: sources.SourceSettings())
+    monkeypatch.setattr(sources, "snapshot", lambda settings, source: {"id": source, "binding": "test"})
+    for action in ("generate", "review"):
+        request = Request({"type": "http", "method": "POST", "path": "/api/v1/discharge-records/" + action,
+                           "headers": [(b"x-clinical-source", b"independent_cdm")], "query_string": b""})
+        sources.prepare_request(request)
+        assert request.state.clinical_source["id"] == "independent_cdm"
+
+
+def test_held_versions_excluded_and_coded_death_blocks(case):
+    case.documents.extend([
+        dict(doc("daily_course_record", 3, "给予未采用治疗。"), material_selected=False),
+        dict(doc("daily_course_record", 3, "给予冲突版本治疗。"), material_rule_usable=False),
+        dict(doc("daily_course_record", 3, "给予未核实时刻治疗。"), record_time_source="source_submit_time"),
+    ])
+    texts = values(prepare(case).render())
+    assert all(word not in texts["course"] for word in ["未采用", "冲突版本", "未核实时刻"])
+    case.diagnoses[2]["discharge_condition"] = "4"
+    with pytest.raises(HTTPException, match="死亡"):
+        prepare(case)
+
+
+def test_no_copy_no_false_followup_and_missing_rx(case):
+    case.documents[0]["content"] = "主诉：" + "合成内容" * 30 + "。"
+    case.prescriptions = {"availability_status": "empty"}
+    case.diagnoses[2]["diagnosis_name"] = "合成恶性肿瘤"
+    draft = prepare(case)
+    data = draft.render()
+    assert data["deadline"] == "2026-02-07 11:00:00"
+    assert any("复制" in msg for msg in data["reminders"])
+    text = {**values(data), "entry": "人工核对主诉", "medication": "无出院带药"}
+    assert draft.check({**text, "advice": "治疗后第2次复诊"})
+    assert not draft.check({**text, "advice": "2周后门诊复诊确定治疗安排。"})
+
+
+def test_selector_rejects_invalid_ids_and_privacy_failures(case, monkeypatch):
+    from app.services.discharge_record_gen import selector
+
+    class Selector:
+        async def generate(self, prompt, **kwargs):
+            return {"content": '{"ids":[99999]}'}
+
+    draft = prepare(case)
+    assert asyncio.run(select_facts(case, draft, Selector))[0] is None
+
+    def reject(*args):
+        raise selector.PatientPrivacyViolation("blocked")
+
+    monkeypatch.setattr(selector, "assert_no_known_identity", reject)
+    assert "阻止外发" in asyncio.run(select_facts(case, draft, Selector))[1]

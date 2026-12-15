@@ -1,0 +1,153 @@
+"""受控文书分类与逐句取证。保留完整语句，不重写数值、否定词或治疗意图。"""
+from datetime import date, datetime, time, timedelta
+import re
+
+from fastapi import HTTPException
+
+from ..discharge_time import HOSPITAL_TIMEZONE, hospital_business_time
+from ..patient_panorama_service import _normalize_documents
+from .sources import Material, valid
+
+EVENTS = {
+    "surgery_record": "手术", "rescue_record": "抢救", "bloodtrans_record": "输血",
+    "transfer_in_record": "转入", "transfer_out_record": "转出",
+    "crisis_value_record": "危急值", "pathology_exam_report": "病理",
+}
+COURSES = {"daily_course_record", "senior_course_record", "postsurg_firstcourse_record",
+           "summary_record", "consultation_record", "first_course_record"}
+REPORTS = {"exam_item_report", "labtest_item_report", "exam_master"}
+ADMISSION = {"admission_record", "first_course_record", "admission_record_diagnosis"}
+TARGET = re.compile(r"discharge[_ -]?(?:record|summary)|出院(?:记录|小结|总结)|入出院记录", re.I)
+PLACEHOLDER = re.compile(r"待补|待填|待确认|待核对|未填写|请选择|请填写|详见病历|_{2,}|[×X]{3,}")
+PLAN = re.compile(r"出院医嘱|出院后|复诊|随访|复查时间|门诊复查|定期复查")
+STATE = re.compile(r"查体|症状|一般情况|平稳|好转|缓解|无不适|未愈|带管|自动出院|自行出院|体温|血压|病情")
+ACTION = re.compile(r"给予|予以|治疗|调整|术后|施行|予|行.+术|好转|恶化|缓解|转归|病情|改善|复查|提示|确诊")
+APPROVAL = re.compile(r"(?:同意|准予|允许|可予|可安排)(?:患者|今日|明日|办理)?出院|自动出院.{0,30}告知|告知.{0,30}自动出院")
+LIMITS = {"entry": 3, "course": 10, "condition": 2, "advice": 4,
+          "admission_dx": 3, "discharge_dx": 1}
+
+
+def stamp(value):
+    try:
+        return hospital_business_time(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def instant(value: date, *, end=False) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    return datetime.combine(value, time.max if end else time.min)
+
+
+def eligible(material: Material):
+    docs = []
+    for raw in material.documents:
+        if not valid(raw):
+            continue
+        aliases = " ".join(str(raw.get(k) or "") for k in (
+            "doc_type", "type", "document_type", "__document_type", "source_table",
+            "document_title", "title", "doc_name", "label", "source_document_type",
+        ))
+        if re.search(r"death_record|death_discussion|死亡记录|死亡病例讨论", aliases, re.I):
+            raise HTTPException(409, "存在死亡记录或死亡讨论，请使用死亡记录模板")
+        if re.search(r"daily_admission_record|入出院记录", aliases, re.I):
+            raise HTTPException(409, "请使用 24 小时内入出院记录模板")
+        if TARGET.search(aliases) or raw.get("group_key") == "terminal":
+            continue
+        kind = raw.get("doc_type") or raw.get("document_type") or raw.get("type") or raw.get("source_table")
+        if kind in COURSES | REPORTS | ADMISSION | EVENTS.keys():
+            docs.append({**raw, "document_type": kind})
+    return [doc for doc in _normalize_documents(docs) if not TARGET.search(doc["content"])]
+
+
+def collect(material, admitted, discharged, warnings):
+    now = datetime.now(HOSPITAL_TIMEZONE).replace(tzinfo=None)
+    cutoff = instant(discharged, end=True) if discharged else now
+    facts, seen, admission_texts = [], set(), []
+    incomplete = missing_time = approved = False
+    for doc in eligible(material):
+        raw, kind = doc["raw"], doc["document_type"]
+        when = stamp(raw.get("record_time") or raw.get("report_time") or raw.get("document_time")
+                     or raw.get("event_time") or raw.get("sort_time") or raw.get("display_time"))
+        if when is None or raw.get("record_time_source") in {"fallback_display_time", "source_submit_time"}:
+            missing_time = True
+            continue
+        clock = instant(when)
+        if clock > cutoff or (admitted and clock.date() < instant(admitted).date()):
+            continue
+        recent = clock >= cutoff - timedelta(hours=48)
+        incomplete |= bool(raw.get("projection_incomplete"))
+        if kind in COURSES and re.search(r"宣告(?:临床)?死亡|抢救无效.{0,12}死亡|患者已死亡", doc["content"]):
+            raise HTTPException(409, "病程存在死亡提示，请先核实是否应使用死亡记录模板")
+        if kind in ADMISSION:
+            admission_texts.append(doc["content"])
+        event = EVENTS.get(kind, "")
+        found_event = False
+        for part in re.split(r"(?<=[。！？])|[\r\n]+", doc["content"]):
+            quote = part.strip()
+            if not (4 <= len(quote) <= 260) or PLACEHOLDER.search(quote) or TARGET.search(quote):
+                continue
+            if re.search(r"姓名|签名|身份证|病案号|住院号|电话|住址|记录时间|签字|医师：|^【[^】]+】$", quote):
+                continue
+            if re.fullmatch(r"(?:【.*】|.*记录|.*[:：])", quote) or quote in {"术前诊断", "术后诊断", "病理诊断"}:
+                continue
+            section = ""
+            if event:
+                if found_event or not re.search(r"手术|术式|术中|抢救|输血|红细胞|血浆|转入|转出|转科|危急|病理|诊断|所见|结果", quote):
+                    continue
+                section, found_event = "course", True
+            elif kind in ADMISSION and re.search(r"入院诊断|初步诊断|初步印象|^(?:第一诊断|其他诊断)[:：]", quote):
+                section = "admission_dx"
+            elif kind in ADMISSION and re.search(r"主诉|入院|现病史|查体|阳性|辅助检查|因.{1,50}天", quote):
+                section = "entry"
+            elif kind in COURSES:
+                if recent and APPROVAL.search(quote):
+                    approved = True
+                if recent and re.search(r"出院诊断|修正诊断|目前诊断", quote):
+                    section = "discharge_dx"
+                elif recent and PLAN.search(quote):
+                    section = "advice"
+                elif recent and STATE.search(quote):
+                    section = "condition"
+                elif ACTION.search(quote) and not PLAN.search(quote):
+                    section = "course"
+            elif kind in REPORTS and re.search(r"结论|提示|异常|危急|[↑↓]", quote):
+                section = "course"
+            if not section:
+                continue
+            key = (section, quote, str(when) if event else "")
+            if key in seen:
+                continue
+            seen.add(key)
+            facts.append(dict(section=section, quote=quote, time=str(when), event=event,
+                              title=doc["title"], document_id=doc["document_id"],
+                              document_type=kind))
+        if event and not found_event:
+            warnings.append(f"{when} 有{event}文书，未提取到明确短句，请核对原文")
+    facts.sort(key=lambda fact: fact["time"])
+    if missing_time:
+        warnings.append("已排除时间不明的文书，请核对是否缺少重要事件")
+    if incomplete:
+        warnings.append("部分文书显示不完整，请对照原始病历")
+    if not approved:
+        warnings.append("末 48 小时未提取到明确出院同意意见或自动出院告知，请核实")
+    return facts, admission_texts
+
+
+def choose(facts, selection=None):
+    """整句选取。长病程按时间均匀取样，专项事件不能被模型或预算删掉。"""
+    result = {}
+    for section, limit in LIMITS.items():
+        candidates = [i for i, f in enumerate(facts) if f["section"] == section and not f["event"]]
+        selected = [i for i in candidates if selection is not None and i in selection]
+        if not selected:
+            if section == "course" and len(candidates) > limit:
+                selected = [candidates[round(i * (len(candidates) - 1) / (limit - 1))] for i in range(limit)]
+            elif section in {"condition", "advice", "discharge_dx"}:
+                selected = candidates[-limit:]
+            else:
+                selected = candidates[:limit]
+        result[section] = [f for i, f in enumerate(facts)
+                           if f["section"] == section and (f["event"] or i in selected)]
+    return result

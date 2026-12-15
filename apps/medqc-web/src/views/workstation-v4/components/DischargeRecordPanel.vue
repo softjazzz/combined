@@ -1,0 +1,419 @@
+<template>
+  <section
+    class="discharge"
+    aria-label="出院记录起草"
+    @copy="guardCopy"
+    @cut="guardCopy"
+  >
+    <header class="toolbar">
+      <strong>标准出院记录</strong>
+      <span
+        v-if="draft"
+        class="mq-status mq-status--info"
+      >
+        {{ draft.mode === 'replay' ? '已出院回放' : '在院拟出院' }}
+      </span>
+      <span v-if="draft">{{ draft.method }}</span>
+      <span class="spacer" />
+      <Button
+        v-if="draft"
+        :disabled="busy"
+        @click="confirmReset = true"
+      >
+        重新生成
+      </Button>
+      <template v-if="output">
+        <Button @click="copyText">
+          复制纯文本
+        </Button>
+        <Button @click="downloadReviewed(output, 'docx')">
+          Word
+        </Button>
+        <Button @click="downloadReviewed(output, 'pdf')">
+          PDF
+        </Button>
+      </template>
+    </header>
+    <div class="notice">
+      AI 辅助生成，仅供参考，须经主管医师审核确认。仅在本次病历窗口保留，关闭后清空。
+    </div>
+    <Alert
+      v-if="error"
+      type="error"
+      :message="error"
+      show-icon
+    />
+    <div
+      v-if="!draft"
+      class="empty"
+    >
+      <Spin v-if="busy" />
+      <strong>{{ busy ? '正在核对登记、文书和出院处方…' : '从本次住院材料起草' }}</strong>
+      <p>自动识别在院与已出院场景，排除原出院记录。死亡及特殊模板请另行书写。</p>
+      <Button
+        v-if="!busy"
+        type="primary"
+        @click="generate"
+      >
+        {{ error ? '重试' : '生成草稿' }}
+      </Button>
+    </div>
+    <div
+      v-else
+      class="workspace"
+    >
+      <main ref="paper" class="paper mq-card">
+        <div class="dates">
+          <span>{{ draft.department || '科室未提供' }}</span>
+          <span>入院 {{ draft.admission || '未取得' }}</span>
+          <span>出院 {{ draft.discharge || '尚未登记' }} {{ draft.discharge_source }}</span>
+        </div>
+        <section
+          v-for="field in draft.fields"
+          :key="field.key"
+          class="field"
+          :data-section="field.key"
+          :class="{ active: current?.key === field.key }"
+          @click="focus(field)"
+          @focusin="focus(field)"
+        >
+          <div class="field-head">
+            <strong>{{ field.title }}</strong>
+            <span
+              v-if="values[field.key] !== field.text"
+              class="changed"
+            >人工编辑</span>
+            <span
+              v-else-if="!field.text"
+              class="changed"
+            >需补录</span>
+            <button
+              class="source"
+              type="button"
+              @click="focus(field)"
+            >
+              {{ field.source || (field.evidence.length ? field.evidence.length + ' 条依据' : '核对来源') }}
+            </button>
+          </div>
+          <p
+            v-if="field.locked"
+            class="text"
+          >
+            {{ field.text }}
+          </p>
+          <Input.TextArea
+            v-else
+            :value="values[field.key]"
+            :aria-label="field.title"
+            :disabled="busy || !draft.can_review"
+            :maxlength="20000"
+            :auto-size="{ minRows: 2, maxRows: 14 }"
+            :placeholder="field.key === 'medication' ? '核实后填无出院带药，或每行填 药名，剂量及单位，给药途径，频次' : '未提取到明确依据，请核对后补录'"
+            @update:value="edit(field.key, $event)"
+          />
+        </section>
+      </main>
+      <aside class="review mq-card">
+        <div class="mq-segmented">
+          <button
+            v-for="tab in tabs"
+            :key="tab.key"
+            type="button"
+            class="mq-segmented__item"
+            :class="{ 'is-active': view === tab.key }"
+            @click="view = tab.key"
+          >
+            {{ tab.label }}{{ tab.key === 'check' && problems.length ? ' · ' + problems.length : '' }}
+          </button>
+        </div>
+        <div
+          v-if="view === 'check'"
+          class="checks"
+        >
+          <h3>{{ output ? '已审核' : '审核前核对' }}</h3>
+          <div class="index">
+            <button
+              v-for="field in draft.fields"
+              :key="field.key"
+              type="button"
+              @click="locate(field)"
+            >
+              <strong>{{ field.title }}</strong>
+              <span :class="{ changed: !values[field.key]?.trim() }">
+                {{ !values[field.key]?.trim() ? '需补录' : values[field.key] !== field.text ? '人工编辑' : field.source || field.evidence.length + ' 条依据' }}
+              </span>
+            </button>
+          </div>
+          <p v-if="draft.deadline">按出院后 24 小时计算，原文书完成期限为 {{ draft.deadline }}。</p>
+          <div
+            v-if="problems.length"
+            class="problem"
+          >
+            <strong>暂不能导出</strong>
+            <p
+              v-for="item in problems"
+              :key="item"
+            >
+              {{ item }}
+            </p>
+          </div>
+          <p
+            v-if="draft.oncology"
+            class="changed"
+          >
+            请核实肿瘤后续诊疗计划、治疗安排、复诊时间和随访要求。
+          </p>
+          <p
+            v-for="item in draft.warnings"
+            :key="item"
+            class="changed"
+          >
+            {{ item }}
+          </p>
+          <template v-if="!output && !edited">
+            <p
+              v-for="reminder in reminders"
+              :key="reminder"
+              class="changed"
+            >
+              {{ reminder }}
+            </p>
+          </template>
+          <p>请逐栏核对诊断顺序、诊疗措施、病情变化和转归，确认手术、抢救、输血、病理、危急值及转科等事件无遗漏。</p>
+          <p>请核对末次查房、出院意见、带药四要素和复诊安排。正式文书完成时限请以院内系统为准。</p>
+        </div>
+        <template v-else-if="view === 'original'">
+          <h3>原出院记录 · 仅供对照</h3>
+          <p v-if="!originals.length">
+            当前病历未返回原出院记录正文。
+          </p>
+          <p
+            v-for="doc in originals"
+            :key="doc.key"
+            class="text"
+          >
+            {{ doc.content }}
+          </p>
+        </template>
+        <template v-else-if="current">
+          <h3>{{ current.title }} · 生成依据</h3>
+          <p
+            v-if="values[current.key] !== current.text"
+            class="changed"
+          >
+            已人工编辑，原始依据仅对应生成版本。
+          </p>
+          <p
+            v-if="current.source"
+            class="text"
+          >
+            {{ current.source }}{{ '\n' }}{{ current.text }}
+          </p>
+          <p v-else-if="!current.evidence.length">
+            缺少明确来源，请返回文书对比核实。
+          </p>
+          <article
+            v-for="(fact, index) in current.evidence"
+            :key="index"
+          >
+            <strong>{{ fact.event || fact.title }}</strong>
+            <div>{{ fact.time }}</div>
+            <p>{{ fact.quote }}</p>
+            <details v-if="sourceText(fact)">
+              <summary>查看文书上下文</summary>
+              <p class="text">
+                {{ sourceText(fact) }}
+              </p>
+            </details>
+          </article>
+        </template>
+      </aside>
+    </div>
+    <footer
+      v-if="draft"
+      class="toolbar"
+    >
+      <span v-if="!draft.can_review">只读预览 · 仅本人名下病历的主管医生可审核导出</span>
+      <span
+        v-else-if="output"
+        class="mq-status mq-status--success"
+      >本稿已审核，修改后须重新确认</span>
+      <template v-else>
+        <Checkbox
+          v-model:checked="confirmed"
+          :disabled="busy || problems.length > 0"
+        >
+          我已逐栏核实原始材料、人工修改及全部提示，确认本稿内容
+        </Checkbox>
+        <span class="spacer" />
+        <Button
+          type="primary"
+          :loading="busy"
+          :disabled="!confirmed || problems.length > 0"
+          @click="review"
+        >
+          审核并准备导出
+        </Button>
+      </template>
+    </footer>
+    <Modal
+      v-model:open="confirmReset"
+      title="重新生成出院记录"
+      wrap-class-name="mq-modal"
+      ok-text="重新生成"
+      cancel-text="保留当前稿"
+      @ok="generate"
+    >
+      <p class="mq-soft">
+        重新生成会清空本次编辑和审核结果。
+      </p>
+    </Modal>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { Alert, Button, Checkbox, Input, message, Modal, Spin } from 'ant-design-vue'
+import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
+import {
+  downloadReviewed, generateDraft, reviewDraft, type DischargeCase, type DischargeDraft,
+  type DraftField, type Evidence, type ReviewOutput,
+} from '@/services/discharge-records'
+import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
+
+const props = defineProps<{ identity: DischargeCase; documents: EditableMedicalRecordDocument[] }>()
+const draft = ref<DischargeDraft>()
+const values = ref<Record<string, string>>({})
+const output = ref<ReviewOutput>()
+const current = ref<DraftField>()
+const confirmed = ref(false)
+const busy = ref(false)
+const error = ref('')
+const issues = ref<string[]>([])
+const confirmReset = ref(false)
+const view = ref('check')
+const paper = ref<HTMLElement>()
+const edited = computed(() => draft.value?.fields.some(field => field.text !== values.value[field.key]))
+const reminders = computed(() => draft.value?.reminders?.filter(text => !text.endsWith('缺失或含占位符')) || [])
+const controller = new AbortController()
+onBeforeUnmount(() => controller.abort())
+const tabs = computed(() => [
+  { key: 'check', label: '自检' }, { key: 'source', label: '依据' },
+  ...(draft.value?.mode === 'replay' ? [{ key: 'original', label: '原件对照' }] : []),
+])
+const originals = computed(() => props.documents.filter(d => d.document_type === 'discharge_record' && d.content))
+const problems = computed(() => [
+  ...(draft.value?.blockers || []), ...issues.value,
+  ...(draft.value?.fields.filter(f => !values.value[f.key]?.trim()).map(f => f.title + '未填写') || []),
+])
+
+function sourceText(fact: Evidence) {
+  return props.documents.find(d => d.document_type === fact.document_type &&
+    (d.document_id === fact.document_id || d.source_document_id === fact.document_id) &&
+    d.content?.includes(fact.quote))?.content
+}
+
+function locate(field: DraftField) {
+  const target = Array.from(paper.value?.querySelectorAll<HTMLElement>('[data-section]') || [])
+    .find(element => element.dataset.section === field.key)
+  target?.scrollIntoView({ block: 'nearest' })
+  focus(field)
+}
+
+function focus(field: DraftField) {
+  current.value = field
+  view.value = 'source'
+}
+
+function resetReview() {
+  confirmed.value = false
+  output.value = undefined
+  issues.value = []
+  error.value = ''
+}
+
+function edit(key: string, text: string) {
+  if (busy.value) return
+  resetReview()
+  values.value[key] = text
+}
+
+async function generate() {
+  if (busy.value) return
+  confirmReset.value = false
+  resetReview()
+  busy.value = true
+  draft.value = undefined
+  view.value = 'check'
+  try {
+    const result = await generateDraft(props.identity, controller.signal)
+    values.value = Object.fromEntries(result.fields.map(f => [f.key, f.text]))
+    current.value = result.fields.find(f => f.key === 'course')
+    draft.value = result
+  } catch (e) {
+    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function review() {
+  if (!draft.value?.can_review || busy.value || problems.value.length || !confirmed.value) return
+  busy.value = true
+  resetReview()
+  view.value = 'check'
+  try {
+    const result = await reviewDraft(props.identity, draft.value.version, { ...values.value }, controller.signal)
+    issues.value = result.issues
+    output.value = result.output
+  } catch (e) {
+    error.value = extractApiErrorMessageFromError(e, '审核失败，请核对当前病历')
+  } finally {
+    busy.value = false
+  }
+}
+
+function guardCopy(event: ClipboardEvent) {
+  if (!output.value) event.preventDefault()
+}
+
+async function copyText() {
+  if (!output.value) return
+  try {
+    await navigator.clipboard.writeText(output.value.text)
+    message.success('已复制审核稿')
+  } catch {
+    message.warning('无法访问剪贴板，请下载审核稿')
+  }
+}
+</script>
+
+<style scoped>
+.discharge { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 12px; padding: 0 20px 16px; color: var(--mq-text-primary); }
+.toolbar, .field-head, .dates { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.toolbar > strong { font-size: 18px; }
+.spacer { flex: 1; }
+.notice, .dates, article div, .toolbar > span { color: var(--mq-text-secondary); font-size: 13px; }
+.empty { display: grid; flex: 1; gap: 16px; justify-items: center; align-content: center; }
+.empty strong { font-size: 20px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(315px, 1fr); gap: 16px; min-height: 0; flex: 1; }
+.paper, .review { padding: 20px; overflow: auto; line-height: 1.7; overflow-wrap: anywhere; }
+.field, article { border-top: 1px solid var(--mq-border); padding: 12px 0; }
+.dates, .field-head { margin-bottom: 8px; }
+.active strong, .source, summary { color: var(--mq-brand-600); }
+.source, summary { cursor: pointer; min-height: 36px; }
+.source { background: transparent; font-size: 13px; margin-left: auto; border: 0; }
+.review h3 { font-size: 16px; margin: 18px 0 12px; }
+.text { white-space: pre-wrap; margin-bottom: 4px; }
+.changed { color: var(--mq-warning-text); }
+.index { margin-bottom: 16px; }
+.index button { width: 100%; border: 0; border-bottom: 1px solid var(--mq-border); background: transparent; min-height: 38px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; color: var(--mq-text-secondary); font-size: 13px; }
+.index button:hover { color: var(--mq-brand-600); background: var(--mq-brand-tint-6); }
+.problem { background: var(--mq-danger-bg); color: var(--mq-danger-text); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+.problem p { margin: 4px 0 0; }
+@media (max-width: 1180px) {
+  .discharge { overflow: auto; }
+  .workspace { grid-template-columns: 1fr; flex: none; }
+  .paper, .review { overflow: visible; }
+}
+</style>

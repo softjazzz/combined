@@ -457,6 +457,9 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         and path.endswith("/skeleton")
         and request.method == "GET"
     )
+    is_discharge_request = request.method == "POST" and path in {
+        "/api/v1/discharge-records/generate", "/api/v1/discharge-records/review",
+    }
     is_patient_panorama_summary_read = (
         path.startswith("/api/v1/patient-panorama/")
         and path.endswith("/summary")
@@ -472,6 +475,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
                     is_remediation_copy_read
                     or is_patient_panorama_skeleton_read
                     or is_patient_panorama_summary_read
+                    or is_discharge_request
                 )
             )
         ) and not (
@@ -532,6 +536,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or is_remediation_copy_read
         or is_patient_panorama_skeleton_read
         or is_patient_panorama_summary_read
+        or is_discharge_request
     )
     if not is_eligible_path:
         if is_dept_readonly:
@@ -545,7 +550,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     if scope is None:
         return
 
-    if is_remediation_copy_read or is_patient_panorama_summary_read:
+    if is_remediation_copy_read or is_patient_panorama_summary_read or is_discharge_request:
         # 逐病历三坐标位于 JSON 请求体中，由路由解析后在任何结果或材料读取前立即调用 scope.require_case 校验。
         return
 

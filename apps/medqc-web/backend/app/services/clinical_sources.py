@@ -233,6 +233,7 @@ def prepare_request(request: Request) -> None:
         "/api/v1/medical-records",
         "/api/v1/records",
         "/api/v1/emr",
+        "/api/v1/discharge-records/",
         "/api/v1/qc/sichuan/workspace",
         *cdm_fallback_prefixes,
     )

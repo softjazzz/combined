@@ -30,7 +30,7 @@ export function resetClinicalSourceMode(): void {
 }
 
 const ORDINARY_CLINICAL_API_RE =
-  /^\/api\/(?:v1\/)?(?:medical-records|emr|records|qc\/sichuan)(?:\/|$)/u
+  /^\/api\/(?:v1\/)?(?:medical-records|emr|discharge-records|records|qc\/sichuan)(?:\/|$)/u
 const FALLBACK_AWARE_CLINICAL_API_RE =
   /^\/api\/v1\/(?:workstation|frontpage-qc|quality-reports|core-system-reports|custom-qc\/workspace)(?:\/|\?|$)/u
 
