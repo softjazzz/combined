@@ -34,6 +34,7 @@ from .basic_timeliness_facts import (
     extract_rescue_events,
     is_generic_upper_physician_round,
     parse_authoritative_datetime,
+    resolve_admission_record_completion_time,
 )
 from .basic_timeliness_customer_projection import (
     safe_basic_timeliness_customer_display_facts,
@@ -722,12 +723,28 @@ def _typed_basic_decisions(
     except (ValueError, TypeError, KeyError):
         horizon_filter_issue = "authoritative_time_missing"
 
+    snapshot_created_dt = parse_authoritative_datetime(snapshot.created_at)
+    # 01-01-01（入院记录24h）与 01-02-01（首程8h）仅依赖入院锚点与已完结目标文书的权威时间，
+    # 不依赖出院终点；当评价终点仅为“空表缺失”（如 scene_uncertain 缺出院记录）且无时间冲突/读取异常时，
+    # 允许在快照创建日边界内对已存在的完结目标文书直接判定（目标缺失仍由 missing_target_decision 严守 data_gap）。
+    horizon_missing_empty_only = (
+        horizon_filter_issue == "authoritative_time_missing"
+        and horizon_observation is not None
+        and horizon_observation.query_state.value == "empty"
+        and horizon_observation.completeness.value == "complete"
+        and snapshot_created_dt is not None
+    )
+
     def within_frozen_horizon(value: datetime | None) -> bool:
         if value is None:
             return True  # 未知时刻仍参与资料缺口判断，不能当成未来记录丢弃。
         if horizon_datetime_for_filter is not None:
             return value <= horizon_datetime_for_filter
-        return horizon_date_for_filter is None or value.date() <= horizon_date_for_filter
+        if horizon_date_for_filter is not None:
+            return value.date() <= horizon_date_for_filter
+        if horizon_missing_empty_only and snapshot_created_dt is not None:
+            return value.date() <= snapshot_created_dt.date()
+        return True
 
     def visible_events(
         documents: Sequence[Mapping[str, Any]],
@@ -805,12 +822,21 @@ def _typed_basic_decisions(
         return None, None, "", gap(rule_id, "authoritative_time_missing")
 
     def consumed_timeliness_sources(
-        rule_id: str, anchor_source: str, document_source: str,
+        rule_id: str,
+        anchor_source: str,
+        document_source: str,
+        *,
+        include_horizon: bool = True,
     ) -> tuple[str, ...] | None:
         """返回本次时限判定实际消费的来源；未用备选源仅在正常空表时可排除。"""
         from ..automatic_material_scope import source_scope
 
-        used = tuple(dict.fromkeys((anchor_source, document_source, EVALUATION_HORIZON_SOURCE_KEY)))
+        base_sources = (
+            (anchor_source, document_source, EVALUATION_HORIZON_SOURCE_KEY)
+            if include_horizon
+            else (anchor_source, document_source)
+        )
+        used = tuple(dict.fromkeys(base_sources))
         for source_key in allowed_sources[rule_id]:
             if source_key in used:
                 continue
@@ -1020,7 +1046,14 @@ def _typed_basic_decisions(
 
     decisions: list[RuleDecision] = []
     for rule_id in rule_ids:
-        if rule_id in {"LX0609-01-01-01", "LX0609-01-02-01", "LX0609-02-01-01", "LX0609-02-01-02"} and horizon_filter_issue:
+        if (
+            rule_id in {"LX0609-01-01-01", "LX0609-01-02-01", "LX0609-02-01-01", "LX0609-02-01-02"}
+            and horizon_filter_issue
+            and not (
+                rule_id in {"LX0609-01-01-01", "LX0609-01-02-01"}
+                and horizon_missing_empty_only
+            )
+        ):
             # 已有目标文书也必须证明属于冻结范围，不能只在目标缺失时检查终点。
             decisions.append(gap(rule_id, horizon_filter_issue))
             continue
@@ -1113,7 +1146,10 @@ def _typed_basic_decisions(
                 # 住院登记或入院记录提供精确锚点、首次病程证明按时完成时，
                 # 仅在未参与判定的备选锚点来源无读取异常或截断时排除该备选来源。
                 sources = consumed_timeliness_sources(
-                    rule_id, anchor_source, "first_course_record",
+                    rule_id,
+                    anchor_source,
+                    "first_course_record",
+                    include_horizon=not horizon_missing_empty_only,
                 )
                 observed, source_document_id, selected_row = min(timely_events, key=lambda item: item[0])
                 decision = attach_selected_row(
@@ -1159,7 +1195,10 @@ def _typed_basic_decisions(
             elif complete_events:
                 # 晚提交不能证明晚完成。只使用正式记录时间判定超过时限。
                 sources = consumed_timeliness_sources(
-                    rule_id, anchor_source, "first_course_record",
+                    rule_id,
+                    anchor_source,
+                    "first_course_record",
+                    include_horizon=not horizon_missing_empty_only,
                 )
                 observed, source_document_id, selected_row = min(
                     complete_events,
@@ -1559,13 +1598,33 @@ def _typed_basic_decisions(
             ):
                 decisions.append(anchor_gap or gap(rule_id, "authoritative_time_missing"))
                 continue
+            resolved_admission_events = tuple(
+                sorted(
+                    (
+                        (
+                            resolve_admission_record_completion_time(
+                                row,
+                                structured_time=observed_time,
+                                anchor_time=anchor,
+                                anchor_date=anchor_date,
+                            )
+                            or observed_time,
+                            doc_id,
+                            row,
+                        )
+                        for observed_time, doc_id, row in admission_record_events
+                    ),
+                    key=lambda item: (item[0], item[1] or ""),
+                )
+            )
+            resolved_admission_times = tuple(event[0] for event in resolved_admission_events)
             if anchor is not None:
                 delta_state = (
                     "before"
-                    if admission_record_times[0] < anchor
+                    if resolved_admission_times[0] < anchor
                     else (
                         "within"
-                        if admission_record_times[0] - anchor
+                        if resolved_admission_times[0] - anchor
                         <= timedelta(hours=24)
                         else "over"
                     )
@@ -1573,12 +1632,12 @@ def _typed_basic_decisions(
             else:
                 assert anchor_date is not None
                 delta_state = _elapsed_state_from_date_range(
-                    event_time=admission_record_times[0],
+                    event_time=resolved_admission_times[0],
                     admission_date=anchor_date,
                     threshold=timedelta(hours=24),
                 )
             if delta_state == "before":
-                observed, source_document_id, selected_row = admission_record_events[0]
+                observed, source_document_id, selected_row = resolved_admission_events[0]
                 decisions.append(
                     attach_selected_row(
                         make(
@@ -1614,7 +1673,7 @@ def _typed_basic_decisions(
                     },
                 )
             elif delta_state == "within":
-                observed, source_document_id, selected_row = admission_record_events[0]
+                observed, source_document_id, selected_row = resolved_admission_events[0]
                 decisions.append(
                     attach_selected_row(
                         conclusive(
@@ -1622,7 +1681,10 @@ def _typed_basic_decisions(
                             QcDirection.SATISFIED,
                             "requirement_within_threshold",
                             sources=consumed_timeliness_sources(
-                                rule_id, anchor_source, "admission_record",
+                                rule_id,
+                                anchor_source,
+                                "admission_record",
+                                include_horizon=not horizon_missing_empty_only,
                             ),
                         ),
                         source_key="admission_record",
@@ -1646,18 +1708,30 @@ def _typed_basic_decisions(
                 )
             elif admission_conflict is not None:
                 decisions.append(clock_conflict(rule_id, "admission_record", admission_conflict))
-            elif len(admission_record_times) < len(substantive_admissions):
+            elif len(resolved_admission_times) < len(substantive_admissions):
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
             elif delta_state == "ambiguous":
                 decisions.append(gap(rule_id, "authoritative_time_missing"))
             else:
-                observed, source_document_id, selected_row = admission_record_events[0]
-                if issue := lateness_issue(rule_id, admission_record_events, "admission_record", selected_row):
+                observed, source_document_id, selected_row = resolved_admission_events[0]
+                if issue := lateness_issue(rule_id, resolved_admission_events, "admission_record", selected_row):
                     decisions.append(gap(rule_id, issue))
                     continue
                 decision = attach_selected_row(
                     conclusive(
-                        rule_id, QcDirection.DEFECT, "threshold_exceeded"
+                        rule_id,
+                        QcDirection.DEFECT,
+                        "threshold_exceeded",
+                        sources=(
+                            consumed_timeliness_sources(
+                                rule_id,
+                                anchor_source,
+                                "admission_record",
+                                include_horizon=False,
+                            )
+                            if horizon_missing_empty_only
+                            else None
+                        ),
                     ),
                     source_key="admission_record",
                     row=selected_row,
