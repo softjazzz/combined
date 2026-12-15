@@ -229,30 +229,7 @@ def sample_has_only_non_surgery_orders() -> bool:
 
 
 def sample_without_pathology_trigger() -> bool:
-    """仅在登记副本中，核对两份空病理来源和本次医嘱。文书线索仅阻止排除，不认定已做检查。"""
-    from . import case_material_snapshot as material
+    """仅在登记副本中，核对两份空病理来源和本次有效非输血医嘱。文书线索仅阻止快路径排除，不认定已做检查。"""
+    from .luxian_0609.pathology_trigger_absence import sample_without_pathology_trigger_fast_path
 
-    keys = ("pathology_exam_master", "pathology_exam_report")
-    if not submitted_sample_has_sources(*keys):
-        return False
-    state = material.current()
-    if any(state["tables"][key] or "pathology_id" not in state["columns"][key] for key in keys):
-        return False
-    orders = sample_named_orders()
-    if not orders or len(orders) != len(state["tables"]["inpat_nondrug_order"]) or any(
-        any(term in str(order["order_name"]) for term in ("病理", "活检", "切片", "病检", "细胞学", "组织学", "冰冻"))
-        for order in orders
-    ):
-        return False
-    # “病理反射”等查体描述不能单独作为病理检查线索。
-    clues = ("病理检查", "病理报告", "病理结果", "病理诊断", "病理提示", "组织病理", "送病理",
-             "病检", "活检", "切片", "术中冰冻", "送检病理", "病理送检", "病理科")
-    for doc in state["validation_material"]["documents"]:
-        if (doc.get("target_table") in keys or "病理" in str(doc.get("title") or "")
-                or any(term in str(doc.get("content") or "") for term in clues)):
-            return False
-    return not any(
-        any(term in body for term in clues)
-        for rows in state["tables"].values() for row in rows or ()
-        if (body := str(row.get("record_content") or ""))
-    )
+    return sample_without_pathology_trigger_fast_path()

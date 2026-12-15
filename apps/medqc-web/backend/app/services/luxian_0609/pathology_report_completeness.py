@@ -126,6 +126,14 @@ def _valid_report_time(value: Any) -> bool:
 def pathology_report_blocked(row: Mapping[str, Any]) -> bool:
     """三条病理规则共同确认报告状态。草稿中的时间与诊断均不能证明正式发布。"""
     if material_review_active():
+        # 院内病理系统正式审核发布状态常记为“审核”（区别于待审核/审核中/未审核）；
+        # 仅在带有有效审核/报告时间或审核人且其余文书状态均合法时视为已发布，否则仍 fail-closed。
+        if _text(row.get("report_status")) == "审核" and (
+            _valid_report_time(row.get("review_datetime"))
+            or _valid_report_time(row.get("report_datetime"))
+            or bool(_text(row.get("reviewer")))
+        ):
+            return report_status_blocks_release({**row, "report_status": "已审核"})
         return report_status_blocks_release(row)
     return bool(document_validity_issue(row))
 
