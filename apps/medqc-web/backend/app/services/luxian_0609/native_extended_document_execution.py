@@ -876,6 +876,11 @@ async def _execute_extended_document_group(
         if "LX0609-10-03-01" in selected
         else ((), "")
     )
+    rescue_rows, rescue_error = (
+        _source_rows(evidence_materials, "rescue_record", cache=group_source_cache)
+        if "LX0609-10-03-01" in selected
+        else ((), "")
+    )
     diagnosis_rows, diagnosis_error = _source_rows(
         evidence_materials, "diagnosis", cache=group_source_cache
     )
@@ -1397,6 +1402,15 @@ async def _execute_extended_document_group(
                         usable, issue = usable_documents(records)
                         document_error = document_error or issue
                         candidate_records.extend((source, row) for row in usable)
+                    # 抢救中或临终前实施的有创操作（如床旁CRRT）可能仅载于抢救记录或死亡记录，
+                    # 作为正向证实补充来源加入；来源缺失时不阻断无该类文书的普通住院病例。
+                    for source, records, err in (
+                        ("rescue_record", rescue_rows, rescue_error),
+                        ("death_record", death_rows, death_error),
+                    ):
+                        if not err and records:
+                            usable, _issue = usable_documents(records)
+                            candidate_records.extend((source, row) for row in usable)
                     documentation = await check_invasive_procedure_records(
                         triggers, tuple(row for _source, row in candidate_records), llm_client,
                     )

@@ -24,7 +24,12 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from .consultation_measure_check import check_consultation_measures
 from .consultation_order_scope import measure_is_declined, order_window_start
-from .consultation_disposition_record import RULE_ID as DISPOSITION_RECORD_RULE_ID, check_disposition_record
+from .consultation_disposition_record import (
+    RULE_ID as DISPOSITION_RECORD_RULE_ID,
+    check_disposition_record,
+    needs_followup_patient_refusal_check,
+    verify_followup_patient_refusal,
+)
 from .consultation_disposition_record import _ReviewIssue, _review_retry_prompt
 from .consultation_decision_evidence import (
     bind_document_material_rows,
@@ -6943,6 +6948,49 @@ async def _execute_disposition_rule(
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
         documents = _documents(rows)
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        followup_documents: list[dict[str, str]] = []
+        if needs_followup_patient_refusal_check(outcome):
+            for followup_source in ("senior_course_record", "daily_course_record", "discharge_record"):
+                try:
+                    followup_rows = _read_rows(
+                        source_key=followup_source,
+                        institute_id=institute_id,
+                        patient_id=patient_id,
+                        visit_id=visit_id,
+                        source_schema=source_schema,
+                        evidence_materials=evidence_materials,
+                        evidence_snapshot=evidence_snapshot,
+                        allow_truncated=True,
+                    )
+                except (_SourceGap, _SourceTechnical):
+                    continue
+                usable_followups, _ = usable_documents(followup_rows)
+                for idx, row in enumerate(usable_followups, start=1):
+                    parts = [
+                        _clean(row.get(field))
+                        for field in ("document_title", "record_content", "treatment_process", "discharge_order")
+                    ]
+                    text = _clean("；".join(part for part in parts if part))
+                    if not text or _is_pure_signature_template(text):
+                        continue
+                    followup_documents.append({
+                        "ref": f"followup-{followup_source}-{idx}",
+                        "source": followup_source,
+                        "material_ref": _clean(row.get("_material_document_ref")),
+                        "time": _clean(
+                            authoritative_document_time_value(row)
+                            or row.get("discharge_datetime")
+                            or row.get("discharge_time")
+                        ),
+                        "text": text,
+                    })
+            if followup_documents:
+                outcome = await verify_followup_patient_refusal(
+                    outcome=outcome,
+                    documents=documents,
+                    followup_documents=tuple(followup_documents),
+                    llm_client=llm_client,
+                )
         if document_issue and outcome.status in {"not_applicable", "compliant"}:
             outcome = replace(outcome, status="data_gap", reason=document_issue)
         verified_defect_refs = tuple(
@@ -7037,8 +7085,19 @@ async def _execute_disposition_rule(
                 outcome = replace(outcome, fact_refs=refs)
         elif DISPOSITION_RECORD_RULE_ID in typed and outcome.fact_refs:
             try:
+                bound_followup_refs = tuple(
+                    fref
+                    for fref in outcome.followup_fact_refs
+                    if any(
+                        item.get("ref") == fref and item.get("material_ref")
+                        for item in followup_documents
+                    )
+                )
                 outcome = replace(outcome, fact_refs=material_refs_for_internal_refs(
-                    documents=documents, candidates=(), internal_refs=outcome.fact_refs))
+                    documents=(*documents, *followup_documents),
+                    candidates=(),
+                    internal_refs=(*outcome.fact_refs, *bound_followup_refs),
+                ))
                 positive_document_refs = material_refs_for_internal_refs(
                     documents=documents, candidates=(), internal_refs=verified_defect_refs,
                 )

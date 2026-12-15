@@ -687,17 +687,26 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
 
     def read(**kwargs):
         source_keys.append(kwargs["source_key"])
-        assert kwargs["source_key"] == "consultation_record"
+        assert kwargs["source_key"] in {
+            "consultation_record",
+            "daily_course_record",
+            "senior_course_record",
+            "discharge_record",
+        }
         return SnapshotSourceRows.create(
-            source_key="consultation_record",
-            rows=[
-                {
-                    "document_id": "SYNTHETIC-DOCUMENT",
-                    "document_title": "会诊执行记录",
-                    "record_time": "2026-07-20 15:59:00",
-                    "record_content": "会诊建议给予气压治疗。以上已遵嘱执行。",
-                }
-            ],
+            source_key=kwargs["source_key"],
+            rows=(
+                [
+                    {
+                        "document_id": "SYNTHETIC-DOCUMENT",
+                        "document_title": "会诊执行记录",
+                        "record_time": "2026-07-20 15:59:00",
+                        "record_content": "会诊建议给予气压治疗。以上已遵嘱执行。",
+                    }
+                ]
+                if kwargs["source_key"] == "consultation_record"
+                else []
+            ),
             truncated=False,
             limit_rows=48,
         )
@@ -752,7 +761,12 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
         facts, _ = validated_customer_explanation(result, rule_id=record.RULE_ID, status=result["status"])
         assert facts["unspecific_document_count"] == 1
     result = render_luxian_0609_customer_result(decision=reduced[0])
-    assert source_keys == ["consultation_record"]
+    assert set(source_keys) == {
+        "consultation_record",
+        "daily_course_record",
+        "senior_course_record",
+        "discharge_record",
+    }
     assert result["status"] == (
         "technical_error" if tamper_reference else "non_compliant"
     )
@@ -1841,9 +1855,9 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
         visit_id="SYNTHETIC-VISIT",
         source_schema=None,
         created_at="2026-08-15T10:00:00+08:00",
-        row_reader=lambda **_: SnapshotSourceRows.create(
-            source_key="consultation_record",
-            rows=rows,
+        row_reader=lambda **kw: SnapshotSourceRows.create(
+            source_key=kw["source_key"],
+            rows=rows if kw["source_key"] == "consultation_record" else [],
             truncated=False,
             limit_rows=48,
         ),

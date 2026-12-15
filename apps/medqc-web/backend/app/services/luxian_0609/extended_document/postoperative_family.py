@@ -65,6 +65,169 @@ _TITLE_ROUND_ROLE_DESCRIPTION_PATTERN = re.compile(
 )
 _MASKED_PHYSICIAN_IDENTITY_PATTERN = re.compile(r"(?:某|匿名|脱敏|[*＊×])")
 _PHYSICIAN_TITLE_ALTERNATION = "副主任医师|主任医师|主治医师|住院医师|医师"
+_LABEL_SURGERY_NAME_RE = re.compile(r"(?:手术名称|手术方式)\s*[:：]\s*([^\r\n；;]+)")
+_LABEL_SURGERY_CODE_RE = re.compile(r"手术编码\s*[:：]\s*([^\r\n；;]+)")
+_LABEL_SURGERY_BEGIN_RE = re.compile(r"(?:手术开始时间|手术时间)\s*[:：]\s*([^\r\n；;]+)")
+_LABEL_SURGERY_END_RE = re.compile(r"手术结束时间\s*[:：]\s*([^\r\n；;]+)")
+
+
+def _extract_labelled_field(row: Mapping[str, Any], fields: Sequence[str], pattern: re.Pattern[str]) -> str:
+    for key in fields:
+        value = _clean(row.get(key))
+        if value:
+            return value
+    content = str(row.get("record_content") or "")
+    if content and (match := pattern.search(content)):
+        return _clean(match.group(1))
+    return ""
+
+
+def _parse_anesthesia_or_safecheck_time(raw: str) -> datetime | None:
+    parsed = _parse_datetime(raw)
+    if parsed is not None:
+        return parsed
+    match = re.match(r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?", raw)
+    if match:
+        y, mo, d, h, mi, s = match.groups()
+        try:
+            return datetime(int(y), int(mo), int(d), int(h), int(mi), int(s or 0))
+        except ValueError:
+            return None
+    return None
+
+
+def _normalized_procedure_label(value: str) -> str:
+    return re.sub(r"[\s，,。；;：:（）()\[\]【】]+", "", _clean(value)).lower()
+
+
+def _deterministic_single_surgery_without_record(
+    *,
+    evidence_materials: Luxian0609EvidenceMaterialStore,
+    cache: EvidenceMaterialReadCache,
+    postop_first_rows: Sequence[Mapping[str, Any]],
+) -> _PostoperativeSurgeryEvent | None:
+    """缺 surgery_record 时的多源确定性唯一单台手术正向合规硬边界（04-05-03）。
+
+    仅在同时满足全部确定性条件时返回单台事件；多台手术、缺术后首程或任一来源冲突均返回 None
+    保持 fail-closed data_gap：
+    1. postsurg_firstcourse_record 至少 1 份且全部通过身份、有效性、完整性与正文校验；
+    2. anesthesia_record 恰有 1 份有效完整记录，具明确手术名称及有效开始/结束时间，且非目录排除项；
+    3. surgery_safecheck_record 恰有 1 份有效记录，与麻醉记录台次键无冲突且手术名称/时间一致；
+    4. 若材料快照中存在 surgery_application，则其全部申请行均指向同一日期同一术式；
+    5. 全部术后首次病程记录时间均不早于手术结束时间且术式/台次键不冲突。
+    """
+    if not postop_first_rows:
+        return None
+    if surgery_document_issue(postop_first_rows, require_body=True):
+        return None
+
+    anesthesia_rows, anesthesia_error = source_rows(
+        evidence_materials, "anesthesia_record", cache=cache
+    )
+    safecheck_rows, safecheck_error = source_rows(
+        evidence_materials, "surgery_safecheck_record", cache=cache
+    )
+    if anesthesia_error or len(anesthesia_rows) != 1:
+        return None
+    if safecheck_error or len(safecheck_rows) != 1:
+        return None
+
+    anesthesia_row = anesthesia_rows[0]
+    safecheck_row = safecheck_rows[0]
+    if surgery_document_issue(anesthesia_rows, require_body=True):
+        return None
+    if surgery_document_issue(safecheck_rows, require_body=False):
+        return None
+    if conflicting_surgery_keys(anesthesia_row, safecheck_row):
+        return None
+
+    surgery_name = _extract_labelled_field(
+        anesthesia_row, ("surgery_name", "operation_name", "procedure_name"), _LABEL_SURGERY_NAME_RE
+    )
+    surgery_code = _extract_labelled_field(
+        anesthesia_row, ("surgery_code", "operation_code"), _LABEL_SURGERY_CODE_RE
+    )
+    begin_raw = _extract_labelled_field(
+        anesthesia_row, ("surgery_begin_time", "surgery_begin_datetime"), _LABEL_SURGERY_BEGIN_RE
+    )
+    end_raw = _extract_labelled_field(
+        anesthesia_row, ("surgery_end_time", "surgery_end_datetime"), _LABEL_SURGERY_END_RE
+    )
+    begin_time = _parse_anesthesia_or_safecheck_time(begin_raw)
+    end_time = _parse_anesthesia_or_safecheck_time(end_raw)
+    if not surgery_name or begin_time is None or end_time is None or begin_time > end_time:
+        return None
+    if catalog_surgery_state({"surgery_name": surgery_name, "surgery_code": surgery_code}) is False:
+        return None
+
+    norm_name = _normalized_procedure_label(surgery_name)
+    sc_name = _extract_labelled_field(
+        safecheck_row, ("surgery_name", "operation_name", "procedure_name"), _LABEL_SURGERY_NAME_RE
+    )
+    sc_time_raw = _extract_labelled_field(
+        safecheck_row, ("surgery_begin_time", "surgery_begin_datetime"), _LABEL_SURGERY_BEGIN_RE
+    )
+    sc_time = _parse_anesthesia_or_safecheck_time(sc_time_raw)
+    if sc_name and _normalized_procedure_label(sc_name) != norm_name:
+        return None
+    if sc_time is not None and sc_time.date() != begin_time.date():
+        return None
+    same_id = any(
+        _clean(anesthesia_row.get(k)) and _clean(anesthesia_row.get(k)) == _clean(safecheck_row.get(k))
+        for k in ("document_id", "surgery_id", "application_id")
+    )
+    same_name_and_date = bool(sc_name) and sc_time is not None and sc_time.date() == begin_time.date()
+    if not (same_id or same_name_and_date):
+        return None
+
+    from ... import case_material_snapshot as material
+
+    state = material.current()
+    if state:
+        app_rows = (state.get("tables") or {}).get("surgery_application") or ()
+        for app_row in app_rows:
+            if not isinstance(app_row, Mapping):
+                return None
+            app_name = _clean(app_row.get("surgery_name") or app_row.get("operation_name"))
+            app_code = _clean(app_row.get("surgery_code") or app_row.get("operation_code"))
+            if app_name and _normalized_procedure_label(app_name) != norm_name:
+                return None
+            if app_code and surgery_code and app_code != surgery_code:
+                return None
+            req_time = _parse_datetime(app_row.get("request_surgery_datetime"))
+            if req_time is not None and req_time.date() != begin_time.date():
+                return None
+
+    for post_row in postop_first_rows:
+        rec_time = _row_time(post_row)
+        if rec_time is None or rec_time < end_time:
+            return None
+        if conflicting_surgery_keys(anesthesia_row, post_row):
+            return None
+        if _clean(signature := post_row.get("physician_sign_datetime")):
+            signed_at = _parse_datetime(signature)
+            if signed_at is None or signed_at < end_time:
+                return None
+        post_name = _extract_labelled_field(
+            post_row, ("surgery_name", "operation_name", "procedure_name"), _LABEL_SURGERY_NAME_RE
+        )
+        if post_name and _normalized_procedure_label(post_name) != norm_name:
+            return None
+
+    return _PostoperativeSurgeryEvent(
+        source_key="anesthesia_record",
+        row=anesthesia_row,
+        member_rows=(anesthesia_row, safecheck_row),
+        document_id=_clean(anesthesia_row.get("document_id") or anesthesia_row.get("id"))
+        or "anesthesia_record:1",
+        surgery_name=surgery_name,
+        surgery_end_time=end_time,
+        surgeon_names=_surgery_event_surgeon_names(anesthesia_row),
+        surgeon_tokens=_surgery_event_surgeon_tokens(anesthesia_row),
+        surgery_begin_time=begin_time,
+        surgery_time_estimated=False,
+        surgery_time_date_only=False,
+    )
 
 
 def _course_dates(
@@ -337,6 +500,8 @@ def _postoperative_document_refs(
 
     allowed_sources = (
         "surgery_record",
+        "anesthesia_record",
+        "surgery_safecheck_record",
         "daily_course_record",
         "senior_course_record",
         "postsurg_firstcourse_record",
@@ -670,12 +835,28 @@ async def execute_postoperative_family(
                 for item in evidence_snapshot.observations
             ):
                 gate_outcome = ("technical_error", "source_query_error")
+            if (
+                gate_outcome == ("data_gap", "source_empty")
+                and not surgery_record_rows
+                and not surgery_record_error
+                and not postop_first_error
+                and postop_first_rows
+            ):
+                fallback_event = _deterministic_single_surgery_without_record(
+                    evidence_materials=evidence_materials,
+                    cache=cache,
+                    postop_first_rows=postop_first_rows,
+                )
+                if fallback_event is not None:
+                    gate_outcome = None
+                    surgery_events = (fallback_event,)
             if gate_outcome is not None:
                 final_state, reason_code = gate_outcome
             else:
-                surgery_events = _postoperative_surgery_events(
-                    surgery_record_rows=surgery_record_rows,
-                )
+                if not surgery_events:
+                    surgery_events = _postoperative_surgery_events(
+                        surgery_record_rows=surgery_record_rows,
+                    )
                 if any(event.surgery_time_estimated for event in surgery_events):
                     postoperative_time_estimated_rules.add(rule_id)
                 linkage_error = postop_first_error or (
