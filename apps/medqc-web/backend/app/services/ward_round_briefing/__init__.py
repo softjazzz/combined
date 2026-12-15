@@ -14,6 +14,7 @@ from .sources import (
     BEDSIDE_ONLY, COURSES, LABELS, REPORTS, Case, Row, collect_events, first, hospital_now, load_rows, parse_time,
     submitted_round_time,
 )
+from .topics import build_topics
 
 Window = Literal["round", "24", "48", "72"]
 
@@ -82,18 +83,23 @@ def build_brief(case: Case, window: Window, replay_at: str = "",
     core = [e for e in events if e.table not in BEDSIDE_ONLY]
     facts = changes(core, start, anchor, masters, gaps)
     tasks = plans(core, last, end, masters)
+    # 回退出发点过早或查房间隔超过一周时，保留完整明细，近期重点只取 72 小时。
+    long_window = window == "round" and (not anchor or end - start > timedelta(days=7))
+    review = build_topics(events, last, admission, end, facts, bedside, tasks, long_window=long_window)
+    if any(f.get("background_only") for f in facts):
+        gaps.append("窗口较长，超过 72 小时的事件只作背景，仍可在事实区核对")
     alerts = deadlines(events, admission, end, gaps)
     mode = "replay" if replay else ("discharged" if discharge and discharge <= now else "live")
     # 滚动窗口以实际纳入的事实决定缓存失效，不因每秒移动而重调模型。
     version = hashlib.sha256(json.dumps(
-        ["ward-round-v3", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
-         else None, replay_at, facts, tasks, bedside, history], ensure_ascii=False, sort_keys=True,
+        ["ward-round-v4", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
+         else None, replay_at, facts, tasks, bedside, history, review], ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()
     data = dict(
         mode=mode, start=stamp(start), end=stamp(end), anchor=label, version=version,
         day=(end.date() - admission.date()).days + 1 if admission else None,
         round_times=[] if replay else list(dict.fromkeys(stamp(e.time) for e in reversed(rounds))),
-        facts=facts, tasks=tasks, bedside=bedside, history=history,
+        facts=facts, tasks=tasks, bedside=bedside, history=history, review=review,
         reminders=alerts, gaps=list(dict.fromkeys(gaps)),
     )
     # 身份信息只用于出站校验，不序列化进接口。

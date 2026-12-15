@@ -116,6 +116,12 @@
           @open="open"
         />
       </div>
+      <WardRoundTopics
+        v-if="brief.review?.topics.length"
+        :key="brief.version"
+        :review="brief.review"
+        @open="open"
+      />
       <div class="layout">
         <section class="changes">
           <section
@@ -128,7 +134,7 @@
               v-for="(item, index) in brief.bedside"
               :key="index"
             >
-              <span class="kind">{{ item.kind }}</span> {{ item.text }}
+              <span class="kind">{{ item.background_only ? '历史背景 · ' : '' }}{{ item.kind }}</span> {{ item.text }}
               <RoundSources
                 :fact="item"
                 @open="open"
@@ -166,7 +172,7 @@
             :key="index"
           >
             <div class="row">
-              <span class="kind">{{ item.kind }}</span>
+              <span class="kind">{{ item.background_only ? '历史背景 · ' : '' }}{{ item.kind }}</span>
               <strong>{{ item.text }}</strong>
               <span
                 v-if="item.flag"
@@ -273,7 +279,7 @@
               v-for="(item, index) in brief.history"
               :key="index"
             >
-              <span class="kind">{{ item.kind }}</span> {{ item.text }}
+              <span class="kind">{{ item.background_only ? '历史背景 · ' : '' }}{{ item.kind }}</span> {{ item.text }}
             </article>
             <RoundSources
               :fact="brief.history[0]"
@@ -318,6 +324,7 @@ import {
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import RoundSources from './WardRoundSources.vue'
+import WardRoundTopics from './WardRoundTopics.vue'
 
 const props = defineProps<{ visitId?: string; instituteId?: string; patientId?: string }>()
 const emit = defineEmits<{ 'open-document': [payload: PanoramaOpenDocumentPayload] }>()

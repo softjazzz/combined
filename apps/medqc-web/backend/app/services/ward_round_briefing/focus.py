@@ -32,7 +32,8 @@ _QUESTIONS = {
 }
 
 
-def _prompt(items: list[Row], identities: tuple[str, ...], patient_name: str) -> str:
+def _prompt(items: list[Row], identities: tuple[str, ...], patient_name: str,
+            review: Row | None = None) -> str:
     body = []
     for index, item in enumerate(items):
         excerpt = item["text"]
@@ -45,7 +46,14 @@ def _prompt(items: list[Row], identities: tuple[str, ...], patient_name: str) ->
         ), identities)
         flag = item.get("flag", "")
         body.append([index, item["kind"], clean, flag if flag in _ABNORMAL else "", item.get("delta", "")])
-    prompt = (
+    context = ""
+    if review and review["topics"]:
+        # 只附固定类别名；不外发历史正文、科室原名、缺项或其他新增来源。
+        names = [t["name"] for t in review["topics"] if t["state"] == "current"]
+        if names:
+            context = (f"核对方向为{review['specialty']}，阶段线索为{review['stage']}。"
+                       f"重点寻找与{'、'.join(names)}相关的直接证据；主题不是诊断，不得据此补全事实。")
+    prompt = context + (
         '仅选择查房前最需核实的新增变化或上次交代事项，按重要性最多选三项，无依据可为空。'
         '优先危急事件、明确阳性或异常趋势、症状和查体变化、影响下一步处置的检查结论和会诊计划。'
         '兼顾不同问题，避免重复。常规医嘱、收费项目、无变化的正常结果靠后。计划与申请不等于已执行。'
@@ -100,7 +108,7 @@ async def focus(case: Case, data: Row, rows: list[Row], cache: PatientPanoramaCa
             identifiers = collect_case_identity_values(patient_id=case[1], visit_id=case[2], documents=rows)
             identities = tuple(set(identifiers).union(names, {case[0]}))
             with luxian_0609_case_identity_scope(case_coordinates=case, identity_provider=lambda: identities):
-                prompt = _prompt(items, identities, next(iter(names)))
+                prompt = _prompt(items, identities, next(iter(names)), data.get("review"))
                 client = await run_in_threadpool(client_factory)
                 if client is None:
                     return {"status": "unavailable"}

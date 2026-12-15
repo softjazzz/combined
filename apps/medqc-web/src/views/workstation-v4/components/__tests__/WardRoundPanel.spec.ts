@@ -141,6 +141,56 @@ describe('单病例查房', () => {
     expect(wrap.text()).not.toContain('AI 选取')
   })
 
+  it('按主题分开展示当前依据、既往描述和计划，切换只读本地证据', async () => {
+    const review = {
+      specialty: '骨科',
+      stage: '术后',
+      basis: '记录科室',
+      topics: [
+        {
+          name: '血常规',
+          state: 'current',
+          evidence: fact,
+          plan: data.tasks[0],
+          order: null,
+          history: null,
+        },
+        {
+          name: '切口',
+          state: 'history',
+          evidence: null,
+          history: { ...fact, text: '上次切口干燥' },
+          plan: null,
+          order: null,
+        },
+        {
+          name: '血气',
+          state: 'pending',
+          evidence: null,
+          order: { ...fact, text: '血气分析医嘱' },
+          history: null,
+          plan: null,
+        },
+      ],
+    }
+    get.mockResolvedValue(response({ ...data, review }))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const panel = wrap.get('[aria-label="查房问题清单"]')
+    expect(panel.text()).toContain('骨科方向')
+    expect(panel.text()).toContain('关联待核实')
+    await panel.get('.line button').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-1' }]])
+    const buttons = panel.findAll('.choices button')
+    await buttons[1].trigger('click')
+    expect(panel.text()).toContain('上次切口干燥')
+    expect(panel.text()).not.toContain('窗口内证据')
+    await buttons[2].trigger('click')
+    expect(panel.text()).toContain('血气分析医嘱')
+    expect(panel.text()).toContain('不能证明计划已执行')
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
   it('病例标识不完整时不请求', async () => {
     const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
     expect(wrap.text()).toContain('病例标识不完整')

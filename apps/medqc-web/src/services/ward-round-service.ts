@@ -27,6 +27,7 @@ export interface RoundFact {
   text: string
   sources: RoundSource[]
   reference_only?: boolean
+  background_only?: boolean
   state?: string
   previous?: string
   delta?: string
@@ -35,7 +36,24 @@ export interface RoundFact {
   flag?: string
 }
 
+export interface RoundTopic {
+  name: string
+  state: 'current' | 'history' | 'pending'
+  evidence: RoundFact | null
+  history: RoundFact | null
+  plan: RoundFact | null
+  order: RoundFact | null
+}
+
+export interface RoundReview {
+  specialty: string
+  stage: string
+  basis: string
+  topics: RoundTopic[]
+}
+
 export interface RoundBrief {
+  review?: RoundReview
   mode: 'live' | 'discharged' | 'replay'
   version: string
   start: string

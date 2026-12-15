@@ -72,7 +72,7 @@ def _same_source(fact: Row) -> tuple:
 def candidates(data: Row) -> list[Row]:
     buckets = defaultdict(list)
     for f in data["facts"]:
-        if not f.get("superseded"):
+        if not f.get("superseded") and not f.get("background_only"):
             buckets[f["kind"]].append(f)
 
     labs = buckets["检验"]
@@ -91,7 +91,20 @@ def candidates(data: Row) -> list[Row]:
     # 诊疗计划在独立任务区始终可见。会诊原文和同一会诊的计划仅占一个候选位。
     orders = [f for f in buckets["药品医嘱"] + buckets["非药品医嘱"]
               if not re.search(r"收费|加收|床位费|空调费|降温费|材料费|护理费|无费用|一次性使用", f["text"])]
-    pool = (urgent[:5] + notable[:5] + consults + tasks[:6] + _labs(abnormal)
+    # 从全量事实中召回主题证据，仍只向模型发送原有可选来源。成组检验保留前值。
+    review = data.get("review", {})
+    leads = [item for t in review.get("topics", []) for item in (t["evidence"], t["order"]) if item]
+    panels = _labs(abnormal)
+    focused = []
+    for lead in leads:
+        if lead not in data["facts"] and lead not in panels:
+            continue
+        panel = next((item for item in panels if lead["sources"][0] in item["sources"]
+                      and lead["text"] in item["text"]), None)
+        if lead["kind"] == "检验" and not highlighted(lead):
+            continue
+        focused.append(panel or lead)
+    pool = (urgent[:5] + notable[:5] + consults + tasks[:6] + focused + panels
             + reports[:9] + sorted(records, key=lambda f: f["sources"][0]["time"], reverse=True)[:6])
     seen, documents, items = set(), set(), []
     routine = [f for f in labs if not highlighted(f)]

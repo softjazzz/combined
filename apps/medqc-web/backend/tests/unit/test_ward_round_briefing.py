@@ -338,3 +338,58 @@ async def test_sparse_evidence_skips_model_and_empty_selection_has_provenance(ro
     result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=abstain))
     assert result["selection"] == "fallback" and len(result["questions"]) == 2
     assert all(q["evidence"] in candidates(data) for q in result["questions"])
+
+
+def test_topic_profile_evidence_and_progress_are_source_linked(rows):
+    rows["senior_course_record"] = [record(2, "术后第一天。切口干燥。复查血红蛋白。", dept_name="骨科")]
+    rows["inpat_nondrug_order"] = [
+        dict(order_id="hb-order", prescribed_datetime="2026-04-02T10:00:00", order_name="血红蛋白"),
+        dict(order_id="gas-order", prescribed_datetime="2026-04-02T10:01:00", order_name="血气分析"),
+    ]
+    data, _ = brief()
+    review = data["review"]
+    assert (review["specialty"], review["stage"]) == ("骨科", "术后")
+    topics = {t["name"]: t for t in review["topics"]}
+    lab_topic = topics["血常规与贫血"]
+    assert lab_topic["state"] == "current"
+    assert lab_topic["evidence"]["previous"] == "112"
+    assert lab_topic["order"]["sources"][0]["document_id"] == "hb-order"
+    assert len(lab_topic["plan"]["sources"]) == 3
+    assert topics["创面与切口"]["state"] == "history"
+    assert topics["血气"]["state"] == "pending" and topics["血气"]["evidence"] is None
+    assert "切口干燥" not in str(candidates(data))
+    rows["senior_course_record"][0]["dept_name"] = "重症医学科"
+    changed, _ = brief()
+    assert changed["review"]["specialty"] == "重症" and changed["version"] != data["version"]
+
+
+def test_replay_topics_ignore_future_context_and_late_versions(rows):
+    rows["senior_course_record"] = [
+        record(2, "复查血红蛋白。", dept_name="呼吸科"),
+        record(3, "拟出院。术后第一天。", dept_name="神经外科"),
+    ]
+    rows["consultation_record"] = [record(2, "拟行手术", update_time="2026-04-04T08:00:00")]
+    review = brief(target="2026-04-03T07:00:00")[0]["review"]
+    assert review["specialty"] == "呼吸" and review["stage"] == "在院随访"
+    assert "拟行手术" not in str(review) and "拟出院" not in str(review)
+
+
+def test_long_fallback_keeps_old_reports_out_of_recent_candidates(rows):
+    rows["senior_course_record"] = []
+    rows["nursing_record"] = []
+    data, _ = ward.build_brief(CASE, "round", now=datetime(2026, 4, 13))
+    assert data["facts"] and all(x["background_only"] for x in data["facts"])
+    assert not candidates(data)
+    assert data["review"]["topics"][0]["state"] == "history"
+    assert not brief("24")[0]["facts"][0].get("background_only")
+
+
+def test_high_priority_order_beyond_initial_order_page_is_retrieved(rows):
+    rows["inpat_nondrug_order"] = [
+        dict(order_id=str(i), prescribed_datetime=f"2026-04-02T12:{i:02}:00",
+             order_name=f"其他项目{i}" if i else "无创通气")
+        for i in range(18)
+    ]
+    data, _ = brief()
+    assert any("无创通气" in item["text"] for item in candidates(data))
+    assert len(data["review"]["topics"]) <= 6
