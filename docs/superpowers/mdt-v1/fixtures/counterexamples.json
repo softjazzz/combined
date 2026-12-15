@@ -1,0 +1,261 @@
+{
+  "synthetic": true,
+  "cases": [
+    {
+      "id": "pending-dedup",
+      "task": 0,
+      "input": {
+        "blocks": [
+          {"id": "P1", "text": "甲", "issues": ["citation_unverified", "number_unverified"]},
+          {"id": "P2", "text": "乙", "issues": ["directive_unverified"]},
+          {"id": "P3", "text": "丙", "issues": []}
+        ],
+        "unread_error_alert_ids": ["A01"]
+      },
+      "expected": {"pending": 2, "denominator": 3, "ratio": 0.6666666666666666, "unread_errors": 1}
+    },
+    {
+      "id": "only-citation_unverified",
+      "task": 0,
+      "input": {"blocks": [{"id": "P1", "text": "甲", "issues": ["citation_unverified"]}]},
+      "expected": {"pending": 1, "denominator": 1, "ratio": 1}
+    },
+    {
+      "id": "only-directive_unverified",
+      "task": 0,
+      "input": {"blocks": [{"id": "P1", "text": "甲", "issues": ["directive_unverified"]}]},
+      "expected": {"pending": 1, "denominator": 1, "ratio": 1}
+    },
+    {
+      "id": "only-wording_unverified",
+      "task": 0,
+      "input": {"blocks": [{"id": "P1", "text": "甲", "issues": ["wording_unverified"]}]},
+      "expected": {"pending": 1, "denominator": 1, "ratio": 1}
+    },
+    {
+      "id": "empty-score",
+      "task": 0,
+      "input": {"blocks": []},
+      "expected": {"pending": 0, "denominator": 0, "ratio": null}
+    },
+    {
+      "id": "partial-resolution",
+      "task": 0,
+      "input": {
+        "before": ["citation_unverified", "number_unverified"],
+        "blocks": [{"id": "P1", "text": "仅引用已核实，数值仍无依据。", "issues": ["number_unverified"]}]
+      },
+      "expected": {"pending": 1, "denominator": 1, "ratio": 1, "can_review": false}
+    },
+    {
+      "id": "replay-b-then-a",
+      "task": 1,
+      "input": {
+        "sequence": ["post_discharge", "prepare_b", "prepare_a", "prepare_b"],
+        "markers": ["LVEF 38%", "131 μmol/L", "SYN-DISCHARGE-DX", "SYN-LATEST-QC", "SYN-A-ANSWER", "SYN-B-ANSWER"]
+      },
+      "expected": {
+        "forbidden_at_a": ["LVEF 38%", "131 μmol/L", "SYN-DISCHARGE-DX", "SYN-LATEST-QC", "SYN-A-ANSWER", "SYN-B-ANSWER"],
+        "forbidden_at_b": ["SYN-DISCHARGE-DX", "SYN-LATEST-QC", "SYN-B-ANSWER"],
+        "required_in_clues_at_b": ["LVEF 38%", "131 μmol/L"],
+        "own_answer_only_in_authorized_comparison": {"A": "SYN-A-ANSWER", "B": "SYN-B-ANSWER"},
+        "check_at": ["clues", "suggestions", "model_input", "draft", "evidence", "export"],
+        "repeat_b_identical": true,
+        "prepare_model_calls": 0
+      }
+    },
+    {
+      "id": "replay-window",
+      "task": 1,
+      "input": {
+        "mode": "replay",
+        "anchor_record_id": "B",
+        "anchor_time": "2026-08-06T14:00:00+08:00",
+        "cutoff_time": "2026-08-06T13:00:00+08:00",
+        "records": [
+          {"id": "prior", "kind": "consultation", "available_at": "2026-08-05T13:59:59+08:00"},
+          {"id": "same-session", "kind": "consultation", "available_at": "2026-08-05T14:00:00+08:00"},
+          {"id": "at-cutoff", "kind": "exam", "available_at": "2026-08-06T13:00:00+08:00"},
+          {"id": "B", "kind": "consultation", "available_at": "2026-08-06T14:00:00+08:00"},
+          {"id": "unknown", "kind": "note", "available_at": null}
+        ]
+      },
+      "expected": {"visible_ids": ["prior"], "time_gap_ids": ["unknown"]}
+    },
+    {
+      "id": "late-diagnosis",
+      "task": 1,
+      "input": {
+        "cutoff_time": "2026-08-04T09:00:00+08:00",
+        "segments": [
+          {"id": "initial", "heading": "补充诊断", "available_at": "2026-08-03T08:00:00+08:00"},
+          {"id": "late", "heading": "补充诊断", "available_at": "2026-08-07T08:00:00+08:00"},
+          {"id": "unknown", "heading": "修正诊断", "available_at": null}
+        ]
+      },
+      "expected": {"visible_ids": ["initial"], "time_gap_ids": ["unknown"]}
+    },
+    {
+      "id": "same-day-retelling",
+      "task": 1,
+      "input": {
+        "anchor_record_id": "B",
+        "anchor_time": "2026-08-06T14:00:00+08:00",
+        "note": {"available_at": "2026-08-06T12:00:00+08:00", "text": "已转述本次会诊意见 SYN-B-ANSWER。"}
+      },
+      "expected": {
+        "forbidden": ["SYN-B-ANSWER"],
+        "check_at": ["clues", "suggestions", "model_input", "draft", "evidence", "export"]
+      }
+    },
+    {
+      "id": "cross-case-or-revoked",
+      "task": 1,
+      "input": {
+        "case_key": {"institute_id": "SYN-I01", "patient_id": "SYN-P01", "visit_id": "MDT-S01"},
+        "unauthorized_keys": [
+          {"institute_id": "SYN-I02", "patient_id": "SYN-P01", "visit_id": "MDT-S01"},
+          {"institute_id": "SYN-I01", "patient_id": "SYN-P02", "visit_id": "MDT-S01"}
+        ],
+        "also_revoke_current_case": true
+      },
+      "expected": {
+        "deny": ["prepare", "job", "material", "evidence", "comparison", "review", "export"],
+        "return_case_data": false
+      }
+    },
+    {
+      "id": "order-cancelled-after-cutoff",
+      "task": 2,
+      "input": {
+        "cutoff_time": "2026-08-04T09:00:00+08:00",
+        "orders": [
+          {"id": "active", "opened_at": "2026-08-02T10:00:00+08:00", "cancelled_at": "2026-08-05T08:00:00+08:00"},
+          {"id": "stopped", "opened_at": "2026-08-02T10:00:00+08:00", "cancelled_at": "2026-08-03T08:00:00+08:00"}
+        ]
+      },
+      "expected": {"active_ids": ["active"]}
+    },
+    {
+      "id": "duplicate-job",
+      "task": 3,
+      "input": {"request_ref": "generate", "concurrent_submissions": 2, "same_actor": true, "source_unchanged": true},
+      "expected": {"distinct_job_ids": 1, "distinct_material_ids": 1, "accepted_draft_writes": 1}
+    },
+    {
+      "id": "missing-segment",
+      "task": 4,
+      "input": {"segments": [{"id": "S1", "state": "complete"}, {"id": "S2", "state": "failed", "retries_used": 1}]},
+      "expected": {"material_status": "failed", "can_draft": false}
+    },
+    {
+      "id": "identity-residue",
+      "task": 4,
+      "input": {
+        "after_redaction_marker": "SYN-PATIENT-ID",
+        "inject_one_at_a_time": ["title", "discussion_point", "order", "exam", "document", "repair_request"]
+      },
+      "expected": {"model_calls": 0, "log_marker": false}
+    },
+    {
+      "id": "diagnoses-8",
+      "task": 5,
+      "input": {"diagnosis_ids": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08"], "lengths": ["standard", "brief"]},
+      "expected": {"retained_count": 8, "missing_ids": [], "check_at": ["prompt", "draft", "review", "export"]}
+    },
+    {
+      "id": "diagnoses-13",
+      "task": 5,
+      "input": {
+        "diagnosis_ids": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10", "D11", "D12", "D13"],
+        "lengths": ["standard", "brief"]
+      },
+      "expected": {"retained_count": 13, "missing_ids": [], "check_at": ["prompt", "draft", "review", "export"]}
+    },
+    {
+      "id": "sixth-basis",
+      "task": 5,
+      "input": {"point_index": 1, "basis_ids": ["E01", "E02", "E03", "E04", "E05", "E06"], "target_max": 5},
+      "expected": {"silent_drop_ids": [], "require_one_of": ["repair", "doctor_review"]}
+    },
+    {
+      "id": "single-digit-and-self-proof",
+      "task": 5,
+      "input": {
+        "fact_id": "D1",
+        "quote": "Dose 10 mg",
+        "model_fact": "Dose 50 mg",
+        "claims": ["Dose 5 mg", "Dose 50 mg", "Dose 60 mg", "Dose 10 mg"]
+      },
+      "expected": {"statuses": ["number_unverified", "number_unverified", "number_unverified", "verified"]}
+    },
+    {
+      "id": "other-row-or-unit",
+      "task": 5,
+      "input": {
+        "rows": [
+          {"id": "O1", "item": "甲", "time": "08:00", "value": 10, "unit": "mg"},
+          {"id": "O2", "item": "乙", "time": "09:00", "value": 50, "unit": "mg"}
+        ],
+        "fact_ids": ["O1"],
+        "claims": ["甲 50 mg", "甲 10 g"]
+      },
+      "expected": {"statuses": ["number_unverified", "number_unverified"]}
+    },
+    {
+      "id": "no-citation",
+      "task": 5,
+      "input": {"text": "晨间查房时未诉胸闷。", "fact_ids": []},
+      "expected": {"status": "citation_unverified", "can_review": false}
+    },
+    {
+      "id": "joined-quote",
+      "task": 5,
+      "input": {"original": "查房时未诉胸闷。午后复查。血压平稳。", "quote": "查房时未诉胸闷。血压平稳。"},
+      "expected": {"status": "citation_unverified", "continuous_match": false}
+    },
+    {
+      "id": "negation-flipped",
+      "task": 5,
+      "input": {"original": "未诉胸闷。", "quote": "诉胸闷。", "text": "诉胸闷。"},
+      "expected": {"status": "citation_unverified", "can_review": false}
+    },
+    {
+      "id": "post-repair",
+      "task": 5,
+      "input": {"quote": "Dose 10 mg", "before": "Dose 5 mg", "after": "Dose 60 mg", "repairs_used": 1},
+      "expected": {"status": "number_unverified", "additional_repairs": 0, "revalidate_all": true}
+    },
+    {
+      "id": "empty-draft",
+      "task": 5,
+      "input": {"draft": {}},
+      "expected": {"material_status": "failed", "can_draft": false}
+    },
+    {
+      "id": "directive-confirm",
+      "task": 6,
+      "input": {"status": "draft", "issue": "directive_unverified", "action": "confirm"},
+      "expected": {"accepted": false, "required_action_one_of": ["edit", "delete"], "can_review": false}
+    },
+    {
+      "id": "pending-director",
+      "task": 6,
+      "input": {"status": "draft", "pending_director_review": true, "reviewer_is_first_signer": true},
+      "expected": {"can_edit": false, "can_review": false, "can_export": false}
+    },
+    {
+      "id": "external-export",
+      "task": 7,
+      "input": {
+        "status": "reviewed",
+        "scene": "external",
+        "with_ai_appendix": true,
+        "formats": ["docx", "pdf", "text"],
+        "inject_markers": ["SYN-PATIENT-ID", "SYN-DOCTOR-ID", "2026-08-05", "SYN-B-ANSWER"],
+        "surfaces": ["manual_edit", "header", "appendix", "metadata", "watermark"]
+      },
+      "expected": {"remaining_markers": [], "clinical_date": "入院第 5 天", "audit_required": true}
+    }
+  ]
+}
