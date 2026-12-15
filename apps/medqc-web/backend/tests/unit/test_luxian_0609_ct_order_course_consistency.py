@@ -1244,3 +1244,54 @@ def test_new_task_counts_bound_ct_evidence_instead_of_all_course_candidates():
         assert result.status == "compliant" and set(result.refs) == {"m", "o", "r", "d1"}
         too_many = replace(event, rows=tuple((f"m{i}", {}) for i in range(129)))
         assert replace(review, events=(too_many,)).reference_budget_exceeded
+
+
+@pytest.mark.parametrize("variant", ["alias", "different", "repeated", "shared", "detached", "unknown", "other_exam"])
+def test_ct_combined_report_requires_explicit_same_event_citations(variant):
+    from dataclasses import replace
+
+    event = replace(_event(), orders=(("O1", dict(order_id="a1", order_name="颅脑CT平扫")),))
+    review = _review("已完成头颅CT，详见影像结果。", (event,))
+    payload = _payload()
+    if variant == "different":
+        review = _review("完成头颅MRI。", (event,))
+    elif variant == "repeated":
+        review = replace(review, events=(event, replace(_event("E2"), orders=(("O2", dict(order_id="a2", order_name="头颅CT平扫")),))))
+    elif variant in {"shared", "detached", "unknown", "other_exam"}:
+        event = replace(event, orders=(
+            ("O1", dict(order_id="a1", order_name="颅内动脉CT造影")),
+            ("O2", dict(order_id="a2", order_name="颈动脉CT造影")),
+        ))
+        second = "颈动脉彩超所见。" if variant == "other_exam" else "颈动脉未见明显异常。"
+        review = replace(_review("颅内动脉CT造影结果如下。", (event,)), review_observed_events=True, clauses=(
+            CourseClause("C1", "D", "颅内动脉CT造影结果如下。"), CourseClause("C2", "D", second),
+        ))
+        payload["events"][0]["clause_ids"] = ["C1"] if variant == "detached" else ["C1","C2"]
+        payload["events"].append(dict(event_position=1, order_position=2,
+                                      record_state="unknown" if variant == "unknown" else "consistent_description",
+                                      clause_ids=[] if variant == "unknown" else ["C2"]))
+    result = evaluate_ct_review(review, payload)
+    assert result.status == ("compliant" if variant in {"shared", "alias"} else "data_gap")
+
+
+@pytest.mark.parametrize("variant", ["continuous", "separate", "gap", "other_modality", "other_field"])
+def test_combined_scan_must_cite_continuous_text_from_one_field(variant):
+    from dataclasses import replace
+
+    event = replace(_event(), orders=(
+        ("O1", dict(order_id="a1", order_name="颅内动脉CT造影")),
+        ("O2", dict(order_id="a2", order_name="颈动脉CT造影")),
+    ))
+    clauses = (
+        CourseClause("C1", "D", "颅内动脉CT造影结果如下。"),
+        CourseClause("C2", "D", "头颅MRI所见。" if variant == "other_modality" else "颅内动脉通畅。"),
+        CourseClause("C3", "E" if variant == "separate" else "D", "颈动脉未见明显异常。",
+                     field_path="note" if variant == "other_field" else ""),
+    )
+    review = replace(_review(events=(event,)), clauses=clauses)
+    payload = _payload()
+    payload["events"][0]["clause_ids"] = ["C1"] if variant == "gap" else ["C1", "C2"]
+    payload["events"].append(dict(event_position=1, order_position=2, record_state="consistent_description",
+                                  clause_ids=["C1", "C3"]))
+    result = evaluate_ct_review(review, payload)
+    assert result.status == ("compliant" if variant == "continuous" else "data_gap")

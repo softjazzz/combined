@@ -2478,6 +2478,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 continue
             pathology_present = master.state == "present" or report.state == "present"
             if not pathology_present:
+                if typed_rule and material_review_active() and master.state == report.state == "empty":
+                    emit_outcome(rule_id, "data_gap", "source_empty", executor_type="program")
+                    continue
                 source_failed = any(
                     material.state in {"unavailable", "error", "truncated"}
                     for material in (master, report)

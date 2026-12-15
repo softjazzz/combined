@@ -18,6 +18,7 @@ from app.services.luxian_0609.evidence_snapshot_provider import (
 from app.services.luxian_0609.native_basic_timeliness import execute_luxian_0609_native_basic_timeliness
 from app.services.luxian_0609.native_exam_lab_execution import execute_luxian_0609_native_exam_lab_rules
 from app.services.luxian_0609.native_extended_document_execution import execute_luxian_0609_native_extended_document_rules
+from app.services.luxian_0609.native_tumor_pathology_execution import execute_luxian_0609_native_tumor_pathology_rules
 from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
 from app.services.luxian_0609_result_aggregator import CANONICAL_RESULT_DELIVERY_MODE, aggregate_luxian_0609_results
 from app.services.qc_workspace.canonical_result_store import envelope_item_from_rule_result
@@ -30,6 +31,7 @@ ADM, FIRST, TIME, HAS, EFFECT, APPROVE, CT, COURSE = (
 EXAM_RULES = (CT, COURSE, *(f"LX0609-06-{code}" for code in (
     "01-02", "01-04", "01-05", "03-02", "03-03", "03-04", "03-05", "03-06",
 )))
+PATH_RULES = tuple(f"LX0609-06-02-0{i}" for i in range(1, 4))
 ORDER = "inpat_nondrug_order.exam_lab_order"
 OK, BAD, GAP, ERR = "compliant", "non_compliant", "data_gap", "technical_error"
 pytestmark = pytest.mark.asyncio
@@ -62,13 +64,18 @@ async def exercise(ids, rows, client=None, *, protocol=True, errors=(), truncate
         )
         shared = dict(evidence_snapshot=session.snapshot, evidence_materials=session.materials)
         outputs = []
-        for family in ((ADM, FIRST), EXAM_RULES, (TIME, HAS, EFFECT, APPROVE)):
+        for family in ((ADM, FIRST), EXAM_RULES, PATH_RULES, (TIME, HAS, EFFECT, APPROVE)):
             chosen = tuple(k for k in ids if k in family)
             if not chosen:
                 continue
             args = dict(rule_ids=chosen, decision_rule_ids=chosen, **shared)
             if ADM in family:
                 output = execute_luxian_0609_native_basic_timeliness(**args, evidence_payload=None)
+            elif family == PATH_RULES:
+                output = await execute_luxian_0609_native_tumor_pathology_rules(
+                    **args, wrapper_rules=(), evidence_payload={}, institute_id="I", patient_id="P",
+                    visit_id="V", source_schema="cdm", llm_client=client,
+                )
             elif CT in family:
                 output = await execute_luxian_0609_native_exam_lab_rules(
                     **args, wrapper_rules=(), evidence_payload={}, llm_client=client,
@@ -486,3 +493,21 @@ async def test_observed_non_target_survives_save_without_pilot_context(rule):
     for protocol in (True, False):
         result = (await exercise((rule,), rows, protocol=protocol))[rule]
         assert result["status"] == "not_applicable"
+
+
+@pytest.mark.parametrize("ids,rows,label", [
+    (PATH_RULES, {}, "未见可核对的病理检查及报告"),
+    ((TIME, HAS), {}, "未见检验结果明细"),
+    ((TIME, HAS), {"labtest_item_report": [dict(LAB, abnormal_indicator="")]}, "危急值标志"),
+])
+async def test_trigger_material_gap_is_not_a_missing_disposition(ids, rows, label):
+    for r in (await exercise(ids, rows)).values():
+        assert r["status"] == GAP
+        assert label in r["data_gap_details"]["reason_label"]
+        assert "未见对应处置" not in str(r)
+
+
+async def test_confirmed_critical_event_without_disposition_stays_distinct():
+    for r in (await exercise((TIME, HAS), {"labtest_item_report": [LAB]})).values():
+        assert r["status"] == GAP
+        assert "未见检验结果明细" not in str(r)

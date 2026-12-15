@@ -6158,7 +6158,26 @@ def resolve_luxian_0609_family_data_gap_display(
     rid = str(rule_id or "").strip().upper()
     rc = str(reason_code or "").strip().lower()
     out: dict[str, Any] = {}
-    if rid == "LX0609-04-02-01" and (g := surgery_timeliness_gap_display(safe_facts)) is not None:
+    if rid in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"} and rc == "source_empty":
+        out.update(
+            material_trigger_gap=True, reason_label="未见可核对的病理检查及报告",
+            missing_sources=["病理检查记录", "病理报告"], missing_fields=[],
+            customer_message="本次材料中未见可核对的病理检查记录及报告，无法确认是否有对应病理事件。",
+        )
+    elif rid in {"LX0609-06-04-01", "LX0609-06-04-02"} and not safe_facts and rc in {
+        "source_empty", "required_field_missing",
+    }:
+        # 已确认的危急值事件随附逐项事实。没有事件时不能把检验资料缺口写成缺少处置。
+        empty = rc == "source_empty"
+        out.update(
+            material_trigger_gap=True,
+            reason_label="未见检验结果明细" if empty else "检验项目危急值标志不明确",
+            missing_sources=["检验结果明细"] if empty else [],
+            missing_fields=[] if empty else ["检验项目危急值标志（PL/PH）"],
+            customer_message=("本次材料中未见检验结果明细，无法确认危急值事件。" if empty else
+                              "检验结果中的危急值标志缺失或冲突，无法确认危急值事件。"),
+        )
+    elif rid == "LX0609-04-02-01" and (g := surgery_timeliness_gap_display(safe_facts)) is not None:
         out.update(surgery_gap=g, missing_fields=g[0], customer_message=g[1])
     elif rid in _COURSE_GAP_RULE_IDS and (g := course_gap_display(rid, rc, safe_facts)) is not None:
         label = (
@@ -6271,7 +6290,11 @@ def render_luxian_0609_customer_result(
         discharge_time_gap = family_gap.get("discharge_time_gap")
         discharge_body_gap = family_gap.get("discharge_body_gap")
         discharge_approval_gap = family_gap.get("discharge_approval_gap")
-        if consultation_time_gap is not None:
+        if family_gap.get("material_trigger_gap"):
+            findings = family_gap["customer_message"]
+            evidence = family_gap["reason_label"]
+            suggestion = "请核对" + "、".join(family_gap["missing_sources"] or family_gap["missing_fields"]) + "。"
+        elif consultation_time_gap is not None:
             missing_times = "、".join(consultation_time_gap[0])
             findings = consultation_time_gap[1]
             evidence = (

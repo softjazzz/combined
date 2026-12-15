@@ -22,7 +22,7 @@ from .evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
-from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_order_linkage import resolve_exam_master_order_ids, sample_exam_groups
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
     clean, conflicting_order_label, imaging_link_conflict, is_imaging_supply, normalized_name,
@@ -472,6 +472,9 @@ def _build_family_events(
     order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
     imaging = family == "exam" and reviewing_material("LX0609-06-01-03")
+    sample_groups = sample_exam_groups(
+        [row for group in masters.values() for _, row in group], tuple(orders),
+    ) if imaging else {}
     facts_by_ref = {
         ref: extract_exam_report_fact(ref, row, imaging=imaging)
         for by_key in (orders, masters, reports)
@@ -510,9 +513,21 @@ def _build_family_events(
             linked_ids.update(ids)
             if family != "exam" and clean(row.get("order_id")) and not ids:
                 unresolved = True
+        # 登记副本中由同一主记录明确列举的分项共享一次检查，不按医嘱条数复制报告。
+        sample_group = ()
+        if sample_groups and len(master_rows) == len(active_masters) == 1 and not linked_ids:
+            anchor = clean(active_masters[0][1].get("order_id"))
+            members = sample_groups.get((key, anchor), ())
+            if members and all(
+                not clean(r.get("order_id")) or clean(r.get("order_id")) == anchor for _, r in valid_reports
+            ) and all(
+                len(orders[oid]) == 1 and not facts_by_ref[orders[oid][0][0]].excluded for oid in members
+            ):
+                sample_group = members
+                linked_ids.update(sample_group)
         # 组合号可指向多条医嘱，但不能用一项检查证明所有医嘱都有报告。
         # 未明确指向单条医嘱时，逐条保留为待核的医嘱事实。
-        if imaging and len(linked_ids) > 1:
+        if imaging and len(linked_ids) > 1 and not sample_group:
             declared = {part.strip() for _, row in linkage_rows for part in clean(row.get("order_id")).split("+") if part.strip()}
             linked_ids = declared if len(declared) == 1 and declared <= linked_ids else set()
             unresolved = True
@@ -570,7 +585,7 @@ def _build_family_events(
         if family != "exam" and len(raw_order_ids) > 1 and "^" not in key:
             unresolved = True
         raw_exam_order_ids = {clean(row.get("order_id")) for _, row in linkage_rows if clean(row.get("order_id"))}
-        if family == "exam" and "^" not in key and (
+        if family == "exam" and "^" not in key and not sample_group and (
             len(linked_ids) > 1 or (bool(linked_ids) and len(raw_exam_order_ids) > 1)
         ):
             unresolved = True

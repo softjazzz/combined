@@ -571,3 +571,74 @@ def test_sample_local_anesthesia_needs_an_independently_matching_record(submitte
     submitted_material["tables"].update(surgery_record=[procedure], anesthesia_record=[record])
     with material.activate(submitted_material), material_review():
         assert _sample_confirms_local_anesthetic(procedure, record) is (variant in {"label", "structured"})
+
+
+@pytest.mark.parametrize("variant", [
+    "paired", "fee", "charge_unknown", "missing_report", "missing_member", "foreign", "duplicate", "broken", "modality",
+    "unregistered", "conflicting_order", "duplicate_master", "inactive", "unrelated", "unseen", "two_reports",
+])
+def test_pdf_composite_references_preserve_one_exam_and_all_its_orders(submitted_material, variant):
+    from app.services.material_review import material_review
+    from app.services.luxian_0609 import handbook_exam_lab as h
+
+    state = submitted_material
+    for key in ("exam_master", "exam_item_report"):
+        state["columns"][key] = state["columns"]["inpat_nondrug_order"]
+        state["read_contract"]["table_identity_columns"][key] = state["columns"][key]
+    p, q = "VISIT||101", "VISIT||102"
+    if variant == "foreign":
+        q = "OTHER||102"
+    composite = p + "^" + q
+    mapping = {p: "COPY-O1", q: "COPY-O2", composite: "COPY-E", p + "+" + p: "COPY-O"}
+    if variant == "duplicate":
+        mapping["VISIT||103"] = "COPY-O1"
+    if variant == "broken":
+        del mapping[q]
+    if variant == "unseen":
+        del mapping[composite]
+    state["validation_material"]["identity_map"] = {"entities": mapping}
+    if variant == "unregistered":
+        state["automatic_material"] = {"protocol": "cdm-auto-v1"}
+    orders = [
+        dict(order_id="COPY-O1", order_name="胸部CT平扫", order_status="执行"),
+        dict(order_id="COPY-O2", order_name="颅脑CT平扫", order_status="执行"),
+    ]
+    for order in orders:
+        order.update(dict(zip(state["columns"]["inpat_nondrug_order"], IDENTITY)))
+    if variant in {"fee", "charge_unknown"}:
+        orders[-1]["order_name"] = "薄层扫描(加收)" if variant == "fee" else "其他检查"
+    if variant == "missing_member":
+        orders.pop()
+    if variant == "modality":
+        orders[-1]["order_name"] = "颅脑MRI平扫"
+    if variant == "inactive":
+        orders[-1]["order_status"] = "已取消"
+    masters = [dict(exam_id="COPY-E", order_id="COPY-O", performed_dept="CT室")]
+    reports = [dict(exam_id="COPY-E", document_id="R", report_time="2026-12-01 13:00:00",
+                    record_content="合成影像报告，胸部及颅脑未见明显异常。")]
+    if variant == "unrelated":
+        reports[0]["exam_name"] = "肌骨彩超"
+    if variant == "conflicting_order":
+        reports[0]["order_id"] = "COPY-O3"
+    if variant == "duplicate_master":
+        masters.append(dict(masters[0]))
+    if variant == "two_reports":
+        reports.append(dict(reports[0], document_id="R2", record_content="合成另一份影像报告。"))
+    if variant == "missing_report":
+        reports.clear()
+    sources = {}
+    for key, rows in ((h.ORDER_SOURCE, orders), ("exam_master", masters), ("exam_item_report", reports)):
+        sources[key] = h.SourceRows(tuple((key + str(i), row) for i, row in enumerate(rows)), False, query_complete=True)
+        state["tables"][key.split(".")[0]] = rows
+    with material.activate(state), material_review():
+        events = h._build_family_events("exam", sources, other_reports=[])
+        result = h.evaluate_report_completeness(
+            "LX0609-06-01-03", h.HandbookLedger(sources, {"exam": events}, frozenset()),
+        )
+    if variant in {"paired", "missing_report"}:
+        assert len(events) == 1 and len(events[0].orders) == 2
+        assert events[0].association_resolved
+    if variant == "fee":
+        assert len(events) == 1 and len(events[0].orders) == 1
+    assert result.status == ("compliant" if variant in {"paired", "fee"} else "data_gap")
+    assert "VISIT||" not in str(result.display_facts)

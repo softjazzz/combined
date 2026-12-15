@@ -28,6 +28,7 @@ from .handbook_exam_lab import (
     HandbookLedger,
     RULE_SOURCES,
     _read_source,
+    _EXPLICIT_NON_TARGET_EXAM_PATTERN,
     _COURSE_FIELDS,
     clean,
     target_name,
@@ -490,6 +491,8 @@ def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -
         "逐事件内的每条医嘱分别识别病程是否记载同一次检查。一张合并报告含多条医嘱时，"
         "每条医嘱的部位、模态和方法都要各自核对；不能因为其中一条有记录就判整组一致，"
         "也不能根据另一部位的检查结果推断本部位已记录。不同部位、模态、重复检查不能互相代替；"
+        "若一段连续的合并检查描述仅首句点明模态、后续分句逐项列出各部位所见，"
+        "请为对应分项一并引用该首句和本部位所在句。若无法确认属于同一次检查，仍返回unknown。"
         "只有日期/上下文明确且唯一对应本次事件才可关联，不按最近时间猜测。"
         "record_time是所属病程文书的时间，只用于理解今日/昨日等相对表述，不自动等于检查时间；"
         "报告时间、开医嘱时间也不等于实际检查时间。同名重复检查不能重复借用一次检查的记载。"
@@ -585,7 +588,8 @@ def _order_site(name: str) -> str:
 def _exam_key(order: Mapping[str, Any]) -> tuple[str, str] | None:
     name = _normalized_name(_PARENTHETICAL.sub("", unicodedata.normalize("NFKC", str(order.get("order_name") or ""))))
     modality, site = _order_modality(name), _order_site(name)
-    return (modality, site) if modality and site else None
+    # 与检查事实抽取中的部位别名一致；重复检查的唯一性比较也必须使用同一个键。
+    return (modality, "颅脑" if site == "头颅" else site) if modality and site else None
 
 
 def _has_explicit_order_description(
@@ -612,7 +616,7 @@ def _has_explicit_order_description(
     # 标点（冒号、句号等）隔开时不成立，“左膝CT：胸部另见…”不能证明胸部CT。
     # “上腹部”在病程中常写作“上腹”，并列时也会共用“腹部”后缀（“盆腔腹部”）。
     base = site[:-1] if site.endswith("部") and len(site) > 1 else site
-    site_pattern = re.escape(base) + "(?:腹?部)?"
+    site_pattern = ("(?:头颅|颅脑)" if site == "颅脑" else re.escape(base)) + "(?:腹?部)?"
     modality_pattern = "(?:" + "|".join(re.escape(token) for token in _MODALITY_TOKENS[modality]) + ")"
     pattern = re.compile(
         site_pattern + "(?:" + _SITE_SEPARATOR + _OTHER_SITE + ")*" + _SCAN_WORDS + modality_pattern
@@ -624,6 +628,48 @@ def _has_explicit_order_description(
 def _compact_text(value: Any) -> str:
     """保留标点的归一化文本：标点用于判断部位与模态是否属于同一检查表述。"""
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+
+
+def _combined_report_citations(
+    review: CtReviewInput, position: int, order_position: int, clauses: tuple[CourseClause, ...],
+    siblings: list[tuple[str, tuple[CourseClause, ...]]],
+) -> tuple[CourseClause, ...]:
+    """同一份组合报告可只在首句列模态。仅接纳同文书、连续且逐句有引用的分项。"""
+    event = review.events[position - 1]
+    key = _exam_key(_event_orders(event)[order_position - 1])
+    if (
+        not (review.complete or review.review_observed_events)
+        or not event.association_resolved or not event.formal_report_present or len(event.orders) < 2
+        or not key or len(key[1]) < 2 or not _unique_temporal_anchor(review, position, order_position, clauses)
+        or not any(key[1] in _compact_text(c.text) for c in clauses)
+    ):
+        return ()
+    # 不补引模型未选的中间句，不跨字段、文书或另一项检查。
+    for issue, group in siblings:
+        if issue != "order_course_consistent" or set(group).isdisjoint(clauses):
+            continue
+        cited = set(group).union(clauses)
+        for anchor in group:
+            if _order_modality(_compact_text(anchor.text)) != key[0]:
+                continue
+            start = review.clauses.index(anchor)
+            end = max(review.clauses.index(c) for c in clauses)
+            span = review.clauses[start:end + 1]
+            if not (2 <= len(span) <= 8 and set(clauses).issubset(span) and cited.issuperset(span)):
+                continue
+            if not any(c != anchor and key[1] in _compact_text(c.text) for c in clauses):
+                continue
+            if any(
+                c.document_ref != anchor.document_ref or c.field_path != anchor.field_path
+                or _EXPLICIT_NON_TARGET_EXAM_PATTERN.search(c.text)
+                or (c != anchor and any(
+                    token in _compact_text(c.text) for tokens in _MODALITY_TOKENS.values() for token in tokens
+                ))
+                for c in span
+            ):
+                continue
+            return span
+    return ()
 
 
 def _aggregate_status(findings: tuple[HandbookFinding, ...], complete: bool) -> str:
@@ -841,6 +887,12 @@ def evaluate_ct_review(
                     tuple(HandbookFinding(_ISSUE_STATES[item], item) for item, _ in siblings), True
                 )
                 issue, clauses = next(item for item in siblings if _ISSUE_STATES[item[0]] == status)
+            elif state == "consistent_description" and issue == "association_unresolved":
+                supporting = _combined_report_citations(
+                    review, position, order_position, clauses, described[position],
+                )
+                if supporting:
+                    issue, clauses = "order_course_consistent", supporting
             elif state == "absent" and omitted_count > 0 and issue == "course_record_missing":
                 # 筛选模式下省略了部分病程，未经完整病程复核的 absent 不得直接升格为医生缺陷。
                 issue = "source_scope_incomplete"
