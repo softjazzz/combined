@@ -120,6 +120,17 @@ function mountView() {
 }
 
 describe('WorkstationLoginView', () => {
+  it('展示新版智慧临床与医疗质控平台视觉元素并保留现有登录入口', () => {
+    const wrapper = mountView()
+    expect(wrapper.get('h1.login-intro-title').text()).toContain('智慧临床与')
+    expect(wrapper.get('h1.login-intro-title').text()).toContain('医疗质控平台')
+    expect(wrapper.get('img.login-slogan-art').attributes('alt')).toBe('数智赋能诊疗，精细守护质量')
+    expect(wrapper.get('.login-capability-pill').text()).toContain('查房要点 · MDT 会诊 · 出院文书 · 智能质控')
+    expect(wrapper.find('img.login-building-art').exists()).toBe(true)
+    expect(wrapper.get('.login-brand-footer').text()).toBe('立足院内真实病历 · 循证可溯源')
+    wrapper.unmount()
+  })
+
   it('V5登录提供真实注册与登录外结果查询入口', () => {
     const wrapper = mountView()
     expect(wrapper.get('a[href="/auth/register"]').text()).toBe('申请账号')

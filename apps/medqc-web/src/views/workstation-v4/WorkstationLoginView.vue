@@ -152,15 +152,53 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
       </header>
 
       <main class="grid flex-1 items-center gap-12 lg:grid-cols-[1fr_480px]">
-        <!-- 左侧：产品介绍与标语 -->
-        <section class="login-intro max-w-[720px]">
-          <h1 class="login-intro-title">
-            <img
-              src="@/assets/images/login-slogan-calligraphy-v3.png"
-              alt="让病案质控，更智能，更清晰。基于大模型的医疗质控工作台"
-              class="login-slogan-art"
+        <!-- 左侧：平台定位、行楷标语与医院主楼建筑线稿 -->
+        <section class="login-intro">
+          <div class="login-brand-copy">
+            <h1 class="login-intro-title">
+              <span class="login-intro-title__line">智慧临床与</span>
+              <span class="login-intro-title__line">医疗质控平台</span>
+            </h1>
+
+            <div
+              class="login-brand-accent"
+              aria-hidden="true"
             >
-          </h1>
+              <span class="login-brand-accent__bar" />
+              <span class="login-brand-accent__dot" />
+            </div>
+
+            <div class="login-slogan-wrap">
+              <img
+                src="@/assets/images/login-slogan-calligraphy-v4.png"
+                alt="数智赋能诊疗，精细守护质量"
+                class="login-slogan-art"
+                width="764"
+                height="296"
+              >
+            </div>
+
+            <div class="login-capability-pill">
+              <span
+                class="login-capability-pill__dot"
+                aria-hidden="true"
+              />
+              <span>查房要点 · MDT 会诊 · 出院文书 · 智能质控</span>
+            </div>
+          </div>
+
+          <div
+            class="login-building-stage"
+            aria-hidden="true"
+          >
+            <img
+              src="@/assets/images/login-hospital-building-lineart.png"
+              alt=""
+              class="login-building-art"
+              width="887"
+              height="871"
+            >
+          </div>
         </section>
 
         <!-- 右侧：登录卡片 (Glassmorphism) -->
@@ -284,6 +322,10 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
           </div>
         </section>
       </main>
+
+      <footer class="login-brand-footer">
+        立足院内真实病历 · 循证可溯源
+      </footer>
     </div>
   </div>
 </template>
@@ -450,28 +492,6 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
     display: none;
   }
 }
-.login-intro {
-  align-self: center;
-  padding: 24px 0 60px;
-}
-.login-intro h1 {
-  font-size: clamp(32px, 3.2vw, 46px);
-  font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: -0.025em;
-}
-.login-intro h1 span {
-  background: none;
-  color: #0a6cff;
-}
-.login-intro .flex-wrap > div {
-  font-size: 14px;
-  font-weight: 400;
-  padding: 10px 14px;
-  border-radius: 10px;
-  box-shadow: none;
-  transform: none;
-}
 .login-glass-card {
   border-radius: 24px;
   background: linear-gradient(150deg, rgba(255, 255, 255, 0.72), rgba(232, 242, 255, 0.58));
@@ -575,40 +595,148 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
 }
 
 .login-intro {
-  align-self: start;
-  padding-top: 64px;
+  position: relative;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-height: 580px;
+  padding-top: 32px;
 }
-.login-intro-positioning {
-  margin: 14px 0 0;
-  color: #526780;
-  font-size: clamp(15px, 1.3vw, 18px);
-  font-weight: 400;
-  line-height: 28px;
-  letter-spacing: 0.12em;
+
+.login-brand-copy {
+  position: relative;
+  z-index: 2;
+  max-width: 396px;
 }
-.login-intro-positioning strong {
-  color: inherit;
-  font-weight: 500;
-}
+
 .login-intro h1.login-intro-title {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   margin: 0;
-  font-size: clamp(34px, 3.5vw, 48px) !important;
-  font-weight: 500 !important;
-  line-height: 1.4 !important;
-  letter-spacing: -0.025em;
-  color: #23364d;
+  font-size: clamp(36px, 3.4vw, 52px) !important;
+  font-weight: 700 !important;
+  line-height: 1.2 !important;
+  letter-spacing: -0.02em;
+  color: #122645;
 }
+
+.login-intro-title__line {
+  display: block;
+  color: inherit !important;
+}
+
+.login-brand-accent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.login-brand-accent__bar {
+  display: inline-block;
+  width: 52px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b8bff 0%, #0a6cff 100%);
+}
+
+.login-brand-accent__dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #26baff;
+}
+
+.login-slogan-wrap {
+  margin-top: 20px;
+}
+
 .login-slogan-art {
   display: block;
-  width: 100%;
-  max-width: 528px;
+  width: clamp(208px, 18.5vw, 268px);
   height: auto;
-  margin: -36px 0 -12px -12px;
-  filter: saturate(0.78) brightness(0.94);
+  margin: 0;
+  filter: none;
 }
+
+.login-capability-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 26px;
+  padding: 9px 18px 9px 14px;
+  border: 1px solid rgba(10, 108, 255, 0.2);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.8);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 6px 18px -12px rgba(10, 70, 160, 0.22);
+  color: #183a6c;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.login-capability-pill__dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #0a6cff;
+}
+
+.login-building-stage {
+  position: absolute;
+  right: 28px;
+  bottom: 24px;
+  z-index: 1;
+  width: clamp(390px, 34vw, 488px);
+  pointer-events: none;
+  user-select: none;
+}
+
+.login-building-art {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+
+.login-brand-footer {
+  padding-top: 12px;
+  color: #4a5870;
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+}
+
+@media (max-width: 1279px) {
+  .login-building-stage {
+    right: 12px;
+    width: clamp(340px, 31vw, 410px);
+  }
+}
+
 @media (max-width: 1023px) {
   .login-intro {
-    padding-top: 16px;
+    min-height: 0;
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+
+  .login-capability-pill {
+    white-space: normal;
+  }
+
+  .login-building-stage {
+    display: none;
   }
 }
 /* ---------- 演示账号一键登录 ---------- */
