@@ -444,6 +444,7 @@ def safe_exam_lab_customer_display_facts(
             "daily_course_record",
             "senior_course_record",
             "rescue_record",
+            "transfer_in_record",
         }
         for item in source_document_refs:
             if (

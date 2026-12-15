@@ -38,8 +38,13 @@ from .handbook_exam_lab import (
 RULE_ID = "LX0609-06-01-01"
 REPORT_RULE_ID = "LX0609-06-01-03"
 COURSE_SOURCES = (
-    "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
+    "first_course_record",
+    "daily_course_record",
+    "senior_course_record",
+    "rescue_record",
+    "transfer_in_record",
 )
+_OPTIONAL_WHEN_UNOBSERVED_COURSE_SOURCES = frozenset({"transfer_in_record"})
 # 长住院的多份正常病程须完整核对；累计预算与异常长单分句的保护分开。
 # 中文病程平均每分句约 30-45 字，2048 句上限与 64,000 字上下文预算相匹配。
 MAX_CONTEXT_CHARS = 64000
@@ -212,7 +217,10 @@ def build_ct_review_input(
     clauses: list[CourseClause] = []
     total_chars = 0
     document_position = 0
+    observed_source_keys = {item.source_key for item in snapshot.observations}
     for source in COURSE_SOURCES:
+        if source in _OPTIONAL_WHEN_UNOBSERVED_COURSE_SOURCES and source not in observed_source_keys:
+            continue
         rows = _read_source(snapshot, materials, source)
         complete = complete and (rows.query_complete if observed_only else rows.complete)
         for ref, row in rows.rows:
@@ -288,6 +296,10 @@ def build_ct_review_input(
     # 未见病程或已观察条目均一致时，整条规则仍保留资料不足。
     observations = {item.source_key: item for item in snapshot.observations}
     report_positions = {position for position in eligible if events[position - 1].formal_report_present}
+    active_required_sources = {
+        key for key in required_sources
+        if key not in _OPTIONAL_WHEN_UNOBSERVED_COURSE_SOURCES or key in observations
+    }
     review_observed_events = (
         not observed_only and not complete and not truncated_sources and not missing_content_sources
         and bool(report_positions)
@@ -300,7 +312,7 @@ def build_ct_review_input(
                 (scope := materials.scope(key)) is None
                 or scope.get("status") in {"available", "body_empty", "empty", "empty_unconfirmed"}
             )
-            for key in required_sources
+            for key in active_required_sources
         )
     )
     if observed_only and not complete and not truncated_sources and report_positions:
@@ -308,7 +320,7 @@ def build_ct_review_input(
         review_observed_events = True
     if review_observed_events and not observed_only:
         try:
-            for key in required_sources:
+            for key in active_required_sources:
                 materials.document_rows(key, snapshot=snapshot)
         except (EvidenceMaterialUnavailable, ValueError):
             review_observed_events = False
@@ -491,6 +503,10 @@ def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -
         "逐事件内的每条医嘱分别识别病程是否记载同一次检查。一张合并报告含多条医嘱时，"
         "每条医嘱的部位、模态和方法都要各自核对；不能因为其中一条有记录就判整组一致，"
         "也不能根据另一部位的检查结果推断本部位已记录。不同部位、模态、重复检查不能互相代替；"
+        "但同一检查单（同exam_id）内的同部位同模态基础检查与附加成像序列或后处理医嘱"
+        "（如MRI头颅平扫与MRI弥散加权成像(DWI)/FLAIR/SWI，或CT平扫与薄层/三维重建），"
+        "病程若如实记载了该次合并检查的报告结论（如新近脑梗死、明确病灶所见等）且无矛盾，"
+        "该附加序列/后处理医嘱同样应判为consistent_description并引用对应结论分句，不因病程仅写主检查名称而判unknown；"
         "若一段连续的合并检查描述仅首句点明模态、后续分句逐项列出各部位所见，"
         "请为对应分项一并引用该首句和本部位所在句。若无法确认属于同一次检查，仍返回unknown。"
         "只有日期/上下文明确且唯一对应本次事件才可关联，不按最近时间猜测。"

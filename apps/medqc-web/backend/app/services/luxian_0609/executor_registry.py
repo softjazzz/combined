@@ -186,6 +186,7 @@ LEGACY_RULE_MATERIAL_SOURCE_KEYS = {
     "LX0609-06-01-01": (
         "inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report",
         "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
+        "transfer_in_record",
     ),
     "LX0609-06-01-03": (
         "inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report",
