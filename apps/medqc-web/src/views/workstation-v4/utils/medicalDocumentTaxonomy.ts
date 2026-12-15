@@ -268,6 +268,17 @@ function isRound(identity: string): boolean {
   return hasAny(identity, /查房|round|ward[_ -]?round|course[_ -]?note/)
 }
 
+// 通用日常病程只看篇首栏目。正文中的请示、签名、计划查房不提供查房级别。
+function dailyRoundTitle(document: MedicalDocumentLike): string {
+  const title = String(document.title || document.document_title || document.doc_name || document.label || '').trim()
+  if (!['', '日常病程记录', '日常病程', 'daily_course_record'].includes(title)) return title
+  const text = document.content || document.sections?.[0]?.text || ''
+  const heading = text.match(
+    /^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?(主任医师|副主任医师|上级医师|主治医师|住院医师|普通)?查房(?:内容|记录)\s*(?:[:：]|\n|$)/u,
+  )
+  return heading ? (heading[1] || '普通') + '查房记录' : ''
+}
+
 function criticalCourseTitle(document: MedicalDocumentLike): string {
   const types = [document.doc_type, document.document_type, document.type, document.source_table]
   if (!types.some((type) => normalize(type) === 'daily_course_record')) return ''
@@ -326,8 +337,9 @@ export function resolveMedicalDocumentGroup(document: MedicalDocumentLike): Medi
   const group = structuredGroupKey
     ? medicalDocumentGroupFromKey(structuredGroupKey)
     : classifyMedicalDocumentGroup(knownType ? { document_type: knownType } : metadata)
-  if (group.parentKey === 'course' && isRound(medicalDocumentIdentity(document))) {
-    const identity = medicalDocumentIdentity(document)
+  if (group.parentKey !== 'course') return group.key === 'other' ? classifyMedicalDocumentGroup(document) : group
+  const identity = knownType === 'daily_course_record' ? dailyRoundTitle(document) : medicalDocumentIdentity(document)
+  if (isRound(identity)) {
     if (isSeniorRound(identity)) {
       return {
         key: 'course.senior',
@@ -343,7 +355,7 @@ export function resolveMedicalDocumentGroup(document: MedicalDocumentLike): Medi
       }
     }
   }
-  return group.key === 'other' ? classifyMedicalDocumentGroup(document) : group
+  return group
 }
 
 function classifyMedicalDocumentGroup(document: MedicalDocumentLike): MedicalDocumentGroup {
@@ -493,7 +505,7 @@ export function resolveMedicalDocumentTitle(document: MedicalDocumentLike): stri
   const group = resolveMedicalDocumentGroup(document)
   if (group.key === 'course.senior') return MEDICAL_DOCUMENT_GROUP_LABELS['course.senior']
   if (group.key === 'course.ordinary') {
-    const identity = medicalDocumentIdentity(document)
+    const identity = dailyRoundTitle(document) || medicalDocumentIdentity(document)
     if (/主治医师/.test(identity)) return '主治医师查房记录'
     if (/住院医师/.test(identity)) return '住院医师查房记录'
     return MEDICAL_DOCUMENT_GROUP_LABELS['course.ordinary']

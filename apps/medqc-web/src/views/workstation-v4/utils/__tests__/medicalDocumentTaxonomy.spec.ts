@@ -135,3 +135,20 @@ describe('结构化文书类型目录', () => {
     )
   })
 })
+
+
+describe('日常病程的查房栏目', () => {
+  it.each([
+    ['查房内容：请示上级医师，明日复查。', 'course.ordinary', '普通查房记录'],
+    [' 2025-01-01 08:01:02\n查房内容:情况稳定', 'course.ordinary', '普通查房记录'],
+    ['主治医师查房记录\n复查。', 'course.ordinary', '主治医师查房记录'],
+    ['副主任医师查房内容：检查。', 'course.senior', '上级医师查房记录'],
+    ['拟请主任医师明日查房。', 'course.other', '日常病程记录'],
+    ['病程摘要\n上级医师查房内容：复查。', 'course.other', '日常病程记录'],
+    ['查房内容待补充。', 'course.other', '日常病程记录'],
+  ])('%s', (content, group, title) => {
+    const doc = { document_type: 'daily_course_record', title: '日常病程记录', content }
+    expect(resolveMedicalDocumentGroup(doc).key).toBe(group)
+    expect(resolveMedicalDocumentTitle(doc)).toBe(title)
+  })
+})

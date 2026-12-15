@@ -167,7 +167,8 @@ def test_capture_to_real_provider_file_and_history_use_one_material_version(monk
         def begin_nested(self): return nullcontext()
         def exec_driver_sql(self, sql): calls.append(sql)
     connection = Connection()
-    engine = SimpleNamespace(connect=lambda: connection)
+    from sqlalchemy.pool import NullPool
+    engine = SimpleNamespace(connect=lambda: connection, pool=NullPool(lambda: connection))
     monkeypatch.setenv("QC_CASE_MATERIAL_DIR",str(tmp_path))
     monkeypatch.setenv("QC_DAILY_MATERIAL_ENABLED","true")
     monkeypatch.setenv("QC_CDM_CAPTURE_WINDOW_UNTIL",(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat())
@@ -519,3 +520,19 @@ def test_bundle_owner_keeps_pdf_material_snapshot_when_daily_enabled(monkeypatch
     snapshot = object()
     owner = assembly._daily_bundle_owner(lambda **kwargs:kwargs["material_snapshot"])
     assert owner(institute_id="I",patient_id="PDF-P",visit_id="PDF-V",material_snapshot=snapshot) is snapshot
+
+
+@pytest.mark.parametrize("title,content,expected", [
+    ("日常病程记录", "查房内容：请示主任医师。", "普通查房记录"),
+    ("日常病程", "2025-01-02 20:54:24\n 查房内容:观察。", "普通查房记录"),
+    ("日常病程记录", "副主任医师查房记录\n观察。", "副主任医师查房记录"),
+    ("日常病程记录", "明日请上级医师查房。", "日常病程记录"),
+    ("日常病程记录", "病程摘要\n查房内容：观察。", "日常病程记录"),
+    ("危急值处理记录", "查房内容：观察。", "危急值处理记录"),
+])
+def test_directory_round_heading_only_changes_summary(title, content, expected):
+    from app.services.bundles.emr_view import summarize_frozen_documents
+    doc = dict(doc_type="daily_course_record", document_title=title, content=content, doc_key="doc-1")
+    row, = summarize_frozen_documents(documents=[doc])["documents"]
+    assert row["document_title"] == expected and row["doc_key"] == "doc-1"
+    assert "content" not in row and doc["document_title"] == title and doc["content"] == content
