@@ -6945,20 +6945,32 @@ async def _execute_disposition_rule(
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
         if document_issue and outcome.status in {"not_applicable", "compliant"}:
             outcome = replace(outcome, status="data_gap", reason=document_issue)
+        verified_defect_refs = tuple(
+            dict.fromkeys(
+                (
+                    *outcome.generic_feedback_refs,
+                    *(
+                        ()
+                        if document_issue
+                        else outcome.submitted_complete_defect_refs
+                    ),
+                )
+            )
+        )
         if (
             DISPOSITION_RECORD_RULE_ID in typed
-            and outcome.generic_feedback_refs
-            and outcome.generic_feedback_refs != outcome.fact_refs
+            and verified_defect_refs
+            and verified_defect_refs != outcome.fact_refs
         ):
             if material_review_active() or (
                 (scope := source_scope(_SOURCE_KEY)) is not None
                 and not scope.get("can_judge_clinical_absence", False)
             ):
-                # 笼统回应可独立证明缺陷，未见回应的其他文书不能一并计入缺陷。
-                kept_refs = frozenset(outcome.generic_feedback_refs)
+                # 仅保留已通过单篇完整硬边界核验的缺陷文书，未完整落地的文书不并入缺陷计数。
+                kept_refs = frozenset(verified_defect_refs)
                 outcome = replace(
                     outcome,
-                    fact_refs=outcome.generic_feedback_refs,
+                    fact_refs=verified_defect_refs,
                     document_issues=tuple(
                         issue for issue in outcome.document_issues
                         if str(issue.get("ref") or "") in kept_refs
@@ -7028,7 +7040,7 @@ async def _execute_disposition_rule(
                 outcome = replace(outcome, fact_refs=material_refs_for_internal_refs(
                     documents=documents, candidates=(), internal_refs=outcome.fact_refs))
                 positive_document_refs = material_refs_for_internal_refs(
-                    documents=documents, candidates=(), internal_refs=outcome.generic_feedback_refs,
+                    documents=documents, candidates=(), internal_refs=verified_defect_refs,
                 )
             except ValueError:
                 outcome = replace(outcome, status="technical_error", reason="snapshot_mismatch", fact_refs=())

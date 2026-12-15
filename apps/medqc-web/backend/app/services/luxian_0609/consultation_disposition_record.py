@@ -64,6 +64,13 @@ _FEEDBACK_ROLE_LABEL = r"(?:我科|本科室|申请科室)(?:处理|处置|反�
 _ROLE_SENTENCE_BOUNDARY = "。．.！!？?；;"
 
 
+_SUBMITTED_SIGNATURE_TAIL_RE = re.compile(r"医生签名[:：][^，,。；;：:！!？?]{0,20}$")
+_SUBMITTED_FEEDBACK_LABEL_RE = re.compile(
+    r"(?:(?:我科|本科室|申请科室)?(?:处理|处置|反馈)|会诊执行|执行情况)[:：;；]$"
+)
+_SUBMITTED_TAIL_PUNCT = "。．.！!？?；;，,：:、\"'“”‘’（）()【】[]"
+
+
 @dataclass(frozen=True)
 class DispositionRecordOutcome:
     status: str
@@ -75,6 +82,7 @@ class DispositionRecordOutcome:
     total_tokens: int = 0
     api_time: float = 0.0
     generic_feedback_refs: tuple[str, ...] = ()
+    submitted_complete_defect_refs: tuple[str, ...] = ()
     document_issues: tuple[Mapping[str, Any], ...] = ()
 
 
@@ -145,6 +153,83 @@ def _has_complete_generic_feedback(source: str, role: Mapping[str, Any], title: 
         rf"{boundary}{re.escape(response)}[{_ROLE_SENTENCE_BOUNDARY}]*",
         _normalized(source),
     ))
+
+
+def _has_complete_submitted_disposition_evidence(
+    source: str,
+    role: Mapping[str, Any],
+) -> bool:
+    """在已登记客户样本中按纯结构硬边界确认单篇会诊执行记录完整至医生签名、
+    且会诊意见之后至签名前无被第一阶段遗漏的本科室处置正文。
+    """
+    from ..material_review import submitted_sample_has_sources
+
+    if not submitted_sample_has_sources("consultation_record"):
+        return False
+    text = _normalized(source)
+    if text.count("医生签名") != 1:
+        return False
+    tail = _SUBMITTED_SIGNATURE_TAIL_RE.search(text)
+    if tail is None:
+        return False
+    body = text[: tail.start()]
+    raw_opinions = role.get("opinion_quotes")
+    raw_feedbacks = role.get("feedback_quotes")
+    if not isinstance(raw_opinions, Sequence) or not isinstance(raw_feedbacks, Sequence):
+        return False
+    opinions = [_normalized(q) for q in raw_opinions if isinstance(q, str) and _normalized(q)]
+    if not opinions or len(opinions) != len(raw_opinions):
+        return False
+    feedbacks = [_normalized(q) for q in raw_feedbacks if isinstance(q, str) and _normalized(q)]
+    if len(feedbacks) != len(raw_feedbacks):
+        return False
+
+    if not feedbacks:
+        upper = len(body)
+        if any(op not in body for op in opinions):
+            return False
+        last_op = opinions[-1]
+        if body.count(last_op) != 1:
+            return False
+        op_end = body.find(last_op) + len(last_op)
+        gap = body[op_end:upper].strip(_SUBMITTED_TAIL_PUNCT)
+        if not gap:
+            return True
+        clauses = [
+            c.strip(_SUBMITTED_TAIL_PUNCT)
+            for c in re.split(r"[，,；;。！!？?]", gap)
+            if c.strip(_SUBMITTED_TAIL_PUNCT)
+        ]
+        return bool(clauses) and all(_SIGNOFF_ONLY_ACTION_RE.fullmatch(c) for c in clauses)
+
+    # 自末尾向前逐段匹配本科室反馈，确保签名前和反馈段间均无被遗漏的具体处置正文。
+    rest = body.rstrip(_SUBMITTED_TAIL_PUNCT)
+    fb_start = len(rest)
+    for fb in reversed(feedbacks):
+        fb_clean = fb.strip(_SUBMITTED_TAIL_PUNCT)
+        if not fb_clean or not rest.endswith(fb_clean):
+            return False
+        fb_start = len(rest) - len(fb_clean)
+        rest = rest[:fb_start].rstrip(_SUBMITTED_TAIL_PUNCT)
+
+    prefix = body[:fb_start]
+    if any(op not in prefix for op in opinions):
+        return False
+    last_op = opinions[-1]
+    if prefix.count(last_op) != 1:
+        return False
+    op_end = prefix.find(last_op) + len(last_op)
+
+    gap = body[op_end:fb_start].lstrip(_SUBMITTED_TAIL_PUNCT)
+    gap = _SUBMITTED_FEEDBACK_LABEL_RE.sub("", gap).strip(_SUBMITTED_TAIL_PUNCT)
+    if not gap:
+        return True
+    clauses = [
+        c.strip(_SUBMITTED_TAIL_PUNCT)
+        for c in re.split(r"[，,；;。！!？?]", gap)
+        if c.strip(_SUBMITTED_TAIL_PUNCT)
+    ]
+    return bool(clauses) and all(_SIGNOFF_ONLY_ACTION_RE.fullmatch(c) for c in clauses)
 
 
 _MIN_SPLIT_SEGMENT_CHARS = 4
@@ -307,6 +392,13 @@ class _ReviewViolation(ValueError):
         return ",".join(sorted({codes.get(issue.reason, "other_review_issue") for issue in self.issues}))
 
 
+def _extract_response_content(response: Mapping[str, Any]) -> Any:
+    for key in ("content", "text", "output_text", "response"):
+        if key in response and response[key] is not None:
+            return response[key]
+    return None
+
+
 def _review_response_parts(response: Any) -> tuple[Any, Any]:
     if not isinstance(response, Mapping):
         return None, None
@@ -315,7 +407,7 @@ def _review_response_parts(response: Any) -> tuple[Any, Any]:
         message = choices[0].get("message")
         return (message.get("content") if isinstance(message, Mapping) else None,
                 choices[0].get("finish_reason"))
-    return response.get("content", response.get("text")), response.get("finish_reason")
+    return _extract_response_content(response), response.get("finish_reason")
 
 
 def _review_retry_prompt(prompt: str, error: Exception, response: Any, marker: str) -> str:
@@ -416,7 +508,7 @@ def _payload(response: Mapping[str, Any]) -> Any:
             raise ValueError("incomplete response")
         content = choices[0]["message"]["content"]
     else:
-        content = response.get("content", response.get("text"))
+        content = _extract_response_content(response)
     return _json_response_object(content)
 
 
@@ -490,6 +582,9 @@ def _parse_facts(
         return DispositionRecordOutcome(
             "non_compliant", "requirement_violated", defects,
             generic_feedback_refs=tuple(ref for item in outcomes for ref in item.generic_feedback_refs),
+            submitted_complete_defect_refs=tuple(
+                ref for item in outcomes for ref in item.submitted_complete_defect_refs
+            ),
             document_issues=tuple(
                 issue for item in outcomes if item.status == "non_compliant" for issue in item.document_issues
             ),
@@ -726,6 +821,10 @@ def _parse_document_facts(
                     sources[ref], roles[ref],
                     next((doc.get("document_title", "") for doc in documents if doc["ref"] == ref), ""),
                 )
+            ),
+            submitted_complete_defect_refs=tuple(
+                ref for ref in unique_defects
+                if _has_complete_submitted_disposition_evidence(sources[ref], roles[ref])
             ),
             document_issues=tuple(
                 doc_issues_by_ref[ref] for ref in unique_defects if ref in doc_issues_by_ref
@@ -1014,6 +1113,9 @@ def _merge_outcomes(
     defects = tuple(dict.fromkeys(ref for item in outcomes if item.status == "non_compliant" for ref in item.fact_refs))
     if defects:
         generic_refs = tuple(dict.fromkeys(ref for item in outcomes for ref in item.generic_feedback_refs))
+        submitted_refs = tuple(
+            dict.fromkeys(ref for item in outcomes for ref in item.submitted_complete_defect_refs)
+        )
         merged_issues: dict[str, Mapping[str, Any]] = {}
         for item in outcomes:
             if item.status != "non_compliant":
@@ -1026,6 +1128,7 @@ def _merge_outcomes(
             "non_compliant", "requirement_violated", defects,
             calls, pt, ct, tt, elapsed,
             generic_feedback_refs=generic_refs,
+            submitted_complete_defect_refs=submitted_refs,
             document_issues=tuple(merged_issues[ref] for ref in defects if ref in merged_issues),
         )
     for item in outcomes:
@@ -1186,16 +1289,31 @@ async def _check_disposition_chunk(
                     ))
                 raise _ReviewViolation(
                     issues,
-                    fallback=(outcome.status, outcome.reason, outcome.fact_refs, outcome.document_issues),
+                    fallback=(
+                        outcome.status,
+                        outcome.reason,
+                        outcome.fact_refs,
+                        outcome.document_issues,
+                        outcome.generic_feedback_refs,
+                        outcome.submitted_complete_defect_refs,
+                    ),
                 )
             if issues and outcome.status == "data_gap":
                 raise _ReviewViolation(
                     issues,
-                    fallback=(outcome.status, outcome.reason, outcome.fact_refs, outcome.document_issues),
+                    fallback=(
+                        outcome.status,
+                        outcome.reason,
+                        outcome.fact_refs,
+                        outcome.document_issues,
+                        outcome.generic_feedback_refs,
+                        outcome.submitted_complete_defect_refs,
+                    ),
                 )
             return DispositionRecordOutcome(
                 outcome.status, outcome.reason, outcome.fact_refs, calls, *totals, elapsed,
                 generic_feedback_refs=outcome.generic_feedback_refs,
+                submitted_complete_defect_refs=outcome.submitted_complete_defect_refs,
                 document_issues=outcome.document_issues,
             )
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
@@ -1242,8 +1360,12 @@ async def _check_disposition_chunk(
                 if fallback is not None:
                     fb_status, fb_reason, fb_refs = fallback[0], fallback[1], fallback[2]
                     fb_doc_issues = fallback[3] if len(fallback) > 3 else ()
+                    fb_generic_refs = fallback[4] if len(fallback) > 4 else ()
+                    fb_submitted_refs = fallback[5] if len(fallback) > 5 else ()
                     return DispositionRecordOutcome(
                         fb_status, fb_reason, fb_refs, calls, *totals, elapsed,
+                        generic_feedback_refs=fb_generic_refs,
+                        submitted_complete_defect_refs=fb_submitted_refs,
                         document_issues=fb_doc_issues,
                     )
             return extraction_failure(calls, "model_invalid_output")
