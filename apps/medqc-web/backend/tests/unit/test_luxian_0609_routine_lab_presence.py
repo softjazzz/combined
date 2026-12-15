@@ -222,36 +222,61 @@ def copy_sources(text, *, rule=BLOOD, clock=None):
 
 
 @pytest.mark.parametrize(
-    "rule,text",
+    "rule,text,count",
     [
-        (BLOOD, "2025-12-31门诊血常规：WBC 5.2，Hb 120。"),
-        (URINE, "2025年12月31日门诊尿常规：尿蛋白阴性，尿比重1.020。"),
-        (BLOOD, "2025-12-31门诊复查血常规：WBC 5.2。"),
+        (BLOOD, "2025-12-31门诊血常规：WBC 5.2，Hb 120。", 2),
+        (URINE, "2025年12月31日门诊尿常规：尿蛋白阴性，尿比重1.020。", 2),
+        (BLOOD, "2025-12-31门诊复查血常规：WBC 5.2。", 1),
     ],
 )
-def test_verifiable_outpatient_transcription_is_only_an_inpatient_exception(rule, text):
-    outcome = evaluate(rule, copy_sources(text, rule=rule))
+def test_verifiable_outpatient_transcription_is_only_an_inpatient_exception(rule, text, count):
+    outcome = evaluate(
+        rule,
+        copy_sources(text, rule=rule),
+        transcription_payload={
+            "status": "found",
+            "doc_id": "D1",
+            "report_date": "2025-12-31",
+            "evidence_quote": text,
+            "matched_item_count": count,
+        },
+    )
     assert outcome.status == "compliant"
     assert outcome.facts["evidence_kind"] == "outpatient_transcription"
     assert outcome.refs == ("copy",)
 
 
 @pytest.mark.parametrize(
-    "text",
+    "text,payload",
     [
-        "门诊血常规已查正常。",
-        "门诊血常规：WBC 5.2。",
-        "2026-01-02门诊血常规：WBC 5.2。",
-        "2025-12-31门诊血常规；住院后WBC 5.2。",
+        (
+            "门诊血常规已查正常。",
+            {"status": "found", "doc_id": "D1", "report_date": "2025-12-31", "evidence_quote": "门诊血常规已查正常。", "matched_item_count": 1},
+        ),
+        (
+            "门诊血常规：WBC 5.2。",
+            {"status": "found", "doc_id": "D1", "report_date": "2025-12-31", "evidence_quote": "门诊血常规：WBC 5.2。", "matched_item_count": 1},
+        ),
+        (
+            "2026-01-02门诊血常规：WBC 5.2。",
+            {"status": "found", "doc_id": "D1", "report_date": "2026-01-02", "evidence_quote": "2026-01-02门诊血常规：WBC 5.2。", "matched_item_count": 1},
+        ),
+        (
+            "2025-12-31门诊血常规；住院后WBC 5.2。",
+            {"status": "unknown", "doc_id": "", "report_date": "", "evidence_quote": "", "matched_item_count": 0},
+        ),
     ],
 )
-def test_unverifiable_transcription_does_not_bypass_missing_data(text):
-    assert evaluate(data=copy_sources(text)).status == "data_gap"
+def test_unverifiable_transcription_does_not_bypass_missing_data(text, payload):
+    assert evaluate(data=copy_sources(text), transcription_payload=payload).status == "data_gap"
 
 
 def test_followup_plan_is_not_a_completed_outpatient_result():
     assert (
-        evaluate(data=copy_sources("建议2025-12-31门诊复查血常规：WBC拟查5.2。")).status
+        evaluate(
+            data=copy_sources("建议2025-12-31门诊复查血常规：WBC拟查5.2。"),
+            transcription_payload={"status": "not_found", "doc_id": "", "report_date": "", "evidence_quote": "", "matched_item_count": 0},
+        ).status
         == "non_compliant"
     )
 
@@ -260,7 +285,16 @@ def test_transcription_after_frozen_horizon_cannot_satisfy_current_result():
     data = copy_sources(
         "2025-12-31门诊血常规：WBC 5.2。", clock=START + timedelta(hours=80)
     )
-    assert evaluate(data=data).status == "data_gap"
+    assert evaluate(
+        data=data,
+        transcription_payload={
+            "status": "found",
+            "doc_id": "D1",
+            "report_date": "2025-12-31",
+            "evidence_quote": "2025-12-31门诊血常规：WBC 5.2。",
+            "matched_item_count": 1,
+        },
+    ).status == "data_gap"
 
 
 def test_date_only_horizon_does_not_invent_a_precise_48_hour_boundary():
@@ -340,6 +374,8 @@ async def final_result(
     identity=("I", "P", "V"),
     created_at="2026-01-05T12:00:00+08:00",
     frozen_horizon=None,
+    llm_client=None,
+    expected_llm_calls=0,
 ):
     from app.services.luxian_0609.evidence_snapshot_provider import (
         SnapshotSourceRows,
@@ -397,11 +433,11 @@ async def final_result(
         decision_rule_ids=(rule,),
         wrapper_rules=[],
         evidence_payload=None,
-        llm_client=None,
+        llm_client=llm_client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
-    assert execution.llm_call_count == 0
+    assert execution.llm_call_count == expected_llm_calls
     reduced = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=execution.decisions,
         expected_rule_ids=(rule,),
@@ -450,7 +486,24 @@ async def test_actual_truncated_items_do_not_count_as_complete_panel():
 
 @pytest.mark.asyncio
 async def test_actual_noncompliant_and_transcription_roundtrip():
+    import json
     from test_luxian_0609_death_record_timeliness import saved_roundtrip
+
+    class _StubClient:
+        async def generate(self, prompt, **kwargs):
+            return {
+                "content": json.dumps(
+                    {
+                        "status": "found",
+                        "doc_id": "D1",
+                        "report_date": "2025-12-31",
+                        "evidence_quote": "2025-12-31门诊血常规：WBC 5.2。",
+                        "matched_item_count": 1,
+                    },
+                    ensure_ascii=False,
+                ),
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            }
 
     data = {
         "inpat_registration": [{"admission_datetime": START}],
@@ -468,7 +521,7 @@ async def test_actual_noncompliant_and_transcription_roundtrip():
             "record_content": "2025-12-31门诊血常规：WBC 5.2。",
         }
     ]
-    result = await final_result(data=data)
+    result = await final_result(data=data, llm_client=_StubClient(), expected_llm_calls=1)
     assert result["status"] == "compliant"
     assert (
         saved_roundtrip(result)["customer_display_facts"]["evidence_kind"]
@@ -546,12 +599,17 @@ async def test_published_facts_reject_private_identifiers_missing_and_wrong_shap
 
 
 def test_fullwidth_transcription_and_numeric_values_are_recognized():
-    from app.services.luxian_0609.routine_lab_presence import _copy_result_count, _has_result, _item_name
+    from app.services.luxian_0609.routine_lab_presence import (
+        _has_result,
+        _item_name,
+        _quote_has_concrete_value,
+    )
 
     assert _item_name("红细胞体积分布宽度ＳＤ") == "红细胞体积分布宽度SD"
     assert _has_result("blood", "５．２") is True
     assert _has_result("urine", "＋＋") is True
-    assert _copy_result_count("blood", "ＷＢＣ：５．２") == 1
+    assert _quote_has_concrete_value("blood", "ＷＢＣ：５．２") is True
+    assert _quote_has_concrete_value("blood", "2025-12-31门诊血常规已查正常。") is False
 
 
 @pytest.mark.parametrize("rule,text", [
@@ -573,7 +631,17 @@ def test_transcription_needs_usable_course_not_a_report_state(rule, text, change
     (ref, row), = data.pop("admission_record")
     data["daily_course_record"] = ((ref, {"document_status": "已提交", **row, **fields}),)
     with material_review():
-        result = evaluate(rule, data)
+        result = evaluate(
+            rule,
+            data,
+            transcription_payload={
+                "status": "found",
+                "doc_id": "D1",
+                "report_date": "2025-12-31",
+                "evidence_quote": text,
+                "matched_item_count": 2,
+            },
+        )
     assert result.reason == reason
     assert result.status == ("compliant" if reason == "requirement_satisfied" else "data_gap")
 

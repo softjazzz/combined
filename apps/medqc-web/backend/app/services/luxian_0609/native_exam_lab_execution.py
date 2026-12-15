@@ -95,6 +95,12 @@ from .handbook_exam_lab import (
     evaluate_report_completeness,
     evaluation_horizon,
 )
+from .culture_order_linkage import (
+    apply_culture_linkage_result,
+    build_culture_linkage_plan,
+    build_culture_linkage_prompt,
+    culture_linkage_response_format,
+)
 from .ct_order_course_consistency import (
     RULE_ID as CT_CONSISTENCY_RULE,
     REPORT_RULE_ID as CT_REPORT_RULE,
@@ -110,7 +116,9 @@ from .native_execution import build_luxian_0609_native_result
 from .routine_lab_presence import (
     OPTIONAL_ORDER_SOURCES as ROUTINE_OPTIONAL_ORDER_SOURCES,
     ROUTINE_RULES, SOURCE_KEYS as ROUTINE_SOURCES, RoutineLabOutcome,
+    build_routine_transcription_plan, build_routine_transcription_prompt,
     evaluate_routine_lab_presence, routine_lab_decision,
+    routine_transcription_response_format,
 )
 from .structured_output import structured_output_kwargs
 from .source_evidence_reader import (
@@ -2986,6 +2994,45 @@ def _cleanup_managed_tasks(fn):
 @budget_guarded_executor
 @exam_recovery_executor
 @_cleanup_managed_tasks
+async def _call_fallback_structured_json(
+    llm_client: Any,
+    *,
+    prompt: str,
+    response_format: Mapping[str, Any],
+) -> tuple[Mapping[str, Any] | None, tuple[int, int, int, float]]:
+    """兜底语义辅助调用：严格结构化输出 + fail-closed 解析，不吞上下文预算异常。"""
+    if llm_client is None:
+        return None, (0, 0, 0, 0.0)
+    try:
+        if _supports_strict_json_schema(llm_client):
+            response = await cast(_SinglePassCtClient, llm_client).generate(
+                prompt,
+                response_format=response_format,
+                allow_length_retry=False,
+                **structured_output_kwargs(llm_client),
+            )
+        else:
+            response = await cast(_SinglePassCtClient, llm_client).generate(
+                prompt,
+                allow_length_retry=False,
+            )
+    except Exception as error:  # noqa: BLE001
+        from ..llm_token_budget import is_budget_error
+
+        if is_budget_error(error):
+            raise
+        return None, (0, 0, 0, 0.0)
+    usage = _usage(response)
+    raw_text = _response_text(response).strip()
+    if raw_text.startswith("```"):
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.I | re.S).strip()
+    try:
+        parsed = json.loads(raw_text)
+    except (TypeError, ValueError):
+        return None, usage
+    return (parsed if isinstance(parsed, Mapping) else None), usage
+
+
 async def execute_luxian_0609_native_exam_lab_rules(
     *,
     rule_ids: Sequence[str],
@@ -3155,7 +3202,31 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
                         pass
                 outcome = evaluate_routine_lab_presence(rule_id=routine_id, sources=routine_rows, source_error=source_error)
-            except Exception:
+                if outcome.needs_transcription_model and llm_client is not None:
+                    tr_plan = build_routine_transcription_plan(rule_id=routine_id, sources=routine_rows)
+                    if tr_plan is not None and tr_plan.needs_model:
+                        llm_call_count += 1
+                        tr_payload, (up, uc, ut, utime) = await _call_fallback_structured_json(
+                            llm_client,
+                            prompt=build_routine_transcription_prompt(tr_plan),
+                            response_format=routine_transcription_response_format(tr_plan),
+                        )
+                        prompt_tokens += up
+                        completion_tokens += uc
+                        total_tokens += ut
+                        api_time += utime
+                        if tr_payload is not None:
+                            outcome = evaluate_routine_lab_presence(
+                                rule_id=routine_id,
+                                sources=routine_rows,
+                                source_error=source_error,
+                                transcription_payload=tr_payload,
+                            )
+            except Exception as error:
+                from ..llm_token_budget import is_budget_error
+
+                if is_budget_error(error):
+                    raise
                 outcome = RoutineLabOutcome("technical_error", "executor_exception")
             decisions.append(
                 routine_lab_decision(
@@ -3183,6 +3254,22 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
             )
+            if "LX0609-06-03-02" in handbook_report_ids and llm_client is not None:
+                culture_plan = build_culture_linkage_plan(handbook_ledger)
+                if culture_plan.needs_model:
+                    llm_call_count += 1
+                    culture_payload, (up, uc, ut, utime) = await _call_fallback_structured_json(
+                        llm_client,
+                        prompt=build_culture_linkage_prompt(culture_plan),
+                        response_format=culture_linkage_response_format(culture_plan),
+                    )
+                    prompt_tokens += up
+                    completion_tokens += uc
+                    total_tokens += ut
+                    api_time += utime
+                    handbook_ledger = apply_culture_linkage_result(
+                        handbook_ledger, culture_plan, culture_payload
+                    )
             horizon_basis, horizon_moment = evaluation_horizon(evidence_snapshot, evidence_materials)
             for rule_id in handbook_report_ids:
                 evaluation = evaluate_report_completeness(
