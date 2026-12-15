@@ -80,6 +80,29 @@ _NUMBERED_DIAGNOSIS_ITEM_PATTERN = re.compile(
     r"(?:^|(?=\d+\s*[、.．,，]))\d+\s*[、.．,，]\s*"
     r"(.*?)(?=\d+\s*[、.．,，]|$)"
 )
+_FIRST_COURSE_DIAGNOSIS_TYPES = frozenset({"初步诊断", "入院诊断"})
+_DIAGNOSIS_TYPE_SEPARATOR_PATTERN = re.compile(r"[\s/／,，、;；+＋|｜]+")
+
+
+def _is_first_course_diagnosis_type(value: Any) -> bool:
+    """接受精确类型或明确分隔的初步/入院诊断复合值。"""
+    normalized = clean_text(value)
+    if normalized in _FIRST_COURSE_DIAGNOSIS_TYPES:
+        return True
+    tokens = tuple(
+        token for token in _DIAGNOSIS_TYPE_SEPARATOR_PATTERN.split(normalized) if token
+    )
+    return bool(tokens) and set(tokens).issubset(_FIRST_COURSE_DIAGNOSIS_TYPES)
+
+
+def _is_preliminary_diagnosis_type(value: Any) -> bool:
+    normalized = clean_text(value)
+    if normalized == "初步诊断":
+        return True
+    tokens = tuple(
+        token for token in _DIAGNOSIS_TYPE_SEPARATOR_PATTERN.split(normalized) if token
+    )
+    return bool(tokens) and "初步诊断" in tokens and set(tokens).issubset(_FIRST_COURSE_DIAGNOSIS_TYPES)
 
 
 class Rule077LLMClient(Protocol):
@@ -182,35 +205,72 @@ def _resolve_diagnosis_group(
     *,
     first_course_pairs: tuple[tuple[str, Mapping[str, Any]], ...] = (),
 ) -> tuple[str, tuple[str, ...]] | None:
-    """从同一 document_id 下的初步诊断行解析唯一第一诊断，不按行序猜测。"""
-    if not rows:
+    """从同一 document_id 下的初步/入院诊断行解析唯一第一诊断，不按行序猜测。"""
+    valid_rows = [
+        (ref, row) for ref, row in rows
+        if _is_first_course_diagnosis_type(row.get("diagnosis_type"))
+        and _diagnosis_items(row.get("diagnosis_name") or row.get("diagnosis"))
+    ]
+    if not valid_rows:
         return None
     main_rows = [
-        (ref, row) for ref, row in rows
+        (ref, row) for ref, row in valid_rows
         if clean_text(row.get("diagnosis_main")) in {"是", "1", "true", "True"}
     ]
+    prelim_rows = [
+        (ref, row) for ref, row in valid_rows
+        if _is_preliminary_diagnosis_type(row.get("diagnosis_type"))
+    ]
+    if main_rows:
+        candidates = [
+            (items[0], items)
+            for _reference, row in main_rows
+            if (items := _diagnosis_items(row.get("diagnosis_name") or row.get("diagnosis")))
+        ]
+        first_values = {first for first, _items in candidates}
+        # 多条主诊断内容冲突（含初步诊断主诊断与入院诊断主诊断冲突）严格 fail-closed。
+        if len(first_values) != 1:
+            return None
+        first_value = next(iter(first_values))
+        # 若主诊断来自“入院诊断”回退，且“初步诊断”已有显式序号排序，二者须一致否则视为冲突。
+        if prelim_rows and not any(_is_preliminary_diagnosis_type(row.get("diagnosis_type")) for _ref, row in main_rows):
+            prelim_ordered = [
+                (int(order), row)
+                for _ref, row in prelim_rows
+                if (order := clean_text(row.get("diagnosis_no"))).isdigit()
+            ]
+            if prelim_ordered:
+                min_order = min(order for order, _row in prelim_ordered)
+                prelim_first_values = {
+                    items[0]
+                    for order, row in prelim_ordered
+                    if order == min_order
+                    and (items := _diagnosis_items(row.get("diagnosis_name") or row.get("diagnosis")))
+                }
+                if prelim_first_values != {first_value}:
+                    return None
+        full_items = tuple(
+            dict.fromkeys(item for _first, items in candidates for item in items)
+        )
+        return first_value, full_items
+
+    pool = prelim_rows if prelim_rows else valid_rows
     ordered_rows = []
-    for ref, row in rows:
+    for ref, row in pool:
         order = clean_text(row.get("diagnosis_no"))
         if order.isdigit():
             ordered_rows.append((int(order), ref, row))
-    selected = rows
-    if main_rows:
-        selected = main_rows
-    elif ordered_rows:
+    selected = pool
+    if ordered_rows:
         first_order = min(order for order, _ref, _row in ordered_rows)
         selected = [
             (ref, row) for order, ref, row in ordered_rows if order == first_order
         ]
-    candidates: list[tuple[str, tuple[str, ...]]] = []
-    for _reference, row in selected:
-        if clean_text(row.get("diagnosis_type")) != "初步诊断":
-            continue
-        items = _diagnosis_items(
-            row.get("diagnosis_name") or row.get("diagnosis")
-        )
-        if items:
-            candidates.append((items[0], items))
+    candidates = [
+        (items[0], items)
+        for _reference, row in selected
+        if (items := _diagnosis_items(row.get("diagnosis_name") or row.get("diagnosis")))
+    ]
     if not candidates:
         return None
     first_values = {first for first, _items in candidates}
@@ -253,7 +313,7 @@ def _first_diagnosis_evidence(
 
     diagnosis_pairs = tuple(
         (reference, row) for reference, row in diagnosis_pairs
-        if clean_text(row.get("diagnosis_type")) == "初步诊断"
+        if _is_first_course_diagnosis_type(row.get("diagnosis_type"))
         and _diagnosis_items(row.get("diagnosis_name") or row.get("diagnosis"))
     )
     structured_refs = tuple(reference for reference, _row in diagnosis_pairs)

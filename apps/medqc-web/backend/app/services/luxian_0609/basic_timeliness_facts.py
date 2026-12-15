@@ -30,6 +30,17 @@ _RESCUE_END_VALUE_PATTERN = re.compile(
     r"(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)"
     r"(?![A-Za-z0-9_:+.\-])"
 )
+_INITIAL_RECORD_TIME_LABEL_PATTERN = re.compile(
+    r"(?<![\w\u4e00-\u9fff])记录时间\s*[:：]\s*"
+    r"(?P<value>"
+    r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s+\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?"
+    r"|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[ T]+\d{1,2}[:：]\d{2}(?:[:：]\d{2})?"
+    r")"
+    r"(?![0-9:])"
+)
+_POST_ADMISSION_AMENDMENT_SECTION_PATTERN = re.compile(
+    r"(?:修正诊断|补充诊断|确定诊断|出院诊断)\s*[:：]"
+)
 _ATTENDING_MARKERS = ("主治医师", "主治查房", "代主治医师", "代主治查房")
 _SENIOR_MARKERS = ("副主任医师", "主任医师", "副主任查房", "主任查房", "高级职称")
 _EXPLICIT_SENIOR_ROUND_BODY_PATTERN = re.compile(
@@ -129,6 +140,79 @@ def parse_authoritative_date(value: Any) -> date | None:
     except ValueError:
         return None
     return parsed if parsed.isoformat() == normalized else None
+
+
+def parse_initial_admission_body_record_time(
+    row: Mapping[str, Any],
+) -> tuple[datetime | None, bool]:
+    """解析入院记录正文初始落款“记录时间”，并标记后部是否含修正/出院诊断段。"""
+
+    body = row.get("record_content") or row.get("content")
+    if not isinstance(body, str) or not body.strip():
+        return None, False
+    amend_match = _POST_ADMISSION_AMENDMENT_SECTION_PATTERN.search(body)
+    has_amendment = amend_match is not None
+    initial_segment = body[: amend_match.start()] if amend_match is not None else body
+    candidates: set[datetime] = set()
+    for match in _INITIAL_RECORD_TIME_LABEL_PATTERN.finditer(initial_segment):
+        raw_value = match.group("value")
+        normalized = (
+            raw_value.replace("年", "-")
+            .replace("月", "-")
+            .replace("日", "")
+            .replace("：", ":")
+            .replace("/", "-")
+            .replace(".", "-")
+            .replace("T", " ")
+        )
+        normalized = re.sub(r"\s*-\s*", "-", normalized)
+        normalized = re.sub(r"\s*:\s*", ":", normalized)
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        parsed: datetime | None = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                parsed = datetime.strptime(normalized, fmt)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            return None, has_amendment
+        candidates.add(parsed)
+    return (next(iter(candidates)) if len(candidates) == 1 else None), has_amendment
+
+
+def resolve_admission_record_completion_time(
+    row: Mapping[str, Any],
+    *,
+    structured_time: datetime | None,
+    anchor_time: datetime | None,
+    anchor_date: date | None,
+) -> datetime | None:
+    """结构化 record_time 缺失且回退时间被后期修正/保存刷新时，采信合法初始正文落款。"""
+
+    if structured_time is None:
+        return None
+    if parse_authoritative_datetime(row.get("record_time")) is not None:
+        return structured_time
+    body_time, has_amendment = parse_initial_admission_body_record_time(row)
+    if body_time is None or not (body_time < structured_time):
+        return structured_time
+    if anchor_time is not None and body_time < anchor_time:
+        return structured_time
+    if anchor_time is None and anchor_date is not None and body_time.date() < anchor_date:
+        return structured_time
+    record_dt = parse_authoritative_datetime(row.get("record_datetime"))
+    submit_or_mod_times = {
+        parsed
+        for key in ("submit_time", "submit_datetime", "last_modified_datetime")
+        if (parsed := parse_authoritative_datetime(row.get(key))) is not None
+    }
+    refreshed_by_later_save = (
+        has_amendment
+        or record_dt is None
+        or structured_time in submit_or_mod_times
+    )
+    return body_time if refreshed_by_later_save else structured_time
 
 
 def extract_document_events(rows: Sequence[Mapping[str, Any]]) -> tuple[DocumentEvent, ...]:
@@ -339,5 +423,7 @@ __all__ = [
     "extract_rescue_events",
     "parse_authoritative_date",
     "parse_authoritative_datetime",
+    "parse_initial_admission_body_record_time",
     "parse_rescue_end_time",
+    "resolve_admission_record_completion_time",
 ]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import SequenceMatcher
 import hashlib
@@ -27,6 +27,10 @@ from ..positive_evidence_admission import (
     is_template_or_non_clinical_text,
 )
 from ..source_evidence_reader import authoritative_document_time_value
+from .copy_special_form_llm import (
+    CANONICAL_ORDINARY_DAILY_TITLES,
+    classify_special_course_forms_for_copy,
+)
 from .shared import (
     DATE_PATTERN as _DATE_PATTERN,
     MAX_ROWS_PER_SOURCE as _MAX_ROWS_PER_SOURCE,
@@ -72,6 +76,45 @@ def _special_course_form(row: Mapping[str, Any], content: str) -> bool:
     raw = str(row.get("record_content") or row.get("content") or content)
     heading = _DATED_FORM_HEADING.fullmatch(raw.strip().split("\n", 1)[0])
     return bool(heading and _SPECIAL_COURSE_FORM.fullmatch(heading[1]))
+
+
+_EXPLICIT_DATED_FORM_HEADING = re.compile(
+    r"^\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s+"
+    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s+)?([^\s：:，,。；;！？!?]{2,30})\s*[:：]?\s*$"
+)
+
+
+def _is_ambiguous_daily_course_form_candidate(row: Mapping[str, Any], content: str) -> bool:
+    """标准日常标题零模型调用；仅对未命中的非标准标题/抬头日常病程行触发兜底 LLM 识别。"""
+    if _special_course_form(row, content):
+        return False
+    title = _clean(row.get("document_title"))
+    if title in CANONICAL_ORDINARY_DAILY_TITLES:
+        return False
+    if title:
+        return True
+    raw = str(row.get("record_content") or row.get("content") or content).strip()
+    if "\n" not in raw:
+        return False
+    first_line = raw.split("\n", 1)[0]
+    heading = _EXPLICIT_DATED_FORM_HEADING.fullmatch(first_line)
+    return bool(heading and _clean(heading[1]) not in CANONICAL_ORDINARY_DAILY_TITLES)
+
+
+def _copy_row_identity_key(*, source_key: str, row: Mapping[str, Any], content: str) -> str:
+    """生成内部去重/排除指纹，绝不暴露原始文书 ID 或正文。"""
+    document_id = _clean(row.get("document_id"))
+    if document_id:
+        return _copy_document_fingerprint(source_key=source_key, document_id=document_id)
+    raw_key = "\0".join(
+        (
+            source_key,
+            _clean(authoritative_document_time_value(row)),
+            _clean(row.get("document_title")),
+            _clean(content),
+        )
+    )
+    return "sha256:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
 _MIN_COMPARABLE_CHARS = 24
@@ -369,6 +412,7 @@ class _CopyRuleOutcome:
     reason_code: str
     executor_type: str
     safe_metadata: Mapping[str, Any]
+    llm_call_count: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
@@ -378,6 +422,8 @@ class _CopyRuleOutcome:
     suggestion: str = ""
     confidence: float | None = None
     copy_match_document_fingerprints: tuple[tuple[str, str], ...] = ()
+    excluded_special_daily_keys: frozenset[str] = frozenset()
+    ambiguous_threshold_daily_hit: bool = False
 def _copy_similarity_band(value: float) -> str:
     return "threshold_exceeded" if value >= _COPY_SIMILARITY_THRESHOLD else "within_threshold"
 
@@ -406,6 +452,7 @@ def _assess_copy(
     documents: Mapping[str, Any],
     *,
     source_complete: bool = False,
+    excluded_daily_identities: frozenset[str] = frozenset(),
 ) -> _CopyRuleOutcome:
     """先全组合轻量筛选，再对最高疑似组合执行受控精确比较。"""
 
@@ -423,6 +470,13 @@ def _assess_copy(
         if document_validity_issue(row) or document_content_integrity_issue(row, texts=(content,)):
             continue
         if _special_course_form(row, content):
+            continue
+        if (
+            source_key == "daily_course_record"
+            and excluded_daily_identities
+            and _copy_row_identity_key(source_key=source_key, row=row, content=content)
+            in excluded_daily_identities
+        ):
             continue
         normalized = _normalized_for_similarity(content)
         if len(normalized) < _MIN_COMPARABLE_CHARS:
@@ -698,12 +752,20 @@ def _assess_copy(
                 for similarity, left, right in threshold_pairs[:_COPY_DISPLAY_PAIR_LIMIT]
             ],
         })
+        ambiguous_threshold_daily_hit = any(
+            item[1] == "daily_course_record"
+            and _is_ambiguous_daily_course_form_candidate(item[6], item[4])
+            for _similarity, left, right in threshold_pairs
+            for item in (left, right)
+        )
         return _CopyRuleOutcome(
             status="non_compliant",
             reason_code="copy_similarity_threshold_exceeded",
             executor_type="program",
             safe_metadata=safe_metadata,
             copy_match_document_fingerprints=copy_match_document_fingerprints,
+            excluded_special_daily_keys=excluded_daily_identities,
+            ambiguous_threshold_daily_hit=ambiguous_threshold_daily_hit,
         )
 
     # 未达阈值时其余文书缺时不能据部分材料放行；本分支保持零模型调用。
@@ -713,6 +775,7 @@ def _assess_copy(
             reason_code="copy_authoritative_time_missing",
             executor_type="program",
             safe_metadata=safe_metadata,
+            excluded_special_daily_keys=excluded_daily_identities,
         )
     return _CopyRuleOutcome(
         status="compliant",
@@ -720,6 +783,101 @@ def _assess_copy(
         executor_type="program",
         safe_metadata=safe_metadata,
         copy_match_document_fingerprints=copy_match_document_fingerprints,
+        excluded_special_daily_keys=excluded_daily_identities,
+    )
+
+
+async def _assess_copy_with_special_form_llm(
+    documents: Mapping[str, Any],
+    *,
+    source_complete: bool = False,
+    llm_client: Any = None,
+) -> _CopyRuleOutcome:
+    """结构化快路径零模型调用；仅当高相似对命中非标准标题日常病程时兜底 LLM 排除专项表单。"""
+
+    initial = _assess_copy(documents, source_complete=source_complete)
+    if (
+        llm_client is None
+        or initial.status != "non_compliant"
+        or not initial.ambiguous_threshold_daily_hit
+    ):
+        return initial
+
+    rows = _substantive_rows(
+        documents,
+        ("daily_course_record",),
+        limit_per_source=None if source_complete else _MAX_ROWS_PER_SOURCE,
+    )
+    candidates: list[tuple[int, Mapping[str, Any]]] = []
+    key_by_index: dict[int, str] = {}
+    seen_document_ids: set[str] = set()
+    for row_index, (source_key, row, content) in enumerate(rows):
+        if document_validity_issue(row) or document_content_integrity_issue(row, texts=(content,)):
+            continue
+        if _special_course_form(row, content):
+            continue
+        normalized = _normalized_for_similarity(content)
+        if len(normalized) < _MIN_COMPARABLE_CHARS:
+            continue
+        record_time = _authoritative_course_time(
+            authoritative_document_time_value(row)
+        )
+        if record_time is None:
+            continue
+        document_id = _clean(row.get("document_id"))
+        if document_id and document_id in seen_document_ids:
+            continue
+        if document_id:
+            seen_document_ids.add(document_id)
+        if not _is_ambiguous_daily_course_form_candidate(row, content):
+            continue
+        candidates.append((row_index, row))
+        key_by_index[row_index] = _copy_row_identity_key(
+            source_key=source_key, row=row, content=content
+        )
+
+    if not candidates:
+        return initial
+
+    classification = await classify_special_course_forms_for_copy(
+        candidates,
+        llm_client=llm_client,
+    )
+    if classification.privacy_blocked:
+        return _CopyRuleOutcome(
+            status="technical_error",
+            reason_code="privacy_guard_blocked",
+            executor_type="llm",
+            safe_metadata={},
+            llm_call_count=classification.llm_call_count,
+            prompt_tokens=classification.prompt_tokens,
+            completion_tokens=classification.completion_tokens,
+            total_tokens=classification.total_tokens,
+            api_time=classification.api_time,
+        )
+
+    excluded_keys = frozenset(
+        key_by_index[idx]
+        for idx in classification.special_form_indices
+        if idx in key_by_index
+    )
+    final_outcome = (
+        _assess_copy(
+            documents,
+            source_complete=source_complete,
+            excluded_daily_identities=excluded_keys,
+        )
+        if excluded_keys
+        else initial
+    )
+    return replace(
+        final_outcome,
+        llm_call_count=classification.llm_call_count,
+        prompt_tokens=classification.prompt_tokens,
+        completion_tokens=classification.completion_tokens,
+        total_tokens=classification.total_tokens,
+        api_time=classification.api_time,
+        excluded_special_daily_keys=excluded_keys,
     )
 
 
@@ -811,7 +969,24 @@ def _selected_copy_document_refs(
                 source_key,
                 snapshot=snapshot,
             ):
-                if _special_course_form(row, ""):
+                row_content = _clean(
+                    row.get("record_content")
+                    or row.get("content")
+                    or row.get("assembled_text")
+                    or row.get("raw_text")
+                )
+                if _special_course_form(row, row_content):
+                    continue
+                if (
+                    source_key == "daily_course_record"
+                    and outcome.excluded_special_daily_keys
+                    and _copy_row_identity_key(
+                        source_key=source_key,
+                        row=row,
+                        content=row_content,
+                    )
+                    in outcome.excluded_special_daily_keys
+                ):
                     continue
                 record_time = _authoritative_course_time(
                     authoritative_document_time_value(row)

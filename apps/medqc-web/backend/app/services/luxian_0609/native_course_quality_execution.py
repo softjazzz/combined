@@ -67,6 +67,7 @@ from .course_quality.rules_016_017 import (
     RULE_017_COPY_SOURCES as _COPY_SOURCES,
     _CopyRuleOutcome,
     _assess_copy,
+    _assess_copy_with_special_form_llm,
     _copy_customer_display_facts,
     _normalized_for_similarity as _normalized_for_similarity,  # noqa: F401
     _RULE_016_EXACT_MATCH,
@@ -1230,10 +1231,16 @@ async def execute_luxian_0609_native_course_quality_rules(
                     )
                 )
                 return
-            copy_outcome = _assess_copy(
+            copy_outcome = await _assess_copy_with_special_form_llm(
                 copy_documents,
                 source_complete=copy_documents is not documents,
+                llm_client=llm_client,
             )
+            llm_call_count += copy_outcome.llm_call_count
+            prompt_tokens += copy_outcome.prompt_tokens
+            completion_tokens += copy_outcome.completion_tokens
+            total_tokens += copy_outcome.total_tokens
+            api_time += copy_outcome.api_time
             emit_copy(copy_outcome)
             return
 
