@@ -1293,11 +1293,44 @@
         <RecordViewCloseIcon label="关闭病历" />
       </template>
       <div class="editable-copy-drawer">
-        <ReadonlyMedicalRecordHeader
+        <div
           v-if="editableCopyReadonly"
-          class="editable-copy-readonly-header"
-          :context="editableCopySourceRecord ? resolveRecordResultFocus(editableCopySourceRecord) : null"
-        />
+          class="editable-copy-readonly-header editable-copy-readonly-bar"
+        >
+          <ReadonlyMedicalRecordHeader
+            class="editable-copy-readonly-bar__meta"
+            :context="editableCopySourceRecord ? resolveRecordResultFocus(editableCopySourceRecord) : null"
+          />
+          <div
+            v-if="canViewSampleWardRound"
+            class="editable-copy-readonly-tabs"
+            role="tablist"
+            aria-label="查看病历页签"
+          >
+            <button
+              type="button"
+              role="tab"
+              class="mq-btn"
+              :class="{ 'mq-btn--primary': readonlyModalTab === 'documents' }"
+              :aria-selected="readonlyModalTab === 'documents'"
+              data-testid="sample-readonly-tab-documents"
+              @click="readonlyModalTab = 'documents'"
+            >
+              病历文书
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mq-btn"
+              :class="{ 'mq-btn--primary': readonlyModalTab === 'ward-round' }"
+              :aria-selected="readonlyModalTab === 'ward-round'"
+              data-testid="sample-readonly-tab-ward-round"
+              @click="readonlyModalTab = 'ward-round'"
+            >
+              查房要点
+            </button>
+          </div>
+        </div>
         <header v-else class="editable-copy-hero">
           <div>
             <div v-if="!editableCopyReadonly" class="editable-copy-eyebrow">
@@ -1358,8 +1391,19 @@
           </div>
         </div>
 
+        <div
+          v-if="editableCopyReadonly && readonlyModalTab === 'ward-round' && canViewSampleWardRound"
+          class="editable-copy-ward-round"
+        >
+          <WardRoundPanel
+            :visit-id="editableCopySourceRecord?.matched_visit_id || ''"
+            :institute-id="editableCopySourceRecord?.matched_institute_id || ''"
+            :patient-id="editableCopySourceRecord?.matched_patient_id || ''"
+            @open-document="handleOpenSampleWardRoundDocument"
+          />
+        </div>
         <HospitalLoading
-          v-if="showReadonlyRecordLoading"
+          v-else-if="showReadonlyRecordLoading"
           label="正在读取病历文书"
           fill
         />
@@ -1426,6 +1470,7 @@
 
             <QCRecordCompareWorkbench
               v-if="editableCopyReadonly"
+              ref="readonlyWorkbenchRef"
               :visit-id="editableCopySourceRecord?.matched_visit_id || ''"
               :institute-id="editableCopySourceRecord?.matched_institute_id"
               :patient-id="editableCopySourceRecord?.matched_patient_id"
@@ -1927,15 +1972,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch, watchEffect } from 'vue'
+import { computed, nextTick, reactive, ref, watch, watchEffect } from 'vue'
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
 import { isBatchJobPollingActive } from './semantic-rules/utils/batchJobStatus'
 import { deferredComponent } from './customer-sample-validation/deferredComponent'
 const QCRecordCompareWorkbench = deferredComponent(() => import('./semantic-rules/components/QCRecordCompareWorkbench.vue'))
+const WardRoundPanel = deferredComponent(() => import('./components/WardRoundPanel.vue'))
 import MedicalOrderFilterBar from './customer-sample-validation/MedicalOrderFilterBar.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useMinimumLoading } from '@/composables/useMinimumLoading'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
+import {
+  canActiveUserViewPatientPanorama,
+  type PanoramaOpenDocumentPayload,
+} from '@/services/patient-panorama-service'
 import RecordViewCloseIcon from './components/RecordViewCloseIcon.vue'
 import ReadonlyMedicalRecordHeader from './components/ReadonlyMedicalRecordHeader.vue'
 import { useCustomerSampleValidationController } from './customer-sample-validation/useCustomerSampleValidationController'
@@ -2189,6 +2239,62 @@ const {
 const showReadonlyRecordLoading = useMinimumLoading(
   () => editableCopyLoading.value,
   () => editableCopyOpen.value && editableCopyReadonly.value,
+)
+
+const readonlyModalTab = ref<'documents' | 'ward-round'>('documents')
+const readonlyWorkbenchRef = ref<{
+  focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
+} | null>(null)
+const pendingWardRoundDoc = ref<PanoramaOpenDocumentPayload | null>(null)
+
+const canViewSampleWardRound = computed(
+  () =>
+    editableCopyReadonly.value &&
+    Boolean(
+      editableCopySourceRecord.value?.matched_visit_id &&
+        editableCopySourceRecord.value?.matched_patient_id &&
+        editableCopySourceRecord.value?.matched_institute_id,
+    ) &&
+    canActiveUserViewPatientPanorama(),
+)
+
+watch([editableCopyOpen, editableCopyReadonly, editableCopySourceRecord], ([open]) => {
+  if (!open) {
+    readonlyModalTab.value = 'documents'
+    pendingWardRoundDoc.value = null
+    return
+  }
+  readonlyModalTab.value = 'documents'
+  pendingWardRoundDoc.value = null
+})
+
+async function handleOpenSampleWardRoundDocument(payload: PanoramaOpenDocumentPayload) {
+  pendingWardRoundDoc.value = payload
+  readonlyModalTab.value = 'documents'
+  await nextTick()
+  if (!editableCopyLoading.value && readonlyWorkbenchRef.value?.focusDocumentById) {
+    const focused = await readonlyWorkbenchRef.value.focusDocumentById(
+      payload.documentId,
+      payload.documentType,
+    )
+    if (focused) pendingWardRoundDoc.value = null
+  }
+}
+
+watch(
+  [() => editableCopyLoading.value, () => editableCopyDraft.value, readonlyModalTab],
+  async ([loading, draft, tab]) => {
+    if (loading || !draft || tab !== 'documents' || !pendingWardRoundDoc.value) return
+    await nextTick()
+    if (readonlyWorkbenchRef.value?.focusDocumentById && pendingWardRoundDoc.value) {
+      const target = pendingWardRoundDoc.value
+      const focused = await readonlyWorkbenchRef.value.focusDocumentById(
+        target.documentId,
+        target.documentType,
+      )
+      if (focused) pendingWardRoundDoc.value = null
+    }
+  },
 )
 
 // 首次打开才挂载；关闭后保留组件，维持原抽屉内的页签和筛选状态。
