@@ -534,4 +534,3 @@ async def test_oncology_plan_read_plan_skips_enum_when_sentences_exceed_bound():
     await oncology_plan_facts.read_plan(_StrictClient(), many_sentences)
     quote_schema = captured["kwargs"]["response_format"]["json_schema"]["schema"]["properties"]["quote"]
     assert quote_schema == {"type": "string"}
-

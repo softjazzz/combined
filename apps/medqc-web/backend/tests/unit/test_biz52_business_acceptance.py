@@ -498,6 +498,29 @@ def _role_views(safe_item: Mapping[str, Any], *, rule_id: str) -> tuple[list[dic
 
 def _stub_cv(events_by_idx: list[list[dict[str, Any]]]) -> Callable[[str], dict[str, Any]]:
     def _fn(prompt: str) -> dict[str, Any]:
+        if '"candidate_doc_ids"' in prompt and "待核对材料：" in prompt:
+            body = prompt.split("待核对材料：", 1)[1].split("请只返回严格 JSON", 1)[0].strip()
+            data = json.loads(body)
+            evs = list(data.get("events") or [])
+            docs = list(data.get("documents") or [])
+            quote = ""
+            if events_by_idx and events_by_idx[0]:
+                quote = str(events_by_idx[0][0].get("quote") or "")
+            if len(evs) == 1 and len(docs) == 1 and quote and quote in str(docs[0].get("content") or ""):
+                return {
+                    "results": [{
+                        "event_id": str(evs[0]["event_id"]),
+                        "status": "matched",
+                        "doc_id": str(docs[0]["doc_id"]),
+                        "evidence_quote": quote,
+                    }]
+                }
+            return {
+                "results": [
+                    {"event_id": str(e["event_id"]), "status": "not_found", "doc_id": "", "evidence_quote": ""}
+                    for e in evs
+                ]
+            }
         doc_refs = re.findall(r'"document_ref"\s*:\s*"([^"]+)"', prompt) or ["cv1"]
         docs = []
         for i, ref in enumerate(doc_refs):
