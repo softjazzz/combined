@@ -17,6 +17,7 @@ from ...automatic_material_scope import source_scope
 from ..affirmative_applicability_evidence import (
     is_empty_template_discharge_order,
     AffirmativeDeathExclusionCheck,
+    _discharge_row_conflicts_with_death,
     evaluate_affirmative_death_exclusion,
 )
 from ..positive_evidence_admission import (
@@ -48,6 +49,10 @@ from .discharge_course import (
 )
 from .discharge_course_content import evaluate_discharge_course_content
 from .discharge_documentation import evaluate_discharge_documentation_timeliness
+from .discharge_fallback_semantics import (
+    verify_death_discharge_row_consistency,
+    verify_discharge_order_no_medications,
+)
 from .discharge_medication_details import (
     REQUIRED_GROUPS as _DISCHARGE_MEDICATION_REQUIRED_GROUPS,
     medication_assessment,
@@ -1020,6 +1025,38 @@ async def execute_discharge_family(
     pending_results: list[Mapping[str, Any]] = []
     extractions: list[Any] = []
 
+    if (
+        death_state == "present"
+        and death_check.discharge_record_conflict
+        and not death_check.registration_conflict
+        and not death_check.time_conflict
+        and not death_check.invalid_identity
+        and death_check.candidate_proof_refs
+        and llm_client is not None
+    ):
+        conflicting_discharge_rows = tuple(
+            row for row in discharge_rows if _discharge_row_conflicts_with_death(row)
+        )
+        if conflicting_discharge_rows and not any(
+            document_validity_issue(row) for row in conflicting_discharge_rows
+        ):
+            death_consistency = await verify_death_discharge_row_consistency(
+                conflicting_discharge_rows=conflicting_discharge_rows,
+                death_rows=death_rows,
+                llm_client=llm_client,
+            )
+            extractions.append(death_consistency)
+            if death_consistency.verified:
+                death_check = AffirmativeDeathExclusionCheck(
+                    proof_refs=death_check.candidate_proof_refs,
+                    time_conflict=False,
+                    outcome_conflict=False,
+                    discharge_record_conflict=False,
+                    invalid_identity=False,
+                    registration_conflict=False,
+                    candidate_proof_refs=death_check.candidate_proof_refs,
+                )
+
     for rule_id in selected:
         if rule_id == "LX0609-08-01-03":
             pending_results.append(build_luxian_0609_pending_definition_result(rule_id))
@@ -1506,6 +1543,62 @@ async def execute_discharge_family(
                         for source in prescription_source_keys
                     )
                 )
+            elif (
+                final_state == "not_applicable"
+                and reason_code == "trigger_absent_complete"
+                and not grounded_no_medications
+                and material_review_active()
+                and llm_client is not None
+                and not medication_error
+                and not formal_prescription_medications
+                and not formal_prescription_error
+                and submitted_sample_has_sources("discharge_record", *prescription_source_keys)
+                and discharge_rows
+                and all(
+                    _clean(row.get("document_id"))
+                    and _clean(row.get("record_content"))
+                    and _clean(row.get("discharge_order"))
+                    and not document_validity_issue(row)
+                    and not is_discharge_course_empty_or_template_shell(row)
+                    and not is_empty_template_discharge_order(row.get("discharge_order"))
+                    for row in discharge_rows
+                )
+            ):
+                prescription_rows, prescription_read_error = source_rows(
+                    evidence_materials, "inpat_prescription", cache=cache
+                )
+                items, item_read_error = source_rows(
+                    evidence_materials, "inpat_prescription_item", cache=cache
+                )
+                all_discharge_refs = cache.document_refs_for_indexes(
+                    "discharge_record",
+                    tuple(range(len(discharge_rows))),
+                    snapshot=evidence_snapshot,
+                )
+                if (
+                    not (prescription_read_error or item_read_error)
+                    and not any(
+                        _is_effective_discharge_prescription(row)
+                        for row in prescription_rows
+                    )
+                    and (bool(prescription_rows) or not items)
+                    and all(
+                        (source_scope(source) or {}).get("status")
+                        not in {"table_missing", "columns_missing"}
+                        for source in prescription_source_keys
+                    )
+                    and len(all_discharge_refs) == len(discharge_rows)
+                ):
+                    no_med_check = await verify_discharge_order_no_medications(
+                        discharge_rows=discharge_rows,
+                        llm_client=llm_client,
+                    )
+                    extractions.append(no_med_check)
+                    if no_med_check.verified:
+                        selected_discharge_document_refs = all_discharge_refs
+                        affirmative_no_medications = True
+                    elif no_med_check.status == "rejected":
+                        final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
             exact_body_evidence = bool(selected_discharge_document_refs) and (
                 affirmative_no_medications
                 or (positive_body_defect and final_state == "non_compliant")

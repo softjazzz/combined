@@ -36,12 +36,15 @@ async def read_plan(client: Any, sentences: tuple[str, ...]) -> Mapping[str, Any
         "存在歧义、内容不完整、仅有片段、计划待定或前后矛盾均为unknown。"
         "否定某种治疗但仍有随访安排算follow_up。不得根据关键词或未见记录推断未制定。"
         '仅返回JSON对象，字段schema_version固定为' + VERSION +
-        "，state取上述六个英文值之一。quote从下列数组逐字选一整句支持结论，保留标点，"
-        "不能自行改写或删除否定成分。unknown时quote必须为空字符串。\nINPUT_JSON="
+        "，state取上述六个英文值之一。quote必须从下列数组中原样选一整条支持结论，"
+        "保留开头序号与全部标点，不可截取其中分句、自行改写或删除否定成分。unknown时quote必须为空字符串。\nINPUT_JSON="
         + json.dumps(sentences, ensure_ascii=False)
     )
     options = structured_output_kwargs(client)
     if supports_strict_json_schema(client):
+        quote_schema: dict[str, Any] = {"type": "string"}
+        if sentences and len(sentences) <= 120 and sum(len(s) for s in sentences) <= 12000:
+            quote_schema["enum"] = ["", *sentences]
         options["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "oncology_plan", "strict": True, "schema": {
@@ -50,7 +53,7 @@ async def read_plan(client: Any, sentences: tuple[str, ...]) -> Mapping[str, Any
                 "properties": {
                     "schema_version": {"type": "string", "enum": [VERSION]},
                     "state": {"type": "string", "enum": list(_STATES)},
-                    "quote": {"type": "string"},
+                    "quote": quote_schema,
                 },
             }},
         }
