@@ -383,11 +383,34 @@ async def test_critical_value_family_matches_native_executor_verdict_reason_and_
 ) -> None:
     snapshot, materials = _session(sources, unavailable_sources=unavailable)
 
+    import json
+
+    class _ParityStubClient:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def generate(self, prompt, **kwargs):
+            return {"choices": [{"message": {"content": json.dumps({"results": self.payload}, ensure_ascii=False)}}]}
+
+    course_match_stubs = {
+        "03_timely_via_course_record_only": [
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾：2.8 mmol/L"},
+        ],
+        "06_negated_then_executed_same_course": [
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 6.7"},
+        ],
+        "07_cross_report_isolation_two_events": [
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "08:00血钾2.8已予补钾治疗"},
+            {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+        ],
+    }
+    stub_payload = course_match_stubs.get(case_name)
     full_res = await ned.execute_luxian_0609_native_extended_document_rules(
         rule_ids=CRITICAL_VALUE_RULE_IDS,
         decision_rule_ids=CRITICAL_VALUE_RULE_IDS,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
+        llm_client=_ParityStubClient(stub_payload) if stub_payload is not None else None,
     )
     horizon_rows, horizon_error = family_runtime.source_rows(
         materials, "evaluation_context.horizon"
@@ -398,6 +421,7 @@ async def test_critical_value_family_matches_native_executor_verdict_reason_and_
         evidence_materials=materials,
         horizon_rows=horizon_rows,
         horizon_error=horizon_error,
+        llm_client=_ParityStubClient(stub_payload) if stub_payload is not None else None,
     )
 
     assert full_res.decisions == direct.decisions
@@ -554,12 +578,35 @@ async def test_critical_value_cross_report_evidence_refs_bind_exact_documents() 
         "senior_course_record": (),
         "evaluation_context.horizon": HORIZON_MATURE,
     }
+    import json
+
+    class _CrossStub:
+        async def generate(self, prompt, **kwargs):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "results": [
+                                        {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "08:00血钾2.8已予补钾治疗"},
+                                        {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+
     snapshot, materials = _session(sources)
     res = await ned.execute_luxian_0609_native_extended_document_rules(
         rule_ids=CRITICAL_VALUE_RULE_IDS,
         decision_rule_ids=CRITICAL_VALUE_RULE_IDS,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
+        llm_client=_CrossStub(),
     )
 
     ref_to_doc_id: dict[str, str] = {}

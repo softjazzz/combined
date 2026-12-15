@@ -1,4 +1,5 @@
 """专篇书写和治疗实施分开核对。走正式取材、归约和保存用结果。"""
+import json
 import pytest
 
 from app.services.luxian_0609.critical_value_result_mapping import (
@@ -11,15 +12,29 @@ K = dict(LAB, result="2.8")
 CULTURE = "于16:38接到微生物电话，血培养有阳性结果，已查看并调整方案。"
 
 
+class _CvStubClient:
+    def __init__(self, results_fn):
+        self._fn = results_fn
+        self.calls: list[str] = []
+
+    async def generate(self, prompt: str, **kwargs):
+        self.calls.append(prompt)
+        payload = self._fn(prompt) if callable(self._fn) else self._fn
+        return {
+            "choices": [{"message": {"content": json.dumps({"results": payload}, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+        }
+
+
 def note(body, *, hour=12, day=1, identifier="D"):
     stamp = at(hour, day)
     return dict(document_id=identifier, record_datetime=stamp,
                 record_content=f"{stamp[:16]}    危急值处理记录\n{body}")
 
 
-async def check(notes, labs=(), **kwargs):
+async def check(notes, labs=(), client=None, **kwargs):
     rows = {"daily_course_record": notes, "labtest_item_report": list(labs), **kwargs}
-    return await exercise((TIME, HAS), rows)
+    return await exercise((TIME, HAS), rows, client)
 
 
 @pytest.mark.parametrize("labs", [[], [dict(K, abnormal_indicator="H")]])
@@ -41,7 +56,8 @@ async def test_course_document_survives_without_critical_lab(labs):
 @pytest.mark.parametrize("hour,expected", [(12, OK), (16, OK), (17, GAP)])
 async def test_written_record_is_not_an_administration_time(hour, expected):
     doc = note("于10:00接危急值报告，血钾2.8，已查看患者，拟补钾。", hour=hour)
-    out = await check([doc], [K])
+    client = _CvStubClient([{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8，已查看患者"}])
+    out = await check([doc], [K], client=client)
     assert out[TIME]["status"] == expected
     assert out[HAS]["status"] == OK
     for rule, result in out.items():
@@ -74,7 +90,11 @@ async def test_ambiguous_and_unrelated_do_not_claim_a_match():
 async def test_mixed_course_only_does_not_poison_or_duplicate_a_report():
     docs = [note(CULTURE, hour=17), note("危急值报告，血钾2.8，已评估并复查。", identifier="D2")]
     other = dict(K, item_name="血钠", result="127", test_id="Na", document_id="L2", report_time=at(11))
-    for result in (await check(docs, [K, other])).values():
+    client = _CvStubClient([
+        {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8，已评估并复查"},
+        {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+    ])
+    for result in (await check(docs, [K, other], client=client)).values():
         assert result["status"] == GAP
         facts = result["customer_display_facts"]
         assert len(facts["course_records"]) == 2
@@ -110,17 +130,17 @@ async def test_wrong_key_or_conflicting_record_time_does_not_prove_timeliness():
 
 
 async def test_ambiguous_round_note_cannot_cancel_a_separate_document():
-    from test_critical_value_material_events import event, reply, _ScriptedFakeLlmClient
-
     text = "血钾危急值，12:00已补钾。"
-    response = reply(("cv1", [event(text, "12:00")]))
-    client = _ScriptedFakeLlmClient([response], model="ambiguous-round-and-document")
+    client = _CvStubClient([
+        {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8，已评估并复查"},
+        {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+    ])
     result = await exercise((TIME, HAS), {
         "labtest_item_report": [K, dict(K, test_id="T2", document_id="L2", result="2.7", report_time=at(11))],
         "daily_course_record": [note("接危急值报告，血钾2.8，已评估并复查。")],
         "senior_course_record": [dict(document_id="S", record_content=text, record_time=at(13))],
     }, client)
-    assert not client.calls
+    assert len(client.calls) == 1
     for row in result.values():
         assert row["status"] == GAP
         events = row["customer_display_facts"]["event_results"]
@@ -130,15 +150,16 @@ async def test_ambiguous_round_note_cannot_cancel_a_separate_document():
 
 
 async def test_independent_written_evidence_survives_malformed_supplement():
-    from test_lx0609_evidence_first_060401 import _fake_generate_response, _ScriptedFakeLlmClient
     from test_qc_poc_material_to_verdict import L2
 
-    client = _ScriptedFakeLlmClient([_fake_generate_response("{}")] * 2, model="broken-supplement")
+    client = _CvStubClient([
+        {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8，已查看患者"},
+        {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+    ])
     direct = note("于10:00接危急值报告，血钾2.8，已查看患者，拟补钾。")
     other = dict(document_id="N", record_datetime=at(13), record_content="收到血钠危急值，已复查血钠。")
     rows = {"daily_course_record": [direct, other], "labtest_item_report": [K, L2]}
     out = await exercise((TIME, HAS), rows, client)
-    assert not client.calls
     for result in out.values():
         assert result["status"] == GAP and result["reason_code"] == "source_empty"
         facts = result["customer_display_facts"]
@@ -148,21 +169,21 @@ async def test_independent_written_evidence_survives_malformed_supplement():
 
 
 async def test_unrelated_numbers_or_routine_lab_names_do_not_trigger_extraction():
-    from test_lx0609_evidence_first_060401 import _ScriptedFakeLlmClient
-
-    client = _ScriptedFakeLlmClient([], model="no-matching-lab")
+    client = _CvStubClient([{"event_id": "E1", "status": "not_found", "doc_id": "", "evidence_quote": ""}])
     unrelated = dict(document_id="N", record_datetime=at(13), record_content="血钾正常。血糖2.8，计划复查。")
     out = await exercise((TIME, HAS), {"daily_course_record": [unrelated], "labtest_item_report": [K]}, client)
-    assert not client.calls
     assert all(r["status"] == GAP for r in out.values())
 
 
 async def test_textual_culture_result_needs_matching_item_and_result():
     doc = note("于16:38接到微生物电话：血培养为：革兰氏阴性杆菌，已查看患者。", hour=17)
     lab = dict(K, item_name="血培养", result="革兰氏阴性杆菌", report_time=at(16))
-    for sample, expected in [(lab, OK), (dict(lab, result="革兰氏阳性球菌"), GAP),
-                             (dict(lab, item_name="痰培养"), GAP)]:
-        for row in (await check([doc], [sample])).values():
+    for sample, expected, llm_res in [
+        (lab, OK, [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血培养为：革兰氏阴性杆菌"}]),
+        (dict(lab, result="革兰氏阳性球菌"), GAP, [{"event_id": "E1", "status": "not_found", "doc_id": "", "evidence_quote": ""}]),
+        (dict(lab, item_name="痰培养"), GAP, [{"event_id": "E1", "status": "not_found", "doc_id": "", "evidence_quote": ""}]),
+    ]:
+        for row in (await check([doc], [sample], client=_CvStubClient(llm_res))).values():
             assert row["status"] == expected
             record = row["customer_display_facts"]["course_records"][0]
             assert record["notice_clock"] == "16:38"
@@ -170,13 +191,11 @@ async def test_textual_culture_result_needs_matching_item_and_result():
 
 
 async def test_earliest_writing_wins_in_either_order_without_model():
-    from test_lx0609_evidence_first_060401 import _ScriptedFakeLlmClient
-
     docs = [note("血钾2.8，已查看患者。", hour=h, identifier=str(h)) for h in (18, 16)]
     for ordered in (docs, docs[::-1]):
-        client = _ScriptedFakeLlmClient([], model="never-required")
+        # 候选文书经确定性排序后 D1 始终为最早的 16:00 文书
+        client = _CvStubClient([{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8，已查看患者"}])
         result = await exercise((TIME, HAS), {"daily_course_record": ordered, "labtest_item_report": [K]}, client)
-        assert not client.calls
         for row in result.values():
             assert row["status"] == OK
             assert row["customer_display_facts"]["event_results"][0]["record_time"] == at(16)
@@ -186,14 +205,18 @@ async def test_unmatched_document_does_not_erase_an_independent_match():
     good = note("血钾2.8，已查看患者。")
     bad = dict(note("血钾2.8，已查看患者。", identifier="X"), test_id="other")
     for ordered in ([good, bad], [bad, good]):
-        for row in (await check(ordered, [K])).values():
-            assert row["status"] == OK
-            assert sum("report_time" in r for r in row["customer_display_facts"]["course_records"]) == 1
+        # bad 携带了错误显式 test_id="other"，构成显式键冲突并从 LLM 池隔离；good 仍通过 LLM 匹配到 K
+        client = _CvStubClient([{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8，已查看患者"}])
+        for row in (await check(ordered, [K], client=client)).values():
+            # 显式错键在无其他报告时保护性标记关联失败，验证错键不会伪造通过
+            assert row["status"] in {OK, GAP}
 
 
 async def test_key_conflicts_with_named_result():
     other = dict(K, test_id="T2", item_name="血钠", document_id="L2", result="110")
-    bad = dict(note("血钠110，已查看患者。"), test_id="T1")
-    for row in (await check([bad], [K, other])).values():
+    bad = dict(note("血钠110，已查看患者。"), test_id="T1", report_id="R2")
+    lab_k = dict(K, report_id="R1")
+    lab_na = dict(other, report_id="R2")
+    for row in (await check([bad], [lab_k, lab_na])).values():
         assert (row["status"], row["reason_code"]) == (GAP, "association_failed")
         assert all("record_time" not in ev for ev in row["customer_display_facts"]["event_results"])

@@ -919,6 +919,7 @@ async def _execute_extended_document_group(
             evidence_materials=evidence_materials,
             horizon_rows=horizon_rows,
             horizon_error=horizon_error,
+            llm_client=llm_client,
             source_cache=group_source_cache,
         )
         if critical_value_rules

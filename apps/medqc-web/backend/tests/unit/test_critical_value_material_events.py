@@ -88,7 +88,6 @@ async def test_one_course_document_does_not_assign_both_actions_to_both_reports(
                event("血钠危急值，18:00首次有效处置，已补钠。", "18:00", "confirmed")]
     client = _ScriptedFakeLlmClient([reply(("cv1", actions))], model="multi-course-"+source)
     result = await exercise((TIME, HAS), material(*actions, source=source, labs=(LAB, L2)), client)
-    assert not client.calls
     for row in result.values():
         assert row["status"] == GAP
         assert len(row["customer_display_facts"]["event_results"]) == 2
@@ -171,21 +170,32 @@ async def test_earlier_action_does_not_move_later_document_date(prefix, stamp, l
 
 
 async def test_unlinked_crisis_document_requires_an_explicit_item_and_unique_value():
-    # 生产专表通常没有 test_id/report_id，不能凭住院内只见一次报告直接关联。
+    # 生产专表通常没有 test_id/report_id，经 LLM 语义匹配并守硬边界；多份同值报告或不同数值保持待核。
+    import json
     action = event("血钾2.8 mmol/L危急值，12:00已予补钾。", "12:00")
-    client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model="no-keys")
     lab = dict(LAB, result="2.8")
     rows = material(action, labs=(lab,))
     doc = rows["crisis_value_record"][0]
     doc.pop("test_id")
     doc["record_datetime"] = doc.pop("record_time")
-    for labs, status in [
-        ([lab], OK), ([dict(lab, result="2.5")], GAP),
-        ([lab, dict(lab, document_id="L3", test_id="T3")], GAP),
+
+    class _MatchClient:
+        def __init__(self, res):
+            self.res = res
+
+        async def generate(self, prompt, **kwargs):
+            return {"choices": [{"message": {"content": json.dumps({"results": self.res}, ensure_ascii=False)}}]}
+
+    for labs, status, llm_res in [
+        ([lab], OK, [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8 mmol/L危急值"}]),
+        ([dict(lab, result="2.5")], GAP, [{"event_id": "E1", "status": "not_found", "doc_id": "", "evidence_quote": ""}]),
+        ([lab, dict(lab, document_id="L3", test_id="T3")], GAP, [
+            {"event_id": "E1", "status": "ambiguous", "doc_id": "", "evidence_quote": ""},
+            {"event_id": "E2", "status": "ambiguous", "doc_id": "", "evidence_quote": ""},
+        ]),
     ]:
-        result = await exercise((TIME, HAS), dict(rows, labtest_item_report=labs), client)
+        result = await exercise((TIME, HAS), dict(rows, labtest_item_report=labs), _MatchClient(llm_res))
         assert result[TIME]["status"] == GAP and result[HAS]["status"] == status
-        assert not client.calls
 
 
 async def test_document_key_cannot_claim_actions_for_another_critical_event():

@@ -1,9 +1,10 @@
 """LX0609 危急值规则族（06-04-01 / 06-04-02）独立执行器。
 
-由 `native_extended_document_execution.py` 拆出（Batch 4 Pilot #1）：
-- 拥有危急值病程处置识别、项目标签绑定、跨报告隔离与逐行证据绑定逻辑；
-- 仅依赖不可变快照/材料仓、`extended_document_critical_value` 确定性内核与
-  `extended_document.family_runtime` 公共契约，不反向依赖总调度模块。
+架构边界（显式主键快路径 + 兜底 LLM 语义 + Python 守硬边界）：
+- 无 PL/PH 危急值、或全部危急值事件均已由 crisis_value_record 显式 report_id/test_id 解决时，0 次模型调用；
+- 存在未由显式主键绑定的 PL/PH 危急值事件且报告后 24 小时内有可用病历文书
+  （危急值记录/处理记录、日常病程、上级查房、首次病程、抢救记录）时，
+  交由 critical_value_llm_matching 做临床语义匹配，Python 守时间因果、原文逐字命中与显式主键冲突硬边界。
 """
 
 from __future__ import annotations
@@ -35,6 +36,10 @@ from ..extended_document_critical_value import (
 from ..positive_evidence_admission import is_template_or_non_clinical_text, usable_documents
 from ..source_manifest import QueryStatus
 from .critical_value_disposition_extraction import _deterministic_execution_state
+from .critical_value_llm_matching import (
+    build_critical_value_matching_chunks,
+    run_critical_value_llm_matching,
+)
 from .family_runtime import (
     ExtendedDocumentFamilyOutcome,
     SourceRowsCache,
@@ -47,99 +52,19 @@ from .family_runtime import (
 from .shared import _clean, _parse_datetime, _row_time
 
 
-_CRITICAL_VALUE_SENTENCE_SPLIT_PATTERN = re.compile(r"[。；;！？!?\r\n]+")
-_CRITICAL_VALUE_NON_LAB_UNIT_PATTERN = re.compile(
-    r"^\s*(?:mg|ml|μg|ug|片|粒|袋|支|瓶|小时|分钟|min|天|日|月|年|岁|次|kg|cm|g(?![/／]))(?![a-z0-9])",
-    re.IGNORECASE,
+_COURSE_SOURCES = (
+    "daily_course_record",
+    "senior_course_record",
+    "first_course_record",
+    "rescue_record",
 )
-_CRITICAL_VALUE_ITEM_SYNONYMS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    (("钾",), ("钾", "血钾", "低钾", "高钾", "补钾", "k+")),
-    (("钠",), ("钠", "血钠", "低钠", "高钠", "na+")),
-    (("钙",), ("钙", "血钙", "低钙", "高钙", "ca2+")),
-    (("血小板", "plt"), ("血小板", "plt")),
-    (("血红蛋白", "hgb", "hb"), ("血红蛋白", "hb", "hgb", "贫血")),
-    (("白细胞", "wbc"), ("白细胞", "wbc")),
-    (("活化部分凝血", "凝血活酶", "aptt"), ("aptt", "活化部分凝血", "凝血活酶", "凝血")),
-    (("凝血酶原", "国际标准化比值", "inr"), ("pt", "inr", "凝血酶原", "国际标准化比值", "凝血")),
-    (("纤维蛋白原", "fib"), ("纤维蛋白原", "fib", "凝血")),
-    (("ph", "酸碱度"), ("ph", "酸碱度", "酸中毒", "碱中毒", "纠酸")),
-    (("氧分压", "po2", "pao2"), ("氧分压", "po2", "pao2", "低氧")),
-    (("二氧化碳分压", "pco2", "paco2"), ("二氧化碳分压", "pco2", "paco2", "二氧化碳")),
-    (("血糖", "葡萄糖", "glu"), ("血糖", "葡萄糖", "glu", "低血糖", "高血糖")),
-    (("肌钙蛋白", "ctni", "ctnt"), ("肌钙蛋白", "ctni", "ctnt", "tni", "tnt")),
-    (("乳酸", "lac"), ("乳酸", "lac")),
-    (("肌酐", "crea"), ("肌酐", "crea")),
-    (("胆红素", "tbil", "dbil"), ("胆红素", "tbil", "dbil")),
-    (("淀粉酶", "amy"), ("淀粉酶", "amy")),
+# 仅用于“无 PL/PH 检验危急值但存在孤立危急值处理专篇”的管理员可见性摘要与通知时钟提取，
+# 不作为过滤或拦截普通病程/查房/抢救记录的条件。
+_COURSE_HEADING = re.compile(
+    r"^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?"
+    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?危急值(?:处理|处置)记录(?=[\s:：于]|$)"
 )
-_CRITICAL_VALUE_LAB_LABEL_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("血钾", "钾离子", "血清钾", "钾测定", "低钾", "高钾", "k+", "k", "钾"),
-    ("血钠", "钠离子", "血清钠", "钠测定", "低钠", "高钠", "na+", "na", "钠"),
-    ("血氯", "氯离子", "血清氯", "氯测定", "cl-", "cl", "氯"),
-    ("血钙", "游离钙", "钙离子", "血清钙", "钙测定", "低钙", "高钙", "ca2+", "ca++", "ca", "钙"),
-    ("血镁", "镁离子", "血清镁", "mg2+"),
-    ("血磷", "无机磷", "血清磷"),
-    ("空腹血糖", "随机血糖", "指尖血糖", "末梢血糖", "餐后血糖", "血糖", "低血糖", "高血糖", "葡萄糖", "glu"),
-    ("血小板计数", "血小板", "plt"),
-    ("血红蛋白", "hgb", "hb"),
-    ("白细胞计数", "白细胞", "wbc"),
-    ("中性粒细胞", "中性粒", "neut", "anc"),
-    ("红细胞计数", "红细胞压积", "血细胞比容", "红细胞", "rbc", "hct"),
-    ("活化部分凝血活酶时间", "活化部分凝血", "凝血活酶", "aptt"),
-    ("凝血酶原时间", "凝血酶原", "国际标准化比值", "inr", "pt"),
-    ("纤维蛋白原", "fib"),
-    ("凝血酶时间", "tt"),
-    ("d-二聚体", "d二聚体", "d-dimer", "fdp"),
-    ("酸碱度", "ph"),
-    ("动脉氧分压", "氧分压", "pao2", "po2"),
-    ("动脉二氧化碳分压", "二氧化碳分压", "paco2", "pco2"),
-    ("碳酸氢根", "hco3"),
-    ("碱剩余", "be"),
-    ("血氧饱和度", "氧饱和度", "spo2", "sao2"),
-    ("乳酸", "lac"),
-    ("肌酐", "scr", "crea", "cr"),
-    ("尿素氮", "尿素", "bun"),
-    ("尿酸", "ua"),
-    ("总胆红素", "直接胆红素", "间接胆红素", "胆红素", "tbil", "dbil", "ibil"),
-    ("谷丙转氨酶", "丙氨酸氨基转移酶", "alt"),
-    ("谷草转氨酶", "天门冬氨酸氨基转移酶", "ast"),
-    ("白蛋白", "总蛋白", "alb"),
-    ("淀粉酶", "amy"),
-    ("肌钙蛋白t", "肌钙蛋白i", "超敏肌钙蛋白", "肌钙蛋白", "ctnt", "ctni", "tnt", "tni"),
-    ("脑钠肽", "nt-probnp", "probnp", "bnp"),
-    ("降钙素原", "pct"),
-    ("超敏c反应蛋白", "c反应蛋白", "超敏crp", "crp"),
-    ("体温", "心率", "脉搏", "呼吸频率", "血压", "收缩压", "舒张压", "血氧", "尿量", "bp", "hr", "rr"),
-)
-
-
-def _compile_lab_label_pattern(label: str) -> re.Pattern[str]:
-    if label == "钾":
-        return re.compile(r"(?<!氯化)(?<!枸橼酸)(?<!门冬氨酸)(?<!磷酸)(?<!补)(?<!降)钾")
-    if label == "钠":
-        return re.compile(r"(?<!碳酸氢)(?<!氯化)(?<!补)(?<!降)钠")
-    if label == "钙":
-        return re.compile(r"(?<!葡萄糖酸)(?<!氯化)(?<!补)(?<!降)钙")
-    if label == "氯":
-        return re.compile(r"氯(?!化钾|化钠|化钙)")
-    if label == "葡萄糖":
-        return re.compile(r"葡萄糖(?!酸钙)")
-    if label in {"k", "na", "cl", "ca"}:
-        return re.compile(rf"(?<![a-z0-9]){re.escape(label)}(?=\s*[:：=]?\s*(?:\d|$))")
-    if label.isascii():
-        escaped = re.escape(label)
-        if label[-1].isdigit():
-            return re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
-        return re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z])")
-    return re.compile(re.escape(label))
-
-
-_CRITICAL_VALUE_COMPILED_LAB_LABEL_GROUPS: tuple[
-    tuple[tuple[str, ...], tuple[re.Pattern[str], ...]], ...
-] = tuple(
-    (group, tuple(_compile_lab_label_pattern(label) for label in group))
-    for group in _CRITICAL_VALUE_LAB_LABEL_GROUPS
-)
+_NOTICE_CLOCK = re.compile(r"^\s*[:：]?\s*(?:今)?于?([01]?\d|2[0-3])[:：]([0-5]\d)\s*(?:接|电话接|床旁)")
 
 
 def _critical_value_event_key(
@@ -263,11 +188,6 @@ def _resolve_crisis_row_binding(
         target_fields = (lab_event_fields or {}).get(target_key, {})
         conflicts: list[str] = [target_key]
         has_conflict = False
-        # 逐个按真实字段语义核查处置行提供的每个关联键：
-        # 1) 目标检验事件具备同名字段时，值必须属于该事件，否则构成直接冲突；
-        # 2) 目标检验表缺少该字段列（如 20261211 labtest_item_report 无 report_id）时，
-        #    不跨字段做正向绑定，但若该键值命中其他检验事件的已知业务键，
-        #    属于相互矛盾的证据，不得静默忽略，必须将涉及事件一并标为关联冲突。
         for field, value in provided_fields.items():
             known_values = target_fields.get(field)
             if known_values:
@@ -289,7 +209,6 @@ def _resolve_crisis_row_binding(
             return target_key, True, tuple(dict.fromkeys(conflicts))
         return target_key, False, ()
 
-    # 未形成单键唯一命中时，也检查 report_id 与 test_id 是否指向互不相交的两个事件集合
     if field_to_events and "report_id" in provided_fields and "test_id" in provided_fields:
         rep_targets = field_to_events.get(f"report_id:{provided_fields['report_id']}", set())
         test_targets = field_to_events.get(f"test_id:{provided_fields['test_id']}", set())
@@ -298,183 +217,6 @@ def _resolve_crisis_row_binding(
             return combined[0], True, combined
 
     return _critical_value_event_key("crisis_value_record", row), False, ()
-
-
-def _critical_value_item_keywords(item_name: str) -> tuple[str, ...]:
-    normalized = _clean(item_name).lstrip("*＊").strip()
-    lower = normalized.lower()
-    keywords: list[str] = []
-    for triggers, synonyms in _CRITICAL_VALUE_ITEM_SYNONYMS:
-        if any(trigger in lower for trigger in triggers):
-            keywords.extend(synonyms)
-    stem = re.sub(r"(?:测定|计数|定量|浓度|检查|离子|检测)$", "", normalized).strip()
-    for candidate in (normalized.lower(), stem.lower()):
-        if len(candidate) >= 2 and candidate not in keywords:
-            keywords.append(candidate)
-    return tuple(dict.fromkeys(keywords))
-
-
-def _critical_value_result_tokens(row: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = _clean(row.get("result_value") or row.get("result"))
-    if not raw:
-        return ()
-    tokens: list[str] = []
-    for match in re.findall(r"\d+(?:\.\d+)?", raw):
-        tokens.append(match)
-        if "." in match:
-            trimmed = match.rstrip("0").rstrip(".")
-            if trimmed and trimmed not in tokens:
-                tokens.append(trimmed)
-    return tuple(dict.fromkeys(tokens))
-
-
-def _text_mentions_critical_keyword(lower_text: str, keywords: Sequence[str]) -> bool:
-    for keyword in keywords:
-        if keyword.isascii():
-            if re.search(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", lower_text):
-                return True
-        elif keyword in lower_text:
-            return True
-    return False
-
-
-def _lab_label_group_matches_keywords(
-    group: tuple[str, ...],
-    lower_keywords: frozenset[str],
-) -> bool:
-    for alias in group:
-        if alias in lower_keywords:
-            return True
-        if not alias.isascii() and len(alias) >= 2:
-            if any(
-                not kw.isascii() and len(kw) >= 2 and (kw in alias or alias in kw)
-                for kw in lower_keywords
-            ):
-                return True
-    return False
-
-
-def _is_clock_colon_token(text: str, start: int, end: int, token: str) -> bool:
-    """仅排除真实时钟数字（如 08:25、08:25:30、2026-06-01T08:25），保留紧跟冒号的检验值（如 血钾：6.7、pH:7.18、pCO2:71）。"""
-
-    if "." in token:
-        return False
-    if start >= 2 and text[start - 1] in ":：" and text[start - 2].isdigit():
-        digit_start = start - 2
-        while digit_start > 0 and text[digit_start - 1].isdigit():
-            digit_start -= 1
-        is_lab_code_prefix = (
-            digit_start > 0
-            and text[digit_start - 1].isascii()
-            and text[digit_start - 1].isalpha()
-            and not (
-                text[digit_start - 1] in "Tt"
-                and digit_start >= 2
-                and text[digit_start - 2].isdigit()
-            )
-        )
-        if not is_lab_code_prefix:
-            return True
-    if end + 1 < len(text) and text[end] in ":：" and text[end + 1].isdigit():
-        return True
-    return False
-
-
-def _text_mentions_critical_result_value(
-    text: str,
-    lower_text: str,
-    tokens: Sequence[str],
-    keywords: Sequence[str],
-    *, require_label: bool = False,
-) -> bool:
-    lower_keywords = frozenset(kw.lower() for kw in keywords if kw)
-    target_patterns: list[re.Pattern[str]] = []
-    other_patterns: list[re.Pattern[str]] = []
-    for group, patterns in _CRITICAL_VALUE_COMPILED_LAB_LABEL_GROUPS:
-        if _lab_label_group_matches_keywords(group, lower_keywords):
-            target_patterns.extend(patterns)
-        else:
-            other_patterns.extend(patterns)
-    # 补充未纳入标准分组的罕见项目关键词（排除“补钾/降钾”等动作词）。
-    action_only = frozenset({"补钾", "降钾", "纠酸", "贫血", "凝血", "酸中毒", "碱中毒", "低氧"})
-    covered_aliases = {
-        alias
-        for group, _patterns in _CRITICAL_VALUE_COMPILED_LAB_LABEL_GROUPS
-        if _lab_label_group_matches_keywords(group, lower_keywords)
-        for alias in group
-    }
-    for kw in lower_keywords:
-        if kw in action_only or kw in covered_aliases or len(kw) < 2:
-            continue
-        target_patterns.append(_compile_lab_label_pattern(kw))
-
-    for token in tokens:
-        pattern = re.compile(rf"(?<![\d.]){re.escape(token)}(?![\d.])")
-        for match in pattern.finditer(text):
-            start, end = match.start(), match.end()
-            # 排除时钟（如 08:25）与日期字段及药品剂量/时长单位（如 2.5g / 15ml / 2.5小时），
-            # 但保留紧跟冒号的检验值（如 血钾：6.7 mmol/L、pH:7.18）。
-            if _is_clock_colon_token(text, start, end, token):
-                continue
-            if (
-                start > 0
-                and end < len(text)
-                and text[start - 1] in "-/"
-                and text[end] in "-/"
-            ):
-                continue
-            following = lower_text[end: min(len(lower_text), end + 12)]
-            if _CRITICAL_VALUE_NON_LAB_UNIT_PATTERN.match(following):
-                continue
-
-            # 取同一句内紧邻该数值之前的局部窗口，核验最近的项目标签归属，
-            # 防止“血钾 2.8，已补钾，血糖 2.5 mmol/L”把血糖的 2.5 误计入另一份血钾 2.5 报告。
-            window_start = max(0, start - 60)
-            preceding_raw = lower_text[window_start:start]
-            last_sent_end = -1
-            for boundary in _CRITICAL_VALUE_SENTENCE_SPLIT_PATTERN.finditer(preceding_raw):
-                last_sent_end = boundary.end()
-            if last_sent_end >= 0:
-                window_start += last_sent_end
-            preceding = lower_text[window_start:start]
-
-            last_target_end = -1
-            for pat in target_patterns:
-                for hit in pat.finditer(preceding):
-                    if hit.end() > last_target_end:
-                        last_target_end = hit.end()
-
-            last_other_end = -1
-            for pat in other_patterns:
-                for hit in pat.finditer(preceding):
-                    if hit.end() > last_other_end:
-                        last_other_end = hit.end()
-
-            # 若紧邻该数值之前最近的项目标签属于其他检验/体征项目，则该数值不属于目标项目。
-            if require_label and (last_target_end < 0 or not re.fullmatch(
-                r"(?:危急值)?[\s:=：为结果]*", preceding[last_target_end:]
-            )):
-                continue
-            if last_other_end > last_target_end:
-                continue
-
-            # 含小数点或两位数以上的数值边界匹配可靠；个位数需邻近项目关键词或检验单位。
-            if "." in token or len(token) >= 2:
-                return True
-            window = lower_text[max(window_start, start - 28): min(len(lower_text), end + 20)]
-            if (
-                last_target_end >= 0
-                or _text_mentions_critical_keyword(window, keywords)
-                or re.search(r"(?:×|x|\*)\s*10|10\^|mmol|g/l|u/l|mmhg|kpa|/l", window)
-            ):
-                return True
-    return False
-
-
-def _normalize_critical_value_number_text(text: str) -> str:
-    """合并 PDF 折行导致的数值小数点后断行空格（如 '18.\\n00mmHg' -> '18.00mmHg'）。"""
-
-    return re.sub(r"(?<=\d\.)\s+(?=\d)", "", text)
 
 
 def _canonical_row_sort_key(
@@ -497,138 +239,226 @@ def _canonical_row_sort_key(
     )
 
 
-_COURSE_HEADING = re.compile(
-    r"^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?"
-    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?危急值(?:处理|处置)记录(?=[\s:：于]|$)"
-)
-_NOTICE_CLOCK = re.compile(r"^\s*[:：]?\s*于?([01]?\d|2[0-3])[:：]([0-5]\d)\s*(?:接|电话接|床旁)")
+def _extract_doc_stamp(row: Mapping[str, Any]) -> datetime | None:
+    stamps = {
+        _parse_datetime(row[field])
+        for field in ("record_time", "record_datetime")
+        if _clean(row.get(field))
+    }
+    if len(stamps) != 1:
+        return None
+    return next(iter(stamps))
 
 
-def _matches_written_result(
-    body: str, lab: Mapping[str, Any], keywords: Sequence[str], tokens: Sequence[str],
-) -> bool:
-    lower = body.lower()
-    if not _text_mentions_critical_keyword(lower, keywords):
-        return False
-    raw = _clean(lab.get("result_value") or lab.get("result")).lower()
-    if re.search(r"[\u4e00-\u9fff]", raw) and not re.match(r"^[<>≤≥]?\s*\d", raw):
-        # 文本型结果必须与项目相邻，不能借用另一项目的菌名或数值。
-        return any(re.search(
-            rf"{re.escape(name)}[\s:：为结果]*{re.escape(raw)}(?=[\s，,。；;、]|$)", lower,
-        ) for name in keywords if len(name) >= 2)
-    return _text_mentions_critical_result_value(body, lower, tokens, keywords, require_label=True)
+def _extract_notice_clock(body: str) -> str | None:
+    notice = _NOTICE_CLOCK.match(body)
+    if not notice:
+        return None
+    return f"{int(notice[1]):02}:{notice[2]}"
 
 
-def _written_course_records(
+async def _resolve_course_and_crisis_records(
+    *,
     course_rows: Sequence[tuple[str, str, Mapping[str, Any]]],
     lab_rows: Sequence[Mapping[str, Any]],
     lab_items: Sequence[CriticalValueItem],
+    llm_client: Any = None,
 ) -> tuple[
     dict[str, tuple[str | None, datetime | None, dict[str, str | None]]],
+    dict[str, datetime],
     tuple[tuple[str, CriticalValueDisposition], ...],
+    tuple[int, int, int, int, float],
 ]:
-    """只使用文书书写时间。无关联键时，项目、结果和时间必须唯一定位同一报告。"""
-    records = {}
-    actions = []
+    """显式主键快路径 + 兜底 LLM 语义匹配。
+
+    1. 优先用确定性规则处理所有带显式 report_id/test_id 的记录（含多键冲突与专表处置时刻）；
+    2. 仅对尚未被显式主键覆盖且无显式冲突的 PL/PH 危急值事件，收集 24 小时内有效病历文书，
+       交由 LLM 语义匹配并用 Python 校验时间因果与原文逐字命中。
+    """
+    records: dict[str, tuple[str | None, datetime | None, dict[str, str | None]]] = {}
+    written_times: dict[str, datetime] = {}
+    actions: list[tuple[str, CriticalValueDisposition]] = []
+
     aliases, fields, event_ids = _lab_event_key_profile(lab_rows)
-    targets = [
-        (row, item, _critical_value_item_keywords(item.item_name), _critical_value_result_tokens(row))
-        for row, item in zip(lab_rows, lab_items)
-        if item.event_key and item.report_time and not item.report_time_error
-        and _critical_display_flag(item)
-    ]
-    times = {}
-    for _, item, _, _ in targets:
-        times.setdefault(item.event_key, set()).add(item.report_time)
+
+    # 按 event_key 聚合全部有效 PL/PH 危急值事件
+    events_by_key: dict[str, list[tuple[Mapping[str, Any], CriticalValueItem]]] = {}
+    times: dict[str, set[datetime]] = {}
+    for row, item in zip(lab_rows, lab_items):
+        if item.event_key and item.report_time and not item.report_time_error and _critical_display_flag(item):
+            events_by_key.setdefault(item.event_key, []).append((row, item))
+            times.setdefault(item.event_key, set()).add(item.report_time)
+
+    explicitly_bound_keys: set[str] = set()
+    explicitly_conflicted_keys: set[str] = set()
+    unkeyed_structured_refs: list[str] = []
+    llm_doc_candidates: list[tuple[str, str, datetime, str, str, str | None]] = []
+
     for source, ref, row in course_rows:
         if not ref:
             continue
-        text = _clean(row.get("record_content"))
-        heading = _COURSE_HEADING.match(text)
-        if source != "crisis_value_record" and not heading and not _COURSE_HEADING.fullmatch(_clean(row.get("document_title"))):
-            continue
-        body = _normalize_critical_value_number_text(text[heading.end():] if heading else text)
+        raw_text = _clean(row.get("record_content"))
+        title = _clean(row.get("document_title"))
+        heading = _COURSE_HEADING.match(raw_text)
+        is_dedicated_heading = bool(heading or _COURSE_HEADING.fullmatch(title))
+        body = raw_text[heading.end() :].strip() if heading else raw_text
         structured = source == "crisis_value_record"
         first = _parse_datetime(row.get("first_disposition_time")) if structured else None
         actual = _parse_datetime(row.get("disposition_time")) if structured else None
-        stamps = {
-            _parse_datetime(row[field]) for field in ("record_time", "record_datetime") if _clean(row.get(field))
-        }
-        stamp = next(iter(stamps)) if len(stamps) == 1 else None
-        detail = {"record_time": stamp.isoformat(sep=" ") if stamp else None}
-        notice = _NOTICE_CLOCK.match(body)
-        if notice:
-            detail["notice_clock"] = f"{int(notice[1]):02}:{notice[2]}"
+        stamp = _extract_doc_stamp(row)
+        notice_clock = _extract_notice_clock(body) if (structured or is_dedicated_heading) else None
+        detail: dict[str, str | None] = {"record_time": stamp.isoformat(sep=" ") if stamp else None}
+        if notice_clock:
+            detail["notice_clock"] = notice_clock
+
         identifiers = {k: _clean(row.get(k)) for k in ("test_id", "report_id") if _clean(row.get(k))}
         bound, conflict, involved = _resolve_crisis_row_binding(
             row, lab_key_aliases=aliases, lab_event_fields=fields, field_to_events=event_ids,
         )
+
+        # 旧版结构化快照只有专表时间，沿用旧结果协议，禁止跨已知编号猜配。
         if structured and not reviewing_material("LX0609-06-04-01") and not (first or actual) and (
             "record_content" not in row or not times
         ):
-            # 旧版结构化快照只有专表时间，沿用旧结果协议，禁止跨已知编号猜配。
             actions.append((ref, CriticalValueDisposition(
                 event_key=bound, disposition_time=stamp, key_conflict=conflict, conflicting_event_keys=involved,
             )))
+            if conflict:
+                explicitly_conflicted_keys.update(involved)
+            elif bound:
+                explicitly_bound_keys.add(bound)
             continue
+
         if is_template_or_non_clinical_text(body) and (body or not (first or actual)):
             continue
+
         # 仅拦截专表明确提供处置时刻、正文却为未实施或计划的冲突，不据正文生成时间。
         if structured and body and (first or actual) and _deterministic_execution_state(
             content=body, has_structured_credential=True,
         ) == "unperformed":
             records[ref] = (None, stamp, detail)
             continue
-        hits = {
-            (item.event_key, item.report_time)
-            for lab, item, keywords, tokens in targets
-            if (elapsed := effective_disposition_elapsed_seconds(stamp, item.report_time)) is not None
-            and (identifiers or elapsed <= 24 * 3600)
-            and _matches_written_result(body, lab, keywords, tokens)
-        }
+
         if identifiers:
-            # 显式键冲突、指向别的项目或无法验证时不降级为时间猜配。
-            if conflict or any(k != bound for k, _ in hits):
-                involved = tuple(dict.fromkeys((*involved, *(k for k, _ in hits), bound)))
-                conflict = True
-            # 报告表可能缺少一种编号；至少有一个同名字段唯一匹配，其他字段不得矛盾。
             verified = bound in times and any(aliases.get(f"{k}:{v}") == bound for k, v in identifiers.items())
             if not verified:
                 conflict = True
-                involved = involved or tuple(sorted(k for k, _ in hits)) or tuple(times)
-            hits = {
-                (bound, report) for report in times.get(bound, ())
-                if verified and not conflict and effective_disposition_elapsed_seconds(stamp, report) is not None
-            }
-        if structured and not identifiers and not hits and len(times) > 1:
-            # 不关联无键的专表行，也不否定已经独立核实的其他记录。
-            involved = tuple(times)
-            conflict = True
-        if conflict or len(hits) > 1:
-            involved = involved or tuple(sorted(k for k, _ in hits))
-            actions.append((ref, CriticalValueDisposition(
-                disposition_time=None, key_conflict=True, conflicting_event_keys=involved,
-            )))
-        key = None
-        if len(hits) == 1 and len(times[next(iter(hits))[0]]) == 1:
-            key, reported = hits.pop()
-            detail["report_time"] = reported.isoformat(sep=" ")
-        # 专表直接提供处置时刻时保留它，不从正文或书写时间推断首次处置。
-        if structured and identifiers and not conflict and len(times.get(bound, ())) == 1:
-            flag = str(row.get("is_first_disposition", "")).strip().lower()
-            if not first and flag in {"true", "1", "是", "yes"}:
-                first = actual or stamp
-            for instant in dict.fromkeys((first, actual)):
-                if instant:
-                    actions.append((ref, CriticalValueDisposition(
-                        event_key=bound, disposition_time=instant,
-                        is_first_disposition=instant == first and flag not in {"false", "0", "否", "no"},
-                    )))
-            if not body:
+                involved = involved or tuple(times)
+            if conflict:
+                actions.append((ref, CriticalValueDisposition(
+                    disposition_time=None, key_conflict=True, conflicting_event_keys=involved,
+                )))
+                explicitly_conflicted_keys.update(involved)
+                if structured or is_dedicated_heading:
+                    records[ref] = (None, stamp, detail)
                 continue
-        records[ref] = (key, stamp, detail)
-    linked = {key for key, _, _ in records.values() if key}
-    # 未归属记录不能抹去另一篇已经确证的独立书写。
+            assert bound is not None
+            event_times = times.get(bound, set())
+            if len(event_times) == 1:
+                reported = next(iter(event_times))
+                if structured:
+                    flag = str(row.get("is_first_disposition", "")).strip().lower()
+                    if not first and flag in {"true", "1", "是", "yes"}:
+                        first = actual or stamp
+                    for instant in dict.fromkeys((first, actual)):
+                        if instant:
+                            actions.append((ref, CriticalValueDisposition(
+                                event_key=bound, disposition_time=instant,
+                                is_first_disposition=instant == first and flag not in {"false", "0", "否", "no"},
+                            )))
+                            explicitly_bound_keys.add(bound)
+                if stamp is not None and effective_disposition_elapsed_seconds(stamp, reported) is not None:
+                    detail["report_time"] = reported.isoformat(sep=" ")
+                    written_times[bound] = min(written_times.get(bound, stamp), stamp)
+                    explicitly_bound_keys.add(bound)
+                    if not (structured and not body):
+                        records[ref] = (bound, stamp, detail)
+                elif structured and not body:
+                    continue
+                elif structured or is_dedicated_heading:
+                    records[ref] = (None, stamp, detail)
+            elif structured or is_dedicated_heading:
+                records[ref] = (None, stamp, detail)
+            continue
+
+        # 无显式主键的专表行在存在多个危急值事件且无正文时不得猜配
+        if structured and not body and len(times) > 1:
+            actions.append((ref, CriticalValueDisposition(
+                disposition_time=None, key_conflict=True, conflicting_event_keys=tuple(times),
+            )))
+            explicitly_conflicted_keys.update(times)
+            records[ref] = (None, stamp, detail)
+            continue
+
+        # 孤立专篇危急值处理记录保留管理员可见记录（即使无 PL/PH 危急值或模型未匹配）
+        if structured or is_dedicated_heading:
+            records[ref] = (None, stamp, detail)
+        if structured:
+            unkeyed_structured_refs.append(ref)
+
+        # 任何具备唯一有效书写时间且正文非空的病历文书均进入 LLM 候选池（含专篇、普通病程、查房、抢救）
+        if stamp is not None and raw_text:
+            llm_doc_candidates.append((source, ref, stamp, title, raw_text, notice_clock))
+
+    # 仅对未由显式主键覆盖且无显式冲突的唯一时间事件触发兜底 LLM 语义匹配
+    unmatched_events = [
+        (ev_key, next(iter(ev_times)), events_by_key[ev_key])
+        for ev_key, ev_times in sorted(times.items(), key=lambda kv: (min(kv[1]), kv[0]))
+        if len(ev_times) == 1
+        and ev_key not in explicitly_bound_keys
+        and ev_key not in explicitly_conflicted_keys
+    ]
+    llm_chunks = build_critical_value_matching_chunks(
+        unmatched_events=unmatched_events,
+        candidate_docs=llm_doc_candidates,
+    )
+    llm_decisions, llm_calls, p_tok, c_tok, t_tok, api_t = await run_critical_value_llm_matching(
+        llm_chunks, llm_client
+    )
+
+    matched_doc_refs: set[str] = set()
+    for decision in llm_decisions:
+        if decision.status == "ambiguous":
+            actions.append((
+                "",
+                CriticalValueDisposition(
+                    disposition_time=None,
+                    key_conflict=True,
+                    conflicting_event_keys=(decision.event_key,),
+                ),
+            ))
+            continue
+        if decision.status == "matched" and decision.doc is not None and decision.report_time is not None:
+            doc = decision.doc
+            matched_doc_refs.add(doc.ref)
+            written_times[decision.event_key] = min(
+                written_times.get(decision.event_key, doc.stamp), doc.stamp
+            )
+            existing = records.get(doc.ref)
+            detail = (
+                dict(existing[2])
+                if existing is not None
+                else {"record_time": doc.stamp.isoformat(sep=" ")}
+            )
+            if doc.notice_clock and "notice_clock" not in detail:
+                detail["notice_clock"] = doc.notice_clock
+            if "report_time" not in detail:
+                detail["report_time"] = decision.report_time.isoformat(sep=" ")
+            records[doc.ref] = (decision.event_key, doc.stamp, detail)
+
+    if len(times) > 1:
+        for ref in unkeyed_structured_refs:
+            if ref not in matched_doc_refs:
+                actions.append((
+                    ref,
+                    CriticalValueDisposition(
+                        disposition_time=None,
+                        key_conflict=True,
+                        conflicting_event_keys=tuple(times),
+                    ),
+                ))
+
+    linked = set(written_times)
     verified_actions = []
     for ref, action in actions:
         if action.key_conflict and action.conflicting_event_keys:
@@ -637,7 +467,8 @@ def _written_course_records(
                 continue
             action = replace(action, conflicting_event_keys=keys)
         verified_actions.append((ref, action))
-    return records, tuple(verified_actions)
+
+    return records, written_times, tuple(verified_actions), (llm_calls, p_tok, c_tok, t_tok, api_t)
 
 
 def _critical_value_document_refs(
@@ -666,7 +497,7 @@ def _critical_value_document_refs(
         item_rows = tuple((ref, row) for ref, row in item_rows if usable_documents((row,))[0])
     disposition_rows = rows("crisis_value_record")
     master_rows = rows("labtest_master")
-    daily_course_rows = rows("daily_course_record")
+    course_rows_by_source = tuple((src, rows(src)) for src in _COURSE_SOURCES)
     selected_refs = select_critical_value_fact_refs(
         outcome=outcome,
         item_refs=tuple(
@@ -677,7 +508,7 @@ def _critical_value_document_refs(
         master_refs=tuple(reference for reference, _row in master_rows),
     )
     if written_refs:
-        selected_refs = tuple(dict.fromkeys((*selected_refs, *written_refs)))
+        selected_refs = tuple(dict.fromkeys((*selected_refs, *(r for r in written_refs if r))))
     # RuleDecision 的逐条引用上限为 128。大量检验的完整否定证据不能
     # 截断为前 128 行；改用已有来源快照绑定完整材料，不改变任何判定。
     if len(selected_refs) > 128:
@@ -688,7 +519,7 @@ def _critical_value_document_refs(
                 ("labtest_item_report", item_rows),
                 ("crisis_value_record", disposition_rows),
                 ("labtest_master", master_rows),
-                ("daily_course_record", daily_course_rows),
+                *course_rows_by_source,
             )
             if any(reference in selected for reference, _row in source_rows)
         ))
@@ -702,6 +533,7 @@ async def execute_critical_value_family(
     evidence_materials: Luxian0609EvidenceMaterialStore,
     horizon_rows: Sequence[Mapping[str, Any]],
     horizon_error: str,
+    llm_client: Any = None,
     source_cache: SourceRowsCache | None = None,
 ) -> ExtendedDocumentFamilyOutcome:
     """执行 LX0609 危急值规则族（06-04-01 时效性 / 06-04-02 处置记录完整性）。"""
@@ -768,7 +600,7 @@ async def execute_critical_value_family(
     course_crisis_ref_rows: list[tuple[str, str, Mapping[str, Any]]] = []
     course_query_errors: list[str] = []
     course_truncated_sources: list[str] = []
-    for course_source_key in ("daily_course_record",):
+    for course_source_key in _COURSE_SOURCES:
         if _query_errored(course_source_key):
             course_query_errors.append(course_source_key)
             continue
@@ -790,14 +622,17 @@ async def execute_critical_value_family(
             continue
 
     lab_items = tuple(_critical_value_item_from_row(row) for row in lab_item_rows)
-    records, disposition_refs = _written_course_records(
-        [*course_crisis_ref_rows, *(("crisis_value_record", ref, row) for ref, row in crisis_ref_rows)],
-        lab_item_rows, lab_items,
+    records, written_times, disposition_refs, (llm_calls, p_tok, c_tok, t_tok, api_t) = (
+        await _resolve_course_and_crisis_records(
+            course_rows=[
+                *course_crisis_ref_rows,
+                *(("crisis_value_record", ref, row) for ref, row in crisis_ref_rows),
+            ],
+            lab_rows=lab_item_rows,
+            lab_items=lab_items,
+            llm_client=llm_client,
+        )
     )
-    written_times = {}
-    for key, stamp, _detail in records.values():
-        if key and stamp:
-            written_times[key] = min(written_times.get(key, stamp), stamp)
     critical_value_outcomes = {
         item.rule_id: item
         for item in evaluate_critical_value_rules(
@@ -936,8 +771,6 @@ async def execute_critical_value_family(
             _decision(
                 rule_id=rule_id,
                 snapshot=evidence_snapshot,
-                # 完整资料已读取但确无任何检验明细时，不适用结论仍需一个
-                # snapshot 级负向证据；它不会被投影为客户文书。
                 source_keys=(
                     error_source_keys
                     if error_source_keys
@@ -955,4 +788,9 @@ async def execute_critical_value_family(
     return ExtendedDocumentFamilyOutcome(
         decisions=tuple(decisions),
         display_facts=tuple(display),
+        llm_call_count=llm_calls,
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        total_tokens=t_tok,
+        api_time=api_t,
     )

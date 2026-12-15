@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import datetime
+import json
 import re
 from typing import Any
 
@@ -307,7 +308,30 @@ async def test_scenario2a_only_1800_disposition_without_explicit_first_is_review
             }
         ] if use_course else [],
     }
-    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,))
+    stub_client = (
+        _ScriptedFakeLlmClient(
+            [
+                _fake_generate_response(
+                    json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "event_id": "E1",
+                                    "status": "matched",
+                                    "doc_id": "D1",
+                                    "evidence_quote": "接血钾危急值2.6mmol/L，已予补钾",
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            ]
+        )
+        if use_course
+        else None
+    )
+    _, by_rule = await _run_pilot_pipeline(sources=sources, rule_ids=(RULE_01,), llm_client=stub_client)
     res = by_rule[RULE_01]
     assert (res["status"], res["reason_code"]) == ("data_gap", "linkage_unresolved")
     assert res["status"] != "non_compliant"  # 医生端仅展示 non_compliant 问题，不得误报医生超时
@@ -1162,6 +1186,27 @@ async def test_a15_input_row_order_swap_produces_identical_conclusion_and_eviden
     ]
     forward_exec: list[Any] = []
     reverse_exec: list[Any] = []
+    def _a15_client():
+        return _ScriptedFakeLlmClient(
+            [
+                _fake_generate_response(
+                    json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "event_id": "E1",
+                                    "status": "matched",
+                                    "doc_id": "D1",
+                                    "evidence_quote": "患者血钙 1.2 PL，已予静推葡萄糖酸钙处理",
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            ]
+        )
+
     forward_reduced, forward_by_rule = await _run_pilot_pipeline(
         sources={
             "labtest_item_report": list(lab_rows),
@@ -1169,6 +1214,7 @@ async def test_a15_input_row_order_swap_produces_identical_conclusion_and_eviden
             "daily_course_record": list(course_rows),
         },
         rule_ids=(RULE_01, RULE_02),
+        llm_client=_a15_client(),
         execution_out=forward_exec,
     )
     reverse_reduced, reverse_by_rule = await _run_pilot_pipeline(
@@ -1178,6 +1224,7 @@ async def test_a15_input_row_order_swap_produces_identical_conclusion_and_eviden
             "daily_course_record": list(reversed(course_rows)),
         },
         rule_ids=(RULE_01, RULE_02),
+        llm_client=_a15_client(),
         execution_out=reverse_exec,
     )
     for rid in (RULE_01, RULE_02):

@@ -23,6 +23,8 @@ CRITICAL_VALUE_SOURCE_KEYS = (
     "crisis_value_record",
     "daily_course_record",
     "senior_course_record",
+    "first_course_record",
+    "rescue_record",
 )
 CRITICAL_VALUE_TIMELINESS_SOURCE_KEYS = (
     *CRITICAL_VALUE_SOURCE_KEYS,
