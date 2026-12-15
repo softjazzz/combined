@@ -458,7 +458,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         and request.method == "GET"
     )
     is_discharge_request = request.method == "POST" and path in {
-        "/api/v1/discharge-records/generate", "/api/v1/discharge-records/review",
+        "/api/v1/discharge-records/generate", "/api/v1/discharge-records/check", "/api/v1/discharge-records/review",
     }
     is_patient_panorama_summary_read = (
         path.startswith("/api/v1/patient-panorama/")

@@ -41,7 +41,11 @@ def case():
         dict(doc("daily_course_record", 4, "给予泄漏标记3。"), source_table="discharge_record"),
         dict(doc("daily_course_record", 4, "给予泄漏标记4。"), document_status="作废"),
         doc("daily_course_record", 7, "给予泄漏标记5。"),
-    ], {"availability_status": "available", "prescriptions": [{"items": [
+    ], {"availability_status": "available", "_draft_rows": (
+        [dict(KEY, prescription_id="rx", order_status="执行", order_type="出院带药",
+              prescribed_time="2026-02-06 08:30", reviewed_time="2026-02-06 09:00")],
+        [dict(KEY, prescription_id="rx", prescription_item_id="line1")],
+    ), "prescriptions": [{"items": [
         dict(drug_name="合成药", single_dose="2", single_dose_display="2 mg", route="口服", frequency="每日一次"),
     ]}]})
 
@@ -92,7 +96,7 @@ def test_death_and_time(case):
 def test_inpatient_gaps_and_incomplete_prescriptions(case):
     case.registration.pop("discharge_datetime")
     case.diagnoses = []
-    case.prescriptions = {"availability_status": "empty"}
+    case.prescriptions = {"availability_status": "empty", "_draft_rows": ([], [])}
     draft = prepare(case)
     texts = values(draft.render())
     assert draft.meta["mode"] == "inpatient"
@@ -127,7 +131,7 @@ def test_privacy_model_only_selects_verified_sentences(case):
     calls = []
 
     class Model:
-        answer = {"ids": [1]}
+        answer = {"ids": [1], "opinions": [0]}
 
         async def generate(self, prompt, **kwargs):
             calls.append(prompt)
@@ -136,6 +140,7 @@ def test_privacy_model_only_selects_verified_sentences(case):
     draft = prepare(case)
     selected, status = asyncio.run(select_facts(case, draft, Model))
     assert selected == {1}, status
+    assert draft.meta["verification"]["opinions"][0]["suggested"]
     assert len(calls) == 1 and all(k not in calls[0] for k in [*KEY.values(), "模拟对象", "泄漏"])
     assert "37.1℃" in values(draft.render(selected))["course"]
     Model.answer = {"ids": [1], "text": "伪造数值"}
@@ -143,6 +148,81 @@ def test_privacy_model_only_selects_verified_sentences(case):
     case.registration.pop("name")
     assert asyncio.run(select_facts(case, draft, Model))[0] is None
     assert len(calls) == 2
+
+
+def test_no_medication_requires_real_source_and_separate_decision(case):
+    from app.services.discharge_record_gen.verification import preflight
+
+    case.prescriptions = {"availability_status": "empty", "_draft_rows": ([], [])}
+    draft = prepare(case)
+    body = api.Check(**KEY, version=draft.meta["version"], values={
+        **values(draft.render()), "medication": "无出院带药",
+    })
+    assert preflight(draft, body, "doctor")["issues"]
+    body.medication_decision = "none"
+    assert preflight(draft, body, "doctor")["issues"]
+    body.none_reason = "查阅本次合成病程并核实"
+    verified = preflight(draft, body, "doctor")
+    assert not verified["issues"]
+    assert preflight(draft, body, "second")["check_id"] != verified["check_id"]
+    body.values["advice"] = "拒绝出院带药。"
+    assert preflight(draft, body, "doctor")["issues"]
+    for rx in [{"availability_status": "material_missing"}, {"availability_status": "empty", "is_truncated": True},
+               {"availability_status": "empty", "_draft_rows": ([{"order_status": "作废"}], [])}]:
+        case.prescriptions = rx
+        assert prepare(case).meta["verification"]["prescription"] == "unavailable"
+
+
+def test_rx_versions_and_cutoff(case):
+    headers, lines = case.prescriptions["_draft_rows"]
+    headers[0]["reviewed_time"] = "2026-02-06 09:00:00+08"
+    case.registration["discharge_datetime"] = "2026-02-06 11:00:00+08"
+    draft = prepare(case)
+    assert draft.meta["verification"]["prescription"] == "available"
+    headers[0]["reviewed_time"] = "2026-02-06 09:30:00+08"
+    assert prepare(case).meta["version"] != draft.meta["version"]
+    for t in (None, "2026-02-06 07:00", "2026-02-06 12:00"):
+        headers[0]["reviewed_time"] = t
+        assert prepare(case).meta["verification"]["prescription"] == "unavailable"
+        assert not values(prepare(case).render())["medication"]
+    headers[0]["reviewed_time"] = "2026-02-06 09:00"
+    lines.append(dict(lines[0]))
+    assert prepare(case).meta["blockers"]
+
+
+def test_opinion_and_diagnosis_provenance(case):
+    case.admission_sources = [
+        dict(document_id="admission_record-1", document_type="admission_record",
+             diagnosis_type="入院诊断", diagnosis_name="合成候选"),
+        dict(document_id="unknown", document_type="first_course_record",
+             diagnosis_type="入院诊断", diagnosis_name="不应展示"),
+        dict(document_id="admission_record-1", document_type="admission_record",
+             diagnosis_source="discharge_record", diagnosis_type="入院诊断", diagnosis_name="不应展示"),
+    ]
+    case.diagnoses[1]["diagnosis_time"] = "2026-02-07 00:00:00+08"
+    case.documents[3]["submit_datetime"] = "2026-02-06 13:00:00+08"
+    case.documents.append(doc("daily_course_record", 5, "患者要求出院，待上级查房。"))
+    result = prepare(case).render()
+    detail = result["verification"]
+    assert detail["late_diagnosis"] and len(detail["diagnoses"]) == 1
+    assert detail["diagnoses"][0]["differs"] and values(result)["admission_dx"] == "合成丙"
+    assert len(detail["opinions"]) == 2 and detail["opinions"][0]["timing"] == "late"
+    assert "不应展示" not in str(result)
+    assert not any(o.get("suggested") for o in detail["opinions"])
+
+
+def test_medication_contradictions_and_quantity(case):
+    from app.services.discharge_record_gen.verification import medication_issues
+
+    rx = values(prepare(case).render())["medication"]
+    assert medication_issues("无出院带药。", rx, False)[0]
+    assert medication_issues("合成药，规格10mg×20片，每次2mg，口服，每日一次。", rx, False) == ([], [])
+    assert len(medication_issues("合成药每次3mg，外用，每日两次。", rx, False)[1]) == 3
+    assert not medication_issues("患者拒绝检查。", rx, False)[0]
+    assert medication_issues("如有异常停药。", rx, False)[1]
+    assert medication_issues("院外继续口服。", "", True)[1]
+    assert medication_issues("出院带药：合成药。", "", True)[0]
+    assert medication_issues("出院带药：无。", "", True) == ([], [])
 
 
 def test_api_scope_recheck_and_exports(case, monkeypatch):
@@ -168,7 +248,16 @@ def test_api_scope_recheck_and_exports(case, monkeypatch):
     assert response.headers["cache-control"] == "no-store"
     data = response.json()["data"]
     assert reads == [KEY] and data["can_review"]
-    request = {**KEY, "version": data["version"], "values": values(data), "confirmed": True}
+    body = {**KEY, "version": data["version"], "values": values(data), "medication_decision": "verify"}
+    check = client.post(base + "check", json=body).json()["data"]
+    assert not check["issues"] and "approval" in check["tasks"]
+    request = {**body, "confirmed": True, "acknowledged": list(check["tasks"]), "check_id": check["check_id"]}
+    assert client.post(base + "review", json={**request, "acknowledged": []}).json()["data"]["issues"]
+    changed = {**values(data), "advice": "原医嘱已调整，门诊随访。"}
+    assert client.post(base + "review", json={**request, "values": changed}).status_code == 409
+    conflict = {**values(data), "advice": "患者拒绝出院带药。"}
+    assert client.post(base + "check", json={**body, "values": conflict}).json()["data"]["issues"]
+    assert client.post(base + "check", json={**body, "patient_id": "other"}).status_code == 403
     assert client.post(base + "review", json={**request, "confirmed": False}).status_code == 422
     result = client.post(base + "review", json=request).json()["data"]["output"]
     assert NOTICE in result["text"] and "泄漏" not in result["text"]
@@ -178,6 +267,7 @@ def test_api_scope_recheck_and_exports(case, monkeypatch):
     assert client.post(base + "review", json=request).status_code == 409
     user["roles"] = ["admin"]
     assert client.post(base + "review", json=request).status_code == 403
+    assert client.post(base + "check", json=body).status_code == 403
     assert client.post(base + "generate", json={**KEY, "institute_id": "OTHER"}).status_code == 403
 
 
@@ -195,8 +285,9 @@ def test_current_material_sqlite(monkeypatch):
         "inpat_registration": {"admission_datetime": "2026-01-01 10:00", "discharge_datetime": "2026-01-04 11:00"},
         "diagnosis": {"diagnosis_name": "合成诊断", "diagnosis_type": "出院诊断", "diagnosis_no": "1"},
         "daily_course_record": {"document_id": "c1", "record_time": "2026-01-02 10:00", "record_content": "接受合成治疗。"},
-        "inpat_prescription": {"prescription_id": "rx", "order_type": "出院带药", "order_status": "执行"},
-        "inpat_prescription_item": {"prescription_id": "rx", "generic_name": "合成药", "single_dose": "3",
+        "inpat_prescription": {"prescription_id": "rx", "order_type": "出院带药", "order_status": "执行",
+                               "prescribed_time": "2026-01-04 08:00", "reviewed_time": "2026-01-04 09:00"},
+        "inpat_prescription_item": {"prescription_id": "rx", "prescription_item_id": "item", "generic_name": "合成药", "single_dose": "3",
                                     "single_dose_unit": "mg", "drug_apply_method": "口服", "drug_frequency": "每日一次"},
     }
     with engine.begin() as conn:
@@ -222,7 +313,7 @@ def test_discharge_uses_clinical_selection(monkeypatch):
 
     monkeypatch.setattr(sources, "configuration", lambda: sources.SourceSettings())
     monkeypatch.setattr(sources, "snapshot", lambda settings, source: {"id": source, "binding": "test"})
-    for action in ("generate", "review"):
+    for action in ("generate", "check", "review"):
         request = Request({"type": "http", "method": "POST", "path": "/api/v1/discharge-records/" + action,
                            "headers": [(b"x-clinical-source", b"independent_cdm")], "query_string": b""})
         sources.prepare_request(request)
@@ -244,7 +335,7 @@ def test_held_versions_excluded_and_coded_death_blocks(case):
 
 def test_no_copy_no_false_followup_and_missing_rx(case):
     case.documents[0]["content"] = "主诉：" + "合成内容" * 30 + "。"
-    case.prescriptions = {"availability_status": "empty"}
+    case.prescriptions = {"availability_status": "empty", "_draft_rows": ([], [])}
     case.diagnoses[2]["diagnosis_name"] = "合成恶性肿瘤"
     draft = prepare(case)
     data = draft.render()

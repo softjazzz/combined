@@ -26,7 +26,15 @@ export interface DraftField {
   evidence: Evidence[]
 }
 
+export interface Verification {
+  prescription: 'available' | 'empty' | 'unavailable'
+  opinions: (Evidence & { timing: 'within' | 'late' | 'unknown'; suggested?: boolean })[]
+  diagnoses: { title: string; document_id: string; text: string; differs: boolean }[]
+  late_diagnosis: boolean
+}
+
 export interface DischargeDraft {
+  verification: Verification
   mode: 'inpatient' | 'replay'
   admission: string
   discharge: string
@@ -50,6 +58,19 @@ export interface ReviewOutput {
   pdf: string
 }
 
+export interface CheckResult {
+  issues: string[]
+  check_id: string
+  tasks: Record<string, string>
+}
+
+export interface CheckRequest extends DischargeCase {
+  version: string
+  values: Record<string, string>
+  medication_decision: 'verify' | 'none' | 'pending'
+  none_reason: string
+}
+
 interface ReviewResult {
   issues: string[]
   output?: ReviewOutput
@@ -67,8 +88,12 @@ export function generateDraft(identity: DischargeCase, signal: AbortSignal) {
   return post<DischargeDraft>('generate', identity, signal)
 }
 
-export function reviewDraft(identity: DischargeCase, version: string, values: Record<string, string>, signal: AbortSignal) {
-  const body = { ...identity, version, values, confirmed: true }
+export function checkDraft(body: CheckRequest, signal: AbortSignal) {
+  return post<CheckResult>('check', body, signal)
+}
+
+export function reviewDraft(request: CheckRequest, checkId: string, acknowledged: string[], signal: AbortSignal) {
+  const body = { ...request, confirmed: true, check_id: checkId, acknowledged }
   return post<ReviewResult>('review', body, signal)
 }
 

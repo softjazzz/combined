@@ -10,8 +10,9 @@ from fastapi import HTTPException
 from ..discharge_time import select_discharge_time
 from ..frontpage_qc_v2.values import DISCHARGE_CONDITION, LEAVING_WAY, normalize_code
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
-from .facts import PLACEHOLDER, choose, collect, instant, stamp, TARGET
+from .facts import PLACEHOLDER, choose, collect, instant, normalize_offset, stamp, TARGET
 from .sources import Material, valid
+from .verification import review_material, verify_prescriptions
 
 TITLES = {
     "admission_dx": "入院诊断", "entry": "入院情况", "course": "诊疗经过",
@@ -28,8 +29,8 @@ def clean(value):
 
 def _dates(reg, page, anchor, warnings, blockers):
     begin = stamp(reg.get("admission_datetime") or page.get("admission_datetime") or anchor)
-    stop = select_discharge_time(registration=reg.get("discharge_datetime"),
-                                 frontpage=page.get("discharge_datetime"))
+    stop = select_discharge_time(registration=normalize_offset(reg.get("discharge_datetime")),
+                                 frontpage=normalize_offset(page.get("discharge_datetime")))
     end = None if stop.conflict else stop.value
     if not begin:
         blockers.append("入院时间缺失或无效")
@@ -86,7 +87,8 @@ def _diagnoses(rows, discharge, warnings, blockers):
 def _medications(rx, warnings, blockers):
     status = rx.get("availability_status")
     if status in ("empty", "material_missing", "not_retained", None):
-        warnings.append("未见有效出院处方，请核实后补录完整带药或明确填写“无出院带药”")
+        if status != "empty" or rx.get("is_truncated"):
+            blockers.append("暂未取得完整处方来源，请重新取材后核对")
         return ""
     if status != "available" or rx.get("is_truncated"):
         blockers.append("出院处方读取不完整或有效性不明，请核实后重新生成")
@@ -179,15 +181,21 @@ def prepare(material: Material) -> Draft:
     diagnoses = [r for r in diagnoses if not TARGET.search(clean(r.get("diagnosis_source")))]
     warnings, blockers = [], []
     begin, end, source = _dates(reg, page, material.admission_anchor, warnings, blockers)
-    facts, originals = collect(material, begin, end, warnings)
+    evidence = {"documents": set(), "opinions": []}
+    facts, originals = collect(material, begin, end, warnings, evidence)
     direct = {}
     for key in ("admission_dx", "discharge_dx"):
         direct[key] = _diagnoses(diagnoses, key == "discharge_dx", warnings, blockers)
         if not direct[key][0]:
             warnings.append(f"未取得结构化{TITLES[key]}，请核对文书摘录或手动补录")
-    meds = _medications(material.prescriptions, warnings, blockers)
+    rx_info = verify_prescriptions(material, begin, end, blockers)
+    meds = _medications(material.prescriptions, warnings, blockers) if rx_info != "unavailable" else ""
+    if not meds and rx_info == "available":
+        rx_info = "unavailable"
+    review = review_material(material, evidence, diagnoses, direct, end, warnings)
     direct["medication"] = meds, "有效出院带药处方" if meds else ""
     meta = dict(
+        verification={**review, "prescription": rx_info},
         mode="replay" if end else "inpatient", admission=str(begin or ""), discharge=str(end or ""),
         deadline=str(end + timedelta(hours=24)) if isinstance(end, datetime) else "",
         discharge_source={"inpat_registration.discharge_datetime": "住院登记",
@@ -199,6 +207,12 @@ def prepare(material: Material) -> Draft:
         warnings=list(dict.fromkeys(warnings)), blockers=list(dict.fromkeys(blockers)), notice=NOTICE,
     )
     draft = Draft(meta, direct, facts, originals)
-    encoded = json.dumps([material.identity, material.binding, asdict(draft)], sort_keys=True, ensure_ascii=False)
+    # 只将核验所需来源绑定到版本，忽略无序 SQL 返回的行次序。
+    def canonical(rows):
+        return sorted(json.dumps(row, sort_keys=True, ensure_ascii=False, default=str) for row in rows)
+
+    rx_rows = [canonical(rows) for rows in material.prescriptions.get("_draft_rows", ())]
+    encoded = json.dumps([material.identity, material.binding, asdict(draft), rx_rows,
+                          canonical(diagnoses)], sort_keys=True, ensure_ascii=False, default=str)
     meta["version"] = hashlib.sha256(encoded.encode()).hexdigest()
     return draft

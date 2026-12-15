@@ -22,14 +22,21 @@ PLACEHOLDER = re.compile(r"待补|待填|待确认|待核对|未填写|请选择
 PLAN = re.compile(r"出院医嘱|出院后|复诊|随访|复查时间|门诊复查|定期复查")
 STATE = re.compile(r"查体|症状|一般情况|平稳|好转|缓解|无不适|未愈|带管|自动出院|自行出院|体温|血压|病情")
 ACTION = re.compile(r"给予|予以|治疗|调整|术后|施行|予|行.+术|好转|恶化|缓解|转归|病情|改善|复查|提示|确诊")
-APPROVAL = re.compile(r"(?:同意|准予|允许|可予|可安排)(?:患者|今日|明日|办理)?出院|自动出院.{0,30}告知|告知.{0,30}自动出院")
+DISPOSITION = re.compile(r"出院(?!医嘱|后|指导|宣教|记录|诊断|前)|离院(?!后)|请示上级")
 LIMITS = {"entry": 3, "course": 10, "condition": 2, "advice": 4,
           "admission_dx": 3, "discharge_dx": 1}
 
 
+def normalize_offset(value):
+    # PostgreSQL 文本时区可简写为 +08，Python 3.10 的 fromisoformat 要求补齐分钟。
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?[+-]\d\d", value.strip()):
+        return value.strip() + ":00"
+    return value
+
+
 def stamp(value):
     try:
-        return hospital_business_time(value)
+        return hospital_business_time(normalize_offset(value))
     except (ValueError, TypeError, OverflowError):
         return None
 
@@ -61,11 +68,11 @@ def eligible(material: Material):
     return [doc for doc in _normalize_documents(docs) if not TARGET.search(doc["content"])]
 
 
-def collect(material, admitted, discharged, warnings):
+def collect(material, admitted, discharged, warnings, review):
     now = datetime.now(HOSPITAL_TIMEZONE).replace(tzinfo=None)
     cutoff = instant(discharged, end=True) if discharged else now
     facts, seen, admission_texts = [], set(), []
-    incomplete = missing_time = approved = False
+    incomplete = missing_time = False
     for doc in eligible(material):
         raw, kind = doc["raw"], doc["document_type"]
         when = stamp(raw.get("record_time") or raw.get("report_time") or raw.get("document_time")
@@ -77,6 +84,22 @@ def collect(material, admitted, discharged, warnings):
         if clock > cutoff or (admitted and clock.date() < instant(admitted).date()):
             continue
         recent = clock >= cutoff - timedelta(hours=48)
+        if kind in ADMISSION and doc["document_id"] and not raw.get("projection_incomplete"):
+            review["documents"].add((kind, str(doc["document_id"])))
+        if (kind in {"senior_course_record", "daily_course_record", "postsurg_firstcourse_record", "summary_record"}
+                and (cutoff.date() - clock.date()).days <= 1):
+            versions = [stamp(raw.get(k)) for k in ("submit_datetime", "last_modified_datetime")]
+            timing = ("late" if any(t and instant(t) > cutoff for t in versions)
+                      else "unknown" if not all(versions) else "within")
+            for sentence in re.split(r"(?<=[。！？])|[\r\n]+", doc["content"]):
+                sentence = sentence.strip()
+                if (not DISPOSITION.search(sentence) or TARGET.search(sentence)
+                        or PLACEHOLDER.search(sentence) or raw.get("projection_incomplete")):
+                    continue
+                review["opinions"].append(dict(
+                    document_id=doc["document_id"], document_type=kind, title=doc["title"],
+                    time=str(when), quote=sentence, timing=timing, event="",
+                ))
         incomplete |= bool(raw.get("projection_incomplete"))
         if kind in COURSES and re.search(r"宣告(?:临床)?死亡|抢救无效.{0,12}死亡|患者已死亡", doc["content"]):
             raise HTTPException(409, "病程存在死亡提示，请先核实是否应使用死亡记录模板")
@@ -102,8 +125,6 @@ def collect(material, admitted, discharged, warnings):
             elif kind in ADMISSION and re.search(r"主诉|入院|现病史|查体|阳性|辅助检查|因.{1,50}天", quote):
                 section = "entry"
             elif kind in COURSES:
-                if recent and APPROVAL.search(quote):
-                    approved = True
                 if recent and re.search(r"出院诊断|修正诊断|目前诊断", quote):
                     section = "discharge_dx"
                 elif recent and PLAN.search(quote):
@@ -130,8 +151,6 @@ def collect(material, admitted, discharged, warnings):
         warnings.append("已排除时间不明的文书，请核对是否缺少重要事件")
     if incomplete:
         warnings.append("部分文书显示不完整，请对照原始病历")
-    if not approved:
-        warnings.append("末 48 小时未提取到明确出院同意意见或自动出院告知，请核实")
     return facts, admission_texts
 
 

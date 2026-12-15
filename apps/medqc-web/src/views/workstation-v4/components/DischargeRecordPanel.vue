@@ -62,7 +62,10 @@
       v-else
       class="workspace"
     >
-      <main ref="paper" class="paper mq-card">
+      <main
+        ref="paper"
+        class="paper mq-card"
+      >
         <div class="dates">
           <span>{{ draft.department || '科室未提供' }}</span>
           <span>入院 {{ draft.admission || '未取得' }}</span>
@@ -101,6 +104,12 @@
           >
             {{ field.text }}
           </p>
+          <p
+            v-else-if="field.key === 'medication'"
+            class="changed"
+          >
+            {{ decision === 'none' ? '无出院带药（医生已明确选择）' : '暂未取得可用处方，请在自检区核实' }}
+          </p>
           <Input.TextArea
             v-else
             :value="values[field.key]"
@@ -108,7 +117,7 @@
             :disabled="busy || !draft.can_review"
             :maxlength="20000"
             :auto-size="{ minRows: 2, maxRows: 14 }"
-            :placeholder="field.key === 'medication' ? '核实后填无出院带药，或每行填 药名，剂量及单位，给药途径，频次' : '未提取到明确依据，请核对后补录'"
+            placeholder="未提取到明确依据，请核对后补录"
             @update:value="edit(field.key, $event)"
           />
         </section>
@@ -131,6 +140,116 @@
           class="checks"
         >
           <h3>{{ output ? '已审核' : '审核前核对' }}</h3>
+          <template v-if="draft.verification">
+            <section class="review-item">
+              <strong>出院带药</strong>
+              <template v-if="draft.verification.prescription === 'available'">
+                <p>有效处方已锁定，请核对左侧明细。</p>
+                <Checkbox
+                  :checked="decision === 'verify'"
+                  :disabled="busy || !draft.can_review"
+                  @change="setDecision(decision === 'verify' ? 'pending' : 'verify')"
+                >
+                  已核实药名、剂量及单位、途径和频次
+                </Checkbox>
+              </template>
+              <template v-else-if="draft.verification.prescription === 'empty'">
+                <p class="changed">
+                  未见处方行。尚未取得处方时请保留待核实状态。
+                </p>
+                <Checkbox
+                  :disabled="busy || !draft.can_review"
+                  :checked="decision === 'none'"
+                  @change="setDecision(decision === 'none' ? 'pending' : 'none')"
+                >
+                  经核实，本次无出院带药
+                </Checkbox>
+                <Input.TextArea
+                  v-if="decision === 'none'"
+                  :value="reason"
+                  :disabled="busy"
+                  :maxlength="300"
+                  aria-label="无带药核实依据"
+                  placeholder="填写核实依据，例如所查文书及结论"
+                  @update:value="setReason"
+                />
+              </template>
+              <p
+                v-else
+                class="changed"
+              >
+                处方来源或时间待核实，请重新取材。当前不能确认无带药。
+              </p>
+            </section>
+            <section class="review-item">
+              <strong>出院决定 · 病程线索</strong>
+              <p v-if="!draft.verification.opinions.length">
+                未找到可定位原句，请查阅原始病程。
+              </p>
+              <details
+                v-for="(opinion, i) in draft.verification.opinions"
+                :key="i"
+                :open="i === 0"
+              >
+                <summary>{{ opinion.suggested ? 'AI 提示 · ' : '' }}{{ opinion.title }} {{ opinion.time }}</summary>
+                <p class="text">
+                  {{ opinion.quote }}
+                </p>
+                <p
+                  v-if="opinion.timing !== 'within'"
+                  class="changed"
+                >
+                  {{ opinion.timing === 'late' ? '文书版本晚于取材时间' : '文书版本时点未核实' }}
+                </p>
+              </details>
+              <p>请核实决定人和前提条件。患方申请不能代替上级医师意见。</p>
+            </section>
+            <section
+              v-if="draft.verification.diagnoses.length"
+              class="review-item"
+            >
+              <strong>入院诊断对照</strong>
+              <div
+                v-for="candidate in draft.verification.diagnoses"
+                :key="candidate.title + candidate.document_id"
+              >
+                <span :class="{ changed: candidate.differs }">
+                  {{ candidate.title }} · {{ candidate.differs ? '与生成稿有差异' : '与生成稿一致' }}
+                </span>
+                <p class="text">
+                  {{ candidate.text }}
+                </p>
+                <Button
+                  v-if="draft.can_review && !admissionLocked && !values.admission_dx"
+                  size="small"
+                  :disabled="busy"
+                  @click="edit('admission_dx', candidate.text)"
+                >
+                  采用此来源
+                </Button>
+              </div>
+            </section>
+          </template>
+          <section
+            v-if="checked && !problems.length"
+            ref="taskList"
+            class="review-item"
+          >
+            <strong>请逐项确认 · {{ acknowledged.length }}/{{ Object.keys(checked.tasks).length }}</strong>
+            <div
+              v-for="(text, key) in checked.tasks"
+              :key="key"
+              class="review-task"
+            >
+              <Checkbox
+                :checked="acknowledged.includes(key)"
+                :disabled="busy"
+                @change="toggleTask(key)"
+              >
+                {{ text }}
+              </Checkbox>
+            </div>
+          </section>
           <div class="index">
             <button
               v-for="field in draft.fields"
@@ -144,9 +263,13 @@
               </span>
             </button>
           </div>
-          <p v-if="draft.deadline">按出院后 24 小时计算，原文书完成期限为 {{ draft.deadline }}。</p>
+          <p v-if="draft.deadline">
+            按出院后 24 小时计算，原文书完成期限为 {{ draft.deadline }}。
+          </p>
           <div
             v-if="problems.length"
+            ref="problemList"
+            role="alert"
             class="problem"
           >
             <strong>暂不能导出</strong>
@@ -239,17 +362,27 @@
         class="mq-status mq-status--success"
       >本稿已审核，修改后须重新确认</span>
       <template v-else>
+        <Button
+          v-if="!checked || problems.length"
+          type="primary"
+          :loading="busy"
+          @click="runCheck"
+        >
+          运行自检
+        </Button>
         <Checkbox
+          v-else
           v-model:checked="confirmed"
-          :disabled="busy || problems.length > 0"
+          :disabled="busy || !allChecked"
         >
           我已逐栏核实原始材料、人工修改及全部提示，确认本稿内容
         </Checkbox>
         <span class="spacer" />
         <Button
+          v-if="checked && !problems.length"
           type="primary"
           :loading="busy"
-          :disabled="!confirmed || problems.length > 0"
+          :disabled="!confirmed || !allChecked"
           @click="review"
         >
           审核并准备导出
@@ -272,11 +405,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { Alert, Button, Checkbox, Input, message, Modal, Spin } from 'ant-design-vue'
 import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
 import {
-  downloadReviewed, generateDraft, reviewDraft, type DischargeCase, type DischargeDraft,
+  checkDraft, downloadReviewed, generateDraft, reviewDraft, type CheckRequest, type CheckResult,
+  type DischargeCase, type DischargeDraft,
   type DraftField, type Evidence, type ReviewOutput,
 } from '@/services/discharge-records'
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
@@ -287,6 +421,13 @@ const values = ref<Record<string, string>>({})
 const output = ref<ReviewOutput>()
 const current = ref<DraftField>()
 const confirmed = ref(false)
+const checked = ref<CheckResult>()
+const decision = ref<CheckRequest['medication_decision']>('pending')
+const reason = ref('')
+const acknowledged = ref<string[]>([])
+const taskList = ref<HTMLElement>()
+const problemList = ref<HTMLElement>()
+const admissionLocked = computed(() => draft.value?.fields.find(f => f.key === 'admission_dx')?.locked)
 const busy = ref(false)
 const error = ref('')
 const issues = ref<string[]>([])
@@ -302,10 +443,13 @@ const tabs = computed(() => [
   ...(draft.value?.mode === 'replay' ? [{ key: 'original', label: '原件对照' }] : []),
 ])
 const originals = computed(() => props.documents.filter(d => d.document_type === 'discharge_record' && d.content))
-const problems = computed(() => [
+const problems = computed(() => [...new Set([
   ...(draft.value?.blockers || []), ...issues.value,
   ...(draft.value?.fields.filter(f => !values.value[f.key]?.trim()).map(f => f.title + '未填写') || []),
-])
+])])
+
+const allChecked = computed(() => checked.value && !problems.value.length &&
+  Object.keys(checked.value.tasks).every(k => acknowledged.value.includes(k)))
 
 function sourceText(fact: Evidence) {
   return props.documents.find(d => d.document_type === fact.document_type &&
@@ -326,6 +470,8 @@ function focus(field: DraftField) {
 }
 
 function resetReview() {
+  checked.value = undefined
+  acknowledged.value = []
   confirmed.value = false
   output.value = undefined
   issues.value = []
@@ -334,13 +480,62 @@ function resetReview() {
 
 function edit(key: string, text: string) {
   if (busy.value) return
-  resetReview()
+  setDecision('pending')
   values.value[key] = text
+}
+
+function setDecision(next: CheckRequest['medication_decision']) {
+  if (busy.value || !draft.value?.can_review) return
+  resetReview()
+  decision.value = next
+  reason.value = ''
+  if (draft.value.verification?.prescription === 'empty') {
+    values.value.medication = next === 'none' ? '无出院带药' : ''
+  }
+}
+
+function setReason(value: string) {
+  resetReview()
+  reason.value = value
+}
+
+function toggleTask(key: string) {
+  confirmed.value = false
+  output.value = undefined
+  acknowledged.value = acknowledged.value.includes(key)
+    ? acknowledged.value.filter(item => item !== key)
+    : [...acknowledged.value, key]
+}
+
+function request(): CheckRequest {
+  return { ...props.identity, version: draft.value!.version, values: { ...values.value },
+    medication_decision: decision.value, none_reason: reason.value }
+}
+
+async function runCheck() {
+  if (!draft.value?.can_review || busy.value) return
+  resetReview()
+  view.value = 'check'
+  busy.value = true
+  try {
+    const result = await checkDraft(request(), controller.signal)
+    checked.value = result
+    issues.value = result.issues
+    await nextTick()
+    const target = problems.value.length ? problemList.value : taskList.value
+    target?.scrollIntoView?.({ block: 'nearest' })
+  } catch (e) {
+    error.value = extractApiErrorMessageFromError(e, '自检失败，请重新核实材料')
+  } finally {
+    busy.value = false
+  }
 }
 
 async function generate() {
   if (busy.value) return
   confirmReset.value = false
+  decision.value = 'pending'
+  reason.value = ''
   resetReview()
   busy.value = true
   draft.value = undefined
@@ -358,15 +553,16 @@ async function generate() {
 }
 
 async function review() {
-  if (!draft.value?.can_review || busy.value || problems.value.length || !confirmed.value) return
+  if (!draft.value?.can_review || busy.value || !allChecked.value || !confirmed.value || !checked.value) return
   busy.value = true
-  resetReview()
   view.value = 'check'
   try {
-    const result = await reviewDraft(props.identity, draft.value.version, { ...values.value }, controller.signal)
+    const result = await reviewDraft(request(), checked.value.check_id, [...acknowledged.value], controller.signal)
+    resetReview()
     issues.value = result.issues
     output.value = result.output
   } catch (e) {
+    resetReview()
     error.value = extractApiErrorMessageFromError(e, '审核失败，请核对当前病历')
   } finally {
     busy.value = false
@@ -406,6 +602,9 @@ async function copyText() {
 .review h3 { font-size: 16px; margin: 18px 0 12px; }
 .text { white-space: pre-wrap; margin-bottom: 4px; }
 .changed { color: var(--mq-warning-text); }
+.review-item { padding: 12px 0; border-top: 1px solid var(--mq-border); }
+.review-item p, .review-item textarea, .review-task { margin: 6px 0; }
+.review-item details { margin-top: 6px; }
 .index { margin-bottom: 16px; }
 .index button { width: 100%; border: 0; border-bottom: 1px solid var(--mq-border); background: transparent; min-height: 38px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; color: var(--mq-text-secondary); font-size: 13px; }
 .index button:hover { color: var(--mq-brand-600); background: var(--mq-brand-tint-6); }

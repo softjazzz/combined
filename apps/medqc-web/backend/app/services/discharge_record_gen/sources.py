@@ -1,5 +1,5 @@
 """从当前病历同源读取。原出院文书不参与事实提取、版本或模型输入。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
@@ -19,7 +19,7 @@ admission_dept_name discharge_dept_name leaving_hospital_way death_datetime deat
 patient_status discharge_status discharge_type mr_no inpat_no id_card_no contact_name
 contact_number contact_telephone currentaddress phone mobile""".split()
 DIAGNOSIS = """diagnosis_name diagnosis_code diagnosis_type diagnosis_no diagnosis_main
-diagnosis_id diagnosis_source discharge_condition""".split()
+diagnosis_id diagnosis_source discharge_condition diagnosis_time diagnosis_datetime""".split()
 
 
 @dataclass
@@ -32,6 +32,7 @@ class Material:
     prescriptions: Row
     admission_anchor: str = ""
     binding: str = ""
+    admission_sources: list[Row] = field(default_factory=list)
 
 
 def valid(row: Row) -> bool:
@@ -73,6 +74,10 @@ def load_material(identity: dict[str, str]) -> Material:
             continue
         rows = _read(schema, identity, name, DIAGNOSIS, 1000)
         diagnoses.extend({**row, "table": name} for row in rows)
+    admission_sources = []
+    for name in ("admission_record", "first_course_record"):
+        rows = _read(schema, identity, name + "_diagnosis", [*DIAGNOSIS, "document_id"], 1000)
+        admission_sources.extend({**row, "document_type": name} for row in rows)
     current = load_current_documents(**identity)
     documents = list(current["documents"])
     # 特殊记录并非所有文书目录都会返回，单独查存在性，不读正文。
@@ -83,7 +88,7 @@ def load_material(identity: dict[str, str]) -> Material:
         if columns and not columns.issuperset(identity):
             raise HTTPException(409, "处方表缺少完整病例三键，已停止起草")
     try:
-        prescriptions = load_current_discharge_prescriptions(**identity)
+        prescriptions = load_current_discharge_prescriptions(**identity, for_draft=True)
     except HTTPException as exc:
         if exc.status_code != 503:
             raise
@@ -92,4 +97,5 @@ def load_material(identity: dict[str, str]) -> Material:
         identity, next(iter(registration), {}), next(iter(frontpage), {}), diagnoses,
         documents, prescriptions, (current.get("current_record") or {}).get("admission_time", ""),
         case_material_snapshot.source_binding(tuple(identity[k] for k in ("institute_id", "patient_id", "visit_id"))),
+        admission_sources,
     )
