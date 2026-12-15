@@ -122,6 +122,11 @@ def _client(model: QwenModel):
     return SichuanQCLLMClient(config)
 
 
+_ABNORMAL_LAB_RE = re.compile(
+    r"↑|↓|异常|阳性|危急|偏高|偏低|增高|降低|[+-]{2,}|(?<![A-Za-z])(?:H|L|HH|LL)(?![A-Za-z])"
+)
+
+
 def _trim_text_with_turns(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
@@ -139,28 +144,54 @@ def _trim_text_with_turns(text: str, max_chars: int) -> str:
     return joined
 
 
+def _dedupe_labs_keep_latest_and_abnormal(entries: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
+    """按检验项目倒序保最新，永久保留所有含异常标志（含 H/L/HH/LL）与末期 4 天的结果，仅去重早期正常重复值。"""
+    seen_normal_keys: set[str] = set()
+    kept_rev: list[dict[str, Any]] = []
+    for item in reversed(entries):
+        if item["doc_type"] != "labtest_item_report":
+            kept_rev.append(item)
+            continue
+        text = item["text"]
+        day = item["day"]
+        is_abnormal = bool(_ABNORMAL_LAB_RE.search(text))
+        is_tail = day >= tail_start
+        head_key = text.split()[0][:16] if text.split() else text[:16]
+        if is_abnormal or is_tail or day <= 1:
+            seen_normal_keys.add(head_key)
+            kept_rev.append(item)
+            continue
+        if head_key in seen_normal_keys:
+            continue
+        seen_normal_keys.add(head_key)
+        kept_rev.append({**item, "text": text[:160] + ("…" if len(text) > 160 else "")})
+    kept_rev.reverse()
+    return kept_rev
+
+
 def _compact_long_records(
     entries: list[dict[str, Any]],
     last_day: int,
 ) -> list[dict[str, Any]]:
-    """超长病程多级预算控制：确保 30 天级长病历稳定落在提示词上限内，同时保全入院、专项事件与末期核心信息。"""
-    total_chars = sum(len(item["text"]) for item in entries)
-    if total_chars <= MAX_MATERIAL_CHARS:
+    """超长病程分级预算控制：优先压非末期长文书，保底保全 D1、必录专项事件、最新及异常检验与末期 4 天。"""
+    if sum(len(item["text"]) for item in entries) <= MAX_MATERIAL_CHARS:
         return entries
 
-    # 第一级：保留 D1、必录专项事件与末期 4 天全文；过滤中期正常检验，并对中期查房/病程去重压缩。
+    tail_start = max(1, last_day - 3)
+
+    # 第一级：保留 D1、必录专项事件与末期 4 天全文；仅过滤中期正常常规检验，并对中期查房/病程去重压缩。
     seen_sentences: set[str] = set()
     compacted: list[dict[str, Any]] = []
     for item in entries:
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
-        if day <= 1 or day >= max(1, last_day - 3) or kind in EVENTS or kind in {"admission_record", "first_course_record"}:
+        if day <= 1 or day >= tail_start or kind in EVENTS or kind in {"admission_record", "first_course_record"}:
             compacted.append(item)
             continue
 
         if kind == "labtest_item_report":
-            if not _KEY_LAB_RE.search(text) and _NORMAL_LAB_RE.search(text):
+            if not _ABNORMAL_LAB_RE.search(text) and not _KEY_LAB_RE.search(text) and _NORMAL_LAB_RE.search(text):
                 continue
             compacted.append(item)
             continue
@@ -188,24 +219,14 @@ def _compact_long_records(
     if sum(len(item["text"]) for item in compacted) <= MAX_MATERIAL_CHARS:
         return compacted
 
-    # 第二级：检验项目去重压缩（非 D1/末期 2 天的常规检验优先保留首次/末次与异常项），并对长文书按转折句精简。
-    lab_seen: set[tuple[str, str]] = set()
+    # 第二级：先压缩非末期 4 天的长文书（查房/病程/会诊/阶段小结/检查/长转科段），压缩后先重算预算，不提前碰末期检验。
     stage2: list[dict[str, Any]] = []
     for item in compacted:
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
-        is_tail = day >= max(1, last_day - 1)
-        if kind == "labtest_item_report":
-            if not is_tail and day > 1 and _NORMAL_LAB_RE.search(text):
-                continue
-            head_key = (text.split()[0][:12] if text.split() else text[:12], "tail" if is_tail else ("d1" if day <= 1 else "mid"))
-            if head_key in lab_seen and not re.search(r"危急|↑|↓|异常|阳性|偏高|偏低|增高|降低", text):
-                continue
-            lab_seen.add(head_key)
-            stage2.append({**item, "text": text[:160] + ("…" if len(text) > 160 else "")})
-            continue
-        if kind in {"transfer_in_record", "transfer_out_record"}:
+        is_tail = day >= tail_start
+        if kind in {"transfer_in_record", "transfer_out_record"} and not is_tail:
             stage2.append({**item, "text": _trim_text_with_turns(text, 520)})
             continue
         if kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"} and not is_tail:
@@ -219,27 +240,44 @@ def _compact_long_records(
     if sum(len(item["text"]) for item in stage2) <= MAX_MATERIAL_CHARS:
         return stage2
 
-    # 第三级：硬预算按优先级保留（优先保 D1 入院/首程、所有专项事件、末期 2 天，按需裁剪中期检验与中期常规查房）。
-    def _priority(item: dict[str, Any]) -> tuple[int, int]:
+    # 第二级 B：若非末期长文书压缩后仍超预算，对早期重复正常检验倒序去重，永久保护最新值、所有异常检验与末期 4 天。
+    stage2 = _dedupe_labs_keep_latest_and_abnormal(stage2, tail_start)
+    if sum(len(item["text"]) for item in stage2) <= MAX_MATERIAL_CHARS:
+        return stage2
+
+    # 第三级：硬预算按优先级保留（优先保专项事件、D1 入院/首程、末期 4 天异常与最新检验及末期文书）。
+    latest_lab_idx: dict[str, int] = {}
+    for idx, item in enumerate(stage2):
+        if item["doc_type"] == "labtest_item_report":
+            head_key = item["text"].split()[0][:16] if item["text"].split() else item["text"][:16]
+            latest_lab_idx[head_key] = idx
+    latest_lab_indices = set(latest_lab_idx.values())
+
+    def _priority(idx: int, item: dict[str, Any]) -> tuple[int, int]:
         day = item["day"]
         kind = item["doc_type"]
         if kind in EVENTS:
             return (0, day)
         if kind in {"admission_record", "first_course_record"}:
             return (1, day)
-        if day >= max(1, last_day - 1) and kind != "labtest_item_report":
+        if kind == "labtest_item_report":
+            is_abnormal = bool(_ABNORMAL_LAB_RE.search(item["text"]))
+            is_latest = idx in latest_lab_indices
+            if is_latest and is_abnormal:
+                return (1, -day)
+            if is_abnormal or (is_latest and day >= tail_start):
+                return (2, -day)
+            return (5 if day >= tail_start else 6, -day)
+        if day >= tail_start:
             return (2, -day)
         if kind in {"exam_item_report", "exam_master", "consultation_record", "summary_record", "postsurg_firstcourse_record"}:
             return (3, day)
         if kind in {"senior_course_record", "daily_course_record"}:
             return (4, -day)
-        if kind == "labtest_item_report":
-            is_abnormal = bool(re.search(r"危急|↑|↓|异常|阳性|偏高|偏低|增高|降低", item["text"]))
-            return (5 if is_abnormal else 6, -day)
         return (5, day)
 
     indexed = list(enumerate(stage2))
-    indexed.sort(key=lambda pair: _priority(pair[1]))
+    indexed.sort(key=lambda pair: _priority(pair[0], pair[1]))
     budget = MAX_MATERIAL_CHARS
     kept_indices: set[int] = set()
     adjusted: dict[int, dict[str, Any]] = {}
@@ -249,7 +287,7 @@ def _compact_long_records(
             kept_indices.add(idx)
             adjusted[idx] = item
             budget -= len(text)
-        elif budget >= 120 and _priority(item)[0] <= 2:
+        elif budget >= 120 and _priority(idx, item)[0] <= 2:
             clipped = _trim_text_with_turns(text, budget)
             kept_indices.add(idx)
             adjusted[idx] = {**item, "text": clipped}

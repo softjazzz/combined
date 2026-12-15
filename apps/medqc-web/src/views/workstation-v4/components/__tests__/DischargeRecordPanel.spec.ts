@@ -339,16 +339,17 @@ describe('标准出院记录', () => {
       { documentId: 'doc-crit-1', documentType: 'progress_note' },
     ])
 
-    // 先做一次人工补充（末尾无标点），验证时间线立即转待复检且一键补入另起一段、首分句含单一日期与事件类别
+    // 直接点击缺失手术的「一键补入诊疗经过」：自动补句号另起一段，并立即转待复检、隐藏旧结论补入按钮
     const courseInput = wrapper.get('[aria-label="诊疗经过"]')
-    await courseInput.setValue('2026-03-01入院后抗感染治疗')
-    expect(card.find('[data-testid="event-timeline-stale-badge"]').exists()).toBe(true)
-    expect(card.find('[data-testid="event-timeline-item-covered"]').exists()).toBe(false)
-    await card.get('[data-event-key="evt-surgery"] [data-testid="event-append-course-btn"]').trigger('click')
+    await card.get('[data-testid="event-timeline-item-missing"] [data-testid="event-append-course-btn"]').trigger('click')
     const updatedCourse = (courseInput.element as HTMLTextAreaElement).value
     expect(updatedCourse).toBe(
-      '2026-03-01入院后抗感染治疗。\n2026-03-04（住院第4天）手术，全麻下行腹腔镜胆囊切除术，术程顺利',
+      '入院后予抗感染及对症支持治疗。\n2026-03-04（住院第4天）手术，全麻下行腹腔镜胆囊切除术，术程顺利',
     )
+    expect(card.find('[data-testid="event-timeline-stale-badge"]').exists()).toBe(true)
+    expect(card.find('[data-testid="event-timeline-item-covered"]').exists()).toBe(false)
+    expect(card.find('[data-testid="event-append-course-btn"]').exists()).toBe(false)
+    expect(card.findAll('[data-testid="event-locate-btn"]').length).toBeGreaterThan(0)
 
     // 复检返回最新 event_timeline，状态更新为 covered
     await wrapper.get('.review-item input[type=checkbox]').setValue(true)
@@ -425,9 +426,30 @@ describe('标准出院记录', () => {
     await wrapper.get('.empty button').trigger('click')
     await flushPromises()
 
-    const buttons = wrapper.findAll('[data-testid="event-append-course-btn"]')
-    await buttons[0].trigger('click')
-    await buttons[1].trigger('click')
+    // 补入第 1 条后进入待复检且隐藏旧补入按钮，复检确认第 2 条仍缺失后再补入第 2 条
+    await wrapper.get('[data-event-key="evt-surg-semi"] [data-testid="event-append-course-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="event-append-course-btn"]').exists()).toBe(false)
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: ['诊疗经过未检出病理记录'],
+      tasks: {},
+      check_id: 'c-semi-1',
+      event_timeline: [
+        {
+          event_key: 'evt-surg-semi', event: '手术', day: 3, date: '2026-08-03', time: '2026-08-03 10:00',
+          title: '手术记录', document_id: 'doc-surg-semi', document_type: 'operation_record',
+          quote: '麻醉满意；行腹腔镜手术', status: 'covered', note: '已覆盖',
+        },
+        {
+          event_key: 'evt-path-cross-date', event: '病理', day: 5, date: '2026-08-05', time: '2026-08-05 15:00',
+          title: '病理报告', document_id: 'doc-path-1', document_type: 'pathology_report',
+          quote: '2026-08-03送检阑尾标本，病理诊断急性化脓性阑尾炎。', status: 'missing', note: '未检出病理记录',
+        },
+      ],
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-event-key="evt-path-cross-date"] [data-testid="event-append-course-btn"]').trigger('click')
     const finalCourse = (wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value
     expect(finalCourse).toBe(
       '2026-08-01入院后抗感染治疗。\n' +
@@ -793,5 +815,59 @@ describe('标准出院记录', () => {
     expect(partialBadge.text()).toContain('放行 1')
     expect(partialBadge.text()).toContain('拦截 1')
     partialWrapper.unmount()
+
+    // 4. 四轮 P2：有医嘱候选但模型未成文（advice 为空）时，侧栏显示警告色“待补录”而非绿色“已准入”；
+    // 且手动编辑诊疗经过进入待复检时隐藏一键补入按钮，仅保留定位原文
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-r4-p2', blockers: [], warnings: [],
+      generation: {
+        model: 'qwen3.8-flash', selected: 0, rewritten: 0, rejected: 0,
+        local_sections: ['出院带药'], elapsed_ms: 500, pipeline: 'flash_c', advice_blocked: false,
+      },
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: true,
+          candidate_count: 1,
+          reason: '末期检出 1 条院外医嘱线索，模型未生成出院医嘱，请对照原句补录',
+          candidates: [
+            {
+              document_id: 'doc-round-1', document_type: 'senior_course_record',
+              title: '查房记录', time: '2026-03-06 10:00', quote: '出院后1周门诊复查。', event: '',
+            },
+          ],
+          verified_items: [],
+          unverified_items: [],
+        },
+        event_timeline: [
+          {
+            event_key: 'evt-surg-r4', event: '手术', day: 3, date: '2026-03-03', time: '2026-03-03 10:00',
+            title: '手术记录', document_id: 'doc-surg-r4', document_type: 'surgery_record',
+            quote: '手术名称：合成手术。', status: 'missing', note: '未检出手术记录',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '入院后对症治疗。', locked: false, evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const emptyAdviceWrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await emptyAdviceWrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    const emptyBadge = emptyAdviceWrapper.get('[data-testid="advice-admission-badge"]')
+    expect(emptyBadge.classes()).toContain('mq-status--warning')
+    expect(emptyBadge.classes()).not.toContain('mq-status--success')
+    expect(emptyBadge.text()).toContain('待补录')
+
+    // 手动编辑诊疗经过后，待复检状态仅保留定位原文，禁用旧 missing 的一键补入按钮
+    expect(emptyAdviceWrapper.find('[data-testid="event-append-course-btn"]').exists()).toBe(true)
+    await emptyAdviceWrapper.get('[aria-label="诊疗经过"]').setValue('住院第3天已行合成手术。')
+    expect(emptyAdviceWrapper.find('[data-testid="event-timeline-stale-badge"]').exists()).toBe(true)
+    expect(emptyAdviceWrapper.find('[data-testid="event-append-course-btn"]').exists()).toBe(false)
+    expect(emptyAdviceWrapper.find('[data-testid="event-locate-btn"]').exists()).toBe(true)
+    emptyAdviceWrapper.unmount()
   })
 })

@@ -13,10 +13,16 @@ EVENTS = {
     "transfer_in_record": "转入", "transfer_out_record": "转出",
     "crisis_value_record": "危急值", "pathology_exam_report": "病理",
 }
-_EVENT_PRIMARY_PATTERNS = {
-    "手术": re.compile(r"手术|术式|术中|切除术|成形术|固定术|植入术|修补术|重建术|置换术|吻合术|造瘘术|取石术|引流术|清创术|活检术|穿刺术|置管术|行[^，。；\n]{1,18}术"),
+EVENT_PATTERNS = {
+    "手术": re.compile(
+        r"手术|术式|术后|术中|切除术|成形术|固定术|植入术|修补术|重建术|置换术|"
+        r"吻合术|造瘘术|取石术|引流术|清创术|活检术|穿刺术|置管术|行[^，。；\n]{1,18}术"
+    ),
     "抢救": re.compile(r"抢救|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助"),
-    "输血": re.compile(r"输血|输注.{0,12}(?:血浆|红细胞|血小板|冷沉淀|全血)|输.{0,6}(?:悬浮)?红细胞|输.{0,6}(?:新鲜冰冻)?血浆"),
+    "输血": re.compile(
+        r"输血|输注.{0,12}(?:血浆|红细胞|血小板|冷沉淀|全血)|"
+        r"输.{0,6}(?:悬浮)?红细胞|输.{0,6}(?:新鲜冰冻)?血浆"
+    ),
     "转入": re.compile(r"转入|转至|转往|转科|转我科|转来|转回"),
     "转出": re.compile(r"转出|转至|转往|转科|转入他科|转ICU|转重症", re.I),
     "危急值": re.compile(r"危急值|危急报告"),
@@ -253,7 +259,7 @@ def collect(material, admitted, discharged, warnings, review):
         event = EVENTS.get(kind, "")
         found_event = False
         fallback_event_quote = ""
-        event_primary_re = _EVENT_PRIMARY_PATTERNS.get(event) if event else None
+        event_primary_re = EVENT_PATTERNS.get(event) if event else None
         for part in re.split(r"(?<=[。！？])|[\r\n]+", doc["content"]):
             quote = part.strip()
             if not (4 <= len(quote) <= 260) or PLACEHOLDER.search(quote) or TARGET.search(quote):
@@ -300,15 +306,11 @@ def collect(material, admitted, discharged, warnings, review):
                               title=doc["title"], document_id=doc["document_id"],
                               document_type=kind))
         if event and not found_event and fallback_event_quote:
-            tagged_quote = (
-                fallback_event_quote
-                if event_primary_re and event_primary_re.search(fallback_event_quote)
-                else f"{event}记录：{fallback_event_quote}"
-            )
-            key = ("course", tagged_quote, str(when))
+            # 严禁向 quote 拼接系统标签（如“转出记录：”），保留真实原文片段供时间线诚实核对与前端回查。
+            key = ("course", fallback_event_quote, str(when))
             if key not in seen:
                 seen.add(key)
-                facts.append(dict(section="course", quote=tagged_quote, time=str(when), event=event,
+                facts.append(dict(section="course", quote=fallback_event_quote, time=str(when), event=event,
                                   title=doc["title"], document_id=doc["document_id"],
                                   document_type=kind))
                 found_event = True

@@ -452,7 +452,7 @@
                     定位原文
                   </Button>
                   <Button
-                    v-if="(item.status === 'missing' || item.status === 'conflict') && canEditCourse"
+                    v-if="!courseTimelineStale && (item.status === 'missing' || item.status === 'conflict') && canEditCourse"
                     size="small"
                     type="primary"
                     ghost
@@ -873,6 +873,10 @@ const adviceAdmissionBadge = computed(() => {
       label: `候选 ${candidateCount} 条 · 放行 ${verifiedCount} · 拦截 ${unverifiedCount}`,
       allBlocked: false,
     }
+  }
+  const draftAdviceText = draft.value?.fields.find(f => f.key === 'advice')?.text?.trim() || ''
+  if (!draftAdviceText) {
+    return { cls: 'mq-status--warning', label: `候选 ${candidateCount} 条 · 待补录`, allBlocked: false }
   }
   return { cls: 'mq-status--success', label: `已准入 · ${candidateCount} 条线索`, allBlocked: false }
 })

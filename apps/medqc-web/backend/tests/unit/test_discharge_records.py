@@ -1063,7 +1063,7 @@ def test_advice_admission_filters_negated_and_verifies_items(case, monkeypatch):
     mixed_advice = next(f for f in mixed["fields"] if f["key"] == "advice")["text"]
     assert "1周门诊复查" in mixed_advice and "低盐低脂" not in mixed_advice
     assert mixed["generation"]["rejected"] == 1
-    assert mixed["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unsupported"
+    assert mixed["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unverified_rewrite"
 
     # 4. 预检阶段：直接提交篡改后的“出院后3个月复查。”不能零提示通过，必须产生定向核对任务；
     # 同时不永久阻断医生基于真实病历人工核实并确认后的审核能力。
@@ -1274,7 +1274,7 @@ def test_round2_advice_unit_binding_clause_actions_and_decimal_protection(case):
     )
     assert values(assembled_cross)["advice"] == ""
     assert assembled_cross["generation"]["advice_blocked"] is True
-    assert assembled_cross["verification"]["advice_admission"]["unverified_items"][0]["status"] == "combination_conflict"
+    assert assembled_cross["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unverified_rewrite"
     # 直接将错配医嘱送入 preflight 也必须生成定向核对任务
     pf_cross = preflight(
         draft_multi,
@@ -1299,17 +1299,17 @@ def test_round2_advice_unit_binding_clause_actions_and_decimal_protection(case):
     draft_single = prepare(case)
     base_single = values(draft_single.render())
 
-    # 2a. 合法复查后夹带“立即停用所有药物” -> 停药指令绝不进入正文，且直接 preflight 必生任务
+    # 2a. 合法复查后夹带“立即停用所有药物” -> 禁止拆逗号放行半句，整条拦截且直接 preflight 必生任务
     assembled_stop = qwen._assemble_flash_c(
         draft_single,
         {**base_single, "advice": "出院后1周门诊复查，立即停用所有药物。"},
         "qwen3.8-flash",
         1,
     )
-    assert "停用" not in values(assembled_stop)["advice"]
-    assert "1周门诊复查" in values(assembled_stop)["advice"]
+    assert values(assembled_stop)["advice"] == ""
+    assert assembled_stop["generation"]["advice_blocked"] is True
     assert assembled_stop["generation"]["rejected"] == 1
-    assert assembled_stop["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unsupported_action"
+    assert assembled_stop["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unverified_rewrite"
     pf_stop = preflight(
         draft_single,
         api.Check(
@@ -1408,7 +1408,8 @@ def test_real_sample_stress_regressions(case, monkeypatch):
     cands = rendered["verification"]["advice_admission"]["candidates"]
     assert verify_advice_items("出院后，1周门诊复查，继续规律服药。", cands)["unverified_items"] == []
     stop_res = verify_advice_items("出院后1周门诊复查，立即停用所有药物。", cands)
-    assert any(u["status"] == "unsupported_action" and "停用" in u["text"] for u in stop_res["unverified_items"])
+    assert stop_res["verified_items"] == []
+    assert any(u["status"] == "unverified_rewrite" and "停用" in u["text"] for u in stop_res["unverified_items"])
     base_vals = values(rendered)
     pf_stop = preflight(
         draft,
@@ -1440,3 +1441,74 @@ def test_real_sample_stress_regressions(case, monkeypatch):
     assert len(heavy_prompt) <= qwen.MAX_PROMPT_CHARS
     assert "D1" in heavy_payload["病历材料"]
     assert "手术" in heavy_payload["病历材料"].get("D3", {})
+
+
+def test_round4_advice_event_transfer_and_latest_lab_contracts(case):
+    """四轮专项回归：药物替换/方向反转/条件剥离/否定分句、事件同句跨处置跨日隔离、转出不伪造标签、压缩保留末次 H 检验。"""
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.verification import preflight
+
+    # 1. 医嘱严格单条原句对齐：药物对象替换、加减量反转、条件剥离、跨条错配、否定分句均整条拦截
+    for original, generated in (
+        ("出院后继续口服合成药。", "出院后口服另一合成药。"),
+        ("出院后合成药减量。", "出院后合成药加量。"),
+        ("出院后如出现异常反应，立即停用合成药。", "若出现严重过敏，立即停用合成药。"),
+        ("出院后1周复查血常规。出院后3个月复查肝功能。", "出院后3个月，复查血常规。"),
+        ("出院后无需复查肝功能，1周门诊复诊。", "出院后1周复查肝功能。"),
+    ):
+        case.documents[3]["content"] = "病情好转，同意出院。" + original
+        d = prepare(case)
+        v = values(d.render())
+        assembled = qwen._assemble_flash_c(d, {**v, "advice": generated}, "qwen3.8-flash", 1)
+        assert values(assembled)["advice"] == "", f"unsafe advice retained for {original} -> {generated}"
+        assert assembled["generation"]["advice_blocked"] is True
+
+    # 有候选但模型未成文：不得写“核验通过”，preflight 必阻断
+    case.documents[3]["content"] = "病情好转，同意出院。出院后1周门诊复查。"
+    d_empty = prepare(case)
+    v_empty = values(d_empty.render())
+    assembled_empty = qwen._assemble_flash_c(d_empty, {**v_empty, "advice": ""}, "qwen3.8-flash", 1)
+    assert "核验通过" not in assembled_empty["verification"]["advice_admission"]["reason"]
+    assert "未生成" in assembled_empty["verification"]["advice_admission"]["reason"]
+    pf_empty = preflight(
+        d_empty,
+        api.Check(**KEY, version=d_empty.meta["version"], values=values(assembled_empty), medication_decision="verify"),
+        "doctor",
+    )
+    assert pf_empty["issues"]
+
+    # 2. 专项事件分句局部绑定与白名单执行态
+    d_ev = prepare(case)
+    v_ev = values(d_ev.render())
+    for course_text, expected_statuses in (
+        ("住院第3天手术，因发热取消，已予退热。", {"conflict", "ambiguous", "missing"}),
+        ("住院第3天签署手术知情同意书。", {"ambiguous", "missing"}),
+        ("住院第2天未行手术，住院第3天已行手术。", {"covered"}),
+        ("住院第3天手术顺利，取消输血。", {"covered"}),
+        ("住院第3天已行手术。", {"covered"}),
+    ):
+        pf_ev = preflight(
+            d_ev,
+            api.Check(**KEY, version=d_ev.meta["version"], values={**v_ev, "course": course_text},
+                      medication_decision="verify"),
+            "doctor",
+        )
+        assert pf_ev["event_timeline"][0]["status"] in expected_statuses, course_text
+
+    # 3. 转出记录仅含诊断时，不得伪造“转出记录：”前缀，也不得判 covered
+    raw_tx = "诊断：合成疾病。"
+    case.documents.append(doc("transfer_out_record", 4, raw_tx))
+    d_tx = prepare(case)
+    tx_items = [e for e in d_tx.render()["verification"]["event_timeline"] if e["event"] == "转出"]
+    assert len(tx_items) == 1
+    assert tx_items[0]["quote"] in raw_tx
+    assert tx_items[0]["status"] != "covered"
+
+    # 4. 超长压缩：先压非末期长文书，绝不丢弃末日最新异常检验（9.0 H）
+    rows = [
+        {"day": 2, "doc_type": "consultation_record", "text": "合成材料" * 8100},
+        {"day": 29, "doc_type": "labtest_item_report", "text": "合成检验 2.0 N"},
+        {"day": 30, "doc_type": "labtest_item_report", "text": "合成检验 9.0 H"},
+    ]
+    compacted = qwen._compact_long_records(rows, 30)
+    assert any(r["day"] == 30 and "9.0 H" in r["text"] for r in compacted)
