@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   acknowledgeMdtAlert,
   archiveMdt,
+  exportMdt,
   getMdtComparison,
   getMdtDraft,
   getMdtEvidence,
@@ -13,6 +14,7 @@ import {
   type MdtDraft,
 } from '@/services/mdt-material-service'
 import { setClinicalSourceMode, resetClinicalSourceMode } from '@/utils/clinical-source'
+import { downloadFile } from '@/utils/file-processor'
 import MdtMaterialView from '../../MdtMaterialView.vue'
 import MdtMaterialBody from '../MdtMaterialBody.vue'
 
@@ -22,6 +24,7 @@ vi.mock('@/services/mdt-material-service', () => ({
   acknowledgeMdtAlert: vi.fn(),
   reviewMdt: vi.fn(),
   archiveMdt: vi.fn(),
+  exportMdt: vi.fn(),
   getMdtEvidence: vi.fn(),
   getMdtComparison: vi.fn(),
   MdtPrepareError: class extends Error {
@@ -33,6 +36,7 @@ vi.mock('@/services/mdt-material-service', () => ({
     }
   },
 }))
+vi.mock('@/utils/file-processor', () => ({ downloadFile: vi.fn() }))
 const caseRef = { institute_id: 'SYN-I01', patient_id: 'SYN-P01', visit_id: 'SYN-V01' }
 const materialId = 'M1'
 const time = '2026-08-06T14:00:00+08:00'
@@ -139,6 +143,7 @@ beforeEach(() => {
   vi.resetAllMocks()
 })
 afterEach(() => {
+  vi.unstubAllGlobals()
   document.body.replaceChildren()
   resetClinicalSourceMode()
 })
@@ -274,11 +279,14 @@ describe('MDT 医生审核', () => {
     }
     vi.mocked(reviewMdt).mockResolvedValueOnce(pending)
     await action(w, '提交初审').trigger('click')
+    expect(w.get('[role="dialog"]').text()).toContain('以原始病历为准')
     await action(w, '确认签署').trigger('click')
     await flushPromises()
     expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
     expect(w.text()).not.toContain('修改此句')
     expect(action(w, '主任复签').element.disabled).toBe(true)
+    for (const label of ['Word', 'PDF', '复制纯文本'])
+      expect(action(w, label).element.disabled).toBe(true)
     w.unmount()
     const director = await show({
       ...pending,
@@ -290,13 +298,14 @@ describe('MDT 医生审核', () => {
       pending_director: false,
       status: 'reviewed',
       reviewed_at: time,
-      permissions: { ...pending.permissions, can_archive: true },
+      permissions: { ...pending.permissions, can_archive: true, can_export: true },
     }
     vi.mocked(reviewMdt).mockResolvedValueOnce(reviewed)
     await action(director, '主任复签').trigger('click')
     await action(director, '确认签署').trigger('click')
     await flushPromises()
     expect(reviewMdt).toHaveBeenLastCalledWith(caseRef, materialId, 5)
+    expect(action(director, '复制纯文本').element.disabled).toBe(false)
     vi.mocked(archiveMdt).mockResolvedValueOnce({ ...reviewed, revision: 7, status: 'archived' })
     await action(director, '归档材料').trigger('click')
     await action(director, '确认归档').trigger('click')
@@ -372,5 +381,156 @@ describe('MDT 医生审核', () => {
     await action(closed, '返回速读').trigger('click')
     expect(closed.emitted('back')).toHaveLength(1)
     closed.unmount()
+  })
+})
+
+function reviewed(): MdtDraft {
+  const d = sample()
+  return {
+    ...d,
+    status: 'reviewed',
+    scene: 'remote',
+    reviewed_at: time,
+    review_declaration: 'AI 辅助生成，以原始病历为准，已由主治医师审核。',
+    permissions: { ...d.permissions, can_edit: false, can_archive: true, can_export: true },
+    stats_json: { ...d.stats_json, pending_count: 0, unread_alerts: 0 },
+  }
+}
+
+function deferredExport() {
+  let resolve!: (value: string | Blob) => void
+  vi.mocked(exportMdt).mockReturnValueOnce(
+    new Promise((done) => {
+      resolve = done
+    }),
+  )
+  return resolve
+}
+
+describe('MDT 审核版本导出', () => {
+  const writeText = vi.fn()
+  beforeEach(() => {
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+  })
+
+  it.each([undefined, false])('未取得明确导出权（%s）禁用三种操作', async (can_export) => {
+    const d = reviewed()
+    d.permissions.can_export = can_export
+    const w = await show(d)
+    expect(w.text()).toContain('无导出权限')
+    for (const label of ['Word', 'PDF', '复制纯文本'])
+      expect(action(w, label).element.disabled).toBe(true)
+    w.unmount()
+  })
+
+  it('只传审核版、格式和附录选择，纯文本仅复制服务端返回值', async () => {
+    const d = reviewed()
+    const w = await show(d)
+    expect(w.text()).toContain(d.review_declaration)
+    expect(w.text()).not.toContain('本阶段暂不开放')
+    expect(w.text()).toContain('仅限本次会诊讨论')
+    expect(w.text()).toContain('远程')
+    expect(w.find('select').exists()).toBe(false)
+    const appendix = w.get<HTMLInputElement>('input[type="checkbox"]')
+    expect(appendix.element.checked).toBe(false)
+    const doc = new Blob(['DOCX'])
+    vi.mocked(exportMdt).mockResolvedValueOnce(doc)
+    await action(w, 'Word').trigger('click')
+    await flushPromises()
+    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 3, 'docx', false)
+    expect(downloadFile).toHaveBeenLastCalledWith(doc, 'MDT讨论材料.docx')
+    await appendix.setValue(true)
+    expect(w.text()).toContain('未采纳')
+    expect(w.text()).toContain('用药风险')
+    const pdf = new Blob(['PDF'])
+    vi.mocked(exportMdt).mockResolvedValueOnce(pdf)
+    await action(w, 'PDF').trigger('click')
+    await flushPromises()
+    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 3, 'pdf', true)
+    expect(downloadFile).toHaveBeenLastCalledWith(pdf, 'MDT讨论材料.pdf')
+    vi.mocked(exportMdt).mockResolvedValueOnce('服务端脱敏正文')
+    await action(w, '复制纯文本').trigger('click')
+    await flushPromises()
+    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 3, 'text', true)
+    expect(writeText).toHaveBeenCalledWith('服务端脱敏正文')
+    expect(w.text()).toContain('已复制')
+    expect(w.text()).not.toContain('服务端脱敏正文')
+    await appendix.setValue(false)
+    expect(w.text()).not.toContain('已复制')
+    w.unmount()
+  })
+
+  it('冲突时禁用全部导出，重新加载后仅提交新修订号', async () => {
+    const w = await show(reviewed())
+    vi.mocked(exportMdt).mockRejectedValueOnce(new MdtPrepareError('内部消息', 409))
+    await action(w, 'Word').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('版本冲突')
+    expect(action(w, 'PDF').element.disabled).toBe(true)
+    expect(downloadFile).not.toHaveBeenCalled()
+    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...reviewed(), revision: 4 })
+    await action(w, '重新加载').trigger('click')
+    await flushPromises()
+    vi.mocked(exportMdt).mockResolvedValueOnce('新版本')
+    await action(w, '复制纯文本').trigger('click')
+    await flushPromises()
+    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 4, 'text', false)
+    expect(writeText).toHaveBeenCalledWith('新版本')
+    w.unmount()
+  })
+
+  it('生成失败和剪贴板失败可重试，拒绝后清空正文，不显示内部错误', async () => {
+    const w = await show(reviewed())
+    vi.mocked(exportMdt)
+      .mockRejectedValueOnce(new MdtPrepareError('内部详情', 500))
+      .mockResolvedValueOnce('仅供复制')
+      .mockRejectedValueOnce(new MdtPrepareError('内部详情', 403))
+    await action(w, 'PDF').trigger('click')
+    await flushPromises()
+    expect(downloadFile).not.toHaveBeenCalled()
+    expect(w.text()).toContain('导出失败')
+    writeText.mockRejectedValueOnce(new Error('内部详情'))
+    await action(w, '复制纯文本').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('复制失败')
+    expect(w.text()).not.toMatch(/内部详情|已复制/)
+    await action(w, 'Word').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('无权访问此材料')
+    expect(w.text()).not.toMatch(/心肾功能评估|内部详情/)
+    expect(downloadFile).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it.each(['病例', '临床来源', '归档', '撤权', '卸载'])('%s变化后禁止迟到的导出结果落地', async (change) => {
+    const w = await show(reviewed())
+    const finish = deferredExport()
+    await w.get('input[type="checkbox"]').setValue(true)
+    const text = change === '病例' || change === '归档'
+    await action(w, text ? '复制纯文本' : 'PDF').trigger('click')
+    expect(action(w, 'Word').element.disabled).toBe(true)
+    await action(w, 'Word').trigger('click')
+    expect(exportMdt).toHaveBeenCalledTimes(1)
+    if (change === '病例') {
+      vi.mocked(getMdtDraft).mockResolvedValueOnce(reviewed())
+      await w.setProps({ caseRef: { ...caseRef, patient_id: 'SYN-P02' } })
+      await flushPromises()
+      expect(w.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(false)
+    } else if (change === '临床来源') {
+      setClinicalSourceMode('legacy_compat', 'legacy_pg')
+    } else if (change === '归档') {
+      vi.mocked(archiveMdt).mockResolvedValueOnce({ ...reviewed(), status: 'archived' })
+      await action(w, '归档材料').trigger('click')
+      await action(w, '确认归档').trigger('click')
+    } else if (change === '撤权') {
+      vi.mocked(getMdtComparison).mockRejectedValueOnce(new MdtPrepareError('内部详情', 403))
+      await action(w, '实际会诊意见').trigger('click')
+    } else w.unmount()
+    await flushPromises()
+    finish(text ? '迟到文本' : new Blob(['迟到文件']))
+    await flushPromises()
+    expect(writeText).not.toHaveBeenCalled()
+    expect(downloadFile).not.toHaveBeenCalled()
+    if (change !== '卸载') w.unmount()
   })
 })

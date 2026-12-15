@@ -82,15 +82,6 @@ defineExpose({ focusQueue })
       <p v-if="draft.pending_director">
         首签后正文已锁定，须由另一位获授权科主任复签。
       </p>
-      <p v-if="draft.status === 'draft'">
-        审核通过前禁止复制与导出。
-      </p>
-      <p v-else-if="draft.status === 'archived'">
-        已归档，禁止复制与导出。
-      </p>
-      <p v-else>
-        本阶段暂不开放复制与导出。
-      </p>
     </section>
     <section
       v-if="items.length"

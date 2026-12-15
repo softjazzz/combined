@@ -1,4 +1,4 @@
-import axios from 'axios'
+import axios, { AxiosHeaders, type AxiosResponse } from 'axios'
 import { LONG_REQUEST_TIMEOUT_MS, STANDARD_REQUEST_TIMEOUT_MS } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
 import type { PanoramaCaseRef } from '@/services/patient-panorama-service'
@@ -213,12 +213,14 @@ export interface MdtDraft
   pending_director: boolean
   first_signed_at: string | null
   reviewed_at: string | null
+  review_declaration?: string
   permissions: {
     can_edit: boolean
     can_review: boolean
     can_archive: boolean
     can_compare: boolean
     can_regenerate: boolean
+    can_export?: boolean
   }
   blockers: string[]
   block_actions: Record<string, { can_delete: boolean; confirmable_issues: string[] }>
@@ -244,15 +246,19 @@ export class MdtPrepareError extends Error {
   }
 }
 
+function requireCase(input: PanoramaCaseRef) {
+  if (![input.institute_id, input.patient_id, input.visit_id].every((v) => v?.trim())) {
+    throw new MdtPrepareError('病例信息不完整，请重新进入病历。', 422)
+  }
+}
+
 async function request<T>(
   url: string,
   input: PrepareRequest & { fact_ids?: string },
   body?: (MdtInputs & { confirmed?: boolean }) | { revision: number; alert_id?: string },
   method: 'patch' | 'post' = 'post',
 ): Promise<T> {
-  if (![input.institute_id, input.patient_id, input.visit_id].every((v) => v?.trim())) {
-    throw new MdtPrepareError('病例信息不完整，请重新进入病历。', 422)
-  }
+  requireCase(input)
   const config: ApiRequestConfig = {
     params: input,
     timeout: body && 'source_token' in body ? LONG_REQUEST_TIMEOUT_MS : STANDARD_REQUEST_TIMEOUT_MS,
@@ -365,4 +371,78 @@ export function reviewMdt(caseRef: PanoramaCaseRef, id: string, revision: number
 
 export function archiveMdt(caseRef: PanoramaCaseRef, id: string, revision: number) {
   return request<MdtDraft>(materialPath(id) + '/archive', identity(caseRef), { revision })
+}
+
+const exportMime = {
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pdf: 'application/pdf',
+  text: 'text/plain',
+}
+export type MdtExportFormat = keyof typeof exportMime
+
+function readExport(
+  { status, data, headers }: AxiosResponse<ArrayBuffer>,
+  format: MdtExportFormat,
+) {
+  const header =
+    headers instanceof AxiosHeaders
+      ? headers.get('content-type')
+      : (headers['content-type'] ?? headers['Content-Type'])
+  if (
+    status !== 200 ||
+    !(data instanceof ArrayBuffer) ||
+    !data.byteLength ||
+    typeof header !== 'string'
+  )
+    return
+  const contentType = header.toLowerCase().trim()
+  const mime = contentType.split(';')[0].trim()
+  if (mime !== exportMime[format]) return
+
+  if (format === 'text') {
+    if (!/^text\/plain(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/u.test(contentType)) return
+    // 防止将代理返回的错误页或纯文本错误信息复制到剪贴板。
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(data)
+    if (/^\s*(?:<|\{|\[)/u.test(text) || !text.includes('仅限本次会诊讨论')) return
+    return text
+  }
+  const magic = format === 'pdf' ? '%PDF-' : 'PK\x03\x04'
+  if (data.byteLength <= magic.length) return
+  const prefix = new Uint8Array(data, 0, magic.length)
+  if (String.fromCharCode(...prefix) !== magic) return
+  return new Blob([data], { type: mime })
+}
+
+export async function exportMdt(
+  caseRef: PanoramaCaseRef,
+  id: string,
+  revision: number,
+  format: MdtExportFormat,
+  withAiAppendix = false,
+): Promise<Blob | string> {
+  requireCase(caseRef)
+  if (!/^[\w-]+$/u.test(id) || !Number.isSafeInteger(revision) || revision < 1) {
+    throw new MdtPrepareError('材料版本无效，请重新加载后再操作。', 422)
+  }
+  const config: ApiRequestConfig = {
+    params: { ...identity(caseRef), revision, format, with_ai_appendix: withAiAppendix },
+    headers: { Accept: exportMime[format] },
+    responseType: 'arraybuffer',
+    timeout: LONG_REQUEST_TIMEOUT_MS,
+    skipErrorToast: true,
+  }
+  try {
+    const response = await apiClient.get<ArrayBuffer>(materialPath(id) + '/export', config)
+    const result = readExport(response, format)
+    if (result) return result
+  } catch (error) {
+    const status = axios.isAxiosError(error) ? error.response?.status : undefined
+    const messages: Record<number, string> = {
+      401: '请重新登录后再导出。',
+      403: '无权访问此材料。',
+      409: '版本冲突，请重新加载后再操作。',
+    }
+    throw new MdtPrepareError((status && messages[status]) || '导出失败，请稍后重试。', status)
+  }
+  throw new MdtPrepareError('未取得有效导出内容，请重试。')
 }

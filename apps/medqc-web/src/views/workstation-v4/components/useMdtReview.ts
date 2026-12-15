@@ -269,6 +269,8 @@ export function useMdtReview(props: Input) {
     }
   }
   return {
+    current,
+    forbidden,
     draft,
     loading,
     failure,

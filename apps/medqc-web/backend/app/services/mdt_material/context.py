@@ -36,6 +36,27 @@ class CaseContext:
     sources: SourceSet
     nominations: dict
     privacy: IdentityScope | None
+    staff_names: tuple[str, ...] = ()
+
+
+def _staff_names(documents):
+    names = set()
+    for doc in documents:
+        for field in ("authors", "signatures", "participants"):
+            for person in doc.get(field) or ():
+                if isinstance(person, dict) and person.get("name"):
+                    names.add(str(person["name"]).strip())
+        for field in (
+            "doctor_name",
+            "apply_doctor",
+            "physician_name",
+            "attending_physician_sign",
+            "request_physician",
+            "prescribed_doctor",
+        ):
+            if doc.get(field):
+                names.add(str(doc[field]).strip())
+    return tuple(sorted(name for name in names if len(name) >= 2))
 
 
 def selection_token(source_id: str, binding: str, case: dict) -> str:
@@ -53,6 +74,7 @@ def read_case(
     anchor_type=None,
     anchor_record_id=None,
     for_model=False,
+    for_export=False,
 ) -> CaseContext:
     cutoff = parse_time(cutoff_time)
     if cutoff_time is not None and not cutoff:
@@ -62,7 +84,7 @@ def read_case(
         binding = source_binding(key)
         privacy = None
         with read_scope(key):
-            registration = load_registration(**case, for_model=for_model)
+            registration = load_registration(**case, for_model=for_model or for_export)
             payload = load_current_documents(**case, require_case_keys=True)
             try:
                 snap = build_snapshot(
@@ -77,7 +99,7 @@ def read_case(
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             sources = load_sources(**case, admission_time=snap.admission_time, cutoff_time=snap.cutoff_time)
-            if for_model:
+            if for_model or for_export:
                 values = collect_case_identity_values(
                     patient_id=key[1],
                     visit_id=key[2],
@@ -101,7 +123,14 @@ def read_case(
                 name: [{"id": item[id_key], "text": item["text"]} for item in nominations[name]]
                 for name, id_key in (("rules", "rule_id"), ("anomalies", "alert_id"))
             }
-        return CaseContext(prepared, snap, sources, nominations, privacy)
+        return CaseContext(
+            prepared,
+            snap,
+            sources,
+            nominations,
+            privacy,
+            _staff_names(payload["documents"]) if for_export else (),
+        )
     except (HTTPException, PrivacyBlocked):
         raise
     except Exception:
@@ -109,7 +138,14 @@ def read_case(
 
 
 def revalidate(
-    body: SuggestionRequest, *, user: dict, roles: set[str], source_id: str, for_model=False, check_hash=True
+    body: SuggestionRequest,
+    *,
+    user: dict,
+    roles: set[str],
+    source_id: str,
+    for_model=False,
+    for_export=False,
+    check_hash=True,
 ) -> CaseContext:
     case = {k: getattr(body, k) for k in KEYS}
     binding = source_binding(tuple(case.values()))
@@ -124,6 +160,7 @@ def revalidate(
         mode=body.mode,
         cutoff_time=body.cutoff_time,
         for_model=for_model,
+        for_export=for_export,
         **params,
     )
     if ctx.prepared.source_token != body.source_token:

@@ -6,10 +6,12 @@ import type { MdtBlock, MdtDraft, PanoramaCaseRef } from '@/services/mdt-materia
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
 import MdtMaterialBody, { mdtSections } from './components/MdtMaterialBody.vue'
 import MdtReviewPanel from './components/MdtReviewPanel.vue'
+import { useMdtExport } from './components/useMdtExport'
 import { useMdtReview } from './components/useMdtReview'
 
 const props = defineProps<{ caseRef: PanoramaCaseRef; materialId: string }>()
 const emit = defineEmits<{ back: []; regenerate: [draft: MdtDraft, hint: string] }>()
+const review = useMdtReview(props)
 const {
   draft,
   loading,
@@ -35,7 +37,15 @@ const {
   commit,
   readEvidence,
   readComparison,
-} = useMdtReview(props)
+} = review
+const { withAiAppendix, exporting, exportFailure, copied, exportReason, exportDisabled, runExport } =
+  useMdtExport(props, review)
+const exportLabels = { text: '复制纯文本', docx: 'Word', pdf: 'PDF' } as const
+const declaration = computed(() => {
+  const d = draft.value
+  if (d?.status === 'draft') return 'AI 辅助生成，以原始病历为准，待审核'
+  return d?.review_declaration || 'AI 辅助生成，以原始病历为准'
+})
 const modes = { live: '在院实时', replay: '回放', post_discharge: '出院后复盘材料' }
 const scenes = { internal: '院内', remote: '远程', external: '院外' }
 const statuses = { draft: '草稿 · 待审核', reviewed: '已审核', archived: '已归档' }
@@ -172,34 +182,19 @@ function cancel() {
         </button>
         <template v-if="draft">
           <button
+            v-for="(label, format) in exportLabels"
+            :key="format"
             type="button"
             class="mq-btn"
-            disabled
+            :disabled="exportDisabled"
+            :aria-busy="exporting?.format === format"
+            aria-describedby="mdt-export-hint"
+            @click="runExport(format)"
           >
             <MqIcon
-              name="copy"
+              :name="format === 'text' ? 'copy' : 'download'"
               :size="16"
-            />复制纯文本
-          </button>
-          <button
-            type="button"
-            class="mq-btn"
-            disabled
-          >
-            <MqIcon
-              name="download"
-              :size="16"
-            />Word
-          </button>
-          <button
-            type="button"
-            class="mq-btn"
-            disabled
-          >
-            <MqIcon
-              name="download"
-              :size="16"
-            />PDF
+            />{{ label }}
           </button>
           <button
             v-if="draft.status === 'draft'"
@@ -244,6 +239,32 @@ function cancel() {
       </button>
     </div>
     <template v-else-if="draft">
+      <div class="review-meta review-export">
+        <span id="mdt-export-hint">
+          {{ exportReason || (draft.scene === 'internal'
+            ? '院内材料含敏感信息，请勿外传。'
+            : scenes[draft.scene] + '材料将脱敏，请在外发前复核。') }}
+        </span>
+        <template v-if="!exportReason">
+          <label class="review-appendix">
+            <input
+              v-model="withAiAppendix"
+              type="checkbox"
+              :disabled="exportDisabled"
+            >
+            附录含未采纳的 AI 提示和用药风险
+          </label>
+          <strong v-if="withAiAppendix">附录仅供讨论，不作为诊疗依据。</strong>
+        </template>
+        <strong
+          v-if="exportFailure"
+          role="alert"
+        >{{ exportFailure }}</strong>
+        <span
+          v-else-if="exporting || copied"
+          role="status"
+        >{{ exporting ? '正在准备' + exportLabels[exporting.format] + '…' : '纯文本已复制。' }}</span>
+      </div>
       <section
         class="review-hero"
         aria-label="当前病例"
@@ -284,7 +305,7 @@ function cancel() {
         </dl>
       </section>
       <div class="review-meta">
-        <span>AI 辅助生成，以原始病历为准{{ draft.status === 'draft' ? '，待审核' : '' }}</span>
+        <span>{{ declaration }} · 仅限本次会诊讨论</span>
         <span
           v-if="draft.status === 'draft'"
           class="compact-signature"
@@ -510,6 +531,9 @@ function cancel() {
             <template v-else>
               <div class="mq-soft evidence-entry">
                 V{{ draft.version }} · {{ draft.content_json.title.text }}
+                <p v-if="dialog === 'sign'">
+                  {{ declaration }} · 仅限本次会诊讨论
+                </p>
               </div>
               <p>
                 {{

@@ -99,7 +99,7 @@ class ReviewService:
             ).mappings()
             return [dict(row) for row in result]
 
-    def _load(self, material_id):
+    def load_material(self, material_id):
         # 在行锁外读取临床资料。事务内再校验版本和持久账号，拒绝操作等待期间发生的变化。
         with self.engine.connect() as conn:
             row = (
@@ -107,9 +107,12 @@ class ReviewService:
                     text(f"""
                 SELECT material_id,version,revision,status,created_by,source_id,source_binding,
                     institute_id,patient_id,visit_id,mode,cutoff_time,anchor_type,anchor_record_id,
-                    consult_record_id,inputs_json,dedup_key,source_content_hash,reviewed_at,
-                    content_json,evidence_json,stats_json
-                FROM qc.mdt_material WHERE {_VISIBLE} AND material_id=:id
+                    consult_record_id,inputs_json,dedup_key,source_content_hash,reviewed_at,reviewed_by,
+                    content_json,evidence_json,stats_json,
+                    (SELECT e.payload_json FROM qc.mdt_material_event e
+                     WHERE e.material_id=m.material_id AND e.event_type='review' AND e.operator=m.reviewed_by
+                     ORDER BY e.created_at DESC LIMIT 1) AS signature
+                FROM qc.mdt_material m WHERE {_VISIBLE} AND material_id=:id
                 AND status IN ('draft','reviewed','archived')
             """),
                     dict(self.params, id=material_id),
@@ -119,6 +122,9 @@ class ReviewService:
             )
         if not row:
             raise HTTPException(404, "未找到材料")
+        return dict(row)
+
+    def load_context(self, row, *, for_export=False):
         body = GenerateRequest.model_validate(row["inputs_json"])
         if (
             any(self.case[key] != getattr(body, key) for key in self.case)
@@ -132,22 +138,43 @@ class ReviewService:
             or row["source_content_hash"] != body.source_content_hash
         ):
             raise HTTPException(409, "mdt_source_changed")
-        ctx = context.revalidate(
+        return context.revalidate(
             body,
             user=self.user,
             roles=self.roles,
             source_id=row["source_id"],
             check_hash=False,
+            for_export=for_export,
         )
-        return dict(row), ctx
 
-    def _authorize(self):
+    def reauthorize(self):
         scope = doctor_case_scope.resolve_case_access_scope(self.actor, clinical_author_only=True)
         if scope is None or (self.director and not isinstance(scope, doctor_case_scope.DepartmentCaseScope)):
             raise HTTPException(403, "无权审核此病例")
         scope.require_case(**self.case)
 
+    def lock_version(self, session, row, *, writing=False):
+        lock = "FOR UPDATE" if writing else "FOR SHARE"
+        current = (
+            session.execute(
+                text(f"""
+            SELECT revision,status,dedup_key FROM qc.mdt_material
+            WHERE {_VISIBLE} AND material_id=:id {lock}
+        """),
+                dict(self.params, id=row["material_id"]),
+            )
+            .mappings()
+            .first()
+        )
+        if not current or any(current[key] != row[key] for key in current):
+            raise HTTPException(409, "mdt_revision_conflict")
+        if not review_enabled():
+            raise HTTPException(404, "未开放审核")
+        self.reauthorize()
+
     def _view(self, row, ctx, first):
+        from .export_service import can_export, review_declaration
+
         stats = _stats(row)
         inputs = row["inputs_json"]
         draft = row["status"] == "draft"
@@ -178,12 +205,14 @@ class ReviewService:
             "rule_details": review_evidence.rule_details(row),
             "stats_json": stats,
             "review_enabled": True,
+            "review_declaration": review_declaration(row),
             "pending_director": pending,
             "require_director_review": pending or os.getenv("MEDQC_MDT_REQUIRE_DIRECTOR_REVIEW") == "1",
             "first_signed_at": first["created_at"] if first else None,
             "source_outdated": outdated,
             "permissions": {
                 "can_edit": editable,
+                "can_export": can_export(row),
                 "can_review": draft and not reasons,
                 "can_archive": self.director and row["status"] == "reviewed",
                 "can_compare": not outdated and review_evidence.can_replay_comparison(row, ctx),
@@ -198,7 +227,8 @@ class ReviewService:
         }
 
     def execute(self, material_id, action, *, revision=None, fact_ids=None, **fields):
-        row, ctx = self._load(material_id)
+        row = self.load_material(material_id)
+        ctx = self.load_context(row)
         writing = revision is not None
         if writing and revision != row["revision"]:
             raise HTTPException(409, "mdt_revision_conflict")
@@ -213,18 +243,7 @@ class ReviewService:
             if not result:
                 raise HTTPException(404, "未找到可对照的实际会诊意见")
         with Session(self.engine) as session, session.begin():
-            lock = "FOR UPDATE" if writing else "FOR SHARE"
-            current = session.scalar(
-                text(f"""
-                SELECT revision FROM qc.mdt_material WHERE {_VISIBLE} AND material_id=:id {lock}
-            """),
-                dict(self.params, id=material_id),
-            )
-            if current != row["revision"]:
-                raise HTTPException(409, "mdt_revision_conflict")
-            if not review_enabled():
-                raise HTTPException(404, "未开放审核")
-            self._authorize()
+            self.lock_version(session, row, writing=writing)
             first = session.execute(text(_FIRST), {"id": material_id}).mappings().first()
             if (
                 first
@@ -232,6 +251,9 @@ class ReviewService:
                 and (
                     first["payload_json"].get("content_hash") != fingerprint(row["content_json"])
                     or first["payload_json"].get("revision") != row["revision"]
+                    or first["payload_json"].get("input_hash", row["dedup_key"]) != row["dedup_key"]
+                    or first["payload_json"].get("scene", row["inputs_json"]["scene"])
+                    != row["inputs_json"]["scene"]
                 )
             ):
                 raise HTTPException(409, "首签版本与当前材料不一致")
@@ -250,6 +272,9 @@ class ReviewService:
             )
             if action == "first_review":
                 first = session.execute(text(_FIRST), {"id": material_id}).mappings().one()
+            elif action == "review":
+                row["signature"] = {**info, "revision": row["revision"]}
+                row["reviewed_by"] = self.actor
             if result is not None:
                 return result
             return self._view(row, ctx, first)
@@ -282,6 +307,10 @@ class ReviewService:
             else:
                 next_status = "reviewed"
             info["content_hash"] = fingerprint(content)
+            info["input_hash"] = row["dedup_key"]
+            info["scene"] = row["inputs_json"]["scene"]
+            info["signer_role"] = "科主任" if self.director else "审核医师"
+            info["admission_hash"] = fingerprint(ctx.snapshot.admission_time.isoformat())
         elif first:
             raise HTTPException(409, "待复签材料已锁定")
         elif action == "acknowledge":

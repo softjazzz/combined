@@ -22,6 +22,16 @@ def review_enabled() -> bool:
     return generation_enabled() and os.getenv("MEDQC_MDT_REVIEW_ENABLED") == "1"
 
 
+def export_enabled() -> bool:
+    return review_enabled() and os.getenv("MEDQC_MDT_EXPORT_ENABLED") == "1"
+
+
+def is_export(request: Request) -> bool:
+    return request.method == "GET" and bool(
+        re.fullmatch(ROOT + r"/[A-Za-z0-9_-]{1,128}/export", request.url.path)
+    )
+
+
 def is_review(request: Request) -> bool:
     identifier = r"[A-Za-z0-9_-]{1,128}"
     action = {
@@ -44,7 +54,7 @@ def is_generation(request: Request) -> bool:
 
 
 def is_material_request(request: Request) -> bool:
-    return is_prepare(request) or is_generation(request) or is_review(request)
+    return is_prepare(request) or is_generation(request) or is_review(request) or is_export(request)
 
 
 def is_prepare(request: Request) -> bool:
@@ -56,6 +66,7 @@ def require_open_route(request: Request) -> None:
         (is_prepare(request) and enabled())
         or (is_generation(request) and generation_enabled())
         or (is_review(request) and review_enabled())
+        or (is_export(request) and export_enabled())
     ):
         raise HTTPException(404, "未开放 MDT 材料入口")
 

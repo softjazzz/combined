@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -22,6 +23,8 @@ from ..services.clinical_source_contract import KEYS
 from ..services.doctor_case_scope import get_case_access_scope
 from ..services.mdt_material import context
 from ..services.mdt_material.access import ROOT, PREPARE_PATH, authorize, review_enabled
+from ..services.mdt_material.export import ExportOptions
+from ..services.mdt_material.export_service import export_reviewed
 from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
 from ..services.mdt_material.repository import MaterialRepository
 from ..services.mdt_material.review import ReviewService
@@ -225,6 +228,40 @@ def _review_result(request, response, user, material_id, action, **fields):
     with _safe_errors():
         data = _review_service(request, user).execute(material_id, action, **fields)
         return _result(request, response, data)
+
+
+_FORMATS = {
+    "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"),
+    "pdf": ("application/pdf", "pdf"),
+    "text": ("text/plain", "txt"),
+}
+
+
+@router.get(ROOT + "/{material_id}/export", response_class=Response)
+def download(
+    request: Request,
+    material_id: str,
+    format: Literal["docx", "pdf", "text"],
+    revision: int = Query(..., ge=1, le=2147483647),
+    with_ai_appendix: Literal["true", "false"] = "false",
+    user: dict = Depends(get_current_user),
+):
+    allowed = {*KEYS, "format", "revision", "with_ai_appendix", "source_id"}
+    if set(request.query_params) - allowed:
+        raise HTTPException(422, "只可选择导出格式及是否附带提示")
+    options = ExportOptions(format, revision, with_ai_appendix == "true")
+    with _safe_errors():
+        data = export_reviewed(_review_service(request, user), material_id, options)
+    mime, extension = _FORMATS[format]
+    return Response(
+        data,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f'attachment; filename="MDT.{extension}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get(ROOT + "/{material_id}/evidence")

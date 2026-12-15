@@ -159,7 +159,7 @@ def _check_keys(columns):
 
 
 def _read_live(conn, inspector, schema, name, case, for_model=False):
-    # 仅模型出站前的身份门禁需要直接标识。普通准备和展示不读取这些字段。
+    # 仅模型出站和院外导出的身份门禁需要直接标识。普通准备和展示不读取这些字段。
     if not inspector.has_table(name, schema=schema):
         return None
     columns = {col["name"] for col in inspector.get_columns(name, schema=schema)}

@@ -75,6 +75,20 @@
 .review-message {
   color: var(--mq-warning-text);
 }
+.review-export {
+  justify-content: flex-end;
+  margin-top: -8px;
+}
+.review-appendix {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  cursor: pointer;
+}
+.review-appendix input {
+  accent-color: var(--mq-brand-600);
+}
 .review-message {
   padding: 12px;
   display: flex;
@@ -255,6 +269,9 @@
   }
 }
 @media (max-width: 900px) {
+  .review-export {
+    justify-content: flex-start;
+  }
   .review-hero {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;

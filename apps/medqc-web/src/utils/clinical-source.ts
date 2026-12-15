@@ -67,7 +67,7 @@ function isMdtClinicalRequest(url: string, method: string) {
   if (/^\/(?:prepare|jobs|suggestions)(?:\/|$)/u.test(suffix)) return false
   if (method === 'PATCH') return /^\/[\w-]+\/blocks\/[\w-]+$/u.test(suffix)
   if (method === 'POST') return /^\/[\w-]+\/(?:alerts\/acknowledge|review|archive)$/u.test(suffix)
-  return method === 'GET' && /^\/[\w-]+(?:\/(?:evidence|replay-comparison))?$/u.test(suffix)
+  return method === 'GET' && /^\/[\w-]+(?:\/(?:evidence|replay-comparison|export))?$/u.test(suffix)
 }
 
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */

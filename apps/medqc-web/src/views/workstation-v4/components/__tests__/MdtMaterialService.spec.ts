@@ -121,3 +121,113 @@ it('审核读写仅携带三键、来源和当前动作，版本冲突保留 409
     apiClient.defaults.adapter = original
   }
 })
+
+const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+const patient = { institute_id: 'SYN-I', patient_id: 'SYN-P', visit_id: 'SYN-V' }
+// Node 的 TextEncoder 可能返回另一环境的缓冲区，模拟浏览器 XHR 使用页面自身的 ArrayBuffer。
+const encode = (text: string) => new Uint8Array(new TextEncoder().encode(text)).buffer
+
+it('三格式导出复用来源头，仅传三键、审核修订号和选项，纯文本保留原有换行', async () => {
+  const { apiClient } = await import('@/services/apiService')
+  const { exportMdt } = await import('@/services/mdt-material-service')
+  const original = apiClient.defaults.adapter
+  const text = 'MDT 讨论材料\n仅限本次会诊讨论\n'
+  const calls: unknown[] = []
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      const { format } = config.params
+      calls.push([
+        config.method,
+        config.url,
+        config.headers.get('X-Clinical-Source'),
+        config.params,
+      ])
+      const mime =
+        format === 'docx'
+          ? docxMime
+          : format === 'pdf'
+            ? 'application/pdf'
+            : 'text/plain; charset=utf-8'
+      const data = encode(
+        format === 'docx' ? 'PK\x03\x04test' : format === 'pdf' ? '%PDF-1.4' : text,
+      )
+      return { config, status: 200, statusText: 'OK', headers: { 'content-type': mime }, data }
+    }
+    const input = { ...patient, scene: 'internal', extra: 'SYN-PRIVATE' }
+    await expect(exportMdt({ ...input, visit_id: '' }, 'M-1', 5, 'text')).rejects.toMatchObject({
+      status: 422,
+    })
+    await expect(exportMdt(input, 'M-1', 1.5, 'text')).rejects.toMatchObject({ status: 422 })
+    expect(await exportMdt(input, 'M-1', 5, 'docx')).toMatchObject({ type: docxMime, size: 8 })
+    expect(await exportMdt(input, 'M-1', 5, 'pdf', true)).toMatchObject({
+      type: 'application/pdf',
+      size: 8,
+    })
+    expect(await exportMdt(input, 'M-1', 5, 'text')).toBe(text)
+    const base = ['get', '/api/v1/mdt-materials/M-1/export', 'independent_cdm']
+    expect(calls).toEqual([
+      [...base, { ...patient, revision: 5, format: 'docx', with_ai_appendix: false }],
+      [...base, { ...patient, revision: 5, format: 'pdf', with_ai_appendix: true }],
+      [...base, { ...patient, revision: 5, format: 'text', with_ai_appendix: false }],
+    ])
+  } finally {
+    apiClient.defaults.adapter = original
+  }
+})
+
+it('导出拦截空内容、错误类型、伪装文件和无效 UTF-8，冲突与越权不透出响应正文', async () => {
+  const { apiClient } = await import('@/services/apiService')
+  const { exportMdt, MdtPrepareError } = await import('@/services/mdt-material-service')
+  const original = apiClient.defaults.adapter
+  const sensitive = '{"error":"SYN-PRIVATE"}'
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  try {
+    const invalid = [
+      ['pdf', 'application/pdf', encode('')],
+      ['pdf', 'text/html', encode('%PDF-1.4')],
+      ['pdf', 'application/pdf', encode(sensitive)],
+      ['docx', docxMime, encode('<html>登录</html>')],
+      ['text', 'application/json', encode(sensitive)],
+      ['text', 'text/plain', encode(sensitive)],
+      ['text', 'text/plain', encode('{"error":"仅限本次会诊讨论"}')],
+      ['text', 'text/plain', encode(' \n')],
+      [
+        'text',
+        'text/plain',
+        new Uint8Array([0xff, ...new TextEncoder().encode('仅限本次会诊讨论')]).buffer,
+      ],
+      ['text', 'text/plain; charset=gbk', encode('仅限本次会诊讨论')],
+    ] as const
+    for (const [format, mime, data] of invalid) {
+      apiClient.defaults.adapter = async (config) => ({
+        config,
+        status: 200,
+        statusText: 'OK',
+        headers: { 'content-type': mime },
+        data,
+      })
+      await expect(exportMdt(patient, 'M-1', 5, format)).rejects.toBeInstanceOf(MdtPrepareError)
+    }
+    for (const status of [403, 409, 500]) {
+      apiClient.defaults.adapter = async (config) => {
+        throw new AxiosError(sensitive, 'ERR_BAD_REQUEST', config, undefined, {
+          config,
+          headers: {},
+          status,
+          statusText: 'synthetic',
+          data: encode(sensitive),
+        })
+      }
+      await expect(exportMdt(patient, 'M-1', 5, 'pdf')).rejects.toMatchObject({
+        status,
+        message: expect.not.stringContaining('SYN-PRIVATE'),
+      })
+    }
+    expect(log).not.toHaveBeenCalled()
+    expect(error).not.toHaveBeenCalled()
+  } finally {
+    apiClient.defaults.adapter = original
+    vi.restoreAllMocks()
+  }
+})
