@@ -118,9 +118,11 @@ _ADVICE_TOPIC_PATTERNS: dict[str, re.Pattern[str]] = {
     "warning": re.compile(r"不适.{0,6}(?:就诊|就医|随诊)|发热|腹痛|胸痛|胸闷|呼吸困难|出血|渗液|红肿|头晕|加重|急诊|及时就诊|立即就诊|随时就诊|不适随诊"),
     "treatment": re.compile(r"化疗|放疗|靶向|免疫|后续治疗|择期手术|进一步治疗"),
     "monitoring": re.compile(r"监测血压|监测血糖|测血压|测血糖|测体温|记录出入量|监测体重"),
-    "medication_action": re.compile(
-        r"停用|停药|停服|禁用|减量|加量|调整(?:用药|剂量|方案)|换用|改用|"
-        r"继续(?:服用|用药|口服)|规律(?:服药|用药)|按时(?:服药|用药)|口服|外用|注射|服药|用药|药物|带药"
+    "medication_stop": re.compile(r"停用|停药|停服|禁用|停止(?:服用|用药|口服)|禁止(?:服用|使用)"),
+    "medication_adjust": re.compile(r"减量|加量|增量|调量|调整(?:用药|剂量|方案)|换用|改用"),
+    "medication_continue": re.compile(
+        r"继续(?:服用|用药|口服|带药)|规律(?:服药|用药)|按时(?:服药|用药)|坚持(?:服药|用药)|"
+        r"维持(?:用药|原方案)|遵医嘱(?:服药|用药)|口服|外用|注射|服药|用药|药物|带药"
     ),
     "procedure_action": re.compile(r"手术|穿刺|造影|透析|输血|返院治疗|再次住院|入院治疗"),
 }
@@ -343,18 +345,42 @@ def _split_advice_items(advice_text: str) -> list[str]:
 
 
 def _split_advice_clauses(item_text: str) -> list[str]:
-    """按逗号拆分单条医嘱中的独立动作分句。"""
-    return [c.strip() for c in re.split(r"[，,]+", str(item_text or "")) if c.strip()]
+    """按逗号拆分单条医嘱中的独立动作分句，并将复合句中的纯引导前缀（如“出院后，1周复查”）并入下一动作分句。"""
+    raw = [c.strip() for c in re.split(r"[，,]+", str(item_text or "")) if c.strip()]
+    if len(raw) <= 1:
+        return raw
+    merged: list[str] = []
+    pending_lead = ""
+    for clause in raw:
+        compact = re.sub(r"[\s，,。；;：:、（）()\-]+", "", clause)
+        if _ADVICE_FRAGMENT_STRIP_RE.fullmatch(compact):
+            pending_lead = f"{pending_lead}{clause}" if pending_lead else clause
+            continue
+        if pending_lead:
+            merged.append(f"{pending_lead}，{clause}")
+            pending_lead = ""
+        else:
+            merged.append(clause)
+    if pending_lead:
+        merged.append(pending_lead)
+    return merged
 
 
-def _is_meaningful_advice_clause(clause: str) -> bool:
-    """过滤缺少实质执行动作的残片（如“出院后”“注意”）。"""
+def _is_meaningful_advice_clause(
+    clause: str,
+    *,
+    is_standalone: bool = True,
+    exact_candidate_texts: set[str] | None = None,
+) -> bool:
+    """过滤缺少实质执行动作的残片（如单独的“出院后”“注意”），同时保留合法短子句及原文精确短句。"""
     compact = re.sub(r"[\s，,。；;：:、（）()\-]+", "", str(clause or ""))
     if not compact or _ADVICE_FRAGMENT_STRIP_RE.fullmatch(compact):
         return False
     if _extract_advice_topics(compact) or _extract_advice_specifics(compact):
         return True
-    return len(compact) >= 4
+    if exact_candidate_texts and compact in exact_candidate_texts:
+        return True
+    return len(compact) >= (4 if is_standalone else 2)
 
 
 def _has_text_overlap(item: str, candidate_pool: str) -> bool:
@@ -448,11 +474,23 @@ def _diagnose_clause_failure(
             "status": "conflict",
             "reason": f"出院医嘱“{clause}”与末期病程肯定复诊安排矛盾",
         }
-    if "medication_action" in c_topics and "medication_action" not in all_topics:
+    if "medication_stop" in c_topics and "medication_stop" not in all_topics:
         return {
             "text": clause,
             "status": "unsupported_action",
-            "reason": f"出院医嘱含末期病程未证实的用药或停药指令（{clause}）",
+            "reason": f"出院医嘱含末期病程未证实的停药或禁用指令（{clause}）",
+        }
+    if "medication_adjust" in c_topics and "medication_adjust" not in all_topics:
+        return {
+            "text": clause,
+            "status": "unsupported_action",
+            "reason": f"出院医嘱含末期病程未证实的调药或改量指令（{clause}）",
+        }
+    if "medication_continue" in c_topics and "medication_continue" not in all_topics:
+        return {
+            "text": clause,
+            "status": "unsupported_action",
+            "reason": f"出院医嘱含末期病程未证实的用药指令（{clause}）",
         }
     if "procedure_action" in c_topics and "procedure_action" not in all_topics:
         return {
@@ -512,6 +550,11 @@ def verify_advice_items(
         return {"verified_items": [], "unverified_items": [], "conflicts": []}
 
     units = _build_advice_candidate_units(candidates)
+    exact_unit_compacts = {
+        re.sub(r"[\s，,。；;：:、（）()\-]+", "", u["text"])
+        for u in units
+        if u.get("text")
+    }
     verified_items: list[str] = []
     unverified_items: list[dict[str, str]] = []
     conflicts: list[dict[str, str]] = []
@@ -531,8 +574,13 @@ def verify_advice_items(
             continue
 
         clause_results: list[tuple[str, bool, dict[str, str] | None]] = []
+        is_standalone = len(clauses) == 1
         for clause in clauses:
-            if not _is_meaningful_advice_clause(clause):
+            if not _is_meaningful_advice_clause(
+                clause,
+                is_standalone=is_standalone,
+                exact_candidate_texts=exact_unit_compacts,
+            ):
                 entry = {
                     "text": clause,
                     "status": "invalid_fragment",

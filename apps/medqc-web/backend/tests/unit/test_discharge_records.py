@@ -1356,3 +1356,87 @@ def test_round2_advice_unit_binding_clause_actions_and_decimal_protection(case):
         "doctor",
     )
     assert any(k.startswith("advice_") and "1至90天" in v for k, v in pf_range["tasks"].items())
+
+
+def test_real_sample_stress_regressions(case, monkeypatch):
+    """固化本地 22 例真实样本压测暴露的 6 项边界：空模板标签不误拦、处方医生名纳入脱敏、继续服药不放行停药、转出优先抽动作句、超长病历硬预算压限、复合引导短句不误判残片。"""
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.privacy import (
+        assert_safe_model_request,
+        collect_discharge_identities,
+    )
+    from app.services.discharge_record_gen.timeline import verify_advice_items
+    from app.services.discharge_record_gen.verification import preflight
+    from app.services.luxian_0609.privacy_request_scope import (
+        luxian_0609_case_identity_scope,
+        protect_current_payload,
+    )
+
+    # 1 & 2. 空值模板标签（上级医师：\n查房记录：）不误触发 409；处方表医生姓名纳入脱敏词表
+    case.prescriptions["_draft_rows"][0][0]["prescribed_doctor"] = "宋知远"
+    case.documents[1]["content"] = (
+        "上级医师：\n查房记录：患者今日状态平稳，由宋知远复核用药方案。"
+    )
+    # 3. 转出记录首句为诊断、次句含转出动作 -> 本地渲染必须优先抽转出句并判 covered
+    case.documents.append(doc("transfer_out_record", 4, "入科诊断：急性感染。\n因病情需要转出至呼吸科继续治疗。"))
+    # 4 & 6. 末期医嘱含“继续规律服药”与前置引导“出院后，1周门诊复查”
+    case.documents[3]["content"] = "病情好转，同意出院。出院后，1周门诊复查，继续规律服药。"
+    draft = prepare(case)
+    rendered = draft.render()
+    tx_events = [e for e in rendered["verification"]["event_timeline"] if e["event"] == "转出"]
+    assert len(tx_events) == 1 and tx_events[0]["status"] == "covered"
+
+    pnames, idents, staff = collect_discharge_identities(case)
+    assert "宋知远" in staff
+    payload = qwen.build_flash_c_payload(
+        case, draft, identities=idents, patient_names=pnames, staff_names=staff,
+    )
+    prompt = qwen.build_flash_c_prompt(payload)
+    assert "宋知远" not in prompt
+    coords = (KEY["institute_id"], KEY["patient_id"], KEY["visit_id"])
+    with luxian_0609_case_identity_scope(case_coordinates=coords, identity_provider=lambda: idents):
+        req = {
+            "model": "qwen3.8-flash",
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": qwen.FLASH_C_RESPONSE_FORMAT,
+        }
+        assert_safe_model_request(req, idents, staff_names=staff)
+        protected = protect_current_payload(req)
+        assert "宋知远" not in protected["messages"][0]["content"]
+
+    # 继续服药绝不放行反向“立即停用所有药物”，而原复合引导句“出院后，1周门诊复查”自洽通过
+    cands = rendered["verification"]["advice_admission"]["candidates"]
+    assert verify_advice_items("出院后，1周门诊复查，继续规律服药。", cands)["unverified_items"] == []
+    stop_res = verify_advice_items("出院后1周门诊复查，立即停用所有药物。", cands)
+    assert any(u["status"] == "unsupported_action" and "停用" in u["text"] for u in stop_res["unverified_items"])
+    base_vals = values(rendered)
+    pf_stop = preflight(
+        draft,
+        api.Check(**KEY, version=draft.meta["version"], values={**base_vals, "advice": "出院后1周门诊复查，立即停用所有药物。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert any(k.startswith("advice_") and "停用" in v for k, v in pf_stop["tasks"].items())
+
+    # 5. 超长 28 天多科病历经多级硬预算压缩后必须低于 MAX_PROMPT_CHARS 且保留 D1/专项事件/末期
+    case.registration["discharge_datetime"] = "2026-02-28 11:00"
+    for d_num in range(2, 28):
+        for j in range(12):
+            case.documents.append(dict(
+                doc("labtest_item_report", d_num, f"合成检验项{j} 数值 {100 + d_num} mmol/L 异常↑"),
+                document_id=f"lab-heavy-{d_num}-{j}",
+                record_time=f"2026-02-{d_num:02d} 08:00:00",
+            ))
+        case.documents.append(dict(
+            doc("senior_course_record", d_num, f"住院第{d_num}天上级查房：" + "详细查房记录说明。" * 80),
+            document_id=f"round-heavy-{d_num}",
+            record_time=f"2026-02-{d_num:02d} 10:00:00",
+        ))
+    heavy_draft = prepare(case)
+    heavy_payload = qwen.build_flash_c_payload(
+        case, heavy_draft, identities=idents, patient_names=pnames, staff_names=staff,
+    )
+    heavy_prompt = qwen.build_flash_c_prompt(heavy_payload)
+    assert len(heavy_prompt) <= qwen.MAX_PROMPT_CHARS
+    assert "D1" in heavy_payload["病历材料"]
+    assert "手术" in heavy_payload["病历材料"].get("D3", {})

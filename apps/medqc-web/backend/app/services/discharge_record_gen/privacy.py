@@ -114,14 +114,14 @@ _STAFF_LABEL_RE = re.compile(
     r"(?P<label>(?:主治医师|副主任医师|主任医师|住院医师|会诊医师|记录医师|经治医师|"
     r"手术医师|麻醉医师|主管医师|审核人|记录者|医师签名|医生签名|医生签字|医师签字|签字人|"
     r"术者|主刀|医师|医生|护士长|护士|签名)[ \t]*[:：][ \t]*)"
-    r"(?P<name>[\u4e00-\u9fff·]{2,6})"
+    r"(?P<name>[\u4e00-\u9fff·]{2,6})(?![:：])"
 )
 _STAFF_SPACE_LABEL_RE = re.compile(
     r"(?P<label>(?:主治医师|副主任医师|主任医师|住院医师|会诊医师|记录医师|经治医师|"
     r"手术医师|麻醉医师|主管医师|审核人|记录者|医师签名|医生签名|医生签字|医师签字|签字人|"
     r"审签|签字|签名|术者|主刀|医师|医生|护士长|护士)[ \t\u3000\r\n]+)"
     r"(?:(?P<name_act>[\u4e00-\u9fff·]{2,3})(?=(?:查房|记录|审核|审签|签字|签名|核对|确认|报告|会诊|手术|操作|值班|评估|同意|指示|阅))"
-    r"|(?P<name>[\u4e00-\u9fff·]{2,4})(?![\u4e00-\u9fff]))"
+    r"|(?P<name>[\u4e00-\u9fff·]{2,4})(?![\u4e00-\u9fff:：]))"
 )
 _BED_WARD_RE = re.compile(
     r"(?:病区|床号|床位)\s*[:：]\s*[^\s，,。；;\n]{1,24}|(?<!\d)\d{1,3}\s*床(?![上旁])"
@@ -175,6 +175,25 @@ def collect_discharge_identities(material: Any) -> tuple[tuple[str, ...], tuple[
             rows.append(raw)
         elif isinstance(doc, Mapping):
             rows.append(doc)
+    for row in getattr(material, "diagnoses", ()) or ():
+        if isinstance(row, Mapping):
+            rows.append(row)
+    for row in getattr(material, "admission_sources", ()) or ():
+        if isinstance(row, Mapping):
+            rows.append(row)
+    rx = getattr(material, "prescriptions", None)
+    if isinstance(rx, Mapping):
+        for group in rx.get("_draft_rows", ()) or ():
+            if isinstance(group, Sequence) and not isinstance(group, (str, bytes)):
+                for row in group:
+                    if isinstance(row, Mapping):
+                        rows.append(row)
+        for group in rx.get("prescriptions", ()) or ():
+            if isinstance(group, Mapping):
+                rows.append(group)
+                for item in group.get("items", ()) or ():
+                    if isinstance(item, Mapping):
+                        rows.append(item)
 
     patient_names: set[str] = set()
     extra_identities: set[str] = {coords[0], coords[1], coords[2]}
@@ -605,7 +624,11 @@ def redact_for_flash_c(
                 safe_clauses.append(redacted_clause)
         if safe_clauses:
             kept_sentences.append("".join(safe_clauses))
-    return " ".join(kept_sentences).strip()
+    joined = " ".join(kept_sentences).strip()
+    if joined and _has_residual_privacy_risk(joined, identities=identities, staff_names=staff_names):
+        joined = _mask_unstructured_clinician_names(joined)
+        joined = _mask_specific_hospitals(joined)
+    return joined
 
 
 def inspect_model_output_privacy(

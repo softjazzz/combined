@@ -122,22 +122,39 @@ def _client(model: QwenModel):
     return SichuanQCLLMClient(config)
 
 
+def _trim_text_with_turns(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    sentences = [s.strip() for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
+    if len(sentences) <= 2:
+        return text[: max_chars - 1] + "…"
+    picked = [sentences[0]]
+    for s in sentences[1:-1]:
+        if _KEY_COURSE_TURN_RE.search(s):
+            picked.append(s)
+    picked.append(sentences[-1])
+    joined = "".join(dict.fromkeys(picked))
+    if len(joined) > max_chars:
+        return joined[: max_chars - 1] + "…"
+    return joined
+
+
 def _compact_long_records(
     entries: list[dict[str, Any]],
     last_day: int,
 ) -> list[dict[str, Any]]:
-    """超长病程预算控制：保留入院、必录专项事件与末期文书全文，压缩早期重复查房与常规正常检验。"""
+    """超长病程多级预算控制：确保 30 天级长病历稳定落在提示词上限内，同时保全入院、专项事件与末期核心信息。"""
     total_chars = sum(len(item["text"]) for item in entries)
     if total_chars <= MAX_MATERIAL_CHARS:
         return entries
 
+    # 第一级：保留 D1、必录专项事件与末期 4 天全文；过滤中期正常检验，并对中期查房/病程去重压缩。
     seen_sentences: set[str] = set()
     compacted: list[dict[str, Any]] = []
     for item in entries:
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
-        # 始终原样保留入院记录、首次病程、专项事件、以及末期 4 天文书。
         if day <= 1 or day >= max(1, last_day - 3) or kind in EVENTS or kind in {"admission_record", "first_course_record"}:
             compacted.append(item)
             continue
@@ -168,7 +185,76 @@ def _compact_long_records(
 
         compacted.append(item)
 
-    return compacted
+    if sum(len(item["text"]) for item in compacted) <= MAX_MATERIAL_CHARS:
+        return compacted
+
+    # 第二级：检验项目去重压缩（非 D1/末期 2 天的常规检验优先保留首次/末次与异常项），并对长文书按转折句精简。
+    lab_seen: set[tuple[str, str]] = set()
+    stage2: list[dict[str, Any]] = []
+    for item in compacted:
+        day = item["day"]
+        kind = item["doc_type"]
+        text = item["text"]
+        is_tail = day >= max(1, last_day - 1)
+        if kind == "labtest_item_report":
+            if not is_tail and day > 1 and _NORMAL_LAB_RE.search(text):
+                continue
+            head_key = (text.split()[0][:12] if text.split() else text[:12], "tail" if is_tail else ("d1" if day <= 1 else "mid"))
+            if head_key in lab_seen and not re.search(r"危急|↑|↓|异常|阳性|偏高|偏低|增高|降低", text):
+                continue
+            lab_seen.add(head_key)
+            stage2.append({**item, "text": text[:160] + ("…" if len(text) > 160 else "")})
+            continue
+        if kind in {"transfer_in_record", "transfer_out_record"}:
+            stage2.append({**item, "text": _trim_text_with_turns(text, 520)})
+            continue
+        if kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"} and not is_tail:
+            stage2.append({**item, "text": _trim_text_with_turns(text, 380)})
+            continue
+        if kind in {"exam_item_report", "exam_master"} and not is_tail:
+            stage2.append({**item, "text": _trim_text_with_turns(text, 320)})
+            continue
+        stage2.append(item)
+
+    if sum(len(item["text"]) for item in stage2) <= MAX_MATERIAL_CHARS:
+        return stage2
+
+    # 第三级：硬预算按优先级保留（优先保 D1 入院/首程、所有专项事件、末期 2 天，按需裁剪中期检验与中期常规查房）。
+    def _priority(item: dict[str, Any]) -> tuple[int, int]:
+        day = item["day"]
+        kind = item["doc_type"]
+        if kind in EVENTS:
+            return (0, day)
+        if kind in {"admission_record", "first_course_record"}:
+            return (1, day)
+        if day >= max(1, last_day - 1) and kind != "labtest_item_report":
+            return (2, -day)
+        if kind in {"exam_item_report", "exam_master", "consultation_record", "summary_record", "postsurg_firstcourse_record"}:
+            return (3, day)
+        if kind in {"senior_course_record", "daily_course_record"}:
+            return (4, -day)
+        if kind == "labtest_item_report":
+            is_abnormal = bool(re.search(r"危急|↑|↓|异常|阳性|偏高|偏低|增高|降低", item["text"]))
+            return (5 if is_abnormal else 6, -day)
+        return (5, day)
+
+    indexed = list(enumerate(stage2))
+    indexed.sort(key=lambda pair: _priority(pair[1]))
+    budget = MAX_MATERIAL_CHARS
+    kept_indices: set[int] = set()
+    adjusted: dict[int, dict[str, Any]] = {}
+    for idx, item in indexed:
+        text = item["text"]
+        if len(text) <= budget:
+            kept_indices.add(idx)
+            adjusted[idx] = item
+            budget -= len(text)
+        elif budget >= 120 and _priority(item)[0] <= 2:
+            clipped = _trim_text_with_turns(text, budget)
+            kept_indices.add(idx)
+            adjusted[idx] = {**item, "text": clipped}
+            budget -= len(clipped)
+    return [adjusted[idx] for idx in sorted(kept_indices)]
 
 
 def build_flash_c_payload(
