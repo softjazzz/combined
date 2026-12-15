@@ -49,7 +49,7 @@ def _prompt(items: list[Row], identities: tuple[str, ...], patient_name: str,
     context = ""
     if review and review["topics"]:
         # 只附固定类别名；不外发历史正文、科室原名、缺项或其他新增来源。
-        names = [t["name"] for t in review["topics"] if t["state"] == "current"]
+        names = [t["name"] for t in review["topics"] if t["state"] == "current" and t["evidence"]["kind"] != "原文摘录"]
         if names:
             context = (f"核对方向为{review['specialty']}，阶段线索为{review['stage']}。"
                        f"重点寻找与{'、'.join(names)}相关的直接证据；主题不是诊断，不得据此补全事实。")

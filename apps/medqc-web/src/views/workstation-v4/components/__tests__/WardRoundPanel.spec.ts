@@ -191,6 +191,25 @@ describe('单病例查房', () => {
     expect(post).toHaveBeenCalledTimes(1)
   })
 
+  it('没有当前候选时仍展示独立的追问，且不调用模型', async () => {
+    const review = {
+      specialty: '外科',
+      stage: '术后',
+      basis: '病程线索',
+      topics: [],
+      checks: [{ name: '创面与切口', reason: '历史线索', question: '伤口愈合情况如何？' }],
+    }
+    get.mockResolvedValue(response({ ...data, review, tasks: [], facts: [] }))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const checks = wrap.get('[aria-label="床旁追问"]')
+    expect(checks.text()).toContain('历史线索')
+    expect(checks.text()).toContain('伤口愈合情况如何？')
+    expect(checks.text()).toContain('不代表已发生')
+    expect(wrap.text()).not.toContain('窗口内证据')
+    expect(post).not.toHaveBeenCalled()
+  })
+
   it('病例标识不完整时不请求', async () => {
     const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
     expect(wrap.text()).toContain('病例标识不完整')

@@ -4,7 +4,9 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
+from .bedside import topic_passages
 from .candidates import _labs
+from .checks import bedside_checks
 from .facts import highlighted, source, stamp
 from .sources import COURSES, Event, Row, first
 
@@ -13,22 +15,22 @@ _SUBJECTS = {
     "紧急事件": r"危急值|抢救措施|抢救记录",
     "气道与通气": r"气管(?:插管|导管|切开)|呼吸机|无创(?:辅助)?通气|辅助通气|吸氧|拔管|呼吸支持",
     "呼吸症状": r"咳嗽|咯血|血痰|痰中带血|咳血|气促|呼吸困难|喘息",
-    "胸部影像": r"肺叶|肺部|肺[上下中]叶|肺结节|肺炎|胸腔积液|胸水|胸部CT",
+    "胸部影像": r"肺叶|肺部|肺[上下中]叶|肺.{0,6}(?:肿块|团片|占位|结节)|肺结节|肺炎|胸腔积液|胸水|胸部CT",
     "血气": r"血气|氧分压|碳酸氢根|碱剩余|\bpH\b",
-    "出入量与排尿": r"出入量|入量|出量|尿量|排尿|尿潴留|导尿|小便",
+    "出入量与排尿": r"出入量|入量|出量|尿量|排尿|尿潴留|导尿|小便|大小便",
     "引流与管路": r"引流|胸管|胃管|鼻饲|管道",
     "创面与切口": r"切口|创口|伤口|创面|敷料|渗血|拆线|换药",
     "活动与康复": r"活动受限|功能锻炼|患肢|负重|肢体活动|下床|活动时|运动障碍|康复训练",
     "骨折与固定": r"骨折|内固定|假体|椎体成形|PKP\b",
     "手术与操作": r"拟.{0,8}(?:手术|术式|镜检|行.{1,8}术)|术前|麻醉评估|活检|支气管镜",
     "腹部症状与查体": r"腹痛|腹部.{0,5}痛|腹胀|腹.{0,6}压痛|胃脘|腹软|腹平|肠鸣音",
-    "进食与排便": r"饮食|进食|食欲|排气|排便|解大便|便秘|腹泻|呕吐|营养支持",
+    "进食与排便": r"饮食|进食|食欲|排气|排便|大便|鼻饲|便秘|腹泻|呕吐|营养支持",
     "内镜与病理": r"胃镜|肠镜|病理|溃疡|穿孔",
-    "神经状态": r"意识|神志|昏迷|清醒|嗜睡|瞳孔|肌力|抽动|抽搐|GCS",
+    "神经状态": r"意识|神志|神清|昏睡|昏迷|清醒|嗜睡|瞳孔|肌力|抽动|抽搐|GCS",
     "颅脑影像": r"颅脑|头颅|脑挫|脑梗|脑出血|腔隙",
-    "耳鼻喉症状": r"咽痛|扁桃体|听力|耳鸣|声带",
-    "疼痛与睡眠": r"疼痛|头痛|失眠|睡眠|眠可|夜休",
-    "出血与凝血": r"出血|瘀点|瘀斑|淤青|血尿|凝血|二聚体|血小板|血栓|抗凝|DIC\b",
+    "耳鼻喉症状": r"咽痛|扁桃体|听力|耳鸣|声带|耳痛|鼓膜|鼻[粘黏]膜",
+    "疼痛与睡眠": r"疼痛|头痛|关节痛|失眠|睡眠|眠可|夜休",
+    "出血与凝血": r"出血|黑便|便血|瘀点|瘀斑|淤青|血尿|凝血|二聚体|血小板|血栓|抗凝|DIC\b",
     "血常规与贫血": r"血常规|血红蛋白|贫血|补铁|糖酐铁|红细胞计数",
     "体温与炎症": r"体温|发热|炎症|感染|反应蛋白|CRP\b|降钙素原|白细胞计数|抗生素",
     "病原与定性结果": r"虫卵|细菌培养|病原|药敏|查见|检出|阳性",
@@ -107,7 +109,9 @@ def _matches(text: str):
 def _weight(fact: Row) -> int:
     if fact["kind"] in ("危急值", "抢救记录"):
         return 32
-    if fact.get("notable") and "血型" not in fact["text"]:
+    if fact["kind"] == "原文摘录":
+        return 31
+    if fact.get("notable") and not re.search("血型|Rh血|ABO", fact["text"]):
         return 45
     if fact["kind"] == "检验" and (highlighted(fact) or len(fact["sources"]) > 1 and "；" in fact["text"]):
         return 35
@@ -120,7 +124,7 @@ def _weight(fact: Row) -> int:
 
 def build_topics(events: list[Event], last: Event | None, admission: datetime | None,
                  end: datetime, facts: list[Row], bedside: list[Row], tasks: list[Row],
-                 *, long_window: bool = False) -> Row:
+                 *, start: datetime, anchor: datetime | None, long_window: bool = False) -> Row:
     specialty, stage, basis = _profile(events, end, admission, last)
     preferred = _SPECIALTIES[specialty] + _STAGES[stage]
     cutoff = stamp(end - timedelta(hours=72))
@@ -149,6 +153,27 @@ def build_topics(events: list[Event], last: Event | None, admission: datetime | 
             key = (_weight(fact), when)
             if not earlier or key > (_weight(earlier), earlier["sources"][0]["time"]):
                 current[name] = fact
+
+    # 独立检索完整文书。按主题保留最近的原句，不能让截断或前文中的泛化词遮蔽结果。
+    # 新摘录留在本地，与下发给模型的事实候选分开。
+    for passage in topic_passages(events, start, anchor):
+        when = passage["sources"][0]["time"]
+        if long_window and when < cutoff:
+            break
+        matches = list(_matches(passage["text"]))
+        # 检验长串及模板段常同时命中多个无关主题，避免用同一段占满清单。
+        if len(matches) > 3:
+            continue
+        for name in matches:
+            item = current.get(name)
+            if item:
+                if item["kind"] in ("危急值", "抢救记录", "检验"):
+                    continue
+                if item["sources"][0]["time"] > when or passage["text"] in item["text"]:
+                    continue
+                if item["sources"][0]["time"] == when:
+                    continue
+            current[name] = passage
 
     panels = _labs([f for f in facts if f["kind"] == "检验" and highlighted(f)
                     and not f.get("superseded") and not f.get("background_only") and not f.get("notable")])
@@ -200,4 +225,5 @@ def build_topics(events: list[Event], last: Event | None, admission: datetime | 
             missing = next((n for n in preferred if n not in observed), "")
             if missing:
                 topics.append(dict(name=missing, state="pending", evidence=None, history=None, plan=None, order=None))
-    return dict(specialty=specialty, stage=stage, basis=basis, topics=topics)
+    checks = bedside_checks(specialty, stage, preferred, current, past, follow, orders)
+    return dict(specialty=specialty, stage=stage, basis=basis, topics=topics, checks=checks)

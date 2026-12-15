@@ -97,7 +97,7 @@ def candidates(data: Row) -> list[Row]:
     panels = _labs(abnormal)
     focused = []
     for lead in leads:
-        if lead not in data["facts"] and lead not in panels:
+        if lead["kind"] == "原文摘录" or (lead not in data["facts"] and lead not in panels):
             continue
         panel = next((item for item in panels if lead["sources"][0] in item["sources"]
                       and lead["text"] in item["text"]), None)

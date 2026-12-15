@@ -8,6 +8,7 @@
       <span>{{ review.specialty }}方向 · {{ review.basis }} · {{ review.stage }}</span>
     </div>
     <div
+      v-if="review.topics.length"
       class="choices"
       role="group"
       aria-label="选择核对主题"
@@ -66,6 +67,26 @@
         v-if="active.order"
         class="hint"
       >同主题医嘱仅作核对线索，不能证明计划已执行。</small>
+    </div>
+    <div
+      v-if="review.checks?.length"
+      class="checks"
+      aria-label="床旁追问"
+    >
+      <div class="heading">
+        <h3>床旁追问</h3>
+        <span>供查房时核实，不代表已发生</span>
+      </div>
+      <ul>
+        <li
+          v-for="check in review.checks"
+          :key="check.name"
+          class="line"
+        >
+          <span class="hint">{{ check.reason }}</span>
+          <span>{{ check.question }}</span>
+        </li>
+      </ul>
     </div>
   </section>
 </template>
@@ -139,6 +160,19 @@ const lines = computed(() => {
 }
 .current {
   color: var(--mq-brand-700);
+}
+.checks {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--mq-border);
+}
+.checks ul,
+.checks .hint {
+  margin: 0;
+  padding: 0;
+}
+.checks .line {
+  line-height: 1.6;
 }
 .line {
   display: grid;

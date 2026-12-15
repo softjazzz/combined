@@ -50,6 +50,7 @@ export interface RoundReview {
   stage: string
   basis: string
   topics: RoundTopic[]
+  checks?: { name: string; question: string; reason: string }[]
 }
 
 export interface RoundBrief {

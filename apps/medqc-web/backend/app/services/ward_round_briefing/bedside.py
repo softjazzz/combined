@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 
 from .facts import source
-from .sources import BEDSIDE_ONLY, COURSES, Event, Row, first
+from .sources import BEDSIDE_ONLY, COURSES, REPORTS, Event, Row, first
 
 _DOCUMENTS = {*BEDSIDE_ONLY, *COURSES, "nursing_record", "consultation_record", "rescue_record"}
 _PATTERNS = {
@@ -60,3 +60,31 @@ def observations(events: list[Event], start: datetime, anchor: datetime | None,
             history.append(dict(kind="上次查房", text="未提取到明确床旁描述，请核对上次查房原文",
                                 sources=[source(last)], reference_only=True))
     return list(current.values()), history
+
+
+def topic_passages(events: list[Event], start: datetime, anchor: datetime | None):
+    """在完整可见文书里逐句找证据，不受事实摘要和床旁分类首句限制。仅用于本地核对。"""
+    for event in reversed(events):
+        if event.time < start or (anchor and event.time == start):
+            break
+        if event.table in _DOCUMENTS:
+            keys = ("current_situation", "checkup", "resume_descirption", "case_characteristic")
+            texts = [first(event.row, k) for k in keys] + [event.body]
+        elif event.table in REPORTS[1:]:
+            texts = [first(event.row, k) for k in (
+                "exam_conclusion", "conclusion", "exam_impression", "impression",
+                "diagnosis", "exam_result", "summary_text", "record_content",
+            )]
+        else:
+            continue
+        seen = set()
+        for text in texts:
+            for part in re.split(r"[。；;\n]", text):
+                part = part.strip()
+                if (part in seen or not 3 <= len(part) <= 220 or _SKIP.search(part)
+                        or _ACTION.match(part) or re.search(
+                            r"既往史|既往有|家族史|入院前|鉴别|拟(?:予|行|查)|建议|计划|必要时|医师[：:]|医生[：:]|患者姓名", part
+                        )):
+                    continue
+                seen.add(part)
+                yield dict(kind="原文摘录", text=part, sources=[source(event)])

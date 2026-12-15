@@ -393,3 +393,50 @@ def test_high_priority_order_beyond_initial_order_page_is_retrieved(rows):
     data, _ = brief()
     assert any("无创通气" in item["text"] for item in candidates(data))
     assert len(data["review"]["topics"]) <= 6
+
+
+def test_late_daily_round_only_supplies_time_when_already_submitted(rows):
+    daily = record(2, "查房内容：今日查房：患者腹痛缓解，拟完善胃镜。", document_title="日常病程记录",
+                   record_datetime="2026-04-02T11:00:00", submit_datetime="2026-04-02T11:10:00",
+                   last_modified_datetime="2026-04-02T11:10:00", update_time="2026-04-04T09:00:00")
+    rows["daily_course_record"] = [daily]
+    rows["senior_course_record"].append(record(3, "目标"))
+    target = "2026-04-03T07:00:00"
+    data, identities = brief(target=target)
+    assert data["start"] == "2026-04-02T11:00:00" and "仅时间" in data["anchor"]
+    assert "腹痛缓解" not in str((data, identities)) and not data["history"]
+    daily["last_modified_datetime"] = target
+    assert brief(target=target)[0]["start"] == "2026-04-02T07:00:00"
+    daily.update(last_modified_datetime=daily["submit_datetime"], record_content="换药后伤口干燥。")
+    assert brief(target=target)[0]["start"] == "2026-04-02T07:00:00"
+
+
+def test_empty_signatures_and_generic_plans_do_not_replace_specific_checks(rows):
+    rows["senior_course_record"] = [record(2, "术后第一天。伤口干燥。注意观察病情变化。", dept_name="外科")]
+    rows["daily_course_record"] = [record(3, "医师签名：", document_title="日常病程记录")]
+    rows["nursing_record"] = rows["labtest_item_report"] = []
+    data, _ = brief()
+    assert not data["tasks"] and not data["facts"] and not candidates(data)
+    checks = data["review"]["checks"]
+    assert 0 < len(checks) <= 4 and any("伤口" in c["question"] and c["reason"] == "历史线索" for c in checks)
+    assert all(c["question"].endswith("？") for c in checks)
+    assert sum(c["reason"] == "专科参考" for c in checks) <= 1
+    rows["nursing_record"] = [record(3, "无腹痛。")]
+    assert brief()[0]["facts"][0]["text"] == "无腹痛。"
+
+
+def test_retrieve_full_visible_notes_without_promoting_history_or_sending_to_model(rows):
+    rows["nursing_record"] = []
+    rows["senior_course_record"] = [record(2, "复查血气。", dept_name="重症医学科"), record(3, "目标查房")]
+    rows["first_course_record"] = [
+        record(2, "患者诉腹痛。" + "一般情况可。" * 50 + "听力较前下降。建议复查胃镜。若有耳痛随诊。",
+               record_datetime="2026-04-02T10:00:00", document_id="full"),
+        record(2, "意识昏迷。", record_datetime="2026-04-02T11:00:00", update_time="2026-04-04T12:00:00"),
+    ]
+    data, _ = brief(target="2026-04-03T07:00:00")
+    topics = {t["name"]: t for t in data["review"]["topics"]}
+    item = topics["耳鼻喉症状"]["evidence"]
+    assert item["text"] == "听力较前下降" and item["sources"][0]["document_id"] == "full"
+    assert "听力" not in str(candidates(data))
+    assert not any(x in str(data["review"]) for x in ("意识昏迷", "若有耳痛", "建议复查胃镜"))
+    assert not topics["血气"]["evidence"]

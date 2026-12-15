@@ -91,6 +91,21 @@ def _lab_fact(event: Event, history: dict, masters: dict, latest: dict) -> Row |
     return fact
 
 
+_EMPTY_NOTE = re.compile(
+    r"(?:(?:查房内容|病程记录|记录者|记录医[师生]|签名|上级医师|主治医师|住院医师|医[师生]|护士|"
+    r"会诊意见|病情变化|同前|遵嘱执行|注意|继续|密切|观察|无内容|暂无|未填写|空白)[\s:：。；;，,、_—\-□]*)+"
+)
+
+
+def _note_text(text: str) -> str:
+    # 保留“无腹痛”等有临床意义的阴性原句，单独的签名栏、空白模板不进候选。
+    if not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", text) or _EMPTY_NOTE.fullmatch(text.strip()):
+        return ""
+    if re.fullmatch(r"(?:(?:[主治副任住院经管上级]{0,4}(?:医师|医生|护士))?(?:签名|记录者)[：:]\s*[\u4e00-\u9fff]{0,4}\s*)+", text):
+        return ""
+    return text
+
+
 def changes(events: list[Event], start: datetime, anchor: datetime | None, masters: dict,
             gaps: list[str]) -> list[Row]:
     facts, history, latest = [], {}, {}
@@ -117,7 +132,7 @@ def changes(events: list[Event], start: datetime, anchor: datetime | None, maste
                     conclusion = " · ".join(filter(None, (note, conclusion)))
                 text = " · ".join(filter(None, (name, conclusion))) if conclusion else ""
             else:
-                text = event.body
+                text = _note_text(event.body) if table in (*COURSES, "consultation_record", "nursing_record") else event.body
                 if table in COURSES:
                     kind = "病程转述"
             if not text:

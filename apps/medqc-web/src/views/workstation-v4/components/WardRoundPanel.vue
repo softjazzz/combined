@@ -117,7 +117,7 @@
         />
       </div>
       <WardRoundTopics
-        v-if="brief.review?.topics.length"
+        v-if="brief.review && (brief.review.topics.length || brief.review.checks?.length)"
         :key="brief.version"
         :review="brief.review"
         @open="open"
@@ -361,6 +361,7 @@ const focusMessage = computed(() => {
       return '查房资料已更新，请刷新后查看。'
     case 'empty':
     case 'ready':
+      if (brief.value?.review?.checks?.length) return '暂无可提炼的重点，请参考上方床旁追问。'
       if (brief.value?.bedside?.length) return '请先核对窗口内的床旁观察。'
       if (brief.value?.history?.some((item) => !item.reference_only)) {
         return '窗口内暂无可提炼的重点，请对照下方上次查房背景核实。'

@@ -134,10 +134,10 @@ def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool)
     return sorted(events, key=lambda e: (e.time, e.table, e.doc_id))
 
 
-def submitted_round_time(rows: list[Row], admission: datetime | None, end: datetime) -> datetime | None:
+def submitted_round_time(rows: dict[str, list[Row]], admission: datetime | None, end: datetime) -> datetime | None:
     """只用已提交且最后修改在截止前的查房元数据定位，绝不恢复晚同步的正文。"""
     times = []
-    for row in rows:
+    for table, row in ((key, item) for key in COURSES for item in rows.get(key, [])):
         submitted = parse_time(first(row, "submit_datetime", "submit_time"))
         modified = parse_time(row.get("last_modified_datetime"))
         synced = parse_time(row.get("update_time"))
@@ -150,9 +150,11 @@ def submitted_round_time(rows: list[Row], admission: datetime | None, end: datet
             "seniorphy_sign_datetime", "submit_datetime", "submit_time",
         )):
             continue
-        if first(row, "document_status") in _INACTIVE:
+        if any(first(row, k) in _INACTIVE for k in ("document_status", "report_status", "exam_result_status")):
             continue
         title = first(row, "document_title", "title")
-        if "查房" in title and _is_round_record({"document_title": title}, source_key=COURSES[0]):
+        # 日常病程标题不足以证明查房。仅在提交和最后修改均早于截点时，
+        # 复用既有查房识别规则，迟同步的记录只贡献时间，不进入取材或模型。
+        if title and _is_round_record(row, source_key=table):
             times.append(recorded)
     return max(times, default=None)
