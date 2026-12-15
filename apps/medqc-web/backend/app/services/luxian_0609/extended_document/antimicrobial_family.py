@@ -699,7 +699,12 @@ def _order_reason_rule_outcome(
 
 def _reviewed_effect_windows(events, course_rows, targets, assertions, unmatched):
     """只报告已见病程且该窗所有候选均逐药明确未提及疗效的项目。"""
-    absent = {(a.row_index, targets[a.target_index]) for a in assertions if a.effect_state == "absent"}
+    # 同一评价窗内仍有未归属的整体疗效评价时，不允许仅据逐药 absent 下结论。
+    unresolved_rows = {a.row_index for a in assertions if a.effect_state == "regimen"}
+    absent = {
+        (a.row_index, targets[a.target_index]) for a in assertions
+        if a.effect_state == "absent" and a.row_index not in unresolved_rows
+    }
     supported = {}
     for order, name, start in events:
         if name not in unmatched:
@@ -1362,7 +1367,7 @@ async def execute_antimicrobial_family(
                     )
                     if (
                         reviewing_material(rule_id) and unmatched_names and not (daily_error or senior_error)
-                        and not (has_untimed_match or has_unresolved_unknown or has_unassigned_regimen)
+                        and not has_untimed_match
                         and len(course_rows) == len(daily_rows) + len(senior_rows)
                         and sample_course_candidates_read(evidence_materials, ("daily_course_record", "senior_course_record"))
                     ):

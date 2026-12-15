@@ -61,6 +61,48 @@ describe('SingleRecordQcResultPanel clinician UX refinements', () => {
     confirmedResultsOnlyRef.value = true
   })
 
+  it('按文书引用定位乱序的复制组合，同时间多篇不猜配', async () => {
+    const left = { source_type: 'daily_course_record', source_ref: 'src_left', record_time: '2026-06-24 08:56:00' }
+    const right = { ...left, source_ref: 'src_right', record_time: '2026-07-07 09:30:00' }
+    const item = {
+      ...makeConfirmedItems()[1],
+      evidence: [right, left],
+      customer_display_facts: {
+        copy_similarity_threshold: 0.7,
+        copy_match_pairs: [{
+          source_types: [left.source_type, right.source_type],
+          record_times: [left.record_time, right.record_time],
+          similarity: 0.869,
+        }],
+      },
+    }
+    const wrapper = mount(SingleRecordQcResultPanel, {
+      props: {
+        items: [item],
+        copyDocumentTitle: () => '输血前评估',
+      },
+    })
+    const toggle = wrapper.get('[data-testid="single-record-result-toggle"]')
+    if (toggle.attributes('aria-expanded') !== 'true') await toggle.trigger('click')
+    const pair = wrapper.get('[data-testid="copy-match-pair"]')
+    expect(pair.text()).toContain('86.9%')
+    const links = pair.findAll('button')
+    expect(links.map((link) => link.text())).toEqual([
+      '输血前评估 · 2026-06-24 08:56:00',
+      '输血前评估 · 2026-07-07 09:30:00',
+    ])
+    await links[0].trigger('click')
+    await links[1].trigger('click')
+    expect(wrapper.emitted('locate-evidence')).toEqual([[left], [right]])
+    await wrapper.setProps({
+      items: [{ ...item, evidence: [left, right, { ...left, source_ref: 'src_ambiguous' }] }],
+    })
+    const updated = wrapper.get('[data-testid="single-record-result-toggle"]')
+    if (updated.attributes('aria-expanded') !== 'true') await updated.trigger('click')
+    expect(wrapper.findAll('[data-testid="copy-match-pair"] button').map((el) => el.text()))
+      .toEqual(['输血前评估 · 2026-07-07 09:30:00'])
+  })
+
   it('hides single-tab bar, removes redundant confirmed pills, and extracts document badges', () => {
     const wrapper = mount(SingleRecordQcResultPanel, {
       props: {

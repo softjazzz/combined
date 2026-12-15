@@ -6175,7 +6175,13 @@ def resolve_luxian_0609_family_data_gap_display(
     rid = str(rule_id or "").strip().upper()
     rc = str(reason_code or "").strip().lower()
     out: dict[str, Any] = {}
-    if rid in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"} and rc == "source_empty":
+    if rid == "LX0609-09-02-01" and rc == "source_empty":
+        out.update(
+            material_trigger_gap=True, reason_label="未见可核对的死亡病例讨论记录",
+            missing_sources=["死亡病例讨论记录"], missing_fields=[],
+            customer_message="本次材料中未见死亡病例讨论记录，无法确认是否在死亡后 7 天内完成讨论。",
+        )
+    elif rid in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"} and rc == "source_empty":
         out.update(
             material_trigger_gap=True, reason_label="未见可核对的病理检查及报告",
             missing_sources=["病理检查记录", "病理报告"], missing_fields=[],
@@ -6183,6 +6189,8 @@ def resolve_luxian_0609_family_data_gap_display(
         )
     elif rid in {"LX0609-06-04-01", "LX0609-06-04-02"} and safe_facts and safe_facts.get("course_records"):
         out.update(use_controlled_finding_message=True)
+        if rc == "semantic_extraction_unresolved":
+            out.update(reason_label="普通病程补充抽取格式异常，已保留独立核实的危急值处理记录")
     elif rid in {"LX0609-06-04-01", "LX0609-06-04-02"} and not safe_facts and rc in {
         "source_empty", "required_field_missing",
     }:

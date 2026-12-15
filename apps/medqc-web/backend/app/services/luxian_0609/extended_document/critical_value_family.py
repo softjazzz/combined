@@ -1452,6 +1452,7 @@ def _is_course_critical_candidate(
     row: Mapping[str, Any],
     *,
     critical_keywords: Sequence[str],
+    targets: Sequence[tuple[tuple[str, ...], tuple[str, ...], datetime]] | None = None,
 ) -> bool:
     body = _material_text(row)
     if not body:
@@ -1459,8 +1460,19 @@ def _is_course_critical_candidate(
     title = _clean(row.get("document_title"))
     if _CRITICAL_VALUE_TITLE_PATTERN.search(title) or _CRITICAL_VALUE_TITLE_PATTERN.search(body):
         return True
-    lower_body = _normalize_critical_value_number_text(body).lower()
-    return _text_mentions_critical_keyword(lower_body, critical_keywords)
+    normalized = _normalize_critical_value_number_text(body)
+    lower_body = normalized.lower()
+    if targets is None:
+        return _text_mentions_critical_keyword(lower_body, critical_keywords)
+    # 普通病程只有同时写明同一检验项目和对应结果时才可能绑定。
+    # 单独提及项目、剂量或另一项的数值，不送语义抽取。
+    written = _row_time(row)
+    return any(
+        tokens and (written is None or written >= report_time)
+        and _text_mentions_critical_keyword(lower_body, keywords)
+        and _text_mentions_critical_result_value(normalized, lower_body, tokens, keywords, require_label=True)
+        for keywords, tokens, report_time in targets
+    )
 
 
 async def execute_critical_value_family(
@@ -1573,6 +1585,11 @@ async def execute_critical_value_family(
         )
     )
 
+    targets = tuple(
+        (_critical_value_item_keywords(item.item_name), _critical_value_result_tokens(row), item.report_time)
+        for row, item in zip(lab_item_rows, lab_items)
+        if _is_critical_item(item) and item.report_time and not item.report_time_error
+    ) if observed else None
     course_records = _written_course_records(
         course_crisis_ref_rows, lab_item_rows, lab_items,
     ) if observed else {}
@@ -1614,7 +1631,7 @@ async def execute_critical_value_family(
             # 也不把没有对应检验的专篇塞给其他报告。
             if reference in course_records:
                 continue
-            if not _is_course_critical_candidate(row, critical_keywords=all_critical_keywords):
+            if not _is_course_critical_candidate(row, critical_keywords=all_critical_keywords, targets=targets):
                 continue
             layer2_entries.append(
                 {
@@ -1686,6 +1703,14 @@ async def execute_critical_value_family(
         ref for ref, disp in (*crisis_disposition_refs, *course_crisis_disposition_refs)
         if disp.execution_state == "technical_error" and disp.event_key and not disp.key_conflict
     }
+    # 专篇已独立绑定时，普通病程补充抽取失败仅影响尚未核清的部分。
+    # 专表抽取失败、没有可独立核对的专篇时仍按原技术错误交付。
+    partial_course_error = bool(
+        observed and written_times and not crisis_ref_rows
+        and not (crisis_error or course_query_errors or course_truncated_sources)
+        and not _query_errored("crisis_value_record")
+        and extraction.technical_failure and extraction.reason_code == "model_invalid_output"
+    )
     critical_value_outcomes = {
         item.rule_id: item
         for item in evaluate_critical_value_rules(
@@ -1712,6 +1737,15 @@ async def execute_critical_value_family(
     display: list[tuple[str, Mapping[str, Any]]] = []
     for rule_id in selected:
         outcome = critical_value_outcomes[rule_id]
+        keep_written = (
+            partial_course_error and outcome.final_state in {"data_gap", "compliant"}
+            and bool((outcome.display_facts or {}).get("event_results"))
+        )
+        if keep_written and outcome.final_state == "data_gap":
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id, final_state="data_gap", reason_code="semantic_extraction_unresolved",
+                display_facts=outcome.display_facts,
+            )
         blocked_pending_window = (
             outcome.reason_code == "evaluation_window_not_mature"
             and bool(lab_master_error)
@@ -1730,7 +1764,7 @@ async def execute_critical_value_family(
                 rule_id=rule_id, final_state="data_gap", reason_code=invalid_lab, display_facts=None,
             )
             error_source_keys = ("labtest_item_report",)
-        elif extraction.technical_failure and (rule_id == "LX0609-06-04-01" or reviewing_material(rule_id)) and not (
+        elif extraction.technical_failure and not keep_written and (rule_id == "LX0609-06-04-01" or reviewing_material(rule_id)) and not (
             reviewing_material(rule_id)
             and outcome.final_state == "non_compliant"
             and outcome.reason_code == "threshold_exceeded"

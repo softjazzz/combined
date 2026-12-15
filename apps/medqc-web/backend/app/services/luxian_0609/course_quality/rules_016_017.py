@@ -53,6 +53,27 @@ RULE_017_COPY_SOURCES = (
     "daily_course_record",
     "senior_course_record",
 )
+# 日常病程表还收录独立专项表单。仅按明确文种识别，不能因普通病程提及这些事项而排除。
+_SPECIAL_COURSE_FORM = re.compile(
+    r"^(?:输血(?:前评估|后(?:疗效|效果)?(?:评估|评价))(?:记录)?|危急值(?:处理|处置)记录|气管插管操作记录|长期医嘱)$"
+)
+_DATED_FORM_HEADING = re.compile(
+    r"^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?"
+    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?([^\s：:]+)\s*[:：]?\s*$"
+)
+
+
+def _special_course_form(row: Mapping[str, Any], content: str) -> bool:
+    title = _clean(row.get("document_title"))
+    if _SPECIAL_COURSE_FORM.fullmatch(title):
+        return True
+    if title not in {"", "日常病程记录", "日常病程"}:
+        return False
+    raw = str(row.get("record_content") or row.get("content") or content)
+    heading = _DATED_FORM_HEADING.fullmatch(raw.strip().split("\n", 1)[0])
+    return bool(heading and _SPECIAL_COURSE_FORM.fullmatch(heading[1]))
+
+
 _MIN_COMPARABLE_CHARS = 24
 _MIN_FIRST_COURSE_BODY_CHARS = 6
 _COPY_SIMILARITY_THRESHOLD = 0.70
@@ -401,7 +422,7 @@ def _assess_copy(
     for source_key, row, content in rows:
         if document_validity_issue(row) or document_content_integrity_issue(row, texts=(content,)):
             continue
-        if _clean(row.get("document_title")) == "长期医嘱":
+        if _special_course_form(row, content):
             continue
         normalized = _normalized_for_similarity(content)
         if len(normalized) < _MIN_COMPARABLE_CHARS:
@@ -790,6 +811,8 @@ def _selected_copy_document_refs(
                 source_key,
                 snapshot=snapshot,
             ):
+                if _special_course_form(row, ""):
+                    continue
                 record_time = _authoritative_course_time(
                     authoritative_document_time_value(row)
                 )

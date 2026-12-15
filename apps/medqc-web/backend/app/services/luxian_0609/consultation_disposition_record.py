@@ -97,14 +97,14 @@ def _has_complete_generic_feedback(source: str, role: Mapping[str, Any], title: 
     if title:
         source = source.removeprefix(redact_luxian_0609_patient_privacy(title) + "；")
     opinions, responses = role["opinion_quotes"], role["feedback_quotes"]
-    if len(opinions) != 1 or len(responses) != 1:
+    if not opinions or len(responses) != 1:
         return False
     opinion = re.sub(rf"^{_OPINION_ROLE_LABEL}", "", _normalized(opinions[0])).rstrip(_ROLE_SENTENCE_BOUNDARY)
     response = re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", _normalized(responses[0])).strip(_ROLE_SENTENCE_BOUNDARY)
     if (
         not opinion
         or not any(char.isalnum() for char in response)
-        or not _GENERIC.fullmatch(response)
+        or not _GENERIC.fullmatch(response.removeprefix("以上会诊意见"))
     ):
         return False
     # 登记副本的执行记录常以“意见原句。回应原句。医生签名：”结束，没有栏目名。
@@ -112,18 +112,26 @@ def _has_complete_generic_feedback(source: str, role: Mapping[str, Any], title: 
     from ..material_review import submitted_sample_has_sources
     if submitted_sample_has_sources("consultation_record"):
         text = _normalized(source)
-        quoted = _normalized(opinions[0]).rstrip(_ROLE_SENTENCE_BOUNDARY)
-        if (
-            quoted and text.count(quoted) == text.count(response) == 1
-            and not re.search(_FEEDBACK_ROLE_LABEL, text)
-            and text.count("医生签名") == 1
-            and re.search(
-                rf"{re.escape(quoted)}[{_ROLE_SENTENCE_BOUNDARY}]+{re.escape(response)}"
-                rf"[{_ROLE_SENTENCE_BOUNDARY}]*医生签名[:：]$",
-                text,
-            )
-        ):
-            return True
+        # 分条引文允许拆句，但中间只能有原文标点，不能跳过任何处理意见。
+        parts = [_normalized(part).strip(_ROLE_SENTENCE_BOUNDARY) for part in opinions]
+        if not all(parts):
+            return False
+        # 自末尾向前逐段核对，避免用宽泛表达式吞掉引文间的具体处置。
+        tail = re.search(r"医生签名[:：]$", text)
+        if tail and text.count("医生签名") == 1 and text.count(response) == 1 and not re.search(_FEEDBACK_ROLE_LABEL, text):
+            end = text[:tail.start()].rstrip(_ROLE_SENTENCE_BOUNDARY)
+            if end.endswith(response):
+                prefix = end[:-len(response)]
+                rest = prefix.rstrip(_ROLE_SENTENCE_BOUNDARY)
+                if prefix != rest:
+                    for part in reversed(parts):
+                        if not rest.endswith(part):
+                            break
+                        rest = rest[:-len(part)].rstrip(_ROLE_SENTENCE_BOUNDARY)
+                    else:
+                        return text.count(parts[0]) == 1
+    if len(opinions) != 1:
+        return False
     # 多项意见必须逐字覆盖整个栏目，并以唯一的申请科室标签明确分隔。
     # 无标签时仍只接受原先的单句边界，防止模型把具体处置并进意见引文。
     if any(char in _ROLE_SENTENCE_BOUNDARY + "，,：:" for char in opinion):

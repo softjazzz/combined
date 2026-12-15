@@ -127,3 +127,31 @@ async def test_ambiguous_round_note_cannot_cancel_a_separate_document():
         assert events[0]["record_time"] == at(12)
         assert events[0]["event_status"] == OK
         assert events[1]["outcome"] == "association_failed"
+
+
+async def test_independent_written_evidence_survives_malformed_supplement():
+    from test_lx0609_evidence_first_060401 import _fake_generate_response, _ScriptedFakeLlmClient
+    from test_qc_poc_material_to_verdict import L2
+
+    client = _ScriptedFakeLlmClient([_fake_generate_response("{}")] * 2, model="broken-supplement")
+    direct = note("于10:00接危急值报告，血钾2.8，已查看患者，拟补钾。")
+    other = dict(document_id="N", record_datetime=at(13), record_content="收到血钠危急值，已复查血钠。")
+    rows = {"daily_course_record": [direct, other], "labtest_item_report": [K, L2]}
+    out = await exercise((TIME, HAS), rows, client)
+    assert client.calls
+    for result in out.values():
+        assert result["status"] == GAP and result["reason_code"] == "semantic_extraction_unresolved"
+        facts = result["customer_display_facts"]
+        assert len(facts["event_results"]) == 2
+        assert facts["course_records"][0]["report_time"] == at(10)
+        assert any(e.get("record_time") == at(12) for e in facts["event_results"])
+
+
+async def test_unrelated_numbers_or_routine_lab_names_do_not_trigger_extraction():
+    from test_lx0609_evidence_first_060401 import _ScriptedFakeLlmClient
+
+    client = _ScriptedFakeLlmClient([], model="no-matching-lab")
+    unrelated = dict(document_id="N", record_datetime=at(13), record_content="血钾正常。血糖2.8，计划复查。")
+    out = await exercise((TIME, HAS), {"daily_course_record": [unrelated], "labtest_item_report": [K]}, client)
+    assert not client.calls
+    assert all(r["status"] == GAP for r in out.values())

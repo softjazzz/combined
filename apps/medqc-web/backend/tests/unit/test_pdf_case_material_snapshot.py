@@ -718,3 +718,67 @@ async def test_sample_handoff_requires_stable_signed_timeline(submitted_material
     with material.activate(submitted_material):
         item = (await exercise((rule,), submitted_material["tables"], protocol=variant == "automatic"))[rule]
     assert item["status"] == ("not_applicable" if variant == "same" else "data_gap")
+
+
+@pytest.mark.parametrize("between, expected", [("。", True), ("。已安排复查。", False)])
+def test_signed_multi_sentence_feedback_requires_grounded_contiguous_quotes(submitted_material, between, expected):
+    from app.services.luxian_0609.consultation_disposition_record import _has_complete_generic_feedback
+    from app.services.material_review import material_review
+
+    key = "consultation_record"
+    state = submitted_material
+    state["tables"][key] = []
+    state["columns"][key] = state["columns"]["admission_record"]
+    cols = state["read_contract"]["table_identity_columns"]
+    cols[key] = cols["admission_record"]
+    role = {"opinion_quotes": ["建议复查血常规", "注意监测"], "feedback_quotes": ["以上会诊意见遵照执行"]}
+    source = f"会诊意见：建议复查血常规{between}注意监测。以上会诊意见遵照执行。医生签名："
+    with material.activate(state), material_review():
+        assert _has_complete_generic_feedback(source, role) is expected
+        assert not _has_complete_generic_feedback(source + "另已安排。", role)
+
+
+def test_reviewed_windows_isolate_unresolved_regimen():
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from app.services.luxian_0609.extended_document.antimicrobial_family import _reviewed_effect_windows
+
+    start = datetime(2026, 1, 1, 8)
+    order = SimpleNamespace(order_ids={"A"})
+    events = [(order, "甲", start), (order, "乙", start + timedelta(days=5))]
+    rows = [{"record_time": start + timedelta(hours=h)} for h in (52, 172)]
+    assertions = [SimpleNamespace(effect_state=state, row_index=j, target_index=j)
+                  for j, state in enumerate(("absent", "regimen"))]
+    assert _reviewed_effect_windows(events, rows, ["甲", "乙"], assertions, ["甲"]) == {"甲": [rows[0]]}
+    assertions[1].row_index = 0
+    assert not _reviewed_effect_windows(events, rows, ["甲", "乙"], assertions, ["甲"])
+
+
+@pytest.mark.asyncio
+async def test_antimicrobial_other_course_unknown_does_not_erase_confirmed_window(submitted_material):
+    from app.services.material_review import material_review
+    from test_luxian_0609_antimicrobial_effect_extraction import Client, fact
+    from test_luxian_0609_native_extended_document_execution import _evaluate_selected, _canonical_extended_result
+
+    rid = "LX0609-05-01-03"
+    state = submitted_material
+    courses = [
+        dict(document_id="D1", record_time="2026-06-03 12:00:00", record_content="今日复查血常规，继续原方案。"),
+        dict(document_id="D2", record_time="2026-06-09 12:00:00", record_content="头孢曲松疗效暂不明确。"),
+    ]
+    state["tables"]["daily_course_record"] = courses
+    rows = {
+        "inpat_drug_order": [
+            dict(order_id="A", generic_name="美罗培南", planned_start_datetime="2026-06-01 00:00:00"),
+            dict(order_id="B", generic_name="头孢曲松", planned_start_datetime="2026-06-07 00:00:00"),
+        ],
+        "daily_course_record": courses, "senior_course_record": [],
+    }
+    client = Client({(1, 1): fact(("unknown", "", ""))})
+    with material.activate(state), material_review():
+        snapshot, materials, execution, reduced = await _evaluate_selected((rid,), rows, llm_client=client)
+        final = _canonical_extended_result(
+            rule_id=rid, snapshot=snapshot, materials=materials, result=execution, reduced=reduced,
+        )
+    assert final["status"] == "non_compliant"
+    assert final["customer_display_facts"]["unmatched_effect_antimicrobials"] == ["美罗培南"]

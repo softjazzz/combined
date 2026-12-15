@@ -1779,13 +1779,13 @@ async def _execute_extended_document_group(
                     outcome.final_state == "non_compliant"
                     and outcome.reason_code == "required_document_missing"
                     and not discussion_rows
-                    and not evidence_materials.permits_absence("death_discussion")
+                    and (material_review_active() or not evidence_materials.permits_absence("death_discussion"))
                 ):
-                    # 死亡讨论表未确认全量同步（empty_unconfirmed）时，窗口届满仍降级为资料不足。
+                    # 死亡事实与评价窗已核实。仅能确认提交材料中未见讨论，不能指控医生漏写。
                     outcome = replace(
                         outcome,
                         final_state="data_gap",
-                        reason_code="source_readiness_unproven",
+                        reason_code="source_empty" if material_review_active() else "source_readiness_unproven",
                         display_facts=None,
                     )
                 if outcome.display_facts is not None:

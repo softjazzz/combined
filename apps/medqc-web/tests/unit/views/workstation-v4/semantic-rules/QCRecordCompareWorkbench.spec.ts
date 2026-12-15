@@ -520,6 +520,54 @@ describe('QCRecordCompareWorkbench', () => {
     expect(wrapper.text()).not.toContain('daily_course_record')
   })
 
+  it('按安全引用显示复制组合的专项文书名，点击分别定位左右原件', async () => {
+    const docs = ['2026-06-24 08:56:00', '2026-07-07 09:30:00'].map((record_time, i) => ({
+      key: 'doc-' + i,
+      source_ref: 'src_' + String(i + 1).repeat(24),
+      document_type: 'daily_course_record',
+      source_table: 'daily_course_record',
+      title: '输血前评估',
+      record_time,
+      content: '合成评估记录' + i,
+    }))
+    getDocumentsMock.mockResolvedValue({
+      success: true,
+      data: { visit_id: 'visit-1', documents: docs },
+    })
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-1', instituteId: 'inst-1', patientId: 'patient-1', jobId: 'saved-job',
+        issues: [],
+        singleRecordItems: [{
+          rule_id: 'LX0609-12-01-02', rule_name: '不合理复制病历', status: 'non_compliant',
+          conclusion: '两篇记录相似。',
+          customer_display_facts: {
+            copy_similarity_threshold: 0.7,
+            copy_match_pairs: [{
+              source_types: docs.map((entry) => entry.source_table),
+              record_times: docs.map((entry) => entry.record_time),
+              similarity: 0.869,
+            }],
+          },
+          evidence: [...docs].reverse().map(({ source_ref, record_time, source_table }) =>
+            ({ source_ref, record_time, source_type: source_table })),
+        }],
+      },
+    })
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="single-record-result-toggle"]')
+    if (toggle.attributes('aria-expanded') !== 'true') await toggle.trigger('click')
+    const links = wrapper.findAll('[data-testid="copy-match-pair"] button')
+    expect(links).toHaveLength(2)
+    for (const i of [1, 0]) {
+      expect(links[i]!.text()).toContain('输血前评估')
+      await links[i]!.trigger('click')
+      await flushPromises()
+      expect((wrapper.get('.record-document-select select').element as HTMLSelectElement).value)
+        .toBe(docs[i]!.key)
+    }
+  })
+
   it('使用客户安全文书引用精确定位文书且没有片段时不伪造高亮', async () => {
     getDocumentsMock.mockResolvedValue({
       success: true,

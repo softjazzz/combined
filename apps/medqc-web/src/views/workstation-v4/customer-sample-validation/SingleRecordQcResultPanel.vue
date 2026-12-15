@@ -486,9 +486,16 @@
                       <span>相似度 {{ pair.similarity }}</span>
                     </div>
                     <div class="copy-pair-documents">
-                      <span>{{ pair.leftLabel }} · {{ pair.leftTime }}</span>
-                      <ArrowRight aria-hidden="true" :size="14" :stroke-width="1.6" />
-                      <span>{{ pair.rightLabel }} · {{ pair.rightTime }}</span>
+                      <template v-for="(side, index) in pair.documents" :key="index">
+                        <ArrowRight v-if="index" aria-hidden="true" :size="14" :stroke-width="1.6" />
+                        <button
+                          v-if="side.evidence"
+                          type="button"
+                          title="定位原文"
+                          @click="locateEvidenceItem(item, side.evidence)"
+                        >{{ side.label }} · {{ side.time }}</button>
+                        <span v-else>{{ side.label }} · {{ side.time }}</span>
+                      </template>
                     </div>
                   </article>
                 </div>
@@ -534,7 +541,7 @@
                 >
                   <MqIconTile name="doc" tone="brand" :size="28" :icon-size="16" />
                   <span class="evidence-excerpt__body">
-                    <small>{{ evidenceLabel(evidence) }}<template v-if="evidence.excerpt_kind">
+                    <small>{{ evidenceLabel(evidence, item) }}<template v-if="evidence.excerpt_kind">
                         · {{ evidence.excerpt_kind }}</template
                       ></small>
                     <span v-if="evidenceExcerptText(evidence)" class="evidence-excerpt__text">{{
@@ -704,6 +711,7 @@ import { isDischarge080102Rule } from './dischargePrescriptionDisplay'
 const props = withDefaults(
   defineProps<{
     items: SingleRecordQcResultItem[]
+    copyDocumentTitle?: (evidence: SingleRecordQcEvidence) => string
     executionCounts?: SingleRecordExecutionCounts
     selectedKey?: string
     presentationMode?: 'flat' | 'grouped'
@@ -1017,6 +1025,19 @@ function formatCopyPercentage(value: number): string {
   return `${Number.isInteger(percentage) ? percentage.toFixed(0) : percentage.toFixed(1)}%`
 }
 
+function copyDocument(item: SingleRecordQcResultItem, source: string, time: string) {
+  // 组合按相似度排序，证据按文书排序。只有唯一匹配才能沿原引用定位。
+  const matches = displayEvidence(item).filter(
+    (entry) =>
+      entry.source_ref &&
+      entry.source_type === source &&
+      entry.record_time?.replace('T', ' ') === time.replace('T', ' '),
+  )
+  const evidence = matches.length === 1 ? matches[0] : undefined
+  const title = evidence && props.copyDocumentTitle?.(evidence)
+  return { evidence, time, label: title || evidence?.source_label || COPY_SOURCE_LABELS[source] }
+}
+
 function copyMatchPairs(item: SingleRecordQcResultItem) {
   if (item.rule_id !== 'LX0609-12-01-02') return []
   const rawPairs = item.customer_display_facts?.copy_match_pairs
@@ -1047,13 +1068,15 @@ function copyMatchPairs(item: SingleRecordQcResultItem) {
     ) {
       return []
     }
+    const documents = sourceTypes.map((source, index) => copyDocument(item, source, recordTimes[index]))
     return [
       {
         key: `${rawIndex}-${sourceTypes.join('-')}-${recordTimes.join('-')}`,
         index: rawIndex + 1,
-        leftLabel: COPY_SOURCE_LABELS[sourceTypes[0]] || sourceTypes[0],
+        documents,
+        leftLabel: documents[0].label,
         leftTime: recordTimes[0],
-        rightLabel: COPY_SOURCE_LABELS[sourceTypes[1]] || sourceTypes[1],
+        rightLabel: documents[1].label,
         rightTime: recordTimes[1],
         similarity: formatCopyPercentage(similarity),
       },
@@ -1519,7 +1542,7 @@ function evidenceExcerptText(evidence: SingleRecordQcEvidence): string {
   return text.length > 80 ? `${text.slice(0, 80)}…` : text
 }
 
-function evidenceLabel(evidence: SingleRecordQcEvidence) {
+function evidenceLabel(evidence: SingleRecordQcEvidence, item: SingleRecordQcResultItem) {
   const labels: Record<string, string> = {
     admission_record: '入院记录',
     first_course_record: '首次病程记录',
@@ -1537,6 +1560,9 @@ function evidenceLabel(evidence: SingleRecordQcEvidence) {
     inpat_nondrug_order: '医嘱',
   }
   const sourceLabel = evidence.source_label || labels[evidence.source_type || ''] || '来源文书'
+  if (item.rule_id === 'LX0609-12-01-02') {
+    return [props.copyDocumentTitle?.(evidence) || sourceLabel, evidence.record_time].filter(Boolean).join(' · ')
+  }
   if (evidence.recommendation_index && evidence.evidence_role) {
     return `第${evidence.recommendation_index}条建议 · ${evidence.evidence_role === 'opinion' ? '会诊意见' : '执行证据'} · ${sourceLabel}`
   }
@@ -2366,6 +2392,19 @@ watch(
   color: rgba(29, 29, 31, 0.66);
   font-size: 11px;
   line-height: 18px;
+}
+
+.copy-pair-documents button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.copy-pair-documents button:hover {
+  text-decoration: underline;
 }
 
 .copy-pair-documents svg {

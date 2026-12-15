@@ -733,6 +733,8 @@ def critical_value_customer_fact_status_is_valid(
             if outcomes and all(item == "handled" for item in outcomes)
             else "non_compliant"
         )
+    if "extraction_failed" in outcomes and "overdue" not in outcomes:
+        return normalized_status == "data_gap"
     if "association_failed" in outcomes:
         # 兼容原先整例待核的历史结果；新结论只能引用独立已确认超时的事件。
         return normalized_status == "data_gap" or (

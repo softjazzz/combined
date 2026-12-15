@@ -385,6 +385,7 @@
         <SingleRecordQcResultPanel
           v-if="hasSingleRecordResult"
           :items="singleRecordItems || []"
+          :copy-document-title="copyDocumentTitle"
           :execution-counts="singleRecordCounts"
           :debug-context="debugContext"
           :presentation-mode="presentationMode"
@@ -1711,6 +1712,14 @@ async function locateEvidence(evidence: QCRecordCompareEvidence) {
   locationState.value = 'missing'
   matchedRange.value = null
   matchedSectionKey.value = ''
+}
+
+function copyDocumentTitle(evidence: SingleRecordQcEvidence): string {
+  if (!evidence.source_ref) return ''
+  const match = matchDocumentByIdWithOverride(toCompareEvidence(evidence))
+  // 别名指向另一版本时，目录标题不代表该份证据。
+  if (!match || match.renderSourceDocumentId) return ''
+  return resolveDocumentDisplayTitle(match.document)
 }
 
 function toCompareEvidence(evidence: SingleRecordQcEvidence): QCRecordCompareEvidence {
