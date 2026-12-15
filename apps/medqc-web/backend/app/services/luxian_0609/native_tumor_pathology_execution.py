@@ -9,7 +9,7 @@ from .model_io import (
     render_rule_prompt as _prompt,
     response_text as _response_text,
 )
-from ..material_review import material_review_active
+from ..material_review import material_review_active, sample_without_pathology_trigger
 from .medication_course import medication_course_rows
 from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
 from .oncology_plan_facts import plan_sentences, plan_state, read_plan
@@ -2413,6 +2413,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     llm_call_count = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
 
+    sample_no_pathology = any(r in selected for r in (
+        "LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03",
+    )) and sample_without_pathology_trigger()
     for rule_id in selected:
         typed_rule = rule_id in typed_requested
         source_for_rule = typed_source if typed_rule else source
@@ -2440,7 +2443,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 report_rows=materials["pathology_exam_report"].rows,
                 source_states={key: material.state for key, material in materials.items()},
                 source_completeness=completeness,
-                observed_only=material_review_active(),
+                observed_only=material_review_active() and not sample_no_pathology,
                 document_refs=lambda key, rows: typed_document_refs((key, rows)),
             )
             emit_outcome(
@@ -2478,7 +2481,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 continue
             pathology_present = master.state == "present" or report.state == "present"
             if not pathology_present:
-                if typed_rule and material_review_active() and master.state == report.state == "empty":
+                if typed_rule and material_review_active() and not sample_no_pathology and master.state == report.state == "empty":
                     emit_outcome(rule_id, "data_gap", "source_empty", executor_type="program")
                     continue
                 source_failed = any(

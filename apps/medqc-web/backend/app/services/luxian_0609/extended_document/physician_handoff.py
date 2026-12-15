@@ -151,6 +151,34 @@ def _is_blank_course(row: Mapping[str, Any]) -> bool:
     return not body.strip() and not course_physician_signatures(row)
 
 
+def sample_has_stable_daily_signatures(materials) -> bool:
+    """登记副本中需有不同时间的普通病程印证同一签名，不能把无法推导变更视为无变更。"""
+    from ... import case_material_snapshot as material
+    from ...material_review import sample_course_candidates_read
+
+    key = "daily_course_record"
+    if not sample_course_candidates_read(materials, (key,)):
+        return False
+    state = material.current()
+    related = ("physician_change_event", "handoff_record", "handover_record")
+    if any(state["tables"].get(name) for name in related) or any(
+        doc.get("target_table") in related or (doc.get("target_table") == key and doc.get("state") == "held")
+        for doc in state["validation_material"]["documents"]
+    ):
+        return False
+    times, physicians = set(), set()
+    for row in materials.rows(key):
+        if _NON_ROUTINE_COURSE_TITLE_PATTERN.search(_clean(row.get("document_title"))):
+            continue
+        signers = course_physician_signatures(row)
+        when = _row_time(row)
+        if len(signers) != 1 or when is None:
+            return False
+        times.add(when)
+        physicians.add(signers[0])
+    return len(times) >= 2 and len(physicians) == 1
+
+
 def _derive_change_rows_from_daily_courses(
     daily_course_rows: Sequence[Mapping[str, Any]],
 ) -> tuple[tuple[Mapping[str, Any], ...], str, Mapping[str, Any] | None]:

@@ -642,3 +642,79 @@ def test_pdf_composite_references_preserve_one_exam_and_all_its_orders(submitted
         assert len(events) == 1 and len(events[0].orders) == 1
     assert result.status == ("compliant" if variant in {"paired", "fee"} else "data_gap")
     assert "VISIT||" not in str(result.display_facts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [
+    "exam", "order", "clue", "candidate", "no_orders", "missing_column", "missing_table",
+    "truncated", "error", "automatic",
+])
+async def test_sample_pathology_requires_checked_sources_and_orders(submitted_material, variant):
+    from test_qc_poc_material_to_verdict import PATH_RULES, exercise
+    from app.services.clinical_source_contract import KEYS
+
+    state = submitted_material
+    master, report = "pathology_exam_master", "pathology_exam_report"
+    for key in (master, report):
+        state["tables"][key] = []
+        state["columns"][key] = [*KEYS, "pathology_id"]
+        state["read_contract"]["table_identity_columns"][key] = list(KEYS)
+    state["tables"]["admission_record"] = [{"record_content": "查体未引出病理反射。"}]
+    if variant == "order":
+        state["tables"]["inpat_nondrug_order"][0]["order_name"] = "组织病理检查"
+    elif variant == "clue":
+        state["tables"]["daily_course_record"] = [{"record_content": "已行活检，等待病理报告。"}]
+    elif variant == "candidate":
+        state["validation_material"]["documents"].append({"target_table": report, "state": "held"})
+    elif variant == "no_orders":
+        state["tables"]["inpat_nondrug_order"].clear()
+    elif variant == "truncated":
+        state["tables"][master] = [{"pathology_id": "p1"}]
+    elif variant == "missing_column":
+        state["columns"][master].remove("pathology_id")
+    elif variant == "missing_table":
+        del state["tables"][report]
+    with material.activate(state):
+        results = await exercise(
+            PATH_RULES, state["tables"], protocol=variant == "automatic",
+            errors=(report,) if variant == "error" else (),
+            truncated=(master,) if variant == "truncated" else (),
+        )
+    for item in results.values():
+        if variant == "exam":
+            assert item["status"] == "not_applicable"
+        elif variant == "error" and item["rule_id"] != PATH_RULES[0]:
+            assert item["status"] == "technical_error"
+        else:
+            assert item["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [
+    "same", "different", "single", "same_time", "no_signature", "held", "handoff", "automatic",
+])
+async def test_sample_handoff_requires_stable_signed_timeline(submitted_material, variant):
+    from test_qc_poc_material_to_verdict import exercise
+
+    rule = "LX0609-10-01-01"
+    rows = [
+        dict(document_id=f"d{i}", record_time=f"2026-06-0{i} 10:00:00", physician_sign="张三",
+             document_title="日常病程记录", record_content="记录当天病情及治疗计划。")
+        for i in (1, 2)
+    ]
+    if variant == "different":
+        rows[-1]["physician_sign"] = "李四"
+    elif variant == "single":
+        rows.pop()
+    elif variant == "same_time":
+        rows[-1]["record_time"] = rows[0]["record_time"]
+    elif variant == "no_signature":
+        rows[-1]["physician_sign"] = ""
+    elif variant == "held":
+        rows[-1]["validation_material_state"] = "held"
+    elif variant == "handoff":
+        submitted_material["validation_material"]["documents"].append({"target_table": "handoff_record"})
+    submitted_material["tables"]["daily_course_record"] = rows
+    with material.activate(submitted_material):
+        item = (await exercise((rule,), submitted_material["tables"], protocol=variant == "automatic"))[rule]
+    assert item["status"] == ("not_applicable" if variant == "same" else "data_gap")

@@ -250,7 +250,14 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
         reason = "source_unavailable" if any(item.record_count and item.source_key in sources for item in selected) else "source_empty"
     elif reason is None and material_review_active():
-        from .material_review import sample_has_only_non_surgery_orders
+        from .material_review import sample_has_only_non_surgery_orders, sample_without_pathology_trigger
+        if decision.reason_code == "trigger_absent_complete":
+            if decision.rule_id in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"} and sample_without_pathology_trigger():
+                return decision
+            if decision.rule_id == "LX0609-10-01-01" and "daily_course_record" in source_keys:
+                from .luxian_0609.extended_document.physician_handoff import sample_has_stable_daily_signatures
+                if sample_has_stable_daily_signatures(materials):
+                    return decision
         if (
             decision.rule_id in {"LX0609-04-01-01", "LX0609-04-02-01", "LX0609-04-04-03", "LX0609-04-05-03"}
             and decision.reason_code in {"performed_event_absent", "performed_anesthesia_absent", "trigger_absent_complete"}

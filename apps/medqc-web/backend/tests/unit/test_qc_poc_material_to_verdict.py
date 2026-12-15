@@ -64,7 +64,7 @@ async def exercise(ids, rows, client=None, *, protocol=True, errors=(), truncate
         )
         shared = dict(evidence_snapshot=session.snapshot, evidence_materials=session.materials)
         outputs = []
-        for family in ((ADM, FIRST), EXAM_RULES, PATH_RULES, (TIME, HAS, EFFECT, APPROVE)):
+        for family in ((ADM, FIRST), EXAM_RULES, PATH_RULES, (TIME, HAS, EFFECT, APPROVE, "LX0609-10-01-01")):
             chosen = tuple(k for k in ids if k in family)
             if not chosen:
                 continue
