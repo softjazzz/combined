@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { buildFallbackTreeFromDocs } from '../documentDisplay'
 
 import {
   resolveMedicalDocumentGroup,
@@ -57,6 +58,21 @@ describe('resolveMedicalDocumentTitle', () => {
 })
 
 describe('结构化文书类型目录', () => {
+  it('侧栏备用目录保留危急值处理专篇，非专篇不因正文提及而改组', () => {
+    const daily = { type: 'daily_course_record', label: '日常病程记录', has_content: true, length: 6 }
+    const tree = buildFallbackTreeFromDocs([
+      { ...daily, document_title: '危急值处理记录', content: '主治医师查房' },
+      { ...daily, document_title: '日常病程记录', content: '危急值处理记录已补充' },
+    ])
+    expect(tree).toMatchObject([{
+      key: 'course', count: 2,
+      subgroups: [
+        { key: 'course.critical', label: '危急值处理记录', count: 1, children: [{ title: '危急值处理记录' }] },
+        { key: 'course.other', count: 1 },
+      ],
+    }])
+  })
+
   it.each([
     ['diagnosis', 'frontpage', '诊断信息'],
     ['rescue_record', 'course.other', '抢救记录'],

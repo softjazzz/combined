@@ -25,6 +25,7 @@ export type MedicalDocumentGroupKey =
   | 'course'
   | 'course.senior'
   | 'course.ordinary'
+  | 'course.critical'
   | 'course.other'
   | 'consultation'
   | 'surgery'
@@ -40,6 +41,13 @@ export type MedicalDocumentGroup = {
   label: string
   parentKey?: 'course' | 'admission'
 }
+
+export const COURSE_SUBGROUP_ORDER = [
+  'course.senior',
+  'course.ordinary',
+  'course.critical',
+  'course.other',
+] as const
 
 export const MEDICAL_DOCUMENT_GROUP_ORDER: MedicalDocumentGroupKey[] = [
   'frontpage',
@@ -64,6 +72,7 @@ export const MEDICAL_DOCUMENT_GROUP_LABELS: Record<MedicalDocumentGroupKey, stri
   course: '日常病程与查房',
   'course.senior': '上级医师查房记录',
   'course.ordinary': '普通查房记录',
+  'course.critical': '危急值处理记录',
   'course.other': '其他日常病程记录',
   consultation: '会诊与讨论',
   surgery: '手术与麻醉',
@@ -259,6 +268,22 @@ function isRound(identity: string): boolean {
   return hasAny(identity, /查房|round|ward[_ -]?round|course[_ -]?note/)
 }
 
+function criticalCourseTitle(document: MedicalDocumentLike): string {
+  const types = [document.doc_type, document.document_type, document.type, document.source_table]
+  if (!types.some((type) => normalize(type) === 'daily_course_record')) return ''
+  // 目录摘要只带题名。旧文书使用通用题名时，仅取正文开头独立成行的标题。
+  const titles = [document.title, document.document_title, document.doc_name, document.label]
+    .map((value) => String(value || '').trim())
+  const explicit = titles.find((title) => /^危急值(?:处理|处置)记录$/u.test(title))
+  if (explicit) return explicit
+  const title = titles.find(Boolean)
+  if (title && !['日常病程记录', '日常病程', 'daily_course_record'].includes(title)) return ''
+  const firstLine = (document.content || document.sections?.[0]?.text || '').trimStart().split(/[\r\n]/u, 1)[0]
+  return firstLine?.match(
+    /^(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?(危急值(?:处理|处置)记录)[:：]?\s*$/u,
+  )?.[1] || ''
+}
+
 function transfusionCourseTitle(document: MedicalDocumentLike): string {
   const types = [document.doc_type, document.document_type, document.type, document.source_table]
   if (!types.some((value) => normalize(value) === 'daily_course_record')) return ''
@@ -278,6 +303,7 @@ export function resolveMedicalDocumentGroup(document: MedicalDocumentLike): Medi
   ) {
     return { key: 'pdf_review', label: 'PDF待核对' }
   }
+  if (criticalCourseTitle(document)) return medicalDocumentGroupFromKey('course.critical')
   if (transfusionCourseTitle(document)) {
     return { key: 'transfusion', label: MEDICAL_DOCUMENT_GROUP_LABELS.transfusion }
   }
@@ -457,6 +483,8 @@ export function resolveMedicalDocumentTitle(document: MedicalDocumentLike): stri
     ).trim()
     if (originalTitle) return originalTitle
   }
+  const criticalTitle = criticalCourseTitle(document)
+  if (criticalTitle) return criticalTitle
   const transfusionTitle = transfusionCourseTitle(document)
   if (transfusionTitle) return transfusionTitle
   if (isExamReportDocument(document)) {
