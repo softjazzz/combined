@@ -25,6 +25,7 @@ CRITICAL_VALUE_SOURCE_KEYS = (
     "senior_course_record",
     "first_course_record",
     "rescue_record",
+    "inpat_nondrug_order",
 )
 CRITICAL_VALUE_TIMELINESS_SOURCE_KEYS = (
     *CRITICAL_VALUE_SOURCE_KEYS,

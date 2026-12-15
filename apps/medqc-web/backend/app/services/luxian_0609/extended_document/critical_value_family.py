@@ -12,7 +12,7 @@ from __future__ import annotations
 from app.services.material_review import reviewing_material
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
@@ -65,6 +65,70 @@ _COURSE_HEADING = re.compile(
     r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?危急值(?:处理|处置)记录(?=[\s:：于]|$)"
 )
 _NOTICE_CLOCK = re.compile(r"^\s*[:：]?\s*(?:今)?于?([01]?\d|2[0-3])[:：]([0-5]\d)\s*(?:接|电话接|床旁)")
+_EXCLUDED_LAB_ORDER_STATUS = re.compile(r"取消|撤销|作废|未执行|未实施|cancel", re.I)
+_LIS_COVERAGE_GAP_THRESHOLD = timedelta(hours=24)
+
+
+def _lis_coverage_truncated(
+    *,
+    lab_master_rows: Sequence[Mapping[str, Any]],
+    lab_item_rows: Sequence[Mapping[str, Any]],
+    nondrug_order_rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    """判断 LIS 同步是否在住院后段明显截断。
+
+    当准备以“未见 PL/PH 危急值”放行 not_applicable/trigger_absent_complete 时，
+    核对已同步 LIS 报告最晚时间与有效非药检验医嘱最晚时间：若存在显著晚于
+    末次 LIS 报告（>24 小时）的有效检验医嘱，说明后段检验报告缺失，不能据此
+    证明全住院期间无危急值，必须 fail-closed 保留 data_gap。
+    """
+
+    if not nondrug_order_rows:
+        return False
+    report_times = [
+        dt
+        for row in lab_master_rows
+        if (dt := _parse_datetime(row.get("report_datetime") or row.get("report_time"))) is not None
+    ]
+    if not report_times:
+        report_times = [
+            dt
+            for row in lab_item_rows
+            if (dt := _parse_datetime(row.get("report_datetime") or row.get("report_time"))) is not None
+        ]
+    if not report_times:
+        return False
+    latest_report_time = max(report_times)
+    cutoff = latest_report_time + _LIS_COVERAGE_GAP_THRESHOLD
+    for row in nondrug_order_rows:
+        order_type = _clean(
+            row.get("order_type") or row.get("order_category") or row.get("order_class")
+        )
+        if order_type != "检验":
+            continue
+        if _clean(row.get("canceled_datetime")):
+            continue
+        status = _clean(row.get("order_status"))
+        if status and _EXCLUDED_LAB_ORDER_STATUS.search(status):
+            continue
+        order_dt = next(
+            (
+                parsed
+                for field in (
+                    "carried_datetime",
+                    "planned_start_datetime",
+                    "prescribed_datetime",
+                    "reviewed_datetime",
+                    "start_time",
+                    "order_time",
+                )
+                if (parsed := _parse_datetime(row.get(field))) is not None
+            ),
+            None,
+        )
+        if order_dt is not None and order_dt > cutoff:
+            return True
+    return False
 
 
 def _critical_value_event_key(
@@ -582,6 +646,16 @@ async def execute_critical_value_family(
     lab_master_rows, lab_master_error = _source_rows(
         evidence_materials, "labtest_master", cache=source_cache
     )
+    nondrug_order_rows: Sequence[Mapping[str, Any]] = ()
+    if "inpat_nondrug_order" in observation_by_source and not _query_errored("inpat_nondrug_order"):
+        nondrug_order_rows, _ = _source_rows(
+            evidence_materials, "inpat_nondrug_order", cache=source_cache
+        )
+    lis_coverage_truncated = _lis_coverage_truncated(
+        lab_master_rows=lab_master_rows,
+        lab_item_rows=lab_item_rows,
+        nondrug_order_rows=nondrug_order_rows,
+    )
 
     observed = reviewing_material("LX0609-06-04-01")
     invalid_lab = ""
@@ -688,6 +762,23 @@ async def execute_critical_value_family(
                 display_facts=None,
             )
             error_source_keys = ("crisis_value_record",)
+        elif (
+            reviewing_material(rule_id)
+            and outcome.final_state == "not_applicable"
+            and outcome.reason_code == "trigger_absent_complete"
+            and lis_coverage_truncated
+        ):
+            outcome = CriticalValueOutcome(
+                rule_id=rule_id,
+                final_state="data_gap",
+                reason_code="source_truncated",
+                display_facts={
+                    "failure_kind": "critical_value_source_unavailable",
+                    "missing_source": "labtest_item_report",
+                    "issue": "source_truncated",
+                },
+            )
+            error_source_keys = ("labtest_item_report", "inpat_nondrug_order")
         elif (
             rule_id == "LX0609-06-04-01"
             and course_query_errors
