@@ -70,6 +70,7 @@ export interface ReviewOutput {
 }
 
 export interface CheckResult {
+  pending?: string[]
   issues: string[]
   check_id: string
   tasks: Record<string, string>

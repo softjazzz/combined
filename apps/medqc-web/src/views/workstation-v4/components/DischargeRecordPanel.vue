@@ -119,7 +119,7 @@
             <span
               v-else-if="!field.text"
               class="changed"
-            >需补录</span>
+            >{{ field.key === 'discharge_dx' && draft.mode === 'inpatient' ? '待医生核定' : '需补录' }}</span>
             <button
               class="source"
               type="button"
@@ -265,7 +265,7 @@
                   {{ candidate.text }}
                 </p>
                 <Button
-                  v-if="draft.can_review && !admissionLocked && !values.admission_dx"
+                  v-if="draft.can_review && !admissionLocked && values.admission_dx !== candidate.text"
                   size="small"
                   :disabled="busy"
                   @click="edit('admission_dx', candidate.text)"
@@ -276,7 +276,7 @@
             </section>
           </template>
           <section
-            v-if="checked && !problems.length"
+            v-if="checked && !problems.length && !pendingDiagnosis"
             ref="taskList"
             class="review-item"
           >
@@ -310,6 +310,12 @@
           </div>
           <p v-if="draft.deadline">
             按出院后 24 小时计算，原文书完成期限为 {{ draft.deadline }}。
+          </p>
+          <p
+            v-if="pendingDiagnosis"
+            class="changed"
+          >
+            在院拟稿 · 出院诊断待核定，请核对病程依据并填写后再审核。
           </p>
           <div
             v-if="problems.length"
@@ -408,7 +414,7 @@
       >本稿已审核，修改后须重新确认</span>
       <template v-else>
         <Button
-          v-if="!checked || problems.length"
+          v-if="!checked || problems.length || pendingDiagnosis"
           type="primary"
           :loading="busy"
           @click="runCheck"
@@ -424,7 +430,7 @@
         </Checkbox>
         <span class="spacer" />
         <Button
-          v-if="checked && !problems.length"
+          v-if="checked && !problems.length && !pendingDiagnosis"
           type="primary"
           :loading="busy"
           :disabled="!confirmed || !allChecked"
@@ -523,12 +529,16 @@ const tabs = computed(() => [
   ...(draft.value?.mode === 'replay' ? [{ key: 'original', label: '原件对照' }] : []),
 ])
 const originals = computed(() => props.documents.filter(d => d.document_type === 'discharge_record' && d.content))
+const pendingDiagnosis = computed(() => checked.value?.pending?.includes('discharge_dx') ||
+  (draft.value?.mode === 'inpatient' && draft.value.fields.some(field =>
+    field.key === 'discharge_dx' && !field.locked && !values.value.discharge_dx?.trim())))
 const problems = computed(() => {
   const data = draft.value
   if (!data) return []
   const messages = new Set([...data.blockers, ...issues.value])
   for (const field of data.fields) {
     if (values.value[field.key]?.trim()) continue
+    if (field.key === 'discharge_dx' && pendingDiagnosis.value) continue
     const missing = field.title + '缺失或含占位符'
     if (field.key === 'medication' && !field.locked) {
       // 具体处方阻断项已包含缺失原因，不再重复展示空栏提示。
@@ -547,7 +557,7 @@ const problems = computed(() => {
   return [...messages]
 })
 
-const allChecked = computed(() => checked.value && !problems.value.length &&
+const allChecked = computed(() => checked.value && !problems.value.length && !pendingDiagnosis.value &&
   Object.keys(checked.value.tasks).every(k => acknowledged.value.includes(k)))
 
 function sourceText(fact: Evidence) {

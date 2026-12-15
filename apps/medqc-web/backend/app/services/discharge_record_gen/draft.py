@@ -12,7 +12,7 @@ from ..frontpage_qc_v2.values import DISCHARGE_CONDITION, LEAVING_WAY, normalize
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from .facts import PLACEHOLDER, choose, collect, instant, normalize_offset, stamp, TARGET
 from .sources import Material, valid
-from .verification import review_material, verify_prescriptions
+from .verification import admission_candidates, review_material, verify_prescriptions
 
 TITLES = {
     "admission_dx": "入院诊断", "entry": "入院情况", "course": "诊疗经过",
@@ -58,7 +58,8 @@ def _dates(reg, page, anchor, warnings, blockers):
 
 def _diagnoses(rows, discharge, warnings, blockers):
     candidates = [r for r in rows if (is_discharge_diagnosis_type(r.get("diagnosis_type"))
-                  if discharge else "入院" in clean(r.get("diagnosis_type")))]
+                  if discharge else ("入院" in clean(r.get("diagnosis_type"))
+                                     or clean(r.get("diagnosis_type")) == "初步诊断"))]
     if not candidates:
         return "", ""
     table = "mr_diagnosis" if any(r.get("table") == "mr_diagnosis" for r in candidates) else "diagnosis"
@@ -68,6 +69,8 @@ def _diagnoses(rows, discharge, warnings, blockers):
         value = clean(row.get("diagnosis_no")).rsplit("||", 1)[-1]
         return int(value) if re.fullmatch(r"\d{1,6}", value) else 999999
 
+    if not discharge and any("入院" in clean(r.get("diagnosis_type")) for r in candidates):
+        candidates = [r for r in candidates if "入院" in clean(r.get("diagnosis_type"))]
     positions = [order(r) for r in candidates]
     if len(positions) > 1 and (999999 in positions or len(set(positions)) != len(positions)):
         warnings.append(("出院" if discharge else "入院") + "诊断序号不完整或重复，请核实顺序")
@@ -125,6 +128,9 @@ class Draft:
                 value = "\n".join(
                     (f"{f['time'][:10]} " if key == "course" else "") + rewritten.get(id(f), f["quote"]) for f in evidence
                 )
+            if key == "discharge_dx" and self.meta["mode"] == "inpatient" and not source:
+                # 病程修正诊断仅作依据，不能直接等同主管医师核定的出院诊断。
+                value = ""
             fields.append(dict(key=key, title=title, text=value, locked=bool(source),
                                source=source, evidence=evidence))
             if any(id(f) in rewritten for f in evidence):
@@ -133,12 +139,21 @@ class Draft:
         reminders = [msg for msg in self.check(initial) if msg not in self.meta["blockers"]]
         return {**self.meta, "fields": fields, "reminders": reminders}
 
+    def pending_fields(self, values):
+        if (self.meta["mode"] == "inpatient" and not self.direct["discharge_dx"][1]
+                and not values.get("discharge_dx", "").strip()):
+            return ["discharge_dx"]
+        return []
+
     def check(self, values):
         errors = list(self.meta["blockers"])
         if set(values) != set(TITLES):
             return ["请核对全部标准栏目"]
+        pending = self.pending_fields(values)
         for key, title in TITLES.items():
             text = values[key]
+            if key in pending and not text:
+                continue
             if not text.strip() or PLACEHOLDER.search(text) or re.search(r"[\x00-\x08\x0b-\x1f]", text):
                 errors.append(f"{title}缺失或含占位符")
             original, source = self.direct.get(key, ("", ""))
@@ -187,15 +202,27 @@ def prepare(material: Material) -> Draft:
     evidence = {"documents": set(), "opinions": []}
     facts, originals = collect(material, begin, end, warnings, evidence)
     direct = {}
+    candidates = admission_candidates(material, evidence, warnings)
+    fallback, source = _diagnoses(diagnoses, False, warnings, [] if candidates else blockers)
+    if candidates:
+        if fallback:
+            candidates.append(dict(title=source, document_id="", text=fallback))
+        first = candidates[0]
+        direct["admission_dx"] = (first["text"], first["title"])
+    else:
+        direct["admission_dx"] = (fallback, source)
+    direct["discharge_dx"] = _diagnoses(diagnoses, True, warnings, blockers)
     for key in ("admission_dx", "discharge_dx"):
-        direct[key] = _diagnoses(diagnoses, key == "discharge_dx", warnings, blockers)
         if not direct[key][0]:
             warnings.append(f"未取得结构化{TITLES[key]}，请核对文书摘录或手动补录")
     rx_info = verify_prescriptions(material, begin, end, blockers)
     meds = _medications(material.prescriptions, warnings, blockers) if rx_info != "unavailable" else ""
     if not meds and rx_info == "available":
         rx_info = "unavailable"
-    review = review_material(material, evidence, diagnoses, direct, end, warnings)
+    review = review_material(evidence, diagnoses, candidates, direct["admission_dx"][0], end, warnings)
+    if any(row["differs"] for row in candidates):
+        # 来源冲突时保留首选值，允许医生在对照区裁决。最终必须确认核对任务。
+        direct["admission_dx"] = (direct["admission_dx"][0], "")
     direct["medication"] = meds, "有效出院带药处方" if meds else ""
     meta = dict(
         verification={**review, "prescription": rx_info},

@@ -9,12 +9,13 @@ vi.mock('@/services/apiService', () => ({ apiClient: { post } }))
 
 const identity = { institute_id: 'test', patient_id: 'synthetic', visit_id: 'visit-1' }
 const documents = [{ key: 'end', document_type: 'discharge_record', title: '出院记录', content: '原件独有内容' }]
-function open(canReview = true, empty = false, unavailable = false) {
+function open(canReview = true, empty = false, unavailable = false, inpatient = false) {
   post.mockReset()
   post.mockResolvedValueOnce({ data: { success: true, data: {
-    mode: 'replay', can_review: canReview, version: 'v1', blockers: unavailable ? ['处方不在取材时段'] : [], warnings: [],
+    mode: inpatient ? 'inpatient' : 'replay', can_review: canReview, version: 'v1', blockers: unavailable ? ['处方不在取材时段'] : [], warnings: [],
     verification: { prescription: unavailable ? 'unavailable' : empty ? 'empty' : 'available', opinions: [], diagnoses: [] },
     fields: [
+      ...(inpatient ? [{ key: 'discharge_dx', title: '出院诊断', text: '', locked: false, evidence: [] }] : []),
       { key: 'course', title: '诊疗经过', text: '合成治疗', locked: false, evidence: [
         { quote: '合成治疗', title: '病程摘录', document_id: 'course' },
       ] },
@@ -38,6 +39,24 @@ describe('标准出院记录', () => {
     await flushPromises()
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('保留这份修改')
     expect(wrapper.text()).toContain('已保留当前稿')
+    wrapper.unmount()
+  })
+
+  it('在院待核定诊断与正文错误分开显示，不能绕过自检进入审核', async () => {
+    const wrapper = open(true, false, false, true)
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('出院诊断待核定')
+    expect(wrapper.text()).not.toContain('出院诊断未填写')
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: [], pending: ['discharge_dx'], tasks: {}, check_id: 'c',
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('审核并准备导出')
+    await wrapper.get('[aria-label="出院诊断"]').setValue('合成诊断')
+    expect(wrapper.text()).not.toContain('出院诊断待核定')
+    expect(wrapper.get('footer button').text()).toContain('运行自检')
     wrapper.unmount()
   })
 

@@ -204,11 +204,72 @@ def test_opinion_and_diagnosis_provenance(case):
     case.documents.append(doc("daily_course_record", 5, "患者要求出院，待上级查房。"))
     result = prepare(case).render()
     detail = result["verification"]
-    assert detail["late_diagnosis"] and len(detail["diagnoses"]) == 1
-    assert detail["diagnoses"][0]["differs"] and values(result)["admission_dx"] == "合成丙"
+    assert detail["late_diagnosis"] and len(detail["diagnoses"]) == 2
+    assert detail["diagnoses"][1]["differs"] and detail["diagnoses"][1]["text"] == "合成丙"
+    assert values(result)["admission_dx"] == "合成候选"
+    assert not next(f for f in result["fields"] if f["key"] == "admission_dx")["locked"]
     assert len(detail["opinions"]) == 2 and detail["opinions"][0]["timing"] == "late"
     assert "不应展示" not in str(result)
     assert not any(o.get("suggested") for o in detail["opinions"])
+
+
+def test_admission_priority_and_document_scope(case):
+    def row(kind, name, number, label="初步诊断"):
+        return dict(document_id=kind + "-1", document_type=kind, diagnosis_no=number,
+                    diagnosis_type=label, diagnosis_name=name)
+
+    case.documents.append(doc("first_course_record", 1, "入院诊断：首程。"))
+    case.admission_sources = [
+        row("first_course_record", "首程诊断", 1, "入院诊断"),
+        row("admission_record", "乙", 2), row("admission_record", "甲", 1),
+        dict(row("admission_record", "已删除", 1), is_deleted=True),
+    ]
+    draft = prepare(case)
+    assert values(draft.render())["admission_dx"] == "甲\n乙"
+    assert "已删除" not in str(draft.render())
+    case.admission_sources.append(row("admission_record", "明确诊断", 1, "入院诊断"))
+    assert values(prepare(case).render())["admission_dx"] == "明确诊断"
+    case.documents[0]["document_status"] = "作废"
+    assert values(prepare(case).render())["admission_dx"] == "首程诊断"
+    case.admission_sources.clear()
+    case.diagnoses[1]["diagnosis_type"] = "初步诊断"
+    assert values(prepare(case).render())["admission_dx"] == "合成丙"
+
+
+def test_discharge_advice_window_and_target_isolation(case):
+    case.documents[3]["content"] = "病情好转。完善出院小结，出院后1周门诊复诊。"
+    case.documents.extend([
+        doc("daily_course_record", 4, "离院后返院拆线。"),
+        doc("daily_course_record", 5, "出院记录：摘录。出院后泄漏甲。"),
+        doc("daily_course_record", 6, "既往出院后复诊。"),
+        dict(doc("daily_course_record", 6, "出院后泄漏乙。"), record_time="2026-02-06 11:01"),
+        dict(doc("daily_course_record", 6, "出院后泄漏丙。"), document_title="出院小结"),
+    ])
+    result = prepare(case).render()
+    assert values(result)["advice"] == "离院后返院拆线。\n出院后1周门诊复诊。"
+    assert values(result)["condition"] == "病情好转。"
+    assert "泄漏" not in str(result)
+    assert any("截止时点后" in w for w in result["warnings"])
+
+
+def test_pending_diagnosis_does_not_authorize_export(case, monkeypatch):
+    case.registration.pop("discharge_datetime")
+    case.diagnoses = [case.diagnoses[1]]
+    draft = prepare(case)
+    body = values(draft.render())
+    body.update(advice="合成随访。", condition="合成好转。")
+    assert not draft.check(body)
+    request = api.Check(**KEY, values=body, version=draft.meta["version"], medication_decision="verify")
+    result = api.preflight(draft, request, "actor")
+    assert result["pending"] == ["discharge_dx"] and not result["issues"]
+    monkeypatch.setattr(api, "_read", lambda *args: (case, draft, True))
+    review = api.Review(**request.model_dump(), confirmed=True, check_id=result["check_id"],
+                        acknowledged=list(result["tasks"]))
+    rejected = api.review(None, api.Response(), review, {"id": "actor"})["data"]
+    assert rejected["issues"] and "output" not in rejected
+    assert not draft.pending_fields({**body, "discharge_dx": "医生核定"})
+    case.registration["discharge_datetime"] = "2026-02-06 11:00"
+    assert "出院诊断缺失或含占位符" in prepare(case).check(body)
 
 
 def test_medication_contradictions_and_quantity(case):

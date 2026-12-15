@@ -97,6 +97,8 @@ def check(request: Request, response: Response, payload: Check, user=Depends(get
 def review(request: Request, response: Response, payload: Review, user=Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
     draft, result = _check(request, user, payload)
+    if result["pending"]:
+        return success_response({**result, "issues": [*result["issues"], "请先核定拟稿的出院诊断"]})
     if result["issues"]:
         return success_response(result)
     if not compare_digest(result["check_id"], payload.check_id):

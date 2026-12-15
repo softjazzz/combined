@@ -76,22 +76,38 @@ def _terms(text):
             for line in text.splitlines() if line.strip()]
 
 
-def review_material(material, evidence, diagnoses, direct, end, warnings):
+def admission_candidates(material, evidence, warnings):
+    """按文书分组，同一份文书优先取入院诊断。不同来源不合并。"""
     groups = defaultdict(list)
     for row in material.admission_sources:
         source = (row["document_type"], str(row.get("document_id") or ""))
         name = str(row.get("diagnosis_name") or "").strip()
-        if (source in evidence["documents"] and row.get("diagnosis_type") == "入院诊断"
+        if (source in evidence["documents"] and row.get("diagnosis_type") in {"入院诊断", "初步诊断"}
                 and valid(row) and name and not TARGET.search(str(row.get("diagnosis_source") or "") + name)
                 and not PLACEHOLDER.search(name)):
             order = str(row.get("diagnosis_no") or "").split("||")[-1]
-            groups[source].append((int(order) if re.fullmatch(r"\d{1,6}", order) else 999999,
-                                   str(row.get("diagnosis_id") or ""), name))
-    comparisons = []
-    for (kind, key), rows in sorted(groups.items()):
-        text = "\n".join(name for _, _, name in sorted(rows))
-        comparisons.append(dict(title="入院记录" if kind == "admission_record" else "首次病程",
-                                document_id=key, text=text, differs=_terms(text) != _terms(direct["admission_dx"][0])))
+            groups[source, row["diagnosis_type"]].append((
+                int(order) if re.fullmatch(r"\d{1,6}", order) else 999999,
+                str(row.get("diagnosis_id") or ""), name,
+            ))
+    result = []
+    def priority(item):
+        ((kind, key), label), _ = item
+        return kind != "admission_record", label != "入院诊断", key
+
+    for ((kind, key), label), rows in sorted(groups.items(), key=priority):
+        positions = [r[0] for r in rows]
+        if 999999 in positions or len(set(positions)) != len(positions):
+            warnings.append("入院诊断序号不完整或重复，请核实顺序")
+        title = "入院记录" if kind == "admission_record" else "首次病程"
+        result.append(dict(title=f"{title} · {label}", document_id=key,
+                           text="\n".join(name for _, _, name in sorted(rows))))
+    return result
+
+
+def review_material(evidence, diagnoses, comparisons, admission, end, warnings):
+    for row in comparisons:
+        row["differs"] = _terms(row["text"]) != _terms(admission)
     opinions = sorted(evidence["opinions"], key=lambda x: (x["time"], str(x["document_id"])), reverse=True)
     if not opinions:
         warnings.append("未定位到本次出院决定，请核实上级意见或自动出院手续")
@@ -171,6 +187,7 @@ def medication_issues(advice, medication, none):
 def preflight(draft, payload, actor):
     """预检和最终审核共用。任何正文、材料、决策或医生变化都会使旧核对单失效。"""
     values = payload.values
+    pending = draft.pending_fields(values)
     issues = draft.check(values)
     details = draft.meta["verification"]
     tasks = {}
@@ -202,4 +219,4 @@ def preflight(draft, payload, actor):
     fingerprint = [actor, payload.version, values, decision, payload.none_reason, tasks]
     data = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode()
     token = hmac.new(get_settings().JWT_SECRET.encode(), b"discharge-check-v1\0" + data, "sha256").hexdigest()
-    return dict(issues=list(dict.fromkeys(issues)), tasks=tasks, check_id=token)
+    return dict(issues=list(dict.fromkeys(issues)), pending=pending, tasks=tasks, check_id=token)

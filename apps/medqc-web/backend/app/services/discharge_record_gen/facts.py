@@ -19,7 +19,14 @@ REPORTS = {"exam_item_report", "labtest_item_report", "exam_master"}
 ADMISSION = {"admission_record", "first_course_record", "admission_record_diagnosis"}
 TARGET = re.compile(r"discharge[_ -]?(?:record|summary)|出院(?:记录|小结|总结)|入出院记录", re.I)
 PLACEHOLDER = re.compile(r"待补|待填|待确认|待核对|未填写|请选择|请填写|详见病历|_{2,}|[×X]{3,}")
-PLAN = re.compile(r"出院医嘱|出院后|复诊|随访|复查时间|门诊复查|定期复查")
+# 只剥离独立的文书办理短语，不能放行引用、粘贴的出院记录或其后续段落。
+_DOCUMENT_TASK = re.compile(
+    r"(?:^|(?<=[。；\n]))\s*(?:今日|已)?(?:完善|书写|完成|打印)出院(?:记录|小结|总结)(?:[，,；。]|$)"
+)
+PLAN = re.compile(r"出院医嘱|出院后|离院后|出院指导|复诊|随访|随诊|复查时间|门诊复查|定期复查|"
+                  r"返院(?:复查|拆线|换药)|院外(?:继续|康复|用药)|不适.{0,8}(?:就诊|就医)")
+_HISTORY = re.compile(r"既往|上次|上回|此前出院|入院前|出院后.{0,25}(?:再次入院|再次住院|复发入院)")
+_PROGRESS = {"senior_course_record", "daily_course_record", "postsurg_firstcourse_record", "summary_record"}
 STATE = re.compile(r"查体|症状|一般情况|平稳|好转|缓解|无不适|未愈|带管|自动出院|自行出院|体温|血压|病情")
 ACTION = re.compile(r"给予|予以|治疗|调整|术后|施行|予|行.+术|好转|恶化|缓解|转归|病情|改善|复查|提示|确诊")
 DISPOSITION = re.compile(r"出院(?!医嘱|后|指导|宣教|记录|诊断|前)|离院(?!后)|请示上级")
@@ -65,7 +72,13 @@ def eligible(material: Material):
         kind = raw.get("doc_type") or raw.get("document_type") or raw.get("type") or raw.get("source_table")
         if kind in COURSES | REPORTS | ADMISSION | EVENTS.keys():
             docs.append({**raw, "document_type": kind})
-    return [doc for doc in _normalize_documents(docs) if not TARGET.search(doc["content"])]
+    result = []
+    for doc in _normalize_documents(docs):
+        if doc["document_type"] in _PROGRESS:
+            doc["content"] = _DOCUMENT_TASK.sub("", doc["content"])
+        if not TARGET.search(doc["content"]):
+            result.append(doc)
+    return result
 
 
 def collect(material, admitted, discharged, warnings, review):
@@ -73,6 +86,7 @@ def collect(material, admitted, discharged, warnings, review):
     cutoff = instant(discharged, end=True) if discharged else now
     facts, seen, admission_texts = [], set(), []
     incomplete = missing_time = False
+    dated = []
     for doc in eligible(material):
         raw, kind = doc["raw"], doc["document_type"]
         when = stamp(raw.get("record_time") or raw.get("report_time") or raw.get("document_time")
@@ -82,11 +96,24 @@ def collect(material, admitted, discharged, warnings, review):
             continue
         clock = instant(when)
         if clock > cutoff or (admitted and clock.date() < instant(admitted).date()):
+            if (discharged and clock > cutoff and clock.date() == cutoff.date()
+                    and kind in COURSES and PLAN.search(doc["content"])):
+                warnings.append("出院当日截止时点后另有病程含随访线索，未自动纳入，请核对时间及最终医嘱")
             continue
+        dated.append((clock, when, doc))
+    dated.sort(key=lambda item: item[0])
+    progress_ids = [doc["document_id"] for _, _, doc in dated if doc["document_type"] in _PROGRESS
+                    and not doc["raw"].get("projection_incomplete")]
+    last_two = set(progress_ids[-2:])
+    for clock, when, doc in dated:
+        raw, kind = doc["raw"], doc["document_type"]
         recent = clock >= cutoff - timedelta(hours=48)
+        advice_window = clock >= cutoff - timedelta(hours=72)
+        if discharged and not advice_window and doc["document_id"] in last_two and PLAN.search(doc["content"]):
+            warnings.append("末两份病程含超过 72 小时的随访线索，请核对安排是否仍有效")
         if kind in ADMISSION and doc["document_id"] and not raw.get("projection_incomplete"):
             review["documents"].add((kind, str(doc["document_id"])))
-        if (kind in {"senior_course_record", "daily_course_record", "postsurg_firstcourse_record", "summary_record"}
+        if (kind in _PROGRESS
                 and (cutoff.date() - clock.date()).days <= 1):
             versions = [stamp(raw.get(k)) for k in ("submit_datetime", "last_modified_datetime")]
             timing = ("late" if any(t and instant(t) > cutoff for t in versions)
@@ -125,9 +152,9 @@ def collect(material, admitted, discharged, warnings, review):
             elif kind in ADMISSION and re.search(r"主诉|入院|现病史|查体|阳性|辅助检查|因.{1,50}天", quote):
                 section = "entry"
             elif kind in COURSES:
-                if recent and re.search(r"出院诊断|修正诊断|目前诊断", quote):
+                if recent and re.search(r"出院诊断|修正诊断|补充诊断|目前诊断", quote):
                     section = "discharge_dx"
-                elif recent and PLAN.search(quote):
+                elif advice_window and PLAN.search(quote) and not _HISTORY.search(quote):
                     section = "advice"
                 elif recent and STATE.search(quote):
                     section = "condition"
