@@ -640,7 +640,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     ),
     "LX0609-05-01-06": (
         "evaluation_context.horizon",
-        "inpat_drug_order", "senior_course_record", "consultation_record",
+        "inpat_drug_order", "daily_course_record", "senior_course_record", "consultation_record",
     ),
     "LX0609-05-03-01": (
         "exam_master",

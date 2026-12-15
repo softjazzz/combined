@@ -2557,9 +2557,12 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                         executor_type="program",
                     )
                     continue
-                if chemotherapy_orders.state == "empty" or (
-                    chemotherapy_orders.state == "present"
-                    and not _typed_chemotherapy_orders(chemotherapy_orders)
+                if (
+                    (chemotherapy_orders.state == "empty" and not material_review_active())
+                    or (
+                        chemotherapy_orders.state == "present"
+                        and not _typed_chemotherapy_orders(chemotherapy_orders)
+                    )
                 ):
                     # 已核验的非化疗用药只依赖药品医嘱，不绑定未使用的诊断、病理和病程。
                     if material_review_active():
@@ -2613,7 +2616,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     emit_outcome(
                         rule_id,
                         "data_gap",
-                        "discharge_stage_unavailable",
+                        "source_empty"
+                        if chemotherapy_orders.state == "empty" and material_review_active()
+                        else "discharge_stage_unavailable",
                         executor_type="program",
                     )
                     continue
@@ -2626,6 +2631,44 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 completion_tokens += usage.completion_tokens
                 total_tokens += usage.total_tokens
                 api_time += usage.api_time
+                if chemotherapy_orders.state == "empty" and material_review_active():
+                    if malignancy.state == "technical_error":
+                        emit_outcome(
+                            rule_id,
+                            "technical_error",
+                            malignancy.reason_code,
+                            executor_type="program",
+                        )
+                        continue
+                    if malignancy.state == "absent":
+                        reviewed = _malignancy_sources(source_for_rule, visit_stage=stage)
+                        refs = typed_document_refs(*((s.source_key, s.rows) for s in reviewed))
+                        if (
+                            reviewed
+                            and reviewed[0].rows
+                            and len(refs) == sum(len(s.rows) for s in reviewed)
+                            and not any(
+                                document_validity_issue(row)
+                                for s in reviewed
+                                for row in s.rows
+                            )
+                        ):
+                            emit_outcome(
+                                rule_id,
+                                "not_applicable",
+                                "malignant_diagnosis_absent",
+                                executor_type="program",
+                                fact_refs=refs,
+                                affirmative_applicability=True,
+                            )
+                            continue
+                    emit_outcome(
+                        rule_id,
+                        "data_gap",
+                        "source_empty",
+                        executor_type="program",
+                    )
+                    continue
                 if chemotherapy_orders.state in {"unavailable", "truncated"}:
                     status = (
                         "not_applicable"

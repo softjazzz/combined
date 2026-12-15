@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。补充抢救、病危/病重的父医嘱与死亡讨论互斥证据。
-EXPECTED_MAPPING_DIGEST = "8e2b4204141fb150a90031b1cd38ec7e6a53b1ed0b7b13a6c7782497215abbaa"
+# 物理查询版本未变。补充 05-01-06 日常病程内会诊记录支持依赖。
+EXPECTED_MAPPING_DIGEST = "7eb82bc4c2731fda67a3423c7a1a680d4de6ecd9fb3e18f01baedaf79ea8be09"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -38,6 +38,7 @@ def test_observed_material_supports_course_and_discharge_exclusions() -> None:
     # 文书结构及读取方式不变，沿用 v39 快照。单独锁定本轮新增的规则依赖。
     entries = build_luxian_0609_source_rule_mapping().entries
     assert "LX0609-05-02-01" in entries["senior_course_record"].decision_support_rules
+    assert "LX0609-05-01-06" in entries["daily_course_record"].decision_support_rules
     assert {"LX0609-08-01-02", "LX0609-08-01-05"} <= set(entries["death_record"].decision_support_rules)
     assert "LX0609-08-01-05" in entries["inpat_registration"].decision_support_rules
 

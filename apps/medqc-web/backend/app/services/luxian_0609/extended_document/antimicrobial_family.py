@@ -113,10 +113,11 @@ _SPECIAL_ANTIMICROBIAL_INFECTION_ECONSULT_PATTERN = re.compile(
     r"(?!\s*(?:主治医师|住院医师|实习医师|规培医师|药师|药学))"
     r"\s*[,，\s]+\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s*[,，\sT]*\d{1,2}[:：]\d{2}"
 )
-# 重症医学科(ICU)主任/副主任医师行抗生素/抗菌药物使用权限专项会诊。
+# 重症医学科(ICU)主任/副主任医师会诊/查房（具体是否同意使用目标特殊级抗菌药由模型语义核验）。
 _SPECIAL_ANTIMICROBIAL_ICU_EXPERT_PATTERN = re.compile(
-    r"(?:ICU|重症医学科)(?:(?!药师|药学)[^。；;\n科]){0,20}?(?:副主任医师|主任医师)"
-    r"[\]】）)]?[^。；;\n]{0,20}?(?:抗生素|抗菌药(?:物)?|特殊级)[^。；;\n]{0,12}?会诊"
+    r"(?:ICU|重症医学科)(?:(?!药师|药学)[^。；;\n科]){0,20}?"
+    r"(?:副主任医师|主任医师)(?!药师|药学)"
+    r"[\]】）)]?[^。；;\n]{0,20}?(?:会诊|意见|指出|建议|查房|[:：,，])"
 )
 # 医院电子特殊级抗菌药用药申请会诊单（常无 document_title，以“本病人建议使用…使用目的为…”起头）
 # 紧接高级职称医师（主任/副主任医师，排除明确他科或初级/主治/药师）会诊意见。
@@ -395,9 +396,21 @@ def _is_governed_by_non_authorized_speaker(
             for a_start, a_end in auth_spans
         ):
             continue
-        # 若该非授权发言人之后、且不晚于引文起点（允许引文以授权专家落款起头）出现新授权专家落款，则已切换回授权专家。
+        # 若该非授权发言人之后、且在引文起点之前（或引文以极短导语如“故请”直接引出授权专家落款）出现新授权专家落款，则已切换回授权专家。
         superseded_by_auth = any(
-            na_end <= a_start <= position and a_end <= quote_end
+            na_end <= a_start
+            and a_end <= quote_end
+            and (
+                a_start <= position
+                or (
+                    a_start - position <= 8
+                    and not re.search(r"[\r\n。；;，,:：]", text[position:a_start])
+                    and not _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(
+                        text[position:a_start]
+                    )
+                    and bool(text[a_end:quote_end].strip())
+                )
+            )
             for a_start, a_end in auth_spans
         )
         if not superseded_by_auth:
@@ -512,6 +525,29 @@ def _is_pathogen_lab(row: Mapping[str, Any]) -> bool:
         re.search(r"培养|药敏|病原", text)
         or re.search(r"(?:病毒|细菌|真菌|支原体|衣原体|结核|HBV|HCV|HIV).{0,20}(?:核酸|DNA|RNA)", text, re.I)
     )
+
+
+def _is_microbiology_lab_master(row: Mapping[str, Any]) -> bool:
+    """结构化检验专业组为微生物实验室时，主表记录属病原学检验（含涂片、染色、培养等）。"""
+    return _clean(row.get("labtest_subject")) == "微生物实验室"
+
+
+def _report_proves_pre_order_specimen(
+    row: Mapping[str, Any],
+    first_order: datetime,
+) -> bool:
+    """采样时间缺失时，仅当有效检验报告时间早于或等于首次用药时间（且不早于申请时间）才可由物理因果证明采样在用药前。"""
+    if _precise_datetime(row.get("sample_datetime")) is not None:
+        return False
+    if document_validity_issue(row):
+        return False
+    report_time = _precise_datetime(row.get("report_datetime") or row.get("report_time"))
+    if report_time is None or report_time > first_order:
+        return False
+    request_time = _precise_datetime(row.get("request_datetime"))
+    if request_time is not None and request_time > report_time:
+        return False
+    return True
 
 
 def _has_unsynced_lab_orders(nondrug_order_rows: Sequence[Mapping[str, Any]]) -> bool:
@@ -801,7 +837,7 @@ async def execute_antimicrobial_family(
     # 单条补跑只读取所选规则的依赖。合跑时按并集读取，保留同一行对象供证据归属核验。
     needs_reason = bool(_ANTIMICROBIAL_REASON_RULES.intersection(selected_set))
     needs_specimen = "LX0609-05-01-04" in selected_set
-    needs_daily = needs_reason or "LX0609-05-01-03" in selected_set
+    needs_daily = needs_reason or bool({"LX0609-05-01-03", "LX0609-05-01-06"}.intersection(selected_set))
     needs_support = needs_daily or "LX0609-05-01-06" in selected_set
     needs_labs = needs_reason or needs_specimen
 
@@ -859,7 +895,11 @@ async def execute_antimicrobial_family(
         if not events:
             return "not_applicable", "trigger_absent_complete", None, ()
         documents: list[WindowDocument] = []
-        for source_key, rows in (("consultation_record", consultation_rows), ("senior_course_record", senior_rows)):
+        for source_key, rows in (
+            ("consultation_record", consultation_rows),
+            ("senior_course_record", senior_rows),
+            ("daily_course_record", daily_rows),
+        ):
             for row in rows:
                 text = _material_text(row)
                 # 专家身份是结构事实：感染科副主任医师及以上署名、电子感染科会诊落款、
@@ -941,8 +981,8 @@ async def execute_antimicrobial_family(
             final_state, reason_code = "data_gap", "association_failed"
         elif untimed:
             final_state, reason_code = "data_gap", "authoritative_time_missing"
-        elif consultation_error or senior_error:
-            final_state, reason_code = "data_gap", consultation_error or senior_error
+        elif consultation_error or senior_error or daily_error == "source_truncated":
+            final_state, reason_code = "data_gap", consultation_error or senior_error or daily_error
         elif late or mature_missing:
             if material_review_active():
                 # 仅见晚会诊或未见会诊，均不足以证明当时未获批准。
@@ -1479,6 +1519,7 @@ async def execute_antimicrobial_family(
                         row
                         for row in lab_master_rows
                         if _is_pathogen_lab(row)
+                        or _is_microbiology_lab_master(row)
                         or _clean(row.get("test_id")) in pathogen_test_ids
                     )
                     specimen_times = tuple(
@@ -1487,11 +1528,35 @@ async def execute_antimicrobial_family(
                         if (value := _precise_datetime(row.get("sample_datetime")))
                         is not None
                     )
+                    report_proven_rows = (
+                        ()
+                        if first_order is None
+                        else tuple(
+                            row
+                            for row in pathogen_rows
+                            if _report_proves_pre_order_specimen(row, first_order)
+                        )
+                    )
+                    report_proven_test_ids = {
+                        test_id
+                        for row in report_proven_rows
+                        if (test_id := _clean(row.get("test_id")))
+                    }
+                    has_pre_specimen = (
+                        first_order is not None
+                        and (
+                            any(value <= first_order for value in specimen_times)
+                            or bool(report_proven_rows)
+                        )
+                    )
                     matched_pathogen_test_ids = {
                         test_id
                         for row in pathogen_rows
                         if (test_id := _clean(row.get("test_id")))
-                        and _precise_datetime(row.get("sample_datetime")) is not None
+                        and (
+                            _precise_datetime(row.get("sample_datetime")) is not None
+                            or test_id in report_proven_test_ids
+                        )
                     }
                     has_unlinked_pathogen_item = (
                         has_unkeyed_pathogen_item
@@ -1505,10 +1570,10 @@ async def execute_antimicrobial_family(
                             len(specimen_times) != len(pathogen_rows)
                             or has_unlinked_pathogen_item
                         )
-                        and not any(value <= first_order for value in specimen_times)
+                        and not has_pre_specimen
                     ):
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
-                    elif not any(value <= first_order for value in specimen_times) and any(
+                    elif not has_pre_specimen and any(
                         (request := _precise_datetime(row.get("request_datetime"))) is not None
                         and (sample := _precise_datetime(row.get("sample_datetime"))) is not None
                         and request <= first_order < sample for row in pathogen_rows
@@ -1516,12 +1581,19 @@ async def execute_antimicrobial_family(
                         # 申请与采样跨越用药起点，口径未确认时不选其中一个制造确定缺陷。
                         final_state, reason_code = "data_gap", "authoritative_time_conflict"
                     else:
-                        complete = any(value <= first_order for value in specimen_times)
-                        # 056 的结论依赖具体重点药和采样时间，不能只保留药品表级引用。
+                        complete = has_pre_specimen
+                        # 056 的结论依赖具体重点药和采样时间（或早于用药起点的已完成报告），不能只保留药品表级引用。
                         selected_antimicrobial_evidence_rows.extend(special_orders)
                         selected_antimicrobial_evidence_rows.extend(pathogen_rows)
                         selected_antimicrobial_evidence_rows.extend(
-                            row for row in pathogen_items if _clean(row.get("test_id")) in matched_pathogen_test_ids
+                            row for row in lab_item_rows
+                            if (
+                                (row in pathogen_items and _clean(row.get("test_id")) in matched_pathogen_test_ids)
+                                or (
+                                    report_proven_test_ids
+                                    and _clean(row.get("test_id")) in report_proven_test_ids
+                                )
+                            )
                         )
                         if not complete and material_review_active():
                             # 本次未见更早采样，保留已见检验与用药引用，不能断言未送检。
