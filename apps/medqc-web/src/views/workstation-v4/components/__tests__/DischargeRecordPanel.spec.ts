@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
+import { Modal } from 'ant-design-vue'
 import { clinicalSourceForRequest } from '@/utils/clinical-source'
 import DischargeRecordPanel from '../DischargeRecordPanel.vue'
 
@@ -9,7 +10,7 @@ vi.mock('@/services/apiService', () => ({ apiClient: { post } }))
 const identity = { institute_id: 'test', patient_id: 'synthetic', visit_id: 'visit-1' }
 const documents = [{ key: 'end', document_type: 'discharge_record', title: '出院记录', content: '原件独有内容' }]
 function open(canReview = true, empty = false, unavailable = false) {
-  post.mockClear()
+  post.mockReset()
   post.mockResolvedValueOnce({ data: { success: true, data: {
     mode: 'replay', can_review: canReview, version: 'v1', blockers: unavailable ? ['处方不在取材时段'] : [], warnings: [],
     verification: { prescription: unavailable ? 'unavailable' : empty ? 'empty' : 'available', opinions: [], diagnoses: [] },
@@ -24,6 +25,22 @@ function open(canReview = true, empty = false, unavailable = false) {
 }
 
 describe('标准出院记录', () => {
+  it.each(['qwen4-35b-a3b', 'qwen3.8-flash'])('仅起草携带 %s，重生成失败保留编辑', async model => {
+    const wrapper = open()
+    await wrapper.get('.empty select').setValue(model)
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    expect(post.mock.calls[0][1]).toEqual({ ...identity, model })
+    await wrapper.get('textarea').setValue('保留这份修改')
+    await wrapper.get('.toolbar button').trigger('click')
+    post.mockRejectedValueOnce(new Error('调用失败'))
+    wrapper.getComponent(Modal).vm.$emit('ok')
+    await flushPromises()
+    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('保留这份修改')
+    expect(wrapper.text()).toContain('已保留当前稿')
+    wrapper.unmount()
+  })
+
   it('发出纯三键，原件仅可对照，审核后开放且修改自动失效', async () => {
     const wrapper = open()
     expect(post).not.toHaveBeenCalled()

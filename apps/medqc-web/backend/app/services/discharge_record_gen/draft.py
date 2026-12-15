@@ -114,7 +114,8 @@ class Draft:
     facts: list
     originals: list
 
-    def render(self, selection=None):
+    def render(self, selection=None, edits=None):
+        rewritten = {id(self.facts[i]): text for i, text in (edits or {}).items()}
         selected = choose(self.facts, selection)
         fields = []
         for key, title in TITLES.items():
@@ -122,10 +123,12 @@ class Draft:
             evidence = [] if value else selected.get(key, [])
             if evidence:
                 value = "\n".join(
-                    (f"{f['time'][:10]} " if key == "course" else "") + f["quote"] for f in evidence
+                    (f"{f['time'][:10]} " if key == "course" else "") + rewritten.get(id(f), f["quote"]) for f in evidence
                 )
             fields.append(dict(key=key, title=title, text=value, locked=bool(source),
                                source=source, evidence=evidence))
+            if any(id(f) in rewritten for f in evidence):
+                fields[-1]["ai_written"] = True
         initial = {field["key"]: field["text"] for field in fields}
         reminders = [msg for msg in self.check(initial) if msg not in self.meta["blockers"]]
         return {**self.meta, "fields": fields, "reminders": reminders}

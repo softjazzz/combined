@@ -13,11 +13,15 @@
       >
         {{ draft.mode === 'replay' ? '已出院回放' : '在院拟出院' }}
       </span>
-      <span v-if="draft">{{ draft.method }}</span>
+      <span v-if="draft">
+        {{ draft.method }}
+        <template v-if="draft.generation"> · {{ (draft.generation.elapsed_ms / 1000).toFixed(1) }} 秒</template>
+      </span>
       <span class="spacer" />
       <Button
         v-if="draft"
         :disabled="busy"
+        :loading="regenerating"
         @click="confirmReset = true"
       >
         重新生成
@@ -50,6 +54,25 @@
       <Spin v-if="busy" />
       <strong>{{ busy ? '正在核对登记、文书和出院处方…' : '从本次住院材料起草' }}</strong>
       <p>自动识别在院与已出院场景，排除原出院记录。死亡及特殊模板请另行书写。</p>
+      <label class="model-choice">
+        起草模型
+        <select
+          v-model="model"
+          :disabled="busy"
+        >
+          <option
+            v-for="item in modelOptions"
+            :key="item.value"
+            :value="item.value"
+          >
+            {{ item.label }}
+          </option>
+        </select>
+      </label>
+      <span
+        v-if="model"
+        class="notice"
+      >千问仅处理脱敏词和占位符，诊断、日期、医嘱和带药由本地取材。</span>
       <Button
         v-if="!busy"
         type="primary"
@@ -89,6 +112,10 @@
               v-else-if="values[field.key] !== field.text"
               class="changed"
             >人工编辑</span>
+            <span
+              v-else-if="field.ai_written"
+              class="mq-status mq-status--info"
+            >AI 改写 · 请核对原句</span>
             <span
               v-else-if="!field.text"
               class="changed"
@@ -416,8 +443,23 @@
       @ok="generate"
     >
       <p class="mq-soft">
-        重新生成会清空本次编辑和审核结果。
+        成功后将替换当前稿，并清空本次编辑和审核结果。生成失败保留当前稿。
       </p>
+      <label class="model-choice">
+        起草模型
+        <select
+          v-model="model"
+          :disabled="busy"
+        >
+          <option
+            v-for="item in modelOptions"
+            :key="item.value"
+            :value="item.value"
+          >
+            {{ item.label }}
+          </option>
+        </select>
+      </label>
     </Modal>
   </section>
 </template>
@@ -428,13 +470,20 @@ import { Alert, Button, Checkbox, Input, message, Modal, Spin } from 'ant-design
 import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
 import {
   checkDraft, downloadReviewed, generateDraft, reviewDraft, type CheckRequest, type CheckResult,
-  type DischargeCase, type DischargeDraft,
+  type DischargeCase, type DischargeDraft, type DischargeModel,
   type DraftField, type Evidence, type ReviewOutput,
 } from '@/services/discharge-records'
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
 
 const props = defineProps<{ identity: DischargeCase; documents: EditableMedicalRecordDocument[] }>()
 const draft = ref<DischargeDraft>()
+const modelOptions: { value: DischargeModel | ''; label: string }[] = [
+  { value: '', label: '按系统配置' },
+  { value: 'qwen4-35b-a3b', label: 'Qwen4 35B A3B' },
+  { value: 'qwen3.8-flash', label: 'Qwen3.8 Flash' },
+]
+const model = ref<DischargeModel | ''>('')
+const regenerating = ref(false)
 const values = ref<Record<string, string>>({})
 const output = ref<ReviewOutput>()
 const current = ref<DraftField>()
@@ -590,20 +639,23 @@ async function runCheck() {
 async function generate() {
   if (busy.value) return
   confirmReset.value = false
-  decision.value = 'pending'
-  reason.value = ''
-  resetReview()
+  error.value = ''
+  regenerating.value = Boolean(draft.value)
   busy.value = true
-  draft.value = undefined
-  view.value = 'check'
   try {
-    const result = await generateDraft(props.identity, controller.signal)
+    const result = await generateDraft(props.identity, controller.signal, model.value || undefined)
+    if (controller.signal.aborted) return
+    decision.value = 'pending'
+    reason.value = ''
+    resetReview()
+    view.value = 'check'
     values.value = Object.fromEntries(result.fields.map(f => [f.key, f.text]))
     current.value = result.fields.find(f => f.key === 'course')
     draft.value = result
   } catch (e) {
-    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试')
+    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试') + (draft.value ? '（已保留当前稿）' : '')
   } finally {
+    regenerating.value = false
     busy.value = false
   }
 }
@@ -647,6 +699,8 @@ async function copyText() {
 .spacer { flex: 1; }
 .notice, .dates, article div, .toolbar > span { color: var(--mq-text-secondary); font-size: 13px; }
 .empty { display: grid; flex: 1; gap: 16px; justify-items: center; align-content: center; }
+.model-choice { display: inline-flex; align-items: center; gap: 12px; }
+.model-choice select { background: var(--mq-glass-bg-strong); color: var(--mq-text-primary); min-height: 36px; min-width: 190px; padding: 0 10px; border: 1px solid var(--mq-border); border-radius: 8px; }
 .empty strong { font-size: 20px; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(315px, 1fr); gap: 16px; min-height: 0; flex: 1; }
 .paper, .review { padding: 20px; overflow: auto; line-height: 1.7; overflow-wrap: anywhere; }

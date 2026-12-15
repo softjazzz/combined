@@ -2,6 +2,8 @@ import { DISCHARGE_RECORD_TIMEOUT_MS } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
 import { normalizeApiSuccess } from '@/utils/api-envelope'
 
+export type DischargeModel = 'qwen4-35b-a3b' | 'qwen3.8-flash'
+
 export interface DischargeCase {
   institute_id: string
   patient_id: string
@@ -23,6 +25,7 @@ export interface DraftField {
   text: string
   source: string
   locked: boolean
+  ai_written?: boolean
   evidence: Evidence[]
 }
 
@@ -45,6 +48,14 @@ export interface DischargeDraft {
   notice: string
   oncology: boolean
   method: string
+  generation?: {
+    model: DischargeModel
+    selected: number
+    rewritten: number
+    rejected: number
+    local_sections: string[]
+    elapsed_ms: number
+  }
   can_review: boolean
   version: string
   fields: DraftField[]
@@ -76,7 +87,7 @@ interface ReviewResult {
   output?: ReviewOutput
 }
 
-async function post<T>(action: string, body: DischargeCase, signal: AbortSignal): Promise<T> {
+async function post<T>(action: string, body: DischargeCase & { model?: DischargeModel }, signal: AbortSignal): Promise<T> {
   const config: ApiRequestConfig = { timeout: DISCHARGE_RECORD_TIMEOUT_MS, signal, skipErrorToast: true }
   const response = await apiClient.post('/api/v1/discharge-records/' + action, body, config)
   const result = normalizeApiSuccess<T>(response.data)
@@ -84,8 +95,8 @@ async function post<T>(action: string, body: DischargeCase, signal: AbortSignal)
   return result.data
 }
 
-export function generateDraft(identity: DischargeCase, signal: AbortSignal) {
-  return post<DischargeDraft>('generate', identity, signal)
+export function generateDraft(identity: DischargeCase, signal: AbortSignal, model?: DischargeModel) {
+  return post<DischargeDraft>('generate', model ? { ...identity, model } : identity, signal)
 }
 
 export function checkDraft(body: CheckRequest, signal: AbortSignal) {

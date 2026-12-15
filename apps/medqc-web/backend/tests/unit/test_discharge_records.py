@@ -225,6 +225,64 @@ def test_medication_contradictions_and_quantity(case):
     assert medication_issues("出院带药：无。", "", True) == ([], [])
 
 
+@pytest.mark.parametrize("model", ["qwen4-35b-a3b", "qwen3.8-flash"])
+def test_qwen_constrained_writing(case, monkeypatch, model):
+    from app.services.discharge_record_gen import qwen
+
+    case.documents[1]["content"] = "模拟对象未给予合成药3mg治疗。"
+    draft = prepare(case)
+    ids = {f["section"]: i for i, f in enumerate(draft.facts) if not f["event"]}
+    calls = []
+
+    class Client:
+        async def generate(self, prompt, **opts):
+            calls.append(prompt)
+            assert not any(s in prompt for s in (*KEY.values(), "模拟对象", "合成", "发热", "3mg", "泄漏"))
+            assert "未给予§治疗。" in prompt and "复查。" not in prompt
+            assert not opts["enable_thinking"] and not opts["allow_length_retry"]
+            result = dict(entry=[ids["entry"]], course=[ids["course"], ids["course"], 9999],
+                          opinions=[-1],
+                          edits=[[ids["entry"], "§。"], [ids["course"], "§予§治疗。"],
+                                 [ids["advice"], "出院后停药。"]])
+            return dict(model=model, choices=[dict(finish_reason="stop", message=dict(content=json.dumps(result)))])
+
+    monkeypatch.setattr(qwen, "_client", lambda m: Client() if m == model else None)
+    data = asyncio.run(qwen.compose_qwen(case, draft, model))
+    assert len(calls) == 1 and data["generation"]["model"] == model
+    assert data["generation"]["rewritten"] == 1 and data["generation"]["rejected"] == 5
+    entry = next(f for f in data["fields"] if f["key"] == "entry")
+    assert entry["ai_written"] and entry["evidence"][0]["quote"] == "主诉：发热2天。"
+    assert values(data) == {**values(draft.render()), "entry": "发热2天。"}
+    assert data["generation"]["local_sections"] == ["出院情况"]
+    assert data["version"] == prepare(case).meta["version"]
+    assert draft.check(values(data)) == []
+
+
+@pytest.mark.parametrize("failure", ["mock", "model", "length", "invalid", "identity", "busy"])
+def test_qwen_no_false_success(case, monkeypatch, failure):
+    from app.services.discharge_record_gen import qwen
+
+    model = "qwen3.8-flash"
+    calls = []
+
+    class Client:
+        async def generate(self, prompt, **opts):
+            calls.append(True)
+            return dict(model="other" if failure == "model" else model, _mock=failure == "mock",
+                        choices=[dict(finish_reason="length" if failure == "length" else "stop",
+                                      message=dict(content=json.dumps({"entry": [False if failure == "invalid" else 0]})))])
+
+    monkeypatch.setattr(qwen, "_client", lambda m: Client())
+    if failure == "identity":
+        case.registration.pop("name")
+    if failure == "busy":
+        monkeypatch.setattr(qwen, "_SLOT", type("Busy", (), {"acquire": lambda self, blocking: False})())
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(qwen.compose_qwen(case, prepare(case), model))
+    assert exc.value.status_code == {"busy": 429, "identity": 409}.get(failure, 502)
+    assert len(calls) == (0 if failure in {"busy", "identity"} else 1)
+
+
 def test_api_scope_recheck_and_exports(case, monkeypatch):
     monkeypatch.delenv("MEDQC_DISCHARGE_PROVIDER", raising=False)
     user = dict(id="actor", roles=["doctor"], institute_id=KEY["institute_id"])
@@ -243,12 +301,16 @@ def test_api_scope_recheck_and_exports(case, monkeypatch):
     base = "/api/v1/discharge-records/"
     assert client.post(base + "generate", json={**KEY, "patient_id": "other"}).status_code == 403
     assert client.post(base + "generate", json={**KEY, "patient_id": " "}).status_code == 422
+    assert client.post(base + "generate", json={**KEY, "model": "other"}).status_code == 422
+    assert client.post(base + "generate", json={**KEY, "model": "qwen3.8-flash", "patient_id": "other"}).status_code == 403
     assert not reads
     response = client.post(base + "generate", json=KEY)
     assert response.headers["cache-control"] == "no-store"
     data = response.json()["data"]
     assert reads == [KEY] and data["can_review"]
     body = {**KEY, "version": data["version"], "values": values(data), "medication_decision": "verify"}
+    assert client.post(base + "generate", json={**KEY, "model": "qwen3.8-flash"}).status_code == 503
+    assert client.post(base + "check", json={**body, "model": "qwen3.8-flash"}).status_code == 422
     check = client.post(base + "check", json=body).json()["data"]
     assert not check["issues"] and "approval" in check["tasks"]
     request = {**body, "confirmed": True, "acknowledged": list(check["tasks"]), "check_id": check["check_id"]}

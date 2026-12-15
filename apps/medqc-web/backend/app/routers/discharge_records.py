@@ -10,6 +10,7 @@ from ..core.response import success_response
 from ..core.security import get_current_user
 from ..services.discharge_record_gen.draft import prepare
 from ..services.discharge_record_gen.export import export_review
+from ..services.discharge_record_gen.qwen import compose_qwen, QwenModel
 from ..services.discharge_record_gen.selector import select_facts
 from ..services.discharge_record_gen.sources import load_material
 from ..services.discharge_record_gen.verification import preflight
@@ -26,6 +27,10 @@ class Case(BaseModel):
     institute_id: Coordinate
     patient_id: Coordinate
     visit_id: Coordinate
+
+
+class Generate(Case):
+    model: QwenModel | None = None
 
 
 class Check(Case):
@@ -64,9 +69,12 @@ def _read(request, user, payload):
 
 
 @router.post("/generate")
-async def generate(request: Request, response: Response, payload: Case, user=Depends(get_current_user)):
+async def generate(request: Request, response: Response, payload: Generate, user=Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
     material, draft, can_review = await run_in_threadpool(_read, request, user, payload)
+    if payload.model:
+        data = await compose_qwen(material, draft, payload.model)
+        return success_response({**data, "can_review": can_review})
     selection, status = await select_facts(material, draft)
     return success_response({**draft.render(selection), "method": status, "can_review": can_review})
 
