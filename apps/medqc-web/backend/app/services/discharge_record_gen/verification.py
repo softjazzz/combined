@@ -14,7 +14,7 @@ from ..luxian_0609.extended_document.discharge_family import (
 )
 from .facts import PLACEHOLDER, TARGET, instant, stamp
 from .sources import valid
-from .timeline import evaluate_event_timeline
+from .timeline import verify_advice_items
 
 
 def verify_prescriptions(material, begin, end, blockers):
@@ -189,7 +189,7 @@ def preflight(draft, payload, actor):
     """预检和最终审核共用。任何正文、材料、决策或医生变化都会使旧核对单失效。"""
     values = payload.values
     pending = draft.pending_fields(values)
-    issues = draft.check(values)
+    issues, event_timeline = draft.check_with_timeline(values)
     details = draft.meta["verification"]
     tasks = {}
     decision = payload.medication_decision
@@ -217,9 +217,10 @@ def preflight(draft, payload, actor):
     issues.extend(errors)
     for index, label in enumerate(questions):
         tasks[f"rx_{index}"] = label
-    event_timeline = evaluate_event_timeline(
-        draft.facts, draft.meta.get("admission"), values.get("course", ""),
-    )
+    advice_candidates = (details.get("advice_admission") or {}).get("candidates", [])
+    advice_check = verify_advice_items(advice, advice_candidates)
+    for index, item in enumerate(advice_check["unverified_items"]):
+        tasks[f"advice_{index}"] = f"已对照原始病历核实出院医嘱差异：{item['reason']}"
     for index, item in enumerate(event_timeline):
         if item["status"] == "ambiguous":
             day_text = f"（住院第{item['day']}天）" if item["day"] >= 1 else ""

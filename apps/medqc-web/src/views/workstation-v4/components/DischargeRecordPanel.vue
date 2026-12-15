@@ -323,6 +323,20 @@
                 >
                   末期存在院外医嘱线索，请核对出院医嘱内容。
                 </p>
+                <div
+                  v-if="adviceAdmission.unverified_items?.length"
+                  class="advice-notice"
+                  data-testid="advice-unverified-notice"
+                >
+                  <p>已拦截 {{ adviceAdmission.unverified_items.length }} 条与原文不一致或无依据的模型医嘱建议，请对照原句确认：</p>
+                  <p
+                    v-for="(item, idx) in adviceAdmission.unverified_items"
+                    :key="`unverified-${idx}`"
+                    class="muted-note"
+                  >
+                    {{ item.reason }}
+                  </p>
+                </div>
                 <details
                   v-for="(candidate, idx) in adviceAdmission.candidates"
                   :key="`${candidate.document_id}-${idx}`"
@@ -356,18 +370,36 @@
           >
             <div class="section-head">
               <strong>专项事件时间线核对</strong>
-              <span class="muted-note">
+              <span
+                v-if="courseTimelineStale"
+                class="mq-status mq-status--warning"
+                data-testid="event-timeline-stale-badge"
+              >
+                待复检 · 共 {{ eventTimeline.length }} 项
+              </span>
+              <span
+                v-else
+                class="muted-note"
+              >
                 共 {{ eventTimeline.length }} 项 · 已覆盖 {{ eventCounts.covered }}
                 <template v-if="eventCounts.ambiguous"> · 待确认 {{ eventCounts.ambiguous }}</template>
+                <template v-if="eventCounts.conflict"> · 事实冲突 {{ eventCounts.conflict }}</template>
                 <template v-if="eventCounts.missing"> · 疑似遗漏 {{ eventCounts.missing }}</template>
               </span>
             </div>
+            <p
+              v-if="courseTimelineStale"
+              class="advice-notice"
+              data-testid="event-timeline-stale-notice"
+            >
+              诊疗经过已修改，当前专项事件状态待重新运行自检确认。
+            </p>
             <div class="timeline-list">
               <div
                 v-for="item in eventTimeline"
                 :key="item.event_key || `${item.document_id}-${item.event}-${item.date}`"
                 class="timeline-item mq-soft"
-                :data-testid="`event-timeline-item-${item.status}`"
+                :data-testid="courseTimelineStale ? 'event-timeline-item-stale' : `event-timeline-item-${item.status}`"
                 :data-event-key="item.event_key"
               >
                 <div class="timeline-head">
@@ -379,7 +411,14 @@
                     <span>{{ item.date || item.time }}</span>
                     <strong>{{ item.event }}</strong>
                   </span>
-                  <span :class="['mq-status', eventStatusClass(item.status)]">{{ eventStatusLabel(item.status) }}</span>
+                  <span
+                    v-if="courseTimelineStale"
+                    class="mq-status mq-status--warning"
+                  >待复检</span>
+                  <span
+                    v-else
+                    :class="['mq-status', eventStatusClass(item.status)]"
+                  >{{ eventStatusLabel(item.status) }}</span>
                 </div>
                 <p
                   v-if="item.title && item.title !== item.event"
@@ -388,7 +427,7 @@
                   {{ item.title }}
                 </p>
                 <p
-                  v-if="item.note"
+                  v-if="!courseTimelineStale && item.note"
                   class="muted-note"
                 >
                   {{ item.note }}
@@ -400,7 +439,7 @@
                   {{ item.quote }}
                 </p>
                 <div
-                  v-if="item.status === 'missing' || item.status === 'ambiguous'"
+                  v-if="courseTimelineStale ? Boolean(item.document_id) : (item.status === 'missing' || item.status === 'ambiguous' || item.status === 'conflict')"
                   class="inline-actions"
                 >
                   <Button
@@ -412,7 +451,7 @@
                     定位原文
                   </Button>
                   <Button
-                    v-if="item.status === 'missing' && canEditCourse"
+                    v-if="(item.status === 'missing' || item.status === 'conflict') && canEditCourse"
                     size="small"
                     type="primary"
                     ghost
@@ -805,6 +844,7 @@ const current = ref<DraftField>()
 const confirmed = ref(false)
 const checked = ref<CheckResult>()
 const latestEventTimeline = ref<EventTimelineItem[]>()
+const courseTimelineStale = ref(false)
 const decision = ref<CheckRequest['medication_decision']>('pending')
 const reason = ref('')
 const acknowledged = ref<string[]>([])
@@ -830,6 +870,7 @@ const eventTimeline = computed<EventTimelineItem[]>(() =>
 const eventCounts = computed(() => ({
   covered: eventTimeline.value.filter(i => i.status === 'covered').length,
   ambiguous: eventTimeline.value.filter(i => i.status === 'ambiguous').length,
+  conflict: eventTimeline.value.filter(i => i.status === 'conflict').length,
   missing: eventTimeline.value.filter(i => i.status === 'missing').length,
 }))
 const documentIndex = computed<DocumentIndexItem[]>(() => draft.value?.verification?.document_index ?? [])
@@ -908,6 +949,7 @@ const allChecked = computed(() => checked.value && !problems.value.length && !pe
 const EVENT_STATUS_META: Record<EventTimelineItem['status'], { cls: string; label: string }> = {
   covered: { cls: 'mq-status--success', label: '已覆盖' },
   ambiguous: { cls: 'mq-status--warning', label: '归属待确认' },
+  conflict: { cls: 'mq-status--danger', label: '事实冲突' },
   missing: { cls: 'mq-status--danger', label: '疑似遗漏' },
 }
 const eventStatusClass = (status: EventTimelineItem['status']) => EVENT_STATUS_META[status].cls
@@ -1003,6 +1045,9 @@ function resetReview(keepTimeline = false) {
 
 function edit(key: string, text: string) {
   if (busy.value) return
+  if (key === 'course' && text !== (values.value.course ?? '')) {
+    courseTimelineStale.value = true
+  }
   setDecision('pending')
   values.value[key] = text
 }
@@ -1044,6 +1089,7 @@ async function runCheck() {
     const result = await checkDraft(request(), controller.signal)
     checked.value = result
     issues.value = result.issues
+    courseTimelineStale.value = false
     await nextTick()
     const target = problems.value.length ? problemList.value : taskList.value
     target?.scrollIntoView?.({ block: 'nearest' })
@@ -1068,6 +1114,7 @@ async function generate() {
     docKeyword.value = ''
     docCategory.value = ''
     expandedDocId.value = ''
+    courseTimelineStale.value = false
     resetReview()
     view.value = 'check'
     values.value = Object.fromEntries(result.fields.map(f => [f.key, f.text]))

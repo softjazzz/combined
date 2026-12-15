@@ -339,10 +339,12 @@ describe('标准出院记录', () => {
       { documentId: 'doc-crit-1', documentType: 'progress_note' },
     ])
 
-    // 先做一次人工补充（末尾无标点），验证一键补入另起一段且独立首分句含日期与事件类别
+    // 先做一次人工补充（末尾无标点），验证时间线立即转待复检且一键补入另起一段、首分句含单一日期与事件类别
     const courseInput = wrapper.get('[aria-label="诊疗经过"]')
     await courseInput.setValue('2026-03-01入院后抗感染治疗')
-    await card.get('[data-testid="event-timeline-item-missing"] [data-testid="event-append-course-btn"]').trigger('click')
+    expect(card.find('[data-testid="event-timeline-stale-badge"]').exists()).toBe(true)
+    expect(card.find('[data-testid="event-timeline-item-covered"]').exists()).toBe(false)
+    await card.get('[data-event-key="evt-surgery"] [data-testid="event-append-course-btn"]').trigger('click')
     const updatedCourse = (courseInput.element as HTMLTextAreaElement).value
     expect(updatedCourse).toBe(
       '2026-03-01入院后抗感染治疗。\n2026-03-04（住院第4天）手术，全麻下行腹腔镜胆囊切除术，术程顺利',
@@ -542,6 +544,135 @@ describe('标准出院记录', () => {
     expect(wrapper.emitted('open-document')?.[0]).toEqual([
       { documentId: 'doc-adm-1', documentType: 'admission_record' },
     ])
+    wrapper.unmount()
+  })
+
+  it('编辑诊疗经过（首次编辑、自检后编辑、一键补入）立即失效旧绿态并显示待复检，直至重新自检更新', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-stale', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: true,
+          candidate_count: 1,
+          reason: '已拦截 1 条与原文不一致的模型医嘱建议',
+          candidates: [
+            {
+              document_id: 'doc-round-1', document_type: 'senior_course_record',
+              title: '查房记录', time: '2026-03-06 10:00', quote: '出院后1周门诊复查。', event: '',
+            },
+          ],
+          unverified_items: [
+            { text: '出院后3个月复查', status: 'time_conflict', reason: '出院医嘱时间（3个月）与末期病程候选（1周）不一致' },
+          ],
+        },
+        event_timeline: [
+          {
+            event_key: 'evt-surg-covered',
+            event: '手术',
+            day: 3,
+            date: '2026-03-03',
+            time: '2026-03-03 10:00',
+            title: '手术记录',
+            document_id: 'doc-surg-covered',
+            document_type: 'surgery_record',
+            quote: '手术名称：合成手术。',
+            status: 'covered',
+            note: '诊疗经过同句已覆盖手术记录',
+          },
+          {
+            event_key: 'evt-blood-missing',
+            event: '输血',
+            day: 4,
+            date: '2026-03-04',
+            time: '2026-03-04 14:00',
+            title: '输血记录',
+            document_id: 'doc-blood-missing',
+            document_type: 'bloodtrans_record',
+            quote: '输注悬浮红细胞2U',
+            status: 'missing',
+            note: '未检出输血记录',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '住院第3天行合成手术。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 未核验医嘱拦截提示展示正常
+    expect(wrapper.get('[data-testid="advice-unverified-notice"]').text()).toContain('3个月')
+
+    const card = wrapper.get('[data-testid="event-timeline-card"]')
+    expect(card.get('[data-testid="event-timeline-item-covered"] .mq-status--success').text()).toBe('已覆盖')
+
+    // 1. 首次编辑诊疗经过（删除手术描述）：立即隐藏绿色“已覆盖”，显示“待复检”
+    const courseInput = wrapper.get('[aria-label="诊疗经过"]')
+    await courseInput.setValue('入院后对症支持治疗。')
+    expect(card.get('[data-testid="event-timeline-stale-badge"]').text()).toContain('待复检')
+    expect(card.get('[data-testid="event-timeline-stale-notice"]').text()).toContain('重新运行自检')
+    expect(card.find('.mq-status--success').exists()).toBe(false)
+    expect(card.findAll('[data-testid="event-timeline-item-stale"]')).toHaveLength(2)
+
+    // 2. 运行自检后刷新为最新状态（手术变为冲突/遗漏，输血仍遗漏）
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: ['诊疗经过写明未行手术，与原始手术记录冲突'],
+      tasks: {},
+      check_id: 'c-after-edit-1',
+      event_timeline: [
+        {
+          event_key: 'evt-surg-covered', event: '手术', day: 3, date: '2026-03-03', time: '2026-03-03 10:00',
+          title: '手术记录', document_id: 'doc-surg-covered', document_type: 'surgery_record',
+          quote: '手术名称：合成手术。', status: 'conflict', note: '与原始手术记录冲突',
+        },
+        {
+          event_key: 'evt-blood-missing', event: '输血', day: 4, date: '2026-03-04', time: '2026-03-04 14:00',
+          title: '输血记录', document_id: 'doc-blood-missing', document_type: 'bloodtrans_record',
+          quote: '输注悬浮红细胞2U', status: 'missing', note: '未检出输血记录',
+        },
+      ],
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(card.find('[data-testid="event-timeline-stale-badge"]').exists()).toBe(false)
+    expect(card.get('[data-testid="event-timeline-item-conflict"] .mq-status--danger').text()).toBe('事实冲突')
+
+    // 3. 一键补入后，立即再次进入“待复检”而不是沿用旧红/绿状态
+    await card.get('[data-event-key="evt-blood-missing"] [data-testid="event-append-course-btn"]').trigger('click')
+    expect(card.find('[data-testid="event-timeline-stale-badge"]').exists()).toBe(true)
+    expect(card.find('.mq-status--success').exists()).toBe(false)
+
+    // 4. 再次自检全绿后，再编辑诊疗经过（自检后编辑）绝不回退初稿绿态，立即转为“待复检”
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: [],
+      tasks: {},
+      check_id: 'c-after-edit-2',
+      event_timeline: [
+        {
+          event_key: 'evt-surg-covered', event: '手术', day: 3, date: '2026-03-03', time: '2026-03-03 10:00',
+          title: '手术记录', document_id: 'doc-surg-covered', document_type: 'surgery_record',
+          quote: '手术名称：合成手术。', status: 'covered', note: '已覆盖',
+        },
+        {
+          event_key: 'evt-blood-missing', event: '输血', day: 4, date: '2026-03-04', time: '2026-03-04 14:00',
+          title: '输血记录', document_id: 'doc-blood-missing', document_type: 'bloodtrans_record',
+          quote: '输注悬浮红细胞2U', status: 'covered', note: '已覆盖',
+        },
+      ],
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(card.findAll('[data-testid="event-timeline-item-covered"]')).toHaveLength(2)
+
+    await courseInput.setValue('再次删改诊疗经过。')
+    expect(card.get('[data-testid="event-timeline-stale-badge"]').text()).toContain('待复检')
+    expect(card.find('.mq-status--success').exists()).toBe(false)
     wrapper.unmount()
   })
 })

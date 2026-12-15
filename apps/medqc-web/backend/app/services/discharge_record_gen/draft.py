@@ -10,7 +10,10 @@ from fastapi import HTTPException
 from ..discharge_time import select_discharge_time
 from ..frontpage_qc_v2.values import DISCHARGE_CONDITION, LEAVING_WAY, normalize_code
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
-from .facts import PLACEHOLDER, choose, collect, instant, normalize_offset, stamp, TARGET
+from .facts import (
+    PLACEHOLDER, TARGET, choose, collect, effective_documents_fingerprint,
+    instant, normalize_offset, stamp,
+)
 from .sources import Material, valid
 from .timeline import build_document_index, evaluate_advice_admission, evaluate_event_timeline
 from .verification import admission_candidates, review_material, verify_prescriptions
@@ -118,11 +121,29 @@ class Draft:
     facts: list
     originals: list
 
-    def render(self, selection=None, edits=None):
+    def assemble_fields(self, *, narrative_overrides=None, selection=None, edits=None, advice_admission=None):
+        """统一装配七栏正文与本地权威字段，确保模型草稿与本地摘录共享同一诊断/带药/锁定口径。"""
         rewritten = {id(self.facts[i]): text for i, text in (edits or {}).items()}
         selected = choose(self.facts, selection)
         fields = []
+        local_sections = []
         for key, title in TITLES.items():
+            if narrative_overrides is not None and key in narrative_overrides:
+                text = narrative_overrides[key]
+                if key == "advice":
+                    evidence = (
+                        list(advice_admission.get("candidates", []))
+                        if advice_admission and advice_admission.get("admitted")
+                        else []
+                    )
+                else:
+                    evidence = selected.get(key, [])
+                entry = dict(key=key, title=title, text=text, locked=False, source="", evidence=evidence)
+                if text:
+                    entry["ai_written"] = True
+                fields.append(entry)
+                continue
+
             value, source = self.direct.get(key, ("", ""))
             evidence = [] if value else selected.get(key, [])
             if evidence:
@@ -132,19 +153,25 @@ class Draft:
             if key == "discharge_dx" and self.meta["mode"] == "inpatient" and not source:
                 # 病程修正诊断仅作依据，不能直接等同主管医师核定的出院诊断。
                 value = ""
-            fields.append(dict(key=key, title=title, text=value, locked=bool(source),
-                               source=source, evidence=evidence))
+            if source:
+                local_sections.append(title)
+            entry = dict(key=key, title=title, text=value, locked=bool(source), source=source, evidence=evidence)
             if any(id(f) in rewritten for f in evidence):
-                fields[-1]["ai_written"] = True
-        initial = {field["key"]: field["text"] for field in fields}
-        event_timeline = evaluate_event_timeline(self.facts, self.meta.get("admission"), initial["course"])
+                entry["ai_written"] = True
+            fields.append(entry)
+        return fields, local_sections
+
+    def render(self, selection=None, edits=None):
         advice_admission = evaluate_advice_admission(self.facts)
+        fields, _ = self.assemble_fields(selection=selection, edits=edits, advice_admission=advice_admission)
+        initial = {field["key"]: field["text"] for field in fields}
+        errors, event_timeline = self.check_with_timeline(initial)
         verification = {
             **self.meta["verification"],
             "advice_admission": advice_admission,
             "event_timeline": event_timeline,
         }
-        reminders = [msg for msg in self.check(initial) if msg not in self.meta["blockers"]]
+        reminders = [msg for msg in errors if msg not in self.meta["blockers"]]
         return {**self.meta, "verification": verification, "fields": fields, "reminders": reminders}
 
     def pending_fields(self, values):
@@ -153,10 +180,14 @@ class Draft:
             return ["discharge_dx"]
         return []
 
-    def check(self, values):
+    def check_with_timeline(self, values):
+        """单次计算专项事件时间线并执行全部规则自检，供起草、预检与审核复用。"""
         errors = list(self.meta["blockers"])
+        event_timeline = evaluate_event_timeline(
+            self.facts, self.meta.get("admission"), values.get("course", ""),
+        )
         if set(values) != set(TITLES):
-            return ["请核对全部标准栏目"]
+            return ["请核对全部标准栏目"], event_timeline
         pending = self.pending_fields(values)
         for key, title in TITLES.items():
             text = values[key]
@@ -180,14 +211,18 @@ class Draft:
                 r"治疗|诊疗|化疗|放疗|靶向|免疫|手术", r"随访|复诊|复查", r"[\d一二三四五六七八九十两半]+\s*(?:日|天|周|个?月|年)|\d{4}-\d{1,2}-\d{1,2}",
             )):
                 errors.append("请核实肿瘤后续治疗安排、复诊时间及随访要求")
-        for item in evaluate_event_timeline(self.facts, self.meta.get("admission"), values["course"]):
-            if item["status"] == "missing":
+        for item in event_timeline:
+            if item["status"] in {"missing", "conflict"}:
                 errors.append(item["note"])
         for original in self.originals:
             compact = re.sub(r"\s", "", original)
             if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
                 errors.append("请精简整段复制的入院记录或首次病程")
-        return list(dict.fromkeys(errors))
+        return list(dict.fromkeys(errors)), event_timeline
+
+    def check(self, values):
+        errors, _ = self.check_with_timeline(values)
+        return errors
 
 
 def prepare(material: Material) -> Draft:
@@ -253,12 +288,30 @@ def prepare(material: Material) -> Draft:
         warnings=list(dict.fromkeys(warnings)), blockers=list(dict.fromkeys(blockers)), notice=NOTICE,
     )
     draft = Draft(meta, direct, facts, originals)
-    # 只将核验所需来源绑定到版本，忽略无序 SQL 返回的行次序。
+    # 绑定所有实际参与起草、自检和审核的有效在窗非目标文书、结构化列与处方/诊断来源，
+    # 排除目标出院记录及作废/超窗文书，确保任意有效输入变更都会使旧版本与审核失效。
     def canonical(rows):
         return sorted(json.dumps(row, sort_keys=True, ensure_ascii=False, default=str) for row in rows)
 
+    effective_docs = effective_documents_fingerprint(evidence.get("dated_docs", ()))
+    valid_admission_sources = [
+        r for r in material.admission_sources
+        if valid(r) and not TARGET.search(clean(r.get("diagnosis_source")) + clean(r.get("diagnosis_name")))
+    ]
     rx_rows = [canonical(rows) for rows in material.prescriptions.get("_draft_rows", ())]
-    encoded = json.dumps([material.identity, material.binding, asdict(draft), rx_rows,
-                          canonical(diagnoses)], sort_keys=True, ensure_ascii=False, default=str)
+    encoded = json.dumps(
+        [
+            material.identity,
+            material.binding,
+            asdict(draft),
+            effective_docs,
+            canonical(valid_admission_sources),
+            rx_rows,
+            canonical(diagnoses),
+        ],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
     meta["version"] = hashlib.sha256(encoded.encode()).hexdigest()
     return draft

@@ -34,6 +34,8 @@ export interface AdviceAdmission {
   candidate_count: number
   reason: string
   candidates: Evidence[]
+  verified_items?: string[]
+  unverified_items?: { text: string; status: string; reason: string }[]
 }
 
 export interface EventTimelineItem {
@@ -46,7 +48,7 @@ export interface EventTimelineItem {
   document_id: string
   document_type: string
   quote: string
-  status: 'covered' | 'ambiguous' | 'missing'
+  status: 'covered' | 'ambiguous' | 'missing' | 'conflict'
   note: string
 }
 
@@ -91,7 +93,7 @@ export interface DischargeDraft {
     elapsed_ms: number
     pipeline?: 'flash_c' | 'selector'
     advice_blocked?: boolean
-    event_summary?: { total: number; covered: number; ambiguous: number; missing: number }
+    event_summary?: { total: number; covered: number; ambiguous: number; missing: number; conflict?: number }
   }
   can_review: boolean
   version: string

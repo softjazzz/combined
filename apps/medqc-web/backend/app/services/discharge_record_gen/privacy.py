@@ -39,24 +39,63 @@ _GENERIC_CLINICAL_ROLES = frozenset({
     "护士长", "医师", "医生", "护士", "教授", "主任", "院长", "术者", "主刀",
 })
 
-# 合法临床医院泛称精确匹配（修复 S13 误杀，同时避免“成都市综合医院”等具名机构被后缀误豁免）。
+# 合法临床医院泛称精确匹配（豁免不含专有院名的通用泛称，避免“成都市综合医院”或“星桥安康医院”等具名机构被误放行）。
 _GENERIC_HOSPITAL_FULL_RE = re.compile(
-    r"^(?:上级|当地|附近|基层|社区|原|转入|转出|外|本|我|该|某|他|"
-    r"市级|县级|省级|三甲|三级|二级|二甲|一级|合作|县级以上|二级以上|三级以上){0,2}"
-    r"(?:综合|专科|定点|康复|基层医疗|社区医疗)?"
-    r"(?:医院|卫生院|诊所|医疗中心)$"
+    r"^(?:上级|当地|附近|就近|基层|社区|原|转入|转出|外|本|我|该|某|他|相关|对应|有条件|有资质|"
+    r"市级|县级|省级|区级|三甲|三级|二级|二甲|一级|合作|县级以上|二级以上|三级以上|二甲以上|三甲以上){0,3}"
+    r"(?:综合|专科|定点|康复|基层医疗|社区医疗|医疗)?"
+    r"(?:中医院|医院|卫生院|保健院|卫生室|医疗中心|诊所)$"
 )
 
-# 具名医疗机构识别：仅匹配含真实行政区划、大学/医学院或专有院名特征的机构名称，
-# 显式排除“社区/县级/市级/省级/区级”及“上级医院/当地医院/外院/基层医院/本院/我院/附近医院/综合医院/专科医院”等合法临床泛称。
-_NAME_CHAR = r"[\u4e00-\u9fff]"
-_NON_PREP_CHAR = r"(?![于至到在去来回返转往由经与及或和])[\u4e00-\u9fff]"
-_SPECIFIC_HOSPITAL_RE = re.compile(
-    rf"(?:(?:{_NON_PREP_CHAR}){{1,8}}(?:[省市县](?!级)|(?<!社)区(?!级)|镇(?!静|痛|咳)|[乡州盟])(?:{_NAME_CHAR}){{0,10}}"
-    rf"|(?:{_NON_PREP_CHAR}){{0,8}}(?:大学|医学院)(?:{_NAME_CHAR}){{0,8}}"
-    rf"|(?:{_NON_PREP_CHAR}){{0,6}}(?:人民|第一|第二|第三|第四|第五|附属|妇幼保健|中西医结合|中心|华西|协和|仁济|湘雅|齐鲁|解放军|武警|红十字)(?:{_NAME_CHAR}){{0,6}})"
-    r"(?:中医院|医院|卫生院|保健院|卫生室|医疗中心|诊所)"
+_HOSPITAL_SPAN_RE = re.compile(
+    r"(?P<head>(?:(?!中医院|医院|卫生院|保健院|卫生室|医疗中心|诊所)[\u4e00-\u9fff]){0,20})"
+    r"(?P<suffix>中医院|医院|卫生院|保健院|卫生室|医疗中心|诊所)"
 )
+_HOSPITAL_BOUNDARY_RE = re.compile(
+    r"中医院|医院|卫生院|保健院|卫生室|医疗中心|诊所|"
+    r"如有不适|必要时|不适时|出院后|离院后|入院前|就诊于|复诊于|复查于|转诊至|转诊于|转院至|"
+    r"曾在外|曾在|曾于|曾到|转自|转往|转至|前往|来到|回到|返回|送至|送往|入住|住进|位于|来自|在于|"
+    r"建议|要求|联系|办理|定期|及时|尽快|随时|既往|此前|上次|本次|目前|今日|昨日|继续|仍需|不适|"
+    r"转(?![入出])|于|至|到|在|去|来|由|经|与|及|或|并|被|将|把|向|给|为|从|的|曾|已|拟|待|嘱|称|述|诉|示|见|查|后|前"
+)
+
+_CLINICIAN_TITLE_PAT = (
+    r"副主任医师|主任医师|主治医师|住院医师|主任护师|副主任护师|主管护师|护士长|"
+    r"执业医师|责任医师|会诊医师|管床医师|经治医师|手术医师|麻醉医师|教授|医师|医生|主任|护士"
+)
+_CLINICIAN_TITLE_RE = re.compile(_CLINICIAN_TITLE_PAT)
+_CLINICIAN_HEAD_BEFORE_RE = re.compile(r"[\u4e00-\u9fff·]{2,14}$")
+_CLINICIAN_BOUNDARY_RE = re.compile(
+    r"[\u4e00-\u9fff]{1,6}(?:内科|外科|妇科|产科|儿科|骨科|眼科|耳鼻喉科|口腔科|皮肤科|"
+    r"急诊科|重症医学科|肿瘤科|神经科|康复科|麻醉科|病理科|放射科|影像科|检验科|超声科|"
+    r"药剂科|护理部|门诊部|急诊部|医务科|病区|科室|中心)"
+    r"|为接手患者的|接手患者的|住院期间|入院当日|出院当日|入院前|入院后|出院前|出院后|"
+    r"患者的|病人的|家属的|患者或|病人或|立即请|急请|特邀|并请|已请|拟请|待请|查房时|"
+    r"术前|术后|今日|昨日|今晨|夜间|上午|下午|晚间|凌晨|目前|当前|随即|随后|立即|立刻|"
+    r"请示|汇报|报告|通知|联系|告知|协同|联合|带领|指导|陪同|协助|转告|交班|接班|接手|"
+    r"经|由|请|向|同|与|和|及|或|并|跟|随|陪|在|于|给|为|供|被|将|把|对|让|叫|使|令|"
+    r"的|地|得|之|系|是|无|未|不|已|拟|待|可|应|须|需|要|嘱|后|前|中|现"
+)
+_NON_PERSON_ROLE_PREFIXES = frozenset({
+    "上级", "主管", "管床", "经治", "值班", "一线", "二线", "三线", "总值班",
+    "会诊", "急诊", "门诊", "住院", "手术", "主刀", "麻醉", "责任", "专科",
+    "本科", "本院", "外院", "院内", "当地", "基层", "社区", "家庭", "私人",
+    "临床", "相关", "各位", "全体", "多名", "数名", "一名", "一位", "两名",
+    "两位", "三位", "其他", "其余", "另一", "另外", "上述", "专家", "团队",
+    "患者", "病人", "家属", "本人", "亲属", "父亲", "母亲", "子女", "配偶",
+    "查房", "讨论", "签字", "签名", "审核", "核对", "确认", "评估", "同意",
+    "批准", "建议", "考虑", "诊断", "治疗", "处理", "观察", "随访", "复查",
+    "复诊", "入院", "出院", "转科", "记录", "接诊", "首诊", "主诊", "分管",
+    "代管", "当班", "备班", "轮转", "规培", "实习", "进修", "带教", "科室",
+    "医疗", "护理", "病房", "病区", "医院", "我院", "该院", "原院", "特需",
+})
+_NON_PERSON_SUFFIX_CHARS = frozenset("科室部院区组队会厅局班级")
+_CLINICIAN_ACTION_WORDS = frozenset({
+    "查房", "建议", "告知", "考虑", "同意", "批准", "查看", "评估", "诊治",
+    "指示", "认为", "讨论", "会诊", "手术", "操作", "值班", "记录", "签字",
+    "签名", "审核", "复查", "随访", "确认", "交班", "接班", "处理", "核对",
+    "填写", "补充", "修改", "执行", "医嘱", "意见", "要求", "汇报", "请示",
+})
 
 _FULL_DATE_WITH_OPT_TIME_RE = re.compile(
     r"(?<!\d)(?P<y>(?:19|20)\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})日?"
@@ -75,6 +114,13 @@ _STAFF_LABEL_RE = re.compile(
     r"手术医师|麻醉医师|主管医师|审核人|记录者|医师签名|医生签名|医生签字|医师签字|签字人|"
     r"术者|主刀|医师|医生|护士长|护士|签名)[ \t]*[:：][ \t]*)"
     r"(?P<name>[\u4e00-\u9fff·]{2,6})"
+)
+_STAFF_SPACE_LABEL_RE = re.compile(
+    r"(?P<label>(?:主治医师|副主任医师|主任医师|住院医师|会诊医师|记录医师|经治医师|"
+    r"手术医师|麻醉医师|主管医师|审核人|记录者|医师签名|医生签名|医生签字|医师签字|签字人|"
+    r"审签|签字|签名|术者|主刀|医师|医生|护士长|护士)[ \t\u3000]+)"
+    r"(?:(?P<name_act>[\u4e00-\u9fff·]{2,3})(?=(?:查房|记录|审核|审签|签字|签名|核对|确认|报告|会诊|手术|操作|值班|评估|同意|指示|阅))"
+    r"|(?P<name>[\u4e00-\u9fff·]{2,4})(?![\u4e00-\u9fff]))"
 )
 _BED_WARD_RE = re.compile(
     r"(?:病区|床号|床位)\s*[:：]\s*[^\s，,。；;\n]{1,24}|(?<!\d)\d{1,3}\s*床(?![上旁])"
@@ -169,15 +215,172 @@ def _is_generic_hospital_phrase(word: str) -> bool:
     return bool(_GENERIC_HOSPITAL_FULL_RE.fullmatch(word))
 
 
+def _split_hospital_lead(head: str, suffix: str = "医院") -> tuple[str, str]:
+    """按最靠右的非机构边界词切分，返回 (保留前导, 机构核心前缀)。"""
+    if not head or _GENERIC_HOSPITAL_FULL_RE.fullmatch(head + suffix):
+        return "", head
+    split_pos = 0
+    for match in _HOSPITAL_BOUNDARY_RE.finditer(head):
+        # 避免切破“转入医院/转出医院”等泛称前缀本身。
+        tail = head[match.start():]
+        if _GENERIC_HOSPITAL_FULL_RE.fullmatch(tail + suffix):
+            split_pos = match.start()
+            break
+        split_pos = match.end()
+    return head[:split_pos], head[split_pos:]
+
+
 def _mask_specific_hospitals(text: str) -> str:
-    return _SPECIFIC_HOSPITAL_RE.sub(
-        lambda m: m.group(0) if _is_generic_hospital_phrase(m.group(0)) else "[医疗机构]",
-        text,
-    )
+    def _replace(match: re.Match[str]) -> str:
+        suffix = match.group("suffix")
+        kept, core = _split_hospital_lead(match.group("head"), suffix)
+        candidate = core + suffix
+        if len(core) < 2 or _is_generic_hospital_phrase(candidate):
+            return match.group(0)
+        return f"{kept}[医疗机构]"
+
+    return _HOSPITAL_SPAN_RE.sub(_replace, text)
 
 
 def _has_specific_hospital(text: str) -> bool:
-    return any(not _is_generic_hospital_phrase(m.group(0)) for m in _SPECIFIC_HOSPITAL_RE.finditer(text))
+    for match in _HOSPITAL_SPAN_RE.finditer(text):
+        suffix = match.group("suffix")
+        _, core = _split_hospital_lead(match.group("head"), suffix)
+        candidate = core + suffix
+        if len(core) >= 2 and not _is_generic_hospital_phrase(candidate):
+            return True
+    return False
+
+
+def _split_clinician_lead(head: str) -> tuple[str, str]:
+    """按最靠右的时间/动词/科室边界词切分，返回 (保留前导, 疑似姓名候选)。"""
+    if not head:
+        return "", ""
+    split_pos = 0
+    for match in _CLINICIAN_BOUNDARY_RE.finditer(head):
+        split_pos = match.end()
+    return head[:split_pos], head[split_pos:]
+
+
+def _is_likely_clinician_name(candidate: str, title: str = "") -> bool:
+    if not candidate:
+        return False
+    plain = candidate.replace("·", "")
+    if not (2 <= len(plain) <= 4):
+        return False
+    if candidate in _GENERIC_CLINICAL_ROLES or candidate in _NON_PERSON_ROLE_PREFIXES:
+        return False
+    if title and (candidate + title) in _GENERIC_CLINICAL_ROLES:
+        return False
+    if title and any(
+        candidate.endswith(prefix) and (prefix + title) in _GENERIC_CLINICAL_ROLES
+        for prefix in _NON_PERSON_ROLE_PREFIXES
+    ):
+        return False
+    if candidate[-1] in _NON_PERSON_SUFFIX_CHARS:
+        return False
+    return True
+
+
+def _iter_name_before_role_spans(text: str):
+    """按最长职称优先定位“姓名+职称”，返回 (name_start, name_end, title) 列表。"""
+    spans: list[tuple[int, int, str]] = []
+    for title_match in _CLINICIAN_TITLE_RE.finditer(text):
+        title_start = title_match.start()
+        title = title_match.group(0)
+        head_match = _CLINICIAN_HEAD_BEFORE_RE.search(text, 0, title_start)
+        if not head_match:
+            continue
+        head = head_match.group(0)
+        kept, candidate = _split_clinician_lead(head)
+        if not _is_likely_clinician_name(candidate, title):
+            continue
+        name_start = head_match.start() + len(kept)
+        spans.append((name_start, title_start, title))
+    return spans
+
+
+def _mask_unstructured_clinician_names(text: str) -> str:
+    cleaned = _STAFF_LABEL_RE.sub(
+        lambda m: (
+            m.group(0)
+            if m.group("name") in _GENERIC_CLINICAL_ROLES or m.group("name") in _CLINICIAN_ACTION_WORDS
+            else f"{m.group('label')}[医务人员已脱敏]"
+        ),
+        text,
+    )
+
+    def _replace_space_label(match: re.Match[str]) -> str:
+        name = match.group("name_act") or match.group("name") or ""
+        if (
+            not name
+            or name in _GENERIC_CLINICAL_ROLES
+            or name in _NON_PERSON_ROLE_PREFIXES
+            or name in _CLINICIAN_ACTION_WORDS
+        ):
+            return match.group(0)
+        return f"{match.group('label')}[医务人员已脱敏]"
+
+    cleaned = _STAFF_SPACE_LABEL_RE.sub(_replace_space_label, cleaned)
+
+    spans = _iter_name_before_role_spans(cleaned)
+    if not spans:
+        return cleaned
+    parts: list[str] = []
+    cursor = 0
+    for name_start, name_end, _ in spans:
+        if name_start < cursor:
+            continue
+        parts.append(cleaned[cursor:name_start])
+        parts.append("[医务人员已脱敏]")
+        cursor = name_end
+    parts.append(cleaned[cursor:])
+    return "".join(parts)
+
+
+def _has_unstructured_clinician_name(text: str) -> bool:
+    for match in _STAFF_LABEL_RE.finditer(text):
+        name = match.group("name")
+        if name not in _GENERIC_CLINICAL_ROLES and name not in _CLINICIAN_ACTION_WORDS:
+            return True
+    for match in _STAFF_SPACE_LABEL_RE.finditer(text):
+        name = match.group("name_act") or match.group("name") or ""
+        if (
+            name
+            and name not in _GENERIC_CLINICAL_ROLES
+            and name not in _NON_PERSON_ROLE_PREFIXES
+            and name not in _CLINICIAN_ACTION_WORDS
+        ):
+            return True
+    return bool(_iter_name_before_role_spans(text))
+
+
+def _has_residual_privacy_risk(
+    text: str,
+    *,
+    identities: Sequence[str],
+    staff_names: Sequence[str] = (),
+) -> list[str]:
+    """检查待发送文本中是否仍残留未脱敏身份、具名机构、非结构化医护姓名或强标识。"""
+    sanitized = _ZERO_WIDTH_RE.sub("", text)
+    reasons: list[str] = []
+    try:
+        assert_no_known_identity(sanitized, identities)
+    except (PatientPrivacyViolation, PrivacyIdentityContextError):
+        reasons.append("known_identity")
+    if staff_names and any(name in sanitized for name in staff_names):
+        reasons.append("known_staff_name")
+    if _has_unstructured_clinician_name(sanitized):
+        reasons.append("clinician_name")
+    if _has_specific_hospital(sanitized):
+        reasons.append("specific_hospital_name")
+    if _EMAIL_RE.search(sanitized):
+        reasons.append("email")
+    if _ID_CARD_RE.search(sanitized):
+        reasons.append("id_card")
+    if _MOBILE_RE.search(sanitized) or _LANDLINE_RE.search(sanitized):
+        reasons.append("phone_number")
+    return list(dict.fromkeys(reasons))
 
 
 def _resolve_month_day_for_redaction(month: int, day: int, admitted_date: date | None) -> str:
@@ -258,10 +461,7 @@ def _redact_segment(
                 )
         elif len(identity) >= 2:
             cleaned = cleaned.replace(identity, "[已脱敏]")
-    cleaned = _STAFF_LABEL_RE.sub(
-        lambda m: m.group(0) if m.group("name") in _GENERIC_CLINICAL_ROLES else f"{m.group('label')}[医务人员已脱敏]",
-        cleaned,
-    )
+    cleaned = _mask_unstructured_clinician_names(cleaned)
     cleaned = _mask_specific_hospitals(cleaned)
     cleaned = _BED_WARD_RE.sub("[床位已脱敏]", cleaned)
     cleaned = _RESIDUAL_ADDRESS_RE.sub("[地址已脱敏]", cleaned)
@@ -301,31 +501,29 @@ def redact_for_flash_c(
         )
         if not redacted or TARGET.search(redacted):
             continue
-        try:
-            assert_no_known_identity(redacted, identities)
+        if not _has_residual_privacy_risk(redacted, identities=identities, staff_names=staff_names):
             kept_sentences.append(redacted)
-        except (PatientPrivacyViolation, PrivacyIdentityContextError):
-            safe_clauses: list[str] = []
-            for raw_clause in re.split(r"(?<=[，,；;。！？])|\s{2,}", sent):
-                clause = raw_clause.strip()
-                if not clause or TARGET.search(clause):
-                    continue
-                redacted_clause = _redact_segment(
-                    clause,
-                    admission=admission,
-                    identities=identities,
-                    patient_names=patient_names,
-                    staff_names=staff_names,
-                )
-                if not redacted_clause or TARGET.search(redacted_clause):
-                    continue
-                try:
-                    assert_no_known_identity(redacted_clause, identities)
-                    safe_clauses.append(redacted_clause)
-                except (PatientPrivacyViolation, PrivacyIdentityContextError):
-                    continue
-            if safe_clauses:
-                kept_sentences.append("".join(safe_clauses))
+            continue
+        safe_clauses: list[str] = []
+        for raw_clause in re.split(r"(?<=[，,；;。！？])|\s{2,}", sent):
+            clause = raw_clause.strip()
+            if not clause or TARGET.search(clause):
+                continue
+            redacted_clause = _redact_segment(
+                clause,
+                admission=admission,
+                identities=identities,
+                patient_names=patient_names,
+                staff_names=staff_names,
+            )
+            if not redacted_clause or TARGET.search(redacted_clause):
+                continue
+            if not _has_residual_privacy_risk(
+                redacted_clause, identities=identities, staff_names=staff_names,
+            ):
+                safe_clauses.append(redacted_clause)
+        if safe_clauses:
+            kept_sentences.append("".join(safe_clauses))
     return " ".join(kept_sentences).strip()
 
 
@@ -337,9 +535,9 @@ def inspect_model_output_privacy(
 ) -> list[str]:
     """分级检查模型输出隐私风险，返回命中的安全规则码列表（绝不记录原文）。
 
-    修复 S13 误杀：豁免“上级医院/当地医院/外院/基层医院/社区医院/本院/我院/附近医院/
-    综合医院/专科医院”以及无具体人名的“家属签名/患者签名/签字确认/签署知情同意书”，
-    同时严格拦截已知身份、具名机构、具名医护签名、绝对日期、证件/电话/邮箱与带标签标识。
+    豁免“上级医院/当地医院/外院/基层医院/社区医院/本院/我院/附近医院/综合医院/专科医院”
+    以及无具体人名的“家属签名/患者签名/签字确认/签署知情同意书”，
+    同时严格拦截已知身份、具名机构、非结构化医护姓名与签名、绝对日期、证件/电话/邮箱与带标签标识。
     """
     violations: list[str] = []
     sanitized_doc = {k: _ZERO_WIDTH_RE.sub("", str(v or "")) for k, v in parsed_doc.items()}
@@ -361,11 +559,8 @@ def inspect_model_output_privacy(
         violations.append("phone_number")
     if _LABELLED_IDENTITY_RE.search(combined):
         violations.append("labelled_identity")
-    if _STAFF_LABEL_RE.search(combined):
-        for m in _STAFF_LABEL_RE.finditer(combined):
-            if m.group("name") not in _GENERIC_CLINICAL_ROLES:
-                violations.append("clinician_signature")
-                break
+    if _has_unstructured_clinician_name(combined):
+        violations.append("clinician_signature")
     if (
         _FULL_DATE_WITH_OPT_TIME_RE.search(combined)
         or _YEAR_MONTH_RE.search(combined)
@@ -401,6 +596,43 @@ def assert_safe_model_output(
         raise PatientPrivacyViolation(f"output_privacy_blocked:{','.join(violations)}")
 
 
-def assert_safe_model_request(request_payload: Mapping[str, Any], identities: Sequence[str]) -> None:
-    """出站请求级隐私门禁包装，供 Flash C 请求发包前统一核查。"""
+def _iter_payload_strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _iter_payload_strings(item)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _iter_payload_strings(item)
+
+
+def assert_safe_model_request(
+    request_payload: Mapping[str, Any],
+    identities: Sequence[str],
+    *,
+    staff_names: Sequence[str] = (),
+) -> None:
+    """出站请求级隐私门禁：同时核查已知身份与非结构化医护姓名/具名机构/强标识。"""
     assert_no_known_identity_in_model_request(request_payload, identities)
+    violations: list[str] = []
+    for text in _iter_payload_strings(request_payload):
+        if not text:
+            continue
+        sanitized = _ZERO_WIDTH_RE.sub("", text)
+        if staff_names and any(name in sanitized for name in staff_names):
+            violations.append("known_staff_name")
+        if _has_unstructured_clinician_name(sanitized):
+            violations.append("clinician_name")
+        if _has_specific_hospital(sanitized):
+            violations.append("specific_hospital_name")
+        if _EMAIL_RE.search(sanitized):
+            violations.append("email")
+        if _ID_CARD_RE.search(sanitized):
+            violations.append("id_card")
+        if _MOBILE_RE.search(sanitized) or _LANDLINE_RE.search(sanitized):
+            violations.append("phone_number")
+    if violations:
+        unique = list(dict.fromkeys(violations))
+        logger.warning("出院记录模型出站请求命中隐私保护规则: rules=%s", ",".join(unique))
+        raise PatientPrivacyViolation(f"request_privacy_blocked:{','.join(unique)}")

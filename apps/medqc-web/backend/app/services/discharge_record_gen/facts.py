@@ -26,12 +26,109 @@ _DOCUMENT_TASK = re.compile(
 PLAN = re.compile(r"出院医嘱|出院后|离院后|出院指导|复诊|随访|随诊|复查时间|门诊复查|定期复查|"
                   r"返院(?:复查|拆线|换药)|院外(?:继续|康复|用药)|不适.{0,8}(?:就诊|就医)")
 _HISTORY = re.compile(r"既往|上次|上回|此前出院|入院前|出院后.{0,25}(?:再次入院|再次住院|复发入院)")
+_NEGATED_ADVICE_CLAUSE = re.compile(
+    r"(?:暂不|不予|无需|不需要|不必|取消|未安排|不安排|暂缓|放弃|拒绝|暂无|目前无|无明确)"
+    r"[^，,。；;\n]{0,10}(?:出院后|离院后|院外|门诊|返院|定期)?"
+    r"(?:复诊|复查|随访|随诊|拆线|换药|康复|治疗|安排|医嘱|指导)"
+    r"|(?:出院医嘱|出院指导|出院后[^，,。；;\n]{0,8}|离院后[^，,。；;\n]{0,8}|复诊|复查|随访|随诊|返院(?:复查|拆线|换药))"
+    r"[^，,。；;\n]{0,6}(?:暂不安排|取消|暂缓|无需|不需要|未安排|不予|不必|放弃|拒绝|暂无|无明确)"
+)
+_ADMISSION_EFFECTIVE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("主诉", "chief_complaint"),
+    ("现病史", "history_of_present_illness"),
+    ("既往史", "past_history"),
+    ("过敏史", "allergy_history"),
+    ("查体", "checkup"),
+    ("专科检查", "specialist_examination"),
+    ("辅助检查", "assist_exam"),
+)
+_REPORT_EFFECTIVE_FIELDS: dict[str, tuple[str, ...]] = {
+    "labtest_item_report": ("item_name", "result", "unit", "abnormal_indicator"),
+    "exam_item_report": (
+        "exam_name", "exam_item_name", "item_name", "exam_result",
+        "exam_impression", "exam_conclusion", "exam_findings",
+        "findings", "impression", "conclusion", "diagnosis",
+        "description", "summary_text", "record_content",
+    ),
+    "exam_master": (
+        "exam_name", "exam_item_name", "item_name", "exam_result",
+        "exam_impression", "exam_conclusion", "exam_findings",
+        "findings", "impression", "conclusion", "diagnosis",
+        "description", "summary_text", "record_content",
+    ),
+    "pathology_exam_report": (
+        "specimen_name", "eye_findings", "microscope_findings", "diagnosis", "record_content",
+    ),
+}
 _PROGRESS = {"senior_course_record", "daily_course_record", "postsurg_firstcourse_record", "summary_record"}
 STATE = re.compile(r"查体|症状|一般情况|平稳|好转|缓解|无不适|未愈|带管|自动出院|自行出院|体温|血压|病情")
 ACTION = re.compile(r"给予|予以|治疗|调整|术后|施行|予|行.+术|好转|恶化|缓解|转归|病情|改善|复查|提示|确诊")
 DISPOSITION = re.compile(r"出院(?!医嘱|后|指导|宣教|记录|诊断|前)|离院(?!后)|请示上级")
 LIMITS = {"entry": 3, "course": 10, "condition": 2, "advice": 4,
           "admission_dx": 3, "discharge_dx": 1}
+
+
+def is_affirmative_advice_quote(quote: str) -> bool:
+    """判断句中是否包含明确的肯定型本次院外医嘱安排，排除既往史与否定/取消/暂缓表述。"""
+    text = str(quote or "").strip()
+    if not text or not PLAN.search(text) or _HISTORY.search(text):
+        return False
+    clauses = [c.strip() for c in re.split(r"[，,；;。！？\n]+", text) if c.strip()]
+    plan_clauses = [c for c in clauses if PLAN.search(c)]
+    if not plan_clauses:
+        return not _NEGATED_ADVICE_CLAUSE.search(text)
+    return any(not _HISTORY.search(c) and not _NEGATED_ADVICE_CLAUSE.search(c) for c in plan_clauses)
+
+
+def extract_effective_document_text(doc) -> str:
+    """提取模型起草与版本指纹共同消费的单份有效文书正文（含结构化入院/报告字段）。"""
+    kind = str(doc.get("document_type") or "")
+    raw = doc.get("raw") if isinstance(doc.get("raw"), dict) else {}
+    content = str(doc.get("content") or "").strip()
+
+    if kind == "admission_record":
+        parts = [
+            f"{label}：{str(raw.get(col)).strip()}"
+            for label, col in _ADMISSION_EFFECTIVE_FIELDS
+            if str(raw.get(col) or "").strip()
+        ]
+        if parts and (
+            str(raw.get("history_of_present_illness") or "").strip()
+            or str(raw.get("chief_complaint") or "").strip()
+        ):
+            return "。".join(parts)
+        return content
+
+    if kind in _REPORT_EFFECTIVE_FIELDS:
+        pieces = list(dict.fromkeys(
+            str(raw.get(col)).strip()
+            for col in _REPORT_EFFECTIVE_FIELDS[kind]
+            if str(raw.get(col) or "").strip()
+        ))
+        return " ".join(pieces) if pieces else content
+
+    return content
+
+
+def effective_documents_fingerprint(dated_docs) -> list[dict]:
+    """为所有实际进入起草、自检与核对的有效在窗非目标文书生成稳定指纹列表。"""
+    rows = []
+    for clock, when, doc in dated_docs:
+        raw = doc.get("raw") if isinstance(doc.get("raw"), dict) else {}
+        rows.append({
+            "document_type": str(doc.get("document_type") or ""),
+            "document_id": str(doc.get("document_id") or ""),
+            "title": str(doc.get("title") or ""),
+            "time": str(when),
+            "clock": clock.isoformat(),
+            "content": str(doc.get("content") or ""),
+            "effective_text": extract_effective_document_text(doc),
+            "submit_datetime": str(raw.get("submit_datetime") or ""),
+            "last_modified_datetime": str(raw.get("last_modified_datetime") or ""),
+            "projection_incomplete": bool(raw.get("projection_incomplete")),
+        })
+    rows.sort(key=lambda item: (item["clock"], item["document_type"], item["document_id"], item["title"]))
+    return rows
 
 
 def normalize_offset(value):
@@ -166,7 +263,7 @@ def collect(material, admitted, discharged, warnings, review):
             elif kind in COURSES:
                 if recent and re.search(r"出院诊断|修正诊断|补充诊断|目前诊断", quote):
                     section = "discharge_dx"
-                elif advice_window and PLAN.search(quote) and not _HISTORY.search(quote):
+                elif advice_window and is_affirmative_advice_quote(quote):
                     section = "advice"
                 elif recent and STATE.search(quote):
                     section = "condition"

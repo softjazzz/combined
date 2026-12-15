@@ -23,8 +23,7 @@ from ..luxian_0609.llm_prompt_privacy import (
 )
 from ..luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
 from ..luxian_0609.structured_output import unwrap_complete_json_fence
-from .draft import TITLES
-from .facts import EVENTS, TARGET, choose, collect_dated_documents, stamp
+from .facts import EVENTS, TARGET, collect_dated_documents, extract_effective_document_text, stamp
 from .privacy import (
     assert_safe_model_output,
     assert_safe_model_request,
@@ -36,7 +35,6 @@ from .timeline import (
     DOC_CATEGORIES,
     compute_hospital_day,
     evaluate_advice_admission,
-    evaluate_event_timeline,
     summarize_event_timeline,
 )
 
@@ -96,33 +94,6 @@ FLASH_C_INSTRUCTION = (
     "以下按住院相对日提供本次有效脱敏资料：\n"
 )
 
-_ADMISSION_FIELDS: tuple[tuple[str, str], ...] = (
-    ("主诉", "chief_complaint"),
-    ("现病史", "history_of_present_illness"),
-    ("既往史", "past_history"),
-    ("过敏史", "allergy_history"),
-    ("查体", "checkup"),
-    ("专科检查", "specialist_examination"),
-    ("辅助检查", "assist_exam"),
-)
-_REPORT_FIELDS: dict[str, tuple[str, ...]] = {
-    "labtest_item_report": ("item_name", "result", "unit", "abnormal_indicator"),
-    "exam_item_report": (
-        "exam_name", "exam_item_name", "item_name", "exam_result",
-        "exam_impression", "exam_conclusion", "exam_findings",
-        "findings", "impression", "conclusion", "diagnosis",
-        "description", "summary_text", "record_content",
-    ),
-    "exam_master": (
-        "exam_name", "exam_item_name", "item_name", "exam_result",
-        "exam_impression", "exam_conclusion", "exam_findings",
-        "findings", "impression", "conclusion", "diagnosis",
-        "description", "summary_text", "record_content",
-    ),
-    "pathology_exam_report": (
-        "specimen_name", "eye_findings", "microscope_findings", "diagnosis", "record_content",
-    ),
-}
 _KEY_LAB_RE = re.compile(
     r"↑|↓|异常|阳性|危急|偏高|偏低|增高|降低|[+-]{2,}|(?:^|\s)(?:H|L|HH|LL)$|"
     r"肌酐|血红蛋白|白细胞|血小板|肌钙蛋白|胆红素|凝血|反应蛋白|降钙素原|血钾|血钠|血糖"
@@ -149,32 +120,6 @@ def _client(model: QwenModel):
     ):
         raise HTTPException(503, "所选千问模型配置不可用")
     return SichuanQCLLMClient(config)
-
-
-def _extract_document_text(doc: Mapping[str, Any]) -> str:
-    kind = str(doc.get("document_type") or "")
-    raw = doc.get("raw") if isinstance(doc.get("raw"), Mapping) else {}
-    content = str(doc.get("content") or "").strip()
-
-    if kind == "admission_record":
-        parts = [
-            f"{label}：{str(raw.get(col)).strip()}"
-            for label, col in _ADMISSION_FIELDS
-            if str(raw.get(col) or "").strip()
-        ]
-        if parts and (str(raw.get("history_of_present_illness") or "").strip() or str(raw.get("chief_complaint") or "").strip()):
-            return "。".join(parts)
-        return content
-
-    if kind in _REPORT_FIELDS:
-        pieces = list(dict.fromkeys(
-            str(raw.get(col)).strip()
-            for col in _REPORT_FIELDS[kind]
-            if str(raw.get(col) or "").strip()
-        ))
-        return " ".join(pieces) if pieces else content
-
-    return content
 
 
 def _compact_long_records(
@@ -245,7 +190,7 @@ def build_flash_c_payload(
 
     for clock, _, doc in dated_docs:
         kind = str(doc.get("document_type") or "")
-        text = _extract_document_text(doc)
+        text = extract_effective_document_text(doc)
         if not text or TARGET.search(text):
             continue
         redacted = redact_for_flash_c(
@@ -349,63 +294,42 @@ def _validate_flash_c_json(result: Any) -> dict[str, str]:
 
 def _assemble_flash_c(draft: Any, generated: Mapping[str, str], model: QwenModel, elapsed_ms: int) -> dict[str, Any]:
     """将 Flash C 四栏正文与本地权威装配、独立后置质控合并为标准 DischargeDraft。"""
-    advice_admission = evaluate_advice_admission(draft.facts)
-    advice_blocked = not advice_admission["admitted"]
+    advice_admission = evaluate_advice_admission(draft.facts, generated["advice"])
+    verified_items = advice_admission.get("verified_items", [])
+    unverified_items = advice_admission.get("unverified_items", [])
+    if not advice_admission["admitted"]:
+        admitted_advice = ""
+        advice_blocked = True
+    elif not generated["advice"].strip():
+        admitted_advice = ""
+        advice_blocked = False
+    elif not unverified_items:
+        admitted_advice = generated["advice"].strip()
+        advice_blocked = False
+    elif verified_items:
+        admitted_advice = "\n".join(
+            item if item.endswith(("。", "！", "!", "；", ";")) else f"{item}。"
+            for item in verified_items
+        )
+        advice_blocked = False
+    else:
+        admitted_advice = ""
+        advice_blocked = True
+
     narrative = {
         "entry": generated["entry"],
         "course": generated["course"],
         "condition": generated["condition"],
-        "advice": "" if advice_blocked else generated["advice"],
+        "advice": admitted_advice,
     }
-
-    selected_evidence = choose(draft.facts)
-    fields: list[dict[str, Any]] = []
-    local_sections: list[str] = []
-
-    for key, title in TITLES.items():
-        if key in narrative:
-            text = narrative[key]
-            evidence = (
-                advice_admission["candidates"]
-                if key == "advice" and advice_admission["admitted"]
-                else ([] if key == "advice" else selected_evidence.get(key, []))
-            )
-            field_entry: dict[str, Any] = {
-                "key": key,
-                "title": title,
-                "text": text,
-                "locked": False,
-                "source": "",
-                "evidence": evidence,
-            }
-            if text:
-                field_entry["ai_written"] = True
-            fields.append(field_entry)
-        else:
-            value, source = draft.direct.get(key, ("", ""))
-            evidence = [] if value else selected_evidence.get(key, [])
-            if evidence:
-                value = "\n".join(f["quote"] for f in evidence)
-            if key == "discharge_dx" and draft.meta["mode"] == "inpatient" and not source:
-                # 病程修正诊断仅作依据，不能直接等同主管医师核定的出院诊断。
-                value = ""
-            if source:
-                local_sections.append(title)
-            fields.append({
-                "key": key,
-                "title": title,
-                "text": value,
-                "locked": bool(source),
-                "source": source,
-                "evidence": evidence,
-            })
-
-    initial = {field["key"]: field["text"] for field in fields}
-    event_timeline = evaluate_event_timeline(
-        draft.facts, draft.meta.get("admission"), initial["course"],
+    fields, local_sections = draft.assemble_fields(
+        narrative_overrides=narrative,
+        advice_admission=advice_admission,
     )
+    initial = {field["key"]: field["text"] for field in fields}
+    errors, event_timeline = draft.check_with_timeline(initial)
     event_summary = summarize_event_timeline(event_timeline)
-    reminders = [msg for msg in draft.check(initial) if msg not in draft.meta["blockers"]]
+    reminders = [msg for msg in errors if msg not in draft.meta["blockers"]]
     verification = {
         **draft.meta["verification"],
         "advice_admission": advice_admission,
@@ -417,12 +341,18 @@ def _assemble_flash_c(draft: Any, generated: Mapping[str, str], model: QwenModel
         "elapsed_ms": elapsed_ms,
         "selected": 0,
         "rewritten": 0,
-        "rejected": 0,
+        "rejected": len(unverified_items),
         "local_sections": local_sections,
         "advice_blocked": advice_blocked,
         "event_summary": event_summary,
     }
-    method = f"{model} · Flash C 完整病历起草" + (" · 已拦截无依据医嘱" if advice_blocked else "")
+    if not advice_admission["admitted"]:
+        advice_tag = " · 已拦截无依据医嘱"
+    elif unverified_items:
+        advice_tag = " · 已拦截未核验医嘱"
+    else:
+        advice_tag = ""
+    method = f"{model} · Flash C 完整病历起草{advice_tag}"
     return {
         **draft.meta,
         "verification": verification,
@@ -466,7 +396,7 @@ async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str,
         }
         with luxian_0609_case_identity_scope(case_coordinates=coords, identity_provider=lambda: identities):
             assert_no_known_identity(prompt, identities)
-            assert_safe_model_request(request_snapshot, identities)
+            assert_safe_model_request(request_snapshot, identities, staff_names=staff_names)
             client = await asyncio.to_thread(_client, model)
             start = monotonic()
             response = await asyncio.wait_for(

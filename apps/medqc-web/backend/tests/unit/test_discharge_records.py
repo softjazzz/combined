@@ -306,7 +306,7 @@ def test_qwen_flash_c_baseline_and_schema(case, monkeypatch, model):
         content="模拟对象未给予合成药3mg治疗，主治医师：张伟查房，上级医师同意观察。",
         surgeon="张伟",
     )
-    case.documents[3]["content"] = "完善出院记录，病情好转，同意出院。出院后1周门诊复查。"
+    case.documents[3]["content"] = "完善出院记录，病情好转，同意出院。出院后1周门诊复查，不适及时至当地医院就诊。"
     draft = prepare(case)
     calls = []
 
@@ -372,7 +372,7 @@ def test_qwen_flash_c_baseline_and_schema(case, monkeypatch, model):
     assert gen["pipeline"] == "flash_c"
     assert gen["advice_blocked"] is False
     assert gen["selected"] == 0 and gen["rewritten"] == 0 and gen["rejected"] == 0
-    assert gen["event_summary"] == {"total": 1, "covered": 1, "ambiguous": 0, "missing": 0}
+    assert gen["event_summary"] == {"total": 1, "covered": 1, "ambiguous": 0, "missing": 0, "conflict": 0}
     assert set(gen["local_sections"]) == {"入院诊断", "出院诊断", "出院带药"}
     assert data["verification"]["advice_admission"]["admitted"] is True
     assert data["verification"]["advice_admission"]["candidate_count"] == 1
@@ -778,3 +778,369 @@ def test_selector_rejects_invalid_ids_and_privacy_failures(case, monkeypatch):
 
     monkeypatch.setattr(selector, "assert_no_known_identity", reject)
     assert "阻止外发" in asyncio.run(select_facts(case, draft, Selector))[1]
+
+
+def test_privacy_unstructured_clinician_and_hospital_final_request(case, monkeypatch):
+    """P1-1：非结构化姓名+职称、无冒号签名、具名医院必须在最终请求体中脱敏或拦截，同时保留合法泛称。"""
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.privacy import (
+        assert_safe_model_request,
+        collect_discharge_identities,
+        inspect_model_output_privacy,
+    )
+    from app.services.luxian_0609.llm_prompt_privacy import PatientPrivacyViolation
+    from app.services.luxian_0609.privacy_request_scope import (
+        luxian_0609_case_identity_scope,
+        protect_current_payload,
+    )
+
+    case.documents[1]["content"] = (
+        "今日顾星澜主任医师查房，医师 林晚舟记录。曾在星桥安康医院就诊。"
+        "上级医师同意观察，建议必要时至当地医院或上级医院复诊，家属签名确认并签署知情同意书。"
+    )
+    draft = prepare(case)
+    _, identities, staff_names = collect_discharge_identities(case)
+    coords = (KEY["institute_id"], KEY["patient_id"], KEY["visit_id"])
+    captured_payloads = []
+
+    class Client:
+        async def generate(self, prompt, **opts):
+            final_request = protect_current_payload(
+                {
+                    "model": "qwen3.8-flash",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": opts.get("response_format"),
+                }
+            )
+            captured_payloads.append(final_request)
+            result = {
+                "entry": "因发热2天入院。",
+                "course": "住院第3天行合成手术，术后恢复平稳，必要时转上级医院随诊。",
+                "condition": "病情好转，家属签名确认并签署知情同意书。",
+                "advice": "出院后1周门诊复查。",
+            }
+            return dict(
+                model="qwen3.8-flash",
+                choices=[dict(finish_reason="stop", message=dict(content=json.dumps(result, ensure_ascii=False)))],
+            )
+
+    monkeypatch.setattr(qwen, "_client", lambda m: Client())
+    data = asyncio.run(qwen.compose_qwen(case, draft, "qwen3.8-flash"))
+    assert data["generation"]["pipeline"] == "flash_c"
+    assert len(captured_payloads) == 1
+    sent_text = json.dumps(captured_payloads[0], ensure_ascii=False)
+    for leaked in ("顾星澜", "林晚舟", "星桥安康医院"):
+        assert leaked not in sent_text
+    for preserved in ("上级医师", "当地医院", "上级医院", "家属签名", "签署知情同意书"):
+        assert preserved in sent_text
+
+    # 出站请求门禁对未脱敏的非结构化姓名+职称、无冒号签名、具名医院必须直接 fail-closed 拦截
+    with luxian_0609_case_identity_scope(case_coordinates=coords, identity_provider=lambda: identities):
+        for unsafe_text in (
+            "今日顾星澜主任医师查房。",
+            "曾在星桥安康医院就诊。",
+            "签名 林晚舟",
+        ):
+            with pytest.raises(PatientPrivacyViolation):
+                assert_safe_model_request(
+                    {"messages": [{"role": "user", "content": unsafe_text}]},
+                    identities,
+                    staff_names=staff_names,
+                )
+
+    # 输出门禁同样拦截非结构化医师姓名与具名医院
+    for bad_text, expected_rule in (
+        ("今日顾星澜主任医师查房。", "clinician_signature"),
+        ("曾在星桥安康医院就诊。", "specific_hospital_name"),
+        ("医师 林晚舟核对。", "clinician_signature"),
+    ):
+        rules = inspect_model_output_privacy(
+            {"entry": "ok", "course": bad_text, "condition": "ok", "advice": "ok"},
+            identities=identities,
+            staff_names=staff_names,
+        )
+        assert expected_rule in rules
+
+
+def test_material_change_invalidates_version_check_and_review(case, monkeypatch):
+    """P1-2：有效正文后段或结构化入院字段变更必须使 version、/check 与 /review 返回 409，无关目标/作废文书变更不影响。"""
+    monkeypatch.delenv("MEDQC_DISCHARGE_PROVIDER", raising=False)
+    case.documents[0]["history_of_present_illness"] = "发热2天，伴轻度乏力。"
+    case.documents[0]["chief_complaint"] = "发热2天"
+    case.documents[1]["content"] = "合成观察。" * 31 + "左侧轻度压痛。接受治疗后体温37.1℃。"
+
+    user = dict(id="actor", roles=["doctor"], institute_id=KEY["institute_id"])
+    scope = policy.DoctorCaseScope("UNIT-A", "模拟科", "合成账号", (tuple(KEY.values()),))
+    monkeypatch.setattr(policy, "resolve_doctor_case_scope", lambda uid: scope)
+    monkeypatch.setattr(api, "load_material", lambda ref: case)
+
+    async def authorize(request: Request):
+        await policy.enforce_doctor_case_access(request, user)
+
+    app = FastAPI(dependencies=[Depends(authorize)])
+    app.dependency_overrides[api.get_current_user] = lambda: user
+    app.include_router(api.router)
+    client = TestClient(app)
+    base = "/api/v1/discharge-records/"
+
+    generated = client.post(base + "generate", json=KEY).json()["data"]
+    old_version = generated["version"]
+    check_body = {**KEY, "version": old_version, "values": values(generated), "medication_decision": "verify"}
+    checked = client.post(base + "check", json=check_body)
+    assert checked.status_code == 200
+    check_data = checked.json()["data"]
+    review_body = {
+        **check_body,
+        "confirmed": True,
+        "acknowledged": list(check_data["tasks"]),
+        "check_id": check_data["check_id"],
+    }
+
+    # 修改无关的目标出院记录与作废文书不得改变 version
+    case.documents[4]["content"] = "原出院记录变更不应影响版本。"
+    case.documents[7]["content"] = "作废文书变更不应影响版本。"
+    assert prepare(case).meta["version"] == old_version
+    assert client.post(base + "check", json=check_body).status_code == 200
+
+    # 修改普通病程超过前 120 字的内容（左侧 -> 右侧），version 必须变化，/check 与 /review 返回 409
+    case.documents[1]["content"] = "合成观察。" * 31 + "右侧轻度压痛。接受治疗后体温37.1℃。"
+    v_after_body = prepare(case).meta["version"]
+    assert v_after_body != old_version
+    assert client.post(base + "check", json=check_body).status_code == 409
+    assert client.post(base + "review", json=review_body).status_code == 409
+
+    # 重新生成后，修改结构化入院记录 history_of_present_illness，version 必须变化，/check 与 /review 返回 409
+    gen2 = client.post(base + "generate", json=KEY).json()["data"]
+    v2 = gen2["version"]
+    check_body2 = {**KEY, "version": v2, "values": values(gen2), "medication_decision": "verify"}
+    chk2 = client.post(base + "check", json=check_body2).json()["data"]
+    review_body2 = {**check_body2, "confirmed": True, "acknowledged": list(chk2["tasks"]), "check_id": chk2["check_id"]}
+
+    case.documents[0]["history_of_present_illness"] = "发热2天，伴明显寒战及咳嗽。"
+    assert prepare(case).meta["version"] != v2
+    assert client.post(base + "check", json=check_body2).status_code == 409
+    assert client.post(base + "review", json=review_body2).status_code == 409
+
+
+def test_event_timeline_blocks_negation_cancellation_and_non_hospital_days(case):
+    """P1-3：专项事件必须阻断否定/取消冲突，区分住院日与术后日/周期，覆盖手术、抢救、输血正反例。"""
+    from app.services.discharge_record_gen.verification import preflight
+
+    draft = prepare(case)
+    base_values = values(draft.render())
+
+    # 手术事件（D3）：否定、取消、术后日否定均必须判 conflict 并阻断审核
+    for bad_course in (
+        "住院第3天未行手术。",
+        "住院第3天原拟手术，后取消。",
+        "术后第3天未行手术。",
+    ):
+        req = api.Check(**KEY, version=draft.meta["version"], values={**base_values, "course": bad_course},
+                        medication_decision="verify")
+        checked = preflight(draft, req, "doctor")
+        assert checked["event_timeline"][0]["status"] == "conflict", bad_course
+        assert checked["issues"], f"expected blocker for {bad_course}"
+
+    # 仅计划/拟行、术后日或周期表述均不得判 covered，应进入定向核对任务
+    for ambiguous_course in (
+        "住院第3天拟行手术。",
+        "术后第3天行合成手术。",
+        "第1周期第3天行合成手术。",
+    ):
+        req = api.Check(**KEY, version=draft.meta["version"], values={**base_values, "course": ambiguous_course},
+                        medication_decision="verify")
+        checked = preflight(draft, req, "doctor")
+        assert checked["event_timeline"][0]["status"] == "ambiguous", ambiguous_course
+        assert any(k.startswith("event_") for k in checked["tasks"]), ambiguous_course
+
+    # 正对照：明确已执行且仅术后并发症阴性，正常判 covered
+    ok_req = api.Check(
+        **KEY,
+        version=draft.meta["version"],
+        values={**base_values, "course": "住院第3天行合成手术，术后无发热。"},
+        medication_decision="verify",
+    )
+    ok_checked = preflight(draft, ok_req, "doctor")
+    assert ok_checked["event_timeline"][0]["status"] == "covered"
+    assert ok_checked["issues"] == []
+
+    # 抢救（D4）与输血（D5）正反例对照
+    case.documents.extend([
+        doc("rescue_record", 4, "突发室颤，立即行心肺复苏抢救成功。"),
+        doc("bloodtrans_record", 5, "输注悬浮红细胞2U，过程顺利。"),
+    ])
+    rich_draft = prepare(case)
+    rich_base = values(rich_draft.render())
+
+    pos_course = (
+        "住院第3天行合成手术，术后无发热。"
+        "住院第4天行心肺复苏抢救成功，抢救后无再发室颤。"
+        "住院第5天输注悬浮红细胞2U，未发生输血反应。"
+    )
+    pos_checked = preflight(
+        rich_draft,
+        api.Check(**KEY, version=rich_draft.meta["version"], values={**rich_base, "course": pos_course},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert [item["status"] for item in pos_checked["event_timeline"]] == ["covered", "covered", "covered"]
+    assert pos_checked["issues"] == []
+
+    neg_course = (
+        "住院第3天行合成手术。"
+        "住院第4天未行抢救。"
+        "住院第5天原拟输血，后取消。"
+    )
+    neg_checked = preflight(
+        rich_draft,
+        api.Check(**KEY, version=rich_draft.meta["version"], values={**rich_base, "course": neg_course},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert [item["status"] for item in neg_checked["event_timeline"]] == ["covered", "conflict", "conflict"]
+    assert any("抢救" in msg for msg in neg_checked["issues"])
+    assert any("输血" in msg for msg in neg_checked["issues"])
+
+    plan_course = (
+        "住院第3天行合成手术。"
+        "住院第4天准备抢救，待评估。"
+        "住院第5天拟予输血。"
+    )
+    plan_checked = preflight(
+        rich_draft,
+        api.Check(**KEY, version=rich_draft.meta["version"], values={**rich_base, "course": plan_course},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert [item["status"] for item in plan_checked["event_timeline"]] == ["covered", "ambiguous", "ambiguous"]
+    assert len([k for k in plan_checked["tasks"] if k.startswith("event_")]) == 2
+
+
+def test_advice_admission_filters_negated_and_verifies_items(case, monkeypatch):
+    """P1-4：否定/取消医嘱不得获得准入；模型篡改复查周期或新增无依据项必须拦截，预检不得静默放行。"""
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.verification import preflight
+
+    # 1. 原文明确“暂不安排出院后复诊”，不得计为医嘱候选，模型医嘱整栏拦截
+    case.documents[3]["content"] = "病情好转，同意出院。暂不安排出院后复诊。"
+    neg_draft = prepare(case)
+    assert neg_draft.meta["verification"]["advice_admission"]["admitted"] is False
+    assert neg_draft.meta["verification"]["advice_admission"]["candidate_count"] == 0
+
+    # 2. 原文要求 1 周复查，模型篡改为 3 个月复查：生成阶段拦下，不进入草稿正文
+    case.documents[3]["content"] = "病情好转，同意出院。出院后1周门诊复查。"
+    draft = prepare(case)
+    assert draft.meta["verification"]["advice_admission"]["admitted"] is True
+
+    class TamperClient:
+        advice_text = "出院后3个月复查。"
+
+        async def generate(self, prompt, **opts):
+            result = {
+                "entry": "因发热2天入院。",
+                "course": "住院第3天行合成手术，术后恢复平稳。",
+                "condition": "病情好转。",
+                "advice": self.advice_text,
+            }
+            return dict(
+                model="qwen3.8-flash",
+                choices=[dict(finish_reason="stop", message=dict(content=json.dumps(result, ensure_ascii=False)))],
+            )
+
+    monkeypatch.setattr(qwen, "_client", lambda m: TamperClient())
+    tampered = asyncio.run(qwen.compose_qwen(case, draft, "qwen3.8-flash"))
+    advice_field = next(f for f in tampered["fields"] if f["key"] == "advice")
+    assert advice_field["text"] == ""
+    assert tampered["generation"]["advice_blocked"] is True
+    assert tampered["generation"]["rejected"] == 1
+    unverified = tampered["verification"]["advice_admission"]["unverified_items"]
+    assert len(unverified) == 1 and unverified[0]["status"] == "time_conflict"
+    assert "3个月" in unverified[0]["reason"] and "1周" in unverified[0]["reason"]
+
+    # 3. 混合输出：合法项“出院后1周门诊复查”放行，擅自新增的饮食项被拦截
+    TamperClient.advice_text = "1. 出院后1周门诊复查。2. 注意低盐低脂饮食。"
+    mixed = asyncio.run(qwen.compose_qwen(case, draft, "qwen3.8-flash"))
+    mixed_advice = next(f for f in mixed["fields"] if f["key"] == "advice")["text"]
+    assert "1周门诊复查" in mixed_advice and "低盐低脂" not in mixed_advice
+    assert mixed["generation"]["rejected"] == 1
+    assert mixed["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unsupported"
+
+    # 4. 预检阶段：直接提交篡改后的“出院后3个月复查。”不能零提示通过，必须产生定向核对任务；
+    # 同时不永久阻断医生基于真实病历人工核实并确认后的审核能力。
+    base_vals = values(draft.render())
+    tampered_check = preflight(
+        draft,
+        api.Check(**KEY, version=draft.meta["version"], values={**base_vals, "advice": "出院后3个月复查。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert any(k.startswith("advice_") and "3个月" in v and "1周" in v for k, v in tampered_check["tasks"].items())
+
+    # 5. 正例：与原文一致的医嘱无冲突、无额外 advice 核对任务
+    matched_check = preflight(
+        draft,
+        api.Check(**KEY, version=draft.meta["version"], values={**base_vals, "advice": "出院后1周门诊复查。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert matched_check["issues"] == []
+    assert not any(k.startswith("advice_") for k in matched_check["tasks"])
+
+
+def test_single_pass_timeline_and_shared_local_assembly(case, monkeypatch):
+    """Standards：单次预检/渲染仅计算一次事件时间线，且本地与模型路径共享权威字段装配口径。"""
+    from app.services.discharge_record_gen import draft as draft_mod
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.verification import preflight
+
+    call_count = 0
+    real_eval = draft_mod.evaluate_event_timeline
+
+    def counted_eval(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(draft_mod, "evaluate_event_timeline", counted_eval)
+
+    # 在院无正式出院诊断时，本地草稿与模型草稿均须对 discharge_dx 留空且未锁定
+    case.registration.pop("discharge_datetime")
+    case.diagnoses = [r for r in case.diagnoses if "出院" not in r["diagnosis_type"]]
+    draft = prepare(case)
+
+    call_count = 0
+    local_rendered = draft.render()
+    assert call_count == 1
+
+    class OkClient:
+        async def generate(self, prompt, **opts):
+            result = {
+                "entry": "因发热2天入院。",
+                "course": "住院第3天行合成手术。",
+                "condition": "目前病情好转。",
+                "advice": "出院后1周门诊复查。",
+            }
+            return dict(
+                model="qwen3.8-flash",
+                choices=[dict(finish_reason="stop", message=dict(content=json.dumps(result, ensure_ascii=False)))],
+            )
+
+    monkeypatch.setattr(qwen, "_client", lambda m: OkClient())
+    call_count = 0
+    qwen_rendered = asyncio.run(qwen.compose_qwen(case, draft, "qwen3.8-flash"))
+    assert call_count == 1
+
+    for key in ("admission_dx", "discharge_dx", "medication"):
+        local_f = next(f for f in local_rendered["fields"] if f["key"] == key)
+        qwen_f = next(f for f in qwen_rendered["fields"] if f["key"] == key)
+        assert (local_f["text"], local_f["locked"], local_f["source"]) == (
+            qwen_f["text"], qwen_f["locked"], qwen_f["source"],
+        )
+
+    call_count = 0
+    preflight(
+        draft,
+        api.Check(**KEY, version=draft.meta["version"], values=values(qwen_rendered), medication_decision="verify"),
+        "doctor",
+    )
+    assert call_count == 1
