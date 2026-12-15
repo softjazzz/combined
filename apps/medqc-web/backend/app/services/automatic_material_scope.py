@@ -258,10 +258,20 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
                 from .luxian_0609.extended_document.physician_handoff import sample_has_stable_daily_signatures
                 if sample_has_stable_daily_signatures(materials):
                     return decision
+        from .luxian_0609.perioperative_trigger_absence import (
+            is_verified_non_local_anesthesia_absent,
+            is_verified_non_surgical_visit,
+        )
         if (
-            decision.rule_id in {"LX0609-04-01-01", "LX0609-04-02-01", "LX0609-04-04-03", "LX0609-04-05-03"}
+            decision.rule_id in {"LX0609-04-01-01", "LX0609-04-02-01", "LX0609-04-05-03"}
+            and decision.reason_code in {"performed_event_absent", "trigger_absent_complete"}
+            and is_verified_non_surgical_visit(snapshot, materials)
+        ):
+            return decision
+        if (
+            decision.rule_id == "LX0609-04-04-03"
             and decision.reason_code in {"performed_event_absent", "performed_anesthesia_absent", "trigger_absent_complete"}
-            and sample_has_only_non_surgery_orders()
+            and is_verified_non_local_anesthesia_absent(snapshot, materials)
         ):
             return decision
         reason = "source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected) else "source_readiness_unproven"

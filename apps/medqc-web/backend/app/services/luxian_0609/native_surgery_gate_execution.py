@@ -1035,10 +1035,12 @@ def _typed_003_decision(
         return decision("technical_error", "snapshot_mismatch")
 
     # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
+    verified_non_surgical = False
     if observed and not surgery_rows:
-        from ..material_review import sample_has_only_non_surgery_orders
-        if not sample_has_only_non_surgery_orders():
+        from .perioperative_trigger_absence import is_verified_non_surgical_visit
+        if not is_verified_non_surgical_visit(snapshot, materials):
             return decision("data_gap", "source_empty")
+        verified_non_surgical = True
         observed = False
     if observed:
         # 仅在唯一文书缺结束时点时，才尝试同台麻醉记录的结构化手术起止时间。
@@ -1067,8 +1069,9 @@ def _typed_003_decision(
     if not surgery_rows:
         # 唯一原始麻醉记录明确记载本次手术起止时间时，继续核对缺记录的
         # 24 小时时限。缺失型结论保留全部来源完整性引用，不走独立阳性豁免。
+        # 若经围术期触发缺席核验确认麻醉记录仅属非手术操作（如诊断性胃肠镜），则不借用手术时点。
         anesthesia_rows = support_rows["anesthesia_record"]
-        if anesthesia_rows:
+        if anesthesia_rows and not verified_non_surgical:
             if len(anesthesia_rows) != 1:
                 return decision("data_gap", "association_failed")
             begin, end, time_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
@@ -2449,6 +2452,23 @@ async def execute_luxian_0609_native_surgery_gate_rules(
             ))
             continue
         if rule_id == "LX0609-04-02-01":
+            if material_review_active() and evidence_snapshot is not None and evidence_materials is not None:
+                from .perioperative_trigger_absence import resolve_perioperative_trigger_absence
+                try:
+                    has_surgery_rows = bool(evidence_materials.rows("surgery_record"))
+                except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+                    has_surgery_rows = True
+                if not has_surgery_rows:
+                    absence = await resolve_perioperative_trigger_absence(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        llm_client=llm_client,
+                    )
+                    llm_call_count += absence.llm_call_count
+                    prompt_tokens += absence.prompt_tokens
+                    completion_tokens += absence.completion_tokens
+                    total_tokens += absence.total_tokens
+                    api_time += absence.api_time
             decisions.append(
                 _typed_003_decision(
                     snapshot=evidence_snapshot,

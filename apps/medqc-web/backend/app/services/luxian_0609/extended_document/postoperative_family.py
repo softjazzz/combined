@@ -600,6 +600,25 @@ async def execute_postoperative_family(
     surgery_record_rows, surgery_record_error = source_rows(
         evidence_materials, "surgery_record", cache=cache
     )
+    absence_calls = absence_prompt = absence_completion = absence_total = 0
+    absence_api_time = 0.0
+    if (
+        material_review_active()
+        and "LX0609-04-05-03" in selected_set
+        and not surgery_record_rows
+        and not surgery_record_error
+    ):
+        from ..perioperative_trigger_absence import resolve_perioperative_trigger_absence
+        absence = await resolve_perioperative_trigger_absence(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            llm_client=llm_client,
+        )
+        absence_calls = absence.llm_call_count
+        absence_prompt = absence.prompt_tokens
+        absence_completion = absence.completion_tokens
+        absence_total = absence.total_tokens
+        absence_api_time = absence.api_time
     surgery_applicability = resolve_surgery_applicability(
         snapshot=evidence_snapshot,
         materials=evidence_materials,
@@ -1438,13 +1457,13 @@ async def execute_postoperative_family(
     return ExtendedDocumentFamilyOutcome(
         decisions=tuple(decisions),
         display_facts=tuple(display),
-        llm_call_count=sum(item.llm_call_count for item in course_body_extractions),
-        prompt_tokens=sum(item.prompt_tokens for item in course_body_extractions),
-        completion_tokens=sum(
+        llm_call_count=absence_calls + sum(item.llm_call_count for item in course_body_extractions),
+        prompt_tokens=absence_prompt + sum(item.prompt_tokens for item in course_body_extractions),
+        completion_tokens=absence_completion + sum(
             item.completion_tokens for item in course_body_extractions
         ),
-        total_tokens=sum(item.total_tokens for item in course_body_extractions),
-        api_time=sum(item.api_time for item in course_body_extractions),
+        total_tokens=absence_total + sum(item.total_tokens for item in course_body_extractions),
+        api_time=absence_api_time + sum(item.api_time for item in course_body_extractions),
     )
 
 
