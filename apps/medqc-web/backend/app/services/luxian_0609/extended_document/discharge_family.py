@@ -72,6 +72,7 @@ from .family_runtime import (
     discharge_time_with_source,
     fact_refs,
     is_ghost_death_row,
+    parse_hospital_datetime,
     resolve_horizon_rows,
     row_text,
     source_rows,
@@ -570,6 +571,107 @@ def _formal_discharge_prescription_medications(
     if len(result) > 20:
         return (), "too_many_items", len(result)
     return tuple(result), "", 0
+
+
+_ORDER_SYNC_TIME_FIELDS = (
+    "prescribed_datetime",
+    "planned_start_datetime",
+    "reviewed_datetime",
+    "last_modified_datetime",
+    "start_time",
+    "create_time",
+    "order_time",
+)
+_ORDER_SYNC_TRUNCATION_GAP = timedelta(days=3)
+_PREDISCHARGE_COURSE_WINDOW_DAYS = 3
+
+
+def _optional_no_med_context_rows(
+    materials: Luxian0609EvidenceMaterialStore,
+    source_key: str,
+    *,
+    cache: EvidenceMaterialReadCache,
+) -> tuple[Mapping[str, Any], ...]:
+    """仅用于无出院带药兜底交叉核验：优先读同会话材料仓，未注册时回退读同病例冻结快照。"""
+    if materials.has_source(source_key):
+        rows, error = source_rows(materials, source_key, cache=cache)
+        if not error:
+            return rows
+    from app.services import case_material_snapshot
+
+    state = case_material_snapshot.current()
+    if isinstance(state, Mapping):
+        tables = state.get("tables")
+        if isinstance(tables, Mapping):
+            raw = tables.get(source_key)
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return tuple(dict(row) for row in raw if isinstance(row, Mapping))
+    return ()
+
+
+def _latest_order_timestamp(rows: Sequence[Mapping[str, Any]]) -> datetime | None:
+    latest: datetime | None = None
+    for row in rows:
+        for field_name in _ORDER_SYNC_TIME_FIELDS:
+            parsed = parse_hospital_datetime(row.get(field_name)) or _parse_datetime(row.get(field_name))
+            if parsed is not None and (latest is None or parsed > latest):
+                latest = parsed
+    return latest
+
+
+def _order_sync_truncated_before_discharge(
+    *,
+    discharge_time: datetime | None,
+    drug_order_rows: Sequence[Mapping[str, Any]],
+    nondrug_order_rows: Sequence[Mapping[str, Any]],
+    senior_course_rows: Sequence[Mapping[str, Any]],
+    daily_course_rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    """判断药嘱/医嘱同步是否在出院前多日即已截断且后续仍有正常病程/查房记录。"""
+    if discharge_time is None or not drug_order_rows:
+        return False
+    latest_drug = _latest_order_timestamp(drug_order_rows)
+    if latest_drug is None:
+        return False
+    latest_nondrug = _latest_order_timestamp(nondrug_order_rows) if nondrug_order_rows else None
+    latest_order = max(latest_drug, latest_nondrug) if latest_nondrug is not None else latest_drug
+    if discharge_time - latest_order < _ORDER_SYNC_TRUNCATION_GAP:
+        return False
+    course_after_cutoff = latest_order + timedelta(days=1)
+    course_upper_bound = discharge_time + timedelta(days=1)
+    for row in (*senior_course_rows, *daily_course_rows):
+        if document_validity_issue(row) or not _clean(row.get("record_content")):
+            continue
+        recorded = _row_time(row)
+        if recorded is not None and course_after_cutoff < recorded <= course_upper_bound:
+            return True
+    return False
+
+
+def _predischarge_window_course_rows(
+    *,
+    discharge_time: datetime | None,
+    senior_course_rows: Sequence[Mapping[str, Any]],
+    daily_course_rows: Sequence[Mapping[str, Any]],
+    window_days: int = _PREDISCHARGE_COURSE_WINDOW_DAYS,
+) -> tuple[Mapping[str, Any], ...]:
+    """提取出院前窗（默认出院前 3 天至出院次日）有效查房/日常病程，按时间倒序最多 4 篇。"""
+    candidates: list[tuple[datetime, int, Mapping[str, Any]]] = []
+    lower_date = (discharge_time - timedelta(days=window_days)).date() if discharge_time is not None else None
+    upper_date = (discharge_time + timedelta(days=1)).date() if discharge_time is not None else None
+    for priority, rows in ((1, senior_course_rows), (0, daily_course_rows)):
+        for row in rows:
+            if document_validity_issue(row) or not _clean(row.get("record_content")):
+                continue
+            recorded = _row_time(row)
+            if recorded is None:
+                continue
+            if lower_date is not None and upper_date is not None:
+                if not (lower_date <= recorded.date() <= upper_date):
+                    continue
+            candidates.append((recorded, priority, row))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return tuple(row for _, _, row in candidates[:4])
 
 
 def _readable_prescription_advice(row):
@@ -1589,16 +1691,51 @@ async def execute_discharge_family(
                     )
                     and len(all_discharge_refs) == len(discharge_rows)
                 ):
-                    no_med_check = await verify_discharge_order_no_medications(
-                        discharge_rows=discharge_rows,
-                        llm_client=llm_client,
+                    ctx_drug_orders = _optional_no_med_context_rows(
+                        evidence_materials, "inpat_drug_order", cache=cache
                     )
-                    extractions.append(no_med_check)
-                    if no_med_check.verified:
-                        selected_discharge_document_refs = all_discharge_refs
-                        affirmative_no_medications = True
-                    elif no_med_check.status == "rejected":
-                        final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
+                    ctx_nondrug_orders = _optional_no_med_context_rows(
+                        evidence_materials, "inpat_nondrug_order", cache=cache
+                    )
+                    ctx_senior_courses = (
+                        senior_rows
+                        if needs_courses
+                        else _optional_no_med_context_rows(
+                            evidence_materials, "senior_course_record", cache=cache
+                        )
+                    )
+                    ctx_daily_courses = (
+                        daily_rows
+                        if needs_courses
+                        else _optional_no_med_context_rows(
+                            evidence_materials, "daily_course_record", cache=cache
+                        )
+                    )
+                    if _order_sync_truncated_before_discharge(
+                        discharge_time=discharge_time,
+                        drug_order_rows=ctx_drug_orders,
+                        nondrug_order_rows=ctx_nondrug_orders,
+                        senior_course_rows=ctx_senior_courses,
+                        daily_course_rows=ctx_daily_courses,
+                    ):
+                        final_state, reason_code = "data_gap", "source_readiness_unproven"
+                    else:
+                        predischarge_courses = _predischarge_window_course_rows(
+                            discharge_time=discharge_time,
+                            senior_course_rows=ctx_senior_courses,
+                            daily_course_rows=ctx_daily_courses,
+                        )
+                        no_med_check = await verify_discharge_order_no_medications(
+                            discharge_rows=discharge_rows,
+                            llm_client=llm_client,
+                            predischarge_course_rows=predischarge_courses,
+                        )
+                        extractions.append(no_med_check)
+                        if no_med_check.verified:
+                            selected_discharge_document_refs = all_discharge_refs
+                            affirmative_no_medications = True
+                        elif no_med_check.status == "rejected":
+                            final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
             exact_body_evidence = bool(selected_discharge_document_refs) and (
                 affirmative_no_medications
                 or (positive_body_defect and final_state == "non_compliant")

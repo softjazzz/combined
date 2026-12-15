@@ -36,6 +36,29 @@ _UNCERTAIN_NEOPLASM_CODE = re.compile(r"^D(?:0[0-9]|3[7-9]|4[0-8])")
 # 不算明确恶性（如“肿瘤性贫血”而骨髓活检证据不充分）。
 _TUMOR_MODIFIER_ONLY = re.compile(r"肿瘤(?:性|相关性?)")
 _EXPLICIT_MALIGNANT_TERM = re.compile(r"癌|恶性|肉瘤|淋巴瘤|白血病|骨髓瘤|母细胞瘤|黑色素瘤|间皮瘤|转移")
+_EARLY_STAGE_DIAGNOSIS_TYPES = frozenset({"入院诊断", "初步诊断", "门诊诊断", "急诊诊断", "术前诊断"})
+
+
+def _prefer_final_discharge_diagnosis_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """已出院病例存在可读「出院诊断」时，优先采用终末出院诊断，排除已被覆盖的早期入院/初步诊断行。"""
+    has_readable_discharge_diag = any(
+        "出院" in _clean(row.get("diagnosis_type"))
+        and bool(
+            _clean(row.get("diagnosis_name") or row.get("diagnosis"))
+            or _clean(row.get("diagnosis_code") or row.get("icd_code"))
+        )
+        for row in rows
+    )
+    if not has_readable_discharge_diag:
+        return tuple(rows)
+    filtered = tuple(
+        row
+        for row in rows
+        if _clean(row.get("diagnosis_type")) not in _EARLY_STAGE_DIAGNOSIS_TYPES
+    )
+    return filtered or tuple(rows)
 
 
 def _tumor_modifier_only(name: str) -> bool:
@@ -181,6 +204,7 @@ def build_stage_malignancy_sources(
 
     def original_candidate(source, state, rows):
         retained = tuple(row for row in rows if not is_homepage_diagnosis(row))
+        retained = _prefer_final_discharge_diagnosis_rows(retained)
         return (source, "unavailable" if rows and not retained and state in {"present", "available"} else state, retained)
 
     diagnosis_candidates = (
