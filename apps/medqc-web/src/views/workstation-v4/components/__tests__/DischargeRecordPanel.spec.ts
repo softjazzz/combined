@@ -675,4 +675,123 @@ describe('标准出院记录', () => {
     expect(card.find('.mq-status--success').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('二轮 P2：复检报遗漏后编辑医嘱或切换带药决定绝不回退初稿绿标，且医嘱全部拦截/部分放行展示警告徽章', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-r2-p2', blockers: [], warnings: [],
+      generation: {
+        model: 'qwen3.8-flash', selected: 0, rewritten: 0, rejected: 1,
+        local_sections: ['出院带药'], elapsed_ms: 800, pipeline: 'flash_c', advice_blocked: true,
+      },
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: true,
+          candidate_count: 1,
+          reason: '模型生成医嘱与原文存在时间不一致，已拦截全部未核验条目',
+          candidates: [
+            {
+              document_id: 'doc-round-1', document_type: 'senior_course_record',
+              title: '查房记录', time: '2026-03-06 10:00', quote: '出院后1周门诊复查。', event: '',
+            },
+          ],
+          verified_items: [],
+          unverified_items: [
+            { text: '出院后3个月复查', status: 'time_conflict', reason: '出院医嘱时间（3个月）与末期病程候选（1周）不一致' },
+          ],
+        },
+        event_timeline: [
+          {
+            event_key: 'evt-surg-1', event: '手术', day: 3, date: '2026-03-03', time: '2026-03-03 10:00',
+            title: '手术记录', document_id: 'doc-surg-1', document_type: 'surgery_record',
+            quote: '手术名称：合成手术。', status: 'covered', note: '已覆盖',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '住院第3天行合成手术。', locked: false, evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 1. 有候选但模型医嘱全部被拦截时，侧栏徽章必须为警告色且显示“全部拦截”，不得显示绿色“已准入”
+    const adviceBadge = wrapper.get('[data-testid="advice-admission-badge"]')
+    expect(adviceBadge.classes()).toContain('mq-status--warning')
+    expect(adviceBadge.classes()).not.toContain('mq-status--success')
+    expect(adviceBadge.text()).toContain('全部拦截')
+    expect(wrapper.get('[data-section="advice"] [data-testid="advice-blocked-badge"]').text()).toContain('全部拦截')
+
+    // 2. 删除手术 -> 自检报遗漏 -> 再编辑出院医嘱及切换带药决定 -> 必须继续保持遗漏态，绝不回退初稿绿色“已覆盖”
+    await wrapper.get('[aria-label="诊疗经过"]').setValue('入院后对症支持治疗。')
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: ['诊疗经过未检出手术记录'],
+      tasks: {},
+      check_id: 'c-missing-1',
+      event_timeline: [
+        {
+          event_key: 'evt-surg-1', event: '手术', day: 3, date: '2026-03-03', time: '2026-03-03 10:00',
+          title: '手术记录', document_id: 'doc-surg-1', document_type: 'surgery_record',
+          quote: '手术名称：合成手术。', status: 'missing', note: '诊疗经过未检出手术记录',
+        },
+      ],
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    const card = wrapper.get('[data-testid="event-timeline-card"]')
+    expect(card.get('[data-testid="event-timeline-item-missing"] .mq-status--danger').text()).toBe('疑似遗漏')
+
+    // 编辑其他栏（出院医嘱）与切换带药决定后，不应回退初稿的绿色“已覆盖”
+    await wrapper.get('[aria-label="出院医嘱"]').setValue('出院后1周门诊复查。')
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    expect(card.find('[data-testid="event-timeline-item-covered"]').exists()).toBe(false)
+    expect(card.get('[data-testid="event-timeline-item-missing"] .mq-status--danger').text()).toBe('疑似遗漏')
+    wrapper.unmount()
+
+    // 3. 部分放行 + 部分拦截场景：侧栏徽章显示警告色及放行/拦截计数
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-r2-partial', blockers: [], warnings: [],
+      generation: {
+        model: 'qwen3.8-flash', selected: 0, rewritten: 0, rejected: 1,
+        local_sections: ['出院带药'], elapsed_ms: 800, pipeline: 'flash_c', advice_blocked: false,
+      },
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: true,
+          candidate_count: 1,
+          reason: '已核验放行 1 条，已拦截 1 条未证实指令',
+          candidates: [
+            {
+              document_id: 'doc-round-1', document_type: 'senior_course_record',
+              title: '查房记录', time: '2026-03-06 10:00', quote: '出院后1周门诊复查。', event: '',
+            },
+          ],
+          verified_items: ['出院后1周门诊复查'],
+          unverified_items: [
+            { text: '立即停用所有药物', status: 'unsupported_action', reason: '出院医嘱含末期病程未证实的用药或停药指令' },
+          ],
+        },
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '合成诊疗经过', locked: false, evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '出院后1周门诊复查。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const partialWrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await partialWrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    const partialBadge = partialWrapper.get('[data-testid="advice-admission-badge"]')
+    expect(partialBadge.classes()).toContain('mq-status--warning')
+    expect(partialBadge.text()).toContain('放行 1')
+    expect(partialBadge.text()).toContain('拦截 1')
+    partialWrapper.unmount()
+  })
 })

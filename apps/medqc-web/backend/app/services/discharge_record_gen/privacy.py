@@ -64,14 +64,15 @@ _CLINICIAN_TITLE_PAT = (
     r"执业医师|责任医师|会诊医师|管床医师|经治医师|手术医师|麻醉医师|教授|医师|医生|主任|护士"
 )
 _CLINICIAN_TITLE_RE = re.compile(_CLINICIAN_TITLE_PAT)
-_CLINICIAN_HEAD_BEFORE_RE = re.compile(r"[\u4e00-\u9fff·]{2,14}$")
+_CLINICIAN_HEAD_BEFORE_RE = re.compile(r"[\u4e00-\u9fff·]{2,14}\Z")
 _CLINICIAN_BOUNDARY_RE = re.compile(
     r"[\u4e00-\u9fff]{1,6}(?:内科|外科|妇科|产科|儿科|骨科|眼科|耳鼻喉科|口腔科|皮肤科|"
     r"急诊科|重症医学科|肿瘤科|神经科|康复科|麻醉科|病理科|放射科|影像科|检验科|超声科|"
     r"药剂科|护理部|门诊部|急诊部|医务科|病区|科室|中心)"
     r"|为接手患者的|接手患者的|住院期间|入院当日|出院当日|入院前|入院后|出院前|出院后|"
     r"患者的|病人的|家属的|患者或|病人或|立即请|急请|特邀|并请|已请|拟请|待请|查房时|"
-    r"术前|术后|今日|昨日|今晨|夜间|上午|下午|晚间|凌晨|目前|当前|随即|随后|立即|立刻|"
+    r"现病史|既往史|过敏史|个人史|家族史|辅助检查|专科检查|入院情况|诊疗经过|出院情况|出院医嘱|"
+    r"术前|术后|今日|昨日|今晨|夜间|上午|下午|晚间|凌晨|目前|当前|随即|随后|立即|立刻|主诉|查体|"
     r"请示|汇报|报告|通知|联系|告知|协同|联合|带领|指导|陪同|协助|转告|交班|接班|接手|"
     r"经|由|请|向|同|与|和|及|或|并|跟|随|陪|在|于|给|为|供|被|将|把|对|让|叫|使|令|"
     r"的|地|得|之|系|是|无|未|不|已|拟|待|可|应|须|需|要|嘱|后|前|中|现"
@@ -118,7 +119,7 @@ _STAFF_LABEL_RE = re.compile(
 _STAFF_SPACE_LABEL_RE = re.compile(
     r"(?P<label>(?:主治医师|副主任医师|主任医师|住院医师|会诊医师|记录医师|经治医师|"
     r"手术医师|麻醉医师|主管医师|审核人|记录者|医师签名|医生签名|医生签字|医师签字|签字人|"
-    r"审签|签字|签名|术者|主刀|医师|医生|护士长|护士)[ \t\u3000]+)"
+    r"审签|签字|签名|术者|主刀|医师|医生|护士长|护士)[ \t\u3000\r\n]+)"
     r"(?:(?P<name_act>[\u4e00-\u9fff·]{2,3})(?=(?:查房|记录|审核|审签|签字|签名|核对|确认|报告|会诊|手术|操作|值班|评估|同意|指示|阅))"
     r"|(?P<name>[\u4e00-\u9fff·]{2,4})(?![\u4e00-\u9fff]))"
 )
@@ -230,26 +231,99 @@ def _split_hospital_lead(head: str, suffix: str = "医院") -> tuple[str, str]:
     return head[:split_pos], head[split_pos:]
 
 
-def _mask_specific_hospitals(text: str) -> str:
-    def _replace(match: re.Match[str]) -> str:
+def _is_cjk_name_char(ch: str) -> bool:
+    return ("\u4e00" <= ch <= "\u9fff") or ch == "·"
+
+
+_CLINICAL_VALUE_LABEL_RE = re.compile(
+    r"(?:主诉|现病史|既往史|过敏史|查体|专科检查|辅助检查|入院诊断|出院诊断|初步诊断|修正诊断|"
+    r"补充诊断|临床诊断|病理诊断|诊断|印象|结论|提示|结果|所见|症状|病情|体征|处方|医嘱|用药)[:：]$"
+)
+
+
+def _compact_cjk_whitespace_view(text: str) -> tuple[str, list[int]]:
+    """折叠中文姓名/职称/机构间的普通/全角空白及无标点换行，保留原文索引映射与临床数值空格。"""
+    chars: list[str] = []
+    index_map: list[int] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace() or ch == "\u3000":
+            j = i
+            has_newline = False
+            while j < n and (text[j].isspace() or text[j] == "\u3000"):
+                if text[j] in "\r\n":
+                    has_newline = True
+                j += 1
+            prev_cjk = bool(chars) and _is_cjk_name_char(chars[-1])
+            next_cjk = j < n and _is_cjk_name_char(text[j])
+            should_fold = prev_cjk and next_cjk
+            if should_fold:
+                # 保护“诊断：肺炎 主任医师查房”等临床字段标签值，避免跨空白误拼到后续职称上。
+                k = i - 1
+                while k >= 0 and _is_cjk_name_char(text[k]):
+                    k -= 1
+                if k >= 0 and text[k] in ":：" and _CLINICAL_VALUE_LABEL_RE.search(text[:k + 1]):
+                    should_fold = False
+            if should_fold and has_newline:
+                # 仅在换行后紧接职称词且上一行不含冒号字段标签时跨行连接。
+                line_start = text.rfind("\n", 0, i) + 1
+                prev_line = text[line_start:i]
+                should_fold = (
+                    ":" not in prev_line
+                    and "：" not in prev_line
+                    and bool(_CLINICIAN_TITLE_RE.match(text, j))
+                )
+            if should_fold:
+                i = j
+                continue
+            for k in range(i, j):
+                chars.append(text[k])
+                index_map.append(k)
+            i = j
+            continue
+        chars.append(ch)
+        index_map.append(i)
+        i += 1
+    return "".join(chars), index_map
+
+
+def _iter_specific_hospital_spans(text: str) -> list[tuple[int, int]]:
+    """在中文空白折叠视图上识别具名医疗机构，并映射回原文起止区间。"""
+    compact, index_map = _compact_cjk_whitespace_view(text)
+    spans: list[tuple[int, int]] = []
+    for match in _HOSPITAL_SPAN_RE.finditer(compact):
         suffix = match.group("suffix")
         kept, core = _split_hospital_lead(match.group("head"), suffix)
         candidate = core + suffix
         if len(core) < 2 or _is_generic_hospital_phrase(candidate):
-            return match.group(0)
-        return f"{kept}[医疗机构]"
+            continue
+        c_start = match.start() + len(kept)
+        c_end = match.end() - 1
+        if 0 <= c_start <= c_end < len(index_map):
+            spans.append((index_map[c_start], index_map[c_end] + 1))
+    return spans
 
-    return _HOSPITAL_SPAN_RE.sub(_replace, text)
+
+def _mask_specific_hospitals(text: str) -> str:
+    spans = _iter_specific_hospital_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start < cursor:
+            continue
+        parts.append(text[cursor:start])
+        parts.append("[医疗机构]")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _has_specific_hospital(text: str) -> bool:
-    for match in _HOSPITAL_SPAN_RE.finditer(text):
-        suffix = match.group("suffix")
-        _, core = _split_hospital_lead(match.group("head"), suffix)
-        candidate = core + suffix
-        if len(core) >= 2 and not _is_generic_hospital_phrase(candidate):
-            return True
-    return False
+    return bool(_iter_specific_hospital_spans(text))
 
 
 def _split_clinician_lead(head: str) -> tuple[str, str]:
@@ -283,20 +357,23 @@ def _is_likely_clinician_name(candidate: str, title: str = "") -> bool:
 
 
 def _iter_name_before_role_spans(text: str):
-    """按最长职称优先定位“姓名+职称”，返回 (name_start, name_end, title) 列表。"""
+    """按最长职称优先在中文空白折叠视图上定位“姓名+职称”，并映射回原文姓名区间。"""
+    compact, index_map = _compact_cjk_whitespace_view(text)
     spans: list[tuple[int, int, str]] = []
-    for title_match in _CLINICIAN_TITLE_RE.finditer(text):
+    for title_match in _CLINICIAN_TITLE_RE.finditer(compact):
         title_start = title_match.start()
         title = title_match.group(0)
-        head_match = _CLINICIAN_HEAD_BEFORE_RE.search(text, 0, title_start)
+        head_match = _CLINICIAN_HEAD_BEFORE_RE.search(compact, 0, title_start)
         if not head_match:
             continue
         head = head_match.group(0)
         kept, candidate = _split_clinician_lead(head)
         if not _is_likely_clinician_name(candidate, title):
             continue
-        name_start = head_match.start() + len(kept)
-        spans.append((name_start, title_start, title))
+        c_start = head_match.start() + len(kept)
+        c_end = title_start - 1
+        if 0 <= c_start <= c_end < len(index_map):
+            spans.append((index_map[c_start], index_map[c_end] + 1, title))
     return spans
 
 
@@ -487,8 +564,12 @@ def redact_for_flash_c(
     """字段级精准脱敏：完整保留临床语义、计量单位与临床数值，残留风险按分句降级剥离。"""
     if not text or not text.strip():
         return ""
+    # 先对整段处理跨行“姓名\n职称”与具名机构，避免按换行拆句后丢失跨行上下文。
+    precleaned = _ZERO_WIDTH_RE.sub("", text)
+    precleaned = _mask_unstructured_clinician_names(precleaned)
+    precleaned = _mask_specific_hospitals(precleaned)
     kept_sentences: list[str] = []
-    for raw_sent in re.split(r"[\r\n]+|(?<=。)", text):
+    for raw_sent in re.split(r"[\r\n]+|(?<=。)", precleaned):
         sent = raw_sent.strip()
         if not sent or TARGET.search(sent):
             continue

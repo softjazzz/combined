@@ -1144,3 +1144,215 @@ def test_single_pass_timeline_and_shared_local_assembly(case, monkeypatch):
         "doctor",
     )
     assert call_count == 1
+
+
+def test_round2_privacy_whitespace_variants_and_numeric_preservation(case, monkeypatch):
+    """二轮 P1-1：普通空格、全角空格、换行分隔的姓名+职称与具名医院须在最终请求脱敏并被出站门禁拦截，同时保留临床数值空格与泛称。"""
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.privacy import (
+        assert_safe_model_request,
+        collect_discharge_identities,
+    )
+    from app.services.luxian_0609.llm_prompt_privacy import PatientPrivacyViolation
+    from app.services.luxian_0609.privacy_request_scope import (
+        luxian_0609_case_identity_scope,
+        protect_current_payload,
+    )
+
+    case.documents[1]["content"] = (
+        "今日顾星澜 主任医师查房，林晚舟\u3000主治医师复查。\n"
+        "沈知行\n主任医师意见：口服 2 mg，血钾 3.5 mmol/L。\n"
+        "曾在星桥安康 医院就诊。诊断：肺炎\n主任医师查房提示上级医师同意观察，建议当地医院复诊。"
+    )
+    draft = prepare(case)
+    _, identities, staff_names = collect_discharge_identities(case)
+    coords = (KEY["institute_id"], KEY["patient_id"], KEY["visit_id"])
+    captured = []
+
+    class Client:
+        async def generate(self, prompt, **opts):
+            req = protect_current_payload(
+                {
+                    "model": "qwen3.8-flash",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": opts.get("response_format"),
+                }
+            )
+            captured.append(req["messages"][0]["content"])
+            result = {
+                "entry": "因发热2天入院。",
+                "course": "住院第3天行合成手术，术后恢复平稳。",
+                "condition": "病情好转。",
+                "advice": "出院后1周门诊复查。",
+            }
+            return dict(
+                model="qwen3.8-flash",
+                choices=[dict(finish_reason="stop", message=dict(content=json.dumps(result, ensure_ascii=False)))],
+            )
+
+    monkeypatch.setattr(qwen, "_client", lambda m: Client())
+    asyncio.run(qwen.compose_qwen(case, draft, "qwen3.8-flash"))
+    assert len(captured) == 1
+    sent = captured[0]
+    for leaked in ("顾星澜", "林晚舟", "沈知行", "星桥安康"):
+        assert leaked not in sent
+    for kept in ("2 mg", "3.5 mmol/L", "肺炎", "上级医师", "当地医院"):
+        assert kept in sent
+
+    with luxian_0609_case_identity_scope(case_coordinates=coords, identity_provider=lambda: identities):
+        for unsafe in (
+            "今日顾星澜 主任医师查房。",
+            "今日林晚舟\u3000主治医师查房。",
+            "今日沈知行\n主任医师查房。",
+            "曾在星桥安康 医院就诊。",
+        ):
+            with pytest.raises(PatientPrivacyViolation):
+                assert_safe_model_request(
+                    {"messages": [{"role": "user", "content": unsafe}]},
+                    identities,
+                    staff_names=staff_names,
+                )
+
+
+def test_round2_event_conflict_priority_and_independent_days(case):
+    """二轮 P1-2：同日矛盾表述不可因追加正面记录转绿；后置取消必须判 conflict；不同日期独立事件互不误伤。"""
+    from app.services.discharge_record_gen.verification import preflight
+
+    draft = prepare(case)
+    base_vals = values(draft.render())
+
+    # 1. 保留“未行手术”后再一键补入同日手术记录 -> 必须仍为 conflict 并阻断
+    contradiction = "住院第3天未行手术。\n2026-02-03（住院第3天）手术，手术名称：合成手术。"
+    res1 = preflight(
+        draft,
+        api.Check(**KEY, version=draft.meta["version"], values={**base_vals, "course": contradiction},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert res1["event_timeline"][0]["status"] == "conflict"
+    assert res1["issues"]
+
+    # 2. 同句后置取消：“住院第3天手术，因发热取消。” -> 必须判 conflict 并阻断
+    res2 = preflight(
+        draft,
+        api.Check(**KEY, version=draft.meta["version"], values={**base_vals, "course": "住院第3天手术，因发热取消。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert res2["event_timeline"][0]["status"] == "conflict"
+    assert res2["issues"]
+
+    # 3. 不同日期独立事件：D3 已覆盖、D5 冲突 -> D3 保持 covered，仅 D5 判 conflict
+    case.documents.append(doc("surgery_record", 5, "手术名称：二次合成手术。"))
+    multi_draft = prepare(case)
+    multi_vals = values(multi_draft.render())
+    res3 = preflight(
+        multi_draft,
+        api.Check(
+            **KEY,
+            version=multi_draft.meta["version"],
+            values={**multi_vals, "course": "住院第3天行合成手术，术后恢复可。\n住院第5天未行手术。"},
+            medication_decision="verify",
+        ),
+        "doctor",
+    )
+    assert [item["status"] for item in res3["event_timeline"]] == ["covered", "conflict"]
+    assert any("住院第5天" in msg for msg in res3["issues"])
+
+
+def test_round2_advice_unit_binding_clause_actions_and_decimal_protection(case):
+    """二轮 P1-3/P1-4/P2-5：禁止跨候选拼接、宽区间冒充单点、夹带停药指令与小数拆成残片。"""
+    from app.services.discharge_record_gen import qwen
+    from app.services.discharge_record_gen.verification import preflight
+
+    # 1. 跨候选拼接：1周血常规 + 3个月肝功能 -> 生成“3个月复查血常规”必须拦截
+    case.documents[3]["content"] = "病情好转，同意出院。出院后1周复查血常规。出院后3个月复查肝功能。"
+    draft_multi = prepare(case)
+    base_multi = values(draft_multi.render())
+    assembled_cross = qwen._assemble_flash_c(
+        draft_multi, {**base_multi, "advice": "出院后3个月复查血常规。"}, "qwen3.8-flash", 1,
+    )
+    assert values(assembled_cross)["advice"] == ""
+    assert assembled_cross["generation"]["advice_blocked"] is True
+    assert assembled_cross["verification"]["advice_admission"]["unverified_items"][0]["status"] == "combination_conflict"
+    # 直接将错配医嘱送入 preflight 也必须生成定向核对任务
+    pf_cross = preflight(
+        draft_multi,
+        api.Check(**KEY, version=draft_multi.meta["version"], values={**base_multi, "advice": "出院后3个月复查血常规。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert any(k.startswith("advice_") for k in pf_cross["tasks"])
+
+    # 正例：两条按各自原文组合 -> 全部放行且零 advice 核对任务
+    assembled_ok = qwen._assemble_flash_c(
+        draft_multi,
+        {**base_multi, "advice": "1. 出院后1周复查血常规。2. 出院后3个月复查肝功能。"},
+        "qwen3.8-flash",
+        1,
+    )
+    assert "1周复查血常规" in values(assembled_ok)["advice"] and "3个月复查肝功能" in values(assembled_ok)["advice"]
+    assert assembled_ok["generation"]["rejected"] == 0
+
+    # 2. 单候选下：夹带停药指令、小数 1.5 周、宽区间 1至90天
+    case.documents[3]["content"] = "病情好转，同意出院。出院后1周门诊复查。"
+    draft_single = prepare(case)
+    base_single = values(draft_single.render())
+
+    # 2a. 合法复查后夹带“立即停用所有药物” -> 停药指令绝不进入正文，且直接 preflight 必生任务
+    assembled_stop = qwen._assemble_flash_c(
+        draft_single,
+        {**base_single, "advice": "出院后1周门诊复查，立即停用所有药物。"},
+        "qwen3.8-flash",
+        1,
+    )
+    assert "停用" not in values(assembled_stop)["advice"]
+    assert "1周门诊复查" in values(assembled_stop)["advice"]
+    assert assembled_stop["generation"]["rejected"] == 1
+    assert assembled_stop["verification"]["advice_admission"]["unverified_items"][0]["status"] == "unsupported_action"
+    pf_stop = preflight(
+        draft_single,
+        api.Check(
+            **KEY,
+            version=draft_single.meta["version"],
+            values={**base_single, "advice": "出院后1周门诊复查，立即停用所有药物。"},
+            medication_decision="verify",
+        ),
+        "doctor",
+    )
+    assert any(k.startswith("advice_") and "停用" in v for k, v in pf_stop["tasks"].items())
+
+    # 2b. 小数 1.5 周 -> 不得拆出“出院后。”残片，整条拦截并提示 1.5 周时间冲突
+    assembled_dec = qwen._assemble_flash_c(
+        draft_single,
+        {**base_single, "advice": "出院后1.5周门诊复查。"},
+        "qwen3.8-flash",
+        1,
+    )
+    assert values(assembled_dec)["advice"] == ""
+    assert assembled_dec["generation"]["advice_blocked"] is True
+    assert "1.5周" in assembled_dec["verification"]["advice_admission"]["unverified_items"][0]["reason"]
+    pf_dec = preflight(
+        draft_single,
+        api.Check(**KEY, version=draft_single.meta["version"], values={**base_single, "advice": "出院后1.5周门诊复查。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert any(k.startswith("advice_") and "1.5周" in v for k, v in pf_dec["tasks"].items())
+
+    # 2c. 宽区间 1至90天冒充 1周 -> 整条拦截且 preflight 必生时间冲突任务
+    assembled_range = qwen._assemble_flash_c(
+        draft_single,
+        {**base_single, "advice": "出院后1至90天门诊复查。"},
+        "qwen3.8-flash",
+        1,
+    )
+    assert values(assembled_range)["advice"] == ""
+    assert assembled_range["generation"]["advice_blocked"] is True
+    pf_range = preflight(
+        draft_single,
+        api.Check(**KEY, version=draft_single.meta["version"], values={**base_single, "advice": "出院后1至90天门诊复查。"},
+                  medication_decision="verify"),
+        "doctor",
+    )
+    assert any(k.startswith("advice_") and "1至90天" in v for k, v in pf_range["tasks"].items())

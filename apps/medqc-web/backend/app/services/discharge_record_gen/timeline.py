@@ -80,7 +80,7 @@ _EVENT_PRE_PLAN_PREFIX = (
     r"打算|考虑行|建议行|待行|择期行|择期|预约|安排行)"
 )
 _EVENT_POST_CANCEL_RE = re.compile(
-    r"(?:已取消|后取消|遂取消|予取消|取消(?:手术|抢救|输血|转入|转出|转科|病理)?|"
+    r"(?:已取消|后取消|遂取消|予取消|因[^，,。；;\n]{1,10}取消|取消(?:手术|抢救|输血|转入|转出|转科|病理)?|"
     r"暂缓(?:手术|抢救|输血)?|推迟(?:手术|抢救|输血)?|放弃(?:手术|抢救|输血)?|"
     r"未能实施|未实施|未执行|未进行|未开展|未行|作罢|家属拒绝|患者拒绝)"
 )
@@ -118,7 +118,15 @@ _ADVICE_TOPIC_PATTERNS: dict[str, re.Pattern[str]] = {
     "warning": re.compile(r"不适.{0,6}(?:就诊|就医|随诊)|发热|腹痛|胸痛|胸闷|呼吸困难|出血|渗液|红肿|头晕|加重|急诊|及时就诊|立即就诊|随时就诊|不适随诊"),
     "treatment": re.compile(r"化疗|放疗|靶向|免疫|后续治疗|择期手术|进一步治疗"),
     "monitoring": re.compile(r"监测血压|监测血糖|测血压|测血糖|测体温|记录出入量|监测体重"),
+    "medication_action": re.compile(
+        r"停用|停药|停服|禁用|减量|加量|调整(?:用药|剂量|方案)|换用|改用|"
+        r"继续(?:服用|用药|口服)|规律(?:服药|用药)|按时(?:服药|用药)|口服|外用|注射|服药|用药|药物|带药"
+    ),
+    "procedure_action": re.compile(r"手术|穿刺|造影|透析|输血|返院治疗|再次住院|入院治疗"),
 }
+_ADVICE_FRAGMENT_STRIP_RE = re.compile(
+    r"^(?:出院后|离院后|院外|术后|出院时|返院后|注意|建议|请|嘱|应|须|需)+$"
+)
 _ADVICE_SPECIFIC_RE = re.compile(
     r"心内科|心血管内科|普外科|骨科|肿瘤科|神经内科|神经外科|呼吸科|呼吸内科|消化科|消化内科|"
     r"内分泌科|泌尿外科|妇科|产科|儿科|眼科|耳鼻喉科|皮肤科|血液科|肾内科|感染科|胸外科|血管外科|介入科|"
@@ -293,13 +301,14 @@ def _extract_advice_timeframes(text: str) -> list[tuple[str, float, float]]:
 
 
 def _timeframes_compatible(a: tuple[str, float, float], b: tuple[str, float, float]) -> bool:
+    """要求时间点/区间双侧端点均在容差内接近，禁止宽区间（如 1至90天）冒充精确时点（如 1周）。"""
     _, a_lo, a_hi = a
     _, b_lo, b_hi = b
-    if a_lo <= b_hi and b_lo <= a_hi:
-        return True
-    gap = min(abs(a_lo - b_hi), abs(b_lo - a_hi))
-    ref = max(a_hi, b_hi, 1.0)
-    return gap <= 2.0 and (gap / ref) <= 0.15
+    lo_diff = abs(a_lo - b_lo)
+    hi_diff = abs(a_hi - b_hi)
+    lo_ok = lo_diff <= 2.0 and (lo_diff / max(a_lo, b_lo, 1.0)) <= 0.15
+    hi_ok = hi_diff <= 2.0 and (hi_diff / max(a_hi, b_hi, 1.0)) <= 0.15
+    return lo_ok and hi_ok
 
 
 def _extract_advice_topics(text: str) -> set[str]:
@@ -311,18 +320,41 @@ def _extract_advice_specifics(text: str) -> set[str]:
 
 
 def _split_advice_items(advice_text: str) -> list[str]:
-    """将出院医嘱正文拆分为独立条目，去除编号前缀。"""
+    """将出院医嘱正文拆分为独立条目，严格保护小数（如 1.5周）、剂量规格与日期不被误拆为编号。"""
     text = str(advice_text or "").strip()
     if not text:
         return []
-    # 兼容同一行内“1. xxx 2. yyy”或“1、xxx 2、yyy”写法
-    expanded = re.sub(r"(?<=[^\n\d])(?=(?:[（(]?\d{1,2}[）).、]))", "\n", text)
+    # 仅在句末标点或空白后切分显式编号，且要求点号后不能紧跟数字，避免拆裂“1.5周”“2.5mg”“2026.02.01”。
+    expanded = re.sub(
+        r"(?<=[。；;！!\s])(?=(?:[（(]\d{1,2}[）)]|\d{1,2}[、）)]|\d{1,2}\.(?!\d)))",
+        "\n",
+        text,
+    )
     items: list[str] = []
     for chunk in re.split(r"[\r\n。；;！!]+", expanded):
-        cleaned = re.sub(r"^\s*(?:[（(]?\d{1,2}[）).、]|[-•·])\s*", "", chunk).strip()
+        cleaned = re.sub(
+            r"^\s*(?:[（(]\d{1,2}[）)]|\d{1,2}[、）)]|\d{1,2}\.(?!\d)|[-•·])\s*",
+            "",
+            chunk,
+        ).strip()
         if cleaned:
             items.append(cleaned)
     return items
+
+
+def _split_advice_clauses(item_text: str) -> list[str]:
+    """按逗号拆分单条医嘱中的独立动作分句。"""
+    return [c.strip() for c in re.split(r"[，,]+", str(item_text or "")) if c.strip()]
+
+
+def _is_meaningful_advice_clause(clause: str) -> bool:
+    """过滤缺少实质执行动作的残片（如“出院后”“注意”）。"""
+    compact = re.sub(r"[\s，,。；;：:、（）()\-]+", "", str(clause or ""))
+    if not compact or _ADVICE_FRAGMENT_STRIP_RE.fullmatch(compact):
+        return False
+    if _extract_advice_topics(compact) or _extract_advice_specifics(compact):
+        return True
+    return len(compact) >= 4
 
 
 def _has_text_overlap(item: str, candidate_pool: str) -> bool:
@@ -341,27 +373,151 @@ def _has_text_overlap(item: str, candidate_pool: str) -> bool:
     )
 
 
+def _build_advice_candidate_units(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """将末期医嘱候选原句拆分为原子安排单元，避免不同安排的时间与检查项目被跨条拼接。"""
+    units: list[dict[str, Any]] = []
+    seen_texts: set[str] = set()
+
+    def _add_unit(raw_text: str) -> None:
+        text = str(raw_text or "").strip()
+        if not text or text in seen_texts:
+            return
+        seen_texts.add(text)
+        units.append({
+            "text": text,
+            "lower": text.lower(),
+            "times": _extract_advice_timeframes(text),
+            "topics": _extract_advice_topics(text),
+            "specifics": _extract_advice_specifics(text),
+            "has_negation": bool(_ADVICE_NEGATED_RE.search(text)),
+        })
+
+    for cand in candidates:
+        quote = str(cand.get("quote") or "").strip()
+        if not quote:
+            continue
+        for sent in _split_advice_items(quote):
+            clauses = _split_advice_clauses(sent)
+            # 若同一句逗号两侧各带独立时间表达（如“1周复查血常规，3个月复查肝功能”），拆成独立原子单元，禁止跨子句混配。
+            timed_clauses = [c for c in clauses if _extract_advice_timeframes(c)]
+            if len(timed_clauses) >= 2:
+                for clause in clauses:
+                    _add_unit(clause)
+            else:
+                _add_unit(sent)
+    return units
+
+
+def _clause_supported_by_unit(
+    clause: str,
+    c_times: list[tuple[str, float, float]],
+    c_topics: set[str],
+    c_specifics: set[str],
+    c_negated: bool,
+    unit: Mapping[str, Any],
+) -> bool:
+    if c_negated and not unit["has_negation"]:
+        return False
+    if c_times and not all(any(_timeframes_compatible(t, ut) for ut in unit["times"]) for t in c_times):
+        return False
+    if c_specifics and not all(s in unit["specifics"] or s in unit["lower"] for s in c_specifics):
+        return False
+    if c_topics and not c_topics.issubset(unit["topics"]):
+        return False
+    if not c_times and not c_specifics and not c_topics:
+        return _has_text_overlap(clause, unit["text"])
+    return True
+
+
+def _diagnose_clause_failure(
+    clause: str,
+    c_times: list[tuple[str, float, float]],
+    c_topics: set[str],
+    c_specifics: set[str],
+    c_negated: bool,
+    units: Sequence[Mapping[str, Any]],
+) -> dict[str, str]:
+    all_times = [t for u in units for t in u["times"]]
+    all_topics = set().union(*(u["topics"] for u in units)) if units else set()
+    all_specifics = set().union(*(u["specifics"] for u in units)) if units else set()
+    all_lower = "\n".join(u["lower"] for u in units)
+
+    if c_negated and not any(u["has_negation"] for u in units):
+        return {
+            "text": clause,
+            "status": "conflict",
+            "reason": f"出院医嘱“{clause}”与末期病程肯定复诊安排矛盾",
+        }
+    if "medication_action" in c_topics and "medication_action" not in all_topics:
+        return {
+            "text": clause,
+            "status": "unsupported_action",
+            "reason": f"出院医嘱含末期病程未证实的用药或停药指令（{clause}）",
+        }
+    if "procedure_action" in c_topics and "procedure_action" not in all_topics:
+        return {
+            "text": clause,
+            "status": "unsupported_action",
+            "reason": f"出院医嘱含末期病程未证实的处置或操作安排（{clause}）",
+        }
+    time_mismatch = [t for t in c_times if not any(_timeframes_compatible(t, ct) for ct in all_times)]
+    if time_mismatch:
+        got_expr = "、".join(dict.fromkeys(t[0] for t in time_mismatch))
+        if all_times:
+            expected_expr = "、".join(dict.fromkeys(ct[0] for ct in all_times))
+            reason = f"出院医嘱时间（{got_expr}）与末期病程候选（{expected_expr}）不一致"
+        else:
+            reason = f"出院医嘱时间（{got_expr}）在末期病程候选中未见依据"
+        return {"text": clause, "status": "time_conflict", "reason": reason}
+
+    missing_specifics = [s for s in sorted(c_specifics) if s not in all_specifics and s not in all_lower]
+    if missing_specifics:
+        return {
+            "text": clause,
+            "status": "unsupported",
+            "reason": f"出院医嘱含末期候选未提及的复查项目或科室（{'、'.join(missing_specifics)}）",
+        }
+
+    missing_topics = [t for t in sorted(c_topics) if t not in all_topics]
+    if missing_topics:
+        return {
+            "text": clause,
+            "status": "unsupported",
+            "reason": f"出院医嘱“{clause}”超出末期候选覆盖范围，缺乏原文依据",
+        }
+
+    # 时间与项目分别出现在不同候选单元中，但没有任何单一单元同时支持其组合（跨条错配）
+    if c_times and (c_specifics or c_topics):
+        got_expr = "、".join(dict.fromkeys(t[0] for t in c_times))
+        return {
+            "text": clause,
+            "status": "combination_conflict",
+            "reason": f"出院医嘱“{clause}”将时间（{got_expr}）与不同候选安排错配组合，未在单条末期原句中同时证实",
+        }
+
+    return {
+        "text": clause,
+        "status": "unsupported",
+        "reason": f"出院医嘱“{clause}”未在末期单条候选中找到对应依据",
+    }
+
+
 def verify_advice_items(
     advice_text: str,
     candidates: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """逐项对照末期医嘱候选原句核对复查时间、项目/科室、主题与极性。"""
+    """逐项按独立动作分句与单条候选原子单元绑定核对时间、项目/科室、动作与极性。"""
     items = _split_advice_items(advice_text)
     if not items:
         return {"verified_items": [], "unverified_items": [], "conflicts": []}
 
-    quotes = [str(c.get("quote") or "").strip() for c in candidates if str(c.get("quote") or "").strip()]
-    pool = "\n".join(quotes)
-    cand_times = _extract_advice_timeframes(pool)
-    cand_topics = _extract_advice_topics(pool)
-    cand_specifics = _extract_advice_specifics(pool)
-
+    units = _build_advice_candidate_units(candidates)
     verified_items: list[str] = []
     unverified_items: list[dict[str, str]] = []
     conflicts: list[dict[str, str]] = []
 
     for item in items:
-        if not quotes:
+        if not units:
             entry = {
                 "text": item,
                 "status": "no_candidates",
@@ -370,62 +526,52 @@ def verify_advice_items(
             unverified_items.append(entry)
             continue
 
-        if _ADVICE_NEGATED_RE.search(item) and not _ADVICE_NEGATED_RE.search(pool):
-            entry = {
-                "text": item,
-                "status": "conflict",
-                "reason": f"出院医嘱“{item}”与末期病程肯定复诊安排矛盾",
-            }
-            unverified_items.append(entry)
-            conflicts.append(entry)
+        clauses = _split_advice_clauses(item)
+        if not clauses:
             continue
 
-        item_times = _extract_advice_timeframes(item)
-        time_mismatch = [t for t in item_times if not any(_timeframes_compatible(t, ct) for ct in cand_times)]
-        if time_mismatch:
-            got_expr = "、".join(dict.fromkeys(t[0] for t in time_mismatch))
-            if cand_times:
-                expected_expr = "、".join(dict.fromkeys(ct[0] for ct in cand_times))
-                reason = f"出院医嘱时间（{got_expr}）与末期病程候选（{expected_expr}）不一致"
+        clause_results: list[tuple[str, bool, dict[str, str] | None]] = []
+        for clause in clauses:
+            if not _is_meaningful_advice_clause(clause):
+                entry = {
+                    "text": clause,
+                    "status": "invalid_fragment",
+                    "reason": f"出院医嘱片段“{clause}”缺少实质执行动作，不能单独放行",
+                }
+                clause_results.append((clause, False, entry))
+                continue
+            c_times = _extract_advice_timeframes(clause)
+            c_topics = _extract_advice_topics(clause)
+            c_specifics = _extract_advice_specifics(clause)
+            c_negated = bool(_ADVICE_NEGATED_RE.search(clause))
+            matched = any(
+                _clause_supported_by_unit(clause, c_times, c_topics, c_specifics, c_negated, unit)
+                for unit in units
+            )
+            if matched:
+                clause_results.append((clause, True, None))
             else:
-                reason = f"出院医嘱时间（{got_expr}）在末期病程候选中未见依据"
-            entry = {"text": item, "status": "time_conflict", "reason": reason}
-            unverified_items.append(entry)
-            conflicts.append(entry)
-            continue
+                entry = _diagnose_clause_failure(clause, c_times, c_topics, c_specifics, c_negated, units)
+                clause_results.append((clause, False, entry))
 
-        item_specifics = _extract_advice_specifics(item)
-        missing_specifics = [s for s in sorted(item_specifics) if s not in cand_specifics and s not in pool.lower()]
-        if missing_specifics:
-            entry = {
-                "text": item,
-                "status": "unsupported",
-                "reason": f"出院医嘱含末期候选未提及的复查项目或科室（{'、'.join(missing_specifics)}）",
-            }
-            unverified_items.append(entry)
-            continue
+        failed = [err for _, ok, err in clause_results if not ok and err is not None]
+        passed = [clause for clause, ok, _ in clause_results if ok]
 
-        item_topics = _extract_advice_topics(item)
-        missing_topics = [t for t in sorted(item_topics) if t not in cand_topics]
-        if missing_topics:
-            entry = {
-                "text": item,
-                "status": "unsupported",
-                "reason": f"出院医嘱“{item}”超出末期候选覆盖范围，缺乏原文依据",
-            }
-            unverified_items.append(entry)
-            continue
-
-        if not item_times and not item_specifics and not item_topics and not _has_text_overlap(item, pool):
-            entry = {
-                "text": item,
-                "status": "unsupported",
-                "reason": f"出院医嘱“{item}”未在末期候选中找到对应依据",
-            }
-            unverified_items.append(entry)
-            continue
-
-        verified_items.append(item)
+        if not failed:
+            # 所有独立分句均在单条原子候选中获得证实，完整保留本条医嘱。
+            verified_items.append(item)
+        else:
+            for err in failed:
+                unverified_items.append(err)
+                if err["status"] in {"conflict", "time_conflict", "combination_conflict", "unsupported_action"}:
+                    conflicts.append(err)
+            # 仅在不存在明确冲突/错配且存在完整独立合法分句时，单独保留合法分句，彻底剥离无依据/高危新增动作。
+            has_blocking_mismatch = any(
+                err["status"] in {"conflict", "time_conflict", "combination_conflict", "invalid_fragment"}
+                for err in failed
+            )
+            if passed and not has_blocking_mismatch:
+                verified_items.extend(passed)
 
     return {
         "verified_items": verified_items,
@@ -574,16 +720,16 @@ def evaluate_event_timeline(
             for c in clauses:
                 for cat, st in c["states"].items():
                     sent_states[cat].add(st)
-            # 整句级兜底（处理跨逗号组合，如“原拟手术，后取消”或仅句级命中类别）。
+            # 整句级兜底：处理跨逗号取消（如“原拟手术，后取消”“住院第3天手术，因发热取消”）。
             for cat in sent_cats:
                 if cat not in sent_states:
                     st = classify_event_mention(sent, cat)
                     if st != "none":
                         sent_states[cat].add(st)
-                if sent_has_cancel and "executed" not in sent_states[cat] and sent_states[cat]:
+                if sent_has_cancel and sent_states[cat]:
                     sent_states[cat] = {"negated_or_cancelled"}
                     for c in clauses:
-                        if cat in c["states"] and c["states"][cat] != "executed":
+                        if cat in c["states"]:
                             c["states"][cat] = "negated_or_cancelled"
             sentences.append({
                 "days": sent_days,
@@ -617,145 +763,142 @@ def evaluate_event_timeline(
         status = "missing"
         note = f"诊疗经过未检出 {day_label} {cat}记录，请核对原文并补充"
 
-        # 1. 优先判定同句（含分句）明确已执行覆盖
+        # 先按同日同类事件汇总全文的覆盖与冲突信号：禁止追加正面文字掩盖未修正的矛盾。
         covered_same_sentence = False
+        covered_same_para = False
+        has_target_conflict = False
+        has_unscoped_negation = False
+        has_any_executed = False
+
         for para in paragraphs:
+            para_single_target = (
+                _matches_target(para["days"], para["mds"])
+                and _distinct_count(para["days"], para["mds"]) == 1
+            )
             for sent in para["sentences"]:
                 states = sent["states"].get(cat, set())
-                if "executed" not in states:
+                if not states:
                     continue
-                # 若命中类别的分句自身为已执行且仅携带目标日期，则明确覆盖（即便同句其他分句含别的日期）
-                clause_hit = any(
-                    c["states"].get(cat) == "executed"
-                    and _matches_target(c["days"], c["mds"])
-                    and _distinct_count(c["days"], c["mds"]) == 1
-                    for c in sent["clauses"]
-                )
-                target_clause_negated = any(
-                    c["states"].get(cat) == "negated_or_cancelled"
-                    and _matches_target(c["days"], c["mds"])
-                    for c in sent["clauses"]
-                )
-                if clause_hit or (
-                    not target_clause_negated
-                    and _matches_target(sent["days"], sent["mds"])
-                    and _distinct_count(sent["days"], sent["mds"]) == 1
-                ):
-                    covered_same_sentence = True
-                    break
-            if covered_same_sentence:
-                break
+                if "executed" in states:
+                    has_any_executed = True
 
-        if covered_same_sentence:
+                # 1. 收集目标日冲突与无日期全局否定
+                if "negated_or_cancelled" in states:
+                    clause_neg_target = any(
+                        c["states"].get(cat) == "negated_or_cancelled"
+                        and _matches_target(c["days"], c["mds"])
+                        for c in sent["clauses"]
+                    )
+                    sent_neg_target = (
+                        _matches_target(sent["days"], sent["mds"])
+                        or (_distinct_count(sent["days"], sent["mds"]) == 0 and para_single_target)
+                    )
+                    if clause_neg_target or sent_neg_target:
+                        has_target_conflict = True
+                    elif _distinct_count(sent["days"], sent["mds"]) == 0 and _distinct_count(para["days"], para["mds"]) == 0:
+                        has_unscoped_negation = True
+
+                # 2. 收集同句/同段已执行覆盖
+                if "executed" in states:
+                    clause_hit = any(
+                        c["states"].get(cat) == "executed"
+                        and _matches_target(c["days"], c["mds"])
+                        and _distinct_count(c["days"], c["mds"]) == 1
+                        for c in sent["clauses"]
+                    )
+                    target_clause_negated = any(
+                        c["states"].get(cat) == "negated_or_cancelled"
+                        and _matches_target(c["days"], c["mds"])
+                        for c in sent["clauses"]
+                    )
+                    if clause_hit or (
+                        not target_clause_negated
+                        and _matches_target(sent["days"], sent["mds"])
+                        and _distinct_count(sent["days"], sent["mds"]) == 1
+                    ):
+                        covered_same_sentence = True
+                    elif (
+                        para_single_target
+                        and "negated_or_cancelled" not in states
+                        and _distinct_count(sent["days"], sent["mds"]) == 0
+                    ):
+                        covered_same_para = True
+
+        has_target_executed = covered_same_sentence or covered_same_para
+
+        if has_target_conflict:
+            status = "conflict"
+            if has_target_executed:
+                note = (
+                    f"诊疗经过对 {day_label} {cat}同时存在已实施与未行/取消的矛盾表述，"
+                    "请删除或修正冲突句后再复检"
+                )
+            else:
+                note = (
+                    f"诊疗经过写明 {day_label} 未实施或取消{cat}，与原始{cat}记录冲突，请核实原文并修正"
+                )
+        elif has_unscoped_negation and not has_any_executed:
+            status = "conflict"
+            note = (
+                f"诊疗经过存在未行/取消{cat}表述且未检出 {day_label} 已实施记录，"
+                f"与原始{cat}记录冲突，请核实原文并修正"
+            )
+        elif has_unscoped_negation and has_target_executed:
+            status = "conflict"
+            note = (
+                f"诊疗经过仍残留未行/取消{cat}的矛盾表述，与 {day_label} {cat}记录冲突，"
+                "请删除或修正冲突句后再复检"
+            )
+        elif covered_same_sentence:
             status = "covered"
             note = f"诊疗经过同句已覆盖 {day_label} {cat}记录"
+        elif covered_same_para:
+            status = "covered"
+            note = f"诊疗经过同段已覆盖 {day_label} {cat}记录"
         else:
-            # 2. 同段无冲突相对日/绝对日覆盖（事件句明确已执行且无自携带日期，且所在段落仅含单一目标日期）
-            covered_same_para = False
+            # 归属或执行态待确认（仅计划/拟行 / 多日期歧义 / 提及但缺住院日 / 标注日期与原文不一致）
+            ambiguous_reason = ""
             for para in paragraphs:
-                if not (_matches_target(para["days"], para["mds"]) and _distinct_count(para["days"], para["mds"]) == 1):
-                    continue
-                if any(
-                    "executed" in sent["states"].get(cat, set())
-                    and "negated_or_cancelled" not in sent["states"].get(cat, set())
-                    and _distinct_count(sent["days"], sent["mds"]) == 0
-                    for sent in para["sentences"]
-                ):
-                    covered_same_para = True
+                for sent in para["sentences"]:
+                    states = sent["states"].get(cat, set())
+                    if not states:
+                        continue
+                    s_cnt = _distinct_count(sent["days"], sent["mds"])
+                    p_cnt = _distinct_count(para["days"], para["mds"])
+                    if "planned_only" in states and "executed" not in states:
+                        if (
+                            _matches_target(sent["days"], sent["mds"])
+                            or (s_cnt == 0 and _matches_target(para["days"], para["mds"]))
+                            or (s_cnt == 0 and p_cnt == 0)
+                        ):
+                            ambiguous_reason = (
+                                f"诊疗经过仅提及计划/拟行{cat}，未明确已实施，请核对 {day_label} 实际执行情况"
+                            )
+                            break
+                    if "executed" not in states:
+                        continue
+                    if s_cnt > 1 and _matches_target(sent["days"], sent["mds"]):
+                        ambiguous_reason = f"同句出现多个日期，请核对 {day_label} {cat}的日期归属"
+                        break
+                    if s_cnt == 0 and p_cnt > 1 and _matches_target(para["days"], para["mds"]):
+                        ambiguous_reason = f"同段出现多个日期，请核对 {day_label} {cat}的日期归属"
+                        break
+                    if s_cnt == 0 and p_cnt == 0:
+                        ambiguous_reason = f"诊疗经过已提及{cat}但缺少对应住院日或明确日期，请核对 {day_label} 归属"
+                        break
+                    candidate_days = sent["days"] if s_cnt > 0 else para["days"]
+                    if candidate_days and not _matches_target(candidate_days, sent["mds"] or para["mds"]):
+                        if candidate_days - other_days:
+                            ambiguous_reason = (
+                                f"诊疗经过提及{cat}但标注日期与原文 {day_label} 不一致，请核对归属"
+                            )
+                            break
+                if ambiguous_reason:
                     break
 
-            if covered_same_para:
-                status = "covered"
-                note = f"诊疗经过同段已覆盖 {day_label} {cat}记录"
-            else:
-                # 3. 明确否定/取消冲突拦截（不得静默放行，必须阻断审核）
-                has_any_executed = any(
-                    "executed" in sent["states"].get(cat, set())
-                    for para in paragraphs
-                    for sent in para["sentences"]
-                )
-                conflict_reason = ""
-                for para in paragraphs:
-                    for sent in para["sentences"]:
-                        states = sent["states"].get(cat, set())
-                        if "negated_or_cancelled" not in states:
-                            continue
-                        clause_neg_target = any(
-                            c["states"].get(cat) == "negated_or_cancelled"
-                            and _matches_target(c["days"], c["mds"])
-                            for c in sent["clauses"]
-                        )
-                        sent_neg_target = (
-                            "executed" not in states
-                            and (
-                                _matches_target(sent["days"], sent["mds"])
-                                or (
-                                    _distinct_count(sent["days"], sent["mds"]) == 0
-                                    and _matches_target(para["days"], para["mds"])
-                                    and _distinct_count(para["days"], para["mds"]) == 1
-                                )
-                            )
-                        )
-                        if clause_neg_target or sent_neg_target:
-                            conflict_reason = (
-                                f"诊疗经过写明 {day_label} 未实施或取消{cat}，与原始{cat}记录冲突，请核实原文并修正"
-                            )
-                            break
-                        if not has_any_executed:
-                            conflict_reason = (
-                                f"诊疗经过存在未行/取消{cat}表述且未检出 {day_label} 已实施记录，与原始{cat}记录冲突，请核实原文并修正"
-                            )
-                            break
-                    if conflict_reason:
-                        break
-
-                if conflict_reason:
-                    status = "conflict"
-                    note = conflict_reason
-                else:
-                    # 4. 归属或执行态待确认（仅计划/拟行 / 多日期歧义 / 提及但缺住院日 / 标注日期与原文不一致）
-                    ambiguous_reason = ""
-                    for para in paragraphs:
-                        for sent in para["sentences"]:
-                            states = sent["states"].get(cat, set())
-                            if not states:
-                                continue
-                            s_cnt = _distinct_count(sent["days"], sent["mds"])
-                            p_cnt = _distinct_count(para["days"], para["mds"])
-                            if "planned_only" in states and "executed" not in states:
-                                if (
-                                    _matches_target(sent["days"], sent["mds"])
-                                    or (s_cnt == 0 and _matches_target(para["days"], para["mds"]))
-                                    or (s_cnt == 0 and p_cnt == 0)
-                                ):
-                                    ambiguous_reason = (
-                                        f"诊疗经过仅提及计划/拟行{cat}，未明确已实施，请核对 {day_label} 实际执行情况"
-                                    )
-                                    break
-                            if "executed" not in states:
-                                continue
-                            if s_cnt > 1 and _matches_target(sent["days"], sent["mds"]):
-                                ambiguous_reason = f"同句出现多个日期，请核对 {day_label} {cat}的日期归属"
-                                break
-                            if s_cnt == 0 and p_cnt > 1 and _matches_target(para["days"], para["mds"]):
-                                ambiguous_reason = f"同段出现多个日期，请核对 {day_label} {cat}的日期归属"
-                                break
-                            if s_cnt == 0 and p_cnt == 0:
-                                ambiguous_reason = f"诊疗经过已提及{cat}但缺少对应住院日或明确日期，请核对 {day_label} 归属"
-                                break
-                            candidate_days = sent["days"] if s_cnt > 0 else para["days"]
-                            if candidate_days and not _matches_target(candidate_days, sent["mds"] or para["mds"]):
-                                if candidate_days - other_days:
-                                    ambiguous_reason = (
-                                        f"诊疗经过提及{cat}但标注日期与原文 {day_label} 不一致，请核对归属"
-                                    )
-                                    break
-                        if ambiguous_reason:
-                            break
-
-                    if ambiguous_reason:
-                        status = "ambiguous"
-                        note = ambiguous_reason
+            if ambiguous_reason:
+                status = "ambiguous"
+                note = ambiguous_reason
 
         doc_id = str(fact.get("document_id") or "")
         doc_type = str(fact.get("document_type") or "")

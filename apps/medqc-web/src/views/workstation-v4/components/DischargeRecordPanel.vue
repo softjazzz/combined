@@ -113,10 +113,10 @@
               class="changed"
             >人工编辑</span>
             <span
-              v-else-if="field.key === 'advice' && adviceBlocked"
+              v-else-if="field.key === 'advice' && adviceAllBlocked"
               class="mq-status mq-status--warning"
               data-testid="advice-blocked-badge"
-            >已拦截自动生成 · 需补录</span>
+            >{{ adviceBlocked ? '已拦截自动生成 · 需补录' : '模型医嘱已全部拦截 · 请对照补录' }}</span>
             <span
               v-else-if="field.ai_written"
               class="mq-status mq-status--info"
@@ -294,9 +294,10 @@
               <div class="section-head">
                 <strong>出院医嘱准入核验</strong>
                 <span
-                  :class="['mq-status', adviceAdmission.admitted ? 'mq-status--success' : 'mq-status--warning']"
+                  :class="['mq-status', adviceAdmissionBadge.cls]"
+                  data-testid="advice-admission-badge"
                 >
-                  {{ adviceAdmission.admitted ? `已准入 · ${adviceAdmission.candidate_count || adviceAdmission.candidates.length} 条线索` : '已拦截' }}
+                  {{ adviceAdmissionBadge.label }}
                 </span>
               </div>
               <template v-if="!adviceAdmission.admitted">
@@ -843,8 +844,7 @@ const output = ref<ReviewOutput>()
 const current = ref<DraftField>()
 const confirmed = ref(false)
 const checked = ref<CheckResult>()
-const latestEventTimeline = ref<EventTimelineItem[]>()
-const courseTimelineStale = ref(false)
+const eventTimelineSource = ref<{ course: string; items: EventTimelineItem[] }>()
 const decision = ref<CheckRequest['medication_decision']>('pending')
 const reason = ref('')
 const acknowledged = ref<string[]>([])
@@ -855,6 +855,28 @@ const courseLocked = computed(() => draft.value?.fields.find(f => f.key === 'cou
 const canEditCourse = computed(() => Boolean(draft.value?.can_review && !courseLocked.value))
 const adviceAdmission = computed(() => draft.value?.verification?.advice_admission)
 const adviceBlocked = computed(() => adviceAdmission.value?.admitted === false)
+const adviceAdmissionBadge = computed(() => {
+  const adm = adviceAdmission.value
+  if (!adm || !adm.admitted) {
+    return { cls: 'mq-status--warning', label: '已拦截', allBlocked: true }
+  }
+  const candidateCount = adm.candidate_count || adm.candidates.length
+  const verifiedCount = adm.verified_items?.length ?? 0
+  const unverifiedCount = adm.unverified_items?.length ?? 0
+  const allBlocked = Boolean(draft.value?.generation?.advice_blocked) || (unverifiedCount > 0 && verifiedCount === 0)
+  if (allBlocked) {
+    return { cls: 'mq-status--warning', label: `候选 ${candidateCount} 条 · 全部拦截`, allBlocked: true }
+  }
+  if (unverifiedCount > 0) {
+    return {
+      cls: 'mq-status--warning',
+      label: `候选 ${candidateCount} 条 · 放行 ${verifiedCount} · 拦截 ${unverifiedCount}`,
+      allBlocked: false,
+    }
+  }
+  return { cls: 'mq-status--success', label: `已准入 · ${candidateCount} 条线索`, allBlocked: false }
+})
+const adviceAllBlocked = computed(() => Boolean(adviceAdmission.value && adviceAdmissionBadge.value.allBlocked))
 const currentEvidence = computed(() => {
   const field = current.value
   if (!field) return []
@@ -864,8 +886,9 @@ const currentEvidence = computed(() => {
   }
   return field.evidence
 })
-const eventTimeline = computed<EventTimelineItem[]>(() =>
-  checked.value?.event_timeline ?? latestEventTimeline.value ?? draft.value?.verification?.event_timeline ?? [],
+const eventTimeline = computed<EventTimelineItem[]>(() => eventTimelineSource.value?.items ?? [])
+const courseTimelineStale = computed(() =>
+  Boolean(eventTimelineSource.value && (values.value.course ?? '') !== eventTimelineSource.value.course),
 )
 const eventCounts = computed(() => ({
   covered: eventTimeline.value.filter(i => i.status === 'covered').length,
@@ -1033,9 +1056,8 @@ function focus(field: DraftField) {
   switchTab('source', true)
 }
 
-function resetReview(keepTimeline = false) {
+function resetReview() {
   checked.value = undefined
-  if (!keepTimeline) latestEventTimeline.value = undefined
   acknowledged.value = []
   confirmed.value = false
   output.value = undefined
@@ -1045,9 +1067,6 @@ function resetReview(keepTimeline = false) {
 
 function edit(key: string, text: string) {
   if (busy.value) return
-  if (key === 'course' && text !== (values.value.course ?? '')) {
-    courseTimelineStale.value = true
-  }
   setDecision('pending')
   values.value[key] = text
 }
@@ -1089,7 +1108,9 @@ async function runCheck() {
     const result = await checkDraft(request(), controller.signal)
     checked.value = result
     issues.value = result.issues
-    courseTimelineStale.value = false
+    if (result.event_timeline) {
+      eventTimelineSource.value = { course: values.value.course ?? '', items: result.event_timeline }
+    }
     await nextTick()
     const target = problems.value.length ? problemList.value : taskList.value
     target?.scrollIntoView?.({ block: 'nearest' })
@@ -1114,10 +1135,14 @@ async function generate() {
     docKeyword.value = ''
     docCategory.value = ''
     expandedDocId.value = ''
-    courseTimelineStale.value = false
     resetReview()
     view.value = 'check'
-    values.value = Object.fromEntries(result.fields.map(f => [f.key, f.text]))
+    const nextValues = Object.fromEntries(result.fields.map(f => [f.key, f.text]))
+    values.value = nextValues
+    eventTimelineSource.value = {
+      course: nextValues.course ?? '',
+      items: result.verification?.event_timeline ?? [],
+    }
     current.value = result.fields.find(f => f.key === 'course')
     draft.value = result
   } catch (e) {
@@ -1133,14 +1158,8 @@ async function review() {
   busy.value = true
   view.value = 'check'
   try {
-    const verifiedTimeline = checked.value.event_timeline
     const result = await reviewDraft(request(), checked.value.check_id, [...acknowledged.value], controller.signal)
-    if (result.output && verifiedTimeline) {
-      latestEventTimeline.value = verifiedTimeline
-      resetReview(true)
-    } else {
-      resetReview()
-    }
+    resetReview()
     issues.value = result.issues
     output.value = result.output
   } catch (e) {
