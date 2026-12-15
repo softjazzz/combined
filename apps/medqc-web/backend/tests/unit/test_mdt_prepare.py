@@ -10,7 +10,8 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from app.core import access_control
-from app.routers import mdt_materials as api
+from app.routers import mdt_materials
+from app.services.mdt_material import context as api
 from app.services import clinical_sources, doctor_case_scope
 from tests.unit.test_patient_panorama_api import panorama_env  # noqa: F401
 
@@ -88,6 +89,7 @@ def prepared(monkeypatch, panorama_env):  # noqa: F811
             labs=[],
             exams=exams,
             orders=[],
+            stopped_orders=[],
             binding_key="",
             missing_tables=(),
         )
@@ -96,8 +98,9 @@ def prepared(monkeypatch, panorama_env):  # noqa: F811
     app = FastAPI(
         dependencies=[Depends(access_control.enforce_default_auth), Depends(clinical_sources.bind_request)]
     )
-    app.include_router(api.router)
+    app.include_router(mdt_materials.router)
     client = TestClient(app)
+    panorama_env["mdt_client"] = client
 
     def get(token="doctor-a", params=None, path=PATH):
         return client.get(

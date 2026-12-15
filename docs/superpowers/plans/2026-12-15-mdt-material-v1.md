@@ -1,6 +1,6 @@
 # MDT 讨论材料第一期实施计划
 
-> 供执行者使用。按 writing-plans 约定，实施时采用 superpowers:executing-plans 或 superpowers:subagent-driven-development，逐项核对复选框。阶段 0、1 离线进展见下文，正式上线条件尚未满足。
+> 供执行者使用。按 writing-plans 约定，实施时采用 superpowers:executing-plans 或 superpowers:subagent-driven-development，逐项核对复选框。阶段 0–2 离线进展见下文，正式上线条件尚未满足。
 >
 > 2026-12-15 · 开发分支 `codex/mdt-material-v1` · 基线 `c764eeb719b65f80e36442c25abad779ef410cd7`
 
@@ -112,26 +112,28 @@
 
 ### 任务 3　版本、任务持久化和隔离队列
 
-- [ ] 新增 `backend/tests/integration/test_mdt_jobs.py`。在获准的隔离合成 PG 中运行 `python -m pytest -q tests/integration/test_mdt_jobs.py`，先确认尚无表。测试相同请求并发只得到一对 ID、不同场景或锚点不合并、跨进程限额、提交中断、重启接管和旧任务迟到写回。
-- [ ] 新增 `backend/alembic/versions/<实际新修订号>_mdt_material.py`、`M/repository.py`、`M/jobs.py`。按设计第 6 节建立材料和事件两表，病例三键加 version 唯一，内容与证据分开，另加 revision、任务去重键、租约与重试记录。用活动状态唯一约束处理并发。创建时固定请求和源指纹，取材变化要求重新确认，禁止静默换用新数据。
-- [ ] 实现 `submit_material(actor: Actor, request: GenerateRequest) -> JobRef`。POST 根路径返回 material_id、job_id，GET `/jobs/{job_id}` 读阶段、批数和百分比，GET 根路径按三键列最近授权版本。只有相同来源、病例、时点、输入和兼容权限的活动任务可复用。先持久化生成中记录，按固定 job_id 登记任务。创建中断由扫描器对账，无法恢复转 failed，禁止重复成稿写入。
-- [ ] 独立 MDT 消费进程按创建时间领取任务，在该进程内复用后台执行器。限制跨进程总配额和单例并发，按病例轮转批次，不占用质控队列。任务表仅存必要 ID、阶段、耗时和脱敏错误码。完成时通过已有通知能力仅提醒发起人，无病例正文。复跑 PG 用例、核对迁移升降级、模拟质控并行不占其槽位。提交「隔离 MDT 异步任务并保证版本幂等」。
+> 2026-12-15　任务 3–5 合并交付[阶段 2 离线实现与验证记录](../mdt-v1/README.md)。勾选仅表示对应离线行为已实现。以实际接口和测试为准。任务与材料同事务登记，长文书采用确定性分段，缓存仅驻留进程。按授权只在新建本机隔离合成库验证迁移、并发和恢复，模型使用替身。医师盲评及临床上线仍待验收。
+
+- [x] 新增 `backend/tests/integration/test_mdt_jobs.py`。在获准的隔离合成 PG 中运行 `python -m pytest -q tests/integration/test_mdt_jobs.py`，先确认尚无表。测试相同请求并发只得到一对 ID、不同场景或锚点不合并、跨进程限额、提交中断、重启接管和旧任务迟到写回。
+- [x] 新增 `backend/alembic/versions/20261215_000068_mdt_material.py`、`M/repository.py`、`M/jobs.py`。按设计第 6 节建立材料和事件两表，病例三键加 version 唯一，内容与证据分开，另加 revision、任务去重键、租约与重试记录。用活动状态唯一约束处理并发。创建时固定请求和源指纹，取材变化要求重新确认，禁止静默换用新数据。
+- [x] 实现 `submit_material(actor: Actor, request: GenerateRequest) -> JobRef`。POST 根路径返回 material_id、job_id，GET `/jobs/{job_id}` 读阶段、批数和百分比，GET 根路径按三键列最近授权版本。只有相同来源、病例、时点、输入和兼容权限的活动任务可复用。先持久化生成中记录，按固定 job_id 登记任务。创建中断由扫描器对账，无法恢复转 failed，禁止重复成稿写入。
+- [x] 独立 MDT 消费进程按创建时间领取任务，在该进程内复用后台执行器。限制跨进程总配额和单例并发，按病例轮转批次，不占用质控队列。任务表仅存必要 ID、阶段、耗时和脱敏错误码。完成时通过已有通知能力仅提醒发起人，无病例正文。复跑 PG 用例、核对迁移升降级、模拟质控并行不占其槽位。提交「隔离 MDT 异步任务并保证版本幂等」。
 
 ### 任务 4　隐私、AI 建议和文书事实抽取
 
-- [ ] 新增 `T/test_mdt_extraction.py`。先跑 `python -m pytest -q tests/unit/test_mdt_extraction.py`，预期模块缺失。对每个出站字段注入合成标识，断言残留标识时 `client.calls == []`。换讨论点、换科室命中文书缓存，切院区、来源、精略读等级、文书变更及截断文本不可错误复用。
-- [ ] 新增 `M/privacy.py`、`M/suggestions.py`、`M/extraction.py`、`M/fact_cache.py`。封装 `async call_json(stage: Stage, payload: PromptInput, identity: IdentityScope) -> ModelResult`，复用 `luxian_0609_case_identity_scope`、`redact_luxian_0609_patient_privacy` 和已知标识清洗。分段、建议、抽取、成稿、补写、压缩和修复都检查完整最终请求；缺身份、残留标识、失败响应均不记录正文。
-- [ ] POST `/suggestions` 按同一时点快照、医生原稿和提示版本缓存，一次返回新增、完善、拟请科室三类带来源建议。允许原稿为空，生成必须有 1–5 条已确认问题。接入任务 2 弹窗，采纳、修改后采纳、忽略、撤回均保留医生控制，记录 AI 原文与确认文本。
-- [ ] 实现 `async extract_facts(snapshot: Snapshot, budget: Budget) -> FactSet`。按 S3 精略读分级，近 72 小时病程精读，检查检验走结构化通道。约 6000 字装批，超过 5000 字的文书受控拆段，保留整篇引文坐标。抽取无思考、JSON 对象、全科清单并集，去掉讨论点、科室与动态病例头。缓存键为文书哈希、抽取版本和清单版本，精略读策略纳入抽取版本。病例、机构和源隔离；只缓存安全的文书局部结果，重建本次事实 ID。无法保证安全存储时只用进程内缓存。
-- [ ] 每段记录完成、无事实或失败。漏捡单独重抽一次，仍缺段不得成稿。预算不足时有记录地降级为略读，注明数量。复跑测试，检查重试上限、跨批错引、损坏 JSON、无原文缓存和建议过期。提交「统一 MDT 出站保护与文书抽取」。
+- [x] 新增 `T/test_mdt_extraction.py`。先跑 `python -m pytest -q tests/unit/test_mdt_extraction.py`，预期模块缺失。对每个出站字段注入合成标识，断言残留标识时 `client.calls == []`。换讨论点、换科室命中文书缓存，切院区、来源、精略读等级、文书变更及截断文本不可错误复用。
+- [x] 新增 `M/privacy.py`、`M/suggestions.py`、`M/extraction.py`、`M/fact_cache.py`。封装 `async call_json(stage: Stage, payload: PromptInput, identity: IdentityScope) -> ModelResult`，复用 `luxian_0609_case_identity_scope`、`redact_luxian_0609_patient_privacy` 和已知标识清洗。分段、建议、抽取、成稿、补写、压缩和修复都检查完整最终请求；缺身份、残留标识、失败响应均不记录正文。
+- [x] POST `/suggestions` 按同一时点快照、医生原稿和提示版本缓存，一次返回新增、完善、拟请科室三类带来源建议。允许原稿为空，生成必须有 1–5 条已确认问题。接入任务 2 弹窗，采纳、修改后采纳、忽略、撤回均保留医生控制，记录 AI 原文与确认文本。
+- [x] 实现 `async extract_facts(snapshot: Snapshot, budget: Budget) -> FactSet`。按 S3 精略读分级，近 72 小时病程精读，检查检验走结构化通道。约 6000 字装批，超过 5000 字的文书受控拆段，保留整篇引文坐标。抽取无思考、JSON 对象、全科清单并集，去掉讨论点、科室与动态病例头。缓存键为文书哈希、抽取版本和清单版本，精略读策略纳入抽取版本。病例、机构和源隔离；只缓存安全的文书局部结果，重建本次事实 ID。无法保证安全存储时只用进程内缓存。
+- [x] 每段记录完成、无事实或失败。漏捡单独重抽一次，仍缺段不得成稿。预算不足时有记录地降级为略读，注明数量。复跑测试，检查重试上限、跨批错引、损坏 JSON、无原文缓存和建议过期。提交「统一 MDT 出站保护与文书抽取」。
 
 ### 任务 5　风险提名、成稿及逐句校验
 
-- [ ] 新增 `T/test_mdt_rules.py`、`T/test_mdt_draft.py`，使用 `python -m pytest -q tests/unit/test_mdt_rules.py tests/unit/test_mdt_draft.py` 先验证新模块缺失。固定本文离线反例，另加 13 条诊断、否定词反转、引用拼接、错单位、停药、缺医嘱、未回答提名、标题错误、修复引入新错等合成输入。
-- [ ] 新增 `M/rules.py`、`M/anomalies.py`，实现 `nominate(snapshot: Snapshot) -> Nominations`。清洗迁入 R01–R07，核对 R04 的 14 天、7 天和 72 小时以及 R06 的 3 天边界。区分正在用、已停、不可判断；信息不足不自动排除。保留排除理由。稳定指标按同单位结构化序列优先，14 天窗口，病程兜底，加入定性冲突、意识、瞳孔与对光反射、呼吸支持矛盾，保留转折和干预上下文。只提名，不自动篡改原记录。把提名接回任务 2。
-- [ ] 新增 `M/draft.py`、`M/validation.py`、`M/length.py`、`M/pipeline.py`。实现 `async generate_draft(job: JobRef) -> Draft` 和 `validate_draft(draft: Draft, evidence: EvidenceSet) -> ValidationReport`。S5 单次开思考 JSON 成稿。封面与九节按第 3 节组装，结构化数据程序直出。第 7 节按确认问题逐一对应，申请新变化与病程并列，AI 额外提示最多 3 条另列。每条异常和规则必须有答复，疑误值禁止作为其他句子依据。
-- [ ] 服务端赋稳定 block_id，事实绑定本病例的原文或具体报告行。连续引文不超过 80 字，仅归一空白与引号。检查标题、诊断名及依据、经过、药物、科室清单、所有可导出文本。数值不得用模型自身陈述佐证。清除内部编号，区分 AI 归纳、病程转述、病历未见。按标准和精简模板压缩，超限 20% 压缩一次，保护诊断、经过、讨论依据、异常和规则。清单漏项补写一次。
-- [ ] 定向修复至多一次，不开思考；修复后整稿重验，多种问题同句均存 notes。空稿、缺题或缺关键结构转失败。其余未解决项带四类 verification_status，存为 draft。接通设置页生成、关闭及进度找回，复跑两组测试。提交「完成 MDT 九节成稿与证据校验」。
+- [x] 新增 `T/test_mdt_rules.py`、`T/test_mdt_draft.py`，使用 `python -m pytest -q tests/unit/test_mdt_rules.py tests/unit/test_mdt_draft.py` 先验证新模块缺失。固定本文离线反例，另加 13 条诊断、否定词反转、引用拼接、错单位、停药、缺医嘱、未回答提名、标题错误、修复引入新错等合成输入。
+- [x] 新增 `M/rules.py`、`M/anomalies.py`，实现 `nominate(snapshot: Snapshot) -> Nominations`。清洗迁入 R01–R07，核对 R04 的 14 天、7 天和 72 小时以及 R06 的 3 天边界。区分正在用、已停、不可判断；信息不足不自动排除。保留排除理由。稳定指标按同单位结构化序列优先，14 天窗口，病程兜底，加入定性冲突、意识、瞳孔与对光反射、呼吸支持矛盾，保留转折和干预上下文。只提名，不自动篡改原记录。把提名接回任务 2。
+- [x] 新增 `M/draft.py`、`M/validation.py`、`M/length.py`、`M/pipeline.py`。实现 `async generate_draft(job: JobRef) -> Draft` 和 `validate_draft(draft: Draft, evidence: EvidenceSet) -> ValidationReport`。S5 单次开思考 JSON 成稿。封面与九节按第 3 节组装，结构化数据程序直出。第 7 节按确认问题逐一对应，申请新变化与病程并列，AI 额外提示最多 3 条另列。每条异常和规则必须有答复，疑误值禁止作为其他句子依据。
+- [x] 服务端赋稳定 block_id，事实绑定本病例的原文或具体报告行。连续引文不超过 80 字，仅归一空白与引号。检查标题、诊断名及依据、经过、药物、科室清单、所有可导出文本。数值不得用模型自身陈述佐证。清除内部编号，区分 AI 归纳、病程转述、病历未见。按标准和精简模板压缩，超限 20% 压缩一次，保护诊断、经过、讨论依据、异常和规则。清单漏项补写一次。
+- [x] 定向修复至多一次，不开思考；修复后整稿重验，多种问题同句均存 notes。空稿、缺题或缺关键结构转失败。其余未解决项带四类 verification_status，存为 draft。接通设置页生成、关闭及进度找回，复跑两组测试。提交「完成 MDT 九节成稿与证据校验」。
 
 ### 任务 6　逐句审核、回放对照和审计
 

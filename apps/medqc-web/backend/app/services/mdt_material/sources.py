@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -30,9 +30,21 @@ class SourceSet:
     orders: list[dict]
     binding_key: str
     missing_tables: tuple[str, ...] = ()
+    stopped_orders: list[dict] = field(default_factory=list)
 
 
 _REG = "inpat_registration"
+_IDENTIFIERS = (
+    "name",
+    "patient_name",
+    "mr_no",
+    "inpat_no",
+    "id_card_no",
+    "telephone",
+    "address",
+    "contact_name",
+    "contact_telephone",
+)
 _LAB = "labtest_item_report"
 _EXAM = "exam_item_report"
 _PATH = "pathology_exam_report"
@@ -146,13 +158,14 @@ def _check_keys(columns):
         raise PermissionError
 
 
-def _read_live(conn, inspector, schema, name, case):
-    # 目录探测区分缺表与查表失败。投影只取时点判断和证据字段，不取患者或医师姓名。
+def _read_live(conn, inspector, schema, name, case, for_model=False):
+    # 仅模型出站前的身份门禁需要直接标识。普通准备和展示不读取这些字段。
     if not inspector.has_table(name, schema=schema):
         return None
     columns = {col["name"] for col in inspector.get_columns(name, schema=schema)}
     _check_keys(columns)
-    selected = [key for key in (*KEYS, *_FIELDS[name]) if key in columns]
+    extra_keys = _IDENTIFIERS if for_model and name == _REG else ()
+    selected = [key for key in (*KEYS, *_FIELDS[name], *extra_keys) if key in columns]
     source = table(name, *(column(key) for key in selected), schema=schema)
     query = select(source).where(*(source.c[key] == bindparam(key) for key in KEYS))
     extra, params = material_document_sql_filter(
@@ -178,7 +191,7 @@ def _read_frozen(schema, name, identity):
     return rows
 
 
-def _read(identity: tuple[str, str, str], names: tuple[str, ...]):
+def _read(identity: tuple[str, str, str], names: tuple[str, ...], *, for_model=False):
     try:
         if not all(isinstance(value, str) and value.strip() for value in identity):
             raise PermissionError
@@ -197,7 +210,7 @@ def _read(identity: tuple[str, str, str], names: tuple[str, ...]):
                 rows = (
                     _read_frozen(schema, name, identity)
                     if conn is None
-                    else _read_live(conn, inspector, schema, name, case)
+                    else _read_live(conn, inspector, schema, name, case, for_model)
                 )
                 if rows is not None:
                     material.validate_table_identity(name, KEYS, identity, rows)
@@ -221,14 +234,15 @@ def _read(identity: tuple[str, str, str], names: tuple[str, ...]):
         raise HTTPException(503, "病例资料读取失败") from None
 
 
-def load_registration(*, institute_id: str, patient_id: str, visit_id: str) -> dict:
-    _, data = _read((institute_id, patient_id, visit_id), (_REG,))
+def load_registration(*, institute_id: str, patient_id: str, visit_id: str, for_model: bool = False) -> dict:
+    _, data = _read((institute_id, patient_id, visit_id), (_REG,), for_model=for_model)
     rows = data[_REG]
     if rows is not None and not rows:
         raise HTTPException(404, "未找到住院登记")
     if rows is None or len(rows) != 1:
         raise HTTPException(503, "无法确定住院登记")
-    return {key: rows[0].get(key) for key in (*KEYS, *_FIELDS[_REG])}
+    fields = (*KEYS, *_FIELDS[_REG], *(_IDENTIFIERS if for_model else ()))
+    return {key: rows[0].get(key) for key in fields}
 
 
 def _value(row, *fields) -> str:
@@ -332,11 +346,19 @@ def _order(row, cutoff):
                 return None
             available = max(available, start)
     endings = set()
+    stopped_at = None
     for key in (*_STOPS, "canceled_datetime"):
         if _value(row, key):
             end = parse_time(row[key])
-            if end is None or end < cutoff:
+            if end is None or end < opened:
                 return None
+            if end < cutoff:
+                if key == "canceled_datetime":
+                    return None
+                if key != "planned_end_datetime":
+                    if stopped_at is not None and stopped_at != end:
+                        return None
+                    stopped_at = end
             if key != "planned_end_datetime":
                 endings.add(end)
     if _value(row, "last_modified_datetime"):
@@ -355,6 +377,23 @@ def _order(row, cutoff):
         return None
     drug = _value(row, "generic_name", "brand_name", "drug_name")
     if not drug or not _value(row, "order_id"):
+        return None
+    if stopped_at is not None:
+        if stopped_at < opened or any(
+            parse_time(row.get(k)) and parse_time(row[k]) > stopped_at
+            for k in ("planned_start_datetime", "start_time")
+        ):
+            return None
+        return {
+            "record_id": _value(row, "order_id"),
+            "source_table": _ORDER,
+            "available_at": max(available, stopped_at),
+            "stopped_at": stopped_at,
+            "prescribed_datetime": opened,
+            "drug_name": drug,
+        }
+    planned_end = parse_time(row.get("planned_end_datetime"))
+    if planned_end is not None and planned_end < cutoff:
         return None
     return {
         "record_id": _value(row, "order_id"),
@@ -396,9 +435,12 @@ def load_sources(
         labs = [row for row in labs if row["report_time"] >= admission_time]
         exams = [row for row in exams if row["report_time"] >= admission_time]
     latest = {}
+    stopped = []
     for row in tables[_ORDER] or []:
         item = _order(row, cutoff_time)
-        if item is not None:
+        if item is not None and "stopped_at" in item:
+            stopped.append(item)
+        elif item is not None:
             key = ("code", item["drug_code"]) if item["drug_code"] else ("name", item["drug_name"])
             if key not in latest or _sort_key(item) > _sort_key(latest[key]):
                 latest[key] = item
@@ -408,4 +450,4 @@ def load_sources(
         key: "available" if rows else "missing" if name in missing else "empty"
         for key, name, rows in (("lab", _LAB, labs), ("exam", _EXAM, exams), ("drug_order", _ORDER, orders))
     }
-    return SourceSet(availability, labs, exams, orders, binding, missing)
+    return SourceSet(availability, labs, exams, orders, binding, missing, sorted(stopped, key=_sort_key))

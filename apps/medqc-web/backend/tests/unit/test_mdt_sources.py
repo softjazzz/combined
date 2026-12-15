@@ -300,6 +300,20 @@ def test_registration_limits_projection():
     capture = _capture({"inpat_registration": [{**dates, "name": "SYN-PRIVATE"}]})
     with material.activate(capture):
         assert sources.load_registration(**CASE) == {**CASE, **dates}
+        assert sources.load_registration(**CASE, for_model=True)["name"] == "SYN-PRIVATE"
+
+
+def test_stop_is_visible_only_with_confirmed_historical_stop_time():
+    rows = [
+        _order("stopped", stop_datetime="2026-08-02 18:00:00"),
+        _order("canceled", canceled_datetime="2026-08-02 18:00:00"),
+        _order("planned", planned_end_datetime="2026-08-02 18:00:00"),
+        _order("later", stop_datetime=CUTOFF),
+    ]
+    source = _frozen({ORDER: rows})
+    assert [r["record_id"] for r in source.stopped_orders] == ["stopped"]
+    assert [r["record_id"] for r in source.orders] == ["later"]
+    assert "stopped_at" not in source.orders[0]
 
 
 def test_frozen_table_not_captured_is_a_technical_failure():

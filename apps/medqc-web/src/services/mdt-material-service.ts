@@ -1,9 +1,9 @@
 import axios from 'axios'
-import { STANDARD_REQUEST_TIMEOUT_MS } from '@/config/requestTimeouts'
+import { LONG_REQUEST_TIMEOUT_MS, STANDARD_REQUEST_TIMEOUT_MS } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
 import type { PanoramaCaseRef } from '@/services/patient-panorama-service'
 import { normalizeApiSuccess } from '@/utils/api-envelope'
-import { MDT_PREPARE_PATH } from '@/utils/clinical-source'
+import { MDT_PATH, MDT_PREPARE_PATH } from '@/utils/clinical-source'
 
 export type { PanoramaCaseRef }
 export type MdtMode = 'live' | 'replay' | 'post_discharge'
@@ -22,6 +22,9 @@ interface Anchor {
 }
 
 export interface PreparedCase {
+  generation_enabled?: boolean
+  source_token?: string
+  nominations?: { rules?: Nomination[]; anomalies?: Nomination[] }
   admission_time: string
   discharge_time: string | null
   department: string
@@ -54,40 +57,202 @@ export interface PreparedCase {
   warnings: string[]
 }
 
+interface Nomination {
+  id: string
+  text: string
+}
+
+interface DiscussionPoint {
+  text: string
+  origin: 'doctor' | 'ai' | 'consultation'
+  ai_original?: string
+}
+
+export interface MdtInputs extends PanoramaCaseRef {
+  mode: MdtMode
+  cutoff_time: string
+  anchor: Anchor | null
+  source_content_hash: string
+  source_token: string
+  discussion_points: DiscussionPoint[]
+  departments: string[]
+  length: 'standard' | 'brief'
+  scene: 'internal' | 'external' | 'remote'
+}
+
+export interface MdtSuggestion {
+  text: string
+  reason?: string
+  fact_ids: string[]
+  sources: string[]
+}
+
+export interface MdtSuggestions {
+  additions: MdtSuggestion[]
+  refinements: Array<MdtSuggestion & { index: number }>
+  departments: MdtSuggestion[]
+}
+
+export interface MdtJobRef {
+  job_id: string
+  material_id: string
+}
+
+export interface MdtJob extends MdtJobRef {
+  status: 'queued' | 'running' | 'failed' | 'succeeded'
+  stage: string | null
+  percent: number
+  completed_batches?: number
+  total_batches?: number
+  error_code?: string | null
+}
+
+export interface MdtVersion extends MdtJobRef {
+  version: number
+  status: 'generating' | 'failed' | 'draft'
+  cutoff_time: string
+  mode: MdtMode
+  created_at: string
+}
+
+export interface MdtBlock {
+  source?: string
+  block_id: string
+  text: string
+  inferred: boolean
+  verification_status: string
+  verification_notes: string[]
+}
+
+interface DraftContent {
+  title: MdtBlock
+  discussion_points: DiscussionPoint[]
+  departments: string[]
+  summary: MdtBlock[]
+  course: MdtBlock[]
+  key_findings: MdtBlock[]
+  labs: Array<{
+    fact_id: string
+    item_name: string
+    item_code: string
+    report_time: string
+    value: string
+    unit: string
+    abnormal_indicator: string
+    reference_range: string
+  }>
+  exams: Array<{ fact_id: string; exam_name: string; report_time: string; conclusion: string }>
+  data_alerts: Array<MdtBlock & { is_error: boolean }>
+  diagnoses: MdtBlock[]
+  treatment: MdtBlock[]
+  orders: Array<{
+    fact_id: string
+    prescribed_datetime: string
+    drug_name: string
+    dose: string
+    unit: string
+    frequency: string
+    route: string
+  }>
+  prior_consults: MdtBlock[]
+  issues: Array<{
+    point_index: number
+    conflict: MdtBlock
+    evidence: MdtBlock[]
+    ask_departments: string[]
+  }>
+  extra_hints: MdtBlock[]
+  rule_hints: Array<MdtBlock & { applicable: boolean }>
+  dept_focus: Array<{ dept: string; items: Array<MdtBlock & { check: string }> }>
+  gaps: PreparedCase['gaps']
+  warnings: string[]
+}
+
+export interface MdtDraft {
+  material_id: string
+  version: number
+  revision: number
+  status: 'draft'
+  source_outdated: boolean
+  content_json: DraftContent
+  stats_json: { pending_count: number; unread_alerts: number }
+}
+
 export class MdtPrepareError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    readonly outdated = false,
   ) {
     super(message)
   }
 }
 
-export async function prepareMdt(input: PrepareRequest): Promise<PreparedCase> {
+async function request<T>(
+  url: string,
+  input: PrepareRequest,
+  body?: MdtInputs & { confirmed?: boolean },
+): Promise<T> {
   if (![input.institute_id, input.patient_id, input.visit_id].every((v) => v?.trim())) {
     throw new MdtPrepareError('病例信息不完整，请重新进入病历。', 422)
   }
   const config: ApiRequestConfig = {
     params: input,
-    timeout: STANDARD_REQUEST_TIMEOUT_MS,
+    timeout: body ? LONG_REQUEST_TIMEOUT_MS : STANDARD_REQUEST_TIMEOUT_MS,
     skipErrorToast: true,
   }
   try {
-    const response = await apiClient.get(MDT_PREPARE_PATH, config)
-    const result = normalizeApiSuccess<PreparedCase>(response.data)
-    if (result.success && result.data?.source_content_hash && result.data.selected?.cutoff_time) {
-      return result.data
-    }
+    const response = body
+      ? await apiClient.post(url, body, config)
+      : await apiClient.get(url, config)
+    const result = normalizeApiSuccess<T>(response.data)
+    if (result.success && result.data) return result.data
   } catch (error) {
     const status = axios.isAxiosError(error) ? error.response?.status : undefined
+    const reason = axios.isAxiosError(error) ? error.response?.data : null
+    if (status === 409 && [reason?.detail, reason?.error].includes('mdt_source_outdated')) {
+      throw new MdtPrepareError('取材已变化，请核对更新后的资料。', status, true)
+    }
     const messages: Record<number, string> = {
       401: '请重新登录后再查看。',
       403: '无权访问此材料。',
       404: '当前环境未开放 MDT 材料准备，或病例不存在。',
       409: '临床来源已变更，请重新进入病历。',
-      422: '病例时间或会诊时点无效，请核对住院时间和所选范围。',
+      422: body
+        ? '请核对讨论点、拟请科室和所选范围。'
+        : '病例时间或会诊时点无效，请核对住院时间和所选范围。',
     }
-    throw new MdtPrepareError((status && messages[status]) || '准备材料失败，请稍后重试。', status)
+    throw new MdtPrepareError((status && messages[status]) || '请求失败，请稍后重试。', status)
   }
+  throw new MdtPrepareError('未取得有效结果，请重试。')
+}
+
+export async function prepareMdt(input: PrepareRequest): Promise<PreparedCase> {
+  const result = await request<PreparedCase>(MDT_PREPARE_PATH, input)
+  if (result.source_content_hash && result.selected?.cutoff_time) return result
   throw new MdtPrepareError('未取得有效的取材范围，请重新加载。')
+}
+
+function identity({ institute_id, patient_id, visit_id }: PanoramaCaseRef) {
+  return { institute_id, patient_id, visit_id }
+}
+
+export function suggestMdt(input: MdtInputs) {
+  return request<MdtSuggestions>(MDT_PATH + '/suggestions', identity(input), input)
+}
+
+export function submitMdt(input: MdtInputs & { confirmed: true }) {
+  return request<MdtJobRef>(MDT_PATH, identity(input), input)
+}
+
+export function listMdtVersions(caseRef: PanoramaCaseRef) {
+  return request<{ materials: MdtVersion[] }>(MDT_PATH, identity(caseRef))
+}
+
+export function getMdtJob(caseRef: PanoramaCaseRef, id: string) {
+  return request<MdtJob>(MDT_PATH + '/jobs/' + encodeURIComponent(id), identity(caseRef))
+}
+
+export function getMdtDraft(caseRef: PanoramaCaseRef, id: string) {
+  return request<MdtDraft>(MDT_PATH + '/' + encodeURIComponent(id), identity(caseRef))
 }

@@ -7,6 +7,7 @@ import {
   MdtPrepareError,
   prepareMdt,
   type AnchorType,
+  type MdtInputs,
   type MdtMode,
   type PanoramaCaseRef,
   type PreparedCase,
@@ -14,6 +15,9 @@ import {
 } from '@/services/mdt-material-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import { clinicalSourceForRequest, MDT_PREPARE_PATH } from '@/utils/clinical-source'
+import { useMdtGeneration, type MdtQuestion } from './useMdtGeneration'
+import MdtTaskPanel from './MdtTaskPanel.vue'
+import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
 
 const props = defineProps<{ open: boolean; caseRef: PanoramaCaseRef }>()
 const emit = defineEmits<{ 'update:open': [open: boolean] }>()
@@ -24,7 +28,6 @@ type Calendar = Pick<
 >
 type EventRecord = Calendar['anchors'][number]
 type Scope = Omit<PrepareRequest, keyof PanoramaCaseRef>
-type Question = { key: number; text: string; requestId?: string }
 const modeLabels: Record<MdtMode, string> = {
   live: '在院实时',
   replay: '出院回放',
@@ -48,17 +51,51 @@ const mode = ref<MdtMode>('live')
 const activeEvent = shallowRef<EventRecord>()
 const cutoff = ref('')
 const liveLimit = ref('')
-const questions = ref<Question[]>([])
+const questions = ref<MdtQuestion[]>([])
 const confirmed = ref(false)
 const recheck = ref(false)
 const departments = ref<string[]>([])
-const length = ref('standard')
-const scene = ref('internal')
+const length = ref<MdtInputs['length']>('standard')
+const scene = ref<MdtInputs['scene']>('internal')
 const questionsEl = ref<HTMLElement>()
 let requestVersion = 0
 let questionId = 0
 let lastScope: Scope = {}
 let initialSource: string | undefined
+const {
+  enabled,
+  inputError,
+  offers,
+  adoptedDepts,
+  suggesting,
+  submitting,
+  suggestionHint,
+  submitHint,
+  listError,
+  versions,
+  selection,
+  discardOffers,
+  resetGeneration,
+  suggest,
+  canAdopt,
+  adopt,
+  undoDepartment,
+  refreshVersions,
+  showVersion,
+  canSubmit,
+  submit,
+} = useMdtGeneration({
+  caseRef: () => props.caseRef,
+  prepared,
+  questions,
+  departments,
+  length,
+  scene,
+  confirmed,
+  newKey: () => ++questionId,
+  sourceUnchanged,
+  handleError,
+})
 
 const caseKey = computed(() => {
   const { institute_id, patient_id, visit_id } = props.caseRef
@@ -119,6 +156,7 @@ const counts = computed(() => {
 
 function reset() {
   ++requestVersion
+  resetGeneration()
   calendar.value = prepared.value = activeEvent.value = undefined
   cutoff.value = liveLimit.value = failure.value = ''
   loading.value = confirmed.value = recheck.value = false
@@ -132,12 +170,12 @@ function reset() {
 
 function invalidateRange() {
   ++requestVersion
+  resetGeneration()
   loading.value = false
   failure.value = ''
   prepared.value = undefined
   departments.value = []
   confirmed.value = false
-  questions.value = questions.value.filter((item) => item.requestId === undefined)
   if (!questions.value.length) questions.value.push({ key: ++questionId, text: '' })
   recheck.value = questions.value.some((item) => item.text.trim())
 }
@@ -170,21 +208,32 @@ async function prepare(scope: Scope) {
     cutoff.value = localValue(selected.cutoff_time)
     prepared.value = result
     departments.value = [...result.default_departments]
+    if (enabled.value) void refreshVersions()
   } catch (error) {
     if (version !== requestVersion || !sourceUnchanged()) return
-    if (
-      error instanceof MdtPrepareError &&
-      (error.status === 401 || error.status === 403 || error.status === 404 || error.status === 409)
-    ) {
-      reset()
-      blockedReason.value = error.status === 403 ? '无权访问此材料' : error.message
-    } else {
+    if (!handleError(error)) {
       failure.value =
         error instanceof MdtPrepareError ? error.message : '读取病例资料失败，请重试。'
     }
   } finally {
     if (version === requestVersion) loading.value = false
   }
+}
+
+function handleError(error: unknown): boolean {
+  if (!(error instanceof MdtPrepareError)) return false
+  if (error.outdated && prepared.value) {
+    const { mode, cutoff_time, anchor } = prepared.value.selected
+    void prepare({ mode, cutoff_time, ...(anchor || {}) })
+    submitHint.value = '取材已变化，请重新核对资料和讨论点。'
+    return true
+  }
+  if (error.status && [401, 403, 404, 409].includes(error.status)) {
+    reset()
+    blockedReason.value = error.status === 403 ? '无权访问此材料' : error.message
+    return true
+  }
+  return false
 }
 
 watch(
@@ -253,6 +302,7 @@ function focusQuestion(index: number) {
 }
 
 function addQuestion(candidate?: PreparedCase['consultation_requests'][number]) {
+  discardOffers()
   const blank = questions.value.findIndex((item) => !item.text.trim())
   const index = candidate && blank >= 0 ? blank : questions.value.length
   if (index >= 5) return
@@ -265,10 +315,25 @@ function addQuestion(candidate?: PreparedCase['consultation_requests'][number]) 
   focusQuestion(index)
 }
 
+function editQuestion() {
+  confirmed.value = false
+  submitHint.value = ''
+  discardOffers()
+}
+
 function removeQuestion(index: number) {
+  discardOffers()
   questions.value.splice(index, 1)
   if (!questions.value.length) addQuestion()
   else focusQuestion(Math.min(index, questions.value.length - 1))
+  confirmed.value = false
+}
+
+function undoQuestion(index: number) {
+  const previous = questions.value[index].previous
+  if (!previous) return removeQuestion(index)
+  questions.value[index] = previous
+  discardOffers()
   confirmed.value = false
 }
 </script>
@@ -294,7 +359,7 @@ function removeQuestion(index: number) {
         />
         <div>
           <h2 class="mq-card__title">
-            生成 MDT 讨论材料
+            {{ selection ? 'MDT 讨论材料' : '生成 MDT 讨论材料' }}
           </h2>
           <p
             v-if="calendar"
@@ -329,6 +394,15 @@ function removeQuestion(index: number) {
     >
       {{ blockedReason }}
     </div>
+    <MdtTaskPanel
+      v-else-if="selection"
+      :selection="selection"
+      :case-ref="caseRef"
+      :source-unchanged="sourceUnchanged"
+      :handle-error="handleError"
+      @close="emit('update:open', false)"
+      @back="showVersion()"
+    />
     <div
       v-else
       class="mdt-body"
@@ -350,7 +424,51 @@ function removeQuestion(index: number) {
         </button>
       </div>
       <template v-else>
-        <div class="mdt-form">
+        <div
+          class="mdt-form"
+          :inert="submitting"
+        >
+          <details
+            v-if="versions.length || listError"
+            class="mq-soft mdt-recent"
+          >
+            <summary>最近任务 · {{ versions.length }} 个版本</summary>
+            <div
+              v-if="listError"
+              class="mdt-row"
+              role="alert"
+            >
+              {{ listError
+              }}<button
+                class="mq-btn"
+                type="button"
+                @click="refreshVersions"
+              >
+                重新读取
+              </button>
+            </div>
+            <div
+              v-for="item in versions"
+              :key="item.material_id"
+              class="mdt-row"
+            >
+              <span>第 {{ item.version }} 版 · {{ modeLabels[item.mode] }} · 截至
+                {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}</span>
+              <button
+                class="mq-btn"
+                type="button"
+                @click="showVersion(item)"
+              >
+                {{
+                  item.status === 'generating'
+                    ? '查看进度'
+                    : item.status === 'draft'
+                      ? '查看草稿'
+                      : '查看失败原因'
+                }}
+              </button>
+            </div>
+          </details>
           <section class="mdt-block">
             <div class="mdt-row">
               <h3>取材范围</h3>
@@ -474,10 +592,63 @@ function removeQuestion(index: number) {
               <button
                 type="button"
                 class="mq-btn"
-                disabled
+                :disabled="!enabled || !!inputError || suggesting || submitting"
+                @click="suggest"
               >
-                AI 补充建议
+                {{ suggesting ? '读取建议中…' : 'AI 补充建议' }}
               </button>
+            </div>
+            <p
+              v-if="suggestionHint"
+              role="status"
+              class="mq-field__hint"
+            >
+              {{ suggestionHint }}
+            </p>
+            <div
+              v-for="offer in offers"
+              :key="offer.kind + offer.target + offer.text"
+              class="mq-soft mdt-offer mdt-block"
+            >
+              <strong>{{ offer.kind }}
+                {{
+                  offer.target ? ' · ' + questions.find((q) => q.key === offer.target)?.text : ''
+                }}</strong>
+              <p>{{ offer.text }}</p>
+              <small v-if="offer.reason">{{ offer.reason }}</small>
+              <small>来源 · {{ offer.sources.join('、') }}</small>
+              <textarea
+                v-if="offer.editing"
+                v-model="offer.edited"
+                class="mq-input"
+                aria-label="修改建议"
+                rows="2"
+              />
+              <div class="mdt-row">
+                <button
+                  type="button"
+                  class="mq-btn"
+                  @click="offers = offers.filter((o) => o !== offer)"
+                >
+                  忽略
+                </button>
+                <button
+                  v-if="!offer.editing"
+                  type="button"
+                  class="mq-btn"
+                  @click="offer.editing = true"
+                >
+                  修改后采纳
+                </button>
+                <button
+                  type="button"
+                  class="mq-btn mq-btn--primary"
+                  :disabled="!canAdopt(offer)"
+                  @click="adopt(offer)"
+                >
+                  {{ offer.editing ? '确认采纳' : '采纳' }}
+                </button>
+              </div>
             </div>
             <p
               v-if="prepared?.prefill_reason"
@@ -514,13 +685,26 @@ function removeQuestion(index: number) {
               <span class="mq-mono">0{{ index + 1 }}</span>
               <div>
                 <small v-if="question.requestId">来自会诊申请</small>
+                <div
+                  v-if="question.aiOriginal"
+                  class="mdt-row"
+                >
+                  <small>已采纳 AI 建议</small>
+                  <button
+                    class="mq-btn"
+                    type="button"
+                    @click="undoQuestion(index)"
+                  >
+                    撤回采纳
+                  </button>
+                </div>
                 <textarea
                   v-model="question.text"
                   class="mq-input"
                   :aria-label="'讨论点 ' + (index + 1)"
                   rows="2"
                   placeholder="请写下希望与各科讨论的问题"
-                  @input="confirmed = false"
+                  @input="editQuestion"
                 />
               </div>
               <button
@@ -552,7 +736,7 @@ function removeQuestion(index: number) {
                 <input
                   v-model="confirmed"
                   type="checkbox"
-                  :disabled="!allFilled || !prepared"
+                  :disabled="!allFilled || !prepared || !!inputError || suggesting"
                 >
                 {{ recheck && !confirmed ? '范围已变，请重新确认' : '已核对以上讨论点' }}
               </label>
@@ -569,7 +753,22 @@ function removeQuestion(index: number) {
               :options="prepared?.default_departments.map((value) => ({ value, label: value }))"
               :disabled="!prepared"
               :token-separators="['、', '，', ',']"
+              @change="adoptedDepts = adoptedDepts.filter((d) => departments.includes(d))"
             />
+            <div
+              v-for="dept in adoptedDepts"
+              :key="dept"
+              class="mdt-row"
+            >
+              <small>AI 建议 · {{ dept }}</small>
+              <button
+                class="mq-btn"
+                type="button"
+                @click="undoDepartment(dept)"
+              >
+                撤回科室
+              </button>
+            </div>
             <div class="mdt-options">
               <label class="mq-field">
                 <span class="mq-field__label">篇幅</span>
@@ -588,7 +787,8 @@ function removeQuestion(index: number) {
                   class="mq-input"
                 >
                   <option value="internal">院内 MDT</option>
-                  <option value="external">院外远程</option>
+                  <option value="external">院外 MDT</option>
+                  <option value="remote">远程 MDT</option>
                 </select>
               </label>
             </div>
@@ -601,7 +801,7 @@ function removeQuestion(index: number) {
         >
           <div class="mdt-row">
             <h3>病历线索</h3>
-            <small>未调用模型</small>
+            <small>线索取自病历</small>
           </div>
           <p
             v-if="loading"
@@ -639,6 +839,24 @@ function removeQuestion(index: number) {
               </div>
               <p v-if="!prepared.clues.length">
                 所选范围内暂无可核实线索。
+              </p>
+            </div>
+            <div
+              v-if="prepared.nominations?.anomalies?.length || prepared.nominations?.rules?.length"
+              class="mdt-block"
+            >
+              <h3>需核对的线索</h3>
+              <p
+                v-for="a in prepared.nominations?.anomalies"
+                :key="'a' + a.id"
+              >
+                异常候选 · {{ a.text }}
+              </p>
+              <p
+                v-for="r in prepared.nominations?.rules"
+                :key="'r' + r.id"
+              >
+                用药风险候选 · {{ r.text }}
               </p>
             </div>
             <div class="mdt-block">
@@ -695,11 +913,27 @@ function removeQuestion(index: number) {
       </template>
     </div>
     <footer
-      v-if="calendar"
+      v-if="calendar && !selection"
       class="mdt-footer"
     >
-      <p class="mq-field__hint">
-        当前可核对取材范围，AI 补充建议和材料生成尚未接入。关闭后不保留设置。
+      <p
+        v-if="inputError || submitHint"
+        class="mdt-warning"
+        role="alert"
+      >
+        {{ inputError || submitHint }}
+      </p>
+      <p
+        v-else-if="!enabled"
+        class="mq-field__hint"
+      >
+        {{ prepared ? '当前仅开放取材准备。关闭后不保留设置。' : '请先核对取材范围。' }}
+      </p>
+      <p
+        v-else
+        class="mq-field__hint"
+      >
+        {{ !confirmed ? '请填写并确认 1–5 条讨论点。' : '生成的草稿须经医生审核。' }}
       </p>
       <div class="mdt-row">
         <button
@@ -712,13 +946,14 @@ function removeQuestion(index: number) {
         <button
           class="mq-btn mq-btn--primary"
           type="button"
-          disabled
+          :disabled="!canSubmit"
+          @click="submit"
         >
-          生成材料
+          {{ submitting ? '提交中…' : '生成材料' }}
         </button>
       </div>
     </footer>
   </a-modal>
 </template>
 
-<style scoped src="../styles/mdt-material.css"></style>
+<style src="../styles/mdt-material.css"></style>

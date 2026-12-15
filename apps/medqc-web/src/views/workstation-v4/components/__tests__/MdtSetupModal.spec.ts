@@ -1,15 +1,32 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { MdtPrepareError, prepareMdt, type PreparedCase } from '@/services/mdt-material-service'
+import {
+  MdtPrepareError,
+  prepareMdt,
+  listMdtVersions,
+  submitMdt,
+  suggestMdt,
+  getMdtJob,
+  getMdtDraft,
+  type MdtDraft,
+  type MdtSuggestions,
+  type PreparedCase,
+} from '@/services/mdt-material-service'
 import MdtSetupModal from '../MdtSetupModal.vue'
 import { resetClinicalSourceMode, setClinicalSourceMode } from '@/utils/clinical-source'
 
 vi.mock('@/services/mdt-material-service', () => ({
   prepareMdt: vi.fn(),
+  suggestMdt: vi.fn(),
+  listMdtVersions: vi.fn(),
+  submitMdt: vi.fn(),
+  getMdtJob: vi.fn(),
+  getMdtDraft: vi.fn(),
   MdtPrepareError: class extends Error {
     constructor(
       message: string,
       readonly status: number,
+      readonly outdated = false,
     ) {
       super(message)
     }
@@ -86,10 +103,217 @@ function show() {
 }
 
 beforeEach(() => {
+  vi.resetAllMocks()
   prepare.mockReset().mockResolvedValue(snapshot())
+  vi.mocked(listMdtVersions).mockResolvedValue({ materials: [] })
 })
 
 describe('MDT 生成设置', () => {
+  const job = { material_id: 'M-1', job_id: 'J-1' }
+  const offered = { text: '核查问题', sources: ['病程 08-03'], fact_ids: ['F1'] }
+  const advice = { additions: [offered], refinements: [], departments: [] }
+  const ready = { ...snapshot(), generation_enabled: true, source_token: 'S1' }
+  async function enabled() {
+    prepare.mockResolvedValue(ready)
+    const wrapper = show()
+    await flushPromises()
+    return wrapper
+  }
+
+  it('原稿可空，采纳时保留 AI 原文和修订文本，确认后仅提交一次，进度失败重查原任务', async () => {
+    const wrapper = await enabled()
+    vi.mocked(suggestMdt).mockResolvedValue(advice)
+    await action(wrapper, 'AI 补充建议').trigger('click')
+    await flushPromises()
+    expect(suggestMdt).toHaveBeenCalledWith(
+      expect.objectContaining({ discussion_points: [], source_token: 'S1' }),
+    )
+    expect(wrapper.text()).toContain('病程 08-03')
+    await action(wrapper, '修改后采纳').trigger('click')
+    await wrapper.get('[aria-label="修改建议"]').setValue('确认后的问题')
+    await action(wrapper, '确认采纳').trigger('click')
+    const generate = action(wrapper, '生成材料')
+    expect(generate.element.disabled).toBe(true)
+    await wrapper.get('input[type=checkbox]').setValue(true)
+    let release!: (value: typeof job) => void
+    vi.mocked(submitMdt).mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve
+      }),
+    )
+    vi.mocked(getMdtJob)
+      .mockRejectedValueOnce(new Error('SYN-PRIVATE'))
+      .mockResolvedValue({
+        ...job,
+        status: 'running',
+        stage: 'S4',
+        completed_batches: 1,
+        total_batches: 2,
+        percent: 45,
+      })
+    await generate.trigger('click')
+    await generate.trigger('click')
+    expect(submitMdt).toHaveBeenCalledTimes(1)
+    expect(submitMdt).toHaveBeenCalledWith({
+      ...caseRef,
+      ...ready.selected,
+      source_content_hash: 'B',
+      source_token: 'S1',
+      discussion_points: [{ text: '确认后的问题', origin: 'ai', ai_original: '核查问题' }],
+      departments: ready.default_departments,
+      length: 'standard',
+      scene: 'internal',
+      confirmed: true,
+    })
+    release(job)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('SYN-PRIVATE')
+    await action(wrapper, '重新读取').trigger('click')
+    await flushPromises()
+    expect(getMdtJob).toHaveBeenLastCalledWith(caseRef, 'J-1')
+    expect(wrapper.text()).toContain('45%')
+    expect(wrapper.text()).toContain('1 / 2')
+    wrapper.unmount()
+  })
+
+  it('完善可撤回，忽略不改稿，合成医生改稿保留到重取材，丢弃 AI 题和科室', async () => {
+    const wrapper = await enabled()
+    vi.mocked(suggestMdt).mockResolvedValue({
+      ...advice,
+      refinements: [{ ...offered, text: '完善后', index: 0 }],
+      departments: [{ ...offered, text: '肾内科' }],
+    })
+    await wrapper.get('[aria-label="讨论点 1"]').setValue('医生原话')
+    await wrapper.get('input[type=checkbox]').setValue(true)
+    await action(wrapper, 'AI 补充建议').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('input[type=checkbox]').element.checked).toBe(false)
+    await action(wrapper, '采纳').trigger('click')
+    await action(wrapper, '忽略').trigger('click')
+    await action(wrapper, '采纳').trigger('click')
+    expect(wrapper.text()).toContain('AI 建议 · 肾内科')
+    await action(wrapper, '撤回科室').trigger('click')
+    await action(wrapper, '撤回采纳').trigger('click')
+    expect(wrapper.get<HTMLTextAreaElement>('[aria-label="讨论点 1"]').element.value).toBe(
+      '医生原话',
+    )
+    await action(wrapper, 'AI 补充建议').trigger('click')
+    await flushPromises()
+    await action(wrapper, '采纳').trigger('click')
+    await action(wrapper, '采纳').trigger('click')
+    await wrapper.get('input[type=checkbox]').setValue(true)
+    vi.mocked(submitMdt).mockRejectedValueOnce(new MdtPrepareError('数据已更新', 409, true))
+    await action(wrapper, '生成材料').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLTextAreaElement>('[aria-label="讨论点 1"]').element.value).toBe(
+      '医生原话',
+    )
+    expect(wrapper.findAll('textarea')).toHaveLength(1)
+    expect(wrapper.text()).toContain('取材已变化')
+    expect(action(wrapper, '生成材料').element.disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('原话改变后、锚点切换后均拒绝旧建议，撤权则清空原稿', async () => {
+    const wrapper = await enabled()
+    for (const change of ['原话', '锚点']) {
+      let release!: (value: MdtSuggestions) => void
+      vi.mocked(suggestMdt).mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve
+        }),
+      )
+      await action(wrapper, 'AI 补充建议').trigger('click')
+      if (change === '原话') await wrapper.get('textarea').setValue('修改医生原话')
+      else {
+        prepare.mockResolvedValueOnce({
+          ...snapshot('A'),
+          generation_enabled: true,
+          source_token: 'S1',
+        })
+        await wrapper.get('[aria-label="会诊时间轴"] button').trigger('click')
+      }
+      release(advice)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('核查问题')
+    }
+    vi.mocked(suggestMdt).mockRejectedValueOnce(new MdtPrepareError('无权', 403))
+    await action(wrapper, 'AI 补充建议').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('无权访问此材料')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('重新进入可找回原任务，成功后只读显示草稿，关闭前进入其他病例不残留原文', async () => {
+    vi.mocked(listMdtVersions).mockResolvedValueOnce({
+      materials: [
+        {
+          ...job,
+          status: 'generating',
+          version: 1,
+          created_at: afternoon,
+          mode: 'replay',
+          cutoff_time: afternoon,
+        },
+      ],
+    })
+    const wrapper = await enabled()
+    const block = {
+      block_id: 'title',
+      text: '测试概述',
+      inferred: false,
+      verification_status: 'verified',
+      verification_notes: [],
+    }
+    const detail: MdtDraft = {
+      material_id: 'M-1',
+      status: 'draft',
+      revision: 1,
+      version: 1,
+      source_outdated: true,
+      stats_json: { pending_count: 1, unread_alerts: 0 },
+      content_json: {
+        title: block,
+        summary: [{ ...block, block_id: 's', verification_status: 'citation_unverified' }],
+        course: [block],
+        diagnoses: [block],
+        treatment: [],
+        prior_consults: [],
+        dept_focus: [],
+        key_findings: [],
+        labs: [],
+        exams: [],
+        orders: [],
+        extra_hints: [],
+        rule_hints: [],
+        data_alerts: [],
+        gaps: ready.gaps,
+        warnings: [],
+        discussion_points: [{ text: '测试问题', origin: 'doctor' }],
+        departments: ['肾内科'],
+        issues: [{ point_index: 1, conflict: block, evidence: [], ask_departments: ['肾内科'] }],
+      },
+    }
+    vi.mocked(getMdtJob).mockResolvedValueOnce({
+      ...job,
+      status: 'succeeded',
+      percent: 100,
+      stage: 'S7',
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(detail)
+    await action(wrapper, '查看进度').trigger('click')
+    await flushPromises()
+    expect(getMdtDraft).toHaveBeenCalledWith(caseRef, job.material_id)
+    expect(wrapper.text()).toContain('引文待核')
+    expect(wrapper.text()).toContain('测试概述')
+    expect(wrapper.text()).toContain('9 · 资料缺口')
+    expect(wrapper.text()).toContain('病历资料已更新')
+    expect(wrapper.text()).not.toMatch(/审核通过|导出|复制/)
+    await wrapper.setProps({ caseRef: { ...caseRef, patient_id: 'SYN-P02' } })
+    expect(wrapper.text()).not.toContain('测试概述')
+    wrapper.unmount()
+  })
   it('页签来源改变后丢弃原来源的在途结果', async () => {
     const wrapper = show()
     try {

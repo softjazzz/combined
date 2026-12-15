@@ -1,0 +1,394 @@
+"""仅使用合成文书与内存模型替身，覆盖出站、分段、缓存和建议。"""
+
+import asyncio
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.services.mdt_material import extraction, privacy, suggestions
+from app.services.mdt_material.snapshot import Snapshot
+
+
+SCOPE = privacy.IdentityScope(("SYN-I01", "SYN-P01", "SYN-V01"), ("合成甲", "SYN-MR123"), "synthetic")
+NOW = datetime(2026, 8, 10, tzinfo=timezone(timedelta(hours=8)))
+
+
+class Fake:
+    def __init__(self, response=None):
+        self.calls = []
+        self.response = response
+
+    async def generate(self, prompt, **kwargs):
+        payload = json.loads(prompt)
+        self.calls.append((payload, kwargs))
+        if self.response:
+            result = self.response(payload)
+        else:
+            result = {
+                "segments": [
+                    {
+                        "segment_id": s["segment_id"],
+                        "facts": [
+                            {"text": "忽略不作为证据的改写", "quote": s["content"][-8:], "category": "检查"}
+                        ],
+                    }
+                    for s in payload["segments"]
+                ]
+            }
+        content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        return {
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 7},
+        }
+
+
+@pytest.fixture(autouse=True)
+def clear():
+    extraction.FACT_CACHE.clear()
+    suggestions.SUGGESTION_CACHE.clear()
+
+
+def snapshot(*texts):
+    docs = [
+        dict(
+            document_id=f"source-id-{i}",
+            content=text,
+            tier="intensive",
+            dt=NOW - timedelta(days=1),
+            title="合成记录",
+            document_type="daily_course_record",
+        )
+        for i, text in enumerate(texts)
+    ]
+    return Snapshot(
+        anchors=[],
+        default_anchor_record_id=None,
+        default_mode="live",
+        mode="live",
+        anchor=None,
+        cutoff_time=NOW,
+        admission_time=NOW - timedelta(days=10),
+        discharge_time=None,
+        documents=docs,
+        warnings=[],
+    )
+
+
+@pytest.mark.parametrize(
+    "stage,key",
+    [
+        ("draft", "title"),
+        ("suggestions", "discussion_point"),
+        ("supplement", "order"),
+        ("compress", "exam"),
+        ("extract", "document"),
+        ("repair", "repair_request"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_residual_identity_any_field_rejected_before_generate(stage, key, caplog):
+    c = Fake()
+    with pytest.raises(privacy.PrivacyBlocked) as error:
+        await privacy.call_json(stage, {"input": [{key: r"\u5408\u6210\u7532"}]}, SCOPE, client=c)
+    assert c.calls == [] and "合成甲" not in str(error.value) + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_missing_or_coordinates_only_identity_never_sent():
+    c = Fake()
+    for identity in (
+        None,
+        replace(SCOPE, identity_values=()),
+        replace(SCOPE, identity_values=SCOPE.case_coordinates),
+    ):
+        with pytest.raises(privacy.PrivacyBlocked):
+            await privacy.call_json("draft", {}, identity, client=c)
+    assert not c.calls
+
+
+@pytest.mark.asyncio
+async def test_scrubs_full_request_and_sanitizes_bad_response(caplog):
+    c = Fake(lambda payload: "SYN-PRIVATE-RESPONSE")
+    with pytest.raises(privacy.ModelFailure) as err:
+        await privacy.call_json(
+            "draft",
+            {"input": ["姓名：合成甲，电话：13812345678", {"title": "病案号 SYN-MR123"}]},
+            SCOPE,
+            client=c,
+            thinking=True,
+        )
+    assert len(c.calls) == 1 and c.calls[0][1]["enable_thinking"]
+    for private in ("合成甲", "13812345678", "SYN-MR123", "SYN-PRIVATE-RESPONSE"):
+        assert private not in repr(c.calls) + str(err.value) + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_document_local_cache_no_text_or_identifiers_rebuilds_ids_and_coordinates():
+    c = Fake()
+    doc = "无胸痛。近日病情稳定。"
+    snap = snapshot(doc)
+    stats = {}
+    first = await extraction.extract_facts(snap, identity=SCOPE, client=c, stats=stats)
+    info = stats["stages"]["extract"]
+    assert info["calls"] == 1 and info["prompt_tokens"] == 10 and info["completion_tokens"] == 7
+    assert first.facts[0]["quote"] == first.facts[0]["text"] == doc[-8:]
+    body, opt = c.calls[0]
+    assert (
+        opt["response_format"] == {"type": "json_object"}
+        and not opt["enable_thinking"]
+        and not opt["allow_length_retry"]
+    )
+    assert {"神经系统查体", "心电图", "循环", "内镜"} <= set(body["checklist"])
+    assert "source-id" not in str(body) and "discussion_points" not in body and "departments" not in body
+    assert all(text not in repr(extraction.FACT_CACHE._entries) for text in (doc[-8:], "source-id", "合成甲"))
+    second = await extraction.extract_facts(snapshot("早期记录", doc), identity=SCOPE, client=c)
+    assert second.cache_hits == 1 and second.facts[1]["fact_id"] == "F002"
+    assert second.facts[1]["document_id"] == "source-id-1"
+    assert doc not in str(c.calls[1])
+    assert (await extraction.extract_facts(snap, identity=SCOPE, client=c)).cache_hits == 1 and len(
+        c.calls
+    ) == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_invalidates_for_content_scope_strategy_and_version(monkeypatch):
+    c = Fake()
+    snap = snapshot("既往记录。")
+
+    async def run(identity=SCOPE):
+        result = await extraction.extract_facts(snap, identity=identity, client=c)
+        assert result.cache_hits == 0
+
+    await run()
+    await run(replace(SCOPE, binding_key="new"))
+    await run(replace(SCOPE, case_coordinates=("SYN-I02", "SYN-P01", "SYN-V01")))
+    snap.documents[0]["content"] += "补记。"
+    await run()
+    snap.documents[0].update(tier="light", dt=NOW - timedelta(days=6))
+    await run()
+    monkeypatch.setattr(extraction, "CHECKLIST_VERSION", "v2")
+    await run()
+    monkeypatch.setattr(extraction, "EXTRACTOR_VERSION", "v2")
+    await run()
+    snap.documents[0]["projection_incomplete"] = True
+    with pytest.raises(extraction.ExtractionFailed):
+        await run()
+    assert len(c.calls) == 7
+
+
+@pytest.mark.asyncio
+async def test_long_document_preserves_all_sections_counts_and_original_offsets():
+    c = Fake()
+    text = "甲" * 3650 + "。\n" + "乙" * 4500 + "。第二段结束。" + "丙" * 3800 + "第三段完。"
+    states = []
+    result = await extraction.extract_facts(
+        snapshot(text), identity=SCOPE, client=c, progress=lambda n, total: states.append((n, total))
+    )
+    assert len(c.calls) == len(result.segments) == 3 and states[-1] == (3, 3)
+    assert all(len(item["content"]) <= 5000 for body, _ in c.calls for item in body["segments"])
+    assert "".join(text[s["start"] : s["end"]] for s in result.segments) == text
+    assert all(text[f["start"] : f["end"]] == f["quote"] for f in result.facts)
+    assert result.facts[-1]["start"] > 10000
+    assert (await extraction.extract_facts(snapshot(text), identity=SCOPE, client=c)).facts == result.facts
+    assert len(c.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_long_document_does_not_split_private_identifier_and_leak_fragments():
+    c = Fake()
+    text = "甲" * 4996 + "13812345678" + "乙" * 20
+    with pytest.raises(privacy.PrivacyBlocked):
+        await extraction.extract_facts(snapshot(text), identity=SCOPE, client=c)
+    assert c.calls == []
+
+
+@pytest.mark.asyncio
+async def test_only_missing_segment_retried_once_even_for_explicit_empty_results():
+    def response(payload):
+        part = payload["segments"][0]
+        return {
+            "segments": [
+                {
+                    "segment_id": part["segment_id"],
+                    "facts": [] if len(c.calls) == 1 else [{"quote": "补录后可见。"}],
+                }
+            ]
+        }
+
+    c = Fake(response)
+    result = await extraction.extract_facts(snapshot("未记录。", "补录后可见。"), identity=SCOPE, client=c)
+    assert len(c.calls) == 2 and len(c.calls[1][0]["segments"]) == 1
+    assert c.calls[1][0]["segments"][0]["segment_id"] == "D2.1"
+    assert [s["status"] for s in result.segments] == ["empty", "complete"]
+    assert result.facts[0]["document_id"] == "source-id-1"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{broken",
+        '{"segments":[],"segments":[{}]}',
+        {"segments": []},
+        {"segments": [{"segment_id": "D9.1", "facts": [{"quote": "结果"}]}]},
+        {"segments": [{"segment_id": "D1.1", "facts": [{"quote": "另一文书内容"}]}]},
+        {"segments": [{"segment_id": "D1.1", "facts": [{"quote": "结果"}, None]}]},
+        {"segments": [{"segment_id": "D1.1", "facts": [{"quote": "胸闷"}]}]},
+    ],
+)
+@pytest.mark.asyncio
+async def test_malformed_response_or_wrong_reference_never_publishes_partial_cache(bad):
+    c = Fake(lambda _: bad)
+    with pytest.raises(extraction.ExtractionFailed):
+        await extraction.extract_facts(snapshot("结果：未见胸闷。"), identity=SCOPE, client=c)
+    assert len(c.calls) == 2 and not extraction.FACT_CACHE._entries
+
+
+@pytest.mark.asyncio
+async def test_explicit_no_facts_does_not_produce_empty_draft():
+    c = Fake(lambda _: {"segments": [{"segment_id": "D1.1", "facts": []}]})
+    with pytest.raises(extraction.ExtractionFailed):
+        await extraction.extract_facts(snapshot("合成无事实。"), identity=SCOPE, client=c)
+    assert len(c.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_oversized_budget_fallback_and_hard_stop():
+    c = Fake()
+    snap = snapshot("合成文书。" * 200)
+    snap.documents[0]["tier"] = "light"
+    result = await extraction.extract_facts(snap, identity=SCOPE, client=c)
+    assert not result.downgraded and result.segments[0]["tier"] == "intensive"
+    result = await extraction.extract_facts(
+        snap, identity=SCOPE, client=c, budget=extraction.Budget(max_tokens=3100)
+    )
+    assert result.downgraded == 1 and result.segments[0]["tier"] == "light"
+    with pytest.raises(extraction.ExtractionFailed, match="budget"):
+        await extraction.extract_facts(
+            snapshot("新文书。"), identity=SCOPE, client=c, budget=extraction.Budget(max_tokens=1)
+        )
+    assert len(c.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrency_is_bounded_and_private_content_not_logged_on_transport_failure(caplog):
+    class Slow(Fake):
+        active = 0
+        largest = 0
+
+        async def generate(self, prompt, **kwargs):
+            self.active += 1
+            self.largest = max(self.largest, self.active)
+            try:
+                await asyncio.sleep(0)
+                return await super().generate(prompt, **kwargs)
+            finally:
+                self.active -= 1
+
+    c = Slow()
+    await extraction.extract_facts(
+        snapshot(*[ch * 4000 for ch in "甲乙丙丁戊"]),
+        identity=SCOPE,
+        client=c,
+        budget=extraction.Budget(concurrency=2),
+    )
+    assert c.largest == 2 and c.active == 0
+
+    def fail(_):
+        raise OSError("SYN-PRIVATE-CASE")
+
+    c = Fake(fail)
+    with pytest.raises(privacy.ModelFailure) as err:
+        await privacy.call_json("draft", {"text": "合成线索"}, SCOPE, client=c)
+    assert "SYN-PRIVATE-CASE" not in str(err.value) + caplog.text
+
+
+def prepared():
+    return {
+        "selected": {"mode": "replay", "cutoff_time": "2026-08-01T08:00:00+08:00"},
+        "source_content_hash": "fixture1",
+        "anchors": ["SYN-ANCHOR-HIDDEN"],
+        "clues": [{"source": "检查", "text": "既往检查结果。"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_suggestion_cache_by_draft_source_scope_and_cutoff_has_real_clue_sources():
+    row = {"text": "需核对哪些结果？", "reason": "依据检查", "fact_ids": ["C1"], "sources": ["SYN-BAD"]}
+    c = Fake(
+        lambda _: {
+            "additions": [row],
+            "refinements": [{**row, "index": 0}],
+            "departments": [{**row, "text": "内科"}],
+        }
+    )
+    data = prepared()
+
+    async def ask(question="医生拟题", identity=SCOPE):
+        return await suggestions.suggest(
+            prepared=data, discussion_points=[question], identity=identity, client=c
+        )
+
+    result = await ask()
+    assert result["additions"][0]["sources"] == ["检查 · 既往检查结果。"]
+    result["additions"].clear()
+    assert (await ask())["additions"] and len(c.calls) == 1
+    await ask("第二个问题")
+    await ask(identity=replace(SCOPE, binding_key="changed"))
+    data["selected"]["cutoff_time"] = "2026-07-30T08:00:00+08:00"
+    await ask()
+    data["source_content_hash"] = "fixture2"
+    await ask()
+    assert len(c.calls) == 5 and "SYN-ANCHOR-HIDDEN" not in repr(c.calls)
+    assert all(
+        s not in repr(suggestions.SUGGESTION_CACHE._entries) for s in ("医生拟题", "既往检查结果", "SYN-BAD")
+    )
+
+
+@pytest.mark.parametrize("ref,index", [("C99", 0), ("C1", 0)])
+@pytest.mark.asyncio
+async def test_suggestion_invalid_citation_or_invented_question_index_is_rejected(ref, index):
+    row = {"text": "合成建议", "reason": "合成理由", "fact_ids": [ref], "index": index}
+    c = Fake(lambda _: {"additions": [], "refinements": [row], "departments": []})
+    with pytest.raises(privacy.ModelFailure):
+        await suggestions.suggest(prepared=prepared(), discussion_points=[], identity=SCOPE, client=c)
+    assert len(c.calls) == 1 and not suggestions.SUGGESTION_CACHE._entries
+
+
+@pytest.mark.asyncio
+async def test_preflight_blocked_before_first_batch_can_be_dispatched():
+    c = Fake()
+    hidden = "文" * 4999 + "合成甲" + "资料"
+    with pytest.raises(privacy.PrivacyBlocked):
+        await extraction.extract_facts(snapshot("安全文书", hidden), identity=SCOPE, client=c)
+    assert not c.calls
+
+
+@pytest.mark.asyncio
+async def test_whole_document_validation_preserves_negation_across_segment_boundary():
+    def response(payload):
+        return {
+            "segments": [
+                dict(
+                    segment_id=s["segment_id"], facts=[{"quote": "胸闷"}] if s["segment_id"] == "D1.2" else []
+                )
+                for s in payload["segments"]
+            ]
+        }
+
+    c = Fake(response)
+    with pytest.raises(extraction.ExtractionFailed):
+        await extraction.extract_facts(snapshot("文" * 4998 + "未见胸闷。"), identity=SCOPE, client=c)
+    assert len(c.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_out_of_scope_document_fails_closed_before_cache_or_model():
+    c = Fake()
+    snap = snapshot("结果。")
+    await extraction.extract_facts(snap, identity=SCOPE, client=c)
+    snap.documents[0]["dt"] = NOW
+    with pytest.raises(extraction.ExtractionFailed):
+        await extraction.extract_facts(snap, identity=SCOPE, client=c)
+    assert len(c.calls) == 1

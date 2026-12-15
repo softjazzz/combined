@@ -221,12 +221,12 @@ async def prepare_task_material_request(request: Request) -> None:
 
 
 def prepare_request(request: Request) -> None:
-    from .mdt_material.access import enabled, is_prepare
+    from .mdt_material.access import ROOT as mdt_root, require_open_route
 
-    mdt_prepare = is_prepare(request)
-    if mdt_prepare:
-        if not enabled():
-            raise HTTPException(404, "未开放 MDT 材料准备")
+    mdt_request = request.url.path == mdt_root or request.url.path.startswith(mdt_root + "/")
+    if mdt_request:
+        # 动态路径即使携带非法 ID，也不能跳过 MDT 入口检查并回退到默认来源。
+        require_open_route(request)
         # 来源选择和病例授权必须看到同一份身份，禁止多值、空白及历史任务回退。
         query = request.query_params
         if (any(len(query.getlist(key)) != 1 for key in query)
@@ -274,7 +274,7 @@ def prepare_request(request: Request) -> None:
         request.state.clinical_source = legacy_snapshot()
         return
     job_detail = "/workspace/batch-jobs/" in path
-    if job_detail or (not path.startswith(paths) and not is_record_review_current and not mdt_prepare):
+    if job_detail or (not path.startswith(paths) and not is_record_review_current and not mdt_request):
         request.state.clinical_source = legacy_snapshot()
         return
     # 停用旧普通病例入口不能让已登记的1026副本/历史展示不可读。
@@ -288,7 +288,7 @@ def prepare_request(request: Request) -> None:
         if identity["visit_id"] and identity["visit_id"] != record_id:
             raise HTTPException(422, "clinical_material_identity_unavailable")
         identity["visit_id"] = record_id
-    if request.method == "GET" and is_material_copy(identity["patient_id"], identity["visit_id"]):
+    if (request.method == "GET" or mdt_request) and is_material_copy(identity["patient_id"], identity["visit_id"]):
         job_id = request.query_params.get("job_id") if path.startswith("/api/v1/emr/") else None
         if not all(identity.values()):
             raise HTTPException(422, "clinical_material_identity_unavailable")
@@ -305,7 +305,7 @@ def prepare_request(request: Request) -> None:
             # 不能把当前登记副本冒充历史。已保存结果仍可只读显示缺失标记。
         request.state.clinical_source = legacy_snapshot()
         return
-    if fixed_cdm() and request.method=="GET" and identity["institute_id"]=="CUSTOMER_TEST" and not request.query_params.get("job_id"):
+    if fixed_cdm() and (request.method=="GET" or mdt_request) and identity["institute_id"]=="CUSTOMER_TEST" and not request.query_params.get("job_id"):
         try:
             if _registered_local_case(identity):
                 request.state.clinical_source=legacy_snapshot()
@@ -341,7 +341,7 @@ def prepare_request(request: Request) -> None:
                 default = (
                     settings.default_source
                     if path.endswith("/workstation")
-                    or mdt_prepare
+                    or mdt_request
                     or path.startswith(cdm_fallback_prefixes)
                     or is_record_review_current
                     or request.method == "POST"

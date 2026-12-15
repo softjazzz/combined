@@ -19,7 +19,7 @@ from ..database.connection import SessionLocal
 from ..database.models.cdm import MedicalRecordFrontpage
 from ..database.models.v36_reports import SysUser
 from .clinical_read import clinical_query
-from .mdt_material.access import AUTHOR_ROLES, is_prepare
+from .mdt_material.access import AUTHOR_ROLES, is_material_request
 from .defect_rectification_service import RectificationError, _person, _effective_persistent_roles
 from .user_scope_owner import user_owner_options
 
@@ -442,7 +442,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     if not (user_roles & _SCOPED_ACCESS_ROLES):
         return
     path = request.url.path.rstrip("/")
-    if is_prepare(request):
+    if is_material_request(request):
         if not user_roles & AUTHOR_ROLES:
             raise HTTPException(403, "无权准备 MDT 材料")
         scope = await run_in_threadpool(

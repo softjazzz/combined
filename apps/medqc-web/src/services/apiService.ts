@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { clinicalSourceForRequest } from '@/utils/clinical-source'
+import { clinicalSourceForRequest, isMdtRequest } from '@/utils/clinical-source'
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios'
 import { message } from 'ant-design-vue'
 import { API_REQUEST_TIMEOUT_MS, WORKSTATION_LIST_TIMEOUT_MS } from '@/config/requestTimeouts'
@@ -215,7 +215,8 @@ apiClient.interceptors.request.use(
     )
     config.headers = traceHeaders
 
-    if (API_DEBUG) {
+    // MDT 请求、响应及校验错误可能携带病历正文和医生原稿。
+    if (API_DEBUG && !isMdtRequest(config.url)) {
       console.log(`🚀 API Request: ${config.method?.toUpperCase()} ${config.url}`, {
         traceId,
         headers: config.headers,
@@ -235,7 +236,7 @@ apiClient.interceptors.request.use(
 // 响应拦截器
 apiClient.interceptors.response.use(
   (response: AxiosResponse) => {
-    if (API_DEBUG) {
+    if (API_DEBUG && !isMdtRequest(response.config.url)) {
       console.log(
         `✅ API Response: ${response.config.method?.toUpperCase()} ${response.config.url}`,
         {
@@ -274,6 +275,7 @@ apiClient.interceptors.response.use(
 
     // 只在开发环境或非认证错误时记录详细错误
     if (
+      !isMdtRequest(requestUrl) &&
       !shouldSuppressExpected404(requestUrl, responseStatus) &&
       (process.env.NODE_ENV === 'development' || responseStatus !== 401)
     ) {

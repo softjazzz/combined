@@ -51,12 +51,21 @@ beforeEach(() => {
 })
 
 describe('固定东华普通来源与材料页面隔离', () => {
-  it('仅 MDT 准备的 GET 透传普通病例来源，不影响历史材料和后续操作', () => {
+  it('仅对 MDT 取材、建议、提交、任务与草稿接口透传来源', () => {
     const path = '/api/v1/mdt-materials/prepare'
     expect(clinicalSourceForRequest(path)).toBe('independent_cdm')
     expect(clinicalSourceForRequest(path, 'POST')).toBeUndefined()
     expect(clinicalSourceForRequest(path + '/other')).toBeUndefined()
     expect(clinicalSourceForRequest(path + '?job_id=1')).toBeUndefined()
+    const root = '/api/v1/mdt-materials'
+    for (const suffix of ['', '/jobs/JOB-1', '/M-1']) {
+      expect(clinicalSourceForRequest(root + suffix)).toBe('independent_cdm')
+    }
+    expect(clinicalSourceForRequest(root, 'post')).toBe('independent_cdm')
+    expect(clinicalSourceForRequest(root + '/suggestions', 'POST')).toBe('independent_cdm')
+    expect(clinicalSourceForRequest(root + '/suggestions')).toBeUndefined()
+    expect(clinicalSourceForRequest(root + '/M-1/export', 'POST')).toBeUndefined()
+    expect(clinicalSourceForRequest(root + '/M-1/evidence')).toBeUndefined()
     try {
       setClinicalSourceMode('legacy_compat', 'legacy_pg')
       expect(clinicalSourceForRequest(path)).toBe('legacy_pg')

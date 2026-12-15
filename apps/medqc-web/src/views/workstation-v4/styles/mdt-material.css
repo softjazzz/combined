@@ -1,4 +1,5 @@
-:global(.mdt-setup-modal .ant-modal-header) {
+/* 设置、任务和草稿共用一个弹窗样式入口，选择器限定为 mdt- 前缀。 */
+.mdt-setup-modal .ant-modal-header {
   background: transparent;
 }
 
@@ -174,7 +175,7 @@
   accent-color: var(--mq-brand-600);
 }
 
-.mdt-form :deep(.ant-select-selector) {
+.mdt-form .ant-select-selector {
   min-height: 38px;
 }
 
@@ -229,6 +230,52 @@
 
 .mdt-footer button {
   flex: 1;
+}
+
+.mdt-body.mdt-task {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.mdt-recent,
+.mdt-progress,
+.mdt-offer {
+  padding: 14px 16px;
+}
+
+.mdt-recent summary {
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 36px;
+}
+
+.mdt-recent .mdt-row {
+  margin-top: 10px;
+}
+
+.mdt-progress progress {
+  width: 100%;
+  accent-color: var(--mq-brand-600);
+}
+
+.mdt-draft {
+  line-height: 1.75;
+}
+
+.mdt-table {
+  overflow-x: auto;
+}
+
+.mdt-table table {
+  width: 100%;
+  white-space: nowrap;
+}
+
+.mdt-table td,
+.mdt-table th {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--mq-border);
+  text-align: left;
 }
 
 @media (max-width: 1180px) {

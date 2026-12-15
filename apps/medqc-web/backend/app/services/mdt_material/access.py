@@ -1,10 +1,12 @@
 """MDT 准备只开放给具备临床职责的账号，兼任管理角色不能扩大权限。"""
 
 import os
+import re
 
 from fastapi import HTTPException, Request
 
-PREPARE_PATH = "/api/v1/mdt-materials/prepare"
+ROOT = "/api/v1/mdt-materials"
+PREPARE_PATH = ROOT + "/prepare"
 AUTHOR_ROLES = frozenset({"doctor", "dept_director"})
 
 
@@ -12,16 +14,41 @@ def enabled() -> bool:
     return os.getenv("MEDQC_MDT_PREPARE_ENABLED") == "1"
 
 
+def generation_enabled() -> bool:
+    return enabled() and os.getenv("MEDQC_MDT_GENERATION_ENABLED") == "1"
+
+
+def is_generation(request: Request) -> bool:
+    path = request.url.path
+    if request.method == "POST":
+        return path in {ROOT, ROOT + "/suggestions"}
+    return (
+        request.method == "GET"
+        and path != PREPARE_PATH
+        and (path == ROOT or bool(re.fullmatch(ROOT + r"/(?:jobs/)?[A-Za-z0-9_-]{1,128}", path)))
+    )
+
+
+def is_material_request(request: Request) -> bool:
+    return is_prepare(request) or is_generation(request)
+
+
 def is_prepare(request: Request) -> bool:
     return request.method == "GET" and request.url.path == PREPARE_PATH
+
+
+def require_open_route(request: Request) -> None:
+    if not enabled() or not (is_prepare(request) or (is_generation(request) and generation_enabled())):
+        raise HTTPException(404, "未开放 MDT 材料入口")
 
 
 def authorize(request: Request, user: dict, identity: dict[str, str]) -> set[str]:
     from ..doctor_case_scope import get_case_access_scope
     from ..medical_records.detail_service import _normalize_user_roles
 
-    if not enabled():
-        raise HTTPException(404, "未开放 MDT 材料准备")
+    require_open_route(request)
+    if any(request.query_params.getlist(k) != [v] for k, v in identity.items()):
+        raise HTTPException(422, "病例三键不一致")
     roles = _normalize_user_roles(user)
     scope = get_case_access_scope(request)
     if not roles & AUTHOR_ROLES or scope is None:

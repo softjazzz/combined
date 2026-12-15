@@ -348,6 +348,8 @@ def _project_documents(
                 "tier": "intensive" if intensive else "light",
                 "aliases": [],
             }
+        if doc.raw.get("projection_incomplete"):
+            unique[content]["projection_incomplete"] = True
     return list(unique.values())
 
 

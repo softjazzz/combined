@@ -179,6 +179,7 @@ def prepare_case(
             sources.labs,
             sources.exams,
             sources.orders,
+            sources.stopped_orders,
             gaps.model_dump(),
             [c.model_dump() for c in clues],
         ]

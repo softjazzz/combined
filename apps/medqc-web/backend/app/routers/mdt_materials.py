@@ -1,21 +1,66 @@
-"""MDT 取材准备。同步路由由 FastAPI 在线程池执行，整个调用继承请求来源。"""
+"""MDT 准备、建议、任务提交和只读草稿。所有入口先核验来源、三键与临床范围。"""
 
-from datetime import datetime, timezone
+import asyncio
+from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 
 from ..core.response import get_trace_id, success_response
 from ..core.security import get_current_user
-from ..schemas.mdt_material import AnchorType, Mode
-from ..services.bundles.current_view import load_current_documents
+from ..schemas.mdt_material import AnchorType, GenerateRequest, Mode, SuggestionRequest
 from ..services.case_material_snapshot import source_binding
-from ..services.mdt_material.access import PREPARE_PATH, authorize
-from ..services.mdt_material.clues import prepare_case
-from ..services.mdt_material.snapshot import build_snapshot, parse_time
-from ..services.mdt_material.sources import load_registration, load_sources, read_scope
-from .patient_panorama import _load_authorized_qc_result
+from ..services.clinical_source_contract import KEYS
+from ..services.mdt_material import context
+from ..services.mdt_material.access import ROOT, PREPARE_PATH, authorize
+from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
+from ..services.mdt_material.repository import MaterialRepository
+from ..services.mdt_material.suggestions import suggest
 
 router = APIRouter(tags=["mdt-materials"])
+
+
+def _result(request, response, data):
+    response.headers["Cache-Control"] = "private, no-store"
+    return success_response(data=jsonable_encoder(data), message="成功", trace_id=get_trace_id(request))
+
+
+def _source(request):
+    return request.state.clinical_source["id"]
+
+
+def repository():
+    from ..database.connection import engine
+
+    if engine is None or engine.dialect.name != "postgresql":
+        raise HTTPException(503, "MDT 存储暂不可用")
+    return MaterialRepository(engine)
+
+
+@contextmanager
+def _safe_errors():
+    # 不让数据库参数、异常中的原文或模型响应进入通用日志。
+    try:
+        yield
+    except HTTPException:
+        raise
+    except PrivacyBlocked:
+        raise HTTPException(422, "mdt_privacy_blocked") from None
+    except ModelFailure:
+        raise HTTPException(503, "mdt_model_unavailable") from None
+    except Exception:
+        raise HTTPException(503, "mdt_unavailable") from None
+
+
+def _access(request, user, body=None):
+    case = {k: request.query_params.get(k, "") for k in KEYS}
+    if body is not None and any(getattr(body, k) != v for k, v in case.items()):
+        raise HTTPException(422, "病例三键不一致")
+    roles = authorize(request, user, case)
+    owner = dict(
+        actor_id=str(user["id"]), source_id=_source(request), binding=source_binding(tuple(case.values()))
+    )
+    return case, roles, owner
 
 
 @router.get(PREPARE_PATH)
@@ -31,45 +76,84 @@ def prepare_mdt(
     anchor_record_id: str | None = Query(None, min_length=1, max_length=256),
     current_user: dict = Depends(get_current_user),
 ):
-    identity = dict(institute_id=institute_id, patient_id=patient_id, visit_id=visit_id)
-    roles = authorize(request, current_user, identity)
-    cutoff = parse_time(cutoff_time)
-    if cutoff_time is not None and not cutoff:
-        raise HTTPException(422, "必须指定完整截止日期和时间")
-    try:
-        key = (institute_id, patient_id, visit_id)
-        binding = source_binding(key)
-        with read_scope(key):
-            registration = load_registration(**identity)
-            payload = load_current_documents(**identity, require_case_keys=True)
-            try:
-                snap = build_snapshot(
-                    payload["documents"],
-                    registration,
-                    now=datetime.now(timezone.utc),
-                    mode=mode,
-                    anchor_type=anchor_type,
-                    anchor_record_id=anchor_record_id,
-                    cutoff_time=cutoff,
-                )
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from None
-            sources = load_sources(
-                **identity, admission_time=snap.admission_time, cutoff_time=snap.cutoff_time
-            )
-        if binding != sources.binding_key or binding != source_binding(key):
-            raise HTTPException(409, "临床来源已变更，请重新进入病例")
-        qc_result = _load_authorized_qc_result(current_user=current_user, roles=roles, **identity)
-        result = prepare_case(
-            identity=identity, registration=registration, snap=snap, sources=sources, qc_result=qc_result
-        )
-    except HTTPException:
-        raise
-    except Exception:
-        # 数据库异常可能带查询参数，不回显病例身份，也不把技术错误当作资料缺失。
-        raise HTTPException(503, "材料读取失败，请稍后重试") from None
-
-    response.headers["Cache-Control"] = "private, no-store"
-    return success_response(
-        data=result.model_dump(mode="json"), message="取材范围已确认", trace_id=get_trace_id(request)
+    case = dict(institute_id=institute_id, patient_id=patient_id, visit_id=visit_id)
+    roles = authorize(request, current_user, case)
+    ctx = context.read_case(
+        case=case,
+        user=current_user,
+        roles=roles,
+        source_id=_source(request),
+        mode=mode,
+        cutoff_time=cutoff_time,
+        anchor_type=anchor_type,
+        anchor_record_id=anchor_record_id,
     )
+    return _result(request, response, ctx.prepared)
+
+
+@router.post(ROOT + "/suggestions")
+def suggestions(
+    request: Request, response: Response, body: SuggestionRequest, user: dict = Depends(get_current_user)
+):
+    with _safe_errors():
+        _, roles, owner = _access(request, user, body)
+        ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], for_model=True)
+        result = asyncio.run(
+            suggest(
+                prepared=ctx.prepared.model_dump(mode="json"),
+                discussion_points=[p.text for p in body.discussion_points],
+                identity=ctx.privacy,
+                client=context.model_client(),
+            )
+        )
+        return _result(request, response, result)
+
+
+@router.post(ROOT, status_code=202)
+def submit(
+    request: Request, response: Response, body: GenerateRequest, user: dict = Depends(get_current_user)
+):
+    with _safe_errors():
+        _, roles, owner = _access(request, user, body)
+        ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], for_model=True)
+        if ctx.sources.binding_key != owner["binding"]:
+            raise HTTPException(409, "mdt_source_changed")
+        data = body.model_dump(mode="json")
+        data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
+        ref = repository().submit_material(**owner, request=data)
+        return _result(request, response, ref)
+
+
+@router.get(ROOT)
+def recent(request: Request, response: Response, user: dict = Depends(get_current_user)):
+    with _safe_errors():
+        case, _, owner = _access(request, user)
+        return _result(request, response, {"materials": repository().list_materials(**owner, identity=case)})
+
+
+@router.get(ROOT + "/jobs/{job_id}")
+def job_progress(request: Request, response: Response, job_id: str, user: dict = Depends(get_current_user)):
+    with _safe_errors():
+        case, _, owner = _access(request, user)
+        job = repository().get_job(job_id, **owner, identity=case)
+        if not job:
+            raise HTTPException(404, "未找到任务")
+        return _result(request, response, job)
+
+
+@router.get(ROOT + "/{material_id}")
+def get_draft(request: Request, response: Response, material_id: str, user: dict = Depends(get_current_user)):
+    with _safe_errors():
+        case, roles, owner = _access(request, user)
+        row = repository().get_material(material_id, **owner, identity=case)
+        if not row or row["status"] != "draft":
+            raise HTTPException(404, "未找到草稿")
+        body = GenerateRequest.model_validate(row["inputs_json"])
+        if any(case[k] != getattr(body, k) for k in KEYS):
+            raise HTTPException(409, "mdt_source_changed")
+        ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], check_hash=False)
+        visible = {
+            k: row[k] for k in ("material_id", "version", "revision", "status", "content_json", "stats_json")
+        }
+        visible["source_outdated"] = ctx.prepared.source_content_hash != row["source_content_hash"]
+        return _result(request, response, visible)
