@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, inspect
 from app.services import ward_round_briefing as ward
 from app.services.patient_panorama_cache import PatientPanoramaCache
 from app.services.ward_round_briefing import sources
+from app.services.ward_round_briefing.candidates import candidates
 from app.services.ward_round_briefing.focus import focus
 
 CASE = ("ORG-A", "P-case", "V-case")
@@ -214,3 +215,76 @@ async def test_privacy_failure_and_invalid_indices_never_cached(rows, tmp_path):
     assert result["status"] == "privacy_blocked"
     invalid = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=generate))
     assert invalid["status"] == "failed" and not list(tmp_path.glob("*.json"))
+
+
+def test_late_sync_is_not_new_and_header_never_restores_text(rows):
+    rows["senior_course_record"] = [
+        record(2, "复查不能还原的正文", last_modified_datetime="2026-04-02T09:00:00",
+               update_time="2026-04-03T08:00:00"),
+        record(3, "目标查房"),
+    ]
+    rows["rescue_record"] = [record(1, "过去抢救", update_time="2026-04-03T06:00:00")]
+    data, identities = brief(target="2026-04-03T07:00:00")
+    assert data["start"] == "2026-04-02T07:00:00" and "仅时间" in data["anchor"]
+    assert not data["tasks"] and "不能还原" not in str(identities)
+    assert "过去抢救" not in str(data) and "较早资料" in str(data["gaps"])
+    assert data["facts"][0]["previous"] == "112"
+    rows["senior_course_record"][0]["submit_datetime"] = "2026-04-03T07:00:00"
+    assert brief(target="2026-04-03T07:00:00")[0]["anchor"] == "入院以来"
+
+
+def test_latest_even_when_normal_prior_source_available(rows):
+    rows["labtest_item_report"][0]["abnormal_indicator"] = "L"
+    data, _ = brief("48")
+    labs = [x for x in data["facts"] if x["kind"] == "检验"]
+    assert labs[0]["previous"] == "112" and labs[1]["superseded"]
+    choices = candidates(data)
+    assert labs[1] not in choices and labs[0] in choices
+
+
+def test_problem_groups_note_exam_and_consultation(rows):
+    rows["labtest_item_report"] = [
+        lab(3, "查见异常细胞", item_name="备注", unit=""),
+        lab(3, "阳性", item_name="定性结果", unit=""),
+        lab(3, "80", item_name="氧分压", unit="mmHg", abnormal_indicator="L"),
+        lab(3, "7.5", item_name="pH", unit="", abnormal_indicator="H", document_id="ph"),
+        lab(3, "未检出", item_name="定性阴性", unit=""),
+    ]
+    rows["exam_item_report"] = [{"report_time": "2026-04-03T06:00:00", "summary_text": "复查结论"}]
+    rows["consultation_record"] = [record(3, "建议完善腹部彩超。", document_id="consult")]
+    data, _ = brief()
+    choices = candidates(data)
+    assert sum("建议完善腹部彩超" in f["text"] for f in choices) == 1
+    assert {f["text"] for f in choices if f.get("notable")} == {"备注 查见异常细胞", "定性结果 阳性"}
+    assert any("复查结论" in f["text"] for f in choices)
+    gas = [f for f in choices if "氧分压" in f["text"] or "pH" in f["text"]]
+    assert len(gas) == 1 and len(gas[0]["sources"]) == 2
+
+
+def test_plan_progress_is_not_completion(rows):
+    rows["senior_course_record"] = [record(2, "已完善肾功能。复查肌酐。监测体温。继续口服示例片。暂不复查血糖。")]
+    rows["labtest_item_report"] = [lab(3, "100", item_name="*肌酐测定")]
+    rows["nursing_record"] = [record(3, "测得体温正常", document_title="护理")]
+    rows["inpat_drug_order"] = [dict(order_id="order", prescribed_datetime="2026-04-02T10:00:00",
+                                     generic_name="示例片(5mg)", carried_datetime="2026-04-03T07:30:00")]
+    tasks = brief()[0]["tasks"]
+    assert len(tasks) == 3 and all(len(t["sources"]) == 2 for t in tasks)
+    assert "同名报告" in tasks[0]["state"] and "后续记录" in tasks[1]["state"]
+    assert "执行时间" in tasks[2]["state"]
+    order = rows["inpat_drug_order"][0]
+    order["carried_datetime"] = "2026-04-04T07:30:00"
+    assert "执行待核实" in brief()[0]["tasks"][2]["state"]
+    order["canceled_datetime"] = "2026-04-02T11:00:00"
+    assert "取消" in brief()[0]["tasks"][2]["state"]
+
+def test_completed_recheck_and_later_consult_do_not_close_plan(rows):
+    rows["senior_course_record"] = [
+        record(2, "复查血红蛋白较前下降。动态复查胃镜。评估留置胃管。暂不建议复查心电图。")
+    ]
+    rows["consultation_record"] = [
+        record(3, "复查胃镜见病变。建议继续留置胃管。", document_id="review")
+    ]
+    plans = [t for t in brief()[0]["tasks"] if t["sources"][0]["document_id"] == "doc-2"]
+    assert len(plans) == 2
+    assert "后续记录" in plans[0]["state"] and "后续会诊" in plans[1]["state"]
+    assert all(t["sources"][1]["document_id"] == "review" for t in plans)

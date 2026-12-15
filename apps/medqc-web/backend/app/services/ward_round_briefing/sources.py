@@ -82,15 +82,16 @@ class Event:
         return first(self.row, "record_content", "content")
 
 
+_INACTIVE = {"已撤销", "撤销", "作废", "已作废", "取消", "已取消", "草稿", "未审核", "未发布"}
+
+
 def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
     events = []
     for table, items in rows.items():
         if table not in LABELS or table in ("inpat_registration", "admission_record", "labtest_master"):
             continue
         for row in items:
-            if any(first(row, field) in {
-                "已撤销", "撤销", "作废", "已作废", "取消", "已取消", "草稿", "未审核", "未发布",
-            } for field in ("report_status", "exam_result_status", "document_status")):
+            if any(first(row, field) in _INACTIVE for field in ("report_status", "exam_result_status", "document_status")):
                 continue
             if table in REPORTS:
                 raw = first(row, "report_time", "report_datetime")
@@ -124,3 +125,27 @@ def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool)
             ) and _is_round_record(row, source_key=table)
             events.append(Event(table, row, time, visible, is_round))
     return sorted(events, key=lambda e: (e.time, e.table, e.doc_id))
+
+
+def submitted_round_time(rows: list[Row], admission: datetime | None, end: datetime) -> datetime | None:
+    """只用已提交且最后修改在截止前的查房元数据定位，绝不恢复晚同步的正文。"""
+    times = []
+    for row in rows:
+        submitted = parse_time(first(row, "submit_datetime", "submit_time"))
+        modified = parse_time(row.get("last_modified_datetime"))
+        synced = parse_time(row.get("update_time"))
+        recorded = parse_time(row.get("round_datetime") or authoritative_document_time_value(row))
+        if not (recorded and submitted and modified and synced and recorded <= submitted < end <= synced
+                and modified < end and (not admission or recorded >= admission)):
+            continue
+        if any(row.get(k) and not ((dt := parse_time(row[k])) and dt < end) for k in (
+            "available_at", "create_time", "review_datetime", "physician_sign_datetime",
+            "seniorphy_sign_datetime", "submit_datetime", "submit_time",
+        )):
+            continue
+        if first(row, "document_status") in _INACTIVE:
+            continue
+        title = first(row, "document_title", "title")
+        if "查房" in title and _is_round_record({"document_title": title}, source_key=COURSES[0]):
+            times.append(recorded)
+    return max(times, default=None)

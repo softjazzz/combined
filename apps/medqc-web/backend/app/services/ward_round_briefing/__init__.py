@@ -7,9 +7,11 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
-from .facts import changes, deadlines, lab_masters, plans, stamp
+from .facts import changes, deadlines, lab_masters, stamp
+from .plans import plans
 from .sources import (
-    LABELS, REPORTS, Case, Row, collect_events, first, hospital_now, load_rows, parse_time,
+    COURSES, LABELS, REPORTS, Case, Row, collect_events, first, hospital_now, load_rows, parse_time,
+    submitted_round_time,
 )
 
 Window = Literal["round", "24", "48", "72"]
@@ -53,9 +55,13 @@ def build_brief(case: Case, window: Window, replay_at: str = "",
     ]
     rounds = [e for e in events if e.is_round]
     last = rounds[-1] if rounds else None
-    anchor = last if window == "round" else None
+    header = submitted_round_time(rows.get(COURSES[0], []), admission, end) if replay else None
+    if header and (not last or header > last.time):
+        last = None
+        gaps.append("上次查房已提交，仅采用记录时间，历史正文版本无法核实")
+    anchor = (last.time if last else header) if window == "round" else None
     if anchor:
-        start, label = anchor.time, anchor.title
+        start, label = anchor, last.title if last else "上次查房（仅时间）"
     elif window == "round" and admission:
         start, label = admission, "入院以来"
         gaps.append("未定位到上次查房，已从入院时间起算")
@@ -77,7 +83,7 @@ def build_brief(case: Case, window: Window, replay_at: str = "",
     mode = "replay" if replay else ("discharged" if discharge and discharge <= now else "live")
     # 滚动窗口以实际纳入的事实决定缓存失效，不因每秒移动而重调模型。
     version = hashlib.sha256(json.dumps(
-        ["ward-round-v1", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
+        ["ward-round-v2", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
          else None, replay_at, facts, tasks], ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()
     data = dict(
