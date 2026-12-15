@@ -37,7 +37,7 @@ from ..extended_document_critical_value import (
     evaluate_critical_value_rules,
     select_critical_value_fact_refs,
 )
-from ..positive_evidence_admission import usable_documents
+from ..positive_evidence_admission import is_template_or_non_clinical_text, usable_documents
 from ..source_manifest import QueryStatus
 from .family_runtime import (
     ExtendedDocumentFamilyOutcome,
@@ -533,6 +533,7 @@ def _text_mentions_critical_result_value(
     lower_text: str,
     tokens: Sequence[str],
     keywords: Sequence[str],
+    *, require_label: bool = False,
 ) -> bool:
     lower_keywords = frozenset(kw.lower() for kw in keywords if kw)
     target_patterns: list[re.Pattern[str]] = []
@@ -598,6 +599,10 @@ def _text_mentions_critical_result_value(
                         last_other_end = hit.end()
 
             # 若紧邻该数值之前最近的项目标签属于其他检验/体征项目，则该数值不属于目标项目。
+            if require_label and (last_target_end < 0 or not re.fullmatch(
+                r"[\s:=：为结果]*", preceding[last_target_end:]
+            )):
+                continue
             if last_other_end > last_target_end:
                 continue
 
@@ -970,12 +975,72 @@ def _canonical_row_sort_key(
     )
 
 
+_COURSE_HEADING = re.compile(
+    r"^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?"
+    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?危急值(?:处理|处置)记录(?=[\s:：于]|$)"
+)
+_NOTICE_CLOCK = re.compile(r"^\s*[:：]?\s*于?([01]?\d|2[0-3])[:：]([0-5]\d)\s*(?:接|电话接|床旁)")
+
+
+def _written_course_records(
+    course_rows: Sequence[tuple[str, str, Mapping[str, Any]]],
+    lab_rows: Sequence[Mapping[str, Any]],
+    lab_items: Sequence[CriticalValueItem],
+) -> dict[str, tuple[str | None, datetime | None, dict[str, str | None]]]:
+    """专篇首先证明有书写。用同次检验的项目和数值定位，不借相近时刻猜配。"""
+    from ..extended_document_critical_value import _critical_display_flag
+
+    records = {}
+    targets = [
+        (row, item, _critical_value_item_keywords(item.item_name), _critical_value_result_tokens(row))
+        for row, item in zip(lab_rows, lab_items)
+        if item.event_key and item.report_time and not item.report_time_error
+        and _critical_display_flag(item)
+    ]
+    for source, ref, row in course_rows:
+        if source != "daily_course_record" or not ref:
+            continue
+        text = _material_text(row)
+        heading = _COURSE_HEADING.match(text)
+        if not heading and not _COURSE_HEADING.fullmatch(_clean(row.get("document_title"))):
+            continue
+        body = _normalize_critical_value_number_text(text[heading.end():] if heading else text)
+        if is_template_or_non_clinical_text(body):
+            continue
+        stamps = {
+            _parse_datetime(row[field]) for field in ("record_time", "record_datetime") if _clean(row.get(field))
+        }
+        stamp = next(iter(stamps)) if len(stamps) == 1 else None
+        detail = {"record_time": stamp.isoformat(sep=" ") if stamp else None}
+        notice = _NOTICE_CLOCK.match(body)
+        if notice:
+            detail["notice_clock"] = f"{int(notice[1]):02}:{notice[2]}"
+        lower = body.lower()
+        identifiers = {k: _clean(row.get(k)) for k in ("test_id", "report_id") if _clean(row.get(k))}
+        hits = {
+            (item.event_key, item.report_time)
+            for lab, item, keywords, tokens in targets
+            if (elapsed := effective_disposition_elapsed_seconds(stamp, item.report_time)) is not None
+            and all(_clean(lab.get(k)) == v for k, v in identifiers.items())
+            and (identifiers or elapsed <= 24 * 3600)
+            and _text_mentions_critical_keyword(lower, keywords)
+            and _text_mentions_critical_result_value(body, lower, tokens, keywords, require_label=True)
+        }
+        key = None
+        if len(hits) == 1:
+            key, reported = hits.pop()
+            detail["report_time"] = reported.isoformat(sep=" ")
+        records[ref] = (key, stamp, detail)
+    return records
+
+
 def _course_critical_value_disposition_refs(
     *,
     lab_item_rows: Sequence[Mapping[str, Any]],
     course_ref_rows: Sequence[tuple[str, str, Mapping[str, Any]]],
     fact_by_course_index: Mapping[int, CriticalValueDispositionFact] | None = None,
     llm_semantic_active: bool = False,
+    documented_keys: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, str, CriticalValueDisposition], ...]:
     """从日常病程与上级查房记录中识别危急值处置，并返回精确来源与文书引用。"""
 
@@ -1012,7 +1077,7 @@ def _course_critical_value_disposition_refs(
 
     single_event = len(grouped) == 1
     parsed_courses: list[
-        tuple[str, str, datetime | None, str, str, str, bool, bool, str, bool, str]
+        tuple[str, str, datetime | None, str, str, str, bool, bool, str, datetime | None, bool, str]
     ] = []
     for raw_idx, (source_key, reference, row) in enumerate(course_ref_rows):
         title = _clean(row.get("document_title"))
@@ -1060,6 +1125,7 @@ def _course_critical_value_disposition_refs(
                 is_crisis_doc,
                 is_first_disposition,
                 execution_state,
+                _row_time(row),
                 fact.inferred_calendar_day,
                 fact.first_disposition_state,
             )
@@ -1110,6 +1176,7 @@ def _course_critical_value_disposition_refs(
             is_crisis_doc,
             is_first_disposition,
             execution_state,
+            written,
             _inferred_calendar_day,
             _first_state,
         ) in enumerate(parsed_courses):
@@ -1127,6 +1194,9 @@ def _course_critical_value_disposition_refs(
             if reviewing_material("LX0609-06-04-01") and execution_state == "performed" and not item_hit:
                 continue
             if disposition_time is None:
+                if (reviewing_material("LX0609-06-04-01") and written
+                        and effective_disposition_elapsed_seconds(written, report_time) is None):
+                    continue
                 # 无实施时间时可以确定条目归属，但必须保留原来的未实施、未知或解析失败状态。
                 generic_single_crisis_title = (
                     single_event
@@ -1218,7 +1288,10 @@ def _course_critical_value_disposition_refs(
             # 一条处置证据不能因为时间接近同时证明多次报告已获处置。
             explicit = [candidate for candidate in cands if candidate[7]]
             if len(explicit) != 1:
-                involved = tuple(k for (k, _), *_rest in cands if k)
+                # 普通病程的歧义只影响仍需它证明的报告。不能把剩余候选强配给任一项。
+                involved = tuple(k for (k, _), *_rest in cands if k and k not in documented_keys)
+                if not involved and all(candidate[0][0] in documented_keys for candidate in cands):
+                    continue
                 source, ref = parsed_courses[course_index][:2]
                 matched_refs.append((source, ref, CriticalValueDisposition(
                     disposition_time=None, execution_state="unknown", key_conflict=True,
@@ -1313,6 +1386,7 @@ def _critical_value_document_refs(
     outcome: CriticalValueOutcome,
     crisis_disposition_refs: Sequence[tuple[str, CriticalValueDisposition]] = (),
     course_disposition_refs: Sequence[tuple[str, CriticalValueDisposition]] = (),
+    written_refs: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """返回危急值判定实际消费的逐行证据；评价终点不属于客户文书证据。"""
 
@@ -1354,6 +1428,8 @@ def _critical_value_document_refs(
         ),
         master_refs=tuple(reference for reference, _row in master_rows),
     )
+    if written_refs:
+        selected_refs = tuple(dict.fromkeys((*selected_refs, *written_refs)))
     # RuleDecision 的逐条引用上限为 128。大量检验的完整否定证据不能
     # 截断为前 128 行；改用已有来源快照绑定完整材料，不改变任何判定。
     if len(selected_refs) > 128:
@@ -1497,6 +1573,14 @@ async def execute_critical_value_family(
         )
     )
 
+    course_records = _written_course_records(
+        course_crisis_ref_rows, lab_item_rows, lab_items,
+    ) if observed else {}
+    written_times = {}
+    for key, stamp, _detail in course_records.values():
+        if key and stamp:
+            written_times[key] = min(written_times.get(key, stamp), stamp)
+
     extraction = CriticalValueDispositionExtractionResult()
     llm_semantic_active = False
     crisis_disposition_refs: tuple[tuple[str, CriticalValueDisposition], ...] = ()
@@ -1526,6 +1610,10 @@ async def execute_critical_value_family(
             )
         course_by_entry: dict[int, int] = {}
         for course_index, (source_key, reference, row) in enumerate(course_crisis_ref_rows):
+            # 专篇已按书写事实独立入账，不再让模型把接报时间猜成治疗时间，
+            # 也不把没有对应检验的专篇塞给其他报告。
+            if reference in course_records:
+                continue
             if not _is_course_critical_candidate(row, critical_keywords=all_critical_keywords):
                 continue
             layer2_entries.append(
@@ -1578,6 +1666,7 @@ async def execute_critical_value_family(
         course_ref_rows=course_candidates,
         fact_by_course_index=course_fact_map,
         llm_semantic_active=llm_semantic_active,
+        documented_keys=frozenset(written_times),
     )
     course_crisis_dispositions = tuple(
         dict.fromkeys(
@@ -1608,7 +1697,8 @@ async def execute_critical_value_family(
                 crisis_error=crisis_error or None,
                 lab_report_count=len(lab_master_rows),
                 lab_detail_count=len(lab_item_rows),
-                has_crisis_record=bool(crisis_ref_rows),
+                has_crisis_record=bool(crisis_ref_rows or course_records),
+                written_times=written_times,
                 items=lab_items,
                 dispositions=(*crisis_dispositions, *course_crisis_dispositions),
                 evaluation_horizon_date=critical_horizon_date,
@@ -1711,8 +1801,16 @@ async def execute_critical_value_family(
                 },
             )
             error_source_keys = (truncated_key,)
-        if outcome.display_facts is not None:
-            display.append((rule_id, outcome.display_facts))
+        facts = outcome.display_facts
+        written_refs = ()
+        if course_records and outcome.final_state in {"compliant", "data_gap"}:
+            written_refs = tuple(course_records)
+            facts = {
+                **(facts or {"failure_kind": "critical_value_course_only"}),
+                "course_records": [detail for _, _, detail in course_records.values()],
+            }
+        if facts is not None:
+            display.append((rule_id, facts))
         document_refs = (
             ()
             if outcome.final_state == "technical_error"
@@ -1722,6 +1820,7 @@ async def execute_critical_value_family(
                 outcome=outcome,
                 crisis_disposition_refs=crisis_disposition_refs,
                 course_disposition_refs=course_crisis_disposition_refs,
+                written_refs=written_refs,
             )
         )
         horizon_refs = (

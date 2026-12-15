@@ -111,7 +111,10 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
                 return None
             safe_event["event_status"] = ev_status
             allowed_keys.add("event_status")
-        disposition_time = item.get("disposition_time")
+        time_key = "record_time" if "record_time" in item else "disposition_time"
+        if time_key == "record_time" and (outcome == "overdue" or not _valid_stamp(item[time_key])):
+            return None
+        disposition_time = item.get(time_key)
         interval_hours = item.get("interval_hours")
         if needs_disposition:
             if (
@@ -122,8 +125,8 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
                 or "\r" in disposition_time
             ):
                 return None
-            safe_event["disposition_time"] = disposition_time
-            allowed_keys.add("disposition_time")
+            safe_event[time_key] = disposition_time
+            allowed_keys.add(time_key)
         elif disposition_time is not None:
             return None
         if timing_rule and outcome in {"timely", "overdue", "late_disposition_unconfirmed"}:
@@ -439,6 +442,33 @@ def _has_confirmed_critical_violation(*, rule_id: str, facts: Mapping[str, Any])
     return "overdue" in outcomes
 
 
+def _valid_stamp(value: Any) -> bool:
+    if type(value) is not str or len(value) not in (19, 26):
+        return False
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return stamp.tzinfo is None and stamp.isoformat(sep=" ") == value
+
+
+def _valid_course_records(rows: Any) -> bool:
+    if type(rows) is not list or not rows:
+        return False
+    for row in rows:
+        if type(row) is not dict or "record_time" not in row or set(row) - {"record_time", "notice_clock", "report_time"}:
+            return False
+        if row["record_time"] is not None and not _valid_stamp(row["record_time"]):
+            return False
+        if "report_time" in row and (not row["record_time"] or not _valid_stamp(row["report_time"])):
+            return False
+        if "notice_clock" in row:
+            clock = row["notice_clock"]
+            if type(clock) is not str or len(clock) != 5 or clock[2] != ":" or not _published_iso("2000-01-01T" + clock):
+                return False
+    return True
+
+
 def safe_critical_value_customer_display_facts(
     *, rule_id: str, raw: Any
 ) -> dict[str, Any] | None:
@@ -447,6 +477,14 @@ def safe_critical_value_customer_display_facts(
     if not isinstance(raw, Mapping):
         return None
     normalized = str(rule_id or "").strip().upper()
+    if "course_records" in raw:
+        if not _valid_course_records(raw["course_records"]) or normalized not in CRITICAL_VALUE_CUSTOMER_RULE_IDS:
+            return None
+        base = {k: v for k, v in raw.items() if k != "course_records"}
+        if base == {"failure_kind": "critical_value_course_only"}:
+            return dict(raw)
+        safe = safe_critical_value_customer_display_facts(rule_id=normalized, raw=base)
+        return {**safe, "course_records": raw["course_records"]} if safe else None
     if "report_time_gaps" in raw:
         gaps = _safe_report_time_gaps(raw["report_time_gaps"])
         base = {key: value for key, value in raw.items() if key != "report_time_gaps"}
@@ -538,8 +576,11 @@ def _published_events(value: Any, *, timing_rule: bool) -> bool:
         if outcome in (
             {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
         ):
-            expected.add("disposition_time")
-            disposition = event.get("disposition_time")
+            time_key = "record_time" if "record_time" in event else "disposition_time"
+            if time_key == "record_time" and (outcome == "overdue" or not _valid_stamp(event[time_key])):
+                return False
+            expected.add(time_key)
+            disposition = event.get(time_key)
             if (type(disposition) is not str or not disposition or len(disposition) > 32
                     or "\n" in disposition or "\r" in disposition):
                 return False
@@ -627,6 +668,15 @@ def validate_published_critical_value_facts(*, rule_id: str, raw: Any) -> tuple[
         return True, None
     if type(raw) is not dict or any(type(key) is not str for key in raw):
         return False, None
+    if "course_records" in raw:
+        if normalized not in CRITICAL_VALUE_CUSTOMER_RULE_IDS or not _valid_course_records(raw["course_records"]):
+            return False, None
+        base = {k: v for k, v in raw.items() if k != "course_records"}
+        if base == {"failure_kind": "critical_value_course_only"} or validate_published_critical_value_facts(
+            rule_id=normalized, raw=base,
+        )[0]:
+            return True, dict(raw)
+        return False, None
     validator = {"LX0609-06-04-01": _published_052, "LX0609-06-04-02": _published_053}.get(normalized)
     if "report_time_gaps" in raw:
         base = {key: value for key, value in raw.items() if key != "report_time_gaps"}
@@ -660,6 +710,7 @@ def critical_value_customer_fact_status_is_valid(
         return False
     kind = safe_facts.get("verification_kind") or safe_facts.get("failure_kind")
     if kind in {
+        "critical_value_course_only",
         "critical_value_result_detail_missing",
         "critical_value_source_unavailable",
         "critical_value_report_time_missing",

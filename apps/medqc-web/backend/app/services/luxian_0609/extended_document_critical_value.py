@@ -69,6 +69,8 @@ class CriticalValueInput:
     evaluation_horizon_datetime: datetime | None = None
     evaluation_horizon_error: str | None = None
     has_crisis_record: bool = False
+    # 专篇的正式书写时间，独立于治疗实施时间。
+    written_times: Mapping[str, datetime] | None = None
 
 
 @dataclass(frozen=True)
@@ -415,7 +417,7 @@ def _display_facts(
         facts["actual_interval_hours"] = [
             item["interval_hours"]
             for item in event_results
-            if isinstance(item.get("interval_hours"), (int, float))
+            if "record_time" not in item and isinstance(item.get("interval_hours"), (int, float))
         ]
     if additional_facts:
         facts.update(additional_facts)
@@ -678,7 +680,7 @@ def evaluate_critical_value_rules(
                 final_state, reason_code = "not_applicable", "trigger_absent_complete"
         elif critical_marker_conflict:
             final_state, reason_code = "data_gap", "required_field_missing"
-        elif inputs.crisis_error and not (
+        elif inputs.crisis_error and not inputs.written_times and not (
             rule_id == "LX0609-06-04-01"
             and inputs.dispositions
             and not any(item.report_time_error == "authoritative_time_conflict" for item in critical_items)
@@ -733,6 +735,8 @@ def evaluate_critical_value_rules(
             timing_issues: dict[str | None, str] = {}
             results = []
             for event in events:
+                written = inputs.written_times.get(event.event_key) if inputs.written_times and event.event_key else None
+                elapsed = effective_disposition_elapsed_seconds(written, event.report_time)
                 if unmatched_dispositions or event.event_key in conflicting_event_keys:
                     first, interval, outcome = None, None, "association_failed"
                 else:
@@ -740,6 +744,21 @@ def evaluate_critical_value_rules(
                         rule_id=rule_id, event=event,
                         dispositions=dispositions_by_event[event.event_key],
                     )
+                if written and elapsed is not None and outcome != "association_failed":
+                    # 两条规则核对的是书写。有专篇即可核对存在性；晚记录本身不证明首次处置超时。
+                    presence = rule_id == "LX0609-06-04-02"
+                    if presence or elapsed <= 6 * 3600 or outcome not in {"timely", "overdue"}:
+                        written_outcome = "handled" if presence else (
+                            "timely" if elapsed <= 6 * 3600 else "late_disposition_unconfirmed"
+                        )
+                        record = _event_display(
+                            rule_id=rule_id, event=event, disposition_time=None,
+                            outcome=written_outcome,
+                            interval_hours=None if presence else elapsed / 3600,
+                        )
+                        record["record_time"] = written.isoformat(sep=" ")
+                        results.append(record)
+                        continue
                 if outcome in {"extraction_failed", "authoritative_time_missing", "authoritative_time_conflict"}:
                     timing_issues[event.event_key] = outcome
                 if first is not None:

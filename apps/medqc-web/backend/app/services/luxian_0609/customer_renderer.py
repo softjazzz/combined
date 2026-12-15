@@ -2399,6 +2399,7 @@ def _is_lx0609_060401_non_compliant_item(item: Any) -> bool:
 def _filter_confirmed_critical_value_facts(facts: Mapping[str, Any], *, outcome: str = "overdue") -> tuple[dict[str, Any], bool, bool]:
     copied = dict(facts)
     copied.pop("report_time_gaps", None)
+    copied.pop("course_records", None)
     raw_events = copied.get("event_results")
     if not isinstance(raw_events, list):
         return copied, False, False
@@ -4317,6 +4318,22 @@ def _pathology_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status
 
 def _critical_value_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id in {"LX0609-06-04-01", "LX0609-06-04-02"}:
+        records = facts.get("course_records")
+        if records and status != "non_compliant":
+            linked = sum("report_time" in row for row in records)
+            text = f"日常病程已见危急值处理记录 {len(records)} 份，其中 {linked} 份与报告对应。"
+            if len(records) == 1 and records[0].get("record_time"):
+                text += f"记录时间 {records[0]['record_time']}。"
+            if not facts.get("event_results"):
+                return text + "未能逐次对应危急值报告，保留已见记录。"
+            events = facts["event_results"]
+            confirmed = sum(ev.get("event_status") == "compliant" for ev in events)
+            label = "在 6 小时内有记录" if rule_id == "LX0609-06-04-01" else "有对应记录"
+            late = sum(ev.get("outcome") == "late_disposition_unconfirmed" and "record_time" in ev for ev in events)
+            text += f"共核对 {len(events)} 次报告，其中 {confirmed} 次{label}。"
+            if late:
+                text += f"另有 {late} 次仅见超过 6 小时的书写记录，待核实。"
+            return text
         if kind == "critical_value_source_unavailable":
             source_label = {
                 "labtest_item_report": "检验结果明细",
@@ -6164,6 +6181,8 @@ def resolve_luxian_0609_family_data_gap_display(
             missing_sources=["病理检查记录", "病理报告"], missing_fields=[],
             customer_message="本次材料中未见可核对的病理检查记录及报告，无法确认是否有对应病理事件。",
         )
+    elif rid in {"LX0609-06-04-01", "LX0609-06-04-02"} and safe_facts and safe_facts.get("course_records"):
+        out.update(use_controlled_finding_message=True)
     elif rid in {"LX0609-06-04-01", "LX0609-06-04-02"} and not safe_facts and rc in {
         "source_empty", "required_field_missing",
     }:
