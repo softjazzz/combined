@@ -190,14 +190,29 @@ def ordinary_snapshot():
 
 
 async def prepare_task_material_request(request: Request) -> None:
-    """认证后仅为明确登记的PDF任务绑定来源，不改变普通病例默认源。"""
-    if request.method != "POST" or request.url.path != "/api/v1/qc/sichuan/workspace/batch-jobs":
+    """读取认证后需参与来源选择的正文信息，来源配置只从服务端取得。"""
+    if request.method != "POST" or request.url.path not in {
+        "/api/v1/qc/sichuan/workspace/batch-jobs",
+        "/api/v1/qc/sichuan/workspace/remediation-copy",
+    }:
         return
     try:
         payload = await request.json()
     except ValueError:
         return  # 请求体合同仍交由路由校验。
-    refs = payload.get("record_refs") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return
+    if request.url.path in WORKSPACE_REMEDIATION_COPY_PATHS:
+        # 预览会同时传 job_id 和三坐标。latest / previous_valid 必须与单病例结果同源；
+        # 指定历史任务与只传安全引用的请求仍只读取该任务的冻结材料。
+        view = str(payload.get("result_view") or "latest").strip().lower()
+        fields = ("institute_id", "patient_id", "visit_id")
+        if view in {"latest", "previous_valid"} and all(
+            isinstance(payload.get(k), str) and payload[k].strip() for k in fields
+        ):
+            request.state.remediation_result_identity = {k: payload[k].strip() for k in fields}
+        return
+    refs = payload.get("record_refs")
     from .validation_material_source import is_material_copy
     if not isinstance(refs, list) or not any(
         isinstance(ref, dict) and is_material_copy(ref.get("patient_id", ""), ref.get("visit_id", "")) for ref in refs
@@ -244,6 +259,7 @@ def prepare_request(request: Request) -> None:
     if request.method == "POST" and path == "/api/v1/qc/sichuan/workspace/batch-jobs" and getattr(request.state, "registered_pdf_task_source", None):
         request.state.clinical_source = request.state.registered_pdf_task_source
         return
+    result_case = getattr(request.state, "remediation_result_identity", None)
     if (
         (request.method == "GET" and path in WORKSPACE_METADATA_GET_PATHS)
         or (
@@ -257,17 +273,20 @@ def prepare_request(request: Request) -> None:
             raise HTTPException(422, "clinical_source_selection_conflict")
         if (header or query) and (header or query) not in IDS:
             raise HTTPException(422, "unknown_clinical_source")
-        # 仅业务目录、账号历史列表、已保存反馈与只读修改建议开关/冻结快照读取，不以旧库替代停用CDM。
-        request.state.clinical_source = legacy_snapshot()
-        return
+        if not result_case:
+            # 目录、历史任务、建议开关和指定任务的冻结快照均不依赖当前临床库。
+            request.state.clinical_source = legacy_snapshot()
+            return
     job_detail = "/workspace/batch-jobs/" in path
     if job_detail or (not path.startswith(paths) and not is_record_review_current):
         request.state.clinical_source = legacy_snapshot()
         return
     # 停用旧普通病例入口不能让已登记的1026副本/历史展示不可读。
     from .validation_material_source import is_material_copy, material_source_schema
-    identity = {key: request.query_params.get(key) or request.path_params.get(key) or ""
-                for key in ("institute_id", "patient_id", "visit_id")}
+    identity = result_case or {
+        key: request.query_params.get(key) or request.path_params.get(key) or ""
+        for key in ("institute_id", "patient_id", "visit_id")
+    }
     # 最新结果接口的 record_id 明确定义为就诊号，仅在这一条路由归一化。
     record_id = request.path_params.get("record_id")
     if (request.method == "GET" and record_id
@@ -275,7 +294,8 @@ def prepare_request(request: Request) -> None:
         if identity["visit_id"] and identity["visit_id"] != record_id:
             raise HTTPException(422, "clinical_material_identity_unavailable")
         identity["visit_id"] = record_id
-    if request.method == "GET" and is_material_copy(identity["patient_id"], identity["visit_id"]):
+    reads_case = request.method == "GET" or result_case is not None
+    if reads_case and is_material_copy(identity["patient_id"], identity["visit_id"]):
         job_id = request.query_params.get("job_id") if path.startswith("/api/v1/emr/") else None
         if not all(identity.values()):
             raise HTTPException(422, "clinical_material_identity_unavailable")
@@ -292,7 +312,7 @@ def prepare_request(request: Request) -> None:
             # 不能把当前登记副本冒充历史。已保存结果仍可只读显示缺失标记。
         request.state.clinical_source = legacy_snapshot()
         return
-    if fixed_cdm() and request.method=="GET" and identity["institute_id"]=="CUSTOMER_TEST" and not request.query_params.get("job_id"):
+    if fixed_cdm() and reads_case and identity["institute_id"] == "CUSTOMER_TEST" and not request.query_params.get("job_id"):
         try:
             if _registered_local_case(identity):
                 request.state.clinical_source=legacy_snapshot()
@@ -330,7 +350,7 @@ def prepare_request(request: Request) -> None:
                     if path.endswith("/workstation")
                     or path.startswith(cdm_fallback_prefixes)
                     or is_record_review_current
-                    or request.method == "POST"
+                    or (request.method == "POST" and not result_case)
                     else LEGACY_PG
                 )
             request.state.clinical_source = snapshot(settings, header or query or default)

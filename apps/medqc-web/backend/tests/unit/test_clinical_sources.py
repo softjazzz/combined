@@ -116,6 +116,61 @@ def request(path, query="", header=None):
         "headers": [(b"x-clinical-source", header.encode())] if header else []})
 
 
+def _remediation_request(payload, header=None, query=""):
+    req = request("/api/v1/qc/sichuan/workspace/remediation-copy", query, header)
+    req.scope["method"] = "POST"
+    req._body = json.dumps(payload).encode()
+    asyncio.run(sources.prepare_task_material_request(req))
+    sources.prepare_request(req)
+    return req
+
+
+@pytest.mark.parametrize("view", ["latest", "previous_valid"])
+@pytest.mark.parametrize("fixed,header", [(False, "independent_cdm"), (True, None)])
+def test_remediation_uses_same_saved_source_as_record_detail(profile, monkeypatch, fixed, header, view):
+    monkeypatch.setattr(sources, "fixed_cdm", lambda: fixed)
+    monkeypatch.setattr(sources, "configuration", lambda: profile)
+    ids = dict(institute_id="I", patient_id="P", visit_id="V")
+    detail = request("/api/v1/qc/sichuan/workspace/records/V/latest-result",
+                     "institute_id=I&patient_id=P", header)
+    sources.prepare_request(detail)
+    req = _remediation_request(dict(**ids, rule_id=RULES[0], job_id="J1", result_view=view), header)
+    with sources.request_selection(req):
+        assert clinical.current_selection()["id"] == "independent_cdm"
+        assert sources.job_matches({"clinical_source": detail.state.clinical_source}, "P", "V")
+        assert not sources.job_matches({}, "P", "V")
+    assert clinical.current_selection() is None
+
+
+def test_remediation_keeps_history_and_rejects_conflicting_source(profile, monkeypatch):
+    monkeypatch.setattr(sources, "fixed_cdm", lambda: True)
+    profile.cdm.enabled = False
+    monkeypatch.setattr(sources, "configuration", lambda: profile)
+    ids = dict(institute_id="I", patient_id="P", visit_id="V")
+    for kwargs in (dict(**ids, result_view="job"), dict(record_ref="rec_example")):
+        req = _remediation_request(dict(**kwargs, job_id="J1", rule_id=RULES[0]), "independent_cdm")
+        assert req.state.clinical_source == sources.legacy_snapshot()
+    with pytest.raises(HTTPException) as exc:
+        _remediation_request(ids, "independent_cdm", "source_id=legacy_pg")
+    assert exc.value.status_code == 422
+    with pytest.raises(HTTPException) as exc:
+        _remediation_request(ids, "legacy_pg")
+    assert exc.value.status_code == 409
+
+
+def test_remediation_registered_pdf_stays_local_when_ordinary_cdm_is_fixed(monkeypatch):
+    from app.services import validation_material_source
+
+    monkeypatch.setattr(sources, "fixed_cdm", lambda: True)
+    calls = []
+    monkeypatch.setattr(validation_material_source, "material_source_schema",
+                        lambda **kw: calls.append(kw) or "legacy_pg")
+    ids = dict(institute_id="I", patient_id="pdfp_P", visit_id="pdfv_V")
+    req = _remediation_request(ids, "independent_cdm")
+    assert req.state.clinical_source == sources.legacy_snapshot()
+    assert calls == [dict(default_schema="cdm", **ids)]
+
+
 def test_request_default_explicit_and_pdf_business_route(profile, monkeypatch):
     profile.default_source = "independent_cdm"
     monkeypatch.setattr(sources, "configuration", lambda: profile)
