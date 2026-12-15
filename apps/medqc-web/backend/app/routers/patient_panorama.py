@@ -21,6 +21,7 @@ from ..core.security import get_current_user
 from ..database.connection import engine
 from ..database.models.cdm import MedicalRecordFrontpage
 from ..services.clinical_read import clinical_query, clinical_table_sql
+from ..services.mdt_material import access as mdt_access
 from ..services.doctor_case_scope import (
     DEPARTMENT_READONLY_ROLES,
     get_case_access_scope,
@@ -440,6 +441,8 @@ async def get_patient_panorama_skeleton(
         llm_available=llm_client is not None,
         cache=get_patient_panorama_cache(),
     )
+    if mdt_access.enabled() and roles & mdt_access.AUTHOR_ROLES:
+        skeleton["can_prepare_mdt"] = True
     return success_response(
         data=skeleton,
         message="已加载诊疗全景时间轴骨架",

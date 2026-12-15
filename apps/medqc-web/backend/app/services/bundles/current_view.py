@@ -32,7 +32,8 @@ _pending: dict[tuple[str, str, str, str], Future] = {}
 _pending_lock = Lock()
 
 
-def _assemble_current_documents(*, institute_id: str, patient_id: str, visit_id: str) -> dict[str, Any]:
+def _assemble_current_documents(*, institute_id: str, patient_id: str, visit_id: str,
+                                require_case_keys: bool = False) -> dict[str, Any]:
     identity = dict(institute_id=institute_id, patient_id=patient_id, visit_id=visit_id)
     source_schema = material_source_schema(default_schema=assembly._default_source_schema(), **identity)
     limits = assembly._material_limits_for_variants(scenes=(), domains=emr_view._DOMAIN_LOAD_ORDER)
@@ -40,7 +41,9 @@ def _assemble_current_documents(*, institute_id: str, patient_id: str, visit_id:
     for table_name, limit in CURRENT_VIEW_PROJECTION_LIMITS.items():
         # 多取 1 行用于判断是否仍有未展示的医嘱。
         limits[table_name] = max(limits.get(table_name, 0), limit + 1)
-    snapshot = assembly._build_material_snapshot(source_schema=source_schema, table_limits=limits, **identity)
+    snapshot = assembly._build_material_snapshot(
+        source_schema=source_schema, table_limits=limits, require_case_keys=require_case_keys, **identity,
+    )
     ordinary_cdm = source_schema == "cdm" and assembly.clinical_connection.configured()
     if ordinary_cdm and optional_frontpage_unavailable(snapshot.errors_by_table.get("mr")):
         snapshot.errors_by_table.pop("mr")
@@ -115,6 +118,7 @@ def _assemble_current_documents(*, institute_id: str, patient_id: str, visit_id:
 def load_current_documents(
     *, institute_id: str, patient_id: str, visit_id: str,
     include_exam_evidence_coordinates: bool = False,
+    require_case_keys: bool = False,
 ) -> dict[str, Any]:
     identity = (institute_id.strip(), patient_id.strip(), visit_id.strip())
     if not all(identity):
@@ -123,6 +127,15 @@ def load_current_documents(
     if frozen is not None:
         case_material.identity_check(frozen, identity)
         return _copy_document_payload(frozen["documents"], include_exam_evidence_coordinates)
+    # 严格取材必须留在调用方的只读事务内，不能合并到其他查看请求。
+    if require_case_keys:
+        if case_material.context() is None:
+            raise case_material.MaterialSnapshotError("missing_material_read_scope")
+        case_material.identity_check(case_material.context(), identity)
+        payload = _assemble_current_documents(
+            institute_id=identity[0], patient_id=identity[1], visit_id=identity[2], require_case_keys=True,
+        )
+        return _copy_document_payload(payload, include_exam_evidence_coordinates)
     key = (*identity, assembly._cache_binding(patient_id, visit_id))
     with _pending_lock:
         future = _pending.get(key)

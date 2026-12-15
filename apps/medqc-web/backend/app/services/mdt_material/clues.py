@@ -1,0 +1,209 @@
+"""从已裁到同一病例、同一时点的材料生成准备页线索，不读取速读摘要。"""
+
+import re
+from collections import defaultdict
+from datetime import timedelta
+
+from ...schemas.mdt_material import Clue, Gaps, PlanCounts, PreparedCase, SelectedScope
+from ..case_material_snapshot import fingerprint
+from .snapshot import Snapshot, parse_time
+from .sources import SourceSet
+
+_SOURCE_NAMES = {"lab": "检验报告", "exam": "检查报告", "drug_order": "在用长期医嘱"}
+_MENTIONS = {
+    "lab": r"检验|血常规|肌酐|血红蛋白",
+    "exam": r"检查|超声|病理|CT\b|MRI\b",
+    "drug_order": r"用药|服用|停药|医嘱",
+}
+_SUSPECTED = re.compile(r"待排(?:除)?诊断[：:]\s*([^。；;\n]{1,60})")
+_CHANGE = re.compile(r"新发|突发|好转|恶化|加重|较前|新增|转入|转出")
+
+
+def _qc_clues(result: dict | None, snap: Snapshot, gaps: Gaps, clues: list[Clue], warnings: list[str]):
+    # 已保存结果由带病例、来源和回执校验的客户只读入口提供。不要用任务开始时间代替完成时间。
+    finished = parse_time((result or {}).get("completed_at"))
+    if (
+        not result
+        or result.get("state") != "ready"
+        or not finished
+        or not snap.admission_time <= finished < snap.cutoff_time
+    ):
+        warnings.append("未取得截止前可核实的质控结果，不能判断资料是否齐全。")
+        return
+    valid_ids = {key for doc in snap.documents for key in (doc["document_id"], *doc["aliases"])}
+    if not result.get("is_complete"):
+        warnings.append("截止前质控结果不完整，仅列出可核实的项目。")
+    for item in result.get("items") or []:
+        name = str(item.get("rule_name") or item.get("name") or "质控项目")
+        status = item.get("status")
+        refs = {
+            ev.get("source_document_id") or ev.get("document_id")
+            for ev in item.get("evidence_items") or []
+            if isinstance(ev, dict)
+        }
+        if refs and not refs <= valid_ids:
+            warnings.append("部分质控依据不在此次取材范围，已隐藏相关结论。")
+            continue
+        if status in {"data_gap", "uncertain", "needs_review"}:
+            gaps.qc.append(f"{name}（{'资料不足' if status == 'data_gap' else '未能判断'}）")
+        elif status == "non_compliant" and "会诊" in name and refs:
+            clues.append(Clue(source="已保存质控", text=f"{name}存在已确认问题，请核对落实情况。"))
+
+
+def _flag(row: dict) -> str:
+    # 只转述报告中明确给出的异常标志，不猜测本地数字代码或自行推断正常范围。
+    flag = str(row.get("abnormal_indicator") or "").strip()
+    return (
+        flag
+        if flag.upper() in {"H", "L", "HH", "LL", "A", "↑", "↓", "高", "低", "异常", "偏高", "偏低"}
+        else ""
+    )
+
+
+def _lab_groups(rows: list[dict]) -> dict:
+    groups = defaultdict(list)
+    for row in rows:
+        # 单位不同不能串成一条曲线，缺编码时也不与有编码的同名项目混用。
+        key = ("code", row["item_code"]) if row["item_code"] else ("name", row["item_name"])
+        groups[(*key, row["unit"])].append(row)
+    return groups
+
+
+def prepare_case(
+    *, identity: dict, registration: dict, snap: Snapshot, sources: SourceSet, qc_result: dict | None
+) -> PreparedCase:
+    gaps, clues, warnings = Gaps(), [], list(snap.warnings)
+    _qc_clues(qc_result, snap, gaps, clues, warnings)
+    groups = _lab_groups(sources.labs)
+    # 界面只摘选近期线索，完整记录均参与计数和指纹，保留同日多次结果。
+    ranked = sorted(
+        groups.values(),
+        key=lambda rows: (sum(bool(_flag(row)) for row in rows), rows[-1]["available_at"]),
+        reverse=True,
+    )
+    for rows in ranked[:4]:
+        row = rows[-1]
+        values = " → ".join(f"{r['value']} {_flag(r)}".strip() for r in rows[-3:])
+        clues.append(
+            Clue(
+                source="检验报告",
+                text=f"{row['item_name'] or row['item_code']} {values} {row['unit']}".strip(),
+                available_at=row["available_at"],
+            )
+        )
+    for row in sources.exams[-3:]:
+        clues.append(
+            Clue(
+                source="检查报告",
+                text=f"{row['exam_name']} · {row['conclusion']}",
+                available_at=row["available_at"],
+            )
+        )
+    if sources.orders:
+        clues.append(
+            Clue(
+                source="长期医嘱",
+                text=f"截止时点有 {len(sources.orders)} 项在用长期用药医嘱，实际执行情况需另核。",
+            )
+        )
+    for key, status in sources.availability.items():
+        if status == "available":
+            continue
+        label = _SOURCE_NAMES[key]
+        reason = "缺少结构化来源" if status == "missing" else "截止前未见可用记录"
+        gaps.department_checklist.append(f"{label} · {reason}")
+        latest = next(
+            (doc for doc in reversed(snap.documents) if re.search(_MENTIONS[key], doc["content"], re.I)), None
+        )
+        if latest:
+            clues.append(
+                Clue(
+                    source="病程转述",
+                    text=f"{label}相关内容仅见于文书，请核对原文。",
+                    available_at=latest["dt"],
+                )
+            )
+        else:
+            clues.append(Clue(source="病历未见", text=f"未见可核实的{label}。"))
+    if "pathology_exam_report" in sources.missing_tables:
+        warnings.append("病理报告结构化来源不可用。")
+    if "exam_item_report" in sources.missing_tables and sources.exams:
+        warnings.append("常规检查报告来源不可用，当前仅有病理报告。")
+    if not snap.documents:
+        warnings.append("当前范围无可用病历文书，请核对截止时点和数据来源。")
+    recent = snap.cutoff_time - timedelta(hours=72)
+    changes = [d for d in snap.documents if d["dt"] >= recent and _CHANGE.search(d["content"])]
+    if changes:
+        clues.append(
+            Clue(
+                source="近 72 小时",
+                text=f"{len(changes)} 份文书提及变化，需结合原文核对。",
+                available_at=changes[-1]["dt"],
+            )
+        )
+    past_consults = [d for d in snap.documents if d["category"] == "consultation"]
+    if past_consults:
+        clues.append(
+            Clue(
+                source="会诊记录",
+                text=f"可见 {len(past_consults)} 份既往会诊记录，落实情况需核对后续病程和医嘱。",
+                available_at=past_consults[-1]["dt"],
+            )
+        )
+    for diagnosis in dict.fromkeys(v for d in snap.documents for v in _SUSPECTED.findall(d["content"])):
+        clues.append(Clue(source="待排诊断", text=diagnosis))
+    department = str(registration.get("admission_dept_name") or "").strip()
+    anchor_dept = next(
+        (
+            a["department"]
+            for a in snap.anchors
+            if snap.anchor
+            and a["anchor_type"] == snap.anchor["anchor_type"]
+            and a["anchor_record_id"] == snap.anchor["anchor_record_id"]
+        ),
+        "",
+    )
+    defaults = [anchor_dept] if anchor_dept and "会诊" not in anchor_dept else []
+    selected = SelectedScope(mode=snap.mode, cutoff_time=snap.cutoff_time, anchor=snap.anchor)
+    intensive = sum(d["tier"] == "intensive" for d in snap.documents)
+    digest = fingerprint(
+        [
+            identity,
+            sources.binding_key,
+            selected.model_dump(),
+            snap.admission_time,
+            department,
+            snap.documents,
+            sources.availability,
+            sources.missing_tables,
+            sources.labs,
+            sources.exams,
+            sources.orders,
+            gaps.model_dump(),
+            [c.model_dump() for c in clues],
+        ]
+    )
+    return PreparedCase(
+        admission_time=snap.admission_time,
+        discharge_time=snap.discharge_time,
+        department=department,
+        default_mode=snap.default_mode,
+        default_anchor_record_id=snap.default_anchor_record_id,
+        anchors=snap.anchors,
+        selected=selected,
+        source_content_hash=digest,
+        availability=sources.availability,
+        estimated_counts=PlanCounts(
+            intensive_docs=intensive,
+            light_docs=len(snap.documents) - intensive,
+            lab_items=len(groups),
+            lab_rows=len(sources.labs),
+            exam_reports=len(sources.exams),
+            gaps=len(gaps.qc) + len(gaps.department_checklist),
+        ),
+        prefill_reason="未取得可独立核实的会诊申请目的。",
+        default_departments=defaults,
+        clues=clues,
+        gaps=gaps,
+        warnings=list(dict.fromkeys(warnings)),
+    )

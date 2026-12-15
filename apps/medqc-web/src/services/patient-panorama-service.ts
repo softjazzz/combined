@@ -154,6 +154,7 @@ export interface PanoramaAiSummary {
 export interface PanoramaSkeletonData {
   schema_version: string
   case_ref: PanoramaCaseRef
+  can_prepare_mdt?: boolean
   header: PanoramaHeader
   content_hash: string
   summary_status: PanoramaSummaryStatus

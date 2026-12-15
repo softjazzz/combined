@@ -1,0 +1,299 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { MdtPrepareError, prepareMdt, type PreparedCase } from '@/services/mdt-material-service'
+import MdtSetupModal from '../MdtSetupModal.vue'
+import { resetClinicalSourceMode, setClinicalSourceMode } from '@/utils/clinical-source'
+
+vi.mock('@/services/mdt-material-service', () => ({
+  prepareMdt: vi.fn(),
+  MdtPrepareError: class extends Error {
+    constructor(
+      message: string,
+      readonly status: number,
+    ) {
+      super(message)
+    }
+  },
+}))
+
+const prepare = vi.mocked(prepareMdt)
+const caseRef = { institute_id: 'SYN-I01', patient_id: 'SYN-P01', visit_id: 'MDT-S01' }
+const morning = '2026-08-06T09:00:00+08:00'
+const afternoon = '2026-08-06T14:00:00+08:00'
+
+function snapshot(id: 'A' | 'B' = 'B'): PreparedCase {
+  const late = id === 'B'
+  return {
+    admission_time: '2026-08-01T08:00:00+08:00',
+    discharge_time: '2026-08-10T10:00:00+08:00',
+    department: '心血管内科',
+    default_mode: 'replay',
+    default_anchor_record_id: 'B',
+    anchors: [
+      {
+        anchor_type: 'consultation',
+        anchor_record_id: 'A',
+        record_time: morning,
+        department: '肾内科',
+        is_mdt: false,
+      },
+      {
+        anchor_type: 'consultation',
+        anchor_record_id: 'B',
+        record_time: afternoon,
+        department: '多学科会诊',
+        is_mdt: true,
+      },
+    ],
+    selected: {
+      mode: 'replay',
+      cutoff_time: late ? afternoon : morning,
+      anchor: { anchor_type: 'consultation', anchor_record_id: id },
+    },
+    source_content_hash: id,
+    availability: { lab: 'available', exam: late ? 'available' : 'empty', drug_order: 'missing' },
+    estimated_counts: {
+      intensive_docs: late ? 6 : 4,
+      light_docs: 1,
+      lab_items: 1,
+      lab_rows: late ? 3 : 2,
+      exam_reports: late ? 1 : 0,
+      gaps: late ? 2 : 3,
+    },
+    consultation_requests: late
+      ? [{ record_id: 'r1', request_time: '2026-08-06T11:00:00+08:00', purpose: '评估心功能' }]
+      : [],
+    prefill_reason: late ? '' : '未取得可独立核实的会诊申请目的',
+    default_departments: late ? ['心内科', '麻醉科'] : ['肾内科'],
+    clues: late
+      ? [{ source: '检查报告', text: 'LVEF 38%' }]
+      : [{ source: '病程转述', text: '肌酐升高' }],
+    gaps: { qc: ['凝血结果缺失'], department_checklist: late ? [] : ['未见超声报告'] },
+    warnings: ['病程时间缺失'],
+  }
+}
+
+function show() {
+  return mount(MdtSetupModal, {
+    props: { open: true, caseRef },
+    global: {
+      stubs: {
+        AModal: { props: ['open'], template: '<div v-if="open"><slot name="title"/><slot/></div>' },
+        ASelect: { props: ['value'], template: '<div>{{ value.join("、") }}</div>' },
+      },
+    },
+  })
+}
+
+beforeEach(() => {
+  prepare.mockReset().mockResolvedValue(snapshot())
+})
+
+describe('MDT 生成设置', () => {
+  it('页签来源改变后丢弃原来源的在途结果', async () => {
+    const wrapper = show()
+    try {
+      setClinicalSourceMode('legacy_compat', 'legacy_pg')
+      await flushPromises()
+      expect(wrapper.text()).toContain('临床来源已变更')
+      expect(wrapper.text()).not.toMatch(/LVEF|心血管内科|MDT-S01/)
+    } finally {
+      wrapper.unmount()
+      resetClinicalSourceMode()
+    }
+  })
+
+  it('切换同日锚点立即清空旧范围，迟到的下午响应不覆盖上午，保留手写稿并重新确认', async () => {
+    const wrapper = show()
+    await flushPromises()
+    expect(prepare).toHaveBeenCalledWith(caseRef)
+    expect(wrapper.text()).toContain('LVEF 38%')
+    expect(wrapper.text()).toContain('评估心功能')
+    expect(wrapper.text()).toContain('麻醉科')
+    await wrapper.get('textarea').setValue('医生手写问题')
+    await wrapper.get('input[type=checkbox]').setValue(true)
+    const [a, b] = wrapper.findAll('[aria-label="会诊时间轴"] button')
+    prepare.mockResolvedValueOnce(snapshot('A'))
+    await a.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('范围已变，请重新确认')
+    expect(wrapper.get('input[type=checkbox]').element).toHaveProperty('checked', false)
+
+    let release!: (response: PreparedCase) => void
+    prepare.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve
+      }),
+    )
+    await b.trigger('click')
+    expect(wrapper.text()).not.toContain('肌酐升高')
+    expect(wrapper.find('[aria-label="生成计划"]').exists()).toBe(false)
+    prepare.mockResolvedValueOnce(snapshot('A'))
+    await a.trigger('click')
+    release(snapshot())
+    await flushPromises()
+    expect(wrapper.get('textarea').element.value).toBe('医生手写问题')
+    expect(wrapper.text()).toContain('肌酐升高')
+    expect(wrapper.text()).toContain('时段内无记录')
+    expect(wrapper.text()).toContain('缺表')
+    expect(wrapper.text()).toContain('未见超声报告')
+    expect(wrapper.text()).not.toMatch(/评估心功能|LVEF|麻醉科/)
+    expect(wrapper.get('[aria-label="生成计划"]').text()).toContain('4')
+  })
+
+  function action(wrapper: ReturnType<typeof show>, text: string) {
+    const button = wrapper.findAll('button').find((element) => element.text() === text)
+    if (!button) throw new Error('未找到按钮 ' + text)
+    return button
+  }
+
+  it('前调截止时点保留会诊锚点、沿用院区时区，禁止选择锚点之后的时间', async () => {
+    const wrapper = show()
+    await flushPromises()
+    const time = wrapper.get('input[type=datetime-local]')
+    await time.setValue('2026-08-06T14:01')
+    expect(wrapper.text()).toContain('入院时间与所选时点之间')
+    expect(action(wrapper, '应用时间').element.disabled).toBe(true)
+    expect(wrapper.text()).not.toContain('LVEF')
+    await time.setValue('2026-08-06T11:00')
+    await action(wrapper, '应用时间').trigger('click')
+    expect(prepare).toHaveBeenLastCalledWith({
+      ...caseRef,
+      mode: 'replay',
+      anchor_type: 'consultation',
+      anchor_record_id: 'B',
+      cutoff_time: '2026-08-06T11:00:00+08:00',
+    })
+  })
+
+  it('没有默认记录时复盘锁定为出院时刻，切至手动回放清除复盘资料', async () => {
+    const source = snapshot()
+    const discharge = '2026-08-10T10:00:00+08:00'
+    prepare.mockResolvedValueOnce({
+      ...source,
+      default_mode: 'post_discharge',
+      default_anchor_record_id: null,
+      anchors: [],
+      selected: { mode: 'post_discharge', cutoff_time: discharge, anchor: null },
+    })
+    const wrapper = show()
+    await flushPromises()
+    expect(wrapper.text()).toContain('未找到默认会诊时点')
+    expect(wrapper.text()).toContain('出院后复盘材料')
+    expect(wrapper.find('input[type=datetime-local]').exists()).toBe(false)
+    await action(wrapper, '出院回放').trigger('click')
+    expect(wrapper.text()).not.toContain('LVEF')
+    expect(prepare).toHaveBeenCalledTimes(1)
+    await wrapper.get('input[type=datetime-local]').setValue('2026-08-06T09:00')
+    await action(wrapper, '应用时间').trigger('click')
+    expect(prepare).toHaveBeenLastCalledWith({
+      ...caseRef,
+      mode: 'replay',
+      anchor_type: 'manual',
+      anchor_record_id: null,
+      cutoff_time: morning,
+    })
+    await action(wrapper, '出院后复盘').trigger('click')
+    expect(prepare).toHaveBeenLastCalledWith({ ...caseRef, mode: 'post_discharge' })
+  })
+
+  it('实时模式以服务端时间为上限，无需会诊记录', async () => {
+    prepare.mockResolvedValueOnce({
+      ...snapshot(),
+      discharge_time: null,
+      default_mode: 'live',
+      default_anchor_record_id: null,
+      selected: { mode: 'live', cutoff_time: afternoon, anchor: null },
+    })
+    const wrapper = show()
+    await flushPromises()
+    expect(wrapper.text()).toContain('在院实时')
+    expect(wrapper.text()).not.toContain('出院回放')
+    const input = wrapper.get('input[type=datetime-local]')
+    expect(input.attributes('max')).toBe('2026-08-06T14:00:00')
+    await input.setValue('2026-08-06T09:00')
+    await action(wrapper, '应用时间').trigger('click')
+    expect(prepare).toHaveBeenLastCalledWith({ ...caseRef, mode: 'live', cutoff_time: morning })
+  })
+
+  it('申请目的由医生主动加入，最多五个讨论点，空白或编辑后须重新确认，未接入的操作禁用', async () => {
+    const wrapper = show()
+    await flushPromises()
+    const check = wrapper.get<HTMLInputElement>('input[type=checkbox]')
+    expect(check.element.disabled).toBe(true)
+    expect(wrapper.get('textarea').element.value).toBe('')
+    await action(wrapper, '加入讨论点').trigger('click')
+    expect(wrapper.get('textarea').element.value).toBe('评估心功能')
+    await check.setValue(true)
+    await wrapper.get('textarea').setValue('修改后的问题')
+    expect(check.element.checked).toBe(false)
+    const add = action(wrapper, '添加讨论点')
+    for (let index = 1; index < 5; ++index) await add.trigger('click')
+    expect(wrapper.findAll('textarea')).toHaveLength(5)
+    expect(add.element.disabled).toBe(true)
+    expect(check.element.disabled).toBe(true)
+    await wrapper.get('[aria-label="删除讨论点 2"]').trigger('click')
+    expect(add.element.disabled).toBe(false)
+    await wrapper.get('[aria-label="会诊时间轴"] button').trigger('click')
+    expect(wrapper.findAll('textarea').map((row) => row.element.value)).not.toContain(
+      '修改后的问题',
+    )
+    expect(action(wrapper, 'AI 补充建议').element.disabled).toBe(true)
+    expect(action(wrapper, '生成材料').element.disabled).toBe(true)
+    await action(wrapper, '取消').trigger('click')
+    expect(wrapper.emitted('update:open')).toEqual([[false]])
+  })
+
+  it('同就诊号跨院重置问题和规格，关闭后忽略尚未返回的准备结果', async () => {
+    const wrapper = show()
+    await flushPromises()
+    await wrapper.get('textarea').setValue('旧稿')
+    await wrapper.get('select').setValue('brief')
+    const other = { ...caseRef, institute_id: 'SYN-I02' }
+    prepare.mockResolvedValueOnce(snapshot('A'))
+    await wrapper.setProps({ caseRef: other })
+    await flushPromises()
+    expect(prepare).toHaveBeenLastCalledWith(other)
+    expect(wrapper.get('textarea').element.value).toBe('')
+    expect(wrapper.get('select').element.value).toBe('standard')
+    expect(wrapper.text()).not.toContain('LVEF')
+    let release!: (response: PreparedCase) => void
+    prepare.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve
+      }),
+    )
+    await wrapper.setProps({ caseRef })
+    await wrapper.setProps({ open: false })
+    prepare.mockResolvedValueOnce(snapshot('A'))
+    await wrapper.setProps({ open: true })
+    release(snapshot())
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('LVEF')
+  })
+
+  it.each([
+    [403, '无权访问此材料'],
+    [409, '临床来源已变更，请重新进入病历。'],
+  ] as const)(
+    '读取失败不显示旧统计，重试同一范围返回 %i 后清空所有病例信息',
+    async (status, message) => {
+      const wrapper = show()
+      await flushPromises()
+      await wrapper.get('textarea').setValue('旧稿')
+      prepare.mockRejectedValueOnce(new Error('不得展示的底层错误'))
+      await wrapper.get('[aria-label="会诊时间轴"] button').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('读取病例资料失败')
+      expect(wrapper.text()).not.toMatch(/底层错误|LVEF|精读文书/)
+      const failed = prepare.mock.calls[1][0]
+      prepare.mockRejectedValueOnce(new MdtPrepareError(message, status))
+      await action(wrapper, '重试').trigger('click')
+      await flushPromises()
+      expect(prepare).toHaveBeenLastCalledWith(failed)
+      expect(wrapper.text()).toContain(message)
+      expect(wrapper.text()).not.toMatch(/MDT-S01|2026|心血管内科/)
+      expect(wrapper.find('textarea').exists()).toBe(false)
+    },
+  )
+})

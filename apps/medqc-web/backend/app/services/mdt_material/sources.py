@@ -1,0 +1,411 @@
+"""从已授权病例的同一临床源读取登记、报告与医嘱，不使用速读摘要。"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import bindparam, column, inspect, select, table, text
+
+from .. import case_material_snapshot as material
+from .. import primary_material_projection as primary
+from ..bundles import assembly
+from ..clinical_source_contract import KEYS
+from ..validation_material_source import (
+    is_explicitly_invalid_document_status,
+    material_document_sql_filter,
+    material_source_schema,
+)
+from .snapshot import parse_time
+
+
+@dataclass(frozen=True)
+class SourceSet:
+    availability: dict[str, str]
+    labs: list[dict]
+    exams: list[dict]
+    orders: list[dict]
+    binding_key: str
+    missing_tables: tuple[str, ...] = ()
+
+
+_REG = "inpat_registration"
+_LAB = "labtest_item_report"
+_EXAM = "exam_item_report"
+_PATH = "pathology_exam_report"
+_ORDER = "inpat_drug_order"
+_REPORT_TIMES = ("report_time", "report_datetime")
+_REPORT_EDITS = ("review_datetime", "submit_datetime", "last_modified_datetime", "available_at")
+_REPORT_STATUS = ("report_status", "document_status", "documentstatus")
+_REPORT = (*_REPORT_TIMES, *_REPORT_EDITS, *_REPORT_STATUS, "document_id")
+_STOPS = ("stop_datetime", "stop_time", "order_stop_datetime", "end_datetime", "planned_end_datetime")
+_FIELDS = {
+    _REG: ("admission_datetime", "discharge_datetime", "admission_dept_name"),
+    _LAB: (
+        *_REPORT,
+        "test_id",
+        "report_id",
+        "item_id",
+        "item_no",
+        "item_code",
+        "item_name",
+        "item_abbreviation",
+        "result",
+        "unit",
+        "abnormal_indicator",
+        "reference_range",
+        "referencevalue_min",
+        "referencevalue_max",
+    ),
+    _EXAM: (
+        *_REPORT,
+        "exam_id",
+        "exam_name",
+        "exam_item_name",
+        "item_name",
+        "exam_conclusion",
+        "conclusion",
+        "exam_impression",
+        "impression",
+        "diagnosis",
+        "exam_result",
+    ),
+    _PATH: (*_REPORT, "pathology_exam_id", "pathology_id", "specimen_name", "diagnosis"),
+    _ORDER: (
+        "order_id",
+        "prescribed_datetime",
+        "planned_start_datetime",
+        "start_time",
+        *_STOPS,
+        "available_at",
+        "last_modified_datetime",
+        "canceled_datetime",
+        "order_status",
+        "repeat_indicator",
+        "drug_code",
+        "generic_name",
+        "brand_name",
+        "drug_name",
+        "single_dose",
+        "single_dose_unit",
+        "drug_frequency",
+        "drug_apply_method",
+    ),
+}
+
+
+@contextmanager
+def _connection(schema: str):
+    if material.current() is not None:
+        yield None
+        return
+    engine = assembly.resolve_source_engine(schema)
+    with material.source_connection(engine) as conn:
+        # 有捕获上下文时沿用其只读事务，不重开连接。
+        if material.context() is not None:
+            yield conn
+            return
+        conn = conn.execution_options(isolation_level="REPEATABLE READ")
+        with conn.begin():
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            conn.exec_driver_sql("SET LOCAL statement_timeout=10000")
+            yield conn
+
+
+@contextmanager
+def read_scope(identity: tuple[str, str, str]):
+    """复用权威投影的只读事务。未启用投影的来源也用同一连接读取登记、文书和报告。"""
+    with primary.live_context(identity):
+        if material.context() is not None:
+            material.identity_check(material.context(), identity)
+            yield
+            return
+        schema = material_source_schema(
+            default_schema=assembly.default_source_schema(), **dict(zip(KEYS, identity))
+        )
+        with _connection(schema) as conn:
+            state = {
+                "identity": list(identity),
+                "binding": material.source_binding(identity),
+                "schema": schema,
+                "engine": conn.engine,
+                "connection": conn,
+                "columns": {},
+                "tables": {},
+                "queries": {},
+            }
+            with material.recording(state):
+                yield
+
+
+def _check_keys(columns):
+    if not set(KEYS).issubset(columns):
+        raise PermissionError
+
+
+def _read_live(conn, inspector, schema, name, case):
+    # 目录探测区分缺表与查表失败。投影只取时点判断和证据字段，不取患者或医师姓名。
+    if not inspector.has_table(name, schema=schema):
+        return None
+    columns = {col["name"] for col in inspector.get_columns(name, schema=schema)}
+    _check_keys(columns)
+    selected = [key for key in (*KEYS, *_FIELDS[name]) if key in columns]
+    source = table(name, *(column(key) for key in selected), schema=schema)
+    query = select(source).where(*(source.c[key] == bindparam(key) for key in KEYS))
+    extra, params = material_document_sql_filter(
+        source_schema=schema,
+        source_table=name,
+        source_columns=columns,
+        **case,
+    )
+    if extra:
+        query = query.where(text("TRUE" + extra))
+    return conn.execute(query, {**case, **params}).mappings().all()
+
+
+def _read_frozen(schema, name, identity):
+    columns = material.frozen_columns(schema, name)
+    rows = material.frozen_rows(schema, name, identity, limit=None)
+    if not columns and not rows:
+        return None
+    _check_keys(columns)
+    status = material.current().get("automatic_material", {}).get("sources", {}).get(name, {})
+    if status.get("status") == "columns_missing":
+        return None
+    return rows
+
+
+def _read(identity: tuple[str, str, str], names: tuple[str, ...]):
+    try:
+        if not all(isinstance(value, str) and value.strip() for value in identity):
+            raise PermissionError
+        case = dict(zip(KEYS, identity))
+        binding = material.source_binding(identity)
+        context = material.context()
+        if context is not None:
+            material.identity_check(context, identity)
+        schema = material_source_schema(default_schema=assembly.default_source_schema(), **case)
+        if context is not None and schema != context["schema"]:
+            raise PermissionError
+        tables = {}
+        with _connection(schema) as conn:
+            inspector = inspect(conn) if conn is not None else None
+            for name in names:
+                rows = (
+                    _read_frozen(schema, name, identity)
+                    if conn is None
+                    else _read_live(conn, inspector, schema, name, case)
+                )
+                if rows is not None:
+                    material.validate_table_identity(name, KEYS, identity, rows)
+                tables[name] = rows
+        if binding != material.source_binding(identity):
+            raise PermissionError
+        return binding, tables
+    except Exception as exc:
+        original = getattr(exc, "orig", exc)
+        denied = (
+            isinstance(exc, PermissionError)
+            or getattr(original, "pgcode", None) == "42501"
+            or getattr(original, "sqlstate", None) == "42501"
+            or isinstance(exc, HTTPException)
+            and exc.status_code in (401, 403)
+            or isinstance(exc, material.MaterialSnapshotError)
+            and str(exc) in {"material_identity_or_source_mismatch", "material_schema_mismatch"}
+        )
+        if denied:
+            raise HTTPException(403, "无权访问该病例资料") from None
+        raise HTTPException(503, "病例资料读取失败") from None
+
+
+def load_registration(*, institute_id: str, patient_id: str, visit_id: str) -> dict:
+    _, data = _read((institute_id, patient_id, visit_id), (_REG,))
+    rows = data[_REG]
+    if rows is not None and not rows:
+        raise HTTPException(404, "未找到住院登记")
+    if rows is None or len(rows) != 1:
+        raise HTTPException(503, "无法确定住院登记")
+    return {key: rows[0].get(key) for key in (*KEYS, *_FIELDS[_REG])}
+
+
+def _value(row, *fields) -> str:
+    for key in fields:
+        raw = row.get(key)
+        if raw is not None and (value := str(raw).strip()):
+            return value
+    return ""
+
+
+def _report_times(row) -> tuple[datetime, datetime] | None:
+    # 不能用采样、申请、同步时间证明当时已出报告；显式的晚审、晚改也必须考虑。
+    for key in _REPORT_STATUS:
+        status = _value(row, key)
+        if is_explicitly_invalid_document_status(status) or status in {
+            "草稿",
+            "待报告",
+            "待审核",
+            "审核中",
+            "未完成",
+            "未发布",
+            "待发布",
+        }:
+            return None
+    reported = parse_time(_value(row, *_REPORT_TIMES))
+    if reported is None:
+        return None
+    available = reported
+    for key in (*_REPORT_TIMES, *_REPORT_EDITS):
+        if _value(row, key):
+            when = parse_time(row[key])
+            if when is None:
+                return None
+            available = max(available, when)
+    return reported, available
+
+
+def _lab(row) -> dict:
+    ref = _value(row, "reference_range")
+    low, high = _value(row, "referencevalue_min"), _value(row, "referencevalue_max")
+    if not ref and (low or high):
+        ref = f"{low or '—'}-{high or '—'}"
+    return {
+        "record_id": _value(row, "document_id", "report_id", "test_id"),
+        "item_code": _value(row, "item_code"),
+        "item_name": _value(row, "item_name", "item_abbreviation"),
+        "item_id": _value(row, "item_id"),
+        "item_no": _value(row, "item_no"),
+        "value": _value(row, "result"),
+        "unit": _value(row, "unit"),
+        "abnormal_indicator": _value(row, "abnormal_indicator"),
+        "reference_range": ref,
+    }
+
+
+def _exam(name, row) -> dict:
+    if name == _PATH:
+        return {
+            "record_id": _value(row, "pathology_exam_id", "document_id", "pathology_id"),
+            "exam_id": _value(row, "pathology_exam_id"),
+            "pathology_id": _value(row, "pathology_id"),
+            "exam_name": _value(row, "specimen_name") or "病理检查",
+            "conclusion": _value(row, "diagnosis"),
+        }
+    return {
+        "record_id": _value(row, "document_id", "exam_id"),
+        "exam_id": _value(row, "exam_id"),
+        "exam_name": _value(row, "exam_name", "exam_item_name", "item_name"),
+        "conclusion": _value(
+            row, "exam_conclusion", "conclusion", "exam_impression", "impression", "diagnosis", "exam_result"
+        ),
+    }
+
+
+def _reports(name, rows, cutoff):
+    for row in rows:
+        times = _report_times(row)
+        if times is None or times[1] >= cutoff:
+            continue
+        if name == _LAB:
+            item = _lab(row)
+            if not item["value"] or not (item["item_code"] or item["item_name"]):
+                continue
+        else:
+            item = _exam(name, row)
+            if not item["conclusion"]:
+                continue
+        if item["record_id"]:
+            yield {**item, "source_table": name, "report_time": times[0], "available_at": times[1]}
+
+
+def _order(row, cutoff):
+    opened = parse_time(row.get("prescribed_datetime"))
+    if opened is None or opened >= cutoff or _value(row, "repeat_indicator") not in {"1", "长期"}:
+        return None
+    available = opened
+    for key in ("planned_start_datetime", "start_time", "available_at"):
+        if _value(row, key):
+            start = parse_time(row[key])
+            if start is None or start >= cutoff:
+                return None
+            available = max(available, start)
+    endings = set()
+    for key in (*_STOPS, "canceled_datetime"):
+        if _value(row, key):
+            end = parse_time(row[key])
+            if end is None or end < cutoff:
+                return None
+            if key != "planned_end_datetime":
+                endings.add(end)
+    if _value(row, "last_modified_datetime"):
+        changed = parse_time(row["last_modified_datetime"])
+        if changed is None:
+            return None
+        if changed not in endings:
+            if changed >= cutoff:
+                return None
+            available = max(available, changed)
+    # 终态本身没有历史时点。明确的撤销/停止发生在截止之后，不能据其否定当时有效的医嘱。
+    status = _value(row, "order_status")
+    if is_explicitly_invalid_document_status(status) and not _value(row, "canceled_datetime"):
+        return None
+    if status in {"已停", "停止", "已停止", "停嘱", "已停嘱", "已结束"} and not _value(row, *_STOPS):
+        return None
+    drug = _value(row, "generic_name", "brand_name", "drug_name")
+    if not drug or not _value(row, "order_id"):
+        return None
+    return {
+        "record_id": _value(row, "order_id"),
+        "source_table": _ORDER,
+        "available_at": available,
+        "prescribed_datetime": opened,
+        "drug_code": _value(row, "drug_code"),
+        "drug_name": drug,
+        "dose": _value(row, "single_dose"),
+        "unit": _value(row, "single_dose_unit"),
+        "frequency": _value(row, "drug_frequency"),
+        "route": _value(row, "drug_apply_method"),
+    }
+
+
+def _sort_key(row: dict[str, Any]):
+    # 同时点同报告可能有多个项目，稳定顺序保证重新选择锚点时指纹一致。
+    clock = row["prescribed_datetime"] if row["source_table"] == _ORDER else row["report_time"]
+    return clock, row["source_table"], row["record_id"], tuple(row.values())
+
+
+def load_sources(
+    *,
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+    cutoff_time: datetime,
+    admission_time: datetime | None = None,
+) -> SourceSet:
+    if cutoff_time.utcoffset() is None:
+        raise ValueError("截止时间缺少时区")
+    binding, tables = _read((institute_id, patient_id, visit_id), (_LAB, _EXAM, _PATH, _ORDER))
+    labs = sorted(_reports(_LAB, tables[_LAB] or [], cutoff_time), key=_sort_key)
+    exams = sorted(
+        (item for name in (_EXAM, _PATH) for item in _reports(name, tables[name] or [], cutoff_time)),
+        key=_sort_key,
+    )
+    if admission_time is not None:
+        labs = [row for row in labs if row["report_time"] >= admission_time]
+        exams = [row for row in exams if row["report_time"] >= admission_time]
+    latest = {}
+    for row in tables[_ORDER] or []:
+        item = _order(row, cutoff_time)
+        if item is not None:
+            key = ("code", item["drug_code"]) if item["drug_code"] else ("name", item["drug_name"])
+            if key not in latest or _sort_key(item) > _sort_key(latest[key]):
+                latest[key] = item
+    orders = sorted(latest.values(), key=_sort_key)
+    missing = tuple(name for name, rows in tables.items() if rows is None)
+    availability = {
+        key: "available" if rows else "missing" if name in missing else "empty"
+        for key, name, rows in (("lab", _LAB, labs), ("exam", _EXAM, exams), ("drug_order", _ORDER, orders))
+    }
+    return SourceSet(availability, labs, exams, orders, binding, missing)

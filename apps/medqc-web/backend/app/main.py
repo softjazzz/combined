@@ -140,6 +140,7 @@ def create_app() -> FastAPI:
     logger.info("LLM diagnostics at startup: %s", settings.llm_diagnostics())
 
     from .services.clinical_sources import bind_request
+    from .services.mdt_material.access import enabled as mdt_prepare_enabled
     app = FastAPI(
         title="医疗质控系统API",
         description="模块化后端应用（重构入口）",
@@ -376,6 +377,9 @@ def create_app() -> FastAPI:
     app.include_router(clinical_completeness_router.router)
     # 患者全病程 30 秒诊疗全景时间轴
     app.include_router(patient_panorama_router.router)
+    if mdt_prepare_enabled():
+        from .routers import mdt_materials
+        app.include_router(mdt_materials.router)
     # 事前自动模拟入组
     app.include_router(pre_grouping_router.router)
     # 医保付费监测

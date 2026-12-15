@@ -462,7 +462,8 @@ def _normalize_source_document(
         "projection_notice": _safe_text(raw_doc.get("projection_notice")),
         "source": "bundle",
     }
-    for key in (*_MATERIAL_DISPLAY_FIELDS, "daily_material", "daily_material_scope", "primary_material", "primary_material_scope"):
+    for key in (*_MATERIAL_DISPLAY_FIELDS, "daily_material", "daily_material_scope", "primary_material", "primary_material_scope",
+                "last_modified_time", "modified_time"):
         if key in raw_doc:
             normalized[key] = raw_doc[key]
     if include_exam_evidence_coordinates and raw_doc.get("exam_evidence_coordinates"):

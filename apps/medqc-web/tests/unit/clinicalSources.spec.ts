@@ -12,7 +12,7 @@ vi.mock('@/services/apiService', () => ({ ApiService: { getRaw: mocks.getRaw } }
 vi.mock('@/api/clinicalSources', () => ({ clinicalSourcesApi: mocks }))
 import ClinicalSourceSettingsPanel from '@/views/workstation-v4/components/system-config/ClinicalSourceSettingsPanel.vue'
 import { usePatientRecords } from '@/views/workstation-v4/composables/usePatientRecords'
-import { clinicalSourceForRequest } from '@/utils/clinical-source'
+import { clinicalSourceForRequest, resetClinicalSourceMode, setClinicalSourceMode } from '@/utils/clinical-source'
 
 const settings = () => ({
   version: 0,
@@ -51,6 +51,22 @@ beforeEach(() => {
 })
 
 describe('固定东华普通来源与材料页面隔离', () => {
+  it('仅 MDT 准备的 GET 透传普通病例来源，不影响历史材料和后续操作', () => {
+    const path = '/api/v1/mdt-materials/prepare'
+    expect(clinicalSourceForRequest(path)).toBe('independent_cdm')
+    expect(clinicalSourceForRequest(path, 'POST')).toBeUndefined()
+    expect(clinicalSourceForRequest(path + '/other')).toBeUndefined()
+    expect(clinicalSourceForRequest(path + '?job_id=1')).toBeUndefined()
+    try {
+      setClinicalSourceMode('legacy_compat', 'legacy_pg')
+      expect(clinicalSourceForRequest(path)).toBe('legacy_pg')
+      window.history.replaceState({}, '', '/workstation-v5/records/running?source_id=independent_cdm')
+      expect(clinicalSourceForRequest(path)).toBe('independent_cdm')
+    } finally {
+      resetClinicalSourceMode()
+    }
+  })
+
   it('旧选择不能切回原源，普通列表保留东华身份', async () => {
     const records = usePatientRecords('inpatient')
     await records.fetchData()

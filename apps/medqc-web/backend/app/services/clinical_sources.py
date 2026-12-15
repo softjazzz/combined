@@ -221,6 +221,19 @@ async def prepare_task_material_request(request: Request) -> None:
 
 
 def prepare_request(request: Request) -> None:
+    from .mdt_material.access import enabled, is_prepare
+
+    mdt_prepare = is_prepare(request)
+    if mdt_prepare:
+        if not enabled():
+            raise HTTPException(404, "未开放 MDT 材料准备")
+        # 来源选择和病例授权必须看到同一份身份，禁止多值、空白及历史任务回退。
+        query = request.query_params
+        if (any(len(query.getlist(key)) != 1 for key in query)
+                or any(not query.get(key) or query[key] != query[key].strip()
+                       for key in ("institute_id", "patient_id", "visit_id"))
+                or any(key in query for key in ("job_id", "source_view", "fallback_to_current"))):
+            raise HTTPException(422, "请提供唯一完整的病例三键及取材范围")
     cdm_fallback_prefixes = (
         "/api/v1/workstation",
         "/api/v1/frontpage-qc",
@@ -261,7 +274,7 @@ def prepare_request(request: Request) -> None:
         request.state.clinical_source = legacy_snapshot()
         return
     job_detail = "/workspace/batch-jobs/" in path
-    if job_detail or (not path.startswith(paths) and not is_record_review_current):
+    if job_detail or (not path.startswith(paths) and not is_record_review_current and not mdt_prepare):
         request.state.clinical_source = legacy_snapshot()
         return
     # 停用旧普通病例入口不能让已登记的1026副本/历史展示不可读。
@@ -328,6 +341,7 @@ def prepare_request(request: Request) -> None:
                 default = (
                     settings.default_source
                     if path.endswith("/workstation")
+                    or mdt_prepare
                     or path.startswith(cdm_fallback_prefixes)
                     or is_record_review_current
                     or request.method == "POST"

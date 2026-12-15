@@ -1,6 +1,6 @@
 # MDT 讨论材料第一期实施计划
 
-> 供执行者使用。按 writing-plans 约定，实施时采用 superpowers:executing-plans 或 superpowers:subagent-driven-development，逐项核对复选框。本文是设计复核与实施建议，未启动产品开发。
+> 供执行者使用。按 writing-plans 约定，实施时采用 superpowers:executing-plans 或 superpowers:subagent-driven-development，逐项核对复选框。阶段 0、1 离线进展见下文，正式上线条件尚未满足。
 >
 > 2026-12-15 · 开发分支 `codex/mdt-material-v1` · 基线 `c764eeb719b65f80e36442c25abad779ef410cd7`
 
@@ -94,19 +94,21 @@
 
 ### 任务 1　病例授权、时间边界、零模型准备接口
 
-- [ ] 在 `T/test_mdt_prepare.py` 建立同就诊号跨院、同院跨人、无权科室、被撤权、回放前调、手动时间、无锚点和缺时间样例。先跑 `python -m pytest -q tests/unit/test_mdt_prepare.py`，预期路由不存在。断言 `visible_ids(replay).isdisjoint({anchor, same_session, future})`，且实时模式保留时点前普通会诊。
-- [ ] 新增 `B/routers/mdt_materials.py`、`B/schemas/mdt_material.py`、`M/access.py`、`M/snapshot.py`，在 `B/main.py` 注册。复用速读三键及医生科室范围校验，先授权再按同一绑定装载。定义 `prepare_case(actor: Actor, request: PrepareRequest) -> PreparedCase`、`build_snapshot(case: AuthorizedCase, scope: TimeScope) -> Snapshot`。GET `/api/v1/mdt-materials/prepare` 明确传三键，可传 mode、cutoff_time、anchor_type、anchor_record_id。返回候选元数据、选中范围、可用性、线索、预计数量和源指纹，不回传锚点意见。
-- [ ] 校验服务时钟、院区时区、入出院边界和锚点归属。默认优先最新多学科记录，再取末次普通会诊，时间轴还列术前和疑难讨论，可手动选。按 `available_at < cutoff_time` 取材。回放排除锚点本身及 `[anchor_time−24h, anchor_time)` 会诊，手动以所选时点作锚点；前调不移动原锚点。不可确定记录时间或申请与意见混写时，不猜测、不预填，显示原因。独立处理同日病程转述泄露。
-- [ ] 归一化后剔除晚补段、全文去重并保留来源别名，按单位区分 PCT。快照仅含当时可见的文书、登记字段、结构化行及有证据支持的获授权质控信息。无法证明历史可见的终末诊断、质控结论或全程速读摘要不参与。按源绑定、病例、时点及各类内容生成快照指纹。取证只展示相同时点证据，避免点击链接看到被排除文本。
-- [ ] 复跑上例以及 `python -m pytest -q tests/unit/test_patient_panorama_api.py tests/unit/test_patient_panorama_service.py`，确认准备接口调用模型 0 次，原速读仍通过。提交「按病例授权和回放时点准备 MDT 材料」。
+> 2026-12-15　任务 1、2 已交付[离线实现与验证记录](../mdt-v1/README.md)，默认关闭。盲评及现场核验仍待验收。勾选表示已验证离线行为。实际函数按现有服务拆分，设置页只列资料来源通用缺口，科室专用清单、逐句取证和第 9 节成稿留待后续。
+
+- [x] 在 `T/test_mdt_prepare.py` 建立同就诊号跨院、同院跨人、无权科室、被撤权、回放前调、手动时间、无锚点和缺时间样例。先跑 `python -m pytest -q tests/unit/test_mdt_prepare.py`，预期路由不存在。断言 `visible_ids(replay).isdisjoint({anchor, same_session, future})`，且实时模式保留时点前普通会诊。
+- [x] 新增 `B/routers/mdt_materials.py`、`B/schemas/mdt_material.py`、`M/access.py`、`M/snapshot.py`，在 `B/main.py` 注册。复用速读三键及医生科室范围校验，先授权再按同一绑定装载。定义 `prepare_case(actor: Actor, request: PrepareRequest) -> PreparedCase`、`build_snapshot(case: AuthorizedCase, scope: TimeScope) -> Snapshot`。GET `/api/v1/mdt-materials/prepare` 明确传三键，可传 mode、cutoff_time、anchor_type、anchor_record_id。返回候选元数据、选中范围、可用性、线索、预计数量和源指纹，不回传锚点意见。
+- [x] 校验服务时钟、院区时区、入出院边界和锚点归属。默认优先最新多学科记录，再取末次普通会诊，时间轴还列术前和疑难讨论，可手动选。按 `available_at < cutoff_time` 取材。回放排除锚点本身及 `[anchor_time−24h, anchor_time)` 会诊，手动以所选时点作锚点；前调不移动原锚点。不可确定记录时间或申请与意见混写时，不猜测、不预填，显示原因。独立处理同日病程转述泄露。
+- [x] 归一化后剔除晚补段、全文去重并保留来源别名，按单位区分 PCT。快照仅含当时可见的文书、登记字段、结构化行及有证据支持的获授权质控信息。无法证明历史可见的终末诊断、质控结论或全程速读摘要不参与。按源绑定、病例、时点及各类内容生成快照指纹。取证只展示相同时点证据，避免点击链接看到被排除文本。
+- [x] 复跑上例以及 `python -m pytest -q tests/unit/test_patient_panorama_api.py tests/unit/test_patient_panorama_service.py`，确认准备接口调用模型 0 次，原速读仍通过。提交「按病例授权和回放时点准备 MDT 材料」。
 
 ### 任务 2　结构化取材、降级、设置弹窗
 
-- [ ] 新增 `T/test_mdt_sources.py` 和 `W/components/__tests__/MdtSetupModal.spec.ts`。先跑 `python -m pytest -q tests/unit/test_mdt_sources.py` 和 `npm run test:unit -- src/views/workstation-v4/components/__tests__/MdtSetupModal.spec.ts`。断言 15 个异常指标和正常基线均保留、跨年同日不同单位不合并、截止后撤销的医嘱仍按当时状态判断、旧锚点慢响应不能覆盖新选择。预期模块缺失。
-- [ ] 新增 `M/sources.py`、`M/clues.py`。实现 `load_sources(case: AuthorizedCase, scope: TimeScope) -> SourceSet` 与 `build_clues(snapshot: Snapshot) -> list[Clue]`。检验按 item_code 优先、名称兜底，保留单位、完整时间、同日多次、报告参考范围和异常标志。检查和病理保留完整结论及原始 ID。在用长期医嘱不设开立天数上限，同药保留最近有效记录。区分缺表、空结果、访问失败、禁止访问；越权拒绝，技术失败不伪装为资料缺失。
+- [x] 新增 `T/test_mdt_sources.py` 和 `W/components/__tests__/MdtSetupModal.spec.ts`。先跑 `python -m pytest -q tests/unit/test_mdt_sources.py` 和 `npm run test:unit -- src/views/workstation-v4/components/__tests__/MdtSetupModal.spec.ts`。断言 15 个异常指标和正常基线均保留、跨年同日不同单位不合并、截止后撤销的医嘱仍按当时状态判断、旧锚点慢响应不能覆盖新选择。预期模块缺失。
+- [x] 新增 `M/sources.py`、`M/clues.py`。实现 `load_sources(case: AuthorizedCase, scope: TimeScope) -> SourceSet` 与 `build_clues(snapshot: Snapshot) -> list[Clue]`。检验按 item_code 优先、名称兜底，保留单位、完整时间、同日多次、报告参考范围和异常标志。检查和病理保留完整结论及原始 ID。在用长期医嘱不设开立天数上限，同药保留最近有效记录。区分缺表、空结果、访问失败、禁止访问；越权拒绝，技术失败不伪装为资料缺失。
 - [ ] 缺结构化资料时标「病程转述」，第 9 节区分质控资料缺口、科室清单未见项并说明来源缺失。没有证据写「病历未见」。显示待排诊断、会诊落实程度、近 72 小时变化及异常线索，缺证据不推断已落实。请会诊记录只作可靠候选。
-- [ ] 新增 `src/services/mdt-material-service.ts`、`W/components/MdtSetupModal.vue`、`W/styles/mdt-material.css`，改 `W/components/PatientPanoramaPanel.vue`。前端 `prepareMdt(input: PrepareRequest): Promise<PreparedCase>` 复用三键和超时配置。使用 mq-modal、MqIcon、主题组件，支持 1–5 条讨论点、科室、篇幅、场景。补建议采纳交互在任务 4 接通，生成在任务 5 接通，开发中未完成操作不开放。
-- [ ] 复跑以上测试及 `npm run test:unit -- src/views/workstation-v4/components/__tests__/PatientPanoramaPanel.spec.ts`。从详情、抽屉和质控对比三个宿主验证空摘要可进入，切病例不串状态。提交「补齐 MDT 结构化取材和回放设置」。
+- [x] 新增 `src/services/mdt-material-service.ts`、`W/components/MdtSetupModal.vue`、`W/styles/mdt-material.css`，改 `W/components/PatientPanoramaPanel.vue`。前端 `prepareMdt(input: PrepareRequest): Promise<PreparedCase>` 复用三键和超时配置。使用 mq-modal、MqIcon、主题组件，支持 1–5 条讨论点、科室、篇幅、场景。补建议采纳交互在任务 4 接通，生成在任务 5 接通，开发中未完成操作不开放。
+- [x] 复跑以上测试及 `npm run test:unit -- src/views/workstation-v4/components/__tests__/PatientPanoramaPanel.spec.ts`。从详情、抽屉和质控对比三个宿主验证空摘要可进入，切病例不串状态。提交「补齐 MDT 结构化取材和回放设置」。
 
 ### 任务 3　版本、任务持久化和隔离队列
 

@@ -1,0 +1,257 @@
+:global(.mdt-setup-modal .ant-modal-header) {
+  background: transparent;
+}
+
+.mdt-heading,
+.mdt-row,
+.mdt-notice,
+.mdt-time,
+.mdt-confirm,
+.mdt-sources {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mdt-heading {
+  flex-wrap: nowrap;
+  gap: 14px;
+  padding-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+
+.mdt-heading .mq-card__desc {
+  font-weight: 400;
+}
+
+.mdt-square {
+  flex: none;
+  width: 38px;
+  padding: 0;
+  margin-left: auto;
+}
+
+.mdt-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.57fr) minmax(0, 1fr);
+  gap: 24px;
+  max-height: max(180px, calc(100dvh - 275px));
+  margin: 0 -6px;
+  padding: 4px 6px;
+  overflow: auto;
+  color: var(--mq-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.mdt-body > .mdt-notice {
+  grid-column: 1 / -1;
+}
+
+.mdt-notice {
+  justify-content: space-between;
+  padding: 14px 16px;
+}
+
+.mdt-notice > div {
+  flex: 1 1 220px;
+}
+
+.mdt-body p,
+.mdt-body h3,
+.mdt-footer p {
+  margin: 0;
+}
+
+.mdt-body h3 {
+  font-size: var(--mq-font-16);
+  font-weight: 600;
+}
+
+.mdt-body small {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+  font-weight: 400;
+}
+
+.mdt-row {
+  justify-content: space-between;
+}
+
+.mdt-form,
+.mdt-clues,
+.mdt-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  align-content: start;
+}
+
+.mdt-block {
+  gap: 10px;
+}
+
+.mdt-body .mq-segmented__item {
+  min-height: 36px;
+}
+
+.mdt-timeline {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  max-height: 235px;
+  overflow: auto;
+  padding: 4px;
+  margin: -4px;
+}
+
+.mdt-timeline button {
+  display: grid;
+  align-content: center;
+  gap: 4px;
+  padding: 12px;
+  text-align: left;
+  border: 1px solid var(--mq-border);
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+  cursor: pointer;
+}
+
+.mdt-timeline button:hover {
+  border-color: var(--mq-brand-600);
+}
+
+.mdt-timeline button[aria-pressed='true'] {
+  background: var(--mq-brand-50);
+  border-color: var(--mq-brand-600);
+  color: var(--mq-brand-700);
+}
+
+.mdt-body :focus-visible {
+  outline: 2px solid var(--mq-brand-600);
+  outline-offset: 2px;
+}
+
+.mdt-time {
+  align-items: end;
+}
+
+.mdt-time label {
+  flex: 1 1 220px;
+}
+
+.mdt-question {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.mdt-question .mq-mono,
+.mdt-clue small {
+  color: var(--mq-brand-700);
+}
+
+.mdt-question textarea {
+  display: block;
+  min-height: 60px;
+}
+
+.mdt-warning {
+  color: var(--mq-warning-text);
+  font-size: var(--mq-font-13);
+}
+
+.mdt-confirm {
+  min-height: 36px;
+  cursor: pointer;
+  font-size: var(--mq-font-13);
+}
+
+.mdt-confirm input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--mq-brand-600);
+}
+
+.mdt-form :deep(.ant-select-selector) {
+  min-height: 38px;
+}
+
+.mdt-options,
+.mdt-counts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mdt-clues {
+  align-self: start;
+  padding: 18px 20px;
+  gap: 16px;
+  font-size: var(--mq-font-13);
+}
+
+.mdt-clue {
+  line-height: 1.7;
+}
+
+.mdt-clue + .mdt-clue {
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px solid var(--mq-border);
+}
+
+.mdt-counts {
+  padding: 14px 16px;
+}
+
+.mdt-counts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.mdt-counts b {
+  font-size: var(--mq-font-20);
+  font-variant-numeric: tabular-nums;
+}
+
+.mdt-footer {
+  padding-top: 16px;
+  text-align: center;
+}
+
+.mdt-footer .mdt-row {
+  margin-top: 10px;
+  gap: 16px;
+}
+
+.mdt-footer button {
+  flex: 1;
+}
+
+@media (max-width: 1180px) {
+  .mdt-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .mdt-options,
+  .mdt-counts,
+  .mdt-timeline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mdt-timeline button {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .mdt-counts {
+    gap: 6px;
+  }
+}

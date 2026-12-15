@@ -34,10 +34,14 @@ const ORDINARY_CLINICAL_API_RE =
 const FALLBACK_AWARE_CLINICAL_API_RE =
   /^\/api\/v1\/(?:workstation|frontpage-qc|quality-reports|core-system-reports|custom-qc\/workspace)(?:\/|\?|$)/u
 
+export const MDT_PREPARE_PATH = '/api/v1/mdt-materials/prepare'
+
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */
 export function clinicalSourceForRequest(url?: string, method = 'GET'): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
-  const isOrdinaryClinicalPath = ORDINARY_CLINICAL_API_RE.test(url)
+  const isOrdinaryClinicalPath =
+    ORDINARY_CLINICAL_API_RE.test(url) ||
+    (method.toUpperCase() === 'GET' && url.split('?')[0] === MDT_PREPARE_PATH)
   const isFallbackAwareClinicalPath = FALLBACK_AWARE_CLINICAL_API_RE.test(url)
   if (!isOrdinaryClinicalPath && !isFallbackAwareClinicalPath) return undefined
   const request = new URL(url, window.location.origin)
