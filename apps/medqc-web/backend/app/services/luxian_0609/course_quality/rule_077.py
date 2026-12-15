@@ -177,6 +177,59 @@ def _first_course_row_diagnosis(
     return (match.group(1).strip(),) if match else ()
 
 
+def _resolve_diagnosis_group(
+    rows: list[tuple[str, Mapping[str, Any]]],
+    *,
+    first_course_pairs: tuple[tuple[str, Mapping[str, Any]], ...] = (),
+) -> tuple[str, tuple[str, ...]] | None:
+    """从同一 document_id 下的初步诊断行解析唯一第一诊断，不按行序猜测。"""
+    if not rows:
+        return None
+    main_rows = [
+        (ref, row) for ref, row in rows
+        if clean_text(row.get("diagnosis_main")) in {"是", "1", "true", "True"}
+    ]
+    ordered_rows = []
+    for ref, row in rows:
+        order = clean_text(row.get("diagnosis_no"))
+        if order.isdigit():
+            ordered_rows.append((int(order), ref, row))
+    selected = rows
+    if main_rows:
+        selected = main_rows
+    elif ordered_rows:
+        first_order = min(order for order, _ref, _row in ordered_rows)
+        selected = [
+            (ref, row) for order, ref, row in ordered_rows if order == first_order
+        ]
+    candidates: list[tuple[str, tuple[str, ...]]] = []
+    for _reference, row in selected:
+        if clean_text(row.get("diagnosis_type")) != "初步诊断":
+            continue
+        items = _diagnosis_items(
+            row.get("diagnosis_name") or row.get("diagnosis")
+        )
+        if items:
+            candidates.append((items[0], items))
+    if not candidates:
+        return None
+    first_values = {first for first, _items in candidates}
+    if len(first_values) > 1 and first_course_pairs:
+        body_candidates = [
+            _first_course_row_diagnosis(row, allow_basis=True)
+            for _ref, row in first_course_pairs
+        ]
+        body_first = {items[0] for items in body_candidates if items}
+        if len(body_first) == 1 and body_first <= first_values:
+            first_values = body_first
+    if len(first_values) != 1:
+        return None
+    full_items = tuple(
+        dict.fromkeys(item for _first, items in candidates for item in items)
+    )
+    return next(iter(first_values)), full_items
+
+
 def _first_diagnosis_evidence(
     first_course_pairs: tuple[tuple[str, Mapping[str, Any]], ...],
     diagnosis_pairs: tuple[tuple[str, Mapping[str, Any]], ...],
@@ -205,16 +258,18 @@ def _first_diagnosis_evidence(
     )
     structured_refs = tuple(reference for reference, _row in diagnosis_pairs)
     bound_rows: list[tuple[str, Mapping[str, Any]]] = []
-    unbound_rows = False
+    orphan_groups: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    missing_doc_id = False
     for reference, row in diagnosis_pairs:
         row_document_id = clean_text(row.get("document_id"))
         if not row_document_id:
-            unbound_rows = True
+            missing_doc_id = True
         elif row_document_id in course_document_ids:
             bound_rows.append((reference, row))
         else:
-            unbound_rows = True
-    if diagnosis_pairs and (unbound_rows or not bound_rows):
+            orphan_groups.setdefault(row_document_id, []).append((reference, row))
+
+    if diagnosis_pairs and (missing_doc_id or not bound_rows):
         return _FirstDiagnosisEvidence(
             "unknown",
             "",
@@ -224,50 +279,10 @@ def _first_diagnosis_evidence(
         )
 
     if bound_rows:
-        # 主诊断标志或显式序号优先；其余非首项不构成第一诊断冲突。
-        main_rows = [
-            (ref, row) for ref, row in bound_rows
-            if clean_text(row.get("diagnosis_main")) in {"是", "1", "true", "True"}
-        ]
-        ordered_rows = []
-        for ref, row in bound_rows:
-            order = clean_text(row.get("diagnosis_no"))
-            if order.isdigit():
-                ordered_rows.append((int(order), ref, row))
-        if main_rows:
-            bound_rows = main_rows
-        elif ordered_rows:
-            first_order = min(order for order, _ref, _row in ordered_rows)
-            bound_rows = [
-                (ref, row) for order, ref, row in ordered_rows if order == first_order
-            ]
-        candidates: list[tuple[str, tuple[str, ...]]] = []
-        for _reference, row in bound_rows:
-            if clean_text(row.get("diagnosis_type")) != "初步诊断":
-                continue
-            items = _diagnosis_items(
-                row.get("diagnosis_name") or row.get("diagnosis")
-            )
-            if items:
-                candidates.append((items[0], items))
-        if not candidates:
-            return _FirstDiagnosisEvidence(
-                "unknown",
-                "",
-                "",
-                tuple(dict.fromkeys((*course_refs, *structured_refs))),
-                "diagnosis_field_missing",
-            )
-        first_values = {first for first, _items in candidates}
-        if len(first_values) > 1:
-            body_candidates = [
-                _first_course_row_diagnosis(row, allow_basis=True)
-                for _ref, row in first_course_pairs
-            ]
-            body_first = {items[0] for items in body_candidates if items}
-            if len(body_first) == 1 and body_first <= first_values:
-                first_values = body_first
-        if len(first_values) != 1:
+        bound_resolved = _resolve_diagnosis_group(
+            bound_rows, first_course_pairs=first_course_pairs
+        )
+        if bound_resolved is None:
             return _FirstDiagnosisEvidence(
                 "unknown",
                 "",
@@ -275,14 +290,30 @@ def _first_diagnosis_evidence(
                 tuple(dict.fromkeys((*course_refs, *structured_refs))),
                 "diagnosis_binding_conflict",
             )
-        full_items = tuple(
-            dict.fromkeys(item for _first, items in candidates for item in items)
-        )
+        first_value, full_items = bound_resolved
+        if orphan_groups:
+            # 历史/草稿 document_id 残留行必须全部唯一解析到同一第一诊断，
+            # 否则视为存在真实绑定冲突，严格 fail-closed。
+            bound_norm = first_value.rstrip(" ,，;；、。.")
+            for orphan_rows in orphan_groups.values():
+                orphan_resolved = _resolve_diagnosis_group(orphan_rows)
+                if (
+                    orphan_resolved is None
+                    or orphan_resolved[0].rstrip(" ,，;；、。.") != bound_norm
+                ):
+                    return _FirstDiagnosisEvidence(
+                        "unknown",
+                        "",
+                        "",
+                        tuple(dict.fromkeys((*course_refs, *structured_refs))),
+                        "diagnosis_binding_conflict",
+                    )
+        bound_refs = tuple(reference for reference, _row in bound_rows)
         return _FirstDiagnosisEvidence(
             "available",
-            next(iter(first_values))[:200],
+            first_value[:200],
             "；".join(full_items)[:_MAX_DIAGNOSIS_CHARS],
-            tuple(dict.fromkeys((*course_refs, *structured_refs))),
+            tuple(dict.fromkeys((*course_refs, *bound_refs))),
         )
 
     candidates = [
