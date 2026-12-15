@@ -927,10 +927,13 @@ def build_documents_tree(documents: list[dict[str, Any]]) -> list[dict[str, Any]
     return tree
 
 
+_DAILY_GENERIC_TITLE = re.compile(r"(?:日常病程(?:记录)?|记录|daily_course_record)([（(][^()（）\r\n]+[）)])?")
 _DAILY_ROUND_HEADING = re.compile(
     r"^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?"
     r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?"
-    r"(主任医师|副主任医师|上级医师|主治医师|住院医师|普通)?查房(?:内容|记录)\s*(?:[:：]|\n|$)"
+    r"(?:记录\s*[\r\n]+\s*)?(?:[:：]\s*)?"
+    r"(?:(主任医师|副主任医师|上级医师|主治医师|住院医师|普通)?查房(?:内容|记录)\s*(?:[:：]|\n|$)"
+    r"|(?:患者)?今日查房(?=[，,：:]|患者|发现|见))"
 )
 
 
@@ -946,10 +949,10 @@ def _normalize_source_document_summary(
     source_document_id = _safe_text(raw_doc.get("source_document_id") or doc_id)
     title = _friendly_doc_label(doc_type, _safe_text(raw_doc.get("document_title")))
     # 摘要不下发正文。仅用篇首栏目生成目录展示名，不回写源题名、文书类型或质控材料。
-    if doc_type == "daily_course_record" and title in {"日常病程记录", "日常病程", "daily_course_record"}:
+    if doc_type == "daily_course_record" and (generic := _DAILY_GENERIC_TITLE.fullmatch(title)):
         heading = _DAILY_ROUND_HEADING.match(str(raw_doc.get("content") or raw_doc.get("record_content") or ""))
         if heading:
-            title = (heading[1] or "普通") + "查房记录"
+            title = (heading[1] or "普通") + "查房记录" + (generic[1] or "")
     sort_time = _safe_text(raw_doc.get("display_time") or raw_doc.get("record_time"))
     submit_time = _safe_text(raw_doc.get("submit_time") or raw_doc.get("submit_datetime"))
     sort_time = sort_time or submit_time

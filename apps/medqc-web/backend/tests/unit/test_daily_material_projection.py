@@ -529,6 +529,13 @@ def test_bundle_owner_keeps_pdf_material_snapshot_when_daily_enabled(monkeypatch
     ("日常病程记录", "明日请上级医师查房。", "日常病程记录"),
     ("日常病程记录", "病程摘要\n查房内容：观察。", "日常病程记录"),
     ("危急值处理记录", "查房内容：观察。", "危急值处理记录"),
+    ("日常病程记录（危急值）", "查房内容：今日复查。", "普通查房记录（危急值）"),
+    ("日常病程记录(抗生素)", "查房内容：今日复查。", "普通查房记录(抗生素)"),
+    ("记录", "记录\n今日查房，患者稳定。", "普通查房记录"),
+    ("记录", "记录\n今日查房患者稳定。", "普通查房记录"),
+    ("日常病程记录", ":患者今日查房发现变化。", "普通查房记录"),
+    ("日常病程记录", "今日查房计划待定。", "日常病程记录"),
+    ("日常病程记录", "昨日记录提及今日查房，待复查。", "日常病程记录"),
 ])
 def test_directory_round_heading_only_changes_summary(title, content, expected):
     from app.services.bundles.emr_view import summarize_frozen_documents

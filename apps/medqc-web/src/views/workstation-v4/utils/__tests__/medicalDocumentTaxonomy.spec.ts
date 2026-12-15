@@ -139,6 +139,29 @@ describe('结构化文书类型目录', () => {
 
 describe('日常病程的查房栏目', () => {
   it.each([
+    ['主治医师查房记录', '今日请示副主任医师查房。', 'course.ordinary'],
+    ['查房记录', '查房内容：主治医师记录。', 'course.senior'],
+    ['主任医师查房记录', '住院医师记录。', 'course.senior'],
+  ])('查房专表 %s 加载正文不换组', (title, content, group) => {
+    const doc = { document_type: 'senior_course_record', title }
+    expect(resolveMedicalDocumentGroup(doc).key).toBe(group)
+    expect(resolveMedicalDocumentGroup({ ...doc, content }).key).toBe(group)
+  })
+
+  it.each([
+    ['日常病程记录（危急值）', '查房内容：今日复查。', '普通查房记录（危急值）'],
+    ['日常病程记录(抗生素)', '查房内容：今日复查。', '普通查房记录(抗生素)'],
+    ['记录', '记录\n今日查房，患者稳定。', '普通查房记录'],
+    ['记录', '记录\n今日查房患者稳定。', '普通查房记录'],
+    ['日常病程记录', ':患者今日查房发现变化。', '普通查房记录'],
+  ])('摘要和全文归属一致 %s %s', (title, content, summary) => {
+    const doc = { document_type: 'daily_course_record', title, content }
+    expect(resolveMedicalDocumentGroup(doc).key).toBe('course.ordinary')
+    expect(resolveMedicalDocumentTitle(doc)).toBe(summary)
+    expect(resolveMedicalDocumentGroup({ document_type: doc.document_type, title: summary }).key).toBe('course.ordinary')
+  })
+
+  it.each([
     ['查房内容：请示上级医师，明日复查。', 'course.ordinary', '普通查房记录'],
     [' 2025-01-01 08:01:02\n查房内容:情况稳定', 'course.ordinary', '普通查房记录'],
     ['主治医师查房记录\n复查。', 'course.ordinary', '主治医师查房记录'],
@@ -146,6 +169,8 @@ describe('日常病程的查房栏目', () => {
     ['拟请主任医师明日查房。', 'course.other', '日常病程记录'],
     ['病程摘要\n上级医师查房内容：复查。', 'course.other', '日常病程记录'],
     ['查房内容待补充。', 'course.other', '日常病程记录'],
+    ['今日查房计划待定。', 'course.other', '日常病程记录'],
+    ['昨日记录提及今日查房，待复查。', 'course.other', '日常病程记录'],
   ])('%s', (content, group, title) => {
     const doc = { document_type: 'daily_course_record', title: '日常病程记录', content }
     expect(resolveMedicalDocumentGroup(doc).key).toBe(group)

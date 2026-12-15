@@ -271,12 +271,13 @@ function isRound(identity: string): boolean {
 // 通用日常病程只看篇首栏目。正文中的请示、签名、计划查房不提供查房级别。
 function dailyRoundTitle(document: MedicalDocumentLike): string {
   const title = String(document.title || document.document_title || document.doc_name || document.label || '').trim()
-  if (!['', '日常病程记录', '日常病程', 'daily_course_record'].includes(title)) return title
+  const generic = title.match(/^(?:日常病程(?:记录)?|记录|daily_course_record)([（(][^()（）\r\n]+[）)])?$/u)
+  if (title && !generic) return title
   const text = document.content || document.sections?.[0]?.text || ''
   const heading = text.match(
-    /^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?(主任医师|副主任医师|上级医师|主治医师|住院医师|普通)?查房(?:内容|记录)\s*(?:[:：]|\n|$)/u,
+    /^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?(?:记录\s*[\r\n]+\s*)?(?:[:：]\s*)?(?:(主任医师|副主任医师|上级医师|主治医师|住院医师|普通)?查房(?:内容|记录)\s*(?:[:：]|\n|$)|(?:患者)?今日查房(?=[，,：:]|患者|发现|见))/u,
   )
-  return heading ? (heading[1] || '普通') + '查房记录' : ''
+  return heading ? (heading[1] || '普通') + '查房记录' + (generic?.[1] || '') : ''
 }
 
 function criticalCourseTitle(document: MedicalDocumentLike): string {
@@ -338,7 +339,12 @@ export function resolveMedicalDocumentGroup(document: MedicalDocumentLike): Medi
     ? medicalDocumentGroupFromKey(structuredGroupKey)
     : classifyMedicalDocumentGroup(knownType ? { document_type: knownType } : metadata)
   if (group.parentKey !== 'course') return group.key === 'other' ? classifyMedicalDocumentGroup(document) : group
-  const identity = knownType === 'daily_course_record' ? dailyRoundTitle(document) : medicalDocumentIdentity(document)
+  // 查房专表按目录题名分级，正文中的请示、联查和签名不能覆盖题名。
+  const titledRound = knownType === 'senior_course_record' &&
+    [document.title, document.document_title, document.doc_name, document.label].some((name) => name?.trim())
+  const identity = knownType === 'daily_course_record'
+    ? dailyRoundTitle(document)
+    : medicalDocumentIdentity(titledRound ? metadata : document)
   if (isRound(identity)) {
     if (isSeniorRound(identity)) {
       return {
@@ -506,6 +512,7 @@ export function resolveMedicalDocumentTitle(document: MedicalDocumentLike): stri
   if (group.key === 'course.senior') return MEDICAL_DOCUMENT_GROUP_LABELS['course.senior']
   if (group.key === 'course.ordinary') {
     const identity = dailyRoundTitle(document) || medicalDocumentIdentity(document)
+    if (/^普通查房记录[（(]/u.test(identity)) return identity
     if (/主治医师/.test(identity)) return '主治医师查房记录'
     if (/住院医师/.test(identity)) return '住院医师查房记录'
     return MEDICAL_DOCUMENT_GROUP_LABELS['course.ordinary']
