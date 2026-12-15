@@ -18,6 +18,7 @@ export interface RoundRequest {
 export interface RoundSource {
   document_id: string
   title: string
+  label?: string
   time: string
   table: string
   role?: 'current' | 'previous' | 'narrative' | 'followup'
@@ -118,12 +119,17 @@ export interface RoundAiBedsideQuestion {
   sources: RoundSource[]
 }
 
+export type AiBriefingMode = 'auto' | 'deep' | 'fast'
+
 export interface RoundAiBriefing {
   status: 'ready' | 'empty' | 'unavailable' | 'busy' | 'failed' | 'stale'
   schema_version?: string
   cache_hit?: boolean
   model?: string
   source_count?: number
+  thinking_mode?: 'deep' | 'fast'
+  thinking_reason?: string
+  fallback_from_deep?: boolean
   clinical_changes: RoundAiChange[]
   plan_followup: RoundAiPlanFollowup[]
   unresolved_issues: RoundAiUnresolved[]
@@ -191,15 +197,16 @@ export async function loadAiBriefing(
   version: string,
   signal: AbortSignal,
   forceRefresh = false,
+  mode: AiBriefingMode = 'auto',
 ): Promise<RoundAiBriefing> {
   const config: ApiRequestConfig = {
     signal,
     skipErrorToast: true,
-    timeout: Math.max(WARD_ROUND_FOCUS_TIMEOUT_MS, 45_000),
+    timeout: Math.max(WARD_ROUND_FOCUS_TIMEOUT_MS, 65_000),
   }
   const response = await apiClient.post(
     endpoint(visitId) + '/ai-briefing',
-    { ...params, version, force_refresh: forceRefresh },
+    { ...params, version, force_refresh: forceRefresh, mode },
     config,
   )
   return unpack<RoundAiBriefing>(response.data)

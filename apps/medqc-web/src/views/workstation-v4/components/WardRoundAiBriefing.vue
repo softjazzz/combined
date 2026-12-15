@@ -7,27 +7,46 @@
       <div class="ai-title-row">
         <h3>AI 查房前要点</h3>
         <span
-          v-if="briefing?.status === 'ready'"
+          v-if="!loading && briefing?.status === 'ready'"
           class="mq-status ai-badge"
         >
           已溯源验真 · {{ briefing.source_count ?? 0 }} 条增量材料
         </span>
         <span
-          v-else-if="loading"
+          v-if="!loading && briefing?.status === 'ready' && modeBadge"
+          class="mq-status"
+          :class="briefing.thinking_mode === 'deep' ? 'ai-mode--deep' : 'ai-mode--fast'"
+        >
+          {{ modeBadge }}
+        </span>
+        <span
+          v-if="loading"
           class="sub"
           role="status"
         >
           正在综合阅读病历与检查变化，下方确定性事实已可先行核对…
         </span>
       </div>
-      <button
+      <div
         v-if="!loading && briefing && briefing.status !== 'empty'"
-        type="button"
-        class="mq-btn"
-        @click="$emit('refresh')"
+        class="ai-actions"
       >
-        重新提炼
-      </button>
+        <button
+          type="button"
+          class="mq-btn"
+          @click="$emit('refresh')"
+        >
+          重新提炼
+        </button>
+        <button
+          v-if="briefing.status === 'ready' && briefing.thinking_mode === 'fast'"
+          type="button"
+          class="mq-btn"
+          @click="$emit('deep')"
+        >
+          深度分析
+        </button>
+      </div>
     </header>
 
     <p
@@ -228,7 +247,17 @@ const props = defineProps<{
 defineEmits<{
   open: [documentId: string]
   refresh: []
+  deep: []
 }>()
+
+const modeBadge = computed(() => {
+  const b = props.briefing
+  if (!b || b.status !== 'ready' || !b.thinking_mode) return ''
+  if (b.thinking_mode === 'deep') {
+    return b.thinking_reason ? `深度思考 · ${b.thinking_reason}` : '深度思考'
+  }
+  return b.fallback_from_deep ? '快速模式（深度超时回退）' : '快速模式'
+})
 
 const fallbackNotice = computed(() => {
   if (!props.briefing || props.briefing.status === 'ready') return ''
@@ -247,8 +276,9 @@ const fallbackNotice = computed(() => {
 })
 
 function srcLabel(src: RoundSource): string {
+  const base = src.label || src.title
   const shortTime = src.time ? src.time.slice(5, 16).replace('T', ' ') : ''
-  return shortTime ? `${src.title} · ${shortTime}` : src.title
+  return shortTime ? `${base} · ${shortTime}` : base
 }
 
 function planStatusClass(status: string): string {
@@ -268,6 +298,7 @@ function planStatusClass(status: string): string {
 }
 .ai-header,
 .ai-title-row,
+.ai-actions,
 .ai-item-head,
 .ai-sources {
   display: flex;
@@ -340,6 +371,9 @@ h4 {
 .ai-status--warn {
   color: var(--mq-warning-text);
   background: var(--mq-warning-bg);
+}
+.ai-mode--deep {
+  color: var(--mq-brand-700);
 }
 .ai-foot,
 .ai-fallback {

@@ -15,6 +15,7 @@ from app.services.ward_round_briefing.ai_briefing import (
     build_ai_briefing_prompt,
     build_ai_source_pack,
     generate_ai_briefing,
+    select_ai_thinking_mode,
     verify_ai_briefing,
 )
 
@@ -268,3 +269,129 @@ async def test_replay_mode_excludes_future_and_target_records_from_ai_pack(ai_ca
         for src in entry.rendered_sources:
             assert src["time"] < "2026-04-03T07:00:00"
             assert src["document_id"] != "target-doc"
+
+
+def test_auto_thinking_tiering_rules_and_readable_source_labels(ai_case_rows):
+    """自动分级开关：重症/危急/多源>=25 自动深度思考，常规轻量病例走快速模式，来源附带简明标签。"""
+    # 1) 重症专科 -> deep
+    icu_ctx = _ctx()
+    icu_pack, icu_cat = build_ai_source_pack(icu_ctx)
+    en, budget, max_tok, mode, reason = select_ai_thinking_mode(icu_ctx, icu_pack, icu_cat, requested_mode="auto")
+    assert (en, mode, reason) == (True, "deep", "重症专科")
+    assert budget and max_tok >= 4000
+
+    # 检查来源芯片可读标签与安全提示词边界
+    lab_entry = next(e for e in icu_cat.values() if e.category == "lab")
+    assert any(s.get("label", "").startswith("检验·") for s in lab_entry.rendered_sources)
+    order_entry = next(e for e in icu_cat.values() if e.category == "order")
+    assert order_entry.rendered_sources[0]["label"].startswith("医嘱·")
+    prompt = build_ai_briefing_prompt(icu_pack)
+    assert "严谨推断边界" in prompt and "追问安全边界" in prompt
+
+    # 2) 非重症轻量病例 -> fast；手动模式可覆盖
+    ai_case_rows["senior_course_record"] = [_record(2, "普通内科查房。明日复查血常规。", dept_name="普通内科")]
+    routine_ctx = _ctx()
+    routine_pack, routine_cat = build_ai_source_pack(routine_ctx)
+    en, budget, _, mode, reason = select_ai_thinking_mode(routine_ctx, routine_pack, routine_cat, requested_mode="auto")
+    assert (en, budget, mode, reason) == (False, None, "fast", "常规快速模式")
+    en_d, budget_d, _, mode_d, reason_d = select_ai_thinking_mode(
+        routine_ctx, routine_pack, routine_cat, requested_mode="deep"
+    )
+    assert (en_d, mode_d, reason_d) == (True, "deep", "手动深度分析") and budget_d is not None
+
+    # 3) 常规病例出现危急事件 -> 自动升级 deep
+    ai_case_rows["crisis_value_record"] = [
+        _record(
+            3,
+            "危急值：血清钾 6.8 mmol/L。",
+            document_id="crit-tier",
+            record_datetime="2026-04-03T06:50:00",
+            submit_datetime="2026-04-03T06:51:00",
+            update_time="2026-04-03T06:51:00",
+            document_title="危急值记录",
+        )
+    ]
+    crit_ctx = _ctx()
+    crit_pack, crit_cat = build_ai_source_pack(crit_ctx)
+    en_c, _, _, mode_c, reason_c = select_ai_thinking_mode(crit_ctx, crit_pack, crit_cat, requested_mode="auto")
+    assert (en_c, mode_c, reason_c) == (True, "deep", "含危急事件")
+
+    # 4) 无危急的非重症病例，当入包材料 >= 25 条 -> 自动升级 deep
+    ai_case_rows.pop("crisis_value_record")
+    ai_case_rows["labtest_item_report"].extend(
+        _lab(
+            3,
+            str(10 + i),
+            document_id=f"many-{i}",
+            item_name=f"异常检验{i:02d}",
+            item_code=f"AB{i:02d}",
+            unit="U/L",
+            specimen="血清",
+            abnormal_indicator="H",
+            report_time="2026-04-03T07:10:00",
+            update_time="2026-04-03T07:11:00",
+            test_id="T9",
+        )
+        for i in range(25)
+    )
+    dense_ctx = _ctx()
+    dense_pack, dense_cat = build_ai_source_pack(dense_ctx)
+    assert len(dense_cat) >= 25
+    en_m, _, _, mode_m, reason_m = select_ai_thinking_mode(dense_ctx, dense_pack, dense_cat, requested_mode="auto")
+    assert (en_m, mode_m, reason_m) == (True, "deep", "多源复杂材料")
+
+
+@pytest.mark.asyncio
+async def test_deep_mode_failure_auto_falls_back_to_fast_without_polluting_deep_cache(ai_case_rows, tmp_path):
+    """深度思考遇 JSON 异常时自动回退快速模式成功返回，且不将降级结果写入深度缓存。"""
+    ctx = _ctx()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+    calls: list[dict] = []
+    good_payload = {
+        "clinical_changes": [{"summary": "血红蛋白较前回升", "source_ids": ["L1"]}],
+        "plan_followup": [],
+        "unresolved_issues": [],
+        "round_focus": [{"title": "出血与抗凝评估", "reason": "会诊暂禁抗凝", "source_ids": ["N1", "L1"]}],
+        "bedside_questions": [{"question": "核查穿刺点及大便颜色有无出血征象？", "target": "核实出血风险", "source_ids": ["N1"]}],
+    }
+
+    async def flaky_deep(prompt: str, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("enable_thinking"):
+            return {"model": "intranet-qwen", "content": "{invalid json"}
+        return {"model": "intranet-qwen", "content": json.dumps(good_payload, ensure_ascii=False)}
+
+    first = await generate_ai_briefing(
+        ctx,
+        cache,
+        lambda: SimpleNamespace(
+            generate=flaky_deep,
+            model="intranet-qwen",
+            supports_strict_json_schema=lambda: True,
+        ),
+    )
+    assert first["status"] == "ready"
+    assert first["thinking_mode"] == "fast"
+    assert first["fallback_from_deep"] is True
+    assert len(calls) == 2
+    assert calls[0]["enable_thinking"] is True
+    assert calls[0]["thinking_budget"] > 0
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert calls[1]["enable_thinking"] is False
+    # 降级结果不写入 deep 缓存，后续深度正常恢复时可直接命中真实深度思考
+    assert not list(tmp_path.glob("*.json"))
+
+    async def healthy_deep(prompt: str, **kwargs):
+        calls.append(kwargs)
+        return {"model": "intranet-qwen", "content": json.dumps(good_payload, ensure_ascii=False)}
+
+    second = await generate_ai_briefing(
+        ctx,
+        cache,
+        lambda: SimpleNamespace(generate=healthy_deep, model="intranet-qwen"),
+    )
+    assert second["status"] == "ready"
+    assert second["thinking_mode"] == "deep"
+    assert second["fallback_from_deep"] is False
+    assert second["cache_hit"] is False
+    assert len(calls) == 3 and calls[2]["enable_thinking"] is True

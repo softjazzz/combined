@@ -122,6 +122,7 @@
         :loading="aiLoading"
         @open="open"
         @refresh="reloadAiBriefing(true)"
+        @deep="reloadAiBriefing(true, 'deep')"
       />
       <WardRoundTopics
         v-if="brief.review && (brief.review.topics.length || brief.review.checks?.length || brief.review.availability || brief.review.continuing?.length)"
@@ -425,7 +426,7 @@ function showAllFacts() {
   kind.value = ''
   limit.value = Math.max(limit.value, changes.value.length, 24)
 }
-async function reloadAiBriefing(forceRefresh = false) {
+async function reloadAiBriefing(forceRefresh = false, mode: 'auto' | 'deep' | 'fast' = 'auto') {
   const currentBrief = brief.value
   if (!currentBrief) return
   aiController?.abort()
@@ -440,7 +441,7 @@ async function reloadAiBriefing(forceRefresh = false) {
   }
   aiLoading.value = true
   try {
-    const generated = await loadAiBriefing(request, currentBrief.version, signal, forceRefresh)
+    const generated = await loadAiBriefing(request, currentBrief.version, signal, forceRefresh, mode)
     if (!signal.aborted && brief.value?.version === currentBrief.version) {
       aiBriefing.value = generated
     }

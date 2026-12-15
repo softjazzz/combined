@@ -436,4 +436,49 @@ describe('单病例查房', () => {
     expect(wrap.text()).toContain('血红蛋白 98 g/L')
     expect(wrap.text()).toContain('有无后续记录？')
   })
+
+  it('快速模式下展示模式徽标、来源可读标签并支持一键切换深度分析', async () => {
+    let aiCount = 0
+    post.mockImplementation((url: string, body: Record<string, unknown>) => {
+      if (url.endsWith('/ai-briefing')) {
+        aiCount += 1
+        const isDeep = body.mode === 'deep'
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 6,
+            thinking_mode: isDeep ? 'deep' : 'fast',
+            thinking_reason: isDeep ? '手动深度分析' : '常规快速模式',
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [
+              {
+                title: isDeep ? '深度复核：血红蛋白趋势' : '血红蛋白下降',
+                reason: '结合前值复核',
+                source_ids: ['L1'],
+                sources: [{ ...source, label: '检验·血红蛋白' }],
+              },
+            ],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    expect(aiSection.text()).toContain('快速模式')
+    expect(aiSection.text()).toContain('检验·血红蛋白')
+    const deepBtn = aiSection.findAll('header button').find((b) => b.text().includes('深度分析'))
+    expect(deepBtn).toBeTruthy()
+    await deepBtn!.trigger('click')
+    await flushPromises()
+    expect(aiCount).toBe(2)
+    const aiCalls = post.mock.calls.filter(([url]) => String(url).endsWith('/ai-briefing'))
+    expect(aiCalls[1][1]).toMatchObject({ force_refresh: true, mode: 'deep' })
+    expect(aiSection.text()).toContain('深度思考 · 手动深度分析')
+    expect(aiSection.findAll('header button').some((b) => b.text().includes('深度分析'))).toBe(false)
+  })
 })

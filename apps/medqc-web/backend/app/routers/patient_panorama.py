@@ -38,7 +38,7 @@ from ..services.medical_records.detail_service import (
 )
 from ..services.patient_panorama_cache import get_patient_panorama_cache
 from ..services.ward_round_briefing import MissingRound, Window, build_brief_context
-from ..services.ward_round_briefing.ai_briefing import generate_ai_briefing
+from ..services.ward_round_briefing.ai_briefing import AiBriefingMode, generate_ai_briefing
 from ..services.ward_round_briefing.focus import focus_from_context
 from ..services.ward_round_briefing.render import render_brief
 from ..services.patient_panorama_service import (
@@ -556,6 +556,7 @@ class WardRoundFocusRequest(BaseModel):
 
 class WardRoundAiBriefingRequest(WardRoundFocusRequest):
     force_refresh: bool = False
+    mode: AiBriefingMode = "auto"
 
 
 @router.post("/{visit_id}/ward-round/focus")
@@ -605,5 +606,6 @@ async def generate_ward_round_ai_briefing(
         get_patient_panorama_cache(),
         _try_build_llm_client,
         force_refresh=payload.force_refresh,
+        mode=payload.mode,
     )
     return success_response(data=result, message="AI 查房要点已返回", trace_id=get_trace_id(request))
