@@ -74,7 +74,7 @@ export interface RoundBrief {
 
 export interface RoundFocus {
   status: 'ready' | 'unavailable' | 'failed' | 'empty' | 'busy' | 'privacy_blocked' | 'stale'
-  selection?: 'model' | 'evidence' | 'fallback'
+  selection?: 'model' | 'evidence' | 'fallback' | 'local_fallback' | null
   questions: { question: string; evidence: RoundFact }[]
 }
 

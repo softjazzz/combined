@@ -90,6 +90,54 @@ class Event:
 
 
 _INACTIVE = {"已撤销", "撤销", "作废", "已作废", "取消", "已取消", "草稿", "未审核", "未发布"}
+_POST_ORDER_STATUS = {
+    "执行", "已执行", "执行中", "完成", "已完成",
+    "停止", "已停止", "停用", "已停用", "终止", "已终止",
+    "取消", "已取消", "撤销", "已撤销", "作废", "已作废",
+}
+_FUTURE_ORDER_TIME_FIELDS = (
+    "carried_datetime", "execute_datetime", "exec_datetime", "executed_at",
+    "stop_datetime", "end_datetime", "canceled_datetime", "cancel_datetime",
+)
+
+
+def visible_order_status(row: Row, end: datetime | None, *, replay: bool = False) -> str:
+    """保留截点前已知的开立事实；执行/停用/取消时间不早于截点时屏蔽对应后续状态。"""
+    status = first(row, "order_status", "status")
+    if not status or end is None:
+        return status
+    is_post = status in _POST_ORDER_STATUS or any(
+        token in status for token in ("执行", "停止", "停用", "终止", "取消", "撤销", "作废", "完成")
+    )
+    if not is_post:
+        return status
+    for field in _FUTURE_ORDER_TIME_FIELDS:
+        raw = row.get(field)
+        if not raw:
+            continue
+        dt = parse_time(raw)
+        if dt is None:
+            if replay:
+                return ""
+            continue
+        if (dt >= end) if replay else (dt > end):
+            return ""
+    return status
+
+
+def _event_sort_key(event: Event) -> tuple:
+    """同刻同表按临床内容稳定排序，不依赖无业务意义的记录编号或输入行序。"""
+    row = event.row
+    content = (
+        first(row, "item_code", "item_name", "item_abbreviation", "exam_item_name", "exam_name",
+              "order_name", "order_item_name", "generic_name", "brand_name", "drug_name"),
+        first(row, "result", "exam_conclusion", "conclusion", "exam_impression", "impression",
+              "diagnosis", "exam_result", "summary_text"),
+        first(row, "unit", "abnormal_indicator", "order_status", "status"),
+        event.title,
+        event.body[:120],
+    )
+    return (event.time, event.table, content, event.doc_id)
 
 
 def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
@@ -131,13 +179,22 @@ def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool)
                 table == "senior_course_record" or bool(first(row, "document_title", "title"))
             ) and _is_round_record(row, source_key=table)
             events.append(Event(table, row, time, visible, is_round))
-    return sorted(events, key=lambda e: (e.time, e.table, e.doc_id))
+    return sorted(events, key=_event_sort_key)
 
 
-def submitted_round_time(rows: dict[str, list[Row]], admission: datetime | None, end: datetime) -> datetime | None:
+def submitted_round_time(
+    rows: dict[str, list[Row]],
+    admission: datetime | None,
+    end: datetime,
+    *,
+    excluded_ids: set[str] | None = None,
+) -> datetime | None:
     """只用已提交且最后修改在截止前的查房元数据定位，绝不恢复晚同步的正文。"""
     times = []
+    blocked = excluded_ids or set()
     for table, row in ((key, item) for key in COURSES for item in rows.get(key, [])):
+        if blocked and first(row, "document_id", "order_id", "pathology_id") in blocked:
+            continue
         submitted = parse_time(first(row, "submit_datetime", "submit_time"))
         modified = parse_time(row.get("last_modified_datetime"))
         synced = parse_time(row.get("update_time"))

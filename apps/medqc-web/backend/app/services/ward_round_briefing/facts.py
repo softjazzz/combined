@@ -8,7 +8,7 @@ from decimal import Decimal
 from ..luxian_0609.basic_timeliness_facts import (
     CourseRoundRole, classify_course_round_role, is_generic_upper_physician_round,
 )
-from .sources import COURSES, LABELS, ORDERS, REPORTS, Event, Row, first, parse_time
+from .sources import COURSES, LABELS, ORDERS, REPORTS, Event, Row, first, parse_time, visible_order_status
 
 
 def stamp(time: datetime) -> str:
@@ -51,6 +51,24 @@ def highlighted(fact: Row) -> bool:
     return fact.get("flag", "").upper() in _ABNORMAL or fact.get("notable", False)
 
 
+def canonical_lab_id(row: Row, item: str) -> str:
+    """按编码与规范名严格区分 HGB、MCH、MCHC、HbA1c 等相似项目，防止跨项串值。"""
+    code = first(row, "item_code").upper()
+    clean = item.lstrip("*").strip()
+    if code == "MCHC" or re.search(r"平均(?:红细胞)?血红蛋白浓度", clean):
+        return "MCHC"
+    if code == "MCH" or re.search(r"平均(?:红细胞)?血红蛋白(?:含)?量", clean):
+        return "MCH"
+    if code in {"HBA1C", "GHB"} or "糖化血红蛋白" in clean:
+        return "HBA1C"
+    if code in {"HGB", "HB"} or re.fullmatch(r"(?:血)?血红蛋白(?:测定|浓度)?", clean):
+        return "HGB"
+    norm = re.sub(r"测定$", "", clean) if len(clean) >= 4 else clean
+    if code:
+        return f"{code}:{norm}" if norm and not re.fullmatch(r"[A-Za-z0-9_.\-]+", norm) else code
+    return norm
+
+
 def _lab_fact(event: Event, history: dict, masters: dict, latest: dict) -> Row | None:
     row = event.row
     item = first(row, "item_name", "item_abbreviation", "item_code")
@@ -60,7 +78,7 @@ def _lab_fact(event: Event, history: dict, masters: dict, latest: dict) -> Row |
         return None
     master = masters.get(first(row, "test_id"), {})
     sample = first(row, "specimen") or first(master, "specimen")
-    key = (first(row, "item_code"), item, sample, unit)
+    key = (canonical_lab_id(row, item), sample, unit)
     flag = first(row, "abnormal_indicator")
     fact = dict(kind="检验", text=f"{item} {value} {unit}".strip(), flag=flag,
                 reference=first(row, "reference_range"), sources=[source(event)])
@@ -107,7 +125,7 @@ def _note_text(text: str) -> str:
 
 
 def changes(events: list[Event], start: datetime, anchor: datetime | None, masters: dict,
-            gaps: list[str]) -> list[Row]:
+            gaps: list[str], *, end: datetime | None = None, replay: bool = False) -> list[Row]:
     facts, history, latest = [], {}, {}
     late = 0
     for event in events:
@@ -121,7 +139,7 @@ def changes(events: list[Event], start: datetime, anchor: datetime | None, maste
             kind = LABELS[table]
             if table in ORDERS:
                 name = first(row, "order_name", "order_item_name", "generic_name", "brand_name", "drug_name")
-                status = first(row, "order_status", "status")
+                status = visible_order_status(row, end, replay=replay)
                 text = " · ".join(filter(None, (name, status))) if name else ""
             elif table in REPORTS:
                 name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name")
@@ -145,11 +163,22 @@ def changes(events: list[Event], start: datetime, anchor: datetime | None, maste
         facts.append(fact)
     if late:
         gaps.append(f"{late} 条较早资料在窗口内提交或更新，未作为新增变化")
-    # 同一批报告中优先展示源系统明确标记的异常，避免淹没在常规结果中。
-    return sorted(reversed(facts), key=lambda f: (
-        f["kind"] not in ("危急值", "抢救记录"),
-        bool(f.get("superseded")), not highlighted(f),
-    ))
+    # 同一批报告中优先展示紧急事件与明确异常，同刻按规范内容稳定打破并列。
+    def _sort_key(fact: Row) -> tuple:
+        when = fact["sources"][0]["time"] if fact.get("sources") else ""
+        dt = parse_time(when) if when else None
+        return (
+            fact["kind"] not in ("危急值", "抢救记录"),
+            bool(fact.get("superseded")),
+            not highlighted(fact),
+            -(dt.timestamp()) if dt else 0.0,
+            fact["kind"],
+            fact["text"],
+            fact.get("flag", ""),
+            fact.get("previous", ""),
+        )
+
+    return sorted(facts, key=_sort_key)
 
 
 def lab_masters(rows: list[Row], end: datetime, replay: bool) -> dict[str, Row]:

@@ -247,7 +247,7 @@
                 <small v-if="focus?.questions.length">{{ selectionLabel }}</small>
               </h3>
               <p
-                v-if="!focus?.questions.length"
+                v-if="!focus?.questions.length || focus?.status === 'privacy_blocked'"
                 class="sub"
                 role="status"
               >
@@ -346,6 +346,7 @@ const categories = computed(() => [...new Set(changes.value.map((f) => f.kind))]
 const filtered = computed(() => changes.value.filter((f) => !kind.value || f.kind === kind.value))
 const visible = computed(() => filtered.value.slice(0, limit.value))
 const selectionLabel = computed(() => {
+  if (focus.value?.selection === 'local_fallback') return '本地原始证据 · 已拦截外发'
   if (focus.value?.selection === 'evidence') return '原始证据直出 · 未调用 AI'
   if (focus.value?.selection === 'fallback') return 'AI 未选取 · 展示原始证据'
   return 'AI 选取'
@@ -354,7 +355,9 @@ const focusMessage = computed(() => {
   if (!focus.value) return '正在提炼要点，可先核对左侧事实…'
   switch (focus.value.status) {
     case 'privacy_blocked':
-      return '身份信息未通过脱敏核验，已停止提炼。'
+      return focus.value.questions.length
+        ? '身份信息未通过脱敏核验，已停止外发 AI 提炼，仅本地展示原始可靠证据。'
+        : '身份信息未通过脱敏核验，已停止提炼。'
     case 'busy':
       return '提炼服务繁忙，可稍后刷新。'
     case 'stale':

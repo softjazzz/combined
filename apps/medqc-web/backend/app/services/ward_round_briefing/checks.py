@@ -15,7 +15,7 @@ _TERMS = {
     "血气": "血气|氧分压|碳酸氢根|碱剩余|pH",
     "出入量与排尿": "出入量|入量|出量|尿量|尿色|排尿|尿潴留|导尿|小便",
     "引流与管路": "引流管|引流|胸管|胃管|鼻饲|导管|管道",
-    "创面与切口": "切口|创口|伤口|创面|敷料|渗血|拆线|换药",
+    "创面与切口": "切口|创口|伤口|创面|敷料|渗血|拆线|换药|创面溃疡|皮肤溃疡|下肢溃疡|足部溃疡|压疮溃疡",
     "活动与康复": "患肢|负重|肢体活动|下床|感觉运动|功能锻炼|活动受限|活动时|运动障碍|康复训练",
     "骨折与固定": "内固定|假体|骨折|椎体成形|PKP",
     "手术与操作": "活检|支气管镜|胃肠镜|麻醉评估|术前|手术|镜检",
@@ -37,6 +37,7 @@ _TERMS = {
     "出院安排": "出院|返院|门诊随访",
 }
 _PATTERNS = {name: re.compile(pattern, re.I) for name, pattern in _TERMS.items()}
+_TERM_ORDER = {name: i for i, name in enumerate(_TERMS)}
 _WORDS = {word.lower(): word for pattern in _TERMS.values() for word in pattern.split("|")}
 _WORDS.update(dict.fromkeys(("神清", "昏迷", "昏睡", "嗜睡", "清醒"), "意识状态"))
 _WORDS.update({"眠可": "睡眠", "夜休": "睡眠", "腹平": "腹部查体", "腹软": "腹部查体",
@@ -50,12 +51,22 @@ def _question(name: str, reference: Row, reason: str) -> str:
     text = reference["text"]
     if not pattern or re.search("鉴别诊断|家族史|如出现|若出现|风险告知", text):
         return ""
+    if name == "进食与排便":
+        text = re.sub(
+            r"(?:胸管|胸腔(?:闭式)?引流(?:管)?|引流管?|闭式引流|水封瓶)[^，,。；;]{0,10}排气|排气[^，,。；;]{0,6}(?:通畅|气泡|水柱|溢出)",
+            "",
+            text,
+        )
     if name == "内镜与病理":
-        text = re.sub("病理(?:反射|性|征)", "", text)
+        text = re.sub(
+            r"病理(?:反射|性|征)|(?:皮肤|肢体|下肢|上肢|足部|足底|足跟|脚部|小腿|踝部?|压疮|褥疮|创面|伤口|口腔|角膜|静脉性|糖尿病足|体表|局部)[^，,。；;]{0,6}溃疡",
+            "",
+            text,
+        )
     if name == "出血与凝血":
-        text = text.replace("血栓弹力图", "").replace("血栓防治", "")
+        text = re.sub(r"血栓弹力图|血栓防治|平均血小板体积|血小板(?:比容|压积|分布宽度|平均体积)", "", text)
     if name == "血常规与贫血":
-        text = text.replace("糖化血红蛋白", "")
+        text = re.sub(r"(?:平均(?:红细胞)?血红蛋白(?:含量|量|浓度)|糖化血红蛋白|游离血红蛋白|高铁血红蛋白|碳氧血红蛋白)", "", text)
     if name == "病原与定性结果" and re.search("血型|Rh血", text):
         return ""
     terms = list(dict.fromkeys(_WORDS[m.lower()] for m in pattern.findall(text)))
@@ -145,7 +156,20 @@ def _context(events: list[Event], start: datetime, end: datetime, preferred: tup
             ):
                 continue
             for name, pattern in signals:
-                if name not in found and pattern.search(part):
+                candidate = part
+                if name == "进食与排便":
+                    candidate = re.sub(
+                        r"(?:胸管|胸腔(?:闭式)?引流(?:管)?|引流管?|闭式引流|水封瓶)[^，,。；;]{0,10}排气|排气[^，,。；;]{0,6}(?:通畅|气泡|水柱|溢出)",
+                        "",
+                        candidate,
+                    )
+                elif name == "内镜与病理":
+                    candidate = re.sub(
+                        r"病理(?:反射|性|征)|(?:皮肤|肢体|下肢|上肢|足部|足底|足跟|脚部|小腿|踝部?|压疮|褥疮|创面|伤口|口腔|角膜|静脉性|糖尿病足|体表|局部)[^，,。；;]{0,6}溃疡",
+                        "",
+                        candidate,
+                    )
+                if name not in found and pattern.search(candidate):
                     found[name] = dict(kind="历史原句", text=part, sources=[source(event)])
     return found
 
@@ -172,7 +196,8 @@ def bedside_checks(events: list[Event], start: datetime, end: datetime, stage: s
     checks = []
     seen = set()
     order_used = False
-    for name in sorted(names, key=priority, reverse=True):
+    pref_order = {name: i for i, name in enumerate(dict.fromkeys(preferred))}
+    for name in sorted(names, key=lambda n: (-priority(n), pref_order.get(n, 999), _TERM_ORDER.get(n, 999), n)):
         for reason, group in (("计划追踪", follow), ("近期记录", current), ("历史线索", context),
                               ("历史线索", past), ("相关医嘱", orders)):
             reference = group.get(name)

@@ -19,7 +19,7 @@ _SUBJECTS = {
     "血气": r"血气|氧分压|碳酸氢根|碱剩余|\bpH\b",
     "出入量与排尿": r"出入量|入量|出量|尿量|排尿|尿潴留|导尿|小便|大小便",
     "引流与管路": r"引流|胸管|胃管|鼻饲|管道",
-    "创面与切口": r"切口|创口|伤口|创面|敷料|渗血|拆线|换药",
+    "创面与切口": r"切口|创口|伤口|创面|敷料|渗血|拆线|换药|(?:皮肤|肢体|下肢|上肢|足部|足底|足跟|脚部|小腿|踝部?|压疮|褥疮|创面|伤口|静脉性|糖尿病足)[^，,。；;]{0,6}溃疡",
     "活动与康复": r"活动受限|功能锻炼|患肢|负重|肢体活动|下床|活动时|运动障碍|康复训练",
     "骨折与固定": r"骨折|内固定|假体|椎体成形|PKP\b",
     "手术与操作": r"拟.{0,8}(?:手术|术式|镜检|行.{1,8}术)|术前|麻醉评估|活检|支气管镜",
@@ -30,8 +30,8 @@ _SUBJECTS = {
     "颅脑影像": r"颅脑|头颅|脑挫|脑梗|脑出血|腔隙",
     "耳鼻喉症状": r"咽痛|扁桃体|听力|耳鸣|声带|耳痛|鼓膜|鼻[粘黏]膜",
     "疼痛与睡眠": r"疼痛|头痛|关节痛|失眠|睡眠|眠可|夜休",
-    "出血与凝血": r"出血|黑便|便血|瘀点|瘀斑|淤青|血尿|凝血|二聚体|血小板|血栓|抗凝|DIC\b",
-    "血常规与贫血": r"血常规|血红蛋白|贫血|补铁|糖酐铁|红细胞计数",
+    "出血与凝血": r"出血|黑便|便血|瘀点|瘀斑|淤青|血尿|凝血|二聚体|(?<!平均)血小板(?!比容|压积|分布宽度|平均体积)|血栓|抗凝|DIC\b",
+    "血常规与贫血": r"血常规|(?<!平均红细胞)(?<!平均)(?<!糖化)(?<!游离)(?<!高铁)(?<!碳氧)血红蛋白(?!量|含量)|贫血|补铁|糖酐铁|红细胞计数",
     "体温与炎症": r"体温|发热|炎症|感染|反应蛋白|CRP\b|降钙素原|白细胞计数|抗生素",
     "病原与定性结果": r"虫卵|细菌培养|病原|药敏|查见|检出|阳性",
     "心脏与循环": r"心电图|心律|房颤|心房颤动|心衰|肌钙蛋白|BNP|利尿|心率|血压",
@@ -41,6 +41,7 @@ _SUBJECTS = {
     "出院安排": r"出院|返院|门诊随访",
 }
 _PATTERNS = [(name, re.compile(pattern, re.I)) for name, pattern in _SUBJECTS.items()]
+_SUBJECT_ORDER = {name: i for i, name in enumerate(_SUBJECTS)}
 _SPECIALTIES = {
     "重症": ("气道与通气", "出入量与排尿", "引流与管路", "血气", "出血与凝血", "电解质", "肾功能"),
     "骨科": ("骨折与固定", "创面与切口", "活动与康复", "疼痛与睡眠"),
@@ -100,10 +101,31 @@ def _profile(events: list[Event], end: datetime, admission: datetime | None,
     return specialty, stage, basis if specialty != "综合" else "通用核对"
 
 
+_CHEST_AIR_LEAK = re.compile(
+    r"(?:胸管|胸腔(?:闭式)?引流(?:管)?|引流管?|闭式引流|水封瓶)[^，,。；;]{0,10}排气|排气[^，,。；;]{0,6}(?:通畅|气泡|水柱|溢出)"
+)
+_SKIN_ULCER = re.compile(
+    r"(?:皮肤|肢体|下肢|上肢|足部|足底|足跟|脚部|小腿|踝部?|压疮|褥疮|创面|伤口|口腔|角膜|静脉性|糖尿病足|体表|局部)[^，,。；;]{0,6}溃疡"
+)
+_PATHOLOGY_NOISE = re.compile(r"病理(?:反射|性|征)")
+
+
 def _matches(text: str):
     for name, pattern in _PATTERNS:
-        if pattern.search(text):
+        target = text
+        if name == "进食与排便":
+            target = _CHEST_AIR_LEAK.sub("", target)
+        elif name == "内镜与病理":
+            target = _PATHOLOGY_NOISE.sub("", _SKIN_ULCER.sub("", target))
+        if pattern.search(target):
             yield name
+
+
+_CORE_LAB_RE = re.compile(
+    r"(?<!平均红细胞)(?<!平均)(?<!糖化)血红蛋白(?!量|含量)|血小板计数|肌酐|(?<![a-z])(?:HGB|PLT|CRP|pH|pO2|pCO2)(?![a-z])|"
+    r"降钙素原|反应蛋白|氧分压|二氧化碳分压|血清钾|血钾|钾测定",
+    re.I,
+)
 
 
 def _weight(fact: Row) -> int:
@@ -113,8 +135,11 @@ def _weight(fact: Row) -> int:
         return 31
     if fact.get("notable") and not re.search("血型|Rh血|ABO", fact["text"]):
         return 45
-    if fact["kind"] == "检验" and (highlighted(fact) or len(fact["sources"]) > 1 and "；" in fact["text"]):
-        return 35
+    if fact["kind"] == "检验":
+        if highlighted(fact) or (len(fact["sources"]) > 1 and "；" in fact["text"]):
+            return 37 if _CORE_LAB_RE.search(fact["text"]) else 35
+        if fact.get("previous") and fact.get("delta"):
+            return 34
     if fact["kind"] in ("会诊", "病理", "检查", "病程转述", "护理记录"):
         return 30
     if fact["kind"] in ("药品医嘱", "非药品医嘱"):
@@ -142,16 +167,20 @@ def build_topics(events: list[Event], last: Event | None, admission: datetime | 
         # 医嘱和结果分开保留。检验优先展示同日异常组合，不把申请当作报告。
         for name in _matches(fact["kind"] + " " + fact["text"]):
             if fact.get("background_only"):
-                if name not in past or when > past[name]["sources"][0]["time"]:
+                if name not in past or (when, fact["text"]) > (past[name]["sources"][0]["time"], past[name]["text"]):
                     past[name] = fact
                 continue
             if fact["kind"] in ("药品医嘱", "非药品医嘱"):
-                if name not in orders or when > orders[name]["sources"][0]["time"]:
+                if name not in orders or (when, fact["text"]) > (orders[name]["sources"][0]["time"], orders[name]["text"]):
                     orders[name] = fact
                 continue
             earlier = current.get(name)
-            key = (_weight(fact), when)
-            if not earlier or key > (_weight(earlier), earlier["sources"][0]["time"]):
+            key = (_weight(fact), when, 1 if fact.get("delta") else 0, fact["text"])
+            earlier_key = (
+                (_weight(earlier), earlier["sources"][0]["time"], 1 if earlier.get("delta") else 0, earlier["text"])
+                if earlier else None
+            )
+            if not earlier or key > earlier_key:
                 current[name] = fact
 
     # 独立检索完整文书。按主题保留最近的原句，不能让截断或前文中的泛化词遮蔽结果。
@@ -179,8 +208,10 @@ def build_topics(events: list[Event], last: Event | None, admission: datetime | 
                     and not f.get("superseded") and not f.get("background_only") and not f.get("notable")])
     for name, item in current.items():
         if item["kind"] == "检验":
-            current[name] = next((p for p in panels if item["sources"][0] in p["sources"]
-                                  and item["text"] in p["text"]), item)
+            panel = next((p for p in panels if item["sources"][0] in p["sources"]
+                          and item["text"] in p["text"]), None)
+            if panel and not (name == "出血与凝血" and panel["text"].startswith("血常规 · ")):
+                current[name] = panel
     if last:
         for sentence in re.split(r"[。；;\n]", last.body):
             if not 3 <= len(sentence.strip()) <= 240 or re.search(r"签名|身份证|住院号|联系电话", sentence):
@@ -205,7 +236,7 @@ def build_topics(events: list[Event], last: Event | None, admission: datetime | 
     topics = []
     if current or past or follow or orders:
         used = set()
-        for name in sorted(names, key=priority, reverse=True):
+        for name in sorted(names, key=lambda n: (-priority(n), _SUBJECT_ORDER.get(n, 999), n)):
             evidence, history, plan = current.get(name), past.get(name), follow.get(name)
             order = orders.get(name)
             if not (evidence or history or plan or order):

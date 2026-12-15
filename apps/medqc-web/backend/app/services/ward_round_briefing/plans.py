@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
+from .bedside import split_clinical_sections
 from .facts import source
-from .sources import COURSES, ORDERS, REPORTS, Event, Row, first, parse_time
+from .sources import COURSES, ORDERS, REPORTS, Event, Row, first, parse_time, visible_order_status
 
 
 _PLAN = re.compile(
@@ -23,6 +24,20 @@ _GENERIC = re.compile(
 )
 
 
+_PLAN_FILLER = re.compile(
+    r"^(?:明日|明晨|明天|今日|今晨|择期|必要时|建议|请|拟予|拟行|拟于|拟|继续|动态|定期|密切|进一步|予以|予|行|注意|嘱)+"
+)
+
+
+def _plan_key(sentence: str) -> str:
+    """剥离前导时间与礼貌措辞，用于合并同一计划的重复表达并保留全部来源。"""
+    norm = _normalize(sentence)
+    stripped = _PLAN_FILLER.sub("", norm)
+    return stripped if len(stripped) >= 3 else norm
+
+
+def _source_key(item: Row) -> tuple:
+    return (item.get("table", ""), item.get("document_id", ""), item.get("time", ""))
 def _normalize(text: str) -> str:
     return re.sub(r"[\s*（）()\-—]", "", text).upper()
 
@@ -83,7 +98,7 @@ def _matches_event(sentence: str, event: Event) -> bool:
     return False
 
 
-def _follow_up(sentence: str, later: list[Event], end: datetime) -> tuple[str, list[Row]]:
+def _follow_up(sentence: str, later: list[Event], end: datetime, *, replay: bool = False) -> tuple[str, list[Row]]:
     matches = [e for e in later if e.table in (*ORDERS, *REPORTS) and _matches_event(sentence, e)]
     if len(matches) > 1:
         return f"同名记录 {len(matches)} 条，关联待核实", [source(e) for e in matches[-3:]]
@@ -91,7 +106,7 @@ def _follow_up(sentence: str, later: list[Event], end: datetime) -> tuple[str, l
         match = matches[0]
         if match.table in REPORTS:
             return "已见同名报告，关联待核实", [source(match)]
-        status = first(match.row, "order_status", "status")
+        status = visible_order_status(match.row, end, replay=replay)
         canceled = parse_time(match.row.get("canceled_datetime"))
         carried = parse_time(match.row.get("carried_datetime"))
         if canceled and match.time <= canceled < end:
@@ -117,27 +132,48 @@ def _follow_up(sentence: str, later: list[Event], end: datetime) -> tuple[str, l
     return "暂未匹配到后续记录", []
 
 
-def plans(events: list[Event], last_round: Event | None, end: datetime, masters: dict) -> list[Row]:
+def plans(events: list[Event], last_round: Event | None, end: datetime, masters: dict,
+          *, replay: bool = False) -> list[Row]:
     origins = [e for e in events if e is last_round or (
-        e.table == "consultation_record" and e.time >= end - timedelta(hours=72)
+        e.table in ("consultation_record", "transfer_in_record") and e.time >= end - timedelta(hours=72)
     )]
-    result, seen = [], set()
+    result, by_key = [], {}
     for origin in reversed(origins):
         later = [e for e in events if origin.time < e.time < end]
-        for sentence in _SPLIT.split(origin.body):
-            sentence = sentence.strip()
-            # 长段只截取计划附近的完整分句，避免前面的检验清单被误当成待复查项。
-            if len(sentence) > 160 and (verb := _PLAN.search(sentence)):
-                cut = max(sentence.rfind(sep, 0, verb.start()) for sep in "，,。；")
-                sentence = sentence[cut + 1:].strip()
-            key = _normalize(sentence)
-            if key in seen or not _PLAN.search(sentence) or _NEGATIVE.search(sentence):
-                continue
-            if _GENERIC.fullmatch(key):
-                continue
-            seen.add(key)
-            state, evidence = (_lab_receipt(sentence, origin, events, masters)
-                               or _follow_up(sentence, later, end))
-            result.append(dict(kind="上次交代", text=sentence[:160], state=state,
-                               sources=[source(origin), *evidence]))
+        sections = split_clinical_sections(origin.body)
+        if origin.table == "transfer_in_record":
+            body_chunks = sections["plan"] or sections["current"]
+        elif sections["plan"] or sections["history"]:
+            body_chunks = [*sections["plan"], *sections["current"]]
+        else:
+            body_chunks = [origin.body]
+        for chunk in body_chunks:
+            for sentence in _SPLIT.split(chunk):
+                sentence = sentence.strip()
+                # 长段只截取计划附近的完整分句，避免前面的检验清单被误当成待复查项。
+                if len(sentence) > 160 and (verb := _PLAN.search(sentence)):
+                    cut = max(sentence.rfind(sep, 0, verb.start()) for sep in "，,。；")
+                    sentence = sentence[cut + 1:].strip()
+                key = _normalize(sentence)
+                if not _PLAN.search(sentence) or _NEGATIVE.search(sentence):
+                    continue
+                if _GENERIC.fullmatch(key):
+                    continue
+                canon = _plan_key(sentence)
+                state, evidence = (_lab_receipt(sentence, origin, events, masters)
+                                   or _follow_up(sentence, later, end, replay=replay))
+                new_sources = [source(origin), *evidence]
+                if canon in by_key:
+                    existing = by_key[canon]
+                    known = {_source_key(s) for s in existing["sources"]}
+                    for src in new_sources:
+                        if _source_key(src) not in known:
+                            existing["sources"].append(src)
+                            known.add(_source_key(src))
+                    if existing["state"] == "暂未匹配到后续记录" and state != "暂未匹配到后续记录":
+                        existing["state"] = state
+                    continue
+                entry = dict(kind="上次交代", text=sentence[:160], state=state, sources=new_sources)
+                by_key[canon] = entry
+                result.append(entry)
     return result

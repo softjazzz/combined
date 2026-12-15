@@ -9,21 +9,61 @@ from .sources import BEDSIDE_ONLY, COURSES, REPORTS, Event, Row, first
 
 _DOCUMENTS = {*BEDSIDE_ONLY, *COURSES, "nursing_record", "consultation_record", "rescue_record"}
 _PATTERNS = {
-    "术后与管路": r"切口|伤口|术区|敷料|渗[血液]|引流|导管|胃管|拔管|置管|肢端|患肢|负重|下床|活动受限",
+    "术后与管路": r"切口|伤口|术区|敷料|渗[血液]|引流|胸管|闭式引流|导管|胃管|拔管|置管|肢端|患肢|负重|下床|活动受限|无创(?:辅助)?通气|呼吸机|气管插管|高流量吸氧",
     "出入量与排泄": r"出入量|入量|出量|尿量|排尿|小便|大便|排气|排便|尿潴留|导尿|[出入]液量",
-    "生命体征": r"(?:体温|血压|心率|脉搏|呼吸频率|血氧|氧饱和度|SpO2|\bBP|\bHR|\bT)[：:=\s为]*\d|生命体征|℃|\d{2,3}/\d{2,3}\s*mmHg",
+    "生命体征": r"(?:体温|血压|心率|脉搏|呼吸频率|血氧|氧饱和度|氧合|SpO2|\bBP|\bHR|\bT)[：:=\s为]*\d|生命体征|℃|\d{2,3}/\d{2,3}\s*mmHg|氧合(?:下降|较前|偏低|差)",
     "症状与查体": r"主诉|患者诉|自诉|查体|体查|疼痛|腹痛|腹胀|压痛|气促|呼吸困难|咳嗽|咯血|血痰|"
                r"咳血|出血|水肿|呕吐|恶心|头痛|发热|抽动|听力|睡眠|眠可|饮食|进食|食欲|神志|意识|昏迷",
 }
 _MATCH = [(title, re.compile(pat, re.I)) for title, pat in _PATTERNS.items()]
 _SKIP = re.compile(r"签[名字]|住院号|身份证|联系电话|家庭住址|鉴别诊断|告知风险|如有|若有|若出现|如出现")
 _ACTION = re.compile(r"^(?:[0-9.、\s]*)(?:建议|拟|计划|注意|嘱|需|密切|继续|定期|监测|观察|复查|必要时|预防)")
+_SECTION_HEAD = re.compile(
+    r"(?:^|[\n。；;])\s*(?P<head>既往史|现病史|入院经过|转科前经过|转出前经过|病史摘要|"
+    r"转入情况|入科情况|目前情况|当前情况|入科查体|今日查房|专科检查|"
+    r"诊疗计划|转入后计划|下一步计划|处理意见|治疗计划)\s*[：:]"
+)
+_HISTORY_HEADS = {"既往史", "现病史", "入院经过", "转科前经过", "转出前经过", "病史摘要"}
+_CURRENT_HEADS = {"转入情况", "入科情况", "目前情况", "当前情况", "入科查体", "今日查房", "专科检查"}
+_PLAN_HEADS = {"诊疗计划", "转入后计划", "下一步计划", "处理意见", "治疗计划"}
+
+
+def split_clinical_sections(body: str) -> dict[str, list[str]]:
+    """按显式段落标题拆分当前情况、历史经过和计划，避免转入记录里的当前氧合/通气被历史埋没。"""
+    matches = list(_SECTION_HEAD.finditer(body))
+    if not matches:
+        return {"current": [body], "history": [], "plan": []}
+    sections: dict[str, list[str]] = {"current": [], "history": [], "plan": []}
+    lead = body[: matches[0].start()].strip()
+    if lead:
+        sections["current"].append(lead)
+    for i, m in enumerate(matches):
+        head = m.group("head")
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+        chunk = body[m.end() : end].strip()
+        if not chunk:
+            continue
+        if head in _HISTORY_HEADS:
+            sections["history"].append(chunk)
+        elif head in _PLAN_HEADS:
+            sections["plan"].append(chunk)
+        else:
+            sections["current"].append(chunk)
+    return sections
+
+
+def _prioritized_bodies(event: Event) -> list[str]:
+    parts = [first(event.row, key) for key in ("current_situation", "checkup", "resume_descirption", "case_characteristic")]
+    sections = split_clinical_sections(event.body)
+    # 有明确“当前/转入情况”段落时优先读取当前段落，跳过“既往史/转出前经过”和“诊疗计划”。
+    if sections["history"] or sections["plan"]:
+        return [*parts, *sections["current"]]
+    return [*parts, event.body]
 
 
 def _excerpts(event: Event):
-    # 结构化查体优先，病程正文可补充未进入结构化字段的术后观察和出入量。
-    parts = [first(event.row, key) for key in ("current_situation", "checkup", "resume_descirption", "case_characteristic")]
-    for body in [*parts, event.body]:
+    # 结构化查体优先，病程正文按当前段落优先补充术后观察、氧合通气和出入量。
+    for body in _prioritized_bodies(event):
         for sentence in re.split(r"[。；;\n]", body):
             sentence = sentence.strip()
             if not sentence or _SKIP.search(sentence) or _ACTION.match(sentence):
@@ -68,8 +108,7 @@ def topic_passages(events: list[Event], start: datetime, anchor: datetime | None
         if event.time < start or (anchor and event.time == start):
             break
         if event.table in _DOCUMENTS:
-            keys = ("current_situation", "checkup", "resume_descirption", "case_characteristic")
-            texts = [first(event.row, k) for k in keys] + [event.body]
+            texts = _prioritized_bodies(event)
         elif event.table in REPORTS[1:]:
             texts = [first(event.row, k) for k in (
                 "exam_conclusion", "conclusion", "exam_impression", "impression",

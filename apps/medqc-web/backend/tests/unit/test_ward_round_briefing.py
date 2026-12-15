@@ -538,3 +538,318 @@ def test_reported_result_and_conditional_review_do_not_create_open_plan(rows):
            "必要时复查头颅CT。建议明晨复查肠镜。"
     ))
     assert [item["name"] for item in brief()[0]["review"]["continuing"]] == ["肠镜复查"]
+
+
+def test_replay_isolates_cross_table_same_id_duplicate_and_conflict_but_keeps_reused_prior_note(rows):
+    target_time = "2026-04-03T07:00:00"
+    copy_time = "2026-04-03T06:58:11"  # 仅早 109 秒的跨表同号近似副本
+    target_body = "患者今晨诉胸闷较前减轻，双肺呼吸音粗，继续目前抗感染方案，明日复查血常规。"
+    rows["senior_course_record"] = [
+        record(2, "既往查房：患者诉胸闷，双肺呼吸音粗，继续目前抗感染方案。", document_id="doc-prior"),
+        record(3, target_body, document_id="doc-target", record_datetime=target_time,
+               submit_datetime=target_time, update_time=target_time),
+    ]
+    rows["daily_course_record"] = [
+        # 1) 跨表同号近似副本 -> 必须隔离，不进展示、候选、身份、缓存
+        record(3, target_body + "记录医师签名。", document_id="doc-target",
+               document_title="日常病程记录", record_datetime=copy_time,
+               submit_datetime=copy_time, update_time=copy_time),
+        # 2) 不同号的正常复用既往病程 -> 必须保留，不能仅按相似度误删
+        record(2, "患者诉胸闷较前减轻，双肺呼吸音粗，继续目前抗感染方案。", document_id="doc-reused",
+               document_title="日常病程记录", record_datetime="2026-04-02T14:00:00",
+               submit_datetime="2026-04-02T14:05:00", update_time="2026-04-02T14:05:00"),
+    ]
+    data, identities = brief(target=target_time)
+    assert "今晨诉胸闷较前减轻" not in str(data)
+    assert "今晨诉胸闷较前减轻" not in str(identities)
+    assert not any(c["sources"][0]["document_id"] == "doc-target" for c in candidates(data))
+    assert any(f["sources"][0]["document_id"] == "doc-reused" for f in data["facts"])
+
+    # 3) 同号异文 -> 无法确认冲突，必须隔离并显式标记冲突，不得混入展示或候选
+    rows["daily_course_record"][0]["record_content"] = "完全不同的另一段急诊评估记录，血压骤降。"
+    conflict_data, conflict_identities = brief(target=target_time)
+    assert "血压骤降" not in str(conflict_data)
+    assert "血压骤降" not in str(conflict_identities)
+    assert conflict_data.get("replay_conflicts")
+    assert conflict_data["replay_conflicts"][0]["document_id"] == "doc-target"
+    assert any("同号" in g and "隔离" in g for g in conflict_data["gaps"])
+
+    # 4) 迟同步跨表同号副本不能污染上次查房时间锚点
+    rows["daily_course_record"][0].update(
+        record_content=target_body,
+        document_title="主治医师查房记录",
+        last_modified_datetime=copy_time,
+        update_time="2026-04-03T11:00:00",
+    )
+    late_data, _ = brief(target=target_time)
+    assert late_data["start"] == "2026-04-02T07:00:00"
+
+
+def test_replay_masks_future_order_execution_status_but_preserves_prescribed_fact(rows):
+    target_time = "2026-04-03T07:00:00"
+    rows["senior_course_record"] = [
+        record(2, "建议继续口服示例药。"),
+        record(3, "目标查房", record_datetime=target_time, submit_datetime=target_time, update_time=target_time),
+    ]
+    rows["inpat_drug_order"] = [
+        dict(
+            order_id="ord-future-exec",
+            generic_name="示例药",
+            order_status="已执行",
+            prescribed_datetime="2026-04-02T10:00:00",
+            submit_datetime="2026-04-02T10:01:00",
+            update_time="2026-04-02T10:05:00",
+            carried_datetime="2026-04-03T07:00:00",  # 等于截点，属于未来执行
+        ),
+        dict(
+            order_id="ord-future-stop",
+            generic_name="辅助药",
+            order_status="已停止",
+            prescribed_datetime="2026-04-02T11:00:00",
+            submit_datetime="2026-04-02T11:01:00",
+            update_time="2026-04-02T11:05:00",
+            stop_datetime="2026-04-03T09:00:00",  # 晚于截点，未来停药状态不得泄露
+        ),
+    ]
+    data, _ = brief(target=target_time)
+    order_facts = {f["sources"][0]["document_id"]: f for f in data["facts"] if f["kind"] == "药品医嘱"}
+    assert "ord-future-exec" in order_facts and "ord-future-stop" in order_facts
+    assert "已执行" not in order_facts["ord-future-exec"]["text"]
+    assert "已停止" not in order_facts["ord-future-stop"]["text"]
+    assert "示例药" in order_facts["ord-future-exec"]["text"]
+    assert "已执行" not in data["tasks"][0]["state"]
+
+
+def test_hgb_mch_mchc_never_collide_in_history_panel_or_anemia_topic(rows):
+    rows["senior_course_record"] = [record(2, "复查血常规。")]
+    rows["nursing_record"] = []
+    rows["labtest_item_report"] = [
+        # Day 2 基线同批三项：HGB / MCH / MCHC
+        lab(2, "82", item_name="血红蛋白", item_code="HGB", unit="g/L", abnormal_indicator="L", document_id="hgb-2"),
+        lab(2, "25.1", item_name="平均红细胞血红蛋白量", item_code="MCH", unit="pg", abnormal_indicator="L", document_id="mch-2"),
+        lab(2, "305", item_name="平均红细胞血红蛋白浓度", item_code="MCHC", unit="g/L", abnormal_indicator="L", document_id="mchc-2"),
+        # Day 3 同批三项，故意把 MCH/MCHC 排在 HGB 之后测试是否会占位覆盖
+        lab(3, "96", item_name="*血红蛋白测定", item_code="HGB", unit="g/L", abnormal_indicator="L", document_id="hgb-3"),
+        lab(3, "26.0", item_name="平均红细胞血红蛋白量", item_code="MCH", unit="pg", abnormal_indicator="L", document_id="mch-3"),
+        lab(3, "310", item_name="平均红细胞血红蛋白浓度", item_code="MCHC", unit="g/L", abnormal_indicator="L", document_id="mchc-3"),
+    ]
+    data, _ = brief()
+    by_doc = {f["sources"][0]["document_id"]: f for f in data["facts"] if f["kind"] == "检验"}
+    assert by_doc["hgb-3"]["previous"] == "82" and by_doc["hgb-3"]["delta"] == "+14"
+    assert by_doc["mch-3"]["previous"] == "25.1" and by_doc["mchc-3"]["previous"] == "305"
+    # 贫血主题卡必须展示血红蛋白（96，前值 82），绝不能被 MCH/MCHC 占位
+    topics = {t["name"]: t for t in data["review"]["topics"]}
+    anemia = topics["血常规与贫血"]["evidence"]
+    assert "血红蛋白 96" in anemia["text"] or "血红蛋白测定 96" in anemia["text"]
+    assert "平均红细胞" not in anemia["text"]
+    # 血常规聚合面板也不得混入 MCH/MCHC
+    cands = candidates(data)
+    assert any("血红蛋白" in c["text"] and "96" in c["text"] and "平均红细胞" not in c["text"] for c in cands)
+
+    # 同批同时出现血小板计数异常时，“出血与凝血”不得吞掉“血常规与贫血”主题卡
+    rows["labtest_item_report"].append(
+        lab(3, "55", item_name="血小板计数", item_code="PLT", unit="10^9/L", abnormal_indicator="L", document_id="plt-3")
+    )
+    both_topics = {t["name"]: t for t in brief()[0]["review"]["topics"]}
+    assert "血常规与贫血" in both_topics and "血红蛋白" in both_topics["血常规与贫血"]["evidence"]["text"]
+    assert "平均红细胞" not in both_topics["血常规与贫血"]["evidence"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_newer_rebound_lab_with_previous_surfaces_alongside_older_consult_drop(rows, tmp_path):
+    rows["senior_course_record"] = [record(1, "入院初步评估。")]
+    rows["nursing_record"] = []
+    rows["consultation_record"] = [
+        record(2, "会诊意见：血红蛋白较前明显下降，注意消化道出血风险。", document_id="consult-drop",
+               record_time="2026-04-02T10:00:00", record_datetime="2026-04-02T10:00:00",
+               submit_datetime="2026-04-02T10:05:00", update_time="2026-04-02T10:05:00"),
+    ]
+    rows["labtest_item_report"] = [
+        lab(2, "76", item_name="血红蛋白", item_code="HGB", unit="g/L", abnormal_indicator="L",
+            report_time="2026-04-02T08:00:00", update_time="2026-04-02T08:05:00", document_id="hgb-low"),
+        lab(3, "94", item_name="血红蛋白", item_code="HGB", unit="g/L", abnormal_indicator="L",
+            report_time="2026-04-03T06:00:00", update_time="2026-04-03T06:05:00", document_id="hgb-up"),
+    ]
+    data, identities = brief()
+    topics = {t["name"]: t for t in data["review"]["topics"]}
+    ev = topics["血常规与贫血"]["evidence"]
+    assert ev["kind"] == "检验" and "94" in ev["text"] and ev.get("previous") == "76"
+
+    cands = candidates(data)
+    lab_idx = next(i for i, c in enumerate(cands) if c["kind"] == "检验" and "94" in c["text"])
+    consult_idx = next(i for i, c in enumerate(cands) if c["kind"] == "会诊")
+    assert lab_idx < consult_idx
+
+    # 即使模型只选了旧会诊，服务端也必须并列带出较新结构化血红蛋白结果且提示带时间戳
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+    prompts = []
+
+    async def pick_consult_only(prompt, **kwargs):
+        prompts.append(prompt)
+        return {"content": json.dumps({"indices": [consult_idx]})}
+
+    result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=pick_consult_only))
+    assert result["status"] == "ready"
+    assert "04-02 10:00" in prompts[0] and "04-03 06:00" in prompts[0]
+    evidences = [q["evidence"] for q in result["questions"]]
+    assert any(e["kind"] == "检验" and "94" in e["text"] and e.get("previous") == "76" for e in evidences)
+
+
+def test_reversing_same_time_rows_and_swapping_ids_preserves_candidates_topics_and_checks(rows):
+    same_time = "2026-04-03T06:00:00"
+    rows["senior_course_record"] = [record(2, "复查血常规、肾功能。关注肺部占位及咯血情况。", dept_name="呼吸科")]
+    rows["nursing_record"] = []
+    labs_a = [
+        lab(3, "86", item_name="血红蛋白", item_code="HGB", unit="g/L", abnormal_indicator="L",
+            report_time=same_time, document_id="id-1"),
+        lab(3, "185", item_name="肌酐", item_code="CREA", unit="umol/L", abnormal_indicator="H",
+            report_time=same_time, document_id="id-2"),
+        lab(3, "5.8", item_name="血清钾", item_code="K", unit="mmol/L", abnormal_indicator="H",
+            report_time=same_time, document_id="id-3"),
+        lab(3, "15.2", item_name="白细胞计数", item_code="WBC", unit="10^9/L", abnormal_indicator="H",
+            report_time=same_time, document_id="id-4"),
+    ]
+    orders_a = [
+        dict(order_id="ord-1", order_name="胸部CT平扫", prescribed_datetime=same_time, submit_datetime=same_time),
+        dict(order_id="ord-2", order_name="备血400ml", prescribed_datetime=same_time, submit_datetime=same_time),
+        dict(order_id="ord-3", order_name="交叉配血", prescribed_datetime=same_time, submit_datetime=same_time),
+        dict(order_id="ord-4", order_name="血型复查", prescribed_datetime=same_time, submit_datetime=same_time),
+        dict(order_id="ord-5", order_name="一次性使用真空采血管", prescribed_datetime=same_time, submit_datetime=same_time),
+    ]
+    rows["labtest_item_report"] = labs_a
+    rows["inpat_nondrug_order"] = orders_a
+    first_data, _ = brief()
+    first_cands = [(c["kind"], c["text"]) for c in candidates(first_data)]
+    first_topics = [(t["name"], t["evidence"]["text"] if t["evidence"] else "") for t in first_data["review"]["topics"]]
+    first_checks = [c["question"] for c in first_data["review"]["checks"]]
+
+    # 反转同刻行顺序并打乱无业务意义的编号
+    rows["labtest_item_report"] = [
+        {**item, "document_id": f"rev-lab-{i}"} for i, item in enumerate(reversed(labs_a))
+    ]
+    rows["inpat_nondrug_order"] = [
+        {**item, "order_id": f"rev-ord-{i}"} for i, item in enumerate(reversed(orders_a))
+    ]
+    second_data, _ = brief()
+    assert [(c["kind"], c["text"]) for c in candidates(second_data)] == first_cands
+    assert [(t["name"], t["evidence"]["text"] if t["evidence"] else "") for t in second_data["review"]["topics"]] == first_topics
+    assert [c["question"] for c in second_data["review"]["checks"]] == first_checks
+
+    # 三条备血/配血和一次性耗材保留在事实明细中，但候选中最多占 1 位且不挤掉临床重点
+    assert sum("备血" in f["text"] or "配血" in f["text"] or "血型复查" in f["text"] for f in first_data["facts"]) == 3
+    assert sum("备血" in text or "配血" in text or "血型复查" in text for _, text in first_cands) <= 1
+    assert not any("真空采血管" in text for _, text in first_cands)
+
+
+def test_duplicate_plans_merge_and_preserve_all_sources(rows):
+    rows["senior_course_record"] = [record(2, "明日复查胸部CT。")]
+    rows["consultation_record"] = [
+        record(3, "建议复查胸部CT。", document_id="c-1", record_time="2026-04-02T14:00:00",
+               submit_datetime="2026-04-02T14:05:00", update_time="2026-04-02T14:05:00"),
+        record(3, "动态复查胸部CT。", document_id="c-2", record_time="2026-04-02T16:00:00",
+               submit_datetime="2026-04-02T16:05:00", update_time="2026-04-02T16:05:00"),
+    ]
+    rows["nursing_record"] = []
+    data, _ = brief()
+    ct_tasks = [t for t in data["tasks"] if "胸部CT" in t["text"]]
+    assert len(ct_tasks) == 1
+    source_ids = {s["document_id"] for s in ct_tasks[0]["sources"]}
+    assert {"doc-2", "c-1", "c-2"}.issubset(source_ids)
+
+
+def test_chest_tube_air_leak_and_limb_ulcer_route_to_correct_topics(rows):
+    rows["senior_course_record"] = [record(2, "胸外科术后，胸管排气通畅，水柱波动良好。", dept_name="胸外科")]
+    rows["daily_course_record"] = [
+        record(3, "胸管排气通畅，无明显漏气。右下肢创面溃疡较前缩小，换药后敷料干燥。",
+               document_id="doc-pipe", document_title="日常病程记录",
+               record_datetime="2026-04-02T15:00:00", submit_datetime="2026-04-02T15:05:00",
+               update_time="2026-04-02T15:05:00"),
+    ]
+    rows["labtest_item_report"] = rows["nursing_record"] = []
+    data, _ = brief()
+    topic_names = {t["name"] for t in data["review"]["topics"]}
+    check_names = {c["name"] for c in data["review"]["checks"]}
+    assert "引流与管路" in topic_names and "创面与切口" in topic_names
+    assert "进食与排便" not in topic_names and "进食与排便" not in check_names
+    assert "内镜与病理" not in topic_names and "内镜与病理" not in check_names
+    assert not any(b["kind"] == "出入量与排泄" for b in data["bedside"])
+
+
+def test_transfer_in_record_splits_current_oxygenation_and_ventilation_plan_from_history(rows):
+    rows["senior_course_record"] = [record(2, "内科查房。", dept_name="重症医学科")]
+    rows["labtest_item_report"] = rows["nursing_record"] = []
+    rows["transfer_in_record"] = [
+        record(
+            2,
+            "既往史：十年前曾行胆囊切除术，既往有高血压病史，转科前曾反复咳嗽。"
+            "转入情况：氧饱和度下降至88%，予无创辅助通气支持，呼吸频率28次/分。"
+            "诊疗计划：继续无创辅助通气，动态复查血气分析，评估脱机指征。",
+            document_id="tr-1",
+            document_title="转入记录",
+            record_datetime="2026-04-02T18:00:00",
+            submit_datetime="2026-04-02T18:05:00",
+            update_time="2026-04-02T18:05:00",
+        )
+    ]
+    data, _ = brief()
+    assert any("氧饱和度下降至88%" in b["text"] or "无创辅助通气" in b["text"] for b in data["bedside"])
+    assert not any("胆囊切除术" in b["text"] for b in data["bedside"])
+    assert any("血气分析" in t["text"] or "无创辅助通气" in t["text"] for t in data["tasks"])
+
+
+@pytest.mark.asyncio
+async def test_privacy_blocked_keeps_outbound_block_and_shows_local_reliable_evidence_only(rows, tmp_path):
+    # 有可靠异常检验时，隐私拦截不调模型、不缓存，但本地返回带出处的可靠待核实项
+    rows["labtest_item_report"][1]["abnormal_indicator"] = "L"
+    data, _ = brief()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+    blocked = await focus(CASE, data, [], cache, lambda: pytest.fail("隐私拦截禁止调用模型"))
+    assert blocked["status"] == "privacy_blocked"
+    assert blocked["selection"] == "local_fallback"
+    assert blocked["questions"] and all(q["evidence"]["sources"] for q in blocked["questions"])
+    assert not list(tmp_path.glob("*.json"))
+
+    # 仅有常规医嘱且无可靠异常/文书时，隐私拦截保持为空，不补造执行和结果
+    rows["senior_course_record"] = rows["nursing_record"] = rows["labtest_item_report"] = []
+    rows["inpat_drug_order"] = [
+        dict(order_id=f"o-{i}", generic_name=f"常规药{i}", prescribed_datetime="2026-04-02T10:00:00",
+             submit_datetime="2026-04-02T10:01:00", update_time="2026-04-02T10:01:00")
+        for i in range(4)
+    ]
+    order_only, _ = brief()
+    blocked_empty = await focus(CASE, order_only, [], cache, lambda: pytest.fail("隐私拦截禁止调用模型"))
+    assert blocked_empty["status"] == "privacy_blocked"
+    assert blocked_empty["questions"] == []
+
+
+@pytest.mark.asyncio
+async def test_lab_panel_propagates_abnormal_flag_for_local_fallback_and_prompt(rows, tmp_path):
+    from app.services.ward_round_briefing.focus import _prompt
+
+    rows["senior_course_record"] = [record(2, "内科查房。")]
+    rows["nursing_record"] = []
+    rows["labtest_item_report"] = [
+        lab(3, "72", document_id="lab-hb", item_name="血红蛋白", item_code="HGB", unit="g/L",
+            abnormal_indicator="L", report_time="2026-04-02T14:00:00", update_time="2026-04-02T14:01:00"),
+        lab(3, "2.4", document_id="lab-rbc", item_name="红细胞计数", item_code="RBC", unit="10^12/L",
+            abnormal_indicator="L", report_time="2026-04-02T14:00:00", update_time="2026-04-02T14:01:00"),
+        lab(3, "5.6", document_id="lab-k", item_name="血清钾", item_code="K", unit="mmol/L",
+            abnormal_indicator="H", report_time="2026-04-02T14:05:00", update_time="2026-04-02T14:06:00"),
+        lab(3, "29", document_id="lab-alb", item_name="白蛋白测定", item_code="ALB", unit="g/L",
+            abnormal_indicator="L", report_time="2026-04-02T14:10:00", update_time="2026-04-02T14:11:00"),
+    ]
+    data, _ = brief()
+    items = candidates(data)
+    cbc_panel = next(item for item in items if item["text"].startswith("血常规 · "))
+    assert cbc_panel.get("flag") == "L"
+
+    prompt = _prompt(items, ("ORG-A", "P-case", "V-case", "合成甲号"), "合成甲号", data.get("review"))
+    packed = json.loads(prompt.split("\n", 1)[1])
+    cbc_row = next(row for row in packed if row[3].startswith("血常规 · "))
+    assert cbc_row[4] == "L"
+
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+    blocked = await focus(CASE, data, [], cache, lambda: pytest.fail("隐私拦截禁止调用模型"))
+    assert blocked["status"] == "privacy_blocked"
+    assert blocked["selection"] == "local_fallback"
+    assert any(q["evidence"]["text"].startswith("血常规 · ") for q in blocked["questions"])

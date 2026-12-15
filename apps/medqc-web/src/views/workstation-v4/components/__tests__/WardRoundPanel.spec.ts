@@ -141,6 +141,21 @@ describe('单病例查房', () => {
     expect(wrap.text()).not.toContain('AI 选取')
   })
 
+  it('隐私拦截时保留拦截提示并展示本地可靠原始证据', async () => {
+    post.mockResolvedValue(
+      response({
+        status: 'privacy_blocked',
+        selection: 'local_fallback',
+        questions: [{ question: '这项新结果是否已评估，后续需核实什么？', evidence: fact }],
+      }),
+    )
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('已停止外发 AI 提炼，仅本地展示原始可靠证据')
+    expect(wrap.text()).toContain('本地原始证据 · 已拦截外发')
+    expect(wrap.text()).toContain('血红蛋白 98 g/L')
+  })
+
   it('按主题分开展示当前依据、既往描述和计划，切换只读本地证据', async () => {
     const review = {
       specialty: '骨科',
