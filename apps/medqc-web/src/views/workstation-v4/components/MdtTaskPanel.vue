@@ -17,7 +17,7 @@ const props = defineProps<{
   sourceUnchanged: () => boolean
   handleError: (error: unknown) => boolean
 }>()
-defineEmits<{ back: []; close: [] }>()
+defineEmits<{ back: []; close: []; review: [id: string] }>()
 const stages: Record<string, string> = {
   S1: '准备病例',
   S2: '核对异常线索',
@@ -101,7 +101,11 @@ async function poll() {
     }
     const detail = await getMdtDraft(props.caseRef, material_id)
     if (!current()) return
-    if (detail.material_id !== material_id || detail.status !== 'draft' || !isComplete(detail))
+    if (
+      detail.material_id !== material_id ||
+      (!detail.review_enabled && detail.status !== 'draft') ||
+      !isComplete(detail)
+    )
       throw new Error()
     draft.value = detail
   } catch (e) {
@@ -136,10 +140,36 @@ onBeforeUnmount(() => {
       <span
         v-if="draft"
         class="mq-status mq-status--warning"
-      >第 {{ draft.version }} 版 · 草稿待审核</span>
+      >第 {{ draft.version }} 版 ·
+        {{
+          draft.status === 'archived'
+            ? '已归档'
+            : draft.status === 'reviewed'
+              ? '已审核'
+              : draft.pending_director
+                ? '待二审'
+                : '草稿待审核'
+        }}</span>
     </div>
+    <section
+      v-if="draft?.review_enabled"
+      class="mq-soft mdt-block"
+    >
+      <h3>{{ draft.content_json.title.text }}</h3>
+      <p>
+        待确认 {{ draft.stats_json.pending_count }} 句 · 未阅异常
+        {{ draft.stats_json.unread_alerts }} 项
+      </p>
+      <button
+        class="mq-btn mq-btn--primary"
+        type="button"
+        @click="$emit('review', draft.material_id)"
+      >
+        {{ draft.status === 'draft' ? '进入审核' : '查看材料' }}
+      </button>
+    </section>
     <MdtDraftPreview
-      v-if="draft"
+      v-else-if="draft"
       :draft="draft"
     />
     <section

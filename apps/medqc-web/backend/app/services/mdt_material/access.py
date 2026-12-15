@@ -18,6 +18,20 @@ def generation_enabled() -> bool:
     return enabled() and os.getenv("MEDQC_MDT_GENERATION_ENABLED") == "1"
 
 
+def review_enabled() -> bool:
+    return generation_enabled() and os.getenv("MEDQC_MDT_REVIEW_ENABLED") == "1"
+
+
+def is_review(request: Request) -> bool:
+    identifier = r"[A-Za-z0-9_-]{1,128}"
+    action = {
+        "GET": "(?:evidence|replay-comparison)",
+        "PATCH": "blocks/" + identifier,
+        "POST": "(?:alerts/acknowledge|review|archive)",
+    }.get(request.method)
+    return bool(action and re.fullmatch(f"{ROOT}/{identifier}/{action}", request.url.path))
+
+
 def is_generation(request: Request) -> bool:
     path = request.url.path
     if request.method == "POST":
@@ -30,7 +44,7 @@ def is_generation(request: Request) -> bool:
 
 
 def is_material_request(request: Request) -> bool:
-    return is_prepare(request) or is_generation(request)
+    return is_prepare(request) or is_generation(request) or is_review(request)
 
 
 def is_prepare(request: Request) -> bool:
@@ -38,7 +52,11 @@ def is_prepare(request: Request) -> bool:
 
 
 def require_open_route(request: Request) -> None:
-    if not enabled() or not (is_prepare(request) or (is_generation(request) and generation_enabled())):
+    if not (
+        (is_prepare(request) and enabled())
+        or (is_generation(request) and generation_enabled())
+        or (is_review(request) and review_enabled())
+    ):
         raise HTTPException(404, "未开放 MDT 材料入口")
 
 

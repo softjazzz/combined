@@ -3,7 +3,15 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
 
 Mode = Literal["live", "replay", "post_discharge"]
 AnchorType = Literal["consultation", "presurg_discussion", "diffcase_discussion", "manual"]
@@ -129,3 +137,36 @@ class GenerateRequest(SuggestionRequest):
         if not self.confirmed:
             raise ValueError("请核对并确认讨论点")
         return self
+
+
+class ReviewRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: StrictInt = Field(ge=1, le=2147483647)
+
+
+class BlockAction(ReviewRevision):
+    action: Literal["edit", "delete", "confirm"]
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)] | None = (
+        None
+    )
+    issue: (
+        Literal[
+            "number_unverified",
+            "citation_unverified",
+            "wording_unverified",
+            "directive_unverified",
+        ]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def check_action(self):
+        if (self.action == "edit") != (self.text is not None) or (self.action == "confirm") != (
+            self.issue is not None
+        ):
+            raise ValueError("请提交与当前操作一致的内容")
+        return self
+
+
+class AlertAcknowledgement(ReviewRevision):
+    alert_id: Identifier

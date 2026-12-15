@@ -1,6 +1,6 @@
 # MDT 讨论材料第一期实施计划
 
-> 供执行者使用。按 writing-plans 约定，实施时采用 superpowers:executing-plans 或 superpowers:subagent-driven-development，逐项核对复选框。阶段 0–2 离线进展见下文，正式上线条件尚未满足。
+> 供执行者使用。按 writing-plans 约定，实施时采用 superpowers:executing-plans 或 superpowers:subagent-driven-development，逐项核对复选框。阶段 0–3 离线进展见下文，正式上线条件尚未满足。
 >
 > 2026-12-15 · 开发分支 `codex/mdt-material-v1` · 基线 `c764eeb719b65f80e36442c25abad779ef410cd7`
 
@@ -137,10 +137,12 @@
 
 ### 任务 6　逐句审核、回放对照和审计
 
-- [ ] 新增 `backend/tests/integration/test_mdt_review.py`、`W/components/__tests__/MdtMaterialReview.spec.ts`。先跑 `python -m pytest -q tests/integration/test_mdt_review.py`、`npm run test:unit -- src/views/workstation-v4/components/__tests__/MdtMaterialReview.spec.ts`。断言草稿不可导出，未阅错误不可审，指令句不可直接确认，过期 revision 返回 409，跨病例证据无权访问。预期接口与页面缺失。
-- [ ] 在任务 1 路由下新增详情、按需 evidence、独立 replay-comparison、PATCH blocks、POST alerts/acknowledge 与 review。新增 `M/review.py`，实现 `apply_action(actor: Actor, material_id: str, revision: int, action: ReviewAction) -> MaterialView`。只允许草稿编辑；修改后重验，确认不能清除其他问题。指令句要求改写或删除。疑错异常逐条已阅，已阅不自动恢复错误证据。采纳新增讨论点时重新生成新版本。
-- [ ] 审核事务重新查权限、版本、未解决项和已阅状态。用待二审标志记录首次签署，二审开启时首次签署后锁定，第二位有权主任签署才转 reviewed。拒绝客户端伪造状态。查看、取证、对照、编辑、删除、确认、已阅、两次签署、归档和导出记事件。已审核或归档内容不可原地修改。
-- [ ] 改 `src/router/index.ts`、`W/components/PatientPanoramaPanel.vue`、`src/services/mdt-material-service.ts`。新增 `W/MdtMaterialView.vue`、`W/components/MdtMaterialBody.vue`、`W/components/MdtReviewPanel.vue`。路径 `/workstation-v5/mdt-materials/:id`，沿用原权限外壳。页头、主卡、目录、九节正文、右侧问题列表按补稿实现。点击问题滚动高亮，查看原文、修改此句、确认无误，删除在编辑态内完成。回放对照独立加载且只在审核区出现。复跑测试和三个宿主返回路径。提交「打通 MDT 逐句审核和回放对照」。
+> 2026-12-15　[阶段 3 离线交付](../mdt-v1/README.md)。审核开关默认关闭。实际由 ReviewService.execute 在事务内复核版本、权限和剩余问题，首次签署记录在事件表。回放展示当前锚点的独立意见，无法辨别时不提供对照。临床职称和复签制度待院方核定，盲评仍待验收。
+
+- [x] 新增 `backend/tests/integration/test_mdt_review.py`、`W/components/__tests__/MdtMaterialReview.spec.ts`。先跑 `python -m pytest -q tests/integration/test_mdt_review.py`、`npm run test:unit -- src/views/workstation-v4/components/__tests__/MdtMaterialReview.spec.ts`。断言草稿不可导出，未阅错误不可审，指令句不可直接确认，过期 revision 返回 409，跨病例证据无权访问。预期接口与页面缺失。
+- [x] 在任务 1 路由下新增详情、按需 evidence、独立 replay-comparison、PATCH blocks、POST alerts/acknowledge 与 review。新增 `M/review.py`，实现 `apply_action(actor: Actor, material_id: str, revision: int, action: ReviewAction) -> MaterialView`。只允许草稿编辑；修改后重验，确认不能清除其他问题。指令句要求改写或删除。疑错异常逐条已阅，已阅不自动恢复错误证据。采纳新增讨论点时重新生成新版本。
+- [x] 审核事务重新查权限、版本、未解决项和已阅状态。用待二审标志记录首次签署，二审开启时首次签署后锁定，第二位有权主任签署才转 reviewed。拒绝客户端伪造状态。查看、取证、对照、编辑、删除、确认、已阅、两次签署和归档记事件。导出审计随任务 7 实施。已审核或归档内容不可原地修改。
+- [x] 改 `src/router/index.ts`、`W/components/PatientPanoramaPanel.vue`、`src/services/mdt-material-service.ts`。新增 `W/MdtMaterialView.vue`、`W/components/MdtMaterialBody.vue`、`W/components/MdtReviewPanel.vue`。路径 `/workstation-v5/mdt-materials/:id`，沿用原权限外壳。页头、主卡、目录、九节正文、右侧问题列表按补稿实现。点击问题滚动高亮，查看原文、修改此句、确认无误，删除在编辑态内完成。回放对照独立加载且只在审核区出现。复跑测试和三个宿主返回路径。提交「打通 MDT 逐句审核和回放对照」。
 
 ### 任务 7　三格式导出
 

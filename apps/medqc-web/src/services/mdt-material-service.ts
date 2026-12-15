@@ -109,7 +109,9 @@ export interface MdtJob extends MdtJobRef {
 
 export interface MdtVersion extends MdtJobRef {
   version: number
-  status: 'generating' | 'failed' | 'draft'
+  status: 'generating' | 'failed' | MdtDraft['status']
+  review_enabled?: boolean
+  pending_director?: boolean
   cutoff_time: string
   mode: MdtMode
   created_at: string
@@ -117,6 +119,11 @@ export interface MdtVersion extends MdtJobRef {
 
 export interface MdtBlock {
   source?: string
+  alert?: string
+  rule?: string
+  acknowledged?: boolean
+  fact_ids: string[]
+  verification_issues: string[]
   block_id: string
   text: string
   inferred: boolean
@@ -124,7 +131,7 @@ export interface MdtBlock {
   verification_notes: string[]
 }
 
-interface DraftContent {
+export interface DraftContent {
   title: MdtBlock
   discussion_points: DiscussionPoint[]
   departments: string[]
@@ -168,14 +175,63 @@ interface DraftContent {
   warnings: string[]
 }
 
-export interface MdtDraft {
+export type MdtBlockAction =
+  | { action: 'edit'; text: string }
+  | { action: 'confirm'; issue: string }
+  | { action: 'delete' }
+
+export interface MdtEvidence {
+  fact_id: string
+  source: string
+  time: string
+  quote: string
+  before: string
+  after: string
+  available: boolean
+}
+
+export interface MdtComparison {
+  source: string
+  time: string
+  text: string
+}
+
+export interface MdtDraft
+  extends Pick<MdtInputs, 'mode' | 'scene' | 'length' | 'cutoff_time' | 'anchor'> {
   material_id: string
   version: number
   revision: number
-  status: 'draft'
+  status: 'draft' | 'reviewed' | 'archived'
+  review_enabled: boolean
+  rule_details?: Array<{
+    rule_id: string
+    name: string
+    excluded_reason: string
+    timeline: Array<{ drug: string; status: string; last_seen: string }>
+  }>
+  require_director_review?: boolean
+  pending_director: boolean
+  first_signed_at: string | null
+  reviewed_at: string | null
+  permissions: {
+    can_edit: boolean
+    can_review: boolean
+    can_archive: boolean
+    can_compare: boolean
+    can_regenerate: boolean
+  }
+  blockers: string[]
+  block_actions: Record<string, { can_delete: boolean; confirmable_issues: string[] }>
   source_outdated: boolean
   content_json: DraftContent
-  stats_json: { pending_count: number; unread_alerts: number }
+  stats_json: {
+    pending_count: number
+    unread_alerts: number
+    total_blocks: number
+    intensive_docs: number
+    light_docs: number
+    reference_count: number
+  }
 }
 
 export class MdtPrepareError extends Error {
@@ -190,20 +246,21 @@ export class MdtPrepareError extends Error {
 
 async function request<T>(
   url: string,
-  input: PrepareRequest,
-  body?: MdtInputs & { confirmed?: boolean },
+  input: PrepareRequest & { fact_ids?: string },
+  body?: (MdtInputs & { confirmed?: boolean }) | { revision: number; alert_id?: string },
+  method: 'patch' | 'post' = 'post',
 ): Promise<T> {
   if (![input.institute_id, input.patient_id, input.visit_id].every((v) => v?.trim())) {
     throw new MdtPrepareError('病例信息不完整，请重新进入病历。', 422)
   }
   const config: ApiRequestConfig = {
     params: input,
-    timeout: body ? LONG_REQUEST_TIMEOUT_MS : STANDARD_REQUEST_TIMEOUT_MS,
+    timeout: body && 'source_token' in body ? LONG_REQUEST_TIMEOUT_MS : STANDARD_REQUEST_TIMEOUT_MS,
     skipErrorToast: true,
   }
   try {
     const response = body
-      ? await apiClient.post(url, body, config)
+      ? await apiClient[method](url, body, config)
       : await apiClient.get(url, config)
     const result = normalizeApiSuccess<T>(response.data)
     if (result.success && result.data) return result.data
@@ -217,7 +274,10 @@ async function request<T>(
       401: '请重新登录后再查看。',
       403: '无权访问此材料。',
       404: '当前环境未开放 MDT 材料准备，或病例不存在。',
-      409: '临床来源已变更，请重新进入病历。',
+      409:
+        body && 'revision' in body
+          ? '版本冲突，请重新加载后再操作。'
+          : '临床来源已变更，请重新进入病历。',
       422: body
         ? '请核对讨论点、拟请科室和所选范围。'
         : '病例时间或会诊时点无效，请核对住院时间和所选范围。',
@@ -246,7 +306,7 @@ export function submitMdt(input: MdtInputs & { confirmed: true }) {
 }
 
 export function listMdtVersions(caseRef: PanoramaCaseRef) {
-  return request<{ materials: MdtVersion[] }>(MDT_PATH, identity(caseRef))
+  return request<{ materials: MdtVersion[]; review_enabled?: boolean }>(MDT_PATH, identity(caseRef))
 }
 
 export function getMdtJob(caseRef: PanoramaCaseRef, id: string) {
@@ -254,5 +314,55 @@ export function getMdtJob(caseRef: PanoramaCaseRef, id: string) {
 }
 
 export function getMdtDraft(caseRef: PanoramaCaseRef, id: string) {
-  return request<MdtDraft>(MDT_PATH + '/' + encodeURIComponent(id), identity(caseRef))
+  return request<MdtDraft>(materialPath(id), identity(caseRef))
+}
+
+function materialPath(id: string) {
+  return MDT_PATH + '/' + encodeURIComponent(id)
+}
+
+export function getMdtEvidence(caseRef: PanoramaCaseRef, id: string, factIds: string[]) {
+  return request<{ items: MdtEvidence[] }>(materialPath(id) + '/evidence', {
+    ...identity(caseRef),
+    fact_ids: factIds.join(','),
+  })
+}
+
+export function getMdtComparison(caseRef: PanoramaCaseRef, id: string) {
+  return request<MdtComparison>(materialPath(id) + '/replay-comparison', identity(caseRef))
+}
+
+export function patchMdtBlock(
+  caseRef: PanoramaCaseRef,
+  id: string,
+  revision: number,
+  blockId: string,
+  action: MdtBlockAction,
+) {
+  return request<MdtDraft>(
+    materialPath(id) + '/blocks/' + encodeURIComponent(blockId),
+    identity(caseRef),
+    { revision, ...action },
+    'patch',
+  )
+}
+
+export function acknowledgeMdtAlert(
+  caseRef: PanoramaCaseRef,
+  id: string,
+  revision: number,
+  alertId: string,
+) {
+  return request<MdtDraft>(materialPath(id) + '/alerts/acknowledge', identity(caseRef), {
+    revision,
+    alert_id: alertId,
+  })
+}
+
+export function reviewMdt(caseRef: PanoramaCaseRef, id: string, revision: number) {
+  return request<MdtDraft>(materialPath(id) + '/review', identity(caseRef), { revision })
+}
+
+export function archiveMdt(caseRef: PanoramaCaseRef, id: string, revision: number) {
+  return request<MdtDraft>(materialPath(id) + '/archive', identity(caseRef), { revision })
 }

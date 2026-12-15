@@ -7,7 +7,8 @@ import pytest
 from sqlalchemy import text
 
 from app.routers import mdt_materials
-from app.services.mdt_material import context, worker
+from app.services.mdt_material import context, extraction, suggestions, worker
+from app.services.mdt_material.fact_cache import MemoryCache
 from app.services.mdt_material.jobs import JobQueue
 from app.services.mdt_material.repository import MaterialRepository
 from tests.integration.test_mdt_jobs import pg, pytestmark  # noqa: F401
@@ -59,6 +60,10 @@ class SyntheticClient:
 @pytest.fixture
 def environment(prepared, pg, monkeypatch):  # noqa: F811
     get, calls, report, env = prepared
+    # 审核用例复用同一病例。隔离用例之间的进程缓存，保留同一用例内的命中行为。
+    monkeypatch.setattr(extraction, "FACT_CACHE", MemoryCache(capacity=32, ttl=600))
+    monkeypatch.setattr(suggestions, "SUGGESTION_CACHE", MemoryCache(capacity=32, ttl=600))
+    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED", raising=False)
     monkeypatch.setenv("MEDQC_MDT_GENERATION_ENABLED", "1")
     monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "legacy_compat")
     client = env["mdt_client"]

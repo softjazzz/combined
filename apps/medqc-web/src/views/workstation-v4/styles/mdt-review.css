@@ -1,0 +1,280 @@
+.review-page {
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.review-page .mq-btn {
+  padding-inline: 14px;
+}
+.review-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(276px, 30%);
+  align-items: center;
+  gap: 26px;
+  padding: 24px 28px;
+  color: var(--mq-bg-surface);
+  background: var(--mq-brand-hero);
+  box-shadow: var(--mq-brand-shadow);
+  border-radius: var(--mq-radius-card);
+  font-size: var(--mq-font-13);
+}
+.review-copy h2 {
+  font-size: var(--mq-font-20);
+  color: inherit;
+  font-weight: 700;
+  line-height: 1.45;
+  margin: 8px 0 10px;
+}
+.review-question {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding-block: 3px;
+  font-size: var(--mq-font-14);
+}
+.review-question small {
+  display: inline-block;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  margin-left: 6px;
+  padding-inline: 8px;
+  border-radius: var(--mq-radius-tag);
+  font-size: var(--mq-font-12);
+}
+.departments {
+  margin-top: 10px;
+}
+.review-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  padding-left: 24px;
+  margin: 0;
+  border-left: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+.review-metrics dd {
+  margin: 4px 0 0;
+  font-weight: 700;
+  font-size: var(--mq-font-title);
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.review-metrics small {
+  font-size: var(--mq-font-13);
+  font-weight: 500;
+  margin-left: 5px;
+}
+.review-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px 20px;
+  flex-wrap: wrap;
+  padding-inline: 6px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+}
+.review-meta strong,
+.review-message {
+  color: var(--mq-warning-text);
+}
+.review-message {
+  padding: 12px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.review-page > .review-message {
+  position: sticky;
+  z-index: 4;
+  top: 6px;
+}
+.review-layout {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr) clamp(260px, 21vw, 300px);
+  gap: 16px;
+  align-items: start;
+}
+.review-directory,
+.review-panel {
+  position: sticky;
+  top: 14px;
+  max-height: calc(100dvh - 28px);
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.review-directory {
+  padding: 16px 10px;
+}
+.review-directory h2 {
+  margin: 0 8px 8px;
+  font-size: var(--mq-font-13);
+  font-weight: 600;
+  color: var(--mq-text-secondary);
+}
+.review-directory button:not(.mq-btn),
+.delete-link {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  font: inherit;
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: var(--mq-radius-control);
+  padding: 5px 8px;
+  cursor: pointer;
+}
+.review-directory button:not(.mq-btn):hover,
+.review-directory [aria-current]:not(.mq-btn) {
+  color: var(--mq-brand-700);
+  background: var(--mq-bg-surface);
+  box-shadow: var(--mq-shadow-sm);
+  font-weight: 600;
+}
+.review-directory strong {
+  margin-left: auto;
+  color: var(--mq-warning-text);
+  font-variant-numeric: tabular-nums;
+}
+.review-directory .has-issue .mq-mono {
+  color: var(--mq-warning-text);
+}
+.directory-summary {
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-tertiary);
+  margin: 10px 8px 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--mq-border);
+}
+.return-queue {
+  width: 100%;
+  margin-top: 10px;
+}
+.compact-signature,
+.review-switch {
+  display: none;
+}
+:global(.mdt-review-modal .ant-modal-header) {
+  background: transparent;
+}
+.review-modal-title,
+.review-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.review-dialog-actions .mq-btn {
+  flex: 1;
+}
+.review-dialog {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.review-dialog p {
+  margin: 0;
+}
+.review-dialog .delete-link {
+  width: fit-content;
+  color: var(--mq-danger-text);
+}
+.evidence-list {
+  display: grid;
+  gap: 12px;
+  max-height: 56dvh;
+  overflow: auto;
+}
+.evidence-entry {
+  padding: 14px;
+  font-size: var(--mq-font-14);
+}
+.evidence-entry p {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  line-height: 1.8;
+}
+.evidence-entry mark {
+  color: var(--mq-warning-text);
+  background: var(--mq-warning-bg);
+}
+.review-page button:focus-visible,
+.review-dialog button:focus-visible {
+  outline: 2px solid var(--mq-brand-600);
+  outline-offset: 2px;
+}
+@media (max-width: 1180px) {
+  .compact-signature {
+    display: block;
+  }
+  .review-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .review-layout > * {
+    grid-area: 1/1;
+  }
+  .review-switch {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 0;
+    background: var(--mq-bg-page);
+    border-radius: var(--mq-radius-control);
+  }
+  .review-directory,
+  .review-layout > .review-panel {
+    display: none;
+    top: 56px;
+    z-index: 2;
+    max-height: calc(100dvh - 74px);
+    width: min(340px, 100%);
+    background: var(--mq-bg-surface);
+    box-shadow: var(--mq-shadow-md);
+  }
+  .review-directory.side-open {
+    display: block;
+  }
+  .review-panel.side-open {
+    display: grid;
+    justify-self: end;
+    border-radius: var(--mq-radius-card);
+  }
+  .review-switch [aria-expanded='true'] {
+    color: var(--mq-brand-700);
+    border-color: var(--mq-brand-200);
+  }
+  .return-queue {
+    display: none;
+  }
+}
+@media (max-width: 900px) {
+  .review-hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    padding: 20px;
+  }
+  .review-metrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    padding: 14px 0 0;
+    border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+    border-left: none;
+  }
+  .review-metrics dd {
+    font-size: var(--mq-font-24);
+  }
+  .review-page {
+    padding-inline: 12px;
+  }
+}
+@media (max-width: 560px) {
+  .review-metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+}

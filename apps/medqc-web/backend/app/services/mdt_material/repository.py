@@ -34,17 +34,18 @@ def _scope(actor_id, source_id, binding, identity):
     return dict(params, actor_id=actor_id, source_id=source_id, binding=binding)
 
 
-def audit(session, material_id, operator, event_type, **payload):
+def audit(session, material_id, operator, event_type, *, block_id=None, **payload):
     session.execute(
         text("""
-        INSERT INTO qc.mdt_material_event(event_id,material_id,event_type,operator,payload_json)
-        VALUES (:event_id,:material_id,:event_type,:operator,cast(:payload as jsonb))
+        INSERT INTO qc.mdt_material_event(event_id,material_id,event_type,operator,block_id,payload_json)
+        VALUES (:event_id,:material_id,:event_type,:operator,:block_id,cast(:payload as jsonb))
     """),
         dict(
             event_id=str(uuid4()),
             material_id=material_id,
             event_type=event_type,
             operator=operator,
+            block_id=block_id,
             payload=as_json(payload),
         ),
     )
@@ -145,11 +146,13 @@ class MaterialRepository:
         return {"material_id": material_id, "job_id": job_id}
 
     def list_materials(self, *, actor_id, source_id, binding, identity, limit=10) -> list[dict]:
+        """仅用于未开启审核的准备页，不把已签署的版本误显示为失败任务。"""
         params = _scope(actor_id, source_id, binding, identity)
         with self.engine.connect() as conn:
             rows = conn.execute(
                 text(f"""
                 SELECT {_SUMMARY} FROM qc.mdt_material WHERE {_SCOPE}
+                    AND status IN ('generating','draft','failed')
                 ORDER BY version DESC LIMIT :count
             """),
                 dict(params, count=max(1, min(50, limit))),

@@ -4,6 +4,7 @@ import { Modal as AModal, Select as ASelect } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
 import {
+  getMdtDraft,
   MdtPrepareError,
   prepareMdt,
   type AnchorType,
@@ -14,13 +15,23 @@ import {
   type PrepareRequest,
 } from '@/services/mdt-material-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
-import { clinicalSourceForRequest, MDT_PREPARE_PATH } from '@/utils/clinical-source'
+import {
+  clinicalSourceForRequest,
+  MDT_PREPARE_PATH,
+  onClinicalSourceChange,
+} from '@/utils/clinical-source'
 import { useMdtGeneration, type MdtQuestion } from './useMdtGeneration'
 import MdtTaskPanel from './MdtTaskPanel.vue'
+import type { MdtRegeneration } from './useMdtReviewWindow'
 import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
 
-const props = defineProps<{ open: boolean; caseRef: PanoramaCaseRef }>()
-const emit = defineEmits<{ 'update:open': [open: boolean] }>()
+const props = defineProps<{
+  open: boolean
+  caseRef: PanoramaCaseRef
+  regeneration?: MdtRegeneration
+  windowError?: string
+}>()
+const emit = defineEmits<{ 'update:open': [open: boolean]; review: [id: string] }>()
 
 type Calendar = Pick<
   PreparedCase,
@@ -47,6 +58,7 @@ const prepared = shallowRef<PreparedCase>()
 const loading = ref(false)
 const blockedReason = ref('')
 const failure = ref('')
+const regenerationNotice = ref('')
 const mode = ref<MdtMode>('live')
 const activeEvent = shallowRef<EventRecord>()
 const cutoff = ref('')
@@ -160,7 +172,7 @@ function reset() {
   calendar.value = prepared.value = activeEvent.value = undefined
   cutoff.value = liveLimit.value = failure.value = ''
   loading.value = confirmed.value = recheck.value = false
-  blockedReason.value = ''
+  blockedReason.value = regenerationNotice.value = ''
   departments.value = []
   questions.value = [{ key: ++questionId, text: '' }]
   length.value = 'standard'
@@ -169,6 +181,7 @@ function reset() {
 }
 
 function invalidateRange() {
+  regenerationNotice.value = ''
   ++requestVersion
   resetGeneration()
   loading.value = false
@@ -204,11 +217,13 @@ async function prepare(scope: Scope) {
         item.anchor_record_id === selected.anchor?.anchor_record_id &&
         item.anchor_type === selected.anchor?.anchor_type,
     )
-    if (selected.mode === 'live' && !scope.cutoff_time) liveLimit.value = selected.cutoff_time
+    if (selected.mode === 'live' && (!scope.cutoff_time || !liveLimit.value))
+      liveLimit.value = selected.cutoff_time
     cutoff.value = localValue(selected.cutoff_time)
     prepared.value = result
     departments.value = [...result.default_departments]
     if (enabled.value) void refreshVersions()
+    return result
   } catch (error) {
     if (version !== requestVersion || !sourceUnchanged()) return
     if (!handleError(error)) {
@@ -218,6 +233,7 @@ async function prepare(scope: Scope) {
   } finally {
     if (version === requestVersion) loading.value = false
   }
+  return undefined
 }
 
 function handleError(error: unknown): boolean {
@@ -236,18 +252,93 @@ function handleError(error: unknown): boolean {
   return false
 }
 
+// 审核页仅传材料、修订号和提示标识。重新验权并按原版取材，不接受跨窗口传来的正文。
+async function initialize() {
+  const request = props.regeneration
+  if (!request) {
+    await prepare({})
+    return
+  }
+  const version = ++requestVersion
+  loading.value = true
+  try {
+    const draft = await getMdtDraft(props.caseRef, request.materialId)
+    if (version !== requestVersion || !sourceUnchanged()) return
+    if (
+      draft.material_id !== request.materialId ||
+      !draft.review_enabled ||
+      !draft.permissions.can_regenerate
+    ) {
+      blockedReason.value = '此材料已无法重新生成，请重新查看最近任务。'
+      return
+    }
+    if (draft.revision !== request.revision) {
+      blockedReason.value = '材料已更新，请重新打开审核页。'
+      return
+    }
+    const { mode, cutoff_time, anchor, content_json: content } = draft
+    const result = await prepare({ mode, cutoff_time, ...anchor })
+    if (!result || prepared.value !== result) return
+    const selected = result.selected
+    const stale =
+      draft.source_outdated ||
+      selected.mode !== mode ||
+      Date.parse(selected.cutoff_time) !== Date.parse(cutoff_time) ||
+      selected.anchor?.anchor_type !== anchor?.anchor_type ||
+      selected.anchor?.anchor_record_id !== anchor?.anchor_record_id
+    questions.value = content.discussion_points
+      .filter((item) => !stale || item.origin === 'doctor')
+      .map((item) => ({
+        key: ++questionId,
+        text: item.text,
+        aiOriginal: item.origin === 'ai' ? item.ai_original || item.text : undefined,
+        requestId: item.origin === 'consultation' ? 'prior' : undefined,
+      }))
+    if (!stale) departments.value = [...content.departments]
+    length.value = draft.length
+    scene.value = draft.scene
+    confirmed.value = false
+    recheck.value = stale
+    regenerationNotice.value = stale
+      ? '取材已变化，仅保留手填讨论点，请核对后生成新版本。'
+      : '请核对讨论点并重新确认。生成新版本不会更改原稿。'
+    if (!stale && request.hintId) {
+      const hint = content.extra_hints.find((item) => item.block_id === request.hintId)
+      if (!hint || questions.value.length >= 5) {
+        regenerationNotice.value = '未能添加提示，请检查提示是否有效或讨论点是否已满 5 条。'
+      } else {
+        questions.value.push({ key: ++questionId, text: hint.text, aiOriginal: hint.text })
+        focusQuestion(questions.value.length - 1)
+      }
+    }
+    if (!questions.value.length) addQuestion()
+  } catch (error) {
+    if (version === requestVersion && sourceUnchanged() && !handleError(error)) {
+      failure.value = '无法读取原版讨论点，请重试。'
+    }
+  } finally {
+    if (version === requestVersion) loading.value = false
+  }
+}
+
+function review(id: string) {
+  if (!submitting.value && sourceUnchanged()) emit('review', id)
+}
+
 watch(
-  [() => props.open, caseKey],
+  [() => props.open, caseKey, () => props.regeneration],
   ([open, key]) => {
     reset()
     if (!open) return
     initialSource = clinicalSourceForRequest(MDT_PREPARE_PATH)
-    if (key) void prepare({})
+    if (key) void initialize()
     else failure.value = '缺少完整的病例标识，请重新打开病例。'
   },
   { immediate: true },
 )
+const unsubscribe = onClinicalSourceChange(sourceUnchanged)
 onBeforeUnmount(() => {
+  unsubscribe()
   ++requestVersion
 })
 
@@ -387,6 +478,13 @@ function undoQuestion(index: number) {
         </button>
       </div>
     </template>
+    <p
+      v-if="windowError"
+      class="mdt-warning"
+      role="alert"
+    >
+      {{ windowError }}
+    </p>
     <div
       v-if="blockedReason"
       class="mq-soft mdt-notice"
@@ -402,6 +500,7 @@ function undoQuestion(index: number) {
       :handle-error="handleError"
       @close="emit('update:open', false)"
       @back="showVersion()"
+      @review="review"
     />
     <div
       v-else
@@ -418,7 +517,7 @@ function undoQuestion(index: number) {
           v-if="failure && caseKey"
           type="button"
           class="mq-btn"
-          @click="prepare({})"
+          @click="initialize"
         >
           重试
         </button>
@@ -453,8 +552,25 @@ function undoQuestion(index: number) {
               class="mdt-row"
             >
               <span>第 {{ item.version }} 版 · {{ modeLabels[item.mode] }} · 截至
-                {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}</span>
+                {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}
+                <template v-if="item.review_enabled && item.status === 'draft'">
+                  · {{ item.pending_director ? '待二审' : '草稿待审核' }}
+                </template>
+                <template v-else-if="item.status === 'reviewed'"> · 已审核</template>
+                <template v-else-if="item.status === 'archived'"> · 已归档</template>
+              </span>
               <button
+                v-if="
+                  item.review_enabled && ['draft', 'reviewed', 'archived'].includes(item.status)
+                "
+                class="mq-btn"
+                type="button"
+                @click="review(item.material_id)"
+              >
+                {{ item.status === 'draft' ? '进入审核' : '查看材料' }}
+              </button>
+              <button
+                v-else
                 class="mq-btn"
                 type="button"
                 @click="showVersion(item)"
@@ -598,6 +714,13 @@ function undoQuestion(index: number) {
                 {{ suggesting ? '读取建议中…' : 'AI 补充建议' }}
               </button>
             </div>
+            <p
+              v-if="regenerationNotice"
+              role="status"
+              class="mq-soft mdt-notice"
+            >
+              {{ regenerationNotice }}
+            </p>
             <p
               v-if="suggestionHint"
               role="status"
@@ -949,7 +1072,7 @@ function undoQuestion(index: number) {
           :disabled="!canSubmit"
           @click="submit"
         >
-          {{ submitting ? '提交中…' : '生成材料' }}
+          {{ submitting ? '提交中…' : regeneration ? '生成新版本' : '生成材料' }}
         </button>
       </div>
     </footer>

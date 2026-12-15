@@ -1,0 +1,314 @@
+import { mount } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+import type { MdtBlock, MdtDraft } from '@/services/mdt-material-service'
+import MdtMaterialBody, { mdtSections } from '../MdtMaterialBody.vue'
+
+function block(id: string, text: string, extra: Partial<MdtBlock> = {}): MdtBlock {
+  return {
+    block_id: id,
+    text,
+    inferred: false,
+    verification_status: 'verified',
+    verification_issues: [],
+    verification_notes: [],
+    fact_ids: ['F001'],
+    ...extra,
+  }
+}
+
+function sample(): MdtDraft {
+  const lab = {
+    fact_id: 'L001',
+    item_name: '肌酐',
+    item_code: 'CREA',
+    report_time: '2026-08-03T09:00:00+08:00',
+    value: '88',
+    unit: 'μmol/L',
+    abnormal_indicator: 'N',
+    reference_range: '44–106',
+  }
+  return {
+    material_id: 'demo',
+    version: 1,
+    revision: 1,
+    status: 'draft',
+    source_outdated: false,
+    scene: 'internal',
+    mode: 'live',
+    length: 'standard',
+    cutoff_time: '2026-08-04T10:00:00+08:00',
+    anchor: null,
+    review_enabled: true,
+    pending_director: false,
+    first_signed_at: null,
+    reviewed_at: null,
+    blockers: [],
+    permissions: {
+      can_edit: true,
+      can_review: false,
+      can_archive: false,
+      can_compare: false,
+      can_regenerate: true,
+    },
+    block_actions: {
+      summary: { can_delete: true, confirmable_issues: ['number_unverified'] },
+      directive: { can_delete: true, confirmable_issues: [] },
+    },
+    stats_json: {
+      pending_count: 2,
+      unread_alerts: 1,
+      total_blocks: 14,
+      intensive_docs: 2,
+      light_docs: 1,
+      reference_count: 3,
+    },
+    content_json: {
+      title: block('title', '一句话概括'),
+      discussion_points: [{ text: '变化如何解释？', origin: 'ai' }],
+      departments: ['肾内科'],
+      summary: [
+        block('summary', '概述', {
+          inferred: true,
+          verification_status: 'citation_unverified',
+          verification_issues: ['citation_unverified', 'number_unverified'],
+          verification_notes: ['引文不连续', '计量单位未核实'],
+          fact_ids: ['F001', 'L002'],
+        }),
+      ],
+      course: [block('course', '晨间查房')],
+      key_findings: [block('kf', '记录值待核', { source: '病程转述' })],
+      labs: [
+        lab,
+        {
+          ...lab,
+          fact_id: 'L002',
+          report_time: '2026-08-03T11:30:00+08:00',
+          value: '142',
+          abnormal_indicator: 'H',
+        },
+      ],
+      exams: [
+        {
+          fact_id: 'X001',
+          exam_name: '超声',
+          report_time: lab.report_time,
+          conclusion: '检查结论',
+        },
+      ],
+      data_alerts: [
+        { ...block('suspect', '记录值与检验报告冲突', { alert: 'A01' }), is_error: true },
+        { ...block('change', '两次报告均可核实', { alert: 'A02' }), is_error: false },
+      ],
+      diagnoses: [block('dx', '待排诊断')],
+      treatment: [
+        block('directive', '含指令的句子', {
+          verification_issues: ['directive_unverified'],
+          verification_status: 'directive_unverified',
+          verification_notes: ['须改写或删除'],
+        }),
+      ],
+      orders: [
+        {
+          fact_id: 'O001',
+          prescribed_datetime: lab.report_time,
+          drug_name: '示例药',
+          dose: '1',
+          unit: '片',
+          route: '口服',
+          frequency: '每日',
+        },
+      ],
+      prior_consults: [block('consult', '落实情况不明')],
+      issues: [
+        {
+          point_index: 1,
+          conflict: block('conflict', '两份记录不一致'),
+          evidence: [block('basis', '原始依据')],
+          ask_departments: ['肾内科'],
+        },
+      ],
+      extra_hints: [block('hint', '是否还需补充资料？')],
+      rule_hints: [{ ...block('rule', '排除理由', { rule: 'R01' }), applicable: false }],
+      dept_focus: [{ dept: '肾内科', items: [{ ...block('focus', '关注变化'), check: '肾功能' }] }],
+      gaps: { qc: ['资料不足'], department_checklist: ['未能判断'] },
+      warnings: ['缺少部分医嘱'],
+    },
+  }
+}
+
+function render() {
+  const draft = sample()
+  const wrapper = mount(MdtMaterialBody, {
+    attachTo: document.body,
+    props: {
+      draft,
+      readonly: false,
+      busy: false,
+      canEvidence: true,
+    },
+  })
+  const buttons = (text: string) => wrapper.findAll('button').filter((b) => b.text().includes(text))
+  return { draft, wrapper, buttons }
+}
+
+describe('MDT 讨论材料正文', () => {
+  it('目录与正文同序，保留逐题来源、资料缺口和同日多次报告，不展示内部编号', async () => {
+    const { wrapper, draft } = render()
+    expect(mdtSections(draft).map((s) => s.id)).toEqual([
+      '1',
+      '2',
+      '3',
+      '3a',
+      '4',
+      '5',
+      '6',
+      '7',
+      '7a',
+      '8',
+      '9',
+    ])
+    expect(mdtSections(draft).flatMap((s) => s.blocks)).toHaveLength(14)
+    for (const text of [
+      '一句话概括',
+      'AI 归纳',
+      '病程转述',
+      '检查结论',
+      '待排诊断',
+      '示例药',
+      '落实情况不明',
+      '变化如何解释？',
+      '来自补充建议',
+      '肾内科',
+      '两份记录不一致',
+      '原始依据',
+      '排除理由',
+      '肾功能',
+      '资料不足',
+      '未能判断',
+      '缺少部分医嘱',
+    ]) {
+      expect(wrapper.text()).toContain(text)
+    }
+    expect(wrapper.text()).not.toMatch(/F001|A01|R01|L002|X001|O001|b-title|unverified/)
+    const table = wrapper.get('[aria-label="检验趋势"]')
+    const rows = table.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toMatch(/09:00:00.*88/)
+    expect(rows[1].text()).toMatch(/11:30:00.*142.*H/)
+    expect(table.text()).toContain('44–106')
+    expect(table.text()).toContain('μmol/L')
+    await rows[1].get('button').trigger('click')
+    expect(wrapper.emitted('evidence')).toEqual([[['L002']]])
+    wrapper.unmount()
+  })
+
+  it('7a 保留时序和不明状态，程序排除项仅在审核区按需展开取证，不作为正文计数', async () => {
+    const { wrapper, draft, buttons } = render()
+    expect(buttons('程序排除')).toHaveLength(0)
+    const last_seen = '2026-08-03T09:00:00+08:00'
+    const updated: MdtDraft = {
+      ...draft,
+      rule_details: [
+        {
+          rule_id: 'R01',
+          name: '常规核查',
+          excluded_reason: '',
+          timeline: [
+            { drug: '药品甲', status: 'active', last_seen },
+            { drug: '药品乙', status: 'unknown', last_seen },
+          ],
+        },
+        {
+          rule_id: 'R02',
+          name: '时窗核查',
+          excluded_reason: '末次记录超过观察时窗',
+          timeline: [{ drug: '药品丙', status: 'stopped', last_seen }],
+        },
+      ],
+    }
+    await wrapper.setProps({ draft: updated })
+    expect(wrapper.text()).toMatch(/常规核查.*药品甲.*在用.*09:00:00.*药品乙.*无法判断/s)
+    expect(mdtSections(updated).find((s) => s.id === '7a')?.blocks).toEqual(
+      draft.content_json.rule_hints,
+    )
+    expect(wrapper.text()).not.toContain('时窗核查')
+    await buttons('程序排除')[0].trigger('click')
+    const aside = wrapper.get('aside')
+    expect(aside.text()).toMatch(/时窗核查.*末次记录超过观察时窗.*药品丙.*已停/s)
+    expect(aside.text()).not.toMatch(/R02|修改此句|确认无误|stopped/)
+    expect(wrapper.emitted('evidence')).toBeUndefined()
+    await aside
+      .findAll('button')
+      .find((button) => button.text().includes('查看原文'))!
+      .trigger('click')
+    expect(wrapper.emitted('evidence')).toEqual([[['R02']]])
+    await wrapper.setProps({ canEvidence: false })
+    expect(aside.text()).not.toContain('查看原文')
+    await wrapper.setProps({ draft: { ...updated, material_id: 'other' } })
+    expect(wrapper.text()).not.toContain('时窗核查')
+    wrapper.unmount()
+  })
+
+  it('同句保留全部问题，按服务端许可逐项确认，指令句只能进入编辑', async () => {
+    const { wrapper, draft, buttons } = render()
+    const summary = draft.content_json.summary[0]
+    for (const note of [
+      '引用待核',
+      '数值待核',
+      '引文不连续',
+      '计量单位未核实',
+      '指令性表述',
+      '须改写或删除',
+    ]) {
+      expect(wrapper.text()).toContain(note)
+    }
+    expect(buttons('确认无误')).toHaveLength(1)
+    await buttons('确认无误')[0].trigger('click')
+    expect(wrapper.emitted('confirm')).toEqual([[summary, 'number_unverified']])
+    await buttons('查看原文')[1].trigger('click')
+    expect(wrapper.emitted('evidence')).toEqual([[['F001', 'L002']]])
+    await buttons('修改此句')[1].trigger('click')
+    expect(wrapper.emitted('edit')).toEqual([[summary]])
+    expect(buttons('删除')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('展开已折叠章节并聚焦句子，真实变化默认收起，疑错单独已阅且不恢复证据', async () => {
+    const { wrapper, draft, buttons } = render()
+    const chapter = buttons('数据异常提示')[0]
+    expect(wrapper.text()).not.toContain('两次报告均可核实')
+    await chapter.trigger('click')
+    expect(chapter.attributes('aria-expanded')).toBe('false')
+    await wrapper.vm.focusSection('3a', 'change')
+    expect(chapter.attributes('aria-expanded')).toBe('true')
+    expect(document.activeElement?.textContent).toContain('两次报告均可核实')
+    expect(buttons('标记已阅')).toHaveLength(1)
+    await buttons('标记已阅')[0].trigger('click')
+    expect(wrapper.emitted('acknowledge')).toEqual([['A01']])
+    const updated = structuredClone(draft)
+    updated.content_json.data_alerts[0].acknowledged = true
+    await wrapper.setProps({ draft: updated })
+    expect(buttons('标记已阅')).toHaveLength(0)
+    expect(wrapper.text()).toContain('不作为证据')
+    wrapper.unmount()
+  })
+
+  it('忽略仅折叠提示，定位可恢复，采纳交回设置。只读禁止修改，撤销权限不展示原文入口', async () => {
+    const { wrapper, draft, buttons } = render()
+    await buttons('忽略')[0].trigger('click')
+    expect(wrapper.text()).not.toContain('是否还需补充资料？')
+    await wrapper.vm.focusSection('7', 'hint')
+    await buttons('采纳')[0].trigger('click')
+    expect(wrapper.emitted('adopt')).toEqual([[draft.content_json.extra_hints[0]]])
+    expect(draft.content_json.discussion_points).toHaveLength(1)
+    await wrapper.setProps({ busy: true })
+    expect(buttons('确认无误')[0].attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ readonly: true, busy: false })
+    expect(buttons('查看原文').length).toBeGreaterThan(0)
+    for (const action of ['确认无误', '修改此句', '标记已阅', '采纳'])
+      expect(buttons(action)).toHaveLength(0)
+    await wrapper.setProps({ canEvidence: false })
+    expect(buttons('查看原文')).toHaveLength(0)
+    wrapper.unmount()
+  })
+})

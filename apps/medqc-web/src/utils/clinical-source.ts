@@ -4,6 +4,19 @@ let activeClinicalSourceMode: ClinicalSourceMode = 'fixed_donghua_cdm'
 let activeCompatClinicalSource: ClinicalSourceId = 'legacy_pg'
 let clinicalSourceModeInitialized = false
 
+// 页签切换来源使用 replaceState，不触发 popstate；主动通知依赖来源的打开页面。
+const sourceListeners = new Set<() => void>()
+export function onClinicalSourceChange(listener: () => void) {
+  sourceListeners.add(listener)
+  return () => {
+    sourceListeners.delete(listener)
+  }
+}
+
+function notifySourceChange() {
+  sourceListeners.forEach((listener) => listener())
+}
+
 function isClinicalSourceId(value: string | null | undefined): value is ClinicalSourceId {
   return value === 'legacy_pg' || value === 'independent_cdm'
 }
@@ -21,12 +34,14 @@ export function setClinicalSourceMode(
   if (activeClinicalSourceMode === 'legacy_compat' && isClinicalSourceId(activeSource)) {
     activeCompatClinicalSource = activeSource
   }
+  notifySourceChange()
 }
 
 export function resetClinicalSourceMode(): void {
   clinicalSourceModeInitialized = false
   activeClinicalSourceMode = 'fixed_donghua_cdm'
   activeCompatClinicalSource = 'legacy_pg'
+  notifySourceChange()
 }
 
 const ORDINARY_CLINICAL_API_RE =
@@ -42,21 +57,24 @@ export function isMdtRequest(url?: string): boolean {
   return path === MDT_PATH || Boolean(path?.startsWith(MDT_PATH + '/'))
 }
 
-function isMdtClinicalRead(url: string, method: string) {
+function isMdtClinicalRequest(url: string, method: string) {
   const path = url.split('?')[0]
-  if (method === 'POST') return path === MDT_PATH || path === MDT_PATH + '/suggestions'
-  if (method !== 'GET' || !isMdtRequest(path)) return false
-  if (path === MDT_PATH || path === MDT_PREPARE_PATH) return true
+  if (!isMdtRequest(path)) return false
   const suffix = path.slice(MDT_PATH.length)
-  return suffix !== '/suggestions' && suffix !== '/jobs' && /^\/(?:jobs\/)?[\w-]+$/u.test(suffix)
+  if (method === 'POST' && (!suffix || suffix === '/suggestions')) return true
+  if (method === 'GET' && (!suffix || suffix === '/prepare' || /^\/jobs\/[\w-]+$/u.test(suffix)))
+    return true
+  if (/^\/(?:prepare|jobs|suggestions)(?:\/|$)/u.test(suffix)) return false
+  if (method === 'PATCH') return /^\/[\w-]+\/blocks\/[\w-]+$/u.test(suffix)
+  if (method === 'POST') return /^\/[\w-]+\/(?:alerts\/acknowledge|review|archive)$/u.test(suffix)
+  return method === 'GET' && /^\/[\w-]+(?:\/(?:evidence|replay-comparison))?$/u.test(suffix)
 }
 
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */
 export function clinicalSourceForRequest(url?: string, method = 'GET'): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
   const isOrdinaryClinicalPath =
-    ORDINARY_CLINICAL_API_RE.test(url) ||
-    isMdtClinicalRead(url, method.toUpperCase())
+    ORDINARY_CLINICAL_API_RE.test(url) || isMdtClinicalRequest(url, method.toUpperCase())
   const isFallbackAwareClinicalPath = FALLBACK_AWARE_CLINICAL_API_RE.test(url)
   if (!isOrdinaryClinicalPath && !isFallbackAwareClinicalPath) return undefined
   const request = new URL(url, window.location.origin)
@@ -84,7 +102,10 @@ export function clinicalSourceForRequest(url?: string, method = 'GET'): string |
     // 以保留本地无 CDM 时的 legacy_snapshot 安全回退；仅当 URL 显式指定 independent_cdm 时透传。
     const requestSource = request.searchParams.get('source_id')
     const pageSource = new URLSearchParams(window.location.search).get('source_id')
-    if (requestSource === 'independent_cdm' || (!requestSource && pageSource === 'independent_cdm')) {
+    if (
+      requestSource === 'independent_cdm' ||
+      (!requestSource && pageSource === 'independent_cdm')
+    ) {
       return 'independent_cdm'
     }
     return undefined
@@ -104,4 +125,5 @@ export function setPageClinicalSource(source: string): void {
   }
   url.searchParams.set('source_id', target)
   window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+  notifySourceChange()
 }

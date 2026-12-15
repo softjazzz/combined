@@ -1,0 +1,265 @@
+"""只用合成投影核对，回放对照的独立临床读取由内存文书替代。"""
+
+from contextlib import nullcontext
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+from fastapi.encoders import jsonable_encoder
+
+from app.services.mdt_material import review_evidence as review
+from app.services.mdt_material.context import CaseContext, selection_token
+from app.services.mdt_material.length import limits
+from app.services.mdt_material.rules import nominate
+from app.services.mdt_material.snapshot import build_snapshot, parse_time
+from app.services.mdt_material.sources import SourceSet
+from app.services.mdt_material.validation import structured_evidence
+
+CASE = dict(institute_id="H", patient_id="SYN", visit_id="V")
+ANCHOR = {"anchor_type": "consultation", "anchor_record_id": "B"}
+EARLY = parse_time("2026-08-03 11:00")
+END = parse_time("2026-08-06 12:00")
+OPINION = "申请目的：隐藏。会诊意见：仅意见。会诊执行：隐藏。"
+
+
+def note(key, content, stamp=EARLY, kind="daily_course_record"):
+    return dict(document_id=key, document_type=kind, record_time=stamp, content=content, title="合成")
+
+
+@pytest.fixture
+def case(monkeypatch):
+    text = "前文。晨间 未诉胸闷。后文。08-03 肌酐 14.2 μmol/L。呕血。补充诊断：2026-08-06 12:00 隐藏"
+    docs = [
+        note("d", text),
+        note("alias", text),
+        note("A", "会诊意见：隐藏。", "2026-08-06 09:00", "consultation_record"),
+        note("B", OPINION, "2026-08-06 14:00", "consultation_record"),
+    ]
+    snap = build_snapshot(
+        docs,
+        {"admission_time": "2026-08-01 09:00", "discharge_time": "2026-08-08 12:00"},
+        now=parse_time("2026-08-09 12:00"),
+        mode="replay",
+        cutoff_time=END,
+        **ANCHOR,
+    )
+    lab = dict(
+        record_id="lab",
+        item_code="",
+        item_name="肌酐",
+        value="142",
+        unit="μmol/L",
+        abnormal_indicator="H",
+        reference_range="55-110",
+        report_time=EARLY,
+        available_at=EARLY,
+    )
+    exam = dict(
+        record_id="exam", exam_name="心脏超声", conclusion="LVEF 38%", report_time=EARLY, available_at=EARLY
+    )
+    order = dict(
+        record_id="order",
+        drug_name="依诺肝素钠",
+        dose="1",
+        unit="mg",
+        prescribed_datetime=EARLY,
+        available_at=EARLY,
+    )
+    sources = SourceSet(
+        {"drug_order": "available"}, [dict(lab, item_name="隐藏"), lab], [exam], [order], "source"
+    )
+    prepared = SimpleNamespace(
+        source_content_hash="hash", source_token=selection_token("fake", "source", CASE)
+    )
+    ctx = CaseContext(prepared, snap, sources, nominate(snap, sources), None)
+    fact = dict(fact_id="F001", document_id="alias", start=3, end=10, quote="晨间未诉胸闷")
+    evidence = jsonable_encoder(
+        dict(facts=[fact], structured=structured_evidence(sources), **ctx.nominations)
+    )
+    content = {section: [] for section in limits("standard")}
+    content.update(
+        title={"fact_ids": ["Q01"]},
+        summary=[{"fact_ids": ["F001", "F002", "F003"]}],
+        issues=[],
+        data_alerts=[{"alert": "A01"}],
+        rule_hints=[{"rule": "R03"}],
+        labs=[{"fact_id": "L02"}],
+        exams=[{"fact_id": "X01"}],
+        orders=[{"fact_id": "O01"}],
+    )
+    row = dict(
+        content_json=content,
+        **CASE,
+        **ANCHOR,
+        mode="replay",
+        cutoff_time=END,
+        source_id="fake",
+        source_binding="source",
+        source_content_hash="hash",
+        evidence_json=evidence,
+        inputs_json=dict(
+            **CASE,
+            mode="replay",
+            cutoff_time=END.isoformat(),
+            anchor=ANCHOR,
+            discussion_points=[{"text": "确认问题"}],
+            source_token=prepared.source_token,
+            source_content_hash="hash",
+        ),
+    )
+    monkeypatch.setattr(review, "source_binding", lambda key: "source")
+    monkeypatch.setattr(review, "read_scope", lambda key: nullcontext())
+
+    def load(**kwargs):
+        assert kwargs == dict(**CASE, require_case_keys=True)
+        return {"documents": docs}
+
+    monkeypatch.setattr(review, "load_current_documents", load)
+    return row, ctx, docs
+
+
+def test_projected_quote_and_one_row_per_reference(case):
+    row, ctx, _ = case
+    items = review.resolve_evidence(row, ctx, ["F001", "L02", "X01", "O01", "Q01"])
+    assert all(item["available"] for item in items)
+    assert "隐藏" not in str(items)
+    fact, lab, exam, order, question = items
+    assert (
+        fact["before"] == "前文。" and fact["quote"] == "晨间 未诉胸闷" and fact["after"].startswith("。后文")
+    )
+    assert all(value in lab["quote"] for value in ("肌酐", "142", "μmol/L", "H", "55-110"))
+    assert "LVEF 38%" in exam["quote"] and "依诺肝素钠" in order["quote"]
+    assert question["quote"] == "确认问题"
+
+
+def test_only_exact_unambiguous_matches(case):
+    row, ctx, _ = case
+    evidence = row["evidence_json"]
+    fact = evidence["facts"][0]
+    evidence["facts"] += [
+        dict(fact, fact_id="F002", start=4),
+        dict(fact, fact_id="F003", document_id="B", quote="仅意见"),
+    ]
+    evidence["facts"].append(deepcopy(fact))
+    ctx.sources.labs.reverse()
+    ctx.sources.exams[0]["available_at"] = END
+    evidence["structured"]["O01"]["dose"] = "2"
+    keys = ["F001", "F002", "F003", "L02", "X01", "O01", "Q02", "B"]
+    assert review.resolve_evidence(row, ctx, keys) == [
+        dict(fact_id=key, available=False, quote="", time="", source="", before="", after="") for key in keys
+    ]
+
+
+def test_excluded_rule_timeline_stays_separate_and_evidence_must_match(case):
+    row, ctx, _ = case
+    row["content_json"]["rule_hints"] = []
+    for records in (row["evidence_json"], ctx.nominations):
+        item = next(r for r in records["rules"] if r["rule_id"] == "R03")
+        records["rules_excluded"] = [dict(item, excluded_reason="合成排除理由")]
+        records["rules"] = []
+    (detail,) = review.rule_details(row)
+    assert detail["excluded_reason"] == "合成排除理由"
+    assert detail["timeline"] and "document_ids" not in detail
+    assert all(set(entry) == {"drug", "last_seen", "status"} for entry in detail["timeline"])
+    assert any(r["available"] for r in review.resolve_evidence(row, ctx, ["R03"]))
+    ctx.nominations["rules_excluded"] = []
+    assert not review.resolve_evidence(row, ctx, ["R03"])[0]["available"]
+
+
+def test_rule_and_alert_without_model_quotes(case):
+    row, ctx, _ = case
+    row["evidence_json"]["facts"] = []
+    alert = review.resolve_evidence(row, ctx, ["A01"])
+    assert len(alert) == 2 and "142" in alert[0]["quote"] and "14.2" in alert[1]["quote"]
+    rule = review.resolve_evidence(row, ctx, ["R03"])
+    assert {e["quote"] for e in rule} == {"呕血", "依诺肝素钠 1 mg"}
+    assert "隐藏" not in str([alert, rule])
+    row["evidence_json"]["anomalies"][0]["document_ids"] = ["B"]
+    assert not review.resolve_evidence(row, ctx, ["A01"])[0]["available"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"patient_id": "X"},
+        {"source_binding": "changed"},
+        {"source_content_hash": "other"},
+        {"anchor_record_id": "A"},
+        {"mode": "live"},
+        {"anchor_type": "manual"},
+        {"cutoff_time": EARLY},
+    ],
+)
+def test_scope_must_match_before_reading(case, change, monkeypatch):
+    row, ctx, _ = case
+    row.update(change)
+    monkeypatch.setattr(review, "load_current_documents", lambda **kw: pytest.fail("不能读取"))
+    assert not review.can_replay_comparison(row, ctx)
+    assert not review.replay_comparison(row, ctx)
+    assert not review.resolve_evidence(row, ctx, ["F001"])[0]["available"]
+
+
+def test_comparison_uses_original_anchor_after_cutoff_moved_earlier(case):
+    row, ctx, docs = case
+    assert review.can_replay_comparison(row, ctx)
+    result = review.replay_comparison(row, ctx)
+    assert result["text"] == "仅意见。" and "14:00" in result["time"]
+    assert "隐藏" not in str(result)
+    docs[-1]["content"] = "申请目的：隐藏"
+    docs[-1]["sections"] = [{"section_label": "会诊意见", "text": "独立意见"}]
+    assert review.replay_comparison(row, ctx)["text"] == "独立意见"
+    docs.append(deepcopy(docs[-1]))
+    assert not review.replay_comparison(row, ctx)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"record_time": "2026-08-06 15:00"},
+        {"material_selected": False},
+        {"projection_incomplete": True},
+        {"document_type": "daily_course_record"},
+        {"content": "无法分离的正文"},
+        {"content": "会诊意见：明确建议。另有未定界的病程段落。"},
+        {"content": "会诊意见：仅意见。\n出院结果：隐藏。"},
+        {"content": "会诊意见：仅意见。已遵会诊意见执行。"},
+        {"content": "会诊意见：仅意见。", "sections": [{"section_label": "会诊意见", "text": "意"}]},
+        {"content": "会诊意见：甲。会诊意见：乙。"},
+        {"content": "会诊目的：请给出会诊意见：隐藏"},
+        {"content": "会诊意见：\n会诊执行：隐藏"},
+        {"patient_id": "other"},
+    ],
+)
+def test_mixed_missing_or_changed_comparison_is_unavailable(case, changed):
+    row, ctx, docs = case
+    docs[-1].update(changed)
+    assert not review.replay_comparison(row, ctx)
+
+
+def test_unused_or_removed_references_cannot_be_enumerated(case):
+    row, ctx, _ = case
+    row["content_json"].update(summary=[], data_alerts=[], rule_hints=[])
+    keys = ["F001", "A01", "R03", "L01"]
+    assert not any(item["available"] for item in review.resolve_evidence(row, ctx, keys))
+
+
+def test_changed_source_during_reload(case, monkeypatch):
+    row, ctx, _ = case
+    bindings = iter(["source", "different"])
+    monkeypatch.setattr(review, "source_binding", lambda key: next(bindings))
+    assert not review.replay_comparison(row, ctx)
+
+
+def test_qualitative_disagreement_resolves_both_rows(case):
+    row, ctx, _ = case
+    ctx.sources.exams[:] = [
+        dict(ctx.sources.exams[0], record_id=str(i), conclusion=value)
+        for i, value in enumerate(("阳性", "阴性"))
+    ]
+    ctx.sources.labs.clear()
+    ctx.nominations = nominate(ctx.snapshot, ctx.sources)
+    row["evidence_json"] = jsonable_encoder(
+        dict(structured=structured_evidence(ctx.sources), **ctx.nominations)
+    )
+    results = review.resolve_evidence(row, ctx, ["A01"])
+    assert [item["quote"] for item in results] == ["心脏超声 阳性", "心脏超声 阴性"]

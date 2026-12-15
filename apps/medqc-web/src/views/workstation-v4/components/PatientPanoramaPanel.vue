@@ -209,13 +209,16 @@
         v-if="skeleton.can_prepare_mdt && mdtOpen"
         v-model:open="mdtOpen"
         :case-ref="skeleton.case_ref"
+        :regeneration="regeneration"
+        :window-error="windowError"
+        @review="review"
       />
       <button
         v-if="skeleton.can_prepare_mdt && (!showRoleCard || isDegradedState || isAiGenerating)"
         type="button"
         class="mq-btn"
         data-testid="mdt-prepare"
-        @click="mdtOpen = true"
+        @click="openMdt"
       >
         准备 MDT 讨论材料
       </button>
@@ -263,7 +266,7 @@
             type="button"
             class="mq-btn"
             data-testid="mdt-prepare"
-            @click="mdtOpen = true"
+            @click="openMdt"
           >
             准备 MDT 讨论材料
           </button>
@@ -658,6 +661,7 @@ import {
 } from '@/services/patient-panorama-service'
 import './patient-panorama.css'
 import MdtSetupModal from './MdtSetupModal.vue'
+import { useMdtReviewWindow } from './useMdtReviewWindow'
 
 const props = withDefaults(
   defineProps<{
@@ -732,7 +736,9 @@ const diagnosisSectionRef = ref<HTMLElement | null>(null)
 const turningSectionRef = ref<HTMLElement | null>(null)
 const qcSectionRef = ref<HTMLElement | null>(null)
 const skeleton = ref<PanoramaSkeletonData | null>(null)
-const mdtOpen = ref(false)
+const { mdtOpen, regeneration, windowError, setup: openMdt, review } = useMdtReviewWindow(
+  () => skeleton.value?.can_prepare_mdt ? skeleton.value.case_ref : undefined,
+)
 const skeletonLoading = ref(false)
 const skeletonError = ref('')
 

@@ -1,4 +1,4 @@
-"""MDT 准备、建议、任务提交和只读草稿。所有入口先核验来源、三键与临床范围。"""
+"""MDT 准备、生成、审核及按需取证。所有入口先核验来源、三键与临床范围。"""
 
 import asyncio
 from contextlib import contextmanager
@@ -8,13 +8,23 @@ from fastapi.encoders import jsonable_encoder
 
 from ..core.response import get_trace_id, success_response
 from ..core.security import get_current_user
-from ..schemas.mdt_material import AnchorType, GenerateRequest, Mode, SuggestionRequest
+from ..schemas.mdt_material import (
+    AlertAcknowledgement,
+    AnchorType,
+    BlockAction,
+    GenerateRequest,
+    Mode,
+    ReviewRevision,
+    SuggestionRequest,
+)
 from ..services.case_material_snapshot import source_binding
 from ..services.clinical_source_contract import KEYS
+from ..services.doctor_case_scope import get_case_access_scope
 from ..services.mdt_material import context
-from ..services.mdt_material.access import ROOT, PREPARE_PATH, authorize
+from ..services.mdt_material.access import ROOT, PREPARE_PATH, authorize, review_enabled
 from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
 from ..services.mdt_material.repository import MaterialRepository
+from ..services.mdt_material.review import ReviewService
 from ..services.mdt_material.suggestions import suggest
 
 router = APIRouter(tags=["mdt-materials"])
@@ -58,7 +68,9 @@ def _access(request, user, body=None):
         raise HTTPException(422, "病例三键不一致")
     roles = authorize(request, user, case)
     owner = dict(
-        actor_id=str(user["id"]), source_id=_source(request), binding=source_binding(tuple(case.values()))
+        actor_id=str(user["id"]),
+        source_id=_source(request),
+        binding=source_binding(tuple(case.values())),
     )
     return case, roles, owner
 
@@ -93,7 +105,10 @@ def prepare_mdt(
 
 @router.post(ROOT + "/suggestions")
 def suggestions(
-    request: Request, response: Response, body: SuggestionRequest, user: dict = Depends(get_current_user)
+    request: Request,
+    response: Response,
+    body: SuggestionRequest,
+    user: dict = Depends(get_current_user),
 ):
     with _safe_errors():
         _, roles, owner = _access(request, user, body)
@@ -111,7 +126,10 @@ def suggestions(
 
 @router.post(ROOT, status_code=202)
 def submit(
-    request: Request, response: Response, body: GenerateRequest, user: dict = Depends(get_current_user)
+    request: Request,
+    response: Response,
+    body: GenerateRequest,
+    user: dict = Depends(get_current_user),
 ):
     with _safe_errors():
         _, roles, owner = _access(request, user, body)
@@ -127,12 +145,25 @@ def submit(
 @router.get(ROOT)
 def recent(request: Request, response: Response, user: dict = Depends(get_current_user)):
     with _safe_errors():
-        case, _, owner = _access(request, user)
-        return _result(request, response, {"materials": repository().list_materials(**owner, identity=case)})
+        if review_enabled():
+            materials = _review_service(request, user).recent()
+        else:
+            case, _, owner = _access(request, user)
+            materials = repository().list_materials(**owner, identity=case)
+        return _result(
+            request,
+            response,
+            {"materials": materials, "review_enabled": review_enabled()},
+        )
 
 
 @router.get(ROOT + "/jobs/{job_id}")
-def job_progress(request: Request, response: Response, job_id: str, user: dict = Depends(get_current_user)):
+def job_progress(
+    request: Request,
+    response: Response,
+    job_id: str,
+    user: dict = Depends(get_current_user),
+):
     with _safe_errors():
         case, _, owner = _access(request, user)
         job = repository().get_job(job_id, **owner, identity=case)
@@ -142,8 +173,19 @@ def job_progress(request: Request, response: Response, job_id: str, user: dict =
 
 
 @router.get(ROOT + "/{material_id}")
-def get_draft(request: Request, response: Response, material_id: str, user: dict = Depends(get_current_user)):
+def get_draft(
+    request: Request,
+    response: Response,
+    material_id: str,
+    user: dict = Depends(get_current_user),
+):
     with _safe_errors():
+        if review_enabled():
+            return _result(
+                request,
+                response,
+                _review_service(request, user).execute(material_id, "view"),
+            )
         case, roles, owner = _access(request, user)
         row = repository().get_material(material_id, **owner, identity=case)
         if not row or row["status"] != "draft":
@@ -153,7 +195,104 @@ def get_draft(request: Request, response: Response, material_id: str, user: dict
             raise HTTPException(409, "mdt_source_changed")
         ctx = context.revalidate(body, user=user, roles=roles, source_id=owner["source_id"], check_hash=False)
         visible = {
-            k: row[k] for k in ("material_id", "version", "revision", "status", "content_json", "stats_json")
+            k: row[k]
+            for k in (
+                "material_id",
+                "version",
+                "revision",
+                "status",
+                "content_json",
+                "stats_json",
+            )
         }
         visible["source_outdated"] = ctx.prepared.source_content_hash != row["source_content_hash"]
         return _result(request, response, visible)
+
+
+def _review_service(request, user):
+    case, roles, owner = _access(request, user)
+    return ReviewService(
+        repository(),
+        user=user,
+        roles=roles,
+        identity=case,
+        scope=get_case_access_scope(request),
+        **owner,
+    )
+
+
+def _review_result(request, response, user, material_id, action, **fields):
+    with _safe_errors():
+        data = _review_service(request, user).execute(material_id, action, **fields)
+        return _result(request, response, data)
+
+
+@router.get(ROOT + "/{material_id}/evidence")
+def evidence(
+    request: Request,
+    response: Response,
+    material_id: str,
+    fact_ids: str = Query(
+        ...,
+        max_length=1024,
+        pattern=r"^[A-Za-z0-9_-]{1,32}(,[A-Za-z0-9_-]{1,32}){0,63}$",
+    ),
+    user: dict = Depends(get_current_user),
+):
+    refs = list(dict.fromkeys(fact_ids.split(",")))
+    return _review_result(request, response, user, material_id, "evidence", fact_ids=refs)
+
+
+@router.get(ROOT + "/{material_id}/replay-comparison")
+def compare(
+    request: Request,
+    response: Response,
+    material_id: str,
+    user: dict = Depends(get_current_user),
+):
+    return _review_result(request, response, user, material_id, "replay_comparison")
+
+
+@router.patch(ROOT + "/{material_id}/blocks/{block_id}")
+def change_block(
+    request: Request,
+    response: Response,
+    material_id: str,
+    block_id: str,
+    body: BlockAction,
+    user: dict = Depends(get_current_user),
+):
+    return _review_result(request, response, user, material_id, block_id=block_id, **body.model_dump())
+
+
+@router.post(ROOT + "/{material_id}/alerts/acknowledge")
+def acknowledge(
+    request: Request,
+    response: Response,
+    material_id: str,
+    body: AlertAcknowledgement,
+    user: dict = Depends(get_current_user),
+):
+    return _review_result(request, response, user, material_id, "acknowledge", **body.model_dump())
+
+
+@router.post(ROOT + "/{material_id}/review")
+def sign(
+    request: Request,
+    response: Response,
+    material_id: str,
+    body: ReviewRevision,
+    user: dict = Depends(get_current_user),
+):
+    return _review_result(request, response, user, material_id, "review", revision=body.revision)
+
+
+@router.post(ROOT + "/{material_id}/archive")
+def archive(
+    request: Request,
+    response: Response,
+    material_id: str,
+    body: ReviewRevision,
+    user: dict = Depends(get_current_user),
+):
+    return _review_result(request, response, user, material_id, "archive", revision=body.revision)

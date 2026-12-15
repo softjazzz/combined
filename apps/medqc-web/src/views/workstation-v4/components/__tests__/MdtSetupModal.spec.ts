@@ -90,9 +90,9 @@ function snapshot(id: 'A' | 'B' = 'B'): PreparedCase {
   }
 }
 
-function show() {
+function show(regeneration?: { materialId: string; revision: number; hintId: string }) {
   return mount(MdtSetupModal, {
-    props: { open: true, caseRef },
+    props: { open: true, caseRef, regeneration },
     global: {
       stubs: {
         AModal: { props: ['open'], template: '<div v-if="open"><slot name="title"/><slot/></div>' },
@@ -245,26 +245,15 @@ describe('MDT 生成设置', () => {
     wrapper.unmount()
   })
 
-  it('重新进入可找回原任务，成功后只读显示草稿，关闭前进入其他病例不残留原文', async () => {
-    vi.mocked(listMdtVersions).mockResolvedValueOnce({
-      materials: [
-        {
-          ...job,
-          status: 'generating',
-          version: 1,
-          created_at: afternoon,
-          mode: 'replay',
-          cutoff_time: afternoon,
-        },
-      ],
-    })
-    const wrapper = await enabled()
+  function syntheticDraft() {
     const block = {
       block_id: 'title',
       text: '测试概述',
       inferred: false,
       verification_status: 'verified',
       verification_notes: [],
+      verification_issues: [],
+      fact_ids: [],
     }
     const detail: MdtDraft = {
       material_id: 'M-1',
@@ -272,7 +261,30 @@ describe('MDT 生成设置', () => {
       revision: 1,
       version: 1,
       source_outdated: true,
-      stats_json: { pending_count: 1, unread_alerts: 0 },
+      ...ready.selected,
+      scene: 'internal',
+      length: 'standard',
+      review_enabled: false,
+      pending_director: false,
+      first_signed_at: null,
+      reviewed_at: null,
+      permissions: {
+        can_edit: false,
+        can_review: false,
+        can_archive: false,
+        can_regenerate: false,
+        can_compare: false,
+      },
+      blockers: [],
+      block_actions: {},
+      stats_json: {
+        pending_count: 1,
+        unread_alerts: 0,
+        total_blocks: 4,
+        intensive_docs: 6,
+        light_docs: 1,
+        reference_count: 3,
+      },
       content_json: {
         title: block,
         summary: [{ ...block, block_id: 's', verification_status: 'citation_unverified' }],
@@ -295,6 +307,101 @@ describe('MDT 生成设置', () => {
         issues: [{ point_index: 1, conflict: block, evidence: [], ask_departments: ['肾内科'] }],
       },
     }
+    return detail
+  }
+
+  it('待二审从列表直达正式审核，不请求他人的任务进度', async () => {
+    vi.mocked(listMdtVersions).mockResolvedValueOnce({
+      materials: [
+        {
+          ...job,
+          status: 'draft',
+          version: 2,
+          mode: 'replay',
+          cutoff_time: afternoon,
+          created_at: afternoon,
+          review_enabled: true,
+          pending_director: true,
+        },
+      ],
+    })
+    const wrapper = await enabled()
+    expect(wrapper.text()).toContain('待二审')
+    await action(wrapper, '进入审核').trigger('click')
+    expect(wrapper.emitted('review')).toEqual([['M-1']])
+    expect(getMdtJob).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('从审核页采纳提示后重取原版范围，明确确认后才生成新稿', async () => {
+    const draft = syntheticDraft()
+    draft.review_enabled = true
+    draft.source_outdated = false
+    draft.permissions.can_regenerate = true
+    draft.content_json.extra_hints = [
+      { ...draft.content_json.title, block_id: 'hint-1', text: '需补充哪些检查？' },
+    ]
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(draft)
+    prepare.mockResolvedValueOnce(ready)
+    const wrapper = show({ materialId: 'M-1', revision: 1, hintId: 'hint-1' })
+    await flushPromises()
+    expect(getMdtDraft).toHaveBeenCalledWith(caseRef, 'M-1')
+    expect(prepare).toHaveBeenCalledWith({
+      ...caseRef,
+      mode: 'replay',
+      cutoff_time: afternoon,
+      ...ready.selected.anchor,
+    })
+    expect(wrapper.findAll('textarea').map((item) => item.element.value)).toEqual([
+      '测试问题',
+      '需补充哪些检查？',
+    ])
+    expect(submitMdt).not.toHaveBeenCalled()
+    expect(action(wrapper, '生成新版本').attributes('disabled')).toBeDefined()
+    await wrapper.get('input[type=checkbox]').setValue(true)
+    await action(wrapper, '生成新版本').trigger('click')
+    expect(submitMdt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        confirmed: true,
+        departments: ['肾内科'],
+        discussion_points: [
+          { text: '测试问题', origin: 'doctor' },
+          { text: '需补充哪些检查？', origin: 'ai', ai_original: '需补充哪些检查？' },
+        ],
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('回设置时修订号冲突不回填草稿或触发生成', async () => {
+    const draft = syntheticDraft()
+    draft.review_enabled = true
+    draft.permissions.can_regenerate = true
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(draft)
+    const wrapper = show({ materialId: 'M-1', revision: 2, hintId: 'hint-1' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('材料已更新')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(prepare).not.toHaveBeenCalled()
+    expect(submitMdt).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('重新进入可找回原任务，成功后只读显示草稿，关闭前进入其他病例不残留原文', async () => {
+    vi.mocked(listMdtVersions).mockResolvedValueOnce({
+      materials: [
+        {
+          ...job,
+          status: 'generating',
+          version: 1,
+          created_at: afternoon,
+          mode: 'replay',
+          cutoff_time: afternoon,
+        },
+      ],
+    })
+    const wrapper = await enabled()
+    const detail = syntheticDraft()
     vi.mocked(getMdtJob).mockResolvedValueOnce({
       ...job,
       status: 'succeeded',

@@ -325,12 +325,14 @@ def _shares_terms(text, refs):
     return any(word in ref.original for ref in refs for word in words)
 
 
-def _verify(block, references, disputed, own_alert):
+def _verify(block, references, disputed, own_alert, *, notes_by_issue: dict[str, list[str]] | None = None):
     notes = []
     issues = set()
 
     def add(status, note):
         issues.add(status)
+        if notes_by_issue is not None and note not in notes_by_issue.setdefault(status, []):
+            notes_by_issue[status].append(note)
         if note not in notes:
             notes.append(note)
 

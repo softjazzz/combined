@@ -1,6 +1,7 @@
 import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import type { PanoramaSkeletonData } from '@/services/patient-panorama-service'
 import type { PatientRecord } from '../../types'
 import QCRecordCompareWorkbench from '../../semantic-rules/components/QCRecordCompareWorkbench.vue'
@@ -64,6 +65,7 @@ const skeleton: PanoramaSkeletonData = {
 function hostOptions() {
   return {
     shallow: true,
+    attachTo: document.body,
     global: {
       plugins: [createPinia()],
       stubs: {
@@ -85,9 +87,52 @@ async function checkMdt(wrapper: VueWrapper) {
   expect(modal.props('open')).toBe(true)
   expect(modal.props('caseRef')).toEqual(skeleton.case_ref)
   expect(post).not.toHaveBeenCalled()
+  const tab = { postMessage: vi.fn() }
+  const open = vi
+    .spyOn(window, 'open')
+    .mockReturnValueOnce(null)
+    .mockReturnValue(tab as unknown as Window)
+  modal.vm.$emit('review', 'M-1')
+  await flushPromises()
+  expect(modal.props('windowError')).toContain('弹出窗口')
+  vi.spyOn(window, 'focus').mockImplementation(() => undefined)
+  modal.vm.$emit('review', 'M-1')
+  await flushPromises()
+  expect(open).toHaveBeenCalledWith(
+    '/workstation-v5/mdt-materials/M-1?source_id=independent_cdm',
+    '_blank',
+  )
+  expect(wrapper.findComponent(MdtSetupModal).exists()).toBe(false)
+  const ready = { type: 'mdt:ready', materialId: 'M-1', source: 'independent_cdm' }
+  function send(data: object, origin = location.origin, sender: Window = tab as unknown as Window) {
+    window.dispatchEvent(new MessageEvent('message', { source: sender, origin, data }))
+  }
+  send(ready, 'https://invalid.example')
+  send(ready, location.origin, window)
+  send({ ...ready, materialId: 'other' })
+  expect(tab.postMessage).not.toHaveBeenCalled()
+  send(ready)
+  send(ready)
+  expect(tab.postMessage).toHaveBeenCalledTimes(2)
+  expect(tab.postMessage).toHaveBeenCalledWith(
+    { ...ready, type: 'mdt:case', caseRef: skeleton.case_ref },
+    location.origin,
+  )
+  send({
+    ...ready,
+    type: 'mdt:back',
+    caseKey: buildCaseRecordKey(identity.instituteId, identity.patientId, identity.visitId),
+  })
+  await flushPromises()
+  expect(document.activeElement).toBe(wrapper.get('[data-testid="mdt-prepare"]').element)
+  expect(tab.postMessage).toHaveBeenLastCalledWith(
+    { type: 'mdt:returned', materialId: 'M-1' },
+    location.origin,
+  )
 }
 
 enableAutoUnmount(afterEach)
+afterEach(() => vi.restoreAllMocks())
 describe('授权医生从速读进入 MDT，无须先生成摘要', () => {
   beforeEach(() => {
     vi.clearAllMocks()

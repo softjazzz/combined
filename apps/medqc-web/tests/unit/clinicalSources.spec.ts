@@ -51,7 +51,7 @@ beforeEach(() => {
 })
 
 describe('固定东华普通来源与材料页面隔离', () => {
-  it('仅对 MDT 取材、建议、提交、任务与草稿接口透传来源', () => {
+  it('仅对 MDT 准备、生成、审核合同内的方法与路径透传来源', () => {
     const path = '/api/v1/mdt-materials/prepare'
     expect(clinicalSourceForRequest(path)).toBe('independent_cdm')
     expect(clinicalSourceForRequest(path, 'POST')).toBeUndefined()
@@ -65,7 +65,18 @@ describe('固定东华普通来源与材料页面隔离', () => {
     expect(clinicalSourceForRequest(root + '/suggestions', 'POST')).toBe('independent_cdm')
     expect(clinicalSourceForRequest(root + '/suggestions')).toBeUndefined()
     expect(clinicalSourceForRequest(root + '/M-1/export', 'POST')).toBeUndefined()
-    expect(clinicalSourceForRequest(root + '/M-1/evidence')).toBeUndefined()
+    for (const [suffix, method] of [
+      ['evidence?fact_ids=F1,F2', 'GET'],
+      ['replay-comparison', 'GET'],
+      ['blocks/is-1-conflict', 'PATCH'],
+      ['alerts/acknowledge', 'POST'],
+      ['review', 'POST'],
+      ['archive', 'POST'],
+    ]) {
+      const url = root + '/M-1/' + suffix
+      expect(clinicalSourceForRequest(url, method)).toBe('independent_cdm')
+      expect(clinicalSourceForRequest(url, method === 'GET' ? 'POST' : 'GET')).toBeUndefined()
+    }
     try {
       setClinicalSourceMode('legacy_compat', 'legacy_pg')
       expect(clinicalSourceForRequest(path)).toBe('legacy_pg')
