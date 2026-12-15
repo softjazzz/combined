@@ -342,7 +342,8 @@ def _safe_transfer_events(rule_id: str, raw: Mapping[str, Any]) -> list[dict[str
         "non_compliant": {"threshold_exceeded", "required_document_missing"},
         "not_applicable": {"evaluation_window_not_mature"},
         "data_gap": {"source_unavailable", "source_truncated", "authoritative_time_missing",
-                     "authoritative_time_conflict", "association_failed"},
+                     "authoritative_time_conflict", "association_failed",
+                     "candidate_scope_incomplete", "positive_assertion_not_explicit"},
     }
     result = []
     for event in events:

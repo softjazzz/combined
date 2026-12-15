@@ -82,6 +82,11 @@ from .extended_document.rule_076 import death_time_from_body, evaluate_rule_076
 from .extended_document.shared import _clean, _parse_datetime, _row_time, row_time_upper_bound
 from .extended_document.transfer_documentation import (
     evaluate_transfer_documentation,
+    evaluate_transfer_documentation_with_plan,
+    prepare_transfer_llm_association_inputs,
+)
+from .extended_document.transfer_llm_association import (
+    run_transfer_llm_association,
 )
 from .extended_document_critical_value import CRITICAL_VALUE_RULE_IDS
 from .extended_document.antimicrobial_family import (
@@ -991,6 +996,9 @@ async def _execute_extended_document_group(
     postoperative_outcomes: list[Any] = []
     discharge_outcomes: list[Any] = []
     diagnosis_change_outcomes: list[Any] = []
+    transfer_llm_outcomes: list[Any] = []
+    transfer_llm_cache: dict[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]], Any] = {}
+    transfer_llm_lock = asyncio.Lock()
 
     async def _run_extended_rule(target_rule_id: str) -> None:
         nonlocal diagnosis_scope_extraction, diagnosis_equivalence_extraction
@@ -2068,6 +2076,53 @@ async def _execute_extended_document_group(
                     evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
                     evaluation_visibility_date=transfer_visibility_date,
                 )
+                if (
+                    outcome.final_state == "data_gap"
+                    and outcome.reason_code == "association_failed"
+                    and llm_client is not None
+                ):
+                    prepared = prepare_transfer_llm_association_inputs(
+                        rule_id=rule_id,
+                        nondrug_order_error=nondrug_order_error,
+                        transfer_in_error=transfer_in_error,
+                        transfer_out_error=transfer_out_error,
+                        nondrug_order_rows=nondrug_order_rows,
+                        transfer_in_rows=transfer_in_rows,
+                        transfer_out_rows=transfer_out_rows,
+                        evaluation_horizon_date=transfer_horizon_date,
+                        evaluation_horizon_datetime=transfer_horizon_datetime,
+                        evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
+                        evaluation_visibility_date=transfer_visibility_date,
+                    )
+                    if prepared is not None:
+                        ordered_orders, visible_in, visible_out = prepared
+                        cache_key = (
+                            tuple(id(row) for _, _, row in ordered_orders),
+                            tuple(id(row) for row in visible_in),
+                            tuple(id(row) for row in visible_out),
+                        )
+                        async with transfer_llm_lock:
+                            if cache_key not in transfer_llm_cache:
+                                llm_res = await run_transfer_llm_association(
+                                    ordered_orders=ordered_orders,
+                                    transfer_in_rows=visible_in,
+                                    transfer_out_rows=visible_out,
+                                    llm_client=llm_client,
+                                )
+                                transfer_llm_cache[cache_key] = llm_res
+                                transfer_llm_outcomes.append(llm_res)
+                            else:
+                                llm_res = transfer_llm_cache[cache_key]
+                        if llm_res.plan is not None:
+                            outcome = evaluate_transfer_documentation_with_plan(
+                                rule_id=rule_id,
+                                plan=llm_res.plan,
+                                all_transfer_orders=tuple(row for _, _, row in ordered_orders),
+                                evaluation_horizon_date=transfer_horizon_date,
+                                evaluation_horizon_datetime=transfer_horizon_datetime,
+                                evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
+                                evaluation_visibility_date=transfer_visibility_date,
+                            )
                 final_state, reason_code = outcome.final_state, outcome.reason_code
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
@@ -2165,6 +2220,7 @@ async def _execute_extended_document_group(
                 transfusion_course_extraction,
                 handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
@@ -2183,6 +2239,7 @@ async def _execute_extended_document_group(
                 transfusion_course_extraction,
                 handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
@@ -2201,6 +2258,7 @@ async def _execute_extended_document_group(
                 transfusion_course_extraction,
                 handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
@@ -2219,6 +2277,7 @@ async def _execute_extended_document_group(
                 transfusion_course_extraction,
                 handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
@@ -2237,6 +2296,7 @@ async def _execute_extended_document_group(
                 transfusion_course_extraction,
                 handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),

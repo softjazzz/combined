@@ -1481,9 +1481,12 @@ def _rule_009_context_batches(
         or len([block for block in blocks if block]) != len(courses) + len(events)
     ):
         return ()
-    # 单条材料不能被截短，也不能因没有外部事件而绕过既有容量合同。
-    if not events or any(len(block) > _MAX_RULE_009_CONTEXT_CHARS for block in (*courses.values(), *events.values())):
+    # 单条材料不能被截短；若确实没有任何外部事件候选且每条病程均未超出单条容量上限，
+    # 无需构造送模批次，由调用方沿用已通过的每日覆盖确定性结论。
+    if any(len(block) > _MAX_RULE_009_CONTEXT_CHARS for block in (*courses.values(), *events.values())):
         return ()
+    if not events:
+        return (("", (), tuple(courses)),)
 
     def course_refs_for(ref: str) -> set[str]:
         event_time = event_times[ref]
