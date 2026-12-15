@@ -1943,3 +1943,262 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
     assert "consultation_record-" not in json.dumps(facts, ensure_ascii=False)
     assert "SYNTHETIC-DOC" not in result["findings"]
     assert "SYNTHETIC-DOC" not in result["evidence"]
+
+
+def _synthetic_submitted_sample_state(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from sqlalchemy.engine import make_url
+    from app.database import connection as business
+    from app.services import case_material_snapshot as material
+    from app.services.clinical_source_contract import KEYS
+
+    monkeypatch.setenv("QC_CASE_MATERIAL_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        business,
+        "engine",
+        SimpleNamespace(url=make_url("postgresql://synthetic@invalid.test/synthetic")),
+    )
+    identity = ("SYNTHETIC-I", "pdfp_SYNTHETIC", "pdfv_SYNTHETIC")
+    schema = "pdfmat_012345abcdef"
+    return {
+        "identity": list(identity),
+        "binding": material.source_binding(identity),
+        "schema": schema,
+        "validation_material": {"identity": list(identity), "schema": schema, "documents": []},
+        "read_contract": {"table_identity_columns": {"consultation_record": list(KEYS)}},
+        "tables": {"consultation_record": []},
+        "columns": {"consultation_record": list(KEYS)},
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "opinion_quotes", "feedback_quotes", "expected"),
+    [
+        # 1. 签名后带医生姓名 + 分号衔接笼统回应
+        (
+            "会诊意见：建议1周后复查胸部CT；以上会诊意见遵嘱执行。医生签名：张合成",
+            ["建议1周后复查胸部CT"],
+            ["以上会诊意见遵嘱执行。"],
+            True,
+        ),
+        # 2. 逗号衔接短笼统回应“遵执。” + 医生姓名
+        (
+            "今专科医师会诊示：建议给予电针康复治疗,遵执。医生签名:李合成",
+            ["建议给予电针康复治疗"],
+            ["遵执。"],
+            True,
+        ),
+        # 3. 含“处理:”结构标签与非固定词表笼统回应
+        (
+            "会诊意见：建议完善胃肠镜检查。处理:遵会诊意见执行，与患者及家属进一步沟通胃肠镜检查。医生签名:",
+            ["建议完善胃肠镜检查"],
+            ["遵会诊意见执行，与患者及家属进一步沟通胃肠镜检查。"],
+            True,
+        ),
+        # 4. 含“会诊执行:”结构标签与仅回应部分建议（其余遗漏）
+        (
+            "会诊意见：建议完善痰检验及支气管镜检查。会诊执行:患者家属表示不行支气管镜检查。医生签名:",
+            ["建议完善痰检验及支气管镜检查"],
+            ["患者家属表示不行支气管镜检查。"],
+            True,
+        ),
+        # 5. 完全无反馈但文书完整至医生签名
+        (
+            "会诊意见：建议完善腹部彩超检查。医生签名：王合成",
+            ["建议完善腹部彩超检查"],
+            [],
+            True,
+        ),
+        # 6. 意见与反馈之间仅有会诊医师客套结语（我科随访/谢邀）
+        (
+            "会诊意见：建议复查血常规，我科随访。以上已遵嘱执行。医生签名：",
+            ["建议复查血常规"],
+            ["以上已遵嘱执行。"],
+            True,
+        ),
+        # 反例 7. 截断无医生签名 -> fail-closed
+        (
+            "会诊意见：建议完善腹部彩超检查。遵执。",
+            ["建议完善腹部彩超检查"],
+            ["遵执。"],
+            False,
+        ),
+        # 反例 8. 医生签名后存在临床正文 -> fail-closed
+        (
+            "会诊意见：建议完善腹部彩超检查。遵执。医生签名：已安排明日彩超。",
+            ["建议完善腹部彩超检查"],
+            ["遵执。"],
+            False,
+        ),
+        # 反例 9. 意见与反馈之间跳过未引用的具体处置正文 -> fail-closed
+        (
+            "会诊意见：建议给予气压治疗。已予气压治疗。遵照执行。医生签名：张合成",
+            ["建议给予气压治疗"],
+            ["遵照执行。"],
+            False,
+        ),
+        # 反例 10. 反馈引文之后至签名前遗漏具体处置正文 -> fail-closed
+        (
+            "会诊意见：建议给予气压治疗。遵照执行，已予气压治疗。医生签名：张合成",
+            ["建议给予气压治疗"],
+            ["遵照执行"],
+            False,
+        ),
+        # 反例 11. 声称无反馈但意见之后至签名前存在具体处置正文 -> fail-closed
+        (
+            "会诊意见：建议完善腹部彩超。已安排明日腹部彩超。医生签名：张合成",
+            ["建议完善腹部彩超"],
+            [],
+            False,
+        ),
+        # 反例 12. 多段反馈引文之间跳过具体处置句子 -> fail-closed
+        (
+            "会诊意见：建议甲药和乙药。已用甲药。已用乙药。遵照执行。医生签名：张合成",
+            ["建议甲药和乙药"],
+            ["已用甲药", "遵照执行"],
+            False,
+        ),
+        # 反例 13. 存在多个医生签名（疑似拼接文书） -> fail-closed
+        (
+            "会诊意见：建议甲药。医生签名：甲。遵执。医生签名：乙",
+            ["建议甲药"],
+            ["遵执"],
+            False,
+        ),
+    ],
+)
+def test_submitted_complete_disposition_evidence_hard_boundaries(
+    monkeypatch, tmp_path, source, opinion_quotes, feedback_quotes, expected
+):
+    from app.services import case_material_snapshot as material
+    from app.services.material_review import material_review
+
+    state = _synthetic_submitted_sample_state(monkeypatch, tmp_path)
+    role = {"opinion_quotes": opinion_quotes, "feedback_quotes": feedback_quotes}
+    with material.activate(state), material_review():
+        assert record._has_complete_submitted_disposition_evidence(source, role) is expected
+    # 非登记样本上下文（如自动取材或未激活 material_review）下绝不放行。
+    assert record._has_complete_submitted_disposition_evidence(source, role) is False
+    auto_state = {**state, "automatic_material": {"sources": {}}}
+    with material.activate(auto_state), material_review():
+        assert record._has_complete_submitted_disposition_evidence(source, role) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variant", "expected_status", "expected_reason", "expected_positive"),
+    [
+        ("signed_generic_comma", "non_compliant", "requirement_violated", True),
+        ("signed_missing_partial", "non_compliant", "requirement_violated", True),
+        ("unquoted_middle_concrete", "data_gap", "source_readiness_unproven", False),
+        ("stage2_transport_error", "data_gap", "source_readiness_unproven", False),
+        ("other_doc_truncated_issue", "data_gap", "source_readiness_unproven", False),
+    ],
+)
+async def test_submitted_sample_consultation_end_to_end_binding_and_guard(
+    monkeypatch, tmp_path, no_response_freeze, variant, expected_status, expected_reason, expected_positive
+):
+    from app.services import case_material_snapshot as material
+    from app.services.material_review import material_review
+    from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
+    from app.services.luxian_0609.evidence_snapshot_provider import (
+        SnapshotSourceRows,
+        build_luxian_0609_evidence_read_session,
+    )
+
+    state = _synthetic_submitted_sample_state(monkeypatch, tmp_path)
+    if variant == "signed_generic_comma":
+        content = "请康复科会诊示:建议给予电刺激治疗以缓解疼痛,遵执。医生签名:张合成"
+        op_ans = opinions("建议给予电刺激治疗以缓解疼痛", "遵执。")
+        act_ans = response(item("给予电刺激治疗以缓解疼痛", "遵执。", "generic"))
+    elif variant == "signed_missing_partial":
+        content = "请感染科会诊示:建议诱导痰检验及支气管镜检查。会诊执行:患者家属拒绝支气管镜检查。医生签名:李合成"
+        op_ans = opinions("建议诱导痰检验及支气管镜检查", "患者家属拒绝支气管镜检查。")
+        act_ans = response(
+            examinations=(
+                item("诱导痰检验", "", "missing"),
+                item("支气管镜检查", "患者家属拒绝支气管镜检查。", "declined"),
+            )
+        )
+    elif variant == "unquoted_middle_concrete":
+        content = "请康复科会诊示:建议给予电刺激治疗。本科已安排电刺激治疗。遵执。医生签名:张合成"
+        op_ans = opinions("建议给予电刺激治疗", "遵执。")
+        act_ans = response(item("给予电刺激治疗", "遵执。", "generic"))
+    elif variant == "stage2_transport_error":
+        content = "请康复科会诊示:建议给予电刺激治疗以缓解疼痛,遵执。医生签名:张合成"
+        op_ans = opinions("建议给予电刺激治疗以缓解疼痛", "遵执。")
+        act_ans = RuntimeError("模拟二阶段调用异常")
+    else:  # other_doc_held_issue
+        content = "请感染科会诊示:建议诱导痰检验及支气管镜检查。会诊执行:患者家属拒绝支气管镜检查。医生签名:李合成"
+        op_ans = opinions("建议诱导痰检验及支气管镜检查", "患者家属拒绝支气管镜检查。")
+        act_ans = response(
+            examinations=(
+                item("诱导痰检验", "", "missing"),
+                item("支气管镜检查", "患者家属拒绝支气管镜检查。", "declined"),
+            )
+        )
+
+    rows = [
+        {
+            "document_id": "SYN-CONSULT-1",
+            "document_title": "请会诊执行记录",
+            "record_time": "2026-08-20 14:14:00",
+            "record_content": content,
+        }
+    ]
+    if variant == "other_doc_truncated_issue":
+        rows.append(
+            {
+                "document_id": "SYN-CONSULT-TRUNC",
+                "document_title": "请会诊执行记录",
+                "record_time": "2026-08-21 10:00:00",
+                "record_content": "受损文书[截断]",
+            }
+        )
+    state["tables"]["consultation_record"] = rows
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(record.RULE_ID,),
+        institute_id="SYNTHETIC-I",
+        patient_id="pdfp_SYNTHETIC",
+        visit_id="pdfv_SYNTHETIC",
+        source_schema=state["schema"],
+        created_at="2026-08-25T10:00:00+08:00",
+        row_reader=lambda **kwargs: SnapshotSourceRows.create(
+            source_key=kwargs["source_key"],
+            rows=rows,
+            truncated=False,
+            limit_rows=48,
+        ),
+    )
+    with material.activate(state), material_review():
+        exec_res = await episode.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(record.RULE_ID,),
+            decision_rule_ids=(record.RULE_ID,),
+            institute_id="SYNTHETIC-I",
+            patient_id="pdfp_SYNTHETIC",
+            visit_id="pdfv_SYNTHETIC",
+            source_schema=state["schema"],
+            evidence_materials=session.materials,
+            evidence_snapshot=session.snapshot,
+            llm_client=Client(op_ans, act_ans),
+        )
+        reduced, = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_res.decisions,
+            expected_rule_ids=(record.RULE_ID,),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+    assert (reduced.final_state.value, reduced.reason_code) == (expected_status, expected_reason)
+    assert bool(exec_res.decisions[0].positive_document_refs) is expected_positive
+
+
+@pytest.mark.parametrize("wrapper_key", ["choices", "content", "text", "output_text", "response"])
+def test_payload_extracts_all_supported_llm_response_shapes(wrapper_key):
+    raw_json = json.dumps({"schema_version": record.SCHEMA_VERSION, "documents": []}, ensure_ascii=False)
+    if wrapper_key == "choices":
+        resp = {"choices": [{"finish_reason": "stop", "message": {"content": raw_json}}]}
+    else:
+        resp = {wrapper_key: raw_json}
+    assert record._payload(resp) == {"schema_version": record.SCHEMA_VERSION, "documents": []}
+    content, _ = record._review_response_parts(resp)
+    assert content == raw_json
