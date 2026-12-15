@@ -1,20 +1,28 @@
-"""00717/00718：住院超过48小时血尿常规结果及可核验门诊转抄。"""
+"""00717/00718：住院超过48小时血尿常规结果及可核验门诊转抄。
+
+快路径（短住院、结构化住院血/尿常规完整组合、无转抄候选文书）零模型调用；
+仅当住院明细表未见完整结果且有效病程提及血/尿常规时，由 LLM 抽取门诊转抄语义，
+Python 仅守硬边界：文书有效/未作废/非待审、文书时刻在评价窗口内、
+检验日期真实出现在原文且不晚于入院日、引文逐字命中原文、且去日期后含具体结果值。
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from app.services.material_review import material_review_active
 from datetime import date, datetime, timedelta
+import json
 import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
+from app.services.material_review import material_review_active
 from .basic_timeliness_facts import (
     AdmissionAnchorState,
     extract_admission_anchor,
     parse_authoritative_datetime,
 )
 from .exam_report_identity import FINAL_REPORT_STATES
+from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .positive_evidence_admission import usable_documents
 from .source_evidence_reader import (
     ROUTINE_LAB_ITEM_SOURCE_KEY,
@@ -122,15 +130,10 @@ _QUALITATIVE = frozenset(
     }
 )
 _DATE = re.compile(r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:日)?(?!\d)")
-_COPY_RESULT = {
-    "blood": re.compile(
-        r"(?:白细胞(?:计数)?|红细胞(?:计数)?|血红蛋白|血小板(?:计数)?|WBC|RBC|HGB|Hb|PLT)\s*[:：=]?\s*[<>≤≥]?\s*\d+(?:\.\d+)?",
-        re.I,
-    ),
-    "urine": re.compile(
-        r"(?:尿蛋白|尿糖|尿葡萄糖|尿比重|酸碱度|隐血|潜血|亚硝酸盐|白细胞|酮体|尿胆原|尿胆红素)\s*[:：=]?\s*(?:[<>≤≥]?\d+(?:\.\d+)?|阴性|阳性|弱阳性|[（(]?[+±-]{1,4}[)）]?)"
-    ),
-}
+_QUOTE_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_QUOTE_URINE_QUALITATIVE = re.compile(r"阴性|阳性|弱阳性|\bnormal\b|[+±]|(?<![\dA-Za-z])-(?![\dA-Za-z])", re.I)
+_MAX_EXCERPT_CHARS = 1200
+_MAX_CANDIDATE_DOCS = 8
 
 
 @dataclass(frozen=True)
@@ -141,10 +144,39 @@ class RoutineLabOutcome:
     refs: tuple[str, ...] = ()
     anchor_source: str = ""
     anchor_time: datetime | None = None
+    needs_transcription_model: bool = False
+
+
+@dataclass(frozen=True)
+class RoutineTranscriptionCandidate:
+    slot_id: str
+    ref: str
+    source_key: str
+    doc_clock: datetime
+    raw_body: str
+    redacted_excerpt: str
+
+
+@dataclass(frozen=True)
+class RoutineTranscriptionPlan:
+    rule_id: str
+    panel: str
+    admission_date: date
+    candidates: tuple[RoutineTranscriptionCandidate, ...] = ()
+    copy_issue: str = ""
+    has_invalid_candidate: bool = False
+
+    @property
+    def needs_model(self) -> bool:
+        return bool(self.candidates)
 
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _normalize_for_match(value: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).replace("－", "-")
 
 
 def _item_name(value: Any) -> str:
@@ -173,8 +205,10 @@ def _has_active_lab_orders(
     return False
 
 
-def _gap(reason: str) -> RoutineLabOutcome:
-    return RoutineLabOutcome("data_gap", reason)
+def _gap(reason: str, *, needs_transcription_model: bool = False) -> RoutineLabOutcome:
+    return RoutineLabOutcome(
+        "data_gap", reason, needs_transcription_model=needs_transcription_model
+    )
 
 
 def _has_result(panel: str, value: Any) -> bool:
@@ -217,33 +251,277 @@ def _pending(row: Mapping[str, Any], *, transcription: bool = False) -> bool:
     )
 
 
-def _copy_result_count(panel: str, text: str) -> int:
-    """只接受目标项目下连续的结果项，遇到其他项目/语境即停止。"""
-    count = 0
-    for part in re.split(r"[，,]", unicodedata.normalize("NFKC", text)):
-        part = _DATE.sub("", part).strip()
-        match = _COPY_RESULT[panel].search(part)
-        prefix = part[: match.start()] if match else part
-        prefix = re.sub(
-            r"检验日期|检查|检验|检测|报告|结果|提示|显示|复查|日期|示|为|于",
-            "",
-            prefix,
+def _extract_relevant_excerpt(body: str, label: str) -> str:
+    """提取包含目标常规名称的脱敏上下文片段，避免发送无关大段病程。"""
+    paragraphs = [p.strip() for p in re.split(r"[\r\n]+", body) if p.strip()]
+    selected = [p for p in paragraphs if label in p]
+    joined = "\n".join(selected) if selected else body
+    redacted = redact_luxian_0609_patient_privacy(joined)
+    if len(redacted) <= _MAX_EXCERPT_CHARS:
+        return redacted
+    pos = redacted.find(label)
+    if pos < 0:
+        return redacted[:_MAX_EXCERPT_CHARS]
+    start = max(0, pos - 240)
+    return redacted[start : start + _MAX_EXCERPT_CHARS]
+
+
+def _doc_contains_calendar_date(body: str, expected: date) -> bool:
+    normalized = unicodedata.normalize("NFKC", body)
+    for match in _DATE.finditer(normalized):
+        try:
+            if date(*map(int, match.groups())) == expected:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _quote_has_concrete_value(panel: str, quote: str) -> bool:
+    """硬边界：剥离日历日期后，引文中必须包含实际数值（血常规）或数值/定性结果（尿常规）。"""
+    normalized = unicodedata.normalize("NFKC", quote).replace("－", "-")
+    without_dates = _DATE.sub(" ", normalized)
+    if _QUOTE_NUMBER.search(without_dates):
+        return True
+    if panel == "urine" and _QUOTE_URINE_QUALITATIVE.search(without_dates):
+        return True
+    return False
+
+
+def _collect_transcription_plan(
+    *,
+    rule_id: str,
+    panel: str,
+    sources: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]],
+    start: datetime,
+    lower: datetime,
+) -> RoutineTranscriptionPlan:
+    label = "血常规" if panel == "blood" else "尿常规"
+    candidates: list[RoutineTranscriptionCandidate] = []
+    copy_issue = ""
+    has_invalid_candidate = False
+
+    for source in COURSE_SOURCES:
+        source_rows = sources.get(source, ())
+        for ref, row in source_rows:
+            body = _text(row.get("record_content"))
+            if label not in body:
+                continue
+            if row.get("validation_material_state") in {"held", "version_review"}:
+                has_invalid_candidate = True
+                continue
+            if material_review_active():
+                _, issue = usable_documents((row,))
+                if issue:
+                    if not copy_issue or issue == "source_truncated":
+                        copy_issue = issue
+                    continue
+            doc_clock = parse_authoritative_datetime(authoritative_document_time_value(row))
+            document_id = _text(row.get("document_id"))
+            if (
+                doc_clock is None
+                or not start <= doc_clock <= lower
+                or not document_id
+                or _pending(row, transcription=material_review_active())
+            ):
+                has_invalid_candidate = True
+                continue
+            if any(
+                _text(other.get("document_id")) == document_id and dict(other) != dict(row)
+                for _, other in source_rows
+            ):
+                has_invalid_candidate = True
+                continue
+            if len(candidates) >= _MAX_CANDIDATE_DOCS:
+                continue
+            candidates.append(
+                RoutineTranscriptionCandidate(
+                    slot_id=f"D{len(candidates) + 1}",
+                    ref=ref,
+                    source_key=source,
+                    doc_clock=doc_clock,
+                    raw_body=body,
+                    redacted_excerpt=_extract_relevant_excerpt(body, label),
+                )
+            )
+
+    return RoutineTranscriptionPlan(
+        rule_id=rule_id,
+        panel=panel,
+        admission_date=start.date(),
+        candidates=tuple(candidates),
+        copy_issue=copy_issue,
+        has_invalid_candidate=has_invalid_candidate,
+    )
+
+
+def build_routine_transcription_plan(
+    *,
+    rule_id: str,
+    sources: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]],
+) -> RoutineTranscriptionPlan | None:
+    """为执行器构造门诊转抄 LLM 候选计划；若时间锚点不可用或无有效候选文书则返回 None。"""
+    panel = ROUTINE_RULES[rule_id]
+    anchor = extract_admission_anchor(
+        registration_rows=[r for _, r in sources.get("inpat_registration", ())],
+        admission_rows=[r for _, r in sources.get("admission_record", ())],
+        discharge_rows=(),
+        allow_date_fallback=False,
+    )
+    if anchor.state is not AdmissionAnchorState.EXACT:
+        return None
+    horizons = sources.get("evaluation_context.horizon", ())
+    if len(horizons) != 1:
+        return None
+    horizon = horizons[0][1]
+    if horizon.get("basis") not in {"discharge_date", "evaluation_as_of"}:
+        return None
+    raw_end = horizon.get("horizon_datetime")
+    end = parse_authoritative_datetime(raw_end)
+    if _text(raw_end) and end is None:
+        return None
+    try:
+        end_date = (
+            date.fromisoformat(str(horizon.get("horizon_date")))
+            if horizon.get("horizon_date")
+            else None
         )
-        prefix = prefix.strip(" \t:：=()（）[]【】")
-        if match and not prefix:
-            count += 1
-            continue
-        if not match and prefix in {
-            "",
-            "正常",
-            "已查",
-            "无异常",
-            "未见异常",
-            "未见明显异常",
-        }:
-            continue
-        break
-    return count
+    except ValueError:
+        return None
+    if end is not None:
+        if end_date and end.date() != end_date:
+            return None
+        lower = end
+    elif end_date is not None:
+        lower = datetime.combine(end_date, datetime.min.time())
+    else:
+        return None
+    plan = _collect_transcription_plan(
+        rule_id=rule_id,
+        panel=panel,
+        sources=sources,
+        start=anchor.anchor_time,
+        lower=lower,
+    )
+    return plan if plan.needs_model else None
+
+
+def build_routine_transcription_prompt(plan: RoutineTranscriptionPlan) -> str:
+    """构造血/尿常规门诊转抄语义抽取提示词。"""
+    label = "血常规" if plan.panel == "blood" else "尿常规"
+    value_req = (
+        "至少一项血常规具体数值结果（如白细胞/WBC、中性粒细胞百分数/NEUT%、淋巴细胞/LYMPH%、红细胞/RBC、血红蛋白/Hb/HGB、血小板/PLT 等具体数值）"
+        if plan.panel == "blood"
+        else "至少一项尿常规具体数值或定性结果（如尿蛋白/PRO、尿糖/GLU、尿比重/SG、隐血/BLD、白细胞/LEU、酮体/KET、酸碱度/PH 等具体数值或阴性/阳性/+-/Normal）"
+    )
+    docs_payload = json.dumps(
+        [
+            {
+                "doc_id": item.slot_id,
+                "source": item.source_key,
+                "doc_time": item.doc_clock.isoformat(sep=" "),
+                "text": item.redacted_excerpt,
+            }
+            for item in plan.candidates
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+    return (
+        f"你是医院病历质控语义核对助手。请核对以下病历文书，判断是否明确转抄了**本次入院前（门诊或急诊）已完成**的「{label}」具体检验结果。\n"
+        f"本次入院日期：{plan.admission_date.isoformat()}\n\n"
+        "判定标准（必须全部满足才可返回 status=\"found\"）：\n"
+        f"1. 必须是本次入院前在门诊或急诊已完成的「{label}」检验结果（检验日期不晚于入院日期 {plan.admission_date.isoformat()}，且原文明确写出具体年-月-日）。\n"
+        f"2. 必须包含{value_req}。\n"
+        "3. 严格排除以下情况（应返回 status=\"not_found\"）：\n"
+        "   - 仅笼统写“正常”“未见异常”“已查”而无具体项目结果值；\n"
+        "   - 计划/建议/拟查/复查计划/未查/否认；\n"
+        "   - 入院后、住院期间、本次住院、今日/今晨复查的新结果（即使紧跟在“门诊已查正常”后面，也不能借用住院后结果）；\n"
+        "   - 属于其他检验组合或体液的结果（例如核对尿常规时，绝不能借用血常规白细胞或胸水白细胞）。\n"
+        "4. 若文中提及门诊该检验但信息残缺、时间或归属确实无法判断，返回 status=\"unknown\"。\n"
+        "5. 若返回 status=\"found\"：doc_id 必须为对应文书 ID；report_date 为 YYYY-MM-DD；"
+        "evidence_quote 必须是从该文书 text 中原样连续截取的片段（包含检验名与具体结果值）；"
+        "matched_item_count 为该条门诊转抄中明确给出具体结果的目标项目个数（整数）。\n\n"
+        f"候选文书：\n{docs_payload}\n\n"
+        '请只返回严格 JSON：{"status": "found|not_found|unknown", "doc_id": "D1或空", "report_date": "YYYY-MM-DD或空", "evidence_quote": "连续原文摘录或空", "matched_item_count": 0}'
+    )
+
+
+def routine_transcription_response_format(plan: RoutineTranscriptionPlan) -> dict[str, Any]:
+    doc_ids = ["", *(item.slot_id for item in plan.candidates)]
+    max_items = len(BLOOD_ITEMS if plan.panel == "blood" else URINE_ITEMS)
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "luxian_0609_routine_lab_transcription",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["status", "doc_id", "report_date", "evidence_quote", "matched_item_count"],
+                "properties": {
+                    "status": {"type": "string", "enum": ["found", "not_found", "unknown"]},
+                    "doc_id": {"type": "string", "enum": doc_ids},
+                    "report_date": {"type": "string", "maxLength": 20},
+                    "evidence_quote": {"type": "string", "maxLength": 400},
+                    "matched_item_count": {"type": "integer", "minimum": 0, "maximum": max_items},
+                },
+            },
+        },
+    }
+
+
+def _validate_transcription_payload(
+    *,
+    plan: RoutineTranscriptionPlan,
+    payload: Mapping[str, Any] | None,
+    required_count: int,
+) -> tuple[str, RoutineTranscriptionCandidate | None, date | None, int]:
+    """Python 硬边界校验 LLM 门诊转抄输出。
+
+    返回 (state, candidate, report_date, matched_count)，其中 state ∈ {"found", "not_found", "unresolved"}。
+    """
+    if not isinstance(payload, Mapping):
+        return "unresolved", None, None, 0
+    status = payload.get("status")
+    if status == "not_found":
+        return "not_found", None, None, 0
+    if status != "found":
+        return "unresolved", None, None, 0
+
+    doc_id = payload.get("doc_id")
+    raw_date = payload.get("report_date")
+    quote = payload.get("evidence_quote")
+    matched_count = payload.get("matched_item_count")
+    if (
+        not isinstance(doc_id, str)
+        or not isinstance(raw_date, str)
+        or not isinstance(quote, str)
+        or type(matched_count) is not int
+        or not 1 <= matched_count <= required_count
+    ):
+        return "unresolved", None, None, 0
+
+    candidate = next((c for c in plan.candidates if c.slot_id == doc_id), None)
+    if candidate is None:
+        return "unresolved", None, None, 0
+
+    try:
+        parsed_date = date.fromisoformat(raw_date.strip())
+    except ValueError:
+        return "unresolved", None, None, 0
+    if parsed_date > plan.admission_date:
+        return "unresolved", None, None, 0
+    if not _doc_contains_calendar_date(candidate.raw_body, parsed_date):
+        return "unresolved", None, None, 0
+
+    norm_quote = _normalize_for_match(quote)
+    if not norm_quote or norm_quote not in _normalize_for_match(candidate.raw_body):
+        return "unresolved", None, None, 0
+    if not _quote_has_concrete_value(plan.panel, quote):
+        return "unresolved", None, None, 0
+
+    return "found", candidate, parsed_date, matched_count
 
 
 def evaluate_routine_lab_presence(
@@ -251,8 +529,9 @@ def evaluate_routine_lab_presence(
     rule_id: str,
     sources: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]],
     source_error: str = "",
+    transcription_payload: Mapping[str, Any] | None = None,
 ) -> RoutineLabOutcome:
-    """只消费同一已证明完整的快照；按真实test_id分组，不调用模型。"""
+    """快路径按真实 test_id 与结构化项目码 0 调用裁决；缺住院报告时消费经硬边界核验的门诊转抄语义结果。"""
     if source_error:
         return _gap(source_error)
     panel = ROUTINE_RULES[rule_id]
@@ -430,85 +709,41 @@ def evaluate_routine_lab_presence(
     if any(key not in masters for key in items):
         unresolved = True
 
-    label = "血常规" if panel == "blood" else "尿常规"
-    copies = []
-    copy_issue = ""
-    for source in COURSE_SOURCES:
-        for ref, row in sources.get(source, ()):
-            if row.get("validation_material_state") in {"held", "version_review"}:
-                continue
-            body = _text(row.get("record_content"))
-            if material_review_active() and label in body and "门诊" in body:
-                _, issue = usable_documents((row,))
-                if issue:
-                    if not copy_issue or issue == "source_truncated":
-                        copy_issue = issue
-                    continue
-            for clause in re.split(r"[。；;\n\r]+", body):
-                if label not in clause or "门诊" not in clause:
-                    continue
-                # 门诊来源仅约束同一语境的结果，不能借用逗号后住院/复查的新结果。
-                outpatient_position = clause.index("门诊")
-                current_context = re.search(
-                    r"入院|住院|本次|此次|今日|今晨|现复查",
-                    clause[outpatient_position + 2 :],
-                )
-                if current_context:
-                    clause = clause[: outpatient_position + 2 + current_context.start()]
-                if label not in clause:
-                    unresolved = True
-                    continue
-                if re.search(r"拟|计划|建议|待查|未查|未在门诊|否认|复查计划", clause):
-                    continue
-                matched_count = _copy_result_count(
-                    panel, clause[clause.index(label) + len(label) :]
-                )
-                if not matched_count:
-                    unresolved = True
-                    continue
-                dates = []
-                for match in _DATE.finditer(clause):
-                    try:
-                        dates.append(date(*map(int, match.groups())))
-                    except ValueError:
-                        pass
-                doc_clock = parse_authoritative_datetime(
-                    authoritative_document_time_value(row)
-                )
-                document_id = _text(row.get("document_id"))
-                if (
-                    len(set(dates)) != 1
-                    or doc_clock is None
-                    or not start <= doc_clock <= lower
-                    or dates[0] > start.date()
-                    or not document_id
-                    or _pending(row, transcription=material_review_active())
-                ):
-                    unresolved = True
-                    continue
-                if any(
-                    _text(other.get("document_id")) == document_id
-                    and dict(other) != dict(row)
-                    for _, other in sources.get(source, ())
-                ):
-                    unresolved = True
-                    continue
-                copies.append((doc_clock, ref, dates[0], matched_count))
-    if copies:
-        _, ref, report_date, count = min(copies, key=lambda item: (item[0], item[1]))
-        return RoutineLabOutcome(
-            "compliant",
-            "requirement_satisfied",
-            {
-                **facts,
-                "evidence_kind": "outpatient_transcription",
-                "report_date": report_date.isoformat(),
-                "matched_item_count": count,
-            },
-            (ref,),
+    plan = _collect_transcription_plan(
+        rule_id=rule_id,
+        panel=panel,
+        sources=sources,
+        start=start,
+        lower=lower,
+    )
+    if plan.needs_model:
+        state, matched_doc, report_date, count = _validate_transcription_payload(
+            plan=plan,
+            payload=transcription_payload,
+            required_count=len(required),
         )
-    if copy_issue:
-        return _gap(copy_issue)
+        if state == "found" and matched_doc is not None and report_date is not None:
+            return RoutineLabOutcome(
+                "compliant",
+                "requirement_satisfied",
+                {
+                    **facts,
+                    "evidence_kind": "outpatient_transcription",
+                    "report_date": report_date.isoformat(),
+                    "matched_item_count": count,
+                },
+                (matched_doc.ref,),
+            )
+        if state == "unresolved":
+            return _gap(
+                plan.copy_issue or "required_field_missing",
+                needs_transcription_model=transcription_payload is None,
+            )
+
+    if plan.copy_issue:
+        return _gap(plan.copy_issue)
+    if plan.has_invalid_candidate:
+        unresolved = True
     if unresolved:
         return _gap("required_field_missing")
     # 检验主表与明细均为空但本次住院存在有效检验医嘱（血常规/尿液分析/培养等）时，
