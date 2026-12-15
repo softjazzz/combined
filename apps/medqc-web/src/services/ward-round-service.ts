@@ -20,12 +20,14 @@ export interface RoundSource {
   title: string
   time: string
   table: string
+  role?: 'current' | 'previous' | 'narrative' | 'followup'
 }
 
 export interface RoundFact {
   kind: string
   text: string
   sources: RoundSource[]
+  context_note?: string
   reference_only?: boolean
   background_only?: boolean
   state?: string
@@ -73,9 +75,12 @@ export interface RoundBrief {
 }
 
 export interface RoundFocus {
-  status: 'ready' | 'unavailable' | 'failed' | 'empty' | 'busy' | 'privacy_blocked' | 'stale'
-  selection?: 'model' | 'evidence' | 'fallback' | 'local_fallback' | null
+  status: 'ready' | 'unavailable' | 'failed' | 'empty' | 'stale'
+  selection?: 'local' | null
   questions: { question: string; evidence: RoundFact }[]
+  total_eligible?: number
+  remaining_count?: number
+  remaining_critical_count?: number
 }
 
 // 院外复制仅允许固定标签、计数和受限格式的检验数值。文书正文、标题、编号和日期均不进入剪贴板。

@@ -9,18 +9,27 @@
         type="button"
         @click="emit('open', source.document_id)"
       >
-        {{ i && fact.previous ? '前值' : source.title }} ·
+        {{ sourceLabel(source, i) }} ·
         {{ source.time.slice(5, 16).replace('T', ' ') }}
       </button>
-      <span v-else>{{ source.title }} · {{ source.time.slice(5, 16).replace('T', ' ') }} ·
+      <span v-else>{{ sourceLabel(source, i) }} · {{ source.time.slice(5, 16).replace('T', ' ') }} ·
         未提供原文编号</span>
     </template>
   </div>
 </template>
 <script setup lang="ts">
-import type { RoundFact } from '@/services/ward-round-service'
-defineProps<{ fact: RoundFact }>()
+import type { RoundFact, RoundSource } from '@/services/ward-round-service'
+
+const props = defineProps<{ fact: RoundFact }>()
 const emit = defineEmits<{ open: [id: string] }>()
+
+function sourceLabel(source: RoundSource, index: number): string {
+  if (source.role === 'previous') return '前值'
+  if (source.role === 'narrative') return `此前${source.title || '记录'}`
+  if (source.role === 'followup') return `后续${source.title || '记录'}`
+  if (source.role === 'current') return source.title
+  return index && props.fact.previous ? '前值' : source.title
+}
 </script>
 <style scoped>
 .sources {

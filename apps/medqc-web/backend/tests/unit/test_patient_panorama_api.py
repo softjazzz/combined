@@ -299,6 +299,9 @@ def test_doctor_and_dept_out_of_scope_rejected_403_before_reading_docs(panorama_
 
 
 def test_ward_round_authorization_and_version(panorama_env, monkeypatch):
+    from datetime import datetime
+    from app.services.ward_round_briefing.model import BriefContext, ReviewBundle
+
     client = panorama_env["client"]
     path = "/api/v1/patient-panorama/V-own/ward-round"
     headers = {"Authorization": "Bearer doctor-a"}
@@ -307,15 +310,36 @@ def test_ward_round_authorization_and_version(panorama_env, monkeypatch):
 
     def synthetic(case, window, replay_at):
         calls.append(case)
-        return {"version": "a" * 64, "facts": [], "tasks": []}, []
+        now = datetime(2026, 4, 3, 8, 0, 0)
+        return BriefContext(
+            case=case,
+            mode="live",
+            window=window,
+            replay_at=replay_at,
+            start=datetime(2026, 4, 2, 8, 0, 0),
+            end=now,
+            anchor="近 24 小时",
+            version="a" * 64,
+            day=3,
+            round_times=(),
+            facts=(),
+            tasks=(),
+            bedside=(),
+            history=(),
+            review=ReviewBundle("综合", "在院随访", "通用核对", (), (), (), {}),
+            reminders=(),
+            gaps=(),
+        )
 
-    monkeypatch.setattr(patient_panorama, "build_brief", synthetic)
+    monkeypatch.setattr(patient_panorama, "build_brief_context", synthetic)
     other = path.replace("V-own", "V-colleague")
     denied = {**params, "patient_id": "P-colleague"}
     assert client.get(other, params=denied, headers=headers).status_code == 403
     assert client.post(other + "/focus", json={**denied, "version": "a" * 64}, headers=headers).status_code == 403
     assert not calls
-    assert client.get(path, params=params, headers=headers).status_code == 200
+    get_res = client.get(path, params=params, headers=headers)
+    assert get_res.status_code == 200
+    assert "identity_rows" not in get_res.json()["data"]
     assert calls == [("H-A", "P-own", "V-own")]
     assert client.post(path + "/focus", json={**params, "version": "b" * 64}, headers=headers).status_code == 409
     result = client.post(path + "/focus", json={**params, "version": "a" * 64}, headers=headers)

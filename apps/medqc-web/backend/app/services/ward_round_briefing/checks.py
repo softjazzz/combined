@@ -1,13 +1,20 @@
-"""从单条可见依据中选取具体核对对象。科室和阶段只调整顺序，不凭空补题。"""
+"""从单条可见结构化依据中选取具体核对对象（血常规直接读取 Fact.metric，不再靠正则剔除 MCH/MCHC）。"""
 from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
 
-from .facts import highlighted, source
-from .sources import COURSES, Event, Row
+from .model import (
+    CBC_ANEMIA_METRICS,
+    CheckItem,
+    Fact,
+    FocusEntry,
+    make_stable_id,
+    stamp,
+)
+from .render import render_entry, render_fact_text
+from .sources import COURSES, Event
 
-# 只使用固定词表，不能把姓名、自由文本或医嘱剂量拼进问句。
 _TERMS = {
     "气道与通气": "气管插管|气管导管|气管切开|呼吸机|无创辅助通气|无创通气|辅助通气|高流量吸氧|吸氧|氧气吸入|拔管|呼吸支持",
     "呼吸症状": "咯血|痰中带血|血痰|咳血|咳嗽|咳痰|气促|呼吸困难|喘息|鼻塞|流涕",
@@ -31,6 +38,7 @@ _TERMS = {
     "体温与炎症": "体温|发热|炎症|抗感染|感染|反应蛋白|CRP|降钙素原|白细胞计数|抗生素",
     "病原与定性结果": "虫卵|细菌培养|病原|药敏",
     "心脏与循环": "心电图|心律|房颤|心房颤动|心衰|肌钙蛋白|proBNP|BNP|利尿|心率|血压",
+    "肝功能与蛋白": "肝功能|肝功|肝酶|丙氨酸氨基转移酶|天门冬氨酸氨基转移酶|谷丙转氨酶|谷草转氨酶|转氨酶|总胆红素|直接胆红素|胆红素|白蛋白|低白蛋白",
     "肾功能": "肾功能|肾功|肌酐|尿素|透析",
     "电解质": "电解质|血钾|血钠|血氯|血钙|血镁|低钾|高钾|钾测定|钠测定|氯测定|钙测定|镁测定",
     "血糖": "血糖|糖化血红蛋白|胰岛素",
@@ -40,15 +48,79 @@ _PATTERNS = {name: re.compile(pattern, re.I) for name, pattern in _TERMS.items()
 _TERM_ORDER = {name: i for i, name in enumerate(_TERMS)}
 _WORDS = {word.lower(): word for pattern in _TERMS.values() for word in pattern.split("|")}
 _WORDS.update(dict.fromkeys(("神清", "昏迷", "昏睡", "嗜睡", "清醒"), "意识状态"))
-_WORDS.update({"眠可": "睡眠", "夜休": "睡眠", "腹平": "腹部查体", "腹软": "腹部查体",
-               "活动时": "活动", "活动受限": "活动", "反应蛋白": "C反应蛋白", "氧气吸入": "吸氧"})
+_WORDS.update(
+    {
+        "眠可": "睡眠",
+        "夜休": "睡眠",
+        "腹平": "腹部查体",
+        "腹软": "腹部查体",
+        "活动时": "活动",
+        "活动受限": "活动",
+        "反应蛋白": "C反应蛋白",
+        "氧气吸入": "吸氧",
+    }
+)
 
 
-def _question(name: str, reference: Row, reason: str) -> str:
+def _ref_text(reference: Fact | FocusEntry) -> str:
+    if isinstance(reference, FocusEntry):
+        return render_entry(reference)["text"]
+    return render_fact_text(reference)
+
+
+def _is_lab_ref(reference: Fact | FocusEntry) -> bool:
+    if isinstance(reference, FocusEntry):
+        return bool(reference.lab_members)
+    return reference.kind == "检验"
+
+
+def _lab_ref_highlighted(reference: Fact | FocusEntry) -> bool:
+    if isinstance(reference, FocusEntry):
+        return any(m.is_highlighted or m.is_recovered_from_abnormal for m in reference.members)
+    return reference.is_highlighted or reference.is_recovered_from_abnormal
+
+
+def _lab_ref_has_change(reference: Fact | FocusEntry) -> bool:
+    if isinstance(reference, FocusEntry):
+        return any(m.has_change for m in reference.members)
+    return reference.has_change
+
+
+def _question(name: str, reference: Fact | FocusEntry, reason: str) -> str:
     if name == "紧急事件":
         return "危急事件的处置和复核结果是否已记录？"
+
+    # 血常规检验成员直接从结构化 metric 生成追问，不依赖展示文本正则剥离 MCH/MCHC。
+    if name == "血常规与贫血" and _is_lab_ref(reference):
+        members = reference.members if isinstance(reference, FocusEntry) else (reference,)
+        metrics = {m.metric for m in members if m.kind == "检验"}
+        if not (metrics & CBC_ANEMIA_METRICS):
+            return ""
+        if "HGB" in metrics:
+            return "血红蛋白有无复查？与前次结果相比有何变化？"
+        return "红细胞计数有无复查？与前次结果相比有何变化？"
+
+    if name == "出血与凝血" and _is_lab_ref(reference):
+        members = reference.members if isinstance(reference, FocusEntry) else (reference,)
+        if any(m.metric in ("MPV", "PDW", "PCT_PLT") for m in members) and not any(m.metric == "PLT" for m in members):
+            return ""
+
+    if name == "肝功能与蛋白" and _is_lab_ref(reference):
+        members = reference.members if isinstance(reference, FocusEntry) else (reference,)
+        liver_labels = {
+            "ALB": "白蛋白",
+            "ALT": "丙氨酸氨基转移酶",
+            "AST": "天门冬氨酸氨基转移酶",
+            "TBIL": "总胆红素",
+            "DBIL": "直接胆红素",
+        }
+        names = list(dict.fromkeys(liver_labels[m.metric] for m in members if m.metric in liver_labels))
+        if not names:
+            return ""
+        return f"{'、'.join(names[:3])}有无复查？与前次结果相比有何变化？"
+
     pattern = _PATTERNS.get(name)
-    text = reference["text"]
+    text = _ref_text(reference)
     if not pattern or re.search("鉴别诊断|家族史|如出现|若出现|风险告知", text):
         return ""
     if name == "进食与排便":
@@ -64,9 +136,7 @@ def _question(name: str, reference: Row, reason: str) -> str:
             text,
         )
     if name == "出血与凝血":
-        text = re.sub(r"血栓弹力图|血栓防治|平均血小板体积|血小板(?:比容|压积|分布宽度|平均体积)", "", text)
-    if name == "血常规与贫血":
-        text = re.sub(r"(?:平均(?:红细胞)?血红蛋白(?:含量|量|浓度)|糖化血红蛋白|游离血红蛋白|高铁血红蛋白|碳氧血红蛋白)", "", text)
+        text = re.sub(r"血栓弹力图|血栓防治", "", text)
     if name == "病原与定性结果" and re.search("血型|Rh血", text):
         return ""
     terms = list(dict.fromkeys(_WORDS[m.lower()] for m in pattern.findall(text)))
@@ -119,13 +189,11 @@ def _question(name: str, reference: Row, reason: str) -> str:
         return f"{terms[0]}的当前状态及护理情况如何？"
     if name == "引流与管路":
         return f"{subject}的当前状态及相关护理记录如何？"
-    if name in ("胸部影像", "颅脑影像", "血气", "血常规与贫血", "肾功能", "电解质", "病原与定性结果"):
+    if name in ("胸部影像", "颅脑影像", "血气", "血常规与贫血", "肝功能与蛋白", "肾功能", "电解质", "病原与定性结果"):
         return f"{subject}有无复查？与前次结果相比有何变化？"
     return f"{subject}与上次记录相比有何变化？"
 
 
-# 专科线索在上次查房中可能只剩查体模板。追问可回看同次住院最近一周的具体描述，
-# 仅作历史依据，不扩展事实窗口，也不把这些原句加入模型。
 _CONTEXT = {
     "耳鼻喉症状": r"鼓膜|扁桃体|鼻腔?[黏粘]膜|听力",
     "内镜与病理": r"胃镜|肠镜|内镜|病理结果",
@@ -141,9 +209,9 @@ _CONTEXT = {
 }
 
 
-def _context(events: list[Event], start: datetime, end: datetime, preferred: tuple[str, ...]) -> dict[str, Row]:
+def _context(events: list[Event], start: datetime, end: datetime, preferred: tuple[str, ...]) -> dict[str, Fact]:
     signals = [(name, re.compile(_CONTEXT[name])) for name in dict.fromkeys(preferred) if name in _CONTEXT]
-    found: dict[str, Row] = {}
+    found: dict[str, Fact] = {}
     for event in reversed(events):
         if event.time < end - timedelta(days=7) or len(found) == len(signals):
             break
@@ -170,12 +238,27 @@ def _context(events: list[Event], start: datetime, end: datetime, preferred: tup
                         candidate,
                     )
                 if name not in found and pattern.search(candidate):
-                    found[name] = dict(kind="历史原句", text=part, sources=[source(event)])
+                    found[name] = Fact(
+                        fact_id=make_stable_id("ctx", name, part, stamp(event.time), event.doc_id),
+                        kind="历史原句",
+                        event_time=event.time,
+                        sources=(event.source_ref("current"),),
+                        local_text=part,
+                    )
     return found
 
 
-def bedside_checks(events: list[Event], start: datetime, end: datetime, stage: str, preferred: tuple[str, ...], current: dict[str, Row],
-                   past: dict[str, Row], follow: dict[str, Row], orders: dict[str, Row]) -> list[Row]:
+def bedside_checks(
+    events: list[Event],
+    start: datetime,
+    end: datetime,
+    stage: str,
+    preferred: tuple[str, ...],
+    current: dict[str, Fact | FocusEntry],
+    past: dict[str, Fact],
+    follow: dict[str, Fact],
+    orders: dict[str, Fact],
+) -> list[CheckItem]:
     context = _context(events, start, end, preferred)
     names = list(dict.fromkeys([*preferred, *follow, *past, *current, *orders]))
 
@@ -186,40 +269,46 @@ def bedside_checks(events: list[Event], start: datetime, end: datetime, stage: s
         if stage == "术后" and name in ("创面与切口", "活动与康复", "引流与管路"):
             score += 2
         if name in current:
-            score += 1 if current[name]["kind"] == "检验" else 3
+            score += 1 if _is_lab_ref(current[name]) else 3
         if name in orders:
             score += 2
         if name == "紧急事件" and name in current:
             score += 20
         return score
 
-    checks = []
-    seen = set()
+    checks: list[CheckItem] = []
+    seen: set[str] = set()
     order_used = False
     pref_order = {name: i for i, name in enumerate(dict.fromkeys(preferred))}
     for name in sorted(names, key=lambda n: (-priority(n), pref_order.get(n, 999), _TERM_ORDER.get(n, 999), n)):
-        for reason, group in (("计划追踪", follow), ("近期记录", current), ("历史线索", context),
-                              ("历史线索", past), ("相关医嘱", orders)):
+        for reason, group in (
+            ("计划追踪", follow),
+            ("近期记录", current),
+            ("历史线索", context),
+            ("历史线索", past),
+            ("相关医嘱", orders),
+        ):
             reference = group.get(name)
             if name == "耳鼻喉症状" and group is current and name in context:
-                if not re.search(_CONTEXT[name], reference["text"] if reference else ""):
+                if not re.search(_CONTEXT[name], _ref_text(reference) if reference else ""):
                     continue
             if not reference or (group is orders and order_used):
                 continue
             if len(checks) == 3 and name not in follow and name not in preferred and name not in context:
                 continue
-            if (reference["kind"] == "检验" and not highlighted(reference)
-                    and "；" not in reference["text"] and not (name in follow and reference.get("delta"))):
+            if _is_lab_ref(reference) and not _lab_ref_highlighted(reference) and not (
+                name in follow and _lab_ref_has_change(reference)
+            ):
                 continue
             if group is past and name not in preferred and name not in current and name not in follow:
-                if not re.search(r"较前|加重|缓解|异常|复查|随诊|随访|待查|监测", reference["text"]):
+                if not re.search(r"较前|加重|缓解|异常|复查|随诊|随访|待查|监测", _ref_text(reference)):
                     continue
             question = _question(name, reference, reason)
             if not question or question in seen:
                 continue
             seen.add(question)
             order_used |= group is orders
-            checks.append(dict(name=name, question=question, reason=reason, reference=reference))
+            checks.append(CheckItem(name=name, question=question, reason=reason, reference=reference))
             break
         if len(checks) == 4:
             break

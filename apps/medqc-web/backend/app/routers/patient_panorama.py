@@ -37,8 +37,9 @@ from ..services.medical_records.detail_service import (
     resolve_non_global_institute_scope,
 )
 from ..services.patient_panorama_cache import get_patient_panorama_cache
-from ..services.ward_round_briefing import MissingRound, Window, build_brief
-from ..services.ward_round_briefing.focus import focus
+from ..services.ward_round_briefing import MissingRound, Window, build_brief_context
+from ..services.ward_round_briefing.focus import focus_from_context
+from ..services.ward_round_briefing.render import render_brief
 from ..services.patient_panorama_service import (
     build_panorama_skeleton,
     collect_case_identity_values,
@@ -496,31 +497,52 @@ async def generate_patient_panorama_summary_api(
     )
 
 
-async def _authorized_brief(request: Request, current_user: Dict[str, Any], visit_id: str,
-                            institute_id: str, patient_id: str, window: Window, replay_at: str):
+async def _authorized_brief_context(
+    request: Request,
+    current_user: Dict[str, Any],
+    visit_id: str,
+    institute_id: str,
+    patient_id: str,
+    window: Window,
+    replay_at: str,
+):
     iid, pid, vid, _ = await run_in_threadpool(
-        _resolve_authorized_tri_key, request, current_user,
-        visit_id=visit_id, institute_id=institute_id, patient_id=patient_id,
+        _resolve_authorized_tri_key,
+        request,
+        current_user,
+        visit_id=visit_id,
+        institute_id=institute_id,
+        patient_id=patient_id,
     )
     case = (iid, pid, vid)
     try:
-        data, identities = await run_in_threadpool(build_brief, case, window, replay_at)
+        ctx = await run_in_threadpool(build_brief_context, case, window, replay_at)
     except MissingRound:
         raise HTTPException(status_code=422, detail="选定的查房记录不可用，请刷新后重试") from None
-    return case, data, identities
+    return ctx
 
 
 @router.get("/{visit_id}/ward-round")
 async def read_ward_round(
-    request: Request, visit_id: str, institute_id: str, patient_id: str,
-    window: Window = "round", replay_at: str = Query("", max_length=40),
+    request: Request,
+    visit_id: str,
+    institute_id: str,
+    patient_id: str,
+    window: Window = "round",
+    replay_at: str = Query("", max_length=40),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """单病例只读事实，不触发全景生成与质控。"""
-    _, data, _ = await _authorized_brief(
-        request, current_user, visit_id, institute_id, patient_id, window, replay_at,
+    """单病例只读事实，零模型调用，出口投影为 RoundBrief。"""
+    ctx = await _authorized_brief_context(
+        request,
+        current_user,
+        visit_id,
+        institute_id,
+        patient_id,
+        window,
+        replay_at,
     )
-    return success_response(data=data, message="已加载查房事实", trace_id=get_trace_id(request))
+    return success_response(data=render_brief(ctx), message="已加载查房事实", trace_id=get_trace_id(request))
 
 
 class WardRoundFocusRequest(BaseModel):
@@ -533,15 +555,22 @@ class WardRoundFocusRequest(BaseModel):
 
 @router.post("/{visit_id}/ward-round/focus")
 async def generate_ward_round_focus(
-    request: Request, visit_id: str, payload: WardRoundFocusRequest,
+    request: Request,
+    visit_id: str,
+    payload: WardRoundFocusRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """只接受窗口和版本，客户端不传临床正文。"""
-    case, data, identities = await _authorized_brief(
-        request, current_user, visit_id, payload.institute_id, payload.patient_id,
-        payload.window, payload.replay_at,
+    """直接消费内部结构化 BriefContext，以零模型本地确定性排序（版本 B）返回查房重点。"""
+    ctx = await _authorized_brief_context(
+        request,
+        current_user,
+        visit_id,
+        payload.institute_id,
+        payload.patient_id,
+        payload.window,
+        payload.replay_at,
     )
-    if payload.version != data["version"]:
+    if payload.version != ctx.version:
         raise HTTPException(status_code=409, detail="查房资料已更新，请刷新")
-    result = await focus(case, data, identities, get_patient_panorama_cache(), _try_build_llm_client)
+    result = focus_from_context(ctx)
     return success_response(data=result, message="查房提炼已返回", trace_id=get_trace_id(request))

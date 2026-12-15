@@ -247,7 +247,7 @@
                 <small v-if="focus?.questions.length">{{ selectionLabel }}</small>
               </h3>
               <p
-                v-if="!focus?.questions.length || focus?.status === 'privacy_blocked'"
+                v-if="!focus?.questions.length"
                 class="sub"
                 role="status"
               >
@@ -259,11 +259,37 @@
               >
                 <strong>{{ item.question }}</strong>
                 <p>{{ item.evidence.text }}</p>
+                <p
+                  v-if="item.evidence.context_note"
+                  class="sub context-note"
+                >
+                  {{ item.evidence.context_note }}
+                </p>
                 <RoundSources
                   :fact="item.evidence"
                   @open="open"
                 />
               </article>
+              <div
+                v-if="(focus?.remaining_count ?? 0) > 0"
+                class="overflow-hint"
+                :class="{ 'overflow-hint--critical': (focus?.remaining_critical_count ?? 0) > 0 }"
+                role="status"
+              >
+                <span v-if="(focus?.remaining_critical_count ?? 0) > 0">
+                  当前展示 {{ focus?.questions.length ?? 0 }} 条重点，另有 {{ focus?.remaining_count }} 项待核实，其中 {{ focus?.remaining_critical_count }} 项为危急事件。
+                </span>
+                <span v-else>
+                  另有 {{ focus?.remaining_count }} 项待核实，可在左侧事实明细核对。
+                </span>
+                <button
+                  type="button"
+                  class="mq-btn"
+                  @click="showAllFacts"
+                >
+                  查看全部
+                </button>
+              </div>
             </template>
           </section>
           <section
@@ -345,21 +371,10 @@ const changes = computed(() => brief.value?.facts.filter((f) => f.kind !== '危�
 const categories = computed(() => [...new Set(changes.value.map((f) => f.kind))])
 const filtered = computed(() => changes.value.filter((f) => !kind.value || f.kind === kind.value))
 const visible = computed(() => filtered.value.slice(0, limit.value))
-const selectionLabel = computed(() => {
-  if (focus.value?.selection === 'local_fallback') return '本地原始证据 · 已拦截外发'
-  if (focus.value?.selection === 'evidence') return '原始证据直出 · 未调用 AI'
-  if (focus.value?.selection === 'fallback') return 'AI 未选取 · 展示原始证据'
-  return 'AI 选取'
-})
+const selectionLabel = computed(() => '本地确定性排序')
 const focusMessage = computed(() => {
-  if (!focus.value) return '正在提炼要点，可先核对左侧事实…'
+  if (!focus.value) return '正在整理重点，可先核对左侧事实…'
   switch (focus.value.status) {
-    case 'privacy_blocked':
-      return focus.value.questions.length
-        ? '身份信息未通过脱敏核验，已停止外发 AI 提炼，仅本地展示原始可靠证据。'
-        : '身份信息未通过脱敏核验，已停止提炼。'
-    case 'busy':
-      return '提炼服务繁忙，可稍后刷新。'
     case 'stale':
       return '查房资料已更新，请刷新后查看。'
     case 'empty':
@@ -371,7 +386,7 @@ const focusMessage = computed(() => {
       }
       return '暂无可提炼的重点，请以原始记录为准。'
     default:
-      return 'AI 提炼暂不可用，仍可核对原始记录。'
+      return '重点排序暂不可用，仍可核对原始记录。'
   }
 })
 let controller: AbortController | undefined
@@ -392,6 +407,10 @@ function time(value: string) {
 }
 function open(documentId: string) {
   emit('open-document', { documentId })
+}
+function showAllFacts() {
+  kind.value = ''
+  limit.value = Math.max(limit.value, changes.value.length, 24)
 }
 async function load() {
   controller?.abort()

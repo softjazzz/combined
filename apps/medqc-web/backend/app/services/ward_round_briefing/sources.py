@@ -10,6 +10,7 @@ from ..validation_material_source import material_source_schema
 from ..luxian_0609.basic_timeliness_facts import parse_authoritative_datetime as parse_time
 from ..luxian_0609.source_evidence_reader import authoritative_document_time_value
 from ..luxian_0609.course_quality.rule_007 import _is_round_record
+from .model import SourceRef, SourceRole
 
 Case = tuple[str, str, str]
 Row = dict[str, Any]
@@ -87,6 +88,17 @@ class Event:
     @property
     def body(self) -> str:
         return first(self.row, "record_content", "content")
+
+    def source_ref(self, role: SourceRole = "current", span: tuple[int, int] | None = None) -> SourceRef:
+        return SourceRef(
+            table=self.table,
+            document_id=self.doc_id,
+            title=self.title,
+            event_time=self.time,
+            visible_time=self.visible,
+            role=role,
+            span=span,
+        )
 
 
 _INACTIVE = {"已撤销", "撤销", "作废", "已作废", "取消", "已取消", "草稿", "未审核", "未发布"}

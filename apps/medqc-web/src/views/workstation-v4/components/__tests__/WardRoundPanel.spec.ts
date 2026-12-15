@@ -85,7 +85,7 @@ describe('单病例查房', () => {
       window: '48',
       replay_at: data.round_times[0],
     })
-    expect(wrap.text()).toContain('AI 提炼暂不可用')
+    expect(wrap.text()).toContain('重点排序暂不可用')
     expect(wrap.text()).toContain('血红蛋白 98 g/L')
   })
 
@@ -99,7 +99,7 @@ describe('单病例查房', () => {
     )
     const wrap = mount(WardRoundPanel, { props })
     await flushPromises()
-    expect(wrap.text()).toContain('正在提炼')
+    expect(wrap.text()).toContain('正在整理重点')
     get.mockResolvedValueOnce(response({ ...data, facts: [], tasks: [], round_times: [] }))
     await wrap.setProps({ patientId: 'P-2', visitId: 'V-2' })
     await flushPromises()
@@ -124,36 +124,21 @@ describe('单病例查房', () => {
     expect(post).not.toHaveBeenCalled()
   })
 
-  it('显示窗口内床旁摘录与证据直出来源', async () => {
+  it('显示窗口内床旁摘录与本地确定性排序标签', async () => {
     const bedside = [{ ...fact, kind: '出入量与排泄', text: '尿量200ml' }]
     get.mockResolvedValue(response({ ...data, bedside }))
     post.mockResolvedValue(
       response({
         status: 'ready',
-        selection: 'evidence',
+        selection: 'local',
         questions: [{ question: '请核对', evidence: fact }],
       }),
     )
     const wrap = mount(WardRoundPanel, { props })
     await flushPromises()
     expect(wrap.get('[aria-label="窗口内床旁观察"]').text()).toContain('尿量200ml')
-    expect(wrap.text()).toContain('原始证据直出 · 未调用 AI')
+    expect(wrap.text()).toContain('本地确定性排序')
     expect(wrap.text()).not.toContain('AI 选取')
-  })
-
-  it('隐私拦截时保留拦截提示并展示本地可靠原始证据', async () => {
-    post.mockResolvedValue(
-      response({
-        status: 'privacy_blocked',
-        selection: 'local_fallback',
-        questions: [{ question: '这项新结果是否已评估，后续需核实什么？', evidence: fact }],
-      }),
-    )
-    const wrap = mount(WardRoundPanel, { props })
-    await flushPromises()
-    expect(wrap.text()).toContain('已停止外发 AI 提炼，仅本地展示原始可靠证据')
-    expect(wrap.text()).toContain('本地原始证据 · 已拦截外发')
-    expect(wrap.text()).toContain('血红蛋白 98 g/L')
   })
 
   it('按主题分开展示当前依据、既往描述和计划，切换只读本地证据', async () => {
@@ -252,5 +237,49 @@ describe('单病例查房', () => {
     const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
     expect(wrap.text()).toContain('病例标识不完整')
     expect(get).not.toHaveBeenCalled()
+  })
+
+  it('按来源 role 区分最新检验、前值与此前会诊，展示主副分离文案并支持各自定位', async () => {
+    const pairedFact: RoundFact = {
+      kind: '检验',
+      text: '血红蛋白 71 g/L',
+      previous: '64',
+      delta: '+7',
+      unit: 'g/L',
+      context_note: '较早会诊记录（04-02 18:00）曾描述相关变化，两处时点不同，请结合最新检验核对。',
+      sources: [
+        { ...source, document_id: 'lab-new', title: '检验', role: 'current' },
+        { ...source, document_id: 'lab-prev', title: '检验', time: '2026-04-02T12:00:00', role: 'previous' },
+        { ...source, document_id: 'con-old', table: 'consultation_record', title: '会诊记录', time: '2026-04-02T18:00:00', role: 'narrative' },
+      ],
+    }
+    post.mockResolvedValue(
+      response({
+        status: 'ready',
+        selection: 'local',
+        questions: [
+          { question: '最新检验结果与较早记录时点不同，请核对当前趋势。', evidence: pairedFact },
+          { question: '这项新结果是否已评估，后续需核实什么？', evidence: fact },
+        ],
+        total_eligible: 7,
+        remaining_count: 4,
+        remaining_critical_count: 2,
+      }),
+    )
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('本地确定性排序')
+    expect(wrap.text()).not.toContain('AI 排序')
+    expect(wrap.text()).toContain('较早会诊记录（04-02 18:00）曾描述相关变化')
+    expect(wrap.text()).toContain('另有 4 项待核实，其中 2 项为危急事件')
+    const focusSection = wrap.findAll('aside section')[1]
+    const focusButtons = focusSection.findAll('article button')
+    expect(focusButtons[0].text()).toContain('检验')
+    expect(focusButtons[1].text()).toContain('前值')
+    expect(focusButtons[2].text()).toContain('此前会诊记录')
+    await focusButtons[2].trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'con-old' }]])
+    await wrap.get('.overflow-hint button').trigger('click')
+    expect(wrap.find('.overflow-hint').exists()).toBe(true)
   })
 })

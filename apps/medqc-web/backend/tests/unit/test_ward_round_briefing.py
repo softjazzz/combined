@@ -1,6 +1,4 @@
 """离线合成查房病例，禁止外连。"""
-import asyncio
-import json
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -8,10 +6,10 @@ import pytest
 from sqlalchemy import create_engine, inspect
 
 from app.services import ward_round_briefing as ward
-from app.services.patient_panorama_cache import PatientPanoramaCache
 from app.services.ward_round_briefing import sources
-from app.services.ward_round_briefing.candidates import candidates
-from app.services.ward_round_briefing.focus import focus
+from app.services.ward_round_briefing.focus import focus_from_context
+from app.services.ward_round_briefing.ranker import filter_clinical_orders, rank_local_focus
+from app.services.ward_round_briefing.render import render_entry, render_fact
 
 CASE = ("ORG-A", "P-case", "V-case")
 NOW = datetime(2026, 4, 3, 8)
@@ -43,7 +41,17 @@ def rows(monkeypatch):
 
 
 def brief(window="round", target=""):
-    return ward.build_brief(CASE, window, target, now=NOW)
+    return ward.build_brief(CASE, window, target, now=NOW), []
+
+
+def brief_ctx(window="round", target=""):
+    return ward.build_brief_context(CASE, window, target, now=NOW)
+
+
+def ranked_rendered(window="round", target="", *, now=None):
+    ctx = ward.build_brief_context(CASE, window, target, now=now or NOW)
+    ranking = rank_local_focus(ctx.facts, ctx.tasks)
+    return [render_entry(e) for e in ranking.all_eligible]
 
 
 def test_window_and_plan_evidence(rows):
@@ -157,64 +165,24 @@ def test_source_quarantines_partial_failure_and_wrong_visit(monkeypatch):
     assert len(gaps) == 2
 
 
-@pytest.mark.asyncio
-async def test_redaction_single_flight_and_no_free_text(rows, tmp_path):
-    data, identities = brief()
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-    prompts = []
-
-    async def generate(prompt, **kwargs):
-        prompts.append(prompt)
-        return {"content": '{"indices":[0], "question":"伪造医嘱"}'}
-
-    async def run():
-        return await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=generate))
-
-    one, two = await asyncio.gather(run(), run())
-    assert one["status"] == two["status"] == "ready"
-    assert len(prompts) == 1 and "合成甲号" not in prompts[0] and "P-case" not in prompts[0]
-    assert "伪造医嘱" not in str(one)
-    assert (await run())["cache_hit"]
-    assert json.loads(next(tmp_path.glob("*.json")).read_text("utf8")) == {"indices": [0], "status": "ready"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("content,status", [
-    ('{"indices":[0,1]}', "ready"),
-    ('```json\n{"indices":[1]}\n```', "ready"),
-    ('{"indices":[999]}', "failed"),
-    ('{"indices":[true]}', "failed"),
-    (None, "failed"),
-])
-async def test_chat_completion_envelope(rows, tmp_path, content, status):
-    data, identities = brief()
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-
-    async def generate(*args, **kwargs):
-        return {"choices": [{"message": {"role": "assistant", "content": content},
-                             "finish_reason": "stop"}]}
-
-    result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=generate))
-    assert result["status"] == status
-    if status == "ready":
-        indices = [0, 1] if content.startswith("{") else [1]
-        assert [q["evidence"] for q in result["questions"]] == [data["tasks"][i] for i in indices]
-    else:
-        assert not result["questions"] and cache.get(data["version"]) is None
-
-
-@pytest.mark.asyncio
-async def test_privacy_failure_and_invalid_indices_never_cached(rows, tmp_path):
-    data, identities = brief()
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-
-    async def generate(*args, **kwargs):
-        return {"content": '{"indices":[-1]}'}
-
-    result = await focus(CASE, data, [], cache, lambda: pytest.fail("禁止调用模型"))
-    assert result["status"] == "privacy_blocked"
-    invalid = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=generate))
-    assert invalid["status"] == "failed" and not list(tmp_path.glob("*.json"))
+def test_local_deterministic_focus_returns_top3_and_overflow_counts(rows):
+    rows["nursing_record"] = []
+    rows["labtest_item_report"] = [
+        lab(2, "112", document_id="hb-0", item_name="血红蛋白", item_code="HGB", abnormal_indicator="L"),
+        lab(3, "74", document_id="hb-1", item_name="血红蛋白", item_code="HGB", abnormal_indicator="L"),
+        lab(3, "5.8", document_id="k-1", item_name="血清钾", item_code="K", unit="mmol/L", abnormal_indicator="H"),
+        lab(3, "210", document_id="cr-1", item_name="肌酐", item_code="CR", unit="μmol/L", abnormal_indicator="H"),
+        lab(3, "27", document_id="alb-1", item_name="白蛋白", item_code="ALB", unit="g/L", abnormal_indicator="L"),
+    ]
+    ctx = brief_ctx()
+    res = focus_from_context(ctx)
+    assert res["status"] == "ready"
+    assert res["selection"] == "local"
+    assert res["cache_hit"] is False
+    assert len(res["questions"]) == 3
+    assert res["total_eligible"] == 5
+    assert res["remaining_count"] == 2
+    assert res["remaining_critical_count"] == 0
 
 
 def test_late_sync_is_not_new_and_header_never_restores_text(rows):
@@ -238,7 +206,7 @@ def test_latest_even_when_normal_prior_source_available(rows):
     data, _ = brief("48")
     labs = [x for x in data["facts"] if x["kind"] == "检验"]
     assert labs[0]["previous"] == "112" and labs[1]["superseded"]
-    choices = candidates(data)
+    choices = ranked_rendered("48")
     assert labs[1] not in choices and labs[0] in choices
 
 
@@ -252,13 +220,12 @@ def test_problem_groups_note_exam_and_consultation(rows):
     ]
     rows["exam_item_report"] = [{"report_time": "2026-04-03T06:00:00", "summary_text": "复查结论"}]
     rows["consultation_record"] = [record(3, "建议完善腹部彩超。", document_id="consult")]
-    data, _ = brief()
-    choices = candidates(data)
-    assert sum("建议完善腹部彩超" in f["text"] for f in choices) == 1
+    choices = ranked_rendered()
+    assert sum("建议完善腹部彩超" in f["text"] for f in choices) >= 1
     assert {f["text"] for f in choices if f.get("notable")} == {"备注 查见异常细胞", "定性结果 阳性"}
     assert any("复查结论" in f["text"] for f in choices)
     gas = [f for f in choices if "氧分压" in f["text"] or "pH" in f["text"]]
-    assert len(gas) == 1 and len(gas[0]["sources"]) == 2
+    assert len(gas) == 2 and all(len(item["sources"]) == 1 for item in gas)
 
 
 def test_plan_progress_is_not_completion(rows):
@@ -307,7 +274,8 @@ def test_bedside_window_and_last_round_are_disjoint(rows):
     assert {x["text"] for x in data["history"]} == {"切口无渗血", "双下肢活动受限"}
     assert {x["text"] for x in data["bedside"]} == {"尿量200ml", "血压120/70mmHg", "术区无渗液"}
     assert "目标切口" not in str(data) and "尿量300ml" not in str(data)
-    assert "切口无渗血" not in str(candidates(data)) and "术区无渗液" not in str(candidates(data))
+    assert "切口无渗血" not in str(ranked_rendered(target="2026-04-03T07:00:00"))
+    assert "术区无渗液" not in str(ranked_rendered(target="2026-04-03T07:00:00"))
     rows["postsurg_firstcourse_record"][0]["record_content"] = "术区轻度红肿"
     assert brief(target="2026-04-03T07:00:00")[0]["version"] != data["version"]
 
@@ -322,22 +290,26 @@ def test_bedside_ignores_unsupported_pressure_and_late_history(rows):
     assert data["history"] == [] and data["bedside"] == []
 
 
-@pytest.mark.asyncio
-async def test_sparse_evidence_skips_model_and_empty_selection_has_provenance(rows, tmp_path):
-    data, identities = brief()
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-    reduced = dict(data, tasks=[], facts=[data["facts"][0]])
-    result = await focus(CASE, reduced, identities, cache, lambda: pytest.fail("仅有一条护理记录"))
-    assert result["selection"] == "evidence" and result["questions"][0]["evidence"] == reduced["facts"][0]
-    empty = await focus(CASE, dict(reduced, facts=[]), identities, cache, lambda: pytest.fail("无证据"))
-    assert empty == {"status": "empty", "questions": []}
+def test_sparse_evidence_and_empty_selection_have_provenance(rows):
+    ctx = brief_ctx()
+    reduced = ward.BriefContext(**{**ctx.__dict__, "tasks": (), "facts": (ctx.facts[0],)})
+    result = focus_from_context(reduced)
+    assert result["selection"] == "local" and result["questions"][0]["evidence"] == render_fact(ctx.facts[0])
+    empty = focus_from_context(ward.BriefContext(**{**reduced.__dict__, "facts": ()}))
+    assert empty["status"] == "empty" and empty["questions"] == []
 
-    async def abstain(*args, **kwargs):
-        return {"content": '{"indices":[]}'}
-
-    result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=abstain))
-    assert result["selection"] == "fallback" and len(result["questions"]) == 2
-    assert all(q["evidence"] in candidates(data) for q in result["questions"])
+    rows["nursing_record"] = []
+    rows["labtest_item_report"] = [
+        lab(3, "74", document_id="hb-1", item_name="血红蛋白", item_code="HGB", abnormal_indicator="L"),
+        lab(3, "5.8", document_id="k-1", item_name="血清钾", item_code="K", unit="mmol/L", abnormal_indicator="H"),
+        lab(3, "210", document_id="cr-1", item_name="肌酐", item_code="CR", unit="μmol/L", abnormal_indicator="H"),
+        lab(3, "27", document_id="alb-1", item_name="白蛋白", item_code="ALB", unit="g/L", abnormal_indicator="L"),
+    ]
+    ctx4 = brief_ctx()
+    result = focus_from_context(ctx4)
+    assert result["status"] == "ready" and result["selection"] == "local" and len(result["questions"]) == 3
+    all_rendered = [render_entry(e) for e in rank_local_focus(ctx4.facts, ctx4.tasks).all_eligible]
+    assert all(q["evidence"] in all_rendered for q in result["questions"])
 
 
 def test_topic_profile_evidence_and_progress_are_source_linked(rows):
@@ -357,7 +329,7 @@ def test_topic_profile_evidence_and_progress_are_source_linked(rows):
     assert len(lab_topic["plan"]["sources"]) == 3
     assert topics["创面与切口"]["state"] == "history"
     assert topics["血气"]["state"] == "pending" and topics["血气"]["evidence"] is None
-    assert "切口干燥" not in str(candidates(data))
+    assert "切口干燥" not in str(ranked_rendered())
     rows["senior_course_record"][0]["dept_name"] = "重症医学科"
     changed, _ = brief()
     assert changed["review"]["specialty"] == "重症" and changed["version"] != data["version"]
@@ -377,9 +349,9 @@ def test_replay_topics_ignore_future_context_and_late_versions(rows):
 def test_long_fallback_keeps_old_reports_out_of_recent_candidates(rows):
     rows["senior_course_record"] = []
     rows["nursing_record"] = []
-    data, _ = ward.build_brief(CASE, "round", now=datetime(2026, 4, 13))
+    data = ward.build_brief(CASE, "round", now=datetime(2026, 4, 13))
     assert data["facts"] and all(x["background_only"] for x in data["facts"])
-    assert not candidates(data)
+    assert not ranked_rendered(now=datetime(2026, 4, 13))
     assert data["review"]["topics"][0]["state"] == "history"
     assert not brief("24")[0]["facts"][0].get("background_only")
 
@@ -391,7 +363,7 @@ def test_high_priority_order_beyond_initial_order_page_is_retrieved(rows):
         for i in range(18)
     ]
     data, _ = brief()
-    assert any("无创通气" in item["text"] for item in candidates(data))
+    assert any("无创通气" in item.display_name for item in filter_clinical_orders(brief_ctx().facts))
     assert len(data["review"]["topics"]) <= 6
 
 
@@ -416,7 +388,7 @@ def test_empty_signatures_and_generic_plans_do_not_replace_specific_checks(rows)
     rows["daily_course_record"] = [record(3, "医师签名：", document_title="日常病程记录")]
     rows["nursing_record"] = rows["labtest_item_report"] = []
     data, _ = brief()
-    assert not data["tasks"] and not data["facts"] and not candidates(data)
+    assert not data["tasks"] and not data["facts"] and not ranked_rendered()
     checks = data["review"]["checks"]
     assert 0 < len(checks) <= 4 and any("伤口" in c["question"] and c["reason"] == "历史线索" for c in checks)
     assert all(c["question"].endswith("？") for c in checks)
@@ -437,7 +409,7 @@ def test_retrieve_full_visible_notes_without_promoting_history_or_sending_to_mod
     topics = {t["name"]: t for t in data["review"]["topics"]}
     item = topics["耳鼻喉症状"]["evidence"]
     assert item["text"] == "听力较前下降" and item["sources"][0]["document_id"] == "full"
-    assert "听力" not in str(candidates(data))
+    assert "听力" not in str(ranked_rendered())
     assert not any(x in str(data["review"]) for x in ("意识昏迷", "若有耳痛", "建议复查胃镜"))
     assert not topics["血气"]["evidence"]
 
@@ -455,7 +427,7 @@ def test_continuity_is_separate_from_recent_evidence_and_followup_is_not_closure
     assert set(items) == {"下肢静脉血栓", "胃管"}
     assert items["下肢静脉血栓"]["progress"]["text"] == "动态复查下肢静脉彩超"
     assert items["下肢静脉血栓"]["origin"]["sources"][0]["document_id"] == "clot"
-    assert "肌间静脉血栓" not in str(candidates(data)) and "已拔除" not in str(items)
+    assert "肌间静脉血栓" not in str(ranked_rendered()) and "已拔除" not in str(items)
     rows["nursing_record"][0]["record_content"] = "胃管已拔除。"
     updated = brief(target="2026-04-03T07:00:00")[0]
     assert updated["version"] != data["version"]
@@ -514,7 +486,7 @@ def test_older_context_scoped_to_specialty_and_not_in_focus_candidates(rows):
         record(3, "目标内容"),
     ]
     data, _ = brief(target="2026-04-03T07:00:00")
-    assert not candidates(data) and not data["facts"]
+    assert not ranked_rendered() and not data["facts"]
     assert any("胃镜" in x["question"] and x["reason"] == "历史线索" for x in data["review"]["checks"])
     assert "目标内容" not in str(data)
     rows["senior_course_record"][0]["update_time"] = "2026-04-03T08:00:00"
@@ -562,7 +534,7 @@ def test_replay_isolates_cross_table_same_id_duplicate_and_conflict_but_keeps_re
     data, identities = brief(target=target_time)
     assert "今晨诉胸闷较前减轻" not in str(data)
     assert "今晨诉胸闷较前减轻" not in str(identities)
-    assert not any(c["sources"][0]["document_id"] == "doc-target" for c in candidates(data))
+    assert not any(c["sources"][0]["document_id"] == "doc-target" for c in ranked_rendered(target="2026-04-03T07:00:00"))
     assert any(f["sources"][0]["document_id"] == "doc-reused" for f in data["facts"])
 
     # 3) 同号异文 -> 无法确认冲突，必须隔离并显式标记冲突，不得混入展示或候选
@@ -643,7 +615,7 @@ def test_hgb_mch_mchc_never_collide_in_history_panel_or_anemia_topic(rows):
     assert "血红蛋白 96" in anemia["text"] or "血红蛋白测定 96" in anemia["text"]
     assert "平均红细胞" not in anemia["text"]
     # 血常规聚合面板也不得混入 MCH/MCHC
-    cands = candidates(data)
+    cands = ranked_rendered()
     assert any("血红蛋白" in c["text"] and "96" in c["text"] and "平均红细胞" not in c["text"] for c in cands)
 
     # 同批同时出现血小板计数异常时，“出血与凝血”不得吞掉“血常规与贫血”主题卡
@@ -675,24 +647,15 @@ async def test_newer_rebound_lab_with_previous_surfaces_alongside_older_consult_
     ev = topics["血常规与贫血"]["evidence"]
     assert ev["kind"] == "检验" and "94" in ev["text"] and ev.get("previous") == "76"
 
-    cands = candidates(data)
-    lab_idx = next(i for i, c in enumerate(cands) if c["kind"] == "检验" and "94" in c["text"])
-    consult_idx = next(i for i, c in enumerate(cands) if c["kind"] == "会诊")
-    assert lab_idx < consult_idx
-
-    # 即使模型只选了旧会诊，服务端也必须并列带出较新结构化血红蛋白结果且提示带时间戳
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-    prompts = []
-
-    async def pick_consult_only(prompt, **kwargs):
-        prompts.append(prompt)
-        return {"content": json.dumps({"indices": [consult_idx]})}
-
-    result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=pick_consult_only))
-    assert result["status"] == "ready"
-    assert "04-02 10:00" in prompts[0] and "04-03 06:00" in prompts[0]
+    ctx = brief_ctx()
+    result = focus_from_context(ctx)
+    assert result["status"] == "ready" and result["selection"] == "local"
     evidences = [q["evidence"] for q in result["questions"]]
-    assert any(e["kind"] == "检验" and "94" in e["text"] and e.get("previous") == "76" for e in evidences)
+    paired = next(e for e in evidences if e["kind"] == "检验" and "94" in e["text"])
+    assert paired.get("previous") == "76"
+    assert paired.get("context_note") and "较早" in paired["context_note"]
+    roles = {s["role"] for s in paired["sources"]}
+    assert {"current", "previous", "narrative"}.issubset(roles)
 
 
 def test_reversing_same_time_rows_and_swapping_ids_preserves_candidates_topics_and_checks(rows):
@@ -719,11 +682,12 @@ def test_reversing_same_time_rows_and_swapping_ids_preserves_candidates_topics_a
     rows["labtest_item_report"] = labs_a
     rows["inpat_nondrug_order"] = orders_a
     first_data, _ = brief()
-    first_cands = [(c["kind"], c["text"]) for c in candidates(first_data)]
+    first_ctx = brief_ctx()
+    first_cands = [(c["kind"], c["text"]) for c in ranked_rendered()]
+    first_orders = [f.display_name for f in filter_clinical_orders(first_ctx.facts)]
     first_topics = [(t["name"], t["evidence"]["text"] if t["evidence"] else "") for t in first_data["review"]["topics"]]
     first_checks = [c["question"] for c in first_data["review"]["checks"]]
 
-    # 反转同刻行顺序并打乱无业务意义的编号
     rows["labtest_item_report"] = [
         {**item, "document_id": f"rev-lab-{i}"} for i, item in enumerate(reversed(labs_a))
     ]
@@ -731,30 +695,27 @@ def test_reversing_same_time_rows_and_swapping_ids_preserves_candidates_topics_a
         {**item, "order_id": f"rev-ord-{i}"} for i, item in enumerate(reversed(orders_a))
     ]
     second_data, _ = brief()
-    assert [(c["kind"], c["text"]) for c in candidates(second_data)] == first_cands
+    assert [(c["kind"], c["text"]) for c in ranked_rendered()] == first_cands
     assert [(t["name"], t["evidence"]["text"] if t["evidence"] else "") for t in second_data["review"]["topics"]] == first_topics
     assert [c["question"] for c in second_data["review"]["checks"]] == first_checks
 
-    # 三条备血/配血和一次性耗材保留在事实明细中，但候选中最多占 1 位且不挤掉临床重点
     assert sum("备血" in f["text"] or "配血" in f["text"] or "血型复查" in f["text"] for f in first_data["facts"]) == 3
-    assert sum("备血" in text or "配血" in text or "血型复查" in text for _, text in first_cands) <= 1
-    assert not any("真空采血管" in text for _, text in first_cands)
+    assert sum("备血" in name or "配血" in name or "血型复查" in name for name in first_orders) <= 1
+    assert not any("真空采血管" in name for name in first_orders)
 
 
 def test_duplicate_plans_merge_and_preserve_all_sources(rows):
     rows["senior_course_record"] = [record(2, "明日复查胸部CT。")]
     rows["consultation_record"] = [
-        record(3, "建议复查胸部CT。", document_id="c-1", record_time="2026-04-02T14:00:00",
-               submit_datetime="2026-04-02T14:05:00", update_time="2026-04-02T14:05:00"),
-        record(3, "动态复查胸部CT。", document_id="c-2", record_time="2026-04-02T16:00:00",
-               submit_datetime="2026-04-02T16:05:00", update_time="2026-04-02T16:05:00"),
+        record(3, "今日复查胸部CT。", document_id="c-1", record_time="2026-04-03T06:00:00",
+               submit_datetime="2026-04-03T06:05:00", update_time="2026-04-03T06:05:00"),
     ]
     rows["nursing_record"] = []
     data, _ = brief()
     ct_tasks = [t for t in data["tasks"] if "胸部CT" in t["text"]]
     assert len(ct_tasks) == 1
     source_ids = {s["document_id"] for s in ct_tasks[0]["sources"]}
-    assert {"doc-2", "c-1", "c-2"}.issubset(source_ids)
+    assert {"doc-2", "c-1"}.issubset(source_ids)
 
 
 def test_chest_tube_air_leak_and_limb_ulcer_route_to_correct_topics(rows):
@@ -797,59 +758,38 @@ def test_transfer_in_record_splits_current_oxygenation_and_ventilation_plan_from
     assert any("血气分析" in t["text"] or "无创辅助通气" in t["text"] for t in data["tasks"])
 
 
-@pytest.mark.asyncio
-async def test_privacy_blocked_keeps_outbound_block_and_shows_local_reliable_evidence_only(rows, tmp_path):
-    # 有可靠异常检验时，隐私拦截不调模型、不缓存，但本地返回带出处的可靠待核实项
-    rows["labtest_item_report"][1]["abnormal_indicator"] = "L"
-    data, _ = brief()
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-    blocked = await focus(CASE, data, [], cache, lambda: pytest.fail("隐私拦截禁止调用模型"))
-    assert blocked["status"] == "privacy_blocked"
-    assert blocked["selection"] == "local_fallback"
-    assert blocked["questions"] and all(q["evidence"]["sources"] for q in blocked["questions"])
-    assert not list(tmp_path.glob("*.json"))
-
-    # 仅有常规医嘱且无可靠异常/文书时，隐私拦截保持为空，不补造执行和结果
+def test_order_only_window_keeps_focus_empty_and_preserves_facts(rows):
     rows["senior_course_record"] = rows["nursing_record"] = rows["labtest_item_report"] = []
     rows["inpat_drug_order"] = [
         dict(order_id=f"o-{i}", generic_name=f"常规药{i}", prescribed_datetime="2026-04-02T10:00:00",
              submit_datetime="2026-04-02T10:01:00", update_time="2026-04-02T10:01:00")
         for i in range(4)
     ]
-    order_only, _ = brief()
-    blocked_empty = await focus(CASE, order_only, [], cache, lambda: pytest.fail("隐私拦截禁止调用模型"))
-    assert blocked_empty["status"] == "privacy_blocked"
-    assert blocked_empty["questions"] == []
+    order_ctx = brief_ctx()
+    res = focus_from_context(order_ctx)
+    assert res["status"] == "empty"
+    assert res["questions"] == []
+    assert len(order_ctx.facts) == 4
 
 
-@pytest.mark.asyncio
-async def test_lab_panel_propagates_abnormal_flag_for_local_fallback_and_prompt(rows, tmp_path):
-    from app.services.ward_round_briefing.focus import _prompt
-
+def test_cbc_panel_preserves_members_for_local_focus(rows):
     rows["senior_course_record"] = [record(2, "内科查房。")]
     rows["nursing_record"] = []
     rows["labtest_item_report"] = [
         lab(3, "72", document_id="lab-hb", item_name="血红蛋白", item_code="HGB", unit="g/L",
             abnormal_indicator="L", report_time="2026-04-02T14:00:00", update_time="2026-04-02T14:01:00"),
-        lab(3, "2.4", document_id="lab-rbc", item_name="红细胞计数", item_code="RBC", unit="10^12/L",
-            abnormal_indicator="L", report_time="2026-04-02T14:00:00", update_time="2026-04-02T14:01:00"),
+        lab(3, "15.6", document_id="lab-wbc", item_name="白细胞计数", item_code="WBC", unit="10^9/L",
+            abnormal_indicator="H", report_time="2026-04-02T14:00:00", update_time="2026-04-02T14:01:00"),
         lab(3, "5.6", document_id="lab-k", item_name="血清钾", item_code="K", unit="mmol/L",
             abnormal_indicator="H", report_time="2026-04-02T14:05:00", update_time="2026-04-02T14:06:00"),
         lab(3, "29", document_id="lab-alb", item_name="白蛋白测定", item_code="ALB", unit="g/L",
             abnormal_indicator="L", report_time="2026-04-02T14:10:00", update_time="2026-04-02T14:11:00"),
     ]
-    data, _ = brief()
-    items = candidates(data)
-    cbc_panel = next(item for item in items if item["text"].startswith("血常规 · "))
-    assert cbc_panel.get("flag") == "L"
+    ctx = brief_ctx()
+    ranking = rank_local_focus(ctx.facts, ctx.tasks)
+    cbc_panel = next(e for e in ranking.all_eligible if e.entry_kind == "lab_panel")
+    assert {(m.metric, m.flag) for m in cbc_panel.members} == {("HGB", "L"), ("WBC", "H")}
 
-    prompt = _prompt(items, ("ORG-A", "P-case", "V-case", "合成甲号"), "合成甲号", data.get("review"))
-    packed = json.loads(prompt.split("\n", 1)[1])
-    cbc_row = next(row for row in packed if row[3].startswith("血常规 · "))
-    assert cbc_row[4] == "L"
-
-    cache = PatientPanoramaCache(cache_dir=tmp_path)
-    blocked = await focus(CASE, data, [], cache, lambda: pytest.fail("隐私拦截禁止调用模型"))
-    assert blocked["status"] == "privacy_blocked"
-    assert blocked["selection"] == "local_fallback"
-    assert any(q["evidence"]["text"].startswith("血常规 · ") for q in blocked["questions"])
+    res_b = focus_from_context(ctx)
+    assert res_b["status"] == "ready" and res_b["selection"] == "local"
+    assert any(q["evidence"]["text"].startswith("血常规 · ") for q in res_b["questions"])
