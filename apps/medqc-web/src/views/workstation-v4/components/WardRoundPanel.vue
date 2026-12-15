@@ -118,6 +118,23 @@
       </div>
       <div class="layout">
         <section class="changes">
+          <section
+            v-if="brief.bedside?.length"
+            aria-label="窗口内床旁观察"
+            class="observations"
+          >
+            <h3>床旁观察 <small>窗口内文书摘录</small></h3>
+            <article
+              v-for="(item, index) in brief.bedside"
+              :key="index"
+            >
+              <span class="kind">{{ item.kind }}</span> {{ item.text }}
+              <RoundSources
+                :fact="item"
+                @open="open"
+              />
+            </article>
+          </section>
           <header class="bar">
             <h3>
               关键变化 <small>{{ changes.length }}</small>
@@ -219,7 +236,10 @@
               </article>
             </template>
             <template v-else>
-              <h3>床旁待核实 <small>AI 选取</small></h3>
+              <h3>
+                床旁待核实
+                <small v-if="focus?.questions.length">{{ selectionLabel }}</small>
+              </h3>
               <p
                 v-if="!focus?.questions.length"
                 class="sub"
@@ -239,6 +259,26 @@
                 />
               </article>
             </template>
+          </section>
+          <section
+            v-if="brief.history?.length"
+            aria-label="上次查房背景"
+            class="history"
+          >
+            <h3>上次查房背景 <small>{{ time(brief.history[0].sources[0].time) }}</small></h3>
+            <p class="sub">
+              以下为上次记录，需床旁复核当前状态。
+            </p>
+            <article
+              v-for="(item, index) in brief.history"
+              :key="index"
+            >
+              <span class="kind">{{ item.kind }}</span> {{ item.text }}
+            </article>
+            <RoundSources
+              :fact="brief.history[0]"
+              @open="open"
+            />
           </section>
           <details
             v-if="brief.reminders.length"
@@ -298,6 +338,11 @@ const changes = computed(() => brief.value?.facts.filter((f) => f.kind !== '危�
 const categories = computed(() => [...new Set(changes.value.map((f) => f.kind))])
 const filtered = computed(() => changes.value.filter((f) => !kind.value || f.kind === kind.value))
 const visible = computed(() => filtered.value.slice(0, limit.value))
+const selectionLabel = computed(() => {
+  if (focus.value?.selection === 'evidence') return '原始证据直出 · 未调用 AI'
+  if (focus.value?.selection === 'fallback') return 'AI 未选取 · 展示原始证据'
+  return 'AI 选取'
+})
 const focusMessage = computed(() => {
   if (!focus.value) return '正在提炼要点，可先核对左侧事实…'
   switch (focus.value.status) {
@@ -309,6 +354,10 @@ const focusMessage = computed(() => {
       return '查房资料已更新，请刷新后查看。'
     case 'empty':
     case 'ready':
+      if (brief.value?.bedside?.length) return '请先核对窗口内的床旁观察。'
+      if (brief.value?.history?.some((item) => !item.reference_only)) {
+        return '窗口内暂无可提炼的重点，请对照下方上次查房背景核实。'
+      }
       return '暂无可提炼的重点，请以原始记录为准。'
     default:
       return 'AI 提炼暂不可用，仍可核对原始记录。'
@@ -463,6 +512,13 @@ aside {
   padding-left: 22px;
   border-left: 1px solid var(--mq-border);
   min-width: 0;
+}
+.observations {
+  margin-bottom: 18px;
+}
+.history {
+  padding-block: 12px;
+  border-top: 1px solid var(--mq-border);
 }
 aside section,
 .timing {

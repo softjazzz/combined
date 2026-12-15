@@ -288,3 +288,53 @@ def test_completed_recheck_and_later_consult_do_not_close_plan(rows):
     assert len(plans) == 2
     assert "后续记录" in plans[0]["state"] and "后续会诊" in plans[1]["state"]
     assert all(t["sources"][1]["document_id"] == "review" for t in plans)
+
+
+def test_bedside_window_and_last_round_are_disjoint(rows):
+    rows["senior_course_record"] = [record(2, "切口无渗血。双下肢活动受限。"), record(3, "目标切口")]
+    rows["nursing_record"] = [
+        record(2, "尿量100ml", record_time="2026-04-02T08:00:00", record_datetime="2026-04-02T08:00:00"),
+        record(2, "尿量200ml。血压120/70mmHg", record_time="2026-04-02T09:00:00",
+               record_datetime="2026-04-02T09:00:00"),
+        record(2, "尿量300ml", nurse_sign_datetime="2026-04-03T07:00:00",
+               record_time="2026-04-02T10:00:00", record_datetime="2026-04-02T10:00:00"),
+    ]
+    rows["postsurg_firstcourse_record"] = [
+        record(2, "术区无渗液。", document_id="post", record_time="2026-04-02T12:00:00",
+               record_datetime="2026-04-02T12:00:00")
+    ]
+    data, _ = brief(target="2026-04-03T07:00:00")
+    assert {x["text"] for x in data["history"]} == {"切口无渗血", "双下肢活动受限"}
+    assert {x["text"] for x in data["bedside"]} == {"尿量200ml", "血压120/70mmHg", "术区无渗液"}
+    assert "目标切口" not in str(data) and "尿量300ml" not in str(data)
+    assert "切口无渗血" not in str(candidates(data)) and "术区无渗液" not in str(candidates(data))
+    rows["postsurg_firstcourse_record"][0]["record_content"] = "术区轻度红肿"
+    assert brief(target="2026-04-03T07:00:00")[0]["version"] != data["version"]
+
+
+def test_bedside_ignores_unsupported_pressure_and_late_history(rows):
+    rows["senior_course_record"][0].update(record_content="伤口无异常", last_modified_datetime="2026-04-02T12:00:00",
+                                          update_time="2026-04-04T09:00:00")
+    rows["senior_course_record"].append(record(3, "目标"))
+    rows["first_course_record"] = [record(2, "", case_characteristic="估测PASP约52mmHg。若有腹痛请联系。",
+                                          record_datetime="2026-04-02T11:00:00")]
+    data, _ = brief(target="2026-04-03T07:00:00")
+    assert data["history"] == [] and data["bedside"] == []
+
+
+@pytest.mark.asyncio
+async def test_sparse_evidence_skips_model_and_empty_selection_has_provenance(rows, tmp_path):
+    data, identities = brief()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+    reduced = dict(data, tasks=[], facts=[data["facts"][0]])
+    result = await focus(CASE, reduced, identities, cache, lambda: pytest.fail("仅有一条护理记录"))
+    assert result["selection"] == "evidence" and result["questions"][0]["evidence"] == reduced["facts"][0]
+    empty = await focus(CASE, dict(reduced, facts=[]), identities, cache, lambda: pytest.fail("无证据"))
+    assert empty == {"status": "empty", "questions": []}
+
+    async def abstain(*args, **kwargs):
+        return {"content": '{"indices":[]}'}
+
+    result = await focus(CASE, data, identities, cache, lambda: SimpleNamespace(generate=abstain))
+    assert result["selection"] == "fallback" and len(result["questions"]) == 2
+    assert all(q["evidence"] in candidates(data) for q in result["questions"])

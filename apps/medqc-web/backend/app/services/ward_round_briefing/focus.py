@@ -65,11 +65,29 @@ def _validate(indices: Any, count: int) -> list[int]:
     return list(dict.fromkeys(indices))
 
 
+def _questions(items: list[Row], indices: list[int]) -> list[Row]:
+    return [dict(
+        question=_QUESTIONS.get(items[i]["kind"], "这项新结果是否已评估，后续需核实什么？"),
+        evidence=items[i],
+    ) for i in indices]
+
+
+def _direct(items: list[Row]) -> list[Row]:
+    # 不用收费、常规医嘱或孤立正常数值填满待核实区。
+    return _questions(items, [i for i, item in enumerate(items) if (
+        item["kind"] in {"危急值", "抢救记录", "会诊", "护理记录", "病程转述", "检查", "病理", "上次交代"}
+        or item.get("notable") or item.get("flag") in _ABNORMAL
+    ) and len(item["text"].strip()) >= 4][:2])
+
+
 async def focus(case: Case, data: Row, rows: list[Row], cache: PatientPanoramaCache,
                 client_factory: Callable[[], Any]) -> Row:
     items = _candidates(data)
     if not items:
         return {"status": "empty", "questions": []}
+
+    if len(items) <= 2 and (direct := _direct(items)):
+        return dict(status="ready", selection="evidence", questions=direct, cache_hit=False)
 
     async def produce() -> Row:
         if not _slots.acquire(blocking=False):
@@ -108,12 +126,9 @@ async def focus(case: Case, data: Row, rows: list[Row], cache: PatientPanoramaCa
     selected, hit = await cache.get_or_compute(
         data["version"], produce, should_cache=lambda result: result.get("status") == "ready",
     )
-    questions = []
-    if selected.get("status") == "ready":
-        for index in _validate(selected["indices"], len(items)):
-            item = items[index]
-            questions.append(dict(
-                question=_QUESTIONS.get(item["kind"], "这项新结果是否已评估，后续需核实什么？"),
-                evidence=item,
-            ))
-    return dict(status=selected["status"], questions=questions, cache_hit=hit)
+    if selected.get("status") != "ready":
+        return dict(status=selected["status"], questions=[], cache_hit=hit)
+    questions = _questions(items, _validate(selected["indices"], len(items)))
+    if not questions and (direct := _direct(items)):
+        return dict(status="ready", selection="fallback", questions=direct, cache_hit=hit)
+    return dict(status="ready", selection="model", questions=questions, cache_hit=hit)

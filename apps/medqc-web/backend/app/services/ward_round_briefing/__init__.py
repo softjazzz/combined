@@ -7,10 +7,11 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
+from .bedside import observations
 from .facts import changes, deadlines, lab_masters, stamp
 from .plans import plans
 from .sources import (
-    COURSES, LABELS, REPORTS, Case, Row, collect_events, first, hospital_now, load_rows, parse_time,
+    BEDSIDE_ONLY, COURSES, LABELS, REPORTS, Case, Row, collect_events, first, hospital_now, load_rows, parse_time,
     submitted_round_time,
 )
 
@@ -77,20 +78,23 @@ def build_brief(case: Case, window: Window, replay_at: str = "",
         if key in rows and not any(e.table == key for e in events):
             gaps.append(f"未取得{LABELS[key]}数据")
     masters = lab_masters(rows.get("labtest_master", []), end, replay)
-    facts = changes(events, start, anchor, masters, gaps)
-    tasks = plans(events, last, end, masters)
+    bedside, history = observations(events, start, anchor, last)
+    core = [e for e in events if e.table not in BEDSIDE_ONLY]
+    facts = changes(core, start, anchor, masters, gaps)
+    tasks = plans(core, last, end, masters)
     alerts = deadlines(events, admission, end, gaps)
     mode = "replay" if replay else ("discharged" if discharge and discharge <= now else "live")
     # 滚动窗口以实际纳入的事实决定缓存失效，不因每秒移动而重调模型。
     version = hashlib.sha256(json.dumps(
-        ["ward-round-v2", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
-         else None, replay_at, facts, tasks], ensure_ascii=False, sort_keys=True,
+        ["ward-round-v3", case, mode, window, stamp(start) if window == "round" and (anchor or admission)
+         else None, replay_at, facts, tasks, bedside, history], ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()
     data = dict(
         mode=mode, start=stamp(start), end=stamp(end), anchor=label, version=version,
         day=(end.date() - admission.date()).days + 1 if admission else None,
         round_times=[] if replay else list(dict.fromkeys(stamp(e.time) for e in reversed(rounds))),
-        facts=facts, tasks=tasks, reminders=alerts, gaps=list(dict.fromkeys(gaps)),
+        facts=facts, tasks=tasks, bedside=bedside, history=history,
+        reminders=alerts, gaps=list(dict.fromkeys(gaps)),
     )
     # 身份信息只用于出站校验，不序列化进接口。
-    return data, registrations + [e.row for e in events]
+    return data, registrations + [e.row for e in core]

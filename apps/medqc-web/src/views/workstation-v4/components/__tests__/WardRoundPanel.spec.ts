@@ -111,6 +111,36 @@ describe('单病例查房', () => {
     expect(post).toHaveBeenCalledTimes(1)
   })
 
+  it('背景单列且不进入复制或新增变化，只有历史时不调用提炼', async () => {
+    const history = [{ ...fact, text: '切口无渗血' }]
+    const result = { ...data, facts: [], tasks: [], history }
+    get.mockResolvedValue(response(result))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="上次查房背景"]').text()).toContain('切口无渗血')
+    expect(wrap.get('.changes').text()).not.toContain('切口无渗血')
+    expect(wrap.text()).toContain('请对照下方上次查房背景核实')
+    expect(buildRoundCopy(result)).not.toContain('切口无渗血')
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('显示窗口内床旁摘录与证据直出来源', async () => {
+    const bedside = [{ ...fact, kind: '出入量与排泄', text: '尿量200ml' }]
+    get.mockResolvedValue(response({ ...data, bedside }))
+    post.mockResolvedValue(
+      response({
+        status: 'ready',
+        selection: 'evidence',
+        questions: [{ question: '请核对', evidence: fact }],
+      }),
+    )
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="窗口内床旁观察"]').text()).toContain('尿量200ml')
+    expect(wrap.text()).toContain('原始证据直出 · 未调用 AI')
+    expect(wrap.text()).not.toContain('AI 选取')
+  })
+
   it('病例标识不完整时不请求', async () => {
     const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
     expect(wrap.text()).toContain('病例标识不完整')

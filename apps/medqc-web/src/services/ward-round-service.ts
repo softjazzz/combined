@@ -26,6 +26,7 @@ export interface RoundFact {
   kind: string
   text: string
   sources: RoundSource[]
+  reference_only?: boolean
   state?: string
   previous?: string
   delta?: string
@@ -44,12 +45,15 @@ export interface RoundBrief {
   round_times: string[]
   facts: RoundFact[]
   tasks: RoundFact[]
+  bedside?: RoundFact[]
+  history?: RoundFact[]
   reminders: string[]
   gaps: string[]
 }
 
 export interface RoundFocus {
   status: 'ready' | 'unavailable' | 'failed' | 'empty' | 'busy' | 'privacy_blocked' | 'stale'
+  selection?: 'model' | 'evidence' | 'fallback'
   questions: { question: string; evidence: RoundFact }[]
 }
 

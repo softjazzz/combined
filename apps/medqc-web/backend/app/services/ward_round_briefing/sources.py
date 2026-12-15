@@ -17,7 +17,14 @@ Row = dict[str, Any]
 COURSES = ("senior_course_record", "daily_course_record")
 REPORTS = ("labtest_item_report", "exam_item_report", "pathology_exam_report")
 ORDERS = ("inpat_drug_order", "inpat_nondrug_order")
+# 新增床旁来源只做本地原句核对，不把整份文书加入模型候选。
+BEDSIDE_ONLY = {
+    "first_course_record": "首次病程", "postsurg_firstcourse_record": "术后首次病程",
+    "postane_surveil_record": "麻醉后访视", "handover_record": "交班记录",
+    "handoff_record": "接班记录", "transfer_in_record": "转入记录",
+}
 LABELS = {
+    **BEDSIDE_ONLY,
     "inpat_registration": "住院登记", "admission_record": "入院记录",
     "senior_course_record": "上级查房", "daily_course_record": "日常病程",
     "consultation_record": "会诊", "nursing_record": "护理记录",
