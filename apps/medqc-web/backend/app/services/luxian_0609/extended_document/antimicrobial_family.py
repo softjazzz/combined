@@ -39,6 +39,7 @@ from .antimicrobial_action_extraction import (
     special_antimicrobial_names_in as _special_antimicrobial_names_in,
 )
 from .antimicrobial_effect_extraction import (
+    classify_ambiguous_route_local_orders,
     extract_antimicrobial_effect_pairs,
     extract_antimicrobial_effects,
 )
@@ -896,6 +897,7 @@ async def execute_antimicrobial_family(
     antimicrobial_order_reason_extraction = None
     special_approval_extraction = None
     antimicrobial_effect_extraction = None
+    ambiguous_route_extraction = None
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
 
@@ -1163,6 +1165,40 @@ async def execute_antimicrobial_family(
                 # 05-01-04 触发只认本轮有效的重点抗菌药专用目录，不得被通用 ANTIMICROBIALS 提前短路。
                 final_state, reason_code = "not_applicable", "trigger_absent_complete"
             elif rule_id == "LX0609-05-01-03":
+                # 对给药途径为模糊值（如“其它/其他”）的临时抗菌药医嘱，结合邻近病程兜底语义核验
+                # 是否仅用于局部冲洗/外用等非全身治疗；明确静脉/口服医嘱走 0 调用快路径。
+                ambiguous_route_extraction = await classify_ambiguous_route_local_orders(
+                    rule_antimicrobial_orders,
+                    (*daily_rows, *senior_rows, *consultation_rows),
+                    names_in=_antimicrobial_names_in,
+                    start_time_of=order_start_time,
+                    text_of=_material_text,
+                    llm_client=llm_client,
+                )
+                if ambiguous_route_extraction.state == "technical_error":
+                    decisions.append(_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("inpat_drug_order",),
+                        final_state="technical_error",
+                        reason_code=ambiguous_route_extraction.reason_code,
+                    ))
+                    continue
+                if ambiguous_route_extraction.local_only_order_indexes:
+                    local_only_set = frozenset(ambiguous_route_extraction.local_only_order_indexes)
+                    rule_antimicrobial_orders = tuple(
+                        row for idx, row in enumerate(rule_antimicrobial_orders)
+                        if idx not in local_only_set
+                    )
+                    if not rule_antimicrobial_orders:
+                        decisions.append(_decision(
+                            rule_id=rule_id,
+                            snapshot=evidence_snapshot,
+                            source_keys=("inpat_drug_order",),
+                            final_state="not_applicable",
+                            reason_code="trigger_absent_complete",
+                        ))
+                        continue
                 # 客户确认口径（2026-10-20），基线055：按客户允许的计划开始/开医嘱时间起算，
                 # 续开不另建48–72小时窗。用户口径（2026-10-21）改为医嘱驱动：疗程与054/057
                 # 共用同一推导——撤销、皮试医嘱不算；同药停用超过24小时后再开为新疗程，另建窗口；
@@ -1311,16 +1347,16 @@ async def execute_antimicrobial_family(
                                 if state == "present":
                                     rows_by_name.setdefault(name, []).append(row)
                                 elif state == "regimen":
-                                    # 未点药名的整体方案评价：只用一种药（可有多个疗程）时按评价窗归属；
-                                    # 多药同用时仍无法确定评价的是哪种药。
+                                    # 未逐字重复药名的整体抗感染方案评价：在48-72h评价窗内对当前在用
+                                    # 抗感染/降阶梯方案作出明确疗效评价（有效/不佳/指标变化/调整升级）时，
+                                    # 可归属至该评价窗内正在使用的全身抗菌药；无权威时间且多药时仍保持未归属。
                                     row_time = _row_time(row)
                                     window_names = {
                                         event_name for _, event_name, start in mature_events
                                         if row_time is not None
                                         and 48 <= (row_time - start).total_seconds() / 3600 <= 72
                                     }
-                                    single_drug = {event_name for _, event_name, _ in order_events} == {name}
-                                    if len(order_events) == 1 or (single_drug and window_names == {name}):
+                                    if len(order_events) == 1 or (row_time is not None and name in window_names):
                                         rows_by_name.setdefault(name, []).append(row)
                                     elif row not in unassigned_rows:
                                         unassigned_rows.append(row)
@@ -1728,6 +1764,7 @@ async def execute_antimicrobial_family(
         for item in (
             *(entry["extraction"] for entry in order_reason_cache.values()),
             special_approval_extraction,
+            ambiguous_route_extraction,
             antimicrobial_effect_extraction,
         )
         if item is not None

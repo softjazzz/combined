@@ -669,8 +669,13 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     "LX0609-04-05-01": (
         "evaluation_context.horizon", "surgery_record", "postsurg_firstcourse_record",
     ),
+    "LX0609-03-01-05": (
+        "daily_course_record",
+        "senior_course_record",
+        "discharge_record",
+    ),
     "LX0609-04-05-02": ("evaluation_context.horizon", "surgery_record"),
-    "LX0609-04-05-03": ("surgery_record",),
+    "LX0609-04-05-03": ("surgery_record", "anesthesia_record", "surgery_safecheck_record"),
     # 070 的九项必须属于本次住院、且早于每一笔实际输血；住院登记、输血事件
     # 与检验结果均需进入同一 Evidence Session。
     "LX0609-07-01-03": (
@@ -738,11 +743,12 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_nondrug_order.exam_lab_order",
     ),
     "LX0609-12-02-01": ("diagnosis", "admission_record_diagnosis"),
-    # 075：医嘱触发，操作记录核对病程与原始手术记录。
+    # 075：医嘱触发，操作记录核对病程、抢救记录、死亡记录与原始手术记录。
     "LX0609-10-03-01": (
         "evaluation_context.horizon",
         "inpat_nondrug_order", "first_course_record", "daily_course_record",
         "senior_course_record", "postsurg_firstcourse_record", "surgery_record",
+        "rescue_record", "death_record",
     ),
 })
 
