@@ -336,14 +336,19 @@ def test_ward_round_authorization_and_version(panorama_env, monkeypatch):
     denied = {**params, "patient_id": "P-colleague"}
     assert client.get(other, params=denied, headers=headers).status_code == 403
     assert client.post(other + "/focus", json={**denied, "version": "a" * 64}, headers=headers).status_code == 403
+    assert client.post(other + "/ai-briefing", json={**denied, "version": "a" * 64}, headers=headers).status_code == 403
     assert not calls
     get_res = client.get(path, params=params, headers=headers)
     assert get_res.status_code == 200
     assert "identity_rows" not in get_res.json()["data"]
     assert calls == [("H-A", "P-own", "V-own")]
     assert client.post(path + "/focus", json={**params, "version": "b" * 64}, headers=headers).status_code == 409
+    assert client.post(path + "/ai-briefing", json={**params, "version": "b" * 64}, headers=headers).status_code == 409
     result = client.post(path + "/focus", json={**params, "version": "a" * 64}, headers=headers)
     assert result.json()["data"]["status"] == "empty"
+    ai_empty = client.post(path + "/ai-briefing", json={**params, "version": "a" * 64}, headers=headers)
+    assert ai_empty.status_code == 200
+    assert ai_empty.json()["data"]["status"] == "empty"
     assert panorama_env["llm"].calls == 0
 
 

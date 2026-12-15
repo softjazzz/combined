@@ -1,0 +1,270 @@
+"""AI 查房前要点（院内私有模型目标层）确定性打包、程序验真、缓存与降级单元测试。"""
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+
+from app.services import ward_round_briefing as ward
+from app.services.patient_panorama_cache import PatientPanoramaCache
+from app.services.ward_round_briefing.ai_briefing import (
+    AI_BRIEFING_SCHEMA_VERSION,
+    build_ai_briefing_prompt,
+    build_ai_source_pack,
+    generate_ai_briefing,
+    verify_ai_briefing,
+)
+
+CASE = ("ORG-AI", "P-ai", "V-ai")
+NOW = datetime(2026, 4, 3, 8, 0, 0)
+
+
+def _record(day: int, text: str, **extra):
+    when = f"2026-04-0{day}T07:00:00"
+    return {
+        "document_id": f"doc-{day}",
+        "record_content": text,
+        "record_datetime": when,
+        "submit_datetime": when,
+        "update_time": when,
+        "document_title": "主治医师查房记录",
+        **extra,
+    }
+
+
+def _lab(day: int, value: str, **extra):
+    when = f"2026-04-0{day}T06:00:00"
+    return {
+        "document_id": f"lab-{day}",
+        "item_name": "血红蛋白",
+        "item_code": "HGB",
+        "unit": "g/L",
+        "report_time": when,
+        "result": value,
+        "specimen": "全血",
+        "abnormal_indicator": "L",
+        "update_time": f"2026-04-0{day}T06:01:00",
+        **extra,
+    }
+
+
+@pytest.fixture
+def ai_case_rows(monkeypatch):
+    data = {
+        "inpat_registration": [{"admission_datetime": "2026-04-01T02:30:00", "name": "合成甲号"}],
+        "senior_course_record": [_record(2, "重症医学科查房。明日复查血常规及肝功能。", dept_name="重症医学科")],
+        "daily_course_record": [],
+        "labtest_item_report": [
+            _lab(2, "64", document_id="hb-0", test_id="T0"),
+            _lab(3, "71", document_id="hb-1", test_id="T1"),
+            _lab(2, "139", document_id="ast-0", item_name="天门冬氨酸氨基转移酶测定", item_code="AST", unit="U/L", specimen="血清", abnormal_indicator="H", test_id="T0"),
+            _lab(3, "148", document_id="ast-1", item_name="天门冬氨酸氨基转移酶测定", item_code="AST", unit="U/L", specimen="血清", abnormal_indicator="H", test_id="T1"),
+        ],
+        "consultation_record": [
+            _record(
+                2,
+                "血管外科会诊：评估出血风险高，暂禁抗凝，动态观察血红蛋白变化。",
+                document_id="con-1",
+                consultation_time="2026-04-02T20:00:00",
+                submit_datetime="2026-04-02T20:05:00",
+                update_time="2026-04-02T20:05:00",
+                document_title="血管外科会诊",
+            )
+        ],
+        "inpat_nondrug_order": [
+            dict(
+                order_id="ord-1",
+                order_name="组织活检冰冻切片",
+                order_status="新开",
+                prescribed_datetime="2026-04-03T06:10:00",
+                submit_datetime="2026-04-03T06:11:00",
+                update_time="2026-04-03T06:11:00",
+            )
+        ],
+    }
+    monkeypatch.setattr(ward, "load_rows", lambda case: (data, []))
+    return data
+
+
+def _ctx(window: str = "round", target: str = ""):
+    return ward.build_brief_context(CASE, window, target, now=NOW)
+
+
+def test_source_pack_prioritizes_core_labs_above_secondary_overflow(ai_case_rows):
+    """多检验重症场景（>32 项异常）：核心脏器指标（AST/ALB/HGB）必须优先进入输入包，不得被次级检验挤出。"""
+    extra_secondary = [
+        _lab(
+            3,
+            str(10 + i),
+            document_id=f"sec-{i}",
+            item_name=f"次级项目{i:02d}",
+            item_code=f"SEC{i:02d}",
+            unit="U/L",
+            specimen="血清",
+            abnormal_indicator="H",
+            report_time="2026-04-03T07:30:00",
+            update_time="2026-04-03T07:31:00",
+            test_id="T2",
+        )
+        for i in range(36)
+    ]
+    ai_case_rows["labtest_item_report"].extend(extra_secondary)
+    ai_case_rows["labtest_item_report"].append(
+        _lab(
+            3,
+            "22.9",
+            document_id="alb-1",
+            item_name="白蛋白测定",
+            item_code="ALB",
+            unit="g/L",
+            specimen="血清",
+            abnormal_indicator="L",
+            report_time="2026-04-03T05:00:00",
+            update_time="2026-04-03T05:01:00",
+            test_id="T0",
+        )
+    )
+    pack, catalog = build_ai_source_pack(_ctx())
+    lab_items = [item["item"] for item in pack["lab_changes_and_abnormals"]]
+    assert len(lab_items) == 32
+    assert "血红蛋白" in lab_items
+    assert "天门冬氨酸氨基转移酶测定" in lab_items
+    assert "白蛋白测定" in lab_items
+    assert any(sid.startswith("N") for sid in catalog)
+    assert any(sid.startswith("O") for sid in catalog)
+    prompt = build_ai_briefing_prompt(pack)
+    assert AI_BRIEFING_SCHEMA_VERSION in prompt
+
+
+def test_verifier_drops_hallucinated_sources_downgrades_order_only_and_pins_criticals(ai_case_rows):
+    """验真硬边界：剔除编造 source_id、纯医嘱计划强制降级、未引用危急事件强制置顶。"""
+    ai_case_rows["crisis_value_record"] = [
+        _record(
+            3,
+            "危急值：血清钾 6.8 mmol/L，已电话通知值班医师。",
+            document_id="crit-k",
+            record_datetime="2026-04-03T06:50:00",
+            submit_datetime="2026-04-03T06:51:00",
+            update_time="2026-04-03T06:51:00",
+            document_title="危急值记录",
+        )
+    ]
+    pack, catalog = build_ai_source_pack(_ctx())
+    l_id = next(sid for sid in catalog if sid.startswith("L"))
+    o_id = next(sid for sid in catalog if sid.startswith("O"))
+    c_id = next(sid for sid in catalog if sid.startswith("C"))
+    n_id = next(sid for sid in catalog if sid.startswith("N"))
+    p_id = next(sid for sid in catalog if sid.startswith("P"))
+
+    raw = {
+        "clinical_changes": [
+            {"summary": "有效变化：血红蛋白回升", "source_ids": [l_id, "L999"]},
+            {"summary": "编造变化：无有效出处", "source_ids": ["NO_SUCH_ID"]},
+        ],
+        "plan_followup": [
+            {"plan": "组织活检冰冻切片", "status": "已见落实线索", "detail": "已新开医嘱", "source_ids": [o_id]},
+            {"plan": "复查血常规", "status": "已见落实线索", "detail": "已有最新结果", "source_ids": [p_id, l_id]},
+        ],
+        "unresolved_issues": [
+            {"issue": "暂禁抗凝需结合出血征象复评", "source_ids": [n_id]},
+        ],
+        "round_focus": [
+            # 故意漏掉危急值 c_id，验证程序强置顶
+            {"title": "贫血与抗凝平衡", "reason": "会诊暂禁抗凝", "source_ids": [n_id, l_id]},
+        ],
+        "bedside_questions": [
+            {"question": "检查有无牙龈或穿刺点渗血？", "target": "评估出血风险", "source_ids": [n_id]},
+        ],
+    }
+
+    verified, stats = verify_ai_briefing(raw, catalog)
+    assert stats["dropped_invalid_source"] == 1
+    assert stats["order_status_downgraded"] == 1
+    assert stats["pinned_critical_count"] == 1
+
+    # 1) 编造 source_id 被过滤，无出处条目被丢弃，存活条目自动解析出真实可点击 sources
+    assert len(verified["clinical_changes"]) == 1
+    assert verified["clinical_changes"][0]["source_ids"] == [l_id]
+    assert verified["clinical_changes"][0]["sources"][0]["document_id"]
+
+    # 2) 纯医嘱计划强制降级，有检验佐证的计划保留“已见落实线索”
+    by_plan = {item["plan"]: item for item in verified["plan_followup"]}
+    assert by_plan["组织活检冰冻切片"]["status"] == "仅见开立医嘱，待核实执行"
+    assert by_plan["复查血常规"]["status"] == "已见落实线索"
+
+    # 3) 危急事件强制置顶于 round_focus 第 1 位
+    assert verified["round_focus"][0]["pinned_critical"] is True
+    assert verified["round_focus"][0]["source_ids"] == [c_id]
+    assert verified["round_focus"][0]["sources"][0]["document_id"] == "crit-k"
+
+
+@pytest.mark.asyncio
+async def test_generate_ai_briefing_single_flight_cache_and_graceful_degradation(ai_case_rows, tmp_path):
+    """单飞并发防重、命中缓存、force_refresh 强制重跑，以及未配置/异常时安全降级不写缓存。"""
+    ctx = _ctx()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+
+    # 1) 未配置模型 -> unavailable，不写缓存
+    unavail = await generate_ai_briefing(ctx, cache, None)
+    assert unavail["status"] == "unavailable" and not list(tmp_path.glob("*.json"))
+
+    # 2) 非法 JSON -> failed，不写缓存
+    async def broken(*args, **kwargs):
+        return {"content": "not json at all"}
+
+    failed = await generate_ai_briefing(ctx, cache, lambda: SimpleNamespace(generate=broken, model="stub-local"))
+    assert failed["status"] == "failed" and not list(tmp_path.glob("*.json"))
+
+    # 3) 正常单飞并发只调用 1 次，后续命中缓存，force_refresh 再调 1 次
+    calls = 0
+
+    async def ok_generate(prompt: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+        payload = {
+            "clinical_changes": [{"summary": "血红蛋白较前回升", "source_ids": ["L1"]}],
+            "plan_followup": [],
+            "unresolved_issues": [],
+            "round_focus": [{"title": "出血与抗凝评估", "reason": "会诊暂禁抗凝", "source_ids": ["N1", "L1"]}],
+            "bedside_questions": [{"question": "核查穿刺点及大便颜色有无出血征象？", "target": "核实出血风险", "source_ids": ["N1"]}],
+        }
+        return {"model": "intranet-qwen", "content": json.dumps(payload, ensure_ascii=False)}
+
+    one, two = await asyncio.gather(
+        generate_ai_briefing(ctx, cache, lambda: SimpleNamespace(generate=ok_generate, model="intranet-qwen")),
+        generate_ai_briefing(ctx, cache, lambda: SimpleNamespace(generate=ok_generate, model="intranet-qwen")),
+    )
+    assert calls == 1
+    assert one["status"] == two["status"] == "ready"
+    assert one["round_focus"][0]["sources"]
+
+    cached = await generate_ai_briefing(ctx, cache, lambda: pytest.fail("命中缓存不应再调用模型"))
+    assert cached["status"] == "ready" and cached["cache_hit"] is True
+
+    refreshed = await generate_ai_briefing(
+        ctx,
+        cache,
+        lambda: SimpleNamespace(generate=ok_generate, model="intranet-qwen"),
+        force_refresh=True,
+    )
+    assert calls == 2 and refreshed["status"] == "ready" and refreshed["cache_hit"] is False
+
+
+@pytest.mark.asyncio
+async def test_replay_mode_excludes_future_and_target_records_from_ai_pack(ai_case_rows, tmp_path):
+    """回放模式下 AI 输入包严禁包含截点之后或目标查房本身。"""
+    ai_case_rows["senior_course_record"].append(
+        _record(3, "目标查房记录：患者今日拔管顺利。", document_id="target-doc")
+    )
+    ctx = _ctx(target="2026-04-03T07:00:00")
+    pack, catalog = build_ai_source_pack(ctx)
+    raw_pack = json.dumps(pack, ensure_ascii=False)
+    assert "拔管顺利" not in raw_pack
+    for entry in catalog.values():
+        for src in entry.rendered_sources:
+            assert src["time"] < "2026-04-03T07:00:00"
+            assert src["document_id"] != "target-doc"

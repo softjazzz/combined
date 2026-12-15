@@ -91,7 +91,7 @@ def _ctx(window: str = "round", target: str = "", *, now: datetime | None = None
 
 
 def test_ward_round_package_has_zero_llm_or_outbound_dependencies():
-    """生产查房前要点包彻底裁剪版本 C 后，不得再引入 LLM 客户端、白名单、缓存或出站脱敏依赖。"""
+    """确定性底板与本地排序模块保持 100% 零模型与零缓存依赖；仅独立的 ai_briefing.py 可调用院内大模型。"""
     pkg_dir = pathlib.Path(ward.__file__).resolve().parent
     forbidden_tokens = (
         "SichuanQCLLMClient",
@@ -105,9 +105,11 @@ def test_ward_round_package_has_zero_llm_or_outbound_dependencies():
         "is_outbound_allowed",
     )
     for py_file in sorted(pkg_dir.glob("*.py")):
+        if py_file.name == "ai_briefing.py":
+            continue
         src_text = py_file.read_text(encoding="utf-8")
         for token in forbidden_tokens:
-            assert token not in src_text, f"{py_file.name} 不应包含已裁剪的 C 路径符号: {token}"
+            assert token not in src_text, f"{py_file.name} 属于确定性底板，不应引入模型或缓存符号: {token}"
 
 
 def test_construction_invariants_and_full_member_time_validation():

@@ -38,6 +38,7 @@ from ..services.medical_records.detail_service import (
 )
 from ..services.patient_panorama_cache import get_patient_panorama_cache
 from ..services.ward_round_briefing import MissingRound, Window, build_brief_context
+from ..services.ward_round_briefing.ai_briefing import generate_ai_briefing
 from ..services.ward_round_briefing.focus import focus_from_context
 from ..services.ward_round_briefing.render import render_brief
 from ..services.patient_panorama_service import (
@@ -553,6 +554,10 @@ class WardRoundFocusRequest(BaseModel):
     version: str = Field(min_length=64, max_length=64)
 
 
+class WardRoundAiBriefingRequest(WardRoundFocusRequest):
+    force_refresh: bool = False
+
+
 @router.post("/{visit_id}/ward-round/focus")
 async def generate_ward_round_focus(
     request: Request,
@@ -574,3 +579,31 @@ async def generate_ward_round_focus(
         raise HTTPException(status_code=409, detail="查房资料已更新，请刷新")
     result = focus_from_context(ctx)
     return success_response(data=result, message="查房提炼已返回", trace_id=get_trace_id(request))
+
+
+@router.post("/{visit_id}/ward-round/ai-briefing")
+async def generate_ward_round_ai_briefing(
+    request: Request,
+    visit_id: str,
+    payload: WardRoundAiBriefingRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """基于同一份 BriefContext 异步调用院内私有模型综合提炼查房前要点，经程序溯源验真后返回。"""
+    ctx = await _authorized_brief_context(
+        request,
+        current_user,
+        visit_id,
+        payload.institute_id,
+        payload.patient_id,
+        payload.window,
+        payload.replay_at,
+    )
+    if payload.version != ctx.version:
+        raise HTTPException(status_code=409, detail="查房资料已更新，请刷新")
+    result = await generate_ai_briefing(
+        ctx,
+        get_patient_panorama_cache(),
+        _try_build_llm_client,
+        force_refresh=payload.force_refresh,
+    )
+    return success_response(data=result, message="AI 查房要点已返回", trace_id=get_trace_id(request))
