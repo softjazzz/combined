@@ -530,3 +530,11 @@ def test_no_routine_normal_labs_or_multiple_order_only_questions(rows):
     ]
     checks = brief()[0]["review"]["checks"]
     assert len(checks) == 1 and checks[0]["reason"] == "相关医嘱"
+
+
+def test_reported_result_and_conditional_review_do_not_create_open_plan(rows):
+    rows["senior_course_record"].insert(0, record(
+        1, "昨日复查胸部CT慢支炎。今日复查血常规、肾功能均正常。复查血常规：WBC 7.5。"
+           "必要时复查头颅CT。建议明晨复查肠镜。"
+    ))
+    assert [item["name"] for item in brief()[0]["review"]["continuing"]] == ["肠镜复查"]

@@ -52,6 +52,21 @@ def _sentences(event: Event) -> Iterator[str]:
                 yield part
 
 
+def _recheck_plan(clause: str, term: str) -> bool:
+    # 单独的“复查”可能是在转述结果。只续接有明确计划语气的原句。
+    if _NEGATIVE.search(clause) or re.search(r"不再|昨日|昨晚|已于|必要时|如有|若有", clause):
+        return False
+    action = re.search(rf"(?:复查|复测|复评|追踪)[^,，]{{0,10}}?{term}", clause)
+    if not action:
+        return False
+    lead = clause[:action.start()]
+    if lead.strip() and not re.search(
+        r"(?:计划|拟|建议|嘱|需|动态|定期|择期|明日|明晨|明天|后天|下周|出院后|\d+[天周月]后)[^,，]{0,12}$", lead
+    ):
+        return False
+    return not re.search(r"[:：]|[0-9]+[.％%]|已|结果|偏[高低]|升高|下降|正常|异常|提示|回报", clause[action.end():])
+
+
 def continuing_items(materials: list[tuple[str, Event]], last: Event | None) -> list[Row]:
     """只把历史原句列为线索。新提及单独显示，不将同名检查或医嘱自动判作已处理。"""
     tracked: dict[str, Row] = {}
@@ -79,8 +94,7 @@ def continuing_items(materials: list[tuple[str, Event]], last: Event | None) -> 
                             continue
                         tracked[key]["progress"] = dict(kind="原文摘录", text=clause, sources=[source(event)])
                     if (event.is_round and group == "history" and event is not last
-                            and key not in tracked and not _NEGATIVE.search(clause) and "不再" not in clause
-                            and re.search(rf"(?:复查|复测|复评|追踪)[^,，]{{0,10}}{term}", clause)):
+                            and key not in tracked and _recheck_plan(clause, term)):
                         origin = dict(kind="较早计划", text=clause, sources=[source(event)])
                         tracked[key] = dict(name=key, origin=origin, progress=None)
             for name, pattern in _PATTERNS:
