@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review import material_review_active, reviewing_material
+from app.services.material_review import material_review_active, reviewing_material, sample_course_candidates_read
 
 from datetime import date, datetime, timedelta
 import re
@@ -697,6 +697,23 @@ def _order_reason_rule_outcome(
     }, tuple(evidence)
 
 
+def _reviewed_effect_windows(events, course_rows, targets, assertions, unmatched):
+    """只报告已见病程且该窗所有候选均逐药明确未提及疗效的项目。"""
+    absent = {(a.row_index, targets[a.target_index]) for a in assertions if a.effect_state == "absent"}
+    supported = {}
+    for order, name, start in events:
+        if name not in unmatched:
+            continue
+        indexes = [
+            index for index, row in enumerate(course_rows)
+            if (clock := _row_time(row)) is not None and 48 <= (clock - start).total_seconds() / 3600 <= 72
+            and (not (linked := _linked_order_id(row)) or linked in order.order_ids)
+        ]
+        if indexes and all((index, name) in absent for index in indexes):
+            supported.setdefault(name, []).extend(course_rows[i] for i in indexes)
+    return supported
+
+
 def _antimicrobial_document_refs(
     *,
     snapshot: Luxian0609EvidenceSnapshot,
@@ -1343,6 +1360,21 @@ async def execute_antimicrobial_family(
                         and not (daily_error or senior_error)
                         and len(course_rows) == len(daily_rows) + len(senior_rows)
                     )
+                    if (
+                        reviewing_material(rule_id) and unmatched_names and not (daily_error or senior_error)
+                        and not (has_untimed_match or has_unresolved_unknown or has_unassigned_regimen)
+                        and len(course_rows) == len(daily_rows) + len(senior_rows)
+                        and sample_course_candidates_read(evidence_materials, ("daily_course_record", "senior_course_record"))
+                    ):
+                        reviewed = _reviewed_effect_windows(
+                            mature_events, effect_course_rows, targets, extraction.assertions, unmatched_names,
+                        )
+                        if reviewed:
+                            # 其他疗程无病程或无评价依据，不能把它们计入本次缺项。
+                            unmatched_names = unmatched_effect_names = list(reviewed)
+                            unmatched_safety_names = [name for name in unmatched_safety_names if name in reviewed]
+                            selected_antimicrobial_evidence_rows.extend(row for group in reviewed.values() for row in group)
+                            can_infer_missing = True
                     confirmed_missing = bool(unmatched_names) and not has_untimed_match and can_infer_missing
                     if has_unresolved_unknown and not confirmed_missing:
                         final_state, reason_code = (

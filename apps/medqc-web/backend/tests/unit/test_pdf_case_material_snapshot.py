@@ -418,3 +418,156 @@ def test_pdf_ordinary_discharge_fallback_binds_both_documents(submitted_material
     snapshot = SimpleNamespace(created_at="2026-01-10 12:00:00")
     with material.activate(state), material_review():
         assert ordinary_discharge_refs(snapshot, store) == (("r", "d", "a") if variant == "normal" else ())
+
+
+@pytest.mark.parametrize("variant", ["end", "auto", "trailing", "repeated", "negation", "specific", "extra", "clipped"])
+def test_sample_signed_feedback_keeps_the_whole_response(submitted_material, variant):
+    from app.services.luxian_0609.consultation_disposition_record import _has_complete_generic_feedback
+    from app.services.material_review import material_review
+
+    state = submitted_material
+    key = "consultation_record"
+    state["tables"][key] = []
+    state["columns"][key] = state["columns"]["admission_record"]
+    cols = state["read_contract"]["table_identity_columns"]
+    cols[key] = cols["admission_record"]
+    opinion = "建议复查血常规，复核报告"
+    response = "遵会诊意见执行"
+    tail = "。医生签名："
+    source = f"病史已阅。{opinion}。{response}{tail}"
+    if variant == "auto":
+        state["automatic_material"] = {}
+    if variant == "trailing":
+        source += "已安排复查。"
+    if variant == "repeated":
+        source = opinion + source
+    if variant == "negation":
+        source = source.replace(response, "未" + response)
+    if variant == "specific":
+        source = source.replace(response, "已复查血常规。" + response)
+    if variant == "extra":
+        source = source.replace(tail, "，已开医嘱" + tail)
+    if variant == "clipped":
+        source = source.removesuffix(tail)
+    role = {"opinion_quotes": [opinion], "feedback_quotes": [response]}
+    with material.activate(state), material_review():
+        assert _has_complete_generic_feedback(source, role) is (variant == "end")
+
+
+@pytest.mark.parametrize("variant", ["late", "timely", "substitute", "held", "filtered", "tail", "auto", "missing_source"])
+def test_sample_stage_delay_requires_a_late_document(submitted_material, variant):
+    from datetime import datetime, timedelta
+    from app.services.luxian_0609.extended_document.stage_summary_timeliness import evaluate_stage_summary_timeliness
+    from app.services.material_review import material_review
+
+    state = submitted_material
+    start = datetime(2026, 1, 1, 8)
+    keys = ("summary_record", "handoff_record", "handover_record", "transfer_in_record", "transfer_out_record")
+    docs = {key: [] for key in keys}
+    row = dict(document_id="S", document_title="阶段小结", record_time=start + timedelta(days=31),
+               record_content="住院期间治疗调整，近期症状减轻。")
+    docs["summary_record"].append(row)
+    if variant == "timely":
+        row["record_time"] -= timedelta(days=1)
+    if variant == "held":
+        row["validation_material_state"] = "held"
+    if variant == "substitute":
+        docs["transfer_in_record"].append(dict(row, document_title="转入记录", document_id="T",
+                                                record_time=start + timedelta(days=22)))
+    if variant == "tail":
+        docs["summary_record"].clear()
+    if variant == "auto":
+        state["automatic_material"] = {}
+    for key in keys:
+        state["tables"][key] = list(docs[key])
+        state["columns"][key] = state["columns"]["admission_record"]
+        cols = state["read_contract"]["table_identity_columns"]
+        cols[key] = cols["admission_record"]
+    if variant == "filtered":
+        docs["summary_record"].clear()
+    if variant == "missing_source":
+        del state["tables"]["transfer_out_record"]
+    with material.activate(state), material_review():
+        out = evaluate_stage_summary_timeliness(
+            registration_rows=[{"admission_datetime": start}], admission_rows=(),
+            document_rows=docs, horizon_rows=[{"basis": "discharge_date", "horizon_datetime": start + timedelta(days=35)}],
+        )
+    if variant == "late":
+        assert (out.final_state, out.reason_code) == ("non_compliant", "threshold_exceeded")
+        assert len(out.display_facts["overdue_deadlines"]) == 1
+    else:
+        assert out.final_state == ("compliant" if variant in {"timely", "substitute"} else "data_gap")
+
+
+@pytest.mark.parametrize("variant", ["absent", "present", "untimed", "unknown", "regimen", "outside", "unread", "cross"])
+def test_effect_window_requires_actual_coverage_of_each_drug_pair(variant):
+    from datetime import datetime, timedelta
+    from app.services.luxian_0609.extended_document.antimicrobial_family import _reviewed_effect_windows
+
+    start = datetime(2026, 1, 1, 8)
+    order = SimpleNamespace(order_ids={"O1"})
+    events = [(order, "甲", start), (order, "乙", start + timedelta(days=5))]
+    row = {"record_time": start + timedelta(hours=72 if variant != "outside" else 73)}
+    if variant == "untimed":
+        row.clear()
+    if variant == "cross":
+        row["order_id"] = "O2"
+    status = variant if variant in {"unknown", "regimen", "present"} else "absent"
+    assertions = [SimpleNamespace(effect_state=status, row_index=0, target_index=0)]
+    if variant == "unread":
+        assertions.clear()
+    found = _reviewed_effect_windows(events, [row], ["甲", "乙"], assertions, ["甲", "乙"])
+    assert found == ({"甲": [row]} if variant == "absent" else {})
+
+
+@pytest.mark.parametrize("variant", ["normal", "empty", "invalid", "ref", "explicit", "unknown_id", "signal"])
+def test_full_prescription_comparison_excludes_named_drugs(variant):
+    from app.services.luxian_0609.extended_document.discharge_family import (
+        _FormalDischargeMedication, _readable_prescription_advice, _reconcile_formal_discharge_medications,
+    )
+
+    row = dict(document_id="D", record_content="患者病情稳定，住院期间曾用合成甲。", discharge_order="门诊定期复查。")
+    if variant == "empty":
+        row["discharge_order"] = ""
+    if variant == "invalid":
+        row["document_status"] = "作废"
+    if variant == "ref":
+        row["discharge_order"] = "详见出院处方。"
+    if variant == "explicit":
+        row["discharge_order"] = "无出院带药"
+    if variant == "unknown_id":
+        row["document_id"] = ""
+    if variant == "signal":
+        row["discharge_order"] = "继续口服治疗。"
+    assert _readable_prescription_advice(row) is (variant == "normal")
+    meds = [_FormalDischargeMedication(name, (name,)) for name in ("合成甲", "合成乙")]
+    assert _reconcile_formal_discharge_medications(
+        [], meds, (row["discharge_order"], row["record_content"]),
+    ) == (["合成乙"], ["合成甲"])
+
+
+@pytest.mark.parametrize("variant", ["label", "structured", "conflict", "invalid", "different", "absent", "auto", "key"])
+def test_sample_local_anesthesia_needs_an_independently_matching_record(submitted_material, variant):
+    from app.services.luxian_0609.native_surgery_document_execution import _sample_confirms_local_anesthetic
+    from app.services.material_review import material_review
+
+    time = "2026-06-01 08:00:00"
+    procedure = dict(document_id="S", surgery_id="S1", surgery_begin_time=time, anesthesia_method="局麻")
+    record = dict(document_id="A", surgery_begin_time=time, record_content="麻醉方式：局部麻醉。术中观察平稳。")
+    if variant in {"structured", "absent"}:
+        record["record_content"] = "术中观察平稳。"
+    if variant == "structured":
+        record["anesthesia_method"] = "局麻"
+    if variant == "conflict":
+        record["anesthesia_method"] = "全身麻醉"
+    if variant == "invalid":
+        record["document_status"] = "作废"
+    if variant == "different":
+        record["surgery_begin_time"] = "2026-06-01 09:00:00"
+    if variant == "key":
+        record["surgery_id"] = "S2"
+    if variant == "auto":
+        submitted_material["automatic_material"] = {"protocol": "cdm-auto-v1"}
+    submitted_material["tables"].update(surgery_record=[procedure], anesthesia_record=[record])
+    with material.activate(submitted_material), material_review():
+        assert _sample_confirms_local_anesthetic(procedure, record) is (variant in {"label", "structured"})

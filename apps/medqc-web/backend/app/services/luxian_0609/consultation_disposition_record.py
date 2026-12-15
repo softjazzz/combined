@@ -107,6 +107,23 @@ def _has_complete_generic_feedback(source: str, role: Mapping[str, Any], title: 
         or not _GENERIC.fullmatch(response)
     ):
         return False
+    # 登记副本的执行记录常以“意见原句。回应原句。医生签名：”结束，没有栏目名。
+    # 只接受角色抽取与动作核验均已确认、相邻且唯一的完整两段；签名后不能再有正文。
+    from ..material_review import submitted_sample_has_sources
+    if submitted_sample_has_sources("consultation_record"):
+        text = _normalized(source)
+        quoted = _normalized(opinions[0]).rstrip(_ROLE_SENTENCE_BOUNDARY)
+        if (
+            quoted and text.count(quoted) == text.count(response) == 1
+            and not re.search(_FEEDBACK_ROLE_LABEL, text)
+            and text.count("医生签名") == 1
+            and re.search(
+                rf"{re.escape(quoted)}[{_ROLE_SENTENCE_BOUNDARY}]+{re.escape(response)}"
+                rf"[{_ROLE_SENTENCE_BOUNDARY}]*医生签名[:：]$",
+                text,
+            )
+        ):
+            return True
     # 多项意见必须逐字覆盖整个栏目，并以唯一的申请科室标签明确分隔。
     # 无标签时仍只接受原先的单句边界，防止模型把具体处置并进意见引文。
     if any(char in _ROLE_SENTENCE_BOUNDARY + "，,：:" for char in opinion):

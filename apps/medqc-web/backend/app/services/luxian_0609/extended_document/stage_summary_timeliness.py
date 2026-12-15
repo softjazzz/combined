@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
-from ...material_review import material_review_active
+from ...material_review import material_review_active, submitted_sample_has_sources
 from .continuity_document import continuity_document_issue
 from ..affirmative_applicability_evidence import affirmative_row_validity_issue
 from ..basic_timeliness_facts import (
@@ -175,9 +175,23 @@ def evaluate_stage_summary_timeliness(
         return _gap("candidate_scope_incomplete")
     if low and document_error:
         return _gap(document_error)
+    # 只核对登记副本中由实际小结结束的超期区间。末尾没有文书、漏读替代来源、
+    # 过滤了未定版本或存在非目标标题时，不能用本次未见证明缺写。
+    observed_delay = False
     if low:
-        # 只知道本次未见，不能指控缺写。仍保留已见替代文书供核对。
-        status = "data_gap" if material_review_active() else "non_compliant"
+        if material_review_active() and events and low == high and submitted_sample_has_sources(*_TITLES):
+            from ... import case_material_snapshot as material
+
+            frozen = material.current()["tables"]
+            observed_delay = (
+                all(len(frozen[k]) == len(document_rows.get(k, ())) for k in _TITLES)
+                and sum(len(frozen[k]) for k in _TITLES) == len(events)
+                and all(
+                    next((source for clock, source, _ in events if clock > deadline), None) == "summary_record"
+                    for deadline in low
+                )
+            )
+        status = "data_gap" if material_review_active() and not observed_delay else "non_compliant"
     elif high or lower - start <= _PERIOD < upper - start:
         return _gap("authoritative_time_missing")
     else:
@@ -194,7 +208,8 @@ def evaluate_stage_summary_timeliness(
     }
     return StageSummaryOutcome(status, {
         "data_gap": "candidate_scope_incomplete",
-        "compliant": "requirement_satisfied", "non_compliant": "required_document_missing",
+        "compliant": "requirement_satisfied",
+        "non_compliant": "threshold_exceeded" if observed_delay else "required_document_missing",
         "not_applicable": "trigger_absent_complete",
     }[status], None if status == "data_gap" else facts,
         tuple({"source_type": source, "source_document_id": document_id}

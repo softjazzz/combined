@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review import material_review_active
+from app.services.material_review import material_review_active, submitted_sample_has_sources
 
 import re
 from dataclasses import dataclass, replace
@@ -565,6 +565,21 @@ def _formal_discharge_prescription_medications(
     if len(result) > 20:
         return (), "too_many_items", len(result)
     return tuple(result), "", 0
+
+
+def _readable_prescription_advice(row):
+    """出院医嘱必须有实际内容，有单独处方指引时保留待核。"""
+    text = _clean(row.get("discharge_order"))
+    body = _clean(row.get("record_content"))
+    return bool(
+        text and body and _clean(row.get("document_id"))
+        and not document_validity_issue(row)
+        and not is_discharge_course_empty_or_template_shell(row)
+        and not is_empty_template_discharge_order(text)
+        and not _is_explicit_no_discharge_medication_text(text)
+        and not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(text)
+        and not any(word in text for word in ("处方", "详见", "另附"))
+    )
 
 
 def _prescription_omission_refs(
@@ -1308,6 +1323,15 @@ async def execute_discharge_family(
                     formal_prescription_medications,
                 )
             )
+            # 有正式处方但出院医嘱未触发带药抽取时，也要保留该医嘱参加逐药比对。
+            compare_advice = (
+                observed and bool(formal_prescription_medications) and not formal_prescription_error
+                and not medication_error and not documents and len(discharge_rows) == 1
+                and submitted_sample_has_sources("discharge_record", *prescription_source_keys)
+                and _readable_prescription_advice(discharge_rows[0])
+            )
+            if compare_advice:
+                selected_discharge_row_indexes = (0,)
             selected_discharge_document_refs = cache.document_refs_for_indexes(
                 "discharge_record", selected_discharge_row_indexes, snapshot=evidence_snapshot,
             )
@@ -1332,6 +1356,9 @@ async def execute_discharge_family(
                 _clean(discharge_rows[index].get("discharge_order"))
                 for index in selected_discharge_row_indexes
             )
+            if compare_advice:
+                # 正文其他段落也有同药时不报漏列，亦不把提及视为带药信息完整。
+                advice_texts += (_clean(discharge_rows[0].get("record_content")),)
             # 拒药仅覆盖本份医嘱；其他选入文书也须明确无带药，才能整例豁免。
             grounded_no_medications = bool(documents) and not medications and all(
                 doc.extraction is not None and doc.extraction.state == "absent"
@@ -1389,7 +1416,7 @@ async def execute_discharge_family(
                     if (
                         len(discharge_rows) == len(selected_discharge_document_refs) == 1
                         and _clean(discharge_rows[0].get("document_id"))
-                        and medications and not grounded_no_medications
+                        and (medications or compare_advice) and not grounded_no_medications
                     ):
                         prescription_refs = _prescription_omission_refs(
                             evidence_snapshot, cache, formal_prescription_medications, missing_drug_names,

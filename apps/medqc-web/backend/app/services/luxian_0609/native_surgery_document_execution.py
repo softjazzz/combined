@@ -2465,6 +2465,25 @@ def _anesthesia_conflicts_with_procedure(
     return start is not None and end is not None and end < start
 
 
+def _sample_confirms_local_anesthetic(
+    procedure: Mapping[str, Any], record: Mapping[str, Any],
+) -> bool:
+    """单台局麻另附麻醉单时，要求同一手术时点、无冲突并有独立方式证据。"""
+    from ..material_review import submitted_sample_has_sources
+
+    if not submitted_sample_has_sources("surgery_record", "anesthesia_record"):
+        return False
+    if surgery_document_issue((record,), require_body=True) or _anesthesia_conflicts_with_procedure(procedure, record):
+        return False
+    begin, _ = _anesthesia_surgery_begin_time(procedure)
+    if begin is None or begin != _anesthesia_surgery_begin_time(record)[0]:
+        return False
+    methods = {_clean(record.get(field)) for field in ("anesthesia_method", "method")}
+    methods.update(_ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(record.get("record_content"))))
+    methods.discard("")
+    return bool(methods) and methods <= _LOCAL_ANESTHESIA_VALUES
+
+
 def _typed_038_session_outcome(
     materials: Luxian0609EvidenceMaterialStore | None,
 ) -> _SurgeryDocumentOutcome | None:
@@ -2600,7 +2619,11 @@ def _typed_terminal_outcome(
                     return _SurgeryDocumentOutcome(rule_id, applicability.state, applicability.reason_code, "program")
                 # 只有每台已实施手术都明确为单纯局麻时，才无需另取麻醉单。
                 # 术式、台次和文书身份已由上面的适用性校验核对。
-                if not anesthetics and all(
+                paired_local = (
+                    len(procedures) == len(anesthetics) == 1
+                    and _sample_confirms_local_anesthetic(procedures[0], anesthetics[0])
+                )
+                if (not anesthetics or paired_local) and all(
                     _clean(row.get("anesthesia_method")) in _LOCAL_ANESTHESIA_VALUES
                     for row in procedures
                 ):
@@ -2615,7 +2638,11 @@ def _typed_terminal_outcome(
                     refs = _typed_document_refs(
                         materials=materials, snapshot=snapshot, source_key="surgery_record",
                     )
-                    if len(set(refs)) == len(procedures):
+                    if paired_local:
+                        refs += _typed_document_refs(
+                            materials=materials, snapshot=snapshot, source_key="anesthesia_record",
+                        )
+                    if len(set(refs)) == len(procedures) + len(anesthetics):
                         return _SurgeryDocumentOutcome(
                             rule_id, "not_applicable", "local_anesthesia_exception", "program",
                             fact_refs=refs, exact_fact_refs=True,
