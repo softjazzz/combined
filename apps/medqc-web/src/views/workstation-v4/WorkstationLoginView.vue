@@ -706,18 +706,18 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
   width: 100%;
   height: auto;
   object-fit: contain;
-  opacity: 0.25;
+  opacity: 0.42;
   mask-image: linear-gradient(
     to bottom,
-    rgba(0, 0, 0, 0.94) 0%,
-    rgba(0, 0, 0, 0.88) 72%,
-    rgba(0, 0, 0, 0) 100%
+    rgba(0, 0, 0, 0.96) 0%,
+    rgba(0, 0, 0, 0.92) 76%,
+    rgba(0, 0, 0, 0.12) 100%
   );
   -webkit-mask-image: linear-gradient(
     to bottom,
-    rgba(0, 0, 0, 0.94) 0%,
-    rgba(0, 0, 0, 0.88) 72%,
-    rgba(0, 0, 0, 0) 100%
+    rgba(0, 0, 0, 0.96) 0%,
+    rgba(0, 0, 0, 0.92) 76%,
+    rgba(0, 0, 0, 0.12) 100%
   );
 }
 
