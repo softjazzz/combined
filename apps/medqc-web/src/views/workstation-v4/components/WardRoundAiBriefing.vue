@@ -1,38 +1,44 @@
 <template>
   <section
-    class="ai-briefing"
+    class="mq-card mq-card--padded wr-ai-card"
     aria-label="AI 查房前要点"
   >
-    <header class="ai-header">
-      <div class="ai-title-row">
-        <h3>AI 查房前要点</h3>
-        <span
+    <header class="wr-ai-head">
+      <div class="wr-ai-head__copy">
+        <div class="wr-ai-head__title-line">
+          <span
+            class="wr-ai-head__icon"
+            aria-hidden="true"
+          >
+            <MqIcon
+              name="ai_brief"
+              :size="16"
+            />
+          </span>
+          <h3 class="mq-card__title">
+            AI 查房前要点
+          </h3>
+          <span
+            v-if="!loading && briefing?.status === 'ready' && modeBadge"
+            class="mq-status"
+            :class="briefing.thinking_mode === 'deep' ? 'mq-status--info' : ''"
+          >
+            {{ modeBadge }}
+          </span>
+        </div>
+        <p
           v-if="!loading && briefing?.status === 'ready'"
-          class="mq-status ai-badge"
+          class="mq-card__desc"
         >
-          已溯源验真 · {{ briefing.source_count ?? 0 }} 条增量材料
-        </span>
-        <span
-          v-if="!loading && briefing?.status === 'ready' && modeBadge"
-          class="mq-status"
-          :class="briefing.thinking_mode === 'deep' ? 'ai-mode--deep' : 'ai-mode--fast'"
-        >
-          {{ modeBadge }}
-        </span>
-        <span
-          v-if="loading"
-          class="sub"
-          role="status"
-        >
-          正在综合阅读病历与检查变化，下方确定性事实已可先行核对…
-        </span>
+          已溯源验真 · 基于 {{ briefing.source_count ?? 0 }} 条增量材料综合提炼，点击出处可定位原文
+        </p>
       </div>
       <div
         v-if="loading || (briefing && briefing.status !== 'empty')"
-        class="ai-actions"
+        class="wr-ai-head__actions"
       >
         <div
-          class="ai-mode-group"
+          class="wr-mode-seg"
           role="group"
           aria-label="AI 思考模式"
         >
@@ -40,7 +46,7 @@
             v-for="opt in modeOptions"
             :key="opt.value"
             type="button"
-            class="ai-mode-btn"
+            class="wr-mode-seg__btn"
             :class="{ 'is-active': selectedMode === opt.value }"
             :aria-pressed="selectedMode === opt.value"
             :title="opt.hint"
@@ -60,194 +66,257 @@
       </div>
     </header>
 
+    <div
+      v-if="loading"
+      class="wr-ai-loading"
+      role="status"
+    >
+      <span
+        class="wr-ai-spinner"
+        aria-hidden="true"
+      />
+      <span>正在综合阅读病历与检验检查变化，下方原始事实已可先行核对…</span>
+    </div>
+
     <p
       v-if="!loading && fallbackNotice"
-      class="sub ai-fallback"
+      class="wr-notice-strip wr-notice-strip--warning"
       role="status"
     >
       {{ fallbackNotice }}
     </p>
 
-    <div
-      v-if="briefing?.status === 'ready'"
-      class="ai-grid"
-    >
-      <div class="ai-col">
+    <template v-if="briefing?.status === 'ready'">
+      <div class="wr-ai-primary-grid">
         <section
           v-if="briefing.round_focus?.length"
           aria-label="本次查房重点"
-          class="ai-block"
+          class="mq-inset wr-ai-pane"
         >
-          <h4>本次查房重点</h4>
-          <article
-            v-for="(item, idx) in briefing.round_focus"
-            :key="idx"
-            class="ai-item"
-            :class="{ 'ai-item--critical': item.pinned_critical }"
-          >
-            <div class="ai-item-head">
-              <strong>{{ item.title }}</strong>
+          <h4 class="wr-ai-pane__label">
+            <span>本次查房重点</span>
+            <span>Top {{ briefing.round_focus.length }}</span>
+          </h4>
+          <div class="wr-ai-list">
+            <article
+              v-for="(item, idx) in briefing.round_focus"
+              :key="idx"
+              class="wr-ai-row"
+              :class="{ 'wr-ai-row--critical': item.pinned_critical }"
+            >
               <span
-                v-if="item.pinned_critical"
-                class="mq-status ai-critical-tag"
-              >危急置顶</span>
-            </div>
-            <p v-if="item.reason">
-              {{ item.reason }}
-            </p>
-            <div class="ai-sources">
-              <button
-                v-for="(src, sIdx) in item.sources"
-                :key="sIdx"
-                type="button"
-                class="ai-src-btn"
-                :disabled="!src.document_id"
-                @click="src.document_id && $emit('open', src.document_id)"
-              >
-                {{ srcLabel(src) }}
-              </button>
-            </div>
-          </article>
+                class="wr-ai-index"
+                aria-hidden="true"
+              >{{ String(idx + 1).padStart(2, '0') }}</span>
+              <div class="wr-ai-row__body">
+                <div class="wr-ai-row__head">
+                  <strong class="wr-ai-row__title">{{ item.title }}</strong>
+                  <span
+                    v-if="item.pinned_critical"
+                    class="mq-status mq-status--danger"
+                  >危急置顶</span>
+                </div>
+                <p
+                  v-if="item.reason"
+                  class="wr-ai-row__desc"
+                >
+                  {{ item.reason }}
+                </p>
+                <div
+                  v-if="item.sources?.length"
+                  class="wr-ai-sources"
+                >
+                  <button
+                    v-for="(src, sIdx) in item.sources.slice(0, 4)"
+                    :key="sIdx"
+                    type="button"
+                    class="wr-src-pill ai-src-btn"
+                    :disabled="!src.document_id"
+                    @click="src.document_id && $emit('open', src.document_id)"
+                  >
+                    {{ srcLabel(src) }}
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
         </section>
 
-        <section
-          v-if="briefing.clinical_changes?.length"
-          aria-label="核心病情变化"
-          class="ai-block"
-        >
-          <h4>核心病情变化</h4>
-          <article
-            v-for="(item, idx) in briefing.clinical_changes"
-            :key="idx"
-            class="ai-item"
-          >
-            <p>{{ item.summary }}</p>
-            <div class="ai-sources">
-              <button
-                v-for="(src, sIdx) in item.sources"
-                :key="sIdx"
-                type="button"
-                class="ai-src-btn"
-                :disabled="!src.document_id"
-                @click="src.document_id && $emit('open', src.document_id)"
-              >
-                {{ srcLabel(src) }}
-              </button>
-            </div>
-          </article>
-        </section>
-      </div>
-
-      <div class="ai-col">
         <section
           v-if="briefing.bedside_questions?.length"
           aria-label="AI 个性化床旁追问"
-          class="ai-block"
+          class="mq-inset wr-ai-pane"
         >
-          <h4>个性化床旁追问</h4>
-          <article
-            v-for="(item, idx) in briefing.bedside_questions"
-            :key="idx"
-            class="ai-item"
-          >
-            <strong>{{ item.question }}</strong>
-            <p
-              v-if="item.target"
-              class="sub"
+          <h4 class="wr-ai-pane__label">
+            <span>床旁追问</span>
+            <span>{{ briefing.bedside_questions.length }} 项</span>
+          </h4>
+          <div class="wr-ai-list">
+            <article
+              v-for="(item, idx) in briefing.bedside_questions"
+              :key="idx"
+              class="wr-ai-row"
             >
-              核对目的：{{ item.target }}
-            </p>
-            <div class="ai-sources">
-              <button
-                v-for="(src, sIdx) in item.sources"
-                :key="sIdx"
-                type="button"
-                class="ai-src-btn"
-                :disabled="!src.document_id"
-                @click="src.document_id && $emit('open', src.document_id)"
-              >
-                {{ srcLabel(src) }}
-              </button>
-            </div>
-          </article>
-        </section>
-
-        <section
-          v-if="briefing.plan_followup?.length"
-          aria-label="上次计划落实"
-          class="ai-block"
-        >
-          <h4>上次计划与会诊落实</h4>
-          <article
-            v-for="(item, idx) in briefing.plan_followup"
-            :key="idx"
-            class="ai-item"
-          >
-            <div class="ai-item-head">
-              <strong>{{ item.plan }}</strong>
-              <span
-                class="mq-status"
-                :class="planStatusClass(item.status)"
-              >{{ item.status }}</span>
-            </div>
-            <p v-if="item.detail">
-              {{ item.detail }}
-            </p>
-            <div class="ai-sources">
-              <button
-                v-for="(src, sIdx) in item.sources"
-                :key="sIdx"
-                type="button"
-                class="ai-src-btn"
-                :disabled="!src.document_id"
-                @click="src.document_id && $emit('open', src.document_id)"
-              >
-                {{ srcLabel(src) }}
-              </button>
-            </div>
-          </article>
-        </section>
-
-        <section
-          v-if="briefing.unresolved_issues?.length"
-          aria-label="待核对与未解决问题"
-          class="ai-block"
-        >
-          <h4>未解决与待核对问题</h4>
-          <article
-            v-for="(item, idx) in briefing.unresolved_issues"
-            :key="idx"
-            class="ai-item"
-          >
-            <p>{{ item.issue }}</p>
-            <div class="ai-sources">
-              <button
-                v-for="(src, sIdx) in item.sources"
-                :key="sIdx"
-                type="button"
-                class="ai-src-btn"
-                :disabled="!src.document_id"
-                @click="src.document_id && $emit('open', src.document_id)"
-              >
-                {{ srcLabel(src) }}
-              </button>
-            </div>
-          </article>
+              <div class="wr-ai-row__body">
+                <strong class="wr-ai-row__title">{{ item.question }}</strong>
+                <p
+                  v-if="item.target"
+                  class="wr-ai-row__desc"
+                >
+                  核对目的：{{ item.target }}
+                </p>
+                <div
+                  v-if="item.sources?.length"
+                  class="wr-ai-sources"
+                >
+                  <button
+                    v-for="(src, sIdx) in item.sources.slice(0, 3)"
+                    :key="sIdx"
+                    type="button"
+                    class="wr-src-pill ai-src-btn"
+                    :disabled="!src.document_id"
+                    @click="src.document_id && $emit('open', src.document_id)"
+                  >
+                    {{ srcLabel(src) }}
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
         </section>
       </div>
-    </div>
 
-    <p
-      v-if="briefing?.status === 'ready'"
-      class="sub ai-foot"
-    >
-      AI 综合提炼每条均已校验原文出处，临床决策请结合床旁查体与原始记录核实。
-    </p>
+      <details
+        v-if="hasSecondaryDetails"
+        class="mq-soft wr-ai-more"
+        :open="secondaryOpen"
+        @toggle="onToggleSecondary"
+      >
+        <summary class="wr-ai-more__summary">
+          <span class="wr-ai-more__counts">
+            <span>更多临床拆解</span>
+            <span v-if="briefing.clinical_changes?.length">病情变化 {{ briefing.clinical_changes.length }}</span>
+            <span v-if="briefing.plan_followup?.length">计划落实 {{ briefing.plan_followup.length }}</span>
+            <span v-if="briefing.unresolved_issues?.length">待核对 {{ briefing.unresolved_issues.length }}</span>
+            <span
+              v-if="unverifiedPlanCount > 0"
+              class="mq-status mq-status--warning"
+            >{{ unverifiedPlanCount }} 项待核实执行</span>
+          </span>
+          <span class="wr-ai-more__toggle">{{ secondaryOpen ? '收起' : '展开' }}</span>
+        </summary>
+        <div class="wr-ai-more__grid">
+          <section
+            v-if="briefing.clinical_changes?.length"
+            aria-label="核心病情变化"
+            class="wr-ai-more__col"
+          >
+            <h4>核心病情变化</h4>
+            <article
+              v-for="(item, idx) in briefing.clinical_changes"
+              :key="idx"
+              class="wr-ai-more__item"
+            >
+              <div>{{ item.summary }}</div>
+              <div
+                v-if="item.sources?.length"
+                class="wr-ai-sources"
+              >
+                <button
+                  v-for="(src, sIdx) in item.sources.slice(0, 3)"
+                  :key="sIdx"
+                  type="button"
+                  class="wr-src-pill ai-src-btn"
+                  :disabled="!src.document_id"
+                  @click="src.document_id && $emit('open', src.document_id)"
+                >
+                  {{ srcLabel(src) }}
+                </button>
+              </div>
+            </article>
+          </section>
+
+          <section
+            v-if="briefing.plan_followup?.length"
+            aria-label="上次计划落实"
+            class="wr-ai-more__col"
+          >
+            <h4>上次计划与会诊落实</h4>
+            <article
+              v-for="(item, idx) in briefing.plan_followup"
+              :key="idx"
+              class="wr-ai-more__item"
+            >
+              <div class="wr-ai-row__head">
+                <strong>{{ item.plan }}</strong>
+                <span
+                  class="mq-status"
+                  :class="planStatusClass(item.status)"
+                >{{ item.status }}</span>
+              </div>
+              <p v-if="item.detail">
+                {{ item.detail }}
+              </p>
+              <div
+                v-if="item.sources?.length"
+                class="wr-ai-sources"
+              >
+                <button
+                  v-for="(src, sIdx) in item.sources.slice(0, 3)"
+                  :key="sIdx"
+                  type="button"
+                  class="wr-src-pill ai-src-btn"
+                  :disabled="!src.document_id"
+                  @click="src.document_id && $emit('open', src.document_id)"
+                >
+                  {{ srcLabel(src) }}
+                </button>
+              </div>
+            </article>
+          </section>
+
+          <section
+            v-if="briefing.unresolved_issues?.length"
+            aria-label="待核对与未解决问题"
+            class="wr-ai-more__col"
+          >
+            <h4>未解决与待核对问题</h4>
+            <article
+              v-for="(item, idx) in briefing.unresolved_issues"
+              :key="idx"
+              class="wr-ai-more__item"
+            >
+              <div>{{ item.issue }}</div>
+              <div
+                v-if="item.sources?.length"
+                class="wr-ai-sources"
+              >
+                <button
+                  v-for="(src, sIdx) in item.sources.slice(0, 3)"
+                  :key="sIdx"
+                  type="button"
+                  class="wr-src-pill ai-src-btn"
+                  :disabled="!src.document_id"
+                  @click="src.document_id && $emit('open', src.document_id)"
+                >
+                  {{ srcLabel(src) }}
+                </button>
+              </div>
+            </article>
+          </section>
+        </div>
+      </details>
+
+      <p class="wr-ai-foot">
+        每条结论均已校验原文出处，临床决策请结合床旁查体与原始记录核实。
+      </p>
+    </template>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import MqIcon from '@/components/icons/MqIcon.vue'
 import type { AiBriefingMode, RoundAiBriefing, RoundSource } from '@/services/ward-round-service'
 
 const props = withDefaults(
@@ -268,6 +337,8 @@ const emit = defineEmits<{
   'change-mode': [mode: AiBriefingMode]
 }>()
 
+const secondaryOpen = ref(false)
+
 const modeOptions: { value: AiBriefingMode; label: string; hint: string }[] = [
   { value: 'auto', label: '智能', hint: '重症、危急或多源复杂病例自动开启深度思考，其余走快速模式' },
   { value: 'deep', label: '深度', hint: '开启深度思考，临床综合推理更细致（约 20 秒）' },
@@ -279,13 +350,30 @@ function onSelectMode(mode: AiBriefingMode) {
   emit('change-mode', mode)
 }
 
+function onToggleSecondary(event: Event) {
+  secondaryOpen.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
+}
+
+const hasSecondaryDetails = computed(() => {
+  const b = props.briefing
+  if (!b) return false
+  return Boolean(
+    b.clinical_changes?.length || b.plan_followup?.length || b.unresolved_issues?.length,
+  )
+})
+
+const unverifiedPlanCount = computed(() => {
+  const plans = props.briefing?.plan_followup ?? []
+  return plans.filter((p) => p.status.includes('待核实') || p.status.includes('未见')).length
+})
+
 const modeBadge = computed(() => {
   const b = props.briefing
   if (!b || b.status !== 'ready' || !b.thinking_mode) return ''
   if (b.thinking_mode === 'deep') {
     return b.thinking_reason ? `深度思考 · ${b.thinking_reason}` : '深度思考'
   }
-  return b.fallback_from_deep ? '快速模式（深度超时回退）' : '快速模式'
+  return b.fallback_from_deep ? '快速模式（已回退）' : '快速模式'
 })
 
 const fallbackNotice = computed(() => {
@@ -311,130 +399,10 @@ function srcLabel(src: RoundSource): string {
 }
 
 function planStatusClass(status: string): string {
-  if (status === '已见落实线索') return 'ai-status--ok'
-  if (status === '仅见开立医嘱，待核实执行') return 'ai-status--warn'
+  if (status === '已见落实线索') return 'mq-status--success'
+  if (status === '仅见开立医嘱，待核实执行' || status === '未见落实记录') return 'mq-status--warning'
   return ''
 }
 </script>
 
-<style scoped>
-.ai-briefing {
-  margin-top: 14px;
-  padding: 14px 16px;
-  border: 1px solid var(--mq-border);
-  border-radius: var(--mq-radius-control);
-  background: var(--mq-bg-subtle, var(--mq-bg-muted));
-}
-.ai-header,
-.ai-title-row,
-.ai-actions,
-.ai-item-head,
-.ai-sources {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.ai-header {
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-h3,
-h4,
-p {
-  margin: 0;
-}
-h3 {
-  font-size: 16px;
-}
-h4 {
-  font-size: 14px;
-  color: var(--mq-brand-700);
-  margin-bottom: 6px;
-}
-.ai-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-}
-.ai-block + .ai-block {
-  margin-top: 12px;
-}
-.ai-item {
-  padding: 8px 10px;
-  border-radius: var(--mq-radius-control);
-  background: var(--mq-surface, #fff);
-  border: 1px solid var(--mq-border);
-}
-.ai-item + .ai-item {
-  margin-top: 8px;
-}
-.ai-item--critical {
-  border-color: var(--mq-danger-text);
-}
-.ai-item p {
-  margin-top: 4px;
-  font-size: 13px;
-}
-.ai-sources {
-  margin-top: 6px;
-  gap: 6px;
-}
-.ai-src-btn {
-  padding: 2px 8px;
-  font-size: 12px;
-  border: 1px solid var(--mq-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--mq-brand-700);
-  cursor: pointer;
-}
-.ai-src-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.ai-critical-tag {
-  color: var(--mq-danger-text);
-  background: var(--mq-danger-bg);
-}
-.ai-status--warn {
-  color: var(--mq-warning-text);
-  background: var(--mq-warning-bg);
-}
-.ai-mode--deep {
-  color: var(--mq-brand-700);
-}
-.ai-mode-group {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border: 1px solid var(--mq-border);
-  border-radius: var(--mq-radius-control);
-  background: var(--mq-surface, #fff);
-}
-.ai-mode-btn {
-  padding: 2px 8px;
-  font-size: 12px;
-  border: none;
-  border-radius: calc(var(--mq-radius-control) - 2px);
-  background: transparent;
-  color: var(--mq-text-secondary);
-  cursor: pointer;
-}
-.ai-mode-btn.is-active {
-  background: var(--mq-brand-700);
-  color: #fff;
-  font-weight: 600;
-}
-.ai-foot,
-.ai-fallback {
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--mq-text-secondary);
-}
-@media (max-width: 900px) {
-  .ai-grid {
-    grid-template-columns: 1fr;
-  }
-}
-</style>
+<style scoped src="../styles/ward-round.css"></style>
