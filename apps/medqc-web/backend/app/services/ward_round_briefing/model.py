@@ -340,8 +340,19 @@ def lab_panel_key(metric: str) -> str:
     return "cbc" if metric in CBC_METRIC_RANK else ""
 
 
+_CONSUMABLE_ORDER_TYPES = frozenset(
+    {"材料", "耗材", "卫材", "卫生材料", "医用材料", "费用", "收费", "自定义价格", "床位费", "材料费", "杂费"}
+)
+_CLINICAL_FEE_GUARD = re.compile(
+    r"手术|麻醉|抢救|输血|透析|血透|穿刺|置管|插管|切开|引流|活检|病理|培养|内镜|造影|呼吸机|吸氧|监护|除颤|化疗|放疗"
+)
+_GENERIC_PURE_FEE = re.compile(
+    r"(?:租借费|接送|留陪人|陪人|担架接送|冷暖费|管理费|消毒费|洗涤费|空调|取暖|暖气)|"
+    r"^[\u4e00-\u9fff0-9A-Za-z（）()\-]+费(?:[（(][^）)]{1,16}[）)])?$"
+)
 _CONSUMABLE_ORDER = re.compile(
-    r"收费|加收|床位费|空调费|降温费|材料费|护理费|无费用|一次性使用|"
+    r"收费|加收|床位费|空调(?:降温)?费|降温费|取暖费|暖气费|材料费|护理费|诊查费|诊疗费|挂号费|病历费|伙食费|膳食费|"
+    r"陪护费|陪伴.{0,8}床|无费用|(?:单|双|三|四|五|六|多)人间(?:及以上)?|一次性使用|"
     r"采血器|采血管|真空采血|注射器|输液器|留置针|敷贴|棉签|纱布|引流袋|尿袋|电极片|吸氧管|雾化器|针头|耗材"
 )
 _PRE_TRANSFUSION_TEST = re.compile(
@@ -357,13 +368,18 @@ _BLOOD_PRODUCT = re.compile(
 )
 
 
-def classify_order_category(text: str) -> OrderCategory:
-    """医嘱入口统一分类：按动作、血型/Rh修饰词与血制品识别备血，实际输注保持为 clinical。"""
+def classify_order_category(text: str, order_type: str = "") -> OrderCategory:
+    """医嘱入口统一分类：优先使用结构化医嘱大类（材料/耗材/费用/自定义价格）过滤，再按词表与通用费用结构兜底。"""
     clean = str(text or "").strip()
+    otype = str(order_type or "").strip()
+    if otype and otype in _CONSUMABLE_ORDER_TYPES:
+        return "consumable"
     if not clean:
         return "routine_care"
     head = clean.split(" · ", 1)[0].strip()
     if _CONSUMABLE_ORDER.search(head):
+        return "consumable"
+    if _GENERIC_PURE_FEE.search(head) and not _CLINICAL_FEE_GUARD.search(head):
         return "consumable"
     if _PRE_TRANSFUSION_TEST.search(head):
         return "blood_prep"

@@ -453,3 +453,103 @@ def test_supplement_and_repair_use_real_privacy_boundary(setup, monkeypatch):
     monkeypatch.setattr(pipeline, "call_json", call_json)
     result = run(setup)
     assert set(result["model_info_json"]["stages"]) == {"draft", "supplement", "repair"}
+
+
+def test_p1_embedded_date_consult_aggregation_dx_dedupe_and_rule_punctuation():
+    """回归 P1-1：嵌入检验日期、会诊聚合防拆篇/防漏/修日期/去医师名、诊断去重与拼接标点。"""
+    from datetime import date as dt_date
+    from app.services.mdt_material.draft import assemble
+    from app.services.mdt_material.extraction import _resolve_fact_date
+
+    # 1. 嵌入检验日期优先于文书提交日期，同句前文日期可传递至同句拆分检验段
+    content = "2026-05-31 全血乳酸测定:Lac 11.70mmol/L,血气分析(ICU专用):pH 7.20。"
+    q1 = "2026-05-31 全血乳酸测定:Lac 11.70mmol/L"
+    q2 = "血气分析(ICU专用):pH 7.20"
+    assert _resolve_fact_date(dt_date(2026, 6, 1), content, 0, q1, "检验", dt_date(2026, 5, 31)) == "2026-05-31"
+    assert (
+        _resolve_fact_date(dt_date(2026, 6, 1), content, content.index(q2), q2, "检验", dt_date(2026, 5, 31))
+        == "2026-05-31"
+    )
+    # 未来日期不得覆盖文书日期
+    assert (
+        _resolve_fact_date(dt_date(2026, 6, 1), "2026-06-05 复查", 0, "2026-06-05 复查", "检验", dt_date(2026, 5, 31))
+        == "2026-06-01"
+    )
+
+    # 2. 诊断去重 + 会诊按 document_id 聚合防漏 + 修正日期漂移 + 剥离医师姓名 + 拼接标点去“。，”
+    facts = [
+        {"fact_id": "F001", "document_id": "D1", "date": "2026-05-31", "category": "诊断", "quote": "右侧肱骨外科颈骨折"},
+        {"fact_id": "F002", "document_id": "D2", "date": "2026-06-01", "category": "诊断", "quote": "右侧肱骨外科颈骨折"},
+        {"fact_id": "F003", "document_id": "C_ORTHO", "date": "2026-05-31", "category": "会诊意见", "quote": "骨科会诊：暂保守治疗"},
+        {"fact_id": "F004", "document_id": "C_ORTHO", "date": "2026-05-31", "category": "会诊意见", "quote": "予以悬吊固定"},
+        {"fact_id": "F005", "document_id": "C_TCM", "date": "2026-06-01", "category": "会诊意见", "quote": "中医会诊：王某副主任医师指示予以中药汤剂"},
+        {"fact_id": "F006", "document_id": "C_NEURO", "date": "2026-06-02", "category": "会诊意见", "quote": "神经内科会诊：加用多巴丝肼片"},
+    ]
+    raw = {
+        "title": {"text": "高龄多发骨折病例", "fact_ids": ["F001"]},
+        "summary": [{"text": "病情概要", "fact_ids": ["F001"]}],
+        "course": [{"date": "2026-05-31", "event": "入院。", "result": "生命体征平稳", "fact_ids": ["F001"]}],
+        "diagnoses": [
+            {"text": "右侧肱骨外科颈骨折", "fact_ids": ["F001"]},
+            {"text": "1.右侧肱骨外科颈骨折", "fact_ids": ["F002"]},
+        ],
+        "prior_consults": [
+            {"date": "2026-05-31", "dept": "骨科", "advice": "暂保守治疗", "fact_ids": ["F003"]},
+            {"date": "2026-05-31", "dept": "骨科", "advice": "予以悬吊固定", "fact_ids": ["F004"]},
+            {"date": "2026-06-02", "dept": "中医科", "advice": "王某副主任医师指示予以中药汤剂", "fact_ids": ["F005"]},
+        ],
+        "issues": [
+            {
+                "point_index": 1,
+                "conflict": {"text": "肺部病灶待查", "fact_ids": ["F001"]},
+                "evidence": [{"text": "证据1", "fact_ids": ["F001"]}],
+            }
+        ],
+        "rule_hints": [
+            {
+                "rule": "R01",
+                "applicable": True,
+                "text": "需核对出血风险与抗凝获益。",
+                "reason": "规则涉及抗凝与出血。",
+                "fact_ids": ["F001"],
+            }
+        ],
+        "data_alerts": [],
+    }
+    assembled = assemble(
+        raw,
+        {"discussion_points": [{"text": "讨论问题"}], "departments": []},
+        {"anomalies": [], "rules": [{"rule_id": "R01"}]},
+        {},
+        facts,
+    )
+    assert len(assembled["diagnoses"]) == 1
+    assert assembled["diagnoses"][0]["fact_ids"] == ["F001", "F002"]
+    assert "。，" not in assembled["rule_hints"][0]["text"]
+    assert "。，" not in assembled["course"][0]["text"]
+    # 骨科两段已聚为 1 条、中医日期纠正为 2026-06-01 且剥离“王某”、遗漏的 06-02 神经内科会诊已补齐
+    assert len(assembled["prior_consults"]) == 3
+    pcs = [c["text"] for c in assembled["prior_consults"]]
+    assert pcs[0].startswith("2026-05-31") and "骨科" in pcs[0]
+    assert pcs[1].startswith("2026-06-01") and "王某" not in pcs[1] and "副主任医师" in pcs[1]
+    assert pcs[2].startswith("2026-06-02") and "神经内科" in pcs[2]
+
+    # 3. 精确 staff_names 透传脱敏（支持复姓 4 字、少数民族及无职称写法）
+    raw2 = {
+        **raw,
+        "summary": [{"text": "经欧阳明珠副主任医师及阿依古丽查房评估后病情平稳。", "fact_ids": ["F001"]}],
+        "prior_consults": [
+            {"date": "2026-06-01", "dept": "中医科", "advice": "请阿依古丽会诊，欧阳明珠指示予中药调理", "fact_ids": ["F005"]},
+        ],
+    }
+    assembled2 = assemble(
+        raw2,
+        {"discussion_points": [{"text": "讨论问题"}], "departments": []},
+        {"anomalies": [], "rules": [{"rule_id": "R01"}]},
+        {},
+        facts,
+        staff_names=("欧阳明珠", "阿依古丽"),
+    )
+    assert "欧阳明珠" not in assembled2["summary"][0]["text"] and "副主任医师" in assembled2["summary"][0]["text"]
+    assert "阿依古丽" not in assembled2["summary"][0]["text"]
+    assert "欧阳明珠" not in assembled2["prior_consults"][0]["text"] and "阿依古丽" not in assembled2["prior_consults"][0]["text"]

@@ -1512,3 +1512,66 @@ def test_round4_advice_event_transfer_and_latest_lab_contracts(case):
     ]
     compacted = qwen._compact_long_records(rows, 30)
     assert any(r["day"] == 30 and "9.0 H" in r["text"] for r in compacted)
+
+
+def test_p1_discharge_anemia_hb_consistency_and_transfer_mr_surgery_events(case):
+    """回归 P1-2：贫血分级与 Hb 数值一致性核验 + 转科 submit_time 放行 + mr_surgery 有创/无创区分。"""
+    from app.services.discharge_record_gen.draft import _check_anemia_hb_consistency, prepare
+
+    # 1. 贫血程度与实测 Hb 矛盾检测
+    bad = _check_anemia_hb_consistency({
+        "entry": "入院见中度贫血（Hb 109g/L）。",
+        "course": "第8天复查提示重度贫血（Hb 81g/L）。",
+        "condition": "出院前复查轻度贫血（Hb 83g/L）。",
+    })
+    assert len(bad) == 3
+    ok = _check_anemia_hb_consistency({
+        "entry": "入院见轻度贫血（Hb 109g/L）。",
+        "course": "第8天复查提示中度贫血（Hb 81g/L）。",
+        "condition": "出院前复查中度贫血（Hb 83g/L）。",
+    })
+    assert ok == []
+
+    # 2. 住院区间内转科 submit_time 放行 + mr_surgery 有创操作入事件卡、无创呼吸机仅作参考材料
+    case.documents.extend([
+        dict(
+            doc("transfer_out_record", 4, "因病情需要转出至呼吸科继续治疗。"),
+            record_time_source="source_submit_time",
+        ),
+        dict(
+            doc("mr_surgery", 5, "实施经外周静脉穿刺中心静脉置管术。"),
+            title="手术/操作：经外周静脉穿刺中心静脉置管术",
+        ),
+        dict(
+            doc("mr_surgery", 4, "实施无创呼吸机辅助通气(双水平气道正压[BiPAP])。"),
+            title="手术/操作：无创呼吸机辅助通气",
+        ),
+    ])
+    draft = prepare(case)
+    events = [(f["event"], f["document_type"]) for f in draft.facts if f.get("event")]
+    assert ("转出", "transfer_out_record") in events
+    assert ("手术", "mr_surgery") in events
+    # BiPAP 无创通气不强行标为必录手术事件
+    assert sum(1 for ev, dt in events if dt == "mr_surgery") == 1
+
+    # 3. 入院情况 D1 专用材料隔离 + 动态 D1 vs D2+ 未来信息倒灌检测
+    from app.services.discharge_record_gen.draft import _check_entry_future_leak
+    from app.services.discharge_record_gen.qwen import build_flash_c_payload
+
+    payload = build_flash_c_payload(
+        case, draft, identities=(), patient_names=("模拟对象",), staff_names=()
+    )
+    assert "入院情况专用材料" in payload and payload["入院情况专用材料"] == payload["病历材料"]["D1"]
+    leaks = _check_entry_future_leak(
+        "患者因发热2天入院，骶尾部可见Ⅰ期压力性损伤，合并肺栓塞。",
+        "主诉：发热2天。入院查体：神志清楚，双肺呼吸音粗。",
+        [(5, "住院第5天复查CT提示肺栓塞。"), (20, "第20天查体见骶尾部1期压力性损伤。")],
+    )
+    assert any("压力性损伤" in msg and "第20天" in msg for msg in leaks)
+    assert any("肺栓塞" in msg and "第5天" in msg for msg in leaks)
+    # D1 已有的主诉/体征不得误报
+    assert _check_entry_future_leak(
+        "患者因发热2天入院，查体神志清楚，双肺呼吸音粗。",
+        "主诉：发热2天。入院查体：神志清楚，双肺呼吸音粗。",
+        [(20, "第20天查体见骶尾部1期压力性损伤。")],
+    ) == []

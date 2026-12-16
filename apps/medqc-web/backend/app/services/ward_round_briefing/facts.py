@@ -26,6 +26,21 @@ from .sources import COURSES, LABELS, ORDERS, REPORTS, Event, Row, first, parse_
 
 _ABNORMAL = ABNORMAL_FLAGS
 _POSITIVE = re.compile(r"(?<![未非无])阳性|(?<![未无不])(?:检出|查见|发现)|^\+{1,4}$")
+_MICRO_CULTURE_RE = re.compile(r"培养|药敏|病原|微生物|抗酸|结核|真菌|涂片|NGS", re.I)
+_MICRO_NEGATIVE_RE = re.compile(
+    r"无细菌生长|未见细菌|未检出|无菌生长|阴性|未见明显|正常菌群|未生长|无真菌|未见真菌|未培养出|^[-−]+$"
+)
+_NUMERIC_ONLY_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_DELAYED_REPORT_LOOKBACK = timedelta(hours=24)
+
+
+def _is_positive_micro_report(item: str, value: str, subject: str = "") -> bool:
+    """识别直接回报致病菌名（无 H/L 标记且无“阳性”字样）的微生物培养/病原学阳性报告。"""
+    if not value or _NUMERIC_ONLY_RE.fullmatch(value.strip()):
+        return False
+    if not (_MICRO_CULTURE_RE.search(item) or _MICRO_CULTURE_RE.search(subject)):
+        return False
+    return not _MICRO_NEGATIVE_RE.search(value.strip())
 
 
 def source(event: Event, role: str = "current") -> SourceRef:
@@ -97,11 +112,21 @@ def _lab_fact(
     test_id = first(row, "test_id")
     master = masters.get(test_id, {})
     sample = first(row, "specimen") or first(master, "specimen")
+    subject = first(master, "labtest_subject")
     metric = canonical_lab_metric(first(row, "item_code"), item, specimen=sample)
     key = (metric, sample, unit)
     flag = first(row, "abnormal_indicator")
     is_abnormal = flag.upper() in ABNORMAL_FLAGS
-    is_notable = item in ("备注", "报告备注", "检验备注") or bool(note) or bool(_POSITIVE.search(value))
+    is_micro_pos = _is_positive_micro_report(item, value, subject)
+    is_notable = (
+        item in ("备注", "报告备注", "检验备注")
+        or bool(note)
+        or bool(_POSITIVE.search(value))
+        or is_micro_pos
+    )
+    display_item = item
+    if is_micro_pos and sample and sample not in item:
+        display_item = f"{sample}·{item.rstrip(':：')}"
     batch_id = f"test:{test_id}" if test_id else f"time:{event.table}:{stamp(event.time)}"
 
     # 判断数值与同指标/同标本/同单位的前值可比性
@@ -142,7 +167,7 @@ def _lab_fact(
         sources=tuple(sources_list),
         metric=metric,
         panel_key=lab_panel_key(metric),
-        display_name=item,
+        display_name=display_item,
         value_raw=value,
         value_num=current_num,
         unit=unit,
@@ -214,9 +239,21 @@ def changes(
     for event in events:
         row, table = event.row, event.table
         in_window = not (event.time < start or (anchor and event.time == start))
+        recent_pre_window = (not in_window) and (start - _DELAYED_REPORT_LOOKBACK <= event.time <= start)
         if table == REPORTS[0]:
             fact = _lab_fact(event, history, masters, latest, facts, in_window)
             if not in_window:
+                # 微生物培养/病原学阳性报告属典型延迟回报，若在查房窗口起点前 24h 内刚回报且严守 end 截点，补入 facts 避免漏报。
+                if fact is not None and recent_pre_window:
+                    master = masters.get(first(row, "test_id"), {})
+                    if _is_positive_micro_report(
+                        first(row, "item_name", "item_abbreviation", "item_code"),
+                        fact.value_raw,
+                        first(master, "labtest_subject"),
+                    ):
+                        if end is None or validate_source_times(fact, end, replay=replay):
+                            facts.append(fact)
+                        continue
                 if event.time < start <= event.visible:
                     late += 1
                 continue
@@ -225,7 +262,8 @@ def changes(
                     facts.append(fact)
             continue
 
-        if not in_window:
+        # 病理报告同属延迟回报关键结果，窗口起点前 24h 内回报亦纳入复核。
+        if not in_window and not (table == "pathology_exam_report" and recent_pre_window):
             if event.time < start <= event.visible:
                 late += 1
             continue
@@ -242,7 +280,11 @@ def changes(
             if not display_name:
                 gaps.append(f"{LABELS[table]}部分记录缺少可展示内容")
                 continue
-            order_category = classify_order_category(display_name)
+            order_type = first(row, "order_type", "order_class", "item_class")
+            order_category = classify_order_category(display_name, order_type=order_type)
+            # 纯计费/床位/空调/诊查费及结构化材料/耗材非药品医嘱直接过滤，避免污染左侧原始事实明细。
+            if table == "inpat_nondrug_order" and order_category == "consumable":
+                continue
             local_text = " · ".join(filter(None, (display_name, order_status)))
         elif table in REPORTS:
             display_name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name")

@@ -3,10 +3,195 @@
 from __future__ import annotations
 
 from datetime import date
+import re
 
 from .extraction import checklist_department
 from .length import COUNTS, blocks
 from .validation import _NO_RECORD, clean_text, structured_evidence
+
+_LEADING_INDEX_OR_DX = re.compile(
+    r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|待排|拟|临床)?诊断[:：]?|"
+    r"(?:已确诊|确诊|拟诊|疑诊|待排|考虑)[:：]?|[（(]?\d+[）).、．]\s*)+"
+)
+_DOCTOR_TITLE = r"(?:副主任|主任|主治|住院|经治|会诊|值班|管床)医师"
+_NON_NAME_PREFIX = (
+    "内科|外科|骨科|儿科|妇科|产科|眼科|皮肤|中医|急诊|重症|神经|消化|呼吸|心内|肾内|肿瘤|康复|麻醉|检验|影像|病理|超声|药学|护理|"
+    "上级|下级|本科|我科|他科|外院|本院|该院|会诊|管床|值班|经治|主管|主治|临床|专科|相关|协助|邀请|请"
+)
+_PHYSICIAN_NAME_WITH_TITLE = re.compile(
+    rf"(?<![\u4e00-\u9fffA-Za-z0-9])(?!{_NON_NAME_PREFIX})[\u4e00-\u9fff]{{2,3}}?(?<!副)(?={_DOCTOR_TITLE})"
+)
+_DATE_TOKEN = re.compile(r"20\d{2}-\d{2}-\d{2}")
+
+
+def _join_clauses(parts: list[str]) -> str:
+    """合并多个字段为流畅短句，避免前段句号紧跟逗号（如“。，”）。"""
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    joined = [p.rstrip("，,；;。.") for p in cleaned[:-1]]
+    joined = [p for p in joined if p]
+    joined.append(cleaned[-1].lstrip("，,；;。.") or cleaned[-1])
+    return "，".join(joined)
+
+
+def _scrub_physician_name(text: str, staff_names: tuple[str, ...] = ()) -> str:
+    """优先按本例已知签名/经治医师精确名单脱敏（兼容复姓/少数民族/无职称写法），再以职称正则兜底未签名提及。"""
+    cleaned = text
+    if staff_names:
+        ordered = sorted({str(n).strip() for n in staff_names if isinstance(n, str) and len(str(n).strip()) >= 2}, key=len, reverse=True)
+        for name in ordered:
+            if name not in cleaned:
+                continue
+            esc = re.escape(name)
+            # 紧跟职称时仅去姓名保留职称（如“王某副主任医师”→“副主任医师”）；否则替换为“相关医师”。
+            cleaned = re.sub(rf"{esc}(?={_DOCTOR_TITLE}|医[师生]|主任|教授|护士)", "", cleaned)
+            cleaned = re.sub(rf"({_DOCTOR_TITLE}|医[师生]|主任|教授)\s*{esc}", r"\1", cleaned)
+            cleaned = re.sub(rf"{esc}", "相关医师", cleaned)
+    return _PHYSICIAN_NAME_WITH_TITLE.sub("", cleaned)
+
+
+def _diagnosis_norm(text: str) -> str:
+    compact = "".join(text.split())
+    compact = _LEADING_INDEX_OR_DX.sub("", compact)
+    compact = compact.strip("。.;；，,、:：（）()\"' ")
+    return compact.lower()
+
+
+def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
+    """合并模型重复输出的相同诊断，再补充未覆盖的已抽取诊断，避免同一诊断反复出现。"""
+    deduped: list[dict] = []
+    norm_to_idx: dict[str, int] = {}
+    for entry in items:
+        norm = _diagnosis_norm(entry["text"])
+        if norm and norm in norm_to_idx:
+            target = deduped[norm_to_idx[norm]]
+            target["fact_ids"] = list(dict.fromkeys([*target["fact_ids"], *entry["fact_ids"]]))
+            continue
+        if norm:
+            norm_to_idx[norm] = len(deduped)
+        deduped.append(entry)
+
+    diagnosed = {ref for entry in deduped for ref in entry["fact_ids"]}
+    existing_norms = [n for n in norm_to_idx if len(n) >= 2]
+    for fact in facts:
+        if fact.get("category") != "诊断" or fact["fact_id"] in diagnosed:
+            continue
+        f_norm = _diagnosis_norm(fact["quote"])
+        if f_norm and (
+            f_norm in norm_to_idx
+            or (len(f_norm) >= 4 and any(f_norm in ex for ex in existing_norms))
+        ):
+            diagnosed.add(fact["fact_id"])
+            continue
+        entry = sentence(
+            {"text": fact["quote"], "fact_ids": [fact["fact_id"]]},
+            f"dx-{len(deduped) + 1}",
+        )
+        if f_norm:
+            norm_to_idx[f_norm] = len(deduped)
+            existing_norms.append(f_norm)
+        diagnosed.add(fact["fact_id"])
+        deduped.append(entry)
+
+    for i, entry in enumerate(deduped, 1):
+        entry["block_id"] = f"b-dx-{i}"
+    return deduped
+
+
+def _reconcile_prior_consults(
+    items: list[dict],
+    facts: list[dict],
+    *,
+    staff_names: tuple[str, ...] = (),
+) -> list[dict]:
+    """按会诊文书聚合去重、修正日期漂移、剥离医师姓名并补齐遗漏的截止前会诊。"""
+    fact_by_id = {f["fact_id"]: f for f in facts if isinstance(f, dict) and f.get("fact_id")}
+    consult_facts_by_doc: dict[str, list[dict]] = {}
+    for fact in facts:
+        if fact.get("category") == "会诊意见" and fact.get("document_id"):
+            consult_facts_by_doc.setdefault(fact["document_id"], []).append(fact)
+
+    aggregated: list[dict] = []
+    doc_to_idx: dict[str, int] = {}
+
+    for entry in items:
+        entry = {**entry, "text": _scrub_physician_name(entry["text"], staff_names)}
+        ref_facts = [fact_by_id[fid] for fid in entry["fact_ids"] if fid in fact_by_id]
+        # 若所引全部事实来自同一天，修正模型写偏的句首日期。
+        ref_dates = list(dict.fromkeys(str(f.get("date") or "") for f in ref_facts if f.get("date")))
+        if len(ref_dates) == 1:
+            m = _DATE_TOKEN.match(entry["text"])
+            if m and m.group(0) != ref_dates[0]:
+                entry["text"] = ref_dates[0] + entry["text"][m.end() :]
+        ref_docs = list(dict.fromkeys(f.get("document_id") for f in ref_facts if f.get("document_id")))
+        doc_key = ref_docs[0] if len(ref_docs) == 1 else None
+        if doc_key and doc_key in doc_to_idx:
+            target = aggregated[doc_to_idx[doc_key]]
+            target["fact_ids"] = list(dict.fromkeys([*target["fact_ids"], *entry["fact_ids"]]))
+            # 若已有条目不包含新条目的关键短句且合并后不过长，则平滑合并，否则仅合并引用不重复占行。
+            new_body = _DATE_TOKEN.sub("", entry["text"]).lstrip("，,：: ")
+            if new_body and new_body not in target["text"] and len(target["text"]) + len(new_body) <= 130:
+                target["text"] = _join_clauses([target["text"], new_body])
+            continue
+        if doc_key:
+            doc_to_idx[doc_key] = len(aggregated)
+        aggregated.append(entry)
+
+    covered_docs = set(doc_to_idx)
+    for entry in aggregated:
+        for fid in entry["fact_ids"]:
+            f = fact_by_id.get(fid)
+            if f and f.get("document_id"):
+                covered_docs.add(f["document_id"])
+
+    # 补齐完全遗漏的会诊文书（如模型把某份会诊拆多条挤占名额后漏掉神经内科会诊）。
+    for doc_id, doc_facts in consult_facts_by_doc.items():
+        if doc_id in covered_docs:
+            continue
+        doc_date = next((str(f.get("date") or "") for f in doc_facts if f.get("date")), "")
+        parts: list[str] = []
+        used_ids: list[str] = []
+        for f in doc_facts:
+            q = _scrub_physician_name(clean(f.get("quote")), staff_names)
+            if not q or q in parts:
+                continue
+            if parts and sum(len(p) for p in parts) + len(q) > 95:
+                break
+            parts.append(q)
+            used_ids.append(f["fact_id"])
+        if not parts:
+            continue
+        body = _join_clauses(parts)
+        text = f"{doc_date}，{body}" if doc_date and not body.startswith(doc_date) else body
+        aggregated.append(
+            {
+                "block_id": f"b-pc-{len(aggregated) + 1}",
+                "text": text,
+                "inferred": False,
+                "fact_ids": used_ids,
+            }
+        )
+
+    def _sort_key(item: dict) -> tuple[str, int]:
+        m = _DATE_TOKEN.search(item["text"])
+        if m:
+            return (m.group(0), 0)
+        for fid in item["fact_ids"]:
+            f = fact_by_id.get(fid)
+            if f and f.get("date"):
+                return (str(f["date"]), 0)
+        return ("9999-99-99", 1)
+
+    aggregated.sort(key=_sort_key)
+    limit = COUNTS.get("prior_consults")
+    if limit:
+        aggregated = aggregated[:limit]
+    for i, entry in enumerate(aggregated, 1):
+        entry["block_id"] = f"b-pc-{i}"
+    return aggregated
 
 # 不允许模型自由写入证据编号、校验状态、导出权限等系统字段。
 _SECTIONS = {
@@ -54,7 +239,7 @@ def sentence(row, key, fields=("text",)) -> dict:
         clean(row.get(name)) for name in fields if name not in ("date", "status", "dept", "implemented")
     ):
         fields = ("text",)
-    text = "，".join(filter(None, (clean(row.get(name)) for name in fields)))
+    text = _join_clauses([clean(row.get(name)) for name in fields])
     if not text:
         raise DraftError("empty_block")
     refs = row.get("fact_ids", [])
@@ -164,7 +349,14 @@ def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus
 
 
 def assemble(
-    raw: dict, inputs: dict, nominations: dict, checklist: dict, facts: list[dict], *, focus_matches=None
+    raw: dict,
+    inputs: dict,
+    nominations: dict,
+    checklist: dict,
+    facts: list[dict],
+    *,
+    focus_matches=None,
+    staff_names: tuple[str, ...] = (),
 ) -> dict:
     if not isinstance(raw, dict) or not raw:
         raise DraftError("empty_draft")
@@ -177,19 +369,16 @@ def assemble(
             row.get("date") and isinstance(row.get("date"), str) for row in source
         ):
             source = sorted(source, key=lambda row: row["date"])
+        # prior_consults 先完整收集再按文书聚合去重与截断，避免同一份会诊拆多条提前挤掉其他会诊。
+        slice_limit = None if section == "prior_consults" else COUNTS.get(section)
         result[section] = [
-            sentence(item, f"{prefix}-{i}", fields) for i, item in enumerate(source[: COUNTS.get(section)], 1)
+            sentence(item, f"{prefix}-{i}", fields) for i, item in enumerate(source[:slice_limit], 1)
         ]
-    # 不让成稿遗漏已经抽取的诊断。只沿用可核对的原句，不能推定为确诊。
-    diagnosed = {ref for entry in result["diagnoses"] for ref in entry["fact_ids"]}
-    for fact in facts:
-        if fact.get("category") == "诊断" and fact["fact_id"] not in diagnosed:
-            result["diagnoses"].append(
-                sentence(
-                    {"text": fact["quote"], "fact_ids": [fact["fact_id"]]},
-                    f"dx-{len(result['diagnoses']) + 1}",
-                )
-            )
+    # 不让成稿遗漏已经抽取的诊断，同时合并重复诊断避免冗余审阅。
+    result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
+    result["prior_consults"] = _reconcile_prior_consults(
+        result["prior_consults"], facts, staff_names=staff_names
+    )
     if not result["treatment"]:
         result["treatment"] = [
             sentence({"text": f["quote"], "fact_ids": [f["fact_id"]]}, f"tx-{i}")
@@ -201,6 +390,10 @@ def assemble(
     result["rule_hints"] = _responses(raw, nominations["rules"], "rule_hints", "rule", "applicable")
     result["dept_focus"] = [{"dept": d, "items": []} for d in dict.fromkeys(inputs["departments"])]
     add_focus(result, raw, checklist, focus_matches=focus_matches)
+    if staff_names:
+        for sec, blk in blocks(result):
+            if sec != "diagnoses":
+                blk["text"] = _scrub_physician_name(blk["text"], staff_names)
     return result
 
 

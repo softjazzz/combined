@@ -44,7 +44,7 @@ _STATE = re.compile(
     rf"|(?P<stopped>(?:已经?)?(?:停用|停药|停服|停止{_ADMINISTRATION})|已(?:停|撤销|取消))"
 )
 _DOSE_SUFFIX = re.compile(
-    r"(?:[（(]?自?起[）)]?|\d+(?:\.\d+)?\s*(?:mg|g|ml|u|iu|μg|ug|毫克|克|毫升|片|支|粒|单位)(?:/\w+)?|"
+    r"(?:[（(]?自?起[）)]?|\d+(?:\.\d+)?\s*(?:mg|g|ml|u|iu|μg|ug|毫克|克|毫升|片|支|粒|单位)(?:/[A-Za-z0-9μµ]+)?|"
     r"(?:q\d+h|qd|bid|tid|qid|qn|prn|st)|"
     r"(?:口服|静脉滴注|静滴|静注|皮下注射|皮下|肌注|泵入|起))+$",
     re.I,
@@ -54,7 +54,11 @@ _STATE_PREFIX_CONTEXT = re.compile(
     r"落实情况[:：]?|因[^，,。；;]{1,12}|经[^，,。；;]{1,12}后?|于|起)+)$"
 )
 _STATE_AFTER_PREFIX = re.compile(r"^(?:医嘱为|医嘱|长期|规律|继续|持续|口服|静脉滴注|静滴|静注|注射|泵入)+")
-_STATE_BEFORE_TRIM = re.compile(r"^(?:经验性|原拟|予|给予|改用|改为|换用|续用|继续)+|(?:后于|后|于)$")
+_STATE_BEFORE_TRIM = re.compile(
+    r"^(?:(?:病历中?|临床|目前|当前|同期|同时|合并|伴有?|存在|提示|显示|见|经验性|原拟|予|给予|改用|改为|换用|续用|继续)+)|(?:后于|后|于)$"
+)
+_STATE_TRAILING_NOUN = re.compile(r"^(?:记录|医嘱|情况|状态|证据|提示|史)$")
+_STATE_AFTER_TRAIL = re.compile(r"(?:之间|相关|有关|合用|联用)的[\u4e00-\u9fff]{1,12}$")
 
 
 def mentions_state(text: str) -> bool:
@@ -70,12 +74,25 @@ def result_value(text: str) -> str | None:
     return {"+": "阳性", "-": "阴性"}.get(token, token)
 
 
+_ENDS_WITH_RESULT = re.compile(rf"(?:{_RESULT_WORD}|(?:(?<=[：:为])|(?<=[一-鿿])){_SYMBOL})$")
+_RESULT_LEAD_CONTEXT = re.compile(
+    r"^(?:建议|请|需|核对|复核|确认|评估|讨论|关注|结合|病历中?|同期|同时|目前|当前|现|合并|伴有?|存在|查见|可见|提示|显示|仍有|伴发|并发)+"
+)
+_RESULT_AFTER_CONJUNCTION = re.compile(r"^(?:及|和|与|并|、)")
+
+
 def state_clauses(text: str) -> Iterator[str]:
     """共用一个状态词的并列项目保留整组，不能只核对顿号后的最后一项。"""
     for group in _BOUNDARY.split(text):
         parts = group.split("、")
         if len(parts) > 1 and all(mentions_state(part) for part in parts):
             yield from parts
+        elif len(parts) > 1 and any(
+            _ENDS_WITH_RESULT.search("".join(part.split()).translate(_SIGNS)) for part in parts[:-1]
+        ):
+            for part in parts:
+                if mentions_state(part):
+                    yield part
         else:
             yield group
 
@@ -91,15 +108,22 @@ def state_pair(clause: str) -> tuple[str, str] | None:
     after = clause[match.end() :].strip("：:（）()")
     if match["result"]:
         name = re.sub(r"(?:结果|提示|显示|为|呈|[：:])+$", "", before)
+        name = _RESULT_LEAD_CONTEXT.sub("", name)
         value = result_value(match["result"])
-        return (name if not after else "", value) if value else None
+        after_ok = not after or (
+            bool(_RESULT_AFTER_CONJUNCTION.match(after)) and not mentions_state(after)
+        )
+        return (name if after_ok else "", value) if value else None
     before = _DOSE_SUFFIX.sub("", before)
     after = _DOSE_SUFFIX.sub("", after)
     after = _STATE_AFTER_PREFIX.sub("", after)
     after = _DOSE_SUFFIX.sub("", after)
     if before and after:
-        if _STATE_PREFIX_CONTEXT.fullmatch(before):
-            name = after
+        if _STATE_PREFIX_CONTEXT.fullmatch(before) or before.endswith(("与", "和", "及")):
+            name = _STATE_AFTER_TRAIL.sub("", after)
+        elif _STATE_TRAILING_NOUN.fullmatch(after):
+            trimmed = _STATE_BEFORE_TRIM.sub("", before)
+            name = trimmed or before
         else:
             name = ""
     elif before:

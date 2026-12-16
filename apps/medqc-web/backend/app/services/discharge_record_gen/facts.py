@@ -9,14 +9,20 @@ from ..patient_panorama_service import _normalize_documents
 from .sources import Material, valid
 
 EVENTS = {
-    "surgery_record": "手术", "rescue_record": "抢救", "bloodtrans_record": "输血",
+    "surgery_record": "手术", "mr_surgery": "手术", "rescue_record": "抢救", "bloodtrans_record": "输血",
     "transfer_in_record": "转入", "transfer_out_record": "转出",
     "crisis_value_record": "危急值", "pathology_exam_report": "病理",
 }
+_INVASIVE_MR_SURGERY = re.compile(
+    r"术|置管|穿刺|活检|引流|支架|造影|内镜|插管|切开|清创|缝合|止血|消融|取石|透析|PICC|CVC",
+    re.I,
+)
+_TRANSFER_DOCS = frozenset({"transfer_in_record", "transfer_out_record"})
 EVENT_PATTERNS = {
     "手术": re.compile(
         r"手术|术式|术后|术中|切除术|成形术|固定术|植入术|修补术|重建术|置换术|"
-        r"吻合术|造瘘术|取石术|引流术|清创术|活检术|穿刺术|置管术|行[^，。；\n]{1,18}术"
+        r"吻合术|造瘘术|取石术|引流术|清创术|活检术|穿刺术|置管术|中心静脉置管|PICC|行[^，。；\n]{1,18}术",
+        re.I,
     ),
     "抢救": re.compile(r"抢救|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助"),
     "输血": re.compile(
@@ -204,7 +210,11 @@ def collect_dated_documents(material, admitted, discharged):
         raw, kind = doc["raw"], doc["document_type"]
         when = stamp(raw.get("record_time") or raw.get("report_time") or raw.get("document_time")
                      or raw.get("event_time") or raw.get("sort_time") or raw.get("display_time"))
-        if when is None or raw.get("record_time_source") in {"fallback_display_time", "source_submit_time"}:
+        time_source = raw.get("record_time_source")
+        # 常规病程仍严禁使用 source_submit_time；转入/转出文书在源表普遍缺业务时间时，仅允许落在住院区间内的 submit_datetime。
+        if when is None or time_source == "fallback_display_time" or (
+            time_source == "source_submit_time" and kind not in _TRANSFER_DOCS
+        ):
             missing_time = True
             continue
         clock = instant(when)
@@ -214,6 +224,15 @@ def collect_dated_documents(material, admitted, discharged):
                 late_advice = True
             continue
         dated.append((clock, when, doc))
+    # 若同日已存在正式 surgery_record，避免 mr_surgery 与正式手术记录重复。
+    formal_surgery_days = {
+        clock.date() for clock, _, doc in dated if doc["document_type"] == "surgery_record"
+    }
+    if formal_surgery_days:
+        dated = [
+            item for item in dated
+            if not (item[2]["document_type"] == "mr_surgery" and item[0].date() in formal_surgery_days)
+        ]
     dated.sort(key=lambda item: item[0])
     return dated, cutoff, missing_time, late_advice
 
@@ -257,6 +276,9 @@ def collect(material, admitted, discharged, warnings, review):
         if kind in ADMISSION:
             admission_texts.append(doc["content"])
         event = EVENTS.get(kind, "")
+        # 非有创支持类首页操作（如无创呼吸机通气）进入病历材料供诊疗经过交代，但不强行归为必录“手术”事件。
+        if kind == "mr_surgery" and not _INVASIVE_MR_SURGERY.search(doc["content"]):
+            event = ""
         found_event = False
         fallback_event_quote = ""
         event_primary_re = EVENT_PATTERNS.get(event) if event else None

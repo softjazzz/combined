@@ -1,5 +1,5 @@
 """标准模板装配与审核。自检只作用于本稿，不产生质控结果。"""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -15,7 +15,7 @@ from .facts import (
     instant, normalize_offset, stamp,
 )
 from .sources import Material, valid
-from .timeline import build_document_index, evaluate_advice_admission, evaluate_event_timeline
+from .timeline import build_document_index, compute_hospital_day, evaluate_advice_admission, evaluate_event_timeline
 from .verification import admission_candidates, review_material, verify_prescriptions
 
 TITLES = {
@@ -120,6 +120,8 @@ class Draft:
     direct: dict
     facts: list
     originals: list
+    d1_corpus: str = field(default="", repr=False)
+    post_d1_docs: list = field(default_factory=list, repr=False)
 
     def assemble_fields(self, *, narrative_overrides=None, selection=None, edits=None, advice_admission=None):
         """统一装配七栏正文与本地权威字段，确保模型草稿与本地摘录共享同一诊断/带药/锁定口径。"""
@@ -214,6 +216,8 @@ class Draft:
         for item in event_timeline:
             if item["status"] in {"missing", "conflict"}:
                 errors.append(item["note"])
+        errors.extend(_check_anemia_hb_consistency(values))
+        errors.extend(_check_entry_future_leak(values.get("entry", ""), self.d1_corpus, self.post_d1_docs))
         for original in self.originals:
             compact = re.sub(r"\s", "", original)
             if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
@@ -225,6 +229,124 @@ class Draft:
         return errors
 
 
+_ANEMIA_BEFORE_HB = re.compile(
+    r"(极重度|重度|中度|轻度)贫血[^，,。；;\n]{0,12}?(?:Hb|HGB|血红蛋白)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(?:g/[lL])",
+    re.I,
+)
+_HB_BEFORE_ANEMIA = re.compile(
+    r"(?:Hb|HGB|血红蛋白)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(?:g/[lL])[^，,。；;\n]{0,12}?(极重度|重度|中度|轻度)贫血",
+    re.I,
+)
+
+
+def _expected_anemia_grade(hb: float) -> str | None:
+    if hb < 30:
+        return "极重度"
+    if hb < 60:
+        return "重度"
+    if hb < 90:
+        return "中度"
+    if hb <= 120:
+        return "轻度"
+    return None
+
+
+def _check_anemia_hb_consistency(values: dict[str, str]) -> list[str]:
+    """核查正文中贫血严重程度分级与紧邻实测血红蛋白（Hb）数值是否明显矛盾。"""
+    issues: list[str] = []
+    for key in ("entry", "course", "condition"):
+        text = str(values.get(key) or "")
+        if not text or "贫血" not in text:
+            continue
+        pairs: list[tuple[str, str]] = [
+            (m.group(1), m.group(2)) for m in _ANEMIA_BEFORE_HB.finditer(text)
+        ] + [
+            (m.group(2), m.group(1)) for m in _HB_BEFORE_ANEMIA.finditer(text)
+        ]
+        for grade, hb_raw in pairs:
+            try:
+                hb = float(hb_raw)
+            except ValueError:
+                continue
+            expected = _expected_anemia_grade(hb)
+            if expected and expected != grade:
+                issues.append(
+                    f"检测到贫血分级与血红蛋白数值不符（Hb {hb_raw}g/L 标注为{grade}贫血，按客观标准应为{expected}贫血），请核改"
+                )
+    return list(dict.fromkeys(issues))
+
+
+_LATE_FINDING_RE = re.compile(
+    r"压力性损伤|压疮|褥疮|骶尾部|尾骶部|脓毒症|败血症|感染性休克|肺栓塞|"
+    r"深静脉血栓|下肢静脉血栓|PICC|中心静脉导管|中心静脉置管|无创呼吸机|BiPAP|气管插管|气管切开|"
+    r"切口感染|切口裂开|院内感染|术后感染|急性肾损伤|消化道出血|心肺复苏|电除颤|拔管|双J管",
+    re.I,
+)
+_ENTRY_FINDING_CUE_RE = re.compile(
+    r"(?:可见|查见|出现|并发|新发|留置)([^，,。；;\n]{2,12})"
+)
+_ENTRY_FINDING_STRIP_RE = re.compile(
+    r"^(?:双侧|左侧|右侧|局部|明显|散在|少量|中量|大量|[ⅠⅡⅢⅣ1234一二三四]期|轻度|中度|重度)+"
+)
+_ENTRY_ALIAS_EQUIV: tuple[tuple[str, ...], ...] = (
+    ("压力性损伤", "压疮", "褥疮"),
+    ("骶尾部", "尾骶部", "骶尾"),
+    ("PICC", "中心静脉导管", "中心静脉置管"),
+    ("无创呼吸机", "BiPAP", "无创通气"),
+)
+
+
+def _norm_leak_text(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def _in_corpus(term: str, norm_corpus: str) -> bool:
+    low = term.lower()
+    if low in norm_corpus:
+        return True
+    for group in _ENTRY_ALIAS_EQUIV:
+        if any(g.lower() == low for g in group):
+            if any(g.lower() in norm_corpus for g in group):
+                return True
+    return False
+
+
+def _check_entry_future_leak(
+    entry_text: str,
+    d1_corpus: str,
+    post_d1_docs: list[tuple[int, str]],
+) -> list[str]:
+    """动态 D1 vs D2+ 语料差集检测：若入院情况提及某临床发现/装置在 D1 文书全集未见却首次出现于 D2+ 病程，发出倒灌警告。"""
+    if not entry_text or not d1_corpus or not post_d1_docs:
+        return []
+    norm_d1 = _norm_leak_text(d1_corpus)
+    candidates: list[str] = []
+    for m in _LATE_FINDING_RE.finditer(entry_text):
+        candidates.append(m.group(0))
+    for m in _ENTRY_FINDING_CUE_RE.finditer(entry_text):
+        phrase = _ENTRY_FINDING_STRIP_RE.sub("", m.group(1).strip("（）() "))
+        # 仅取明确名词核心短语（排除泛称如“无异常”“正常”“良好”等）
+        if 3 <= len(phrase) <= 10 and not re.search(r"无明显|未见|正常|良好|尚可|平稳|清|软|规则", phrase):
+            candidates.append(phrase)
+
+    issues: list[str] = []
+    seen_terms: set[str] = set()
+    for term in candidates:
+        low = term.lower()
+        if low in seen_terms:
+            continue
+        seen_terms.add(low)
+        if _in_corpus(term, norm_d1):
+            continue
+        first_day = next(
+            (day for day, norm_body in post_d1_docs if _in_corpus(term, norm_body)),
+            None,
+        )
+        if first_day is not None:
+            issues.append(
+                f"入院情况提及「{term}」，但入院当日（D1）文书未见记载、首次出现于住院第{first_day}天病程，疑似后期信息倒灌，请核删或移至诊疗经过/出院情况"
+            )
+    return list(dict.fromkeys(issues))
 def prepare(material: Material) -> Draft:
     reg, page = material.registration, material.frontpage
     diagnoses = [r for r in material.diagnoses if valid(r)]
@@ -287,7 +409,22 @@ def prepare(material: Material) -> Draft:
                      for r in diagnoses),
         warnings=list(dict.fromkeys(warnings)), blockers=list(dict.fromkeys(blockers)), notice=NOTICE,
     )
-    draft = Draft(meta, direct, facts, originals)
+    d1_parts: list[str] = [*originals]
+    if direct.get("admission_dx") and direct["admission_dx"][0]:
+        d1_parts.append(str(direct["admission_dx"][0]))
+    post_d1_docs: list[tuple[int, str]] = []
+    for clock, _, doc in evidence.get("dated_docs", ()):
+        day = max(1, compute_hospital_day(clock, begin)) if begin else 1
+        kind = str(doc.get("document_type") or "")
+        body = str(doc.get("content") or "")
+        if not body:
+            continue
+        if day <= 1 or kind in {"admission_record", "first_course_record"}:
+            d1_parts.append(body)
+        else:
+            post_d1_docs.append((day, _norm_leak_text(body)))
+    post_d1_docs.sort(key=lambda pair: pair[0])
+    draft = Draft(meta, direct, facts, originals, d1_corpus="\n".join(d1_parts), post_d1_docs=post_d1_docs)
     # 绑定所有实际参与起草、自检和审核的有效在窗非目标文书、结构化列与处方/诊断来源，
     # 排除目标出院记录及作废/超窗文书，确保任意有效输入变更都会使旧版本与审核失效。
     def canonical(rows):
@@ -303,7 +440,7 @@ def prepare(material: Material) -> Draft:
         [
             material.identity,
             material.binding,
-            asdict(draft),
+            {"meta": draft.meta, "direct": draft.direct, "facts": draft.facts, "originals": draft.originals},
             effective_docs,
             canonical(valid_admission_sources),
             rx_rows,

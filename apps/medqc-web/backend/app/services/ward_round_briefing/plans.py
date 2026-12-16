@@ -219,14 +219,58 @@ def _matches_event(sentence: str, event: Event) -> bool:
     return False
 
 
+_DELAYED_PLAN_RE = re.compile(r"血培养|痰培养|尿培养|分泌物培养|细菌培养|真菌培养|微生物培养|培养|药敏|病理|病检")
+_CULTURE_ITEM_RE = re.compile(r"培养|药敏|细菌|真菌|微生物|病原")
+_DELAYED_PLAN_LOOKBACK = timedelta(hours=24)
+
+
+def _matches_delayed_report(sentence: str, event: Event, masters: dict[str, Row]) -> bool:
+    """匹配计划中等待的培养/病理报告，支持血培养↔(外周血 + 细菌培养及鉴定)跨字段识别。"""
+    if event.table == "pathology_exam_report":
+        return bool(re.search(r"病理|病检|活检", sentence))
+    if event.table != "labtest_item_report":
+        return False
+    value = first(event.row, "result")
+    if not value:
+        return False
+    item = first(event.row, "item_name", "item_abbreviation", "item_code")
+    master = masters.get(first(event.row, "test_id"), {})
+    subject = first(master, "labtest_subject")
+    specimen = first(event.row, "specimen") or first(master, "specimen")
+    if not (_CULTURE_ITEM_RE.search(item) or _CULTURE_ITEM_RE.search(subject)):
+        return False
+    if "血培养" in sentence:
+        return "血" in specimen or "血" in item
+    if "尿培养" in sentence:
+        return "尿" in specimen or "尿" in item
+    if "痰培养" in sentence:
+        return "痰" in specimen or "痰" in item
+    return "培养" in sentence or "药敏" in sentence
+
+
 def _follow_up(
     sentence: str,
     later: list[Event],
     end: datetime,
     *,
     replay: bool = False,
+    recent_reports: list[Event] | None = None,
+    masters: dict[str, Row] | None = None,
 ) -> tuple[str, list[SourceRef]]:
     matches = [e for e in later if e.table in (*ORDERS, *REPORTS) and _matches_event(sentence, e)]
+    if not matches and masters is not None and _DELAYED_PLAN_RE.search(sentence):
+        # 优先匹配查房后的延迟培养/病理报告，其次回溯查房前 24h 内刚回报的同类报告。
+        later_delayed = [e for e in later if e.table in REPORTS and _matches_delayed_report(sentence, e, masters)]
+        if later_delayed:
+            if len(later_delayed) > 1:
+                return f"已见相关培养/病理报告 {len(later_delayed)} 条，评估情况待核实", [e.source_ref("followup") for e in later_delayed[-3:]]
+            return "已见相关培养/病理报告，评估情况待核实", [later_delayed[0].source_ref("followup")]
+        if recent_reports:
+            pre_delayed = [e for e in recent_reports if e.table in REPORTS and _matches_delayed_report(sentence, e, masters)]
+            if pre_delayed:
+                if len(pre_delayed) > 1:
+                    return f"查房前24小时内已有相关培养/病理报告 {len(pre_delayed)} 条，请核对结果", [e.source_ref("followup") for e in pre_delayed[-3:]]
+                return "查房前24小时内已有相关培养/病理报告，请核对结果", [pre_delayed[0].source_ref("followup")]
     if len(matches) > 1:
         return f"同名记录 {len(matches)} 条，关联待核实", [e.source_ref("followup") for e in matches[-3:]]
     if matches:
@@ -278,6 +322,11 @@ def plans(
 
     for origin in reversed(origins):
         later = [e for e in events if origin.time < e.time < end]
+        recent_reports = [
+            e
+            for e in events
+            if e.table in REPORTS and origin.time - _DELAYED_PLAN_LOOKBACK <= e.time <= origin.time
+        ]
         sections = split_clinical_sections(origin.body)
         if origin.table == "transfer_in_record":
             body_chunks = sections["plan"] or sections["current"]
@@ -304,7 +353,14 @@ def plans(
                 merge_key = plan_merge_key(sentence, origin.time.date())
                 state, evidence_refs = _lab_receipt(
                     sentence, origin, events, masters, end, replay=replay
-                ) or _follow_up(sentence, later, end, replay=replay)
+                ) or _follow_up(
+                    sentence,
+                    later,
+                    end,
+                    replay=replay,
+                    recent_reports=recent_reports,
+                    masters=masters,
+                )
                 if modality == "conditional" and state == "暂未匹配到后续记录":
                     state = "条件性安排，请按条件核实"
                 new_sources = [origin.source_ref("current"), *evidence_refs]

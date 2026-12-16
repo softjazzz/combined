@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 
 from .fact_cache import MemoryCache, cache_key
 from .privacy import (
@@ -261,6 +262,43 @@ def _batches(segments):
         yield batch
 
 
+_EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/年](0?[1-9]|1[0-2])[-/月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
+_EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作"})
+_CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查"})
+
+
+def _parse_embedded_dates(text: str) -> list[date]:
+    found: list[date] = []
+    for m in _EMBEDDED_DATE.finditer(text):
+        try:
+            found.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            continue
+    return found
+
+
+def _resolve_fact_date(
+    doc_date: date,
+    content: str,
+    abs_start: int,
+    quote: str,
+    category: str,
+    admission_date: date,
+) -> str:
+    """病程中转述带日期的检验/检查时，优先使用正文内明写的合理日期，防止用文书提交日期导致时序倒置。"""
+    if category in _EMBEDDED_DATE_CATEGORIES:
+        earliest = admission_date - timedelta(days=365)
+        quote_dates = [d for d in _parse_embedded_dates(quote) if earliest <= d <= doc_date]
+        unique_quote_dates = list(dict.fromkeys(quote_dates))
+        if len(unique_quote_dates) == 1:
+            return unique_quote_dates[0].isoformat()
+        if not unique_quote_dates and category in _CONTEXT_DATE_CATEGORIES and abs_start > 0:
+            line_start = max((content.rfind(sep, 0, abs_start) for sep in ("\n", "。", "；", ";")), default=-1) + 1
+            prefix = content[max(line_start, abs_start - 120) : abs_start]
+            prefix_dates = [d for d in _parse_embedded_dates(prefix) if earliest <= d <= doc_date]
+            if prefix_dates:
+                return prefix_dates[-1].isoformat()
+    return doc_date.isoformat()
 def _allowance(text, tier):
     # 精读保留较多输出，轻量抽取也保留足够 JSON 输出余量避免高密度检验文书截断。
     return max(350, min(8192, len(text) * 2)) if tier == "intensive" else max(550, min(4096, len(text) * 3 // 5))
@@ -407,15 +445,24 @@ async def extract_facts(
             )
             for begin, end, category in spans:
                 quote = s.content[begin:end]
+                abs_start = s.start + begin
+                fact_date = _resolve_fact_date(
+                    doc["dt"].date(),
+                    doc["content"],
+                    abs_start,
+                    quote,
+                    category,
+                    snapshot.admission_time.date(),
+                )
                 facts.append(
                     dict(
                         fact_id=f"F{len(facts) + 1:03}",
                         document_id=doc["document_id"],
-                        date=doc["dt"].date().isoformat(),
+                        date=fact_date,
                         text=quote,
                         quote=quote,
                         category=category,
-                        start=s.start + begin,
+                        start=abs_start,
                         end=s.start + end,
                     )
                 )
