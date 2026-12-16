@@ -490,7 +490,7 @@ function undoQuestion(index: number) {
   <a-modal
     :open="open"
     wrap-class-name="mq-modal mdt-setup-modal"
-    width="min(1120px, 95vw)"
+    :width="selection ? 'min(760px, 92vw)' : 'min(1120px, 95vw)'"
     centered
     :closable="false"
     :footer="null"
@@ -1021,10 +1021,6 @@ function undoQuestion(index: number) {
           class="mq-soft mdt-clues"
           aria-live="polite"
         >
-          <div class="mdt-row">
-            <h3>病历线索</h3>
-            <small>线索取自病历</small>
-          </div>
           <p
             v-if="loading"
             role="status"
@@ -1049,38 +1045,6 @@ function undoQuestion(index: number) {
             请先选择并应用截止时间。
           </p>
           <template v-else>
-            <div>
-              <div
-                v-for="(clue, index) in prepared.clues"
-                :key="index"
-                class="mdt-clue"
-              >
-                <small>{{ clue.source }}
-                  {{ clue.available_at ? ' · ' + displayDate(clue.available_at) : '' }}</small>
-                <p>{{ clue.text }}</p>
-              </div>
-              <p v-if="!prepared.clues.length">
-                所选范围内暂无可核实线索。
-              </p>
-            </div>
-            <div
-              v-if="prepared.nominations?.anomalies?.length || prepared.nominations?.rules?.length"
-              class="mdt-block"
-            >
-              <h3>需核对的线索</h3>
-              <p
-                v-for="a in prepared.nominations?.anomalies"
-                :key="'a' + a.id"
-              >
-                异常候选 · {{ a.text }}
-              </p>
-              <p
-                v-for="r in prepared.nominations?.rules"
-                :key="'r' + r.id"
-              >
-                用药风险候选 · {{ r.text }}
-              </p>
-            </div>
             <div class="mdt-block">
               <h3>资料来源</h3>
               <div class="mdt-sources">
@@ -1130,6 +1094,44 @@ function undoQuestion(index: number) {
                 </div>
               </div>
             </section>
+            <div
+              v-if="prepared.nominations?.anomalies?.length || prepared.nominations?.rules?.length"
+              class="mdt-block"
+            >
+              <h3>需核对的线索</h3>
+              <p
+                v-for="a in prepared.nominations?.anomalies"
+                :key="'a' + a.id"
+              >
+                异常候选 · {{ a.text }}
+              </p>
+              <p
+                v-for="r in prepared.nominations?.rules"
+                :key="'r' + r.id"
+              >
+                用药风险候选 · {{ r.text }}
+              </p>
+            </div>
+            <div class="mdt-block mdt-clue-section">
+              <div class="mdt-row">
+                <h3>病历线索</h3>
+                <small>线索取自病历 · {{ prepared.clues.length }} 条</small>
+              </div>
+              <div class="mdt-clue-scroll">
+                <div
+                  v-for="(clue, index) in prepared.clues"
+                  :key="index"
+                  class="mdt-clue"
+                >
+                  <small>{{ clue.source }}
+                    {{ clue.available_at ? ' · ' + displayDate(clue.available_at) : '' }}</small>
+                  <p>{{ clue.text }}</p>
+                </div>
+                <p v-if="!prepared.clues.length">
+                  所选范围内暂无可核实线索。
+                </p>
+              </div>
+            </div>
           </template>
         </aside>
       </template>

@@ -172,6 +172,7 @@ function toggle(set: Set<string>, id: string) {
   else set.add(id)
 }
 
+const articleEl = ref<HTMLElement>()
 const targets = new Map<string, HTMLElement>()
 function target(key: string, element: Element | ComponentPublicInstance | null) {
   if (element instanceof HTMLElement) targets.set(key, element)
@@ -187,7 +188,12 @@ async function focusSection(sectionId: string, blockId?: string) {
   element?.scrollIntoView?.({ block: blockId ? 'center' : 'start' })
 }
 
-defineExpose({ focusSection })
+function getChapterElements(): HTMLElement[] {
+  if (!articleEl.value) return []
+  return Array.from(articleEl.value.querySelectorAll<HTMLElement>('.chapter[data-section]'))
+}
+
+defineExpose({ focusSection, getChapterElements })
 
 function references(block: MdtBlock) {
   return [block.alert, block.rule, ...(block.fact_ids || [])].filter((id): id is string => !!id)
@@ -207,60 +213,77 @@ function flagClass(flag?: string) {
   return ''
 }
 
-// 原始表保持逐行对应，展示报告给出的单位、范围和异常标志，不推算临床结论。
-const tables = computed(() => {
-  const { labs, exams, orders } = content.value
-  return [
-    {
-      section: '3',
-      title: '检查报告',
-      columns: ['报告时间', '项目', '检查结论'],
-      rows: exams.map((row) => ({
-        id: row.fact_id,
-        flag: '',
-        cells: [formatPaddedQcTaskDateTime(row.report_time), row.exam_name, row.conclusion],
-      })),
-    },
-    {
-      section: '3',
-      title: '检验趋势',
-      columns: ['报告时间', '项目', '结果', '单位', '异常标志', '参考范围'],
-      rows: labs.map((row) => ({
-        id: row.fact_id,
-        flag: flagClass(row.abnormal_indicator),
-        cells: [
-          formatPaddedQcTaskDateTime(row.report_time),
-          row.item_name || row.item_code,
-          row.value,
-          row.unit,
-          row.abnormal_indicator,
-          row.reference_range,
-        ],
-      })),
-    },
-    {
-      section: '5',
-      title: '在用长期医嘱',
-      columns: ['开立时间', '药品', '剂量', '单位', '途径', '频次'],
-      rows: orders.map((row) => ({
-        id: row.fact_id,
-        flag: '',
-        cells: [
-          formatPaddedQcTaskDateTime(row.prescribed_datetime),
-          row.drug_name,
-          row.dose,
-          row.unit,
-          row.route,
-          row.frequency,
-        ],
-      })),
-    },
-  ].filter((table) => table.rows.length)
-})
+function flagSymbol(flag?: string) {
+  if (['H', 'HH', '偏高'].includes(flag || '')) return '↑ '
+  if (['L', 'LL', '偏低'].includes(flag || '')) return '↓ '
+  return ''
+}
+
+function sentenceTone(block: MdtBlock, isError?: boolean) {
+  if (
+    block.review_status === 'hard_conflict' ||
+    block.verification_issues?.includes('directive_unverified') ||
+    (isError && !block.acknowledged)
+  ) {
+    return 'danger'
+  }
+  if (
+    block.review_status === 'evidence_stale' ||
+    block.verification_issues?.some(
+      (code) => code === 'citation_unverified' || code === 'number_unverified',
+    )
+  ) {
+    return 'warning'
+  }
+  if (block.review_status === 'pending_review' || block.verification_issues?.length) {
+    return 'pending'
+  }
+  return 'ok'
+}
+
+const examRows = computed(() =>
+  content.value.exams.map((row) => ({
+    id: row.fact_id,
+    examName: row.exam_name || '未命名检查',
+    reportTime: formatPaddedQcTaskDateTime(row.report_time),
+    conclusion: row.conclusion || '—',
+  })),
+)
+
+const labRows = computed(() =>
+  content.value.labs.map((row) => ({
+    id: row.fact_id,
+    itemName: row.item_name || row.item_code || '—',
+    reportTime: formatPaddedQcTaskDateTime(row.report_time),
+    value: row.value || '—',
+    unit: row.unit || '',
+    abnormalIndicator: row.abnormal_indicator || '',
+    flag: flagClass(row.abnormal_indicator),
+    referenceRange: row.reference_range || '—',
+  })),
+)
+
+const orderRows = computed(() =>
+  content.value.orders.map((row) => ({
+    id: row.fact_id,
+    drugName: row.drug_name || '—',
+    dosage: [[row.dose, row.unit].filter(Boolean).join(' '), row.route, row.frequency]
+      .filter(Boolean)
+      .join(' · ') || '—',
+    prescribedAt: formatPaddedQcTaskDateTime(row.prescribed_datetime),
+  })),
+)
+
+function sectionHasStructuredData(sectionId: string) {
+  if (sectionId === '3') return examRows.value.length > 0 || labRows.value.length > 0
+  if (sectionId === '5') return orderRows.value.length > 0
+  return false
+}
 </script>
 
 <template>
   <article
+    ref="articleEl"
     class="mq-card mq-card--padded material-body"
     aria-label="讨论材料正文"
   >
@@ -268,6 +291,7 @@ const tables = computed(() => {
       v-for="section in sections"
       :key="section.id"
       class="chapter"
+      :data-section="section.id"
     >
       <div class="chapter-head">
         <h3>
@@ -333,11 +357,15 @@ const tables = computed(() => {
           } in section.rows"
           :key="block.block_id"
           :ref="(el) => target(block.block_id, el)"
+          :data-block-id="block.block_id"
           tabindex="-1"
           class="sentence"
-          :class="{
-            'has-warning': block.verification_issues?.length || (isError && !block.acknowledged),
-          }"
+          :class="[
+            `sentence--${sentenceTone(block, isError)}`,
+            {
+              'has-warning': sentenceTone(block, isError) === 'danger' || sentenceTone(block, isError) === 'warning',
+            },
+          ]"
         >
           <div
             v-if="firstExtra && !readonly && draft.section_actions?.['7:extra']?.can_confirm"
@@ -410,43 +438,46 @@ const tables = computed(() => {
             <h4 v-if="ruleDetail">
               {{ ruleDetail.name }}
             </h4>
-            <p>
-              <strong v-if="label">{{ label }}</strong>
+            <div class="sentence-meta">
+              <strong
+                v-if="label"
+                class="sentence-label"
+              >{{ label }}</strong>
               <span
                 v-if="isError"
-                class="mq-status mq-status--warning"
+                class="mq-status mq-status--danger"
               >疑为记录错误 · {{ block.acknowledged ? '已阅' : '未阅' }}</span>
               <span
                 v-if="block.source && block.source !== block.text"
-                class="mq-status"
-              >{{
-                block.source
-              }}</span>
+                class="mq-status sentence-chip"
+              >{{ block.source }}</span>
               <span
                 v-if="block.provenance && provenanceLabels[block.provenance]"
-                class="mq-status provenance-tag"
+                class="mq-status provenance-tag sentence-chip"
                 :data-provenance="block.provenance"
               >{{ provenanceLabels[block.provenance] }}</span>
               <span
                 v-else-if="block.inferred"
-                class="mq-status"
+                class="mq-status sentence-chip"
               >AI 归纳</span>
               <span
                 v-if="block.review_status && reviewStatusLabels[block.review_status]"
                 class="mq-status review-status-tag"
                 :class="{
-                  'mq-status--warning':
-                    block.review_status === 'hard_conflict' ||
-                    block.review_status === 'evidence_stale',
+                  'mq-status--danger': block.review_status === 'hard_conflict',
+                  'mq-status--warning': block.review_status === 'evidence_stale',
+                  'mq-status--success':
+                    block.review_status === 'approved' || block.review_status === 'data_consistent',
+                  'sentence-chip--pending': block.review_status === 'pending_review',
                 }"
                 :data-review-status="block.review_status"
               >{{ reviewStatusLabels[block.review_status] }}</span>
               <span
                 v-else-if="doctorStatus[block.verification_status]"
-                class="mq-status"
-              >{{
-                doctorStatus[block.verification_status]
-              }}</span>
+                class="mq-status mq-status--success"
+              >{{ doctorStatus[block.verification_status] }}</span>
+            </div>
+            <p class="sentence-text">
               <span :class="{ 'mq-status': block.text === '病历未见' }">{{ block.text }}</span>
             </p>
             <p
@@ -460,25 +491,24 @@ const tables = computed(() => {
             <div
               v-if="block.verification_issues?.length"
               class="reasons"
+              :class="`reasons--${sentenceTone(block, isError)}`"
               :title="block.verification_notes.join('；')"
             >
-              <p
-              v-for="(hintText, index) in criticHintsByBlock.get(block.block_id) || []"
-              :key="'critic-' + index"
-              class="critic-hint"
-              data-testid="mdt-critic-hint"
-            >
-              辅助审校提示（仅供参考）：{{ hintText }}
-            </p>
-            <div class="actions">
+              <div class="actions">
                 <span
                   v-for="code in block.verification_issues"
                   :key="code"
                   class="issue"
                 >
-                  <span class="mq-status mq-status--warning">{{
-                    mdtIssueLabels[code] || '待确认'
-                  }}</span>
+                  <span
+                    class="mq-status"
+                    :class="{
+                      'mq-status--danger': code === 'directive_unverified',
+                      'mq-status--warning':
+                        code === 'citation_unverified' || code === 'number_unverified',
+                      'sentence-chip--pending': code === 'wording_unverified',
+                    }"
+                  >{{ mdtIssueLabels[code] || '待确认' }}</span>
                   <a-button
                     v-if="canConfirm(block, code)"
                     type="link"
@@ -492,6 +522,7 @@ const tables = computed(() => {
               <p
                 v-for="note in block.verification_notes"
                 :key="note"
+                class="reason-note"
               >
                 {{ note }}
               </p>
@@ -504,7 +535,7 @@ const tables = computed(() => {
             >
               辅助审校提示（仅供参考）：{{ hintText }}
             </p>
-            <div class="actions">
+            <div class="actions sentence-actions">
               <a-button
                 v-if="canEvidence && references(block).length"
                 type="link"
@@ -513,7 +544,7 @@ const tables = computed(() => {
               >
                 <MqIcon
                   name="doc"
-                  :size="16"
+                  :size="15"
                 />查看原文
               </a-button>
               <template v-if="!readonly">
@@ -555,29 +586,76 @@ const tables = computed(() => {
             </div>
           </template>
         </div>
+
         <div
-          v-for="table in tables.filter((item) => item.section === section.id)"
-          :key="table.title"
+          v-if="section.id === '3' && examRows.length"
           class="records"
         >
           <h4>
-            {{ table.title }} <small>原始记录 · {{ table.rows.length }} 条</small>
+            检查报告 <small>原始记录 · {{ examRows.length }} 条</small>
+          </h4>
+          <div
+            role="region"
+            aria-label="检查报告"
+            class="exam-card-list"
+          >
+            <article
+              v-for="row in examRows"
+              :key="row.id"
+              class="exam-card"
+              :data-evidence-context="`${row.examName}（${row.reportTime}）：${row.conclusion}`"
+            >
+              <div class="exam-card-head">
+                <div class="exam-card-title">
+                  <strong>{{ row.examName }}</strong>
+                  <span class="exam-card-time mq-mono">{{ row.reportTime }}</span>
+                </div>
+                <a-button
+                  v-if="canEvidence"
+                  type="link"
+                  :disabled="busy"
+                  @click="emit('evidence', [row.id])"
+                >
+                  <MqIcon
+                    name="doc"
+                    :size="15"
+                  />查看原文
+                </a-button>
+              </div>
+              <p class="exam-card-conclusion">
+                {{ row.conclusion }}
+              </p>
+            </article>
+          </div>
+        </div>
+
+        <div
+          v-if="section.id === '3' && labRows.length"
+          class="records"
+        >
+          <h4>
+            检验趋势 <small>原始记录 · {{ labRows.length }} 条</small>
           </h4>
           <div
             tabindex="0"
             role="region"
-            :aria-label="table.title"
+            aria-label="检验趋势"
             class="table-scroll"
           >
-            <table class="mq-table">
+            <table class="mq-table lab-table">
               <thead>
                 <tr>
-                  <th
-                    v-for="column in table.columns"
-                    :key="column"
-                    scope="col"
-                  >
-                    {{ column }}
+                  <th scope="col">
+                    检验项目
+                  </th>
+                  <th scope="col">
+                    报告时间
+                  </th>
+                  <th scope="col">
+                    结果
+                  </th>
+                  <th scope="col">
+                    参考范围
                   </th>
                   <th
                     v-if="canEvidence"
@@ -589,17 +667,36 @@ const tables = computed(() => {
               </thead>
               <tbody>
                 <tr
-                  v-for="row in table.rows"
+                  v-for="row in labRows"
                   :key="row.id"
                   :class="row.flag"
+                  :data-evidence-context="`${row.itemName}（${row.reportTime}）：${row.value} ${row.unit}`"
                 >
-                  <td
-                    v-for="(cell, index) in row.cells"
-                    :key="index"
-                  >
-                    {{ cell === '' || cell == null ? '—' : cell }}
+                  <td class="col-item-name">
+                    {{ row.itemName }}
                   </td>
-                  <td v-if="canEvidence">
+                  <td class="col-time mq-mono">
+                    {{ row.reportTime }}
+                  </td>
+                  <td class="col-result">
+                    <span class="lab-value">{{ row.value }}</span>
+                    <span
+                      v-if="row.unit"
+                      class="lab-unit"
+                    >{{ row.unit }}</span>
+                    <span
+                      v-if="row.abnormalIndicator && row.abnormalIndicator !== 'N'"
+                      class="lab-flag"
+                      :class="row.flag"
+                    >{{ flagSymbol(row.abnormalIndicator) }}{{ row.abnormalIndicator }}</span>
+                  </td>
+                  <td class="col-ref">
+                    {{ row.referenceRange }}
+                  </td>
+                  <td
+                    v-if="canEvidence"
+                    class="col-action"
+                  >
                     <a-button
                       type="link"
                       :disabled="busy"
@@ -607,7 +704,7 @@ const tables = computed(() => {
                     >
                       <MqIcon
                         name="doc"
-                        :size="16"
+                        :size="15"
                       />查看原文
                     </a-button>
                   </td>
@@ -616,6 +713,76 @@ const tables = computed(() => {
             </table>
           </div>
         </div>
+
+        <div
+          v-if="section.id === '5' && orderRows.length"
+          class="records"
+        >
+          <h4>
+            在用长期医嘱 <small>原始记录 · {{ orderRows.length }} 条</small>
+          </h4>
+          <div
+            tabindex="0"
+            role="region"
+            aria-label="在用长期医嘱"
+            class="table-scroll"
+          >
+            <table class="mq-table order-table">
+              <thead>
+                <tr>
+                  <th scope="col">
+                    药品
+                  </th>
+                  <th scope="col">
+                    用法用量
+                  </th>
+                  <th scope="col">
+                    开立时间
+                  </th>
+                  <th
+                    v-if="canEvidence"
+                    scope="col"
+                  >
+                    来源
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="row in orderRows"
+                  :key="row.id"
+                  :data-evidence-context="`${row.drugName}（${row.dosage}）`"
+                >
+                  <td class="col-item-name">
+                    {{ row.drugName }}
+                  </td>
+                  <td class="col-dosage">
+                    {{ row.dosage }}
+                  </td>
+                  <td class="col-time mq-mono">
+                    {{ row.prescribedAt }}
+                  </td>
+                  <td
+                    v-if="canEvidence"
+                    class="col-action"
+                  >
+                    <a-button
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', [row.id])"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看原文
+                    </a-button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <aside
           v-if="section.id === '7a' && excludedRules.length"
           class="mq-soft exclusions"
@@ -651,7 +818,7 @@ const tables = computed(() => {
               >
                 <MqIcon
                   name="doc"
-                  :size="16"
+                  :size="15"
                 />查看原文
               </a-button>
             </div>
@@ -697,7 +864,7 @@ const tables = computed(() => {
           </p>
         </div>
         <small
-          v-else-if="!section.rows.length && !tables.some((item) => item.section === section.id)"
+          v-else-if="!section.rows.length && !sectionHasStructuredData(section.id)"
         >本稿未列出相关条目。</small>
       </template>
     </section>
@@ -706,13 +873,15 @@ const tables = computed(() => {
 
 <style scoped>
 .material-body {
+  min-width: 0;
   color: var(--mq-text-primary);
   font-size: var(--mq-font-14);
-  line-height: 1.8;
+  line-height: 1.75;
   overflow-wrap: anywhere;
 }
 
 .chapter {
+  min-width: 0;
   padding-block: 10px;
 }
 
@@ -760,7 +929,7 @@ p {
   display: flex;
   align-items: center;
   width: 100%;
-  min-height: 42px;
+  min-height: 40px;
   padding: 0;
   border: none;
   background: none;
@@ -788,15 +957,70 @@ small {
 }
 
 .sentence {
-  margin-block: 4px;
-  padding: 8px 12px;
+  margin-block: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--mq-border);
   border-inline-start: 3px solid transparent;
   border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.has-warning {
+.sentence--ok {
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 10px;
+}
+
+.sentence--pending {
+  border-color: var(--mq-border);
+  border-inline-start-color: var(--mq-brand-400);
+  background: var(--mq-bg-surface);
+}
+
+.sentence--warning {
+  border-color: var(--mq-warning-border);
   border-inline-start-color: var(--mq-warning-icon);
   background: var(--mq-warning-bg);
+}
+
+.sentence--danger {
+  border-color: var(--mq-danger-border);
+  border-inline-start-color: var(--mq-danger-icon);
+  background: var(--mq-danger-bg);
+}
+
+.sentence-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.sentence-label {
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-secondary);
+  margin-inline-end: 2px;
+}
+
+.sentence-chip {
+  background: var(--mq-neutral-bg);
+  color: var(--mq-neutral-text);
+  border-color: transparent;
+}
+
+.sentence-chip--pending {
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  border-color: var(--mq-info-border);
+}
+
+.sentence-text {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
+  line-height: 1.75;
+  white-space: pre-wrap;
 }
 
 .sentence:focus,
@@ -834,14 +1058,30 @@ small {
   font-size: var(--mq-font-13);
 }
 
-p strong,
-.mq-status {
-  margin-inline-end: 8px;
+.reasons {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--mq-border);
+  font-size: var(--mq-font-12);
 }
-p {
-  white-space: pre-wrap;
+
+.reasons--pending {
+  color: var(--mq-text-secondary);
 }
-.reasons,
+
+.reasons--warning {
+  color: var(--mq-warning-text);
+}
+
+.reasons--danger {
+  color: var(--mq-danger-text);
+}
+
+.reason-note {
+  margin-top: 2px;
+  line-height: 1.55;
+}
+
 .warning {
   margin-top: 6px;
   color: var(--mq-warning-text);
@@ -853,13 +1093,17 @@ p {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 12px;
+  gap: 4px 10px;
+}
+
+.sentence-actions {
+  margin-top: 4px;
 }
 
 .material-body :deep(.ant-btn) {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
+  min-height: 30px;
   gap: 4px;
   padding-inline: 4px;
   font-size: var(--mq-font-13);
@@ -867,43 +1111,186 @@ p {
 
 .records,
 .gaps {
-  padding-inline: 12px;
+  min-width: 0;
+  margin-top: 12px;
+  padding-inline: 4px;
 }
+
 h4 {
-  margin: 10px 0 6px;
+  margin: 10px 0 8px;
   font-size: var(--mq-font-14);
   font-weight: 600;
+  color: var(--mq-text-primary);
 }
 
 h4 small {
   margin-left: 8px;
 }
 
+.exam-card-list {
+  display: grid;
+  gap: 10px;
+}
+
+.exam-card {
+  padding: 12px 16px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  display: grid;
+  gap: 6px;
+}
+
+.exam-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.exam-card-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.exam-card-title strong {
+  font-size: var(--mq-font-14);
+  color: var(--mq-text-primary);
+}
+
+.exam-card-time {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.exam-card-conclusion {
+  font-size: var(--mq-font-14);
+  color: var(--mq-text-primary);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+
 .table-scroll {
   max-width: 100%;
   overflow-x: auto;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
   font-variant-numeric: tabular-nums;
+}
+
+.mq-table {
+  width: 100%;
+  border-collapse: collapse;
 }
 
 .mq-table th,
 .mq-table td {
-  padding: 6px 8px;
+  padding: 9px 9px;
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--mq-border);
+}
+
+.mq-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.mq-table th {
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  color: var(--mq-text-secondary);
+  background: var(--mq-table-header-bg);
   white-space: nowrap;
 }
 
-.mq-table td:nth-child(2),
-.mq-table td:nth-child(3) {
-  min-width: 5em;
-  white-space: normal;
+.mq-table tbody tr:hover {
+  background: var(--mq-table-row-hover-bg);
 }
 
-.is-high td:is(:nth-child(3), :nth-child(5)) {
-  color: var(--mq-danger-text);
+.col-item-name {
   font-weight: 600;
+  color: var(--mq-text-primary);
+  min-width: 84px;
+  max-width: 180px;
+  white-space: normal;
+  word-break: break-word;
 }
-.is-low td:is(:nth-child(3), :nth-child(5)) {
-  color: var(--mq-info-text);
+
+.col-time {
+  white-space: nowrap;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.col-result {
+  min-width: 100px;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.lab-value {
+  font-weight: 700;
+  font-size: var(--mq-font-14);
+}
+
+.lab-unit {
+  margin-left: 4px;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.lab-flag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--mq-radius-tag);
+  font-size: var(--mq-font-12);
   font-weight: 600;
+  white-space: nowrap;
+  background: var(--mq-neutral-bg);
+  color: var(--mq-neutral-text);
+}
+
+.lab-flag.is-high {
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+}
+
+.lab-flag.is-low {
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+}
+
+.col-ref {
+  min-width: 72px;
+  max-width: 150px;
+  white-space: normal;
+  word-break: break-word;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.col-dosage {
+  color: var(--mq-text-primary);
+}
+
+.col-action {
+  white-space: nowrap;
+  width: 1%;
+}
+
+.lab-table tr.is-high .lab-value {
+  color: var(--mq-danger-text);
+}
+
+.lab-table tr.is-low .lab-value {
+  color: var(--mq-info-text);
 }
 
 @media (max-width: 900px) {

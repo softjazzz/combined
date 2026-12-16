@@ -852,7 +852,11 @@ const routes: RouteRecordRaw[] = [
         name: 'WorkstationV5MdtMaterial',
         component: () => import('@/views/workstation-v4/MdtMaterialRoute.vue'),
         props: route => ({ materialId: route.params.id }),
-        meta: { title: 'MDT 材料审核', permission: ['doctor', 'dept_director'] },
+        meta: {
+          title: 'MDT 材料审核',
+          permission: ['doctor', 'dept_director'],
+          collapseSider: true,
+        },
       },
       {
         path: 'records/outpatient-emergency',

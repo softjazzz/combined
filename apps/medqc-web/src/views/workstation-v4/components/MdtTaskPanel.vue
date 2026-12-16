@@ -158,20 +158,22 @@ onBeforeUnmount(() => {
     </div>
     <section
       v-if="draft?.review_enabled"
-      class="mq-soft mdt-block"
+      class="mq-soft mdt-block mdt-ready-card"
     >
       <h3>{{ draft.content_json.title.text }}</h3>
-      <p>
+      <p class="mdt-ready-stats">
         待确认 {{ draft.stats_json.pending_count }} 句 · 未阅异常
         {{ draft.stats_json.unread_alerts }} 项
       </p>
-      <button
-        class="mq-btn mq-btn--primary"
-        type="button"
-        @click="$emit('review', draft.material_id)"
-      >
-        {{ !historyOnly && draft.status === 'draft' ? '进入审核' : '查看材料' }}
-      </button>
+      <div class="mdt-ready-actions">
+        <button
+          class="mq-btn mq-btn--primary"
+          type="button"
+          @click="$emit('review', draft.material_id)"
+        >
+          {{ !historyOnly && draft.status === 'draft' ? '进入审核' : '查看材料' }}
+        </button>
+      </div>
     </section>
     <MdtDraftPreview
       v-else-if="draft"
@@ -225,18 +227,18 @@ onBeforeUnmount(() => {
       </p>
     </section>
   </div>
-  <footer class="mdt-footer">
+  <footer class="mdt-footer mdt-footer--task">
     <div class="mdt-row">
       <button
         type="button"
-        class="mq-btn"
+        :class="draft?.review_enabled ? 'mdt-link-btn' : 'mq-btn'"
         @click="$emit('back')"
       >
         {{ historyOnly ? '返回历史材料' : failed ? '返回设置重试' : '返回设置' }}
       </button>
       <button
         type="button"
-        class="mq-btn mq-btn--primary"
+        class="mq-btn"
         @click="$emit('close')"
       >
         关闭
