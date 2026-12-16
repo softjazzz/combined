@@ -497,7 +497,7 @@ async def test_pr187_real_db_a13_a14_c01_c09_dual_role_end_to_end(
                 # C01/C03: 管理员看见 data_gap 原文
                 gap_060401 = next(it for it in rec_gap["items"] if it["rule_id"] == RULE_060401)
                 assert gap_060401["status"] == "data_gap"
-                assert "已见未实施或计划性记录" in gap_060401["findings"]
+                assert "仅见超过 6 小时的书写记录，待核实" in gap_060401["findings"]
 
         # C08: 医生再次重开/刷新请求，结果与首次完全一致
         doc_req2 = SimpleNamespace(

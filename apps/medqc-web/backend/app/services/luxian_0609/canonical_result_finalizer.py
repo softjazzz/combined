@@ -1288,11 +1288,20 @@ def finalize_luxian_0609_reduced_customer_result(
     from .customer_renderer import resolve_luxian_0609_family_data_gap_display
     from .decision_reducer import CustomerFinalState
 
+    has_pathology_records = bool(
+        evidence_snapshot is not None
+        and any(
+            obs.source_key in {"pathology_exam_master", "pathology_exam_report"}
+            and obs.record_count > 0
+            for obs in evidence_snapshot.observations
+        )
+    )
     resolved_family_gap: Mapping[str, Any] | None | NotImplementedType = (
         resolve_luxian_0609_family_data_gap_display(
             rule_id=rule_id,
             reason_code=decision.reason_code,
             safe_facts=safe_facts,
+            has_pathology_records=has_pathology_records,
         )
         if decision.final_state is CustomerFinalState.DATA_GAP
         else None
@@ -1615,6 +1624,11 @@ def _complete_data_gap_explanation(
             rule_id=rule_id,
             reason_code=reason_code,
             safe_facts=result.get("customer_display_facts"),
+            has_pathology_records=any(
+                isinstance(ev, Mapping)
+                and ev.get("source_type") in {"pathology_exam_master", "pathology_exam_report"}
+                for ev in (result.get("customer_evidence") or ())
+            ),
         )
         if _resolved_family_gap is NotImplemented
         else (_resolved_family_gap or {})

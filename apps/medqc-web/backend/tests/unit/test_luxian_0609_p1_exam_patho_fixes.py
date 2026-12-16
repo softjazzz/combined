@@ -820,7 +820,7 @@ def test_exam_lab_prompt_includes_dual_bottle_blood_culture_guidance() -> None:
     assert "血培养双瓶报阳" in prompt
     assert "双瓶/需氧及厌氧均报阳" in prompt
     assert "多瓶血培养同病原体报阳" in prompt
-    assert "需氧与厌氧两份血培养报告" in prompt
+    assert "配对的需氧与厌氧血培养报告" in prompt
 
 
 @pytest.mark.asyncio

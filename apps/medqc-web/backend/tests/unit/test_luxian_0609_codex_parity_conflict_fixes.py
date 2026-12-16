@@ -524,6 +524,33 @@ async def test_critical_value_solo_loads_course_records_and_matches_multi_rule_b
         "senior_course_record": [],
     }
 
+    class _SoloCvStubClient:
+        async def generate(self, prompt: str, **kwargs):
+            import json
+
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "results": [
+                                        {
+                                            "event_id": "E1",
+                                            "status": "matched",
+                                            "doc_id": "D1",
+                                            "evidence_quote": "血清钾 6.8mmol/L，立即予葡萄糖酸钙静推及胰岛素降钾处理",
+                                        }
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 12, "total_tokens": 37},
+            }
+
     async def run(selected_rules: Sequence[str]) -> dict[str, Any]:
         session = _build_session(
             selected_rule_ids=selected_rules,
@@ -536,7 +563,7 @@ async def test_critical_value_solo_loads_course_records_and_matches_multi_rule_b
             decision_rule_ids=(rule_id,),
             evidence_snapshot=session.snapshot,
             evidence_materials=session.materials,
-            llm_client=None,
+            llm_client=_SoloCvStubClient(),
         )
         reduced = bind_and_reduce_luxian_0609_rule_decisions(
             decisions=execution.decisions,

@@ -515,12 +515,18 @@ async def _resolve_course_and_crisis_records(
                 detail["report_time"] = decision.report_time.isoformat(sep=" ")
             records[doc.ref] = (decision.event_key, doc.stamp, detail)
 
-    if len(times) > 1:
+    has_additional_unverified_critical = any(
+        (item.report_time is None or item.report_time_error is not None)
+        and _critical_display_flag(item) is not None
+        for item in lab_items
+    )
+    if len(times) > 1 or (times and has_additional_unverified_critical):
         for ref in unkeyed_structured_refs:
             if ref not in matched_doc_refs:
                 actions.append((
                     ref,
                     CriticalValueDisposition(
+                        event_key=None,
                         disposition_time=None,
                         key_conflict=True,
                         conflicting_event_keys=tuple(times),

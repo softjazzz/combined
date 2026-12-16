@@ -123,7 +123,7 @@ async def test_reliable_report_aliases_and_equivalent_offsets_stay_compliant(fie
     _, reduced, canonical = await evaluate(fields)
     assert [item.final_state.value for item in reduced] == ["compliant", "compliant"]
     assert [item["status"] for item in canonical] == ["compliant", "compliant"]
-    assert canonical[0]["customer_display_facts"]["actual_interval_hours"] == [1.0]
+    assert canonical[0]["customer_display_facts"]["event_results"][0]["interval_hours"] == 1.0
     assert canonical[0]["customer_display_facts"]["report_times"] == ["2026-06-01 08:00:00"]
 
 

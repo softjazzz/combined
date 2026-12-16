@@ -6209,7 +6209,11 @@ _COURSE_GAP_RULE_IDS = frozenset({
 
 
 def resolve_luxian_0609_family_data_gap_display(
-    *, rule_id: str, reason_code: str, safe_facts: Mapping[str, Any] | None,
+    *,
+    rule_id: str,
+    reason_code: str,
+    safe_facts: Mapping[str, Any] | None,
+    has_pathology_records: bool = False,
 ) -> dict[str, Any]:
     """按规则族一次解析受控资料缺口展示信息，供渲染器与定稿器共享，避免重复调用各族映射。"""
     rid = str(rule_id or "").strip().upper()
@@ -6221,7 +6225,12 @@ def resolve_luxian_0609_family_data_gap_display(
             missing_sources=["死亡病例讨论记录"], missing_fields=[],
             customer_message="本次材料中未见死亡病例讨论记录，无法确认是否在死亡后 7 天内完成讨论。",
         )
-    elif rid in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"} and rc == "source_empty":
+    elif (
+        rid in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"}
+        and rc == "source_empty"
+        and not safe_facts
+        and not has_pathology_records
+    ):
         out.update(
             material_trigger_gap=True, reason_label="未见可核对的病理检查及报告",
             missing_sources=["病理检查记录", "病理报告"], missing_fields=[],
