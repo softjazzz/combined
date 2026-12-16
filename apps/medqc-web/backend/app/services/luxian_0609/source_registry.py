@@ -681,6 +681,8 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "daily_course_record",
         "senior_course_record",
         "discharge_record",
+        "inpat_drug_order",
+        "inpat_nondrug_order",
     ),
     "LX0609-04-05-02": ("evaluation_context.horizon", "surgery_record"),
     "LX0609-04-05-03": ("surgery_record", "anesthesia_record", "surgery_safecheck_record"),

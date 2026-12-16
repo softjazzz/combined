@@ -1,9 +1,10 @@
-"""只核对申请科室如何记载会诊意见的处置，不读取医嘱或推断实际执行。"""
+"""结合会诊执行记录书面处置与本次住院有效医嘱，综合核对会诊建议的落实情况。"""
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 import inspect
 import json
 import logging
@@ -28,10 +29,15 @@ logger = logging.getLogger(__name__)
 RULE_ID = "LX0609-03-01-05"
 SCHEMA_VERSION = "consultation-disposition-record-v2"
 FOLLOWUP_REFUSAL_SCHEMA_VERSION = "consultation-disposition-followup-refusal-v1"
+ORDER_EXECUTION_SCHEMA_VERSION = "consultation-disposition-order-execution-v1"
 _FOLLOWUP_MAX_DOCS = 24
 _FOLLOWUP_MAX_DOC_CHARS = 3500
 _FOLLOWUP_MAX_QUOTE_CHARS = 160
 _FOLLOWUP_MAX_PROMPT_CHARS = 60000
+_ORDER_MAX_ITEMS = 80
+_ORDER_MAX_PROMPT_CHARS = 60000
+_ORDER_PRE_CONSULT_TOLERANCE = timedelta(hours=2)
+_ORDER_VOID_MARKERS = ("作废", "撤销", "取消", "未执行")
 _KINDS = frozenset(
     {"performed", "planned", "declined", "generic", "missing", "unknown"}
 )
@@ -91,6 +97,8 @@ class DispositionRecordOutcome:
     submitted_complete_defect_refs: tuple[str, ...] = ()
     document_issues: tuple[Mapping[str, Any], ...] = ()
     followup_fact_refs: tuple[str, ...] = ()
+    order_fact_refs: tuple[str, ...] = ()
+    order_checked: bool = False
     applicable_refs: tuple[str, ...] = ()
     unresolved_actions_by_ref: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     roles_by_ref: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
@@ -1770,7 +1778,9 @@ async def _verify_followup_patient_refusal(
             "requirement_satisfied",
             compliant_refs,
             new_calls, new_pt, new_ct, new_tt, new_elapsed,
-            followup_fact_refs=tuple(used_frefs),
+            followup_fact_refs=tuple(dict.fromkeys((*outcome.followup_fact_refs, *used_frefs))),
+            order_fact_refs=outcome.order_fact_refs,
+            order_checked=outcome.order_checked,
             applicable_refs=compliant_refs,
         )
     remaining_set = frozenset(remaining_defects)
@@ -1784,10 +1794,418 @@ async def _verify_followup_patient_refusal(
         document_issues=tuple(
             issue for issue in outcome.document_issues if str(issue.get("ref") or "") in remaining_set
         ),
+        followup_fact_refs=tuple(dict.fromkeys((*outcome.followup_fact_refs, *used_frefs))),
+        order_fact_refs=outcome.order_fact_refs,
+        order_checked=outcome.order_checked,
         applicable_refs=outcome.applicable_refs,
         unresolved_actions_by_ref={
             r: v for r, v in outcome.unresolved_actions_by_ref.items() if r in remaining_set
         },
+        roles_by_ref={r: v for r, v in outcome.roles_by_ref.items() if r in remaining_set},
+    )
+
+
+def _is_voided_order_record(order: Mapping[str, Any]) -> bool:
+    status = str(order.get("order_status") or "").strip()
+    if status and any(marker in status for marker in _ORDER_VOID_MARKERS):
+        return True
+    if str(order.get("canceled_datetime") or "").strip():
+        return True
+    return False
+
+
+def _is_long_term_order(order: Mapping[str, Any]) -> bool:
+    indicator = str(order.get("repeat_indicator") or "").strip().lower()
+    return indicator in {"1", "长期", "长嘱", "long", "long_term"} or "长期" in indicator
+
+
+def _order_in_consultation_window(
+    order: Mapping[str, Any],
+    order_start: datetime | None,
+    order_end: datetime | None,
+    consult_time: datetime | None,
+) -> bool:
+    """Python 硬边界：仅允许会诊前2小时至会诊后的新开医嘱，或会诊时尚在持续生效的长期医嘱进入核对。"""
+    if consult_time is None or order_start is None:
+        return True
+    if order_start >= consult_time - _ORDER_PRE_CONSULT_TOLERANCE:
+        return True
+    if _is_long_term_order(order):
+        if order_end is None or order_end >= consult_time:
+            return True
+    return False
+
+
+def _order_execution_prompt(
+    defects_payload: Sequence[Mapping[str, Any]],
+    orders_payload: Sequence[Mapping[str, Any]],
+) -> str:
+    return (
+        "你是医院住院病历质控专家。以下会诊执行记录对部分会诊建议未在书面“处理”栏写明具体处置（仅写笼统回应或未写）。\n"
+        "现在结合本次住院经过时序与状态过滤后的有效医嘱（药品医嘱、非药品医嘱），逐条核对每项未具体处置的会诊建议是否已在住院医嘱中明确落实。\n"
+        "严格核对规则：\n"
+        "1. matched（已落实）：有效医嘱中明确存在与该条会诊建议对应的具体有效医嘱，且方案与建议相符："
+        "例如建议加用某药/某检查/某治疗操作，会诊后有对应有效药品或非药品医嘱；"
+        "或者建议维持/继续某项监测或已有治疗（如监测血压、继续抗感染），且会诊时尚在持续生效的长期医嘱已明确覆盖。\n"
+        "   注意：若该条建议同时包含多项实质要求（如既要求调整降压药为0.5片 qod，又要求监测血压），"
+        "必须全部要求都在有效医嘱（或书面明确回应）中落实才可判 matched；只落实了其中一项而另一项未在医嘱中体现时，必须判 partial，绝不可判 matched。\n"
+        "2. partial（部分落实）：医嘱中仅落实了该条建议的部分要求（例如已有持续监测血压长期医嘱，但未见对应降压药或调整方案医嘱），"
+        "须引用已落实的 order_ref，并在 gap_reason 中明确说明哪部分已由医嘱覆盖、哪部分仍缺书面及医嘱落实。\n"
+        "3. unmatched（未落实）：有效医嘱中未找到与该条建议对应的具体有效医嘱（或剂量/频次/项目明显不符，或仅在会诊前已停用且未续开）。\n"
+        "4. unresolved（无法判断）：信息模糊无法可靠判断。\n"
+        "5. 严禁虚构或猜测未在 ORDERS_JSON 出现的医嘱；matched/partial 的 matched_order_refs 只能取该篇 allowed_order_refs 中的真实 ref，unmatched/unresolved 时必须为 []。\n"
+        "6. matched_summary：matched/partial 时用不超过50字的简明短语概括匹配到的有效医嘱要点（如“长期医嘱：测血压 每日2次”），否则填\"\"。\n"
+        "7. gap_reason：partial/unmatched 时用不超过50字的简明临床短语直接说明“书面未写明且有效医嘱未见什么”（若 partial，可一并简述已覆盖项），不含患者隐私或内部编号；matched/unresolved 时填\"\"。\n"
+        "每个 (ref, action_index) 恰好返回一次，只输出 JSON：\n"
+        f'{{"schema_version":"{ORDER_EXECUTION_SCHEMA_VERSION}","items":['
+        '{"ref":"文书ref","action_index":1,"verdict":"unmatched","matched_order_refs":[],'
+        '"matched_summary":"","gap_reason":"书面未写明且住院医嘱未见对应落实"}]}}。\n'
+        "DEFECTS_JSON=" + json.dumps(defects_payload, ensure_ascii=False, separators=(",", ":"))
+        + "\nORDERS_JSON=" + json.dumps(orders_payload, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def _order_execution_response_format(
+    expected_pairs: Sequence[tuple[str, int]],
+    allowed_order_refs: Sequence[str],
+) -> dict[str, Any]:
+    ref_enum = list(dict.fromkeys(ref for ref, _ in expected_pairs))
+    order_ref_schema: dict[str, Any] = (
+        {"type": "string", "enum": list(allowed_order_refs)}
+        if allowed_order_refs
+        else {"type": "string"}
+    )
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "lx0609_consultation_order_execution",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "items"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [ORDER_EXECUTION_SCHEMA_VERSION]},
+                    "items": {
+                        "type": "array",
+                        "minItems": len(expected_pairs),
+                        "maxItems": len(expected_pairs),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [
+                                "ref", "action_index", "verdict",
+                                "matched_order_refs", "matched_summary", "gap_reason",
+                            ],
+                            "properties": {
+                                "ref": {"type": "string", "enum": ref_enum},
+                                "action_index": {"type": "integer", "minimum": 1},
+                                "verdict": {
+                                    "type": "string",
+                                    "enum": ["matched", "partial", "unmatched", "unresolved"],
+                                },
+                                "matched_order_refs": {
+                                    "type": "array",
+                                    "maxItems": 6,
+                                    "items": order_ref_schema,
+                                },
+                                "matched_summary": {"type": "string"},
+                                "gap_reason": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def needs_order_execution_check(outcome: DispositionRecordOutcome) -> bool:
+    """仅当会诊执行记录书面存在未具体处置缺陷时，才懒加载住院医嘱核验。"""
+    return (
+        outcome.status == "non_compliant"
+        and bool(outcome.fact_refs)
+        and bool(outcome.unresolved_actions_by_ref)
+    )
+
+
+async def verify_order_execution(
+    *,
+    outcome: DispositionRecordOutcome,
+    documents: Sequence[Mapping[str, str]],
+    order_records: Sequence[Mapping[str, Any]],
+    llm_client: Any,
+) -> DispositionRecordOutcome:
+    """结合本次住院有效医嘱核对书面未具体写明的会诊建议。"""
+    if not needs_order_execution_check(outcome) or not order_records or llm_client is None:
+        return outcome
+
+    parsed_orders: list[tuple[str, Mapping[str, Any], datetime | None, datetime | None, dict[str, Any]]] = []
+    seen_dedup: set[tuple[str, ...]] = set()
+    for raw_order in order_records:
+        if not isinstance(raw_order, Mapping) or _is_voided_order_record(raw_order):
+            continue
+        oref = str(raw_order.get("ref") or "").strip()
+        name = redact_luxian_0609_patient_privacy(str(raw_order.get("name") or "")).strip()
+        if not oref or not name:
+            continue
+        start_str = str(raw_order.get("start_time") or "").strip()
+        end_str = str(raw_order.get("end_time") or "").strip()
+        order_kind = str(raw_order.get("order_kind") or "").strip() or "order"
+        dose = redact_luxian_0609_patient_privacy(str(raw_order.get("dose") or "")).strip()
+        freq = redact_luxian_0609_patient_privacy(str(raw_order.get("frequency") or "")).strip()
+        route = redact_luxian_0609_patient_privacy(str(raw_order.get("route") or "")).strip()
+        repeat_ind = redact_luxian_0609_patient_privacy(str(raw_order.get("repeat_indicator") or "")).strip()
+        status = redact_luxian_0609_patient_privacy(str(raw_order.get("order_status") or "")).strip()
+        dedup_key = (order_kind, name, dose, freq, route, repeat_ind, start_str[:16], end_str[:16])
+        if dedup_key in seen_dedup:
+            continue
+        seen_dedup.add(dedup_key)
+        compact: dict[str, Any] = {
+            "ref": oref,
+            "kind": order_kind,
+            "name": name[:80],
+        }
+        if repeat_ind:
+            compact["repeat"] = repeat_ind[:16]
+        if dose:
+            compact["dose"] = dose[:24]
+        if freq:
+            compact["frequency"] = freq[:24]
+        if route:
+            compact["route"] = route[:24]
+        if start_str:
+            compact["start_time"] = start_str[:19]
+        if end_str:
+            compact["end_time"] = end_str[:19]
+        if status:
+            compact["status"] = status[:16]
+        parsed_orders.append((
+            oref,
+            raw_order,
+            _parse_datetime(start_str),
+            _parse_datetime(end_str),
+            compact,
+        ))
+
+    if not parsed_orders:
+        return replace(outcome, order_checked=True)
+
+    docs_by_ref = {doc["ref"]: doc for doc in documents}
+    defects_payload: list[dict[str, Any]] = []
+    allowed_orders_by_ref: dict[str, frozenset[str]] = {}
+    expected_pairs: list[tuple[str, int]] = []
+    used_order_refs_order: list[str] = []
+    compact_by_oref = {item[0]: item[4] for item in parsed_orders}
+
+    for ref in outcome.fact_refs:
+        unresolved_actions = outcome.unresolved_actions_by_ref.get(ref, ())
+        if not unresolved_actions:
+            continue
+        doc = docs_by_ref.get(ref, {})
+        consult_time = _parse_datetime(doc.get("time"))
+        allowed_orefs: list[str] = []
+        for oref, raw_order, ostart, oend, _compact in parsed_orders:
+            if not _order_in_consultation_window(raw_order, ostart, oend, consult_time):
+                continue
+            allowed_orefs.append(oref)
+            if len(allowed_orefs) >= _ORDER_MAX_ITEMS:
+                break
+        allowed_orders_by_ref[ref] = frozenset(allowed_orefs)
+        for oref in allowed_orefs:
+            if oref not in used_order_refs_order:
+                used_order_refs_order.append(oref)
+        role = outcome.roles_by_ref.get(ref) or {}
+        defects_payload.append({
+            "ref": ref,
+            "consult_time": str(doc.get("time") or ""),
+            "feedback_quotes": list(role.get("feedback_quotes") or ()),
+            "unresolved_actions": [
+                {"action_index": idx, "action_quote": action}
+                for idx, action in enumerate(unresolved_actions, start=1)
+            ],
+            "allowed_order_refs": allowed_orefs,
+        })
+        for idx in range(1, len(unresolved_actions) + 1):
+            expected_pairs.append((ref, idx))
+
+    if not defects_payload or not expected_pairs:
+        return replace(outcome, order_checked=True)
+    if not used_order_refs_order:
+        # 会诊时序窗口内无任何有效医嘱，无需调用 LLM，直接标记已查医嘱且未见落实。
+        updated_issues = tuple(
+            {**dict(issue), "order_checked": True}
+            for issue in outcome.document_issues
+        )
+        return replace(outcome, document_issues=updated_issues, order_checked=True)
+
+    orders_payload = [compact_by_oref[oref] for oref in used_order_refs_order]
+    prompt = _order_execution_prompt(defects_payload, orders_payload)
+    if len(prompt) > _ORDER_MAX_PROMPT_CHARS:
+        return outcome
+
+    call_kwargs = dict(_llm_generate_kwargs(llm_client))
+    if supports_strict_json_schema(llm_client):
+        call_kwargs["response_format"] = _order_execution_response_format(
+            expected_pairs, used_order_refs_order,
+        )
+    started = perf_counter()
+    try:
+        response = await llm_client.generate(
+            redact_luxian_0609_patient_privacy(prompt),
+            **call_kwargs,
+        )
+    except Exception:
+        return outcome
+    elapsed = perf_counter() - started
+    try:
+        usage = _usage(response)
+        payload = _payload(response)
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"schema_version", "items"}
+            or payload["schema_version"] != ORDER_EXECUTION_SCHEMA_VERSION
+            or not isinstance(payload["items"], list)
+        ):
+            raise ValueError("invalid order execution schema")
+        seen_pairs: set[tuple[str, int]] = set()
+        results_by_ref: dict[str, dict[int, tuple[str, tuple[str, ...], str, str]]] = {}
+        for item in payload["items"]:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {
+                    "ref", "action_index", "verdict",
+                    "matched_order_refs", "matched_summary", "gap_reason",
+                }
+            ):
+                raise ValueError("invalid order execution item")
+            ref = item["ref"]
+            action_idx = item["action_index"]
+            verdict = item["verdict"]
+            raw_orefs = item["matched_order_refs"]
+            matched_summary = item["matched_summary"]
+            gap_reason = item["gap_reason"]
+            pair = (ref, action_idx)
+            if (
+                pair not in expected_pairs
+                or pair in seen_pairs
+                or not isinstance(ref, str)
+                or type(action_idx) is not int
+                or verdict not in {"matched", "partial", "unmatched", "unresolved"}
+                or not isinstance(raw_orefs, list)
+                or not all(isinstance(v, str) for v in raw_orefs)
+                or not isinstance(matched_summary, str)
+                or not isinstance(gap_reason, str)
+            ):
+                raise ValueError("invalid order execution binding")
+            seen_pairs.add(pair)
+            allowed_set = allowed_orders_by_ref.get(ref, frozenset())
+            valid_orefs = tuple(dict.fromkeys(r for r in raw_orefs if r in allowed_set))
+            if verdict == "matched" and not valid_orefs:
+                # 硬边界：必须绑定真实有效的窗口内医嘱才允许免责。
+                verdict = "unresolved"
+            elif verdict == "partial" and not valid_orefs:
+                verdict = "unmatched"
+            elif verdict in {"unmatched", "unresolved"}:
+                valid_orefs = ()
+            results_by_ref.setdefault(ref, {})[action_idx] = (
+                verdict,
+                valid_orefs,
+                _compact_safe_excerpt(matched_summary, limit=60),
+                _compact_safe_excerpt(gap_reason, limit=60),
+            )
+        if seen_pairs != set(expected_pairs):
+            raise ValueError("incomplete order execution coverage")
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return outcome
+
+    new_calls = outcome.llm_call_count + 1
+    new_pt = outcome.prompt_tokens + int(usage[0])
+    new_ct = outcome.completion_tokens + int(usage[1])
+    new_tt = outcome.total_tokens + int(usage[2])
+    new_elapsed = outcome.api_time + elapsed
+
+    cleared_refs: set[str] = set()
+    used_orefs: list[str] = []
+    remaining_unresolved_by_ref: dict[str, tuple[str, ...]] = {}
+    old_issues_by_ref = {
+        str(issue.get("ref") or ""): issue for issue in outcome.document_issues
+    }
+    updated_doc_issues: list[dict[str, Any]] = []
+
+    for ref in outcome.fact_refs:
+        actions = outcome.unresolved_actions_by_ref.get(ref, ())
+        verdict_map = results_by_ref.get(ref)
+        if not actions or not verdict_map:
+            if actions:
+                remaining_unresolved_by_ref[ref] = actions
+            if ref in old_issues_by_ref:
+                updated_doc_issues.append({**dict(old_issues_by_ref[ref]), "order_checked": True})
+            continue
+        doc_remaining_actions: list[str] = []
+        doc_remaining_suggestions: list[str] = []
+        doc_gap_reasons: list[str] = []
+        doc_matched_notes: list[str] = []
+        for idx, action in enumerate(actions, start=1):
+            verdict, orefs, summary_note, gap_note = verdict_map.get(idx, ("unresolved", (), "", ""))
+            for oref in orefs:
+                if oref not in used_orefs:
+                    used_orefs.append(oref)
+            if verdict == "matched":
+                if summary_note:
+                    doc_matched_notes.append(summary_note)
+                continue
+            doc_remaining_actions.append(action)
+            if ex := _compact_safe_excerpt(action, limit=60):
+                doc_remaining_suggestions.append(ex)
+            if verdict == "partial" and summary_note:
+                doc_matched_notes.append(summary_note)
+            if gap_note:
+                doc_gap_reasons.append(gap_note)
+        if not doc_remaining_actions:
+            cleared_refs.add(ref)
+            continue
+        remaining_unresolved_by_ref[ref] = tuple(doc_remaining_actions)
+        base_issue = dict(old_issues_by_ref.get(ref) or {"ref": ref, "issue_kind": "missing_feedback"})
+        if doc_remaining_suggestions:
+            base_issue["unspecific_suggestions"] = list(dict.fromkeys(doc_remaining_suggestions))[:4]
+        if doc_gap_reasons:
+            base_issue["gap_reasons"] = list(dict.fromkeys(doc_gap_reasons))[:4]
+        if doc_matched_notes:
+            base_issue["matched_order_notes"] = list(dict.fromkeys(doc_matched_notes))[:4]
+        base_issue["order_checked"] = True
+        updated_doc_issues.append(base_issue)
+
+    remaining_defects = tuple(ref for ref in outcome.fact_refs if ref not in cleared_refs)
+    merged_orefs = tuple(dict.fromkeys((*outcome.order_fact_refs, *used_orefs)))
+    if not remaining_defects:
+        compliant_refs = outcome.applicable_refs or outcome.fact_refs
+        return DispositionRecordOutcome(
+            "compliant",
+            "requirement_satisfied",
+            compliant_refs,
+            new_calls, new_pt, new_ct, new_tt, new_elapsed,
+            followup_fact_refs=outcome.followup_fact_refs,
+            order_fact_refs=merged_orefs,
+            order_checked=True,
+            applicable_refs=compliant_refs,
+        )
+    remaining_set = frozenset(remaining_defects)
+    return DispositionRecordOutcome(
+        "non_compliant",
+        "requirement_violated",
+        remaining_defects,
+        new_calls, new_pt, new_ct, new_tt, new_elapsed,
+        generic_feedback_refs=tuple(r for r in outcome.generic_feedback_refs if r in remaining_set),
+        submitted_complete_defect_refs=tuple(r for r in outcome.submitted_complete_defect_refs if r in remaining_set),
+        document_issues=tuple(
+            issue for issue in updated_doc_issues if str(issue.get("ref") or "") in remaining_set
+        ),
+        followup_fact_refs=outcome.followup_fact_refs,
+        order_fact_refs=merged_orefs,
+        order_checked=True,
+        applicable_refs=outcome.applicable_refs,
+        unresolved_actions_by_ref=remaining_unresolved_by_ref,
         roles_by_ref={r: v for r, v in outcome.roles_by_ref.items() if r in remaining_set},
     )
 
@@ -1797,6 +2215,7 @@ async def check_disposition_record(
     documents: Sequence[Mapping[str, str]],
     llm_client: Any,
     followup_documents: Sequence[Mapping[str, str]] = (),
+    order_records: Sequence[Mapping[str, Any]] = (),
 ) -> DispositionRecordOutcome:
     if not documents:
         return DispositionRecordOutcome("not_applicable", "trigger_absent_complete")
@@ -1817,6 +2236,13 @@ async def check_disposition_record(
             )
         )
         outcome = _merge_outcomes(outcomes)
+    if outcome.status == "non_compliant" and order_records:
+        outcome = await verify_order_execution(
+            outcome=outcome,
+            documents=documents,
+            order_records=order_records,
+            llm_client=llm_client,
+        )
     if outcome.status == "non_compliant" and followup_documents:
         outcome = await _verify_followup_patient_refusal(
             outcome=outcome,
@@ -1835,6 +2261,8 @@ _DISPOSITION_ISSUE_ALLOWED_KEYS = frozenset({
     "unspecific_suggestions",
     "feedback_excerpt",
     "gap_reasons",
+    "matched_order_notes",
+    "order_checked",
 })
 
 
@@ -1851,6 +2279,8 @@ def _safe_disposition_document_issue(raw: Any) -> dict[str, Any] | None:
     record_time = raw.get("record_time")
     feedback_excerpt = raw.get("feedback_excerpt")
     gap_reasons = raw.get("gap_reasons")
+    matched_order_notes = raw.get("matched_order_notes")
+    order_checked = raw.get("order_checked")
     if (
         type(doc_index) is not int
         or not 1 <= doc_index <= 10000
@@ -1887,6 +2317,20 @@ def _safe_disposition_document_issue(raw: Any) -> dict[str, Any] | None:
         cleaned_reasons = [r.strip() for r in gap_reasons if r.strip()]
         if cleaned_reasons:
             cleaned["gap_reasons"] = cleaned_reasons
+    if matched_order_notes is not None:
+        if (
+            not isinstance(matched_order_notes, (list, tuple))
+            or len(matched_order_notes) > 6
+            or any(not isinstance(n, str) or not 1 <= len(n.strip()) <= 80 for n in matched_order_notes)
+        ):
+            return None
+        cleaned_notes = [n.strip() for n in matched_order_notes if n.strip()]
+        if cleaned_notes:
+            cleaned["matched_order_notes"] = cleaned_notes
+    if order_checked is not None:
+        if type(order_checked) is not bool:
+            return None
+        cleaned["order_checked"] = order_checked
     return cleaned
 
 
@@ -1902,14 +2346,18 @@ def safe_disposition_display_facts(raw: Any) -> dict[str, Any] | None:
     keys = frozenset(raw)
     if keys == {"failure_kind", "unspecific_document_count"}:
         return dict(raw)
-    expected_extended = frozenset({
+    required_extended = frozenset({
         "failure_kind",
         "unspecific_document_count",
         "generic_feedback_document_count",
         "missing_feedback_document_count",
         "document_issues",
     })
-    if keys != expected_extended:
+    allowed_extended = required_extended | frozenset({"order_checked"})
+    if not (required_extended <= keys <= allowed_extended):
+        return None
+    order_checked = raw.get("order_checked")
+    if order_checked is not None and type(order_checked) is not bool:
         return None
     generic_cnt = raw.get("generic_feedback_document_count")
     missing_cnt = raw.get("missing_feedback_document_count")
@@ -1931,10 +2379,13 @@ def safe_disposition_display_facts(raw: Any) -> dict[str, Any] | None:
         if safe_item is None:
             return None
         safe_issues.append(safe_item)
-    return {
+    published: dict[str, Any] = {
         "failure_kind": "consultation_disposition_unspecific",
         "unspecific_document_count": raw["unspecific_document_count"],
         "generic_feedback_document_count": generic_cnt,
         "missing_feedback_document_count": missing_cnt,
         "document_issues": safe_issues,
     }
+    if order_checked is not None:
+        published["order_checked"] = order_checked
+    return published

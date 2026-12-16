@@ -1729,7 +1729,7 @@ _RULE_COMPLIANT_FINDINGS = {
     "LX0609-06-03-05": "已找到完整血常规结果或可核验门诊转抄。",
     "LX0609-06-03-06": "已找到完整尿常规结果或可核验门诊转抄。",
     "LX0609-10-04-01": "已逐周期核对阶段小结或真实交接/转科替代记录，未发现超过30天的缺口。",
-    "LX0609-03-01-05": "已逐条核对正文所引会诊建议，本科室均具体记录了处理、安排或有原因的不采纳决定；本项不代表措施已经实际执行。",
+    "LX0609-03-01-05": "已结合请会诊执行记录与本次住院有效医嘱逐条核对会诊建议，本科室均已具体记录处置、有对应有效医嘱落实或注明未采纳原因。",
     "LX0609-08-01-05": "已核对出院诊疗经过的具体措施、病情演变及疗效转归，未发现所核查重要事件遗漏。",
     "LX0609-01-01-01": "已确认入院记录在入院后 24 小时内完成。",
     "LX0609-01-02-01": "已确认首次病程记录在入院后 8 小时内完成。",
@@ -2163,21 +2163,34 @@ def _consultation_disposition_finding_and_evidence(
     ):
         return None
 
+    order_checked = bool(facts.get("order_checked")) or any(
+        isinstance(item, Mapping) and item.get("order_checked") is True
+        for item in doc_issues
+    )
+    scope_suffix = "，已同步核对住院医嘱" if order_checked else ""
     if generic_cnt > 0 and missing_cnt > 0:
         finding_head = (
-            f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
+            f"请会诊执行记录处置不具体（共 {total_cnt} 篇{scope_suffix}）："
             f"其中 {generic_cnt} 篇仅写笼统回应，"
             f"{missing_cnt} 篇未记载申请科室处置反馈。"
         )
     elif generic_cnt > 0:
         finding_head = (
-            f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
-            "仅作笼统回应，未逐条说明具体处置。"
+            f"请会诊执行记录处置不具体（共 {total_cnt} 篇{scope_suffix}）："
+            + (
+                "书面仅作笼统回应，且住院有效医嘱中未见完整落实。"
+                if order_checked
+                else "仅作笼统回应，未逐条说明具体处置。"
+            )
         )
     else:
         finding_head = (
-            f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
-            "均未记载申请科室处置反馈。"
+            f"请会诊执行记录处置不具体（共 {total_cnt} 篇{scope_suffix}）："
+            + (
+                "均未记载申请科室处置反馈，且住院有效医嘱中未见完整落实。"
+                if order_checked
+                else "均未记载申请科室处置反馈。"
+            )
         )
 
     item_lines: list[str] = []
@@ -2192,13 +2205,17 @@ def _consultation_disposition_finding_and_evidence(
         suggestions = [str(s).strip() for s in (item.get("unspecific_suggestions") or ()) if str(s).strip()]
         fb_excerpt = str(item.get("feedback_excerpt") or "").strip()
         gap_reasons = [str(r).strip() for r in (item.get("gap_reasons") or ()) if str(r).strip()]
+        matched_orders = [str(n).strip() for n in (item.get("matched_order_notes") or ()) if str(n).strip()]
 
         head = f"{idx}. {title}" + (f"（{rec_time}）" if rec_time else "") + f"[{kind_label}]"
         detail_parts = []
         if suggestions:
-            detail_parts.append("未具体处置建议：「" + "；".join(suggestions) + "」")
+            label = "未完整落实建议" if order_checked else "未具体处置建议"
+            detail_parts.append(f"{label}：「" + "；".join(suggestions) + "」")
         if fb_excerpt and kind == "generic_feedback":
             detail_parts.append(f"原文回应：「{fb_excerpt}」")
+        if matched_orders:
+            detail_parts.append("有效医嘱已见：" + "；".join(matched_orders))
         if gap_reasons:
             detail_parts.append("具体缺漏：" + "；".join(gap_reasons))
         if detail_parts:
@@ -2213,7 +2230,12 @@ def _consultation_disposition_finding_and_evidence(
         finding_details.append(f"其余 {total_cnt - len(item_lines)} 篇同类问题请结合原文核对。")
     finding = finding_head + ("\n" + "\n".join(finding_details) if finding_details else "")
 
-    lines = ["逐篇核对依据（仅核对请会诊执行记录，不含后续病程与医嘱）：", *item_lines]
+    evidence_header = (
+        "逐篇核对依据（已结合请会诊执行记录与本次住院有效医嘱核对）："
+        if order_checked
+        else "逐篇核对依据（仅核对请会诊执行记录，不含后续病程与医嘱）："
+    )
+    lines = [evidence_header, *item_lines]
     if total_cnt > len(doc_issues):
         lines.append(f"其余 {total_cnt - len(doc_issues)} 篇同类问题请结合原文核对。")
     return finding, "\n".join(lines)

@@ -28,7 +28,9 @@ from .consultation_disposition_record import (
     RULE_ID as DISPOSITION_RECORD_RULE_ID,
     check_disposition_record,
     needs_followup_patient_refusal_check,
+    needs_order_execution_check,
     verify_followup_patient_refusal,
+    verify_order_execution,
 )
 from .consultation_disposition_record import _ReviewIssue, _review_retry_prompt
 from .consultation_decision_evidence import (
@@ -6948,6 +6950,91 @@ async def _execute_disposition_rule(
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
         documents = _documents(rows)
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        order_records: list[dict[str, str]] = []
+        if needs_order_execution_check(outcome):
+            for order_source, order_kind in (
+                ("inpat_drug_order", "drug"),
+                ("inpat_nondrug_order", "nondrug"),
+            ):
+                try:
+                    raw_orders = _read_rows(
+                        source_key=order_source,
+                        institute_id=institute_id,
+                        patient_id=patient_id,
+                        visit_id=visit_id,
+                        source_schema=source_schema,
+                        evidence_materials=evidence_materials,
+                        evidence_snapshot=evidence_snapshot,
+                        allow_truncated=True,
+                    )
+                except (_SourceGap, _SourceTechnical):
+                    continue
+                for idx, row in enumerate(raw_orders, start=1):
+                    if order_kind == "drug":
+                        name = _clean(
+                            row.get("generic_name")
+                            or row.get("brand_name")
+                            or row.get("drug_name")
+                            or row.get("order_name")
+                            or row.get("record_content")
+                        )
+                        dose_val = _clean(row.get("single_dose"))
+                        dose_unit = _clean(row.get("single_dose_unit"))
+                        dose = f"{dose_val}{dose_unit}".strip()
+                        freq = _clean(row.get("drug_frequency") or row.get("frequency"))
+                        route = _clean(row.get("drug_apply_method") or row.get("route"))
+                    else:
+                        name = _clean(
+                            row.get("order_name")
+                            or row.get("record_content")
+                            or row.get("order_type")
+                        )
+                        qty = _clean(row.get("quantity"))
+                        qty_unit = _clean(row.get("quantity_unit"))
+                        dose = f"{qty}{qty_unit}".strip()
+                        freq = _clean(row.get("frequency"))
+                        route = _clean(row.get("order_type"))
+                    if not name:
+                        continue
+                    start_time = _clean(
+                        row.get("planned_start_datetime")
+                        or row.get("start_time")
+                        or row.get("prescribed_datetime")
+                        or row.get("order_time")
+                        or row.get("record_time")
+                    )
+                    end_time = _clean(
+                        row.get("planned_end_datetime")
+                        or row.get("end_time")
+                        or row.get("stop_datetime")
+                    )
+                    order_records.append({
+                        "ref": f"order-{order_kind}-{idx}",
+                        "source": order_source,
+                        "material_ref": _clean(row.get("_material_document_ref")),
+                        "order_kind": order_kind,
+                        "name": name,
+                        "dose": dose,
+                        "frequency": freq,
+                        "route": route,
+                        "repeat_indicator": _clean(row.get("repeat_indicator")),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "order_status": _clean(row.get("order_status")),
+                        "canceled_datetime": _clean(
+                            row.get("canceled_datetime")
+                            or row.get("cancel_datetime")
+                            or row.get("cancel_time")
+                            or row.get("revoke_time")
+                        ),
+                    })
+            if order_records:
+                outcome = await verify_order_execution(
+                    outcome=outcome,
+                    documents=documents,
+                    order_records=tuple(order_records),
+                    llm_client=llm_client,
+                )
         followup_documents: list[dict[str, str]] = []
         if needs_followup_patient_refusal_check(outcome):
             for followup_source in ("senior_course_record", "daily_course_record", "discharge_record"):
@@ -7075,6 +7162,15 @@ async def _execute_disposition_rule(
                         ][:4]
                         if safe_reasons:
                             entry["gap_reasons"] = safe_reasons
+                        safe_order_notes = [
+                            redact_luxian_0609_patient_privacy(str(n)).strip()[:60]
+                            for n in (issue.get("matched_order_notes") or ())
+                            if redact_luxian_0609_patient_privacy(str(n)).strip()
+                        ][:4]
+                        if safe_order_notes:
+                            entry["matched_order_notes"] = safe_order_notes
+                        if issue.get("order_checked") is True or outcome.order_checked:
+                            entry["order_checked"] = True
                         published_doc_issues.append(entry)
         if DISPOSITION_RECORD_RULE_ID in typed and outcome.status == "not_applicable" and not outcome.fact_refs:
             # 全部文书已核验为非适用，保留实际文书；零行只保留来源观察。
@@ -7100,10 +7196,18 @@ async def _execute_disposition_rule(
                         for item in followup_documents
                     )
                 )
+                bound_order_refs = tuple(
+                    oref
+                    for oref in outcome.order_fact_refs
+                    if any(
+                        item.get("ref") == oref and item.get("material_ref")
+                        for item in order_records
+                    )
+                )
                 outcome = replace(outcome, fact_refs=material_refs_for_internal_refs(
-                    documents=(*documents, *followup_documents),
+                    documents=(*documents, *followup_documents, *order_records),
                     candidates=(),
-                    internal_refs=(*outcome.fact_refs, *bound_followup_refs),
+                    internal_refs=(*outcome.fact_refs, *bound_followup_refs, *bound_order_refs),
                 ))
                 positive_document_refs = material_refs_for_internal_refs(
                     documents=documents, candidates=(), internal_refs=verified_defect_refs,
@@ -7139,4 +7243,6 @@ async def _execute_disposition_rule(
             "missing_feedback_document_count": missing_doc_count,
             "document_issues": published_doc_issues,
         })
+        if outcome.order_checked:
+            disposition_display_facts["order_checked"] = True
     return replace(new, customer_display_facts=((DISPOSITION_RECORD_RULE_ID, disposition_display_facts),))

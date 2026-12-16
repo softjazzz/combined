@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。合并补充 CT/MRI 与培养转入记录、06-04-01/02 检验医嘱、03-01-05 病程/出院记录、04-05-03 麻醉/核查及 10-03-01 抢救/死亡记录依赖。
-EXPECTED_MAPPING_DIGEST = "98e7a39945b46d68c9be08aa11e5d7275d20a91ccc6d4033383b57b070be53fe"
+# 物理查询版本未变。合并补充 CT/MRI 与培养转入记录、06-04-01/02 检验医嘱、03-01-05 病程/出院记录及住院医嘱、04-05-03 麻醉/核查及 10-03-01 抢救/死亡记录依赖。
+EXPECTED_MAPPING_DIGEST = "562914c69b7f41dd59cbe3fb5893ddf03bf67fb3528d01fa2debd65d69ab4e9d"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -55,6 +55,8 @@ def test_observed_material_supports_course_and_discharge_exclusions() -> None:
     assert "LX0609-03-01-05" in entries["senior_course_record"].decision_support_rules
     assert "LX0609-03-01-05" in entries["daily_course_record"].decision_support_rules
     assert "LX0609-03-01-05" in entries["discharge_record"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["inpat_drug_order"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["inpat_nondrug_order"].decision_support_rules
     assert "LX0609-04-05-03" in entries["anesthesia_record"].decision_support_rules
     assert "LX0609-04-05-03" in entries["surgery_safecheck_record"].decision_support_rules
     assert "LX0609-10-03-01" in entries["rescue_record"].decision_support_rules

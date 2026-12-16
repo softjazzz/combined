@@ -638,9 +638,38 @@ async def test_new_rule_reads_only_execution_record_and_does_not_read_orders(
         source_schema=None,
         llm_client=client,
     )
-    assert requested == ["consultation_record"]
+    assert requested == ["consultation_record", "inpat_drug_order", "inpat_nondrug_order"]
     assert execution.results[0]["status"] == "non_compliant"
     assert execution.planned_rule_ids == (record.RULE_ID,)
+
+    # 书面已明确具体处置时，不额外读取医嘱（保持零开销快路径）。
+    requested.clear()
+
+    def read_compliant(**kwargs):
+        requested.append(kwargs["source_key"])
+        return [
+            {
+                "document_title": "会诊执行记录",
+                "record_time": "2026-07-20 15:59:00",
+                "record_content": "会诊建议给予气压治疗。已给予气压治疗每日2次。",
+            }
+        ]
+
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", read_compliant)
+    compliant_client = Client(
+        opinions("给予气压治疗", "已给予气压治疗每日2次"),
+        response(item("给予气压治疗", "已给予气压治疗每日2次", "performed")),
+    )
+    compliant_exec = await episode.execute_luxian_0609_native_consultation_episode_rules(
+        rule_ids=(record.RULE_ID,),
+        institute_id="i",
+        patient_id="p",
+        visit_id="v",
+        source_schema=None,
+        llm_client=compliant_client,
+    )
+    assert requested == ["consultation_record"]
+    assert compliant_exec.results[0]["status"] == "compliant"
 
 
 def test_new_rule_is_registered_as_independent_writing_check():
@@ -692,6 +721,8 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
             "daily_course_record",
             "senior_course_record",
             "discharge_record",
+            "inpat_drug_order",
+            "inpat_nondrug_order",
         }
         return SnapshotSourceRows.create(
             source_key=kwargs["source_key"],
@@ -766,6 +797,8 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
         "daily_course_record",
         "senior_course_record",
         "discharge_record",
+        "inpat_drug_order",
+        "inpat_nondrug_order",
     }
     assert result["status"] == (
         "technical_error" if tamper_reference else "non_compliant"
@@ -2311,3 +2344,250 @@ def test_payload_extracts_all_supported_llm_response_shapes(wrapper_key):
     assert record._payload(resp) == {"schema_version": record.SCHEMA_VERSION, "documents": []}
     content, _ = record._review_response_parts(resp)
     assert content == raw_json
+
+
+def _order_exec_response(*items):
+    return {
+        "content": json.dumps(
+            {
+                "schema_version": record.ORDER_EXECUTION_SCHEMA_VERSION,
+                "items": list(items),
+            },
+            ensure_ascii=False,
+        )
+    }
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_clears_generic_feedback_when_orders_match():
+    text = "会诊意见：建议加用左氧氟沙星滴眼液 qid 抗炎；完善胸部CT检查。处理：遵会诊意见执行。"
+    client = Client(
+        opinions("建议加用左氧氟沙星滴眼液 qid 抗炎；完善胸部CT检查。", "遵会诊意见执行。"),
+        response(
+            medications=[item("建议加用左氧氟沙星滴眼液 qid 抗炎", "遵会诊意见执行。", "generic")],
+            examinations=[item("完善胸部CT检查", "遵会诊意见执行。", "generic")],
+        ),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-drug-1"],
+                "matched_summary": "长期医嘱：左氧氟沙星滴眼液 qid",
+                "gap_reason": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 2,
+                "verdict": "matched",
+                "matched_order_refs": ["order-nondrug-1"],
+                "matched_summary": "临时医嘱：胸部CT平扫",
+                "gap_reason": "",
+            },
+        ),
+    )
+    orders = (
+        {
+            "ref": "order-drug-1",
+            "order_kind": "drug",
+            "name": "左氧氟沙星滴眼液",
+            "dose": "1滴",
+            "frequency": "qid",
+            "route": "滴眼",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-20 16:20:00",
+            "end_time": "",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        },
+        {
+            "ref": "order-nondrug-1",
+            "order_kind": "nondrug",
+            "name": "胸部CT平扫",
+            "dose": "1次",
+            "frequency": "",
+            "route": "检查",
+            "repeat_indicator": "临时",
+            "start_time": "2026-07-20 16:25:00",
+            "end_time": "",
+            "order_status": "执行",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "compliant"
+    assert outcome.reason == "requirement_satisfied"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ("order-drug-1", "order-nondrug-1")
+    assert outcome.llm_call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_partial_match_keeps_non_compliant_with_matched_note():
+    from app.services.luxian_0609.customer_renderer import _consultation_disposition_finding_and_evidence
+
+    text = "会诊意见：建议继续服用原降压药0.5片 qod，注意监测血压。处理：遵会诊意见，继续降压治疗。"
+    client = Client(
+        opinions("建议继续服用原降压药0.5片 qod，注意监测血压。", "遵会诊意见，继续降压治疗。"),
+        response(
+            medications=[item("建议继续服用原降压药0.5片 qod，注意监测血压。", "遵会诊意见，继续降压治疗。", "generic")],
+        ),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "partial",
+                "matched_order_refs": ["order-nondrug-bp"],
+                "matched_summary": "长期医嘱：测血压 每日2次",
+                "gap_reason": "医嘱已有血压监测，但未见降压药0.5片 qod处方",
+            },
+        ),
+    )
+    orders = (
+        {
+            "ref": "order-nondrug-bp",
+            "order_kind": "nondrug",
+            "name": "测血压(无费用)",
+            "dose": "",
+            "frequency": "每日2次",
+            "route": "治疗",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-19 14:00:00",
+            "end_time": "2026-07-21 08:00:00",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "non_compliant"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ("order-nondrug-bp",)
+    issue = outcome.document_issues[0]
+    assert issue["matched_order_notes"] == ["长期医嘱：测血压 每日2次"]
+    assert issue["gap_reasons"] == ["医嘱已有血压监测，但未见降压药0.5片 qod处方"]
+
+    safe_facts = record.safe_disposition_display_facts(
+        {
+            "failure_kind": "consultation_disposition_unspecific",
+            "unspecific_document_count": 1,
+            "generic_feedback_document_count": 1,
+            "missing_feedback_document_count": 0,
+            "order_checked": True,
+            "document_issues": [
+                {
+                    "document_index": 1,
+                    "document_title": "请会诊执行记录",
+                    "record_time": "2026-07-20 15:59",
+                    "issue_kind": "generic_feedback",
+                    "unspecific_suggestions": list(issue["unspecific_suggestions"]),
+                    "feedback_excerpt": issue["feedback_excerpt"],
+                    "gap_reasons": list(issue["gap_reasons"]),
+                    "matched_order_notes": list(issue["matched_order_notes"]),
+                    "order_checked": True,
+                }
+            ],
+        }
+    )
+    assert safe_facts is not None
+    finding, evidence = _consultation_disposition_finding_and_evidence(safe_facts)
+    assert "已同步核对住院医嘱" in finding
+    assert "有效医嘱已见：长期医嘱：测血压 每日2次" in finding
+    assert "具体缺漏：医嘱已有血压监测，但未见降压药0.5片 qod处方" in finding
+    assert "已结合请会诊执行记录与本次住院有效医嘱核对" in evidence
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_excludes_voided_and_pre_consult_ended_orders():
+    text = "会诊意见：建议加用甲药口服。处理：遵会诊意见执行。"
+    client = Client(
+        opinions("建议加用甲药口服。", "遵会诊意见执行。"),
+        response(medications=[item("建议加用甲药口服。", "遵会诊意见执行。", "generic")]),
+    )
+    orders = (
+        {
+            "ref": "order-void",
+            "order_kind": "drug",
+            "name": "甲药",
+            "dose": "1片",
+            "frequency": "qd",
+            "route": "口服",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-20 16:10:00",
+            "end_time": "",
+            "order_status": "作废",
+            "canceled_datetime": "2026-07-20 16:15:00",
+        },
+        {
+            "ref": "order-ended-before",
+            "order_kind": "drug",
+            "name": "甲药",
+            "dose": "1片",
+            "frequency": "qd",
+            "route": "口服",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-18 09:00:00",
+            "end_time": "2026-07-19 18:00:00",
+            "order_status": "停止",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "non_compliant"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ()
+    # 窗口内无有效候选医嘱，不应再多发第 3 次 LLM 调用。
+    assert outcome.llm_call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_rejects_hallucinated_order_ref():
+    text = "会诊意见：建议加用甲药口服。处理：遵会诊意见执行。"
+    client = Client(
+        opinions("建议加用甲药口服。", "遵会诊意见执行。"),
+        response(medications=[item("建议加用甲药口服。", "遵会诊意见执行。", "generic")]),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-hallucinated-999"],
+                "matched_summary": "不存在的医嘱",
+                "gap_reason": "",
+            },
+        ),
+    )
+    orders = (
+        {
+            "ref": "order-real-other",
+            "order_kind": "drug",
+            "name": "氯化钠注射液",
+            "dose": "250ml",
+            "frequency": "qd",
+            "route": "静脉滴注",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-20 16:10:00",
+            "end_time": "",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "non_compliant"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ()
