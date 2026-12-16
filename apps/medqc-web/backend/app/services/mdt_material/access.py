@@ -9,6 +9,8 @@ from fastapi import HTTPException, Request
 
 ROOT = "/api/v1/mdt-materials"
 PREPARE_PATH = ROOT + "/prepare"
+_IDENTIFIER = r"[A-Za-z0-9_-]{1,128}"
+_MATERIAL_ID = r"(?!(?:prepare|jobs|suggestions)(?:/|$))" + _IDENTIFIER
 AUTHOR_ROLES = frozenset({"doctor", "dept_director"})
 
 
@@ -83,29 +85,24 @@ def reauthorize(actor_id, case, *, director=False, history_read=False):
 
 
 def is_export(request: Request) -> bool:
-    return request.method == "GET" and bool(
-        re.fullmatch(ROOT + r"/[A-Za-z0-9_-]{1,128}/export", request.url.path)
-    )
+    return request.method == "GET" and bool(re.fullmatch(f"{ROOT}/{_MATERIAL_ID}/export", request.url.path))
 
 
 def is_review(request: Request) -> bool:
-    identifier = r"[A-Za-z0-9_-]{1,128}"
     action = {
         "GET": "(?:evidence|replay-comparison)",
-        "PATCH": "blocks/" + identifier,
-        "POST": "(?:alerts/acknowledge|review|archive)",
+        "PATCH": "blocks/" + _IDENTIFIER,
+        "POST": "(?:alerts/acknowledge|sections/confirm|review|archive)",
     }.get(request.method)
-    return bool(action and re.fullmatch(f"{ROOT}/{identifier}/{action}", request.url.path))
+    return bool(action and re.fullmatch(f"{ROOT}/{_MATERIAL_ID}/{action}", request.url.path))
 
 
 def is_generation(request: Request) -> bool:
     path = request.url.path
     if request.method == "POST":
         return path in {ROOT, ROOT + "/suggestions"}
-    return (
-        request.method == "GET"
-        and path != PREPARE_PATH
-        and (path == ROOT or bool(re.fullmatch(ROOT + r"/(?:jobs/)?[A-Za-z0-9_-]{1,128}", path)))
+    return request.method == "GET" and (
+        path == ROOT or bool(re.fullmatch(f"{ROOT}/(?:jobs/{_IDENTIFIER}|{_MATERIAL_ID})", path))
     )
 
 

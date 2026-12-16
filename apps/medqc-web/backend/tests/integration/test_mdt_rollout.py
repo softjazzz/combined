@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from app.services import doctor_case_scope
 from app.services.mdt_material import context, export, worker
+from app.services.mdt_material.repository import MaterialRepository
 from tests.integration.test_mdt_review import (  # noqa: F401
     CASE,
     DIRECTOR,
@@ -55,6 +56,64 @@ def test_invalid_configuration_keeps_authorized_draft_read_only(environment, mon
     assert data(client.get(url, params=CASE))["history_only"]
     assert client.get(url, params=CASE, headers=DIRECTOR).status_code == 404
     assert events(pg, url)[-1] == ("view", "doctor-a")
+
+
+def test_preview_audits_only_the_delivered_draft_revision(generate, environment, pg, monkeypatch):  # noqa: F811
+    client = environment[0]
+    url = generate()
+    edited = data(client.patch(url + SUMMARY, params=CASE, json={**EDIT, "revision": 1}))
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
+
+    def views():
+        with pg.connect() as conn:
+            return conn.execute(
+                text("""
+                    SELECT operator,payload_json FROM qc.mdt_material_event
+                    WHERE material_id=:id AND event_type='view'
+                """),
+                {"id": edited["material_id"]},
+            ).all()
+
+    assert not views()
+    for count, history in enumerate((False, True), start=1):
+        if history:
+            monkeypatch.setenv(SCOPE, "{}")
+        preview = data(client.get(url, params=CASE))
+        assert preview["history_only"] is history and preview["revision"] == edited["revision"]
+        assert client.get(url, params=CASE, headers=DIRECTOR).status_code == 404
+        assert views() == [("doctor-a", {"revision": edited["revision"]})] * count
+
+        # 模拟读取后版本改变、历史稿保存的病例三键不一致。两者都不得记作成功查看。
+        read = MaterialRepository.get_material
+
+        def invalid(self, *args, **kwargs):
+            row = read(self, *args, **kwargs)
+            if history:
+                row["inputs_json"]["patient_id"] = "other"
+            else:
+                row["revision"] -= 1
+            return row
+
+        with monkeypatch.context() as patch:
+            patch.setattr(MaterialRepository, "get_material", invalid)
+            assert client.get(url, params=CASE).status_code == 409
+        assert len(views()) == count
+
+
+def test_preview_rechecks_access_after_source_read(generate, environment, pg, monkeypatch):  # noqa: F811
+    client = environment[0]
+    url = generate()
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
+    read = context.revalidate
+
+    def revoke(*args, **kwargs):
+        ctx = read(*args, **kwargs)
+        monkeypatch.setattr(doctor_case_scope, "resolve_case_access_scope", lambda *a, **kw: None)
+        return ctx
+
+    monkeypatch.setattr(context, "revalidate", revoke)
+    assert client.get(url, params=CASE).status_code == 403
+    assert ("view", "doctor-a") not in events(pg, url)
 
 
 def test_scope_rechecked_inside_review_transaction(generate, environment, monkeypatch, pg):  # noqa: F811

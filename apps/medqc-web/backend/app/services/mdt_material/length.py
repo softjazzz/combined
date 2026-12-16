@@ -50,6 +50,31 @@ def blocks(draft: dict):
                 yield section, item
 
 
+def block_stats(content: dict) -> dict:
+    """生成和医生审核均按句块计数，保留原始来源与审阅状态分布，防止微调覆盖 AI 归纳审阅分母。"""
+    items = [block for _, block in blocks(content)]
+    pending = [block["verification_issues"] for block in items if block["verification_issues"]]
+    ai_origin_blocks = [b for b in items if b.get("origin_provenance") == "ai_summary"]
+    return {
+        "total_blocks": len(items),
+        "pending_count": len(pending),
+        "pending_by_status": dict(Counter(issue for issues in pending for issue in issues)),
+        "inferred_count": sum(bool(block.get("inferred")) for block in items),
+        "unread_alerts": sum(
+            a["is_error"] and a.get("acknowledged") is not True for a in content["data_alerts"]
+        ),
+        "alerts_answered": len(content["data_alerts"]),
+        "rules_answered": len(content["rule_hints"]),
+        "provenance_counts": dict(Counter(b.get("provenance") for b in items if b.get("provenance"))),
+        "origin_provenance_counts": dict(
+            Counter(b.get("origin_provenance") for b in items if b.get("origin_provenance"))
+        ),
+        "review_status_counts": dict(Counter(b.get("review_status") for b in items if b.get("review_status"))),
+        "ai_summary_total": len(ai_origin_blocks),
+        "ai_summary_reviewed": sum(b.get("review_status") == "approved" for b in ai_origin_blocks),
+    }
+
+
 def overlong(draft: dict, length: str) -> dict[str, int]:
     targets = limits(length)
     result = {}

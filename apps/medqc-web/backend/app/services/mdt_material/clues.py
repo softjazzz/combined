@@ -2,10 +2,11 @@
 
 import re
 from collections import defaultdict
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from ...schemas.mdt_material import Clue, Gaps, PlanCounts, PreparedCase, SelectedScope
 from ..case_material_snapshot import fingerprint
+from .privacy import has_private_marker, preflight_document
 from .snapshot import Snapshot, parse_time
 from .sources import SourceSet
 
@@ -17,11 +18,54 @@ _MENTIONS = {
 }
 _SUSPECTED = re.compile(r"待排(?:除)?诊断[：:]\s*([^。；;\n]{1,60})")
 _CHANGE = re.compile(r"新发|突发|好转|恶化|加重|较前|新增|转入|转出")
+_OPINION = re.compile(r"会诊意见|会诊结论|建议|考虑|诊断|评估|复查|处理意见")
+# 换行可能只为排版，必须把上一行的否定、时段和下一行的身份字段一起检查。
+_SENTENCE = re.compile(r"[^。！？]+[。！？]?")
+
+
+def suggestion_excerpts(snap: Snapshot, values: tuple[str, ...]) -> dict[str, list[dict]]:
+    """每类最多两份，每份一句。只在建议请求内构造，不进入准备页或持久化。"""
+    excerpts = {"会诊记录": [], "近 72 小时": []}
+    recent = snap.cutoff_time - timedelta(hours=72)
+    for index in range(len(snap.documents) - 1, -1, -1):
+        doc = snap.documents[index]
+        if doc["category"] == "consultation":
+            source, pattern = "会诊记录", _OPINION
+        elif doc["category"] == "course" and doc["dt"] >= recent:
+            source, pattern = "近 72 小时", _CHANGE
+        else:
+            continue
+        if len(excerpts[source]) >= 2 or doc.get("projection_incomplete"):
+            continue
+        # 先整篇预检再分句。只取脱敏前后原位置逐字一致的完整短句，避免截断标识或否定。
+        safe = preflight_document(doc["content"], values)
+        original = _SENTENCE.finditer(doc["content"])
+        for number, (raw, clean) in enumerate(zip(original, _SENTENCE.finditer(safe)), 1):
+            text = clean.group().strip()
+            if (
+                raw.group() != clean.group()
+                or len(text) > 80
+                or not pattern.search(text)
+                or has_private_marker(text)
+            ):
+                continue
+            timestamp = doc["dt"].isoformat()
+            label = "既往会诊记录" if source == "会诊记录" else "近 72 小时病程"
+            excerpts[source].append(
+                {
+                    "source": f"{label} · {timestamp} · 快照第{index + 1}份第{number}句",
+                    "text": text,
+                    "available_at": timestamp,
+                }
+            )
+            break
+    return excerpts
 
 
 def _qc_clues(result: dict | None, snap: Snapshot, gaps: Gaps, clues: list[Clue], warnings: list[str]):
     # 已保存结果由带病例、来源和回执校验的客户只读入口提供。不要用任务开始时间代替完成时间。
-    finished = parse_time((result or {}).get("completed_at"))
+    # 任务服务以 UTC 裸时间保存完成时间，与病历的本地时间约定不同。
+    finished = parse_time((result or {}).get("completed_at"), naive_tz=timezone.utc)
     if (
         not result
         or result.get("state") != "ready"

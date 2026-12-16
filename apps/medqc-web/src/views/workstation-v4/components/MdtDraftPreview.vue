@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { doctorStatus } from './mdtVerificationLabels'
 import type { MdtBlock, MdtDraft } from '@/services/mdt-material-service'
 import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
 
@@ -11,7 +12,7 @@ const notes: Record<string, string> = {
   wording_unverified: '措辞待核',
   directive_unverified: '指令待核',
 }
-type Line = { label?: string; block: MdtBlock }
+type Line = { label?: string; block: MdtBlock } | { label: string; block?: undefined }
 const lines = (items: MdtBlock[]): Line[] => items.map((block) => ({ block }))
 // 按服务端顺序逐块展示，不重算待确认状态，不删减诊断或讨论依据。
 const sections = computed(() => {
@@ -53,8 +54,10 @@ const sections = computed(() => {
     },
     {
       title: '8 · 各科关注点',
-      rows: d.dept_focus.flatMap((group) =>
-        group.items.map((block) => ({ label: [group.dept, block.check].join(' · '), block })),
+      rows: d.dept_focus.flatMap<Line>((group) =>
+        group.items.length
+          ? group.items.map((block) => ({ label: [group.dept, block.check].join(' · '), block }))
+          : [{ label: [group.dept, group.empty_reason || '未列出专科要点'].join(' · ') }],
       ),
     },
   ]
@@ -92,19 +95,23 @@ const sections = computed(() => {
       <h3>{{ section.title }}</h3>
       <div
         v-for="{ block, label } in section.rows"
-        :key="block.block_id"
+        :key="block?.block_id || label"
       >
         <strong v-if="label">{{ label }}</strong>
-        <p>
+        <p v-if="block">
           <small v-if="block.source">{{ block.source }} · </small>
           <small v-if="block.inferred">AI 归纳 · </small>{{ block.text }}
           <span
-            v-if="block.verification_status !== 'verified'"
+            v-if="doctorStatus[block.verification_status]"
+            class="mq-status"
+          >{{ doctorStatus[block.verification_status] }}</span>
+          <span
+            v-else-if="notes[block.verification_status]"
             class="mq-status mq-status--warning"
-          >{{ notes[block.verification_status] || '待确认' }}</span>
+          >{{ notes[block.verification_status] }}</span>
         </p>
         <p
-          v-for="note in block.verification_notes"
+          v-for="note in block?.verification_notes"
           :key="note"
           class="mdt-warning"
         >

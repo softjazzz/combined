@@ -16,6 +16,7 @@ from ..schemas.mdt_material import (
     GenerateRequest,
     Mode,
     ReviewRevision,
+    SectionConfirm,
     SuggestionRequest,
 )
 from ..services.case_material_snapshot import source_binding
@@ -35,7 +36,7 @@ from ..services.mdt_material.export import ExportOptions
 from ..services.mdt_material.export_service import export_reviewed
 from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
 from ..services.mdt_material.repository import MaterialRepository
-from ..services.mdt_material.review import ReviewService
+from ..services.mdt_material.review import ReviewService, sanitize_doctor_stats, validated_inputs
 from ..services.mdt_material.suggestions import suggest
 
 router = APIRouter(tags=["mdt-materials"])
@@ -136,6 +137,7 @@ def suggestions(
         result = asyncio.run(
             suggest(
                 prepared=ctx.prepared.model_dump(mode="json"),
+                snapshot=ctx.snapshot,
                 discussion_points=[p.text for p in body.discussion_points],
                 identity=ctx.privacy,
                 client=context.model_client(),
@@ -226,12 +228,11 @@ def get_draft(
             )
         case, roles, owner = _access(request, user)
         history = history_only(get_case_access_scope(request))
-        row = repository().get_material(material_id, **owner, identity=case, history=history)
+        repo = repository()
+        row = repo.get_material(material_id, **owner, identity=case)
         if not row or row["status"] != "draft":
             raise HTTPException(404, "未找到草稿")
-        body = GenerateRequest.model_validate(row["inputs_json"])
-        if any(case[k] != getattr(body, k) for k in KEYS):
-            raise HTTPException(409, "mdt_source_changed")
+        body = validated_inputs(case, row)
         visible = {
             k: row[k]
             for k in (
@@ -243,15 +244,18 @@ def get_draft(
                 "stats_json",
             )
         }
+        visible["stats_json"] = sanitize_doctor_stats(visible.get("stats_json"))
         visible["history_only"] = history
         if history:
             visible["source_outdated"] = False
         else:
             ctx = context.revalidate(
-                body, user=user, roles=roles, source_id=owner["source_id"], check_hash=False
+                body, user=user, roles=roles, source_id=owner["source_id"], check_hash=False, historical=True
             )
-            visible["source_outdated"] = ctx.prepared.source_content_hash != row["source_content_hash"]
-        return _result(request, response, visible)
+            visible["source_outdated"] = context.source_outdated(ctx, row["source_content_hash"])
+        result = _result(request, response, visible)
+        repo.audit_preview(row, **owner, identity=case, history=history)
+        return result
 
 
 def _review_service(request, user):
@@ -342,6 +346,17 @@ def change_block(
     user: dict = Depends(get_current_user),
 ):
     return _review_result(request, response, user, material_id, block_id=block_id, **body.model_dump())
+
+
+@router.post(ROOT + "/{material_id}/sections/confirm")
+def confirm_section_route(
+    request: Request,
+    response: Response,
+    material_id: str,
+    body: SectionConfirm,
+    user: dict = Depends(get_current_user),
+):
+    return _review_result(request, response, user, material_id, "confirm_section", **body.model_dump())
 
 
 @router.post(ROOT + "/{material_id}/alerts/acknowledge")

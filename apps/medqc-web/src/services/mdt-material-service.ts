@@ -124,6 +124,14 @@ export interface MdtVersion extends MdtJobRef {
   created_at: string
 }
 
+export type MdtProvenance = 'structured' | 'excerpt' | 'ai_summary' | 'doctor'
+export type MdtReviewStatus =
+  | 'data_consistent'
+  | 'pending_review'
+  | 'hard_conflict'
+  | 'approved'
+  | 'evidence_stale'
+
 export interface MdtBlock {
   source?: string
   alert?: string
@@ -134,6 +142,11 @@ export interface MdtBlock {
   block_id: string
   text: string
   inferred: boolean
+  provenance?: MdtProvenance
+  origin_provenance?: MdtProvenance
+  review_status?: MdtReviewStatus
+  approved_by?: string
+  approved_revision?: number
   verification_status: string
   verification_notes: string[]
 }
@@ -177,7 +190,7 @@ export interface DraftContent {
   }>
   extra_hints: MdtBlock[]
   rule_hints: Array<MdtBlock & { applicable: boolean }>
-  dept_focus: Array<{ dept: string; items: Array<MdtBlock & { check: string }> }>
+  dept_focus: Array<{ dept: string; empty_reason?: string; items: Array<MdtBlock & { check: string }> }>
   gaps: PreparedCase['gaps']
   warnings: string[]
 }
@@ -225,6 +238,7 @@ export interface MdtDraft
   permissions: {
     can_edit: boolean
     can_review: boolean
+    can_evidence?: boolean
     can_archive: boolean
     can_compare: boolean
     can_regenerate: boolean
@@ -232,6 +246,17 @@ export interface MdtDraft
   }
   blockers: string[]
   block_actions: Record<string, { can_delete: boolean; confirmable_issues: string[] }>
+  section_actions?: Record<
+    string,
+    { can_confirm: boolean; pending_block_ids: string[]; blocked_reason: string }
+  >
+  critic_hints?: Array<{
+    block_id: string
+    section?: string
+    verdict?: string
+    issue_types?: string[]
+    reason_code?: string
+  }>
   source_outdated: boolean
   content_json: DraftContent
   stats_json: {
@@ -241,6 +266,11 @@ export interface MdtDraft
     intensive_docs: number
     light_docs: number
     reference_count: number
+    ai_summary_total?: number
+    ai_summary_reviewed?: number
+    provenance_counts?: Record<string, number>
+    origin_provenance_counts?: Record<string, number>
+    review_status_counts?: Record<string, number>
   }
 }
 
@@ -249,6 +279,7 @@ export class MdtPrepareError extends Error {
     message: string,
     readonly status?: number,
     readonly outdated = false,
+    readonly code?: string,
   ) {
     super(message)
   }
@@ -263,7 +294,9 @@ function requireCase(input: PanoramaCaseRef) {
 async function request<T>(
   url: string,
   input: PrepareRequest & { fact_ids?: string; before_version?: number },
-  body?: (MdtInputs & { confirmed?: boolean }) | { revision: number; alert_id?: string },
+  body?:
+    | (MdtInputs & { confirmed?: boolean })
+    | { revision: number; alert_id?: string; section?: string; block_ids?: string[] },
   method: 'patch' | 'post' = 'post',
 ): Promise<T> {
   requireCase(input)
@@ -281,9 +314,21 @@ async function request<T>(
   } catch (error) {
     const status = axios.isAxiosError(error) ? error.response?.status : undefined
     const reason = axios.isAxiosError(error) ? error.response?.data : null
-    if (status === 409 && [reason?.detail, reason?.error].includes('mdt_source_outdated')) {
-      throw new MdtPrepareError('取材已变化，请核对更新后的资料。', status, true)
+    const detail = [reason?.detail, reason?.error].find((v) => typeof v === 'string')
+    if (status === 422 && detail === 'mdt_directive') {
+      throw new MdtPrepareError('请将讨论点中的治疗指令改为中性问题，并核对拟请科室。', status, false, detail)
     }
+    if (status === 409 && detail === 'mdt_source_outdated') {
+      throw new MdtPrepareError('取材已变化，请核对更新后的资料。', status, true, detail)
+    }
+    const notFoundCode =
+      status === 404
+        ? detail === '未找到对应句子' || detail === '未找到对应异常'
+          ? 'mdt_item_missing'
+          : detail === '未找到材料' || detail === '未开放审核'
+            ? 'mdt_material_unavailable'
+            : undefined
+        : undefined
     const messages: Record<number, string> = {
       401: '请重新登录后再查看。',
       403: '无权访问此材料。',
@@ -296,7 +341,7 @@ async function request<T>(
         ? '请核对讨论点、拟请科室和所选范围。'
         : '病例时间或会诊时点无效，请核对住院时间和所选范围。',
     }
-    throw new MdtPrepareError((status && messages[status]) || '请求失败，请稍后重试。', status)
+    throw new MdtPrepareError((status && messages[status]) || '请求失败，请稍后重试。', status, false, notFoundCode)
   }
   throw new MdtPrepareError('未取得有效结果，请重试。')
 }
@@ -379,6 +424,20 @@ export function acknowledgeMdtAlert(
   return request<MdtDraft>(materialPath(id) + '/alerts/acknowledge', identity(caseRef), {
     revision,
     alert_id: alertId,
+  })
+}
+
+export function confirmMdtSection(
+  caseRef: PanoramaCaseRef,
+  id: string,
+  revision: number,
+  section: string,
+  blockIds: string[],
+) {
+  return request<MdtDraft>(materialPath(id) + '/sections/confirm', identity(caseRef), {
+    revision,
+    section,
+    block_ids: blockIds,
   })
 }
 

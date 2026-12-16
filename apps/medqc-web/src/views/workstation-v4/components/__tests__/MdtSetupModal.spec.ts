@@ -450,13 +450,32 @@ describe('MDT 生成设置', () => {
       review_enabled: false,
       materials: [history, { ...history, material_id: 'M-2', status: 'reviewed' }],
     })
-    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...syntheticDraft(), history_only: true })
+    const draft = syntheticDraft()
+    draft.stats_json.pending_count = 0
+    draft.content_json.summary = [
+      { ...draft.content_json.title, block_id: 's1', verification_status: 'edited_by_doctor' },
+      { ...draft.content_json.title, block_id: 's2', verification_status: 'confirmed_by_doctor' },
+    ]
+    draft.content_json.dept_focus = [
+      { dept: '肿瘤科', items: [], empty_reason: '该科室未配置核对清单' },
+      { dept: '旧科室', items: [] },
+    ]
+    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...draft, history_only: true })
     const wrapper = show()
     await flushPromises()
     expect(wrapper.text()).not.toMatch(/已审核|查看材料|进入审核/)
     await action(wrapper, '查看草稿').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[aria-label="只读草稿"]').text()).toContain('测试概述')
+    const preview = wrapper.get('[aria-label="只读草稿"]')
+    expect(preview.text()).toContain('测试概述')
+    expect(preview.text()).toContain('待确认 0 句')
+    expect(preview.findAll('.mq-status').map((badge) => badge.text())).toEqual([
+      '医生已修改',
+      '医生已确认',
+    ])
+    expect(preview.find('.mq-status--warning').exists()).toBe(false)
+    expect(preview.text()).toContain('肿瘤科 · 该科室未配置核对清单')
+    expect(preview.text()).toContain('旧科室 · 未列出专科要点')
     expect(getMdtJob).not.toHaveBeenCalled()
     await action(wrapper, '返回历史材料').trigger('click')
     await flushPromises()

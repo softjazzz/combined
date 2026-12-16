@@ -114,7 +114,9 @@ def test_structured_references_bind_each_value_to_its_row_not_global_number_pool
     case = CASES["other-row-or-unit"]
     assert [status(claim, "O01") for claim in case["input"]["claims"]] == case["expected"]["statuses"]
     assert list(structured_evidence(SOURCES)) == ["L01", "L02", "X01", "O01", "O02"]
-    assert status("08:00 甲 10 mg", "O01") == "verified"
+    assert status("甲 10 mg", "O01") == "verified"
+    # 带附加时间或定性词的模型改写不报数值冲突，按 R4 进入 AI 归纳待确认而非冒充程序直出。
+    assert status("08:00 甲 10 mg", "O01") == "wording_unverified"
     assert status("09:00 甲 10 mg", "O01", "O02") == "number_unverified"
     assert status("2025-08-03 甲 10 mg", "O01") == "number_unverified"
     assert status("甲 50 mg", "O01", "O02") == "number_unverified"
@@ -129,7 +131,8 @@ def test_structured_references_bind_each_value_to_its_row_not_global_number_pool
     assert status("肌酐 142 μmol/L，偏低", "L01") == "wording_unverified"
     assert status("肌酐 142 μmol/L 偏低", "L01", "L02") == "wording_unverified"
     assert status("肌酐偏低", "L01", "L02") == "wording_unverified"
-    assert status("肌酐 142 μmol/L 偏高", "L01") == "verified"
+    assert status("肌酐 142 μmol/L", "L01") == "verified"
+    assert status("肌酐 142 μmol/L 偏高", "L01") == "wording_unverified"
     assert status("肌酐正常", "L01") == "wording_unverified"
     assert status("肌酐未见异常", "L01") == "wording_unverified"
 
@@ -190,7 +193,8 @@ def test_directives_have_priority_but_all_four_issues_survive(directive):
 
 def test_doctor_question_cannot_supply_numbers_to_an_unrelated_block():
     points = [dict(text="肌酐 131 μmol/L，需进一步核对哪些问题？")]
-    assert status("肌酐 131 μmol/L", "Q01", discussion_points=points) == "verified"
+    # R4：讨论题面 Q01 不能在临床断言章节充当临床证据，必须阻断。
+    assert status("肌酐 131 μmol/L", "Q01", discussion_points=points) == "citation_unverified"
     assert status("肌酐 131 μmol/L", "L01", discussion_points=points) == "number_unverified"
 
 
@@ -212,3 +216,157 @@ def test_same_quote_occurs_twice_verified_at_supplied_position_not_first_match()
         status("诉胸闷。", "F01", content=content, facts=[dict(fact, start=1, end=5)])
         == "citation_unverified"
     )
+
+
+def test_state_checks_bind_to_structured_rows_and_ignore_prior_doctor_flags():
+    from app.services.mdt_material.validation import has_unverified_states
+
+    sources = SimpleNamespace(
+        labs=[dict(LAB, item_name="抗酸", value="−", unit="")],
+        exams=[dict(EXAM, exam_name="血培养", conclusion="（＋）")],
+        orders=SOURCES.orders,
+    )
+    ctx = dict(snapshot=SimpleNamespace(documents=[]), sources=sources, facts=[])
+    good = block("08:00血培养阳性，抗酸阴性", "L01", "X01")
+    bad = dict(block("抗酸阳性，血培养阴性", "L01", "X01"), verification_status="confirmed_by_doctor")
+    assert not has_unverified_states([good], **ctx)
+    single = block("血培养阳性", "X01")
+    single_out = validate_draft({"title": single}, nominations={}, **ctx)["title"]
+    assert single_out["review_status"] == "pending_review" and "citation_unverified" not in single_out["verification_issues"]
+    assert has_unverified_states([good, bad], **ctx)
+    assert has_unverified_states([block("09:00甲在用", "O01", "O02")], **ctx)
+    assert not has_unverified_states([block("08:00甲在用", "O01", "O02")], **ctx)
+    assert bad["verification_status"] == "confirmed_by_doctor"
+
+
+@pytest.mark.parametrize(
+    ("original", "reversed_claim"),
+    [
+        ("已停用合成丙药", "目前继续口服合成丙药"),
+        ("合成丙药已停用", "合成丙药目前仍在服药"),
+        ("咽拭子（-）", "咽拭子（+）"),
+        ("血培养阴性", "血培养＋"),
+        ("不动杆菌培养阴性", "不动杆菌培养阳性"),
+        ("未分型检查阳性", "未分型检查阴性"),
+    ],
+)
+def test_generation_and_signature_reject_state_reversal(original, reversed_claim):
+    from app.services.mdt_material.validation import has_unverified_states
+
+    ctx = dict(
+        snapshot=SimpleNamespace(documents=[dict(document_id="D1", content=original)]),
+        sources=SOURCES,
+        facts=[dict(fact_id="F01", document_id="D1", quote=original)],
+    )
+    assert status(reversed_claim, "F01", content=original) == "citation_unverified"
+    assert has_unverified_states([block(reversed_claim, "F01")], **ctx)
+    assert not has_unverified_states([block(original, "F01")], **ctx)
+
+
+def test_unattributed_polarity_cannot_auto_verify():
+    from app.services.mdt_material.validation import has_unverified_states
+
+    sources = SimpleNamespace(
+        labs=[],
+        exams=[dict(EXAM, exam_name="合成检查", conclusion="阴性")],
+        orders=[],
+    )
+    ctx = dict(snapshot=SimpleNamespace(documents=[]), sources=sources, facts=[])
+    bare = block("阴性", "X01")
+    named = block("合成检查阴性", "X01")
+    assert validate_draft({"title": bare}, nominations={}, **ctx)["title"]["verification_status"] == "citation_unverified"
+    assert has_unverified_states([bare], **ctx)
+    assert validate_draft({"title": named}, nominations={}, **ctx)["title"]["verification_status"] == "verified"
+    assert not has_unverified_states([named], **ctx)
+
+
+def test_direction_swap_fraction_score_and_electrolyte_ion_controls():
+    from app.services.mdt_material.validation import has_unverified_states
+
+    # 同一引文内两项指标升降互换须拦下，正例通过；旧稿复核亦拦下。
+    orig_dir = "白细胞升高，血红蛋白降低"
+    assert status("白细胞降低，血红蛋白升高", "F01", content=orig_dir) == "wording_unverified"
+    assert status("白细胞升高，血红蛋白降低", "F01", content=orig_dir) == "verified"
+    ctx_dir = dict(
+        snapshot=SimpleNamespace(documents=[dict(document_id="D1", content=orig_dir)]),
+        sources=SOURCES,
+        facts=[dict(fact_id="F01", document_id="D1", quote=orig_dir)],
+    )
+    assert has_unverified_states([block("白细胞降低，血红蛋白升高", "F01")], **ctx_dir)
+    assert not has_unverified_states([block("白细胞升高，血红蛋白降低", "F01")], **ctx_dir)
+
+    # 肌力分值不得被当成日期跳过核验；K+ 离子符号不得误判为阳性结果。
+    assert status("肌力4/5", "F01", content="4月5日查体，肌力3/5") == "number_unverified"
+    assert status("肌力固定于4/5", "F01", content="4月5日查体，肌力3/5") == "number_unverified"
+    assert status("肌力3/5", "F01", content="4月5日查体，肌力3/5") == "verified"
+    assert status("K+ 4.2 mmol/L", "F01", content="K+ 4.2 mmol/L") == "verified"
+
+
+@pytest.mark.parametrize(
+    ("original", "claim", "expected"),
+    [
+        ("08:00白细胞升高，09:00白细胞降低", "08:00白细胞降低", "wording_unverified"),
+        ("08:00白细胞升高，09:00白细胞降低", "08:00白细胞升高", "verified"),
+        ("4月5日白细胞升高，4月6日白细胞降低", "4月5日白细胞降低", "wording_unverified"),
+        ("4月5日白细胞升高，4月6日白细胞降低", "4月5日白细胞升高", "verified"),
+        ("4月5日，白细胞升高，4月6日，白细胞降低", "4月5日白细胞降低", "wording_unverified"),
+        ("已停用甲药", "甲药仍在服", "citation_unverified"),
+        ("甲药已停用", "甲药正在口服", "citation_unverified"),
+        ("既往服用甲药", "目前服用甲药", "citation_unverified"),
+        ("目前继续服用甲药", "目前继续服用甲药", "verified"),
+    ],
+)
+def test_cross_time_direction_and_drug_state_reversals_blocked_in_draft_and_signoff(original, claim, expected):
+    from app.services.mdt_material.validation import has_unverified_states
+
+    assert status(claim, "F01", content=original) == expected
+    ctx = dict(
+        snapshot=SimpleNamespace(documents=[dict(document_id="D1", content=original)]),
+        sources=SOURCES,
+        facts=[dict(fact_id="F01", document_id="D1", quote=original)],
+    )
+    assert has_unverified_states([block(claim, "F01")], **ctx) is (expected != "verified")
+    # 自由改写（非原文逐字摘录）即使无硬冲突也进入 pending_review，且不触发硬状态阻断。
+    if original == "目前继续服用甲药":
+        assert status("甲药仍在服", "F01", content=original) == "wording_unverified"
+        assert has_unverified_states([block("甲药仍在服", "F01")], **ctx) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("建议复查后立即停用丙药", True),
+        ("建议评估后停用丙药", True),
+        ("建议复查血钾后口服补钾", True),
+        ("建议评估后抗凝治疗", True),
+        ("建议复查结果回示后立即停用丁药", True),
+        ("建议评估是否存在感染，立即停用甲药", True),
+        ("建议明日停用丙药", True),
+        ("是否应立即停用丙药？", False),
+        ("能否立即停用丙药？", False),
+        ("建议评估手术指征", False),
+        ("建议评估是否停用丙药", False),
+        ("建议讨论抗凝方案", False),
+    ],
+)
+def test_directive_detection_rejects_post_eval_actions_and_keeps_neutral_questions(text, expected):
+    from app.services.mdt_material.validation import has_directive
+
+    assert has_directive(text) is expected
+
+
+def test_cross_comma_time_binding_and_positive_evidence_gate():
+    # F2：同句跨逗号继承日期，阻止“4月6日复查，血钾3mmol/L”借用4月5日数值。
+    src = "4月5日血钾3mmol/L，4月6日血钾5mmol/L"
+    assert status("4月6日复查，血钾3mmol/L", "F01", content=src) == "number_unverified"
+    assert status("4月6日血钾5mmol/L", "F01", content=src) == "verified"
+    assert status("4月5日血钾3mmol/L", "F01", content=src) == "verified"
+    # 带额外改写词“复查，”的句子不报数值冲突，进入 AI 归纳待确认。
+    assert status("4月6日复查，血钾5mmol/L", "F01", content=src) == "wording_unverified"
+
+    # F6：无硬矛盾的自由改写/归纳表述不得自动 verified，须进入 wording_unverified 待核。
+    assert status("病程记录：患者症状较前显著缓解", "F01", content="病程记录：患者症状较前无明显改善") == "wording_unverified"
+    assert status("病程记录：患者症状较前明显好转", "F01", content="病程记录：患者症状较前无明显改善") == "wording_unverified"
+    assert status("先撤掉当前降压药观察三天，Dose 10 mg", "F01", content="心率平稳，Dose 10 mg") == "wording_unverified"
+    inferred_block = {**block("Dose 10 mg", "F01"), "inferred": True}
+    assert check({"title": inferred_block})["title"]["verification_status"] == "wording_unverified"

@@ -315,6 +315,7 @@ def prepared():
 
 @pytest.mark.asyncio
 async def test_suggestion_cache_by_draft_source_scope_and_cutoff_has_real_clue_sources():
+    suggestions.SUGGESTION_CACHE.clear()
     row = {"text": "需核对哪些结果？", "reason": "依据检查", "fact_ids": ["C1"], "sources": ["SYN-BAD"]}
     c = Fake(
         lambda _: {
@@ -323,6 +324,7 @@ async def test_suggestion_cache_by_draft_source_scope_and_cutoff_has_real_clue_s
             "departments": [{**row, "text": "内科"}],
         }
     )
+    # 含动态报告线索文本或医生问题时（E2）必须绕过建议缓存，防止跨内容错配或缓存残留自由文本。
     data = prepared()
 
     async def ask(question="医生拟题", identity=SCOPE):
@@ -332,15 +334,38 @@ async def test_suggestion_cache_by_draft_source_scope_and_cutoff_has_real_clue_s
 
     result = await ask()
     assert result["additions"][0]["sources"] == ["检查 · 既往检查结果。"]
-    result["additions"].clear()
-    assert (await ask())["additions"] and len(c.calls) == 1
-    await ask("第二个问题")
-    await ask(identity=replace(SCOPE, binding_key="changed"))
-    data["selected"]["cutoff_time"] = "2026-07-30T08:00:00+08:00"
-    await ask()
-    data["source_content_hash"] = "fixture2"
-    await ask()
-    assert len(c.calls) == 5 and "SYN-ANCHOR-HIDDEN" not in repr(c.calls)
+    assert (await ask())["additions"] and len(c.calls) == 2
+    assert not suggestions.SUGGESTION_CACHE._entries
+
+    # 纯计数线索且无医生问题、无病程摘录时，按范围/截点/哈希正常命中缓存且不存明文。
+    count_data = {
+        "selected": {"mode": "replay", "cutoff_time": "2026-08-01T08:00:00+08:00"},
+        "source_content_hash": "fixture-count-1",
+        "anchors": ["SYN-ANCHOR-HIDDEN"],
+        "clues": [{"source": "长期医嘱", "text": "截止时点有 2 项在用长期用药医嘱，实际执行情况需另核。"}],
+    }
+    count_client = Fake(
+        lambda _: {
+            "additions": [{"text": "需核对检查清单？", "reason": "依据数量", "fact_ids": ["C1"]}],
+            "refinements": [],
+            "departments": [{"text": "内科", "reason": "依据数量", "fact_ids": ["C1"]}],
+        }
+    )
+
+    async def ask_count(identity=SCOPE):
+        return await suggestions.suggest(
+            prepared=count_data, discussion_points=[], identity=identity, client=count_client
+        )
+
+    r1 = await ask_count()
+    r1["additions"].clear()
+    assert (await ask_count())["additions"] and len(count_client.calls) == 1
+    await ask_count(identity=replace(SCOPE, binding_key="changed"))
+    count_data["selected"]["cutoff_time"] = "2026-07-30T08:00:00+08:00"
+    await ask_count()
+    count_data["source_content_hash"] = "fixture-count-2"
+    await ask_count()
+    assert len(count_client.calls) == 4 and "SYN-ANCHOR-HIDDEN" not in repr(count_client.calls)
     assert all(
         s not in repr(suggestions.SUGGESTION_CACHE._entries) for s in ("医生拟题", "既往检查结果", "SYN-BAD")
     )

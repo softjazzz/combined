@@ -67,20 +67,43 @@ def test_confirm_one_problem_then_recheck_only_the_edited_block(draft):
     content, *args = draft
     before = deepcopy(content)
     title = {"block_id": "b-title-1"}
-    partial = apply_block(*draft, **title, action="confirm", issue="number_unverified")
-    assert partial["title"]["verification_issues"] == ["citation_unverified"]
-    assert partial["title"]["verification_status"] == "citation_unverified"
-    assert partial["title"]["verification_notes"] == ["句中否定含义与原文不符"]
-    other = apply_block(*draft, **title, action="confirm", issue="citation_unverified")
-    assert other["title"]["verification_issues"] == ["number_unverified"]
-    assert all("数值" in note for note in other["title"]["verification_notes"])
-    confirmed = apply_block(partial, *args, **title, action="confirm", issue="citation_unverified")
-    assert confirmed["title"]["verification_status"] == "confirmed_by_doctor"
-    assert not confirmed["title"]["verification_issues"]
-    assert not confirmed["title"]["verification_notes"]
+    # 硬矛盾（否定反转 + 未核实数值）禁止直接点击确认，必须改写或删除。
+    assert block_actions(*draft)["b-title-1"]["confirmable_issues"] == []
+    for hard_issue in ("number_unverified", "citation_unverified"):
+        with pytest.raises(HTTPException) as exc:
+            apply_block(*draft, **title, action="confirm", issue=hard_issue)
+        assert exc.value.status_code == 422
+
+    # 无硬矛盾的普通待核（如缺少共同词 / 自由归纳 / 超额讨论依据）允许逐项点击确认。
+    soft_content = deepcopy(content)
+    soft_content["summary"][0] = {
+        **soft_content["summary"][0],
+        "text": "病情总结归纳",
+        "inferred": True,
+        "verification_status": "citation_unverified",
+        "verification_issues": ["citation_unverified", "wording_unverified"],
+        "verification_notes": [
+            "句子与所引原文缺少可核实的共同词",
+            "自由改写或归纳表述未逐字命中原文，请医生核对原引文",
+        ],
+    }
+    soft_block = {"block_id": soft_content["summary"][0]["block_id"]}
+    assert block_actions(soft_content, *args)[soft_block["block_id"]]["confirmable_issues"] == [
+        "citation_unverified",
+        "wording_unverified",
+    ]
+    partial = apply_block(soft_content, *args, **soft_block, action="confirm", issue="wording_unverified")
+    assert partial["summary"][0]["verification_issues"] == ["citation_unverified"]
+    assert partial["summary"][0]["verification_status"] == "citation_unverified"
+    confirmed = apply_block(partial, *args, **soft_block, action="confirm", issue="citation_unverified")
+    assert confirmed["summary"][0]["verification_status"] == "confirmed_by_doctor"
+    assert not confirmed["summary"][0]["verification_issues"]
+    assert not confirmed["summary"][0]["verification_notes"]
+
+    # 编辑另一句块不得影响其他句块已确认状态；医生手改且无硬矛盾直接记为 edited_by_doctor，改回硬矛盾会重新标错。
     edited = apply_block(confirmed, *args, block_id="b-eh-1", action="edit", text="查房时未诉胸闷")
     assert edited["extra_hints"][0]["verification_status"] == "edited_by_doctor"
-    assert edited["title"] == confirmed["title"]
+    assert edited["summary"][0] == confirmed["summary"][0]
     assert edited["discussion_points"] == content["discussion_points"]
     changed = apply_block(edited, *args, **title, action="edit", text="近3小时诉胸闷")
     assert changed["title"]["verification_issues"] == ["citation_unverified", "number_unverified"]
@@ -177,3 +200,18 @@ def test_edit_keeps_extra_basis_pending_and_rejects_missing_alert_link(draft):
     with pytest.raises(HTTPException) as exc:
         apply_block(*draft, block_id="b-kf-1", action="confirm", issue="citation_unverified")
     assert exc.value.status_code == 409
+
+
+def test_state_reversal_requires_rewriting_even_if_another_issue_is_confirmed(draft):
+    content, evidence, inputs, ctx = draft
+    evidence["facts"][0]["quote"] = ctx.snapshot.documents[0]["content"] = "已停用甲药"
+    args = (evidence, inputs, ctx)
+    title = {"block_id": content["title"]["block_id"]}
+    changed = apply_block(content, *args, **title, action="edit", text="甲药在用")
+    assert changed["title"]["verification_issues"] == ["citation_unverified"]
+    assert block_actions(changed, *args)[title["block_id"]]["confirmable_issues"] == []
+    with pytest.raises(HTTPException) as exc:
+        apply_block(changed, *args, **title, action="confirm", issue="citation_unverified")
+    assert exc.value.status_code == 422
+    revised = apply_block(changed, *args, **title, action="edit", text="甲药已停用")
+    assert revised["title"]["verification_status"] == "edited_by_doctor"

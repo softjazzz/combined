@@ -51,14 +51,17 @@ def verify(claim, *quotes, exams=(), question=None, order=None):
         ("乙病改诊为甲病。", ("初步考虑甲病。", "乙病改诊为甲病。")),
         ("是否已确诊甲病？", ("甲病待明确。",)),
         ("术中转为开腹探查。", ("拟行腹腔镜探查。", "术中转为开腹探查。")),
-        ("全程腹腔镜探查。", ("拟行腹腔镜探查。", "术中转为全身麻醉。")),
+        ("全程腹腔镜探查。", ("拟行腹腔镜探查。", "术中转为全身麻醉。", "全程行腹腔镜探查。")),
         ("全程腹腔镜探查。", ("拟行腹腔镜探查，术中转开腹探查。", "另次手术全程采用腹腔镜探查。")),
         ("已实际给予乙药。", ("开立甲药医嘱。", "已给予乙药。")),
         ("已给予甲药。", ("已开立甲药医嘱。", "甲药医嘱已执行。")),
     ],
 )
 def test_separate_findings_and_supported_changes_do_not_raise_conflicts(claim, quotes):
-    assert verify(claim, *quotes)["verification_issues"] == []
+    result = verify(claim, *quotes)
+    assert result["review_status"] in {"data_consistent", "pending_review"}
+    assert "citation_unverified" not in result["verification_issues"]
+    assert "number_unverified" not in result["verification_issues"]
 
 
 @pytest.mark.parametrize(
@@ -95,10 +98,95 @@ def test_only_cited_clinical_records_can_resolve_a_side_conflict():
     assert verify(claim, exams=["右胸腔积液。"], question=claim)["verification_issues"] == [
         "citation_unverified"
     ]
-    assert verify(claim, exams=["右胸腔积液。", "左胸腔积液。"])["verification_issues"] == []
+    resolved = verify(claim, exams=["右胸腔积液。", "左胸腔积液。"])
+    assert resolved["review_status"] in {"data_consistent", "pending_review"}
+    assert "citation_unverified" not in resolved["verification_issues"]
+    assert verify("左胸腔积液。", exams=["右胸腔积液。", "左胸腔积液。"])["verification_issues"] == []
 
 
 def test_order_needs_independent_evidence_to_support_administration():
     assert verify("已给予甲药。", order="甲药")["verification_issues"] == ["citation_unverified"]
-    assert verify("已给予甲药。", "甲药已执行。", order="甲药")["verification_issues"] == []
+    executed = verify("已给予甲药。", "甲药已执行。", order="甲药")
+    assert executed["review_status"] == "pending_review"
+    assert "citation_unverified" not in executed["verification_issues"]
+    assert verify("甲药已执行。", "甲药已执行。", order="甲药")["verification_issues"] == []
     assert verify("甲药在用。", order="甲药")["verification_issues"] == []
+
+
+@pytest.mark.parametrize(
+    ("claim", "original"),
+    [
+        ("抗酸阳性，血培养阴性", "抗酸阴性，血培养阳性"),
+        ("血培养阴性", "痰培养阴性，血培养阳性"),
+        ("乙项阳性", "甲项阳性"),
+        ("甲药在用", "已停用甲药"),
+        ("合成丙药仍在口服", "合成丙药已停服"),
+        ("继续静滴甲药", "甲药已停用"),
+        ("乙药仍在用，甲药目前口服", "乙药正在口服，甲药已停用"),
+        ("咽拭子(-)，血培养（＋）", "咽拭子阳性，血培养阴性"),
+        ("咽拭子（−）", "咽拭子（+）"),
+        ("咽拭子：+", "咽拭子：（－）"),
+        ("咽拭子（±）", "咽拭子阴性"),
+        ("咽拭子（++）", "咽拭子（+）"),
+        ("仍在使用甲药，乙药已停用", "甲药已停，乙药在用"),
+        ("甲药已停药", "正在服用甲药"),
+        ("甲药服用中", "甲药已停用"),
+        ("甲药已停服", "甲药在用"),
+        ("甲药、乙药在用", "甲药已停，乙药在用"),
+        ("抗酸、血培养阳性", "抗酸阴性，血培养阳性"),
+        ("甲药在用", "甲药曾在用，甲药已停用"),
+        ("甲药已停用", "拟停用甲药"),
+        ("甲药已停用", "尚未停用甲药"),
+        ("08:00甲药在用", "08:00已停用甲药，09:00甲药在用"),
+        ("8:00甲药在用", "18:00甲药在用"),
+        ("1月2日抗酸阳性", "11月2日抗酸阳性"),
+        ("08:00，抗酸阳性", "08:00抗酸阴性，09:00抗酸阳性"),
+        ("血培养阳性", "血培养阴性，复查血培养阳性"),
+    ],
+)
+def test_each_state_requires_its_own_subject_and_time(claim, original):
+    result = verify(claim, original, question=claim)
+    assert result["verification_status"] == "citation_unverified"
+    assert any("核对" in note for note in result["verification_notes"])
+
+
+def test_separate_citations_do_not_share_polarity_or_medication_state():
+    assert verify("血培养阳性，抗酸阴性", "抗酸阴性", "血培养阳性")["verification_issues"] == []
+    assert verify("抗酸阳性", exams=["抗酸阴性，血培养阳性"])["verification_issues"] == [
+        "citation_unverified"
+    ]
+    paraphrase = verify("甲药在用，已停用乙药", "乙药已停用", order="甲药")
+    assert paraphrase["review_status"] == "pending_review"
+    assert "citation_unverified" not in paraphrase["verification_issues"]
+    assert verify("甲药在用", order="甲药")["verification_issues"] == []
+    assert verify("乙药已停用", "乙药已停用")["verification_issues"] == []
+    assert verify("乙药在用", "已停用乙药", order="甲药")["verification_issues"] == [
+        "citation_unverified"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("claim", "original"),
+    [
+        ("血培养阳性，抗酸阴性", "抗酸：阴性，血培养结果为阳性"),
+        ("乙药在用，甲药已停用", "已停用甲药，正在使用乙药"),
+        ("甲药目前仍在用", "正在服用甲药"),
+        ("甲药在用", "目前继续口服甲药"),
+        ("甲药已停用", "已停止口服甲药"),
+        ("咽拭子（ − ），血培养（+）", "血培养阳性，咽拭子阴性"),
+        ("咽拭子阳性", "咽拭子:＋"),
+        ("咽拭子（++）", "咽拭子(＋＋)"),
+        ("K+测定", "K+测定"),
+        ("体重变化 -2 kg", "体重变化 -2 kg"),
+        ("甲药已停用", "已停服甲药"),
+        ("甲药已停用、乙药在用", "乙药在用、已停用甲药"),
+        ("08:00甲药已停，09:00甲药在用", "08:00停用甲药，09:00甲药在用"),
+        ("2026-08-03抗酸阳性", "2026-08-02抗酸阴性，2026-08-03抗酸阳性"),
+        ("09:00，抗酸阳性", "08:00抗酸阴性，09:00抗酸阳性"),
+    ],
+)
+def test_reordered_supported_states_are_verified(claim, original):
+    result = verify(claim, original)
+    assert result["review_status"] in {"data_consistent", "pending_review"}
+    assert "citation_unverified" not in result["verification_issues"]
+    assert "number_unverified" not in result["verification_issues"]

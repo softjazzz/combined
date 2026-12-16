@@ -17,6 +17,7 @@ from .privacy import IdentityScope, PrivacyBlocked, identities, preflight_docume
 from .rules import nominate
 from .snapshot import Snapshot, build_snapshot, parse_time
 from .sources import SourceSet, load_registration, load_sources, read_scope
+from .validation import has_directive
 
 
 def model_client():
@@ -37,6 +38,15 @@ class CaseContext:
     nominations: dict
     privacy: IdentityScope | None
     staff_names: tuple[str, ...] = ()
+
+
+def discharged_live(ctx: CaseContext) -> bool:
+    return ctx.snapshot.mode == "live" and ctx.snapshot.discharge_time is not None
+
+
+def source_outdated(ctx: CaseContext, saved_hash: str) -> bool:
+    # 出院不一定改变截止前的取材指纹，但原实时稿已失去继续编辑和签署的资格。
+    return discharged_live(ctx) or ctx.prepared.source_content_hash != saved_hash
 
 
 def _staff_names(documents):
@@ -75,6 +85,7 @@ def read_case(
     anchor_record_id=None,
     for_model=False,
     for_export=False,
+    historical=False,
 ) -> CaseContext:
     cutoff = parse_time(cutoff_time)
     if cutoff_time is not None and not cutoff:
@@ -95,6 +106,7 @@ def read_case(
                     anchor_type=anchor_type,
                     anchor_record_id=anchor_record_id,
                     cutoff_time=cutoff,
+                    historical=historical,
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
@@ -146,11 +158,18 @@ def revalidate(
     for_model=False,
     for_export=False,
     check_hash=True,
+    historical=False,
 ) -> CaseContext:
     case = {k: getattr(body, k) for k in KEYS}
     binding = source_binding(tuple(case.values()))
     if not generation_enabled() or body.source_token != selection_token(source_id, binding, case):
         raise HTTPException(409, "mdt_source_changed")
+    # 建议、提交、队列消费都从这里经过。旧版仍可读取。
+    if for_model and (
+        any(has_directive(p.text) for p in body.discussion_points)
+        or any(has_directive(d) for d in body.departments)
+    ):
+        raise HTTPException(422, "mdt_directive")
     params = body.anchor.model_dump() if body.anchor else {}
     ctx = read_case(
         case=case,
@@ -161,11 +180,12 @@ def revalidate(
         cutoff_time=body.cutoff_time,
         for_model=for_model,
         for_export=for_export,
+        historical=historical and not for_model,
         **params,
     )
     if ctx.prepared.source_token != body.source_token:
         raise HTTPException(409, "mdt_source_changed")
-    if check_hash and ctx.prepared.source_content_hash != body.source_content_hash:
+    if check_hash and source_outdated(ctx, body.source_content_hash):
         raise HTTPException(409, "mdt_source_outdated")
     if for_model:
         # 在排队和抽取前预检医生输入。最终发给模型的整个请求仍由统一出站门禁检查。

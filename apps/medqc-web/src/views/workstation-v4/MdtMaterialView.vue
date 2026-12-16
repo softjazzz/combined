@@ -35,6 +35,7 @@ const {
   load,
   edit,
   confirmIssue,
+  confirmSection,
   acknowledge,
   commit,
   readEvidence,
@@ -416,6 +417,7 @@ function cancel() {
           :can-evidence="canEvidence"
           @edit="edit"
           @confirm="confirmIssue"
+          @confirm-section="confirmSection"
           @evidence="readEvidence"
           @acknowledge="acknowledge"
           @adopt="regenerate"

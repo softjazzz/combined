@@ -65,9 +65,33 @@ def test_shanghai_local_days_and_midnight_across_year():
         "2027年1月2日",
         "1月2日",
         "01-02",
-        "1/2",
     ):
         assert redact(value) == "入院第 3 天"
+    assert redact("于1/2复查，1 / 2 08:00入院，1/2日") == (
+        "于入院第 3 天复查，入院第 3 天 08:00入院，入院第 3 天"
+    )
+
+
+def test_distinguish_scores_and_fractions_from_dates_in_the_same_sentence():
+    values = "肌力 4/5，合成评分 3/10，比例为1/3，VAS：2 / 10，4/5级，3/10分，1/2片"
+    assert redact("1/2复查：" + values + "，日期 1/2") == "入院第 3 天复查：" + values + "，日期 入院第 3 天"
+    assert redact("评分日期：1/2，肌力４／５。") == "评分日期：入院第 3 天，肌力4/5。"
+    assert redact("1/2分娩，肌力恢复至4/5，占比小于1/2。") == "入院第 3 天分娩，肌力恢复至4/5，占比小于1/2。"
+    assert redact("左侧肌力相当于 3/5。") == "左侧肌力相当于 3/5。"
+
+
+def test_relative_day_ranges_do_not_turn_into_calendar_dates():
+    text = "术后第1-2日复核。术后1-2日复查。甲药每次1片，疗程5-7日。住院第 3-5 日，入院第 2 - 4 天，术后第1-2日 10:00复查。"
+    assert redact(text + "于1-2日复核。") == text + "于入院第 3 天复核。"
+    assert redact("肌力维持于 3/5，评分维持于 3/10，病案首页提示复查。") == "肌力维持于 3/5，评分维持于 3/10，病案首页提示复查。"
+
+
+@pytest.mark.parametrize(
+    "text", ["1/2", "记录 4/5。", "合成项 3 / 10", "比例 1/2 09:00", "于1/2片", "1/2/2027"]
+)
+def test_ambiguous_short_dates_block_external_export(text):
+    with pytest.raises(ExportBlocked):
+        redact(text)
 
 
 def test_short_dates_and_numeric_clinical_ranges():
@@ -109,6 +133,7 @@ def test_short_visit_numbers_only_redact_with_label():
         "病案号：",
         "住址：\n",
         "住址：合成市 用药 220 mg",
+        "患者位于合成县合成村三组。",
     ],
 )
 def test_uncertain_values_block_without_echoing_original(text):

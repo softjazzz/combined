@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from zoneinfo import ZoneInfo
 
 from ..patient_panorama_service import (
@@ -26,6 +26,10 @@ _INTENSIVE = re.compile(
     r"首次病程|查房|操作记录|阶段小结|危急值|疑难病例讨论"
 )
 _RETELLING = re.compile(r"会诊|MDT|多学科讨论|术前讨论|疑难(?:病例)?讨论", re.I)
+_CONSULT_INTENT = re.compile(
+    r"\s*(?:(?:患者)?(?:新发|突发|自诉|主诉|诉)[\u4e00-\u9fff]{1,20}[。；;\n]\s*)?拟请会诊[。；;]?\s*"
+)
+_ANSWER_SIGNAL = re.compile(r"意见|建议|结论|讨论|指示|答复|回复|决定|同意|转述|方案|专家|多学科|判断|诊断")
 _NON_NARRATIVE = {
     "diagnosis",
     "mr",
@@ -58,7 +62,7 @@ class Snapshot:
     warnings: list[str]
 
 
-def parse_time(value: object) -> datetime | None:
+def parse_time(value: object, *, naive_tz: tzinfo = _SHANGHAI) -> datetime | None:
     """拒绝纯日期、含糊文本和非法时间，保留显式时区所表示的瞬间。"""
     try:
         if isinstance(value, str) and re.fullmatch(_CLOCK, value.strip()):
@@ -66,7 +70,7 @@ def parse_time(value: object) -> datetime | None:
         if not isinstance(value, datetime):
             return None
         if value.tzinfo is None:
-            return value.replace(tzinfo=_SHANGHAI)
+            value = value.replace(tzinfo=naive_tz)
         return value.astimezone(_SHANGHAI)
     except (ValueError, OverflowError):
         return None
@@ -196,6 +200,8 @@ def _selection(
     anchor_id: str | None,
     discharge: datetime | None,
     now: datetime,
+    *,
+    historical: bool,
 ) -> tuple[str | None, str, str, dict | None, datetime | None, datetime]:
     consults = [a for a in anchors if a["anchor_type"] == "consultation"]
     default = max(
@@ -208,7 +214,8 @@ def _selection(
     has_anchor = anchor_type is not None or anchor_id is not None
     selected = anchor_time = None
     if mode == "live":
-        if discharge is not None or has_anchor:
+        # 已保存的实时稿只按原截止时间重取。新建仍须在院，所有截止时间仍校验住院区间。
+        if has_anchor or (discharge is not None and not (historical and cutoff is not None)):
             raise ValueError("实时模式仅适用于在院病例，不能指定回放锚点。")
         cutoff = cutoff or now
     elif mode == "post_discharge":
@@ -308,6 +315,19 @@ def _project_content(raw: dict, cutoff: datetime, warnings: set[str]) -> str:
     return _PCT.sub("血小板压积", "\n".join(parts).strip())
 
 
+def _possible_retelling(title: str, content: str) -> bool:
+    if _RETELLING.search(title):
+        return True
+    if not _RETELLING.search(content):
+        return False
+    # 仅放行独立的末句意向，前面至多一句简短症状自述。其他上下文仍整篇隔离。
+    return (
+        _CONSULT_INTENT.fullmatch(content) is None
+        or content.count("会诊") != 1
+        or _ANSWER_SIGNAL.search(title + content) is not None
+    )
+
+
 def _project_documents(
     rows: list[_Document], cutoff: datetime, anchor_time: datetime | None, warnings: set[str]
 ) -> list[dict]:
@@ -322,7 +342,7 @@ def _project_documents(
         content = _project_content(doc.raw, cutoff, warnings)
         if not content:
             continue
-        if anchor_time and doc.dt.date() == anchor_time.date() and _RETELLING.search(doc.title + content):
+        if anchor_time and doc.dt.date() == anchor_time.date() and _possible_retelling(doc.title, content):
             warnings.add("同日文书可能转述本次会诊意见，已排除，需人工核对。")
             continue
         intensive = (
@@ -353,6 +373,42 @@ def _project_documents(
     return list(unique.values())
 
 
+def _fallback_registration_times(
+    documents: list[dict],
+    admission: datetime | None,
+    end: object,
+) -> tuple[datetime | None, object]:
+    """当登记表缺少入院/出院时间时，仅从同次住院有效的入/出院记录回退精确时间戳。"""
+    if admission is None:
+        adm_candidates = []
+        for raw in documents:
+            if raw.get("material_selected") is False or raw.get("material_rule_usable") is False:
+                continue
+            kind = str(raw.get("doc_type") or _extract_doc_type(raw))
+            if kind != "admission_record":
+                continue
+            dt = parse_time(_first(raw, "admission_datetime", "admission_time", "admitted_at"))
+            if dt is not None:
+                adm_candidates.append(dt)
+        if adm_candidates:
+            admission = min(adm_candidates)
+    if end is None:
+        dis_candidates = []
+        for raw in documents:
+            if raw.get("material_selected") is False or raw.get("material_rule_usable") is False:
+                continue
+            kind = str(raw.get("doc_type") or _extract_doc_type(raw))
+            if kind != "discharge_record":
+                continue
+            raw_dis = _first(raw, "discharge_datetime", "discharge_time", "discharged_at")
+            dt = parse_time(raw_dis)
+            if dt is not None and (admission is None or dt >= admission):
+                dis_candidates.append((dt, raw_dis))
+        if dis_candidates:
+            end = max(dis_candidates, key=lambda item: item[0])[1]
+    return admission, end
+
+
 def build_snapshot(
     documents: list[dict],
     registration: dict,
@@ -362,6 +418,7 @@ def build_snapshot(
     cutoff_time: datetime | None = None,
     anchor_type: str | None = None,
     anchor_record_id: str | None = None,
+    historical: bool = False,
 ) -> Snapshot:
     """从已授权的同次住院记录构造不含原始文书引用的可见快照。"""
     clock = parse_time(now)
@@ -369,6 +426,8 @@ def build_snapshot(
         _first(registration, "admission_datetime", "admission_time", "admitted_at", "admission_date")
     )
     end = _first(registration, "discharge_datetime", "discharge_time", "discharged_at", "discharge_date")
+    if admission is None or end is None:
+        admission, end = _fallback_registration_times(documents, admission, end)
     discharge = parse_time(end)
     cutoff = parse_time(cutoff_time)
     if not clock or not admission or admission > clock:
@@ -381,7 +440,7 @@ def build_snapshot(
     warnings: set[str] = set()
     rows, anchors = _inventory(documents, admission, discharge or clock, warnings)
     default_id, default_mode, mode, selected, anchor_time, cutoff = _selection(
-        anchors, mode, cutoff, anchor_type, anchor_record_id, discharge, clock
+        anchors, mode, cutoff, anchor_type, anchor_record_id, discharge, clock, historical=historical
     )
     if not admission <= cutoff <= (discharge or clock):
         raise ValueError("截止时间必须在本次住院期间且不能晚于服务时间。")

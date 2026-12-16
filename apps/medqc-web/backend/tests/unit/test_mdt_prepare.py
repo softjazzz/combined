@@ -215,7 +215,7 @@ def test_qc_clues_need_prior_completion_and_visible_references(prepared, monkeyp
     get, *_ = prepared
     qc = dict(
         state="ready",
-        completed_at="2026-04-04 08:00:00",
+        completed_at="2026-04-04 00:00:00",
         is_complete=True,
         items=[
             dict(status="data_gap", rule_name="合成缺口"),
@@ -226,11 +226,34 @@ def test_qc_clues_need_prior_completion_and_visible_references(prepared, monkeyp
         ],
     )
     monkeypatch.setattr(api, "_load_authorized_qc_result", lambda **kw: qc)
-    result = get()
-    assert "合成缺口" in result.text and "会诊落实" in result.text and "隐藏结论" not in result.text
-    qc["completed_at"] = "2026-04-04 09:00:00"
-    delayed = get()
-    assert "合成缺口" not in delayed.text and "会诊落实" not in delayed.text
+    # 本地 09:00 截止。历史裸时间和显式时区按同一瞬间裁剪，不能借用病历的本地时区。
+    for stamp in (
+        "2026-04-04 00:00:00",
+        "2026-04-04T00:00:00Z",
+        "2026-04-04T08:00:00+08:00",
+        datetime(2026, 4, 4, 0),
+    ):
+        qc["completed_at"] = stamp
+        result = get()
+        assert result.status_code == 200
+        assert "合成缺口" in result.text and "会诊落实" in result.text and "隐藏结论" not in result.text
+    for stamp in (
+        "2026-04-04 01:00:00",
+        "2026-04-04 08:00:00",
+        "2026-04-04T08:00:00Z",
+        "2026-04-04T09:00:00+08:00",
+        datetime(2026, 4, 4, 8),
+        "2026-04-03",
+    ):
+        qc["completed_at"] = stamp
+        delayed = get()
+        assert delayed.status_code == 200
+        assert "合成缺口" not in delayed.text and "会诊落实" not in delayed.text
+    qc["completed_at"] = "2026-04-03 17:00:00"
+    midnight = get(
+        params={**CASE, "mode": "replay", "anchor_type": "manual", "cutoff_time": "2026-04-04 00:30:00"}
+    )
+    assert midnight.status_code == 200 and "合成缺口" not in midnight.text
 
 
 def test_lab_rank_preserves_all_groups_and_prioritizes_reported_abnormality(prepared, monkeypatch):

@@ -13,10 +13,13 @@ from ..clinical_source_contract import KEYS
 from ..user_scope_owner import user_owner_options
 from . import export
 from .access import export_enabled
+from .context import source_outdated
 from .export_types import ExportBlocked
+from .length import blocks
 from .privacy import PrivacyBlocked, identities
 from .repository import audit
 from .snapshot import parse_time
+from .validation import has_unverified_hard_issues, material_has_directive
 
 
 def can_export(row):
@@ -32,6 +35,7 @@ def can_export(row):
         and signed.get("scene") == row["inputs_json"]["scene"]
         and row["mode"] == row["inputs_json"]["mode"]
         and parse_time(row["cutoff_time"]) == parse_time(row["inputs_json"]["cutoff_time"])
+        and not material_has_directive(row["content_json"])
     )
 
 
@@ -63,6 +67,14 @@ def review_declaration(row, accounts=None):
 def _prepare(service, row):
     external = row["inputs_json"]["scene"] != "internal"
     ctx = service.load_context(row, for_export=external)
+    if has_unverified_hard_issues(
+        row["content_json"],
+        evidence=row["evidence_json"],
+        snapshot=ctx.snapshot,
+        sources=ctx.sources,
+        discussion_points=row["inputs_json"].get("discussion_points"),
+    ):
+        raise ExportBlocked()
     accounts = _accounts(row, service.actor, row["reviewed_by"], row["created_by"])
     actor, dept = accounts.get(service.actor, ("", ""))
     if not actor or not dept:
@@ -86,13 +98,13 @@ def _prepare(service, row):
         exported_at=datetime.now(ZoneInfo("Asia/Shanghai")),
         patient_ids=identities(ctx.privacy) if external else (),
         staff_names=staff,
-        source_outdated=ctx.prepared.source_content_hash != row["source_content_hash"],
+        source_outdated=source_outdated(ctx, row["source_content_hash"]),
     )
 
 
 def export_reviewed(service, material_id, options: export.ExportOptions) -> bytes:
     # 未获得病例和材料权限的请求不在目标材料上落事件，避免通过猜测 ID 跨病例写入。
-    row = service.load_material(material_id)
+    row = service.load_material(material_id, for_export=True)
     signed = row.get("signature") or {}
     scene = signed.get("scene", row["inputs_json"].get("scene"))
     info = dict(

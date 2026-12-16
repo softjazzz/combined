@@ -166,7 +166,10 @@ export function useMdtGeneration(form: Form) {
       if (!offers.value.length) suggestionHint.value = '暂无可核实的补充建议，可继续手填。'
     } catch (error) {
       if (seq === suggestionSequence && form.sourceUnchanged() && !form.handleError(error)) {
-        suggestionHint.value = '暂时无法取得补充建议，可手动填写或重试。'
+        suggestionHint.value =
+          error instanceof MdtPrepareError && error.status === 422
+            ? error.message
+            : '暂时无法取得补充建议，可手动填写或重试。'
       }
     } finally {
       if (seq === suggestionSequence) suggesting.value = false

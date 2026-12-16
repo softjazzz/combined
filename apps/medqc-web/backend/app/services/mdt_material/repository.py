@@ -3,6 +3,7 @@
 import json
 from uuid import uuid4
 
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 from .. import async_job_store as store
 from ..case_material_snapshot import fingerprint
 from ..clinical_source_contract import KEYS
+from .access import generation_enabled, reauthorize
 
 JOB_TYPE = "mdt_material"
 _SCOPE = """
@@ -163,26 +165,41 @@ class MaterialRepository:
             ).mappings()
             return [dict(row) for row in rows]
 
-    def get_material(
-        self, material_id, *, actor_id, source_id, binding, identity, history=False
-    ) -> dict | None:
+    def get_material(self, material_id, *, actor_id, source_id, binding, identity) -> dict | None:
         params = _scope(actor_id, source_id, binding, identity)
-        with self.engine.begin() as conn:
+        with self.engine.connect() as conn:
             row = (
                 conn.execute(
                     text(f"""
-                SELECT {_SUMMARY},revision,content_json,stats_json,inputs_json,source_content_hash
+                SELECT {_SUMMARY},revision,content_json,stats_json,inputs_json,source_content_hash,
+                       dedup_key,created_by,source_id,source_binding
                 FROM qc.mdt_material WHERE {_SCOPE} AND material_id=:id
-                {"AND status='draft' FOR SHARE" if history else ""}
             """),
                     dict(params, id=material_id),
                 )
                 .mappings()
                 .first()
             )
-            if history and row:
-                audit(conn, material_id, actor_id, "view", revision=row["revision"])
             return dict(row) if row else None
+
+    def audit_preview(self, row, *, actor_id, source_id, binding, identity, history):
+        # 取材期间不占用行锁。返回前只为仍属该账号、病例和来源的同一版草稿记账。
+        params = _scope(actor_id, source_id, binding, identity)
+        with self.engine.begin() as conn:
+            current = conn.execute(
+                text(f"""
+                SELECT revision FROM qc.mdt_material
+                WHERE {_SCOPE} AND material_id=:material_id AND status='draft'
+                    AND version=:version AND dedup_key=:dedup_key FOR SHARE
+            """),
+                {**params, **{k: row[k] for k in ("material_id", "version", "dedup_key")}},
+            ).scalar_one_or_none()
+            if current != row["revision"]:
+                raise HTTPException(409, "mdt_revision_conflict")
+            if not generation_enabled():
+                raise HTTPException(404, "未开放 MDT 材料入口")
+            reauthorize(actor_id, identity, history_read=history)
+            audit(conn, row["material_id"], actor_id, "view", revision=current)
 
     def get_job(self, job_id, *, actor_id, source_id, binding, identity) -> dict | None:
         params = _scope(actor_id, source_id, binding, identity)

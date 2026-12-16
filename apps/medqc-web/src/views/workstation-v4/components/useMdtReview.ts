@@ -2,6 +2,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vu
 import {
   acknowledgeMdtAlert,
   archiveMdt,
+  confirmMdtSection,
   getMdtComparison,
   getMdtDraft,
   getMdtEvidence,
@@ -70,7 +71,12 @@ export function useMdtReview(props: Input) {
       !conflict.value,
   )
   const canEvidence = computed(() =>
-    Boolean(draft.value && !draft.value.history_only && !draft.value.source_outdated),
+    Boolean(
+      draft.value &&
+        !draft.value.history_only &&
+        !draft.value.source_outdated &&
+        draft.value.permissions.can_evidence !== false,
+    ),
   )
   const canCompare = computed(
     () =>
@@ -113,8 +119,12 @@ export function useMdtReview(props: Input) {
     return false
   }
 
-  function forbidden(e: unknown) {
-    if (e instanceof MdtPrepareError && [401, 403].includes(e.status ?? 0)) {
+  function forbidden(e: unknown, clearOnNotFound = true) {
+    if (
+      e instanceof MdtPrepareError &&
+      ([401, 403].includes(e.status ?? 0) ||
+        (clearOnNotFound && e.status === 404 && e.code !== 'mdt_item_missing'))
+    ) {
       clear(denied)
       return true
     }
@@ -231,6 +241,20 @@ export function useMdtReview(props: Input) {
       return submit((d) => acknowledgeMdtAlert(props.caseRef, d.material_id, d.revision, id))
     return undefined
   }
+  function confirmSection(sectionId: string) {
+    if (!editable.value || !sectionId) return undefined
+    const action = draft.value?.section_actions?.[sectionId]
+    if (!action?.can_confirm || !action.pending_block_ids.length) return undefined
+    return submit((d) =>
+      confirmMdtSection(
+        props.caseRef,
+        d.material_id,
+        d.revision,
+        sectionId,
+        action.pending_block_ids,
+      ),
+    )
+  }
   function commit() {
     if (dialog.value === 'sign' && !signReason.value)
       return submit((d) => reviewMdt(props.caseRef, d.material_id, d.revision))
@@ -270,7 +294,11 @@ export function useMdtReview(props: Input) {
       const result = await getMdtComparison(props.caseRef, props.materialId)
       if (comparison.value === request && current()) comparison.value = { data: result }
     } catch (e) {
-      if (comparison.value === request && current() && !forbidden(e))
+      if (
+        comparison.value === request &&
+        current() &&
+        !forbidden(e, e instanceof MdtPrepareError && e.code === 'mdt_material_unavailable')
+      )
         comparison.value =
           e instanceof MdtPrepareError && e.status === 404 ? {} : { error: '会诊意见读取失败。' }
     }
@@ -300,6 +328,7 @@ export function useMdtReview(props: Input) {
     load,
     edit,
     confirmIssue,
+    confirmSection,
     acknowledge,
     commit,
     readEvidence,

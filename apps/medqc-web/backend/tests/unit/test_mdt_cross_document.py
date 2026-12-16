@@ -117,7 +117,8 @@ def test_t04_future_revision_of_same_document_cannot_supply_earlier_evidence():
         note("course", "补登记输血反应。", LATER, primary_material={"times": {"modified_time": CUT}}),
     )
     assert issues(snap, "输血反应", ("course", "输血反应")) == ["citation_unverified"]
-    assert issues(snap, "乏力", ("history", "乏力")) == []
+    assert issues(snap, "主诉乏力。", ("history", "主诉乏力。")) == []
+    assert issues(snap, "乏力", ("history", "乏力")) == ["wording_unverified"]
 
 
 def test_t05_future_quality_evidence_stays_out_of_preparation():
@@ -323,7 +324,9 @@ def test_n01_identical_text_can_be_cited_through_a_preserved_alias():
     snap = replay(note("original", "主诉“胸 闷”好转。"), note("copy", "主诉“胸 闷”好转。", LATER))
     (doc,) = snap.documents
     assert doc["aliases"] == ["copy"]
-    assert issues(snap, "胸闷好转", ("copy", '主诉"胸闷"好转')) == []
+    assert issues(snap, '主诉"胸闷"好转', ("copy", '主诉"胸闷"好转')) == []
+    # 省略前缀的短改写通过别名解析不报引文冲突，按 AI 归纳进入待医生确认。
+    assert issues(snap, "胸闷好转", ("copy", '主诉"胸闷"好转')) == ["wording_unverified"]
 
 
 def test_n02_serial_results_on_different_dates_are_not_a_contradiction():
@@ -333,7 +336,8 @@ def test_n02_serial_results_on_different_dates_are_not_a_contradiction():
     rows = reports(snap)
     assert len(snap.documents) == 2
     assert anomalies.detect(snap.documents, rows, snap.cutoff_time) == []
-    assert issues(snap, "尿蛋白阴性", ("repeat", "尿蛋白：阴性")) == []
+    assert issues(snap, "尿蛋白：阴性", ("repeat", "尿蛋白：阴性")) == []
+    assert issues(snap, "尿蛋白阴性", ("repeat", "尿蛋白：阴性")) == ["wording_unverified"]
 
 
 def test_n03_two_sides_with_distinct_measurements_match_their_own_reports():
@@ -364,4 +368,6 @@ def test_n04_course_and_lab_agree_on_date_value_unit_and_direction():
         ],
     )
     assert anomalies.detect(snap.documents, rows, snap.cutoff_time) == []
-    assert issues(snap, "2026-06-02 血红蛋白 96 g/L，偏低", "L01", rows=rows) == []
+    assert issues(snap, "血红蛋白 96 g/L", "L01", rows=rows) == []
+    # 带日期和定性改写的自由拼接不报数值或引文冲突，按 AI 归纳进入待医生确认。
+    assert issues(snap, "2026-06-02 血红蛋白 96 g/L，偏低", "L01", rows=rows) == ["wording_unverified"]

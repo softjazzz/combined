@@ -53,6 +53,7 @@ def generate(environment, monkeypatch):  # noqa: F811
     monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "1")
     monkeypatch.setenv("MEDQC_MDT_ATTENDING_IDS", SIGNERS)
     monkeypatch.delenv("MEDQC_MDT_REQUIRE_DIRECTOR_REVIEW", raising=False)
+    monkeypatch.delenv("MEDQC_MDT_MATERIAL_GRANTS", raising=False)
 
     load = context.load_current_documents
 
@@ -70,10 +71,12 @@ def generate(environment, monkeypatch):  # noqa: F811
     monkeypatch.setattr(review_evidence, "read_scope", context.read_scope)
     calls = 0
 
-    def submit(*, headers=None):
+    def submit(*, headers=None, selection=None):
         nonlocal calls
-        initial = data(client.get(PATH, params=CASE, headers=headers))
+        initial = data(client.get(PATH, params={**CASE, **(selection or {})}, headers=headers))
         request = {**body, "source_content_hash": initial["source_content_hash"]}
+        if selection:
+            request.update(initial["selected"])
         response = client.post(ROOT, params=CASE, json=request, headers=headers)
         assert response.status_code == 202, response.text
         ref = response.json()["data"]
@@ -165,6 +168,51 @@ def test_source_revision_prevents_signing_or_mixing_evidence(draft, environment)
     assert client.post(url + "/review", params=CASE, json=revision).status_code == 409
 
 
+def test_discharged_live_versions_are_readable_but_never_reopened(
+    generate,
+    environment,  # noqa: F811
+    monkeypatch,
+    pg,  # noqa: F811
+):
+    client = environment[0]
+    monkeypatch.setenv("MEDQC_MDT_EXPORT_ENABLED", "1")
+    load = context.load_registration
+    monkeypatch.setattr(context, "load_registration", lambda **kw: dict(load(**kw), discharge_datetime=None))
+    selection = {"mode": "live", "cutoff_time": "2026-04-03 18:00:00"}
+    url = generate(selection=selection)
+    original = data(client.get(url, params=CASE))
+    signed = data(client.post(url + "/review", params=CASE, json={"revision": original["revision"]}))
+    draft_url = generate(selection=selection)
+    draft = data(client.get(draft_url, params=CASE))
+    monkeypatch.setattr(context, "load_registration", load)
+    assert client.get(PATH, params={**CASE, **selection}).status_code == 422
+    stale = data(client.get(draft_url, params=CASE))
+    assert stale["source_outdated"] and not any(stale["permissions"].values())
+    assert stale["content_json"] == draft["content_json"] and stale["cutoff_time"] == draft["cutoff_time"]
+    revision = {"revision": draft["revision"]}
+    assert client.patch(draft_url + SUMMARY, params=CASE, json={**revision, **EDIT}).status_code == 409
+    assert client.post(draft_url + "/review", params=CASE, json=revision).status_code == 409
+    assert client.get(draft_url + "/evidence", params={**CASE, "fact_ids": "F001"}).status_code == 409
+    current = data(client.get(url, params=CASE))
+    assert current["mode"] == "live" and current["source_outdated"] and current["permissions"]["can_export"]
+    assert current["content_json"] == signed["content_json"]
+    query = {**CASE, "format": "text", "revision": signed["revision"]}
+    download = client.get(url + "/export", params=query)
+    assert download.status_code == 200 and "合成甲" in download.text and "签署版本" in download.text
+    assert "SYN-DISCHARGE-DX" not in download.text
+    archived = data(
+        client.post(url + "/archive", params=CASE, headers=DIRECTOR, json={"revision": signed["revision"]})
+    )
+    locked = data(client.get(url, params=CASE))
+    assert locked["status"] == "archived" and not any(locked["permissions"].values())
+    assert locked["content_json"] == signed["content_json"]
+    assert client.get(url + "/export", params={**query, "revision": archived["revision"]}).status_code == 409
+    assert events(pg, url).count(("export", "doctor-a")) == 1
+    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED")
+    preview = data(client.get(draft_url, params=CASE))
+    assert preview["source_outdated"] and preview["content_json"] == draft["content_json"]
+
+
 def test_untrusted_input_and_disabled_review_cannot_change_the_draft(draft, monkeypatch):
     client, url, view = draft
     revision = {"revision": view["revision"]}
@@ -212,16 +260,20 @@ def test_edits_revalidate_and_confirm_one_issue_at_a_time(draft, pg):  # noqa: F
         "number_unverified",
         "wording_unverified",
     }
-    partial = data(patch(multi, "confirm", issue="number_unverified"))
-    assert partial["stats_json"]["pending_count"] == 1
-    assert partial["content_json"]["summary"][0]["verification_issues"] == ["wording_unverified"]
-    blocked = client.post(url + "/review", params=CASE, json={"revision": partial["revision"]})
-    assert blocked.status_code == 409
-    corrected = data(patch(partial, "edit", text=EDIT["text"]))
+    # 明确数值与方向冲突禁止直接点击确认，必须改写或删除。
+    assert patch(multi, "confirm", issue="number_unverified").status_code == 422
+    assert patch(multi, "confirm", issue="wording_unverified").status_code == 422
+    assert client.post(url + "/review", params=CASE, json={"revision": multi["revision"]}).status_code == 409
+    # 无硬矛盾的普通待核（如缺少共同词）允许医生逐项确认。
+    soft = data(patch(multi, "edit", text="复核说明。"))
+    assert soft["content_json"]["summary"][0]["verification_issues"] == ["citation_unverified"]
+    confirmed = data(patch(soft, "confirm", issue="citation_unverified"))
+    assert confirmed["stats_json"]["pending_count"] == 0 and not confirmed["blockers"]
+    corrected = data(patch(confirmed, "edit", text=EDIT["text"]))
     assert corrected["stats_json"]["pending_count"] == 0 and not corrected["blockers"]
     assert data(client.get(url, params=CASE))["content_json"] == corrected["content_json"]
     log = events(pg, url)
-    assert log.count(("edit", "doctor-a")) == 3 and log.count(("confirm", "doctor-a")) == 1
+    assert log.count(("edit", "doctor-a")) == 4 and log.count(("confirm", "doctor-a")) == 1
     assert ("review", "doctor-a") not in log
 
 
@@ -251,7 +303,8 @@ def test_unread_alert_blocks_review_and_ack_does_not_rehabilitate_evidence(
             suspect = alert["suspect_refs"][0]
             payload["key_findings"] = [{"text": "阴性", "fact_ids": [suspect]}]
             payload["data_alerts"] = [
-                dict(alert=alert["alert_id"], is_error=True, text="阴性", reason="待核对", fact_ids=[suspect])
+                # 异常说明也须带项目名，否则除未阅外还会触发归属不明。
+                dict(alert=alert["alert_id"], is_error=True, text="合成检查阴性", reason="待核对", fact_ids=[suspect])
             ]
             message["content"] = json.dumps(payload)
         return response
@@ -313,7 +366,94 @@ def test_title_mapping_is_required_and_does_not_grant_access_to_other_authors(dr
     monkeypatch.setenv("MEDQC_MDT_ATTENDING_IDS", SIGNERS)
     other = generate(headers=DIRECTOR)
     assert client.get(other, params=CASE).status_code == 404
+    assert client.get(other + "/evidence", params={**CASE, "fact_ids": "F001"}).status_code == 404
+    assert client.get(other + "/export", params={**CASE, "format": "text", "revision": 1}).status_code == 404
     assert client.post(other + "/review", params=CASE, json={"revision": 1}).status_code == 404
+
+
+def _grant(monkeypatch, url, permission):
+    grant = dict(
+        institute_id=CASE["institute_id"],
+        department="内科",
+        actor_id="doctor-a",
+        material_id=url.rsplit("/", 1)[-1],
+        permission=permission,
+    )
+    monkeypatch.setenv("MEDQC_MDT_MATERIAL_GRANTS", json.dumps([grant]))
+
+
+def test_material_handoff_and_invitation_are_independent_of_export_and_ownership(
+    generate,
+    environment,  # noqa: F811
+    monkeypatch,
+    pg,  # noqa: F811
+):
+    client = environment[0]
+    monkeypatch.setenv("MEDQC_MDT_EXPORT_ENABLED", "1")
+    url = generate(headers=DIRECTOR)
+    other = generate(headers=DIRECTOR)
+    own_ids = {item["material_id"] for item in data(client.get(ROOT, params=CASE))["materials"]}
+    _grant(monkeypatch, url, "view")
+    assert client.get(url, params=CASE).status_code == 404
+    _grant(monkeypatch, url, "review")
+    monkeypatch.delenv("MEDQC_MDT_ATTENDING_IDS")
+    assert client.get(url, params=CASE).status_code == 404
+    monkeypatch.setenv("MEDQC_MDT_ATTENDING_IDS", SIGNERS)
+    view = data(client.get(url, params=CASE))
+    assert {key for key, enabled in view["permissions"].items() if enabled} == {"can_review", "can_evidence"}
+    assert client.get(other, params=CASE).status_code == 404
+    assert client.get(other + "/evidence", params={**CASE, "fact_ids": "F001"}).status_code == 404
+    assert client.get(other + "/export", params={**CASE, "format": "text", "revision": 1}).status_code == 404
+    assert client.post(other + "/review", params=CASE, json={"revision": 1}).status_code == 404
+    recent = data(client.get(ROOT, params=CASE))["materials"]
+    # 同模块其他用例可能已生成本人草稿。新增加的可见范围仅限本次交接版本。
+    assert {item["material_id"] for item in recent} - own_ids == {view["material_id"]}
+    handed_off = next(item for item in recent if item["material_id"] == view["material_id"])
+    assert client.get(ROOT + "/jobs/" + handed_off["job_id"], params=CASE).status_code == 404
+    wrong = {**CASE, "patient_id": "P-colleague", "visit_id": "V-colleague"}
+    assert client.get(url, params=wrong).status_code == 403
+    refs = {**CASE, "fact_ids": "F001"}
+    assert data(client.get(url + "/evidence", params=refs))["items"][0]["available"]
+    assert client.get(url + "/replay-comparison", params=CASE).status_code == 403
+    revision = {"revision": view["revision"]}
+    assert client.patch(url + SUMMARY, params=CASE, json={**revision, **EDIT}).status_code == 403
+    signed = data(client.post(url + "/review", params=CASE, json=revision))
+    assert signed["status"] == "reviewed" and not signed["permissions"]["can_export"]
+    query = {**CASE, "format": "text", "revision": signed["revision"]}
+    assert client.get(url + "/export", params=query).status_code == 404
+    _grant(monkeypatch, url, "view")
+    invited = data(client.get(url, params=CASE))
+    assert not any(invited["permissions"].values()) and not invited["rule_details"]
+    assert client.get(url + "/evidence", params=refs).status_code == 403
+    assert client.get(url + "/export", params=query).status_code == 404
+    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", "{}")
+    assert client.get(url, params=CASE).status_code == 404
+    log = events(pg, url)
+    assert log.count(("review", "doctor-a")) == 1 and log.count(("evidence", "doctor-a")) == 1
+
+
+def test_handoff_revocation_during_source_read_prevents_disclosure_or_signature(
+    generate,
+    environment,  # noqa: F811
+    monkeypatch,
+    pg,  # noqa: F811
+):
+    client = environment[0]
+    url = generate(headers=DIRECTOR)
+    revision = data(client.get(url, params=CASE, headers=DIRECTOR))["revision"]
+    revalidate = context.revalidate
+
+    def revoke(*args, **kwargs):
+        ctx = revalidate(*args, **kwargs)
+        monkeypatch.delenv("MEDQC_MDT_MATERIAL_GRANTS")
+        return ctx
+
+    monkeypatch.setattr(context, "revalidate", revoke)
+    _grant(monkeypatch, url, "review")
+    assert client.get(url, params=CASE).status_code == 403
+    _grant(monkeypatch, url, "review")
+    assert client.post(url + "/review", params=CASE, json={"revision": revision}).status_code == 403
+    assert not any(actor == "doctor-a" for _, actor in events(pg, url))
 
 
 def test_pending_director_signature_locks_content_and_requires_a_different_director(
@@ -417,3 +557,99 @@ def test_concurrent_review_commits_once_then_archive_is_read_only(draft, pg, mon
         item["material_id"] != view["material_id"]
         for item in data(client.get(ROOT, params=CASE))["materials"]
     )
+
+
+def test_confirm_section_transaction_conflict_rejection_and_origin_provenance(draft, pg):  # noqa: F811
+    client, url, view = draft
+    # 1) 在数据库将第 1 节 summary 置为 ai_summary / pending_review，并确认 shadow 模式下 critic_hints 严格为空。
+    summary_block = dict(
+        view["content_json"]["summary"][0],
+        text="病情概述需医生审阅",
+        inferred=True,
+        provenance="ai_summary",
+        origin_provenance="ai_summary",
+        review_status="pending_review",
+        verification_status="wording_unverified",
+        verification_issues=["wording_unverified"],
+        verification_notes=["AI 归纳，请医生审阅确认。"],
+    )
+    with pg.begin() as conn:
+        conn.execute(
+            text("""
+            UPDATE qc.mdt_material
+            SET content_json = jsonb_set(content_json, '{summary,0}', CAST(:blk AS jsonb)),
+                model_info_json = jsonb_set(
+                    coalesce(model_info_json, '{}'::jsonb),
+                    '{critic_shadow}',
+                    CAST(:shadow AS jsonb)
+                )
+            WHERE material_id = :id
+        """),
+            {
+                "id": view["material_id"],
+                "blk": json.dumps(summary_block, ensure_ascii=False),
+                "shadow": json.dumps(
+                    {
+                        "mode": "shadow",
+                        "visible_to_doctor": False,
+                        "generated_revision": view["revision"],
+                        "stale": False,
+                        "assist_hints": [],
+                        "items": [{"block_id": "b-summary-1", "verdict": "error", "reason": "内部影子记录"}],
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        )
+    reloaded = data(client.get(url, params=CASE))
+    assert reloaded["critic_hints"] == []
+    assert reloaded["section_actions"]["1"]["can_confirm"] is True
+    assert reloaded["section_actions"]["1"]["pending_block_ids"] == ["b-summary-1"]
+
+    # 2) 客户端传入不一致的 block_ids -> 409，不推进 revision。
+    stale = client.post(
+        url + "/sections/confirm",
+        params=CASE,
+        json={"revision": reloaded["revision"], "section": "1", "block_ids": ["b-wrong"]},
+    )
+    assert stale.status_code == 409
+
+    # 3) 合法按节确认 -> 200，revision +1，记录脱敏审计事件，保留 origin_provenance=ai_summary。
+    confirmed = data(
+        client.post(
+            url + "/sections/confirm",
+            params=CASE,
+            json={"revision": reloaded["revision"], "section": "1", "block_ids": ["b-summary-1"]},
+        )
+    )
+    assert confirmed["revision"] == reloaded["revision"] + 1
+    blk = confirmed["content_json"]["summary"][0]
+    assert blk["review_status"] == "approved"
+    assert blk["origin_provenance"] == "ai_summary"
+    assert blk["approved_by"] == "doctor-a" and blk["approved_revision"] == confirmed["revision"]
+    assert confirmed["section_actions"]["1"]["can_confirm"] is False
+    assert ("confirm_section", "doctor-a") in events(pg, url)
+
+    # 4) 漏传 block_ids -> 422；对存在硬冲突（缺失引文 F999）的章节请求按节确认 -> 422 拒绝。
+    missing_ids = client.post(
+        url + "/sections/confirm",
+        params=CASE,
+        json={"revision": confirmed["revision"], "section": "2"},
+    )
+    assert missing_ids.status_code == 422
+    bad_block = dict(confirmed["content_json"]["course"][0], fact_ids=["F999"])
+    with pg.begin() as conn:
+        conn.execute(
+            text("""
+            UPDATE qc.mdt_material
+            SET content_json = jsonb_set(content_json, '{course,0}', CAST(:blk AS jsonb))
+            WHERE material_id = :id
+        """),
+            {"id": view["material_id"], "blk": json.dumps(bad_block, ensure_ascii=False)},
+        )
+    blocked = client.post(
+        url + "/sections/confirm",
+        params=CASE,
+        json={"revision": confirmed["revision"], "section": "2", "block_ids": ["b-course-1"]},
+    )
+    assert blocked.status_code == 422

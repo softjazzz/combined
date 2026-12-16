@@ -170,3 +170,8 @@ class BlockAction(ReviewRevision):
 
 class AlertAcknowledgement(ReviewRevision):
     alert_id: Identifier
+
+
+class SectionConfirm(ReviewRevision):
+    section: str = Field(min_length=1, max_length=80)
+    block_ids: list[Identifier] = Field(min_length=1, max_length=200)

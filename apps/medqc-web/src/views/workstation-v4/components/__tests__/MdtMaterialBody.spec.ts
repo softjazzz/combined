@@ -152,6 +152,19 @@ function render() {
 }
 
 describe('MDT 讨论材料正文', () => {
+  it('科室为空时区分清单未配置与旧稿无条目', async () => {
+    const { draft, wrapper } = render()
+    const groups = [
+      ...draft.content_json.dept_focus,
+      { dept: '肿瘤科', items: [], empty_reason: '专科核对清单未配置' },
+      { dept: '其他科室', items: [] },
+    ]
+    await wrapper.setProps({ draft: { ...draft, content_json: { ...draft.content_json, dept_focus: groups } } })
+    expect(wrapper.text()).toContain('肿瘤科 · 专科核对清单未配置')
+    expect(wrapper.text()).toContain('其他科室 · 未列出专科要点')
+    wrapper.unmount()
+  })
+
   it('目录与正文同序，保留逐题来源、资料缺口和同日多次报告，不展示内部编号', async () => {
     const { wrapper, draft } = render()
     expect(mdtSections(draft).map((s) => s.id)).toEqual([
@@ -309,6 +322,159 @@ describe('MDT 讨论材料正文', () => {
       expect(buttons(action)).toHaveLength(0)
     await wrapper.setProps({ canEvidence: false })
     expect(buttons('查看原文')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('展示四类来源与五种审阅状态标签、按节确认按钮，且仅在传入 assist 提示时展示非阻断提示', async () => {
+    const draft = sample()
+    draft.content_json.title = block('title', '结构化标题', {
+      provenance: 'structured',
+      origin_provenance: 'structured',
+      review_status: 'data_consistent',
+    })
+    draft.content_json.summary = [
+      block('s1', 'AI 归纳待审阅句子', {
+        inferred: true,
+        provenance: 'ai_summary',
+        origin_provenance: 'ai_summary',
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+      }),
+    ]
+    draft.content_json.course = [
+      block('c1', '完整原文摘录句', {
+        provenance: 'excerpt',
+        origin_provenance: 'excerpt',
+        review_status: 'data_consistent',
+      }),
+    ]
+    draft.content_json.diagnoses = [
+      block('dx1', '医生修订后的诊断', {
+        provenance: 'doctor',
+        origin_provenance: 'ai_summary',
+        review_status: 'approved',
+        verification_status: 'edited_by_doctor',
+      }),
+    ]
+    draft.content_json.treatment = [
+      block('t1', '明确冲突句', {
+        provenance: 'ai_summary',
+        origin_provenance: 'ai_summary',
+        review_status: 'hard_conflict',
+        verification_status: 'citation_unverified',
+        verification_issues: ['citation_unverified'],
+      }),
+    ]
+    draft.content_json.prior_consults = [
+      block('pc1', '证据失效句', {
+        provenance: 'ai_summary',
+        origin_provenance: 'ai_summary',
+        review_status: 'evidence_stale',
+        verification_status: 'citation_unverified',
+        verification_issues: ['citation_unverified'],
+      }),
+    ]
+    draft.section_actions = {
+      '1': { can_confirm: true, pending_block_ids: ['s1'], blocked_reason: '' },
+      '5': { can_confirm: false, pending_block_ids: [], blocked_reason: '存在明确冲突' },
+    }
+    draft.critic_hints = []
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    for (const label of [
+      '原始数据',
+      '病历摘录',
+      'AI 归纳',
+      '医生编辑',
+      '数据一致',
+      '待医生审阅',
+      '明确冲突',
+      '医生已审定',
+      '证据失效',
+    ]) {
+      expect(wrapper.text()).toContain(label)
+    }
+    expect(wrapper.findAll('[data-testid="mdt-critic-hint"]')).toHaveLength(0)
+    const sectionBtns = wrapper.findAll('[data-testid="mdt-section-confirm"]')
+    expect(sectionBtns).toHaveLength(1)
+    expect(sectionBtns[0].attributes('data-section')).toBe('1')
+    expect(sectionBtns[0].text()).toContain('审阅确认本节（1）')
+    await sectionBtns[0].trigger('click')
+    expect(wrapper.emitted('confirm-section')).toEqual([['1']])
+
+    // 仅 assist 模式显式透出非阻断提示（白名单枚举中文映射）；只读模式隐藏按节确认按钮。
+    await wrapper.setProps({
+      draft: {
+        ...draft,
+        critic_hints: [
+          {
+            block_id: 's1',
+            section: 'summary',
+            verdict: 'issue',
+            issue_types: ['semantic_conflict', 'time_mismatch'],
+            reason_code: 'ok',
+          },
+        ],
+      },
+      readonly: true,
+    })
+    expect(wrapper.findAll('[data-testid="mdt-section-confirm"]')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="mdt-critic-hint"]').text()).toContain(
+      '辅助审校提示（仅供参考）：语义可能冲突、时间归属待核',
+    )
+    wrapper.unmount()
+  })
+
+  it('R7：折叠章节须先展开再确认，第七节按题、第八节按科室独立确认', async () => {
+    const draft = sample()
+    draft.content_json.discussion_points = [
+      { text: '问题一如何处理？', origin: 'doctor' },
+      { text: '问题二如何处理？', origin: 'doctor' },
+    ]
+    draft.content_json.issues = [
+      {
+        point_index: 1,
+        conflict: block('q1', '题一待审', { verification_issues: ['wording_unverified'] }),
+        evidence: [],
+        ask_departments: ['心内科'],
+      },
+      {
+        point_index: 2,
+        conflict: block('q2', '题二待审', { verification_issues: ['wording_unverified'] }),
+        evidence: [],
+        ask_departments: ['肾内科'],
+      },
+    ]
+    draft.content_json.dept_focus = [
+      { dept: '心内科', items: [{ ...block('d1', '心内科待审', { verification_issues: ['wording_unverified'] }), check: '心电图' }] },
+      { dept: '肾内科', items: [{ ...block('d2', '肾内科待审', { verification_issues: ['wording_unverified'] }), check: '肾功能' }] },
+    ]
+    draft.section_actions = {
+      '1': { can_confirm: true, pending_block_ids: ['summary'], blocked_reason: '' },
+      '7:issue:1': { can_confirm: true, pending_block_ids: ['q1'], blocked_reason: '' },
+      '7:issue:2': { can_confirm: true, pending_block_ids: ['q2'], blocked_reason: '' },
+      '8:dept:心内科': { can_confirm: true, pending_block_ids: ['d1'], blocked_reason: '' },
+      '8:dept:肾内科': { can_confirm: true, pending_block_ids: ['d2'], blocked_reason: '' },
+    }
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    // 1) 折叠第 1 节后不得直接确认，应切换为“展开并审阅”。
+    await wrapper.findAll('.chapter-toggle')[0].trigger('click')
+    expect(wrapper.find('[data-testid="mdt-section-confirm"][data-section="1"]').exists()).toBe(false)
+    const unfoldBtn = wrapper.get('[data-testid="mdt-section-unfold"][data-section="1"]')
+    await unfoldBtn.trigger('click')
+    expect(wrapper.emitted('confirm-section')).toBeUndefined()
+    expect(wrapper.find('[data-testid="mdt-section-confirm"][data-section="1"]').exists()).toBe(true)
+
+    // 2) 第七节双题与第八节双科各自独立触发确认范围。
+    await wrapper.get('[data-testid="mdt-section-confirm"][data-section="7:issue:1"]').trigger('click')
+    await wrapper.get('[data-testid="mdt-section-confirm"][data-section="8:dept:心内科"]').trigger('click')
+    expect(wrapper.emitted('confirm-section')).toEqual([['7:issue:1'], ['8:dept:心内科']])
     wrapper.unmount()
   })
 })

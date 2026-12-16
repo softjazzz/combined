@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import Any
 
 from fastapi import HTTPException
@@ -15,7 +16,9 @@ from .. import primary_material_projection as primary
 from ..bundles import assembly
 from ..clinical_source_contract import KEYS
 from ..validation_material_source import (
+    capture_validation_material,
     is_explicitly_invalid_document_status,
+    is_material_copy,
     material_document_sql_filter,
     material_source_schema,
 )
@@ -34,6 +37,8 @@ class SourceSet:
 
 
 _REG = "inpat_registration"
+_ADM = "admission_record"
+_DIS = "discharge_record"
 _IDENTIFIERS = (
     "name",
     "patient_name",
@@ -56,6 +61,24 @@ _REPORT = (*_REPORT_TIMES, *_REPORT_EDITS, *_REPORT_STATUS, "document_id")
 _STOPS = ("stop_datetime", "stop_time", "order_stop_datetime", "end_datetime", "planned_end_datetime")
 _FIELDS = {
     _REG: ("admission_datetime", "discharge_datetime", "admission_dept_name"),
+    _ADM: (
+        "admission_datetime",
+        "dept_name",
+        "document_status",
+        "documentstatus",
+        "record_time",
+        "record_datetime",
+        "submit_datetime",
+    ),
+    _DIS: (
+        "discharge_datetime",
+        "discharge_time",
+        "dept_name",
+        "document_status",
+        "documentstatus",
+        "record_time",
+        "submit_datetime",
+    ),
     _LAB: (
         *_REPORT,
         "test_id",
@@ -78,6 +101,8 @@ _FIELDS = {
         "exam_name",
         "exam_item_name",
         "item_name",
+        "document_title",
+        "exam_type",
         "exam_conclusion",
         "conclusion",
         "exam_impression",
@@ -149,6 +174,10 @@ def read_scope(identity: tuple[str, str, str]):
                 "tables": {},
                 "queries": {},
             }
+            if is_material_copy(identity[1], identity[2]):
+                captured = capture_validation_material(conn, identity)
+                state["validation_material"] = captured
+                state["schema"] = captured["schema"]
             with material.recording(state):
                 yield
 
@@ -164,7 +193,7 @@ def _read_live(conn, inspector, schema, name, case, for_model=False):
         return None
     columns = {col["name"] for col in inspector.get_columns(name, schema=schema)}
     _check_keys(columns)
-    extra_keys = _IDENTIFIERS if for_model and name == _REG else ()
+    extra_keys = _IDENTIFIERS if for_model and name in (_REG, _ADM, _DIS) else ()
     selected = [key for key in (*KEYS, *_FIELDS[name], *extra_keys) if key in columns]
     source = table(name, *(column(key) for key in selected), schema=schema)
     query = select(source).where(*(source.c[key] == bindparam(key) for key in KEYS))
@@ -234,15 +263,101 @@ def _read(identity: tuple[str, str, str], names: tuple[str, ...], *, for_model=F
         raise HTTPException(503, "病例资料读取失败") from None
 
 
+def _valid_doc_rows(rows) -> list[dict]:
+    valid = []
+    for row in rows or ():
+        if any(is_explicitly_invalid_document_status(_value(row, key)) for key in ("document_status", "documentstatus")):
+            continue
+        valid.append(row)
+    return valid
+
+
+def _read_optional_frozen(schema, name, identity):
+    captured = material.current()
+    if captured is None or name not in (captured.get("tables") or {}):
+        return None
+    return _read_frozen(schema, name, identity)
+
+
+def _fill_registration_fallbacks(
+    result: dict,
+    *,
+    identity: tuple[str, str, str],
+    for_model: bool,
+) -> dict:
+    need_adm = (
+        parse_time(result.get("admission_datetime")) is None
+        or not str(result.get("admission_dept_name") or "").strip()
+        or (for_model and not any(str(result.get(k) or "").strip() for k in ("name", "patient_name", "mr_no", "inpat_no")))
+    )
+    need_dis = parse_time(result.get("discharge_datetime")) is None
+    extra_names = tuple(
+        name for name, needed in ((_ADM, need_adm), (_DIS, need_dis or need_adm)) if needed
+    )
+    if not extra_names:
+        return result
+    if material.current() is not None:
+        captured = material.current()
+        schema = captured.get("schema", "")
+        tables = {name: _read_optional_frozen(schema, name, identity) for name in extra_names}
+        for name, rows in tables.items():
+            if rows is not None:
+                material.validate_table_identity(name, KEYS, identity, rows)
+    else:
+        _, tables = _read(identity, extra_names, for_model=for_model)
+
+    adm_rows = _valid_doc_rows(tables.get(_ADM))
+    dis_rows = _valid_doc_rows(tables.get(_DIS))
+
+    if parse_time(result.get("admission_datetime")) is None:
+        dated = [
+            (dt, row["admission_datetime"])
+            for row in adm_rows
+            if (dt := parse_time(row.get("admission_datetime"))) is not None
+        ]
+        if dated:
+            result["admission_datetime"] = min(dated, key=lambda item: item[0])[1]
+
+    if not str(result.get("admission_dept_name") or "").strip():
+        for row in (*adm_rows, *dis_rows):
+            if dept := _value(row, "dept_name"):
+                result["admission_dept_name"] = dept
+                break
+
+    if parse_time(result.get("discharge_datetime")) is None:
+        adm_dt = parse_time(result.get("admission_datetime"))
+        candidates = []
+        for row in dis_rows:
+            for key in ("discharge_datetime", "discharge_time"):
+                raw_val = row.get(key)
+                dt = parse_time(raw_val)
+                if dt is not None and (adm_dt is None or dt >= adm_dt):
+                    candidates.append((dt, raw_val))
+                    break
+        if candidates:
+            result["discharge_datetime"] = max(candidates, key=lambda item: item[0])[1]
+
+    if for_model:
+        for row in (*adm_rows, *dis_rows):
+            for key in _IDENTIFIERS:
+                if not str(result.get(key) or "").strip() and row.get(key) not in (None, ""):
+                    val = str(row.get(key)).strip()
+                    if val:
+                        result[key] = val
+    return result
+
+
 def load_registration(*, institute_id: str, patient_id: str, visit_id: str, for_model: bool = False) -> dict:
-    _, data = _read((institute_id, patient_id, visit_id), (_REG,), for_model=for_model)
+    identity = (institute_id, patient_id, visit_id)
+    _, data = _read(identity, (_REG,), for_model=for_model)
     rows = data[_REG]
     if rows is not None and not rows:
         raise HTTPException(404, "未找到住院登记")
     if rows is None or len(rows) != 1:
         raise HTTPException(503, "无法确定住院登记")
     fields = (*KEYS, *_FIELDS[_REG], *(_IDENTIFIERS if for_model else ()))
-    return {key: rows[0].get(key) for key in fields}
+    result = {key: rows[0].get(key) for key in fields}
+    return _fill_registration_fallbacks(result, identity=identity, for_model=for_model)
 
 
 def _value(row, *fields) -> str:
@@ -280,11 +395,19 @@ def _report_times(row) -> tuple[datetime, datetime] | None:
     return reported, available
 
 
+_LAB_RANGE_TEXT = re.compile(r"\d\s*[-~～–—至]\s*\d")
+
+
 def _lab(row) -> dict:
     ref = _value(row, "reference_range")
     low, high = _value(row, "referencevalue_min"), _value(row, "referencevalue_max")
     if not ref and (low or high):
-        ref = f"{low or '—'}-{high or '—'}"
+        if not low and _LAB_RANGE_TEXT.search(high):
+            ref = high
+        elif not high and _LAB_RANGE_TEXT.search(low):
+            ref = low
+        else:
+            ref = f"{low or '—'}-{high or '—'}"
     return {
         "record_id": _value(row, "document_id", "report_id", "test_id"),
         "item_code": _value(row, "item_code"),
@@ -310,7 +433,8 @@ def _exam(name, row) -> dict:
     return {
         "record_id": _value(row, "document_id", "exam_id"),
         "exam_id": _value(row, "exam_id"),
-        "exam_name": _value(row, "exam_name", "exam_item_name", "item_name"),
+        "exam_name": _value(row, "exam_name", "exam_item_name", "item_name", "document_title", "exam_type")
+        or "检查报告",
         "conclusion": _value(
             row, "exam_conclusion", "conclusion", "exam_impression", "impression", "diagnosis", "exam_result"
         ),

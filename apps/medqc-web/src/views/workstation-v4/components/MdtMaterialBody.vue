@@ -25,6 +25,9 @@ type Row = {
   question?: Content['discussion_points'][number]
   issue?: Content['issues'][number]
   extra?: boolean
+  firstExtra?: boolean
+  dept?: string
+  firstInDept?: boolean
   isError?: boolean
   ruleDetail?: RuleDetail
 }
@@ -63,7 +66,12 @@ export function mdtSections(draft: MdtDraft) {
           },
           ...issue.evidence.map((block, i) => ({ block, label: '依据 ' + (i + 1) })),
         ]),
-        ...d.extra_hints.map((block) => ({ block, extra: true, label: 'AI 提示 · 可能还需讨论' })),
+        ...d.extra_hints.map((block, index) => ({
+          block,
+          extra: true,
+          firstExtra: index === 0,
+          label: 'AI 提示 · 可能还需讨论',
+        })),
       ],
     },
     {
@@ -81,7 +89,12 @@ export function mdtSections(draft: MdtDraft) {
       id: '8',
       title: '各科关注点',
       rows: d.dept_focus.flatMap((group) =>
-        group.items.map((block) => ({ block, label: group.dept + ' · ' + block.check })),
+        group.items.map((block, index) => ({
+          block,
+          dept: group.dept,
+          firstInDept: index === 0,
+          label: group.dept + ' · ' + block.check,
+        })),
       ),
     },
     { id: '9', title: '资料缺口', rows: [] },
@@ -94,6 +107,12 @@ export function mdtSections(draft: MdtDraft) {
 import { computed, nextTick, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { Button as AButton } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import {
+  criticIssueLabels,
+  doctorStatus,
+  provenanceLabels,
+  reviewStatusLabels,
+} from './mdtVerificationLabels'
 
 const props = defineProps<{
   draft: MdtDraft
@@ -104,6 +123,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   edit: [block: MdtBlock]
   confirm: [block: MdtBlock, issue: string]
+  'confirm-section': [sectionId: string]
   evidence: [factIds: string[]]
   acknowledge: [alertId: string]
   adopt: [block: MdtBlock]
@@ -111,11 +131,22 @@ const emit = defineEmits<{
 
 const content = computed(() => props.draft.content_json)
 const sections = computed(() => mdtSections(props.draft))
+const criticHintsByBlock = computed(() => {
+  const map = new Map<string, string[]>()
+  for (const hint of props.draft.critic_hints || []) {
+    if (!hint?.block_id) continue
+    const labels = (hint.issue_types || [])
+      .map((code) => criticIssueLabels[code])
+      .filter((label): label is string => Boolean(label))
+    const text = labels.length ? labels.join('、') : '请对照原文复核语义'
+    const list = map.get(hint.block_id) || []
+    list.push(text)
+    map.set(hint.block_id, list)
+  }
+  return map
+})
 const origins = { ai: '来自补充建议', consultation: '来自会诊申请', doctor: '医生拟题' }
-const doctorStatus: Record<string, string> = {
-  confirmed_by_doctor: '医生已确认',
-  edited_by_doctor: '医生已修改',
-}
+const emptyGroups = computed(() => content.value.dept_focus.filter((group) => !group.items.length))
 const excludedRules = computed(
   () => props.draft.rule_details?.filter((item) => item.excluded_reason) || [],
 )
@@ -238,22 +269,68 @@ const tables = computed(() => {
       :key="section.id"
       class="chapter"
     >
-      <h3>
+      <div class="chapter-head">
+        <h3>
+          <button
+            :ref="(el) => target(section.id, el)"
+            class="chapter-toggle"
+            type="button"
+            :aria-expanded="!folded.has(section.id)"
+            @click="toggle(folded, section.id)"
+          >
+            <span class="chapter-number">{{ section.id }}</span>
+            {{ section.title }}
+            <small>{{ folded.has(section.id) ? '展开' : '收起' }}</small>
+          </button>
+        </h3>
         <button
-          :ref="(el) => target(section.id, el)"
-          class="chapter-toggle"
+          v-if="
+            !readonly &&
+              section.id !== '7' &&
+              section.id !== '8' &&
+              draft.section_actions?.[section.id]?.can_confirm &&
+              !folded.has(section.id)
+          "
           type="button"
-          :aria-expanded="!folded.has(section.id)"
-          @click="toggle(folded, section.id)"
+          class="mq-btn section-confirm-btn"
+          data-testid="mdt-section-confirm"
+          :data-section="section.id"
+          :disabled="busy"
+          @click="emit('confirm-section', section.id)"
         >
-          <span class="chapter-number">{{ section.id }}</span>
-          {{ section.title }}
-          <small>{{ folded.has(section.id) ? '展开' : '收起' }}</small>
+          审阅确认本节（{{ draft.section_actions[section.id].pending_block_ids.length }}）
         </button>
-      </h3>
+        <button
+          v-else-if="
+            !readonly &&
+              section.id !== '7' &&
+              section.id !== '8' &&
+              draft.section_actions?.[section.id]?.can_confirm &&
+              folded.has(section.id)
+          "
+          type="button"
+          class="mq-btn section-confirm-btn"
+          data-testid="mdt-section-unfold"
+          :data-section="section.id"
+          @click="folded.delete(section.id)"
+        >
+          展开并审阅（{{ draft.section_actions[section.id].pending_block_ids.length }}）
+        </button>
+      </div>
       <template v-if="!folded.has(section.id)">
         <div
-          v-for="{ block, label, extra, isError, question, issue, ruleDetail } in section.rows"
+          v-for="{
+            block,
+            label,
+            extra,
+            firstExtra,
+            dept,
+            firstInDept,
+            isError,
+            question,
+            issue,
+            ruleDetail,
+          } in section.rows"
           :key="block.block_id"
           :ref="(el) => target(block.block_id, el)"
           tabindex="-1"
@@ -262,6 +339,36 @@ const tables = computed(() => {
             'has-warning': block.verification_issues?.length || (isError && !block.acknowledged),
           }"
         >
+          <div
+            v-if="firstExtra && !readonly && draft.section_actions?.['7:extra']?.can_confirm"
+            class="group-confirm-bar"
+          >
+            <button
+              type="button"
+              class="mq-btn section-confirm-btn"
+              data-testid="mdt-section-confirm"
+              data-section="7:extra"
+              :disabled="busy"
+              @click="emit('confirm-section', '7:extra')"
+            >
+              审阅确认补充提示（{{ draft.section_actions['7:extra'].pending_block_ids.length }}）
+            </button>
+          </div>
+          <div
+            v-if="firstInDept && dept && !readonly && draft.section_actions?.['8:dept:' + dept]?.can_confirm"
+            class="group-confirm-bar"
+          >
+            <button
+              type="button"
+              class="mq-btn section-confirm-btn"
+              data-testid="mdt-section-confirm"
+              :data-section="'8:dept:' + dept"
+              :disabled="busy"
+              @click="emit('confirm-section', '8:dept:' + dept)"
+            >
+              审阅确认 {{ dept }}（{{ draft.section_actions['8:dept:' + dept].pending_block_ids.length }}）
+            </button>
+          </div>
           <a-button
             v-if="isError === false || hiddenRows.has(block.block_id)"
             type="link"
@@ -276,7 +383,25 @@ const tables = computed(() => {
               v-if="question && issue"
               class="mq-soft question"
             >
-              <strong>问题 {{ issue.point_index }} · {{ question.text }}</strong>
+              <div class="question-head">
+                <strong>问题 {{ issue.point_index }} · {{ question.text }}</strong>
+                <button
+                  v-if="
+                    !readonly &&
+                      draft.section_actions?.['7:issue:' + issue.point_index]?.can_confirm
+                  "
+                  type="button"
+                  class="mq-btn section-confirm-btn"
+                  data-testid="mdt-section-confirm"
+                  :data-section="'7:issue:' + issue.point_index"
+                  :disabled="busy"
+                  @click="emit('confirm-section', '7:issue:' + issue.point_index)"
+                >
+                  审阅确认本题（{{
+                    draft.section_actions['7:issue:' + issue.point_index].pending_block_ids.length
+                  }}）
+                </button>
+              </div>
               <div>
                 <span class="mq-status">{{ origins[question.origin] }}</span>
                 应答科室 · {{ issue.ask_departments.join('、') || '未指定' }}
@@ -298,11 +423,26 @@ const tables = computed(() => {
                 block.source
               }}</span>
               <span
-                v-if="block.inferred"
+                v-if="block.provenance && provenanceLabels[block.provenance]"
+                class="mq-status provenance-tag"
+                :data-provenance="block.provenance"
+              >{{ provenanceLabels[block.provenance] }}</span>
+              <span
+                v-else-if="block.inferred"
                 class="mq-status"
               >AI 归纳</span>
               <span
-                v-if="doctorStatus[block.verification_status]"
+                v-if="block.review_status && reviewStatusLabels[block.review_status]"
+                class="mq-status review-status-tag"
+                :class="{
+                  'mq-status--warning':
+                    block.review_status === 'hard_conflict' ||
+                    block.review_status === 'evidence_stale',
+                }"
+                :data-review-status="block.review_status"
+              >{{ reviewStatusLabels[block.review_status] }}</span>
+              <span
+                v-else-if="doctorStatus[block.verification_status]"
                 class="mq-status"
               >{{
                 doctorStatus[block.verification_status]
@@ -322,7 +462,15 @@ const tables = computed(() => {
               class="reasons"
               :title="block.verification_notes.join('；')"
             >
-              <div class="actions">
+              <p
+              v-for="(hintText, index) in criticHintsByBlock.get(block.block_id) || []"
+              :key="'critic-' + index"
+              class="critic-hint"
+              data-testid="mdt-critic-hint"
+            >
+              辅助审校提示（仅供参考）：{{ hintText }}
+            </p>
+            <div class="actions">
                 <span
                   v-for="code in block.verification_issues"
                   :key="code"
@@ -348,6 +496,14 @@ const tables = computed(() => {
                 {{ note }}
               </p>
             </div>
+            <p
+              v-for="(hintText, index) in criticHintsByBlock.get(block.block_id) || []"
+              :key="'critic-' + index"
+              class="critic-hint"
+              data-testid="mdt-critic-hint"
+            >
+              辅助审校提示（仅供参考）：{{ hintText }}
+            </p>
             <div class="actions">
               <a-button
                 v-if="canEvidence && references(block).length"
@@ -501,6 +657,14 @@ const tables = computed(() => {
             </div>
           </template>
         </aside>
+        <template v-else-if="section.id === '8' && emptyGroups.length">
+          <p
+            v-for="group in emptyGroups"
+            :key="group.dept"
+          >
+            {{ group.dept }} · {{ group.empty_reason || '未列出专科要点' }}
+          </p>
+        </template>
         <div
           v-else-if="section.id === '9'"
           class="gaps"
@@ -559,6 +723,36 @@ const tables = computed(() => {
 h3,
 p {
   margin: 0;
+}
+
+.chapter-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.chapter-head h3 {
+  flex: 1;
+  min-width: 0;
+}
+
+.section-confirm-btn {
+  flex-shrink: 0;
+}
+
+.group-confirm-bar,
+.question-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.critic-hint {
+  margin-top: 6px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
 }
 
 .chapter-toggle {

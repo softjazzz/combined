@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   acknowledgeMdtAlert,
   archiveMdt,
+  confirmMdtSection,
   exportMdt,
   getMdtComparison,
   getMdtDraft,
@@ -22,6 +23,7 @@ vi.mock('@/services/mdt-material-service', () => ({
   getMdtDraft: vi.fn(),
   patchMdtBlock: vi.fn(),
   acknowledgeMdtAlert: vi.fn(),
+  confirmMdtSection: vi.fn(),
   reviewMdt: vi.fn(),
   archiveMdt: vi.fn(),
   exportMdt: vi.fn(),
@@ -31,6 +33,8 @@ vi.mock('@/services/mdt-material-service', () => ({
     constructor(
       message: string,
       readonly status: number,
+      readonly outdated = false,
+      readonly code?: string,
     ) {
       super(message)
     }
@@ -436,6 +440,32 @@ describe('MDT 医生审核', () => {
     expect(w.text()).toContain('无权访问此材料')
     expect(w.find('article').exists()).toBe(false)
     w.unmount()
+    const revokedEvidence = await show()
+    vi.mocked(getMdtEvidence).mockRejectedValueOnce(new MdtPrepareError('未找到材料', 404, false, 'mdt_material_unavailable'))
+    await action(revokedEvidence, '查看原文').trigger('click')
+    await flushPromises()
+    expect(revokedEvidence.text()).toContain('无权访问此材料')
+    expect(revokedEvidence.find('article').exists()).toBe(false)
+    revokedEvidence.unmount()
+    const revokedSign = await show({
+      ...sample(),
+      content_json: { ...sample().content_json, summary: [], data_alerts: [] },
+      stats_json: { ...sample().stats_json, pending_count: 0, unread_alerts: 0 },
+    })
+    vi.mocked(reviewMdt).mockRejectedValueOnce(new MdtPrepareError('未找到材料', 404, false, 'mdt_material_unavailable'))
+    await action(revokedSign, '审核通过').trigger('click')
+    await action(revokedSign, '确认签署').trigger('click')
+    await flushPromises()
+    expect(revokedSign.text()).toContain('无权访问此材料')
+    expect(revokedSign.find('article').exists()).toBe(false)
+    revokedSign.unmount()
+    const revokedCompare = await show()
+    vi.mocked(getMdtComparison).mockRejectedValueOnce(new MdtPrepareError('未找到材料', 404, false, 'mdt_material_unavailable'))
+    await action(revokedCompare, '实际会诊意见').trigger('click')
+    await flushPromises()
+    expect(revokedCompare.text()).toContain('无权访问此材料')
+    expect(revokedCompare.find('article').exists()).toBe(false)
+    revokedCompare.unmount()
     const closed = await show({ ...sample(), review_enabled: false })
     expect(closed.text()).toContain('审核尚未开放')
     await action(closed, '返回速读').trigger('click')
@@ -592,5 +622,34 @@ describe('MDT 审核版本导出', () => {
     expect(writeText).not.toHaveBeenCalled()
     expect(downloadFile).not.toHaveBeenCalled()
     if (change !== '卸载') w.unmount()
+  })
+
+  it('按节确认携带服务端待审句块清单与当前修订号，409 标记版本冲突且只读不触发', async () => {
+    const draft = sample()
+    draft.content_json.summary = [block('s1', 'AI 归纳待核', ['wording_unverified'])]
+    draft.section_actions = {
+      '1': { can_confirm: true, pending_block_ids: ['s1'], blocked_reason: '' },
+    }
+    const w = await show(draft)
+    const updated = {
+      ...draft,
+      revision: 4,
+      section_actions: { '1': { can_confirm: false, pending_block_ids: [], blocked_reason: '' } },
+    }
+    vi.mocked(confirmMdtSection).mockResolvedValueOnce(updated)
+    await w.get('[data-testid="mdt-section-confirm"]').trigger('click')
+    await flushPromises()
+    expect(confirmMdtSection).toHaveBeenCalledWith(caseRef, materialId, 3, '1', ['s1'])
+    expect(w.findAll('[data-testid="mdt-section-confirm"]')).toHaveLength(0)
+
+    // 再次加载后遇到 409 应切入版本冲突提示。
+    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...draft, material_id: 'M1-reload' })
+    await w.setProps({ materialId: 'M1-reload' })
+    await flushPromises()
+    vi.mocked(confirmMdtSection).mockRejectedValueOnce(new MdtPrepareError('冲突', 409))
+    await w.get('[data-testid="mdt-section-confirm"]').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('版本冲突')
+    w.unmount()
   })
 })

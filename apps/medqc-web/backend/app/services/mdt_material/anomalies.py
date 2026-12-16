@@ -110,11 +110,16 @@ _NUMBER = r"\d+(?:\.\d+)?"
 _NOTE_VALUE = re.compile(
     rf"(?<![a-zA-Z])(?:{_LABEL_RX.pattern})\s*[：:]?\s*(?:为|约)?\s*(?P<value>{_NUMBER})(?![\d.])"
     r"(?!\s*(?:治疗量|单位|袋|次|天|小时|[-~～至]\s*\d|/\s*HP|[%％]|U\b))"
-    r"\s*(?P<unit>(?:[μµumdn]?mol|[mk]?g|m[lL]|[×x*]?10\^?9)\s*/\s*[dm]?L(?:/min)?|mL/min)?",
+    r"\s*(?P<unit>(?:[μµumdn]?mol|[mk]?g|m[lL]|[×x*]?10[\^~～]?9)\s*/\s*[dm]?L(?:/min)?|mL/min)?",
     re.I,
 )
 _INTERVENTION = re.compile(r"血液透析|透析|输血|输注红细胞")
 _BAD_UNIT = re.compile(r"[%％]|/\s*HP", re.I)
+
+
+def _norm_unit(value: str) -> str:
+    u = re.sub(r"\s+", "", value or "").replace("µ", "μ").replace("ℓ", "L")
+    return re.sub(r"[×*xX]10[\^~～](\d+)", r"×10^\1", u)
 
 
 @dataclass(frozen=True)
@@ -137,7 +142,7 @@ def _measurements(docs, labs):
         label = list(_LABELS)[int(matched.lastgroup[1:])]
         covered.add(label)
         value = row["value"].strip()
-        unit = row["unit"].strip()
+        unit = _norm_unit(row["unit"].strip())
         if not unit or _BAD_UNIT.search(unit) or not re.fullmatch(_NUMBER, value):
             continue
         key = (label, row["item_code"] or row["item_name"], unit, "检验报告")
@@ -148,7 +153,7 @@ def _measurements(docs, labs):
         text = doc["content"]
         for hit in _NOTE_VALUE.finditer(text):
             label = next(k for i, k in enumerate(_LABELS) if hit[f"i{i}"])
-            unit = re.sub(r"\s+", "", hit["unit"] or "")
+            unit = _norm_unit(hit["unit"] or "")
             # 有无法识别的单位时不按无单位处理。
             if re.match(r"\s*[a-zA-Z%％μµ/]", text[hit.end() :]):
                 continue

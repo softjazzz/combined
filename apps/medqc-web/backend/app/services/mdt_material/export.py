@@ -8,17 +8,15 @@ from typing import Literal
 from .export_privacy import redact_external
 from .export_types import ExportBlocked, ExportSection, ExportTable, ExportView
 from .snapshot import parse_time
-from .validation import clean_text
+from .validation import clean_text, has_directive, material_has_directive
 
 SCENES = {"internal": "院内", "external": "院外", "remote": "远程"}
 _MODES = {"live": "在院实时", "replay": "回放", "post_discharge": "出院后复盘"}
 _ORIGINS = {"doctor": "医生拟定", "ai": "AI 建议，医生采纳", "consultation": "会诊申请"}
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
 # 只剔除显式内部坐标，保留诊断编码与临床数字。
-_COORDINATES = re.compile(
-    r"(?:规则编号|规则坐标|rule_id|rule_code|rule_key)\s*[:：=]\s*[A-Za-z0-9_.:/-]+",
-    re.I,
-)
+_COORDINATE = r"(?:规则编号|规则坐标|rule_id|rule_code|rule_key)\s*[:：=]\s*[A-Za-z0-9_.:/-]+"
+_COORDINATES = re.compile(rf"[\[【（(]\s*{_COORDINATE}\s*[\]】）)]|{_COORDINATE}", re.I)
 
 
 @dataclass(frozen=True)
@@ -55,6 +53,8 @@ def _plain(raw):
 
 
 def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> ExportView:
+    if material_has_directive(material.content):
+        raise ExportBlocked()
     if material.revision != options.revision or material.scene not in SCENES or material.mode not in _MODES:
         raise ExportBlocked()
     external = material.scene != "internal"
@@ -74,8 +74,9 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         return _plain(value)
 
     def narrative(raw):
-        value = clean_text(_COORDINATES.sub("", safe(raw)))
-        if not value:
+        # 删除引用后可能拼接出姓名、日期等，按实际交付的全文脱敏。
+        value = safe(clean_text(_COORDINATES.sub("", _plain(raw))))
+        if not value or has_directive(value):
             raise ExportBlocked()
         return value
 
@@ -119,7 +120,10 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
                     cells.append(time(raw) if raw else "未记录")
                 else:
                     numeric = field in ("reference_range", "value", "dose")
-                    cells.append(safe(raw, numeric_cell=numeric) or "—")
+                    cell = safe(raw, numeric_cell=numeric) or "—"
+                    if has_directive(cell):
+                        raise ExportBlocked()
+                    cells.append(cell)
             data.append(tuple(cells))
         return ExportTable(caption, tuple(label for label, _ in columns), tuple(data), widths)
 
@@ -185,7 +189,7 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         dept = safe(group["dept"])
         focus.extend(f"{dept} · {safe(item['check'])}    {sentence(item)}" for item in group["items"])
         if not group["items"]:
-            focus.append(f"{dept} · 尚无可核实的专科要点。")
+            focus.append(f"{dept} · {safe(group.get('empty_reason') or '未列出专科要点')}")
     section("8  各科关注点", focus or ["未指定拟请科室。"])
     gaps = ["质控缺口 · " + narrative(item) for item in body["gaps"]["qc"]]
     gaps.extend("科室清单 · " + narrative(item) for item in body["gaps"]["department_checklist"])

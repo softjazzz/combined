@@ -124,6 +124,19 @@ def test_protected_contract_and_no_external_work_until_confirmed(environment, mo
     assert not model.prompts
 
 
+def test_discussion_directives_are_rejected_before_model_or_queue(environment):
+    client, body, model, _, queue = environment
+    for origin in ("ai", "doctor", "consultation"):
+        point = {"origin": origin, "text": "建 议换用合成甲药"}
+        if origin == "ai":
+            point["ai_original"] = "还需核实哪些信息？"
+        for url in (ROOT + "/suggestions", ROOT):
+            response = client.post(url, params=CASE, json={**body, "discussion_points": [point]})
+            assert response.status_code == 422 and response.json()["detail"] == "mdt_directive"
+            assert "合成甲药" not in response.text
+    assert not model.prompts and queue.claim() is None
+
+
 def test_full_path_and_scope_isolation(environment, pg):  # noqa: F811
     client, body, model, report, queue = environment
     for _ in range(2):
@@ -132,7 +145,8 @@ def test_full_path_and_scope_isolation(environment, pg):  # noqa: F811
         )
         assert resp.status_code == 200, resp.text
         assert resp.json()["data"]["additions"][0]["sources"]
-    assert len(model.prompts) == 1
+    # E2：包含动态检查报告/病程摘录线索的建议请求一律绕过进程内缓存，两次请求对应两次模型调用。
+    assert len(model.prompts) == 2
     submit = client.post(ROOT, params=CASE, json=body)
     assert submit.status_code == 202, submit.text
     ref = submit.json()["data"]

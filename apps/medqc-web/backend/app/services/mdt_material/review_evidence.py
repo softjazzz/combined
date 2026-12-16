@@ -11,7 +11,7 @@ from ..bundles.current_view import load_current_documents
 from ..case_material_snapshot import source_binding
 from ..clinical_source_contract import KEYS
 from . import anomalies, rules
-from .context import CaseContext, selection_token
+from .context import CaseContext, selection_token, source_outdated
 from .length import blocks
 from .snapshot import _inventory, parse_time
 from .sources import read_scope
@@ -27,9 +27,8 @@ def same_scope(row, ctx):
         isinstance(inputs, dict)
         and all(row.get(k) and row[k] == inputs.get(k) for k in KEYS)
         and row.get("source_binding") == ctx.sources.binding_key
-        and row.get("source_content_hash")
-        == ctx.prepared.source_content_hash
-        == inputs.get("source_content_hash")
+        and row.get("source_content_hash") == inputs.get("source_content_hash")
+        and not source_outdated(ctx, row.get("source_content_hash"))
         and selection_token(row.get("source_id"), ctx.sources.binding_key, inputs)
         == inputs.get("source_token")
         == ctx.prepared.source_token

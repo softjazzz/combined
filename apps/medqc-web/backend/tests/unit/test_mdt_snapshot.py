@@ -286,3 +286,25 @@ def test_same_day_replay_preserves_unrelated_entries_and_blocks_retold_discussio
     )
     assert ids(projected) == ["safe"]
     assert "内部结论" not in repr(projected)
+
+
+def test_same_day_replay_admits_only_standalone_consult_intent_without_answer_signals():
+    at = "2026-08-06 09:00"
+    safe = "新发合成症状。拟请会诊。"
+    docs = [
+        note("anchor", B, "consultation_record"),
+        note("intent", at, content=safe),
+        note("only", at, content="拟请会诊。"),
+        note("mixed", at, content="会诊意见为合成意见。拟请会诊。"),
+        note("after", at, content="拟请会诊。意见为合成意见。"),
+        note("before", at, content="专家建议合成意见。拟请会诊。"),
+        note("unknown", at, content="由上级作出内部判断。拟请会诊。"),
+        note("spaced", at, content="会 诊后转科。拟请会诊。"),
+        note("embedded", at, content="转述拟请会诊意见为合成意见。"),
+        note("title", at, content=safe, title="术前讨论意见"),
+        note("session", at, "consultation_record", safe),
+    ]
+    projected = build_snapshot(docs, STAY, now=NOW)
+    assert ids(projected) == ["intent", "only"] and projected.documents[0]["content"] == safe
+    assert not projected.documents[0]["aliases"]
+    assert "合成意见" not in repr(projected) and "转述" in str(projected.warnings)

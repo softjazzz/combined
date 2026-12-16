@@ -1,0 +1,39 @@
+{
+  "allowed": [
+    { "method": "GET", "path": "/prepare", "gate": "prepare" },
+    { "method": "GET", "path": "", "gate": "generation" },
+    { "method": "POST", "path": "", "gate": "generation" },
+    { "method": "POST", "path": "/suggestions", "gate": "generation" },
+    { "method": "GET", "path": "/jobs/JOB-1", "gate": "generation" },
+    { "method": "GET", "path": "/M-1", "gate": "generation" },
+    { "method": "GET", "path": "/M-1/evidence?fact_ids=F1,F2", "gate": "review" },
+    { "method": "GET", "path": "/M-1/replay-comparison", "gate": "review" },
+    { "method": "PATCH", "path": "/M-1/blocks/is-1_conflict", "gate": "review" },
+    { "method": "POST", "path": "/M-1/alerts/acknowledge", "gate": "review" },
+    { "method": "POST", "path": "/M-1/sections/confirm", "gate": "review" },
+    { "method": "POST", "path": "/M-1/review", "gate": "review" },
+    { "method": "POST", "path": "/M-1/archive", "gate": "review" },
+    { "method": "GET", "path": "/M-1/export?format=pdf&revision=2&with_ai_appendix=false", "gate": "export" }
+  ],
+  "denied": [
+    { "method": "POST", "path": "/prepare" },
+    { "method": "GET", "path": "/prepare/other" },
+    { "method": "POST", "path": "/prepare/review" },
+    { "method": "GET", "path": "/suggestions" },
+    { "method": "GET", "path": "/suggestions/export" },
+    { "method": "GET", "path": "/jobs" },
+    { "method": "GET", "path": "/jobs/bad.id" },
+    { "method": "GET", "path": "/M-1/export/other" },
+    { "method": "POST", "path": "/M-1/export" },
+    { "method": "POST", "path": "/M-1/evidence" },
+    { "method": "POST", "path": "/M-1/replay-comparison" },
+    { "method": "GET", "path": "/M-1/blocks/is-1_conflict" },
+    { "method": "GET", "path": "/M-1/alerts/acknowledge" },
+    { "method": "GET", "path": "/M-1/sections/confirm" },
+    { "method": "GET", "path": "/M-1/review" },
+    { "method": "GET", "path": "/M-1/archive" },
+    { "method": "DELETE", "path": "/M-1" },
+    { "method": "PATCH", "path": "/M-1/blocks/bad.id" },
+    { "method": "GET", "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+  ]
+}

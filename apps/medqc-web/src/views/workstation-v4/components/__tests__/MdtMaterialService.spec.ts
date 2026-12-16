@@ -283,3 +283,41 @@ it('导出拦截空内容、错误类型、伪装文件和无效 UTF-8，冲突�
     vi.restoreAllMocks()
   }
 })
+
+it('按节确认接口携带临床来源、三键与服务端待审句块列表', async () => {
+  const { apiClient } = await import('@/services/apiService')
+  const { confirmMdtSection } = await import('@/services/mdt-material-service')
+  const original = apiClient.defaults.adapter
+  try {
+    const calls: unknown[] = []
+    apiClient.defaults.adapter = async (config) => {
+      calls.push([
+        config.method?.toUpperCase(),
+        config.url,
+        config.headers.get('X-Clinical-Source'),
+        config.params,
+        JSON.parse(config.data),
+      ])
+      return {
+        config,
+        headers: {},
+        status: 200,
+        statusText: 'OK',
+        data: { success: true, data: { material_id: 'M-1', revision: 4, review_enabled: true } },
+      }
+    }
+    const result = await confirmMdtSection(patient, 'M-1', 3, '1', ['b-s1'])
+    expect(result.revision).toBe(4)
+    expect(calls).toEqual([
+      [
+        'POST',
+        '/api/v1/mdt-materials/M-1/sections/confirm',
+        'independent_cdm',
+        patient,
+        { revision: 3, section: '1', block_ids: ['b-s1'] },
+      ],
+    ])
+  } finally {
+    apiClient.defaults.adapter = original
+  }
+})

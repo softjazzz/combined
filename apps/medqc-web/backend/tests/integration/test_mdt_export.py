@@ -221,6 +221,20 @@ def test_external_files_only_contain_signed_redacted_content(generate, environme
         "合成甲额外线索，患者姓名：测试姓名。",
     )
     assert "测试姓名" in updated["content_json"]["extra_hints"][0]["text"]
+    # rule_hints 的自由概括属于 AI 归纳待审阅，通过显式提交 block_ids 按节确认 7a 闭环后再签署。
+    sec_7a = updated.get("section_actions", {}).get("7a", {})
+    if sec_7a.get("can_confirm"):
+        updated = data(
+            client.post(
+                url + "/sections/confirm",
+                params=CASE,
+                json={
+                    "revision": updated["revision"],
+                    "section": "7a",
+                    "block_ids": sec_7a["pending_block_ids"],
+                },
+            )
+        )
     reviewed = sign(client, url, updated)
     assert reviewed["scene"] == "external" and reviewed["permissions"]["can_export"]
     declaration = "".join(reviewed["review_declaration"].split())
@@ -365,6 +379,32 @@ def test_modified_signed_copy_is_never_exported(generate, environment, pg, tampe
     assert response.status_code == 409 and "合成篡改" not in response.text
 
 
+@pytest.mark.parametrize(
+    ("path", "unsafe", "reason"),
+    [
+        ("{discussion_points,0,text}", "建【F012】议换用合成药", "指令性"),
+        ("{summary,0,text}", "合成药在用", "用药状态"),
+    ],
+)
+def test_legacy_green_status_cannot_bypass_review(generate, environment, pg, path, unsafe, reason):  # noqa: F811
+    client = environment[0]
+    url = generate()
+    view = data(client.get(url, params=CASE))
+    assert view["permissions"]["can_review"]
+    with pg.begin() as conn:
+        conn.execute(
+            text("""UPDATE qc.mdt_material
+                    SET content_json=jsonb_set(content_json, CAST(:path AS text[]), to_jsonb(CAST(:s AS text)))
+                    WHERE material_id=:id"""),
+            {"id": view["material_id"], "path": path, "s": unsafe},
+        )
+    old = data(client.get(url, params=CASE))
+    assert not old["permissions"]["can_review"] and reason in "".join(old["blockers"])
+    response = client.post(url + "/review", params=CASE, json={"revision": old["revision"]})
+    assert response.status_code == 409 and reason in response.json()["detail"]
+    assert download(client, url, old).status_code == 409
+
+
 def test_legacy_signature_can_be_read_but_not_exported(reviewed, pg):  # noqa: F811
     client, url, view = reviewed
     with pg.begin() as conn:
@@ -395,8 +435,100 @@ def test_failed_success_audit_withholds_the_file(reviewed, pg, monkeypatch):  # 
     assert export_events(pg, reviewed[2]) == [("export_failed", "doctor-a", "text", False)]
 
 
-def test_changed_source_warns_without_replacing_reviewed_snapshot(reviewed, environment):  # noqa: F811
-    environment[3]["conclusion"] = "合成修订结论"
+def test_changed_source_warns_without_replacing_reviewed_snapshot(reviewed, environment, monkeypatch):  # noqa: F811
+    from app.services.mdt_material import context
+
+    # 1) R3 正对照：未引用且未在表格展示的无关文书变动，导出时仅提示“资料已修订”且不替换已签快照。
+    orig_load = context.load_current_documents
+
+    def docs_with_unrelated_revision(**kwargs):
+        docs = orig_load(**kwargs)["documents"]
+        return {
+            "documents": [
+                dict(doc, content="无关常规记录已补充。") if doc["document_id"] == "d2" else doc
+                for doc in docs
+            ]
+        }
+
+    monkeypatch.setattr(context, "load_current_documents", docs_with_unrelated_revision)
     body, _ = unpack(download(*reviewed), "text")
     assert "资料已修订" in body and "LVEF38%" in body
-    assert "合成修订结论" not in body
+    assert "无关常规记录已补充" not in body
+
+    # 2) R3 反例：直接篡改已展示检查表行 X01 的结论 -> 触发证据失效并阻断导出（422）。
+    orig_conc = environment[3]["conclusion"]
+    try:
+        environment[3]["conclusion"] = "合成修订结论"
+        assert download(*reviewed).status_code == 422
+    finally:
+        environment[3]["conclusion"] = orig_conc
+
+
+def test_e3_timestamp_mutation_e4_missing_ref_and_e5_table_directive_block_export(
+    reviewed, environment, pg
+):  # noqa: F811
+    client, url, view = reviewed
+    # E3：已签稿摘要引用 X01，当前检查报告同 record_id、同结论但 report_time 变更 -> 阻断导出（409）。
+    orig_time = environment[3]["report_time"]
+    orig_avail = environment[3]["available_at"]
+    with pg.begin() as conn:
+        orig_content = conn.execute(
+            text("SELECT content_json FROM qc.mdt_material WHERE material_id=:id"),
+            {"id": view["material_id"]},
+        ).scalar_one()
+        conn.execute(
+            text("""
+            UPDATE qc.mdt_material
+            SET content_json = jsonb_set(
+                jsonb_set(content_json, '{summary,0,text}', '"心脏超声：LVEF 38%"'::jsonb),
+                '{summary,0,fact_ids}',
+                '["X01"]'::jsonb
+            )
+            WHERE material_id = :id
+        """),
+            {"id": view["material_id"]},
+        )
+    try:
+        shifted = orig_time.replace(hour=orig_time.hour + 1)
+        environment[3]["report_time"] = shifted
+        environment[3]["available_at"] = shifted
+        assert download(client, url, view).status_code == 409
+    finally:
+        environment[3]["report_time"] = orig_time
+        environment[3]["available_at"] = orig_avail
+        with pg.begin() as conn:
+            conn.execute(
+                text("UPDATE qc.mdt_material SET content_json = CAST(:c AS jsonb) WHERE material_id=:id"),
+                {"id": view["material_id"], "c": json.dumps(orig_content, ensure_ascii=False)},
+            )
+
+    # E5：表格列（exams.conclusion）注入治疗指令 -> 阻断导出（409）。
+    with pg.begin() as conn:
+        conn.execute(
+            text("""
+            UPDATE qc.mdt_material
+            SET content_json = jsonb_set(content_json, '{exams,0,conclusion}', '"建议立即停用甲药"'::jsonb)
+            WHERE material_id = :id
+        """),
+            {"id": view["material_id"]},
+        )
+    try:
+        assert download(client, url, view).status_code == 409
+    finally:
+        with pg.begin() as conn:
+            conn.execute(
+                text("UPDATE qc.mdt_material SET content_json = CAST(:c AS jsonb) WHERE material_id=:id"),
+                {"id": view["material_id"], "c": json.dumps(orig_content, ensure_ascii=False)},
+            )
+
+    # E4：已签稿声明了 evidence_json 中不存在的 fact_id -> 阻断导出（409）。
+    with pg.begin() as conn:
+        conn.execute(
+            text("""
+            UPDATE qc.mdt_material
+            SET content_json = jsonb_set(content_json, '{title,fact_ids}', '["F999"]'::jsonb)
+            WHERE material_id = :id
+        """),
+            {"id": view["material_id"]},
+        )
+    assert download(client, url, view).status_code == 409

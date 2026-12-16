@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from datetime import date
 
+from .extraction import checklist_department
 from .length import COUNTS, blocks
-from .validation import clean_text, structured_evidence
+from .validation import _NO_RECORD, clean_text, structured_evidence
 
 # 不允许模型自由写入证据编号、校验状态、导出权限等系统字段。
 _SECTIONS = {
@@ -119,13 +120,25 @@ def _responses(raw: dict, candidates: list[dict], section: str, field: str, deci
     return result
 
 
-def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None) -> None:
-    """补写仅能填入缺项，命中原始证据时允许替换缺项占位。"""
+def is_placeholder(text: str, check: str | None = None) -> bool:
+    plain = text.rstrip("。.")
+    return not plain or plain == check or bool(_NO_RECORD.fullmatch(plain))
+
+
+def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus_matches=None) -> None:
+    """初稿和补写都只能使用命中该清单项的原始证据，不能借用无关事实填充。"""
     sections = {group["dept"]: group for group in draft["dept_focus"]}
+    allowed_refs = missing_refs if missing_refs is not None else focus_matches
     for entry in rows(raw, "dept_focus"):
         dept = entry.get("dept")
-        if not isinstance(dept, str) or dept not in sections:
+        if not isinstance(dept, str):
             continue
+        if dept not in sections:
+            canonical = checklist_department(dept)
+            matches = [d for d in sections if checklist_department(d) == canonical]
+            if len(matches) != 1:
+                continue
+            dept = matches[0]
         section = sections[dept]
         items = section["items"]
         prefix = list(sections).index(dept) + 1
@@ -137,15 +150,22 @@ def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None) -> No
             if previous and missing_refs is None:
                 continue
             block = sentence(item, f"df-{prefix}-{len(items) + 1}")
-            if missing_refs is not None and not set(block["fact_ids"]).intersection(missing_refs[dept, name]):
+            # 占位文字不作为结果，是否有证据由清单匹配决定。
+            if is_placeholder(block["text"], name):
                 continue
+            if allowed_refs is not None:
+                valid = allowed_refs.get((dept, name), ())
+                if not block["fact_ids"] or not set(block["fact_ids"]).issubset(valid):
+                    continue
             if previous:
                 previous.update({**block, "block_id": previous["block_id"]})
             else:
                 items.append({**block, "check": name})
 
 
-def assemble(raw: dict, inputs: dict, nominations: dict, checklist: dict, facts: list[dict]) -> dict:
+def assemble(
+    raw: dict, inputs: dict, nominations: dict, checklist: dict, facts: list[dict], *, focus_matches=None
+) -> dict:
     if not isinstance(raw, dict) or not raw:
         raise DraftError("empty_draft")
     result = {"title": sentence(raw.get("title"), "title-1"), "issues": _issues(raw, inputs)}
@@ -180,7 +200,7 @@ def assemble(raw: dict, inputs: dict, nominations: dict, checklist: dict, facts:
     result["data_alerts"] = _responses(raw, nominations["anomalies"], "data_alerts", "alert", "is_error")
     result["rule_hints"] = _responses(raw, nominations["rules"], "rule_hints", "rule", "applicable")
     result["dept_focus"] = [{"dept": d, "items": []} for d in dict.fromkeys(inputs["departments"])]
-    add_focus(result, raw, checklist)
+    add_focus(result, raw, checklist, focus_matches=focus_matches)
     return result
 
 

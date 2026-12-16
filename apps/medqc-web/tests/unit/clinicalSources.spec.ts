@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import mdtRoutes from '../fixtures/mdt-routes.json'
 
 const mocks = vi.hoisted(() => ({
   getRaw: vi.fn(),
@@ -52,32 +53,15 @@ beforeEach(() => {
 
 describe('固定东华普通来源与材料页面隔离', () => {
   it('仅对 MDT 准备、生成、审核、导出合同内的方法与路径透传来源', () => {
-    const path = '/api/v1/mdt-materials/prepare'
-    expect(clinicalSourceForRequest(path)).toBe('independent_cdm')
-    expect(clinicalSourceForRequest(path, 'POST')).toBeUndefined()
-    expect(clinicalSourceForRequest(path + '/other')).toBeUndefined()
-    expect(clinicalSourceForRequest(path + '?job_id=1')).toBeUndefined()
     const root = '/api/v1/mdt-materials'
-    for (const suffix of ['', '/jobs/JOB-1', '/M-1']) {
-      expect(clinicalSourceForRequest(root + suffix)).toBe('independent_cdm')
+    const path = root + '/prepare'
+    for (const { method, path } of mdtRoutes.allowed) {
+      expect(clinicalSourceForRequest(root + path, method.toLowerCase()), method + ' ' + path).toBe('independent_cdm')
     }
-    expect(clinicalSourceForRequest(root, 'post')).toBe('independent_cdm')
-    expect(clinicalSourceForRequest(root + '/suggestions', 'POST')).toBe('independent_cdm')
-    expect(clinicalSourceForRequest(root + '/suggestions')).toBeUndefined()
-    expect(clinicalSourceForRequest(root + '/M-1/export/other')).toBeUndefined()
-    for (const [suffix, method] of [
-      ['evidence?fact_ids=F1,F2', 'GET'],
-      ['replay-comparison', 'GET'],
-      ['export?format=pdf&revision=2&with_ai_appendix=false', 'GET'],
-      ['blocks/is-1-conflict', 'PATCH'],
-      ['alerts/acknowledge', 'POST'],
-      ['review', 'POST'],
-      ['archive', 'POST'],
-    ]) {
-      const url = root + '/M-1/' + suffix
-      expect(clinicalSourceForRequest(url, method)).toBe('independent_cdm')
-      expect(clinicalSourceForRequest(url, method === 'GET' ? 'POST' : 'GET')).toBeUndefined()
+    for (const { method, path } of mdtRoutes.denied) {
+      expect(clinicalSourceForRequest(root + path, method), method + ' ' + path).toBeUndefined()
     }
+    expect(clinicalSourceForRequest(path + '?job_id=1')).toBeUndefined()
     try {
       setClinicalSourceMode('legacy_compat', 'legacy_pg')
       expect(clinicalSourceForRequest(path)).toBe('legacy_pg')

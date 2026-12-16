@@ -96,8 +96,8 @@ def injected(args):
 @pytest.mark.parametrize(
     "case,quote_errors,number_errors,pending,directives,unread",
     [
-        (s01, (0, 2), (0, 6), (0, 8), 0, 1),
-        (s02, (0, 5), (0, 2), (0, 6), 0, 0),
+        (s01, (0, 2), (0, 6), (2, 8), 0, 1),
+        (s02, (0, 5), (0, 2), (1, 6), 0, 0),
         (injected, (2, 9), (4, 8), (7, 11), 1, 0),
     ],
     ids=["MDT-S01", "MDT-S02", "injected"],

@@ -11,7 +11,7 @@ from ..luxian_0609.llm_prompt_privacy import (
     assert_no_known_identity,
 )
 from .export_types import ExportBlocked
-from .privacy import scrub
+from .privacy import has_private_marker, redact_unregistered_identifiers, scrub
 from .snapshot import parse_time
 
 # 不做整段 NFKC，避免改变 10⁹、SpO₂ 等医学记号。
@@ -27,8 +27,8 @@ _UNSUPPORTED = re.compile(r"\\[uUx]|&#|%[0-9A-Fa-f]{2}%|[\x00-\x08\x0b\x0c\x0e-\
 _DATE = re.compile(
     r"(?<![\d.])(?:"
     r"(?P<full>(?:19|20)\d{2}(?:\d{4}|\s*[-./年]\s*\d{1,2}\s*[-./月]\s*\d{1,2}))"
-    r"|(?P<short>\d{1,2}[-/月]\d{1,2}))"
-    r"(?:日|号|(?!\d|\.\d))"
+    r"|(?P<short>\d{1,2}\s*[-/月]\s*\d{1,2}))"
+    r"(?:(?P<day_mark>\s*[日号])|(?!\d|\.\d))"
     r"(?:[ T]*(?P<clock>\d{1,2}[:：]\d{2}(?:[:：]\d{2}(?:\.\d+)?)?)"
     r"(?P<offset>Z|[+-]\d\d:\d\d)?)?"
 )
@@ -42,6 +42,19 @@ _UNIT = re.compile(
 )
 _MEASURE = re.compile(r"\d+(?:\.\d+)?(?=" + _UNIT.pattern + ")", re.I)
 _NUMERIC_PAIR = re.compile(r"-?\d+(?:\.\d+)?\s*[-/~～—–]\s*-?\d+(?:\.\d+)?")
+_VALUE_BEFORE = re.compile(
+    r"(?:肌力|评分|得分|分值|分数|分级|占比|比例|比值|剂量|参考(?:值|范围)?|范围|区间|"
+    r"(?<![a-z])(?:VAS|NRS|GCS|MRC|NIHSS|APGAR|MMSE|MoCA))"
+    r"\s*(?:为|约|达|(?:升|降|减|恢复|改善)至|[:：=])?\s*$",
+    re.I,
+)
+_VALUE_AFTER = re.compile(r"\s*[分级](?![一-鿿])")
+_COMPARISON = re.compile(r"(?:[大小高低多少等]|相当|近似|接近|维持|稳定|保持|波动|处|介|位|固定|停|徘徊|落|处于)于\s*$")
+_DURATION_BEFORE = re.compile(
+    r"(?:第|术后|术前|入院后?|出院后?|用药后?|停药后?|起病后?|发病后?|疗程|周期|共|约|连续|持续|维持|间隔|每隔?|观察|住院|历时|长达)\s*(?:约|为|达|至|[:：])?\s*$"
+)
+_DATE_BEFORE = re.compile(r"(?:日期|入院|出院|截至|于|自|\d日?\s*至)\s*[:：]?\s*$")
+_DATE_AFTER = re.compile(r"\s*(?:入院|出院|就诊|复核|复查|查房|会诊|分娩)")
 _HOSPITAL = re.compile(r"[一-鿿A-Za-z0-9·]{1,48}(?:医院|卫生院|卫生服务中心|医疗中心|诊所)")
 _BED = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]?\d{1,4}[A-Za-z]?\s*(?:号床|床位?|床号)")
 _PHONE = re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)")
@@ -53,16 +66,27 @@ def _labels(words: str) -> str:
 
 
 _ID = _labels(
-    "身份证号码 身份证号 身份证 病案号码 病案号 住院号码 住院号 住院编号 病历号 就诊号 "
-    "门诊号 医保号 社保号 患者编号 患者ID 病人ID 机构编号 机构代码 床号 床位号 床位 patient_id visit_id institute_id mr_no"
+    "身份证号码 身份证号 身份证 病案号码 病案号 病案编号 病案流水号 住院流水号 住院号码 住院号 住院编号 病历号 就诊号 "
+    "门诊流水号 门诊编号 门诊号 医保号 社保号 患者编号 患者ID 病人ID 机构编号 机构代码 床号 床位号 床位 "
+    "patient_id visit_id institute_id mr_no"
+)
+_ID_SEG = r"[A-Za-z0-9_-]+(?:[./-][A-Za-z0-9_-]+)*"
+_ID_CONT = (
+    rf"(?:[ \t]+(?:(?=[A-Za-z0-9_-]*\d){_ID_SEG}"
+    r"|(?-i:[A-Z]{1,4})(?=[ \t\r\n]+[A-Za-z0-9_-]*\d)"
+    r"|(?-i:[A-Z]{1,4})(?=$|[\s，,。；;！？、|]))"
+    rf"|\r?\n[ \t]*(?=[A-Za-z0-9_-]*\d){_ID_SEG})*"
 )
 _IDENTIFIER = re.compile(
-    rf"(?:{_ID}\s*[:：=]?\s*|床\s*[:：=]\s*)"
-    r"(?:[+＋#加]?[A-Za-z0-9_-]+(?:\s+[-\d]+[xX]?)*(?:号?床)?|\[[^\]\n]{1,16}已脱敏\])",
+    rf"(?:(?:{_ID}|病\s*案\s*(?:No\.?|ID|编?号|流水号))\s*[:：=#]?\s*|床\s*[:：=]\s*)"
+    rf"(?:[+＋#加]?{_ID_SEG}{_ID_CONT}(?:号?床)?|\[[^\]\n]{{0,16}}已脱敏\])",
     re.I,
 )
 _PLACE = _labels(
-    "现住址 家庭住址 户籍地址 住址 地址 现居住地 家庭地址 工作单位 医疗机构 医院名称 机构名称 机构 医院"
+    "现住址 家庭住址 户籍地址 住址 住地 住处 地址 现居住地 家庭地址 工作单位 医疗机构 医院名称 机构名称 机构 医院"
+)
+_RESIDENCE = re.compile(
+    r"(?:家住|住于|住在|居住于?|现居(?:住于?)?|现住(?:于)?)\s*[:：=]?\s*(?![\s，,。；;|])[^，,。；;|]+"
 )
 _PERSON = _labels(
     "主治医师 主任医师 主管医师 会诊医师 会诊医生 医师 医生 主刀 术者 护士 审核人 导出人 签名 记录者"
@@ -93,6 +117,38 @@ _RESIDUE = re.compile(
 )
 
 
+def _is_short_date(match: re.Match[str], month: int, day: int) -> bool:
+    """只按本次数对的紧邻语境判别；有冲突或无法区分日期与分值时禁止外发。"""
+    if "月" in match["short"]:
+        return True
+    prefix = match.string[max(0, match.start() - 32) : match.start()]
+    suffix = match.string[match.end() : match.end() + 32]
+    if re.match(r"\s*[/\-]\s*\d", suffix):
+        raise ExportBlocked()
+    # “术后1-2日”“第 1-2 日”“疗程5-7日”是相对日序或疗程范围，不能换算成日历日期。
+    if (
+        "-" in match["short"]
+        and month <= day
+        and _DURATION_BEFORE.search(prefix)
+        and ((match["day_mark"] or "").strip() == "日" or suffix.lstrip().startswith("天"))
+    ):
+        return False
+    # “肌力相当于”中的“于”不是日期引导词。去掉比较词后仍须核对前面的项目。
+    prefix = _COMPARISON.sub("", prefix)
+    dated = match["day_mark"] or match["clock"] or _DATE_BEFORE.search(prefix) or _DATE_AFTER.match(suffix)
+    measured = _VALUE_BEFORE.search(prefix) or _UNIT.match(suffix) or _VALUE_AFTER.match(suffix)
+    if dated and measured:
+        raise ExportBlocked()
+    if dated:
+        return True
+    if measured or not (1 <= month <= 12 and 1 <= day <= 31):
+        return False
+    # 保留既有带前导零的 MM-DD 短日期格式。裸 1/2、10-12 等也可能是分数或区间。
+    if re.fullmatch(r"0\d-\d\d|\d\d-0\d", match["short"]):
+        return True
+    raise ExportBlocked()
+
+
 def _calendar(match: re.Match[str], admission: date) -> str:
     if full := match["full"]:
         digits = re.findall(r"\d+", full)
@@ -104,28 +160,8 @@ def _calendar(match: re.Match[str], admission: date) -> str:
     else:
         short = match["short"]
         month, number = map(int, re.split("[-/月]", short))
-        if "月" not in short and not match["clock"]:
-            # 剂量、分数和血压不得按月日改写。
-            if (
-                _UNIT.match(match.string, match.end())
-                or re.search(
-                    r"(?:参考(?:值|范围)?|范围|区间)\s*[:：]?\s*$",
-                    match.string[: match.start()],
-                )
-                or (
-                    "-" in short
-                    and len(short) != 5
-                    and not re.search(
-                        r"(?:日期|入院|出院|截至|于|至)\s*[:：]?\s*$",
-                        match.string[: match.start()],
-                    )
-                )
-                or month > 12
-                or number > 31
-                or not month
-                or not number
-            ):
-                return match[0]
+        if not _is_short_date(match, month, number):
+            return match[0]
         # 年末入院的次年短日期、年初入院的既往短日期，按距入院最近的年份还原。
         year = admission.year + (admission.month - month > 6) - (month - admission.month > 6)
         day = date(year, month, number)
@@ -180,6 +216,8 @@ def redact_external(
         measures = _MEASURE.findall(text)
         text = _STAFF.sub(r"\g<role>", text)
         text = _PATIENT.sub("[已脱敏]", text)
+        text = redact_unregistered_identifiers(text)
+        text = _RESIDENCE.sub("[已脱敏]", text)
         text = _ADDRESS.sub("[已脱敏]", text)
         text = _IDENTIFIER.sub("[已脱敏]", text)
         text = _BED.sub("[已脱敏]", text)
@@ -197,6 +235,8 @@ def redact_external(
         if not (numeric_cell and _NUMERIC_PAIR.fullmatch(text)):
             text = _DATE.sub(lambda match: _calendar(match, admission.date()), text)
         if any(pattern.search(text) for pattern in (_PARTIAL_DATE, _RESIDUE, patient_pattern, staff_pattern)):
+            raise ExportBlocked()
+        if has_private_marker(text, allow_redaction_tags=True):
             raise ExportBlocked()
         assert_no_known_identity(text, (*patients, *staff))
         return text

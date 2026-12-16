@@ -62,12 +62,13 @@ function isMdtClinicalRequest(url: string, method: string) {
   if (!isMdtRequest(path)) return false
   const suffix = path.slice(MDT_PATH.length)
   if (method === 'POST' && (!suffix || suffix === '/suggestions')) return true
-  if (method === 'GET' && (!suffix || suffix === '/prepare' || /^\/jobs\/[\w-]+$/u.test(suffix)))
+  if (method === 'GET' && (!suffix || suffix === '/prepare' || /^\/jobs\/[\w-]{1,128}$/u.test(suffix)))
     return true
   if (/^\/(?:prepare|jobs|suggestions)(?:\/|$)/u.test(suffix)) return false
-  if (method === 'PATCH') return /^\/[\w-]+\/blocks\/[\w-]+$/u.test(suffix)
-  if (method === 'POST') return /^\/[\w-]+\/(?:alerts\/acknowledge|review|archive)$/u.test(suffix)
-  return method === 'GET' && /^\/[\w-]+(?:\/(?:evidence|replay-comparison|export))?$/u.test(suffix)
+  if (method === 'PATCH') return /^\/[\w-]{1,128}\/blocks\/[\w-]{1,128}$/u.test(suffix)
+  if (method === 'POST')
+    return /^\/[\w-]{1,128}\/(?:alerts\/acknowledge|sections\/confirm|review|archive)$/u.test(suffix)
+  return method === 'GET' && /^\/[\w-]{1,128}(?:\/(?:evidence|replay-comparison|export))?$/u.test(suffix)
 }
 
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */
