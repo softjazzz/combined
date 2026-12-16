@@ -1230,7 +1230,7 @@ const currentAdmissionDx = computed(() => (values.value.admission_dx || '').trim
 const admissionDxEdited = computed(() =>
   Boolean(admissionField.value && values.value.admission_dx !== admissionField.value.text),
 )
-const diagnosisNeedsRecheck = computed(() => Boolean(admissionDxEdited.value && !checked.value))
+const diagnosisNeedsRecheck = computed(() => Boolean(admissionDxEdited.value && !checked.value && !output.value))
 // 与后端 verification.py:_terms() 保持完全一致：按行拆分、NFKC 规范化、去除非小数序号
 function normalizeDiagnosisTerms(text: string): string[] {
   return (text || '')
@@ -1348,7 +1348,7 @@ const hasMedicationCheckIssue = computed(() =>
   issues.value.some(msg => msg.includes('带药') || msg.includes('处方')),
 )
 const noMedicationVerified = computed(() =>
-  Boolean(checked.value && decision.value === 'none' && reason.value.trim() && !hasMedicationCheckIssue.value),
+  Boolean((checked.value || output.value) && decision.value === 'none' && reason.value.trim() && !hasMedicationCheckIssue.value),
 )
 const medicationReadyForCheck = computed(() => {
   if (!draft.value?.verification) return true

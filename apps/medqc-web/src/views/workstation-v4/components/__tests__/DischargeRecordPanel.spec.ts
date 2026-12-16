@@ -1066,6 +1066,18 @@ describe('标准出院记录', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('已确认无带药')
     expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).toContain('mq-status--success')
+
+    // 审核完成后清除自检票据，仍应保留当前稿的核验状态。
+    await wrapper.get('.review-task input').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: { issues: [], output: { text: '已审核' } } } })
+    await wrapper.get('footer input').setValue(true)
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('footer').text()).toContain('本稿已审核')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('已确认无带药')
+    await wrapper.get('[aria-label="诊疗经过"]').setValue('补充')
+    expect(wrapper.get('footer button').text()).toContain('运行自检')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').text()).not.toBe('已确认无带药')
     wrapper.unmount()
   })
 
@@ -1204,6 +1216,17 @@ describe('标准出院记录', () => {
     await wrapper.get('footer button').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="diagnosis-compare-status"]').text()).toBe('均与当前稿一致')
+
+    // 审核完成后清除自检票据，仍应保留当前稿的核验状态。
+    post.mockResolvedValueOnce({ data: { success: true, data: { issues: [], output: { text: '已审核' } } } })
+    await wrapper.get('footer input').setValue(true)
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('footer').text()).toContain('本稿已审核')
+    expect(wrapper.get('[data-testid="diagnosis-compare-status"]').text()).toBe('均与当前稿一致')
+    await wrapper.get('[aria-label="诊疗经过"]').setValue('补充')
+    expect(wrapper.get('footer button').text()).toContain('运行自检')
+    expect(wrapper.get('[data-testid="diagnosis-compare-status"]').text()).not.toBe('均与当前稿一致')
     wrapper.unmount()
   })
 })
