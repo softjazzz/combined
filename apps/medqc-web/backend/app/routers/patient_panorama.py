@@ -37,6 +37,10 @@ from ..services.medical_records.detail_service import (
     resolve_non_global_institute_scope,
 )
 from ..services.patient_panorama_cache import get_patient_panorama_cache
+from ..services.ward_round_briefing import MissingRound, Window, build_brief_context
+from ..services.ward_round_briefing.ai_briefing import AiBriefingMode, generate_ai_briefing
+from ..services.ward_round_briefing.focus import focus_from_context
+from ..services.ward_round_briefing.render import render_brief
 from ..services.patient_panorama_service import (
     build_panorama_skeleton,
     collect_case_identity_values,
@@ -492,3 +496,116 @@ async def generate_patient_panorama_summary_api(
         message="已生成诊疗全景摘要",
         trace_id=get_trace_id(request),
     )
+
+
+async def _authorized_brief_context(
+    request: Request,
+    current_user: Dict[str, Any],
+    visit_id: str,
+    institute_id: str,
+    patient_id: str,
+    window: Window,
+    replay_at: str,
+):
+    iid, pid, vid, _ = await run_in_threadpool(
+        _resolve_authorized_tri_key,
+        request,
+        current_user,
+        visit_id=visit_id,
+        institute_id=institute_id,
+        patient_id=patient_id,
+    )
+    case = (iid, pid, vid)
+    try:
+        ctx = await run_in_threadpool(build_brief_context, case, window, replay_at)
+    except MissingRound:
+        raise HTTPException(status_code=422, detail="选定的查房记录不可用，请刷新后重试") from None
+    return ctx
+
+
+@router.get("/{visit_id}/ward-round")
+async def read_ward_round(
+    request: Request,
+    visit_id: str,
+    institute_id: str,
+    patient_id: str,
+    window: Window = "round",
+    replay_at: str = Query("", max_length=40),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """单病例只读事实，零模型调用，出口投影为 RoundBrief。"""
+    ctx = await _authorized_brief_context(
+        request,
+        current_user,
+        visit_id,
+        institute_id,
+        patient_id,
+        window,
+        replay_at,
+    )
+    return success_response(data=render_brief(ctx), message="已加载查房事实", trace_id=get_trace_id(request))
+
+
+class WardRoundFocusRequest(BaseModel):
+    institute_id: str = Field(min_length=1, max_length=128)
+    patient_id: str = Field(min_length=1, max_length=128)
+    window: Window = "round"
+    replay_at: str = Field(default="", max_length=40)
+    version: str = Field(min_length=64, max_length=64)
+
+
+class WardRoundAiBriefingRequest(WardRoundFocusRequest):
+    force_refresh: bool = False
+    mode: AiBriefingMode = "auto"
+
+
+@router.post("/{visit_id}/ward-round/focus")
+async def generate_ward_round_focus(
+    request: Request,
+    visit_id: str,
+    payload: WardRoundFocusRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """直接消费内部结构化 BriefContext，以零模型本地确定性排序（版本 B）返回查房重点。"""
+    ctx = await _authorized_brief_context(
+        request,
+        current_user,
+        visit_id,
+        payload.institute_id,
+        payload.patient_id,
+        payload.window,
+        payload.replay_at,
+    )
+    if payload.version != ctx.version:
+        raise HTTPException(status_code=409, detail="查房资料已更新，请刷新")
+    result = focus_from_context(ctx)
+    return success_response(data=result, message="查房提炼已返回", trace_id=get_trace_id(request))
+
+
+@router.post("/{visit_id}/ward-round/ai-briefing")
+async def generate_ward_round_ai_briefing(
+    request: Request,
+    visit_id: str,
+    payload: WardRoundAiBriefingRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """基于同一份 BriefContext 异步调用院内私有模型综合提炼查房前要点，经程序溯源验真后返回。"""
+    ctx = await _authorized_brief_context(
+        request,
+        current_user,
+        visit_id,
+        payload.institute_id,
+        payload.patient_id,
+        payload.window,
+        payload.replay_at,
+    )
+    if payload.version != ctx.version:
+        raise HTTPException(status_code=409, detail="查房资料已更新，请刷新")
+    result = await generate_ai_briefing(
+        ctx,
+        get_patient_panorama_cache(),
+        _try_build_llm_client,
+        force_refresh=payload.force_refresh,
+        mode=payload.mode,
+    )
+    return success_response(data=result, message="AI 查房要点已返回", trace_id=get_trace_id(request))

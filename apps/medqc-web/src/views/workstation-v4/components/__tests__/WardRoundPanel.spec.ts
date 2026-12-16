@@ -1,0 +1,508 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import WardRoundPanel from '../WardRoundPanel.vue'
+import { buildRoundCopy } from '@/services/ward-round-service'
+import type { RoundBrief, RoundFact } from '@/services/ward-round-service'
+
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
+vi.mock('@/services/apiService', () => ({ apiClient: { get, post } }))
+
+const props = { visitId: 'V-1', patientId: 'P-1', instituteId: 'H-1' }
+const source = {
+  title: '报告',
+  time: '2026-04-03T07:00:00',
+  document_id: 'lab-1',
+  table: 'labtest_item_report',
+}
+const fact: RoundFact = {
+  kind: '检验',
+  text: '血红蛋白 98 g/L',
+  previous: '112',
+  delta: '-14',
+  unit: 'g/L',
+  sources: [source, { ...source, document_id: 'lab-0' }],
+}
+const data: RoundBrief = {
+  mode: 'live',
+  version: 'v1',
+  start: '2026-04-02T09:00:00',
+  end: '2026-04-03T08:00:00',
+  anchor: '主治查房',
+  day: 3,
+  round_times: ['2026-04-02T09:00:00'],
+  facts: [fact],
+  tasks: [{ kind: '上次交代', text: '复查血红蛋白', state: '关联待核实', sources: [source] }],
+  reminders: ['72 小时'],
+  gaps: ['未取得护理记录数据'],
+}
+const response = (value: unknown) => ({ data: { success: true, data: value } })
+
+describe('单病例查房', () => {
+  it('复制仅包含受限数值，不携带文书、姓名、编号、时间和原文', () => {
+    const text = buildRoundCopy({ ...data, facts: [fact, { ...fact, text: '合成甲号 1234 g/L' }] })
+    expect(text).toContain('血红蛋白 98 g/L')
+    expect(text).not.toMatch(/合成甲号|复查血红蛋白|lab-1|2026-04/)
+  })
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    get.mockResolvedValue(response(data))
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 3,
+            clinical_changes: [{ summary: '血红蛋白降至98g/L（前值112）', source_ids: ['L1'], sources: [source] }],
+            plan_followup: [
+              {
+                plan: '复查血红蛋白',
+                status: '仅见开立医嘱，待核实执行',
+                detail: '仅见检验医嘱开立',
+                source_ids: ['O1'],
+                sources: [source],
+              },
+            ],
+            unresolved_issues: [],
+            round_focus: [
+              {
+                title: '评估贫血加重原因',
+                reason: '血红蛋白较前下降14g/L',
+                source_ids: ['L1'],
+                sources: [source],
+                pinned_critical: false,
+              },
+            ],
+            bedside_questions: [
+              {
+                question: '询问患者有无头晕乏力或黑便？',
+                target: '排查隐匿性失血',
+                source_ids: ['L1'],
+                sources: [source],
+              },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(
+        response({ status: 'ready', questions: [{ question: '有无后续记录？', evidence: fact }] }),
+      )
+    })
+  })
+
+  it('无需手动生成；两种视角共用资料，前值独立定位', async () => {
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('变化 -14 g/L')
+    expect(wrap.text()).toContain('资料范围有限')
+    expect(wrap.text()).toContain('有无后续记录？')
+    expect(wrap.text()).toContain('关联待核实')
+    expect(wrap.text()).toContain('评估贫血加重原因')
+    expect(wrap.text()).toContain('询问患者有无头晕乏力或黑便？')
+    await wrap.findAll('.mq-segmented__item')[1].trigger('click')
+    expect(wrap.find('aside h3').text()).toContain('床旁待核实')
+    const focusCalls = post.mock.calls.filter(([url]) => String(url).endsWith('/focus'))
+    const aiCalls = post.mock.calls.filter(([url]) => String(url).endsWith('/ai-briefing'))
+    expect(focusCalls).toHaveLength(1)
+    expect(aiCalls).toHaveLength(1)
+    expect(focusCalls[0][1]).toEqual({
+      institute_id: 'H-1',
+      patient_id: 'P-1',
+      window: 'round',
+      replay_at: '',
+      version: 'v1',
+    })
+    await wrap.findAll('.changes article button')[1].trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-0' }]])
+  })
+
+  it('切换范围与回放重新取材，生成失败时事实仍可读', async () => {
+    post.mockRejectedValue(new Error('offline'))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    await wrap.get('[aria-label="查房时间范围"]').setValue('48')
+    await flushPromises()
+    await wrap.get('[aria-label="历史查房回放"]').setValue(data.round_times[0])
+    await flushPromises()
+    expect(get.mock.calls[2][1].params).toMatchObject({
+      window: '48',
+      replay_at: data.round_times[0],
+    })
+    expect(wrap.text()).toContain('重点排序暂不可用')
+    expect(wrap.text()).toContain('血红蛋白 98 g/L')
+  })
+
+  it('切床时清空旧内容并忽略迟到的提炼结果', async () => {
+    let finishFocus!: (value: unknown) => void
+    let finishAi!: (value: unknown) => void
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return new Promise((resolve) => {
+          finishAi = resolve
+        })
+      }
+      return new Promise((resolve) => {
+        finishFocus = resolve
+      })
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('正在整理重点')
+    get.mockResolvedValueOnce(response({ ...data, facts: [], tasks: [], round_times: [] }))
+    await wrap.setProps({ patientId: 'P-2', visitId: 'V-2' })
+    await flushPromises()
+    finishFocus(response({ status: 'ready', questions: [{ question: '旧病例', evidence: fact }] }))
+    finishAi(
+      response({
+        status: 'ready',
+        clinical_changes: [{ summary: '旧病例AI结论', source_ids: ['L1'], sources: [source] }],
+        plan_followup: [],
+        unresolved_issues: [],
+        round_focus: [],
+        bedside_questions: [],
+      }),
+    )
+    await flushPromises()
+    expect(post.mock.calls[0][2].signal.aborted).toBe(true)
+    expect(post.mock.calls[1][2].signal.aborted).toBe(true)
+    expect(wrap.text()).not.toContain('旧病例')
+    expect(wrap.text()).not.toContain('血红蛋白')
+  })
+
+  it('背景单列且不进入复制或新增变化，只有历史时不调用本地排序但可触发 AI 结合背景', async () => {
+    const history = [{ ...fact, text: '切口无渗血' }]
+    const result = { ...data, facts: [], tasks: [], history }
+    get.mockResolvedValue(response(result))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="上次查房背景"]').text()).toContain('切口无渗血')
+    expect(wrap.get('.changes').text()).not.toContain('切口无渗血')
+    expect(wrap.text()).toContain('请对照下方上次查房背景核实')
+    expect(buildRoundCopy(result)).not.toContain('切口无渗血')
+    const focusCalls = post.mock.calls.filter(([url]) => String(url).endsWith('/focus'))
+    expect(focusCalls).toHaveLength(0)
+  })
+
+  it('显示窗口内床旁摘录与本地确定性排序标签', async () => {
+    const bedside = [{ ...fact, kind: '出入量与排泄', text: '尿量200ml' }]
+    get.mockResolvedValue(response({ ...data, bedside }))
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'unavailable',
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(
+        response({
+          status: 'ready',
+          selection: 'local',
+          questions: [{ question: '请核对', evidence: fact }],
+        }),
+      )
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="窗口内床旁观察"]').text()).toContain('尿量200ml')
+    expect(wrap.text()).toContain('本地确定性排序')
+    expect(wrap.text()).not.toContain('AI 选取')
+  })
+
+  it('按主题分开展示当前依据、既往描述和计划，切换只读本地证据', async () => {
+    const review = {
+      specialty: '骨科',
+      stage: '术后',
+      basis: '记录科室',
+      topics: [
+        {
+          name: '血常规',
+          state: 'current',
+          evidence: fact,
+          plan: data.tasks[0],
+          order: null,
+          history: null,
+        },
+        {
+          name: '切口',
+          state: 'history',
+          evidence: null,
+          history: { ...fact, text: '上次切口干燥' },
+          plan: null,
+          order: null,
+        },
+        {
+          name: '血气',
+          state: 'pending',
+          evidence: null,
+          order: { ...fact, text: '血气分析医嘱' },
+          history: null,
+          plan: null,
+        },
+      ],
+    }
+    get.mockResolvedValue(response({ ...data, review }))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const panel = wrap.get('[aria-label="查房问题清单"]')
+    expect(panel.text()).toContain('骨科方向')
+    expect(panel.text()).toContain('关联待核实')
+    await panel.get('.line button').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-1' }]])
+    const buttons = panel.findAll('.choices button')
+    await buttons[1].trigger('click')
+    expect(panel.text()).toContain('上次切口干燥')
+    expect(panel.text()).not.toContain('窗口内证据')
+    await buttons[2].trigger('click')
+    expect(panel.text()).toContain('血气分析医嘱')
+    expect(panel.text()).toContain('不能证明计划已执行')
+    expect(post.mock.calls.filter(([url]) => String(url).endsWith('/focus'))).toHaveLength(1)
+  })
+
+  it('没有当前候选时仍展示独立的追问，且不调用模型', async () => {
+    const review = {
+      specialty: '外科',
+      stage: '术后',
+      basis: '病程线索',
+      topics: [],
+      checks: [{ name: '创面与切口', reason: '历史线索', question: '伤口愈合情况如何？' }],
+    }
+    get.mockResolvedValue(response({ ...data, review, tasks: [], facts: [] }))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const checks = wrap.get('[aria-label="床旁追问"]')
+    expect(checks.text()).toContain('历史线索')
+    expect(checks.text()).toContain('伤口愈合情况如何？')
+    expect(checks.text()).toContain('不代表已发生')
+    expect(wrap.text()).not.toContain('窗口内证据')
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('持续关注与窗口资料分开，并允许核对追问依据', async () => {
+    const review = {
+      specialty: '综合',
+      stage: '在院随访',
+      basis: '病程线索',
+      topics: [],
+      availability: { reports: 0, notes: 0, orders: 1, history: 2, plans: 0 },
+      continuing: [{ name: '颅脑影像', origin: fact, progress: { ...fact, text: '已安排复查' } }],
+      checks: [{ name: '颅脑影像', reason: '历史线索', question: '头颅影像有无复查？', reference: fact }],
+    }
+    get.mockResolvedValue(response({ ...data, review, tasks: [], facts: [] }))
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="可用资料"]').text()).toContain('不能确认当前情况')
+    const section = wrap.get('[aria-label="持续关注"]')
+    expect(section.text()).toContain('有后续线索')
+    expect(section.text()).toContain('已安排复查')
+    expect(section.text()).not.toContain('已完成')
+    await wrap.get('[aria-label="床旁追问"] details button').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-1' }]])
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('病例标识不完整时不请求', async () => {
+    const wrap = mount(WardRoundPanel, { props: { ...props, patientId: '' } })
+    expect(wrap.text()).toContain('病例标识不完整')
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('按来源 role 区分最新检验、前值与此前会诊，展示主副分离文案并支持各自定位', async () => {
+    const pairedFact: RoundFact = {
+      kind: '检验',
+      text: '血红蛋白 71 g/L',
+      previous: '64',
+      delta: '+7',
+      unit: 'g/L',
+      context_note: '较早会诊记录（04-02 18:00）曾描述相关变化，两处时点不同，请结合最新检验核对。',
+      sources: [
+        { ...source, document_id: 'lab-new', title: '检验', role: 'current' },
+        { ...source, document_id: 'lab-prev', title: '检验', time: '2026-04-02T12:00:00', role: 'previous' },
+        { ...source, document_id: 'con-old', table: 'consultation_record', title: '会诊记录', time: '2026-04-02T18:00:00', role: 'narrative' },
+      ],
+    }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'unavailable',
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(
+        response({
+          status: 'ready',
+          selection: 'local',
+          questions: [
+            { question: '最新检验结果与较早记录时点不同，请核对当前趋势。', evidence: pairedFact },
+            { question: '这项新结果是否已评估，后续需核实什么？', evidence: fact },
+          ],
+          total_eligible: 7,
+          remaining_count: 4,
+          remaining_critical_count: 2,
+        }),
+      )
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.text()).toContain('本地确定性排序')
+    expect(wrap.text()).not.toContain('AI 排序')
+    expect(wrap.text()).toContain('较早会诊记录（04-02 18:00）曾描述相关变化')
+    expect(wrap.text()).toContain('另有 4 项待核实，其中 2 项为危急事件')
+    const focusSection = wrap.findAll('aside section')[1]
+    const focusButtons = focusSection.findAll('article button')
+    expect(focusButtons[0].text()).toContain('检验')
+    expect(focusButtons[1].text()).toContain('前值')
+    expect(focusButtons[2].text()).toContain('此前会诊记录')
+    await focusButtons[2].trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'con-old' }]])
+    await wrap.get('.overflow-hint button').trigger('click')
+    expect(wrap.find('.overflow-hint').exists()).toBe(true)
+  })
+
+  it('展示 AI 查房前要点五板块、危急置顶、医嘱降级标签，点击出处定位原文且支持重新提炼', async () => {
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 5,
+            clinical_changes: [{ summary: '肌酐升至429μmol/L', source_ids: ['L1'], sources: [source] }],
+            plan_followup: [
+              {
+                plan: '准备血透通路',
+                status: '仅见开立医嘱，待核实执行',
+                detail: '仅见置管申请医嘱',
+                source_ids: ['O1'],
+                sources: [{ ...source, document_id: 'ord-dialysis', title: '非药品医嘱' }],
+              },
+            ],
+            unresolved_issues: [{ issue: '利尿后尿量仍偏少', source_ids: ['N1'], sources: [source] }],
+            round_focus: [
+              {
+                title: '危急事件待核实：血钾6.8mmol/L',
+                reason: '程序强置顶核对处置',
+                source_ids: ['C1'],
+                sources: [{ ...source, document_id: 'crit-k', title: '危急值记录' }],
+                pinned_critical: true,
+              },
+            ],
+            bedside_questions: [
+              {
+                question: '患者目前有无胸闷气促及双肺湿啰音？',
+                target: '评估容量负荷与透析指征',
+                source_ids: ['N1'],
+                sources: [source],
+              },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [{ question: '请核对', evidence: fact }] }))
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    expect(aiSection.text()).toContain('危急置顶')
+    expect(aiSection.text()).toContain('仅见开立医嘱，待核实执行')
+    expect(aiSection.text()).toContain('患者目前有无胸闷气促及双肺湿啰音？')
+    await aiSection.get('.ai-src-btn').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'crit-k' }]])
+    const refreshBtn = aiSection.findAll('header button').find((b) => b.text().includes('重新提炼'))
+    expect(refreshBtn).toBeTruthy()
+    await refreshBtn!.trigger('click')
+    await flushPromises()
+    const aiCalls = post.mock.calls.filter(([url]) => String(url).endsWith('/ai-briefing'))
+    expect(aiCalls).toHaveLength(2)
+    expect(aiCalls[1][1]).toMatchObject({ force_refresh: true, mode: 'auto' })
+  })
+
+  it('AI 查房提炼失败时优雅降级提示，不影响确定性底板与本地重点展示', async () => {
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) return Promise.reject(new Error('llm timeout'))
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [{ question: '有无后续记录？', evidence: fact }] }))
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    expect(wrap.get('[aria-label="AI 查房前要点"]').text()).toContain('已自动保留下方确定性底板')
+    expect(wrap.text()).toContain('血红蛋白 98 g/L')
+    expect(wrap.text()).toContain('有无后续记录？')
+  })
+
+  it('支持医生自由切换思考模式（智能/深度/快速）、保留同会话偏好并展示可读来源标签', async () => {
+    post.mockImplementation((url: string, body: Record<string, unknown>) => {
+      if (url.endsWith('/ai-briefing')) {
+        const reqMode = String(body.mode || 'auto')
+        const resolvedDeep = reqMode === 'deep'
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 6,
+            thinking_mode: resolvedDeep ? 'deep' : 'fast',
+            thinking_reason:
+              reqMode === 'deep'
+                ? '手动深度分析'
+                : reqMode === 'fast'
+                  ? '手动快速模式'
+                  : '常规快速模式',
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [
+              {
+                title: resolvedDeep ? '深度复核：血红蛋白趋势' : '血红蛋白下降',
+                reason: '结合前值复核',
+                source_ids: ['L1'],
+                sources: [{ ...source, label: '检验·血红蛋白' }],
+              },
+            ],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const modeGroup = aiSection.get('[aria-label="AI 思考模式"]')
+    const buttons = modeGroup.findAll('button')
+    expect(buttons.map((b) => b.text().trim())).toEqual(['智能', '深度', '快速'])
+    expect(buttons[0].attributes('aria-pressed')).toBe('true')
+    expect(aiSection.text()).toContain('快速模式')
+    expect(aiSection.text()).toContain('检验·血红蛋白')
+
+    // 切换至深度思考（默认走缓存，force_refresh=false）
+    await buttons[1].trigger('click')
+    await flushPromises()
+    expect(buttons[1].attributes('aria-pressed')).toBe('true')
+    expect(aiSection.text()).toContain('深度思考 · 手动深度分析')
+
+    // 切换至快速模式（重症或赶时间时可主动关闭思考）
+    await buttons[2].trigger('click')
+    await flushPromises()
+    expect(buttons[2].attributes('aria-pressed')).toBe('true')
+
+    // 点击重新提炼应保持当前选中的 fast 模式并带 force_refresh=true
+    const refreshBtn = aiSection.findAll('header button').find((b) => b.text().includes('重新提炼'))
+    await refreshBtn!.trigger('click')
+    await flushPromises()
+
+    const aiCalls = post.mock.calls.filter(([url]) => String(url).endsWith('/ai-briefing'))
+    expect(aiCalls).toHaveLength(4)
+    expect(aiCalls[0][1]).toMatchObject({ mode: 'auto', force_refresh: false })
+    expect(aiCalls[1][1]).toMatchObject({ mode: 'deep', force_refresh: false })
+    expect(aiCalls[2][1]).toMatchObject({ mode: 'fast', force_refresh: false })
+    expect(aiCalls[3][1]).toMatchObject({ mode: 'fast', force_refresh: true })
+  })
+})
