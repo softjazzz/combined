@@ -7036,7 +7036,44 @@ async def _execute_disposition_rule(
                     llm_client=llm_client,
                 )
         followup_documents: list[dict[str, str]] = []
-        if needs_followup_patient_refusal_check(outcome):
+        has_near_discharge = False
+        if outcome.status == "non_compliant" and outcome.fact_refs and outcome.unresolved_actions_by_ref:
+            try:
+                discharge_rows = _read_rows(
+                    source_key="discharge_record",
+                    institute_id=institute_id,
+                    patient_id=patient_id,
+                    visit_id=visit_id,
+                    source_schema=source_schema,
+                    evidence_materials=evidence_materials,
+                    evidence_snapshot=evidence_snapshot,
+                    allow_truncated=True,
+                )
+            except (_SourceGap, _SourceTechnical):
+                discharge_rows = ()
+            usable_discharges, _ = usable_documents(discharge_rows)
+            discharge_times = [
+                _parse_datetime(
+                    _clean(
+                        authoritative_document_time_value(row)
+                        or row.get("discharge_datetime")
+                        or row.get("discharge_time")
+                    )
+                )
+                for row in usable_discharges
+            ]
+            docs_by_ref_dt = {doc["ref"]: _parse_datetime(doc.get("time")) for doc in documents}
+            for ref in outcome.fact_refs:
+                cdt = docs_by_ref_dt.get(ref)
+                if cdt is None:
+                    continue
+                for ddt in discharge_times:
+                    if ddt is not None and 0 <= (ddt - cdt).total_seconds() <= 86400:
+                        has_near_discharge = True
+                        break
+                if has_near_discharge:
+                    break
+        if needs_followup_patient_refusal_check(outcome, has_near_discharge=has_near_discharge):
             for followup_source in ("senior_course_record", "daily_course_record", "discharge_record"):
                 try:
                     followup_rows = _read_rows(

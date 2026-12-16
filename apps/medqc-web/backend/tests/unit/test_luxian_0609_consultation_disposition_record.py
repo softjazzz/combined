@@ -638,7 +638,7 @@ async def test_new_rule_reads_only_execution_record_and_does_not_read_orders(
         source_schema=None,
         llm_client=client,
     )
-    assert requested == ["consultation_record", "inpat_drug_order", "inpat_nondrug_order"]
+    assert requested == ["consultation_record", "inpat_drug_order", "inpat_nondrug_order", "discharge_record"]
     assert execution.results[0]["status"] == "non_compliant"
     assert execution.planned_rule_ids == (record.RULE_ID,)
 
@@ -2547,6 +2547,8 @@ async def test_030105_order_execution_excludes_voided_and_pre_consult_ended_orde
     assert outcome.status == "non_compliant"
     assert outcome.order_checked is True
     assert outcome.order_fact_refs == ()
+
+
     # 窗口内无有效候选医嘱，不应再多发第 3 次 LLM 调用。
     assert outcome.llm_call_count == 2
 
@@ -2591,3 +2593,228 @@ async def test_030105_order_execution_rejects_hallucinated_order_ref():
     assert outcome.status == "non_compliant"
     assert outcome.order_checked is True
     assert outcome.order_fact_refs == ()
+
+
+@pytest.mark.asyncio
+async def test_030105_order_bucket_aggregation_preserves_nondrug_and_late_drug_orders():
+    """P0 回归：150 条药嘱+150 条非药嘱不再被 80 上限截断，聚合分桶后非药与后段新开药均进入核对。"""
+    text = "会诊意见：建议加用美罗培南抗感染，复查胸部CT及血气分析。处理：遵会诊意见执行。"
+    orders = []
+    # 120 条重复生理盐水 + 29 条其他静滴 + 第 150 条才是会诊后 30min 新开的美罗培南
+    for i in range(1, 121):
+        orders.append({
+            "ref": f"order-drug-nacl-{i}",
+            "order_kind": "drug",
+            "name": "0.9%氯化钠注射液",
+            "dose": "250ml",
+            "frequency": "qd",
+            "route": "静脉滴注",
+            "repeat_indicator": "长期",
+            "start_time": f"2026-07-18 08:{i % 60:02d}:00",
+            "end_time": "",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        })
+    orders.append({
+        "ref": "order-drug-mero-150",
+        "order_kind": "drug",
+        "name": "注射用美罗培南",
+        "dose": "1g",
+        "frequency": "q8h",
+        "route": "静脉滴注",
+        "repeat_indicator": "长期",
+        "start_time": "2026-07-20 16:30:00",
+        "end_time": "",
+        "order_status": "新开",
+        "canceled_datetime": "",
+    })
+    for i in range(1, 41):
+        orders.append({
+            "ref": f"order-nondrug-abg-{i}",
+            "order_kind": "nondrug",
+            "name": "血气分析",
+            "dose": "1次",
+            "frequency": "",
+            "route": "检验",
+            "repeat_indicator": "临时",
+            "start_time": f"2026-07-{21 + (i - 1) // 24:02d} {(i - 1) % 24:02d}:00:00",
+            "end_time": "",
+            "order_status": "执行",
+            "canceled_datetime": "",
+        })
+    orders.append({
+        "ref": "order-nondrug-ct-99",
+        "order_kind": "nondrug",
+        "name": "胸部CT平扫",
+        "dose": "1次",
+        "frequency": "",
+        "route": "检查",
+        "repeat_indicator": "临时",
+        "start_time": "2026-07-20 16:45:00",
+        "end_time": "",
+        "order_status": "执行",
+        "canceled_datetime": "",
+    })
+
+    client = Client(
+        opinions("建议加用美罗培南抗感染，复查胸部CT及血气分析。", "遵会诊意见执行。"),
+        response(
+            medications=[item("建议加用美罗培南抗感染", "遵会诊意见执行。", "generic")],
+            examinations=[
+                item("复查胸部CT", "遵会诊意见执行。", "generic"),
+                item("血气分析", "遵会诊意见执行。", "generic"),
+            ],
+        ),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-drug-mero-150"],
+                "matched_summary": "长期医嘱注射用美罗培南1g q8h",
+                "gap_reason": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 2,
+                "verdict": "matched",
+                "matched_order_refs": ["order-nondrug-ct-99"],
+                "matched_summary": "临时医嘱胸部CT平扫",
+                "gap_reason": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 3,
+                "verdict": "matched",
+                "matched_order_refs": ["order-nondrug-abg-1"],
+                "matched_summary": "血气分析共40次",
+                "gap_reason": "",
+            },
+        ),
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    # 确认第 3 次调用的 prompt 中同时包含美罗培南、胸部CT、血气分析且已聚合 count=40
+    order_prompt = client.prompts[2]
+    assert "order-drug-mero-150" in order_prompt
+    assert "order-nondrug-ct-99" in order_prompt
+    assert "血气分析" in order_prompt and '"count":40' in order_prompt
+    assert outcome.status == "compliant"
+    assert outcome.order_checked is True
+
+
+@pytest.mark.asyncio
+async def test_030105_same_day_morning_order_included_for_evening_consult_record():
+    """P1 回归：同日 10:11 开立的中药处方，晚间 18:54 补录会诊执行记录时纳入窗口。"""
+    text = "中医科会诊意见：予以生脉饮加减口服。处理：遵会诊意见加用药物。"
+    docs = [{
+        "ref": "consultation_record-1",
+        "time": "2026-10-02 18:54:00",
+        "text": text,
+        "document_title": "请会诊执行记录",
+    }]
+    orders = (
+        {
+            "ref": "order-drug-tcm-1",
+            "order_kind": "drug",
+            "name": "党参(生脉饮加减)",
+            "dose": "15g",
+            "frequency": "qd",
+            "route": "口服",
+            "repeat_indicator": "临时",
+            "start_time": "2026-10-02 10:11:00",
+            "end_time": "",
+            "order_status": "核实",
+            "canceled_datetime": "",
+        },
+    )
+    client = Client(
+        opinions("予以生脉饮加减口服。", "遵会诊意见加用药物。"),
+        response(medications=[item("予以生脉饮加减口服。", "遵会诊意见加用药物。", "generic")]),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-drug-tcm-1"],
+                "matched_summary": "同日已开立生脉饮加减中药处方",
+                "gap_reason": "",
+            },
+        ),
+    )
+    outcome = await record.check_disposition_record(documents=docs, order_records=orders, llm_client=client)
+    assert outcome.status == "compliant"
+    assert outcome.order_fact_refs == ("order-drug-tcm-1",)
+
+
+@pytest.mark.asyncio
+async def test_030105_near_discharge_within_24h_allows_ama_discharge_exemption():
+    """P1 回归：会诊后 24h 内有出院记录且明确记载家属签字自动出院时可免责；72h 后出院不触发。"""
+    text = "会诊意见：动态复查感染指标。处理：遵嘱。"
+    docs = [{
+        "ref": "consultation_record-1",
+        "time": "2026-01-03 09:14:00",
+        "text": text,
+        "document_title": "请会诊执行记录",
+    }]
+    near_followups = (
+        {
+            "ref": "followup-discharge_record-1",
+            "source": "discharge_record",
+            "time": "2026-01-03 10:35:00",
+            "text": "家属要求放弃继续住院治疗并签字自动出院。",
+        },
+    )
+    client = Client(
+        opinions("动态复查感染指标。", "遵嘱。"),
+        response(examinations=[item("动态复查感染指标。", "遵嘱。", "generic")]),
+        {
+            "content": json.dumps(
+                {
+                    "schema_version": record.FOLLOWUP_REFUSAL_SCHEMA_VERSION,
+                    "items": [
+                        {
+                            "ref": "consultation_record-1",
+                            "action_index": 1,
+                            "resolution": "discharged_before_followup",
+                            "consultation_comm_quote": "",
+                            "followup_ref": "followup-discharge_record-1",
+                            "refusal_quote": "家属要求放弃继续住院治疗并签字自动出院。",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=docs,
+        followup_documents=near_followups,
+        llm_client=client,
+    )
+    assert outcome.status == "compliant"
+    assert outcome.followup_fact_refs == ("followup-discharge_record-1",)
+
+    # 负例：72h 后出院不满足 24h 门控，裸写“遵嘱”不调用后续病程（保持 2 次调用且违规）
+    far_followups = (
+        {
+            "ref": "followup-discharge_record-1",
+            "source": "discharge_record",
+            "time": "2026-01-06 10:35:00",
+            "text": "家属要求放弃继续住院治疗并签字自动出院。",
+        },
+    )
+    far_client = Client(
+        opinions("动态复查感染指标。", "遵嘱。"),
+        response(examinations=[item("动态复查感染指标。", "遵嘱。", "generic")]),
+    )
+    far_outcome = await record.check_disposition_record(
+        documents=docs,
+        followup_documents=far_followups,
+        llm_client=far_client,
+    )
+    assert far_outcome.status == "non_compliant"
+    assert far_outcome.llm_call_count == 2
