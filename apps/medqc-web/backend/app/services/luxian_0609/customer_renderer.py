@@ -6228,7 +6228,6 @@ def resolve_luxian_0609_family_data_gap_display(
     elif (
         rid in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"}
         and rc == "source_empty"
-        and not safe_facts
         and not has_pathology_records
     ):
         out.update(
