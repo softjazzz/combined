@@ -24,7 +24,14 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from .consultation_measure_check import check_consultation_measures
 from .consultation_order_scope import measure_is_declined, order_window_start
-from .consultation_disposition_record import RULE_ID as DISPOSITION_RECORD_RULE_ID, check_disposition_record
+from .consultation_disposition_record import (
+    RULE_ID as DISPOSITION_RECORD_RULE_ID,
+    check_disposition_record,
+    needs_followup_patient_refusal_check,
+    needs_order_execution_check,
+    verify_followup_patient_refusal,
+    verify_order_execution,
+)
 from .consultation_disposition_record import _ReviewIssue, _review_retry_prompt
 from .consultation_decision_evidence import (
     bind_document_material_rows,
@@ -40,7 +47,14 @@ from .consultation_customer_projection import (
     is_consultation_customer_rule,
     safe_consultation_customer_display_facts,
 )
-from .decision_model import ApplicabilityState, EvidenceState, QcDirection, RuleDecision
+from .decision_model import (
+    ApplicabilityState as ApplicabilityState,
+    EvidenceState as EvidenceState,
+    QcDirection as QcDirection,
+    STANDARD_DIMENSIONS,
+    DecisionDimensions,
+    RuleDecision,
+)
 from .decision_reducer import reduce_luxian_0609_rule_decision
 from .evidence_material import (
     EvidenceMaterialTruncated,
@@ -1041,7 +1055,7 @@ def _read_rows(
                 observation.completeness is SourceCompleteness.TRUNCATED
                 and not allow_truncated
             ):
-                raise _SourceGap()
+                raise _SourceGap("source_truncated")
             material_rows = evidence_materials.bounded_rows(source_key)
             # `material_ref` 只在本次请求内连接匿名 Prompt 引用与冻结材料。
             # 它绝不进入 Prompt；只有完整且已由 snapshot 证明的来源才能产出。
@@ -1085,7 +1099,7 @@ def _read_rows(
     except Exception:
         raise _SourceTechnical()
     if source_key == _SOURCE_KEY and len(rows) >= _SOURCE_LIMIT:
-        raise _SourceGap()
+        raise _SourceGap("source_truncated")
     return [dict(row) for row in rows]
 
 
@@ -5108,18 +5122,10 @@ def _decision(
     # 兼容入口的旧状态仍保留，typed 路径按本规则允许的资料不足合同交付。
     if status == "evaluation_unknown" and reason_code == "candidate_scope_incomplete":
         status = "data_gap"
-    if status == "compliant":
-        dimensions = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.SATISFIED)
-    elif status == "non_compliant":
-        dimensions = (ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.DEFECT)
-    elif status == "not_applicable":
-        dimensions = (ApplicabilityState.NOT_APPLICABLE, EvidenceState.SUFFICIENT, QcDirection.UNKNOWN)
-    elif status == "data_gap":
-        dimensions = (ApplicabilityState.UNKNOWN, EvidenceState.DATA_GAP, QcDirection.UNKNOWN)
-    elif status == "evaluation_unknown":
-        dimensions = (ApplicabilityState.UNKNOWN, EvidenceState.CONFLICT, QcDirection.UNKNOWN)
-    else:
-        dimensions = (ApplicabilityState.ERROR, EvidenceState.TECHNICAL_ERROR, QcDirection.UNKNOWN)
+    dimensions = (
+        DecisionDimensions.CONFLICT if status == "evaluation_unknown"
+        else STANDARD_DIMENSIONS.get(status, DecisionDimensions.ERROR)
+    )
     applicability, evidence_state, direction = dimensions
     return RuleDecision(
         rule_id=rule_id,
@@ -6933,26 +6939,210 @@ async def _execute_disposition_rule(
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
     from ..automatic_material_scope import source_scope
+    from ..material_review import material_review_active
     from .consultation_disposition_record import DispositionRecordOutcome
+    from .positive_evidence_admission import usable_documents
 
     positive_document_refs = ()
     try:
-        documents = _documents(_read_rows(
+        rows, document_issue = usable_documents(_read_rows(
             institute_id=institute_id, patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
+        documents = _documents(rows)
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        order_records: list[dict[str, str]] = []
+        if needs_order_execution_check(outcome):
+            for order_source, order_kind in (
+                ("inpat_drug_order", "drug"),
+                ("inpat_nondrug_order", "nondrug"),
+            ):
+                try:
+                    raw_orders = _read_rows(
+                        source_key=order_source,
+                        institute_id=institute_id,
+                        patient_id=patient_id,
+                        visit_id=visit_id,
+                        source_schema=source_schema,
+                        evidence_materials=evidence_materials,
+                        evidence_snapshot=evidence_snapshot,
+                        allow_truncated=True,
+                    )
+                except (_SourceGap, _SourceTechnical):
+                    continue
+                for idx, row in enumerate(raw_orders, start=1):
+                    if order_kind == "drug":
+                        name = _clean(
+                            row.get("generic_name")
+                            or row.get("brand_name")
+                            or row.get("drug_name")
+                            or row.get("order_name")
+                            or row.get("record_content")
+                        )
+                        dose_val = _clean(row.get("single_dose"))
+                        dose_unit = _clean(row.get("single_dose_unit"))
+                        dose = f"{dose_val}{dose_unit}".strip()
+                        freq = _clean(row.get("drug_frequency") or row.get("frequency"))
+                        route = _clean(row.get("drug_apply_method") or row.get("route"))
+                    else:
+                        name = _clean(
+                            row.get("order_name")
+                            or row.get("record_content")
+                            or row.get("order_type")
+                        )
+                        qty = _clean(row.get("quantity"))
+                        qty_unit = _clean(row.get("quantity_unit"))
+                        dose = f"{qty}{qty_unit}".strip()
+                        freq = _clean(row.get("frequency"))
+                        route = _clean(row.get("order_type"))
+                    if not name:
+                        continue
+                    start_time = _clean(
+                        row.get("planned_start_datetime")
+                        or row.get("start_time")
+                        or row.get("prescribed_datetime")
+                        or row.get("order_time")
+                        or row.get("record_time")
+                    )
+                    end_time = _clean(
+                        row.get("planned_end_datetime")
+                        or row.get("end_time")
+                        or row.get("stop_datetime")
+                    )
+                    order_records.append({
+                        "ref": f"order-{order_kind}-{idx}",
+                        "source": order_source,
+                        "material_ref": _clean(row.get("_material_document_ref")),
+                        "order_kind": order_kind,
+                        "name": name,
+                        "dose": dose,
+                        "frequency": freq,
+                        "route": route,
+                        "repeat_indicator": _clean(row.get("repeat_indicator")),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "order_status": _clean(row.get("order_status")),
+                        "canceled_datetime": _clean(
+                            row.get("canceled_datetime")
+                            or row.get("cancel_datetime")
+                            or row.get("cancel_time")
+                            or row.get("revoke_time")
+                        ),
+                    })
+            if order_records:
+                outcome = await verify_order_execution(
+                    outcome=outcome,
+                    documents=documents,
+                    order_records=tuple(order_records),
+                    llm_client=llm_client,
+                )
+        followup_documents: list[dict[str, str]] = []
+        has_near_discharge = False
+        if outcome.status == "non_compliant" and outcome.fact_refs and outcome.unresolved_actions_by_ref:
+            try:
+                discharge_rows = _read_rows(
+                    source_key="discharge_record",
+                    institute_id=institute_id,
+                    patient_id=patient_id,
+                    visit_id=visit_id,
+                    source_schema=source_schema,
+                    evidence_materials=evidence_materials,
+                    evidence_snapshot=evidence_snapshot,
+                    allow_truncated=True,
+                )
+            except (_SourceGap, _SourceTechnical):
+                discharge_rows = ()
+            usable_discharges, _ = usable_documents(discharge_rows)
+            discharge_times = [
+                _parse_datetime(
+                    _clean(
+                        authoritative_document_time_value(row)
+                        or row.get("discharge_datetime")
+                        or row.get("discharge_time")
+                    )
+                )
+                for row in usable_discharges
+            ]
+            docs_by_ref_dt = {doc["ref"]: _parse_datetime(doc.get("time")) for doc in documents}
+            for ref in outcome.fact_refs:
+                cdt = docs_by_ref_dt.get(ref)
+                if cdt is None:
+                    continue
+                for ddt in discharge_times:
+                    if ddt is not None and 0 <= (ddt - cdt).total_seconds() <= 86400:
+                        has_near_discharge = True
+                        break
+                if has_near_discharge:
+                    break
+        if needs_followup_patient_refusal_check(outcome, has_near_discharge=has_near_discharge):
+            for followup_source in ("senior_course_record", "daily_course_record", "discharge_record"):
+                try:
+                    followup_rows = _read_rows(
+                        source_key=followup_source,
+                        institute_id=institute_id,
+                        patient_id=patient_id,
+                        visit_id=visit_id,
+                        source_schema=source_schema,
+                        evidence_materials=evidence_materials,
+                        evidence_snapshot=evidence_snapshot,
+                        allow_truncated=True,
+                    )
+                except (_SourceGap, _SourceTechnical):
+                    continue
+                usable_followups, _ = usable_documents(followup_rows)
+                for idx, row in enumerate(usable_followups, start=1):
+                    parts = [
+                        _clean(row.get(field))
+                        for field in ("document_title", "record_content", "treatment_process", "discharge_order")
+                    ]
+                    text = _clean("；".join(part for part in parts if part))
+                    if not text or _is_pure_signature_template(text):
+                        continue
+                    followup_documents.append({
+                        "ref": f"followup-{followup_source}-{idx}",
+                        "source": followup_source,
+                        "material_ref": _clean(row.get("_material_document_ref")),
+                        "time": _clean(
+                            authoritative_document_time_value(row)
+                            or row.get("discharge_datetime")
+                            or row.get("discharge_time")
+                        ),
+                        "text": text,
+                    })
+            if followup_documents:
+                outcome = await verify_followup_patient_refusal(
+                    outcome=outcome,
+                    documents=documents,
+                    followup_documents=tuple(followup_documents),
+                    llm_client=llm_client,
+                )
+        if document_issue and outcome.status in {"not_applicable", "compliant"}:
+            outcome = replace(outcome, status="data_gap", reason=document_issue)
+        verified_defect_refs = tuple(
+            dict.fromkeys(
+                (
+                    *outcome.generic_feedback_refs,
+                    *(
+                        ()
+                        if document_issue
+                        else outcome.submitted_complete_defect_refs
+                    ),
+                )
+            )
+        )
         if (
             DISPOSITION_RECORD_RULE_ID in typed
-            and outcome.generic_feedback_refs
-            and outcome.generic_feedback_refs != outcome.fact_refs
+            and verified_defect_refs
+            and verified_defect_refs != outcome.fact_refs
         ):
-            scope = source_scope(_SOURCE_KEY)
-            if scope is not None and not scope.get("can_judge_clinical_absence", False):
-                # 笼统回应可独立证明缺陷，但未获覆盖证明的其他文书不能一并计入缺陷。
-                kept_refs = frozenset(outcome.generic_feedback_refs)
+            if material_review_active() or (
+                (scope := source_scope(_SOURCE_KEY)) is not None
+                and not scope.get("can_judge_clinical_absence", False)
+            ):
+                # 仅保留已通过单篇完整硬边界核验的缺陷文书，未完整落地的文书不并入缺陷计数。
+                kept_refs = frozenset(verified_defect_refs)
                 outcome = replace(
                     outcome,
-                    fact_refs=outcome.generic_feedback_refs,
+                    fact_refs=verified_defect_refs,
                     document_issues=tuple(
                         issue for issue in outcome.document_issues
                         if str(issue.get("ref") or "") in kept_refs
@@ -7002,6 +7192,22 @@ async def _execute_disposition_rule(
                         fb_ex = _clean(issue.get("feedback_excerpt"))[:60]
                         if fb_ex and kind == "generic_feedback":
                             entry["feedback_excerpt"] = fb_ex
+                        safe_reasons = [
+                            redact_luxian_0609_patient_privacy(str(r)).strip()[:60]
+                            for r in (issue.get("gap_reasons") or ())
+                            if redact_luxian_0609_patient_privacy(str(r)).strip()
+                        ][:4]
+                        if safe_reasons:
+                            entry["gap_reasons"] = safe_reasons
+                        safe_order_notes = [
+                            redact_luxian_0609_patient_privacy(str(n)).strip()[:60]
+                            for n in (issue.get("matched_order_notes") or ())
+                            if redact_luxian_0609_patient_privacy(str(n)).strip()
+                        ][:4]
+                        if safe_order_notes:
+                            entry["matched_order_notes"] = safe_order_notes
+                        if issue.get("order_checked") is True or outcome.order_checked:
+                            entry["order_checked"] = True
                         published_doc_issues.append(entry)
         if DISPOSITION_RECORD_RULE_ID in typed and outcome.status == "not_applicable" and not outcome.fact_refs:
             # 全部文书已核验为非适用，保留实际文书；零行只保留来源观察。
@@ -7019,15 +7225,35 @@ async def _execute_disposition_rule(
                 outcome = replace(outcome, fact_refs=refs)
         elif DISPOSITION_RECORD_RULE_ID in typed and outcome.fact_refs:
             try:
+                bound_followup_refs = tuple(
+                    fref
+                    for fref in outcome.followup_fact_refs
+                    if any(
+                        item.get("ref") == fref and item.get("material_ref")
+                        for item in followup_documents
+                    )
+                )
+                bound_order_refs = tuple(
+                    oref
+                    for oref in outcome.order_fact_refs
+                    if any(
+                        item.get("ref") == oref and item.get("material_ref")
+                        for item in order_records
+                    )
+                )
                 outcome = replace(outcome, fact_refs=material_refs_for_internal_refs(
-                    documents=documents, candidates=(), internal_refs=outcome.fact_refs))
+                    documents=(*documents, *followup_documents, *order_records),
+                    candidates=(),
+                    internal_refs=(*outcome.fact_refs, *bound_followup_refs, *bound_order_refs),
+                ))
                 positive_document_refs = material_refs_for_internal_refs(
-                    documents=documents, candidates=(), internal_refs=outcome.generic_feedback_refs,
+                    documents=documents, candidates=(), internal_refs=verified_defect_refs,
                 )
             except ValueError:
                 outcome = replace(outcome, status="technical_error", reason="snapshot_mismatch", fact_refs=())
-    except _SourceGap:
-        outcome = DispositionRecordOutcome("data_gap", "source_unavailable")
+    except _SourceGap as exc:
+        reason = "source_truncated" if exc.args == ("source_truncated",) else "source_unavailable"
+        outcome = DispositionRecordOutcome("data_gap", reason)
     except _SourceTechnical:
         outcome = DispositionRecordOutcome("technical_error", "source_query_error")
     new = _finish(
@@ -7038,13 +7264,15 @@ async def _execute_disposition_rule(
         positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: positive_document_refs},
         calls=outcome.llm_call_count, prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens, total_tokens=outcome.total_tokens, api_time=outcome.api_time)
+    # 只有已证实的文书缺陷才构造缺陷计数。读取失败时直接保留本次错误。
+    if outcome.status != "non_compliant":
+        return new
     disposition_display_facts: dict[str, Any] = {
         "failure_kind": "consultation_disposition_unspecific",
         "unspecific_document_count": unspecific_document_count,
     }
     if (
-        outcome.status == "non_compliant"
-        and published_doc_issues
+        published_doc_issues
         and generic_doc_count + missing_doc_count == unspecific_document_count
     ):
         disposition_display_facts.update({
@@ -7052,14 +7280,6 @@ async def _execute_disposition_rule(
             "missing_feedback_document_count": missing_doc_count,
             "document_issues": published_doc_issues,
         })
-    return NativeConsultationEpisodeExecutionResult(
-        results=new.results,
-        planned_rule_ids=new.planned_rule_ids,
-        decisions=new.decisions,
-        customer_display_facts=new.customer_display_facts + (
-            ((DISPOSITION_RECORD_RULE_ID, disposition_display_facts),)
-            if outcome.status == "non_compliant"
-            else ()
-        ),
-        llm_call_count=new.llm_call_count, prompt_tokens=new.prompt_tokens,
-        completion_tokens=new.completion_tokens, total_tokens=new.total_tokens, api_time=new.api_time)
+        if outcome.order_checked:
+            disposition_display_facts["order_checked"] = True
+    return replace(new, customer_display_facts=((DISPOSITION_RECORD_RULE_ID, disposition_display_facts),))

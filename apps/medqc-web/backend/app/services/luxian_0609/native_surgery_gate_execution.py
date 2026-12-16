@@ -5,17 +5,25 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt,
+    response_json_payload as _parse_response_payload,
+)
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from ..automatic_material_scope import source_scope
+from ..material_review import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
-import json
 import re
 from typing import Any, Mapping, Protocol, Sequence
 
 from .decision_model import (
+    STANDARD_DIMENSIONS,
+    DecisionDimensions,
     ApplicabilityState,
     EvidenceState,
     QcDirection,
@@ -26,9 +34,8 @@ from .evidence_material import (
     EvidenceMaterialUnavailable,
     Luxian0609EvidenceMaterialStore,
 )
-from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
+from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .evidence_snapshot_provider import KNOWN_NON_SURGERY_ORDER_TYPES, classify_current_visit_surgery_order_rows
-from .surgery_procedure_catalog import is_non_surgical_procedure_order
 from .native_execution import build_luxian_0609_native_result
 from .malignancy_fact import (
     MalignancyFactResolver,
@@ -40,19 +47,23 @@ from .source_evidence_reader import (
     has_qualified_traditional_surgery_row,
     has_strict_performed_time,
     parse_strict_performed_time,
-    read_luxian_0609_native_source_rows,
+    # 显式保留既有调用方用于拦截原生读取的模块入口。
+    read_luxian_0609_native_source_rows as read_luxian_0609_native_source_rows,
     read_luxian_0609_runtime_source_rows,
 )
-from .surgery_applicability import resolve_surgery_applicability
-from .surgery_event_association import group_surgery_rows_by_start
-from .surgery_record_coverage import definitely_uncovered_surgery_rows, surgery_event_time
+from .positive_evidence_admission import row_has_substantive_clinical_fields
+from .surgery_applicability import (
+    conflicting_surgery_keys,
+    resolve_surgery_applicability,
+    surgery_document_issues,
+    surgery_performance_issue,
+)
 from .prophylactic_antimicrobial_duration import (
     SurgeryEventInput as _ProphylaxisSurgeryEvent,
     evaluate_prophylactic_antimicrobial_duration,
     incision_class_from_text,
     incision_class_value,
     is_cardiac_surgery,
-    parse_time as _prophylaxis_time,
 )
 from .surgery_lymph_node_catalog import (
     LymphNodeCatalogGate,
@@ -82,7 +93,6 @@ EXECUTOR_KEY = "surgery_gate"
 
 _PRESENT_STATES = frozenset({"present", "performed", "positive", "complete"})
 _NEGATIVE_STATES = frozenset({"explicit_negative", "absent", "not_present"})
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _MAX_ROWS_PER_SOURCE = 6
 _MAX_ROW_CHARS = 1000
 _MAX_CONTEXT_CHARS = 12000
@@ -198,16 +208,6 @@ class _SurgeryTextOutcome:
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _facts(evidence_payload: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], ...]:
@@ -541,12 +541,7 @@ def _context(rule_id: str, documents: Mapping[str, Any]) -> str:
 
 
 def _prompt(wrapper: Mapping[str, Any], context: str) -> str:
-    custom = _MAPPING_LINE_PATTERN.sub("", str(wrapper.get("custom_prompt") or ""))
-    prompt = (
-        custom.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
+    prompt = render_rule_prompt(wrapper, context)
     rule_id = str(wrapper.get("rule_id") or wrapper.get("rule_code") or "").strip().upper()
     if rule_id == "LX0609-04-02-04":
         allowed_fields = "、".join(LX0609_025_REQUIRED_FIELDS)
@@ -559,37 +554,6 @@ def _prompt(wrapper: Mapping[str, Any], context: str) -> str:
     return prompt
 
 
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_response_payload(response: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    return payload if isinstance(payload, Mapping) else None
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    payload = _parse_response_payload(response)
-    if payload is None:
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
 def _parse_implant_missing_fields(response: Mapping[str, Any]) -> tuple[str, ...]:
     payload = _parse_response_payload(response)
     values = payload.get("missing_fields") if payload is not None else None
@@ -597,15 +561,6 @@ def _parse_implant_missing_fields(response: Mapping[str, Any]) -> tuple[str, ...
         return ()
     allowed = set(LX0609_025_REQUIRED_FIELDS)
     return tuple(value for value in values if value in allowed)
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(
@@ -1047,33 +1002,7 @@ def _typed_003_decision(
     ) -> RuleDecision:
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append(("LX0609-04-02-01", display_facts))
-        applicability, evidence_state, qc_direction = {
-            "compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.SATISFIED,
-            ),
-            "non_compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.DEFECT,
-            ),
-            "not_applicable": (
-                ApplicabilityState.NOT_APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.UNKNOWN,
-            ),
-            "data_gap": (
-                ApplicabilityState.UNKNOWN,
-                EvidenceState.DATA_GAP,
-                QcDirection.UNKNOWN,
-            ),
-            "technical_error": (
-                ApplicabilityState.ERROR,
-                EvidenceState.TECHNICAL_ERROR,
-                QcDirection.UNKNOWN,
-            ),
-        }[final_state]
+        applicability, evidence_state, qc_direction = STANDARD_DIMENSIONS[final_state]
         return RuleDecision(
             rule_id="LX0609-04-02-01",
             snapshot_hash=snapshot.snapshot_hash,
@@ -1090,8 +1019,8 @@ def _typed_003_decision(
 
     if set(observations) != set(source_keys):
         return decision("technical_error", "snapshot_mismatch")
-    ordered = tuple(observations[key] for key in source_keys)
-    if any(item.query_state.value == "error" for item in ordered):
+    observed = material_review_active()
+    if observations["surgery_record"].query_state.value == "error":
         return decision("technical_error", "source_query_error")
     surgery_observation = observations["surgery_record"]
     if surgery_observation.query_state.value == "unavailable":
@@ -1105,8 +1034,24 @@ def _typed_003_decision(
     except EvidenceMaterialUnavailable:
         return decision("technical_error", "snapshot_mismatch")
 
+    # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
+    verified_non_surgical = False
+    if observed and not surgery_rows:
+        from .perioperative_trigger_absence import is_verified_non_surgical_visit
+        if not is_verified_non_surgical_visit(snapshot, materials):
+            return decision("data_gap", "source_empty")
+        verified_non_surgical = True
+        observed = False
+    if observed:
+        # 仅在唯一文书缺结束时点时，才尝试同台麻醉记录的结构化手术起止时间。
+        need_end = len(surgery_rows) == 1 and _timeliness_surgery_end("surgery_record", surgery_rows[0]) == (None, "")
+        support_keys = ("anesthesia_record",) if need_end else ()
+    else:
+        support_keys = source_keys[1:]
     support_rows: dict[str, tuple[Mapping[str, Any], ...]] = {}
-    for source_key in source_keys[1:]:
+    for source_key in support_keys:
+        if observations[source_key].query_state.value == "error":
+            return decision("technical_error", "source_query_error")
         observation = observations[source_key]
         if observation.query_state.value == "unavailable":
             support_rows[source_key] = ()
@@ -1124,8 +1069,9 @@ def _typed_003_decision(
     if not surgery_rows:
         # 唯一原始麻醉记录明确记载本次手术起止时间时，继续核对缺记录的
         # 24 小时时限。缺失型结论保留全部来源完整性引用，不走独立阳性豁免。
+        # 若经围术期触发缺席核验确认麻醉记录仅属非手术操作（如诊断性胃肠镜），则不借用手术时点。
         anesthesia_rows = support_rows["anesthesia_record"]
-        if anesthesia_rows:
+        if anesthesia_rows and not verified_non_surgical:
             if len(anesthesia_rows) != 1:
                 return decision("data_gap", "association_failed")
             begin, end, time_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
@@ -1228,7 +1174,28 @@ def _typed_003_decision(
     fallback_resolved = False
     explicit_end_issue = False
     conflicting_end_fields = False
-    for row in surgery_rows:
+    def late_submission_only(row: Mapping[str, Any], interval: timedelta) -> bool:
+        # 提交时间可证及时提交，晚提交却无法排除已及时书写后补交。
+        return observed and interval > timedelta(hours=24) and not any(
+            _clean(row.get(key)) for key in ("record_time", "record_datetime")
+        )
+
+    observed_issue = ""
+    issues = surgery_document_issues(surgery_rows) if observed else ()
+    event_results: list[dict[str, Any]] = []
+    for index, row in enumerate(surgery_rows):
+        if observed:
+            event = {"record_index": index + 1, "outcome": "unresolved", "reason_code": "authoritative_time_missing"}
+            event_results.append(event)
+            issue = issues[index] or surgery_performance_issue(row)
+            if not issue and not row_has_substantive_clinical_fields(row, ("record_content", "surgery_process")):
+                issue = "required_field_missing"
+            if issue:
+                event["reason_code"] = issue
+                # 一台存疑不能抹去另一份独立可证的超时，亦不能为整组推导合规。
+                observed_issue = observed_issue or issue
+                incomplete_performed_row = True
+                continue
         surgery_end_time, end_issue = _timeliness_surgery_end("surgery_record", row)
         record_time = _authoritative_record_time(authoritative_document_time_value(row))
         if end_issue:
@@ -1250,7 +1217,13 @@ def _typed_003_decision(
             continue
         interval = record_time - surgery_end_time
         if interval.total_seconds() < 0:
+            if observed:
+                event["reason_code"] = "authoritative_time_conflict"
             time_conflict = True
+            incomplete_performed_row = True
+            continue
+        if late_submission_only(row, interval):
+            observed_issue = observed_issue or "authoritative_time_missing"
             incomplete_performed_row = True
             continue
         document_id = str(row.get("document_id") or "").strip() or None
@@ -1260,6 +1233,14 @@ def _typed_003_decision(
             source_key="surgery_record",
             selected_row=row,
         )
+        if observed:
+            if not document_ref:
+                event["reason_code"] = "association_failed"
+                observed_issue = observed_issue or "association_failed"
+                incomplete_performed_row = True
+                continue
+            event["outcome"] = "overdue" if interval > timedelta(hours=24) else "timely"
+            event.pop("reason_code")
         intervals.append(
             (
                 interval,
@@ -1270,15 +1251,28 @@ def _typed_003_decision(
             )
         )
 
-    mr_end_times = record_times = ()
+
     # 源合同已将 anesthesia_record 列为 003 的判定资料。只有唯一手术记录
     # 与唯一麻醉记录的结构化/明确标注开始时间完全相同时，才允许用麻醉记录
     # 中明确标注的手术结束时间补齐锚点，避免跨手术串用。
-    anesthesia_rows = support_rows["anesthesia_record"]
+    anesthesia_rows = support_rows.get("anesthesia_record", ())
     anesthesia_association_failed = False
-    if not intervals and not explicit_end_issue and len(surgery_rows) == len(anesthesia_rows) == 1:
+    # 旧合同允许从麻醉正文关键词推断实施及补齐结束时间，材料路径不做该推断。
+    if not observed_issue and not intervals and not explicit_end_issue and len(surgery_rows) == len(anesthesia_rows) == 1:
         surgery_begin_time = _authoritative_surgery_begin_time(surgery_rows[0])
-        anesthesia_begin_time, anesthesia_end_time, anesthesia_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
+        if observed:
+            anesthesia_row = anesthesia_rows[0]
+            if conflicting_surgery_keys(surgery_rows[0], anesthesia_row):
+                return decision("data_gap", "association_failed")
+            if issue := surgery_document_issues(anesthesia_rows)[0]:
+                return decision("data_gap", issue)
+            anesthesia_begin_time = _authoritative_record_time(anesthesia_row.get("surgery_begin_datetime"))
+            anesthesia_end_time = _authoritative_record_time(anesthesia_row.get("surgery_end_datetime"))
+            if anesthesia_begin_time and anesthesia_end_time and anesthesia_begin_time > anesthesia_end_time:
+                return decision("data_gap", "authoritative_time_conflict")
+            anesthesia_issue = ""
+        else:
+            anesthesia_begin_time, anesthesia_end_time, anesthesia_issue = _confirmed_anesthesia_surgery_times(anesthesia_rows[0])
         if anesthesia_issue == "authoritative_time_conflict":
             conflict_refs = tuple(
                 _material_document_ref_for_row(
@@ -1304,6 +1298,8 @@ def _typed_003_decision(
             and record_time is not None
         ):
             interval = record_time - anesthesia_end_time
+            if late_submission_only(surgery_rows[0], interval):
+                return decision("data_gap", "authoritative_time_missing")
             if interval.total_seconds() >= 0:
                 surgery_ref = _material_document_ref_for_row(
                     materials=materials,
@@ -1365,6 +1361,11 @@ def _typed_003_decision(
         }
         if source_document_id:
             display_facts["source_document_id"] = source_document_id
+        if len(event_results) > 1:
+            display_facts["event_results"] = event_results
+            document_refs = tuple(
+                ref for entry in intervals if entry[0] > timedelta(hours=24) for ref in entry[4]
+            )
         return decision(
             "non_compliant",
             "threshold_exceeded",
@@ -1372,10 +1373,19 @@ def _typed_003_decision(
             document_refs,
             positive_document_refs=document_refs,
         )
+    if len(event_results) > 1 and incomplete_performed_row:
+        reason = next(event["reason_code"] for event in event_results if event["outcome"] == "unresolved")
+        return decision("data_gap", reason, {
+            "failure_kind": "surgery_timeliness_data_gap", "gap_reason": reason,
+            "missing_fields": [], "event_results": event_results,
+        })
+    if observed_issue:
+        return decision("data_gap", observed_issue)
     if intervals and (not incomplete_performed_row or fallback_resolved):
         # 麻醉原文须通过既有实施协议；同一开始时刻只算一个已确认事件。
         confirmed_events: dict[datetime, datetime] = {}
-        for row in anesthesia_rows:
+        historical_anesthesia_rows = () if observed else anesthesia_rows
+        for row in historical_anesthesia_rows:
             begin, end, issue = _confirmed_anesthesia_surgery_times(row)
             if not issue and begin is not None and end is not None:
                 confirmed_events[begin] = max(end, confirmed_events.get(begin, end))
@@ -1441,22 +1451,15 @@ def _typed_003_decision(
         }
         if source_document_id:
             display_facts["source_document_id"] = source_document_id
-        # 达标仍需覆盖已知台次。有读取异常时沿用全部来源校验，只排除正常读完的空备选来源。
-        optional_observations = tuple(observations[key] for key in support_rows)
-        confirmed_source_refs = refs
-        if document_refs and all(
-            item.query_state.value in {"available", "empty"}
-            and item.completeness is SourceCompleteness.COMPLETE
-            and (source_scope(item.source_key) or {}).get("status") not in {"table_missing", "columns_missing"}
-            for item in optional_observations
-        ):
-            empty_refs = {
-                item.snapshot_ref.removeprefix("sha256:")
-                for item in optional_observations
-                if item.query_state.value == "empty"
-                and (source_scope(item.source_key) or {}).get("status") == "empty_unconfirmed"
-            }
-            confirmed_source_refs = tuple(ref for ref in refs if ref not in empty_refs)
+        if len(event_results) > 1:
+            display_facts["event_results"] = event_results
+            document_refs = tuple(ref for entry in intervals for ref in entry[4])
+        # 仅绑定核对过的正式文书和用于补充时点或核对台次的麻醉资料。
+        confirmed_source_refs = tuple(
+            observations[key].snapshot_ref.removeprefix("sha256:")
+            for key in ("surgery_record", "anesthesia_record")
+            if key == "surgery_record" or anesthesia_rows
+        )
         return decision(
             "compliant",
             "requirement_within_threshold",
@@ -1620,21 +1623,9 @@ def _typed_conservative_surgery_gate_decision(
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append((rule_id, display_facts))
         applicability, evidence_state, qc_direction = {
-            "compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.SATISFIED,
-            ),
-            "non_compliant": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.SUFFICIENT,
-                QcDirection.DEFECT,
-            ),
-            "data_gap": (
-                ApplicabilityState.APPLICABLE,
-                EvidenceState.DATA_GAP,
-                QcDirection.UNKNOWN,
-            ),
+            "compliant": DecisionDimensions.SATISFIED,
+            "non_compliant": DecisionDimensions.DEFECT,
+            "data_gap": DecisionDimensions.APPLICABLE_MISSING,
         }[final_state]
         return decision(
             applicability=applicability,
@@ -2214,26 +2205,11 @@ def _decision_from_surgery_outcome(
     if outcome.reason_code in CONTEXT_REASON_CODES.values():
         technical_reason_code = outcome.reason_code
     mapping = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED, "requirement_satisfied",
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE, EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT, "requirement_violated",
-        ),
-        "not_applicable": (
-            ApplicabilityState.NOT_APPLICABLE, EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN, "trigger_absent_complete",
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN, EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN, "required_field_missing",
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR, EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN, technical_reason_code,
-        ),
+        "compliant": (*DecisionDimensions.SATISFIED, "requirement_satisfied"),
+        "non_compliant": (*DecisionDimensions.DEFECT, "requirement_violated"),
+        "not_applicable": (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete"),
+        "data_gap": (*DecisionDimensions.MISSING, "required_field_missing"),
+        "technical_error": (*DecisionDimensions.ERROR, technical_reason_code),
     }
     applicability, evidence_state, qc_direction, reason_code = mapping[outcome.status]
     if outcome.status == "data_gap" and outcome.reason_code == "candidate_scope_incomplete":
@@ -2330,20 +2306,6 @@ def _snapshot_surgery_consent_readiness(
     ):
         return "complete"
     return "unproven"
-
-
-def _snapshot_source_failed(
-    snapshot: Luxian0609EvidenceSnapshot,
-    source_key: str,
-) -> bool:
-    observation = next(
-        (item for item in snapshot.observations if item.source_key == source_key),
-        None,
-    )
-    return bool(
-        observation is None
-        or observation.query_state.value in {"unavailable", "error"}
-    )
 
 
 def _terminal_status(
@@ -2490,6 +2452,23 @@ async def execute_luxian_0609_native_surgery_gate_rules(
             ))
             continue
         if rule_id == "LX0609-04-02-01":
+            if material_review_active() and evidence_snapshot is not None and evidence_materials is not None:
+                from .perioperative_trigger_absence import resolve_perioperative_trigger_absence
+                try:
+                    has_surgery_rows = bool(evidence_materials.rows("surgery_record"))
+                except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+                    has_surgery_rows = True
+                if not has_surgery_rows:
+                    absence = await resolve_perioperative_trigger_absence(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        llm_client=llm_client,
+                    )
+                    llm_call_count += absence.llm_call_count
+                    prompt_tokens += absence.prompt_tokens
+                    completion_tokens += absence.completion_tokens
+                    total_tokens += absence.total_tokens
+                    api_time += absence.api_time
             decisions.append(
                 _typed_003_decision(
                     snapshot=evidence_snapshot,

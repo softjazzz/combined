@@ -8,6 +8,7 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
+from .model_io import response_text as _response_text
 from .source_evidence_reader import AUTHORITATIVE_DOCUMENT_TIME_FIELDS
 
 
@@ -426,15 +427,6 @@ def build_surgery_text_fact_prompt(
 028实际用药正例：仅当材料已经明确实际给药/实际停止，且下列S/T正是其对应证据时，必须按此结构输出；材料已经明确实际给药/实际停止时，不得填unknown或null。没有明示时仍必须unknown，不得猜测。{actual_028_example or "本次投影没有可成对的同文书T候选，不提供正例。"}
 028的special_extension_reason必须独立从正文抽取：明确特殊延长理由=>documented；明确未记录理由=>not_documented；其余unknown。不得仅根据用药时长、起止时间或正例示例猜测该字段。
 只输出示例中的字段，不要增加无关规则字段。start_time_ref/end_time_ref没有依据时必须为JSON null。{("输出不得超过" + str(max_completion_tokens) + "个token。") if max_completion_tokens is not None else ""}：{response_example}"""
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
 
 
 def parse_surgery_text_fact_response(

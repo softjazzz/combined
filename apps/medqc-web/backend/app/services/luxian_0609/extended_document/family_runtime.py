@@ -16,10 +16,9 @@ from zoneinfo import ZoneInfo
 
 from ..course_body_fact_extraction import CourseBodyDocument
 from ..decision_model import (
+    STANDARD_DIMENSIONS,
+    DecisionDimensions,
     ALLOWED_REASON_CODES_BY_FINAL_STATE,
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
     RuleDecision,
 )
 from ..evidence_material import (
@@ -436,39 +435,9 @@ def build_extended_decision(
             "LX0609 扩展文书族技术错误: rule_id=%s reason_code=%s call_line=%s",
             rule_id, reason_code, sys._getframe(1).f_lineno,
         )
-    dimensions = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-        ),
-        "not_applicable": (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-        ),
-        "uncertain": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-        ),
-    }
-    applicability, evidence_state, direction = dimensions[final_state]
+    applicability, evidence_state, direction = (
+        DecisionDimensions.CONFLICT if final_state == "uncertain" else STANDARD_DIMENSIONS[final_state]
+    )
     return RuleDecision(
         rule_id=rule_id,
         snapshot_hash=snapshot.snapshot_hash,

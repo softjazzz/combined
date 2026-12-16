@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import replace
 import re
 
-from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE, ApplicabilityState, EvidenceState, QcDirection
-from .evidence_material import EvidenceMaterialUnavailable
+from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
+from ..automatic_material_scope import EVENT_LEDGER_RULES
+from ..material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES
 from .source_manifest import QueryStatus
 from . import source_registry
 
@@ -24,78 +24,20 @@ AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
 
 def consumed_source_keys(*, decision, snapshot, materials=None):
     """仅用已绑定引用找实际依赖；不把备选来源全集当作判定分支。"""
-    from .decision_binding import _allowed_source_keys
+    from .decision_binding import _bound_source_refs
 
-    allowed = _allowed_source_keys(decision.rule_id)
-    refs = set(decision.fact_refs)
-    keys = {item.source_key for item in snapshot.observations
-            if item.source_key in allowed and item.snapshot_ref.removeprefix("sha256:") in refs}
-    keys.update(item.source_key for item in snapshot.facts if item.source_key in allowed and item.fact_id in refs)
-    document_refs = refs.intersection(snapshot.document_refs)
-    if materials is not None and document_refs:
-        for key in allowed:
-            if not materials.has_source(key):
-                continue
-            try:
-                rows = materials.document_rows(key, snapshot=snapshot)
-            except EvidenceMaterialUnavailable:
-                continue  # 未消费的备选来源可能缺供给或截断。
-            if any(ref in document_refs for ref, _ in rows):
-                keys.add(key)
-    return frozenset(keys)
+    return frozenset(_bound_source_refs(
+        decision=decision, snapshot=snapshot, materials=materials,
+    ).values())
 
 
-def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys):
-    """缺供给不能证明无事件；错误优先于缺口，完整零行可以证明无事件。"""
-    if decision.applicability is not ApplicabilityState.NOT_APPLICABLE:
-        return decision
-    observations = {item.source_key: item for item in snapshot.observations}
-    selected = [observations[key] for key in source_keys if key in observations]
-    reason = None
-    if any(item.query_state is QueryStatus.ERROR for item in selected):
-        reason = "source_query_error"
-    elif not source_keys or len(selected) != len(source_keys):
-        reason = "source_readiness_unproven"
-    elif any(item.query_state is QueryStatus.UNAVAILABLE for item in selected):
-        reason = "source_unavailable"
-    elif any(item.completeness is SourceCompleteness.TRUNCATED for item in selected):
-        reason = "source_truncated"
-    elif any(item.completeness is not SourceCompleteness.COMPLETE for item in selected):
-        reason = "source_readiness_unproven"
-    elif decision.affirmative_applicability:
-        refs = set(decision.fact_refs)
-        has_observed_proof = bool(refs.intersection(snapshot.document_refs)) or any(
-            fact.fact_id in refs
-            and fact.assertion is Assertion.AFFIRMED
-            and fact.trigger_scope is TriggerScope.CURRENT_VISIT
-            and fact.current_visit_relevance is CurrentVisitRelevance.RELEVANT
-            for fact in snapshot.facts
-        )
-        if materials is None or not has_observed_proof or any(
-            item.query_state is not QueryStatus.AVAILABLE
-            or not materials.has_source(item.source_key)
-            or (
-                (scope := materials.scope(item.source_key)) is not None
-                and scope.get("status") not in AFFIRMATIVE_SCOPE_STATES
-            )
-            for item in selected
-        ):
-            reason = "source_readiness_unproven"
-    elif materials is not None and any(not materials.permits_absence(key) for key in source_keys):
-        reason = "source_readiness_unproven"
-    if reason is None:
-        return decision
-    technical = reason == "source_query_error"
-    origin_reason = (
-        decision.guard_origin_reason_code
-        or (decision.reason_code if reason == "source_readiness_unproven" and decision.reason_code != "source_readiness_unproven" else "")
+def guard_not_applicable_sources(decision, *, snapshot, materials, source_keys, selected):
+    """兼容旧追踪钩子与外部调用方；实际护栏逻辑已统一收口至 automatic_material_scope。"""
+    from ..automatic_material_scope import _guard_not_applicable_decision
+
+    return _guard_not_applicable_decision(
+        decision, snapshot=snapshot, materials=materials, source_keys=source_keys, selected=selected,
     )
-    return replace(decision, applicability=ApplicabilityState.ERROR if technical else ApplicabilityState.UNKNOWN,
-                   evidence_state=EvidenceState.TECHNICAL_ERROR if technical else EvidenceState.DATA_GAP,
-                   qc_direction=QcDirection.UNKNOWN, reason_code=reason, criterion_results=(),
-                   positive_document_refs=(), affirmative_applicability=False,
-                   guard_origin_reason_code=origin_reason, confidence=None,
-                   evaluator_version="applicability-source-guard-v1")
 
 
 def _safe_scope(value):
@@ -108,7 +50,6 @@ def _safe_scope(value):
 
 def build_applicability_receipt(*, decision, snapshot, materials=None):
     """保留规则相关观察与实际依赖标记；拒绝未绑定会话，不输出正文和异常。"""
-    from .decision_binding import _allowed_source_keys
 
     if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or decision.snapshot_hash != snapshot.snapshot_hash:
         raise ValueError("applicability receipt snapshot mismatch")
@@ -116,7 +57,7 @@ def build_applicability_receipt(*, decision, snapshot, materials=None):
         raise ValueError("applicability receipt material mismatch")
     if decision.final_state.value != "not_applicable":
         raise ValueError("applicability receipt requires not applicable decision")
-    allowed = _allowed_source_keys(decision.rule_id)
+    allowed = source_registry.allowed_source_keys(decision.rule_id)
     consumed = consumed_source_keys(decision=decision, snapshot=snapshot, materials=materials)
     checks = []
     for item in snapshot.observations:
@@ -162,10 +103,9 @@ def validate_applicability_receipt(raw):
     affirmative = "affirmative_applicability" in raw
     if affirmative:
         require(raw["affirmative_applicability"] is True)
-    from .decision_binding import _allowed_source_keys
     from .decision_model import _VERSION_PATTERN, _has_forbidden_version_marker
     require(isinstance(raw["rule_id"], str) and re.fullmatch(r"LX0609-\d{2}-\d{2}-\d{2}", raw["rule_id"]) is not None)
-    allowed = _allowed_source_keys(raw["rule_id"])
+    allowed = source_registry.allowed_source_keys(raw["rule_id"])
     require(isinstance(raw["reason_code"], str) and raw["reason_code"] in ALLOWED_REASON_CODES_BY_FINAL_STATE["not_applicable"])
     for name in ("snapshot_hash", "decision_fingerprint", "material_fingerprint"):
         if name in raw:
@@ -179,6 +119,10 @@ def validate_applicability_receipt(raw):
     require(len(refs) == len(set(refs)))
     checks = raw["source_checks"]
     require(type(checks) is list and 0 < len(checks) <= 128)
+    observed = version == OBSERVED_TRIGGER_VERSION
+    if observed:
+        require(not affirmative and raw["reason_code"] == "trigger_absent_complete")
+        require(raw["rule_id"] in TRIGGER_SOURCES)
     seen = set()
     for check in checks:
         keys(check, {"source_key", "query_state", "completeness", "record_count", "query_version", "snapshot_ref", "depended_on"}, {"scope"})
@@ -208,8 +152,20 @@ def validate_applicability_receipt(raw):
             keys(scope, {"status", "coverage", "can_judge_clinical_absence"})
             require(isinstance(scope["status"], str) and scope["status"] in _SCOPE_STATUSES and isinstance(scope["coverage"], str) and scope["coverage"] in _COVERAGES and type(scope["can_judge_clinical_absence"]) is bool)
             if check["depended_on"]:
-                require(scope["status"] in AFFIRMATIVE_SCOPE_STATES if affirmative else scope["can_judge_clinical_absence"])
+                if affirmative:
+                    require(scope["status"] in AFFIRMATIVE_SCOPE_STATES)
+                elif observed or raw["rule_id"] in EVENT_LEDGER_RULES:
+                    require(scope["status"] in {"available", "body_empty", "empty", "empty_unconfirmed"})
+                else:
+                    require(scope["can_judge_clinical_absence"])
     require(any(check["depended_on"] for check in checks))
+    if observed:
+        require(any(
+            check["depended_on"] and check["source_key"] in TRIGGER_SOURCES[raw["rule_id"]]
+            and check["query_state"] == "available" and check["record_count"]
+            and ("scope" not in check or check["scope"]["status"] in AFFIRMATIVE_SCOPE_STATES)
+            for check in checks
+        ))
     if affirmative:
         observation_refs = {check["snapshot_ref"].removeprefix("sha256:") for check in checks}
         require(bool(set(refs).difference(observation_refs)))

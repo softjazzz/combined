@@ -54,7 +54,8 @@ def legal_item():
 @pytest.fixture
 def storage(monkeypatch):
     engine = sa.create_engine(
-        "sqlite://", execution_options={"schema_translate_map": {"qc": None}}
+        "sqlite://", poolclass=sa.pool.StaticPool, connect_args={"check_same_thread": False},
+        execution_options={"schema_translate_map": {"qc": None}}
     )
     monkeypatch.setattr(workspace_module, "engine", engine)
     monkeypatch.setattr(workspace_module, "_draft_schema", lambda: None)
@@ -223,34 +224,24 @@ def test_parent_child_and_repeated_refresh_have_one_notice_and_preserve_read(sto
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 1
 
 
-def test_retry_invalidates_old_notice_without_retargeting_new_round(storage):
+def test_independent_rerun_keeps_previous_notice_and_creates_new_notice(storage):
     service, sessions, notifications = storage
-    insert_job(storage)
-    stale = complete(storage)
-    old = notifications.list("owner")["items"][0]["id"]
-    assert service.retry_batch_job(job_id="J", created_by="owner")
-    assert notifications.list("owner")["total"] == 0
-    with pytest.raises(RectificationError):
-        notifications.result_ready(
-            "owner", old, lambda *_: pytest.fail("旧轮结果被替换")
-        )
-    assert (
-        service.complete_batch_job(
-            job_id="J",
-            attempt_filters_json=stale,
-            summary={"total_records": 1},
-            items=[legal_item()],
-            failed_records=[],
-        )
-        is False
-    )
-    complete(storage)
+    insert_job(storage, job_id="J1")
+    complete(storage, job_id="J1")
+    first = notifications.list("owner")["items"][0]["id"]
+    insert_job(storage, job_id="J2")
+    complete(storage, job_id="J2")
     page = notifications.list("owner")
-    assert page["total"] == 1 and page["items"][0]["id"] != old
+    assert page["total"] == 2
+    assert page["unread_count"] == 2
+    targets = {
+        row["id"]: notifications.result_ready("owner", row["id"], lambda job, _: job)
+        for row in page["items"]
+    }
+    assert targets[first] == "J1"
+    assert set(targets.values()) == {"J1", "J2"}
     with sessions() as session:
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 2
-    with pytest.raises(RectificationError):
-        notifications.mark_read("owner", old)
 
 
 @pytest.mark.parametrize(
@@ -258,7 +249,6 @@ def test_retry_invalidates_old_notice_without_retargeting_new_round(storage):
     [
         "zero",
         "failed",
-        "partial_failed",
         "canceled",
         "invalid",
         "no_persist",
@@ -298,27 +288,10 @@ def test_no_false_ready_notice(storage, mode):
         bad["patient_id"] = ""
         with pytest.raises(ValueError):
             complete(storage, items=[bad])
-    elif mode in {"failed", "partial_failed"}:
-        partial = mode == "partial_failed"
-        complete(
-            storage,
-            summary={
-                "execution_status": mode,
-                "total_records": 2 if partial else 1,
-                "completed_rule_count": 1 if partial else 0,
-                "failed_rule_count": 1,
-            },
-            items=[legal_item()] if partial else [],
-            failed_records=[
-                {
-                    "institute_id": "I",
-                    "patient_id": "P2" if partial else "P",
-                    "visit_id": "V2" if partial else "V",
-                    "rule_id": "LX0609-01-01-01",
-                    "error_phase": "execution",
-                }
-            ],
-        )
+    elif mode == "failed":
+        complete(storage, summary={"execution_status": "failed", "total_records": 1,
+                                  "completed_rule_count": 0, "failed_rule_count": 1},
+                 items=[], failed_records=[_failure("P", "V")])
     else:
         complete(
             storage,
@@ -329,29 +302,179 @@ def test_no_false_ready_notice(storage, mode):
         assert session.scalar(sa.select(sa.func.count()).select_from(Notification)) == 0
 
 
-def test_notice_write_failure_rolls_back_completion_and_saved_results(storage):
+def _failure(patient_id, visit_id):
+    return dict(institute_id="I", patient_id=patient_id, visit_id=visit_id,
+                rule_id="LX0609-01-01-01", error_phase="execution")
+
+
+def test_partial_batch_notifies_only_owner_about_delivered_records(storage):
+    _, _, notifications = storage
+    insert_job(storage, total_records=2, filters_json=json.dumps({
+        "rule_set_key": "luxian_0609_qc_v1", "rule_set_version": "2026-06-09",
+        "rule_ids": ["LX0609-01-01-01"],
+        "record_refs": [dict(institute_id="I", patient_id=p, visit_id=v)
+                        for p, v in (("P", "V"), ("P2", "V2"))],
+    }))
+    complete(storage, summary={"execution_status": "partial_failed", "total_records": 2,
+                               "completed_rule_count": 1, "failed_rule_count": 1},
+             failed_records=[_failure("P2", "V2")])
+    page = notifications.list("owner")
+    assert page["unread_count"] == 1
+    item = page["items"][0]
+    assert "1 份" in item["content"]
+    assert "P2" not in item["content"]
+    assert notifications.result_ready("owner", item["id"], lambda job, _: job) == "J"
+    assert notifications.list("other")["total"] == notifications.list("doc")["total"] == 0
+
+
+def test_notice_write_failure_preserves_results_and_recovers_once(storage):
+    from app.services.qc_result_ready_notification import retry_pending_result_ready
+
+    service, sessions, notifications = storage
+    insert_job(storage)
+    table = service._batch_job_table
+
+    # 数据库实际拒绝 INSERT，不能只模拟 service 方法抛错。
+    with sessions.begin() as session:
+        session.execute(sa.text("""
+            CREATE TRIGGER block_notice BEFORE INSERT ON notifications
+            BEGIN SELECT RAISE(ABORT, '合成消息写入失败'); END
+        """))
+    complete(storage)
+    with sessions.begin() as session:
+        session.execute(sa.text("DROP TRIGGER block_notice"))
+    assert notifications.list("owner")["total"] == 0
+    with sessions.begin() as session:
+        assert session.scalar(sa.select(table.c.status)) == "completed"
+        summary = json.loads(session.scalar(sa.select(table.c.summary_json)))
+        marker = summary["result_ready_pending"]["J"]
+        assert marker["attempts"] == 1
+        assert "合成消息" not in str(summary)
+        envelopes = service._record_result_envelope_table
+        assert session.scalar(sa.select(envelopes.c.result_count)) == 1
+        assert marker["delivered_ids"] == [session.scalar(sa.select(envelopes.c.id))]
+        # 重投前收件人失权，不能发出也不能清掉标记。
+        session.get(SysUser, "owner").institute_id = "OTHER"
+        assert not retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 1))
+        session.get(SysUser, "owner").institute_id = "I"
+        assert retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 1))
+    with sessions.begin() as session:
+        assert "result_ready_pending" not in json.loads(session.scalar(sa.select(table.c.summary_json)))
+        assert not retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 2))
+    assert notifications.list("owner")["total"] == 1
+
+
+def test_pending_notice_delivery_retry_still_succeeds_after_db_recovery(storage):
+    from app.services.qc_result_ready_notification import retry_pending_result_ready
+
+    service, sessions, notifications = storage
+    insert_job(storage)
+    with sessions.begin() as session:
+        session.execute(sa.text("""
+            CREATE TRIGGER block_notice BEFORE INSERT ON notifications
+            BEGIN SELECT RAISE(ABORT, '合成消息写入失败'); END
+        """))
+    complete(storage)
+    with sessions.begin() as session:
+        session.execute(sa.text("DROP TRIGGER block_notice"))
+    with sessions.begin() as session:
+        assert retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 2))
+    page = notifications.list("owner")
+    assert page["total"] == page["unread_count"] == 1
+    assert notifications.result_ready("owner", page["items"][0]["id"], lambda job, _: job) == "J"
+
+
+def test_failed_partial_delivery_retry_only_notifies_original_cases(storage):
+    from app.services.qc_result_ready_notification import publish_result_ready, retry_pending_result_ready
+    from app.services.case_identity import CaseRef
+
+    service, sessions, notifications = storage
+    test_refs = [CaseRef("I", "P", "V"), CaseRef("I", "P2", "V2")]
+    insert_job(storage, total_records=2, filters_json=json.dumps({
+        "rule_set_key": "luxian_0609_qc_v1", "rule_set_version": "2026-06-09",
+        "rule_ids": ["LX0609-01-01-01"], "record_refs": [ref.as_dict() for ref in test_refs],
+    }))
+    jobs = service._batch_job_table
+    envelopes = service._record_result_envelope_table
+    with sessions.begin() as session:
+        session.execute(sa.text("""
+            CREATE TRIGGER block_notice BEFORE INSERT ON notifications
+            BEGIN SELECT RAISE(ABORT, '通知暂不可用'); END
+        """))
+    complete(storage, summary={"execution_status": "partial_failed", "total_records": 2,
+                               "completed_rule_count": 1, "failed_rule_count": 1},
+             failed_records=[_failure("P2", "V2")])
+    now = datetime(2026, 12, 3)
+    with sessions.begin() as session:
+        session.execute(sa.text("DROP TRIGGER block_notice"))
+        row = session.execute(sa.select(jobs)).mappings().one()
+        service._write_record_result_envelopes(
+            session, job_row=row, now=now, expected_record_refs=[test_refs[1]],
+            items=[{**legal_item(), **test_refs[1].as_dict(), "record_id": "V2"}],
+        )
+        added = session.scalar(sa.select(envelopes.c.id).where(envelopes.c.visit_id == "V2"))
+        assert publish_result_ready(
+            session, job_row={"id": "J", "status": "completed", "summary_json": "{}"},
+            jobs=jobs, envelopes=envelopes, now=now, delivery_job_id="new", delivered_ids=[added],
+        )
+    with sessions.begin() as session:
+        assert retry_pending_result_ready(session, job_id="J", now=now)
+    with sessions() as session:
+        rows = session.scalars(sa.select(Notification)).all()
+        assert sorted(r.visit_id for r in rows) == ["V", "V2"]
+        assert all("1 份" in r.content and r.record_id == "J" for r in rows)
+    assert notifications.list("owner")["unread_count"] == 2
+
+
+def test_failed_independent_run_never_clears_source_notice(storage):
+    _, _, notifications = storage
+    insert_job(storage, job_id="J")
+    complete(storage, job_id="J")
+    original = notifications.list("owner")["items"][0]
+    insert_job(storage, job_id="J-failed")
+    complete(storage, "J-failed", summary={"execution_status": "failed", "total_records": 1,
+                                           "completed_rule_count": 0, "failed_rule_count": 1},
+             items=[], failed_records=[_failure("P", "V")])
+    assert notifications.list("owner")["unread_count"] == 1
+    insert_job(storage, job_id="independent")
+    complete(storage, "independent")
+    assert notifications.list("owner")["unread_count"] == 2
+    assert notifications.result_ready("owner", original["id"], lambda job, _: job) == "J"
+
+
+def test_primary_envelope_insert_error_cannot_be_swallowed_by_notice_savepoint(storage):
+    service, sessions, _ = storage
+    insert_job(storage)
+    with sessions.begin() as session:
+        session.execute(sa.text("""
+            CREATE TRIGGER reject_primary BEFORE INSERT ON luxian_0609_record_result_envelopes
+            BEGIN SELECT RAISE(ABORT, '合成信封写入失败'); END
+        """))
+    with pytest.raises(sa.exc.IntegrityError, match="合成信封写入失败"):
+        complete(storage)
+    with sessions() as session:
+        assert session.scalar(sa.select(service._batch_job_table.c.status)) == "running"
+        assert session.scalar(sa.select(Notification.id)) is None
+
+
+def test_primary_commit_failure_rolls_back_results_and_notice(storage):
     service, sessions, _ = storage
     insert_job(storage)
 
-    def fail(*_):
-        raise RuntimeError("合成消息写入失败")
+    def fail(session):
+        if not session.in_nested_transaction() and session.scalar(sa.select(Notification.id)):
+            raise RuntimeError("合成主事务提交失败")
 
-    sa.event.listen(Notification, "before_insert", fail)
+    sa.event.listen(sessions, "before_commit", fail)
     try:
-        with pytest.raises(RuntimeError, match="合成消息写入失败"):
+        with pytest.raises(RuntimeError, match="合成主事务提交失败"):
             complete(storage)
     finally:
-        sa.event.remove(Notification, "before_insert", fail)
+        sa.event.remove(sessions, "before_commit", fail)
     with sessions() as session:
         assert session.scalar(sa.select(service._batch_job_table.c.status)) == "running"
-        assert (
-            session.scalar(
-                sa.select(sa.func.count()).select_from(
-                    service._record_result_envelope_table
-                )
-            )
-            == 0
-        )
+        assert session.scalar(sa.select(service._record_result_envelope_table.c.id)) is None
+        assert session.scalar(sa.select(Notification.id)) is None
 
 
 def test_frozen_coordinates_and_actual_role_are_rechecked_for_list_count_read(storage):
@@ -449,3 +572,84 @@ def test_notification_result_reuses_formal_projection_without_runtime_ddl(monkey
     result = notifications._load_ready_batch_result("saved-root", "persistent-owner")
     assert seen == [("saved-root", "persistent-owner")]
     assert result["items"] == ["formal-canonical"] and result["projected"] is True
+
+@pytest.mark.parametrize("role", ["doctor", "qc_manager"])
+def test_workstation_batch_and_record_http_apply_same_visibility(storage, monkeypatch, role):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers import medical_records_query, qc_sichuan
+    from app.services.qc_workspace.canonical_result_store import keyed_ref
+
+    service, _, _ = storage
+    actor = {"id": "doc" if role == "doctor" else "owner", "roles": [role], "institute_id": "I"}
+    insert_job(storage, created_by=actor["id"])
+    gap = {
+        "reason_code": "source_empty", "reason_label": "未读取到相关资料",
+        "missing_sources": ["入院记录"], "missing_fields": ["入院记录时间"],
+        "required_document_types": ["入院记录"], "trigger_reason_code": "required_field_missing",
+    }
+    item = legal_item()
+    del item["customer_display_facts"], item["conclusion"]
+    item.update(status="data_gap", result_status="data_gap", display_status="data_gap",
+                is_compliant=None, reason_code="source_empty", data_gap_details=gap,
+                customer_message="本次资料待核对。", findings="本次未见入院记录时间，请核对。")
+    complete(storage, items=[item])
+    app = FastAPI()
+    app.include_router(qc_sichuan.router)
+    app.include_router(medical_records_query.router)
+    app.dependency_overrides[qc_sichuan.get_current_user] = lambda: actor
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service)
+    summary = {"data_quality_gap_records": 1, "data_quality_gap_count": 1, "status_counts": {"data_gap": 1}}
+    monkeypatch.setattr(medical_records_query, "get_workstation_data", lambda **_: {
+        "records": [{"latest_qc_summary": summary}], "qc_summary": summary,
+    })
+    ref = service.list_record_result_case_refs(job_id="J")[0]
+    ref_id = keyed_ref("rec", ref.as_key(), hmac_key=workspace_module.customer_safe_projection_key())
+    base = "/api/v1/qc/sichuan/workspace/batch-jobs/J"
+    with TestClient(app) as client:
+        for path in (base, f"{base}/records/{ref_id}/result", "/workstation"):
+            response = client.get(path)
+            assert response.status_code == 200, response.text
+            data = response.json()
+            if role == "doctor":
+                for token in ("data_quality_gap_records", "data_gap_details", "入院记录时间", "source_empty"):
+                    assert token not in response.text
+                if path != "/workstation":
+                    assert data["data"]["items"] == []
+            elif path == "/workstation":
+                assert data["qc_summary"]["data_quality_gap_records"] == 1
+            else:
+                row = data["data"]["items"][0]
+                assert row["data_gap_details"] == gap
+                assert row["conclusion"] == item["findings"]
+
+
+def test_ineligible_recipient_records_skip_reason_without_marking_delivered(storage):
+    """F-17: 收件人停用或失权时，不插通知、不误标 delivered，并写入可观测的 last_skip_reason。"""
+    from app.services.qc_result_ready_notification import retry_pending_result_ready
+
+    service, sessions, notifications = storage
+    insert_job(storage)
+    table = service._batch_job_table
+    # 先用真实 INSERT 触发器制造待重投标记
+    with sessions.begin() as session:
+        session.execute(sa.text("""
+            CREATE TRIGGER block_notice_f17 BEFORE INSERT ON notifications
+            BEGIN SELECT RAISE(ABORT, '合成消息写入失败'); END
+        """))
+    complete(storage)
+    with sessions.begin() as session:
+        session.execute(sa.text("DROP TRIGGER block_notice_f17"))
+        session.get(SysUser, "owner").is_active = False
+        assert not retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 1))
+    with sessions.begin() as session:
+        assert session.scalar(sa.text("SELECT COUNT(*) FROM notifications")) == 0
+        summary = json.loads(session.scalar(sa.select(table.c.summary_json)))
+        marker = summary["result_ready_pending"]["J"]
+        assert marker.get("last_skip_reason") == "recipient_ineligible"
+        assert int(marker.get("ineligible_attempts") or 0) >= 1
+        assert "J" not in (summary.get("result_ready_delivered") or {})
+        # 恢复账号权限后仍可重投成功一次
+        session.get(SysUser, "owner").is_active = True
+        assert retry_pending_result_ready(session, job_id="J", now=datetime(2026, 12, 2))
+    assert notifications.list("owner")["total"] == 1

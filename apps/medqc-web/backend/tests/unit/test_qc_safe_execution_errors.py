@@ -10,7 +10,6 @@ from app.services.luxian_0609.llm_prompt_privacy import (
     _Luxian0609PrivacyRedactingLLMClient, classify_luxian_0609_llm_call_failure,
 )
 from app.services.qc_workspace.execution_failure import _build_luxian_execution_failure_record
-from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
 
 
 @pytest.mark.parametrize("status,reason,retryable", [
@@ -52,10 +51,6 @@ async def test_http_failure_keeps_safe_category_and_bounded_retry(monkeypatch, s
         patient_id="p", visit_id="v", raw_status="technical_error", eval_item=failure, metadata={},
     )
     assert record["reason_code"] == reason and record["retryable"] is retryable
-    plan = build_failed_rule_auto_retry_plan(summary={"execution_status": "failed"}, failures=[record])
-    assert plan["should_retry"] is retryable
-    assert build_failed_rule_auto_retry_plan(summary={"execution_status": "failed"}, failures=[record],
-                                            retry_scope={"attempt": 3})["should_retry"] is False
     for secret in ("患者正文", "SECRET", "credential", "https://", "token="):
         assert secret not in str(caught.value) + str(record)
 
@@ -105,8 +100,6 @@ def test_explicit_true_cannot_make_deterministic_unknown_or_material_failure_ret
     failure = safe_failure_projection({"reason_code": reason, "retryable": True, "error": "SECRET"})
     assert failure["retryable"] is False
     assert "SECRET" not in str(failure)
-    assert build_failed_rule_auto_retry_plan(summary={"execution_status": "failed"},
-        failures=[{"error_phase": "result_status", "rule_id": "LX0609-06-01-05", **failure}])["should_retry"] is False
 
 
 @pytest.mark.asyncio
@@ -129,11 +122,9 @@ async def test_direct_client_transport_exception_does_not_expose_request_or_raw_
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("workspace_tables_without_database")
-@pytest.mark.parametrize("rejection", [403, 503, "unexpected", "provider_configuration"])
-async def test_automatic_retry_rejection_keeps_completed_source_untouched(monkeypatch, caplog, rejection):
+async def test_single_run_model_timeout_settles_terminal_without_business_retry(monkeypatch):
     import copy
     from types import SimpleNamespace
-    from fastapi import HTTPException
     from app.services import sichuan_workspace_batch_worker as worker
     from app.services.luxian_0609_rule_catalog import get_luxian_0609_rule
     from test_qc_sichuan_batch_throughput import (
@@ -142,7 +133,6 @@ async def test_automatic_retry_rejection_keeps_completed_source_untouched(monkey
     )
 
     completed = []
-    retries = []
     mutations = []
 
     class Workspace(_WorkspaceStub):
@@ -163,17 +153,6 @@ async def test_automatic_retry_rejection_keeps_completed_source_untouched(monkey
             super().complete_batch_job(**kwargs)
             completed.append(copy.deepcopy(self.job))
             return True
-
-        def retry_batch_job(self, **kwargs):
-            retries.append(kwargs)
-            if rejection == "unexpected":
-                raise RuntimeError("SECRET enqueue failed")
-            if rejection == "provider_configuration":
-                raise worker.ProviderConfigurationError("SECRET configuration failure")
-            raise HTTPException(status_code=rejection, detail="SECRET source or permission rejection")
-
-        def mark_failed_rule_auto_retry_enqueue_failed(self, **kwargs):
-            mutations.append(("mark", kwargs))
 
         def fail_batch_job(self, **kwargs):
             mutations.append(("fail", kwargs))
@@ -201,13 +180,11 @@ async def test_automatic_retry_rejection_keeps_completed_source_untouched(monkey
         return service
     await worker.run_sichuan_workspace_batch_job(workspace.job["id"], workspace=workspace,
                                                 qc_service_provider=provider)
-    assert len(completed) == len(retries) == 1
-    assert retries[0]["expected_attempt_filters_json"] == "synthetic-claim"
+    assert len(completed) == 1
     assert completed[0]["status"] == "failed"
-    assert completed[0]["summary"]["automatic_failed_rule_retry"]["should_retry"] is True
+    assert "automatic_failed_rule_retry" not in completed[0]["summary"]
     assert workspace.job == completed[0]
     assert mutations == []
-    assert "SECRET" not in caplog.text
 
 
 @pytest.mark.parametrize("code", [
@@ -234,13 +211,3 @@ def test_shared_model_boundary_preserves_privacy_guard_category(error_type):
     error = getattr(llm_prompt_privacy, error_type)("SECRET")
     assert classify_model_failure(error) == ("privacy_guard", "privacy_guard_blocked", False)
     assert "SECRET" not in str(safe_exception_failure(error))
-
-
-def test_executor_timeout_retry_budget_remains_bounded():
-    from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
-    failure = {"reason_code": "executor_timeout", "error_phase": "result_status", "rule_id": "LX0609-01-01-01"}
-    summary = {"execution_status": "partial_failed"}
-    first = build_failed_rule_auto_retry_plan(summary=summary, failures=[failure])
-    last = build_failed_rule_auto_retry_plan(summary=summary, failures=[failure], retry_scope={"attempt": 3})
-    assert first["should_retry"] is True and first["next_attempt"] == 1
-    assert last["should_retry"] is False and last["status"] == "exhausted"

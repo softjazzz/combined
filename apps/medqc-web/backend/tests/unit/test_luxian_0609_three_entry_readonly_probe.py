@@ -240,6 +240,9 @@ async def test_three_real_entry_routes_keep_original_001_004_task_inputs(monkeyp
             qc_service_provider=provide_service,
         )
         assert workspace.job["status"] == "completed"
+        if source_mode == "empty":
+            # 三种入口都不能用空资料证实未发生抢救。
+            assert all(not item.get("applicability_receipt") for item in workspace.items)
         outcomes[label] = [
             (item["rule_id"], item["status"], item["reason_code"])
             for item in workspace.items if item["record_id"] == "V001"
@@ -276,7 +279,7 @@ async def test_three_real_entry_routes_keep_original_001_004_task_inputs(monkeyp
     if source_mode == "empty":
         assert outcomes["single"] == [
             (RULE_IDS[0], "data_gap", "authoritative_time_missing"),
-            (RULE_IDS[1], "not_applicable", "trigger_absent_complete"),
+            (RULE_IDS[1], "data_gap", "source_empty"),
         ]
     else:
         assert outcomes["single"] == [

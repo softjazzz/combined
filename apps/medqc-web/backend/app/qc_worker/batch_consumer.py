@@ -14,7 +14,7 @@ from app.services.qc_dispatch.contracts import BatchDispatchEnvelope
 logger = logging.getLogger(__name__)
 
 _TERMINAL_ACK_STATUSES = frozenset({"completed", "canceled"})
-_ACKABLE_RECOVERY_KINDS = frozenset({"delivery", "failed_scope", "unprocessed_records", "unstarted"})
+_ACKABLE_RECOVERY_KINDS = frozenset({"delivery"})
 
 
 class Delivery(Protocol):
@@ -43,7 +43,6 @@ class ConsumerDecision(str, Enum):
     ACK_TERMINAL = "ack_terminal"
     ACK_OLD_GENERATION = "ack_old_generation"
     ACK_RECOVERY_REGISTERED = "ack_recovery_registered"
-    ACK_RETRY_SCHEDULED = "ack_retry_scheduled"
     ACK_FAILED_RECORDED = "ack_failed_recorded"
     REJECT_INVALID = "reject_invalid"
 
@@ -154,10 +153,6 @@ class BatchConsumer:
             raise DispatchPersistenceError("QC dispatch disappeared before ACK")
         current_generation = int(getattr(dispatch, "generation", 0) or 0)
         status = self._normalized_status(envelope.job_id)
-        if current_generation > envelope.generation:
-            # retry_batch_job 已在同一事务把新 generation 与 Outbox 持久化。
-            await delivery.ack()
-            return ConsumerDecision.ACK_RETRY_SCHEDULED
         if current_generation != envelope.generation:
             raise DispatchPersistenceError("QC dispatch generation changed unexpectedly")
         if status in _TERMINAL_ACK_STATUSES:
@@ -201,13 +196,31 @@ class BatchConsumer:
         envelope: BatchDispatchEnvelope,
         dispatch: Any,
     ) -> ConsumerDecision | None:
-        recovery_kind = str(getattr(dispatch, "recovery_kind", "") or "")
-        if recovery_kind == "manual_scope_required":
-            return await self._record_failure_then_ack(
-                delivery,
-                envelope,
-                error_code="manual_scope_required",
+        if getattr(dispatch, "recovery_reason_code", None) == "retry_successor_created":
+            verifier = getattr(self._repository, "verify_legacy_retry_successor", None)
+            if verifier is None:
+                logger.warning(
+                    "历史补跑后继核验器不可用，拒绝消息: job_id=%s generation=%s",
+                    envelope.job_id,
+                    envelope.generation,
+                )
+                await delivery.reject(requeue=False)
+                return ConsumerDecision.REJECT_INVALID
+            # 瞬时数据库/网络异常向外传播走基础设施重试；持久化确认的交接矛盾按无效消息拒收，
+            # 避免盲目 ACK、重复执行、覆盖历史行或在 prefetch=1 下触发断连重投循环。
+            ok, reason = verifier(envelope.job_id, envelope.generation)
+            if ok:
+                await delivery.ack()
+                return ConsumerDecision.ACK_RECOVERY_REGISTERED
+            logger.warning(
+                "历史补跑后继核验失败，拒绝消息并保持历史记录只读: job_id=%s generation=%s reason=%s",
+                envelope.job_id,
+                envelope.generation,
+                reason,
             )
+            await delivery.reject(requeue=False)
+            return ConsumerDecision.REJECT_INVALID
+        recovery_kind = str(getattr(dispatch, "recovery_kind", "") or "")
         if recovery_kind in _ACKABLE_RECOVERY_KINDS:
             await delivery.ack()
             return ConsumerDecision.ACK_RECOVERY_REGISTERED
@@ -243,9 +256,6 @@ class BatchConsumer:
                     "QC dispatch disappeared during failure recovery"
                 )
             current_generation = int(getattr(refreshed, "generation", 0) or 0)
-            if current_generation > envelope.generation:
-                await delivery.ack()
-                return ConsumerDecision.ACK_RETRY_SCHEDULED
             if current_generation != envelope.generation:
                 raise DispatchPersistenceError(
                     "QC dispatch generation changed unexpectedly"
@@ -257,9 +267,12 @@ class BatchConsumer:
             )
             if settled is not None:
                 return settled
-        # stale fencing 与恢复分类是两个持久步骤。分类 owner 尚未登记前绝不能
-        # 抢先写 worker_failed 并 ACK，否则会让可恢复任务永久离开候选集合。
-        raise DeliveryDeferred("failed QC attempt is awaiting durable recovery classification")
+        # 无业务补跑架构下，失败任务直接落盘终态失败码并 ACK，不派生新任务。
+        return await self._record_failure_then_ack(
+            delivery,
+            envelope,
+            error_code="worker_failed",
+        )
 
     async def _defer_live_delivery(
         self,
@@ -280,9 +293,6 @@ class BatchConsumer:
         if refreshed is None:
             raise DispatchPersistenceError("QC dispatch disappeared while deferred")
         generation = int(getattr(refreshed, "generation", 0) or 0)
-        if generation > envelope.generation:
-            await delivery.ack()
-            return ConsumerDecision.ACK_RETRY_SCHEDULED
         if generation != envelope.generation:
             raise DispatchPersistenceError("QC dispatch generation changed unexpectedly")
         if status in _TERMINAL_ACK_STATUSES:

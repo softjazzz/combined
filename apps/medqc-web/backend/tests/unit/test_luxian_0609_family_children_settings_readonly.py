@@ -227,6 +227,8 @@ async def test_two_real_family_children_enforce_accepted_settings(monkeypatch, c
         await worker.run_sichuan_workspace_batch_job(
             child["id"], workspace=workspace, qc_service_provider=service_provider,
         )
+        # 全部来源均返回零行，已运行的子任务不能生成排除事件的不适用回执。
+        assert all(not item.get("applicability_receipt") for item in workspace.items)
         outputs.append({
             "status": workspace.job["status"],
             "items": [(item.get("rule_id"), item.get("status"), item.get("reason_code")) for item in workspace.items],
@@ -248,7 +250,7 @@ async def test_two_real_family_children_enforce_accepted_settings(monkeypatch, c
     assert outputs[0]["items"] == [("LX0609-01-01-01", "data_gap", "authoritative_time_missing")]
     if accepted:
         assert outputs[1]["status"] == "completed"
-        assert outputs[1]["items"] == [("LX0609-06-01-05", "not_applicable", "trigger_absent_complete")]
+        assert outputs[1]["items"] == [("LX0609-06-01-05", "data_gap", "source_empty")]
     else:
         assert outputs[1]["status"] == "failed"
         assert not outputs[1]["items"]

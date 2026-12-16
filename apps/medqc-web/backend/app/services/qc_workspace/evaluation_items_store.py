@@ -29,6 +29,8 @@ from sqlalchemy import (
     case,
     delete,
     func,
+    not_,
+    or_,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -45,9 +47,9 @@ _PG_SCHEMA = "qc"
 
 _STATUS_NORMALIZATION = {
     "confirmed_defect": "non_compliant",
-    "ai_suggested_non_compliant": "non_compliant",
-    "needs_manual_review": "non_compliant",
-    "ai_suggested_compliant": "compliant",
+    "ai_suggested_non_compliant": "uncertain",
+    "needs_manual_review": "uncertain",
+    "ai_suggested_compliant": "uncertain",
     "data_quality_gap": "data_gap",
     "technical_error_internal": "technical_error",
     "rejected_by_system": "technical_error",
@@ -216,6 +218,7 @@ def project_evaluation_item_rows(
     rule_set_version: str,
     fallback_rule_code: str,
     items: Sequence[Any],
+    failed_records: Optional[Sequence[Any]] = None,
     evaluated_at: datetime,
 ) -> List[Dict[str, Any]]:
     """Convert raw batch job items into deduplicated normalized row dicts."""
@@ -327,6 +330,67 @@ def project_evaluation_item_rows(
             if incoming_pri >= existing_pri:
                 deduped[dedup_key] = row_dict
 
+    dept_by_case: Dict[Tuple[str, str, str], str] = {
+        (row["institute_id"], row["patient_id"], row["visit_id"]): row["department"]
+        for row in deduped.values()
+        if row.get("department")
+    }
+    for raw_failure in list(failed_records or ()):
+        if not isinstance(raw_failure, Mapping):
+            continue
+        rule_id = _safe_str(
+            raw_failure.get("customer_rule_id")
+            or raw_failure.get("rule_id")
+            or raw_failure.get("rule_code"),
+            max_len=128,
+        ).upper()
+        if not rule_id or (is_lx0609 and rule_id in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS):
+            continue
+        raw_ref = raw_failure.get("record_ref") if isinstance(raw_failure.get("record_ref"), Mapping) else {}
+        institute_id = _safe_str(raw_failure.get("institute_id") or raw_ref.get("institute_id"), max_len=128)
+        patient_id = _safe_str(raw_failure.get("patient_id") or raw_ref.get("patient_id"), max_len=128)
+        visit_id = _safe_str(
+            raw_failure.get("visit_id") or raw_ref.get("visit_id") or raw_failure.get("record_id"),
+            max_len=128,
+        )
+        record_id = _safe_str(raw_failure.get("record_id") or visit_id, max_len=128)
+        if not (institute_id and patient_id and visit_id):
+            continue
+        dedup_key = (institute_id, patient_id, visit_id, rule_id)
+        if dedup_key in deduped:
+            continue
+        dept_val = _safe_str(
+            normalize_department_name(
+                raw_failure.get("department") or dept_by_case.get((institute_id, patient_id, visit_id), "")
+            ),
+            max_len=128,
+        )
+        deduped[dedup_key] = {
+            "id": _deterministic_item_id(safe_job_id, institute_id, patient_id, visit_id, rule_id),
+            "job_id": safe_job_id,
+            "root_job_id": safe_root_id,
+            "institute_id": institute_id,
+            "patient_id": patient_id,
+            "visit_id": visit_id,
+            "record_id": record_id,
+            "department": dept_val,
+            "scene": safe_scene,
+            "rule_set_key": safe_rsk,
+            "rule_set_version": safe_rsv,
+            "rule_id": rule_id,
+            "rule_name": _safe_str(raw_failure.get("rule_name"), max_len=256),
+            "status": "technical_error",
+            "reason_code": _safe_str(raw_failure.get("reason_code"), max_len=128),
+            "defect_level": "",
+            "score_deduct": 0.0,
+            "executor_type": "",
+            "tokens_total": 0,
+            "duration_seconds": 0.0,
+            "facts_json": None,
+            "evaluated_at": ts,
+            "created_at": ts,
+        }
+
     return list(deduped.values())
 
 
@@ -355,6 +419,7 @@ def sync_job_evaluation_items_if_ready(
     rule_set_version: str,
     fallback_rule_code: str,
     items: Sequence[Any],
+    failed_records: Optional[Sequence[Any]] = None,
     evaluated_at: datetime,
 ) -> int:
     """Atomically replace normalized evaluation items for ``job_id`` if table exists."""
@@ -382,6 +447,7 @@ def sync_job_evaluation_items_if_ready(
         rule_set_version=rule_set_version,
         fallback_rule_code=fallback_rule_code,
         items=items,
+        failed_records=failed_records,
         evaluated_at=evaluated_at,
     )
     if rows:
@@ -390,32 +456,80 @@ def sync_job_evaluation_items_if_ready(
 
 
 def query_job_rule_breakdown(
-    session: Any, *, root_job_id: str, institute_id: Optional[str] = None
+    session: Any,
+    *,
+    root_job_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    allowed_job_ids: Optional[Sequence[str]] = None,
+    institute_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Aggregate per-rule status counts and tokens directly via SQL index scan."""
+    """Aggregate per-rule status counts and tokens directly via SQL index scan.
+
+    - 传入 ``job_id`` 时仅查该次原轮尝试（如补跑子任务原轮详情），不混入根任务或其他轮次；
+    - 传入 ``root_job_id`` 时查该根任务当前合法派生链（可由 ``allowed_job_ids`` 进一步限定已核验轮次），
+      并按 (institute_id, patient_id, visit_id, rule_id) 去重，优先保留最新非 technical_error 结论。
+    """
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
-    conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
+    conditions = []
+    if job_id:
+        conditions.append(tbl.c.job_id == _safe_str(job_id, max_len=64))
+    elif root_job_id:
+        conditions.append(tbl.c.root_job_id == _safe_str(root_job_id, max_len=64))
+    else:
+        return []
+    if allowed_job_ids is not None:
+        safe_allowed = [_safe_str(jid, max_len=64) for jid in allowed_job_ids if _safe_str(jid, max_len=64)]
+        if not safe_allowed:
+            return []
+        conditions.append(tbl.c.job_id.in_(safe_allowed))
     if institute_id:
         conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
-    stmt = (
+    tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
+    ranked = (
         select(
             tbl.c.rule_id,
-            func.max(tbl.c.rule_name).label("rule_name"),
-            func.count().label("total_count"),
-            func.sum(case((tbl.c.status == "compliant", 1), else_=0)).label("compliant"),
-            func.sum(case((tbl.c.status == "non_compliant", 1), else_=0)).label("non_compliant"),
-            func.sum(case((tbl.c.status == "not_applicable", 1), else_=0)).label("not_applicable"),
-            func.sum(case((tbl.c.status == "data_gap", 1), else_=0)).label("data_gap"),
-            func.sum(case((tbl.c.status == "technical_error", 1), else_=0)).label("technical_error"),
-            func.sum(case((tbl.c.status == "not_executed", 1), else_=0)).label("not_executed"),
-            func.sum(tbl.c.tokens_total).label("tokens_total"),
+            tbl.c.rule_name,
+            tbl.c.status,
+            tbl.c.tokens_total,
+            func.row_number()
+            .over(
+                partition_by=(
+                    tbl.c.institute_id,
+                    tbl.c.patient_id,
+                    tbl.c.visit_id,
+                    tbl.c.rule_id,
+                ),
+                order_by=(
+                    tech_error_rank.asc(),
+                    tbl.c.evaluated_at.desc(),
+                    tbl.c.id.desc(),
+                ),
+            )
+            .label("rn"),
         )
         .where(and_(*conditions))
-        .group_by(tbl.c.rule_id)
+        .subquery("ranked_job_eval_items")
+    )
+    stmt = (
+        select(
+            ranked.c.rule_id,
+            func.max(ranked.c.rule_name).label("rule_name"),
+            func.count().label("total_count"),
+            func.sum(case((ranked.c.status == "compliant", 1), else_=0)).label("compliant"),
+            func.sum(case((ranked.c.status == "non_compliant", 1), else_=0)).label("non_compliant"),
+            func.sum(case((ranked.c.status == "uncertain", 1), else_=0)).label("uncertain"),
+            func.sum(case((ranked.c.status == "not_applicable", 1), else_=0)).label("not_applicable"),
+            func.sum(case((ranked.c.status == "data_gap", 1), else_=0)).label("data_gap"),
+            func.sum(case((ranked.c.status == "technical_error", 1), else_=0)).label("technical_error"),
+            func.sum(case((ranked.c.status == "not_executed", 1), else_=0)).label("not_executed"),
+            func.sum(ranked.c.tokens_total).label("tokens_total"),
+        )
+        .where(ranked.c.rn == 1)
+        .group_by(ranked.c.rule_id)
         .order_by(
-            func.sum(case((tbl.c.status == "non_compliant", 1), else_=0)).desc(),
-            tbl.c.rule_id.asc(),
+            func.sum(case((ranked.c.status == "non_compliant", 1), else_=0)).desc(),
+            ranked.c.rule_id.asc(),
         )
     )
     results: List[Dict[str, Any]] = []
@@ -430,6 +544,7 @@ def query_job_rule_breakdown(
                 "total_count": int(r.total_count or 0),
                 "compliant": compliant,
                 "non_compliant": non_compliant,
+                "uncertain": int(r.uncertain or 0),
                 "not_applicable": int(r.not_applicable or 0),
                 "data_gap": int(r.data_gap or 0),
                 "technical_error": int(r.technical_error or 0),
@@ -441,6 +556,79 @@ def query_job_rule_breakdown(
     return results
 
 
+def _resolve_verified_multi_attempt_lineage_filter(
+    session: Any,
+    tbl: Table,
+    *,
+    scope_conditions: Sequence[Any],
+    window_conditions: Sequence[Any],
+) -> Optional[Any]:
+    """基于窗口命中的候选根，在同授权范围全时段识别子尝试并调用唯一历史核验入口。
+
+    - 先用命中窗口（window_conditions）的记录定位候选 root_job_id；
+    - 再在同一授权范围（scope_conditions，不含时间窗与科室筛选）检查该根是否存在任意
+      子尝试明细（job_id != root_job_id），覆盖“根在窗外、子在窗内”与“仅子任务有明细”两类场景；
+    - 新架构单次独立运行任务恒满足 job_id == root_job_id，直接走零历史遍历快路径；
+    - 正常初始分块父任务（job_kind='parent'）及已完成任务在 resolve_effective_batch_job_lineages
+      中返回 None（不限制子分块）；
+    - 物理失败的历史多轮补跑根任务经唯一入口核验后仅允许合法派生链的 job_id；失信链失败闭合仅认 (root_job_id,)。
+    """
+    has_extra_window = len(window_conditions) > len(scope_conditions)
+    if has_extra_window:
+        window_roots_subq = (
+            select(tbl.c.root_job_id)
+            .distinct()
+            .where(and_(*window_conditions))
+        )
+        candidate_clauses = [*scope_conditions, tbl.c.job_id != tbl.c.root_job_id, tbl.c.root_job_id.in_(window_roots_subq)]
+    else:
+        candidate_clauses = [*scope_conditions, tbl.c.job_id != tbl.c.root_job_id]
+    multi_stmt = select(tbl.c.root_job_id).distinct().where(and_(*candidate_clauses))
+    multi_roots = [
+        str(rid).strip()
+        for rid in session.scalars(multi_stmt).all()
+        if str(rid or "").strip()
+    ]
+    if not multi_roots:
+        return None
+
+    conn = session.connection() if hasattr(session, "connection") else session.get_bind()
+    dialect_name = getattr(getattr(conn, "dialect", None), "name", "")
+    insp = sa.inspect(conn)
+    has_jobs_table = (
+        insp.has_table("custom_qc_batch_jobs", schema="qc")
+        or insp.has_table("custom_qc_batch_jobs", schema="public")
+        if dialect_name == "postgresql"
+        else insp.has_table("custom_qc_batch_jobs")
+    )
+    if not has_jobs_table:
+        return None
+
+    from ..custom_qc_workspace_service import CustomQCWorkspaceService
+
+    lineage_map = CustomQCWorkspaceService(readonly=True).resolve_effective_batch_job_lineages(
+        session, multi_roots
+    )
+    exclusion_clauses = []
+    for root_id in multi_roots:
+        allowed = lineage_map.get(root_id)
+        if allowed is None:
+            continue
+        allowed_list = [str(jid).strip() for jid in allowed if str(jid or "").strip()]
+        if not allowed_list:
+            exclusion_clauses.append(tbl.c.root_job_id == root_id)
+        else:
+            exclusion_clauses.append(
+                and_(
+                    tbl.c.root_job_id == root_id,
+                    not_(tbl.c.job_id.in_(allowed_list)),
+                )
+            )
+    if not exclusion_clauses:
+        return None
+    return not_(or_(*exclusion_clauses))
+
+
 def query_department_defect_summary(
     session: Any,
     *,
@@ -450,44 +638,127 @@ def query_department_defect_summary(
     scene: Optional[str] = "final",
     since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
-    """Aggregate department-level defect counts & rates via deduplicated SQL window query.
-
-    Each ``(institute_id, patient_id, visit_id, rule_id)`` is counted at most once using its
-    latest valid evaluation (preferring non-``technical_error`` rows over superseded error rows)
-    so re-running QC on the same case does not double-count defects.
-    """
+    """按整例最新合法根任务聚合科室缺陷与技术失败统计，杜绝跨独立运行拼盘与失信补跑链混入。"""
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
-    base_conditions = []
+    scope_conditions: List[Any] = []
     if institute_id:
-        base_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
+        scope_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     if rule_set_key:
-        base_conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
+        scope_conditions.append(tbl.c.rule_set_key == _safe_str(rule_set_key, max_len=128))
     if scene:
-        base_conditions.append(tbl.c.scene == _safe_str(scene, max_len=32))
+        scope_conditions.append(tbl.c.scene == _safe_str(scene, max_len=32))
+
+    base_conditions: List[Any] = list(scope_conditions)
     if since is not None:
         base_conditions.append(tbl.c.evaluated_at >= _utc_dt(since))
 
-    tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
-    ranked_stmt = select(
+    lineage_guard = _resolve_verified_multi_attempt_lineage_filter(
+        session,
+        tbl,
+        scope_conditions=scope_conditions,
+        window_conditions=base_conditions,
+    )
+    if lineage_guard is not None:
+        base_conditions.append(lineage_guard)
+
+    # 第一步：按 (institute_id, patient_id, visit_id, scene, rule_set_key) 锁定整例最新一次独立运行的 root_job_id，
+    # 防止同一病历后一次独立任务部分失败时从前一次完整任务借入旧规则结果形成跨运行拼盘。
+    case_roots_stmt = select(
+        tbl.c.institute_id.label("institute_id"),
+        tbl.c.patient_id.label("patient_id"),
+        tbl.c.visit_id.label("visit_id"),
+        tbl.c.scene.label("scene"),
+        tbl.c.rule_set_key.label("rule_set_key"),
+        tbl.c.root_job_id.label("root_job_id"),
+        func.max(tbl.c.evaluated_at).label("max_evaluated_at"),
+        func.max(tbl.c.id).label("max_item_id"),
+    ).group_by(
         tbl.c.institute_id,
-        tbl.c.department,
-        tbl.c.status,
+        tbl.c.patient_id,
+        tbl.c.visit_id,
+        tbl.c.scene,
+        tbl.c.rule_set_key,
+        tbl.c.root_job_id,
+    )
+    if base_conditions:
+        case_roots_stmt = case_roots_stmt.where(and_(*base_conditions))
+    case_roots = case_roots_stmt.subquery("case_roots")
+
+    latest_case_root_ranked = select(
+        case_roots.c.institute_id,
+        case_roots.c.patient_id,
+        case_roots.c.visit_id,
+        case_roots.c.scene,
+        case_roots.c.rule_set_key,
+        case_roots.c.root_job_id,
         func.row_number()
         .over(
             partition_by=(
-                tbl.c.institute_id,
-                tbl.c.patient_id,
-                tbl.c.visit_id,
-                tbl.c.rule_id,
+                case_roots.c.institute_id,
+                case_roots.c.patient_id,
+                case_roots.c.visit_id,
+                case_roots.c.scene,
+                case_roots.c.rule_set_key,
             ),
             order_by=(
-                tech_error_rank.asc(),
-                tbl.c.evaluated_at.desc(),
-                tbl.c.id.desc(),
+                case_roots.c.max_evaluated_at.desc(),
+                case_roots.c.max_item_id.desc(),
+                case_roots.c.root_job_id.desc(),
             ),
         )
-        .label("rn"),
+        .label("root_rn"),
+    ).subquery("latest_case_root_ranked")
+
+    latest_case_root = (
+        select(
+            latest_case_root_ranked.c.institute_id,
+            latest_case_root_ranked.c.patient_id,
+            latest_case_root_ranked.c.visit_id,
+            latest_case_root_ranked.c.scene,
+            latest_case_root_ranked.c.rule_set_key,
+            latest_case_root_ranked.c.root_job_id,
+        )
+        .where(latest_case_root_ranked.c.root_rn == 1)
+        .subquery("latest_case_root")
+    )
+
+    # 第二步：仅在最新合法 root_job_id 内部按 (case, rule_id) 去重（兼容历史已恢复多轮链与初始分块）。
+    tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
+    ranked_stmt = (
+        select(
+            tbl.c.institute_id,
+            tbl.c.department,
+            tbl.c.status,
+            func.row_number()
+            .over(
+                partition_by=(
+                    tbl.c.institute_id,
+                    tbl.c.patient_id,
+                    tbl.c.visit_id,
+                    tbl.c.rule_id,
+                ),
+                order_by=(
+                    tech_error_rank.asc(),
+                    tbl.c.evaluated_at.desc(),
+                    tbl.c.id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .select_from(
+            tbl.join(
+                latest_case_root,
+                and_(
+                    tbl.c.institute_id == latest_case_root.c.institute_id,
+                    tbl.c.patient_id == latest_case_root.c.patient_id,
+                    tbl.c.visit_id == latest_case_root.c.visit_id,
+                    tbl.c.scene == latest_case_root.c.scene,
+                    tbl.c.rule_set_key == latest_case_root.c.rule_set_key,
+                    tbl.c.root_job_id == latest_case_root.c.root_job_id,
+                ),
+            )
+        )
     )
     if base_conditions:
         ranked_stmt = ranked_stmt.where(and_(*base_conditions))
@@ -503,6 +774,7 @@ def query_department_defect_summary(
         case((ranked.c.status.in_(("compliant", "non_compliant")), 1), else_=0)
     )
     defect_expr = func.sum(case((ranked.c.status == "non_compliant", 1), else_=0))
+    tech_error_expr = func.sum(case((ranked.c.status == "technical_error", 1), else_=0))
 
     stmt = (
         select(
@@ -512,6 +784,7 @@ def query_department_defect_summary(
             evaluated_expr.label("evaluated_items"),
             defect_expr.label("defect_items"),
             func.sum(case((ranked.c.status == "data_gap", 1), else_=0)).label("data_gap_items"),
+            tech_error_expr.label("technical_error_items"),
         )
         .where(and_(*outer_conditions))
         .group_by(ranked.c.institute_id, ranked.c.department)
@@ -530,6 +803,7 @@ def query_department_defect_summary(
                 "evaluated_items": evaluated,
                 "defect_items": defects,
                 "data_gap_items": int(r.data_gap_items or 0),
+                "technical_error_items": int(r.technical_error_items or 0),
                 "defect_rate": round(defects / evaluated, 4) if evaluated > 0 else 0.0,
             }
         )
@@ -540,6 +814,8 @@ def query_evaluation_items_page(
     session: Any,
     *,
     root_job_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    allowed_job_ids: Optional[Sequence[str]] = None,
     institute_id: Optional[str] = None,
     department: Optional[str] = None,
     rule_id: Optional[str] = None,
@@ -551,13 +827,25 @@ def query_evaluation_items_page(
     """Filtered, paginated SQL query over normalized evaluation items."""
     dialect_name = getattr(getattr(session.get_bind(), "dialect", None), "name", "")
     tbl = table_for_dialect(dialect_name)
+    safe_page = max(1, int(page))
+    safe_size = max(1, min(500, int(page_size)))
+    safe_allowed: Optional[List[str]] = None
+    if allowed_job_ids is not None:
+        safe_allowed = [_safe_str(jid, max_len=64) for jid in allowed_job_ids if _safe_str(jid, max_len=64)]
+        if not safe_allowed:
+            return {"total": 0, "page": safe_page, "page_size": safe_size, "items": []}
+
     conditions = []
-    if root_job_id:
+    if job_id:
+        conditions.append(tbl.c.job_id == _safe_str(job_id, max_len=64))
+    elif root_job_id:
         conditions.append(tbl.c.root_job_id == _safe_str(root_job_id, max_len=64))
+    if safe_allowed is not None:
+        conditions.append(tbl.c.job_id.in_(safe_allowed))
     if institute_id:
         conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
     if department:
-        conditions.append(tbl.c.department == _safe_str(department, max_len=128))
+        conditions.append(tbl.c.department == _safe_str(normalize_department_name(department), max_len=128))
     if rule_id:
         conditions.append(tbl.c.rule_id == _safe_str(rule_id, max_len=128).upper())
     if status:
@@ -565,8 +853,72 @@ def query_evaluation_items_page(
     if reason_code:
         conditions.append(tbl.c.reason_code == _safe_str(reason_code, max_len=128))
 
-    safe_page = max(1, int(page))
-    safe_size = max(1, min(500, int(page_size)))
+    if root_job_id and not job_id:
+        base_conditions = [tbl.c.root_job_id == _safe_str(root_job_id, max_len=64)]
+        if safe_allowed is not None:
+            base_conditions.append(tbl.c.job_id.in_(safe_allowed))
+        if institute_id:
+            base_conditions.append(tbl.c.institute_id == _safe_str(institute_id, max_len=128))
+        if rule_id:
+            base_conditions.append(tbl.c.rule_id == _safe_str(rule_id, max_len=128).upper())
+        tech_error_rank = case((tbl.c.status == "technical_error", 1), else_=0)
+        ranked = (
+            select(
+                tbl,
+                func.row_number()
+                .over(
+                    partition_by=(
+                        tbl.c.institute_id,
+                        tbl.c.patient_id,
+                        tbl.c.visit_id,
+                        tbl.c.rule_id,
+                    ),
+                    order_by=(
+                        tech_error_rank.asc(),
+                        tbl.c.evaluated_at.desc(),
+                        tbl.c.id.desc(),
+                    ),
+                )
+                .label("rn"),
+            )
+            .where(and_(*base_conditions))
+            .subquery("ranked_eval_page_items")
+        )
+        outer_conditions = [ranked.c.rn == 1]
+        if department:
+            outer_conditions.append(
+                ranked.c.department == _safe_str(normalize_department_name(department), max_len=128)
+            )
+        if status:
+            outer_conditions.append(ranked.c.status == _safe_str(status, max_len=32).lower())
+        if reason_code:
+            outer_conditions.append(ranked.c.reason_code == _safe_str(reason_code, max_len=128))
+        where_clause = and_(*outer_conditions)
+        total = int(
+            session.execute(
+                select(func.count()).select_from(ranked).where(where_clause)
+            ).scalar()
+            or 0
+        )
+        data_cols = [col for col in ranked.c if col.name != "rn"]
+        rows = (
+            session.execute(
+                select(*data_cols)
+                .where(where_clause)
+                .order_by(ranked.c.evaluated_at.desc(), ranked.c.rule_id.asc(), ranked.c.id.asc())
+                .offset((safe_page - 1) * safe_size)
+                .limit(safe_size)
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            "total": total,
+            "page": safe_page,
+            "page_size": safe_size,
+            "items": [dict(r) for r in rows],
+        }
+
     count_stmt = select(func.count()).select_from(tbl)
     data_stmt = select(tbl)
     if conditions:

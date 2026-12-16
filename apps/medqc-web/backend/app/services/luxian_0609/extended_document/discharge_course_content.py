@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import asyncio
 from typing import Any, Mapping
 
 import jsonschema
 
+from app.services.material_review import material_review_active
 from . import discharge_course_stages as stages
 from .transfer_documentation import select_transfer_order_rows
 from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
-from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from ...qc_execution_errors import safe_model_output_reason
+from ..llm_prompt_privacy import classify_luxian_0609_llm_call_failure, redact_luxian_0609_patient_privacy
+from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
+from .discharge_documentation import discharge_narrative_issue
 from ..structured_output import structured_output_kwargs
 
 RULE_ID = "LX0609-08-01-05"
@@ -54,6 +59,7 @@ class CourseOutcome:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    positive_refs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.facts is None:
@@ -89,6 +95,84 @@ def _event_row(row: Mapping[str, Any], source: str) -> bool:
     return True
 
 
+_RAPID_TRANSFER_SUPERSEDE_WINDOW = timedelta(minutes=15)
+_TRANSFER_IN_CORRELATION_WINDOW = timedelta(hours=2)
+
+
+def _transfer_order_dest(row: Mapping[str, Any]) -> str:
+    name = str(row.get("order_name") or "").strip()
+    if name.startswith("转入"):
+        return name[2:].strip()
+    if name.startswith("转"):
+        return name[1:].strip()
+    return name
+
+
+def _filter_superseded_transfer_orders(
+    order_rows: list[tuple[Any, Mapping[str, Any]]],
+    materials: Any,
+    snapshot: Any,
+) -> list[tuple[Any, Mapping[str, Any]]]:
+    """同一转科时点 15 分钟内连续改开的转科医嘱，若有明确转入科室文书证实后者执行则排除前者。"""
+    if len(order_rows) < 2:
+        return order_rows
+    from ..basic_timeliness_facts import parse_authoritative_datetime
+    from ..source_evidence_reader import authoritative_document_time_value
+
+    try:
+        transfer_in_rows = [
+            row for _, row in materials.document_rows("transfer_in_record", snapshot=snapshot)
+        ]
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
+        return order_rows
+    if not transfer_in_rows:
+        return order_rows
+
+    parsed_in: list[tuple[datetime | None, str]] = []
+    for row in transfer_in_rows:
+        dept = str(row.get("transferin_department") or "").strip()
+        if not dept:
+            continue
+        ts = parse_authoritative_datetime(
+            row.get("transfer_date") or authoritative_document_time_value(row)
+        )
+        parsed_in.append((ts, dept.lower()))
+    if not parsed_in:
+        return order_rows
+
+    order_meta = [
+        (
+            parse_authoritative_datetime(row.get("prescribed_datetime") or row.get("order_time")),
+            _transfer_order_dest(row).lower(),
+        )
+        for _, row in order_rows
+    ]
+    superseded: set[int] = set()
+    for i, (t_i, dest_i) in enumerate(order_meta):
+        if t_i is None or not dest_i:
+            continue
+        for j, (t_j, dest_j) in enumerate(order_meta):
+            if i == j or t_j is None or not dest_j or dest_i == dest_j:
+                continue
+            delta = t_j - t_i
+            if not (timedelta(0) <= delta <= _RAPID_TRANSFER_SUPERSEDE_WINDOW):
+                continue
+            later_confirmed = any(
+                dest_j in dept and dest_i not in dept
+                and (ts is None or (t_i <= ts <= t_j + _TRANSFER_IN_CORRELATION_WINDOW))
+                for ts, dept in parsed_in
+            )
+            earlier_confirmed = any(
+                dest_i in dept
+                and (ts is None or (t_i - timedelta(minutes=30) <= ts <= t_j + _TRANSFER_IN_CORRELATION_WINDOW))
+                for ts, dept in parsed_in
+            )
+            if later_confirmed and not earlier_confirmed:
+                superseded.add(i)
+                break
+    return [entry for idx, entry in enumerate(order_rows) if idx not in superseded]
+
+
 def _transfer_order_rows(materials: Any, snapshot: Any) -> list[tuple[Any, Mapping[str, Any]]]:
     """正式转科医嘱（复用 10-02 转科判定的筛选口径）；医嘱不可读时返回空，退回文书事件。"""
     try:
@@ -96,7 +180,8 @@ def _transfer_order_rows(materials: Any, snapshot: Any) -> list[tuple[Any, Mappi
     except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
         return []
     selected = {id(row) for row in select_transfer_order_rows([row for _, row in rows])}
-    return [(ref, row) for ref, row in rows if id(row) in selected]
+    matched = [(ref, row) for ref, row in rows if id(row) in selected]
+    return _filter_superseded_transfer_orders(matched, materials, snapshot)
 
 
 def _objective_events(docs: list[dict]) -> list[dict]:
@@ -134,7 +219,7 @@ def _derived_discharge_diagnoses_from_parents(
     child_scope = materials.scope("discharge_record_diagnosis") if hasattr(materials, "scope") else None
     parent_scope = materials.scope("discharge_record") if hasattr(materials, "scope") else None
     if (
-        (child_scope or {}).get("status") not in {"table_missing", "empty_unconfirmed"}
+        (child_scope or {}).get("status") not in {"table_missing", "empty_unconfirmed", "empty"}
         or (parent_scope or {}).get("status") not in {"available", "body_empty"}
     ):
         return False
@@ -156,10 +241,16 @@ def _derived_discharge_diagnoses_from_parents(
 
 async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, llm_client: Any) -> CourseOutcome:
     docs, refs = [], []
+    automatic = material_review_active() or (hasattr(materials, "scope") and materials.scope("discharge_record") is not None)
+    event_read_error = ""
     try:
         discharge_rows = materials.document_rows("discharge_record", snapshot=snapshot)
         if not discharge_rows:
             return CourseOutcome("not_applicable", "eligibility_not_met")
+        if automatic:
+            issue = discharge_narrative_issue([row for _, row in discharge_rows])
+            if issue:
+                return CourseOutcome("data_gap", issue)
         transfer_orders = _transfer_order_rows(materials, snapshot)
         for source in SOURCES:
             if source == "inpat_nondrug_order":
@@ -167,7 +258,25 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
             elif source in TRANSFER_DOCUMENT_SOURCES and transfer_orders:
                 continue
             else:
-                rows = discharge_rows if source == "discharge_record" else materials.document_rows(source, snapshot=snapshot)
+                try:
+                    rows = discharge_rows if source == "discharge_record" else materials.document_rows(source, snapshot=snapshot)
+                except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable) as error:
+                    if not automatic or source == "discharge_record":
+                        raise
+                    # 诊断子表仅辅助定位病理事件，不属于应核对的外部事件。
+                    # 无病理记录且医院未提供子表时，仍可核对已读取的全部事件及出院正文。
+                    if (source == "discharge_record_diagnosis" and material_review_active()
+                            and isinstance(error, EvidenceMaterialUnavailable)
+                            and any(o.source_key == source and o.query_state.value == "unavailable"
+                                    for o in snapshot.observations)
+                            and not any(doc["source"] == "pathology_exam_report" for doc in docs)):
+                        continue
+                    # 外部事件源不可读时仍可核对出院记录自身三项，不能由此确认整例合规。
+                    if isinstance(error, EvidenceMaterialTruncated):
+                        event_read_error = "source_truncated"
+                    elif not event_read_error:
+                        event_read_error = "source_unavailable"
+                    continue
             derived_from_discharge = (
                 source == "discharge_record_diagnosis"
                 and _derived_discharge_diagnoses_from_parents(
@@ -187,6 +296,13 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                         return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
                     parent = parents[0]
                 text = redact_luxian_0609_patient_privacy(_text(row, source))
+                if automatic and source in EVENT_SOURCES:
+                    if document_content_integrity_issue(row, texts=(text,)):
+                        event_read_error = "source_truncated"
+                        continue
+                    if document_validity_issue(row) or not text.strip():
+                        event_read_error = event_read_error or "association_failed"
+                        continue
                 if not text.strip():
                     return CourseOutcome("data_gap", "source_readiness_unproven")
                 if not derived_from_discharge:
@@ -203,6 +319,8 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     if llm_client is None:
         return CourseOutcome("data_gap", "source_readiness_unproven", tuple(refs))
     metrics = dict(llm_call_count=0, prompt_tokens=0, completion_tokens=0, total_tokens=0, api_time=0.0)
+
+    stage_errors: dict[str, str] = {}
 
     async def call(stage, events=()):
         events = list(events)
@@ -232,22 +350,29 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                     **options,
                 }
                 response = await llm_client.generate(attempt_prompt, **call_kwargs)
-            except Exception:
-                # 其他阶段已完成事实仍然保留。
+            except Exception as exc:
+                stage_errors[stage] = "model_timeout" if isinstance(exc, TimeoutError) else classify_luxian_0609_llm_call_failure(exc)
                 return None, "failed"
             try:
                 usage = response.get("usage") or {}
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     metrics[key] += int(usage.get(key) or 0)
                 metrics["api_time"] += float(response.get("_api_time") or response.get("response_time") or 0)
+                if safe_model_output_reason(response) == "model_output_truncated":
+                    stage_errors[stage] = "model_output_truncated"
+                    return None, "failed"
                 payload = response_json_payload(response)
                 return stages.validate_response(stage, payload, docs, events), "complete"
             except (ValueError, TypeError, KeyError, AttributeError, jsonschema.ValidationError) as error:
-                if attempt + 1 == PROTOCOL_ATTEMPTS:
+                if attempt + 1 == PROTOCOL_ATTEMPTS or not isinstance(response, Mapping):
+                    stage_errors[stage] = safe_model_output_reason(response)
                     return None, "failed"
                 choices = response.get("choices")
-                previous = (choices[0].get("message", {}).get("content") if choices
-                            else response.get("content", response.get("text")))
+                previous = response.get("content", response.get("text"))
+                if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+                    message = choices[0].get("message")
+                    if isinstance(message, Mapping):
+                        previous = message.get("content")
                 attempt_prompt = stages.retry_prompt(stage_prompt, error, previous)
         return None, "failed"
 
@@ -264,8 +389,18 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         [{"document_index": d["document_index"], "state": "uncertain", "start": None, "end": None}
          for d in discharges] for _ in events], [])
     docs_by_index = {d["document_index"]: d for d in docs}
-    published_events = []
+    # C 只判断“是否提及”。事件来源有一行不证明事件已发生，尤其可能仅为计划。
+    # 缺少实施依据时保留待核坐标，不把事件遗漏混入 A 独立证实的文书缺陷。
+    published_events, unresolved, event_indexes = [], [], {}
     for i, e in enumerate(events):
+        if automatic and any(match["state"] == "missing" for match in matches[i]):
+            unresolved.append({
+                "kind": e["kind"], "document_index": e["document_index"],
+                "start": e["start"], "end": e["end"],
+                "importance_kind": "uncertain", "importance_refs": e["importance_refs"],
+            })
+            continue
+        event_indexes[i] = len(published_events)
         event_entry = {
             "document_index": e["document_index"],
             "kind": e["kind"],
@@ -279,6 +414,13 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
             if excerpt:
                 event_entry["excerpt"] = excerpt
         published_events.append(event_entry)
+    if unresolved:
+        c_conflicts = [
+            {**entry, "event_index": event_indexes[entry["event_index"]]}
+            for entry in c_conflicts if entry["event_index"] in event_indexes
+        ]
+        if not published_events:
+            c_state = "skipped"
     facts = {
         "verification_kind": "discharge_course_content",
         "checks": checks,
@@ -286,12 +428,23 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         "documents": [{"document_index": d["document_index"], "source": d["source"],
                        **({"parent_document_index": d["parent_document_index"]} if "parent_document_index" in d else {}),
                        "document_ref": d["document_ref"], "text_length": len(d["text"])} for d in docs],
-        "review": {"schema_version": SCHEMA, "stages": {"A": a_state, "B": "complete", "C": c_state},
-                   "event_basis": [{"event_index": i, "importance_kind": e["importance_kind"],
-                                    "anchors": e["importance_refs"]} for i, e in enumerate(events)],
-                   "unresolved_events": [], "conflicts": conflicts + c_conflicts},
+        "review": {"schema_version": SCHEMA, "stages": {"A": a_state, "B": "uncertain" if unresolved else "complete", "C": c_state},
+                   "event_basis": [{"event_index": event_indexes[i], "importance_kind": e["importance_kind"],
+                                    "anchors": e["importance_refs"]} for i, e in enumerate(events) if i in event_indexes],
+                   "unresolved_events": unresolved, "conflicts": conflicts + c_conflicts},
     }
     state = content_state(facts)
     reason = {"compliant": "requirement_satisfied", "non_compliant": "requirement_violated",
               "data_gap": "source_readiness_unproven"}[state]
-    return CourseOutcome(state, reason, tuple(refs), facts, **metrics)
+    positive_refs = tuple(dict.fromkeys(
+        docs_by_index[check["document_index"]]["document_ref"]
+        for check in checks if check["state"] == "missing" and automatic
+    ))
+    if material_review_active() and stage_errors and not positive_refs:
+        # A 的独立缺陷继续交付，其余情况区分模型故障与语义不确定。
+        return CourseOutcome("technical_error", stage_errors.get("A") or stage_errors["C"], tuple(refs), facts, **metrics)
+    if event_read_error and not positive_refs:
+        return CourseOutcome("data_gap", event_read_error, tuple(refs), **metrics)
+    if unresolved and state == "data_gap":
+        reason = "linkage_unresolved"
+    return CourseOutcome(state, reason, tuple(refs), facts, positive_refs=positive_refs, **metrics)

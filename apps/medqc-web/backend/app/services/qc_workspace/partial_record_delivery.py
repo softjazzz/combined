@@ -13,6 +13,7 @@ def select_complete_record_items(
     items: Sequence[Mapping[str, Any]],
     failures: Sequence[Mapping[str, Any]],
     expected_rule_ids: Sequence[str],
+    filters: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[CaseRef, ...]]:
     """仅返回没有失败项且规则集合完整的病历结果。
 
@@ -38,24 +39,22 @@ def select_complete_record_items(
         failed_refs.add(record_ref)
 
     grouped: dict[CaseRef, list[dict[str, Any]]] = {}
-    record_order: list[CaseRef] = []
     for item in items:
         if not isinstance(item, Mapping):
             return (), ()
         record_ref = CaseRef.from_mapping(item)
         if not all(record_ref):
             return (), ()
-        if record_ref not in grouped:
-            grouped[record_ref] = []
-            record_order.append(record_ref)
-        grouped[record_ref].append(dict(item))
+        grouped.setdefault(record_ref, []).append(dict(item))
 
     complete_refs: list[CaseRef] = []
     complete_items: list[dict[str, Any]] = []
-    for record_ref in record_order:
+    for record_ref, record_items in grouped.items():
         if record_ref in failed_refs:
             continue
-        record_items = grouped[record_ref]
+        if filters and filters.get("record_rule_map"):
+            from .partial_record_read import saved_record_rule_scope
+            expected = set(saved_record_rule_scope(filters, record_ref))
         delivered_rule_ids = [
             str(item.get("rule_id") or item.get("rule_code") or "").strip().upper()
             for item in record_items

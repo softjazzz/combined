@@ -207,9 +207,9 @@ def test_workstation_page_summaries_keep_visible_three_keys_and_filter_scope(cli
     def load_summaries(refs, **_kwargs):
         refs_loaded.append({tuple(ref.values()) for ref in refs})
         return {
-            ("H-A", "P-own", "V-own"): {"status": "ready", "total_rule_count": 1, "status_counts": {"data_gap": 1}},
-            ("H-A", "P-own2", "V-own2"): {"status": "ready", "total_rule_count": 2, "status_counts": {"data_gap": 2}},
-            ("H-B", "P-own", "V-own"): {"status": "ready", "total_rule_count": 9, "status_counts": {"data_gap": 9}},
+            ("H-A", "P-own", "V-own"): {"status": "ready", "total_rule_count": 1, "status_counts": {"non_compliant": 1, "data_gap": 1}},
+            ("H-A", "P-own2", "V-own2"): {"status": "ready", "total_rule_count": 2, "status_counts": {"non_compliant": 2, "data_gap": 2}},
+            ("H-B", "P-own", "V-own"): {"status": "ready", "total_rule_count": 9, "status_counts": {"non_compliant": 9, "data_gap": 9}},
         }
 
     monkeypatch.setattr(query_service, "_load_latest_luxian_0609_qc_summaries", load_summaries)
@@ -226,7 +226,7 @@ def test_workstation_page_summaries_keep_visible_three_keys_and_filter_scope(cli
     })
     assert response.status_code == 200
     assert response.json()["qc_summary"]["total_records"] == 1
-    assert response.json()["qc_summary"]["status_counts"] == {"data_gap": 2}
+    assert response.json()["qc_summary"]["status_counts"] == {"non_compliant": 2}
     assert [record["recordKey"] for record in response.json()["records"]] == [visible]
     assert refs_loaded == [{("H-A", "P-own2", "V-own2")}]
     refs_loaded.clear()

@@ -31,10 +31,20 @@ def _event(*, outcome: str, rule_id: str) -> dict[str, object]:
         "report_time": "2026-06-01 08:00:00",
         "outcome": outcome,
     }
-    if outcome in {"timely", "overdue", "handled"}:
-        event["disposition_time"] = "2026-06-01 10:00:00"
-    if rule_id == "LX0609-06-04-01" and outcome in {"timely", "overdue"}:
-        event["interval_hours"] = 2.0 if outcome == "timely" else 7.0
+    if outcome in {"timely", "overdue", "late_disposition_unconfirmed", "handled"}:
+        event["disposition_time"] = (
+            "2026-06-01 18:00:00"
+            if outcome == "late_disposition_unconfirmed"
+            else "2026-06-01 10:00:00"
+        )
+    if rule_id == "LX0609-06-04-01" and outcome in {
+        "timely",
+        "overdue",
+        "late_disposition_unconfirmed",
+    }:
+        event["interval_hours"] = (
+            2.0 if outcome == "timely" else 10.0 if outcome == "late_disposition_unconfirmed" else 7.0
+        )
     return event
 
 
@@ -50,6 +60,8 @@ def _facts(*, rule_id: str, outcome: str) -> dict[str, object]:
         "report_times": ["2026-06-01 08:00:00"],
         "disposition_times": ["2026-06-01 10:00:00"]
         if outcome in {"timely", "overdue", "handled"}
+        else ["2026-06-01 18:00:00"]
+        if outcome == "late_disposition_unconfirmed"
         else [],
         "event_results": [_event(outcome=outcome, rule_id=rule_id)],
     }
@@ -58,15 +70,24 @@ def _facts(*, rule_id: str, outcome: str) -> dict[str, object]:
     return facts
 
 
-@pytest.mark.parametrize("rule_id", ["LX0609-06-04-01", "LX0609-06-04-02"])
-def test_published_critical_value_facts_reject_status_conflict(rule_id: str) -> None:
-    facts = _facts(rule_id=rule_id, outcome="unhandled")
+@pytest.mark.parametrize(
+    ("rule_id", "outcome", "expected_bad_status", "expected_good_status"),
+    [
+        ("LX0609-06-04-01", "overdue", "compliant", "non_compliant"),
+        ("LX0609-06-04-01", "unhandled", "non_compliant", "data_gap"),
+        ("LX0609-06-04-02", "unhandled", "compliant", "non_compliant"),
+    ],
+)
+def test_published_critical_value_facts_reject_status_conflict(
+    rule_id: str, outcome: str, expected_bad_status: str, expected_good_status: str
+) -> None:
+    facts = _facts(rule_id=rule_id, outcome=outcome)
     with pytest.raises(ValueError, match="客户结果解释合同不完整"):
         validate_luxian_0609_published_customer_display_facts(
-            rule_id=rule_id, raw=facts, status="compliant",
+            rule_id=rule_id, raw=facts, status=expected_bad_status,
         )
     assert validate_luxian_0609_published_customer_display_facts(
-        rule_id=rule_id, raw=facts, status="non_compliant",
+        rule_id=rule_id, raw=facts, status=expected_good_status,
     ) == facts
     assert validate_luxian_0609_published_customer_display_facts(
         rule_id=rule_id, raw=None, status="technical_error",
@@ -157,7 +178,12 @@ def test_canonical_read_rejects_conflicting_critical_facts(deprecated_seal: bool
         (
             "LX0609-06-04-01",
             _facts(rule_id="LX0609-06-04-01", outcome="unhandled"),
-            "non_compliant",
+            "data_gap",
+        ),
+        (
+            "LX0609-06-04-01",
+            _facts(rule_id="LX0609-06-04-01", outcome="late_disposition_unconfirmed"),
+            "data_gap",
         ),
         ("LX0609-06-04-02", _facts(rule_id="LX0609-06-04-02", outcome="handled"), "compliant"),
         (

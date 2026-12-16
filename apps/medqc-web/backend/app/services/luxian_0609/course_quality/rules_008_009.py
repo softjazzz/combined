@@ -14,7 +14,9 @@ from ..llm_prompt_privacy import (
     luxian_0609_llm_call_failure_reason,
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
-from ..course_row_material import course_row_has_material
+from ..course_row_material import course_row_has_material, usable_course_records
+from ...material_review import material_review_active, observed_nondrug_refs
+from ..positive_evidence_admission import usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..decision_model import (
     ApplicabilityState,
@@ -509,6 +511,8 @@ def _rule_008_009_decision(
         # 空的完整医嘱来源没有可投影文书；保留该来源 observation 作为“无
         # 触发事件”的受控否定事实，满足 Binding 的不适用证据合同。
         refs.add(order_observation.snapshot_ref.removeprefix("sha256:"))
+        if not target_rows:
+            refs.update(observed_nondrug_refs(snapshot, materials))
         return decision(
             applicability=ApplicabilityState.NOT_APPLICABLE,
             evidence_state=EvidenceState.SUFFICIENT,
@@ -582,10 +586,12 @@ def _rule_008_009_decision(
                 confidence=None,
             )
         horizon_date = natural_date(horizon_rows[0].get("horizon_date"))
-        if rule_id == "LX0609-02-01-05":
+        if rule_id == "LX0609-02-01-05" or material_review_active():
             horizon_time = parse_authoritative_datetime(horizon_rows[0].get("horizon_datetime"))
             horizon_basis = horizon_rows[0].get("basis")
-        if horizon_date is None or (rule_id == "LX0609-02-01-04" and horizon_date < anchor_date):
+        if horizon_date is None or (
+            not material_review_active() and rule_id == "LX0609-02-01-04" and horizon_date < anchor_date
+        ):
             return decision(
                 applicability=ApplicabilityState.ERROR,
                 evidence_state=EvidenceState.TECHNICAL_ERROR,
@@ -624,6 +630,21 @@ def _rule_008_009_decision(
         )
 
     starts_after_horizon = horizon_date is not None and horizon_date < anchor_date
+    if material_review_active() and rule_id == "LX0609-02-01-04":
+        # 只有全部有效开始医嘱晚于截止时刻，才可确认本次尚未进入病重记录窗口。
+        if starts_after_horizon or (horizon_time is not None and all(
+            (start := parse_authoritative_datetime(
+                row.get("planned_start_datetime") or row.get("prescribed_datetime")
+            )) is not None and start > horizon_time
+            for row in relevant_orders
+        )):
+            return decision(
+                applicability=ApplicabilityState.NOT_APPLICABLE,
+                evidence_state=EvidenceState.SUFFICIENT,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="evaluation_window_not_mature",
+                refs=refs, confidence=1.0, affirmative_applicability=True,
+            )
     critical_intervals = ()
     if starts_after_horizon:
         active_intervals = ()
@@ -663,6 +684,7 @@ def _rule_008_009_decision(
         )
 
     timed_record_points: list[tuple[date, str]] = []
+    course_issue = ""
     for source_key in _RULE_007_RECORD_SOURCES:
         observation = observations[source_key]
         assert observation is not None
@@ -719,6 +741,16 @@ def _rule_008_009_decision(
         if starts_after_horizon:
             # 未来窗口仍校验读取结果；终点前的病程内容不参与裁决。
             continue
+        if material_review_active():
+            rows, issue = usable_course_records(rows)
+            course_issue = course_issue or issue
+        else:
+            rows, issue = usable_documents(rows)
+        if issue and not rows and not material_review_active():
+            return decision(
+                applicability=ApplicabilityState.APPLICABLE, evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN, reason_code=issue, refs=refs, confidence=None,
+            )
         for row in rows:
             document_ref = course_document_refs.get(id(row))
             parsed_date = natural_date(
@@ -738,7 +770,7 @@ def _rule_008_009_decision(
                     refs=refs,
                     confidence=None,
                 )
-            if rule_id == "LX0609-02-01-05":
+            if rule_id == "LX0609-02-01-05" or (material_review_active() and horizon_time is not None):
                 clock = parse_authoritative_datetime(authoritative_document_time_value(row))
                 if clock is None and course_row_has_material(row):
                     if document_ref:
@@ -758,6 +790,15 @@ def _rule_008_009_decision(
                 if document_ref:
                     timed_record_points.append((parsed_date, document_ref))
 
+    # 日常病程与查房记录共同补足病程。只见前后两条，不能断言中间未记录。
+    from ...material_review import sample_course_candidates_read
+    complete_records = (
+        not material_review_active() and all(materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES)
+    ) or (
+        rule_id == "LX0609-02-01-04" and not course_issue and bool(timed_record_points)
+        and sample_course_candidates_read(materials, _RULE_007_RECORD_SOURCES)
+    )
+    interval_gap_reason = (course_issue or "positive_assertion_not_explicit") if material_review_active() else "source_readiness_unproven"
     timed_record_dates = {item[0] for item in timed_record_points}
     refs.update(document_ref for _record_date, document_ref in timed_record_points)
     ordered_dates = sorted(timed_record_dates)
@@ -769,6 +810,13 @@ def _rule_008_009_decision(
                 item for item in ordered_dates
                 if start_date <= item and (end_date is None or item <= end_date)
             ]
+            # 起止日期只是时间边界。即使两者相距不到两天，也不能当成实际记录。
+            if material_review_active() and not dated_records:
+                return decision(
+                    applicability=ApplicabilityState.APPLICABLE,
+                    evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
+                    reason_code=interval_gap_reason, refs=refs, confidence=None,
+                )
             interval_end = end_date or (dated_records[-1] if dated_records else start_date)
             dates_with_anchor = [start_date, *dated_records, interval_end]
             interval_gap_days.extend(
@@ -788,10 +836,10 @@ def _rule_008_009_decision(
             )
         exceeded_interval = next(iter(interval_candidates), None)
         interval_exceeded = exceeded_interval is not None
-        if interval_exceeded and not materials.permits_absence("daily_course_record"):
+        if interval_exceeded and not complete_records:
             return decision(applicability=ApplicabilityState.APPLICABLE,
                             evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                            reason_code="source_readiness_unproven", refs=refs, confidence=None)
+                            reason_code=interval_gap_reason, refs=refs, confidence=None)
         if not interval_exceeded and horizon_date is None:
             return decision(
                 applicability=ApplicabilityState.APPLICABLE,
@@ -864,10 +912,10 @@ def _rule_008_009_decision(
     pending_dates.difference_update(expected_dates)
     expected_dates.update(pending_dates.intersection(timed_record_dates))
     missing_dates = tuple(sorted(expected_dates.difference(timed_record_dates)))
-    if missing_dates and not materials.permits_absence("daily_course_record"):
+    if missing_dates and not complete_records:
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
-                        reason_code="source_readiness_unproven", refs=refs, confidence=None)
+                        reason_code=interval_gap_reason, refs=refs, confidence=None)
     if missing_dates:
         return decision(
             applicability=ApplicabilityState.APPLICABLE,
@@ -1308,6 +1356,7 @@ def _rule_009_semantic_context(
             )
         except Exception:
             return "", False, False, {}, {}, {}, {}, evaluation_horizon
+        rows, _ = usable_course_records(rows) if material_review_active() else usable_documents(rows)
         for index, row in enumerate(rows):
             record_time = parse_authoritative_datetime(authoritative_document_time_value(row))
             if record_time is not None and horizon_datetime is not None and record_time > horizon_datetime:
@@ -1432,9 +1481,12 @@ def _rule_009_context_batches(
         or len([block for block in blocks if block]) != len(courses) + len(events)
     ):
         return ()
-    # 单条材料不能被截短，也不能因没有外部事件而绕过既有容量合同。
-    if not events or any(len(block) > _MAX_RULE_009_CONTEXT_CHARS for block in (*courses.values(), *events.values())):
+    # 单条材料不能被截短；若确实没有任何外部事件候选且每条病程均未超出单条容量上限，
+    # 无需构造送模批次，由调用方沿用已通过的每日覆盖确定性结论。
+    if any(len(block) > _MAX_RULE_009_CONTEXT_CHARS for block in (*courses.values(), *events.values())):
         return ()
+    if not events:
+        return (("", (), tuple(courses)),)
 
     def course_refs_for(ref: str) -> set[str]:
         event_time = event_times[ref]
@@ -1779,10 +1831,16 @@ def _rule_009_change_event_decision(
     # 客户合同仍最多展示20条，优先保留不合规事件，不向客户增加字段。
     unmet = [item for item in facts if not item["timely"]]
     if unmet:
+        # 变化与相应病程可以一一定位，但仅凭所见的晚记录或未匹配，不能指控临床漏写。
+        pending = material_review_active()
         return (
-            _rule_009_semantic_decision(base_decision=base_decision, semantic_state="defect"),
+            _rule_009_semantic_decision(
+                base_decision=base_decision,
+                semantic_state=None if pending else "defect",
+                data_gap_reason="positive_assertion_not_explicit" if pending else "required_field_missing",
+            ),
             {
-                "failure_kind": "critical_change_course_not_timely",
+                "failure_kind": "critical_change_course_pending" if pending else "critical_change_course_not_timely",
                 "change_events": sorted(facts, key=lambda item: item["timely"])[:_MAX_RULE_009_DISPLAY_EVENTS],
                 "unmet_events": unmet[:_MAX_RULE_009_DISPLAY_EVENTS],
                 **({"unresolved_events": sorted(unresolved, key=lambda item: item["event_ref"])[:_MAX_RULE_009_DISPLAY_EVENTS]} if unresolved else {}),

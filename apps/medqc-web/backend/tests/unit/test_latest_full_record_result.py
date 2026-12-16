@@ -170,7 +170,15 @@ def test_newer_failed_targeted_task_also_does_not_replace_full_results(saved_job
 def test_record_rule_map_cannot_inflate_one_cases_targeted_scope(saved_jobs):
     from app.services.case_identity import CaseRef
 
-    service, add, *_ = saved_jobs
+    service, add, engine, jobs = saved_jobs
     add("full", 10, RULES)
-    add("mapped-target", 12, RULES, record_rule_map={CaseRef.from_mapping(REF).as_key(): RULES[:1]})
+    targeted = {CaseRef.from_mapping(REF).as_key(): RULES[:1]}
+    # 新写入必须拒绝越界。另构造旧库已落盘的同一反例，保留原读回断言。
+    with pytest.raises(ValueError, match="规则集合不完整"):
+        add("invalid", 11, RULES, record_rule_map=targeted)
+    row = add("mapped-target", 12, RULES)
+    filters = {**json.loads(row["filters_json"]), "record_rule_map": targeted}
+    with Session(engine) as session:
+        session.execute(jobs.update().where(jobs.c.id == row["id"]).values(filters_json=json.dumps(filters)))
+        session.commit()
     assert read(service)["job_id"] == "full"

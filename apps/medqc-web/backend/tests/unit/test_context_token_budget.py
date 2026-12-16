@@ -242,7 +242,7 @@ async def test_family_failure_keeps_budget_reason_other_success_and_no_auto_retr
     from app.services.luxian_0609.engine import Luxian0609ExecutionEngine, FamilyExecutionFailure, FamilyExecutionSuccess
     from app.services.luxian_0609.executor_registry import ExecutorRegistration, Luxian0609ExecutorRegistry
     from app.services.luxian_0609.execution import _family_outcome_decisions
-    from app.services.qc_workspace.failed_rule_retry import _automatic_retryable_failure
+    from app.services.qc_execution_errors import safe_failure_projection
     from tests.unit.test_luxian_0609_engine import _snapshot, _contracts, _Executor, _envelope
     error = BudgetError(BudgetVerdict(state, 'mock', 'mock', 'mock'))
 
@@ -266,7 +266,7 @@ async def test_family_failure_keeps_budget_reason_other_success_and_no_auto_retr
     assert succeeded.envelope.results[0]['status'] == 'compliant'
     [decision] = _family_outcome_decisions(failed, snapshot, {'LX0609-01-01-01'})
     assert decision.reason_code == error.code
-    assert not _automatic_retryable_failure({'rule_id': decision.rule_id, 'reason_code': error.code})
+    assert safe_failure_projection({'rule_id': decision.rule_id, 'reason_code': error.code})['retryable'] is False
 
 
 def test_candidate_profile_capability_revision_changes_outer_freeze_partition(monkeypatch, tmp_path):

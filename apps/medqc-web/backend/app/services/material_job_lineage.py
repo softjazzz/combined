@@ -64,6 +64,15 @@ def _same_scope(job: Mapping, filters: dict, source: Mapping, source_filters: di
         raise MaterialLineageError("retry_lineage_clinical_source_mismatch")
 
 
+def retry_successor_id(source: Mapping) -> str:
+    """派生、合并和历史签名校验使用同一个确定性后继键。"""
+    raw = source.get("filters_json", source.get("_claim_filters_json"))
+    if not isinstance(raw, str):
+        raise MaterialLineageError("retry_lineage_source_filters_unavailable")
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"medqc:retry:v1:{source['id']}:{digest}"))
+
+
 def resolve_material_job_id(job: Mapping, lookup: Callable[[str], Mapping | None]) -> str:
     """校验完整重试链和原始父子关系；不能由任意 material_job_id 借用其他任务。"""
     seen: set[str] = set()
@@ -96,12 +105,19 @@ def resolve_material_job_id(job: Mapping, lookup: Callable[[str], Mapping | None
             if not isinstance(source_raw, str):
                 raise MaterialLineageError("retry_lineage_source_filters_unavailable")
             digest = hashlib.sha256(source_raw.encode("utf-8")).hexdigest()
-            expected_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"medqc:retry:v1:{source['id']}:{digest}"))
+            expected_id = retry_successor_id(source)
             if (job_id != expected_id or lineage.get("source_filters_sha256") != digest
                     or lineage.get("source_attempt") != (source_filters.get("_lx0609_attempt_id") or "")):
                 raise MaterialLineageError("retry_lineage_identity_mismatch")
-            _same_scope(current, filters, source, source_filters)
             origin = resolve(source)
+            if "scope_job_id" in lineage:
+                # 手动继续部分自动补跑：后继身份仍绑定前一轮，获准材料范围取已验证根任务。
+                if (lineage["scope_job_id"] != origin.root_job_id or lineage.get("trigger") != "manual"
+                        or not filters.get("failed_rule_retry") or not source_filters.get("failed_rule_retry")):
+                    raise MaterialLineageError("retry_lineage_identity_mismatch")
+                source = load(origin.root_job_id)
+                source_filters, _ = _filters(source)
+            _same_scope(current, filters, source, source_filters)
             if (lineage.get("root_job_id") != origin.root_job_id
                     or lineage.get("material_job_id") != origin.material_job_id
                     or type(lineage.get("attempt")) is not int or lineage["attempt"] != origin.attempt + 1):

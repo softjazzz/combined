@@ -12,7 +12,7 @@ from functools import wraps
 import inspect
 import threading
 import time
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, TypeVar
 
 from .capture import _Capture, _CURRENT
 from .contracts import DiagnosticPackageError
@@ -115,7 +115,10 @@ class DiagnosticJobCapture:
         self.finish(deliver=False)
 
 
-def diagnostic_job_lifecycle(worker: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+_Result = TypeVar("_Result")
+
+
+def diagnostic_job_lifecycle(worker: Callable[..., Awaitable[_Result]]) -> Callable[..., Awaitable[_Result]]:
     """覆盖 worker 的所有提前返回、取消和异常出口，不重写其任务调度。"""
     @wraps(worker)
     async def wrapped(job_id: str, *, diagnostic_capture: DiagnosticJobCapture | None = None, **kwargs):
@@ -130,8 +133,9 @@ def diagnostic_job_lifecycle(worker: Callable[..., Awaitable[None]]) -> Callable
                 timer = asyncio.get_running_loop().call_later(
                     max(0, capture._deadline - time.monotonic()), capture.expire,
                 )
-            await worker(job_id, diagnostic_capture=capture, **kwargs)
+            result = await worker(job_id, diagnostic_capture=capture, **kwargs)
             finished = True
+            return result
         finally:
             if timer is not None:
                 timer.cancel()

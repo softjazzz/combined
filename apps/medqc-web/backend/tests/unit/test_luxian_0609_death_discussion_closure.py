@@ -133,3 +133,20 @@ def test_discharge_horizon_without_frozen_date_keeps_previous_behaviour():
     outcome = _outcome((), horizon=DISCHARGE_AT_DEATH)
     assert (outcome.final_state, outcome.reason_code) == ("data_gap", "evaluation_window_not_mature")
     assert "evaluation_time" in outcome.display_facts
+
+
+@pytest.mark.asyncio
+async def test_material_review_preserves_actual_missing_discussion_reason():
+    from app.services.material_review import material_review
+
+    with material_review():
+        snapshot, materials, execution, reduced = await _evaluate_selected((RULE,), {
+            "death_record": (DEATH,), "death_discussion": (), "evaluation_context.horizon": (HORIZON,),
+        })
+        canonical = _canonical_extended_result(
+            rule_id=RULE, snapshot=snapshot, materials=materials, result=execution, reduced=reduced,
+        )
+    assert canonical["status"] == "data_gap"
+    assert canonical["reason_code"] == "source_empty"
+    assert "未见死亡病例讨论记录" in canonical["findings"]
+    assert "未书写" not in canonical["findings"]

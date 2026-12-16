@@ -270,6 +270,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { EditableMedicalRecordDocument } from './types'
+import { COURSE_SUBGROUP_ORDER } from '../utils/medicalDocumentTaxonomy'
 import ReadonlyPdfVersions from './ReadonlyPdfVersions.vue'
 import { groupPdfDocumentVersions } from './pdfDocumentVersions'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
@@ -442,7 +443,7 @@ const documentGroups = computed(() => {
     const subgroupOrder =
       parentKey === 'admission'
         ? ['admission.record', 'admission.first']
-        : ['course.senior', 'course.ordinary', 'course.other']
+        : COURSE_SUBGROUP_ORDER
     const subgroups = subgroupOrder
       .map((key) => parentGroups.get(key))
       .filter((group): group is DirectoryGroup => Boolean(group))

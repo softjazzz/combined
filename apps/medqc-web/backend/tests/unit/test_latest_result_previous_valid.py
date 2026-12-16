@@ -51,7 +51,7 @@ def scene(monkeypatch, tmp_path):
     meta = sa.MetaData()
     jobs = sa.Table("jobs", meta, *[sa.Column(key, sa.Text) for key in (
         "id", "parent_job_id", "created_by", "job_kind", "child_job_ids_json", "status", "filters_json",
-        "created_at", "finished_at", "record_ids_json", "items_json", "summary_json", "failed_records_json")])
+        "created_at", "updated_at", "finished_at", "record_ids_json", "items_json", "summary_json", "failed_records_json")])
     envelopes = workspace._record_result_envelopes_table().to_metadata(meta, schema=None)
     meta.create_all(engine)
     service = object.__new__(workspace.CustomQCWorkspaceService)
@@ -146,6 +146,7 @@ def test_default_view_reports_verified_capture_failure_then_user_opens_previous_
     assert old["result_view"] == "previous_valid" and old["read_only"] is True
     assert old["state"] == "ready" and old["job_id"] == "job-old"
     assert old["record_ref"].startswith("rec_")
+    assert (old["execution_rule_count"], old["executable_result_count"], old["paused_placeholder_count"]) == (1, 1, 0)
     assert old["completed_at"].startswith("2026-10-02")
     assert [item["rule_id"] for item in old["items"]] == [RULE]
     assert not {"patient_id", "visit_id", "institute_id"} & set(old["items"][0])
@@ -322,3 +323,20 @@ def test_history_generation_tie_ignores_round_with_no_valid_result(scene):
     response = scene.client.get(URL, params={**REF, "result_view": "previous_valid", "anchor_job_id": "job-new"})
     assert response.status_code == 200, response.text
     assert response.json()["data"]["job_id"] == "job-a"
+
+
+def test_complete_case_counts_match_latest_route_summary_and_bulk_export(scene):
+    from app.services.medical_records.query_service import _normalize_latest_qc_summary_map
+
+    scene.old_job()
+    scene.prove("job-old")
+    latest = scene.client.get(URL, params=REF)
+    assert latest.status_code == 200
+    summary = scene.service.build_luxian_0609_completed_record_result_summaries(
+        record_refs=[REF], include_latest_partial=True,
+    )
+    pool = _normalize_latest_qc_summary_map(summary)[IDENTITY]
+    bulk = scene.service.build_latest_luxian_0609_record_result_dtos(record_refs=[REF])[IDENTITY]
+    for result in (latest.json()["data"], pool, bulk):
+        assert result["execution_rule_count"] == result["executable_result_count"] == 1
+        assert result["paused_placeholder_count"] == 0

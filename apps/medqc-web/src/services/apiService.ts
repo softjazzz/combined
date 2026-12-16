@@ -199,7 +199,11 @@ class TokenManager {
 // 请求拦截器
 apiClient.interceptors.request.use(
   (config: AxiosRequestConfig) => {
-    const source = clinicalSourceForRequest(config.url, config.method)
+    const source = clinicalSourceForRequest(
+      config.url,
+      config.method,
+      config.params as Record<string, unknown> | undefined,
+    )
     if (source) {
       config.headers = config.headers || {}
       config.headers['X-Clinical-Source'] = source

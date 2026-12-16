@@ -1,7 +1,4 @@
-import {
-  hasActionableCustomerExplanation,
-  normalizeCustomerQcResult,
-} from '@/domain/customer-qc/result-normalizer'
+import { normalizeCustomerQcPresentation } from '@/domain/customer-qc/result-normalizer'
 import type { RawCustomerQcResult } from '@/domain/customer-qc/result-model'
 import { resolveCustomerQcNotExecutedPresentation } from '@/domain/customer-qc/status-policy'
 
@@ -123,8 +120,7 @@ export function buildCustomerQcDisplayModel(
       suggestion: notExecuted.suggestion,
     }
   }
-  const normalized = normalizeCustomerQcResult(safeSource)
-  const isEnhanced = hasActionableCustomerExplanation(safeSource)
+  const { normalized, isEnhanced } = normalizeCustomerQcPresentation(safeSource)
   if (!isEnhanced) {
     return {
       isEnhanced: false,

@@ -622,7 +622,7 @@ export interface SichuanBatchJobResultTrace {
 }
 
 export interface SichuanBatchJob {
-  retry_lineage?: import('@/utils/batchJobRetryIdentity').BatchJobRetryLineage | null
+  retry_lineage?: import('@/types/custom-rule-workspace').BatchJobRetryLineage | null
   acceptance_only_rule_ids?: string[]
   id: string
   read_only?: boolean

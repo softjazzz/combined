@@ -37,7 +37,6 @@ vi.mock('@/services/sichuan-rule-workspace-service', () => ({
   getSichuanWorkspaceBatchJob: getBatchJobMock,
   getSichuanWorkspaceBatchJobDebugSnapshot: getDebugSnapshotMock,
   listSichuanWorkspaceBatchJobs: listBatchJobsMock,
-  retrySichuanWorkspaceBatchJob: vi.fn(),
 }))
 
 import { useSichuanBatchJobs } from '@/views/workstation-v4/semantic-rules/composables/useSichuanBatchJobs'

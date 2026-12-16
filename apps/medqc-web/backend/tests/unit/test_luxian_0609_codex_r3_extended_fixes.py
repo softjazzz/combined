@@ -16,49 +16,92 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime
 import pytest
 
 from app.services.luxian_0609 import native_extended_document_execution as ned
 from app.services.luxian_0609.extended_document import antimicrobial_family as amf
 from app.services.luxian_0609.extended_document import critical_value_family as cvf
+from app.services.luxian_0609.extended_document.critical_value_llm_matching import (
+    build_critical_value_matching_chunks,
+    validate_critical_value_chunk_payload,
+)
 from tests.unit.test_luxian_0609_p0_extended_doc_fixes import _run_rules
 from tests.unit.test_luxian_0609_s3_extended_doc_fixes import (
     _TargetedSpecialApprovalClient,
 )
 
 
+class _CvR3StubClient:
+    def __init__(self, payload: list[dict[str, str]]) -> None:
+        self._payload = payload
+
+    async def generate(self, prompt: str, **kwargs):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps({"results": self._payload}, ensure_ascii=False)
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 25, "completion_tokens": 12, "total_tokens": 37},
+        }
+
+
 # =====================================================================
-# 1a. 危急值紧跟冒号检验值 vs 真实时钟排除
+# 1a. 危急值紧跟冒号检验值与逐字引文硬边界（含 NFKC 空白与时钟隔离）
 # =====================================================================
 
 
 @pytest.mark.parametrize(
-    "item_name,tokens,text,expected",
+    "item_name,result_val,text,quote,expected_count",
     [
-        # Codex Round-3 精确反例：冒号后无空格与有空格均须匹配
-        ("钾离子", ("6.7",), "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", True),
-        ("钾离子", ("6.7",), "血钾： 6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", True),
-        ("钾离子", ("6.7",), "血钾:6.7mmol/L，已予降钾治疗。", True),
-        ("pH", ("7.18",), "血气分析 pH:7.18，予碳酸氢钠纠酸。", True),
-        ("pH", ("7.18",), "血气分析 pH：7.18，予碳酸氢钠纠酸。", True),
-        ("二氧化碳分压", ("71.00", "71"), "血气分析 pCO2:71.00mmHg，调整呼吸机参数。", True),
-        ("氧分压", ("55",), "血气分析 pO2:55mmHg，上调氧流量。", True),
-        ("血小板计数", ("21",), "血常规 血小板：21×10^9/L，预约输注血小板。", True),
-        # 真实时钟严禁误作检验实测值
-        ("血小板计数", ("25",), "于08:25接检验科危急值报告，血小板偏低，已予处理。", False),
-        ("血小板计数", ("20",), "血小板危急值，当时尚未处理；10:20 已予处理。", False),
-        ("血小板计数", ("25",), "记录时间2026-06-01T08:25，血小板危急值已处理。", False),
-        ("血小板计数", ("08", "8"), "于08:25接检验科血小板危急值报告，已予处理。", False),
+        # 紧跟冒号（全角/半角、有/无空格）逐字引文在 Python 校验层均正常放行
+        ("钾离子", "6.7", "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", "血钾：6.7 mmol/L，已予葡萄糖酸钙", 1),
+        ("钾离子", "6.7", "血钾： 6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", "血钾：6.7 mmol/L，已予葡萄糖酸钙", 1),
+        ("钾离子", "6.7", "血钾:6.7mmol/L，已予降钾治疗。", "血钾:6.7mmol/L，已予降钾治疗", 1),
+        ("pH", "7.18", "血气分析 pH:7.18，予碳酸氢钠纠酸。", "pH:7.18，予碳酸氢钠纠酸", 1),
+        ("二氧化碳分压", "71.00", "血气分析 pCO2:71.00mmHg，调整呼吸机参数。", "pCO2:71.00mmHg，调整呼吸机参数", 1),
+        ("氧分压", "55", "血气分析 pO2:55mmHg，上调氧流量。", "pO2:55mmHg，上调氧流量", 1),
+        ("血小板计数", "21", "血常规 血小板：21×10^9/L，预约输注血小板。", "血小板：21×10^9/L，预约输注血小板", 1),
+        # 幻觉引文或伪造实测值未逐字命中原文时，Python 硬边界严格拦截
+        ("血小板计数", "25", "于08:25接检验科危急值报告，血小板偏低，已予处理。", "血小板 25 已予处理", 0),
+        ("血小板计数", "20", "血小板危急值，当时尚未处理；10:20 已予处理。", "血小板 20 已予处理", 0),
     ],
 )
 def test_codex_r3_1a_colon_adjacent_lab_value_matches_while_clock_times_excluded(
-    item_name: str, tokens: tuple[str, ...], text: str, expected: bool
+    item_name: str, result_val: str, text: str, quote: str, expected_count: int
 ) -> None:
-    keywords = cvf._critical_value_item_keywords(item_name)
-    assert (
-        cvf._text_mentions_critical_result_value(text, text.lower(), tokens, keywords)
-        is expected
+    lab_row = {
+        "document_id": "li-1",
+        "test_id": "t-1",
+        "item_name": item_name,
+        "result": result_val,
+        "abnormal_indicator": "PH",
+        "report_time": "2026-06-01 08:00:00",
+    }
+    lab_item = cvf._critical_value_item_from_row(lab_row)
+    chunks = build_critical_value_matching_chunks(
+        unmatched_events=[("test_id:t-1", datetime(2026, 6, 1, 8, 0, 0), [(lab_row, lab_item)])],
+        candidate_docs=[
+            (
+                "daily_course_record",
+                "ref-d1",
+                datetime(2026, 6, 1, 8, 25, 0),
+                "日常病程记录",
+                text,
+                None,
+            )
+        ],
     )
+    assert len(chunks) == 1
+    decisions = validate_critical_value_chunk_payload(
+        chunks[0],
+        {"results": [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": quote}]},
+    )
+    assert len(decisions) == expected_count
 
 
 @pytest.mark.asyncio
@@ -99,7 +142,10 @@ async def test_codex_r3_1a_potassium_colon_without_space_counts_as_one_dispositi
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvR3StubClient(
+        [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": content}]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["customer_display_facts"]["event_results"][0]["outcome"] == "handled"
@@ -160,8 +206,22 @@ async def test_codex_r3_1b_unrelated_treatment_never_satisfies_negated_potassium
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == expected_status
+    client = _CvR3StubClient(
+        [
+            {
+                "event_id": "E1",
+                "status": "matched" if expected_status == "compliant" else "not_found",
+                "doc_id": "D1" if expected_status == "compliant" else "",
+                "evidence_quote": content if expected_status == "compliant" else "",
+            }
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == (
+        ("compliant", "requirement_within_threshold")
+        if expected_status == "compliant" else ("data_gap", "source_empty")
+    )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
 
 
@@ -204,8 +264,21 @@ async def test_codex_r3_1b_multi_event_note_credits_handled_ph_but_rejects_negat
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    client = _CvR3StubClient(
+        [
+            {"event_id": "E1", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+            {
+                "event_id": "E2",
+                "status": "matched",
+                "doc_id": "D1",
+                "evidence_quote": "pH:7.18，已予碳酸氢钠纠酸并动态复查血气。",
+            },
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
+    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == ["unhandled", "timely"]
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]
@@ -262,7 +335,10 @@ async def test_codex_r3_1b_valid_continuation_generic_title_and_icu_ventilation_
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvR3StubClient(
+        [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": content}]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
 

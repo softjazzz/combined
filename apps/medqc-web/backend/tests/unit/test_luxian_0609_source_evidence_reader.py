@@ -974,6 +974,46 @@ def test_unstable_order_returns_true_when_effective_order_coexists_with_unresolv
     )
 
 
+@pytest.mark.parametrize("status", ["新开", "执行", "停止"])
+def test_conflicting_severity_order_cannot_exclude_stability_or_start_round_clock(
+    monkeypatch, status
+):
+    engine = _sqlite_nondrug_order_engine(
+        [{"order_name": "告病重", "order_status": status}], monkeypatch
+    )
+    reader = source_evidence_reader
+    original = reader.bundle_assembly._get_table_columns
+    monkeypatch.setattr(
+        reader.bundle_assembly, "_get_table_columns",
+        lambda *args: [*original(*args), "canceled_datetime"],
+    )
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE inpat_nondrug_order ADD COLUMN canceled_datetime TEXT")
+        conn.exec_driver_sql("UPDATE inpat_nondrug_order SET canceled_datetime='2026-11-22 08:00:00'")
+    identity = dict(institute_id="I", patient_id="P", visit_id="V", source_schema=None)
+    with pytest.raises(reader.SourceEvidenceUnavailable):
+        reader.has_luxian_0609_current_visit_unstable_order(**identity)
+    item, = reader.read_luxian_0609_severity_order_rows(**identity).rows
+    assert item["status_state"] == "unresolved" and not item["lifecycle_state"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE inpat_nondrug_order SET canceled_datetime='   '")
+    assert reader.has_luxian_0609_current_visit_unstable_order(**identity)
+    item, = reader.read_luxian_0609_severity_order_rows(**identity).rows
+    assert item["status_state"] == "effective"
+
+
+def test_severity_order_without_status_is_not_proof_of_effective_order(monkeypatch):
+    _sqlite_nondrug_order_engine([{"order_name": "病危"}], monkeypatch)
+    monkeypatch.setattr(
+        source_evidence_reader.bundle_assembly, "_get_table_columns",
+        lambda *_: ["institute_id", "patient_id", "visit_id", "order_name"],
+    )
+    with pytest.raises(source_evidence_reader.SourceEvidenceUnavailable):
+        source_evidence_reader.has_luxian_0609_current_visit_unstable_order(
+            institute_id="I", patient_id="P", visit_id="V", source_schema=None
+        )
+
+
 def test_unstable_order_without_status_column_still_filters_cancelled_names(
     monkeypatch,
 ) -> None:

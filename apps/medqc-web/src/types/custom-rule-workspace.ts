@@ -298,8 +298,16 @@ export interface CustomRuleBatchFailedRecord extends CustomRuleBatchFailedRecord
   rule_name?: string
 }
 
+/** 历史补跑链只读标识（新任务不再产生补跑链）。 */
+export interface BatchJobRetryLineage {
+  root_job_id: string
+  source_job_id: string
+  attempt: number
+  scope_kind?: string
+}
+
 export interface CustomRuleBatchJob {
-  retry_lineage?: import('@/utils/batchJobRetryIdentity').BatchJobRetryLineage | null
+  retry_lineage?: BatchJobRetryLineage | null
   id: string
   draft_id: string
   draft_ids?: string[]

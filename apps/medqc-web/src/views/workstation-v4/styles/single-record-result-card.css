@@ -151,12 +151,11 @@
 
 .toolbar-count-chip {
   min-width: 0;
-  overflow: hidden;
   color: var(--mq-text-tertiary);
   font-size: var(--mq-font-12);
   line-height: 18px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  text-wrap: balance;
 }
 
 .toolbar-review-progress {

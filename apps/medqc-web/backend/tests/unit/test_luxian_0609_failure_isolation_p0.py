@@ -52,10 +52,6 @@ from app.services.qc_workspace.canonical_result_store import (
     validated_customer_explanation,
 )
 from app.services.qc_workspace.execution_failure import validate_failed_task_items
-from app.services.qc_workspace.failed_rule_retry import (
-    build_failed_rule_auto_retry_plan,
-    build_failed_rule_retry_scope,
-)
 from app.services.luxian_0609_result_schema import CANONICAL_RESULT_DELIVERY_MODE
 
 
@@ -188,34 +184,12 @@ def test_one_bad_rule_does_not_block_the_case_or_the_job(monkeypatch):
 
 
 @pytest.mark.unit
-def test_automatic_retry_selects_only_retryable_failures():
-    failures = [
-        {"rule_id": UNEXPLAINED_RULE, **CASE, "error_phase": "result_status",
-         "reason_code": CUSTOMER_RESULT_CONTRACT_VIOLATION},
-        {"rule_id": "LX0609-07-01-01", **CASE, "error_phase": "result_status",
-         "reason_code": "privacy_guard_blocked"},
-        {"rule_id": "LX0609-01-02-02", **CASE, "error_phase": "result_status",
-         "reason_code": "execution_program_error"},
-        # 格式错误在温度 0 下重跑无效，也不补跑；只有超时等偶发错误进入补跑范围。
-        {"rule_id": "LX0609-08-01-02", **CASE, "error_phase": "result_status",
-         "reason_code": "model_invalid_output"},
-        {"rule_id": "LX0609-08-01-04", **CASE, "error_phase": "result_status",
-         "reason_code": "model_timeout"},
-    ]
-    summary = {"execution_status": "partial_failed"}
+def test_no_business_auto_retry_planner_exists_for_failures():
+    from app.services.qc_workspace import failed_rule_retry
 
-    plan = build_failed_rule_auto_retry_plan(summary=summary, failures=failures)
-    assert plan["should_retry"] is True
-    scope, _ = build_failed_rule_retry_scope(
-        {"status": "failed", "summary": summary, "failed_records": failures, "filters": {}},
-        automatic_only=True,
-    )
-    assert scope["rule_ids"] == ["LX0609-08-01-04"]
-
-    deterministic_only = failures[:4]
-    assert build_failed_rule_auto_retry_plan(
-        summary=summary, failures=deterministic_only,
-    )["should_retry"] is False
+    # 无业务补跑架构：不再存在自动补跑计划与范围构造器，失败项保留在单次任务失败清单中。
+    assert not hasattr(failed_rule_retry, "build_failed_rule_auto_retry_plan")
+    assert not hasattr(failed_rule_retry, "build_failed_rule_retry_scope")
 
 
 @pytest.mark.unit

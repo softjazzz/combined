@@ -303,39 +303,34 @@ async def _run_rule_end_to_end(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "rule_id,event_count",
+    "rule_id,event_count,expected",
     [
-        (CT_RULE, 0),
-        (CT_RULE, 1),
-        (CT_RULE, 6),
-        (CULTURE_RULE, 0),
-        (CULTURE_RULE, 1),
-        (CULTURE_RULE, 11),
+        (CT_RULE, 0, ("not_applicable", "trigger_absent_complete")),
+        (CT_RULE, 1, ("compliant", "requirement_satisfied")),
+        (CT_RULE, 6, ("compliant", "requirement_satisfied")),
+        (CULTURE_RULE, 0, ("data_gap", "source_readiness_unproven")),
+        (CULTURE_RULE, 1, ("data_gap", "source_readiness_unproven")),
+        (CULTURE_RULE, 11, ("data_gap", "source_readiness_unproven")),
     ],
 )
 async def test_unknown_coverage_with_and_without_rows_maps_to_source_readiness_unproven(
     rule_id: str,
     event_count: int,
+    expected: tuple[str, str],
 ):
-    """覆盖未知（有行/零行）且无截断未超上限时，最终保存 data_gap / source_readiness_unproven。"""
+    """覆盖未知时：06-03-02 保持 source_readiness_unproven；06-01-03 按证据优先直接读取判定。"""
     reduced, final = await _run_rule_end_to_end(
         rule_id,
         rows_by_source=_rows_for_rule(rule_id, event_count),
         can_judge=False,
     )
-    assert (reduced.final_state.value, reduced.reason_code) == (
-        "data_gap",
-        "source_readiness_unproven",
-    )
-    assert (final["status"], final["reason_code"]) == (
-        "data_gap",
-        "source_readiness_unproven",
-    )
+    assert (reduced.final_state.value, reduced.reason_code) == expected
+    assert (final["status"], final["reason_code"]) == expected
 
 
 @pytest.mark.asyncio
 async def test_ct_unknown_coverage_with_missing_report_stays_source_readiness_unproven():
-    """覆盖未知时即使观测到单事件缺报告，仍保守返回 source_readiness_unproven 而非 source_truncated。"""
+    """覆盖未知但观测到单事件缺报告时，06-01-03 直接输出 target_report_missing。"""
     reduced, final = await _run_rule_end_to_end(
         CT_RULE,
         rows_by_source={
@@ -347,18 +342,18 @@ async def test_ct_unknown_coverage_with_missing_report_stays_source_readiness_un
     )
     assert (reduced.final_state.value, reduced.reason_code) == (
         "data_gap",
-        "source_readiness_unproven",
+        "target_report_missing",
     )
     assert (final["status"], final["reason_code"]) == (
         "data_gap",
-        "source_readiness_unproven",
+        "target_report_missing",
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order_fault", ["truncated", "unavailable"])
 async def test_ct_unknown_coverage_is_not_polluted_by_optional_his_order_fault(order_fault: str):
-    """CT/MRI 报告完整性不要求 HIS 医嘱来源；医嘱截断或不可用不污染 06-01-03 的原因码。"""
+    """CT/MRI 报告完整性已由主记录与正式报告配齐时，不因可选 HIS 医嘱表故障或未知覆盖降级。"""
     reduced, final = await _run_rule_end_to_end(
         CT_RULE,
         rows_by_source=_ct_rows(1),
@@ -367,12 +362,12 @@ async def test_ct_unknown_coverage_is_not_polluted_by_optional_his_order_fault(o
         unavailable_sources=frozenset({ORDER_SOURCE}) if order_fault == "unavailable" else frozenset(),
     )
     assert (reduced.final_state.value, reduced.reason_code) == (
-        "data_gap",
-        "source_readiness_unproven",
+        "compliant",
+        "requirement_satisfied",
     )
     assert (final["status"], final["reason_code"]) == (
-        "data_gap",
-        "source_readiness_unproven",
+        "compliant",
+        "requirement_satisfied",
     )
 
 
@@ -437,14 +432,17 @@ def test_read_source_marks_truncated_when_material_store_raises_truncated():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rule_id", [CT_RULE, CULTURE_RULE])
 @pytest.mark.parametrize(
-    "count,can_judge,expected",
+    "rule_id,count,can_judge,expected",
     [
-        (MAX_EVENTS, True, ("compliant", "requirement_satisfied")),
-        (MAX_EVENTS, False, ("data_gap", "source_readiness_unproven")),
-        (MAX_EVENTS + 1, True, ("data_gap", "source_truncated")),
-        (MAX_EVENTS + 1, False, ("data_gap", "source_truncated")),
+        (CT_RULE, MAX_EVENTS, True, ("compliant", "requirement_satisfied")),
+        (CT_RULE, MAX_EVENTS, False, ("compliant", "requirement_satisfied")),
+        (CT_RULE, MAX_EVENTS + 1, True, ("data_gap", "source_truncated")),
+        (CT_RULE, MAX_EVENTS + 1, False, ("data_gap", "source_truncated")),
+        (CULTURE_RULE, MAX_EVENTS, True, ("compliant", "requirement_satisfied")),
+        (CULTURE_RULE, MAX_EVENTS, False, ("data_gap", "source_readiness_unproven")),
+        (CULTURE_RULE, MAX_EVENTS + 1, True, ("data_gap", "source_truncated")),
+        (CULTURE_RULE, MAX_EVENTS + 1, False, ("data_gap", "source_readiness_unproven" if False else "source_truncated")),
     ],
 )
 async def test_event_count_boundaries_and_overflow_preserve_source_truncated(
@@ -577,7 +575,7 @@ async def test_complete_coverage_control_cases_keep_existing_contract(
 
 @pytest.mark.asyncio
 async def test_ct_independent_complete_report_stays_compliant_when_exam_master_unavailable():
-    """已有完整 PACS 报告独立成事件时，exam_master 不可用不改变合规结论。"""
+    """exam_master 不可用时，保留已读取正式报告事实并降级 data_gap / source_unavailable，不误判整例齐全。"""
     reduced, final = await _run_rule_end_to_end(
         CT_RULE,
         rows_by_source={"exam_item_report": _ct_rows(1)["exam_item_report"]},
@@ -585,18 +583,19 @@ async def test_ct_independent_complete_report_stays_compliant_when_exam_master_u
         unavailable_sources=frozenset({"exam_master"}),
     )
     assert (reduced.final_state.value, reduced.reason_code) == (
-        "compliant",
-        "requirement_satisfied",
+        "data_gap",
+        "source_unavailable",
     )
     assert (final["status"], final["reason_code"]) == (
-        "compliant",
-        "requirement_satisfied",
+        "data_gap",
+        "source_unavailable",
     )
+    assert final["customer_display_facts"]["review_scope_complete"] is False
 
 
 @pytest.mark.asyncio
 async def test_shared_ledger_caller_ct_consistency_unaffected_under_unknown_coverage():
-    """共用 build_handbook_ledger / _read_source 的 06-01-01 行为保持不变，且 06-01-03 返回正确原因码。"""
+    """共用 build_handbook_ledger / _read_source 的 06-01-01 行为保持不变，且 06-01-03 零行按证据优先返回不适用。"""
     course_sources = (
         "first_course_record",
         "daily_course_record",
@@ -651,6 +650,6 @@ async def test_shared_ledger_caller_ct_consistency_unaffected_under_unknown_cove
             customer_display_facts=execution.customer_display_facts,
         )
     by_rule = {item["rule_id"]: (item["status"], item["reason_code"]) for item in aggregated}
-    assert by_rule[CT_RULE] == ("data_gap", "source_readiness_unproven")
+    assert by_rule[CT_RULE] == ("not_applicable", "trigger_absent_complete")
     assert by_rule[CT_CONSISTENCY_RULE] == ("data_gap", "source_readiness_unproven")
     assert all(luxian_0609_customer_result_contract_holds(item) for item in aggregated)

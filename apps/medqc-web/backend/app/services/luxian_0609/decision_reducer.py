@@ -7,10 +7,8 @@ from enum import Enum
 
 from .decision_model import (
     ALLOWED_REASON_CODES_BY_FINAL_STATE,
-    ApplicabilityState,
+    FINAL_STATE_BY_DIMENSIONS,
     CriterionResult,
-    EvidenceState,
-    QcDirection,
     RuleDecision,
 )
 
@@ -25,6 +23,20 @@ class CustomerFinalState(str, Enum):
     DATA_GAP = "data_gap"
     TECHNICAL_ERROR = "technical_error"
     EVALUATION_UNKNOWN = "evaluation_unknown"
+
+    @property
+    def customer_status(self) -> str:
+        """只有无法判定需要转换成对外状态名。"""
+        return "uncertain" if self is CustomerFinalState.EVALUATION_UNKNOWN else self.value
+
+
+def compliance_flag(status: str) -> bool | None:
+    """保存结果的三值兼容字段。仅确定合规或违规具有布尔值。"""
+    if status == "compliant":
+        return True
+    if status == "non_compliant":
+        return False
+    return None
 
 
 @dataclass(frozen=True, init=False)
@@ -101,25 +113,7 @@ def reduce_luxian_0609_rule_decision(
     if not isinstance(decision, RuleDecision):
         raise TypeError("decision must be RuleDecision")
 
-    if (
-        decision.applicability is ApplicabilityState.ERROR
-        or decision.evidence_state is EvidenceState.TECHNICAL_ERROR
-    ):
-        final_state = CustomerFinalState.TECHNICAL_ERROR
-    elif decision.applicability is ApplicabilityState.NOT_APPLICABLE:
-        final_state = CustomerFinalState.NOT_APPLICABLE
-    elif decision.evidence_state is EvidenceState.DATA_GAP:
-        final_state = CustomerFinalState.DATA_GAP
-    elif decision.evidence_state is EvidenceState.CONFLICT:
-        final_state = CustomerFinalState.EVALUATION_UNKNOWN
-    elif decision.applicability is ApplicabilityState.UNKNOWN:
-        final_state = CustomerFinalState.EVALUATION_UNKNOWN
-    elif decision.qc_direction is QcDirection.UNKNOWN:
-        final_state = CustomerFinalState.EVALUATION_UNKNOWN
-    elif decision.qc_direction is QcDirection.DEFECT:
-        final_state = CustomerFinalState.NON_COMPLIANT
-    else:
-        final_state = CustomerFinalState.COMPLIANT
+    final_state = CustomerFinalState(FINAL_STATE_BY_DIMENSIONS[decision.dimensions])
 
     if decision.reason_code not in ALLOWED_REASON_CODES_BY_FINAL_STATE[
         final_state.value

@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+    response_text as _response_text,
+)
+from app.services.material_review import material_review_active, reviewing_material, sample_course_candidates_read
+
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
 from .exam_token_budget import active as token_split_active, exam_recovery_executor
@@ -77,13 +86,20 @@ from .exam_lab_window import (
     _evaluation_window_gap_reason,
     resolve_evaluation_window_state,
 )
-from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_order_linkage import resolve_exam_master_order_ids, sample_exam_groups
+from .exam_report_identity import IMAGING_PATTERN, is_imaging_supply
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .handbook_exam_lab import (
     REPORT_RULES as HANDBOOK_REPORT_RULES,
     build_handbook_ledger,
     evaluate_report_completeness,
     evaluation_horizon,
+)
+from .culture_order_linkage import (
+    apply_culture_linkage_result,
+    build_culture_linkage_plan,
+    build_culture_linkage_prompt,
+    culture_linkage_response_format,
 )
 from .ct_order_course_consistency import (
     RULE_ID as CT_CONSISTENCY_RULE,
@@ -100,13 +116,14 @@ from .native_execution import build_luxian_0609_native_result
 from .routine_lab_presence import (
     OPTIONAL_ORDER_SOURCES as ROUTINE_OPTIONAL_ORDER_SOURCES,
     ROUTINE_RULES, SOURCE_KEYS as ROUTINE_SOURCES, RoutineLabOutcome,
+    build_routine_transcription_plan, build_routine_transcription_prompt,
     evaluate_routine_lab_presence, routine_lab_decision,
+    routine_transcription_response_format,
 )
 from .structured_output import structured_output_kwargs
 from .source_evidence_reader import (
     CURRENT_VISIT_DISCHARGE_HORIZON_SOURCE_KEY,
     EVALUATION_HORIZON_SOURCE_KEY,
-    authoritative_document_time_value,
 )
 
 
@@ -175,7 +192,9 @@ _COURSE_SOURCE_KEYS = (
     "daily_course_record",
     "senior_course_record",
     "rescue_record",
+    "transfer_in_record",
 )
+_OPTIONAL_WHEN_UNOBSERVED_COURSE_KEYS = frozenset({"transfer_in_record"})
 _ORDER_SOURCE_KEY = "inpat_nondrug_order.exam_lab_order"
 _MAX_ROWS_PER_SOURCE = 6
 _MAX_ROW_CHARS = 1200
@@ -184,7 +203,6 @@ _EXAM_FACT_TYPE = "current_visit_ct_mri_exam"
 _CULTURE_FACT_TYPE = "current_visit_culture_or_ast"
 _PRESENT_FACT_STATES = frozenset({"present", "performed", "available", "positive"})
 _ABSENT_FACT_STATES = frozenset({"explicit_negative", "absent", "not_present"})
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _STRONG_SEMANTIC_PATTERNS = {
     "LX0609-06-01-04": re.compile(
         r"(?:CT|MRI|计算机断层|磁共振|影像(?:报告|提示)?).{0,30}"
@@ -277,23 +295,7 @@ _CULTURE_CONTROLLED_FIELDS = (
     "item_name",
     "lab_item_name",
 )
-_EXAM_TRIGGER_PATTERN = re.compile(
-    r"(?:^|[^A-Z])(?:CT|MRI)(?:$|[^A-Z])|计算机断层|磁共振",
-    flags=re.IGNORECASE,
-)
 _CULTURE_TRIGGER_PATTERN = re.compile(r"(?:细菌|真菌|血|痰|尿|分泌物)?培养|药敏")
-_EXAM_ORDER_NAME_PATTERN = re.compile(
-    r"(?:^|[^A-Z])CT(?:$|[^A-Z])|(?:^|[^A-Z])MRI(?:$|[^A-Z])|磁共振|核磁",
-    flags=re.IGNORECASE,
-)
-# 仅排除名称本身就是胶片/影像耗材的医嘱。带有“(含胶片)”的真实 CT/MRI
-# 检查不会匹配，因为检查主体不符合此处的整串匹配条件。
-_EXAM_FILM_SUPPLY_ORDER_PATTERN = re.compile(
-    r"^(?:(?:CT|DR)\s*(?:[/／]\s*(?:介入|放射)\s*)?)?"
-    r"(?:(?:医用\s*)?干式\s*胶片(?:\s*\d+\s*[*×xX]\s*\d+\s*(?:in|英寸|cm)?)?"
-    r"|胶片\s*\d+\s*[*×xX]\s*\d+\s*(?:in|英寸|cm)?)$",
-    flags=re.IGNORECASE,
-)
 _CANCELLED_ORDER_PATTERN = re.compile(r"撤销|作废|取消")
 _RESULT_COURSE_PATTERN = re.compile(
     r"提示|显示|结果|结合|诊断意见|未见|发现|阳性|阴性|无生长|检出|分离|"
@@ -318,7 +320,7 @@ def _is_exam_master_target(row: Mapping[str, Any]) -> bool:
     )
     if any(_clean(row.get(field)) for field in identity_fields):
         return any(
-            _EXAM_TRIGGER_PATTERN.search(_clean(row.get(field)))
+            IMAGING_PATTERN.search(_clean(row.get(field)))
             for field in identity_fields
         )
     # 身份字段完全缺失时，才允许结果/结论或正文作为保守兜底信号。
@@ -328,7 +330,7 @@ def _is_exam_master_target(row: Mapping[str, Any]) -> bool:
         if field != "record_content"
     ) + ("record_content",)
     return any(
-        _EXAM_TRIGGER_PATTERN.search(_clean(row.get(field)))
+        IMAGING_PATTERN.search(_clean(row.get(field)))
         for field in fallback_fields
     )
 
@@ -389,21 +391,10 @@ class _TypedSource:
     state: str
     rows: tuple[Mapping[str, Any], ...] = ()
     source_key: str = ""
-    permits_absence: bool = True
 
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(evidence_payload: Mapping[str, Any] | None) -> Sequence[Any] | None:
@@ -436,7 +427,7 @@ def _row_text(row: Mapping[str, Any]) -> str:
 def _is_pure_exam_film_supply_order(row: Mapping[str, Any]) -> bool:
     """识别名称明确为胶片耗材的医嘱，不过滤真实影像检查。"""
 
-    return bool(_EXAM_FILM_SUPPLY_ORDER_PATTERN.fullmatch(_clean(row.get("order_name"))))
+    return is_imaging_supply(_clean(row.get("order_name")))
 
 
 def _source_rows(
@@ -508,7 +499,7 @@ def _typed_source(
     except EvidenceMaterialUnavailable:
         return _TypedSource("error", source_key=source_key)
     selected = tuple(row for row in rows if isinstance(row, Mapping))
-    return _TypedSource("present" if selected else "empty", selected, source_key, materials.permits_absence(source_key))
+    return _TypedSource("present" if selected else "empty", selected, source_key)
 
 
 def _snapshot_fact_state(
@@ -541,7 +532,7 @@ def _controlled_trigger_from_rows(
     sources: Sequence[_TypedSource],
 ) -> bool:
     fields = _EXAM_CONTROLLED_FIELDS if fact_kind == "exam" else _CULTURE_CONTROLLED_FIELDS
-    pattern = _EXAM_TRIGGER_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
+    pattern = IMAGING_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
     for source in sources:
         for row in source.rows:
             if _CANCELLED_ORDER_PATTERN.search(_clean(row.get("order_status"))):
@@ -570,6 +561,34 @@ def _controlled_trigger_from_rows(
     return False
 
 
+def _required_material_keys(
+    fact_kind: str, loaded: Mapping[str, _TypedSource],
+) -> tuple[str, ...]:
+    """按本条规则已取得的来源确定必需材料，触发与正文提取使用同一口径。"""
+    optional: set[str] = set()
+    if fact_kind == "exam":
+        if any(loaded[k].state == "present" for k in _TYPED_TRIGGER_SOURCES["exam"] if k in loaded):
+            optional.add(_ORDER_SOURCE_KEY)
+        report = loaded.get("exam_item_report")
+        if report and report.state == "present" and _controlled_trigger_from_rows(
+            fact_kind="exam", sources=(report,),
+        ):
+            optional.add("exam_master")
+    # 转入记录在生产快照中由 source_registry 统一读取；旧合成测试夹具未提供该来源时不强制报缺，
+    # 但只要快照中已观察到该来源，error/truncated/unavailable 仍严格 fail-closed。
+    for key in _OPTIONAL_WHEN_UNOBSERVED_COURSE_KEYS:
+        if key in loaded and loaded[key].state == "missing":
+            optional.add(key)
+    # 已有病程可以独立提供正向证据。缺少另一类病程不能据此指控漏写。
+    if material_review_active() and any(
+        loaded[k].state == "present" for k in _COURSE_SOURCE_KEYS if k in loaded
+    ):
+        optional.update(
+            k for k in _COURSE_SOURCE_KEYS if k in loaded and loaded[k].state in {"missing", "unavailable"}
+        )
+    return tuple(k for k in loaded if k not in optional)
+
+
 def _typed_trigger_state(
     *,
     fact_kind: str,
@@ -587,20 +606,7 @@ def _typed_trigger_state(
         )
         for source_key in source_keys
     }
-    # 检查报告可独立触发影像核查，HIS 医嘱的读取故障不污染 PACS 证据。
-    independent_exam_present = fact_kind == "exam" and any(
-        loaded[key].state == "present"
-        for key in _TYPED_TRIGGER_SOURCES["exam"] if key in loaded
-    )
-    required_sources = tuple(
-        source for key, source in loaded.items()
-        if not (independent_exam_present and key == _ORDER_SOURCE_KEY)
-        and not (fact_kind == "exam" and key == "exam_master"
-                 and "exam_item_report" in loaded
-                 and loaded["exam_item_report"].state == "present"
-                 and _controlled_trigger_from_rows(
-                     fact_kind="exam", sources=(loaded["exam_item_report"],)))
-    )
+    required_sources = tuple(loaded[k] for k in _required_material_keys(fact_kind, loaded))
     if any(source.state == "error" for source in required_sources):
         return "error", loaded
     if any(
@@ -631,6 +637,8 @@ def _typed_trigger_state(
     # 否定事实只有在本次规则所需来源均完整时才可证明“不适用”。来源缺失、
     # 截断或未接入的优先级高于历史/投影中的 negated fact，避免缺资料被折叠
     # 为“未发生 CT/MRI 或培养事件”。
+    if material_review_active() and all(source.state == "empty" for source in loaded.values()):
+        return "empty", loaded
     if fact_state == "absent":
         return "absent", loaded
     if all(source.state == "empty" for source in loaded.values()):
@@ -659,7 +667,11 @@ def _culture_absence_gap(
     )
     if any(source.state == "error" for source in sources):
         return "source_query_error", ()
-    if any(source.state in {"missing", "unavailable", "truncated"} for source in sources):
+    if any(
+        source.state in {"unavailable", "truncated"}
+        or (source.state == "missing" and source.source_key not in _OPTIONAL_WHEN_UNOBSERVED_COURSE_KEYS)
+        for source in sources
+    ):
         return "culture_source_unavailable", ()
     mention_refs = tuple(
         ref
@@ -677,7 +689,7 @@ def _culture_absence_gap(
 
 
 def _target_order_pattern(fact_kind: str) -> re.Pattern[str]:
-    return _EXAM_ORDER_NAME_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
+    return IMAGING_PATTERN if fact_kind == "exam" else _CULTURE_TRIGGER_PATTERN
 
 
 def _effective_target_orders(
@@ -703,6 +715,68 @@ def _effective_target_orders(
         )
         and pattern.search(_clean(row.get("order_name")))
     )
+
+
+_NONFINAL_EXAM_REPORT_STATUS = re.compile(r"草稿|暂存|未发布|待发布|待报|撤回|作废|撤销|取消")
+_AFFIRMATIVE_EXAM_NA_RULES = frozenset({
+    "LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05",
+})
+_AFFIRMATIVE_EXAM_NA_REASONS = frozenset({
+    "admission_window_exempt", "evaluation_window_not_mature", "exam_lab_text_fact_absent",
+})
+
+
+def _is_formal_exam_report_row(row: Mapping[str, Any]) -> bool:
+    for field in ("report_status", "exam_result_status", "document_status", "status"):
+        if _NONFINAL_EXAM_REPORT_STATUS.search(_clean(row.get(field))):
+            return False
+    return any(
+        _clean(row.get(field))
+        for field in ("description", "impression", "exam_findings", "exam_conclusion", "record_content", "result")
+    )
+
+
+def _has_unmatched_effective_exam_orders(
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> bool:
+    """检查是否存在未关联到任何已观察正式报告的有效 CT/MRI 医嘱。
+
+    有已豁免/阴性报告但同时存在缺报告的目标医嘱时，不得把规则折叠为正向不适用。
+    """
+    orders = _effective_target_orders(rows_by_source, fact_kind="exam")
+    if not orders:
+        return False
+    order_ids = tuple(_clean(row.get("order_id")) for _, row in orders)
+    if any(not oid for oid in order_ids):
+        return True
+    known_ids = tuple(dict.fromkeys(order_ids))
+    formal_reports = tuple(
+        row for row in rows_by_source.get("exam_item_report", ())
+        if isinstance(row, Mapping) and _is_formal_exam_report_row(row)
+    )
+    formal_exam_ids = {
+        eid for row in formal_reports if (eid := _clean(row.get("exam_id")))
+    }
+    covered: set[str] = set()
+    for row in formal_reports:
+        oid = _clean(row.get("order_id"))
+        if oid in known_ids:
+            covered.add(oid)
+    masters = tuple(
+        row for row in rows_by_source.get("exam_master", ())
+        if isinstance(row, Mapping)
+    )
+    grouped = sample_exam_groups(masters, known_ids)
+    for row in masters:
+        eid = _clean(row.get("exam_id"))
+        if not eid or eid not in formal_exam_ids:
+            continue
+        key = (eid, _clean(row.get("order_id")))
+        linked = grouped.get(key) or resolve_exam_master_order_ids(
+            row, known_order_ids=known_ids,
+        )
+        covered.update(linked)
+    return any(oid not in covered for oid in known_ids)
 
 
 def _culture_orders_lack_report_material(
@@ -787,13 +861,13 @@ def _order_exam_structure_outcome(
         for row in rows_by_source.get(_ORDER_SOURCE_KEY, ())
         if isinstance(row, Mapping)
         and not _is_pure_exam_film_supply_order(row)
-        and _EXAM_ORDER_NAME_PATTERN.search(_clean(row.get("order_name")))
+        and IMAGING_PATTERN.search(_clean(row.get("order_name")))
     )
     course_rows = tuple(
         row
         for source_key in _COURSE_SOURCE_KEYS
         for row in rows_by_source.get(source_key, ())
-        if isinstance(row, Mapping) and _EXAM_ORDER_NAME_PATTERN.search(_row_text(row))
+        if isinstance(row, Mapping) and IMAGING_PATTERN.search(_row_text(row))
     )
     exam_rows = tuple(
         row
@@ -853,6 +927,8 @@ def _order_exam_structure_outcome(
         # 当成检查未实施。这里不推定它就是CT/MRI，也不让模型猜测事件。
         return _ExamLabOutcome("LX0609-06-01-02", "data_gap", "required_field_missing")
     if orders and not exam_rows and not report_rows:
+        if material_review_active():
+            return _ExamLabOutcome("LX0609-06-01-02", "data_gap", "target_report_missing")
         # 医嘱只表示计划。检查主表和正式报告均为空时尚未形成实际检查事件，
         # 不应因“医嘱无主表”提前产生资料缺口。
         return None
@@ -963,44 +1039,6 @@ def _order_contract_display_facts(
     if outcome.reason_code == "association_failed":
         facts.update(_order_exam_association_summary(rows_by_source))
     return facts
-
-
-def _typed_context(
-    *,
-    fact_kind: str,
-    snapshot: Luxian0609EvidenceSnapshot,
-    materials: Luxian0609EvidenceMaterialStore,
-) -> tuple[str, str]:
-    source_keys = (*_TYPED_TRIGGER_SOURCES[fact_kind], *_COURSE_SOURCE_KEYS)
-    parts: list[str] = []
-    for source_key in source_keys:
-        material = _typed_source(
-            source_key=source_key,
-            snapshot=snapshot,
-            materials=materials,
-        )
-        if material.state == "error":
-            return "", "error"
-        if material.state in {"unavailable", "truncated", "missing"}:
-            return "", "unavailable"
-        for index, row in enumerate(material.rows[:_MAX_ROWS_PER_SOURCE], start=1):
-            if source_key in _TYPED_TRIGGER_SOURCES[fact_kind]:
-                fields = (
-                    _EXAM_CONTROLLED_FIELDS
-                    if fact_kind == "exam"
-                    else _CULTURE_CONTROLLED_FIELDS
-                )
-                # 报告结果与时间只在受控键白名单内进入裁剪上下文。
-                fields = (*fields, "report_time", "report_datetime", "result", "conclusion", "impression")
-                text = _clean(" ".join(_clean(row.get(key)) for key in fields if _clean(row.get(key))))
-            else:
-                text = _row_text(row)
-                record_time = _clean(authoritative_document_time_value(row))
-                if record_time:
-                    text = f"记录时间={record_time} {text}".strip()
-            if text:
-                parts.append(f"[{source_key}-{index}] {text[:_MAX_ROW_CHARS]}")
-    return "\n".join(parts)[:_MAX_CONTEXT_CHARS], "present"
 
 
 def _decision_from_outcome(
@@ -1230,48 +1268,6 @@ def _context(documents: Mapping[str, Any], *, fact_kind: str) -> str:
     return "\n".join(parts)[:_MAX_CONTEXT_CHARS]
 
 
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = str(wrapper.get("custom_prompt") or "")
-    custom_prompt = _MAPPING_LINE_PATTERN.sub("", custom_prompt)
-    custom_prompt = custom_prompt.replace(
-        "{defect_level}", str(wrapper.get("defect_level") or "")
-    ).replace("{medical_text}", context)
-    return custom_prompt.strip()
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
-
-
 def _supports_strict_json_schema(llm_client: ExamLabLLMClient) -> bool:
     capability = getattr(llm_client, "supports_strict_json_schema", None)
     if not callable(capability):
@@ -1457,6 +1453,8 @@ def _incomplete_course_reason(rule_id: str, projection: ExamLabTextProjection) -
         return "course_projection_incomplete"
     if projection.course_time_incomplete:
         return "document_completion_time_missing"
+    if material_review_active():
+        return "candidate_scope_incomplete" if projection.course_texts else "source_empty"
     return "source_readiness_unproven"
 
 
@@ -1598,6 +1596,8 @@ def _single_text_fact_outcome(
             failed_semantic_reasons[fact.event_position],
             refs,
         )
+    if event and rule_id != "LX0609-06-01-02" and "report_not_final" in event.conflict_roles:
+        return _ExamLabOutcome(rule_id, "data_gap", "target_report_missing", refs)
     if (
         rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"}
         and event is not None
@@ -1974,13 +1974,13 @@ def _resolve_lx010_extraction_failure(
             facts=all_facts,
             projection=projection,
             failed_semantic_reasons=failed_reasons,
+            decided=det_outcomes,
         )
         display_facts = _display_facts_for_text_outcome(
             rule_id=rule_id,
             facts=all_facts,
             projection=projection,
             outcome=outcome,
-            failed_semantic_reasons=failed_reasons,
         )
         return outcome, display_facts
 
@@ -2018,84 +2018,343 @@ def _resolve_lx010_extraction_failure(
     return _ExamLabOutcome(rule_id, "technical_error", failure_reason), None
 
 
+@dataclass(frozen=True)
+class _TextVerdict(_ExamLabOutcome):
+    """同一事件只判一次。保存事件与结论的配对，供汇总和展示共享。"""
+
+    events: tuple[tuple[ExamLabEventFact, _ExamLabOutcome], ...] = ()
+
+
+def _reconcile_culture_record_facts(
+    *,
+    facts: Sequence[ExamLabEventFact],
+    projection: ExamLabTextProjection,
+) -> tuple[ExamLabEventFact, ...]:
+    """对 06-03-03 做同批次同结果多瓶培养复用与严格逐字窗口核对。
+
+    - 同批次（精确相同 report_time、相同标本/项目身份集合与相同结果文本集合）的
+      多瓶培养报告，若兄弟瓶已有经 Python 校验在 24h 内的病程记录，不因模型仅给
+      其中一瓶标 present 而把另一瓶误落入时间冲突/未记录；
+    - 对标 absent 的单次培养事件，若事件允许窗口内已有基于记录时间严格在 24h 内
+      的病程同时载明精确报告日期（YYYY-MM-DD）、本事件标本/项目身份与完整逐字结果，
+      直接以该病程确认已记录，避免更早 3 分钟补交查房的时间冲突遮蔽 24h 内有效记录。
+    """
+
+    culture_facts = [item for item in facts if item.rule_id == "LX0609-06-03-03"]
+    if not culture_facts:
+        return tuple(facts)
+
+    def _signature(event: Any) -> tuple[datetime, frozenset[str], frozenset[str]] | None:
+        if (
+            event is None
+            or not event.target_confirmed
+            or event.report_time is None
+            or "report_time" in event.conflict_roles
+            or not event.identity_text
+            or not event.result_texts
+        ):
+            return None
+        return (
+            event.report_time,
+            frozenset(event.identity_text.split()),
+            frozenset(event.result_texts),
+        )
+
+    def _in_window_refs(fact: ExamLabEventFact, event: Any) -> tuple[str, ...]:
+        if fact.applicability != "applicable" or fact.semantic_state != "present" or not fact.course_doc_refs:
+            return ()
+        responses = assess_fact_responses(
+            projection=projection,
+            event=event,
+            refs=fact.course_doc_refs,
+            carries_result=event_result_carried_by_course,
+        )
+        return tuple(item.ref for item in responses if item.kind == "in_window")
+
+    sibling_in_window_by_sig: dict[tuple[datetime, frozenset[str], frozenset[str]], list[str]] = {}
+    for fact in culture_facts:
+        event = event_for_fact(projection, fact)
+        sig = _signature(event)
+        if sig is None:
+            continue
+        in_window = _in_window_refs(fact, event)
+        if in_window:
+            bucket = sibling_in_window_by_sig.setdefault(sig, [])
+            for ref in in_window:
+                if ref not in bucket:
+                    bucket.append(ref)
+
+    course_texts = projection.course_texts or {}
+    updated: list[ExamLabEventFact] = []
+    for fact in facts:
+        if fact.rule_id != "LX0609-06-03-03" or fact.applicability != "applicable":
+            updated.append(fact)
+            continue
+        event = event_for_fact(projection, fact)
+        if (
+            event is None
+            or not event.target_confirmed
+            or event.report_time is None
+            or "report_time" in event.conflict_roles
+            or not event.result_texts
+        ):
+            updated.append(fact)
+            continue
+        if _in_window_refs(fact, event):
+            updated.append(fact)
+            continue
+
+        allowed_refs = _course_refs_for_rule_event(
+            projection, rule_id="LX0609-06-03-03", event_position=fact.event_position
+        )
+        allowed_set = set(allowed_refs)
+        recovered_refs: list[str] = []
+
+        # 1. 同批次完全一致培养的兄弟事件已确认 24h 内有效记录
+        sig = _signature(event)
+        if sig is not None and sig in sibling_in_window_by_sig:
+            for ref in sibling_in_window_by_sig[sig]:
+                if ref not in allowed_set:
+                    continue
+                resp = assess_course_response(
+                    ref=ref,
+                    projection=projection,
+                    report_time=event.report_time,
+                    result_texts=event.result_texts,
+                    course_text=course_texts.get(ref, ""),
+                    carries_result=lambda text, ev=event: event_result_carried_by_course(ev, text),
+                )
+                if resp.kind == "in_window":
+                    recovered_refs.append(ref)
+
+        # 2. 严格逐字窗口核对：记录时间在 24h 内 + 精确报告日期 + 标本/项目身份 + 完整逐字结果
+        if not recovered_refs and fact.semantic_state == "absent":
+            report_day = event.report_time.strftime("%Y-%m-%d")
+            for ref in allowed_refs:
+                text = course_texts.get(ref, "")
+                if not text or report_day not in text:
+                    continue
+                if not course_restates_event_result(event.result_texts, text):
+                    continue
+                if not _event_identity_mentions_course(event, text):
+                    continue
+                resp = assess_course_response(
+                    ref=ref,
+                    projection=projection,
+                    report_time=event.report_time,
+                    result_texts=event.result_texts,
+                    course_text=text,
+                )
+                if resp.kind == "in_window" and resp.basis == "record":
+                    recovered_refs.append(ref)
+                    break
+
+        if recovered_refs:
+            merged_course = tuple(
+                dict.fromkeys((*fact.course_doc_refs, *recovered_refs))
+                if fact.semantic_state == "present"
+                else recovered_refs
+            )
+            merged_evidence = tuple(sorted(set((*fact.evidence_refs, *merged_course))))
+            updated.append(
+                replace(
+                    fact,
+                    semantic_state="present",
+                    course_doc_refs=merged_course,
+                    evidence_refs=merged_evidence,
+                )
+            )
+        else:
+            updated.append(fact)
+    return tuple(updated)
+
+
+def _missing_detail_culture_master_rows(
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+    projection: ExamLabTextProjection,
+) -> tuple[Mapping[str, Any], ...]:
+    """识别住院期内已报告但缺少检验明细行的微生物培养主表记录。
+
+    06-03-04 准备判 not_applicable（无阳性菌）前调用：只要存在在院期内已出主表
+    但 labtest_item_report 明细为 0 行、且主表自身无结果文本的培养记录，即无法证明
+    全部培养均为阴性，必须 fail-closed 保留 data_gap。出院/评价终点之后才回报的
+    培养（如出院后补报的真菌培养）不构成在院 24h 分析义务，不触发阻断。
+    """
+
+    master_rows = tuple(
+        row for row in rows_by_source.get("labtest_master", ())
+        if isinstance(row, Mapping)
+    )
+    if not master_rows:
+        return ()
+    item_rows = tuple(
+        row for row in rows_by_source.get("labtest_item_report", ())
+        if isinstance(row, Mapping)
+    )
+    item_keys: set[str] = set()
+    for row in item_rows:
+        for field in ("test_id", "test_no"):
+            val = _clean(row.get(field))
+            if val:
+                item_keys.add(val)
+
+    # 已确认培养事件对应的主表检验专业/实验室（结构化字段，不手写临床语义词表）
+    confirmed_culture_keys: set[str] = set()
+    for row in item_rows:
+        text = " ".join(_clean(row.get(f)) for f in ("item_name", "lab_item_name", "record_content") if _clean(row.get(f)))
+        if _CULTURE_TRIGGER_PATTERN.search(text):
+            for field in ("test_id", "test_no"):
+                val = _clean(row.get(field))
+                if val:
+                    confirmed_culture_keys.add(val)
+    confirmed_culture_subjects: set[str] = set()
+    for row in master_rows:
+        row_keys = {_clean(row.get(f)) for f in ("test_id", "test_no") if _clean(row.get(f))}
+        if row_keys & confirmed_culture_keys:
+            subj = _clean(row.get("labtest_subject") or row.get("subject"))
+            if subj:
+                confirmed_culture_subjects.add(subj)
+
+    effective_orders = _effective_target_orders(rows_by_source, fact_kind="culture")
+    culture_order_ids = {
+        _clean(row.get("order_id")) for _dt, row in effective_orders if _clean(row.get("order_id"))
+    }
+    culture_order_times = tuple(
+        dt
+        for order_dt, row in effective_orders
+        if (
+            dt := (
+                order_dt
+                or next(
+                    (
+                        parsed
+                        for field in ("planned_start_datetime", "prescribed_datetime", "order_time", "start_time")
+                        if (parsed := parse_authoritative_datetime(row.get(field))) is not None
+                    ),
+                    None,
+                )
+            )
+        )
+        is not None
+    )
+
+    result_fields = (
+        "description", "result", "abnormal_indicator", "organism_name",
+        "microbe_name", "sensitivity_result", "recommendation",
+    )
+    missing_rows: list[Mapping[str, Any]] = []
+    for row in master_rows:
+        status_text = " ".join(
+            _clean(row.get(field))
+            for field in ("status", "document_status", "report_status", "labtest_result_status")
+            if _clean(row.get(field))
+        )
+        if status_text and _CANCELLED_ORDER_PATTERN.search(status_text):
+            continue
+        row_keys = {_clean(row.get(f)) for f in ("test_id", "test_no") if _clean(row.get(f))}
+        if row_keys and (row_keys & item_keys):
+            continue
+        if any(_clean(row.get(field)) for field in result_fields):
+            continue
+        report_dt = parse_authoritative_datetime(row.get("report_time") or row.get("report_datetime"))
+        if report_dt is not None:
+            if projection.precise_horizon is not None and report_dt > projection.precise_horizon:
+                continue
+            if projection.precise_horizon is None and projection.horizon_date is not None and report_dt.date() > projection.horizon_date:
+                continue
+
+        is_culture_master = any(
+            _CULTURE_TRIGGER_PATTERN.search(_clean(row.get(field)))
+            for field in _CULTURE_CONTROLLED_FIELDS
+            if _clean(row.get(field))
+        )
+        if not is_culture_master:
+            oid = _clean(row.get("order_id"))
+            if oid and oid in culture_order_ids:
+                is_culture_master = True
+        if not is_culture_master and effective_orders:
+            subj = _clean(row.get("labtest_subject") or row.get("subject"))
+            if subj and subj in confirmed_culture_subjects:
+                is_culture_master = True
+        if not is_culture_master and culture_order_times:
+            req_dt = parse_authoritative_datetime(row.get("request_datetime") or row.get("request_time"))
+            if req_dt is not None and any(
+                abs((req_dt - order_dt).total_seconds()) <= 3600
+                for order_dt in culture_order_times
+            ):
+                is_culture_master = True
+        if is_culture_master:
+            missing_rows.append(row)
+    return tuple(missing_rows)
+
+
+def _missing_detail_culture_master_refs(
+    *,
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+    projection: ExamLabTextProjection,
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+) -> tuple[str, ...]:
+    missing_rows = _missing_detail_culture_master_rows(rows_by_source, projection)
+    if not missing_rows:
+        return ()
+    missing_keys = {
+        _clean(row.get("test_id") or row.get("test_no"))
+        for row in missing_rows
+        if _clean(row.get("test_id") or row.get("test_no"))
+    }
+    if missing_keys:
+        refs = _selected_material_document_refs(
+            snapshot=snapshot,
+            materials=materials,
+            source_key="labtest_master",
+            predicate=lambda row: _clean(row.get("test_id") or row.get("test_no")) in missing_keys,
+        )
+        if refs:
+            return refs
+    return tuple(
+        item.snapshot_ref.removeprefix("sha256:")
+        for item in snapshot.observations
+        if item.source_key == "labtest_master"
+    )
+
+
 def _text_fact_outcome(
     *,
     rule_id: str,
     facts: Sequence[ExamLabEventFact],
     projection: ExamLabTextProjection,
     failed_semantic_reasons: Mapping[int, str] | None = None,
-) -> _ExamLabOutcome:
-    """逐事件判定后汇总；明确违规不得被其他事件的资料缺口遮蔽。"""
-
-    rule_facts = tuple(item for item in facts if item.rule_id == rule_id)
+    decided: Mapping[int, _ExamLabOutcome] | None = None,
+) -> _TextVerdict:
+    """按事件位置归一顺序。明细、主证据和整条结论来自同一批事件判定。"""
+    rule_facts = sorted(
+        (item for item in facts if item.rule_id == rule_id),
+        key=lambda item: item.event_position,
+    )
     expected_count = len(events_for_family(
         projection, "exam" if rule_id in _EXECUTABLE_EXAM_RULE_IDS else "culture"
     ))
+    # 不重编号、不补造缺失位置，重复编号保持原样交给展示合同拒绝。
     if not rule_facts or len(rule_facts) != expected_count:
-        return _ExamLabOutcome(rule_id, "data_gap", "exam_lab_fact_scope_missing")
-    outcomes = tuple(
-        _single_text_fact_outcome(
+        return _TextVerdict(rule_id, "data_gap", "exam_lab_fact_scope_missing")
+    existing = decided or {}
+    events = tuple(
+        (fact, existing.get(fact.event_position) or _single_text_fact_outcome(
             rule_id=rule_id,
             fact=fact,
             projection=projection,
             failed_semantic_reasons=failed_semantic_reasons,
-        )
+        ))
         for fact in rule_facts
     )
-    all_event_refs = tuple(
-        dict.fromkeys(ref for item in outcomes for ref in item.fact_refs)
+    priority = (
+        "non_compliant", "technical_error", "data_gap",
+        "evaluation_unknown", "compliant", "not_applicable",
     )
-    for status in (
-        "non_compliant",
-        "technical_error",
-        "data_gap",
-        "evaluation_unknown",
-        "compliant",
-        "not_applicable",
-    ):
-        selected = tuple(item for item in outcomes if item.status == status)
-        if selected:
-            return _ExamLabOutcome(
-                rule_id,
-                status,
-                selected[0].reason_code,
-                all_event_refs,
-            )
-    return _ExamLabOutcome(rule_id, "data_gap", "exam_lab_text_fact_unknown")
-
-
-def _fact_for_outcome_display(
-    *,
-    rule_id: str,
-    facts: Sequence[ExamLabEventFact],
-    projection: ExamLabTextProjection,
-    outcome: _ExamLabOutcome,
-    failed_semantic_reasons: Mapping[int, str] | None = None,
-) -> ExamLabEventFact:
-    """选择实际决定规则状态的事件，避免展示另一事件的时间和证据。"""
-
-    # M15：主事实的候选顺序必须与逐事件列表同序（都按 event_position 升序）。
-    # 此前这里按 facts 的原始顺序（即模型输出顺序）遍历，于是"第一个状态与总状态
-    # 相符的事件"取决于模型把哪一条排在前，顶层 report_time/证据可能取自列表中间
-    # 的事件（实测 C04 的 r3：顶层 report_time 取的是位置 3 的事件，而列表首项是
-    # 位置 1）。排序只改变**候选顺序**，不改变判据本身：仍然是取第一个状态与总状态
-    # 相符的事件，找不到才退回首项。
-    rule_facts = tuple(
-        sorted(
-            (item for item in facts if item.rule_id == rule_id),
-            key=lambda item: item.event_position,
-        )
-    )
-    for fact in rule_facts:
-        event_outcome = _single_text_fact_outcome(
-            rule_id=rule_id,
-            fact=fact,
-            projection=projection,
-            failed_semantic_reasons=failed_semantic_reasons,
-        )
-        if event_outcome.status == outcome.status:
-            return fact
-    return rule_facts[0]
+    primary = min((item for _, item in events), key=lambda item: priority.index(item.status))
+    refs = tuple(dict.fromkeys(ref for _, item in events for ref in item.fact_refs))
+    return _TextVerdict(rule_id, primary.status, primary.reason_code, refs, events=events)
 
 
 def _with_result_conflicts(
@@ -2190,49 +2449,24 @@ def _display_facts_for_text_outcome(
     rule_id: str,
     facts: Sequence[ExamLabEventFact],
     projection: ExamLabTextProjection,
-    outcome: _ExamLabOutcome,
-    failed_semantic_reasons: Mapping[int, str] | None = None,
+    outcome: _TextVerdict,
 ) -> Mapping[str, Any] | None:
-    """保留总状态兼容字段，并附加每个检查/检验事件的受控判定明细。"""
-
-    if outcome.status == "technical_error":
+    """仅投影已判定的事件。展示阶段不再执行规则或重新解释语义。"""
+    if outcome.status == "technical_error" or not outcome.events:
         return None
-    primary_fact = _fact_for_outcome_display(
-        rule_id=rule_id,
-        facts=facts,
-        projection=projection,
-        outcome=outcome,
-        failed_semantic_reasons=failed_semantic_reasons,
-    )
-    # 顺序合同：`exam_lab_result_mapping.safe_exam_lab_customer_display_facts`
-    # 的校验要求 event_results 第 N 项的 event_position 恰好等于 N
-    # （`exam_lab_result_mapping.py:427-441`），即物理顺序必须是 1..event_count
-    # 升序。但受控事实抽取的提示词与输出骨架都只要求“每个规则与事件组合各一条”，
-    # 从未要求模型按 event_position 升序输出；解析器也只按集合完整性校验，对顺序
-    # 不敏感。模型因此可能返回完整但乱序的事件（实测 [2,3,1,4] / [2,3,4,1]）。
-    # 这里统一按 event_position 升序投影，与上述顺序合同口径一致；排序是稳定
-    # 排序，只调整顺序，不改变事件内容、数量与任何字段取值。
-    # event_position 出现重号或缺号时，这里**不做静默修补**（不重编号、不补项），
-    # 按原序保留，交由 `exam_lab_result_mapping` 的既有集合完整性校验拒绝。
-    rule_facts = tuple(
-        sorted(
-            (item for item in facts if item.rule_id == rule_id),
-            key=lambda item: item.event_position,
-        )
-    )
-    multi_event = len(rule_facts) > 1
+    if rule_id != outcome.rule_id or tuple(sorted(
+        (fact for fact in facts if fact.rule_id == rule_id),
+        key=lambda item: item.event_position,
+    )) != tuple(fact for fact, _ in outcome.events):
+        raise ValueError("exam lab display evidence mismatch")
+    primary_fact = next(fact for fact, item in outcome.events if item.status == outcome.status)
+    multi_event = len(outcome.events) > 1
     include_event_tech_error = (
         rule_id == "LX0609-06-01-02" and outcome.status == "non_compliant" and multi_event
     )
     event_results: list[dict[str, Any]] = []
     source_document_refs: list[Mapping[str, str]] = []
-    for fact in rule_facts:
-        event_outcome = _single_text_fact_outcome(
-            rule_id=rule_id,
-            fact=fact,
-            projection=projection,
-            failed_semantic_reasons=failed_semantic_reasons,
-        )
+    for fact, event_outcome in outcome.events:
         single = _text_outcome_display_facts(
             rule_id=rule_id,
             status=event_outcome.status,
@@ -3127,6 +3361,46 @@ def _cleanup_managed_tasks(fn):
 @budget_guarded_executor
 @exam_recovery_executor
 @_cleanup_managed_tasks
+async def _call_fallback_structured_json(
+    llm_client: Any,
+    *,
+    prompt: str,
+    response_format: Mapping[str, Any],
+) -> tuple[Mapping[str, Any] | None, tuple[int, int, int, float]]:
+    """兜底语义辅助调用：严格结构化输出 + fail-closed 解析，不吞上下文预算异常。"""
+    if llm_client is None:
+        return None, (0, 0, 0, 0.0)
+    try:
+        if _supports_strict_json_schema(llm_client):
+            response = await cast(_SinglePassCtClient, llm_client).generate(
+                prompt,
+                response_format=response_format,
+                allow_length_retry=False,
+                **structured_output_kwargs(llm_client),
+            )
+        else:
+            response = await cast(_SinglePassCtClient, llm_client).generate(
+                prompt,
+                allow_length_retry=False,
+            )
+    except Exception as error:  # noqa: BLE001
+        from ..llm_token_budget import is_budget_error
+        from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+        if is_luxian_0609_privacy_block(error) or is_budget_error(error):
+            raise
+        return None, (0, 0, 0, 0.0)
+    usage = _usage(response)
+    raw_text = _response_text(response).strip()
+    if raw_text.startswith("```"):
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.I | re.S).strip()
+    try:
+        parsed = json.loads(raw_text)
+    except (TypeError, ValueError):
+        return None, usage
+    return (parsed if isinstance(parsed, Mapping) else None), usage
+
+
 async def execute_luxian_0609_native_exam_lab_rules(
     *,
     rule_ids: Sequence[str],
@@ -3195,6 +3469,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
     ct_response_task: asyncio.Task[Mapping[str, Any]] | None = None
     ct_model_failure: str | None = None
     ct_frozen_payload = None
+    ct_evaluation = None
     ct_freeze_key = None
     ct_display_insert_index = 0
     # 仅在当前一次 Evidence Session 已读取的行内查找显式 document_id；不回读 DB。
@@ -3257,9 +3532,20 @@ async def execute_luxian_0609_native_exam_lab_rules(
             }
         if display_facts is not None:
             customer_display_facts.append((rule_id, display_facts))
+        affirmative = (
+            material_review_active()
+            and rule_id in _AFFIRMATIVE_EXAM_NA_RULES
+            and status == "not_applicable"
+            and reason_code in _AFFIRMATIVE_EXAM_NA_REASONS
+            and bool(set(fact_refs) & set(evidence_snapshot.document_refs))
+            and not _has_unmatched_effective_exam_orders(display_rows_by_source)
+        )
         decisions.append(
             _decision_from_outcome(
-                outcome=_ExamLabOutcome(rule_id, status, reason_code, fact_refs, positive_document_refs),
+                outcome=_ExamLabOutcome(
+                    rule_id, status, reason_code, fact_refs, positive_document_refs,
+                    affirmative_applicability=affirmative,
+                ),
                 snapshot=evidence_snapshot,
             )
         )
@@ -3281,6 +3567,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     except EvidenceMaterialTruncated:
                         source_error = source_error or "source_truncated"
                     except EvidenceMaterialUnavailable:
+                        if material_review_active() and source in {
+                            *_COURSE_SOURCE_KEYS, "labtest_item_report",
+                        }:
+                            # 完整同份检验明细可单独证成，门诊转抄的备用来源不必同时存在。
+                            continue
                         source_error = source_error or "source_unavailable"
                 for order_source in ROUTINE_OPTIONAL_ORDER_SOURCES:
                     try:
@@ -3290,9 +3581,40 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
                         pass
                 outcome = evaluate_routine_lab_presence(rule_id=routine_id, sources=routine_rows, source_error=source_error)
-            except Exception:
+                if outcome.needs_transcription_model and llm_client is not None:
+                    tr_plan = build_routine_transcription_plan(rule_id=routine_id, sources=routine_rows)
+                    if tr_plan is not None and tr_plan.needs_model:
+                        llm_call_count += 1
+                        tr_payload, (up, uc, ut, utime) = await _call_fallback_structured_json(
+                            llm_client,
+                            prompt=build_routine_transcription_prompt(tr_plan),
+                            response_format=routine_transcription_response_format(tr_plan),
+                        )
+                        prompt_tokens += up
+                        completion_tokens += uc
+                        total_tokens += ut
+                        api_time += utime
+                        if tr_payload is not None:
+                            outcome = evaluate_routine_lab_presence(
+                                rule_id=routine_id,
+                                sources=routine_rows,
+                                source_error=source_error,
+                                transcription_payload=tr_payload,
+                            )
+            except Exception as error:
+                from ..llm_token_budget import is_budget_error
+
+                if is_budget_error(error):
+                    raise
                 outcome = RoutineLabOutcome("technical_error", "executor_exception")
-            decisions.append(routine_lab_decision(routine_id,outcome,evidence_snapshot))
+            decisions.append(
+                routine_lab_decision(
+                    routine_id,
+                    outcome,
+                    evidence_snapshot,
+                    materials=evidence_materials,
+                )
+            )
             if outcome.facts is not None:
                 customer_display_facts.append((routine_id,outcome.facts))
             typed_processed.add(routine_id)
@@ -3311,6 +3633,22 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
             )
+            if "LX0609-06-03-02" in handbook_report_ids and llm_client is not None:
+                culture_plan = build_culture_linkage_plan(handbook_ledger)
+                if culture_plan.needs_model:
+                    llm_call_count += 1
+                    culture_payload, (up, uc, ut, utime) = await _call_fallback_structured_json(
+                        llm_client,
+                        prompt=build_culture_linkage_prompt(culture_plan),
+                        response_format=culture_linkage_response_format(culture_plan),
+                    )
+                    prompt_tokens += up
+                    completion_tokens += uc
+                    total_tokens += ut
+                    api_time += utime
+                    handbook_ledger = apply_culture_linkage_result(
+                        handbook_ledger, culture_plan, culture_payload
+                    )
             horizon_basis, horizon_moment = evaluation_horizon(evidence_snapshot, evidence_materials)
             for rule_id in handbook_report_ids:
                 evaluation = evaluate_report_completeness(
@@ -3332,7 +3670,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 )
                 ct_display_insert_index = len(customer_display_facts)
                 typed_processed.add(CT_CONSISTENCY_RULE)
-                if ct_review.needs_model:
+                if reviewing_material(CT_CONSISTENCY_RULE) and any(obs.source_key in (*CT_COURSE_SOURCES, _ORDER_SOURCE_KEY, "exam_master", "exam_item_report")
+                       and obs.query_state.value == "error" for obs in evidence_snapshot.observations):
+                    ct_model_failure = "source_query_error"
+                elif ct_review.needs_model:
                     model_rule_count += 1
                     ct_freeze_key = fact_freeze_key(
                         protocol="ct-order-course-validated-v1", prompt=build_ct_fact_prompt(ct_review),
@@ -3341,13 +3682,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     ct_frozen_payload = load_facts("ct_order_consistency", ct_freeze_key)
                     if ct_frozen_payload is not None:
                         try:
-                            evaluate_ct_review(ct_review, ct_frozen_payload)
                             if (
                                 any(item.get("record_state") == "unknown" for item in ct_frozen_payload["events"])
                                 or needs_ct_full_context_verification(ct_review, ct_frozen_payload)
                             ):
                                 ct_frozen_payload = None
-                        except (TypeError, ValueError):
+                            else:
+                                ct_evaluation = evaluate_ct_review(ct_review, ct_frozen_payload)
+                        except (AttributeError, KeyError, TypeError, ValueError):
                             ct_frozen_payload = None
                     if ct_frozen_payload is None and llm_client is None:
                         ct_model_failure = "exam_lab_llm_failure"
@@ -3400,6 +3742,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
             elif typed_state in {"unavailable", "truncated"}:
                 emit_typed(rule_id, "data_gap", f"{fact_kind}_source_unavailable")
                 typed_processed.add(rule_id)
+            elif typed_state == "empty":
+                emit_typed(rule_id, "data_gap", "source_empty", observation_refs(set(trigger_sources)))
+                typed_processed.add(rule_id)
             elif typed_state == "absent":
                 absence_gap, absence_refs = (
                     _culture_absence_gap(evidence_snapshot, evidence_materials)
@@ -3436,18 +3781,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
             )
         eligible_rule_ids: list[str] = []
         for rule_id in text_fact_rule_ids:
-            required = _TYPED_RULE_SOURCE_KEYS[rule_id]
-            if rule_id in {"LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05"} and any(
-                loaded_sources[key].state == "present"
-                for key in _TYPED_TRIGGER_SOURCES["exam"] if key in loaded_sources
-            ):
-                required = tuple(key for key in required if key != _ORDER_SOURCE_KEY)
-            if (rule_id in _EXECUTABLE_EXAM_RULE_IDS
-                and "exam_item_report" in loaded_sources
-                and loaded_sources["exam_item_report"].state == "present"
-                and _controlled_trigger_from_rows(
-                    fact_kind="exam", sources=(loaded_sources["exam_item_report"],))):
-                required = tuple(key for key in required if key != "exam_master")
+            required = _required_material_keys(
+                "exam" if rule_id in _EXECUTABLE_EXAM_RULE_IDS else "culture",
+                {key: loaded_sources[key] for key in _TYPED_RULE_SOURCE_KEYS[rule_id]},
+            )
             if any(loaded_sources[key].state == "error" for key in required):
                 emit_typed(rule_id, "technical_error", "source_query_error")
                 typed_processed.add(rule_id)
@@ -3571,7 +3908,19 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     projection_gap_reason = "course_projection_incomplete"
             lx010_partial_semantic: tuple[dict[int, ExamLabEventFact], tuple[int, ...]] | None = None
             if projection is not None:
-                scope_complete = evidence_materials.permits_absence("daily_course_record")
+                active_course_keys = tuple(
+                    key for key in _COURSE_SOURCE_KEYS
+                    if key not in _OPTIONAL_WHEN_UNOBSERVED_COURSE_KEYS
+                    or loaded_sources.get(key, _TypedSource("missing")).state != "missing"
+                )
+                scope_complete = (
+                    not material_review_active() and evidence_materials.permits_absence("daily_course_record")
+                ) or (
+                    bool(projection.course_texts) and not projection.course_projection_truncated
+                    and not projection.course_time_incomplete
+                    and sample_course_candidates_read(evidence_materials, active_course_keys)
+                    and all(key in rows_by_source for key in active_course_keys)
+                )
                 projection = replace(projection, course_scope_complete=scope_complete)
                 projection_batches = tuple(replace(batch, projection=replace(batch.projection, course_scope_complete=scope_complete)) for batch in projection_batches)
                 semantic_rule_ids: list[str] = []
@@ -3585,7 +3934,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     # 其它模态的报告只能排除这些报告本身，不能排除仍有医嘱的CT/MRI。
                     missing_exam_report = (
                         family == "exam"
-                        and rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"}
+                        and (
+                            rule_id in {"LX0609-06-01-04", "LX0609-06-01-05"}
+                            or (rule_id == "LX0609-06-01-02" and material_review_active())
+                        )
                         and bool(_effective_target_orders(rows_by_source, fact_kind=family))
                         and (not events or all(event.target_explicitly_absent for event in events))
                     )
@@ -3605,24 +3957,53 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         )
                         typed_processed.add(rule_id)
                     elif not events or missing_culture_report or missing_exam_report:
-                        if rule_id == "LX0609-06-01-02":
+                        if rule_id == "LX0609-06-01-02" and not (material_review_active() and missing_exam_report):
                             # 010核对实际检查前理由；医嘱本身不证明检查已执行。
                             emit_typed(rule_id, "not_applicable", "trigger_absent_complete")
                         elif _effective_target_orders(rows_by_source, fact_kind=family):
-                            emit_typed(
-                                rule_id,
-                                "data_gap",
-                                "target_report_missing",
-                                _target_order_material_refs(
-                                    snapshot=evidence_snapshot,
-                                    materials=evidence_materials,
+                            if rule_id == "LX0609-06-01-02":
+                                trigger_orders = _trigger_order_summaries(
+                                    rows_by_source,
                                     fact_kind=family,
-                                ),
-                                display_facts=_target_report_missing_display_facts(
-                                    rule_id=rule_id,
-                                    rows_by_source=rows_by_source,
-                                ),
-                            )
+                                )
+                                missing_display_facts: Mapping[str, Any] | None = (
+                                    {
+                                        **_order_contract_display_facts(
+                                            _ExamLabOutcome(rule_id, "data_gap", "target_report_missing"),
+                                            rows_by_source=rows_by_source,
+                                        ),
+                                        "trigger_orders": trigger_orders,
+                                    }
+                                    if trigger_orders
+                                    else None
+                                )
+                                emit_typed(
+                                    rule_id,
+                                    "data_gap",
+                                    "target_report_missing",
+                                    _lx010_association_material_refs(
+                                        snapshot=evidence_snapshot,
+                                        materials=evidence_materials,
+                                    )
+                                    if trigger_orders
+                                    else (),
+                                    display_facts=missing_display_facts,
+                                )
+                            else:
+                                emit_typed(
+                                    rule_id,
+                                    "data_gap",
+                                    "target_report_missing",
+                                    _target_order_material_refs(
+                                        snapshot=evidence_snapshot,
+                                        materials=evidence_materials,
+                                        fact_kind=family,
+                                    ),
+                                    display_facts=_target_report_missing_display_facts(
+                                        rule_id=rule_id,
+                                        rows_by_source=rows_by_source,
+                                    ),
+                                )
                         else:
                             emit_typed(
                                 rule_id,
@@ -3645,6 +4026,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             "not_applicable",
                             "exam_lab_target_event_absent",
                         )
+                        typed_processed.add(rule_id)
+                    elif rule_id != "LX0609-06-01-02" and all(
+                        "report_not_final" in event.conflict_roles for event in events
+                    ):
+                        emit_typed(rule_id, "data_gap", "target_report_missing")
                         typed_processed.add(rule_id)
                     elif any("event_binding" in event.conflict_roles for event in events):
                         emit_typed(
@@ -3676,6 +4062,12 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             )
                             for event in events
                         )
+                        or (material_review_active() and any(
+                            event.target_confirmed and not _course_refs_for_rule_event(
+                                projection, rule_id=rule_id, event_position=position,
+                            )
+                            for position, event in enumerate(events, 1)
+                        ))
                         or _has_lx010_deterministic_non_compliant_event(projection)
                     ):
                         # 锚点时间冲突/缺失或多事件含确定性 0 病程缺失时按逐事件隔离判定：
@@ -3849,6 +4241,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             rule_id="LX0609-06-01-02",
                             facts=all_facts,
                             projection=projection,
+                            decided=det_outcomes,
                         )
                         emit_typed(
                             "LX0609-06-01-02",
@@ -3968,11 +4361,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         )
                         projection = apply_relevance_hints(projection, hints)
             if eligible_rule_ids and projection is not None:
-                # 对报告及病程中可由明确短语直接验证的事实优先使用 Python。
-                # 含混、否定不清或条件性表述仍保留给一次受控 LLM。
+                # 新任务的病程语义统一由既有抽取器处理，不在此用关键词代判。
                 for rule_id in tuple(eligible_rule_ids):
-                    if rule_id == "LX0609-06-01-02":
-                        # 检查原因依赖整段病程语义，不再用关键词提前收口。
+                    if material_review_active() or rule_id == "LX0609-06-01-02":
                         continue
                     fact = _strong_semantic_fact(
                         rule_id=rule_id,
@@ -3985,18 +4376,37 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         facts=(fact,),
                         projection=projection,
                     )
-                    emit_typed(
-                        rule_id,
-                        outcome.status,
-                        outcome.reason_code,
-                        outcome.fact_refs,
-                        display_facts=_text_outcome_display_facts(
-                            rule_id=rule_id,
-                            status=outcome.status,
-                            fact=fact,
+                    if (
+                        rule_id == "LX0609-06-03-04"
+                        and outcome.status == "not_applicable"
+                        and _missing_detail_culture_master_rows(rows_by_source, projection)
+                    ):
+                        missing_refs = _missing_detail_culture_master_refs(
+                            rows_by_source=rows_by_source,
                             projection=projection,
-                        ),
-                    )
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                        )
+                        emit_typed(
+                            rule_id,
+                            "data_gap",
+                            "required_field_missing",
+                            missing_refs,
+                            display_facts=None,
+                        )
+                    else:
+                        emit_typed(
+                            rule_id,
+                            outcome.status,
+                            outcome.reason_code,
+                            outcome.fact_refs,
+                            display_facts=_text_outcome_display_facts(
+                                rule_id=rule_id,
+                                status=outcome.status,
+                                fact=fact,
+                                projection=projection,
+                            ),
+                        )
                     typed_processed.add(rule_id)
                     eligible_rule_ids.remove(rule_id)
             if not eligible_rule_ids:
@@ -4025,6 +4435,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         event.positive_hint == "unknown"
                         for event in events_for_family(projection, family)
                     ):
+                        if material_review_active():
+                            # 缺少整份候选病程时，不能要求模型引用本就不存在的段落。
+                            emit_typed(rule_id, "data_gap", "source_empty", observation_refs(set(_COURSE_SOURCE_KEYS)))
+                            typed_processed.add(rule_id)
+                            eligible_rule_ids.remove(rule_id)
                         continue
                     facts = tuple(
                         ExamLabEventFact(
@@ -4034,7 +4449,8 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                 if rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
                                 and event.positive_hint == "unknown"
                                 else "not_applicable"
-                                if event.positive_hint == "negative"
+                                if rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
+                                and event.positive_hint == "negative"
                                 else "applicable"
                             ),
                             semantic_state=(
@@ -4061,18 +4477,37 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         facts=facts,
                         projection=projection,
                     )
-                    emit_typed(
-                        rule_id,
-                        outcome.status,
-                        outcome.reason_code,
-                        outcome.fact_refs,
-                        display_facts=_display_facts_for_text_outcome(
-                            rule_id=rule_id,
-                            facts=facts,
+                    if (
+                        rule_id == "LX0609-06-03-04"
+                        and outcome.status == "not_applicable"
+                        and _missing_detail_culture_master_rows(rows_by_source, projection)
+                    ):
+                        missing_refs = _missing_detail_culture_master_refs(
+                            rows_by_source=rows_by_source,
                             projection=projection,
-                            outcome=outcome,
-                        ),
-                    )
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                        )
+                        emit_typed(
+                            rule_id,
+                            "data_gap",
+                            "required_field_missing",
+                            missing_refs,
+                            display_facts=None,
+                        )
+                    else:
+                        emit_typed(
+                            rule_id,
+                            outcome.status,
+                            outcome.reason_code,
+                            outcome.fact_refs,
+                            display_facts=_display_facts_for_text_outcome(
+                                rule_id=rule_id,
+                                facts=facts,
+                                projection=projection,
+                                outcome=outcome,
+                            ),
+                        )
                     typed_processed.add(rule_id)
                     eligible_rule_ids.remove(rule_id)
                 if not eligible_rule_ids:
@@ -4167,35 +4602,62 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             )
                         typed_processed.add(rule_id)
                         continue
+                    rule_text_facts = (
+                        _reconcile_culture_record_facts(
+                            facts=text_facts,
+                            projection=projection,
+                        )
+                        if rule_id == "LX0609-06-03-03"
+                        else text_facts
+                    )
                     outcome = _text_fact_outcome(
                         rule_id=rule_id,
-                        facts=text_facts,
+                        facts=rule_text_facts,
                         projection=projection,
                     )
-                    emit_typed(
-                        rule_id,
-                        outcome.status,
-                        outcome.reason_code,
-                        outcome.fact_refs,
-                        display_facts=_with_analysis_gaps(
-                            _with_result_conflicts(
-                                _display_facts_for_text_outcome(
-                                    rule_id=rule_id,
-                                    facts=text_facts,
+                    if (
+                        rule_id == "LX0609-06-03-04"
+                        and outcome.status == "not_applicable"
+                        and _missing_detail_culture_master_rows(rows_by_source, projection)
+                    ):
+                        missing_refs = _missing_detail_culture_master_refs(
+                            rows_by_source=rows_by_source,
+                            projection=projection,
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                        )
+                        emit_typed(
+                            rule_id,
+                            "data_gap",
+                            "required_field_missing",
+                            missing_refs,
+                            display_facts=None,
+                        )
+                    else:
+                        emit_typed(
+                            rule_id,
+                            outcome.status,
+                            outcome.reason_code,
+                            outcome.fact_refs,
+                            display_facts=_with_analysis_gaps(
+                                _with_result_conflicts(
+                                    _display_facts_for_text_outcome(
+                                        rule_id=rule_id,
+                                        facts=rule_text_facts,
+                                        projection=projection,
+                                        outcome=outcome,
+                                    ),
+                                    conflicts=result_conflicts if rule_id == "LX0609-06-01-04" else {},
                                     projection=projection,
-                                    outcome=outcome,
                                 ),
-                                conflicts=result_conflicts if rule_id == "LX0609-06-01-04" else {},
+                                gaps=(
+                                    analysis_gaps
+                                    if rule_id == "LX0609-06-01-05" and outcome.status == "non_compliant"
+                                    else {}
+                                ),
                                 projection=projection,
                             ),
-                            gaps=(
-                                analysis_gaps
-                                if rule_id == "LX0609-06-01-05" and outcome.status == "non_compliant"
-                                else {}
-                            ),
-                            projection=projection,
-                        ),
-                    )
+                        )
                     typed_processed.add(rule_id)
 
     if ct_review is not None:
@@ -4225,13 +4687,6 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 except (TypeError, ValueError):
                     ct_model_failure = "exam_lab_llm_invalid_output"
         ct_used_full_context = False
-        if ct_model_failure is None:
-            try:
-                ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=False)
-            except CtEvidenceBudgetExceeded:
-                ct_model_failure = "ct_evidence_budget_exceeded"
-            except (TypeError, ValueError):
-                ct_model_failure = "exam_lab_llm_invalid_output"
         if (
             ct_model_failure is None
             and ct_response_task is not None
@@ -4261,14 +4716,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     ct_payload = json.loads(_response_text(ct_full_response))
                 except (TypeError, ValueError):
                     ct_model_failure = "exam_lab_llm_invalid_output"
-            if ct_model_failure is None:
-                try:
-                    ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=True)
-                    ct_used_full_context = True
-                except CtEvidenceBudgetExceeded:
-                    ct_model_failure = "ct_evidence_budget_exceeded"
-                except (TypeError, ValueError):
-                    ct_model_failure = "exam_lab_llm_invalid_output"
+            ct_used_full_context = True
+        if ct_model_failure is None and ct_evaluation is None:
+            try:
+                ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=ct_used_full_context)
+            except CtEvidenceBudgetExceeded:
+                ct_model_failure = "ct_evidence_budget_exceeded"
+            except (TypeError, ValueError):
+                ct_model_failure = "exam_lab_llm_invalid_output"
 
         display_count_before_ct = len(customer_display_facts)
         if ct_model_failure:

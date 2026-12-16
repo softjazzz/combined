@@ -29,51 +29,105 @@ from tests.unit.test_luxian_0609_s3_extended_doc_fixes import (
 
 
 # =====================================================================
-# 1a. P1 · 危急值分句级否定/条件 vs 后续已执行处置
+# 1a. P1 · 危急值兜底 LLM 语义匹配与 Python 硬边界（零手写中文正则）
 # =====================================================================
 
 
-@pytest.mark.parametrize(
-    "body,expected",
-    [
-        # Codex Round-2 精确反例
-        ("血钾危急值 2.8，未予补钾", False),
-        ("血钾危急值 2.8，若再次下降再予补钾", False),
-        ("血钾危急值 2.8，若再次下降，再予补钾", False),
-        ("血钾危急值 2.8，如果继续下降则予补钾", False),
-        ("血钾危急值 2.8，必要时再予补钾", False),
-        ("血钾危急值 2.8，待复查后再决定是否补钾", False),
-        ("血钾危急值 2.8，暂未予补钾，不予处理", False),
-        ("收到血钾危急值，尚未处理，等待医师", False),
-        # 历史未处理分句不得否决后续明确已执行动作
-        ("当时尚未处理；10:20 已静脉补钾", True),
-        ("当时尚未处理，10:20 已静脉补钾", True),
-        ("接血钾危急值2.50mmol/L，暂未复查，已予补钾处理。", True),
-        ("接检验科报告危急值：PT 35.34S，患者家属已签字拒绝再次输血治疗，故密切观察出血表现。", True),
-        ("若复查仍低再予补钾，目前已予口服氯化钾补钾。", True),
-    ],
-)
-def test_codex_r2_1a_affirmative_critical_value_handling_clause_semantics(
-    body: str, expected: bool
-) -> None:
-    assert cvf._has_affirmative_critical_value_handling(body) is expected
+class _CvMatchingStubClient:
+    def __init__(self, results_payload: list[dict[str, str]]) -> None:
+        self._payload = results_payload
+        self.calls: list[str] = []
+
+    async def generate(self, prompt: str, **kwargs):
+        self.calls.append(prompt)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps({"results": self._payload}, ensure_ascii=False)
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 15, "total_tokens": 45},
+        }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "title,content,expected_status",
+    "body",
     [
-        ("危急值处理记录", "血钾危急值 2.8，未予补钾", "non_compliant"),
-        ("日常病程记录", "血钾危急值 2.8，未予补钾", "non_compliant"),
-        ("危急值处理记录", "血钾危急值 2.8，若再次下降再予补钾", "non_compliant"),
-        ("日常病程记录", "血钾危急值 2.8，若再次下降，再予补钾", "non_compliant"),
-        ("危急值处理记录", "收到血钾危急值，尚未处理，等待医师", "non_compliant"),
-        ("危急值处理记录", "血钾危急值 2.8，当时尚未处理；10:20 已静脉补钾", "compliant"),
-        ("日常病程记录", "血钾危急值 2.8mmol/L，当时尚未处理；10:20 已静脉补钾", "compliant"),
+        "血钾危急值 2.8，未予补钾",
+        "血钾危急值 2.8，若再次下降再予补钾",
+        "血钾危急值 2.8，暂未予补钾，不予处理",
+        "收到血钾危急值，尚未处理，等待医师",
+        "当时尚未处理；10:20 已静脉补钾",
+        "接血钾危急值2.50mmol/L，暂未复查，已予补钾处理。",
+        "若复查仍低再予补钾，目前已予口服氯化钾补钾。",
+    ],
+)
+async def test_codex_r2_1a_affirmative_critical_value_handling_clause_semantics(
+    body: str,
+) -> None:
+    # 无显式主键且无 LLM 客户端时，普通病程绝不靠手写中文正则自动绑定危急值事件。
+    lab_row = {
+        "document_id": "li-k1",
+        "test_id": "t-k1",
+        "item_name": "钾离子",
+        "result": "2.8",
+        "abnormal_indicator": "PL",
+        "report_time": "2026-06-01 08:00:00",
+    }
+    lab_item = cvf._critical_value_item_from_row(lab_row)
+    course_rows = [
+        ("daily_course_record", "d", {"record_content": body, "record_time": "2026-06-01 10:00:00"})
+    ]
+    records, written_times, actions, usage = await cvf._resolve_course_and_crisis_records(
+        course_rows=course_rows,
+        lab_rows=[lab_row],
+        lab_items=[lab_item],
+        llm_client=None,
+    )
+    assert records == {}
+    assert written_times == {}
+    assert actions == ()
+    assert usage[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "title,content,llm_status,quote,expected_status",
+    [
+        ("危急值处理记录", "血钾危急值 2.8，未予补钾", "not_found", "", "non_compliant"),
+        ("日常病程记录", "血钾危急值 2.8，未予补钾", "not_found", "", "non_compliant"),
+        ("危急值处理记录", "血钾危急值 2.8，若再次下降再予补钾", "not_found", "", "non_compliant"),
+        ("日常病程记录", "血钾危急值 2.8，若再次下降，再予补钾", "not_found", "", "non_compliant"),
+        ("危急值处理记录", "收到血钾危急值，尚未处理，等待医师", "not_found", "", "non_compliant"),
+        (
+            "危急值处理记录",
+            "血钾危急值 2.8，当时尚未处理；10:20 已静脉补钾",
+            "matched",
+            "10:20 已静脉补钾",
+            "compliant",
+        ),
+        (
+            "日常病程记录",
+            "血钾危急值 2.8mmol/L，当时尚未处理；10:20 已静脉补钾",
+            "matched",
+            "10:20 已静脉补钾",
+            "compliant",
+        ),
+        # 幻觉引文未逐字命中原文时，Python 硬边界必须 fail-closed 拦截。
+        (
+            "日常病程记录",
+            "血钾危急值 2.8，未予补钾",
+            "matched",
+            "已静脉补钾 1.5g",
+            "non_compliant",
+        ),
     ],
 )
 async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_executed(
-    title: str, content: str, expected_status: str
+    title: str, content: str, llm_status: str, quote: str, expected_status: str
 ) -> None:
     rows = {
         "labtest_master": ({"test_id": "t-k1", "labtest_subject": "电解质"},),
@@ -100,57 +154,126 @@ async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_execu
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == expected_status
+    client = _CvMatchingStubClient(
+        [
+            {
+                "event_id": "E1",
+                "status": llm_status,
+                "doc_id": "D1" if llm_status == "matched" else "",
+                "evidence_quote": quote,
+            }
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == (
+        ("compliant", "requirement_within_threshold")
+        if expected_status == "compliant"
+        else ("data_gap", "source_empty")
+    )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
 
 
 # =====================================================================
-# 1b. P1 · 危急值数值项目归属绑定（血糖 2.5 不得满足血钾 2.5）
+# 1b. P1 · 危急值匹配硬边界（逐字引文、时间因果窗、多报告隔离）
 # =====================================================================
 
 
 @pytest.mark.parametrize(
-    "item_name,tokens,text,expected",
+    "body,doc_time,payload_entry,expected_count,expected_status",
     [
-        # 血钾 2.8 命中，血糖 2.5 严禁命中血钾 2.5
-        ("钾离子", ("2.8",), "血钾 2.8，已静脉补钾，血糖 2.5 mmol/L", True),
-        ("钾离子", ("2.5",), "血钾 2.8，已静脉补钾，血糖 2.5 mmol/L", False),
-        ("钾离子", ("2.5",), "血钾 2.8，已静脉补钾；血糖 2.5 mmol/L", False),
-        ("钾离子", ("2",), "血钾 2.8，已静脉补钾，血糖 2 mmol/L", False),
-        # 药物剂量 2.5g 不得误作血钾 2.5
-        ("钾离子", ("2.5",), "血钾 2.8，予氯化钾 2.5g 静脉补钾", False),
-        # 真实 EMR 缩写 K 2.50mmol/l 紧接 Alb 32.0g/L 须正确识别为血钾
-        ("钾离子", ("2.50", "2.5"), "生化示Alb 32.0g/L,K 2.50mmol/l,Na 139.1mmol/l", True),
-        # 同一句多检验项目各归各值
+        # 逐字命中原文 + 24h 因果窗内 -> 放行 matched
         (
-            "二氧化碳分压",
-            ("18.00", "18"),
-            "床旁血气分析危急值报告：pH 7.74,pCO2 18.00mmHg,钾测定:K+ 2.60mmol/L。",
-            True,
+            "血钾 2.8，已静脉补钾，血糖 2.5 mmol/L",
+            "2026-06-01 08:30:00",
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 2.8，已静脉补钾"},
+            1,
+            "matched",
         ),
+        # 幻觉引文未出现在原文中 -> 硬边界拦截
         (
-            "pH",
-            ("18.00", "18"),
-            "床旁血气分析危急值报告：pH 7.74,pCO2 18.00mmHg,钾测定:K+ 2.60mmol/L。",
-            False,
+            "血钾 2.8，已静脉补钾，血糖 2.5 mmol/L",
+            "2026-06-01 08:30:00",
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 2.5 已补钾"},
+            0,
+            None,
         ),
+        # 引文过短（<4 字符） -> 硬边界拦截
         (
-            "钾离子",
-            ("2.60", "2.6"),
-            "床旁血气分析危急值报告：pH 7.74,pCO2 18.00mmHg,钾测定:K+ 2.60mmol/L。",
-            True,
+            "血钾 2.8，已静脉补钾",
+            "2026-06-01 08:30:00",
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "已补钾"},
+            0,
+            None,
+        ),
+        # 文书早于报告时间 -> 不进入 24h 候选窗
+        (
+            "血钾 2.8，已静脉补钾",
+            "2026-06-01 07:59:00",
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 2.8，已静脉补钾"},
+            0,
+            None,
+        ),
+        # 文书超过报告后 24h -> 不进入候选窗
+        (
+            "血钾 2.8，已静脉补钾",
+            "2026-06-02 08:01:00",
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 2.8，已静脉补钾"},
+            0,
+            None,
+        ),
+        # 模型返回 ambiguous -> 保留歧义阻断信号
+        (
+            "危急值已处理",
+            "2026-06-01 08:30:00",
+            {"event_id": "E1", "status": "ambiguous", "doc_id": "", "evidence_quote": ""},
+            1,
+            "ambiguous",
         ),
     ],
 )
 def test_codex_r2_1b_value_match_is_bound_to_nearest_lab_item_label(
-    item_name: str, tokens: tuple[str, ...], text: str, expected: bool
+    body: str,
+    doc_time: str,
+    payload_entry: dict[str, str],
+    expected_count: int,
+    expected_status: str | None,
 ) -> None:
-    keywords = cvf._critical_value_item_keywords(item_name)
-    assert (
-        cvf._text_mentions_critical_result_value(text, text.lower(), tokens, keywords)
-        is expected
+    from datetime import datetime
+    from app.services.luxian_0609.extended_document.critical_value_llm_matching import (
+        build_critical_value_matching_chunks,
+        validate_critical_value_chunk_payload,
     )
+
+    lab_row = {
+        "document_id": "li-k1",
+        "test_id": "t-k1",
+        "item_name": "钾离子",
+        "result": "2.8",
+        "abnormal_indicator": "PL",
+        "report_time": "2026-06-01 08:00:00",
+    }
+    lab_item = cvf._critical_value_item_from_row(lab_row)
+    chunks = build_critical_value_matching_chunks(
+        unmatched_events=[("test_id:t-k1", datetime(2026, 6, 1, 8, 0, 0), [(lab_row, lab_item)])],
+        candidate_docs=[
+            (
+                "daily_course_record",
+                "ref-d1",
+                datetime.fromisoformat(doc_time),
+                "日常病程记录",
+                body,
+                None,
+            )
+        ],
+    )
+    if not chunks:
+        assert expected_count == 0
+        return
+    decisions = validate_critical_value_chunk_payload(chunks[0], {"results": [payload_entry]})
+    assert len(decisions) == expected_count
+    if expected_status is not None:
+        assert decisions[0].status == expected_status
 
 
 @pytest.mark.asyncio
@@ -195,8 +318,29 @@ async def test_codex_r2_1b_two_potassium_reports_glucose_2_5_never_credits_secon
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    client = _CvMatchingStubClient(
+        [
+            {
+                "event_id": "E1",
+                "status": "matched",
+                "doc_id": "D1",
+                "evidence_quote": "血钾 2.8 mmol/L，已静脉补钾",
+            },
+            {
+                "event_id": "E2",
+                "status": "not_found",
+                "doc_id": "",
+                "evidence_quote": "",
+            },
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
+    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == [
+        "timely",
+        "unhandled",
+    ]
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]

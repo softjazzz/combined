@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review import material_review_active, reviewing_material
+
 import re
 from typing import Any, Mapping
 
@@ -55,7 +57,7 @@ _RULE_ACTIONS: dict[str, tuple[str, str, str]] = {
     "LX0609-03-01-02": ("会诊申请单", "具体临床问题、会诊理由和明确目的", "请在会诊申请中写明具体临床问题、会诊理由和明确目的。"),
     "LX0609-03-01-03": ("会诊记录单", "针对当前病情的判断、具体措施、执行条件、观察指标及复评安排", "请按“病情判断—具体措施—执行时点或条件—观察指标—复评或随访安排”书写，例如：“结合目前……，考虑……；建议于……完成……或给予……，观察……；如……则……，并于……复评。”"),
     "LX0609-03-01-04": ("会诊建议对应的住院医嘱", "不晚于会诊记录当天按建议开立的药品或非药品医嘱，或确不执行的具体原因", "请不晚于会诊记录当天按会诊建议开立对应医嘱；确不执行的，在会诊记录中逐项写明具体原因。"),
-    "LX0609-03-01-05": ("会诊执行记录中对会诊意见的处置记载", "对每条会诊建议采取的具体处理、检查安排，或不采纳、暂缓的事项及原因", "请依据实际情况逐条说明对会诊建议的具体处理、检查安排，或不采纳、暂缓的具体事项及原因，不要仅写“遵照执行”。"),
+    "LX0609-03-01-05": ("会诊执行记录中对会诊意见的处置记载", "对每条会诊建议采取的具体处理、检查安排，或不采纳、暂缓的事项及原因", "请依据实际情况逐条说明对会诊建议的具体处理、检查安排，或不采纳、暂缓的具体事项及原因；若已执行但住院医嘱未体现（如院外自备药调整），请写明具体用法与监测安排，不要仅写“遵照执行”。"),
     "LX0609-04-02-03": ("本次正式手术记录", "淋巴结清扫、取样或前哨淋巴结处理情况；未处理时写明原因", "请在本次正式手术记录中如实写明淋巴结清扫、取样或前哨淋巴结处理的范围、数量和送检情况；未实施时应记录临床原因。"),
     "LX0609-05-02-01": ("化疗医嘱和治疗病程", "药物名称、剂量、用法、时间及两份记录的对应关系", "请核对化疗医嘱与病程记录，统一药物名称、剂量、用法和用药时间。"),
     "LX0609-08-01-04": ("恶性肿瘤出院记录", "后续诊疗计划、治疗安排、复诊时间和随访要求", "请在出院记录中补充恶性肿瘤后续诊疗计划、治疗安排和随访要求。"),
@@ -317,6 +319,33 @@ def _analysis_gap_action(facts: Mapping[str, Any] | None) -> tuple[str, str, str
     )
 
 
+def _consultation_disposition_targets(facts: Mapping[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(facts, Mapping) or facts.get("failure_kind") != "consultation_disposition_unspecific":
+        return "", ""
+    doc_issues = facts.get("document_issues")
+    if not isinstance(doc_issues, (list, tuple)) or not doc_issues:
+        return "", ""
+    targets: list[str] = []
+    needs: list[str] = []
+    for item in doc_issues[:3]:
+        if not isinstance(item, Mapping):
+            continue
+        title = str(item.get("document_title") or "请会诊执行记录").strip()
+        rec_time = str(item.get("record_time") or "").strip()
+        locator = f"{title}（{rec_time}）" if rec_time else title
+        targets.append(locator)
+        gap_reasons = [str(r).strip() for r in (item.get("gap_reasons") or ()) if str(r).strip()]
+        suggestions = [str(s).strip() for s in (item.get("unspecific_suggestions") or ()) if str(s).strip()]
+        if gap_reasons:
+            needs.append(f"{locator}：{'；'.join(gap_reasons)}")
+        elif suggestions:
+            needs.append(f"{locator}：逐条说明对「{'；'.join(suggestions)}」的具体处理、安排，或不采纳/暂缓原因")
+    if not targets or not needs:
+        return "", ""
+    extra = f"等共{len(doc_issues)}篇" if len(doc_issues) > 3 else ""
+    return f"{'、'.join(targets)}{extra}中对会诊意见的处置记载", "；".join(needs)
+
+
 def _personalized_action(
     *,
     rule_id: str,
@@ -324,6 +353,10 @@ def _personalized_action(
 ) -> tuple[str, str] | None:
     if rule_id == "LX0609-03-01-03":
         target, need = _consultation_targets(facts)
+        if target and need:
+            return target, need
+    if rule_id == "LX0609-03-01-05":
+        target, need = _consultation_disposition_targets(facts)
         if target and need:
             return target, need
     missing = _controlled_missing_fields(facts, rule_id=rule_id)
@@ -361,6 +394,17 @@ def build_customer_remediation_suggestion(
     if normalized_rule_id in PENDING_RULE_IDS or normalized_status == "not_executed":
         return ""
     if normalized_status == "non_compliant":
+        if (
+            reviewing_material(normalized_rule_id)
+            and normalized_rule_id in {"LX0609-01-01-01", "LX0609-01-02-01"}
+            and reason_code == "threshold_exceeded" and isinstance(facts, Mapping)
+            and facts.get("timeliness_state") == "late"
+        ):
+            label = "入院记录" if normalized_rule_id == "LX0609-01-01-01" else "首次病程记录"
+            return f"请核对{label}的实际完成时间和超时原因，保留原始记录，无需重复补写，不得倒签。"
+        if (normalized_rule_id == "LX0609-06-04-01" and reviewing_material(normalized_rule_id)
+                and reason_code == "threshold_exceeded"):
+            return "请核实危急值首次有效处置超过 6 小时的原因，及时规范危急值报告后处置流程。"
         action = _RULE_ACTIONS.get(normalized_rule_id)
         if action is None:
             return ""
@@ -446,6 +490,7 @@ def build_customer_remediation_suggestion(
             target = f"{action[0]}的核对资料" if action else "本质控点所需核对资料"
             required = "完整可读取的文书、权威时间及必要关联字段"
             recommendation = (
+                "请核对本次文书与事件的对应关系及相关时间。" if material_review_active() else
                 "先确认资料同步完整并补齐关联信息后重新评估；"
                 "仅在人工确认内容确实缺失后再按本质控点整改。"
             )

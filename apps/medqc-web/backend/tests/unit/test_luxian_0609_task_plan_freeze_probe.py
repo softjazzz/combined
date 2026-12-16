@@ -205,10 +205,12 @@ async def test_worker_bundle_prepare_plan_and_as_of_freeze_probe(
         for record_id in workspace.job["record_ids"]
         for rule_id, status, reason in (
             (RULE_IDS[0], "data_gap", "authoritative_time_conflict"),
-            (RULE_IDS[1], "not_applicable", "trigger_absent_complete"),
+            (RULE_IDS[1], "data_gap", "source_empty"),
         )
         if rule_id in per_record_ids[record_id]
     ]
+    # 同一批空资料在重建和复用计划下均不应产生不适用回执。
+    assert all(not item.get("applicability_receipt") for item in workspace.items)
     assert len(prepare_calls) == len(source_reads) == 2
     for index, record_id in enumerate(workspace.job["record_ids"]):
         assert prepare_calls[index]["rule_ids"] == source_reads[index]["rule_ids"] == tuple(per_record_ids[record_id])

@@ -157,6 +157,7 @@ def test_003_decision_support_loads_anesthesia_record_for_end_time() -> None:
 @pytest.mark.unit
 def test_009_decision_support_loads_daily_coverage_and_minimal_change_sources() -> None:
     assert set(resolve_luxian_0609_decision_support_source_keys(("LX0609-02-01-05",))) == {
+        "inpat_nondrug_order",  # 需要区分已读到其他医嘱与从未取得医嘱。
         "evaluation_context.horizon",
         "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.severity_order",
@@ -406,6 +407,7 @@ def test_rule_contracts_make_current_authority_and_evidence_maturity_explicit() 
         if contract.decision_authority == "program_only"
         else contract.max_llm_calls_per_rule
         == (2 if contract.rule_id in {
+            "LX0609-05-02-01", "LX0609-08-01-04",
             "LX0609-01-01-02", "LX0609-03-01-04", "LX0609-03-01-05", "LX0609-04-02-03", "LX0609-10-03-01", "LX0609-03-02-01", "LX0609-12-02-01", "LX0609-05-01-03", "LX0609-06-02-02", "LX0609-06-02-03", "LX0609-08-01-02",
         } else 1)
         and bool(contract.prompt_version)

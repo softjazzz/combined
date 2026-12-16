@@ -4,7 +4,7 @@
  * - 任务不存在或无权限（403/404/410）：再读也不会变，立即停止。
  * - 结果无法安全展示（409）：后端在响应头 X-Batch-Job-Status 附带任务状态。
  *   任务已结束（完成/失败/取消）说明结果不会再变，立即停止并说明原因；
- *   任务仍在执行或自动补跑中，结果可能稍后可读，继续重试。
+ *   任务仍在执行中，结果可能稍后可读，继续重试。
  * - 其余临时失败（网络、超时、5xx，或旧后端未附带状态的 409）：读取异常不代表后台执行终止，
  *   继续重试；连续失败达到上限后暂停自动刷新，交由用户手动刷新。
  */
@@ -17,7 +17,6 @@ const ACTIVE_JOB_STATUSES = new Set([
   'processing',
   'running',
   'in_progress',
-  'retrying',
 ])
 
 export type PollReadFailureDecision = 'retry' | 'stop_terminal' | 'stop_exhausted'

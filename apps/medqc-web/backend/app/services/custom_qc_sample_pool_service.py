@@ -3580,8 +3580,27 @@ class CustomQCSamplePoolService:
                 .limit(page_size)
             )
             rows = session.execute(stmt).mappings().all()
+            failed_latest_ids = [
+                _safe_text(row.get("latest_job_id"))
+                for row in rows
+                if _safe_text(row.get("actual_latest_job_status")).lower() == "failed"
+                and _safe_text(row.get("latest_job_id"))
+            ]
+            effective_statuses: Dict[str, str] = {}
+            if failed_latest_ids:
+                from .custom_qc_workspace_service import CustomQCWorkspaceService
+                effective_statuses = CustomQCWorkspaceService(readonly=True).resolve_effective_batch_job_statuses(
+                    session, failed_latest_ids
+                )
+            items = []
+            for raw_row in rows:
+                row_dict = dict(raw_row)
+                lid = _safe_text(row_dict.get("latest_job_id"))
+                if lid and lid in effective_statuses:
+                    row_dict["actual_latest_job_status"] = effective_statuses[lid]
+                items.append(self._row_to_pool(row_dict))
             return SamplePoolListResult(
-                items=[self._row_to_pool(dict(row)) for row in rows],
+                items=items,
                 total=total,
                 page=page,
                 page_size=page_size,
@@ -3607,7 +3626,18 @@ class CustomQCSamplePoolService:
                 .where(self._pool_table.c.id == pool_id)
             )
             row = session.execute(stmt).mappings().first()
-            return self._row_to_pool(dict(row)) if row else None
+            if not row:
+                return None
+            row_dict = dict(row)
+            lid = _safe_text(row_dict.get("latest_job_id"))
+            if lid and _safe_text(row_dict.get("actual_latest_job_status")).lower() == "failed":
+                from .custom_qc_workspace_service import CustomQCWorkspaceService
+                resolved = CustomQCWorkspaceService(readonly=True).resolve_effective_batch_job_statuses(
+                    session, [lid]
+                )
+                if lid in resolved:
+                    row_dict["actual_latest_job_status"] = resolved[lid]
+            return self._row_to_pool(row_dict)
         finally:
             session.close()
 

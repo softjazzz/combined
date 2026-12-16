@@ -59,6 +59,9 @@ export interface RecordLatestQcSummary {
   failedRuleIds?: string[]
   completedAt?: string | null
   totalRuleCount?: number
+  executableResultCount?: number
+  executionRuleCount?: number
+  pausedPlaceholderCount?: number
   statusCounts?: Record<string, number>
   failureStage?: QcMaterialFailureStage
   reasonCode?: string | null

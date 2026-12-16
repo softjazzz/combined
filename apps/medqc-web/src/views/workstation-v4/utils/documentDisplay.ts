@@ -1,5 +1,11 @@
 import type { DocItem, DocTreeGroup, DocTreeNode, MaterialDisplay } from '../types'
-import { resolveMedicalDocumentGroup, resolveMedicalDocumentTitle } from './medicalDocumentTaxonomy'
+import {
+  COURSE_SUBGROUP_ORDER,
+  MEDICAL_DOCUMENT_GROUP_LABELS,
+  resolveMedicalDocumentGroup,
+  resolveMedicalDocumentTitle,
+  type MedicalDocumentGroupKey,
+} from './medicalDocumentTaxonomy'
 
 export const DOC_TYPE_LABELS: Record<string, string> = {
   admission_record: '入院记录',
@@ -179,16 +185,9 @@ export function buildFallbackTreeFromDocs(docs: DocItem[]): DocTreeGroup[] {
     const groupKey = resolveDocGroupKey(doc)
     byGroup.set(groupKey, [...(byGroup.get(groupKey) || []), node])
   }
-  const nestedGroupOrders: Record<string, string[]> = {
+  const nestedGroupOrders: Record<string, readonly MedicalDocumentGroupKey[]> = {
     admission: ['admission.record', 'admission.first'],
-    course: ['course.senior', 'course.ordinary', 'course.other'],
-  }
-  const subgroupLabels: Record<string, string> = {
-    'admission.record': '入院记录',
-    'admission.first': '首次病程记录',
-    'course.senior': '上级医师查房记录',
-    'course.ordinary': '普通查房记录',
-    'course.other': '其他日常病程记录',
+    course: COURSE_SUBGROUP_ORDER,
   }
   return groups
     .map(({ key, label }) => {
@@ -198,7 +197,7 @@ export function buildFallbackTreeFromDocs(docs: DocItem[]): DocTreeGroup[] {
           const nodes = byGroup.get(subgroupKey) || []
           return {
             key: subgroupKey,
-            label: subgroupLabels[subgroupKey],
+            label: MEDICAL_DOCUMENT_GROUP_LABELS[subgroupKey],
             count: nodes.length,
             children: nodes,
           }

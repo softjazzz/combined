@@ -594,6 +594,9 @@ def test_052_binds_evaluation_horizon_without_expanding_053_sources() -> None:
         "crisis_value_record",
         "daily_course_record",
         "senior_course_record",
+        "first_course_record",
+        "rescue_record",
+        "inpat_nondrug_order",
     }
 
 
@@ -663,11 +666,12 @@ def test_068_binds_daily_and_senior_course_sources() -> None:
 def test_death_and_ordinary_discharge_rules_bind_mutual_exclusion_sources() -> None:
     expected_by_rule = {
         "LX0609-09-02-01": {
+            "admission_record",
             "inpat_registration",
             "discharge_record",
             "evaluation_context.horizon",
         },
-        "LX0609-04-02-06": {"inpat_registration", "discharge_record"},
+        "LX0609-04-02-06": {"inpat_registration", "admission_record", "discharge_record", "death_discussion"},
         "LX0609-08-01-01": {
             "evaluation_context.horizon",
             "inpat_registration",
@@ -4860,7 +4864,7 @@ async def test_052_mature_missing_disposition_stays_non_compliant_while_053_is_u
     )
 
     assert [(item.final_state, item.reason_code) for item in reduced] == [
-        (CustomerFinalState.NON_COMPLIANT, "threshold_exceeded"),
+        (CustomerFinalState.DATA_GAP, "source_empty"),
         (CustomerFinalState.NON_COMPLIANT, "required_document_missing"),
     ]
 
@@ -4912,6 +4916,7 @@ async def test_052_window_not_mature_survives_binding_aggregator_and_renderer() 
             "critical_flags": ["PH"],
             "report_time": "2026-06-01 14:00:00",
             "outcome": "window_not_mature",
+            "event_status": "not_applicable",
         }],
         "evaluation_window_mature": False,
         "deadline_times": ["2026-06-01 20:00:00"],
@@ -4936,6 +4941,7 @@ async def test_052_window_not_mature_survives_binding_aggregator_and_renderer() 
                 "critical_flags": ["PH"],
                 "report_time": "2026-06-01 14:00:00",
                 "outcome": "unhandled",
+                "event_status": "non_compliant",
             }],
         },
     )
@@ -4951,7 +4957,12 @@ async def test_critical_value_without_disposition_is_non_compliant(rule_id: str)
             "report_time": "2026-06-01 14:00:00",
         },)},
     )
-    assert reduced.final_state is CustomerFinalState.NON_COMPLIANT
+    expected_state = (
+        CustomerFinalState.DATA_GAP
+        if rule_id == "LX0609-06-04-01"
+        else CustomerFinalState.NON_COMPLIANT
+    )
+    assert reduced.final_state is expected_state
 
 
 @pytest.mark.asyncio
@@ -4982,7 +4993,7 @@ async def test_critical_value_master_without_result_detail_is_data_gap(
 
 @pytest.mark.asyncio
 async def test_critical_value_accepts_customer_abnormal_indicator() -> None:
-    _, reduced = await _evaluate(
+    result, reduced = await _evaluate(
         "LX0609-06-04-01",
         {"labtest_item_report": ({
             "item_name": "白细胞计数",
@@ -4991,7 +5002,9 @@ async def test_critical_value_accepts_customer_abnormal_indicator() -> None:
             "report_time": "2026-06-01 14:00:00",
         },)},
     )
-    assert reduced.final_state is CustomerFinalState.NON_COMPLIANT
+    assert reduced.final_state is CustomerFinalState.DATA_GAP
+    assert reduced.reason_code == "source_empty"
+    assert dict(result.customer_display_facts)["LX0609-06-04-01"]["critical_item_names"] == ["白细胞计数"]
 
 
 @pytest.mark.asyncio
@@ -5040,6 +5053,7 @@ async def test_critical_value_rules_use_one_public_execution_with_timely_disposi
             "disposition_time": "2026-06-01 16:00:00",
             "interval_hours": 2.0,
             "outcome": "timely",
+            "event_status": "compliant",
         }],
     }
     assert display["LX0609-06-04-02"] == {
@@ -5054,6 +5068,7 @@ async def test_critical_value_rules_use_one_public_execution_with_timely_disposi
             "report_time": "2026-06-01 14:00:00",
             "disposition_time": "2026-06-01 16:00:00",
             "outcome": "handled",
+            "event_status": "compliant",
         }],
     }
     assert all(item.fact_refs for item in result.decisions)
@@ -5093,11 +5108,11 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
     )
 
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.NON_COMPLIANT,
+        CustomerFinalState.DATA_GAP,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "threshold_exceeded",
+        "source_empty",
         "required_document_missing",
     ]
     expected_event_results = {
@@ -5108,6 +5123,7 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
                 "report_time": "2026-06-01 08:00:00",
                 "disposition_time": "2026-06-01 10:00:00",
                 "outcome": "timely",
+                "event_status": "compliant",
                 "interval_hours": 2.0,
             },
             {
@@ -5115,6 +5131,7 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
                 "critical_flags": ["PL"],
                 "report_time": "2026-06-01 09:00:00",
                 "outcome": "unhandled",
+                "event_status": "data_gap",
             },
         ],
         "LX0609-06-04-02": [
@@ -5124,12 +5141,14 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
                 "report_time": "2026-06-01 08:00:00",
                 "disposition_time": "2026-06-01 10:00:00",
                 "outcome": "handled",
+                "event_status": "compliant",
             },
             {
                 "critical_item_names": ["血钙"],
                 "critical_flags": ["PL"],
                 "report_time": "2026-06-01 09:00:00",
                 "outcome": "unhandled",
+                "event_status": "non_compliant",
             },
         ],
     }
@@ -5173,6 +5192,7 @@ async def test_critical_value_single_report_rejects_explicitly_mismatched_dispos
             "critical_flags": ["PH"],
             "report_time": "2026-06-01 08:00:00",
             "outcome": "association_failed",
+            "event_status": "data_gap",
         }]
     assert result.llm_call_count == 0
     assert result.total_tokens == 0
@@ -5203,7 +5223,7 @@ async def test_critical_value_same_report_items_can_share_one_disposition() -> N
     ]
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
         facts = dict(result.customer_display_facts)[rule_id]
-        assert facts["event_results"][0]["critical_item_names"] == ["血钾", "血钙"]
+        assert facts["event_results"][0]["critical_item_names"] == ["血钙", "血钾"]
         assert facts["event_results"][0]["report_time"] == "2026-06-01 08:00:00"
     assert result.llm_call_count == 0
     assert result.total_tokens == 0
@@ -5296,11 +5316,11 @@ async def test_critical_value_report_id_overrides_shared_test_id_for_association
     )
 
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.NON_COMPLIANT,
+        CustomerFinalState.DATA_GAP,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "threshold_exceeded",
+        "source_empty",
         "required_document_missing",
     ]
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
@@ -5334,7 +5354,7 @@ async def test_critical_value_text_marker_survives_canonical_customer_projection
         customer_display_facts=execution.customer_display_facts,
     )
 
-    assert [item["status"] for item in canonical] == ["non_compliant", "non_compliant"]
+    assert [item["status"] for item in canonical] == ["data_gap", "non_compliant"]
     for item in canonical:
         assert item["customer_display_facts"]["critical_flags"] == ["PH"]
         assert item["customer_display_facts"]["event_results"][0]["critical_flags"] == ["PH"]
@@ -5485,7 +5505,9 @@ async def test_critical_value_association_failure_is_not_rendered_as_matched_or_
         "association_failed",
     ]
     assert [item["findings"] for item in canonical] == [
-        "处置记录存在，但无法与各次危急值报告唯一对应，暂无法核对。",
+        "危急值项目：血钾（报告时间 2026-06-01 08:00:00）、血钙（报告时间 2026-06-01 09:00:00）；"
+        "已检出危急值处置记录，但关键标识（如报告号与检验号）可能存在冲突或归属未确认，"
+        "无法与各次危急值报告唯一对应，暂无法逐项核对 6 小时处置时限，请核对关联关系。",
         "处置记录存在，但无法与各次危急值报告唯一对应，暂无法核对。",
     ]
 
@@ -5540,7 +5562,7 @@ async def test_critical_value_rules_preserve_canonical_customer_delivery() -> No
             "requirement_within_threshold",
             True,
             "危急值项目：血钾；报告时间：2026-06-01 14:00:00；"
-            "处置时间：2026-06-01 16:00:00；实际间隔 2.0 小时，规定时限 6 小时。",
+            "处置时间：2026-06-01 16:00:00；实际间隔 2 小时，规定时限 6 小时。",
             "已根据受控证据完成判断。",
             "继续保持。",
         ),
@@ -5570,6 +5592,7 @@ async def test_critical_value_rules_preserve_canonical_customer_delivery() -> No
                 "disposition_time": "2026-06-01 16:00:00",
                 "interval_hours": 2.0,
                 "outcome": "timely",
+                "event_status": "compliant",
             }],
         },
         {
@@ -5584,6 +5607,7 @@ async def test_critical_value_rules_preserve_canonical_customer_delivery() -> No
                 "report_time": "2026-06-01 14:00:00",
                 "disposition_time": "2026-06-01 16:00:00",
                 "outcome": "handled",
+                "event_status": "compliant",
             }],
         },
     ]
@@ -5783,8 +5807,8 @@ async def test_critical_value_detail_gap_only_projects_confirmed_master_fact_ref
                 "crisis_value_record": ({"record_time": "2026-06-01 22:00:00"},),
             },
             frozenset(),
-            (CustomerFinalState.NON_COMPLIANT, CustomerFinalState.COMPLIANT),
-            ("threshold_exceeded", "requirement_satisfied"),
+            (CustomerFinalState.DATA_GAP, CustomerFinalState.COMPLIANT),
+            ("linkage_unresolved", "requirement_satisfied"),
         ),
         (
             {
@@ -5795,8 +5819,8 @@ async def test_critical_value_detail_gap_only_projects_confirmed_master_fact_ref
                 },),
             },
             frozenset(),
-            (CustomerFinalState.NON_COMPLIANT, CustomerFinalState.NON_COMPLIANT),
-            ("threshold_exceeded", "required_document_missing"),
+            (CustomerFinalState.DATA_GAP, CustomerFinalState.NON_COMPLIANT),
+            ("source_empty", "required_document_missing"),
         ),
         (
             {
@@ -5883,11 +5907,11 @@ async def test_critical_value_rules_recognize_all_existing_text_markers(
 
     assert result.planned_rule_ids == ("LX0609-06-04-01", "LX0609-06-04-02")
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.NON_COMPLIANT,
+        CustomerFinalState.DATA_GAP,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "threshold_exceeded",
+        "source_empty",
         "required_document_missing",
     ]
     display = dict(result.customer_display_facts)
@@ -5977,7 +6001,10 @@ async def test_critical_marker_after_128_normal_items_is_not_discarded() -> None
         {"labtest_item_report": rows + ({"id": "critical-last", "item_name": "血钾",
           "result_flag": "PH", "report_time": "2026-06-01 14:00:00"},)},
     )
-    assert all(item.final_state is CustomerFinalState.NON_COMPLIANT for item in reduced)
+    assert [item.final_state for item in reduced] == [
+        CustomerFinalState.DATA_GAP,
+        CustomerFinalState.NON_COMPLIANT,
+    ]
     assert dict(result.customer_display_facts)["LX0609-06-04-01"]["critical_item_names"] == ["血钾"]
     assert result.llm_call_count == 0
 
@@ -11015,7 +11042,6 @@ async def test_056_counts_distinct_key_antimicrobials_from_hospital_list(orders,
 @pytest.mark.asyncio
 async def test_056_defect_explanation_allows_partial_task_save_and_retry():
     from app.services.qc_workspace.execution_failure import validate_failed_task_items
-    from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
 
     rule = "LX0609-05-01-04"
     outcome, reduced = await _evaluate(rule, _056_rows(
@@ -11034,7 +11060,6 @@ async def test_056_defect_explanation_allows_partial_task_save_and_retry():
     validate_failed_task_items(summary, [result], failures)
     assert result["customer_display_facts"]["key_drug_count"] == 2
     assert result["customer_display_facts"]["specimen_before_first_order"] is False
-    assert build_failed_rule_auto_retry_plan(summary=summary, failures=failures)["should_retry"] is True
 
 
 @pytest.mark.parametrize(("count", "before", "status"), [(True, False, "non_compliant"), (1, False, "non_compliant"), (2, True, "non_compliant"), (2, False, "compliant")])

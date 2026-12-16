@@ -54,7 +54,10 @@ def test_runtime_build_is_public_safe_json_and_frozen_until_new_start(tmp_path, 
         first = response.json()
         assert set(first) == {"available", "build_id", "git_commit", "started_at", "pid", "p0_acceptance"}
         assert first["p0_acceptance"]["loaded_equals_disk"] is True
-        assert first["p0_acceptance"]["recovery_supported"] is True
+        # 当前版本仅保留历史读回和基础设施重投，不得对外宣称能补跑或覆盖旧结果。
+        assert first["p0_acceptance"]["recovery_supported"] is False
+        assert set(first["p0_acceptance"]["functions"]) == {"completion", "transfusion", "bundle"}
+        assert all(item["loaded_equals_disk"] for item in first["p0_acceptance"]["functions"].values())
         assert first["available"] is True
         assert first["git_commit"] == "a" * 40
         assert first["pid"] == os.getpid()

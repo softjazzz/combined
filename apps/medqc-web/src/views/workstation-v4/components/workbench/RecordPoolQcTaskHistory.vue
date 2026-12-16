@@ -60,13 +60,13 @@
           :key="job.id"
           type="button"
           class="record-pool-task-history__item"
-          :data-status="job.status"
+          :data-status="historyStatus(job).tone"
           @click="openJob(job.id)"
         >
           <span class="record-pool-task-history__item-main">
             <span class="record-pool-task-history__item-heading">
               <strong>{{ job.rule_set_name || job.rule_name || '病历池质控任务' }}</strong>
-              <em>{{ getBatchJobStatusText(job.status) }}</em>
+              <em>{{ historyStatus(job).label }}</em>
             </span>
             <span class="record-pool-task-history__item-meta">
               <span>{{ scopeLabel(job.scope) }}</span>
@@ -125,6 +125,7 @@ import {
   listSichuanWorkspaceBatchJobs,
   reviewSichuanWorkspaceBatchJob,
 } from '@/services/sichuan-rule-workspace-service'
+import { resolveBatchJobDisplayStatus } from '../../semantic-rules/utils/batchJobStatus'
 import { formatPaddedQcTaskDateTime } from '../../utils/qcTaskTime'
 import SemanticRulesBatchResultDrawer from '../../semantic-rules/components/SemanticRulesBatchResultDrawer.vue'
 import type { SichuanBatchJob, SichuanBatchJobDebugSnapshot } from '../../semantic-rules/types'
@@ -138,7 +139,10 @@ import {
 } from '../../customer-sample-validation/batchExport'
 
 const RECORD_POOL_RULE_SET_KEY = 'luxian_0609_qc_v1'
-const { confirmedResultsOnly } = useQcResultVisibility()
+const { confirmedResultsOnly, showAuthorizedIncompleteCounts } = useQcResultVisibility()
+function historyStatus(job: SichuanBatchJob) {
+  return resolveBatchJobDisplayStatus(job, confirmedResultsOnly.value && !showAuthorizedIncompleteCounts?.value)
+}
 
 const historyOpen = ref(false)
 const detailOpen = ref(false)
@@ -495,7 +499,7 @@ function durationLabel(job: SichuanBatchJob): string {
   font-style: normal;
   font-weight: 500;
 }
-.record-pool-task-history__item[data-status='failed'] .record-pool-task-history__item-heading em {
+.record-pool-task-history__item[data-status='danger'] .record-pool-task-history__item-heading em {
   color: #c62828;
   background: rgba(239, 68, 68, 0.08);
 }

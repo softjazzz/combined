@@ -120,9 +120,9 @@ async def test_missing_report_time_keeps_data_gap_in_final_result(report_time):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments,expected", [
     ({"items": False, "disposition_time": False}, ("not_applicable", "not_applicable")),
-    ({"disposition_time": False}, ("non_compliant", "non_compliant")),
+    ({"disposition_time": False}, ("data_gap", "non_compliant")),
     ({}, ("compliant", "compliant")),
-    ({"disposition_time": "2026-10-01 15:00:00"}, ("non_compliant", "compliant")),
+    ({"disposition_time": "2026-10-01 15:00:00"}, ("data_gap", "compliant")),
     ({"disposition_time": None}, ("data_gap", "data_gap")),
 ])
 async def test_empty_complete_and_existing_disposition_controls(arguments, expected):

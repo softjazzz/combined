@@ -11,9 +11,8 @@ from time import perf_counter
 from typing import Any, Mapping, Sequence
 
 from .decision_model import (
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
+    FINAL_STATE_BY_DIMENSIONS,
+    DecisionDimensions,
     RuleDecision,
 )
 from .evidence_material import (
@@ -72,37 +71,12 @@ def _safe_error(reason_code: str, *, elapsed_ms: int) -> dict[str, Any]:
 
 
 def _decision_status(decision: RuleDecision) -> str:
-    dimensions = (
-        decision.applicability,
-        decision.evidence_state,
-        decision.qc_direction,
-    )
-    states = {
-        (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-        ): "compliant",
-        (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-        ): "non_compliant",
-        (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-        ): "not_applicable",
-        (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-        ): "data_gap",
-    }
-    status = states.get(dimensions)
-    if status is None:
+    if decision.dimensions not in {
+        DecisionDimensions.SATISFIED, DecisionDimensions.DEFECT,
+        DecisionDimensions.NOT_APPLICABLE, DecisionDimensions.MISSING,
+    }:
         raise ValueError("invalid 025 shadow decision")
-    return status
+    return FINAL_STATE_BY_DIMENSIONS[decision.dimensions]
 
 
 def _safe_fields(value: object) -> tuple[str, ...]:

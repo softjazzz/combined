@@ -37,6 +37,40 @@ const documents: EditableMedicalRecordDocument[] = [
 ]
 
 describe('ReadonlyMedicalDocumentDirectory', () => {
+  it('危急值专篇与查房同级，摘要可打开，普通病程提及危急值不重复计数', async () => {
+    const base = { document_type: 'daily_course_record', title: '日常病程记录', content: '合成正文' }
+    const wrapper = mount(ReadonlyMedicalDocumentDirectory, {
+      props: {
+        documents: [
+          { ...base, key: 'senior', document_type: 'senior_course_record', title: '主任医师查房记录' },
+          { ...base, key: 'round', title: '主治医师查房记录' },
+          { ...base, key: 'cv', title: '危急值处理记录', content: '', has_content: true, content_loaded: false },
+          { ...base, key: 'dated', content: '2026-06-24 16:46    危急值处置记录\n请示主任医师查房。' },
+          { ...base, key: 'other', content: '今日病程中提及危急值处理记录。' },
+        ],
+        selectedKey: 'cv',
+      },
+    })
+    expect(wrapper.get('[data-testid="record-document-group-toggle-course"] em').text()).toBe('5')
+    const headings = wrapper.findAll('.readonly-medical-document-subgroup-title')
+    expect(headings.map((heading) => heading.text().replace(/[⌄›\s]/gu, ''))).toEqual([
+      '上级医师查房记录1', '普通查房记录1', '危急值处理记录2', '其他日常病程记录1',
+    ])
+    const toggle = wrapper.get('[data-testid="record-document-group-toggle-course.critical"]')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    await toggle.trigger('click')
+    expect(wrapper.findAll('.record-document-item')).toHaveLength(0)
+    await toggle.trigger('click')
+    const items = wrapper.findAll('.record-document-item')
+    expect(items.map((item) => item.get('strong').text())).toEqual(['危急值处理记录', '危急值处置记录'])
+    await items[0]!.trigger('click')
+    await items[1]!.trigger('click')
+    expect(wrapper.emitted('select')).toEqual([['cv'], ['dated']])
+    await wrapper.setProps({ documents: [{ ...base, key: 'other' }], selectedKey: 'other' })
+    expect(wrapper.find('[data-testid="record-document-group-toggle-course.critical"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('活动PDF操作文书显示原题名、原日期和来源页码', () => {
     const wrapper = mount(ReadonlyMedicalDocumentDirectory, {
       props: {

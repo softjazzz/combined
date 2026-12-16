@@ -33,6 +33,44 @@ function buildJob(overrides: Partial<SichuanBatchJob> = {}): SichuanBatchJob {
 }
 
 describe('batchJobPresentation', () => {
+  it('三例正式返回 154 项，含暂停占位的 247 项仅作保存数', () => {
+    const current = buildJob({
+      status: 'failed',
+      total_records: 3,
+      success_count: 1,
+      failed_count: 2,
+      customer_rule_count: 83,
+      execution_rule_count: 52,
+      summary: {
+        total_records: 3,
+        success_count: 1,
+        failed_count: 2,
+        issue_records: 0,
+        compliant_records: 0,
+        total_tokens: 0,
+        total_processing_time: 0,
+        execution_status: 'partial_failed',
+        complete_record_count: 1,
+        partial_record_count: 2,
+        completed_rule_count: 247,
+        customer_rule_count: 83,
+        execution_rule_count: 52,
+        processed_rule_count: 83,
+        executable_result_count: 154,
+        failed_rule_count: 2,
+        confirmed_issue_count: 0,
+        automatic_failed_rule_retry: { status: 'not_retryable', should_retry: false },
+      },
+    })
+    const view = buildBatchJobPresentation(current)
+    expect(view.statusLabel).toBe('质控部分完成')
+    expect(view.savedResultCount).toBe(247)
+    expect(view.resultCount).toBe(154)
+    expect(view.resultProgressText).toContain('已返回 154 / 156 项')
+    expect(view.phaseText).toContain('重新发起新的独立质控任务')
+    expect(view.phaseText).not.toMatch(/247|任务失败|未返回自动补跑计划|不适合自动补跑/u)
+  })
+
   it('病历尚未完成时可显示已校验的规则族回写，并保持病历完成数为零', () => {
     const job = buildJob({
       status: 'running',
@@ -79,7 +117,7 @@ describe('batchJobPresentation', () => {
     expect(model.resultCount).toBe(75)
     expect(model.resultProgressText).toBe('结果回写：75 / 76 条（75 项有效结果，1 项失败）')
     expect(model.recordProgressText).toBe('病历进度：已处理 1 / 1 份（全部成功 0 份）')
-    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.statusLabel).toBe('质控部分完成')
     expect(model.isRunning).toBe(false)
     expect(model.completedRecordCount).toBe(0)
     expect(model.statusChips).toEqual([])
@@ -185,7 +223,7 @@ describe('batchJobPresentation', () => {
 
     const model = buildBatchJobPresentation(job)
 
-    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.statusLabel).toBe('质控部分完成')
     expect(model.recordProgressText).toBe(
       '病历进度：已处理 20 / 20 份（完整 7 份，部分完成 7 份，取材失败 6 份）',
     )
@@ -194,7 +232,9 @@ describe('batchJobPresentation', () => {
     )
     expect(model.scopeText).toBe('正式启用 52 条（清单 83 个质控点）')
     expect(model.resultProgressText).not.toContain('87 / 1660')
-    expect(model.resultCount).toBe(1152)
+    expect(model.savedResultCount).toBe(1152)
+    expect(model.resultCount).toBe(718)
+    expect(model.expectedResultCount).toBe(1040)
   })
 
   it('显式选择待验收规则与暂停规则时展示本次可执行并单列待验收数，不误标为正式启用', () => {
@@ -230,7 +270,7 @@ describe('batchJobPresentation', () => {
     expect(model.scopeText).toBe('选定 2 个质控点 · 待验收 1 条')
   })
 
-  it('自动补跑排队期间保持运行态，不展示最终失败', () => {
+  it('无业务补跑下即使存在遗留自动补跑排队字段也按质控部分完成终态展示', () => {
     const job = buildJob({ status: 'failed' })
     job.summary = {
       ...job.summary!,
@@ -246,11 +286,11 @@ describe('batchJobPresentation', () => {
 
     const model = buildBatchJobPresentation(job)
 
-    expect(model.isRunning).toBe(true)
-    expect(model.statusLabel).toBe('自动补跑中')
-    expect(model.statusClass).toBe('is-running')
-    expect(model.phaseText).toContain('已排队等待自动补跑')
-    expect(model.overviewText).toContain('已保存的结果不会被覆盖')
+    expect(model.isRunning).toBe(false)
+    expect(model.statusLabel).toBe('质控部分完成')
+    expect(model.statusClass).toBe('is-warning')
+    expect(model.phaseText).not.toContain('已排队等待自动补跑')
+    expect(model.overviewText).toContain('已保存的结果保留')
   })
 
   it('部分执行失败保留有效结果并明确未完成项数', () => {
@@ -264,9 +304,10 @@ describe('batchJobPresentation', () => {
     }
     const model = buildBatchJobPresentation(job)
     expect(model.isRunning).toBe(false)
-    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.statusLabel).toBe('质控部分完成')
     expect(model.phaseText).toContain('1 项质控执行未完成，已完成的 1 条结果仍可查看。')
-    expect(model.phaseText).toContain('未返回自动补跑计划')
+    expect(model.phaseText).toContain('重新发起新的独立质控任务')
+    expect(model.phaseText).not.toContain('未返回自动补跑计划')
     expect(model.overviewText).toBe(model.phaseText)
     expect(model.resultCount).toBe(1)
     expect(model.phaseText).not.toContain('无问题')
@@ -287,7 +328,7 @@ describe('batchJobPresentation', () => {
     expect(model.overviewText).toBe(model.phaseText)
   })
 
-  it('全部失败且补跑耗尽时不声称存在有效结果', () => {
+  it('全部失败且携带遗留补跑耗尽字段时不声称存在有效结果', () => {
     const job = buildJob({ status: 'failed' })
     Object.assign(job.summary!, {
       execution_status: 'failed',
@@ -296,8 +337,9 @@ describe('batchJobPresentation', () => {
       automatic_failed_rule_retry: { status: 'exhausted', should_retry: false },
     })
     const model = buildBatchJobPresentation(job)
-    expect(model.phaseText).toContain('自动补跑次数已用尽')
+    expect(model.phaseText).toContain('重新发起新的独立质控任务')
     expect(model.phaseText).not.toContain('已有有效结果')
+    expect(model.phaseText).not.toContain('未返回自动补跑计划')
     expect(model.isRunning).toBe(false)
   })
 
@@ -587,14 +629,15 @@ describe('batchJobPresentation', () => {
     const model = buildBatchJobPresentation(job, { confirmedResultsOnly: true })
 
     expect(model.liveResultLines).toEqual([])
-    expect(model.liveExecutionPhase).toEqual({
+    expect(model.liveExecutionPhase).toBeNull()
+    expect(buildBatchJobPresentation(job).liveExecutionPhase).toEqual({
       label: '执行动态',
       text: '检查检验未完成，正在安全处理本次任务',
     })
     expect(model.resultCount).toBe(2)
     expect(model.diagnosticRuleFailureCount).toBe(1)
     expect(model.statusCounts).toEqual({ technical_error: 1, compliant: 1 })
-    expect(model.liveExecutionPhase?.text).not.toMatch(/无问题|全部通过/u)
+    expect(model.phaseText).not.toMatch(/无问题|全部通过/u)
   })
 
   it('无最终结果时只展示安全的规则族执行阶段', () => {
@@ -708,7 +751,7 @@ describe('batchJobPresentation', () => {
       }),
     )
 
-    expect(model.statusLabel).toBe('部分执行失败')
+    expect(model.statusLabel).toBe('质控部分完成')
     expect(model.recordProgressText).toBe('病历进度：已处理 1 / 1 份（部分完成 1 份）')
     expect(model.recordProgressText).not.toContain('取材失败')
     expect(model.resultProgressText).toContain('正式启用 2 条：已返回 1 / 2 项')

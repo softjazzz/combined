@@ -56,3 +56,58 @@ def _visit_prefix(order_id: str) -> str:
     """``住院号||序号`` 形式医嘱号的住院号部分；不符合该形式时返回空串。"""
     prefix, separator, sequence = order_id.rpartition("||")
     return prefix if separator and prefix and sequence else ""
+
+
+def sample_exam_groups(
+    masters: Sequence[Mapping[str, Any]], known_order_ids: Sequence[str],
+) -> dict[tuple[str, str], tuple[str, ...]]:
+    """副本把组合号作为一个实体脱敏。只在冻结映射内分解，返回值只含副本键。"""
+    from .. import case_material_snapshot as material
+    from ..material_review import submitted_sample_has_sources
+
+    if not masters or not known_order_ids or not submitted_sample_has_sources(
+        "exam_master", "exam_item_report", "inpat_nondrug_order",
+    ):
+        return {}
+    mapping = material.current()["validation_material"].get("identity_map")
+    entities = mapping.get("entities") if isinstance(mapping, dict) else None
+    if not isinstance(entities, dict) or not entities:
+        return {}
+    inverse = {v: k for k, v in entities.items() if isinstance(k, str) and isinstance(v, str) and v}
+    if len(inverse) != len(entities):
+        return {}
+    known = set(known_order_ids)
+    fees = None
+    groups = {}
+    for row in masters:
+        key = _clean(row.get("exam_id")), _clean(row.get("order_id"))
+        exam, order = (inverse.get(value, "") for value in key)
+        if "^" not in exam:
+            continue
+        parts = exam.split("^")
+        # 仅处理院方明确列举的同一次住院分项，绝不以时间接近或项目名推断。
+        if not _visit_prefix(parts[0]) or any(_visit_prefix(x) != _visit_prefix(parts[0]) for x in parts):
+            continue
+        if len(order.split("+")) != len(parts):
+            continue
+        resolved = resolve_exam_master_order_ids(
+            {"exam_id": exam, "order_id": order}, known_order_ids=parts,
+        )
+        masked = tuple(entities.get(part) for part in resolved)
+        if len(masked) != len(parts) or not any(item in known for item in masked):
+            continue
+        if not all(item in known for item in masked):
+            # 旧副本的检查专用投影不含计费项。仅排除同住院中可唯一确认的薄层扫描加收行。
+            if fees is None:
+                from ..material_review import sample_named_orders
+                names: dict[str, list[str]] = {}
+                for order_row in sample_named_orders():
+                    names.setdefault(_clean(order_row.get("order_id")), []).append(_clean(order_row.get("order_name")))
+                fees = {oid for oid, labels in names.items() if len(labels) == 1
+                        and re.fullmatch(r"薄层扫描[（(]加收[)）]", labels[0])}
+            if any(item not in known and item not in fees for item in masked):
+                continue
+            if any(entities.get(part) not in known for part in order.split("+")):
+                continue
+        groups[key] = tuple(item for item in masked if item in known)
+    return groups

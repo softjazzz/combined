@@ -1,4 +1,4 @@
-"""CT 异常从 typed decision 到补跑计划的安全分类合同。"""
+"""CT 异常从 typed decision 到持久化失败记录的安全分类合同。"""
 
 import json
 
@@ -12,7 +12,7 @@ from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_060
 from app.services.luxian_0609.llm_prompt_privacy import PatientPrivacyViolation
 from app.services.luxian_0609_result_aggregator import aggregate_luxian_0609_results
 from app.services.qc_workspace.execution_failure import _build_luxian_execution_failure_record
-from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
+from app.services.qc_execution_errors import safe_failure_projection
 from test_luxian_0609_ct_order_course_consistency import RULE_ID, REPORT_RULE_ID, _rows, _session
 
 
@@ -66,7 +66,7 @@ async def _execute(error):
     (_http_error(429), "model_rate_limited", "model_rate_limit", True),
     (TimeoutError(_PRIVATE), "model_timeout", "model_timeout", True),
 ], ids=["http404", "privacy", "program", "unknown", "explicit-stop", "http429", "timeout"])
-async def test_ct_failure_keeps_classification_through_renderer_record_and_retry_plan(
+async def test_ct_failure_keeps_classification_through_renderer_and_failure_record(
     error, reason, category, retryable, caplog,
 ):
     result, rows = await _execute(error)
@@ -76,13 +76,6 @@ async def test_ct_failure_keeps_classification_through_renderer_record_and_retry
         record_id="record", record_key=CaseRef("test", "patient", "visit").as_key(),
         institute_id="test", patient_id="patient", visit_id="visit",
         raw_status=row["status"], eval_item=row, metadata={},
-    )
-    plan = build_failed_rule_auto_retry_plan(
-        summary={"execution_status": "partial_failed"}, failures=[failure],
-    )
-    exhausted = build_failed_rule_auto_retry_plan(
-        summary={"execution_status": "partial_failed"}, failures=[failure],
-        retry_scope={"attempt": 3},
     )
     decisions = {item.rule_id: item for item in result.decisions}
     assert decisions[RULE_ID].reason_code == reason
@@ -95,10 +88,12 @@ async def test_ct_failure_keeps_classification_through_renderer_record_and_retry
     assert failure["retryable"] is retryable
     assert failure["rule_job_id"] == "historical-job"
     assert failure["record_key"] == CaseRef("test", "patient", "visit").as_key()
-    assert plan["should_retry"] is retryable
-    assert exhausted["should_retry"] is False
+    assert "should_retry" not in failure and "automatic_failed_rule_retry" not in failure
+    assert safe_failure_projection(failure)["retryable"] is retryable
+    if retryable:
+        assert not safe_failure_projection({**failure, "retryable": False})["retryable"]
     assert result.llm_call_count == 1
-    serialized = json.dumps([*[d.to_safe_dict() for d in result.decisions], rows, failure, plan])
+    serialized = json.dumps([*[d.to_safe_dict() for d in result.decisions], rows, failure])
     for secret in ("PRIVATE_RESPONSE", "synthetic-secret", "private.invalid", "key=secret"):
         assert secret not in serialized
         assert secret not in caplog.text

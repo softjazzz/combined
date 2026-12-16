@@ -1262,7 +1262,7 @@ def _chemo_discharge_material_session(
             source_key=source_key,
             rows=rows_by_source.get(source_key, ()),
             truncated=truncated_drug and source_key == "inpat_drug_order",
-            limit_rows=1 if truncated_drug and source_key == "inpat_drug_order" else 50,
+            limit_rows=1 if truncated_drug and source_key == "inpat_drug_order" else max(50, len(rows_by_source.get(source_key, ()))),
         )
 
     selected = ("LX0609-05-02-01",) if truncated_drug else ("LX0609-05-02-01", "LX0609-08-01-04")
@@ -3306,6 +3306,7 @@ async def test_typed_027_follow_up_plan_satisfies_baseline_without_treatment(
         (None, "alive_discharge", "data_gap", "association_failed"),
         (None, "empty", "data_gap", "source_unavailable"),
         (None, "shell", "data_gap", "source_readiness_unproven"),
+        (None, "void", "data_gap", "source_readiness_unproven"),
         (None, "truncated", "data_gap", "source_unavailable"),
         (None, "error", "technical_error", "source_query_error"),
     ),
@@ -3325,6 +3326,7 @@ async def test_typed_027_auto_scope_requires_affirmative_source_proof(
         ),
         "death_record": {
             "present": confirmed_death,
+            "void": ({"record_content": "经抢救无效后死亡。", "document_status": "已作废"},),
             "time_only": ({"death_datetime": "2026-06-01 12:00:00", "record_content": ""},),
             "same_time_with_offset": ({
                 "death_datetime": "2026-06-01 12:00:00",
@@ -3409,3 +3411,114 @@ async def test_typed_027_auto_scope_requires_affirmative_source_proof(
         assert decision.affirmative_applicability
     else:
         assert not decision.affirmative_applicability
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, state, expected", [
+    ("出院后未制定抗肿瘤治疗计划及随访计划。", "explicit_no_plan", "non_compliant"),
+    ("出院后一周至肿瘤科复查并继续化疗。", "both", "compliant"),
+    ("出院后暂不化疗，定期复查。", "follow_up", "compliant"),
+    ("继续门诊放疗。", "treatment", "compliant"),
+    ("注意休息，清淡饮食。", "unknown", "data_gap"),
+    ("出院后未制定抗肿瘤治疗计划及随访计划。", "cropped", "technical_error"),
+    ("注意休息，清淡饮食。", "no_model", "technical_error"),
+    ("出院后未制定抗肿瘤治疗计划及随访计划。", "multiple", "data_gap"),
+    ("出院后一周来肿瘤门诊复诊。", "uncoded", "compliant"),
+])
+async def test_material_review_oncology_plan_requires_full_quote(body, state, expected):
+    from app.services.material_review import material_review
+    from app.services.luxian_0609.oncology_plan_facts import VERSION
+    from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
+
+    rid = "LX0609-08-01-04"
+
+    def reader(**kwargs):
+        key = kwargs["source_key"]
+        rows = {
+            "diagnosis": ({"diagnosis_name": "肺恶性肿瘤"} if state == "uncoded" else {"diagnosis_code": "C34.900"},),
+            "discharge_record": ({
+                "document_id": "private-document-id", "document_status": "Save",
+                "discharge_order": body,
+                "record_content": "出院诊断：肺恶性肿瘤\n出院医嘱：" + body,
+            },),
+        }
+        if state == "multiple":
+            rows["discharge_record"] += ({"document_id": "other", "discharge_order": "出院后定期随访。"},)
+        return SnapshotSourceRows.create(source_key=key, rows=rows.get(key, ()), truncated=False, limit_rows=60)
+
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(rid,), institute_id="safe-institute", patient_id="safe-patient",
+        visit_id="safe-visit", source_schema=None, created_at=CREATED_AT, row_reader=reader,
+        additional_source_keys=resolve_legacy_executor_material_source_keys(("tumor_pathology",), selected_rule_ids=(rid,)),
+    )
+    classification = [{"schema_version": "lx0609_malignancy_v1",
+                       "results": [{"ref": "D01", "state": "explicit_malignant"}]}] if state == "uncoded" else []
+    client = None if state == "no_model" else _Client([*classification, {
+        "schema_version": VERSION, "state": {"cropped": "both", "uncoded": "follow_up"}.get(state, state),
+        "quote": "制定抗肿瘤治疗计划及随访计划。" if state == "cropped" else "" if state == "unknown" else body,
+    }])
+    with material_review():
+        result = await tumor.execute_luxian_0609_native_tumor_pathology_rules(
+            rule_ids=(rid,), wrapper_rules=[_wrapper(rid)], evidence_payload=None,
+            institute_id="safe-institute", patient_id="safe-patient", visit_id="safe-visit",
+            source_schema=None, llm_client=client, evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials, decision_rule_ids=(rid,),
+        )
+        decision, = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=result.decisions, expected_rule_ids=(rid,),
+            snapshot=session.snapshot, evidence_materials=session.materials,
+        )
+    assert decision.final_state.value == expected
+    assert result.decisions[0].evaluator_version == VERSION
+    calls = 0 if state in {"no_model", "multiple"} else 2 if state == "uncoded" else 1
+    assert result.llm_call_count == calls
+    assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (100*calls, 10*calls, 110*calls)
+    assert result.api_time == pytest.approx(0.2*calls)
+    if client:
+        assert len(client.prompts) == calls
+    if calls:
+        assert body in client.prompts[-1] and "private-document-id" not in client.prompts[-1]
+        assert result.decisions[0].fact_refs == tuple(
+            ref for ref, _ in session.materials.document_rows("discharge_record", snapshot=session.snapshot)
+        )
+    if expected == "non_compliant":
+        assert result.decisions[0].positive_document_refs == result.decisions[0].fact_refs
+        assert len(result.decisions[0].positive_document_refs) == 1
+    else:
+        assert not result.decisions[0].positive_document_refs
+    if state == "unknown":
+        from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_reduced_customer_result
+
+        final = finalize_luxian_0609_reduced_customer_result(
+            decision=decision, raw_customer_display_facts=None,
+            evidence_snapshot=session.snapshot, evidence_materials=session.materials,
+        )
+        assert final["reason_code"] == "semantic_extraction_unresolved"
+        assert "已读取出院记录，现有内容不足以确认出院后的肿瘤治疗或随访安排" in final["evidence"]
+        assert "缺少恶性肿瘤诊断依据" not in str(final)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_tail", [False, True])
+async def test_large_non_chemo_order_set_retains_last_row_in_review(invalid_tail):
+    from app.services.material_review import material_review
+    orders = tuple({
+        "order_id": f"O{i}", "document_id": f"D{i}", "generic_name": "氯化钠注射液",
+        "drug_type": "" if invalid_tail and i == 447 else "普通药品", "order_status": "执行",
+    } for i in range(448))
+    session = _chemo_discharge_material_session(chemotherapy_orders=orders)
+    rule_id = "LX0609-05-02-01"
+    with material_review():
+        result = await tumor.execute_luxian_0609_native_tumor_pathology_rules(
+            rule_ids=(rule_id,), wrapper_rules=[_wrapper(rule_id)], evidence_payload={},
+            institute_id="safe-institute", patient_id="safe-patient", visit_id="safe-visit",
+            source_schema=None, llm_client=_Client([]), evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials, decision_rule_ids=(rule_id,),
+        )
+    decision, = result.decisions
+    assert reduce_luxian_0609_rule_decision(decision).final_state.value == (
+        "data_gap" if invalid_tail else "not_applicable"
+    )
+    obs = next(o for o in session.snapshot.observations if o.source_key == "inpat_drug_order")
+    assert obs.snapshot_ref.removeprefix("sha256:") in decision.fact_refs
+    assert len(decision.fact_refs) <= 2 and result.llm_call_count == 0

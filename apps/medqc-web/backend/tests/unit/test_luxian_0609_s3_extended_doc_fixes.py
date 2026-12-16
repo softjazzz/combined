@@ -558,7 +558,40 @@ async def test_p1_7_same_minute_truncated_daily_course_crisis_note_satisfies_bot
             "basis": "discharge_date",
         },),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    class _P17CvStubClient:
+        async def generate(self, prompt: str, **kwargs):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "results": [
+                                        {
+                                            "event_id": "E1",
+                                            "status": "matched",
+                                            "doc_id": "D1",
+                                            "evidence_quote": "pCO2 71.00mmHg，已调整呼吸机参数并复查",
+                                        },
+                                        {
+                                            "event_id": "E2",
+                                            "status": "matched",
+                                            "doc_id": "D2",
+                                            "evidence_quote": "pCO2 79.00mmHg，已调整无创通气参数并监测",
+                                        },
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 15, "total_tokens": 45},
+            }
+
+    _, finals = await _run_rules(
+        ("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=_P17CvStubClient()
+    )
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
         assert finals[rule_id]["status"] == "compliant"
         facts = json.loads(json.dumps(finals[rule_id]["customer_display_facts"]))

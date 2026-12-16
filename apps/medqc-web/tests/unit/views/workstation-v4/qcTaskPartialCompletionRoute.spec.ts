@@ -473,7 +473,11 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(wrapper.find('[data-testid="record-review-failed-rules"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="record-review-tab-compliant"]').text()).toContain('合格 10')
     expect(wrapper.get('[data-testid="record-review-tab-data_gap"]').text()).toContain('需补资料 42')
-    expect(wrapper.get('[data-testid="record-review-tab-pending"]').text()).toContain('未完成判定 31')
+    expect(wrapper.get('[data-testid="record-review-tab-paused"]').text()).toContain('暂停占位 31')
+    expect(wrapper.find('[data-testid="record-review-tab-pending"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="record-review-tab-paused"]').trigger('click')
+    expect(wrapper.findAll('.record-review__item')).toHaveLength(31)
+    expect(wrapper.text()).not.toContain('未完成判定 31')
 
     // 2b. 点开第 75 份：零确定问题、82 项且缺 1 条的部分完成病例（首次点击只发一次 GET）
     await wrapper.get('[data-testid="record-review-record-75"]').trigger('click')
@@ -520,6 +524,40 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(failed93.text()).toContain('模型连接失败')
     expect(failed93.text()).toContain('model_transport_error')
 
+    wrapper.unmount()
+  }, 20_000)
+
+  it('医生点开部分完成病例时只显示确定问题，不能看到诊断细节或把空结果当合规', async () => {
+    mocks.auth.user.roles = ['doctor']
+    mocks.auth.userRoles = ['doctor']
+    const jobId = 'syn-job-94-doctor'
+    mocks.getBatchJob.mockResolvedValue({ success: true, data: buildPartial94Job(jobId) })
+    mocks.getRecordIdentities.mockResolvedValue({ success: true, data: { items: buildSyntheticIdentities(94) } })
+    mocks.getRecordResult.mockImplementation(async (reqJobId: string, reqRecordRef: string) => ({
+      success: true,
+      data: {
+        ...buildSyntheticCaseResult(reqJobId, reqRecordRef, {
+          enabledCount: 50,
+          pausedCount: 31,
+          confirmedIssues: 0,
+          failedRules: [],
+        }),
+        is_complete: false,
+        execution_status: 'partial_failed',
+        failed_rule_count: 2,
+        failed_rule_ids: ['LX0609-08-02-02', 'LX0609-08-02-01'],
+        items: [],
+      },
+    }))
+    const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
+    await wrapper.get('[data-testid="record-review-scope-all"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="record-review-record-93"]').trigger('click')
+    await flushPromises()
+    expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(93))
+    expect(wrapper.text()).toContain('本次结果暂不可查看')
+    expect(wrapper.text()).not.toMatch(/失败|模型|补跑|占位|已保存|正式启用|客户质控点：|待核实|全部通过|全部合规|未完成|本次未发现已确认的质控问题/u)
+    expect(wrapper.find('[data-testid="record-review-failed-rules"]').exists()).toBe(false)
     wrapper.unmount()
   }, 20_000)
 
@@ -580,7 +618,8 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
     expect(mocks.getRecordResult).toHaveBeenCalledWith(jobId, recordRefOf(30))
     expect(wrapper.get('[data-testid="record-review-completeness-badge"]').text()).toBe('结果齐全')
     expect(wrapper.get('[data-testid="record-review-job-record-summary"]').text()).toContain('已保存 83/83 项')
-    expect(wrapper.text()).toContain('当前无确定问题')
+    expect(wrapper.text()).toContain('本次未发现已确认的质控问题')
+    expect(wrapper.text()).not.toContain('全部通过')
 
     // 演示账号查看缺 2 项病例：保留授权计数“未完成 2 项”，但不展示逐规则诊断明细
     await wrapper.get('[data-testid="record-review-record-93"]').trigger('click')
@@ -901,7 +940,7 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
   }, 20_000)
 
   it.each(['queued', 'running'] as const)(
-    '对照：自动补跑 %s 时概览与失败摘要统一显示自动补跑中，不出现任务执行失败冲突文案',
+    '对照：遗留自动补跑 %s 元数据不再误判为自动补跑中，统一显示质控部分完成',
     async (retryStatus) => {
       const jobId = `syn-job-auto-retry-${retryStatus}`
       const job = buildPartial94Job(jobId)
@@ -922,8 +961,9 @@ describe('真实路由 /workstation-v5/qc-task 历史批量任务部分完成与
       })
 
       const { wrapper } = await mountRealQcTaskRoute(`/workstation-v5/qc-task?job_id=${jobId}`)
-      expect(wrapper.find('.result-review-status-chip').text()).toBe('自动补跑中')
-      expect(wrapper.get('[data-testid="batch-task-failure"] h3').text()).toBe('自动补跑中')
+      expect(wrapper.find('.result-review-status-chip').text()).toBe('质控部分完成')
+      expect(wrapper.get('[data-testid="batch-task-failure"] h3').text()).toBe('质控部分完成')
+      expect(wrapper.text()).not.toContain('自动补跑中')
       expect(wrapper.text()).not.toContain('任务执行失败')
       expect(wrapper.text()).not.toContain('执行失败')
       wrapper.unmount()

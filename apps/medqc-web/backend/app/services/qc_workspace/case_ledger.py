@@ -38,7 +38,7 @@ _LEGACY_PREPARATION_CODES = frozenset({
     "material_source_contract_incomplete",
     "material_identity_or_source_mismatch",
 })
-EXPLICIT_COMPLIANT_STATUSES = frozenset({"compliant", "ai_suggested_compliant"})
+EXPLICIT_COMPLIANT_STATUSES = frozenset({"compliant"})
 _SAVED_PARTIAL_ITEM_SCHEMAS = frozenset({"lx0609-customer-result-v2", "customer-qc-result-v1"})
 
 
@@ -66,6 +66,47 @@ def normalized_item_status(entry: Mapping[str, Any]) -> str:
         or entry.get("display_status")
         or ""
     ).strip().lower()
+
+
+RECORD_EXECUTION_COUNTS = ("execution_rule_count", "executable_result_count", "paused_placeholder_count")
+
+
+def saved_record_counts(
+    items: Sequence[Mapping[str, Any]], *, scope: Sequence[str], filters: Mapping[str, Any],
+) -> dict[str, int]:
+    """按冻结病例范围、原始交付项计数，角色裁剪与当前目录均不参与。旧任务缺范围时不猜分母。"""
+    from ..sample_validation_rule_sets import LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+
+    expected = set(scope) - LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+    statuses = {rule_id_from_mapping(item): normalized_item_status(item) for item in items}
+    if len(statuses) != len(items) or "" in statuses or (expected and not statuses.keys() <= expected):
+        return {}
+    placeholders = {key for key, status in statuses.items() if status == "not_executed"}
+    returned = {key for key, status in statuses.items() if status and status not in {"not_executed", "technical_error"}}
+    result = {"executable_result_count": len(returned), "paused_placeholder_count": len(placeholders)}
+    if not expected:
+        return result
+    paused = set()
+    for field in ("paused_customer_rule_ids", "gate_only_customer_rule_ids"):
+        values = filters.get(field)
+        if values is None:
+            continue
+        if not isinstance(values, (tuple, list)) or any(not isinstance(value, str) for value in values):
+            return result
+        paused.update(value.strip().upper() for value in values)
+    if paused:
+        if returned & paused or not placeholders <= paused:
+            return result
+        result["execution_rule_count"] = len(expected - paused)
+    elif statuses.keys() == expected:
+        result["execution_rule_count"] = len(expected - placeholders)
+    elif not placeholders:
+        # 历史部分任务没有暂停清单时，只认该轮明确列出的执行范围。
+        raw = filters.get("execution_rule_ids") or filters.get("rule_ids")
+        if isinstance(raw, (list, tuple)) and all(isinstance(key, str) for key in raw):
+            if expected <= {key.strip().upper() for key in raw}:
+                result["execution_rule_count"] = len(expected)
+    return result
 
 
 def is_material_capture_failure_row(entry: Any) -> bool:
@@ -257,7 +298,7 @@ def _default_needs_review(item: Mapping[str, Any]) -> bool:
     if display_status in {"rejected_by_system", "data_quality_gap"}:
         return False
     return (
-        normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant"}
+        normalized_item_status(item) in {"uncertain", "ai_suggested_non_compliant", "ai_suggested_compliant"}
         or display_status == "needs_review"
     )
 
@@ -439,6 +480,47 @@ class BatchAccountingLedger:
             "customer_rule_count": self.customer_rule_count,
         }
 
+    def customer_counts(
+        self, saved: Mapping[str, Any], *, has_items: bool, has_frozen_scope: bool,
+        duplicate_records: bool, failed_job: bool, total_records: int, success_count: int,
+    ) -> dict[str, int]:
+        """客户摘要优先保留落盘计数。旧任务缺项才由完整账本回填，不能按角色过滤后的条目计数。"""
+        result: dict[str, int] = {}
+        has_material_error = isinstance(saved.get("material_failure"), dict)
+        has_execution = saved.get("execution_status") in ("completed", "partial_failed", "failed")
+        progress = has_material_error or has_execution
+        statuses = saved.get("status_counts")
+        rows = has_items or (isinstance(statuses, dict) and bool(statuses))
+
+        def count(key: str, fallback: int, *, include: bool = False, trust_saved: bool = True) -> int:
+            value = saved.get(key)
+            if trust_saved and type(value) is int:
+                result[key] = max(0, value)
+            elif include or fallback > 0:
+                result[key] = max(0, fallback)
+            return result.get(key, 0)
+
+        count("completed_rule_count", self.completed_rule_count, include=rows or progress)
+        count("executable_result_count", self.executable_result_count, include=rows)
+        count("confirmed_issue_count", self.confirmed_issue_count, include=rows)
+        failed = count("failed_rule_count", self.failed_rule_count, include=progress, trust_saved=progress)
+        material_failed = count("material_failed_record_count", self.material_failed_record_count,
+                                include=has_material_error)
+        if not has_material_error and not material_failed:
+            result.pop("material_failed_record_count", None)
+        partial = self.partial_record_count
+        if not partial and not has_items and failed_job and failed:
+            # 旧版紧凑列表只记录已完成和取材失败的病例，余下才是部分完成。
+            partial = max(0, total_records - success_count - material_failed)
+        partial = count("partial_record_count", partial, include=material_failed > 0)
+        validated = has_frozen_scope or duplicate_records
+        complete = self.complete_record_count if validated else 0
+        if not validated and (material_failed or partial):
+            complete = success_count
+        count("complete_record_count", complete, include=validated or bool(material_failed or partial),
+              trust_saved=not duplicate_records)
+        return result
+
 
 def _normalize_expected_rule_set(raw_rules: Sequence[str] | None) -> frozenset[str]:
     if not raw_rules:
@@ -602,3 +684,127 @@ def reconcile_batch_accounting(
         material_failed_record_keys=frozenset(material_failed_record_keys),
         unreconciled_record_keys=frozenset(unreconciled_keys_set),
     )
+
+
+# 病历级统计的统一合同（批处理 Worker 与客户 DTO 共用）：
+# 有问题状态的病历不算合规；只有中性状态的病历不算合规，其中全部不适用归“不适用”，
+# 含暂停未执行（全部暂停或暂停与不适用混合）归“未执行”（用户口径 2026-11-08）；其余为合规。
+# 单条规则的原始状态保持不变，这里只做病历级分类。
+RECORD_PROBLEM_STATUSES = frozenset({
+    "non_compliant", "ai_suggested_non_compliant", "ai_suggested_compliant", "uncertain", "data_gap", "technical_error",
+})
+RECORD_NEUTRAL_STATUSES = frozenset({"not_applicable", "not_executed"})
+
+
+def classify_record_statuses(statuses: Mapping[str, set[str]]) -> tuple[set[str], set[str], set[str]]:
+    """按同一份状态索引区分全部不适用、含暂停的中性病历和合规病历。"""
+    na, paused, compliant = set(), set(), set()
+    for ref, values in statuses.items():
+        if values and values <= RECORD_NEUTRAL_STATUSES:
+            (paused if "not_executed" in values else na).add(ref)
+        elif values and not values & RECORD_PROBLEM_STATUSES:
+            compliant.add(ref)
+    return na, paused, compliant
+
+
+def _build_record_status_counts(
+    *,
+    total_records: int,
+    issue_record_ids: set[str],
+    uncertain_record_ids: set[str],
+    data_gap_record_ids: set[str],
+    failed_record_ids: set[str],
+    not_applicable_record_ids: set[str] | None = None,
+    not_executed_record_ids: set[str] | None = None,
+) -> dict[str, int]:
+    # 按优先级互斥归类，同一病历只计入最高优先级。
+    claimed: set[str] = set()
+    counts = dict.fromkeys((
+        "non_compliant", "uncertain", "data_gap", "not_applicable", "not_executed", "failed", "compliant",
+    ), 0)
+    for status, refs in (
+        ("failed", failed_record_ids), ("non_compliant", issue_record_ids),
+        ("uncertain", uncertain_record_ids), ("data_gap", data_gap_record_ids),
+        ("not_executed", not_executed_record_ids), ("not_applicable", not_applicable_record_ids),
+    ):
+        before = len(claimed)
+        claimed.update(ref for item in refs or () if (ref := str(item or "").strip()))
+        counts[status] = len(claimed) - before
+    counts["compliant"] = max(0, int(total_records or 0) - len(claimed))
+    return counts
+
+
+def _index_item_statuses(items: list[dict[str, Any]], *, final: bool, postprocessed=False):
+    status_keys = [
+        "non_compliant",
+        "ai_suggested_non_compliant",
+        "ai_suggested_compliant",
+        "compliant",
+        "not_applicable",
+        "data_gap",
+        "uncertain",
+        "not_executed",
+        "technical_error",
+        "failed",
+    ]
+    counts = {key: 0 for key in status_keys}
+    by_record: dict[str, set[str]] = {}
+    display = {key: set() for key in ("data_quality_gap", "technical_error_internal", "rejected_by_system")}
+    for item in items:
+        raw = str(item.get("status") or "")
+        shown = str(item.get("display_status") or "")
+        status, display_status = raw.strip().lower(), shown.strip().lower()
+        key = str(item.get("record_key") or item.get("record_id") or "")
+        ref = str(item.get("record_key") or "").strip() or str(item.get("record_id") or "").strip()
+        if ref:
+            # 旧正式 SC 保留原子状态供审计，病例计数只采纳后处理已确认的缺陷。
+            record_status = status
+            if postprocessed:
+                if display_status == "confirmed_defect" or item.get("can_show_as_defect") is True:
+                    record_status = "non_compliant"
+                elif display_status == "data_quality_gap":
+                    record_status = "data_gap"
+                elif status in RECORD_PROBLEM_STATUSES:
+                    record_status = "not_executed"
+            by_record.setdefault(ref, set()).add(record_status)
+        # 进度只统计规则状态，终态另计历史结果中的展示分类。
+        if (final or postprocessed) and key:
+            if shown in display:
+                display[shown].add(key)
+            if raw == "data_gap":
+                display["data_quality_gap"].add(key)
+        elif not final and status == "data_gap" and key.strip():
+            display["data_quality_gap"].add(key.strip())
+        if status in counts:
+            counts[status] += 1
+        elif display_status == "data_quality_gap":
+            counts["data_gap"] += 1
+        elif display_status == "technical_error_internal":
+            counts["technical_error"] += 1
+        elif display_status in {"unsupported", "not_run", "not_executed"}:
+            counts["not_executed"] += 1
+        elif display_status == "rejected_by_system":
+            counts["not_applicable"] += 1
+    return counts, by_record, display
+
+
+def batch_status_summary(items, failures, total_records, *, final=True, postprocessed=False):
+    """执行进度、终态和补跑共用状态统计，不重算单项结论。"""
+    counts, by_record, display = _index_item_statuses(items, final=final, postprocessed=postprocessed)
+    neutral_na, neutral_paused, _ = classify_record_statuses(by_record)
+    issues = {k for k, statuses in by_record.items() if "non_compliant" in statuses}
+    uncertain = {k for k, statuses in by_record.items() if statuses & {"uncertain", "ai_suggested_non_compliant", "ai_suggested_compliant"}}
+    failed = {str(r.get("record_key") or r.get("record_id") or "").strip() for r in failures}
+    records = _build_record_status_counts(
+        total_records=total_records, issue_record_ids=issues, uncertain_record_ids=uncertain,
+        failed_record_ids=failed, data_gap_record_ids=display["data_quality_gap"],
+        not_applicable_record_ids=neutral_na, not_executed_record_ids=neutral_paused,
+    )
+    return {
+        "issue_records": len(issues), "uncertain_records": len(uncertain),
+        "compliant_records": records["compliant"], "not_applicable_records": records["not_applicable"],
+        "not_executed_records": records["not_executed"], "data_quality_gap_records": len(display["data_quality_gap"]),
+        "technical_error_records": len(display["technical_error_internal"]),
+        "rejected_by_system_records": len(display["rejected_by_system"]),
+        "record_status_breakdown": records, "status_breakdown": counts,
+    }

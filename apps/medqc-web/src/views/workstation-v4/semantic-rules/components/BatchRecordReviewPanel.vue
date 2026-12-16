@@ -63,12 +63,12 @@
               <span v-if="!confirmedOnly" :class="{ 'is-warning': record.counts.data_gap > 0 }"
                 >待补 {{ record.counts.data_gap }}</span
               >
-              <span v-if="record.failedCount > 0" class="is-warning"
+              <span v-if="!hideIncompleteDiagnostics && record.failedCount > 0" class="is-warning"
                 >未完成 {{ record.failedCount }}</span
               >
             </span>
           </button>
-          <p v-if="!visibleRecords.length" class="record-review__empty">{{ confirmedOnly ? '当前筛选下没有可展示的病历，可切换“全部”查看' : '没有符合条件的病历' }}</p>
+          <p v-if="!visibleRecords.length" class="record-review__empty">{{ confirmedOnly ? (records.length === 0 ? '本次未发现已确认的质控问题' : '当前筛选下没有可展示的病历，可切换“全部”查看') : '没有符合条件的病历' }}</p>
         </div>
       </aside>
 
@@ -103,7 +103,7 @@
           正在读取本轮任务的单病历结果…
         </section>
         <section
-          v-else-if="activeRecordError"
+          v-else-if="activeRecordError && !confirmedOnly"
           class="record-review__job-summary record-review__job-summary--error mq-soft"
           data-testid="record-review-job-record-error"
           role="alert"
@@ -111,7 +111,7 @@
           {{ activeRecordError }}
         </section>
         <section
-          v-else-if="matchedActiveRecordResult"
+          v-else-if="matchedActiveRecordResult && !hideIncompleteDiagnostics"
           class="record-review__job-summary mq-soft"
           :class="activeRecordStatusBadge.cardClass"
           data-testid="record-review-job-record-summary"
@@ -138,13 +138,13 @@
             <span v-if="activePausedCount !== null && activePausedCount > 0">
               暂停占位 {{ activePausedCount }} 项
             </span>
-            <span>未完成 {{ activeFailedCount }} 项</span>
+            <span v-if="!hideIncompleteDiagnostics">未完成 {{ activeFailedCount }} 项</span>
             <span v-if="activeConfirmedIssueCount !== null">
               确定问题 {{ activeConfirmedIssueCount }} 条
             </span>
           </p>
           <div
-            v-if="activeFailedRules.length"
+            v-if="!confirmedOnly && activeFailedRules.length"
             class="record-review__failed-rules"
             data-testid="record-review-failed-rules"
           >
@@ -154,89 +154,110 @@
                 <code class="mq-mono">{{ failure.rule_id }}</code>
                 <span>{{ failedRuleReasonLabel(failure) }}</span>
                 <code v-if="failure.reason_code" class="mq-mono">{{ failure.reason_code }}</code>
+                <p
+                  v-if="failureFindingsText(failure)"
+                  class="record-review__failed-rule-findings"
+                  data-testid="record-review-failed-rule-findings"
+                >
+                  {{ failureFindingsText(failure) }}
+                </p>
               </li>
             </ul>
           </div>
         </section>
 
-        <div class="mq-segmented record-review__status-tabs" role="tablist">
-          <button
-            v-for="status in statusTabs"
-            :key="status"
-            type="button"
-            role="tab"
-            class="mq-segmented__item"
-            :class="{ 'is-active': activeStatus === status }"
-            :aria-selected="activeStatus === status"
-            :data-testid="`record-review-tab-${status}`"
-            @click="activeStatus = status"
-          >
-            {{ REVIEW_STATUS_LABELS[status] }} {{ effectiveCounts[status] }}
-          </button>
-        </div>
-
-        <template v-if="chapterGroups.length">
-          <section
-            v-for="group in chapterGroups"
-            :key="group.chapter"
-            class="record-review__chapter"
-          >
-            <div class="record-review__chapter-title">
-              {{ group.chapter }} · {{ group.items.length }} 条
-            </div>
-            <article
-              v-for="item in group.items"
-              :key="item.key"
-              class="record-review__item mq-inset"
-              :class="{ 'is-expanded': expandedKeys.has(item.key) }"
-            >
-              <button
-                type="button"
-                class="record-review__item-head"
-                :aria-expanded="expandedKeys.has(item.key)"
-                @click="toggleItem(item.key)"
-              >
-                <span class="record-review__item-title">{{ item.title }}</span>
-                <span class="mq-status" :class="statusClass(item.status)">{{
-                  STATUS_PILL_LABELS[item.status]
-                }}</span>
-              </button>
-              <p v-if="item.summary" class="record-review__item-summary">
-                {{ item.summary }}
-              </p>
-              <div v-if="expandedKeys.has(item.key)" class="record-review__item-detail">
-                <div v-if="item.evidence.length" class="record-review__evidence mq-soft">
-                  <span class="record-review__label">依据</span>
-                  <div
-                    v-for="evidence in item.evidence"
-                    :key="evidence.key"
-                    class="record-review__evidence-row"
-                  >
-                    <strong>{{ evidence.source }}</strong>
-                    <span v-if="evidence.time">{{ evidence.time }}</span>
-                    <q v-if="evidence.quote">{{ evidence.quote }}</q>
-                  </div>
-                </div>
-                <p v-if="item.suggestion" class="record-review__suggestion">
-                  <span class="record-review__label">修改建议</span>
-                  {{ item.suggestion }}
-                </p>
-                <span class="record-review__rule-code mq-mono">{{ item.ruleCode }}</span>
-              </div>
-              <button type="button" class="record-review__toggle" @click="toggleItem(item.key)">
-                {{ expandedKeys.has(item.key) ? '收起' : '查看依据和建议' }}
-              </button>
-            </article>
-          </section>
-        </template>
-        <p v-else class="record-review__empty">
-          <template v-if="confirmedOnly && activeStatus === 'non_compliant' && matchedActiveRecordResult">
-            该病例本轮已保存 {{ activeSavedCount }} 项结果<template v-if="activeExecutableCount !== null">（正式启用 {{ activeExecutableCount }} 项）</template>，当前无确定问题。
-          </template>
-          <template v-else>
-            这份病历没有“{{ REVIEW_STATUS_LABELS[activeStatus] }}”类结果。
-          </template>
+        <template v-if="confirmedOnly && activeRecordLoading" />
+        <p
+          v-else-if="showRestrictedUnavailableNotice"
+          class="record-review__empty"
+          data-testid="record-review-unavailable-notice"
+          role="status"
+        >
+          本次结果暂不可查看
         </p>
+        <template v-else>
+          <div class="mq-segmented record-review__status-tabs" role="tablist">
+            <button
+              v-for="status in statusTabs"
+              :key="status"
+              type="button"
+              role="tab"
+              class="mq-segmented__item"
+              :class="{ 'is-active': activeStatus === status }"
+              :aria-selected="activeStatus === status"
+              :data-testid="`record-review-tab-${status}`"
+              @click="activeStatus = status"
+            >
+              {{ REVIEW_STATUS_LABELS[status] }} {{ effectiveCounts[status] }}
+            </button>
+          </div>
+
+          <template v-if="chapterGroups.length">
+            <section
+              v-for="group in chapterGroups"
+              :key="group.chapter"
+              class="record-review__chapter"
+            >
+              <div class="record-review__chapter-title">
+                {{ group.chapter }} · {{ group.items.length }} 条
+              </div>
+              <article
+                v-for="item in group.items"
+                :key="item.key"
+                class="record-review__item mq-inset"
+                :class="{ 'is-expanded': expandedKeys.has(item.key) }"
+              >
+                <button
+                  type="button"
+                  class="record-review__item-head"
+                  :aria-expanded="expandedKeys.has(item.key)"
+                  @click="toggleItem(item.key)"
+                >
+                  <span class="record-review__item-title">{{ item.title }}</span>
+                  <span class="mq-status" :class="statusClass(item.status)">{{
+                    STATUS_PILL_LABELS[item.status]
+                  }}</span>
+                </button>
+                <p v-if="item.summary" class="record-review__item-summary">
+                  {{ item.summary }}
+                </p>
+                <div v-if="expandedKeys.has(item.key)" class="record-review__item-detail">
+                  <div v-if="item.evidence.length" class="record-review__evidence mq-soft">
+                    <span class="record-review__label">依据</span>
+                    <div
+                      v-for="evidence in item.evidence"
+                      :key="evidence.key"
+                      class="record-review__evidence-row"
+                    >
+                      <strong>{{ evidence.source }}</strong>
+                      <span v-if="evidence.time">{{ evidence.time }}</span>
+                      <q v-if="evidence.quote">{{ evidence.quote }}</q>
+                    </div>
+                  </div>
+                  <p v-if="item.suggestion" class="record-review__suggestion">
+                    <span class="record-review__label">修改建议</span>
+                    {{ item.suggestion }}
+                  </p>
+                  <span class="record-review__rule-code mq-mono">{{ item.ruleCode }}</span>
+                </div>
+                <button type="button" class="record-review__toggle" @click="toggleItem(item.key)">
+                  {{ expandedKeys.has(item.key) ? '收起' : '查看依据和建议' }}
+                </button>
+              </article>
+            </section>
+          </template>
+          <p v-else class="record-review__empty">
+            <template v-if="confirmedOnly && activeStatus === 'non_compliant' && matchedActiveRecordResult && showAuthorizedIncompleteCounts">
+              该病例本轮已保存 {{ activeSavedCount }} 项结果<template v-if="activeExecutableCount !== null">（正式启用 {{ activeExecutableCount }} 项）</template>，本次未发现已确认的质控问题。
+            </template>
+            <template v-else-if="confirmedOnly && activeStatus === 'non_compliant'">
+              本次未发现已确认的质控问题。
+            </template>
+            <template v-else>
+              这份病历没有“{{ REVIEW_STATUS_LABELS[activeStatus] }}”类结果。
+            </template>
+          </p>
+        </template>
       </div>
     </div>
   </section>
@@ -249,6 +270,7 @@ import type {
   BatchJobRecordResultPayload,
 } from '@/services/sichuan-rule-workspace-service'
 import {
+  emptyReviewCounts,
   groupByChapter,
   REVIEW_STATUS_LABELS,
   REVIEW_STATUS_ORDER,
@@ -269,8 +291,14 @@ const props = defineProps<{
   activeRecordLoading?: boolean
   activeRecordError?: string
   confirmedOnly?: boolean
+  showAuthorizedIncompleteCounts?: boolean
   enableRecordComparison?: boolean
 }>()
+
+const hideIncompleteDiagnostics = computed(() =>
+  Boolean(props.confirmedOnly && !props.showAuthorizedIncompleteCounts),
+)
+const hasJobScope = computed(() => Boolean(String(props.jobId || '').trim()))
 
 const emit = defineEmits<{
   (event: 'select-record', recordKey: string): void
@@ -278,11 +306,8 @@ const emit = defineEmits<{
 }>()
 
 const STATUS_PILL_LABELS: Record<ReviewStatusKey, string> = {
+  ...REVIEW_STATUS_LABELS,
   non_compliant: '确定问题',
-  data_gap: '需补资料',
-  compliant: '合格',
-  not_applicable: '不适用',
-  pending: '未完成判定',
 }
 
 const FAILED_CATEGORY_LABELS: Record<string, string> = {
@@ -353,23 +378,9 @@ const effectiveItems = computed<ReviewItem[]>(() => {
 
 const effectiveCounts = computed<Record<ReviewStatusKey, number>>(() => {
   if (!matchedActiveRecordResult.value) {
-    return (
-      selectedRecord.value?.counts || {
-        non_compliant: 0,
-        data_gap: 0,
-        compliant: 0,
-        not_applicable: 0,
-        pending: 0,
-      }
-    )
+    return selectedRecord.value?.counts || emptyReviewCounts()
   }
-  const counts: Record<ReviewStatusKey, number> = {
-    non_compliant: 0,
-    data_gap: 0,
-    compliant: 0,
-    not_applicable: 0,
-    pending: 0,
-  }
+  const counts = emptyReviewCounts()
   for (const item of effectiveItems.value) counts[item.status] += 1
   return counts
 })
@@ -401,6 +412,34 @@ const activeFailedRules = computed<BatchJobRecordResultFailedRule[]>(() => {
 const activeFailedCount = computed(() => {
   const r = matchedActiveRecordResult.value
   return finiteCount(r?.failed_rule_count) ?? activeFailedRules.value.length
+})
+
+const activeResultHasBlockingFailure = computed(() => {
+  const r = matchedActiveRecordResult.value
+  if (!r) return false
+  const state = String(r.state || '').trim().toLowerCase()
+  const execStatus = String(r.execution_status || '').trim().toLowerCase()
+  const hasConflict = Array.isArray(r.conflicting_rule_ids) && r.conflicting_rule_ids.length > 0
+  return (
+    state === 'technical_error' ||
+    hasConflict ||
+    execStatus === 'failed' ||
+    activeExecutableCount.value === 0 ||
+    !r.is_complete ||
+    activeFailedCount.value > 0
+  )
+})
+
+const selectedRecordHasFailures = computed(() => (selectedRecord.value?.failedCount || 0) > 0)
+
+const showRestrictedUnavailableNotice = computed(() => {
+  if (!props.confirmedOnly || props.activeRecordLoading) return false
+  if (props.activeRecordError) return true
+  if (matchedActiveRecordResult.value) {
+    return activeResultHasBlockingFailure.value && effectiveCounts.value.non_compliant === 0
+  }
+  if (hasJobScope.value) return true
+  return selectedRecordHasFailures.value && effectiveCounts.value.non_compliant === 0
 })
 const activeRecordStatusBadge = computed(() => {
   const r = matchedActiveRecordResult.value
@@ -470,15 +509,21 @@ function failedRuleReasonLabel(failure: BatchJobRecordResultFailedRule): string 
   }
   if (failure.reason_code === 'model_transport_error') return '模型请求失败'
   if (failure.reason_code === 'model_invalid_output') return '模型响应不符合合同'
+  if (failure.reason_code === 'source_query_error') return '数据源读取失败'
   return '执行未完成，未形成质控结论'
 }
 
-// “未完成判定”只在有时出现，避免给客户制造没有内容的分类。
+function failureFindingsText(failure: BatchJobRecordResultFailedRule): string {
+  return typeof failure.findings === 'string' ? failure.findings.trim() : ''
+}
+
+// 暂停占位和未完成判定分开计数，仅有记录时展示。
 const statusTabs = computed(() =>
   REVIEW_STATUS_ORDER.filter((status) =>
     props.confirmedOnly
       ? status === 'non_compliant'
-      : status !== 'pending' || (effectiveCounts.value.pending || 0) > 0,
+      : !['pending', 'paused', 'ai_suggested_non_compliant', 'ai_suggested_compliant'].includes(status) ||
+        effectiveCounts.value[status] > 0,
   ),
 )
 
@@ -488,10 +533,7 @@ const chapterGroups = computed(() =>
 
 function defaultStatus(counts: Record<ReviewStatusKey, number>): ReviewStatusKey {
   if (props.confirmedOnly) return 'non_compliant'
-  return (
-    REVIEW_STATUS_ORDER.find((status) => counts[status] > 0 && status !== 'pending') ||
-    (counts.pending > 0 ? 'pending' : 'non_compliant')
-  )
+  return REVIEW_STATUS_ORDER.find((status) => counts[status] > 0) || 'non_compliant'
 }
 
 watch(

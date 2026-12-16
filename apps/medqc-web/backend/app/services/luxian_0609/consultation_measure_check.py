@@ -173,9 +173,12 @@ def _prompt(
         "此例executed_action分别逐字摘血气分析、肺功能检查，不能补写成未执行血气分析或暂不考虑肺功能，"
         "因为后两句不是连续原文；non_execution_reason摘现无气紧症状。"
         "不代表其他建议也被排除。只写暂不考虑但未写原因不能填此关系；建议原文或拟执行不是执行证据。"
-        "手术、转科、转院类措施另有口径（用户口径2026-10-22）：病程写明患者或家属已同意该手术或转科、"
-        "已签署同意书或已转科，填matched，executed_action逐字摘同意或转科原话；写明患者或家属拒绝、放弃或暂不同意的，"
-        "填reasoned_non_execution，non_execution_reason逐字摘拒绝原话，患方意愿即可，不要求临床原因。"
+        "手术、侵入性检查或操作（如胃肠镜/内镜、穿刺、造影等）、转科、转院类措施另有口径（用户口径2026-10-22，扩展至侵入性检查）："
+        "病程写明患者或家属已同意该措施、已签署同意书或已转科，填matched，executed_action逐字摘同意或转科原话；"
+        "病程或出院记录写明患者或家属拒绝、放弃或暂不同意（如暂拒绝完善胃肠镜）的，填reasoned_non_execution，"
+        "non_execution_reason逐字摘拒绝原话，患方意愿即可，不要求临床原因。"
+        "当主检查/主治疗已被患方明确拒绝时，依附于该主检查的条件性前置建议（如“若能耐受无痛可请疼痛科会诊”）"
+        "自然随之免除，填conditional=true且可引用该拒检记录判reasoned_non_execution。"
         + CONSULTATION_MEASURE_EXAMPLES +
         "明确无关填unrelated；动作关系不清填uncertain；未找到候选填not_found且executed_action也为空。"
         "每项措施另给conditional（true/false）：该措施在建议原文中带有尚未成立的前提时为true，"
@@ -286,7 +289,7 @@ def _parse(
         if relation == "reasoned_non_execution":
             reason = item["non_execution_reason"]
             if (candidates_by_ref[internal].source_key not in {
-                    "daily_course_record", "senior_course_record", "consultation_record"}
+                    "daily_course_record", "senior_course_record", "consultation_record", "discharge_record"}
                     or not isinstance(reason, str) or not _normalize(reason)
                     or len(reason) > MAX_MEASURE_CHARS or _normalize(reason) not in normalized_quote):
                 issues.append(_ReviewIssue("non execution reason not grounded", position + ".non_execution_reason", str(reason), _RETRY_HINTS["non execution reason not grounded"]))

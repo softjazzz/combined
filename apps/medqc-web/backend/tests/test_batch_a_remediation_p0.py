@@ -756,3 +756,127 @@ async def test_demo_account_blocked_on_debug_review_export_and_trimmed_on_detail
     )
     assert len(normal_notif["data"]["items"]) == 5
     assert "review_report" in normal_notif["data"]["summary"]
+
+
+@pytest.mark.asyncio
+async def test_pure_doctor_account_trimmed_to_confirmed_issues_only_on_detail_and_notification(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    assert qc_sichuan._is_confirmed_issues_only_viewer({"id": "doc-1", "roles": ["doctor"], "is_demo_account": False}) is True
+    assert qc_sichuan._is_confirmed_issues_only_viewer({"id": "doc-2", "roles": ["doctor"]}) is True
+    assert qc_sichuan._is_confirmed_issues_only_viewer({"id": "doc-qc", "roles": ["doctor", "qc_staff"], "is_demo_account": False}) is False
+    assert qc_sichuan._is_confirmed_issues_only_viewer({"id": "adm-1", "roles": ["admin"], "is_demo_account": False}) is False
+    assert qc_sichuan._is_confirmed_issues_only_viewer({"id": "adm-demo", "roles": ["admin"], "is_demo_account": True}) is True
+
+    job = _sample_job(institute_id="H1")
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: _BatchJobStub(job))
+    monkeypatch.setattr(saved_result_access, "saved_result_institute_scope", lambda _uid: None)
+
+    pure_doctor = {"id": "doc-1", "roles": ["doctor"], "is_demo_account": False}
+    doctor_detail = await qc_sichuan.get_workspace_batch_job(
+        _request(), "job-demo-1", current_user=pure_doctor
+    )
+    data = doctor_detail["data"]
+    assert [item["rule_id"] for item in data["items"]] == ["SC-001"]
+    assert data["failed_records"] == []
+    assert "review_report" not in data["summary"]
+    assert data["summary"]["status_counts"] == {"non_compliant": 1}
+    assert data["summary"]["data_quality_gap_count"] == 0
+    assert data["summary"]["total_records"] == 2
+
+    monkeypatch.setattr(
+        notifications_router.service,
+        "result_ready",
+        lambda actor_id, notif_id, loader: qc_sichuan._workspace_batch_response_item(
+            _sample_job("H1")
+        ),
+    )
+    doctor_notif = await notifications_router.get_notification_qc_result(
+        "notif-1", _request(), current_user=pure_doctor
+    )
+    assert [item["rule_id"] for item in doctor_notif["data"]["items"]] == ["SC-001"]
+    assert doctor_notif["data"]["summary"]["status_counts"] == {"non_compliant": 1}
+
+    doctor_qc = {"id": "doc-qc", "roles": ["doctor", "qc_staff"], "is_demo_account": False}
+    full_detail = await qc_sichuan.get_workspace_batch_job(
+        _request(), "job-demo-1", current_user=doctor_qc
+    )
+    assert len(full_detail["data"]["items"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_doctor_case_scope_allows_own_batch_job_read_and_blocks_foreign_cases(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import json as _json
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session as _Session
+    from sqlalchemy.pool import StaticPool
+    from app.services import doctor_case_scope as dcs
+
+    engine = sa.create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "CREATE TABLE custom_qc_batch_jobs ("
+                "id TEXT PRIMARY KEY, created_by TEXT, filters_json TEXT)"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO custom_qc_batch_jobs (id, created_by, filters_json) VALUES "
+                "(:id1, :u1, :f1), (:id2, :u1, :f2), (:id3, :u2, :f1)"
+            ),
+            {
+                "id1": "job-own",
+                "id2": "job-mixed-foreign",
+                "id3": "job-other-owner",
+                "u1": "doc-1",
+                "u2": "doc-2",
+                "f1": _json.dumps(
+                    {"record_refs": [{"institute_id": "H1", "patient_id": "P1", "visit_id": "V1"}]}
+                ),
+                "f2": _json.dumps(
+                    {
+                        "record_refs": [
+                            {"institute_id": "H1", "patient_id": "P1", "visit_id": "V1"},
+                            {"institute_id": "H1", "patient_id": "P2", "visit_id": "V2"},
+                        ]
+                    }
+                ),
+            },
+        )
+
+    own_scope = dcs.DoctorCaseScope(
+        institute_id="H1",
+        department="骨科",
+        doctor_name="张合成",
+        case_refs=(("H1", "P1", "V1"),),
+    )
+    monkeypatch.setattr(dcs, "resolve_doctor_case_scope", lambda _uid: own_scope)
+    monkeypatch.setattr(dcs, "SessionLocal", lambda: _Session(engine))
+
+    from starlette.requests import Request as _StarletteRequest
+
+    def _make_req(path: str) -> _StarletteRequest:
+        return _StarletteRequest(
+            {"type": "http", "method": "GET", "path": path, "headers": [], "query_string": b""}
+        )
+
+    for suffix in ("", "/record-identities", "/records/rec_123/result"):
+        req = _make_req(f"/api/v1/qc/sichuan/workspace/batch-jobs/job-own{suffix}")
+        await dcs.enforce_doctor_case_access(
+            req, {"id": "doc-1", "roles": ["doctor"], "is_demo_account": False}
+        )
+        assert req.state.doctor_case_scope is own_scope
+
+    for blocked_job in ("job-mixed-foreign", "job-other-owner"):
+        with pytest.raises(HTTPException) as exc:
+            await dcs.enforce_doctor_case_access(
+                _make_req(f"/api/v1/qc/sichuan/workspace/batch-jobs/{blocked_job}"),
+                {"id": "doc-1", "roles": ["doctor"], "is_demo_account": False},
+            )
+        assert exc.value.status_code == 403
+    engine.dispose()
