@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict
 from collections.abc import Mapping
@@ -38,29 +39,47 @@ def same_scope(row, ctx):
     )
 
 
-def _item(key, source="", time=None, quote="", before="", after=""):
-    return dict(
+def _source_key(scope_salt: str, kind: str, ident: str) -> str:
+    if not ident:
+        return ""
+    digest = hashlib.sha256(f"{scope_salt}\x00{kind}\x00{ident}".encode("utf-8")).hexdigest()[:16]
+    return f"{kind}:{digest}"
+
+
+def _item(key, source="", time=None, quote="", before="", after="", *, source_key: str = ""):
+    available = bool(quote)
+    payload = dict(
         fact_id=key,
-        available=bool(quote),
+        available=available,
         source=source,
         time=time.isoformat() if time else "",
         quote=quote,
         before=before,
         after=after,
     )
+    if available and source_key:
+        payload["source_key"] = source_key
+    return payload
 
 
-def _snippet(key, doc, span):
+def _snippet(key, doc, span, *, scope_salt: str = ""):
     text = doc["content"]
     start, end = span
     title = doc.get("title") or ""
     source = title if re.search(r"[\u4e00-\u9fff]", title) else "病历文书"
+    doc_ident = str(doc.get("document_id") or "").strip()
     return _item(
-        key, source, doc["dt"], text[start:end], text[max(0, start - 60) : start], text[end : end + 60]
+        key,
+        source,
+        doc["dt"],
+        text[start:end],
+        text[max(0, start - 60) : start],
+        text[end : end + 60],
+        source_key=_source_key(scope_salt, "doc", doc_ident),
     )
 
 
-def _fact(key, fact, doc):
+def _fact(key, fact, doc, *, scope_salt: str = ""):
     text = doc["content"]
     start, end, quote = fact.get("start"), fact.get("end"), fact.get("quote")
     if type(start) is not int or type(end) is not int or not isinstance(quote, str):
@@ -68,10 +87,10 @@ def _fact(key, fact, doc):
     span = locate_quote(text, quote, start_at=start)
     if span != (start, end) or fact.get("date", doc["dt"].date().isoformat()) != doc["dt"].date().isoformat():
         return _item(key)
-    return _snippet(key, doc, span)
+    return _snippet(key, doc, span, scope_salt=scope_salt)
 
 
-def _structured(key, ref, row):
+def _structured(key, ref, row, *, scope_salt: str = ""):
     if ref.startswith("L"):
         name = row.get("item_name") or row.get("item_code")
         fields = [name, row["value"], row.get("unit"), row.get("abnormal_indicator")]
@@ -85,7 +104,14 @@ def _structured(key, ref, row):
         fields = [row.get(k) for k in ("drug_name", "dose", "unit", "frequency", "route")]
         source = "已停长期医嘱" if row.get("stopped_at") else "长期医嘱"
     stamp = row.get("stopped_at") or row.get("prescribed_datetime") or row.get("report_time")
-    return _item(key, source, stamp, " ".join(v for v in fields if v))
+    row_ident = f"{ref}:{row.get('record_id') or ''}:{row.get('item_id') or row.get('exam_id') or ''}"
+    return _item(
+        key,
+        source,
+        stamp,
+        " ".join(v for v in fields if v),
+        source_key=_source_key(scope_salt, "row", row_ident),
+    )
 
 
 def _rule_spans(key, text):
@@ -135,14 +161,14 @@ def _matches_row(key, candidate, ref, row):
     )
 
 
-def _candidate_items(key, candidate, docs, rows):
+def _candidate_items(key, candidate, docs, rows, *, scope_salt: str = ""):
     for ident in candidate["document_ids"]:
         documents = docs.get(ident, ())
         matches = [(ref, row) for ref, row in rows.get(ident, ()) if _matches_row(key, candidate, ref, row)]
         if len(documents) + len(matches) != 1:
             yield _item(key)
         elif matches:
-            yield _structured(key, *matches[0])
+            yield _structured(key, *matches[0], scope_salt=scope_salt)
         else:
             doc = documents[0]
             spans = list(
@@ -152,13 +178,13 @@ def _candidate_items(key, candidate, docs, rows):
                 yield _item(key)
             else:
                 for span in spans:
-                    yield _snippet(key, doc, span)
+                    yield _snippet(key, doc, span, scope_salt=scope_salt)
     for context in candidate.get("context", []):
         records = docs.get(context["document_id"], ())
         if len(records) == 1 and records[0]["dt"].isoformat() == context["time"]:
             span = locate_quote(records[0]["content"], context["text"])
             if span:
-                yield _snippet(key, records[0], span)
+                yield _snippet(key, records[0], span, scope_salt=scope_salt)
                 continue
         yield _item(key)
 
@@ -234,19 +260,29 @@ def resolve_evidence(row: Mapping, ctx: CaseContext, fact_ids: list[str]) -> lis
     questions = {
         f"Q{i:02d}": p["text"] for i, p in enumerate(row["inputs_json"].get("discussion_points", []), 1)
     }
+    scope_salt = f"{row.get('material_id') or ''}:{row.get('source_content_hash') or ''}"
     result = []
     for key in fact_ids:
         if key not in visible:
             result.append(_item(key))
         elif key in structured:
-            result.append(_structured(key, key, structured[key]))
+            result.append(_structured(key, key, structured[key], scope_salt=scope_salt))
         elif key in questions:
-            result.append(_item(key, "医生确认的讨论点", quote=questions[key]))
+            result.append(
+                _item(
+                    key,
+                    "医生确认的讨论点",
+                    quote=questions[key],
+                    source_key=_source_key(scope_salt, "q", key),
+                )
+            )
         elif key.startswith("F") and len(facts[key]) == 1:
             fact = facts[key][0]
             ident = fact.get("document_id")
             matches = docs.get(ident, ()) if isinstance(ident, str) else ()
-            result.append(_fact(key, fact, matches[0]) if len(matches) == 1 else _item(key))
+            result.append(
+                _fact(key, fact, matches[0], scope_salt=scope_salt) if len(matches) == 1 else _item(key)
+            )
         elif key.startswith(("R", "A")):
             group, field = ("rules", "rule_id") if key.startswith("R") else ("anomalies", "alert_id")
             if key in excluded:
@@ -257,7 +293,7 @@ def resolve_evidence(row: Mapping, ctx: CaseContext, fact_ids: list[str]) -> lis
                 and isinstance(saved.get(group), list)
                 and saved[group].count(matches[0]) == 1
             ):
-                result.extend(_candidate_items(key, matches[0], docs, rows))
+                result.extend(_candidate_items(key, matches[0], docs, rows, scope_salt=scope_salt))
             else:
                 result.append(_item(key))
         else:

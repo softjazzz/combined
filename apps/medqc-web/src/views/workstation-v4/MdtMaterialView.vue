@@ -93,6 +93,7 @@ const goalsExpanded = ref(false)
 const fromQueue = ref(false)
 const nav = ref<HTMLElement>()
 const switcher = ref<HTMLElement>()
+const stickyBarEl = ref<HTMLElement>()
 const evidenceContextText = ref('')
 let lastEvidenceTrigger: HTMLElement | null = null
 
@@ -143,18 +144,15 @@ const mergedEvidence = computed<MergedEvidenceCard[]>(() => {
     const end = start + quote.length
     const stableId = (item.source_key || item.document_id || item.record_id || '').trim()
     const hasContext = before.length > 0 || after.length > 0
-    // 无稳定文书标识且缺少来源/时间或上下文时，保守分开展示，防止把同名同时间的不同记录误合并
-    const canTryMerge = Boolean(
-      stableId || (item.source && item.time && (hasContext || fullText.length >= 16)),
-    )
+    // 有稳定文书标识时允许跨事实归并；缺失稳定标识时仅允许同一 fact_id 内去重，绝不凭同名同时间跨事实合并
     const docKey = stableId
       ? `id:${stableId}\u0000${item.source || ''}\u0000${item.time || ''}`
-      : `meta:${item.source || ''}\u0000${item.time || ''}`
+      : `fact:${item.fact_id || ''}\u0000${item.source || ''}\u0000${item.time || ''}`
+    const canTryMerge = Boolean(stableId || item.fact_id)
     const docBuckets = canTryMerge ? bucketsByDoc.get(docKey) || [] : []
     let matched = false
     for (const bucket of docBuckets) {
-      // 无稳定标识且双方均无上下文（如不同结构化行或独立短句）时，仅在同一 fact_id 时允许合并
-      if (!stableId && !hasContext && !bucket.hasContext && !bucket.factIds.includes(item.fact_id)) {
+      if (!stableId && !bucket.factIds.includes(item.fact_id)) {
         continue
       }
       if (bucket.fullText === fullText) {
@@ -163,9 +161,8 @@ const mergedEvidence = computed<MergedEvidenceCard[]>(() => {
         matched = true
         break
       }
-      // 同源同时间片段为已授权长片段的严格唯一子串（且具足够上下文长度），安全并入同一卡片而不扩大授权范围
-      const minLen = stableId ? 1 : 12
-      if (fullText.length >= minLen) {
+      // 同一文书（或同 fact_id）内，若短片段为已授权长片段的严格唯一子串，安全并入同一卡片而不扩大授权范围
+      if (fullText.length >= 1) {
         const posInBucket = bucket.fullText.indexOf(fullText)
         if (posInBucket >= 0 && posInBucket === bucket.fullText.lastIndexOf(fullText)) {
           bucket.ranges.push([posInBucket + start, posInBucket + end])
@@ -174,7 +171,7 @@ const mergedEvidence = computed<MergedEvidenceCard[]>(() => {
           break
         }
       }
-      if (bucket.fullText.length >= minLen) {
+      if (bucket.fullText.length >= 1) {
         const bucketInPos = fullText.indexOf(bucket.fullText)
         if (bucketInPos >= 0 && bucketInPos === fullText.lastIndexOf(bucket.fullText)) {
           bucket.fullText = fullText
@@ -322,10 +319,10 @@ onBeforeUnmount(() => {
 
 function closeSide() {
   if (!side.value) return
+  const container = showStickyIdentity.value ? stickyBarEl.value : switcher.value
+  const trigger = container?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
   side.value = undefined
-  switcher.value
-    ?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
-    ?.focus({ preventScroll: true })
+  trigger?.focus({ preventScroll: true })
 }
 async function toggleSide(name: 'contents' | 'panel') {
   if (side.value === name) return closeSide()
@@ -517,53 +514,92 @@ function cancel() {
     <template v-else-if="draft">
       <div
         v-if="showStickyIdentity"
+        ref="stickyBarEl"
         class="review-sticky-bar"
         role="region"
         aria-label="当前病例常驻身份栏"
         data-testid="mdt-sticky-identity"
+        @keydown.esc="closeSide"
       >
-        <div class="review-sticky-left">
+        <div class="review-sticky-main">
+          <div class="review-sticky-left">
+            <button
+              type="button"
+              class="review-sticky-back"
+              data-testid="mdt-sticky-back"
+              aria-label="返回病历速读"
+              @click="emit('back')"
+            >
+              <MqIcon
+                name="back"
+                :size="15"
+              />
+            </button>
+            <strong class="review-sticky-title">MDT 讨论材料</strong>
+            <span class="review-identity-sep">·</span>
+            <span class="mq-mono review-sticky-visit">就诊号 {{ props.caseRef.visit_id }}</span>
+            <span class="review-identity-sep">·</span>
+            <span class="review-sticky-meta">{{ modes[draft.mode] }}</span>
+            <span class="review-identity-sep">·</span>
+            <span class="mq-mono review-sticky-meta">V{{ draft.version }}</span>
+            <span
+              class="mq-status review-sticky-status"
+              :class="{
+                'mq-status--warning': draft.status === 'draft',
+                'mq-status--success': draft.status === 'reviewed',
+              }"
+            >
+              {{ draft.pending_director ? '待科主任二审' : statuses[draft.status] }}
+            </span>
+          </div>
+          <div class="review-sticky-right">
+            <span class="review-sticky-progress">
+              待确认 {{ draft.stats_json.pending_count }}/{{ draft.stats_json.total_blocks }} 句
+            </span>
+            <button
+              v-if="draft.status === 'draft'"
+              type="button"
+              class="mq-btn mq-btn--primary review-sticky-cta"
+              :disabled="busy || !!signReason"
+              @click="dialog = 'sign'"
+            >
+              {{ signLabel }}
+            </button>
+          </div>
+        </div>
+        <div class="review-sticky-nav">
           <button
             type="button"
-            class="review-sticky-back"
-            data-testid="mdt-sticky-back"
-            aria-label="返回病历速读"
-            @click="emit('back')"
+            class="mq-btn review-sticky-nav-btn"
+            data-testid="mdt-sticky-contents"
+            :aria-expanded="side === 'contents'"
+            @click="toggleSide('contents')"
           >
             <MqIcon
-              name="back"
+              name="stack"
               :size="15"
-            />
+            />材料目录
           </button>
-          <strong class="review-sticky-title">MDT 讨论材料</strong>
-          <span class="review-identity-sep">·</span>
-          <span class="mq-mono review-sticky-visit">就诊号 {{ props.caseRef.visit_id }}</span>
-          <span class="review-identity-sep">·</span>
-          <span class="review-sticky-meta">{{ modes[draft.mode] }}</span>
-          <span class="review-identity-sep">·</span>
-          <span class="mq-mono review-sticky-meta">V{{ draft.version }}</span>
-          <span
-            class="mq-status review-sticky-status"
-            :class="{
-              'mq-status--warning': draft.status === 'draft',
-              'mq-status--success': draft.status === 'reviewed',
-            }"
-          >
-            {{ draft.pending_director ? '待科主任二审' : statuses[draft.status] }}
-          </span>
-        </div>
-        <div class="review-sticky-right">
-          <span class="review-sticky-progress">
-            待确认 {{ draft.stats_json.pending_count }}/{{ draft.stats_json.total_blocks }} 句
-          </span>
           <button
-            v-if="draft.status === 'draft'"
             type="button"
-            class="mq-btn mq-btn--primary review-sticky-cta"
-            :disabled="busy || !!signReason"
-            @click="dialog = 'sign'"
+            class="mq-btn review-sticky-nav-btn"
+            data-testid="mdt-sticky-panel"
+            :aria-expanded="side === 'panel'"
+            @click="toggleSide('panel')"
           >
-            {{ signLabel }}
+            <MqIcon
+              name="task"
+              :size="15"
+            />核查清单（{{ draft.stats_json.pending_count + draft.stats_json.unread_alerts }}）
+          </button>
+          <button
+            v-if="fromQueue"
+            type="button"
+            class="mq-btn mq-btn--primary review-sticky-nav-btn"
+            data-testid="mdt-sticky-return-queue"
+            @click="returnToQueue"
+          >
+            返回清单
           </button>
         </div>
       </div>
@@ -701,6 +737,7 @@ function cancel() {
       <div
         ref="switcher"
         class="review-switch"
+        :class="{ 'is-superseded': showStickyIdentity }"
         @keydown.esc="closeSide"
       >
         <button
@@ -727,7 +764,10 @@ function cancel() {
       </div>
       <div
         class="review-layout"
-        :class="{ 'review-layout--dir-collapsed': directoryCollapsed }"
+        :class="{
+          'review-layout--dir-collapsed': directoryCollapsed,
+          'review-layout--sticky-active': showStickyIdentity,
+        }"
         @keydown.esc="closeSide"
       >
         <nav

@@ -671,12 +671,12 @@ describe('MDT 审核版本导出', () => {
     await flushPromises()
     expect(document.activeElement?.textContent).toContain('时间与数值待核')
 
-    // 1) 同源同段非重叠多引文：合并为 1 卡并区分引用数与高亮数
+    // 1) 真实生产 source_key：同文书非重叠多引文合并为 1 卡并区分引用数与高亮数
     const shared = '患者因四肢无力1月入院，查体肌力3/5级，伴夜间失眠。'
     vi.mocked(getMdtEvidence).mockResolvedValueOnce({
       items: [
         {
-          document_id: 'DOC-1',
+          source_key: 'doc:1111222233334444',
           source: '入院记录',
           time,
           before: '患者因',
@@ -686,7 +686,7 @@ describe('MDT 审核版本导出', () => {
           available: true,
         },
         {
-          document_id: 'DOC-1',
+          source_key: 'doc:1111222233334444',
           source: '入院记录',
           time,
           before: '患者因四肢无力1月入院，查体',
@@ -695,9 +695,9 @@ describe('MDT 审核版本导出', () => {
           fact_id: 'F002',
           available: true,
         },
-        // 2) 同名同时间同文本但不同 document_id：严禁误合并
+        // 2) 同名同时间同模板正文但不同匿名 source_key：严禁误合并
         {
-          document_id: 'DOC-2',
+          source_key: 'doc:5555666677778888',
           source: '入院记录',
           time,
           before: '患者因',
@@ -706,9 +706,9 @@ describe('MDT 审核版本导出', () => {
           fact_id: 'F003',
           available: true,
         },
-        // 3) 重复与重叠引文：3 次引用折叠为 1 处高亮
+        // 3) 同 source_key 下重复与重叠引文：3 次引用折叠为 1 处高亮
         {
-          document_id: 'DOC-3',
+          source_key: 'doc:9999aaaabbbbcccc',
           source: '查房记录',
           time,
           before: '晨间查房见',
@@ -718,7 +718,7 @@ describe('MDT 审核版本导出', () => {
           available: true,
         },
         {
-          document_id: 'DOC-3',
+          source_key: 'doc:9999aaaabbbbcccc',
           source: '查房记录',
           time,
           before: '晨间查房见',
@@ -728,7 +728,7 @@ describe('MDT 审核版本导出', () => {
           available: true,
         },
         {
-          document_id: 'DOC-3',
+          source_key: 'doc:9999aaaabbbbcccc',
           source: '查房记录',
           time,
           before: '晨间查房见复查',
@@ -737,12 +737,41 @@ describe('MDT 审核版本导出', () => {
           fact_id: 'F006',
           available: true,
         },
+        // 4) 缺失稳定来源键（旧接口/异常载荷）：不同 fact_id 即使同名同时间同上下文也不得跨事实合并
+        {
+          source: '上级医师查房记录',
+          time,
+          before: '模板前文。',
+          quote: '继续观察生命体征',
+          after: '。模板后文。',
+          fact_id: 'F010',
+          available: true,
+        },
+        {
+          source: '上级医师查房记录',
+          time,
+          before: '模板前文。',
+          quote: '继续观察生命体征',
+          after: '。模板后文。',
+          fact_id: 'F011',
+          available: true,
+        },
+        // 5) 缺失稳定来源键但同一 fact_id 重复返回：允许同 fact_id 内去重
+        {
+          source: '上级医师查房记录',
+          time,
+          before: '模板前文。',
+          quote: '继续观察生命体征',
+          after: '。模板后文。',
+          fact_id: 'F010',
+          available: true,
+        },
       ],
     })
     await action(w, '查看原文').trigger('click')
     await flushPromises()
     const entries = w.findAll('.evidence-entry')
-    expect(entries).toHaveLength(3)
+    expect(entries).toHaveLength(5)
     expect(entries[0].text()).toContain('引用 2 处 · 2 处高亮')
     expect(entries[0].findAll('mark').map((m) => m.text())).toEqual(['四肢无力1月入院', '肌力3/5级'])
     expect(entries[0].text()).toContain(shared)
@@ -750,10 +779,12 @@ describe('MDT 审核版本导出', () => {
     expect(entries[1].findAll('mark').map((m) => m.text())).toEqual(['四肢无力1月入院'])
     expect(entries[2].text()).toContain('引用 3 处 · 1 处高亮')
     expect(entries[2].findAll('mark').map((m) => m.text())).toEqual(['复查肌力好转，继续'])
+    expect(entries[3].text()).toContain('引用 2 处 · 1 处高亮')
+    expect(entries[4].text()).not.toContain('引用 2 处')
     w.unmount()
   })
 
-  it('滚动正文时通过组件容器同步目录高亮，并在页头滚出后展示紧凑常驻身份栏', async () => {
+  it('滚动正文时通过组件容器同步目录高亮，并在页头滚出后展示紧凑常驻身份栏与统一窄屏导航入口', async () => {
     const w = await show()
     expect(w.find('[data-testid="mdt-sticky-identity"]').exists()).toBe(false)
     expect(w.get('.review-directory [aria-current="location"]').text()).toContain('01')
@@ -791,6 +822,18 @@ describe('MDT 审核版本导出', () => {
     expect(sticky.text()).toContain('V1')
     expect(sticky.text()).toContain('草稿 · 待审核')
     expect(w.get('.review-directory [aria-current="location"]').text()).toContain('03')
+
+    // 验证统一常驻身份栏内的窄屏导航按钮可展开目录、展开核查清单并支持定位后返回清单
+    expect(w.get('.review-switch').classes()).toContain('is-superseded')
+    await w.get('[data-testid="mdt-sticky-contents"]').trigger('click')
+    expect(w.get('.review-directory').classes()).toContain('side-open')
+    await w.get('[data-testid="mdt-sticky-panel"]').trigger('click')
+    expect(w.get('.review-panel').classes()).toContain('side-open')
+    await w.get('[data-testid="mdt-risk-jump-hard"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="mdt-sticky-return-queue"]').exists()).toBe(true)
+    await w.get('[data-testid="mdt-sticky-return-queue"]').trigger('click')
+    expect(w.get('.review-panel').classes()).toContain('side-open')
 
     // 继续滚动至第 5 节
     tops['3'] = -300
