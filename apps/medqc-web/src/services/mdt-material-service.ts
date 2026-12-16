@@ -208,6 +208,9 @@ export interface MdtEvidence {
   before: string
   after: string
   available: boolean
+  source_key?: string
+  document_id?: string
+  record_id?: string
 }
 
 export interface MdtComparison {

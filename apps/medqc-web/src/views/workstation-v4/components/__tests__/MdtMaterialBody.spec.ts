@@ -477,4 +477,108 @@ describe('MDT 讨论材料正文', () => {
     expect(wrapper.emitted('confirm-section')).toEqual([['7:issue:1'], ['8:dept:心内科']])
     wrapper.unmount()
   })
+
+  it('检查报告采用卡片展示，检验趋势合并为五列，且正文按风险分级且不重复渲染辅助提示', () => {
+    const draft = sample()
+    draft.content_json.summary = [
+      block('routine1', '常规归纳句', {
+        inferred: true,
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+        verification_notes: ['AI 归纳内容，请医生核对原引文后审阅确认'],
+      }),
+      block('warn1', '数值待核句', {
+        review_status: 'evidence_stale',
+        verification_status: 'number_unverified',
+        verification_issues: ['number_unverified'],
+        verification_notes: ['数值待核实'],
+      }),
+      block('hard1', '明确冲突句', {
+        review_status: 'hard_conflict',
+        verification_status: 'directive_unverified',
+        verification_issues: ['directive_unverified'],
+        verification_notes: ['须改写或删除'],
+      }),
+    ]
+    draft.critic_hints = [
+      {
+        block_id: 'routine1',
+        section: 'summary',
+        verdict: 'issue',
+        issue_types: ['semantic_conflict'],
+        reason_code: 'ok',
+      },
+    ]
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    // 检查报告以卡片展示，不挤压在窄表格中
+    const examRegion = wrapper.get('[aria-label="检查报告"]')
+    expect(examRegion.findAll('.exam-card')).toHaveLength(1)
+    expect(examRegion.find('table').exists()).toBe(false)
+    expect(examRegion.text()).toContain('超声')
+    expect(examRegion.text()).toContain('检查结论')
+
+    // 检验趋势五列展示（含来源列），结果列合并数值、单位与异常箭头
+    const labHeaders = wrapper
+      .get('[aria-label="检验趋势"]')
+      .findAll('thead th')
+      .map((th) => th.text())
+    expect(labHeaders).toEqual(['检验项目', '报告时间', '结果', '参考范围', '来源'])
+    expect(wrapper.get('[aria-label="检验趋势"]').text()).toContain('↑ H')
+
+    // 视觉三层分级：常规待审不挂高警报 has-warning，数值待核为 warning，明确冲突为 danger
+    const routineEl = wrapper.get('[data-block-id="routine1"]')
+    const warnEl = wrapper.get('[data-block-id="warn1"]')
+    const hardEl = wrapper.get('[data-block-id="hard1"]')
+    expect(routineEl.classes()).toContain('sentence--pending')
+    expect(routineEl.classes()).not.toContain('has-warning')
+    expect(warnEl.classes()).toContain('sentence--warning')
+    expect(hardEl.classes()).toContain('sentence--danger')
+
+    // 辅助审校提示每块仅渲染一次
+    expect(routineEl.findAll('[data-testid="mdt-critic-hint"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('检验趋势兼容超长项目名、长单位、长参考范围、定性结果与缺参考范围，并暴露章节容器供滚动联动', () => {
+    const draft = sample()
+    draft.content_json.labs = [
+      {
+        fact_id: 'L101',
+        item_name: '抗双链DNA抗体定量测定（化学发光微粒子免疫法）',
+        item_code: 'DSDNA',
+        report_time: '2026-08-03T09:00:00+08:00',
+        value: '268.5',
+        unit: 'kIU/mL(参考法)',
+        abnormal_indicator: 'H',
+        reference_range: '阴性 <100；临界 100–120；阳性 >120',
+      },
+      {
+        fact_id: 'L102',
+        item_name: '抗核抗体核型（间接免疫荧光）',
+        item_code: 'ANA',
+        report_time: '2026-08-03T09:05:00+08:00',
+        value: '阳性（核均质型 1:320）',
+        unit: '',
+        abnormal_indicator: '',
+        reference_range: '',
+      },
+    ]
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    const rows = wrapper.get('[aria-label="检验趋势"]').findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('抗双链DNA抗体定量测定（化学发光微粒子免疫法）')
+    expect(rows[0].text()).toContain('268.5')
+    expect(rows[0].text()).toContain('↑ H')
+    expect(rows[1].text()).toContain('阳性（核均质型 1:320）')
+    expect(rows[1].get('.col-ref').text()).toBe('—')
+    expect(wrapper.vm.getChapterElements().length).toBe(11)
+    wrapper.unmount()
+  })
 })

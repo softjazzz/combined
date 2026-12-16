@@ -374,18 +374,44 @@ function handleUnreadCountEvent(event: Event) {
   syncSharedMessageCenterUnreadCount(nextCount, { emitEvent: false })
 }
 
-// 宽度小于 1280 时默认折叠；用户手动切换后以用户选择为准，直到下次跨越断点
+// 宽度小于 1280 或路由声明沉浸审阅时默认折叠；常规页手动偏好、沉浸页临时覆盖与视口断点分离管理，避免直接打开沉浸页污染返回后的侧栏状态
 const COLLAPSE_QUERY = '(max-width: 1279px)'
-const collapsed = ref(false)
+const routePrefersCollapsedSider = computed(() => Boolean(route.meta?.collapseSider))
+const isNarrowViewport = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(COLLAPSE_QUERY).matches
+    : false,
+)
+const userSiderCollapsedPref = ref<boolean | null>(null)
+const immersiveManualOverride = ref<boolean | null>(null)
+const collapsed = computed(() => {
+  if (routePrefersCollapsedSider.value) {
+    return immersiveManualOverride.value !== null ? immersiveManualOverride.value : true
+  }
+  return userSiderCollapsedPref.value !== null
+    ? userSiderCollapsedPref.value
+    : isNarrowViewport.value
+})
 let collapseMedia: MediaQueryList | null = null
 
 function syncCollapsedWithViewport(event: MediaQueryList | MediaQueryListEvent) {
-  collapsed.value = event.matches
+  isNarrowViewport.value = event.matches
+  userSiderCollapsedPref.value = null
+  immersiveManualOverride.value = null
 }
 
 function toggleCollapsed() {
-  collapsed.value = !collapsed.value
+  const next = !collapsed.value
+  if (routePrefersCollapsedSider.value) {
+    immersiveManualOverride.value = next
+  } else {
+    userSiderCollapsedPref.value = next
+  }
 }
+
+watch(routePrefersCollapsedSider, () => {
+  immersiveManualOverride.value = null
+})
 
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

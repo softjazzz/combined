@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Modal as AModal } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import type { MdtBlock, MdtDraft, PanoramaCaseRef } from '@/services/mdt-material-service'
@@ -60,6 +60,7 @@ const directory = computed(() =>
     count:
       blocks.filter((block) => block.verification_issues?.length).length +
       (id === '3a' ? (draft.value?.stats_json.unread_alerts ?? 0) : 0),
+    hardCount: blocks.filter((block) => block.review_status === 'hard_conflict').length,
   })),
 )
 const metrics = computed(() => {
@@ -68,25 +69,260 @@ const metrics = computed(() => {
   const { intensive_docs, light_docs, reference_count, pending_count } = d.stats_json
   const gaps = d.content_json.gaps
   return [
-    { label: '参考文书', count: intensive_docs + light_docs, unit: '份' },
-    { label: '引用', count: reference_count, unit: '条' },
-    { label: '待确认', count: pending_count, unit: '句' },
-    { label: '资料缺口', count: gaps.qc.length + gaps.department_checklist.length, unit: '项' },
+    { key: 'docs', label: '参考文书', count: intensive_docs + light_docs, unit: '份', clickable: false },
+    { key: 'refs', label: '引用', count: reference_count, unit: '条', clickable: false },
+    { key: 'pending', label: '待确认', count: pending_count, unit: '句', clickable: pending_count > 0 },
+    {
+      key: 'gaps',
+      label: '资料缺口',
+      count: gaps.qc.length + gaps.department_checklist.length,
+      unit: '项',
+      clickable: true,
+    },
   ]
 })
 const body = ref<InstanceType<typeof MdtMaterialBody>>()
 const panel = ref<InstanceType<typeof MdtReviewPanel>>()
+const headerEl = ref<HTMLElement>()
 const active = ref('1')
+const activeBlockId = ref('')
+const showStickyIdentity = ref(false)
 const side = ref<'contents' | 'panel'>()
+const directoryCollapsed = ref(false)
+const goalsExpanded = ref(false)
 const fromQueue = ref(false)
 const nav = ref<HTMLElement>()
 const switcher = ref<HTMLElement>()
+const stickyBarEl = ref<HTMLElement>()
+const evidenceContextText = ref('')
+let lastEvidenceTrigger: HTMLElement | null = null
+
+interface EvidenceSegment {
+  text: string
+  mark: boolean
+}
+interface MergedEvidenceCard {
+  available: boolean
+  source: string
+  time: string
+  refCount: number
+  highlightCount: number
+  segments: EvidenceSegment[]
+}
+
+const mergedEvidence = computed<MergedEvidenceCard[]>(() => {
+  const items = evidence.value?.data ?? []
+  if (!items.length) return []
+  type Bucket = {
+    source: string
+    time: string
+    fullText: string
+    ranges: Array<[number, number]>
+    factIds: string[]
+    hasContext: boolean
+    stableId: string
+  }
+  const cards: Array<MergedEvidenceCard | { bucket: Bucket }> = []
+  const bucketsByDoc = new Map<string, Bucket[]>()
+  for (const item of items) {
+    if (!item.available || !item.quote) {
+      cards.push({
+        available: false,
+        source: item.source || '',
+        time: item.time || '',
+        refCount: 0,
+        highlightCount: 0,
+        segments: [],
+      })
+      continue
+    }
+    const before = item.before ?? ''
+    const quote = item.quote ?? ''
+    const after = item.after ?? ''
+    const fullText = `${before}${quote}${after}`
+    const start = before.length
+    const end = start + quote.length
+    const stableId = (item.source_key || item.document_id || item.record_id || '').trim()
+    const hasContext = before.length > 0 || after.length > 0
+    // 有稳定文书标识时允许跨事实归并；缺失稳定标识时仅允许同一 fact_id 内去重，绝不凭同名同时间跨事实合并
+    const docKey = stableId
+      ? `id:${stableId}\u0000${item.source || ''}\u0000${item.time || ''}`
+      : `fact:${item.fact_id || ''}\u0000${item.source || ''}\u0000${item.time || ''}`
+    const canTryMerge = Boolean(stableId || item.fact_id)
+    const docBuckets = canTryMerge ? bucketsByDoc.get(docKey) || [] : []
+    let matched = false
+    for (const bucket of docBuckets) {
+      if (!stableId && !bucket.factIds.includes(item.fact_id)) {
+        continue
+      }
+      if (bucket.fullText === fullText) {
+        bucket.ranges.push([start, end])
+        bucket.factIds.push(item.fact_id)
+        matched = true
+        break
+      }
+      // 同一文书（或同 fact_id）内，若短片段为已授权长片段的严格唯一子串，安全并入同一卡片而不扩大授权范围
+      if (fullText.length >= 1) {
+        const posInBucket = bucket.fullText.indexOf(fullText)
+        if (posInBucket >= 0 && posInBucket === bucket.fullText.lastIndexOf(fullText)) {
+          bucket.ranges.push([posInBucket + start, posInBucket + end])
+          bucket.factIds.push(item.fact_id)
+          matched = true
+          break
+        }
+      }
+      if (bucket.fullText.length >= 1) {
+        const bucketInPos = fullText.indexOf(bucket.fullText)
+        if (bucketInPos >= 0 && bucketInPos === fullText.lastIndexOf(bucket.fullText)) {
+          bucket.fullText = fullText
+          bucket.hasContext = bucket.hasContext || hasContext
+          bucket.ranges = [
+            ...bucket.ranges.map(([s, e]): [number, number] => [bucketInPos + s, bucketInPos + e]),
+            [start, end],
+          ]
+          bucket.factIds.push(item.fact_id)
+          matched = true
+          break
+        }
+      }
+    }
+    if (!matched) {
+      const bucket: Bucket = {
+        source: item.source || '',
+        time: item.time || '',
+        fullText,
+        ranges: [[start, end]],
+        factIds: [item.fact_id],
+        hasContext,
+        stableId,
+      }
+      if (canTryMerge) {
+        docBuckets.push(bucket)
+        bucketsByDoc.set(docKey, docBuckets)
+      }
+      cards.push({ bucket })
+    }
+  }
+  return cards.map((entry) => {
+    if (!('bucket' in entry)) return entry
+    const { source, time, fullText, ranges } = entry.bucket
+    const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    const merged: Array<[number, number]> = []
+    for (const [s, e] of sorted) {
+      if (e <= s) continue
+      const prev = merged[merged.length - 1]
+      if (prev && s <= prev[1]) {
+        prev[1] = Math.max(prev[1], e)
+      } else {
+        merged.push([s, e])
+      }
+    }
+    const segments: EvidenceSegment[] = []
+    let cursor = 0
+    for (const [s, e] of merged) {
+      if (s > cursor) segments.push({ text: fullText.slice(cursor, s), mark: false })
+      segments.push({ text: fullText.slice(s, e), mark: true })
+      cursor = e
+    }
+    if (cursor < fullText.length) segments.push({ text: fullText.slice(cursor), mark: false })
+    return {
+      available: true,
+      source,
+      time,
+      refCount: ranges.length,
+      highlightCount: merged.length,
+      segments,
+    }
+  })
+})
+
+function resolveEvidenceContextText(factIds: string[]): string {
+  const activeEl =
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+  const blockEl = activeEl?.closest<HTMLElement>('[data-block-id]')
+  const blockId = blockEl?.dataset.blockId
+  if (blockId) {
+    for (const section of sections.value) {
+      const matched = section.blocks.find((b) => b.block_id === blockId)
+      if (matched?.text) return matched.text
+    }
+  }
+  const rowContext = activeEl?.closest<HTMLElement>('[data-evidence-context]')?.dataset.evidenceContext
+  if (rowContext) return rowContext
+  const key = factIds.join(',')
+  const byFacts = sections.value
+    .flatMap((s) => s.blocks)
+    .filter((b) => (b.fact_ids || []).join(',') === key)
+  return byFacts.length === 1 ? byFacts[0].text : ''
+}
+
+function openEvidence(factIds?: string[]) {
+  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+    lastEvidenceTrigger = document.activeElement
+  }
+  if (factIds?.length) {
+    evidenceContextText.value = resolveEvidenceContextText(factIds)
+  }
+  void readEvidence(factIds)
+}
+
+function syncScrollState() {
+  if (!draft.value) {
+    showStickyIdentity.value = false
+    return
+  }
+  if (headerEl.value) {
+    const headRect = headerEl.value.getBoundingClientRect()
+    showStickyIdentity.value = headRect.height > 0 && headRect.bottom < 12
+  }
+  const chapters = body.value?.getChapterElements() ?? []
+  if (!chapters.length) return
+  const threshold = showStickyIdentity.value ? 156 : 120
+  let current = chapters[0].dataset.section || '1'
+  for (const el of chapters) {
+    const rect = el.getBoundingClientRect()
+    if (rect.top <= threshold) {
+      current = el.dataset.section || current
+    } else {
+      break
+    }
+  }
+  if (current && current !== active.value) active.value = current
+}
+
+function onScrollCapture(event: Event) {
+  const target = event.target
+  if (
+    target instanceof HTMLElement &&
+    (target.closest('.review-directory') ||
+      target.closest('.review-panel') ||
+      target.closest('.ant-modal'))
+  ) {
+    return
+  }
+  syncScrollState()
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('scroll', onScrollCapture, { passive: true, capture: true })
+  }
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scroll', onScrollCapture, true)
+  }
+})
+
 function closeSide() {
   if (!side.value) return
+  const container = showStickyIdentity.value ? stickyBarEl.value : switcher.value
+  const trigger = container?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
   side.value = undefined
-  switcher.value
-    ?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
-    ?.focus({ preventScroll: true })
+  trigger?.focus({ preventScroll: true })
 }
 async function toggleSide(name: 'contents' | 'panel') {
   if (side.value === name) return closeSide()
@@ -99,11 +335,16 @@ watch(draft, (d) => {
   if (!d) {
     side.value = undefined
     active.value = '1'
+    activeBlockId.value = ''
+    showStickyIdentity.value = false
     fromQueue.value = false
+    goalsExpanded.value = false
+    evidenceContextText.value = ''
   }
 })
 async function locate(section: string, blockId?: string) {
   active.value = section
+  activeBlockId.value = blockId || ''
   side.value = undefined
   fromQueue.value = true
   await nextTick()
@@ -114,6 +355,13 @@ async function fromDirectory(section: string) {
   side.value = undefined
   await nextTick()
   body.value?.focusSection(section)
+}
+async function onMetricClick(key: string) {
+  if (key === 'gaps') {
+    await fromDirectory('9')
+  } else if (key === 'pending') {
+    panel.value?.focusQueue()
+  }
 }
 async function returnToQueue() {
   side.value = 'panel'
@@ -145,19 +393,41 @@ const modalTitle = computed(() =>
 )
 function cancel() {
   if (busy.value) return
-  if (dialog.value === 'delete' && !conflict.value) dialog.value = 'edit'
-  else close()
+  if (dialog.value === 'delete' && !conflict.value) {
+    dialog.value = 'edit'
+    return
+  }
+  const wasEvidence = dialog.value === 'evidence'
+  close()
+  if (wasEvidence) {
+    evidenceContextText.value = ''
+    void nextTick(() => {
+      lastEvidenceTrigger?.focus({ preventScroll: true })
+      lastEvidenceTrigger = null
+    })
+  }
 }
 </script>
 
 <template>
   <main class="mq-page review-page">
-    <header class="mq-page-head">
+    <header
+      ref="headerEl"
+      class="mq-page-head review-top-bar"
+    >
       <div class="mq-page-head__copy">
-        <div class="mq-page-eyebrow">
-          AI 病历速读 · MDT 讨论材料
+        <div class="mq-page-eyebrow review-identity-line">
+          <span>AI 病历速读 · MDT 讨论材料</span>
+          <template v-if="draft">
+            <span class="review-identity-sep">·</span>
+            <span class="mq-mono">就诊号 {{ props.caseRef.visit_id }}</span>
+            <span class="review-identity-sep">·</span>
+            <span>{{ modes[draft.mode] }} · 截至 {{ formatPaddedQcTaskDateTime(draft.cutoff_time) }}</span>
+            <span class="review-identity-sep">·</span>
+            <span>{{ scenes[draft.scene] }}{{ draft.length === 'standard' ? '标准' : '精简' }}版 V{{ draft.version }}</span>
+          </template>
         </div>
-        <h1 class="mq-page-title">
+        <h1 class="mq-page-title review-main-title">
           MDT 讨论材料
         </h1>
       </div>
@@ -242,63 +512,159 @@ function cancel() {
       </button>
     </div>
     <template v-else-if="draft">
-      <div class="review-meta review-export">
-        <span id="mdt-export-hint">
-          {{ exportReason || (draft.scene === 'internal'
-            ? '院内材料含敏感信息，请勿外传。'
-            : scenes[draft.scene] + '材料将脱敏，请在外发前复核。') }}
-        </span>
-        <template v-if="!exportReason">
-          <label class="review-appendix">
-            <input
-              v-model="withAiAppendix"
-              type="checkbox"
-              :disabled="exportDisabled"
+      <div
+        v-if="showStickyIdentity"
+        ref="stickyBarEl"
+        class="review-sticky-bar"
+        role="region"
+        aria-label="当前病例常驻身份栏"
+        data-testid="mdt-sticky-identity"
+        @keydown.esc="closeSide"
+      >
+        <div class="review-sticky-main">
+          <div class="review-sticky-left">
+            <button
+              type="button"
+              class="review-sticky-back"
+              data-testid="mdt-sticky-back"
+              aria-label="返回病历速读"
+              @click="emit('back')"
             >
-            附录含未采纳的 AI 提示和用药风险
-          </label>
-          <strong v-if="withAiAppendix">附录仅供讨论，不作为诊疗依据。</strong>
-        </template>
-        <strong
-          v-if="exportFailure"
-          role="alert"
-        >{{ exportFailure }}</strong>
-        <span
-          v-else-if="exporting || copied"
-          role="status"
-        >{{ exporting ? '正在准备' + exportLabels[exporting.format] + '…' : '纯文本已复制。' }}</span>
+              <MqIcon
+                name="back"
+                :size="15"
+              />
+            </button>
+            <strong class="review-sticky-title">MDT 讨论材料</strong>
+            <span class="review-identity-sep">·</span>
+            <span class="mq-mono review-sticky-visit">就诊号 {{ props.caseRef.visit_id }}</span>
+            <span class="review-identity-sep">·</span>
+            <span class="review-sticky-meta">{{ modes[draft.mode] }}</span>
+            <span class="review-identity-sep">·</span>
+            <span class="mq-mono review-sticky-meta">V{{ draft.version }}</span>
+            <span
+              class="mq-status review-sticky-status"
+              :class="{
+                'mq-status--warning': draft.status === 'draft',
+                'mq-status--success': draft.status === 'reviewed',
+              }"
+            >
+              {{ draft.pending_director ? '待科主任二审' : statuses[draft.status] }}
+            </span>
+          </div>
+          <div class="review-sticky-right">
+            <span class="review-sticky-progress">
+              待确认 {{ draft.stats_json.pending_count }}/{{ draft.stats_json.total_blocks }} 句
+            </span>
+            <button
+              v-if="draft.status === 'draft'"
+              type="button"
+              class="mq-btn mq-btn--primary review-sticky-cta"
+              :disabled="busy || !!signReason"
+              @click="dialog = 'sign'"
+            >
+              {{ signLabel }}
+            </button>
+          </div>
+        </div>
+        <div class="review-sticky-nav">
+          <button
+            type="button"
+            class="mq-btn review-sticky-nav-btn"
+            data-testid="mdt-sticky-contents"
+            :aria-expanded="side === 'contents'"
+            @click="toggleSide('contents')"
+          >
+            <MqIcon
+              name="stack"
+              :size="15"
+            />材料目录
+          </button>
+          <button
+            type="button"
+            class="mq-btn review-sticky-nav-btn"
+            data-testid="mdt-sticky-panel"
+            :aria-expanded="side === 'panel'"
+            @click="toggleSide('panel')"
+          >
+            <MqIcon
+              name="task"
+              :size="15"
+            />核查清单（{{ draft.stats_json.pending_count + draft.stats_json.unread_alerts }}）
+          </button>
+          <button
+            v-if="fromQueue"
+            type="button"
+            class="mq-btn mq-btn--primary review-sticky-nav-btn"
+            data-testid="mdt-sticky-return-queue"
+            @click="returnToQueue"
+          >
+            返回清单
+          </button>
+        </div>
       </div>
       <section
-        class="review-hero"
+        class="mq-card review-hero"
         aria-label="当前病例"
       >
         <div class="review-copy">
-          <div>
-            {{ modes[draft.mode] }} · 截至 {{ formatPaddedQcTaskDateTime(draft.cutoff_time) }} /
-            {{ scenes[draft.scene] }}{{ draft.length === 'standard' ? '标准' : '精简' }}版 V{{
-              draft.version
-            }}
+          <div class="review-hero-head">
+            <h2 class="review-hero-title">
+              {{ draft.content_json.title.text }}
+            </h2>
+            <div class="review-hero-meta">
+              <span class="departments">
+                拟请科室：{{ draft.content_json.departments.join('、') || '未指定' }}
+              </span>
+              <button
+                v-if="draft.content_json.discussion_points.length"
+                type="button"
+                class="review-goals-toggle"
+                :aria-expanded="goalsExpanded"
+                @click="goalsExpanded = !goalsExpanded"
+              >
+                {{ goalsExpanded ? '收起讨论目标' : `展开讨论目标（${draft.content_json.discussion_points.length} 项）` }}
+              </button>
+            </div>
           </div>
-          <h2>{{ draft.content_json.title.text }}</h2>
           <div
-            v-for="(point, index) in draft.content_json.discussion_points"
-            :key="index"
-            class="review-question"
+            v-if="draft.content_json.discussion_points.length && goalsExpanded"
+            class="review-goals-list"
           >
-            <span class="mq-mono">{{ String(index + 1).padStart(2, '0') }}</span>
-            <span>{{ point.text }}
-              <small v-if="point.origin !== 'doctor'">{{
-                point.origin === 'ai' ? '来自补充建议' : '来自会诊申请'
-              }}</small></span>
+            <div
+              v-for="(point, index) in draft.content_json.discussion_points"
+              :key="index"
+              class="review-question"
+            >
+              <span class="mq-mono">{{ String(index + 1).padStart(2, '0') }}</span>
+              <span>{{ point.text }}
+                <small v-if="point.origin !== 'doctor'">{{
+                  point.origin === 'ai' ? '来自补充建议' : '来自会诊申请'
+                }}</small></span>
+            </div>
           </div>
-          <div class="departments">
-            拟请科室 · {{ draft.content_json.departments.join('、') || '未指定' }}
-          </div>
+          <p
+            v-else-if="draft.content_json.discussion_points.length"
+            class="review-question-preview"
+          >
+            <span class="mq-mono">01</span>
+            <span>{{ draft.content_json.discussion_points[0].text }}</span>
+            <small v-if="draft.content_json.discussion_points[0].origin !== 'doctor'">{{
+              draft.content_json.discussion_points[0].origin === 'ai' ? '来自补充建议' : '来自会诊申请'
+            }}</small>
+          </p>
         </div>
         <dl class="review-metrics">
           <div
             v-for="metric in metrics"
             :key="metric.label"
+            class="review-metric-item"
+            :class="{
+              'is-clickable': metric.clickable,
+              'is-pending': metric.key === 'pending' && metric.count > 0,
+              'is-gap': metric.key === 'gaps' && metric.count > 0,
+            }"
+            @click="metric.clickable && onMetricClick(metric.key)"
           >
             <dt>{{ metric.label }}</dt>
             <dd>
@@ -307,23 +673,51 @@ function cancel() {
           </div>
         </dl>
       </section>
-      <div class="review-meta">
-        <span>{{ declaration }} · 仅限本次会诊讨论</span>
-        <span
-          v-if="draft.status === 'draft'"
-          class="compact-signature"
-        >{{
-          signReason || '请核对本版材料后签署。'
-        }}</span>
-        <strong v-if="draft.source_outdated">病历已有更新，本版材料保持不变。</strong>
-        <button
-          v-if="draft.source_outdated && canRegenerate"
-          class="mq-btn"
-          :disabled="busy || conflict"
-          @click="regenerate()"
-        >
-          重新生成新版本
-        </button>
+      <div class="review-meta-bar">
+        <div class="review-meta">
+          <span>{{ declaration }} · 仅限本次会诊讨论</span>
+          <span
+            v-if="draft.status === 'draft'"
+            class="compact-signature"
+          >{{
+            signReason || '请核对本版材料后签署。'
+          }}</span>
+          <strong v-if="draft.source_outdated">病历已有更新，本版材料保持不变。</strong>
+          <button
+            v-if="draft.source_outdated && canRegenerate"
+            class="mq-btn"
+            :disabled="busy || conflict"
+            @click="regenerate()"
+          >
+            重新生成新版本
+          </button>
+        </div>
+        <div class="review-meta review-export">
+          <span id="mdt-export-hint">
+            {{ exportReason || (draft.scene === 'internal'
+              ? '院内材料含敏感信息，请勿外传。'
+              : scenes[draft.scene] + '材料将脱敏，请在外发前复核。') }}
+          </span>
+          <template v-if="!exportReason">
+            <label class="review-appendix">
+              <input
+                v-model="withAiAppendix"
+                type="checkbox"
+                :disabled="exportDisabled"
+              >
+              附录含未采纳的 AI 提示和用药风险
+            </label>
+            <strong v-if="withAiAppendix">附录仅供讨论，不作为诊疗依据。</strong>
+          </template>
+          <strong
+            v-if="exportFailure"
+            role="alert"
+          >{{ exportFailure }}</strong>
+          <span
+            v-else-if="exporting || copied"
+            role="status"
+          >{{ exporting ? '正在准备' + exportLabels[exporting.format] + '…' : '纯文本已复制。' }}</span>
+        </div>
       </div>
       <div
         v-if="(conflict || error) && !dialog"
@@ -343,6 +737,7 @@ function cancel() {
       <div
         ref="switcher"
         class="review-switch"
+        :class="{ 'is-superseded': showStickyIdentity }"
         @keydown.esc="closeSide"
       >
         <button
@@ -369,45 +764,77 @@ function cancel() {
       </div>
       <div
         class="review-layout"
+        :class="{
+          'review-layout--dir-collapsed': directoryCollapsed,
+          'review-layout--sticky-active': showStickyIdentity,
+        }"
         @keydown.esc="closeSide"
       >
         <nav
           ref="nav"
           class="mq-card review-directory"
           aria-label="材料目录"
-          :class="{ 'side-open': side === 'contents' }"
+          :class="{ 'side-open': side === 'contents', 'is-collapsed': directoryCollapsed }"
         >
-          <h2>目录</h2>
-          <button
-            v-for="section in directory"
-            :key="section.id"
-            :aria-current="active === section.id ? 'location' : undefined"
-            :class="{ 'has-issue': section.count }"
-            @click="fromDirectory(section.id)"
-          >
-            <span class="mq-mono">{{ section.id.padStart(2, '0') }}</span>
-            <span>{{ section.title }}</span>
-            <strong
-              v-if="section.count"
-              :aria-label="'待处理 ' + section.count + ' 项'"
-            >{{
-              section.count
-            }}</strong>
-          </button>
-          <div
-            class="directory-summary"
-            aria-live="polite"
-          >
-            待确认 {{ draft.stats_json.pending_count }} 句<br>未阅异常
-            {{ draft.stats_json.unread_alerts }} 项
+          <div class="directory-head">
+            <h2 v-if="!directoryCollapsed">
+              目录
+            </h2>
+            <button
+              type="button"
+              class="directory-collapse-btn"
+              :aria-label="directoryCollapsed ? '展开目录' : '收起目录'"
+              :title="directoryCollapsed ? '展开目录' : '收起目录'"
+              @click="directoryCollapsed = !directoryCollapsed"
+            >
+              {{ directoryCollapsed ? '»' : '«' }}
+            </button>
           </div>
-          <button
-            v-if="fromQueue"
-            class="mq-btn return-queue"
-            @click="returnToQueue"
-          >
-            返回清单
-          </button>
+          <template v-if="!directoryCollapsed">
+            <button
+              v-for="section in directory"
+              :key="section.id"
+              :aria-current="active === section.id ? 'location' : undefined"
+              :class="{ 'has-issue': section.count, 'has-hard': section.hardCount > 0 }"
+              @click="fromDirectory(section.id)"
+            >
+              <span class="mq-mono">{{ section.id.padStart(2, '0') }}</span>
+              <span class="directory-title">{{ section.title }}</span>
+              <strong
+                v-if="section.count"
+                :aria-label="'待处理 ' + section.count + ' 项'"
+              >{{
+                section.count
+              }}</strong>
+            </button>
+            <div
+              class="directory-summary"
+              aria-live="polite"
+            >
+              待确认 {{ draft.stats_json.pending_count }} 句<br>未阅异常
+              {{ draft.stats_json.unread_alerts }} 项
+            </div>
+            <button
+              v-if="fromQueue"
+              class="mq-btn return-queue"
+              @click="returnToQueue"
+            >
+              返回清单
+            </button>
+          </template>
+          <template v-else>
+            <button
+              v-for="section in directory"
+              :key="section.id"
+              class="directory-compact-btn"
+              :aria-current="active === section.id ? 'location' : undefined"
+              :class="{ 'has-issue': section.count, 'has-hard': section.hardCount > 0 }"
+              :title="`${section.id} · ${section.title}${section.count ? `（${section.count} 项待核）` : ''}`"
+              @click="fromDirectory(section.id)"
+            >
+              <span class="mq-mono">{{ section.id }}</span>
+            </button>
+          </template>
         </nav>
         <MdtMaterialBody
           ref="body"
@@ -418,7 +845,7 @@ function cancel() {
           @edit="edit"
           @confirm="confirmIssue"
           @confirm-section="confirmSection"
-          @evidence="readEvidence"
+          @evidence="openEvidence"
           @acknowledge="acknowledge"
           @adopt="regenerate"
         />
@@ -427,6 +854,7 @@ function cancel() {
           :class="{ 'side-open': side === 'panel' }"
           :draft="draft"
           :sections="sections"
+          :active-block-id="activeBlockId"
           :sign-reason="signReason"
           :can-compare="!!canCompare"
           :comparison="comparison"
@@ -437,6 +865,7 @@ function cancel() {
 
       <a-modal
         :open="!!dialog"
+        :width="dialog === 'evidence' ? 720 : 520"
         wrap-class-name="mq-modal mdt-review-modal"
         :footer="null"
         :mask-closable="false"
@@ -454,6 +883,13 @@ function cancel() {
           class="review-dialog"
         >
           <template v-if="dialog === 'evidence'">
+            <div
+              v-if="evidenceContextText"
+              class="evidence-context-box"
+            >
+              <span class="evidence-context-label">当前核对内容</span>
+              <p>{{ evidenceContextText }}</p>
+            </div>
             <p class="mq-field__hint">
               仅显示本版取材范围内的授权片段。
             </p>
@@ -469,24 +905,38 @@ function cancel() {
             >
               {{ evidence.error }}<button
                 class="mq-btn"
-                @click="readEvidence()"
+                @click="openEvidence()"
               >
                 重试
               </button>
             </p>
             <div
-              v-else-if="evidence?.data?.length"
+              v-else-if="mergedEvidence.length"
               class="evidence-list"
             >
               <section
-                v-for="(item, index) in evidence.data"
+                v-for="(item, index) in mergedEvidence"
                 :key="index"
                 class="mq-soft evidence-entry"
               >
                 <template v-if="item.available">
-                  <strong>{{ item.source }} · {{ formatPaddedQcTaskDateTime(item.time) }}</strong>
-                  <p v-if="item.quote">
-                    {{ item.before }}<mark>{{ item.quote }}</mark>{{ item.after }}
+                  <div class="evidence-entry-head">
+                    <strong>{{ item.source }} · {{ formatPaddedQcTaskDateTime(item.time) }}</strong>
+                    <span
+                      v-if="item.refCount > 1"
+                      class="evidence-hit-badge"
+                    >
+                      引用 {{ item.refCount }} 处 · {{ item.highlightCount }} 处高亮
+                    </span>
+                  </div>
+                  <p v-if="item.segments.length">
+                    <template
+                      v-for="(seg, sIdx) in item.segments"
+                      :key="sIdx"
+                    >
+                      <mark v-if="seg.mark">{{ seg.text }}</mark>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
                   </p>
                   <p v-else>
                     未找到对应原句。
@@ -498,12 +948,14 @@ function cancel() {
             <p v-else>
               未找到对应原句。
             </p>
-            <button
-              class="mq-btn"
-              @click="cancel"
-            >
-              关闭
-            </button>
+            <div class="evidence-dialog-footer">
+              <button
+                class="mq-btn"
+                @click="cancel"
+              >
+                关闭
+              </button>
+            </div>
           </template>
           <template v-else>
             <template v-if="dialog === 'edit'">

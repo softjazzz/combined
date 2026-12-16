@@ -263,3 +263,77 @@ def test_qualitative_disagreement_resolves_both_rows(case):
     )
     results = review.resolve_evidence(row, ctx, ["A01"])
     assert [item["quote"] for item in results] == ["心脏超声 阳性", "心脏超声 阴性"]
+
+
+def test_stable_anonymous_source_key_separates_same_title_and_time_documents(case):
+    row, ctx, _ = case
+    shared_dt = ctx.snapshot.documents[0]["dt"]
+    tpl_content = "前文模板段。患者晨间查房无胸闷气促，继续原方案观察。后文模板段。"
+    ctx.snapshot.documents.extend(
+        [
+            {
+                "document_id": "DOC-TPL-1",
+                "title": "上级医师查房记录",
+                "dt": shared_dt,
+                "content": tpl_content,
+                "aliases": (),
+            },
+            {
+                "document_id": "DOC-TPL-2",
+                "title": "上级医师查房记录",
+                "dt": shared_dt,
+                "content": tpl_content,
+                "aliases": (),
+            },
+        ]
+    )
+    start_a = tpl_content.index("患者晨间查房无胸闷气促")
+    end_a = start_a + len("患者晨间查房无胸闷气促")
+    start_b = tpl_content.index("继续原方案观察")
+    end_b = start_b + len("继续原方案观察")
+    date_str = shared_dt.date().isoformat()
+    row["evidence_json"]["facts"].extend(
+        [
+            dict(
+                fact_id="F101",
+                document_id="DOC-TPL-1",
+                start=start_a,
+                end=end_a,
+                quote="患者晨间查房无胸闷气促",
+                date=date_str,
+            ),
+            dict(
+                fact_id="F102",
+                document_id="DOC-TPL-1",
+                start=start_b,
+                end=end_b,
+                quote="继续原方案观察",
+                date=date_str,
+            ),
+            dict(
+                fact_id="F103",
+                document_id="DOC-TPL-2",
+                start=start_a,
+                end=end_a,
+                quote="患者晨间查房无胸闷气促",
+                date=date_str,
+            ),
+        ]
+    )
+    row["content_json"]["summary"][0]["fact_ids"].extend(["F101", "F102", "F103"])
+
+    items = review.resolve_evidence(row, ctx, ["F101", "F102", "F103", "L02", "Q01"])
+    f101, f102, f103, lab, question = items
+    # 同一文书内不同事实共享稳定匿名 source_key，且不泄露原始 document_id
+    assert f101["source_key"].startswith("doc:")
+    assert f101["source_key"] == f102["source_key"]
+    assert "DOC-TPL" not in f101["source_key"]
+    # 同名、同时间、同模板正文的不同文书必须拥有不同 source_key
+    assert f103["source_key"].startswith("doc:")
+    assert f103["source_key"] != f101["source_key"]
+    assert f101["source"] == f103["source"] == "上级医师查房记录"
+    assert f101["time"] == f103["time"]
+    # 结构化行与讨论点各自带独立匿名来源键
+    assert lab["source_key"].startswith("row:")
+    assert question["source_key"].startswith("q:")
+    assert len({f101["source_key"], f103["source_key"], lab["source_key"], question["source_key"]}) == 4
