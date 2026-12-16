@@ -1,41 +1,39 @@
 <template>
   <section
-    class="mq-card mq-card--padded wr-ai-card"
+    class="wr-ai-section"
     aria-label="AI 查房前要点"
   >
-    <header class="wr-ai-head">
-      <div class="wr-ai-head__copy">
-        <div class="wr-ai-head__title-line">
-          <span
-            class="wr-ai-head__icon"
-            aria-hidden="true"
-          >
-            <MqIcon
-              name="ai_brief"
-              :size="16"
-            />
-          </span>
-          <h3 class="mq-card__title">
-            AI 查房前要点
-          </h3>
-          <span
-            v-if="!loading && briefing?.status === 'ready' && modeBadge"
-            class="mq-status"
-            :class="briefing.thinking_mode === 'deep' ? 'mq-status--info' : ''"
-          >
-            {{ modeBadge }}
-          </span>
-        </div>
-        <p
-          v-if="!loading && briefing?.status === 'ready'"
-          class="mq-card__desc"
+    <header class="mq-card wr-ai-bar">
+      <div class="wr-ai-bar__left">
+        <span
+          class="wr-ai-bar__icon"
+          aria-hidden="true"
         >
-          已溯源验真 · 基于 {{ briefing.source_count ?? 0 }} 条增量材料综合提炼，点击出处可定位原文
-        </p>
+          <MqIcon
+            name="ai_brief"
+            :size="16"
+          />
+        </span>
+        <h3 class="wr-ai-bar__title">
+          AI 查房前要点
+        </h3>
+        <span
+          v-if="!loading && briefing?.status === 'ready' && modeBadge"
+          class="mq-status"
+          :class="briefing.thinking_mode === 'deep' ? 'mq-status--info' : ''"
+        >
+          {{ modeBadge }}
+        </span>
+        <span
+          v-if="!loading && briefing?.status === 'ready'"
+          class="wr-ai-bar__sub"
+        >
+          已溯源验真 · {{ briefing.source_count ?? 0 }} 条增量材料
+        </span>
       </div>
       <div
         v-if="loading || (briefing && briefing.status !== 'empty')"
-        class="wr-ai-head__actions"
+        class="wr-ai-bar__actions"
       >
         <div
           class="wr-mode-seg"
@@ -68,7 +66,7 @@
 
     <div
       v-if="loading"
-      class="wr-ai-loading"
+      class="mq-card wr-ai-loading"
       role="status"
     >
       <span
@@ -87,137 +85,93 @@
     </p>
 
     <template v-if="briefing?.status === 'ready'">
-      <div class="wr-ai-primary-grid">
-        <section
-          v-if="briefing.round_focus?.length"
-          aria-label="本次查房重点"
-          class="mq-inset wr-ai-pane"
-        >
-          <h4 class="wr-ai-pane__label">
-            <span>本次查房重点</span>
-            <span>Top {{ briefing.round_focus.length }}</span>
-          </h4>
-          <div class="wr-ai-list">
-            <article
-              v-for="(item, idx) in briefing.round_focus"
-              :key="idx"
-              class="wr-ai-row"
-              :class="{ 'wr-ai-row--critical': item.pinned_critical }"
-            >
+      <section
+        v-if="briefing.round_focus?.length"
+        aria-label="本次查房重点"
+        class="wr-focus-block"
+      >
+        <div class="wr-block-heading">
+          <h4>本次查房重点</h4>
+          <span>按临床优先级排序 · Top {{ briefing.round_focus.length }}</span>
+        </div>
+        <div class="wr-focus-grid">
+          <article
+            v-for="(item, idx) in briefing.round_focus"
+            :key="idx"
+            class="mq-card wr-focus-card"
+            :class="{ 'wr-focus-card--critical': item.pinned_critical }"
+          >
+            <div class="wr-focus-card__top">
+              <span class="wr-focus-num">重点 {{ String(idx + 1).padStart(2, '0') }}</span>
               <span
-                class="wr-ai-index"
-                aria-hidden="true"
-              >{{ String(idx + 1).padStart(2, '0') }}</span>
-              <div class="wr-ai-row__body">
-                <div class="wr-ai-row__head">
-                  <strong class="wr-ai-row__title">{{ item.title }}</strong>
-                  <span
-                    v-if="item.pinned_critical"
-                    class="mq-status mq-status--danger"
-                  >危急置顶</span>
-                </div>
-                <p
-                  v-if="item.reason"
-                  class="wr-ai-row__desc"
-                >
-                  {{ item.reason }}
-                </p>
-                <div
-                  v-if="item.sources?.length"
-                  class="wr-ai-sources"
-                >
-                  <button
-                    v-for="(src, sIdx) in item.sources.slice(0, 4)"
-                    :key="sIdx"
-                    type="button"
-                    class="wr-src-pill ai-src-btn"
-                    :disabled="!src.document_id"
-                    @click="src.document_id && $emit('open', src.document_id)"
-                  >
-                    {{ srcLabel(src) }}
-                  </button>
-                </div>
-              </div>
-            </article>
-          </div>
-        </section>
+                v-if="item.pinned_critical"
+                class="mq-status mq-status--danger"
+              >危急置顶</span>
+            </div>
+            <h5 class="wr-focus-card__title">
+              {{ item.title }}
+            </h5>
+            <p
+              v-if="item.reason"
+              class="wr-focus-card__desc"
+            >
+              {{ item.reason }}
+            </p>
+            <div
+              v-if="item.sources?.length"
+              class="wr-ai-sources"
+            >
+              <button
+                v-for="(src, sIdx) in item.sources.slice(0, 4)"
+                :key="sIdx"
+                type="button"
+                class="wr-src-pill ai-src-btn"
+                :disabled="!src.document_id"
+                @click="src.document_id && $emit('open', src.document_id)"
+              >
+                {{ srcLabel(src) }}
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
 
+      <div
+        v-if="hasDetailCards"
+        class="wr-cards-grid"
+      >
         <section
           v-if="briefing.bedside_questions?.length"
           aria-label="AI 个性化床旁追问"
-          class="mq-inset wr-ai-pane"
+          class="mq-card wr-struct-card"
         >
-          <h4 class="wr-ai-pane__label">
-            <span>床旁追问</span>
-            <span>{{ briefing.bedside_questions.length }} 项</span>
-          </h4>
-          <div class="wr-ai-list">
+          <div class="wr-struct-card__head">
+            <div class="wr-struct-card__title-wrap">
+              <span
+                class="wr-struct-card__dot"
+                aria-hidden="true"
+              />
+              <h4 class="wr-struct-card__title">
+                床旁追问
+              </h4>
+            </div>
+            <span class="wr-struct-card__count">{{ briefing.bedside_questions.length }} 项</span>
+          </div>
+          <div class="wr-struct-list">
             <article
               v-for="(item, idx) in briefing.bedside_questions"
               :key="idx"
-              class="wr-ai-row"
+              class="mq-inset wr-struct-item"
             >
-              <div class="wr-ai-row__body">
-                <strong class="wr-ai-row__title">{{ item.question }}</strong>
-                <p
-                  v-if="item.target"
-                  class="wr-ai-row__desc"
-                >
-                  核对目的：{{ item.target }}
-                </p>
-                <div
-                  v-if="item.sources?.length"
-                  class="wr-ai-sources"
-                >
-                  <button
-                    v-for="(src, sIdx) in item.sources.slice(0, 3)"
-                    :key="sIdx"
-                    type="button"
-                    class="wr-src-pill ai-src-btn"
-                    :disabled="!src.document_id"
-                    @click="src.document_id && $emit('open', src.document_id)"
-                  >
-                    {{ srcLabel(src) }}
-                  </button>
-                </div>
+              <div class="wr-struct-item__title">
+                {{ item.question }}
               </div>
-            </article>
-          </div>
-        </section>
-      </div>
-
-      <details
-        v-if="hasSecondaryDetails"
-        class="mq-soft wr-ai-more"
-        :open="secondaryOpen"
-        @toggle="onToggleSecondary"
-      >
-        <summary class="wr-ai-more__summary">
-          <span class="wr-ai-more__counts">
-            <span>更多临床拆解</span>
-            <span v-if="briefing.clinical_changes?.length">病情变化 {{ briefing.clinical_changes.length }}</span>
-            <span v-if="briefing.plan_followup?.length">计划落实 {{ briefing.plan_followup.length }}</span>
-            <span v-if="briefing.unresolved_issues?.length">待核对 {{ briefing.unresolved_issues.length }}</span>
-            <span
-              v-if="unverifiedPlanCount > 0"
-              class="mq-status mq-status--warning"
-            >{{ unverifiedPlanCount }} 项待核实执行</span>
-          </span>
-          <span class="wr-ai-more__toggle">{{ secondaryOpen ? '收起' : '展开' }}</span>
-        </summary>
-        <div class="wr-ai-more__grid">
-          <section
-            v-if="briefing.clinical_changes?.length"
-            aria-label="核心病情变化"
-            class="wr-ai-more__col"
-          >
-            <h4>核心病情变化</h4>
-            <article
-              v-for="(item, idx) in briefing.clinical_changes"
-              :key="idx"
-              class="wr-ai-more__item"
-            >
-              <div>{{ item.summary }}</div>
+              <p
+                v-if="item.target"
+                class="wr-struct-item__sub"
+              >
+                核对目的：{{ item.target }}
+              </p>
               <div
                 v-if="item.sources?.length"
                 class="wr-ai-sources"
@@ -234,27 +188,88 @@
                 </button>
               </div>
             </article>
-          </section>
+          </div>
+        </section>
 
-          <section
-            v-if="briefing.plan_followup?.length"
-            aria-label="上次计划落实"
-            class="wr-ai-more__col"
-          >
-            <h4>上次计划与会诊落实</h4>
+        <section
+          v-if="briefing.clinical_changes?.length"
+          aria-label="核心病情变化"
+          class="mq-card wr-struct-card"
+        >
+          <div class="wr-struct-card__head">
+            <div class="wr-struct-card__title-wrap">
+              <span
+                class="wr-struct-card__dot wr-struct-card__dot--info"
+                aria-hidden="true"
+              />
+              <h4 class="wr-struct-card__title">
+                核心病情变化
+              </h4>
+            </div>
+            <span class="wr-struct-card__count">{{ briefing.clinical_changes.length }} 项</span>
+          </div>
+          <div class="wr-struct-list">
+            <article
+              v-for="(item, idx) in briefing.clinical_changes"
+              :key="idx"
+              class="mq-inset wr-struct-item"
+            >
+              <div class="wr-struct-item__text">
+                {{ item.summary }}
+              </div>
+              <div
+                v-if="item.sources?.length"
+                class="wr-ai-sources"
+              >
+                <button
+                  v-for="(src, sIdx) in item.sources.slice(0, 3)"
+                  :key="sIdx"
+                  type="button"
+                  class="wr-src-pill ai-src-btn"
+                  :disabled="!src.document_id"
+                  @click="src.document_id && $emit('open', src.document_id)"
+                >
+                  {{ srcLabel(src) }}
+                </button>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section
+          v-if="briefing.plan_followup?.length"
+          aria-label="上次计划落实"
+          class="mq-card wr-struct-card"
+        >
+          <div class="wr-struct-card__head">
+            <div class="wr-struct-card__title-wrap">
+              <span
+                class="wr-struct-card__dot wr-struct-card__dot--success"
+                aria-hidden="true"
+              />
+              <h4 class="wr-struct-card__title">
+                上次计划与会诊落实
+              </h4>
+            </div>
+            <span class="wr-struct-card__count">{{ briefing.plan_followup.length }} 项</span>
+          </div>
+          <div class="wr-struct-list">
             <article
               v-for="(item, idx) in briefing.plan_followup"
               :key="idx"
-              class="wr-ai-more__item"
+              class="mq-inset wr-struct-item"
             >
-              <div class="wr-ai-row__head">
-                <strong>{{ item.plan }}</strong>
+              <div class="wr-struct-item__head">
+                <strong class="wr-struct-item__title">{{ item.plan }}</strong>
                 <span
                   class="mq-status"
                   :class="planStatusClass(item.status)"
                 >{{ item.status }}</span>
               </div>
-              <p v-if="item.detail">
+              <p
+                v-if="item.detail"
+                class="wr-struct-item__sub"
+              >
                 {{ item.detail }}
               </p>
               <div
@@ -273,20 +288,35 @@
                 </button>
               </div>
             </article>
-          </section>
+          </div>
+        </section>
 
-          <section
-            v-if="briefing.unresolved_issues?.length"
-            aria-label="待核对与未解决问题"
-            class="wr-ai-more__col"
-          >
-            <h4>未解决与待核对问题</h4>
+        <section
+          v-if="briefing.unresolved_issues?.length"
+          aria-label="待核对与未解决问题"
+          class="mq-card wr-struct-card"
+        >
+          <div class="wr-struct-card__head">
+            <div class="wr-struct-card__title-wrap">
+              <span
+                class="wr-struct-card__dot wr-struct-card__dot--warning"
+                aria-hidden="true"
+              />
+              <h4 class="wr-struct-card__title">
+                未解决与待核对
+              </h4>
+            </div>
+            <span class="wr-struct-card__count">{{ briefing.unresolved_issues.length }} 项</span>
+          </div>
+          <div class="wr-struct-list">
             <article
               v-for="(item, idx) in briefing.unresolved_issues"
               :key="idx"
-              class="wr-ai-more__item"
+              class="mq-inset wr-struct-item"
             >
-              <div>{{ item.issue }}</div>
+              <div class="wr-struct-item__text">
+                {{ item.issue }}
+              </div>
               <div
                 v-if="item.sources?.length"
                 class="wr-ai-sources"
@@ -303,19 +333,19 @@
                 </button>
               </div>
             </article>
-          </section>
-        </div>
-      </details>
+          </div>
+        </section>
+      </div>
 
       <p class="wr-ai-foot">
-        每条结论均已校验原文出处，临床决策请结合床旁查体与原始记录核实。
+        每条结论均已校验原文出处，点击蓝色出处胶囊可直接定位原始病历核实。
       </p>
     </template>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import type { AiBriefingMode, RoundAiBriefing, RoundSource } from '@/services/ward-round-service'
 
@@ -337,8 +367,6 @@ const emit = defineEmits<{
   'change-mode': [mode: AiBriefingMode]
 }>()
 
-const secondaryOpen = ref(false)
-
 const modeOptions: { value: AiBriefingMode; label: string; hint: string }[] = [
   { value: 'auto', label: '智能', hint: '重症、危急或多源复杂病例自动开启深度思考，其余走快速模式' },
   { value: 'deep', label: '深度', hint: '开启深度思考，临床综合推理更细致（约 20 秒）' },
@@ -350,21 +378,15 @@ function onSelectMode(mode: AiBriefingMode) {
   emit('change-mode', mode)
 }
 
-function onToggleSecondary(event: Event) {
-  secondaryOpen.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
-}
-
-const hasSecondaryDetails = computed(() => {
+const hasDetailCards = computed(() => {
   const b = props.briefing
   if (!b) return false
   return Boolean(
-    b.clinical_changes?.length || b.plan_followup?.length || b.unresolved_issues?.length,
+    b.bedside_questions?.length ||
+      b.clinical_changes?.length ||
+      b.plan_followup?.length ||
+      b.unresolved_issues?.length,
   )
-})
-
-const unverifiedPlanCount = computed(() => {
-  const plans = props.briefing?.plan_followup ?? []
-  return plans.filter((p) => p.status.includes('待核实') || p.status.includes('未见')).length
 })
 
 const modeBadge = computed(() => {

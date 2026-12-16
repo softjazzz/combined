@@ -3,84 +3,120 @@
     class="wr-shell"
     aria-label="查房要点"
   >
-    <header class="mq-page-head wr-head">
-      <div class="mq-page-head__copy">
-        <div class="wr-head__title-row">
-          <h2 class="wr-title">
-            查房要点
-          </h2>
-          <span
-            v-if="brief?.day"
-            class="mq-status"
+    <header class="wr-hero">
+      <div class="wr-hero__top">
+        <div class="wr-hero__copy">
+          <div class="wr-hero__title-row">
+            <h2 class="wr-title">
+              查房要点
+            </h2>
+            <span
+              v-if="brief?.day"
+              class="wr-hero__pill"
+            >
+              住院第 {{ brief.day }} 天
+            </span>
+            <span
+              v-if="brief && brief.mode !== 'live'"
+              class="wr-hero__pill wr-hero__pill--warn"
+            >
+              {{ brief.mode === 'replay' ? '查房前回放' : '截至出院' }}
+            </span>
+          </div>
+          <p
+            v-if="brief"
+            class="wr-hero__meta"
           >
-            住院第 {{ brief.day }} 天
-          </span>
-          <span
-            v-if="brief && brief.mode !== 'live'"
-            class="mq-status mq-status--warning"
-          >
-            {{ brief.mode === 'replay' ? '查房前回放' : '截至出院' }}
-          </span>
+            <span>{{ brief.anchor }}</span>
+            <span>·</span>
+            <span>{{ time(brief.start) }} 至 {{ time(brief.end) }}</span>
+          </p>
         </div>
-        <p
-          v-if="brief"
-          class="wr-head__meta"
-        >
-          <span>{{ brief.anchor }}</span>
-          <span>·</span>
-          <span>{{ time(brief.start) }} 至 {{ time(brief.end) }}</span>
-        </p>
+        <div class="wr-controls">
+          <select
+            v-model="windowKey"
+            aria-label="查房时间范围"
+            class="wr-select"
+          >
+            <option value="round">
+              自上次查房
+            </option>
+            <option
+              v-for="n in ['24', '48', '72']"
+              :key="n"
+              :value="n"
+            >
+              近 {{ n }} 小时
+            </option>
+          </select>
+          <select
+            v-if="rounds.length"
+            v-model="target"
+            aria-label="历史查房回放"
+            class="wr-select"
+          >
+            <option value="">
+              当前病历
+            </option>
+            <option
+              v-for="date in rounds"
+              :key="date"
+              :value="date"
+            >
+              回放至 {{ time(date) }} 前
+            </option>
+          </select>
+          <button
+            type="button"
+            class="wr-hero__btn"
+            :disabled="loading"
+            @click="load"
+          >
+            刷新
+          </button>
+          <button
+            v-if="brief"
+            type="button"
+            class="wr-hero__btn"
+            @click="copyBrief"
+          >
+            复制脱敏摘要
+          </button>
+        </div>
       </div>
-      <div class="mq-page-head__actions wr-controls">
-        <select
-          v-model="windowKey"
-          aria-label="查房时间范围"
-          class="wr-select"
+
+      <div
+        v-if="brief"
+        class="wr-hero__metrics"
+      >
+        <div
+          class="wr-metric"
+          :class="{ 'wr-metric--muted': heroStats.focus === 0 }"
         >
-          <option value="round">
-            自上次查房
-          </option>
-          <option
-            v-for="n in ['24', '48', '72']"
-            :key="n"
-            :value="n"
-          >
-            近 {{ n }} 小时
-          </option>
-        </select>
-        <select
-          v-if="rounds.length"
-          v-model="target"
-          aria-label="历史查房回放"
-          class="wr-select"
+          <span class="wr-metric__label">查房重点</span>
+          <strong class="wr-metric__value">{{ heroStats.focus }}</strong>
+        </div>
+        <div
+          class="wr-metric"
+          :class="{ 'wr-metric--muted': heroStats.questions === 0 }"
         >
-          <option value="">
-            当前病历
-          </option>
-          <option
-            v-for="date in rounds"
-            :key="date"
-            :value="date"
-          >
-            回放至 {{ time(date) }} 前
-          </option>
-        </select>
-        <button
-          type="button"
-          class="mq-btn"
-          :disabled="loading"
-          @click="load"
+          <span class="wr-metric__label">床旁追问</span>
+          <strong class="wr-metric__value">{{ heroStats.questions }}</strong>
+        </div>
+        <div
+          class="wr-metric"
+          :class="{ 'wr-metric--muted': heroStats.changes === 0 }"
         >
-          刷新
-        </button>
-        <button
-          v-if="brief"
-          type="button"
-          class="mq-btn"
-          @click="copyBrief"
+          <span class="wr-metric__label">增量变化</span>
+          <strong class="wr-metric__value">{{ heroStats.changes }}</strong>
+        </div>
+        <div
+          class="wr-metric"
+          :class="{ 'wr-metric--muted': heroStats.plans === 0 }"
         >
-          复制脱敏摘要
-        </button>
+          <span class="wr-metric__label">计划与待核对</span>
+          <strong class="wr-metric__value">{{ heroStats.plans }}</strong>
+        </div>
       </div>
     </header>
 
@@ -215,7 +251,7 @@
                 <select
                   v-model="kind"
                   aria-label="筛选变化"
-                  class="wr-select"
+                  class="wr-select wr-select--light"
                 >
                   <option value="">
                     全部来源
@@ -470,6 +506,23 @@ const selectionLabel = computed(() => '本地确定性排序')
 const rawExpanded = computed(() => {
   if (rawUserToggled.value !== null) return rawUserToggled.value
   return aiBriefing.value?.status !== 'ready'
+})
+const heroStats = computed(() => {
+  const ai = aiBriefing.value
+  if (ai?.status === 'ready') {
+    return {
+      focus: ai.round_focus?.length ?? 0,
+      questions: ai.bedside_questions?.length ?? 0,
+      changes: ai.clinical_changes?.length ?? 0,
+      plans: (ai.plan_followup?.length ?? 0) + (ai.unresolved_issues?.length ?? 0),
+    }
+  }
+  return {
+    focus: focus.value?.questions?.length ?? 0,
+    questions: brief.value?.review?.checks?.length ?? 0,
+    changes: changes.value.length,
+    plans: brief.value?.tasks.length ?? 0,
+  }
 })
 const focusMessage = computed(() => {
   if (!focus.value) return '正在整理重点，可先核对左侧事实…'
