@@ -1291,9 +1291,9 @@ def finalize_luxian_0609_reduced_customer_result(
     has_pathology_records = bool(
         evidence_snapshot is not None
         and any(
-            obs.source_key in {"pathology_exam_master", "pathology_exam_report"}
-            and obs.record_count > 0
-            for obs in evidence_snapshot.observations
+            getattr(obs, "source_key", None) in {"pathology_exam_master", "pathology_exam_report"}
+            and (getattr(obs, "record_count", None) or 0) > 0
+            for obs in (getattr(evidence_snapshot, "observations", None) or ())
         )
     )
     resolved_family_gap: Mapping[str, Any] | None | NotImplementedType = (
