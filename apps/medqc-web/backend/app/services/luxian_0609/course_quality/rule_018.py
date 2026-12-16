@@ -7,6 +7,7 @@ import re
 import unicodedata
 from typing import Any, Mapping, Sequence
 
+from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import CriterionResult, CriterionStatus
 from ..rule_contracts import RuleCriterionContract, load_luxian_0609_rule_contracts
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
@@ -50,7 +51,7 @@ LX018_DIAGNOSTIC_REASON_DIMENSIONS = frozenset(
     }
 )
 
-_COMPLAINT_VALUE_PATTERN = re.compile(r"主诉\s*[:：]\s*([^；;。\r\n]{1,160})")
+_COMPLAINT_VALUE_PATTERN = re.compile(r"主诉\s*[:：]+\s*([^；;。\r\n]{1,160})")
 _ADMISSION_FIRST_DIAGNOSIS_TYPES = frozenset({"初步诊断", "入院诊断"})
 _EXPLICIT_MAIN_DIAGNOSIS_VALUES = frozenset({"是", "true", "1", "yes", "y", "主诊断"})
 _DIAGNOSIS_TYPE_SEPARATOR_PATTERN = re.compile(r"[\s/／,，、;；+＋|｜]+")
@@ -105,6 +106,17 @@ def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
         complaint = _clean(row.get("chief_complaint") or row.get("complaint"))
         if complaint:
             return complaint
+        record_content = row.get("record_content")
+        if isinstance(record_content, str) and record_content.strip():
+            sections = [
+                _clean(text)
+                for label, text in explicit_sections(record_content)
+                if label == "主诉" and _clean(text)
+            ]
+            if len(sections) == 1:
+                return sections[0].rstrip("。；;").strip()
+            if len(sections) > 1:
+                return ""
         match = _COMPLAINT_VALUE_PATTERN.search(_row_text(row))
         if match:
             return _clean(match.group(1))

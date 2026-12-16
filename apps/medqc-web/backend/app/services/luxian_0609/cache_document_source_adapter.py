@@ -19,12 +19,85 @@ _HEADINGS = (
 )
 
 
+_INLINE_DELIMITERS = frozenset(" \t\u3000\r\n。；;！？!?，,、：:.-—/）)]】")
+_OPENING_WRAPPER_CHARS = frozenset("“\"‘'「『（(")
+_PROSE_LEADIN_PREFIXES = (
+    "结合", "参考", "详见", "追问", "补充", "复核", "核对", "查阅", "引用", "引述",
+    "转抄", "抄录", "复制", "修改", "修正", "提及", "提到", "关于", "针对", "对于",
+    "上述", "按照", "根据", "依据", "符合", "支持", "考虑", "拟定", "制定", "调整",
+    "继续", "完善", "复查", "相关", "各项", "必要", "患者", "病人", "患儿",
+    "入院记录", "首次病程", "病程记录", "出院记录", "原记录", "前记录",
+    "原", "该", "其", "此", "无", "有", "查", "行", "示", "见", "问", "写", "述",
+    "的", "与", "和", "及", "并", "或", "在", "对", "将", "把", "从", "由", "为", "是", "非",
+)
+_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+_INLINE_NUMBERING = (
+    r"(?:(?:[一二三四五六七八九十]+|[1-9]\d?)[、.．][ \t\u3000]*"
+    r"|[（(](?:[一二三四五六七八九十]+|[1-9]\d?)[)）][ \t\u3000]*)"
+)
+
+
 def _section_pattern(headings: tuple[str, ...]) -> re.Pattern[str]:
+    ordered = tuple(sorted(dict.fromkeys(headings), key=len, reverse=True))
+    labels = "|".join(map(re.escape, ordered))
+    # 分支1：独立成行标题（行首可带中文/数字序号与方括号，冒号可选，或行尾独立成行）；
+    # 分支2：行内显式冒号/方括号标题（兼容单行无换行文书、全半角空格、Tab、标点、连续文本及“：:”连用冒号）。
     return re.compile(
-        r"(?:^|[\n\r]|(?<=[。；;]))\s*(?:[一二三四五六七八九十]+[、.．]\s*)?"
-        r"[【\[]?(?P<label>" + "|".join(map(re.escape, headings))
-        + r")[】\]]?[ \t]*(?:[:：]|(?=[\r\n]|$))[ \t]*"
+        rf"(?:^|[\n\r])[ \t\u3000]*(?:{_INLINE_NUMBERING})?"
+        rf"[【\[]?(?P<line_label>{labels})[】\]]?[ \t\u3000]*(?:[:：]+|(?=[\r\n]|$))[ \t\u3000]*"
+        rf"|(?:{_INLINE_NUMBERING})?(?P<inline_bracket>[【\[])(?P<bracket_label>{labels})[】\]][ \t\u3000]*[:：]*[ \t\u3000]*"
+        rf"|(?:{_INLINE_NUMBERING})?(?P<inline_label>{labels})[ \t\u3000]*[:：]+[ \t\u3000]*"
     )
+
+
+def _inside_unclosed_quote(prefix: str) -> bool:
+    for left, right in _QUOTE_PAIRS:
+        last_open = prefix.rfind(left)
+        if last_open >= 0 and last_open > prefix.rfind(right):
+            return True
+    if prefix.count('"') % 2 == 1:
+        return True
+    return False
+
+
+def _is_valid_inline_heading(text: str, match: re.Match[str]) -> bool:
+    """过滤正文自然提及、引号内引用及上级医师引述的伪栏目，仅放行明确结构边界。"""
+    if match.group("line_label") is not None:
+        return True
+    start = match.start()
+    if start == 0:
+        return True
+    prefix = text[:start]
+    if _inside_unclosed_quote(prefix):
+        return False
+    prev_char = text[start - 1]
+    if prev_char in _OPENING_WRAPPER_CHARS:
+        return False
+    if match.group("inline_bracket") is not None:
+        return True
+    label = match.group("inline_label") or ""
+    # 检查跳过前导分隔符前是否紧跟引用/引述前导语（如“引用入院记录：现病史：”）。
+    stripped_prefix = prefix.rstrip(" \t\u3000")
+    if prev_char in _INLINE_DELIMITERS:
+        # 仅在紧邻前导标点为冒号或逗号时防“引用入院记录：现病史：”这类显式引述。
+        before_delim = stripped_prefix.rstrip("：:，,、 \t\u3000")
+        if (
+            stripped_prefix
+            and stripped_prefix[-1] in "：:，,"
+            and any(
+                before_delim.endswith(lead)
+                for lead in ("引用", "引述", "转抄", "抄录", "复制", "引用入院记录", "引述入院记录", "详见入院记录", "参考入院记录")
+            )
+        ):
+            return False
+        return True
+    # 连续无空格、无标点场景（如“可靠程度可靠现病史：”）：拒绝紧跟正文动词/修饰词或通用短语误切。
+    if any(prefix.endswith(lead) for lead in _PROSE_LEADIN_PREFIXES):
+        return False
+    # 非核心单行连续分节的高歧义泛词在无任何分隔符时保持保守，避免正文“查体正常辅助检查：...”或“修改诊断依据：...”误截。
+    if label in {"辅助检查", "体格检查", "诊断依据", "诊疗计划", "治疗计划", "出院指导", "随访计划"}:
+        return False
+    return True
 
 
 _SECTION = _section_pattern(_HEADINGS)
@@ -65,10 +138,13 @@ def explicit_sections(
         parser.feed(value)
         text = "".join(parser.parts)
     pattern = _section_pattern(_HEADINGS + additional_headings) if additional_headings else _SECTION
-    matches = list(pattern.finditer(text))
+    matches = [m for m in pattern.finditer(text) if _is_valid_inline_heading(text, m)]
     return tuple(
-        (match["label"], text[match.end():matches[i + 1].start() if i + 1 < len(matches) else None].strip())
-        for i, match in enumerate(matches)
+        (
+            m.group("line_label") or m.group("bracket_label") or m.group("inline_label"),
+            text[m.end():matches[i + 1].start() if i + 1 < len(matches) else None].strip(),
+        )
+        for i, m in enumerate(matches)
     )
 
 
@@ -121,7 +197,7 @@ def matches_document_diagnoses(
         return False
     if any(not isinstance(row, Mapping) for row in rows):
         return False
-    found = [label for label, _ in explicit_sections(document.get("record_content")) if label in labels]
+    found = [label for label, text in explicit_sections(document.get("record_content")) if label in labels and text]
     if len(found) != 1:
         return False
     expected = document_diagnoses(source_key, (document,))
