@@ -297,7 +297,7 @@
             <p
               v-if="pendingDiagnosis"
               class="advice-notice"
-              :class="{ 'is-located': locatedPendingId === 'pending-dx' }"
+              :class="{ 'is-located': highlightedPendingId === 'pending-dx' }"
               data-testid="pending-diagnosis-notice"
             >
               在院拟稿 · 出院诊断待核定，请核对病程依据并填写后再审核。
@@ -327,7 +327,7 @@
                 v-for="(text, key) in checked.tasks"
                 :key="key"
                 class="review-task"
-                :class="{ 'is-located': locatedPendingId === `task:${key}` }"
+                :class="{ 'is-located': highlightedPendingId === `task:${key}` }"
                 :data-task-key="key"
               >
                 <Checkbox
@@ -345,7 +345,7 @@
               class="review-item"
               :class="{
                 'review-item--priority': medicationNeedsAttention,
-                'is-located': locatedPendingId === 'medication',
+                'is-located': highlightedPendingId === 'medication',
               }"
               data-testid="medication-check-card"
             >
@@ -508,7 +508,7 @@
                     v-for="item in pendingEvents"
                     :key="eventKeyOf(item)"
                     class="timeline-item timeline-item--pending mq-soft"
-                    :class="{ 'is-located': locatedPendingId === `event:${eventKeyOf(item)}` }"
+                    :class="{ 'is-located': highlightedPendingId === `event:${eventKeyOf(item)}` }"
                     :data-testid="`event-timeline-item-${item.status}`"
                     :data-event-key="eventKeyOf(item)"
                   >
@@ -642,7 +642,7 @@
               class="review-item"
               :class="{
                 'review-item--priority': adviceNeedsAttention,
-                'is-located': locatedPendingId === 'advice',
+                'is-located': highlightedPendingId === 'advice',
               }"
               data-testid="advice-admission-card"
             >
@@ -741,13 +741,16 @@
               <details
                 v-if="draft.verification.diagnoses.length"
                 class="fold-block"
-                :open="hasDiagnosisDiff"
+                :open="hasDiagnosisDiff || diagnosisNeedsRecheck"
                 data-testid="diagnosis-compare-fold"
               >
                 <summary>
                   <span>入院诊断来源对照（{{ draft.verification.diagnoses.length }} 个来源）</span>
-                  <span :class="['mq-status', hasDiagnosisDiff ? 'mq-status--warning' : 'mq-status--success']">
-                    {{ hasDiagnosisDiff ? '存在差异' : '均与当前稿一致' }}
+                  <span
+                    :class="['mq-status', diagnosisSummaryBadge.cls]"
+                    data-testid="diagnosis-compare-status"
+                  >
+                    {{ diagnosisSummaryBadge.label }}
                   </span>
                 </summary>
                 <div class="fold-block__body">
@@ -758,13 +761,21 @@
                   >
                     <strong>当前稿入院诊断：</strong>{{ currentAdmissionDx || '（未填写）' }}
                   </p>
+                  <p
+                    v-if="diagnosisNeedsRecheck"
+                    class="muted-note"
+                    data-testid="diagnosis-recheck-note"
+                  >
+                    入院诊断已修改，以下为按后端同口径规则生成的参考比对，最终结论以重新自检为准。
+                  </p>
                   <div
                     v-for="candidate in draft.verification.diagnoses"
                     :key="candidate.title + candidate.document_id"
                     class="diag-candidate"
+                    :data-diagnosis-doc="candidate.document_id"
                   >
                     <span :class="{ changed: candidateDiffers(candidate) }">
-                      {{ candidate.title }} · {{ candidateDiffers(candidate) ? '与当前稿有差异' : '与当前稿一致' }}
+                      {{ candidate.title }} · {{ candidateStatusLabel(candidate) }}
                     </span>
                     <p class="text">
                       {{ candidate.text }}
@@ -1208,16 +1219,41 @@ const editResetNotice = ref(false)
 const highlightedSection = ref('')
 const lastCourseAppendUndo = ref<{ previous: string; label: string } | null>(null)
 let highlightTimer: number | undefined
-const locatedPendingId = ref('')
+const pendingCursorId = ref('')
+const highlightedPendingId = ref('')
 let locateTimer: number | undefined
 
-const admissionLocked = computed(() => draft.value?.fields.find(f => f.key === 'admission_dx')?.locked)
-const hasAdmissionDxField = computed(() => Boolean(draft.value?.fields.some(f => f.key === 'admission_dx')))
+const admissionField = computed(() => draft.value?.fields.find(f => f.key === 'admission_dx'))
+const admissionLocked = computed(() => admissionField.value?.locked)
+const hasAdmissionDxField = computed(() => Boolean(admissionField.value))
 const currentAdmissionDx = computed(() => (values.value.admission_dx || '').trim())
-const normalizeDiagnosisText = (text: string) => (text || '').replace(/\s+/g, ' ').trim()
+const admissionDxEdited = computed(() =>
+  Boolean(admissionField.value && values.value.admission_dx !== admissionField.value.text),
+)
+const diagnosisNeedsRecheck = computed(() => Boolean(admissionDxEdited.value && !checked.value))
+// 与后端 verification.py:_terms() 保持完全一致：按行拆分、NFKC 规范化、去除非小数序号
+function normalizeDiagnosisTerms(text: string): string[] {
+  return (text || '')
+    .split(/\r?\n/)
+    .filter(line => line.trim().length > 0)
+    .map(line => line.normalize('NFKC').trim().replace(/^\d{1,2}[、.](?!\d)/, ''))
+}
+function diagnosisTermsEqual(a: string, b: string): boolean {
+  const ta = normalizeDiagnosisTerms(a)
+  const tb = normalizeDiagnosisTerms(b)
+  return ta.length === tb.length && ta.every((term, idx) => term === tb[idx])
+}
 function candidateDiffers(candidate: { text: string; differs: boolean }) {
-  if (!hasAdmissionDxField.value) return Boolean(candidate.differs)
-  return normalizeDiagnosisText(candidate.text) !== normalizeDiagnosisText(currentAdmissionDx.value)
+  // 未修改入院诊断时严格沿用后端权威判定，避免覆盖单一权威事实来源
+  if (!admissionDxEdited.value) return Boolean(candidate.differs)
+  return !diagnosisTermsEqual(candidate.text, values.value.admission_dx || '')
+}
+function candidateStatusLabel(candidate: { text: string; differs: boolean }) {
+  const differs = candidateDiffers(candidate)
+  if (diagnosisNeedsRecheck.value) {
+    return differs ? '与当前稿有差异（待复检）' : '与当前稿一致（待复检）'
+  }
+  return differs ? '与当前稿有差异' : '与当前稿一致'
 }
 const courseLocked = computed(() => draft.value?.fields.find(f => f.key === 'course')?.locked)
 const canEditCourse = computed(() => Boolean(draft.value?.can_review && !courseLocked.value))
@@ -1279,6 +1315,14 @@ const eventCounts = computed(() => ({
   missing: eventTimeline.value.filter(i => i.status === 'missing').length,
 }))
 const hasDiagnosisDiff = computed(() => Boolean(draft.value?.verification?.diagnoses?.some(item => candidateDiffers(item))))
+const diagnosisSummaryBadge = computed(() => {
+  if (diagnosisNeedsRecheck.value) {
+    return { cls: 'mq-status--warning', label: '已修改 · 待复检' }
+  }
+  return hasDiagnosisDiff.value
+    ? { cls: 'mq-status--warning', label: '存在差异' }
+    : { cls: 'mq-status--success', label: '均与当前稿一致' }
+})
 const hasOpinionTimingWarning = computed(() => Boolean(draft.value?.verification?.opinions?.some(item => item.timing !== 'within')))
 const documentIndex = computed<DocumentIndexItem[]>(() => draft.value?.verification?.document_index ?? [])
 const docKeyword = ref('')
@@ -1300,27 +1344,38 @@ const confirmReset = ref(false)
 const view = ref('check')
 const paper = ref<HTMLElement>()
 const sidebar = ref<HTMLElement>()
-const medicationConfirmed = computed(() => {
+const hasMedicationCheckIssue = computed(() =>
+  issues.value.some(msg => msg.includes('带药') || msg.includes('处方')),
+)
+const noMedicationVerified = computed(() =>
+  Boolean(checked.value && decision.value === 'none' && reason.value.trim() && !hasMedicationCheckIssue.value),
+)
+const medicationReadyForCheck = computed(() => {
   if (!draft.value?.verification) return true
   if (decision.value === 'verify') return true
-  if (decision.value === 'none') return Boolean(reason.value.trim())
+  if (decision.value === 'none') return Boolean(reason.value.trim()) && !hasMedicationCheckIssue.value
   return false
 })
 const medicationNeedsAttention = computed(() =>
-  Boolean(draft.value?.can_review && draft.value?.verification && !medicationConfirmed.value),
+  Boolean(draft.value?.can_review && draft.value?.verification && !medicationReadyForCheck.value),
 )
 const medicationStatusBadge = computed(() => {
   if (decision.value === 'verify') return { cls: 'mq-status--success', label: '已确认' }
   if (decision.value === 'none') {
-    return reason.value.trim()
-      ? { cls: 'mq-status--success', label: '已确认无带药' }
-      : { cls: 'mq-status--warning', label: '待填依据' }
+    if (!reason.value.trim()) return { cls: 'mq-status--warning', label: '待填依据' }
+    if (hasMedicationCheckIssue.value) return { cls: 'mq-status--warning', label: '依据未通过自检' }
+    if (noMedicationVerified.value) return { cls: 'mq-status--success', label: '已确认无带药' }
+    return { cls: 'mq-status--info', label: '已填写 · 待自检' }
   }
   return { cls: 'mq-status--warning', label: '待核对' }
 })
 const medicationLabel = computed(() => {
   if (draft.value?.verification?.prescription === 'unavailable') return '需重新取材'
-  if (decision.value === 'none') return reason.value.trim() ? '已确认无带药' : '需填写核实依据'
+  if (decision.value === 'none') {
+    if (!reason.value.trim()) return '需填写核实依据'
+    if (hasMedicationCheckIssue.value) return '依据未通过自检'
+    return noMedicationVerified.value ? '已确认无带药' : '已填写 · 待自检'
+  }
   return '待核实'
 })
 
@@ -1520,10 +1575,11 @@ function locateSectionKey(sectionKey: string) {
 
 function locatePendingItem(target: PendingItem) {
   view.value = 'check'
-  locatedPendingId.value = target.id
+  pendingCursorId.value = target.id
+  highlightedPendingId.value = target.id
   if (locateTimer) window.clearTimeout(locateTimer)
   locateTimer = window.setTimeout(() => {
-    if (locatedPendingId.value === target.id) locatedPendingId.value = ''
+    if (highlightedPendingId.value === target.id) highlightedPendingId.value = ''
   }, 2400)
   if (target.section) locateSectionKey(target.section)
   void nextTick(() => {
@@ -1544,7 +1600,7 @@ function locatePendingItem(target: PendingItem) {
 function locateNextPending() {
   const queue = pendingQueue.value
   if (!queue.length) return
-  const currentIdx = queue.findIndex(item => item.id === locatedPendingId.value)
+  const currentIdx = queue.findIndex(item => item.id === pendingCursorId.value)
   const target = currentIdx >= 0 && queue.length > 1
     ? queue[(currentIdx + 1) % queue.length]
     : queue[0]
@@ -1694,7 +1750,8 @@ async function runCheck() {
     issues.value = result.issues
     editResetNotice.value = false
     lastCourseAppendUndo.value = null
-    locatedPendingId.value = ''
+    pendingCursorId.value = ''
+    highlightedPendingId.value = ''
     if (result.event_timeline) {
       eventTimelineSource.value = { course: values.value.course ?? '', items: result.event_timeline }
     }
@@ -1725,7 +1782,8 @@ async function generate() {
     editResetNotice.value = false
     lastCourseAppendUndo.value = null
     highlightedSection.value = ''
-    locatedPendingId.value = ''
+    pendingCursorId.value = ''
+    highlightedPendingId.value = ''
     resetReview()
     view.value = 'check'
     const nextValues = Object.fromEntries(result.fields.map(f => [f.key, f.text]))

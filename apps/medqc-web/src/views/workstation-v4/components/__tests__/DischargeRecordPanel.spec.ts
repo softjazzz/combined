@@ -1038,8 +1038,32 @@ describe('标准出院记录', () => {
     expect(medBadge.classes()).toContain('mq-status--warning')
     expect(wrapper.get('[data-testid="footer-status-hint"]').text()).toContain('核实依据')
 
-    // 填写依据后转为绿色「已确认无带药」
+    // 填写依据但尚未自检时：显示蓝色「已填写 · 待自检」，不得提前变绿
+    await wrapper.get('[aria-label="无带药核实依据"]').setValue('待确认')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('已填写 · 待自检')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).toContain('mq-status--info')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).not.toContain('mq-status--success')
+
+    // 占位符「待确认」「详见病历」被后端自检拦截时，不得转绿并提示未通过自检
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: ['请先查证处方，确无带药时须明确选择并填写核实依据'], tasks: {}, check_id: 'c-placeholder',
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('依据未通过自检')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).toContain('mq-status--warning')
+
+    await wrapper.get('[aria-label="无带药核实依据"]').setValue('详见病历')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('已填写 · 待自检')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).toContain('mq-status--info')
+
+    // 填写有效依据并通过后端自检后，才显示绿色「已确认无带药」
     await wrapper.get('[aria-label="无带药核实依据"]').setValue('已核查出院病程及医嘱系统，确无带药')
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: [], tasks: { approval: '核对出院决定' }, check_id: 'c-valid-none',
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
     expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('已确认无带药')
     expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).toContain('mq-status--success')
     wrapper.unmount()
@@ -1091,6 +1115,95 @@ describe('标准出院记录', () => {
     // 失败后仍可点击撤销恢复原诊疗经过
     await wrapper.get('[data-testid="course-append-undo-btn"]').trigger('click')
     expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('手术顺利。')
+    wrapper.unmount()
+  })
+
+  it('P1-1：导航游标与高亮分离，阅读停顿超过 3 秒后再次点击仍定位第二条待办', async () => {
+    vi.useFakeTimers()
+    try {
+      post.mockReset()
+      post.mockResolvedValueOnce({ data: { success: true, data: {
+        mode: 'replay', can_review: true, version: 'v-cursor-timer', blockers: [], warnings: [],
+        verification: {
+          prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+          event_timeline: [
+            { event_key: 'evt-a', event: '病理', day: 4, date: '2026-11-05', time: '2026-11-05 10:00', title: '病理', document_id: 'da', document_type: 'pathology', quote: '病理A', status: 'missing', note: '漏病理' },
+            { event_key: 'evt-b', event: '输血', day: 5, date: '2026-11-06', time: '2026-11-06 10:00', title: '输血', document_id: 'db', document_type: 'transfusion', quote: '输血B', status: 'ambiguous', note: '待确认' },
+          ],
+        },
+        fields: [
+          { key: 'course', title: '诊疗经过', text: '合成经过', locked: false, evidence: [] },
+          { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+        ],
+      } } })
+      const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+      await wrapper.get('.empty button').trigger('click')
+      await flushPromises()
+      await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+
+      // 第一次点击定位 evt-a
+      await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+      expect(wrapper.get('[data-event-key="evt-a"]').classes()).toContain('is-located')
+
+      // 停顿 3.5 秒后高亮自动消失，但导航游标保持在 evt-a
+      vi.advanceTimersByTime(3500)
+      await flushPromises()
+      expect(wrapper.get('[data-event-key="evt-a"]').classes()).not.toContain('is-located')
+
+      // 再次点击应推进到 evt-b，绝不回到 evt-a
+      await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+      expect(wrapper.get('[data-event-key="evt-b"]').classes()).toContain('is-located')
+      expect(wrapper.get('[data-event-key="evt-a"]').classes()).not.toContain('is-located')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('P1-2：诊断对照未编辑时沿用后端权威判定，编辑后按后端 _terms 规则（换行/编号/NFKC）对齐并标待复检', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-diag-terms', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], late_diagnosis: false,
+        diagnoses: [
+          { title: '来源A（换行）', document_id: 'doc-a', text: '甲\n乙', differs: true },
+          { title: '来源B（编号）', document_id: 'doc-b', text: '1.甲\n2.乙', differs: false },
+          { title: '来源C（全角NFKC）', document_id: 'doc-c', text: '１．甲\n２、乙', differs: false },
+        ],
+      },
+      fields: [
+        { key: 'admission_dx', title: '入院诊断', text: '甲\n乙', locked: false, evidence: [] },
+        { key: 'course', title: '诊疗经过', text: '手术顺利。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 未修改时严格沿用后端 candidate.differs（即使文本相同，后端标 differs=true 也不覆盖）
+    expect(wrapper.get('[data-diagnosis-doc="doc-a"]').text()).toContain('与当前稿有差异')
+    expect(wrapper.get('[data-testid="diagnosis-compare-status"]').text()).toBe('存在差异')
+
+    // 改为单行「甲 乙」：与「甲\n乙」按行比较应判定有差异，且顶部标「已修改 · 待复检」
+    await wrapper.get('[aria-label="入院诊断"]').setValue('甲 乙')
+    expect(wrapper.get('[data-testid="diagnosis-compare-status"]').text()).toBe('已修改 · 待复检')
+    expect(wrapper.get('[data-testid="diagnosis-recheck-note"]').text()).toContain('参考比对')
+    expect(wrapper.get('[data-diagnosis-doc="doc-a"]').text()).toContain('与当前稿有差异（待复检）')
+
+    // 改为「甲\n乙」不同编号形态：与「1.甲\n2.乙」和全角「１．甲\n２、乙」按 _terms(NFKC+去序号) 均应判定一致
+    await wrapper.get('[aria-label="入院诊断"]').setValue('1、甲\n2.乙')
+    expect(wrapper.get('[data-diagnosis-doc="doc-a"]').text()).toContain('与当前稿一致（待复检）')
+    expect(wrapper.get('[data-diagnosis-doc="doc-b"]').text()).toContain('与当前稿一致（待复检）')
+    expect(wrapper.get('[data-diagnosis-doc="doc-c"]').text()).toContain('与当前稿一致（待复检）')
+
+    // 运行自检成功后去除待复检标签
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: { issues: [], tasks: {}, check_id: 'c-diag' } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="diagnosis-compare-status"]').text()).toBe('均与当前稿一致')
     wrapper.unmount()
   })
 })
