@@ -804,4 +804,27 @@ describe('单病例查房', () => {
     expect(extraSec.text()).toContain('会诊跟进')
     expect(extraSec.text()).toContain('[2]')
   })
+
+  it('历史查房回放下拉对同分钟不同秒数的查房时点自动展示秒级并去重完全重复项', async () => {
+    get.mockResolvedValue(
+      response({
+        ...data,
+        round_times: [
+          '2026-09-14T08:49:42',
+          '2026-09-14T08:49:10',
+          '2026-09-14T08:49:10',
+          '2026-09-13T09:15:00',
+        ],
+      }),
+    )
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const options = wrap.findAll('select[aria-label="历史查房回放"] option').map((opt) => opt.text())
+    expect(options).toEqual([
+      '当前病历',
+      '回放至 2026-09-14 08:49:42 前',
+      '回放至 2026-09-14 08:49:10 前',
+      '回放至 2026-09-13 09:15 前',
+    ])
+  })
 })

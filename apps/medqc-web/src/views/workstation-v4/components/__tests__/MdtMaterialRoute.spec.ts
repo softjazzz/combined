@@ -1,7 +1,10 @@
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
+import { clinicalSourcesApi } from '@/api/clinicalSources'
 import router from '@/router'
+import { clearAccessToken, setAccessToken } from '@/utils/auth-token'
+import { resetClinicalSourceMode } from '@/utils/clinical-source'
 import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import MdtMaterialRoute from '../../MdtMaterialRoute.vue'
 import MdtMaterialView from '../../MdtMaterialView.vue'
@@ -19,6 +22,9 @@ const source = 'independent_cdm'
 const caseRef = { institute_id: 'SYN-I', patient_id: 'SYN-P', visit_id: 'SYN-V' }
 enableAutoUnmount(afterEach)
 afterEach(() => {
+  clearAccessToken()
+  resetClinicalSourceMode()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -144,6 +150,7 @@ it('嵌入式 WebView 中 opener 与 window.open 返回值均为空时，通过�
   expect(focusSpy).toHaveBeenCalled()
   expect(closeSpy).toHaveBeenCalled()
   expect(childWrapper.findComponent(MdtMaterialView).exists()).toBe(false)
+  expect(childWrapper.text()).toContain('已返回原病历速读页，可关闭此标签页。')
 
   // 重新建立会话后，宿主切换病例必须立即广播断连并清空子页。
   hostWrapper.vm.review('M-1')
@@ -184,5 +191,50 @@ it('无宿主回应时 BroadcastChannel 握手超时自动关闭，拒绝迟到�
     lateHost.close()
   } finally {
     vi.useRealTimers()
+  }
+})
+
+it('新页签在 legacy_compat 模式初始化完成前挂载，等待临床来源就绪后再用 legacy_pg 发起握手', async () => {
+  const prevUrl = window.location.href
+  window.history.replaceState(null, '', '/workstation-v5/mdt-materials/M-1?source_id=legacy_pg')
+  setAccessToken('demo-token')
+  let resolveOptions!: (value: {
+    mode: 'legacy_compat'
+    default_source: 'legacy_pg'
+    sources: { id: 'legacy_pg'; name: string; enabled: boolean }[]
+  }) => void
+  vi.spyOn(clinicalSourcesApi, 'options').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolveOptions = resolve
+      }),
+  )
+  const host = { postMessage: vi.fn(), focus: vi.fn() }
+  vi.stubGlobal('opener', host)
+  try {
+    const wrapper = mount(MdtMaterialRoute, { props })
+    expect(wrapper.text()).toContain('正在核对速读病例')
+    expect(host.postMessage).not.toHaveBeenCalled()
+    resolveOptions({
+      mode: 'legacy_compat',
+      default_source: 'legacy_pg',
+      sources: [{ id: 'legacy_pg', name: '原库', enabled: true }],
+    })
+    await flushPromises()
+    expect(host.postMessage).toHaveBeenCalledWith(
+      { type: 'mdt:ready', ...props, source: 'legacy_pg' },
+      location.origin,
+    )
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: host as unknown as Window,
+        origin: location.origin,
+        data: { type: 'mdt:case', ...props, source: 'legacy_pg', caseRef },
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.getComponent(MdtMaterialView).props('caseRef')).toEqual(caseRef)
+  } finally {
+    window.history.replaceState(null, '', prevUrl)
   }
 })

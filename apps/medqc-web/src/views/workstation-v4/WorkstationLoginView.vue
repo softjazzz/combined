@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import '@/styles/source-han-sans-sc.css'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
-import { AuditOutlined, LockOutlined } from '@ant-design/icons-vue'
+import { LockOutlined } from '@ant-design/icons-vue'
 import { ArrowRight, LoaderCircle, Sparkles } from 'lucide-vue-next'
 import {
   resolveDefaultWorkstationPath,
@@ -317,18 +317,6 @@ const handleDemoLogin = async (account: (typeof demoAccounts)[number]) => {
                 <LockOutlined class="text-[11px]" />
                 登录即代表同意系统安全与隐私协议
               </span>
-            </div>
-
-            <div class="mt-2 flex justify-center">
-              <a
-                href="/tender-coverage.html"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="inline-flex items-center gap-2 rounded-xl border border-sky-200/70 bg-white/70 px-4 py-2 text-[13px] font-bold text-sky-700 shadow-sm transition hover:border-sky-300 hover:bg-sky-50 hover:text-blue-700"
-              >
-                <AuditOutlined class="text-[14px]" />
-                招标参数满足度说明
-              </a>
             </div>
           </div>
         </section>

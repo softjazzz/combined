@@ -80,7 +80,7 @@
             :key="date"
             :value="date"
           >
-            回放至 {{ formatWardRoundTime(date) }} 前
+            回放至 {{ formatWardRoundReplayTime(date, rounds) }} 前
           </option>
         </select>
         <button
@@ -466,6 +466,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import {
   buildRoundCopy,
+  formatWardRoundReplayTime,
   formatWardRoundShortTime,
   formatWardRoundTime,
   loadAiBriefing,
@@ -631,7 +632,7 @@ async function load() {
     const result = await loadRound(request, signal)
     if (signal.aborted) return
     brief.value = result
-    if (!request.replay_at) rounds.value = result.round_times
+    if (!request.replay_at) rounds.value = Array.from(new Set(result.round_times))
     loading.value = false
     const hasAiInput = Boolean(
       result.tasks.length || result.facts.length || result.bedside?.length || result.history?.length,
